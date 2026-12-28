@@ -18,6 +18,7 @@ test = false
 
 [dependencies]
 preview-image = { path = "../preview-image", version = "0.1.0" }
+preview-window = { path = "../preview-window", version = "0.1.0" }
 safe-read = { path = "../safe-read", version = "0.1.0" }
 
 [target.'cfg(windows)'.dependencies]

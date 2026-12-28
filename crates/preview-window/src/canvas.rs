@@ -288,6 +288,26 @@ impl Painter<'_> {
         self.one(sign, format, with, area, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
+    /// The same as high as the area, for what has nothing else to be seen of it.
+    pub fn large_sign(&self, sign: &str, with: Color, area: Area) {
+        let writing = &self.canvas.tools.writing;
+        // SAFETY: only makes one, with names that are there as long as the process.
+        let format = signs(writing).and_then(|family| unsafe {
+            writing.CreateTextFormat(
+                family,
+                None,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                area.h.max(1.0),
+                w!("zh-CN"),
+            )
+        });
+        if let Ok(format) = format {
+            self.one(sign, &format, with, area, DWRITE_TEXT_ALIGNMENT_CENTER);
+        }
+    }
+
     fn one(
         &self,
         text: &str,

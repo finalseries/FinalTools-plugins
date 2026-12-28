@@ -83,7 +83,8 @@ pub(crate) fn of(look: &Look) -> Tree {
         slim: true,
     };
     all.push(node("file", drop_zone));
-    let so_far = "开发中：现在能显示图片、文本与代码，其他文件只显示信息";
+    let so_far =
+        "开发中：现在能显示图片、文本、PDF 和压缩文件的清单，能播放影音，其他文件只显示信息";
     all.push(text("so_far", so_far, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
@@ -155,6 +156,13 @@ fn node(id: &str, kind: Kind) -> Node {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_manifest_is_one_the_host_takes() {
+        let manifest = include_str!("../plugin.json");
+        let plugin = ft_plugin_guest::core::manifest::decode(manifest).unwrap();
+        assert_eq!(plugin.version.to_string(), env!("CARGO_PKG_VERSION"));
+    }
 
     #[test]
     fn every_panel_is_one_the_host_takes() {

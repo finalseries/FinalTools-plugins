@@ -12,7 +12,7 @@ pub enum Key {
 }
 
 /// The character on a key of this number, whatever the keyboard or an input method makes of it: a digit, a capital letter,
-/// `+` or `-`. <https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes>
+/// `+`, `-`, `[` or `]`. <https://learn.microsoft.com/en-us/windows/win32/inputdev/virtual-key-codes>
 pub fn character(code: u16) -> Option<char> {
     const DIGITS: u16 = b'0' as u16;
     Some(match code {
@@ -21,6 +21,8 @@ pub fn character(code: u16) -> Option<char> {
         0x60..=0x69 => char::from((code - 0x60 + DIGITS) as u8),
         0x6B | 0xBB => '+',
         0x6D | 0xBD => '-',
+        0xDB => '[',
+        0xDD => ']',
         _ => return None,
     })
 }
@@ -35,6 +37,8 @@ pub enum Focus {
     Field,
     /// The list beside the content.
     Side,
+    /// One of the content's sliders.
+    Slider,
 }
 
 /// What is open on top of the content.
@@ -78,7 +82,7 @@ pub fn down(key: Key, focus: Focus, layers: Layers, again: bool, shift: bool) ->
         // The button itself knows when it was let go of.
         (Key::Space, Focus::Button) => Does::Theirs,
         _ if again || (shift && key != Key::F5) => Does::Nothing,
-        (Key::Space, Focus::Content | Focus::Side) => Does::Close,
+        (Key::Space, Focus::Content | Focus::Side | Focus::Slider) => Does::Close,
         (Key::Enter, _) => Does::Nothing,
         (Key::Esc, _) if layers.own => Does::CloseLayer,
         (Key::Esc, _) if layers.full => Does::LeaveFull,
@@ -95,6 +99,7 @@ pub fn entered(focus: Focus) -> Does {
         Focus::Button => Does::Press,
         Focus::Field => Does::Theirs,
         Focus::Side => Does::Pick,
+        Focus::Slider => Does::Nothing,
     }
 }
 
@@ -117,10 +122,12 @@ mod tests {
         assert_eq!(first(Key::Space, Focus::Button, NONE), Does::Theirs);
         assert_eq!(first(Key::Space, Focus::Field, NONE), Does::Theirs);
         assert_eq!(first(Key::Space, Focus::Side, NONE), Does::Close);
-        for focus in [Focus::Content, Focus::Button, Focus::Side] {
+        assert_eq!(first(Key::Space, Focus::Slider, NONE), Does::Close);
+        for focus in [Focus::Content, Focus::Button, Focus::Side, Focus::Slider] {
             assert_eq!(first(Key::Enter, focus, NONE), Does::Nothing);
         }
         assert_eq!(entered(Focus::Side), Does::Pick);
+        assert_eq!(entered(Focus::Slider), Does::Nothing);
         assert_eq!(entered(Focus::Content), Does::Open);
         assert_eq!(entered(Focus::Button), Does::Press);
         assert_eq!(entered(Focus::Field), Does::Theirs);
@@ -163,6 +170,7 @@ mod tests {
         }
         assert_eq!((character(0x6B), character(0xBB)), (Some('+'), Some('+')));
         assert_eq!((character(0x6D), character(0xBD)), (Some('-'), Some('-')));
+        assert_eq!((character(0xDB), character(0xDD)), (Some('['), Some(']')));
         assert_eq!((character(0x43), character(0x69)), (Some('C'), Some('9')));
         for none in [0x20, 0x25, 0x3A, 0x40, 0x5B, 0x6A, 0x70, 0xBC] {
             assert_eq!(character(none), None);

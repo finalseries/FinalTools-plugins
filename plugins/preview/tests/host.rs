@@ -199,6 +199,12 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &zip("folder/private-needle.txt", "needle"),
     );
     let pages = file("private-pages.pdf", &pdf());
+    // Two kinds of files that have the same extension.
+    let code = file("private-code.ts", b"export const a: number = 1;\n");
+    let film = file(
+        "private-film.ts",
+        include_bytes!("../../../crates/preview-media/samples/film.ts"),
+    );
 
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
@@ -273,6 +279,9 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &["private-pages.pdf", "PDF 文档。第 1 页，共 2 页", "%"],
     );
 
+    drop_file(&mut run, &code);
+    shows(preview, &["private-code.ts", "共 1 行。编码 UTF-8"]);
+
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();
         options.read(true).share_mode(0).open(path)
@@ -309,7 +318,9 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         gone(&[preview]) && started_by(preview).is_empty()
     });
     assert!(!gone(&[plugin]));
-    for path in [&large, &small, &locked, &picture, &list, &pages] {
+    for path in [
+        &large, &small, &locked, &picture, &list, &pages, &code, &film,
+    ] {
         alone(path).unwrap();
     }
 
@@ -352,12 +363,36 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     until("nobody is left", SOON, || gone(&[plugin, preview]));
 
     // The plug-in itself breaks.
-    let (mut run, _) = Run::open(&exe, Record::Empty);
-    switch(&mut run, "on", false);
+    let quiet = r#"{"version":1,"enabled":false,"hold":true,"skip":[],"likings":{"media.mute":1}}"#;
+    let mut run = Run::start(&exe, |at| {
+        std::fs::write(at.join("settings.json"), quiet).unwrap();
+    });
+    run.tell(|h| h.open(Some(Record::Empty)));
     drop_file(&mut run, &large);
     let plugin = started_by(here)[0];
     let preview = preview_of(plugin);
     shows(preview.0, &["3,000,000 字节"]);
+
+    // Nobody hears it: that it was liked so has come all the way.
+    drop_file(&mut run, &film);
+    let has = |words: &str| {
+        let window = windows(preview.0).first().copied();
+        window.is_some_and(|window| common::says(window).contains(words))
+    };
+    until("the film", SOON, || {
+        // Some editions of Windows come without a player.
+        has("视频。宽 160、高 90 像素") || has("没有影音播放功能")
+    });
+    if has("视频") {
+        assert!(has("private-film.ts"));
+        let window = windows(preview.0)[0];
+        let names = common::buttons(window);
+        // Without anything to be heard on there is nothing to mute.
+        if names.iter().any(|name| name.starts_with("静音")) {
+            assert!(names.contains(&"静音（M）：已开启".into()), "{names:?}");
+        }
+        assert!(names.contains(&"循环（L）：已关闭".into()), "{names:?}");
+    }
     end(plugin);
     until("they end with it", SOON, || gone(&[preview]));
     drop(run);

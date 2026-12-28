@@ -123,6 +123,15 @@ pub fn shows(of: u32, words: &[&str]) -> HWND {
     }
 }
 
+/// What the buttons are called that there are.
+pub fn buttons(window: HWND) -> Vec<String> {
+    let all = all(Some(window), w!("Button"));
+    all.into_iter()
+        .map(text)
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
 /// Presses the button that is called so, without the mouse.
 #[track_caller]
 pub fn press(window: HWND, name: &str) {

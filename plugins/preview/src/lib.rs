@@ -38,7 +38,9 @@ pub const DECODERS: &[&dyn Decoder] = &[
     &preview_image::Pictures,
     &preview_archive::Archives,
     &preview_pdf::Pdf,
+    // Before the films: only it knows whether a `.ts` is code.
     &preview_text::Text,
+    &preview_media::Films,
 ];
 
 /// The windows have a second to end by themselves.

@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{Body, Field, Go, Hand, Letters, Lock, Menu, Own, BESIDE, NOTCH, OWN};
+use crate::body::{Body, Field, Go, Hand, Letters, Lock, Menu, Own, Slide, BESIDE, NOTCH, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -41,8 +41,10 @@ use crate::place::{self, units, Layout, Rect, Size};
 use crate::reader::Reader;
 use crate::system::{self, Screen};
 
+mod film;
 mod lock;
 mod side;
+mod slide;
 
 pub(crate) use side::Turn;
 
@@ -115,6 +117,8 @@ pub(crate) enum Event {
     Hand(Id, Hand),
     /// This entry of the list beside the content.
     Pick(Id, usize),
+    /// What the person did with this slider of the content.
+    Slid(Id, usize, Slide),
     /// Something else is written in the field.
     Written(Id),
     /// A screen reader wants that of a part of the text.
@@ -214,6 +218,8 @@ pub(crate) struct Pane {
     /// What an input method will put its letters in the place of.
     chosen: Cell<(usize, usize)>,
     side: side::Aside,
+    slides: slide::Slides,
+    film: RefCell<Option<film::Film>>,
     /// Where the fingers were last, and how far from each other.
     fingers: Cell<(POINT, u64)>,
     canvas: RefCell<Option<Canvas>>,
@@ -270,6 +276,11 @@ pub(crate) fn register() -> windows::core::Result<()> {
         };
         class(CLASS, WNDCLASS_STYLES(0), Some(procedure))?;
         class(side::SIDE, WNDCLASS_STYLES(0), Some(side::side_procedure))?;
+        class(
+            slide::SLIDE,
+            WNDCLASS_STYLES(0),
+            Some(slide::slide_procedure),
+        )?;
         class(CONTENT, CS_DBLCLKS, Some(content_procedure))
     }
 }
@@ -301,6 +312,8 @@ impl Pane {
             sent: Cell::default(),
             chosen: Cell::default(),
             side: side::Aside::default(),
+            slides: slide::Slides::default(),
+            film: RefCell::default(),
             fingers: Cell::default(),
             canvas: RefCell::default(),
             keyboard: Cell::new(false),
@@ -371,8 +384,12 @@ impl Pane {
             let _ = pane.reader.set(Reader::new(id, content));
             pane.edit.set(child(w!("EDIT"), ES_AUTOHSCROLL as u32)?);
             pane.side.window.set(child(side::SIDE, 0)?);
+            pane.slides
+                .windows
+                .set([child(slide::SLIDE, 0)?, child(slide::SLIDE, 0)?]);
+            let [first, second] = pane.slides.windows.get();
             // No key is for an input method where nothing is written.
-            for window in [content, pane.side.window.get()] {
+            for window in [content, pane.side.window.get(), first, second] {
                 let _ = ImmAssociateContext(window, HIMC::default());
             }
             for (_, button) in pane.buttons.borrow().iter() {
@@ -405,6 +422,8 @@ impl Pane {
         // Let go of before the window is.
         self.end_lock();
         self.end_side();
+        self.end_slides();
+        self.film.take();
         self.canvas.take();
         self.body.take();
         if let Some(reader) = self.reader.get() {
@@ -482,6 +501,8 @@ impl Pane {
             self.end_lock();
             self.reset_side();
             *self.body.borrow_mut() = Some(body);
+            // Not when it is drawn next: one on the taskbar is not.
+            self.renew_film();
         }
         self.notes.borrow_mut().clone_from(&text.notes);
         let notes = self.with_body(|body| body.notes());
@@ -540,8 +561,9 @@ impl Pane {
         let is_field = of(&before) != of(&field);
         drop(field);
         let (is_aside, is_lock) = (self.renew_side(), self.renew_lock());
+        let is_slid = self.renew_slides();
         let changed = changed || had != self.has_own() || is_noted || is_field;
-        let changed = changed || is_aside || is_lock;
+        let changed = changed || is_aside || is_lock || is_slid;
         if is_field {
             self.name_content();
         }
@@ -786,14 +808,18 @@ impl Pane {
         let _ = unsafe { GetClientRect(self.window.get(), &mut inside) };
         let text = self.text.borrow();
         let inside = system::rect(inside).size();
-        place::layout(
+        let mut layout = place::layout(
             inside,
             text.notes.len() as i32,
             text.act.is_some(),
             self.has_own(),
             self.field.borrow().is_some(),
             self.dpi.get(),
-        )
+        );
+        if self.has_slides() {
+            layout.slide(self.dpi.get());
+        }
+        layout
     }
 
     /// Everything in its place.
@@ -813,6 +839,12 @@ impl Pane {
                 continue;
             }
             let at = match button {
+                Button::Own(0) if layout.slide.h > 0 => Rect {
+                    x: gap,
+                    y: layout.slide.y + (layout.slide.h - own) / 2,
+                    w: own,
+                    h: own,
+                },
                 Button::Own(_) | Button::Side => {
                     own_right -= own;
                     Rect {
@@ -906,6 +938,9 @@ impl Pane {
             // SAFETY: the window is this thread's.
             let _ = unsafe { InvalidateRect(Some(button), None, false) };
         }
+        if layout.slide.h > 0 {
+            self.put_slides(&layout, own_right - gap);
+        }
         put(self.content.get(), layout.content);
         self.tell_tip();
     }
@@ -930,6 +965,9 @@ impl Pane {
         }
         if self.has_side_focus() {
             return Some(Focus::Side);
+        }
+        if self.focused_slide().is_some() {
+            return Some(Focus::Slider);
         }
         Some(match system::class(focus.0 as isize).as_str() {
             "Button" => Focus::Button,
@@ -958,10 +996,14 @@ impl Pane {
         let all = self.buttons.borrow().clone();
         // SAFETY: the windows are this thread's.
         unsafe {
-            let there = all
-                .iter()
-                .map(|(_, h)| *h)
-                .filter(|h| IsWindowVisible(*h).as_bool());
+            // A slider comes after the first button, as it is seen.
+            let mut there: Vec<HWND> = all.iter().map(|(_, h)| *h).collect();
+            let after = all.iter().position(|(b, _)| *b == Button::Own(0));
+            let after = after.map_or(0, |n| n + 1);
+            there.splice(after..after, self.slides.windows.get());
+            let there = there
+                .into_iter()
+                .filter(|h| IsWindowVisible(*h).as_bool() && IsWindowEnabled(*h).as_bool());
             let fields = [self.side.window.get(), self.edit.get(), self.secret.get()];
             let fields = fields.into_iter().filter(|h| IsWindowVisible(*h).as_bool());
             let ring = [self.content.get()].into_iter().chain(fields).chain(there);
@@ -982,7 +1024,12 @@ impl Pane {
         let text = self.text.borrow();
         let around = self.frame(dpi);
         let (notes, act) = (text.notes.len() as i32, text.act.is_some());
-        let chrome = place::chrome(notes, act, self.has_own(), dpi);
+        let slides = if self.has_slides() {
+            place::slide(dpi)
+        } else {
+            0
+        };
+        let chrome = place::chrome(notes, act, self.has_own(), dpi) + slides;
         let around = Size {
             w: around.w,
             h: around.h + chrome,
@@ -1247,6 +1294,7 @@ impl Pane {
     }
 
     fn draw_content(&self) {
+        self.renew_film();
         let mut size = RECT::default();
         // SAFETY: the window is this thread's.
         let _ = unsafe { GetClientRect(self.content.get(), &mut size) };
@@ -1374,11 +1422,21 @@ impl Pane {
             line(dc, layout.content.y - 1, layout.field.w, look.line);
         });
         self.draw_lock(to, &layout);
+        paint(to, layout.slide, look.back, |dc| {
+            line(dc, layout.slide.y, layout.slide.w, look.line);
+        });
         paint(to, layout.own, look.back, |dc| {
             let own = self.own.borrow();
-            line(dc, layout.own.y, layout.own.w, look.line);
             let buttons = own.0.len() as i32 + i32::from(self.has_side());
-            let taken = buttons * units(place::OWN, dpi) + units(4, dpi);
+            let mut taken = buttons * units(place::OWN, dpi) + units(4, dpi);
+            if layout.slide.h == 0 {
+                line(dc, layout.own.y, layout.own.w, look.line);
+            } else {
+                taken -= units(place::OWN, dpi);
+                if self.slides.now.borrow().len() > 1 {
+                    taken += units(place::SHORT + 4, dpi);
+                }
+            }
             let at = Rect {
                 x: gap,
                 w: (layout.own.w - 2 * gap - taken).max(0),
@@ -1397,7 +1455,7 @@ impl Pane {
             let message = self.message.borrow();
             let hint = match self.focused_button() {
                 Some(button) if self.keyboard.get() => Some(self.name_of(button)),
-                _ => None,
+                _ => self.hint_of_slide().filter(|_| self.keyboard.get()),
             };
             let (says, with) = match (message.as_ref(), &hint) {
                 (Some(message), _) => (message, look.text),

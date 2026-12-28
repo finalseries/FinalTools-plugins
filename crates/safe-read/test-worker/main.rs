@@ -220,7 +220,6 @@ mod play {
                 });
             });
             assert!(!out.has_begun() && input.head() == head);
-            out.part(&caught.concat(), 1, Some(1));
             let (tell, told) = channel();
             let media = Media {
                 length: Some(input.size()),
@@ -229,7 +228,7 @@ mod play {
             };
             // The number of something it has no such thing of.
             let picture = (how == "wrong").then_some(0xFFFF_FFF0);
-            out.plays(input, media, picture, move |command| {
+            out.plays(input, media, picture, &caught.concat(), move |command| {
                 let _ = tell.send(command);
             })?;
             let mut now = Now::default();
