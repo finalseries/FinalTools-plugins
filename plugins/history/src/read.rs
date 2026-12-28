@@ -85,11 +85,17 @@ fn once(
     own: &Path,
     wants: &dyn Fn() -> bool,
 ) -> Result<Vec<Visit>, Failed> {
+    // Only one reader gets a larger cache. Declare the guard first so even on error
+    // SQLite closes before another reader can take its place.
+    static LARGE_CACHE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let cache;
     let opened = open(file, own, wants)?;
     if engine == Engine::Firefox && opened.is_copy() {
-        // Following Firefox's time index can reread the same large pages thousands of times.
-        // Suggest a 48 MiB page cache for this read. The query also works with the default.
-        let _ = opened.db.each("PRAGMA cache_size=-49152", |_| {});
+        cache = LARGE_CACHE.try_lock();
+        if cache.is_ok() {
+            // Following the time index can reread the same large pages thousands of times.
+            let _ = opened.db.each("PRAGMA cache_size=-49152", |_| {});
+        }
     }
     pages(engine, &opened.db)
 }
