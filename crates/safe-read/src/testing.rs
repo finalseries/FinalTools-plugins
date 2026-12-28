@@ -2,12 +2,16 @@
 
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 pub struct Folder(pub PathBuf);
 
 impl Folder {
     pub fn new() -> Folder {
-        for n in 0.. {
+        // One that was just removed may still have its name for a moment.
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        loop {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let name = format!("safe-read-unit-{}-{n}", std::process::id());
             let folder = std::env::temp_dir().join(name);
             match std::fs::create_dir(&folder) {
@@ -17,7 +21,6 @@ impl Folder {
                 Err(e) => panic!("{}: {e}", folder.display()),
             }
         }
-        unreachable!("a number is free")
     }
 }
 

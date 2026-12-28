@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aiquota"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -940,7 +940,7 @@ dependencies = [
 
 [[package]]
 name = "display"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2305,7 +2305,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2317,7 +2317,7 @@ dependencies = [
 
 [[package]]
 name = "homeassistant"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "input-check"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2869,7 +2869,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2992,6 +2992,12 @@ dependencies = [
  "lyon_path",
  "num-traits",
 ]
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
 
 [[package]]
 name = "maybe-rayon"
@@ -3626,12 +3632,28 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-archive",
  "preview-image",
+ "preview-pdf",
  "preview-text",
  "preview-window",
  "safe-read",
  "serde",
  "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "preview-archive"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "encoding_rs",
+ "flate2",
+ "lzma-rust2",
+ "preview-text",
+ "preview-window",
+ "safe-read",
  "windows 0.101.0",
 ]
 
@@ -3656,6 +3678,20 @@ version = "0.1.0"
 dependencies = [
  "preview-image",
  "safe-read",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
+name = "preview-pdf"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "memchr",
+ "preview-window",
+ "safe-read",
+ "serde",
+ "serde_json",
  "windows 0.101.0",
  "windows-core 0.101.0",
 ]
@@ -4175,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "claxon",
  "ft-plugin-guest",
@@ -4657,6 +4693,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
+name = "storyboard"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "own-window",
+ "raw-window-handle",
+ "serde_json",
+ "skrifa 0.50.0",
+ "tiny-skia 0.12.0",
+ "windows 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "strict-num"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4804,6 +4858,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "line-field",
  "own-window",
  "raw-window-handle",
  "serde",
@@ -4992,7 +5047,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

@@ -4,7 +4,7 @@
   "name": "系统监控",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "开发中，目前有设置、隐私说明与诊断记录，还没有监控功能。在自己的窗口里查看这台电脑的运行情况。不联网，不需要管理员权限，数据只留在这台电脑上。",
+  "description": "开发中，目前可以在自己的窗口里查看这台电脑的进程：分组、列表与树状，搜索、排序与详细资料。只查看，不改变任何进程。不联网，不需要管理员权限，数据只留在这台电脑上。",
   "keywords": ["系统监控", "xitong", "jiankong", "任务管理器", "进程", "monitor"],
   "entry": "system-monitor.exe",
   "icon": "icon.png",

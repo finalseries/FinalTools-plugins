@@ -134,7 +134,7 @@ fn measure(exe: &Path, seconds: u64) {
         // SAFETY: calls by value.
         match what {
             "minimized" => unsafe { ShowWindowAsync(own, SW_MINIMIZE).ok().unwrap() },
-            "restored" => unsafe { ShowWindowAsync(own, SW_RESTORE).ok().unwrap() },
+            "restored" => unsafe { ShowWindowAsync(own, SW_SHOWNOACTIVATE).ok().unwrap() },
             _ => {}
         }
         std::thread::sleep(Duration::from_secs(3));

@@ -37,6 +37,7 @@ fn main() {
         &film::Moving,
         &play::Either,
         &play::Player,
+        &book::Asked,
     ])
 }
 
@@ -248,6 +249,65 @@ mod play {
                 out.now(now, 1);
             }
             Ok(Extent::Whole)
+        }
+    }
+}
+
+/// A file that is read as it is looked at. What is asked for is a word that says what it does, and what it does it to; the
+/// answer has the word, whether the key was given, and the byte of the file at that many times 64 KB.
+#[cfg(windows)]
+mod book {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+
+    pub struct Asked;
+
+    impl Decoder for Asked {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["book"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = String::from_utf8_lossy(input.head()).into_owned();
+            input.remember(256 << 10);
+            if !head.starts_with("bare") {
+                out.part(b"cover", 1, Some(1));
+            }
+            out.opens(input)?;
+            if head.starts_with("lost") {
+                std::process::exit(3);
+            }
+            out.part(b"more", 1, Some(1));
+            out.answer(false);
+            let mut key = String::new();
+            loop {
+                let Some(ask) = out.next(input, true) else {
+                    continue;
+                };
+                let ask = String::from_utf8_lossy(ask.bytes()).into_owned();
+                let (word, what) = ask.split_once(' ').unwrap_or((&ask, ""));
+                let n: u64 = what.parse().unwrap_or(0);
+                match word {
+                    "key" => what.clone_into(&mut key),
+                    "slow" => std::thread::sleep(std::time::Duration::from_millis(n)),
+                    "hang" => loop {
+                        std::hint::spin_loop();
+                    },
+                    "exit" => std::process::exit(3),
+                    "damaged" => return Err(Problem::Damaged),
+                    "grow" => {
+                        let mut all = Vec::new();
+                        loop {
+                            all.push(vec![1_u8; 1 << 20]);
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
+                    }
+                    _ => {}
+                }
+                let mut byte = [0];
+                input.read_at(n << 16, &mut byte)?;
+                out.part(format!("{ask} [{key}] {}", byte[0]).as_bytes(), 1, Some(1));
+                out.answer(word == "key");
+            }
         }
     }
 }

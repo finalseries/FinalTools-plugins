@@ -6,6 +6,7 @@
 //! comes as [`Board::changed`].
 
 mod covers;
+mod foot;
 pub mod icons;
 mod list;
 mod lists;
@@ -63,8 +64,6 @@ const LONGER: Duration = Duration::from_millis(700);
 const ADDED: Duration = Duration::from_millis(1600);
 /// How long something is said.
 const SAID: Duration = Duration::from_secs(3);
-/// From here on a press on the volume is no click any more.
-const MOVED: f32 = 3.;
 
 /// How long it takes to unfold and to fold.
 const FOLDS: Duration = Duration::from_millis(220);
@@ -129,8 +128,8 @@ enum Held {
         zone: Option<String>,
         output: String,
         place: Bounds<Pixels>,
-        from: Point<Pixels>,
-        moved: bool,
+        /// How far from the middle of its knob it was taken.
+        off: Pixels,
     },
 }
 
@@ -202,6 +201,8 @@ pub struct Board {
     /// Where the bars were drawn.
     song_bar: Rc<Cell<Bounds<Pixels>>>,
     follows: Option<Task<()>>,
+    /// How far the wheel was turned over a volume and it was no whole step yet.
+    turned: f64,
     sections: ScrollHandle,
     list: UniformListScrollHandle,
     /// The person's own lists, which stay there while something is searched for.
@@ -212,6 +213,8 @@ pub struct Board {
     folded: bool,
     /// Songs that were put into the queue a moment ago.
     added: Vec<Entry>,
+    /// What the person last chose here to play.
+    played: Option<Entry>,
     /// The person signs in on a page in the panel, which is there.
     signs: bool,
     page_was: Option<Spot>,
@@ -291,12 +294,14 @@ impl Board {
             toasts: 0,
             song_bar: Rc::default(),
             follows: None,
+            turned: 0.,
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
             lists_at: UniformListScrollHandle::new(),
             lists_grid: ScrollHandle::new(),
             folded: true,
             added: Vec::new(),
+            played: None,
             signs: false,
             page_was: None,
             film: None,
@@ -637,6 +642,7 @@ impl Board {
         match self.chosen.filter(|&n| n < self.rows.len()) {
             Some(n) => self.enter_row(n, cx),
             None if text.is_empty() => self.play_or_pause(),
+            None if self.is_aside() => self.go_aside(false, cx),
             None => {
                 let found = self.finder.found();
                 let same = found.is_some_and(|f| f.text == text && !f.failed);
@@ -669,10 +675,12 @@ impl Board {
             self.wrong = None;
         } else if self.keys {
             self.keys = false;
-        } else if self.finder.back()
+        } else if !self.is_aside() && self.finder.back()
             || self.in_lists() && self.lists.depth() > 1 && self.lists.back()
         {
             self.chosen = None;
+        } else if self.is_searching() {
+            self.go_aside(true, cx);
         } else if !self.search.read(cx).text().is_empty() || self.finder.found().is_some() {
             self.leave_search(cx);
         } else if self.panel.is_none() {
@@ -715,6 +723,7 @@ impl Board {
             Rows::Empty => {}
             Rows::Queued(items) => {
                 let (ask, item) = items[n];
+                self.played = None;
                 self.player().play_from(ask, item);
             }
             Rows::Entries(entries) => {
@@ -722,7 +731,7 @@ impl Board {
                 if entries[n].opens {
                     self.open(&entries[n], cx);
                 } else {
-                    self.act(&entries[n], Act::Now, cx);
+                    self.play(&entries[n], cx);
                 }
             }
         }
@@ -752,10 +761,56 @@ impl Board {
         cx.notify();
     }
 
+    /// What plays, or rests, is this one, or was chosen as part of it.
+    fn is_on(&self, entry: &Entry) -> bool {
+        let player = self.player();
+        let Some(playing) = player.live().and_then(|z| z.playing.as_ref()) else {
+            return false;
+        };
+        let last = self.played.as_ref();
+        let alike = |of: &Entry| {
+            (&of.title, &of.subtitle, &of.image) == (&entry.title, &entry.subtitle, &entry.image)
+        };
+        if entry.opens {
+            return last.is_some_and(alike);
+        }
+        let is = |of: &Entry| {
+            let by = playing.lines.line2.as_deref().unwrap_or_default();
+            // It may be of several, who are not written in the same way everywhere.
+            let first = by.split([',', '、', '&', '/']).next().unwrap_or_default();
+            playing.lines.line1.as_ref() == Some(&of.title) && of.subtitle.contains(first.trim())
+        };
+        // Of several of the same name it is the one that was pressed.
+        is(entry) && last.filter(|l| is(l)).is_none_or(alike)
+    }
+
+    /// The icon of what a press on its cover does then.
+    fn main_of(&self, entry: &Entry) -> Option<&'static str> {
+        let on = self.is_on(entry);
+        let main = self.player().live().filter(|_| on)?.main()?;
+        Some(match main {
+            "pause" => icons::pause,
+            "stop" => icons::stop,
+            _ => icons::play,
+        })
+    }
+
+    /// Plays it, or pauses and goes on when it is what plays.
+    fn play(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        match self.main_of(entry) {
+            Some(_) => self.play_or_pause(),
+            None => self.act(entry, Act::Now, cx),
+        }
+        cx.notify();
+    }
+
     fn act(&mut self, entry: &Entry, act: Act, cx: &mut Context<Self>) {
         self.over = None;
         let output = self.player().output().map(String::from);
         if let Some(output) = output {
+            if matches!(act, Act::Now | Act::Shuffle) {
+                self.played = Some(entry.clone());
+            }
             self.finds().act(entry, act, &output);
         }
         cx.notify();
@@ -986,28 +1041,30 @@ impl Board {
         let Some(held) = &mut self.held else { return };
         if e.pressed_button != Some(MouseButton::Left) {
             // It was let go of outside.
-            return self.let_go(e.position, cx);
+            return self.let_go(cx);
         }
         let bar = self.song_bar.get();
         match held {
             Held::Song(_, part) => *part = parts::part(bar, e.position),
-            Held::Volume {
-                zone,
-                output,
-                place,
-                from,
-                moved,
-            } => {
-                *moved |= f32::from(e.position.x - from.x).abs() > MOVED;
-                if *moved {
-                    let (zone, output) = (zone.clone(), output.clone());
-                    let part = parts::part(*place, e.position).into();
-                    self.player().hold_in(zone.as_deref(), &output, part);
-                    self.follow(window, cx);
-                }
-            }
+            Held::Volume { .. } => self.pull(e.position, window, cx),
         }
         cx.notify();
+    }
+
+    /// The volume that is held goes to where the pointer is.
+    fn pull(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Held::Volume {
+            zone,
+            output,
+            place,
+            off,
+        }) = &self.held
+        else {
+            return;
+        };
+        let part = parts::part(*place, gpui::point(at.x - *off, at.y)).into();
+        self.player().hold_in(zone.as_deref(), output, part);
+        self.follow(window, cx);
     }
 
     /// Hears where the pointer goes, also over what is on top.
@@ -1027,7 +1084,7 @@ impl Board {
                     if phase.capture() {
                         me.update(cx, |board, cx| {
                             if e.button == MouseButton::Left {
-                                board.let_go(e.position, cx);
+                                board.let_go(cx);
                             }
                             // A press beside the field is not to take the keys from it.
                             board.focus(window, cx);
@@ -1040,7 +1097,7 @@ impl Board {
         .size_0()
     }
 
-    fn let_go(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn let_go(&mut self, cx: &mut Context<Self>) {
         match self.held.take() {
             Some(Held::Song(song, part)) => {
                 let player = self.player();
@@ -1049,28 +1106,13 @@ impl Board {
                     player.seek(song, (length * f64::from(part)) as i32);
                 }
             }
-            Some(Held::Volume { moved: true, .. }) => self.player().let_go(),
-            // A click is one step, to the side it is on.
-            Some(Held::Volume {
-                zone,
-                output,
-                place,
-                ..
-            }) => {
-                let mut player = self.player();
-                let zones = player.view().zones();
-                let volume = zones.and_then(|z| z.output(&output)?.volume.as_ref());
-                if let Some(now) = volume.and_then(|v| v.part()) {
-                    let up = f64::from(parts::part(place, at)) > now;
-                    player.nudge_in(zone.as_deref(), &output, up);
-                }
-            }
+            Some(Held::Volume { .. }) => self.player().let_go(),
             None => return,
         }
         cx.notify();
     }
 
-    /// While the volume is held, it goes on towards where it is.
+    /// While the volume is held, it is sent where it is.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.follows.is_some() {
             return;
@@ -1081,12 +1123,12 @@ impl Board {
             let goes_on = board.update(cx, |board, _| {
                 let mut player = board.player();
                 player.follow();
-                let holds = player.holds();
+                let waits = player.waits();
                 drop(player);
-                if !holds {
+                if !waits {
                     board.follows = None;
                 }
-                holds
+                waits
             });
             if !matches!(goes_on, Ok(true)) {
                 return;

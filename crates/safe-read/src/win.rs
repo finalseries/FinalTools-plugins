@@ -565,6 +565,24 @@ pub fn hurry() {
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
 }
 
+/// Writes over what nobody is to find in memory afterwards.
+pub fn wipe(bytes: &mut [u8]) {
+    write_over(bytes);
+}
+
+/// The same for text as Windows has it.
+pub fn wipe_wide(units: &mut [u16]) {
+    write_over(units);
+}
+
+fn write_over<T: Default>(all: &mut [T]) {
+    for one in all {
+        // SAFETY: a place that can be written to. What is written so is written, though nobody reads it any more.
+        unsafe { std::ptr::write_volatile(one, T::default()) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Has this process run as fast as it can. Without a window that has the focus Windows takes it for one that may be slow, and
 /// has it run where that saves energy: what is made for somebody who watches comes too late then.
 /// <https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service>

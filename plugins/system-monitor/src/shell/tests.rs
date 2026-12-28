@@ -12,7 +12,7 @@ use crate::settings::keeper::Keeper;
 use crate::settings::store::{Store, FILE, KEPT};
 use crate::settings::{Changes, INTERVAL};
 
-struct Stage {
+pub struct Stage {
     temp: Temp,
     is_full: Arc<AtomicBool>,
 }
@@ -20,14 +20,14 @@ struct Stage {
 const OWN: Process = Process { id: 7, began: 7 };
 
 impl Stage {
-    fn new() -> Stage {
+    pub(super) fn new() -> Stage {
         Stage {
             temp: Temp::new(),
             is_full: Arc::default(),
         }
     }
 
-    fn folder(&self) -> Folder {
+    pub fn folder(&self) -> Folder {
         let is_full = self.is_full.clone();
         Folder::with_fault(&self.temp.0, move |step, name| {
             (step == Step::Write && name == FILE && is_full.load(Ordering::Relaxed))
@@ -36,18 +36,22 @@ impl Stage {
     }
 
     /// The settings as the next start has them.
-    fn saved(&self) -> Vec<usize> {
+    pub fn saved(&self) -> Vec<usize> {
         match Store::open(self.folder(), &ITEMS, false).state() {
-            State::Ready(ready) => ready.values,
+            // The others are of the page of processes, and are the usual ones here.
+            State::Ready(ready) => ready.values[..2].to_vec(),
             other => panic!("{other:?}"),
         }
     }
 
-    fn start<'a>(&self, cx: &'a mut TestAppContext) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    pub fn start<'a>(
+        &self,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Shell>, &'a mut VisualTestContext) {
         self.start_with(cx, |_| ())
     }
 
-    fn start_with<'a>(
+    pub fn start_with<'a>(
         &self,
         cx: &'a mut TestAppContext,
         other: impl FnOnce(&mut Start),
@@ -81,6 +85,7 @@ impl Stage {
                 area: Place::default(),
                 maximized: false,
                 page: Page::Settings.key().into(),
+                columns: Default::default(),
             }),
         };
         other(&mut start);
@@ -92,7 +97,7 @@ impl Stage {
 }
 
 /// Answers come from another thread.
-fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) -> bool) {
+pub fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) -> bool) {
     for _ in 0..1000 {
         cx.run_until_parked();
         if shell.update(cx, |s, _| is(s)) {
@@ -103,14 +108,14 @@ fn until(shell: &Entity<Shell>, cx: &mut VisualTestContext, is: impl Fn(&Shell) 
     panic!("it did not come");
 }
 
-fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+pub fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
     let at = cx.update(|window, cx| shell.read(cx).controls.borrow().focused(window));
     at.map(|a| a.to_string()).unwrap_or_default()
 }
 
 /// Goes there with the keyboard alone.
-fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
-    for _ in 0..60 {
+pub fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+    for _ in 0..90 {
         if at(shell, cx) == name {
             return;
         }
@@ -121,7 +126,7 @@ fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
 }
 
 /// Down and up: a button counts when the key is let go.
-fn key(cx: &mut VisualTestContext, name: &'static str) {
+pub fn key(cx: &mut VisualTestContext, name: &'static str) {
     cx.simulate_keystrokes(name);
     cx.simulate_event(gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse(name).unwrap(),
@@ -129,22 +134,22 @@ fn key(cx: &mut VisualTestContext, name: &'static str) {
     cx.run_until_parked();
 }
 
-fn press(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
+pub fn press(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
     tab_to(shell, cx, name);
     key(cx, "enter");
 }
 
 /// A window that is not on the screen has none by itself.
-fn next_frame(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+pub fn next_frame(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update_in(cx, |s, window, cx| s.reveal(window, cx));
     cx.run_until_parked();
 }
 
-fn asks(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Question> {
+pub(super) fn asks(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<Question> {
     shell.update(cx, |s, _| s.asking.as_ref().map(|a| a.question.clone()))
 }
 
-fn wait() {
+pub fn wait() {
     std::thread::sleep(READY + Duration::from_millis(20));
 }
 
@@ -520,7 +525,7 @@ fn the_keyboard_gets_to_all_that_is_told(cx: &mut TestAppContext) {
 fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start(cx);
-    until(&shell, cx, |s| s.log == Shown::Unavailable);
+    until(&shell, cx, |s| s.log == Shown::Unavailable(Lack::Unknown));
     press(&shell, cx, "log-clear");
     wait();
     key(cx, "tab");

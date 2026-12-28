@@ -461,7 +461,7 @@ M4 之前，程序页没有任何结束操作，连停用的按钮也不放（10
 ## 9. 还没有验证的事
 
 - M0 没有执行的项目：见 [docs/system-monitor-m0.md](docs/system-monitor-m0.md) §8。
-- 普通权限下，具体有多少程序读不到命令行与路径（M2 时列出）。
+- ~~普通权限下，具体有多少程序读不到命令行与路径~~：M2 已列出，见 [docs/system-monitor-m2.md](docs/system-monitor-m2.md) §4。
 - FinalTools 以管理员运行时的完整行为：目前只是没有找到阻止它的代码。
 - FinalTools 的指令快捷键能否绑定插件（只影响 K2）。
 - FinalTools 登录启动时，后台插件多快被带起（只影响 S1）。

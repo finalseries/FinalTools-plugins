@@ -7,7 +7,7 @@ use super::controls::{Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
-use crate::settings::{Item, ITEMS};
+use crate::settings::{Item, COLUMN, ITEMS, VIEW};
 use crate::source::Shown;
 use crate::theme::color;
 use crate::words::{self, Word};
@@ -15,11 +15,13 @@ use crate::{diagnostics, frame, running};
 
 impl Shell {
     pub(super) fn settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let items: Vec<_> = ITEMS
+        let mut general: Vec<_> = ITEMS
             .iter()
             .enumerate()
+            .take(COLUMN)
             .map(|(n, item)| self.item(n, item, cx))
             .collect();
+        let of_processes = general.split_off(VIEW);
         let locked = self.settings.is_locked();
         div()
             .flex()
@@ -31,7 +33,13 @@ impl Shell {
                     .when(locked, |d| {
                         d.child(words_of("locked", words::LOCKED.text()))
                     })
-                    .children(items),
+                    .children(general),
+            )
+            .child(
+                self.card()
+                    .child(self.heading("processes-title", words::PROCESSES_PAGE.text()))
+                    .children(of_processes)
+                    .child(self.columns_item(cx)),
             )
             .child(self.log_card(cx))
             .child(self.kept_card(cx))
@@ -120,11 +128,71 @@ impl Shell {
             )
     }
 
+    /// The columns of the processes, which are a setting each.
+    fn columns_item(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let locked = self.settings.is_locked();
+        let columns = ITEMS.iter().enumerate().skip(COLUMN).map(|(n, item)| {
+            let is_shown = self.settings.value(n) == 0;
+            let label = item.name.text();
+            if locked {
+                let word = item.choices[self.settings.value(n)].name.text();
+                let shown = words_of(item.key, words::IS_NOW.with(&[&label, &word]));
+                return div().px_3().py_1().child(shown).into_any_element();
+            }
+            let kind = Kind::Check(is_shown);
+            let region = Some(Region::Page);
+            self.control(
+                item.key,
+                label,
+                kind,
+                region,
+                cx,
+                move |this, window, cx| {
+                    this.change(n, usize::from(is_shown), window, cx);
+                },
+            )
+            .into_any_element()
+        });
+        let columns: Vec<_> = columns.collect();
+        let unsaved = (COLUMN..ITEMS.len()).any(|n| self.settings.is_unsaved(n));
+        let usual = ITEMS[COLUMN..].iter().filter(|i| i.default == 0);
+        let usual: Vec<_> = usual.map(|i| i.name.text().to_string()).collect();
+        let default = words::DEFAULT_IS.with(&[&usual.join(&words::LIST.text())]);
+        let name = words::COLUMNS.text();
+        let title = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(
+                div()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(name.clone()),
+            )
+            .when(unsaved, |d| {
+                let word = div().text_color(color(colors.danger));
+                d.child(word.child(words::UNSAVED.text()))
+            });
+        let faint = color(colors.faint);
+        div()
+            .id("processes-columns-set")
+            .role(Role::Group)
+            .aria_label(name)
+            .aria_description(format!("{} {default}", words::COLUMNS_WHAT.text()))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(title)
+            .child(div().text_color(faint).child(words::COLUMNS_WHAT.text()))
+            .child(div().flex().flex_wrap().gap_1().children(columns))
+            .child(div().text_xs().text_color(faint).child(default))
+    }
+
     fn log_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let is = match &self.log {
             Shown::Value(log) => words::LOG_IS.with(&[&log.files.to_string(), &length(log.bytes)]),
             Shown::Reading => words::LOADING.text(),
-            Shown::Unavailable => words::UNAVAILABLE.text(),
+            Shown::Unavailable(_) => words::UNAVAILABLE.text(),
         };
         let clear = self.button(
             "log-clear",
@@ -270,7 +338,7 @@ impl Shell {
             .children(lines.collect::<Vec<_>>())
     }
 
-    fn faint(&self, name: &'static str, words: SharedString) -> impl IntoElement {
+    pub(super) fn faint(&self, name: &'static str, words: SharedString) -> impl IntoElement {
         div()
             .text_color(color(self.colors().faint))
             .child(words_of(name, words))

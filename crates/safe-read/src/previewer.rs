@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use ft_plugin_core::process::{write_frame, MAX_FRAME};
 use ft_plugin_core::wire;
 
+use crate::book::Ask;
 use crate::play;
 use crate::problems::Log;
 use crate::session::{Effect, Look, Selected, Session};
@@ -71,6 +72,8 @@ enum Told {
     Next(u64, u32),
     /// What plays in this run is told to do this.
     Play(u64, play::Command),
+    /// And something else of a file that is read as it is looked at.
+    Want(u64),
 }
 
 enum Heard {
@@ -185,7 +188,7 @@ struct Worker {
     process: Child,
     job: Job,
     /// To the thread that writes to it: one that does not read keeps that thread waiting, and nobody else.
-    input: Sender<Vec<u8>>,
+    input: Sender<Ask>,
 }
 
 impl Drop for Worker {
@@ -219,6 +222,10 @@ struct Driver<S> {
 impl<S: FnMut(View)> Driver<S> {
     fn new(config: Config, tell: Sender<Told>, show: S) -> Driver<S> {
         let next = tell.clone();
+        let other = tell.clone();
+        let want = move |run| {
+            let _ = other.send(Told::Want(run));
+        };
         let ask = move |run, more| {
             let _ = next.send(Told::Next(run, more));
         };
@@ -227,7 +234,12 @@ impl<S: FnMut(View)> Driver<S> {
             let _ = to.send(Told::Play(run, command));
         };
         Driver {
-            session: Session::new(config.budget, Arc::new(ask), Arc::new(tell_it)),
+            session: Session::new(
+                config.budget,
+                Arc::new(ask),
+                Arc::new(tell_it),
+                Arc::new(want),
+            ),
             log: config.problems.clone().map(Log::new),
             config,
             tell,
@@ -317,6 +329,7 @@ impl<S: FnMut(View)> Driver<S> {
             Told::Looked(run, look) => self.session.looked(run, look, now),
             Told::Next(run, more) => self.session.next(run, more, now),
             Told::Play(run, command) => self.session.tell(run, command, now),
+            Told::Want(run) => self.session.want(run, now),
         };
         self.act(effects);
         true
@@ -357,7 +370,7 @@ impl<S: FnMut(View)> Driver<S> {
                     let frame = wire::encode(&order, &path_to_bytes(&path));
                     match self.spare.take() {
                         Some(worker) => {
-                            let _ = worker.input.send(frame.clone());
+                            let _ = worker.input.send(frame.clone().into());
                             (self.worker, self.unsaid) = (Some((run, worker)), Some(frame));
                         }
                         None => self.order = Some((run, frame)),
@@ -373,12 +386,24 @@ impl<S: FnMut(View)> Driver<S> {
                 Effect::Unwatch => self.watch = None,
                 Effect::Next(more) => {
                     if let Some((_, worker)) = &self.worker {
-                        let _ = worker.input.send(wire::encode(&Order::Next(more), &[]));
+                        let _ = worker
+                            .input
+                            .send(wire::encode(&Order::Next(more), &[]).into());
+                    }
+                }
+                Effect::Want(is_new) => {
+                    if let Some((_, worker)) = &self.worker {
+                        let asks = Ask::from(self.session.wanted(is_new));
+                        let _ = worker
+                            .input
+                            .send(wire::encode(&Order::Want, asks.bytes()).into());
                     }
                 }
                 Effect::Play(command) => {
                     if let Some((_, worker)) = &self.worker {
-                        let _ = worker.input.send(wire::encode(&Order::Play(command), &[]));
+                        let _ = worker
+                            .input
+                            .send(wire::encode(&Order::Play(command), &[]).into());
                     }
                 }
                 Effect::Log(problem) => {
@@ -393,7 +418,7 @@ impl<S: FnMut(View)> Driver<S> {
     fn started(&mut self, worker: io::Result<Worker>, now: Instant) -> Vec<Effect> {
         match (worker, self.order.take()) {
             (Ok(worker), Some((run, frame))) => {
-                let _ = worker.input.send(frame);
+                let _ = worker.input.send(frame.into());
                 self.worker = Some((run, worker));
             }
             (Err(_), Some((run, _))) => return self.session.broke(run, now),
@@ -437,8 +462,8 @@ impl<S: FnMut(View)> Driver<S> {
 }
 
 /// As `ft_plugin_core::process::read_frame`, but the room for a part is there from the first. That is little enough to give
-/// to whatever says it is so long.
-fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
+/// to whatever says it is so long. Nor is any of it left where there was less room.
+pub(crate) fn read_frame(from: &mut impl Read) -> io::Result<Option<Vec<u8>>> {
     let mut head = [0; 4];
     if from.read(&mut head[..1])? == 0 {
         return Ok(None);
@@ -472,12 +497,12 @@ fn spawn(config: &Config, number: u64, tell: &Sender<Told>) -> io::Result<Worker
     })?;
     let mut pipe = process.stdin.take().ok_or(io::ErrorKind::BrokenPipe)?;
     let mut output = std::fs::File::from(output);
-    let (input, orders) = channel::<Vec<u8>>();
+    let (input, orders) = channel::<Ask>();
     let gone = tell.clone();
     let write = move || {
         // The pipe is open until the worker is dropped: it ends when that closes.
         while let Ok(frame) = orders.recv() {
-            if write_frame(&mut pipe, &frame).is_err() {
+            if write_frame(&mut pipe, frame.bytes()).is_err() {
                 let _ = gone.send(Told::Worker(number, Heard::Gone));
             }
         }

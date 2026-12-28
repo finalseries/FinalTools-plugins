@@ -5,6 +5,7 @@
 
 pub(crate) mod board;
 mod card;
+#[path = "../../../../shared/text_field.rs"]
 mod field;
 mod parts;
 mod pictures;

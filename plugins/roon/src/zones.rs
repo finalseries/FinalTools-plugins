@@ -214,25 +214,14 @@ impl Volume {
         Some(self.step.filter(|s| *s > 0.0).unwrap_or(1.0) / (most - least))
     }
 
-    /// The step at a part of it.
+    /// The step next to a part of it.
     pub fn at(&self, part: f64) -> Option<f64> {
         let (least, most) = self.range().filter(|_| !self.blind())?;
         let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
         let all = (most - least) / step;
-        let steps = part.clamp(0.0, 1.0) * all;
-        // The pointer's place has the few digits of an `f32`.
-        let steps = steps + NEAR + steps * 4.0 * f64::from(f32::EPSILON);
-        Some(least + steps.min(all + NEAR).floor() * step)
-    }
-
-    /// Louder, towards `to`, and by no more than `most` of all there is; by one step at the least. None when that is over a
-    /// limit.
-    pub fn towards(&self, to: f64, most: f64) -> Option<f64> {
-        let (value, (least, end)) = (self.value?, self.range()?);
-        let step = self.step.filter(|s| *s > 0.0).unwrap_or(1.0);
-        let steps = ((end - least) * most / step + NEAR).floor().max(1.0);
-        let to = to.min(value + steps * step);
-        self.stepped(value, true).map(|one| to.max(one).min(end))
+        let steps = (part.clamp(0.0, 1.0) * all).round();
+        // The last one may not be a whole step.
+        Some(least + steps.min((all + NEAR).floor()) * step)
     }
 
     pub fn may(&self, up: bool) -> bool {
@@ -333,6 +322,13 @@ impl Zones {
             (_, 1) => playing().next(),
             _ => None,
         }
+    }
+
+    /// How loud an output is, where that is told.
+    pub fn value_mut(&mut self, id: &str) -> Option<&mut f64> {
+        let mut outputs = self.all.iter_mut().flat_map(|z| &mut z.outputs);
+        let volume = outputs.find(|o| o.id == id)?.volume.as_mut()?;
+        volume.value.as_mut()
     }
 
     pub fn output(&self, id: &str) -> Option<&Output> {
@@ -490,18 +486,11 @@ mod tests {
         assert_eq!(db.part(), Some(0.5));
         assert_eq!((db.at(1.0), db.at(0.0)), (Some(-20.0), Some(-80.0)));
         assert_eq!(db.at(0.504), Some(-50.0));
-        assert_eq!(db.towards(-20.0, 0.05), Some(-47.0));
-        assert_eq!(db.towards(-49.5, 0.05), Some(-49.5));
-        let value = Some(-21.0);
-        let near = Volume {
-            value,
-            ..db.clone()
-        };
-        assert_eq!(near.towards(-20.0, 0.05), Some(-20.0));
+        assert_eq!(db.at(0.505), Some(-49.5));
         // Over it already: the bar is full, and it does not get louder.
         let value = Some(-10.0);
         let over = Volume { value, ..db };
-        assert_eq!((over.part(), over.towards(0.0, 0.05)), (Some(1.0), None));
+        assert_eq!((over.part(), over.may(true)), (Some(1.0), false));
         // Where the pointer is on a bar is not told as exactly.
         for most in [100.0, 1000.0] {
             let volume = volume("number", 0.0, most, 0.0, 1.0);
@@ -510,9 +499,9 @@ mod tests {
                 assert_eq!(volume.at(part), Some(f64::from(n)));
             }
         }
-        // Steps larger than what is allowed at once.
-        let coarse = volume("number", 0.0, 10.0, 3.0, 1.0);
-        assert_eq!(coarse.towards(9.0, 0.05), Some(4.0));
+        // Three steps and a half: there is nothing past the third.
+        let uneven = volume("number", 0.0, 7.0, 0.0, 2.0);
+        assert_eq!((uneven.at(1.0), uneven.at(0.5)), (Some(6.0), Some(4.0)));
         assert_eq!(volume("number", 5.0, 5.0, 5.0, 1.0).part(), None);
         assert_eq!(volume("incremental", 0.0, 9.0, 5.0, 1.0).part(), None);
     }

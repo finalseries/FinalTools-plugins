@@ -13,3 +13,4 @@
 *.ogg binary
 *.mkv binary
 crates/preview-media/samples/* binary
+*.7z binary

@@ -7,7 +7,7 @@ use gpui::accesskit::Live;
 use gpui::prelude::*;
 use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
 
-use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES};
+use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
 use super::*;
 use crate::theme::color;
 
@@ -23,15 +23,19 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         self.controls.get_mut().begin();
+        self.fit_search(window, cx);
         let narrow = window.viewport_size().width / window.rem_size() < NARROW;
 
         let list = self.list(narrow, cx);
         let notices = self.notices_view(cx);
-        let page = self.page_view(cx);
+        let page = self.page_view(window, cx);
+        let popup = self.popup_view(window, cx);
         let question = self.question_view(cx);
 
         let focused = self.controls.get_mut().focused(window);
-        let instead = self.controls.get_mut().instead(focused.as_ref());
+        let controls = self.controls.borrow();
+        let instead = controls.instead(focused.as_ref(), |region| self.is_reached(region));
+        drop(controls);
         if let Some(name) = instead {
             let handle = self.controls.get_mut().handle(name, cx);
             cx.defer_in(window, move |_, window, cx| window.focus(&handle, cx));
@@ -47,6 +51,8 @@ impl Render for Shell {
             .children(notices)
             .child(page);
         div()
+            // Without one none of the keys counts that are for wherever nobody types.
+            .key_context("Shell")
             .size_full()
             .relative()
             .flex()
@@ -58,17 +64,26 @@ impl Render for Shell {
             .line_height(relative(1.5))
             .on_action(cx.listener(|_, _: &Next, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &Previous, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                this.settle(window, cx);
+            .on_action(cx.listener(|this, _: &Dismiss, w, cx| this.dismiss(w, cx)))
+            .on_action(cx.listener(|this, _: &Find, w, cx| this.go_to_search(w, cx)))
+            .on_action(cx.listener(|this, _: &CopyThis, w, cx| this.copy_usual(w, cx)))
+            .on_action(
+                cx.listener(|this, _: &Down, w, cx| match this.is_at_popup() {
+                    true => w.focus_next(cx),
+                    false => this.scroll(|_| px(-48.), w, cx),
+                }),
+            )
+            .on_action(cx.listener(|this, _: &Up, w, cx| match this.is_at_popup() {
+                true => w.focus_prev(cx),
+                false => this.scroll(|_| px(48.), w, cx),
             }))
-            .on_action(cx.listener(|this, _: &Down, w, cx| this.scroll(|_| px(-48.), w, cx)))
-            .on_action(cx.listener(|this, _: &Up, w, cx| this.scroll(|_| px(48.), w, cx)))
             .on_action(cx.listener(|this, _: &PageDown, w, cx| this.scroll(|h| -h / 2., w, cx)))
             .on_action(cx.listener(|this, _: &PageUp, w, cx| this.scroll(|h| h / 2., w, cx)))
             .on_action(cx.listener(|this, _: &Home, w, cx| this.scroll(|_| px(1e6), w, cx)))
             .on_action(cx.listener(|this, _: &End, w, cx| this.scroll(|_| px(-1e6), w, cx)))
             .child(list)
             .child(content)
+            .children(popup)
             .children(question)
             .child(self.said_view())
     }
@@ -138,7 +153,7 @@ impl Shell {
         let own = self.notices_are_long.then(|| {
             let mut controls = self.controls.borrow_mut();
             let handle = controls.part(NOTICES, Region::Notices, cx);
-            handle.tab_stop(self.asking.is_none())
+            handle.tab_stop(self.is_reached(Some(Region::Notices)))
         });
         let cards = notices.into_iter().map(|notice| {
             let key = notice.key;
@@ -214,13 +229,13 @@ impl Shell {
     }
 
     /// The page, or that it cannot be shown: what breaks one leaves the others and the settings alone (SM-REQ-109).
-    fn page_view(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn page_view(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.page;
         let made = if self.broken.contains(&page) {
             None
         } else {
             let seen = self.controls.borrow().count();
-            let made = catch_unwind(AssertUnwindSafe(|| self.make(page, cx)));
+            let made = catch_unwind(AssertUnwindSafe(|| self.make(page, window, cx)));
             if made.is_err() {
                 self.controls.get_mut().forget_after(seen);
                 self.broke(page);
@@ -236,14 +251,24 @@ impl Shell {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.page_scroll)
-            .p_4()
-            .child(div().max_w(rems(48.)).flex().flex_col().gap_4().child(made))
+            .map(|d| match page {
+                // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
+                Page::Processes => d
+                    .p_2()
+                    .child(div().min_h_full().flex().flex_col().child(made)),
+                _ => d
+                    .p_4()
+                    .child(div().max_w(rems(48.)).flex().flex_col().gap_4().child(made)),
+            })
     }
 
-    fn make(&self, page: Page, cx: &mut Context<Self>) -> AnyElement {
+    fn make(&self, page: Page, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         match page {
             #[cfg(feature = "trial")]
             Page::Trial => self.trial_page(cx).into_any_element(),
+            #[cfg(feature = "trial")]
+            Page::All => self.all_page(cx),
+            Page::Processes => self.processes_page(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),
@@ -269,11 +294,12 @@ impl Shell {
     fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let colors = self.colors();
         let asking = self.asking.as_ref()?;
+        let mut other = None;
         let (title, what, confirm, cancel) = match &asking.question {
             Question::Reset => (
                 words::RESET_ASK,
                 words::RESET_ASK_WHAT.text(),
-                words::RESET,
+                Some(words::RESET),
                 words::CANCEL,
             ),
             Question::ClearLog => (
@@ -284,7 +310,7 @@ impl Shell {
                     }
                     _ => words::LOG_CLEAR_ALL.text(),
                 },
-                words::LOG_CLEAR,
+                Some(words::LOG_CLEAR),
                 words::CANCEL,
             ),
             Question::ClearKept => (
@@ -293,15 +319,20 @@ impl Shell {
                     Some(kept) => words::KEPT_CLEAR_WHAT.with(&[&kept.len().to_string()]),
                     None => words::KEPT_CLEAR_ALL.text(),
                 },
-                words::KEPT_CLEAR,
+                Some(words::KEPT_CLEAR),
                 words::CANCEL,
             ),
             Question::CopyInfo(_) => (
                 words::INFO_ASK,
                 words::INFO_ASK_WHAT.text(),
-                words::COPY,
+                Some(words::COPY),
                 words::CANCEL,
             ),
+            Question::CopyCommand(of) => {
+                let (what, confirm, marked) = of.words();
+                other = marked;
+                (words::COPY_COMMAND_ASK, what, confirm, words::CANCEL)
+            }
             Question::Leave(why) => {
                 let names: Vec<_> = self
                     .settings
@@ -311,7 +342,7 @@ impl Shell {
                     .collect();
                 let names = names.join(&words::LIST.text());
                 let what = words::LEAVE_WHAT.with(&[&why.why(), &names]);
-                (words::LEAVE_ASK, what, words::LEAVE, words::BACK)
+                (words::LEAVE_ASK, what, Some(words::LEAVE), words::BACK)
             }
         };
         let info = match &asking.question {
@@ -343,22 +374,30 @@ impl Shell {
                 this.settle(window, cx);
             },
         );
-        let confirm = self.button(
-            CONFIRM,
-            confirm.text(),
-            Region::Question,
-            cx,
-            |this, window, cx| this.confirm(window, cx),
-        );
-        // The press counts by when it began: one that was held down as the question came up is not an answer to it.
-        let confirm = confirm
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.arm()))
-            .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
-                if !event.is_held {
-                    this.arm();
-                }
-            }));
-        let title = title.text();
+        let answer = |name, word: Word, cx: &mut Context<Self>| {
+            let is_other = name == OTHER;
+            let button = self.button(
+                name,
+                word.text(),
+                Region::Question,
+                cx,
+                move |this, window, cx| this.confirm(is_other, window, cx),
+            );
+            // The press counts by when it began: one that was held down as the question came up is not an answer to it.
+            button
+                .capture_any_mouse_down(cx.listener(|this, _, _, _| this.arm()))
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
+                    if !event.is_held {
+                        this.arm();
+                    }
+                }))
+        };
+        let other = other.map(|word| answer(OTHER, word, cx));
+        let confirm = confirm.map(|word| answer(CONFIRM, word, cx));
+        let title = match &asking.question {
+            Question::CopyCommand(of) => title.with(&[&of.name]),
+            _ => title.text(),
+        };
         let whole = format!("{title} {what}");
         let frame = div()
             .id("question")
@@ -400,7 +439,8 @@ impl Shell {
                     .justify_end()
                     .gap_1()
                     .child(cancel)
-                    .child(confirm),
+                    .children(other)
+                    .children(confirm),
             );
         Some(
             div()

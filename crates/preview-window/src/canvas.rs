@@ -3,9 +3,10 @@
 //! other; only this file would know.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
-use windows::core::{w, Interface, Result};
+use windows::core::{w, Interface, Result, PCWSTR};
 use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -27,6 +28,7 @@ pub(crate) struct Tools {
     drawing: ID2D1Device,
     title: IDWriteTextFormat,
     plain: IDWriteTextFormat,
+    signs: IDWriteTextFormat,
     pub writing: IDWriteFactory,
     /// For [`crate::code`], in the size it was asked for last.
     pub code: RefCell<Option<(f32, IDWriteTextFormat)>>,
@@ -62,9 +64,9 @@ impl Tools {
             let factory: ID2D1Factory1 =
                 D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let writing: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let format = |size, weight| -> Result<IDWriteTextFormat> {
+            let format = |family, size, weight| -> Result<IDWriteTextFormat> {
                 let format = writing.CreateTextFormat(
-                    w!("Segoe UI"),
+                    family,
                     None,
                     weight,
                     DWRITE_FONT_STYLE_NORMAL,
@@ -80,14 +82,33 @@ impl Tools {
             Ok(Rc::new(Tools {
                 factory: adapter.GetAdapter()?.GetParent()?,
                 drawing: factory.CreateDevice(&adapter)?,
-                title: format(18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
-                plain: format(14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                title: format(w!("Segoe UI"), 18.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)?,
+                plain: format(w!("Segoe UI"), 14.0, DWRITE_FONT_WEIGHT_NORMAL)?,
+                signs: format(signs(&writing)?, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 writing,
                 code: RefCell::default(),
                 device,
             }))
         }
     }
+}
+
+/// Windows 10 has the older of the two only.
+fn signs(writing: &IDWriteFactory) -> Result<PCWSTR> {
+    let (mut all, mut at, mut has) = (None, 0, windows::core::BOOL::default());
+    let new = w!("Segoe Fluent Icons");
+    // SAFETY: only asks, and writes to what outlives the calls.
+    unsafe {
+        writing.GetSystemFontCollection(&mut all, false)?;
+        if let Some(all) = all {
+            all.FindFamilyName(new, &mut at, &mut has)?;
+        }
+    }
+    Ok(if has.as_bool() {
+        new
+    } else {
+        w!("Segoe MDL2 Assets")
+    })
 }
 
 pub(crate) struct Canvas {
@@ -101,6 +122,11 @@ pub(crate) struct Canvas {
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 impl Canvas {
+    /// For another one on the same device.
+    pub fn tools(&self) -> Rc<Tools> {
+        self.tools.clone()
+    }
+
     pub fn new(tools: Rc<Tools>, window: HWND) -> Result<Canvas> {
         // SAFETY: the window is one of this thread's, and the structures outlive the calls.
         unsafe {
@@ -245,6 +271,76 @@ impl Painter<'_> {
         self.write(text, style, area, DWRITE_TEXT_ALIGNMENT_LEADING);
     }
 
+    /// One row of text in the middle of its height, from the left edge on or up to the right one. What there is no room for is
+    /// not seen.
+    pub fn row(&self, text: &str, with: Color, area: Area, right: bool) {
+        let aligned = if right {
+            DWRITE_TEXT_ALIGNMENT_TRAILING
+        } else {
+            DWRITE_TEXT_ALIGNMENT_LEADING
+        };
+        self.one(text, &self.canvas.tools.plain, with, area, aligned);
+    }
+
+    /// One of the signs Windows has, in the middle.
+    pub fn sign(&self, sign: &str, with: Color, area: Area) {
+        let format = &self.canvas.tools.signs;
+        self.one(sign, format, with, area, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    fn one(
+        &self,
+        text: &str,
+        format: &IDWriteTextFormat,
+        with: Color,
+        area: Area,
+        aligned: DWRITE_TEXT_ALIGNMENT,
+    ) {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let (Some(brush), true) = (self.brush(with), area.w > 0.0) else {
+            return;
+        };
+        // SAFETY: as in `write`; the text outlives the call that copies it.
+        unsafe {
+            let writing = &self.canvas.tools.writing;
+            let Ok(layout) = writing.CreateTextLayout(&text, format, area.w, area.h) else {
+                return;
+            };
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            let _ = layout.SetTextAlignment(aligned);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            let at = windows_numerics::Vector2 {
+                x: area.x,
+                y: area.y,
+            };
+            let how = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP;
+            self.context().DrawTextLayout(at, &layout, &brush, how);
+        }
+    }
+
+    /// How wide a [`Painter::row`] of this is.
+    pub fn width(&self, text: &str) -> f32 {
+        const ANY: f32 = 1e6;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        let measured = self.layout(text, Style::Plain, ANY).map(|layout| {
+            // SAFETY: only asks, and writes to a structure that outlives the call.
+            unsafe { layout.GetMetrics(&mut metrics) }
+        });
+        measured.map_or(0.0, |_| metrics.widthIncludingTrailingWhitespace.ceil())
+    }
+
+    /// Nothing that `how` draws is seen outside of the area.
+    pub fn within(&self, area: Area, how: impl FnOnce()) {
+        // SAFETY: as in `fill`; each of these calls has the other.
+        unsafe {
+            self.context()
+                .PushAxisAlignedClip(&rect(area), D2D1_ANTIALIAS_MODE_ALIASED)
+        };
+        how();
+        // SAFETY: as above.
+        unsafe { self.context().PopAxisAlignedClip() };
+    }
+
     /// So much of it is full, from 0 to 1. Its frame is as easy to see as what is written.
     pub fn bar(&self, area: Area, full: f32) {
         let line = 1.0;
@@ -298,6 +394,61 @@ impl Painter<'_> {
                 context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
                 let exact = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
                 context.DrawBitmap(&bitmap, Some(&at), 1.0, exact, None, None);
+                context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+                // Otherwise all of a window's would be there at once until the end.
+                let _ = context.Flush(None, None);
+            }
+        }
+    }
+
+    /// The same for a part of a picture that is `width` dots wide, as large as `size`: `columns` and `rows` of it are seen,
+    /// and nothing else of it is looked at.
+    pub fn part(
+        &self,
+        at: (i32, i32),
+        size: (u32, u32),
+        width: u32,
+        (columns, rows): (Range<u32>, Range<u32>),
+        dots: &[u8],
+    ) {
+        let row = width as usize * 4;
+        assert!(columns.end <= width && dots.len() >= rows.end as usize * row);
+        if columns.is_empty() || rows.is_empty() {
+            return;
+        }
+        let own = D2D_SIZE_U {
+            width: columns.end - columns.start,
+            height: rows.end - rows.start,
+        };
+        let how = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: FORMAT,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let from = &dots[rows.start as usize * row + columns.start as usize * 4..];
+        let (x, y) = (at.0 as f32, at.1 as f32);
+        let to = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + size.0 as f32,
+            bottom: y + size.1 as f32,
+        };
+        let how_drawn = if size == (own.width, own.height) {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        // SAFETY: as in `fill`; the last row that is read ends where the last dot of it does, which was seen above.
+        unsafe {
+            let context = &self.canvas.context;
+            let target: &ID2D1RenderTarget = context;
+            let from = Some(from.as_ptr().cast());
+            if let Ok(bitmap) = target.CreateBitmap(own, from, row as u32, &how) {
+                context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+                context.DrawBitmap(&bitmap, Some(&to), 1.0, how_drawn, None, None);
                 context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
                 // Otherwise all of a window's would be there at once until the end.
                 let _ = context.Flush(None, None);

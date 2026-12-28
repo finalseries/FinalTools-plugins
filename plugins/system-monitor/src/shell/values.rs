@@ -1,0 +1,210 @@
+//! How a value, the lack of one, and the text of others are drawn and said. What this program says of a value has an edge
+//! round it, and so has a mark: neither can be taken for text of others, with or without colours (SM-REQ-322 to 324, 335
+//! to 339).
+
+use gpui::accesskit::Node;
+use gpui::prelude::*;
+use gpui::{div, AnyElement, Div, Role, SharedString, Stateful};
+
+#[cfg(feature = "trial")]
+use super::view::words_of;
+use super::Shell;
+use crate::metrics::outside::{mark, Outside, Piece};
+use crate::processes::field::{before, missing, Cell, Part, State};
+#[cfg(feature = "trial")]
+use crate::source::Shown;
+use crate::theme::{color, Palette};
+use crate::words;
+
+/// What this program says beside a text of others.
+fn boxed(words: SharedString, colors: Palette) -> gpui::Div {
+    div()
+        .flex_none()
+        .px_1()
+        .rounded_sm()
+        .border_1()
+        .border_dashed()
+        .border_color(color(colors.edge))
+        .text_color(color(colors.faint))
+        .child(words)
+}
+
+/// Each piece is an element of its own, so that letters written from the right move nothing beside them. In a line what
+/// there is no room for is left out, which is to be seen.
+fn pieces(of: &Outside, is_line: bool, colors: Palette) -> Vec<AnyElement> {
+    if of.is_empty() {
+        return vec![boxed(words::BLANK.text(), colors).into_any_element()];
+    }
+    let pieces = of.pieces().into_iter().map(|piece| match piece {
+        Piece::Plain(text) => div()
+            .min_w_0()
+            .when(is_line, |d| d.truncate())
+            .child(text)
+            .into_any_element(),
+        Piece::Mark(c) => div()
+            .flex_none()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(color(colors.edge))
+            .bg(color(colors.hover))
+            .text_xs()
+            .child(mark(c))
+            .into_any_element(),
+    });
+    let cut = of.is_cut().then(|| boxed(words::CUT.text(), colors));
+    pieces
+        .chain(cut.map(IntoElement::into_any_element))
+        .collect()
+}
+
+impl Shell {
+    /// Something this program says in the place of a value.
+    #[cfg(feature = "trial")]
+    pub(super) fn state(&self, id: SharedString, words: SharedString) -> AnyElement {
+        let colors = self.colors();
+        div()
+            .px_1()
+            .rounded_sm()
+            .border_1()
+            .border_dashed()
+            .border_color(color(colors.edge))
+            .text_color(color(colors.faint))
+            .child(words_of(id, words))
+            .into_any_element()
+    }
+
+    #[cfg(feature = "trial")]
+    pub(super) fn shown<T>(
+        &self,
+        id: impl Into<SharedString>,
+        shown: Shown<T>,
+        value: impl FnOnce(&Self, SharedString, T) -> AnyElement,
+    ) -> AnyElement {
+        let id = id.into();
+        match shown {
+            Shown::Reading => self.state(id, words::READING.text()),
+            Shown::Unavailable(lack) => self.state(id, State::Unavailable(lack).whole()),
+            Shown::Value(of) => value(self, id, of),
+        }
+    }
+
+    /// A cell in one line, with states without their reasons. Where all is this program's own no edge is needed. Of a
+    /// number the first is the last, so that all of them end below each other.
+    pub(super) fn in_line(
+        &self,
+        cell: &Cell,
+        is_of_others: bool,
+        colors: Palette,
+    ) -> Vec<AnyElement> {
+        let part = |part: &Part| match part {
+            Part::Outside(of) => pieces(of, true, colors),
+            Part::Own(text) if is_of_others => {
+                vec![boxed(text.clone(), colors).text_xs().into_any_element()]
+            }
+            Part::Own(text) => vec![div().flex_none().child(text.clone()).into_any_element()],
+            Part::Missing(count) => {
+                let short = words::MISSING_SHORT.with(&[&count.to_string()]);
+                let short = boxed(short, colors).flex_shrink(1.).min_w_0().truncate();
+                vec![short.text_xs().into_any_element()]
+            }
+            // It is one of its kind for nearly all columns of a group.
+            Part::State(State::None) => {
+                let none = div().text_color(color(colors.faint)).child("\u{2014}");
+                vec![none.into_any_element()]
+            }
+            Part::State(state) if is_of_others => {
+                let state = boxed(state.text(), colors)
+                    .flex_shrink(1.)
+                    .min_w_0()
+                    .truncate();
+                vec![state.into_any_element()]
+            }
+            Part::State(state) => {
+                let state = div().min_w_0().truncate().child(state.text());
+                vec![state.text_color(color(colors.faint)).into_any_element()]
+            }
+        };
+        match is_of_others {
+            true => cell.iter().flat_map(part).collect(),
+            false => cell.iter().rev().flat_map(part).collect(),
+        }
+    }
+
+    /// All of a cell, in as many lines as it needs, and the reasons of its states.
+    pub(super) fn in_full(&self, cell: &Cell) -> gpui::Div {
+        let colors = self.colors();
+        let part = |part: &Part| match part {
+            Part::Own(text) => vec![div().min_w_0().child(text.clone()).into_any_element()],
+            Part::Outside(of) => pieces(of, false, colors),
+            Part::Missing(count) => {
+                vec![div().child(missing(*count)).into_any_element()]
+            }
+            Part::State(state) => vec![boxed(state.whole(), colors).min_w_0().into_any_element()],
+        };
+        let parts: Vec<_> = cell.iter().flat_map(part).collect();
+        div()
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .children(parts)
+    }
+
+    #[cfg(feature = "trial")]
+    pub(super) fn outside(&self, id: SharedString, of: &Outside) -> AnyElement {
+        let colors = self.colors();
+        div()
+            .id(id)
+            .role(Role::Label)
+            // Of a label this is the name.
+            .aria_value(of.spoken())
+            .min_w_0()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .children(pieces(of, false, colors))
+            .into_any_element()
+    }
+}
+
+/// A text of others by itself, in as many lines as it needs.
+pub fn whole_of(of: &Outside, colors: Palette) -> gpui::Div {
+    div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .children(pieces(of, false, colors))
+}
+
+/// The name of something the keyboard may be at while its values change. Said of the element itself, each change would be told
+/// to a screen reader, and some read that out though nobody asked (SM-REQ-440). So the name is of a part of it that is not
+/// to be seen: whoever asks has it as it is now, and nobody is told.
+pub fn named_quietly(of: Stateful<Div>, name: String) -> Stateful<Div> {
+    of.a11y_synthetic_children(move |parts| {
+        let id = parts.synthetic_node_id("name");
+        let mut part = Node::new(Role::Label);
+        part.set_value(name);
+        part.set_hidden();
+        if parts.push_child(id, part) {
+            parts.parent_node().set_labelled_by(vec![id]);
+        }
+    })
+}
+
+/// A cell as a screen reader says it.
+pub fn spoken(cell: &Cell) -> String {
+    let part = |part: &Part| match part {
+        Part::Own(text) => text.to_string(),
+        Part::Missing(count) => missing(*count).to_string(),
+        Part::Outside(of) => of.spoken(),
+        Part::State(state) => state.whole().to_string(),
+    };
+    let mut all = String::new();
+    for (n, of) in cell.iter().enumerate() {
+        all.push_str(&before(cell, n));
+        all.push_str(&part(of));
+    }
+    all
+}

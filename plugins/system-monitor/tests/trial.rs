@@ -5,12 +5,14 @@
 #![cfg(windows)]
 
 mod person;
+mod sample;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use person::{pause, until, windows, Place, LONG};
 use serde_json::{json, Value};
+use system_monitor::metrics::outside::Outside;
 use system_monitor::words;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -77,12 +79,19 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         .filter(|t| t.kind == UIA_RadioButtonControlTypeId && t.chosen == Some(true))
         .map(|t| t.name.clone())
         .collect();
-    assert_eq!(chosen, [t(words::APPEARANCE_SYSTEM), t(words::INTERVAL_1)]);
+    let defaults = [
+        words::APPEARANCE_SYSTEM,
+        words::INTERVAL_1,
+        words::VIEW_GROUPS,
+        words::OF_PROCESSOR,
+        words::FALLING,
+    ];
+    assert_eq!(chosen, defaults.map(t));
     let groups: Vec<_> = things
         .iter()
         .filter(|t| t.about.contains(&*words::DEFAULT_IS.with(&[""])))
         .collect();
-    assert_eq!(groups.len(), 2, "{things:#?}");
+    assert_eq!(groups.len(), 6, "{things:#?}");
     assert_eq!(marks(&place), 1);
     assert!(person.closes() < seconds(5));
     assert_eq!(marks(&place), 0);
@@ -93,7 +102,12 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
 fn every_control_says_what_it_is() {
     let place = Place::new("controls");
     let person = place.open(exe());
-    for page in [words::SETTINGS, words::PRIVACY, words::ABOUT] {
+    for page in [
+        words::PROCESSES,
+        words::SETTINGS,
+        words::PRIVACY,
+        words::ABOUT,
+    ] {
         person.presses(&t(page));
         pause(300);
         for thing in person.things() {
@@ -369,12 +383,14 @@ fn a_full_disk_is_told_and_asked_about_and_tried_again() {
     place.wish("save-fails");
     person.presses(&t(words::APPEARANCE_LIGHT));
     person.waits_for(&words::UNSAVED.text(), seconds(5));
+    let closed = Instant::now();
     person.post(WM_CLOSE, 0, 0);
     person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
-    // Too early.
     person.presses(&t(words::LEAVE));
+    // On a busy computer it comes after the wait (src/shell/tests.rs has that by a clock).
+    let is_early = closed.elapsed() < Duration::from_millis(500);
     pause(100);
-    assert!(person.is_there());
+    assert!(person.is_there() || !is_early);
     // The wait begins anew when another test's window takes the front.
     until("end", LONG, || {
         person.tries_to_press(&t(words::LEAVE));
@@ -522,6 +538,75 @@ fn a_silent_source_holds_nothing_up() {
     assert!(took < seconds(5));
 }
 
+/// SM-REQ-322 to 324 and 335 to 338 as a screen reader has them, on the page with every value.
+#[test]
+fn values_and_why_there_is_none_are_said_apart() {
+    use words::trial::*;
+    let place = Place::new("values");
+    // Its command line is one that turns the letters round, and says what this program says.
+    let program = format!(
+        "{}\\System32\\where.exe",
+        std::env::var("SystemRoot").unwrap()
+    );
+    let line = format!("{program} <b>\u{202e}exe</b> {}", t(words::BLANK));
+    let made = sample::Made::of(&line);
+    place.wish_with("chosen", &made.id().to_string());
+    let person = place.open(exe());
+    person.presses(&t(ALL_VALUES));
+    let why = |word: words::Word| words::UNAVAILABLE_WHY.with(&[&t(word)]).to_string();
+    // Its path, what its file says of itself, that it has no window, and what the numbers are.
+    person.waits_for(&program, seconds(20));
+    person.waits_for("Microsoft Corporation", seconds(20));
+    let line = Outside::of(&line, 32_767);
+    assert!(person.finds(&line.spoken()));
+    assert!(line.spoken().len() > line.shown().len());
+    person.waits_for(&t(words::BLANK), seconds(20));
+    for what in [
+        words::PROCESSOR_WHAT,
+        words::PRIVATE_WHAT,
+        words::MOVED_WHAT,
+        words::CLAIMS_WHAT,
+        words::COMMAND_WHAT,
+    ] {
+        assert!(person.finds(&t(what)), "{}", t(what));
+    }
+    assert!(person.reacts_within(500));
+    let refused = match system_monitor::system::is_elevated() {
+        true => words::LACK_DENIED,
+        false => words::LACK_ADMINISTRATOR,
+    };
+    // How often the reason is there between two headings. Something else may have it by itself.
+    let count = |from: words::Word, to: words::Word, word| {
+        let things = person.things();
+        let at = |of: words::Word| things.iter().position(|t_| t_.name == t(of)).unwrap();
+        let part = &things[at(from)..at(to)];
+        part.iter().filter(|t| t.name.contains(&why(word))).count()
+    };
+    for (wish, word) in [
+        ("processors-refused", refused),
+        ("processors-fails", words::LACK_UNKNOWN),
+        ("processors-odd", words::LACK_UNREASONABLE),
+        ("processors-hangs", words::NO_ANSWER),
+        ("power-asleep", words::LACK_ASLEEP),
+        ("power-unknown", words::LACK_SLEEP_UNKNOWN),
+    ] {
+        let count = || match wish.starts_with("processors") {
+            true => count(ALL_WHOLE, ALL_DISKS, word),
+            false => count(ALL_DISKS, ALL_NETWORK, word),
+        };
+        let was = count();
+        place.wish(wish);
+        until(wish, seconds(8), || (count() > was).then_some(()));
+        place.unwish(wish);
+        let what = format!("the end of {wish}");
+        until(&what, seconds(8), || (count() == was).then_some(()));
+    }
+    place.wish("battery-unknown");
+    person.waits_without(&t(words::NO_BATTERY), seconds(5));
+    made.end();
+    person.quits();
+}
+
 #[test]
 fn a_page_that_breaks_down_leaves_the_others() {
     let place = Place::new("page");
@@ -666,7 +751,9 @@ fn in_the_language_for_tests_every_word_is_marked() {
                 "System",
                 "系统",
             ];
-            if of_windows.contains(&thing.kind) || window.contains(&name.as_str()) {
+            // A row begins with a name, which is of others.
+            let is_row = thing.kind == UIA_TreeItemControlTypeId;
+            if is_row || of_windows.contains(&thing.kind) || window.contains(&name.as_str()) {
                 continue;
             }
             for words in [name, about].into_iter().filter(|w| !w.is_empty()) {
@@ -678,6 +765,7 @@ fn in_the_language_for_tests_every_word_is_marked() {
         }
     };
     for page in [
+        words::PROCESSES,
         words::SETTINGS,
         words::PRIVACY,
         words::ABOUT,
@@ -803,6 +891,7 @@ fn a_page_is_there_at_once() {
     let person = place.open(exe());
     for _ in 0..3 {
         for page in [
+            words::PROCESSES,
             words::SETTINGS,
             words::PRIVACY,
             words::ABOUT,
@@ -815,7 +904,7 @@ fn a_page_is_there_at_once() {
     person.quits();
     let shown = place.said("shown.txt");
     println!("ms: {}", shown.join(", "));
-    assert_eq!(shown.len(), 12);
+    assert_eq!(shown.len(), 15);
     for line in shown {
         let ms: u32 = line.split_once(' ').unwrap().1.parse().unwrap();
         assert!(ms <= 300, "{line}");

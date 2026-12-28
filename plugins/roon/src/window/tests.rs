@@ -1,7 +1,7 @@
 //! A person at a window that is not on the screen, with a player that notes what it is asked, and a library to search.
 
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::{point, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 use serde_json::{json, Value};
@@ -498,20 +498,29 @@ fn what_was_typed_before_there_is_a_zone_is_searched_for_then(cx: &mut TestAppCo
 }
 
 #[gpui::test]
-fn a_volume_goes_one_step_or_as_far_as_it_is_pulled(cx: &mut TestAppContext) {
+fn a_volume_goes_to_where_it_is_clicked_or_pulled(cx: &mut TestAppContext) {
     let (mut t, board, cx) = playing(cx);
+    // The server takes what it is asked.
     let sent = |t: &Test| match &t.ordered()[..] {
-        [Order::Volume { output, to, .. }] if output == "o1" => *to,
+        [Order::Volume { output, to, ask }] if output == "o1" => {
+            let (ask, done) = (*ask, true);
+            lock(&t.player).news(News::Volume { ask, done });
+            *to
+        }
         other => panic!("{other:?}"),
     };
-    // A click far to the right is no loud surprise.
+    // It is where it was clicked, louder or not.
     let far = along("volume", 0.95, cx);
     cx.simulate_click(far, Modifiers::none());
-    assert_eq!(sent(&t), 31.);
+    assert_eq!(sent(&t), 95.);
     let first = |value| json!([zone(1, "playing", "歌", value)]);
-    t.zones(first(31), &board, cx);
-    let (from, to) = (along("volume", 0.31, cx), along("volume", 0.1, cx));
+    t.zones(first(95), &board, cx);
+    // To take the knob, a little beside its middle, is not to move it.
+    let beside =
+        |part, cx: &mut VisualTestContext| along("volume", part, cx) + point(px(4.), px(0.));
+    let (from, to) = (beside(0.95, cx), beside(0.1, cx));
     cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    assert_eq!(t.ordered(), []);
     cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
     assert_eq!(sent(&t), 10.);
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
@@ -523,8 +532,13 @@ fn a_volume_goes_one_step_or_as_far_as_it_is_pulled(cx: &mut TestAppContext) {
         ..Default::default()
     };
     cx.simulate_mouse_move(from, None, Modifiers::none());
+    // A notch is three lines. Less than a step waits for the rest of it.
     cx.simulate_event(wheel(1.));
-    assert_eq!(sent(&t), 11.);
+    assert_eq!(t.ordered(), []);
+    cx.simulate_event(wheel(2.));
+    assert_eq!(sent(&t), 12.);
+    cx.simulate_event(wheel(-3.));
+    assert_eq!(sent(&t), 10.);
     click("mute", cx);
     let (output, on) = ("o1".into(), true);
     assert_eq!(t.ordered(), [Order::Mute { output, on }]);

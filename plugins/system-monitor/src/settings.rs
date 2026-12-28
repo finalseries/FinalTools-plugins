@@ -9,6 +9,8 @@ pub mod store;
 
 use std::collections::BTreeMap;
 
+use crate::processes::field::{Field, COLUMNS};
+use crate::processes::table::{How, View};
 use crate::words::{self, Word};
 use keeper::{Answer, Ask};
 use store::{Failure, NotCleared, State};
@@ -33,8 +35,15 @@ pub struct Choice {
 /// The place of each setting in [`ITEMS`].
 pub const APPEARANCE: usize = 0;
 pub const INTERVAL: usize = 1;
+pub const VIEW: usize = 2;
+pub const SORT: usize = 3;
+pub const ORDER: usize = 4;
+/// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
+pub const COLUMN: usize = 5;
+/// How the keys of those begin.
+const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 2] = [
+pub static ITEMS: [Item; 19] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -75,7 +84,106 @@ pub static ITEMS: [Item; 2] = [
         ],
         default: 0,
     },
+    Item {
+        key: "processes_view",
+        name: words::VIEW,
+        what: words::VIEW_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"groups\"",
+                name: words::VIEW_GROUPS,
+            },
+            Choice {
+                raw: "\"list\"",
+                name: words::VIEW_LIST,
+            },
+            Choice {
+                raw: "\"tree\"",
+                name: words::VIEW_TREE,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "processes_sort",
+        name: words::SORT,
+        what: words::SORT_WHAT,
+        choices: &[
+            by("\"name\"", Field::Name),
+            by("\"pid\"", Field::Pid),
+            by("\"processor\"", Field::Processor),
+            by("\"memory\"", Field::Private),
+            by("\"moved\"", Field::Moved),
+            by("\"cards\"", Field::Cards),
+            by("\"created\"", Field::Created),
+            by("\"parent\"", Field::Parent),
+            by("\"path\"", Field::Path),
+            by("\"account\"", Field::Account),
+            by("\"integrity\"", Field::Integrity),
+            by("\"title\"", Field::Title),
+            by("\"threads\"", Field::Threads),
+            by("\"description\"", Field::Description),
+            by("\"company\"", Field::Company),
+        ],
+        default: 2,
+    },
+    Item {
+        key: "processes_order",
+        name: words::ORDER,
+        what: words::ORDER_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"falling\"",
+                name: words::FALLING,
+            },
+            Choice {
+                raw: "\"rising\"",
+                name: words::RISING,
+            },
+        ],
+        default: 0,
+    },
+    column("processes_show_pid", Field::Pid, true),
+    column("processes_show_processor", Field::Processor, true),
+    column("processes_show_memory", Field::Private, true),
+    column("processes_show_moved", Field::Moved, true),
+    column("processes_show_cards", Field::Cards, true),
+    column("processes_show_created", Field::Created, false),
+    column("processes_show_parent", Field::Parent, false),
+    column("processes_show_path", Field::Path, false),
+    column("processes_show_account", Field::Account, false),
+    column("processes_show_integrity", Field::Integrity, false),
+    column("processes_show_title", Field::Title, false),
+    column("processes_show_threads", Field::Threads, false),
+    column("processes_show_description", Field::Description, false),
+    column("processes_show_company", Field::Company, false),
 ];
+
+const fn by(raw: &'static str, field: Field) -> Choice {
+    Choice {
+        raw,
+        name: field.name(),
+    }
+}
+
+const fn column(key: &'static str, field: Field, is_shown: bool) -> Item {
+    Item {
+        key,
+        name: field.name(),
+        what: words::COLUMN_WHAT,
+        choices: &[
+            Choice {
+                raw: "true",
+                name: words::COLUMN_SHOWN,
+            },
+            Choice {
+                raw: "false",
+                name: words::COLUMN_HIDDEN,
+            },
+        ],
+        default: if is_shown { 0 } else { 1 },
+    }
+}
 
 /// The seconds of each choice of [`INTERVAL`].
 pub const SECONDS: [u64; 3] = [1, 2, 5];
@@ -95,6 +203,8 @@ pub struct Settings {
     pub state: State,
     /// Not in the file yet, and in force nevertheless.
     changes: Changes,
+    /// Chosen while they cannot be changed. In force until they can be, and never kept.
+    passing: Changes,
     /// Why the changes could not be kept, until they are.
     pub failure: Option<Failure>,
     /// The number of the last request to save, by which an older answer is known.
@@ -121,6 +231,7 @@ impl Settings {
             items,
             state,
             changes: Changes::new(),
+            passing: Changes::new(),
             failure: None,
             serial: 0,
         }
@@ -143,6 +254,7 @@ impl Settings {
     pub fn value(&self, item: usize) -> usize {
         self.changes
             .get(&item)
+            .or_else(|| self.passing.get(&item))
             .copied()
             .unwrap_or_else(|| match &self.state {
                 State::Ready(ready) => ready.values[item],
@@ -155,7 +267,18 @@ impl Settings {
     }
 
     pub fn unsaved(&self) -> Vec<Word> {
-        self.changes.keys().map(|i| self.items[*i].name).collect()
+        self.names(self.changes.keys())
+    }
+
+    /// What people are told of these. All the columns are one thing there.
+    pub fn names<'a>(&self, items: impl Iterator<Item = &'a usize>) -> Vec<Word> {
+        let name = |i: &usize| match self.items[*i].key.starts_with(COLUMN_KEY) {
+            true => words::COLUMNS,
+            false => self.items[*i].name,
+        };
+        let mut names: Vec<Word> = items.map(name).collect();
+        names.dedup();
+        names
     }
 
     pub fn has_changes(&self) -> bool {
@@ -174,6 +297,31 @@ impl Settings {
         }
         self.changes.insert(item, choice);
         self.save()
+    }
+
+    /// The same for what a page is shown by. That can be changed even while the settings are locked, and then it is only
+    /// for the time being.
+    pub fn show_by(&mut self, item: usize, choice: usize) -> Option<Ask> {
+        if self.is_locked() && choice < self.items[item].choices.len() {
+            self.passing.insert(item, choice);
+        }
+        self.change(item, choice)
+    }
+
+    /// How the processes are listed.
+    pub fn how(&self) -> How {
+        How {
+            view: [View::Groups, View::List, View::Tree][self.value(VIEW)],
+            sort: COLUMNS[self.value(SORT)],
+            falling: self.value(ORDER) == 0,
+        }
+    }
+
+    /// What is shown of each, in order.
+    pub fn columns(&self) -> Vec<Field> {
+        let is_shown = |n: &usize| n.checked_sub(1).is_none_or(|n| self.value(COLUMN + n) == 0);
+        let all = 0..COLUMNS.len();
+        all.filter(is_shown).map(|n| COLUMNS[n]).collect()
     }
 
     /// To keep, once more, what is not kept.
@@ -202,6 +350,14 @@ impl Settings {
     }
 
     pub fn answer(&mut self, answer: Answer) -> Tell {
+        let tell = self.take(answer);
+        if !self.is_locked() {
+            self.passing.clear();
+        }
+        tell
+    }
+
+    fn take(&mut self, answer: Answer) -> Tell {
         let was_busy = matches!(self.state, State::Busy);
         match answer {
             Answer::State(state) => {
@@ -345,6 +501,40 @@ mod tests {
             Tell::Back
         );
         assert_eq!(settings.value(APPEARANCE), 2);
+    }
+
+    #[test]
+    fn a_page_can_be_shown_otherwise_while_they_are_locked_and_nothing_of_it_is_kept() {
+        let mut settings = Settings::new(&ITEMS, State::Busy);
+        assert!(settings.show_by(VIEW, 2).is_none());
+        assert!(settings.show_by(COLUMN + 5, 0).is_none());
+        assert_eq!(settings.how().view, View::Tree);
+        assert!(settings.columns().contains(&Field::Created) && !settings.has_changes());
+        settings.answer(Answer::State(with(SORT, 0)));
+        assert_eq!(settings.how().view, View::Groups);
+        assert_eq!(settings.how().sort, Field::Name);
+        assert!(settings.show_by(VIEW, 1).is_some());
+        assert_eq!(settings.how().view, View::List);
+    }
+
+    #[test]
+    fn each_column_has_its_own_setting() {
+        use Field::*;
+        let settings = Settings::new(&ITEMS, ready());
+        assert_eq!(
+            settings.columns(),
+            [Name, Pid, Processor, Private, Moved, Cards]
+        );
+        let how = settings.how();
+        assert_eq!((how.sort, how.falling), (Processor, true));
+        assert_eq!(ITEMS.len(), COLUMN + COLUMNS.len() - 1);
+        for (n, field) in COLUMNS.iter().enumerate() {
+            assert_eq!(ITEMS[SORT].choices[n].raw, format!("\"{}\"", field.key()));
+            if n > 0 {
+                let key = format!("processes_show_{}", field.key());
+                assert_eq!(ITEMS[COLUMN + n - 1].key, key);
+            }
+        }
     }
 
     #[test]

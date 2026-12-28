@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::book::Book;
 use crate::facts::{About, Fact, Picture};
 use crate::film::Film;
 use crate::kind::Format;
@@ -48,6 +49,8 @@ pub struct Content {
     pub film: Option<Film>,
     /// What plays. The parts are the picture that goes with it, if it has one: in the way of `preview-image`.
     pub play: Option<Play>,
+    /// What there is to be had of it when it is asked for, if it is read as it is looked at.
+    pub book: Option<Book>,
 }
 
 /// What a format counts to say how much of a file is shown.
@@ -119,10 +122,24 @@ pub enum Why {
     Encoding,
     /// There is only the mark of its encoding in it.
     NoText,
+    /// It takes more than a password to open it.
+    Protected,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
     /// Nothing of it can be played.
     Unplayable(Unplayable),
+    Closed(Closed),
+}
+
+/// Why an archive does not say what is in it, though nothing is wrong with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closed {
+    /// The list itself is encrypted.
+    Locked,
+    /// It is in another part of the archive.
+    Parts,
+    /// It has the name of such a part, and no more is known of it.
+    Part,
 }
 
 /// What the person can do about it.
@@ -149,10 +166,14 @@ impl Why {
             Why::Unsupported(None) => "不支持预览这种类型的文件".into(),
             Why::Encoding => "这是文本文件，但不支持它的编码（UTF-32）".into(),
             Why::NoText => "文件里没有文字，只有编码标记".into(),
+            Why::Protected => "不支持这种保护方式，没有联网，也没有使用证书".into(),
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
             Why::Unplayable(why) => why.text().into(),
+            Why::Closed(Closed::Locked) => "压缩文件的清单已加密，因此无法列出".into(),
+            Why::Closed(Closed::Parts) => "这是分卷压缩文件的其中一个，需要其他分卷才能列出".into(),
+            Why::Closed(Closed::Part) => "这可能是分卷压缩文件的其中一个，不能单独预览".into(),
         }
     }
 }
@@ -265,6 +286,8 @@ mod tests {
             (Why::Encoding, None),
             (Why::NoText, None),
             (Why::Unplayable(Unplayable::Unknown), None),
+            (Why::Protected, None),
+            (Why::Closed(Closed::Locked), None),
             (Why::Shortcut, None),
             (Why::Drive(Reason::Disconnected), Some(Action::Reload)),
             (Why::Elsewhere(r"\\a\b\c".into()), None),

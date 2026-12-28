@@ -115,6 +115,53 @@ fn drop_file(run: &mut Run, path: &Path) {
     run.tell(|h| h.drop_files("file", vec![file]));
 }
 
+/// Each has its place in the archive before the list of them.
+fn zip(name: &str, content: &str) -> Vec<u8> {
+    let long = |n: usize| (n as u32).to_le_bytes();
+    // The version, no flags, stored, a time, no sum, how large it is packed and not, and how long its name is.
+    let same = |version: &[u8]| {
+        let mut same = [version, &[0, 0, 0, 0, 0, 0, 0x21, 0x58, 0, 0, 0, 0]].concat();
+        same.extend([long(content.len()), long(content.len()), long(name.len())].concat());
+        same
+    };
+    let entry = [
+        b"PK\x03\x04",
+        &same(&[20, 0])[..],
+        name.as_bytes(),
+        content.as_bytes(),
+    ]
+    .concat();
+    let mut list = [b"PK\x01\x02", &same(&[20, 0, 20, 0])[..]].concat();
+    list.extend([0; 14]);
+    list.extend(name.as_bytes());
+    let end = [
+        &b"PK\x05\x06\0\0\0\0\x01\0\x01\0"[..],
+        &long(list.len()),
+        &long(entry.len()),
+    ];
+    [entry, list, end.concat(), vec![0, 0]].concat()
+}
+
+/// Two empty pages.
+fn pdf() -> Vec<u8> {
+    let page = "<</Type /Page /Parent 2 0 R /MediaBox [0 0 600 800]>>";
+    let all = [
+        "<</Type /Catalog /Pages 2 0 R>>",
+        "<</Type /Pages /Count 2 /Kids [3 0 R 4 0 R]>>",
+        page,
+        page,
+    ];
+    let (mut file, mut table) = (String::from("%PDF-1.4\n"), String::new());
+    for (n, object) in all.iter().enumerate() {
+        table += &format!("{:010} 00000 n \n", file.len());
+        file += &format!("{} 0 obj\n{object}\nendobj\n", n + 1);
+    }
+    let at = file.len();
+    file += &format!("xref\n0 5\n0000000000 65535 f \n{table}");
+    file += &format!("trailer\n<</Size 5 /Root 1 0 R>>\nstartxref\n{at}\n%%EOF\n");
+    file.into()
+}
+
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
@@ -135,6 +182,23 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         "private-picture.png",
         include_bytes!("../../volume/icon.png"),
     );
+
+    // Known by its extension alone: the picture above, behind the 22 bytes that say so.
+    // <https://learn.microsoft.com/en-us/previous-versions/ms997538(v=msdn.10)>
+    let inside = include_bytes!("../../volume/icon.png");
+    let mut icon = b"\0\0\x01\0\x01\0\0\0\0\0\x01\0\x20\0".to_vec();
+    icon.extend((inside.len() as u32).to_le_bytes());
+    icon.extend(22_u32.to_le_bytes());
+    icon.extend(inside);
+    let icon = file("private-icon.ico", &icon);
+
+    // An archive with one stored file in it, written down byte by byte.
+    // <https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>
+    let list = file(
+        "private-list.zip",
+        &zip("folder/private-needle.txt", "needle"),
+    );
+    let pages = file("private-pages.pdf", &pdf());
 
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
@@ -189,6 +253,25 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &["private-picture.png", "宽 256、高 256 像素", "PNG", "100%"],
     );
     println!("a picture after {:?}", began.elapsed());
+    drop_file(&mut run, &icon);
+    shows(
+        preview,
+        &["private-icon.ico", "宽 256、高 256 像素", "ICO", "100%"],
+    );
+
+    drop_file(&mut run, &list);
+    let words = [
+        "private-list.zip",
+        "ZIP · ",
+        "1 个文件 · 1 个文件夹",
+        "6 字节",
+    ];
+    shows(preview, &words);
+    drop_file(&mut run, &pages);
+    shows(
+        preview,
+        &["private-pages.pdf", "PDF 文档。第 1 页，共 2 页", "%"],
+    );
 
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();
@@ -226,7 +309,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         gone(&[preview]) && started_by(preview).is_empty()
     });
     assert!(!gone(&[plugin]));
-    for path in [&large, &small, &locked, &picture] {
+    for path in [&large, &small, &locked, &picture, &list, &pages] {
         alone(path).unwrap();
     }
 
@@ -254,6 +337,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     assert!(left.contains("not mine"), "what was damaged is kept");
     assert!(left.contains(r#""enabled": false"#));
     assert!(left.contains("png") && !left.contains("private"), "{left}");
+    assert!(!left.contains("needle"), "{left}");
 
     // It is told to end with two windows open.
     run.tell(|h| h.open(Some(Record::Empty)));
