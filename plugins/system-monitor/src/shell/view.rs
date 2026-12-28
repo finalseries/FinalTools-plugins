@@ -244,6 +244,8 @@ impl Shell {
         match page {
             #[cfg(feature = "trial")]
             Page::Trial => self.trial_page(cx).into_any_element(),
+            #[cfg(feature = "trial")]
+            Page::All => self.all_page(cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),

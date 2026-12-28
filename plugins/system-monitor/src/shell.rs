@@ -6,6 +6,9 @@ mod controls;
 mod pages;
 #[cfg(feature = "trial")]
 mod trial;
+// Until the pages of 04 and 06 are there only the one for tests has values to show.
+#[cfg(feature = "trial")]
+mod values;
 mod view;
 
 use std::cell::RefCell;
@@ -23,7 +26,7 @@ use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{Settings, Tell, APPEARANCE, ITEMS};
-use crate::source::Shown;
+use crate::source::{Lack, Shown};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
@@ -73,6 +76,9 @@ pub struct Start {
 pub enum Page {
     #[cfg(feature = "trial")]
     Trial,
+    /// Every value there is, as it was read.
+    #[cfg(feature = "trial")]
+    All,
     Settings,
     Privacy,
     About,
@@ -82,6 +88,8 @@ pub enum Page {
 pub const PAGES: &[Page] = &[
     #[cfg(feature = "trial")]
     Page::Trial,
+    #[cfg(feature = "trial")]
+    Page::All,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -92,6 +100,8 @@ impl Page {
         match self {
             #[cfg(feature = "trial")]
             Page::Trial => words::trial::TRIAL,
+            #[cfg(feature = "trial")]
+            Page::All => words::trial::ALL_VALUES,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -103,6 +113,8 @@ impl Page {
         match self {
             #[cfg(feature = "trial")]
             Page::Trial => "page-trial",
+            #[cfg(feature = "trial")]
+            Page::All => "page-all",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -378,7 +390,7 @@ impl Shell {
                 .detach();
             }
             Letter::Log(summary) => {
-                self.log = summary.map_or(Shown::Unavailable, Shown::Value);
+                self.log = summary.ok_or(Lack::Unknown).into();
             }
             Letter::LogCleared(result) => {
                 self.done = Some(match result {

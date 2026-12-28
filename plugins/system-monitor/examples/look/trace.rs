@@ -1,6 +1,8 @@
-//! Which control codes this process sends to devices, its own calls and those of Windows' libraries in it.
+//! Which control codes this process sends to devices, and which rights to other processes it asks for: its own calls and
+//! those of Windows' libraries in it.
 //!
-//! Every module's import of `NtDeviceIoControlFile` is pointed at [`hooked`], which counts and passes on. What another
+//! Every module's import of `NtDeviceIoControlFile` is pointed at [`hooked`], and that of `NtOpenProcess` at [`opened`],
+//! which count and pass on. What another
 //! process sends for this one is not seen here: that takes DTrace, as an administrator (03, automatic check 3).
 
 use std::collections::BTreeMap;
@@ -33,7 +35,12 @@ extern "system" {
     fn VirtualProtect(at: *const c_void, size: usize, new: u32, old: *mut u32) -> i32;
 }
 
+type Open = unsafe extern "system" fn(*mut isize, u32, *const c_void, *const c_void) -> i32;
+
 static REAL: AtomicUsize = AtomicUsize::new(0);
+static REAL_OPEN: AtomicUsize = AtomicUsize::new(0);
+/// By the rights asked for: how often, and how often they were refused.
+static RIGHTS: Mutex<BTreeMap<u32, (u32, u32)>> = Mutex::new(BTreeMap::new());
 /// By code and, for a property query, the property's number.
 static SEEN: Mutex<BTreeMap<(u32, u32), u32>> = Mutex::new(BTreeMap::new());
 
@@ -70,9 +77,34 @@ unsafe extern "system" fn hooked(
     }
 }
 
-/// Points the imports of every module there is now at [`hooked`].
+unsafe extern "system" fn opened(
+    out: *mut isize,
+    rights: u32,
+    object: *const c_void,
+    who: *const c_void,
+) -> i32 {
+    // SAFETY: as in `hooked`.
+    let status = unsafe {
+        let real: Open = std::mem::transmute(REAL_OPEN.load(Ordering::Acquire));
+        real(out, rights, object, who)
+    };
+    if let Ok(mut all) = RIGHTS.lock() {
+        let of = all.entry(rights).or_default();
+        of.0 += 1;
+        of.1 += u32::from(status != 0);
+    }
+    status
+}
+
+/// The rights to processes that were asked for since the last call: how often, and how often in vain.
+pub fn rights() -> BTreeMap<u32, (u32, u32)> {
+    std::mem::take(&mut *RIGHTS.lock().unwrap())
+}
+
+/// Points the imports of every module there is now at [`hooked`] and [`opened`].
 fn patch() {
     let real = REAL.load(Ordering::Acquire);
+    let real_open = REAL_OPEN.load(Ordering::Acquire);
     let mut modules = vec![HMODULE::default(); 1024];
     let mut need = 0;
     let bytes = size_of_val(&modules[..]) as u32;
@@ -98,10 +130,15 @@ fn patch() {
             while word(import + 12) != 0 {
                 let mut slot = base.add(word(import + 16)).cast::<usize>().cast_mut();
                 while *slot != 0 {
-                    if *slot == real {
+                    let to = match *slot {
+                        of if of == real => hooked as *const () as usize,
+                        of if of == real_open => opened as *const () as usize,
+                        _ => 0,
+                    };
+                    if to != 0 {
                         let mut old = 0;
                         if VirtualProtect(slot.cast(), 8, 4, &mut old) != 0 {
-                            *slot = hooked as *const () as usize;
+                            *slot = to;
                             VirtualProtect(slot.cast(), 8, old, &mut old);
                         }
                     }
@@ -117,12 +154,14 @@ fn patch() {
 pub fn start() {
     // SAFETY: ntdll is in every process.
     let real = unsafe {
-        GetModuleHandleW(w!("ntdll.dll"))
-            .ok()
-            .and_then(|m| GetProcAddress(m, s!("NtDeviceIoControlFile")))
+        GetModuleHandleW(w!("ntdll.dll")).ok().and_then(|m| {
+            let asks = GetProcAddress(m, s!("NtDeviceIoControlFile"))?;
+            Some((asks, GetProcAddress(m, s!("NtOpenProcess"))?))
+        })
     };
-    let Some(real) = real else { return };
+    let Some((real, open)) = real else { return };
     REAL.store(real as usize, Ordering::Release);
+    REAL_OPEN.store(open as usize, Ordering::Release);
     patch();
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_millis(100));

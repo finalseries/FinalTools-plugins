@@ -520,7 +520,7 @@ fn the_keyboard_gets_to_all_that_is_told(cx: &mut TestAppContext) {
 fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start(cx);
-    until(&shell, cx, |s| s.log == Shown::Unavailable);
+    until(&shell, cx, |s| s.log == Shown::Unavailable(Lack::Unknown));
     press(&shell, cx, "log-clear");
     wait();
     key(cx, "tab");

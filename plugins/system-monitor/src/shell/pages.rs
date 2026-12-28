@@ -124,7 +124,7 @@ impl Shell {
         let is = match &self.log {
             Shown::Value(log) => words::LOG_IS.with(&[&log.files.to_string(), &length(log.bytes)]),
             Shown::Reading => words::LOADING.text(),
-            Shown::Unavailable => words::UNAVAILABLE.text(),
+            Shown::Unavailable(_) => words::UNAVAILABLE.text(),
         };
         let clear = self.button(
             "log-clear",
@@ -270,7 +270,7 @@ impl Shell {
             .children(lines.collect::<Vec<_>>())
     }
 
-    fn faint(&self, name: &'static str, words: SharedString) -> impl IntoElement {
+    pub(super) fn faint(&self, name: &'static str, words: SharedString) -> impl IntoElement {
         div()
             .text_color(color(self.colors().faint))
             .child(words_of(name, words))

@@ -17,14 +17,45 @@
 //!   flood          20 MB go to the log, once
 //!   breaks         every kind of mistake is made once, with the words of that file in the panic
 //!
+//! For the sources of `metrics` (processors, memory, battery, network, processes, titles, devices, disks, volumes, cards,
+//! details, files), each by its name:
+//!
+//!   NAME-hangs     it does not answer
+//!   NAME-late      it answers a second later
+//!   NAME-refused   Windows refuses it
+//!   NAME-fails     it fails at once
+//!   NAME-odd       its numbers make no sense, or all of it when it has none that count
+//!   NAME-zero      its numbers count from 0 again
+//!   NAME-stops     its numbers stay what they were; of a disk only what it read and wrote
+//!
+//!   battery-unknown    Windows does not know of the battery
+//!
+//!   paused         nothing is asked at all
+//!   chosen         the process of that number is the one the page of values looks at
+//!   power-asleep, power-unknown    what is said of the disks' power
+//!   card-asleep, card-unknown      the same of the cards whose names in Windows' device manager have that file's text in them
+//!   asks-fail      what is asked of a disk only once fails
+//!   created-hidden, sequence-hidden   the process of that number does not say when it began, or which it is
+//!   checks-hang, checks-undated    whether it is the same process: no answer, or its beginning cannot be read
+//!   reads          each reading and each question to a disk is noted in reads.txt
+//!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
+use std::collections::HashMap;
 use std::io::{Error, Write as _};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock, PoisonError};
+use std::thread::ThreadId;
+use std::time::Duration;
 
 use crate::disk::{Folder, Step};
+use crate::metrics::identity::Identity;
+use crate::metrics::sys::device::Power;
+use crate::metrics::sys::list::Raw;
+use crate::metrics::sys::refused;
+use crate::metrics::Counters;
 use crate::settings::store::FILE;
+use crate::source::Lack;
 use crate::system::{Contrast, Look};
 
 fn place() -> Option<&'static PathBuf> {
@@ -45,7 +76,9 @@ pub fn say(name: &str, line: &str) {
             .append(true)
             .create(true)
             .open(place.join(name));
-        let _ = file.and_then(|mut f| writeln!(f, "{line}"));
+        // At once, so that those of several threads do not mix.
+        let line = format!("{line}\n");
+        let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
     }
 }
 
@@ -105,4 +138,162 @@ pub fn look() -> Option<Look> {
         .iter()
         .any(|n| wants(n))
         .then_some(look)
+}
+
+/// What is in the file, if it is there.
+fn text(name: &str) -> Option<String> {
+    let text = std::fs::read_to_string(place()?.join(name)).ok()?;
+    Some(text.trim().to_owned())
+}
+
+fn waits_while(name: &str) {
+    while wants(name) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// One reading of the source `name`, as the test wants it.
+pub(crate) fn meddle<T: Counters>(
+    name: &'static str,
+    read: impl FnOnce() -> Result<T, Lack>,
+) -> Result<T, Lack> {
+    let id = std::thread::current().id();
+    let is_noted = wants("reads");
+    if is_noted {
+        say("reads.txt", &format!("{} {name} begins {id:?}", now()));
+    }
+    let read = meddled(name, read);
+    if is_noted {
+        let how = read
+            .as_ref()
+            .map_or_else(|l| format!("{l:?}"), |_| "read".to_owned());
+        say("reads.txt", &format!("{} {name} ends {id:?} {how}", now()));
+    }
+    read
+}
+
+/// The numbers of a source the last time.
+#[derive(Default)]
+struct Last {
+    was: Vec<u64>,
+    /// What each is counted from, once it was to begin again.
+    from: Vec<u64>,
+    is_zero: bool,
+    times: u64,
+}
+
+fn meddled<T: Counters>(
+    name: &'static str,
+    read: impl FnOnce() -> Result<T, Lack>,
+) -> Result<T, Lack> {
+    static LAST: Mutex<Option<HashMap<(&str, ThreadId), Last>>> = Mutex::new(None);
+    let is = |how: &str| wants(&format!("{name}-{how}"));
+    waits_while(&format!("{name}-hangs"));
+    if is("late") {
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    if is("refused") {
+        return Err(refused());
+    }
+    if is("fails") {
+        return Err(Lack::Unknown);
+    }
+    let mut read = read()?;
+    let (is_odd, is_zero, stops) = (is("odd"), is("zero"), is("stops"));
+    let mut counters = read.counters();
+    if is_odd && counters.is_empty() {
+        return Err(Lack::Unreasonable);
+    }
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    let last = last.get_or_insert_default();
+    let last = last.entry((name, std::thread::current().id())).or_default();
+    if last.was.len() != counters.len() {
+        *last = Last {
+            times: last.times,
+            ..Default::default()
+        };
+    }
+    last.times += 1;
+    if is_zero && !std::mem::replace(&mut last.is_zero, is_zero) {
+        last.from = counters.iter().map(|c| **c).collect();
+    }
+    for (n, counter) in counters.iter_mut().enumerate() {
+        let old = last.was.get(n).copied();
+        **counter = match old {
+            Some(old) if stops && !(name == "disks" && n == 2) => old,
+            // Never the same twice, and always less than it was.
+            _ if is_odd => u64::MAX - last.times,
+            // They are of other processes the next time.
+            _ if is_zero && name == "processes" => 0,
+            _ => counter.saturating_sub(last.from.get(n).copied().unwrap_or(0)),
+        };
+    }
+    last.was = counters.iter().map(|c| **c).collect();
+    drop(counters);
+    Ok(read)
+}
+
+/// Before a disk is asked. The free space of a volume has the code 0 here.
+pub(crate) fn asks(path: &str, code: u32, property: Option<u32>) -> Result<(), Lack> {
+    if wants("reads") {
+        let property = property.map_or(String::new(), |p| format!(" {p}"));
+        say(
+            "asks.txt",
+            &format!("{} {code:08x}{property} {path}", now()),
+        );
+    }
+    let is_asked_often = matches!(code, 0 | 0x0007_0020);
+    match !is_asked_often && wants("asks-fail") {
+        true => Err(Lack::Unknown),
+        false => Ok(()),
+    }
+}
+
+pub(crate) fn power(path: &str) -> Option<Power> {
+    if wants("reads") {
+        say("asks.txt", &format!("{} power {path}", now()));
+    }
+    match (wants("power-asleep"), wants("power-unknown")) {
+        (true, _) => Some(Power::Asleep),
+        (_, true) => Some(Power::Unknown),
+        _ => None,
+    }
+}
+
+pub(crate) fn card_power(node: &str) -> Option<Power> {
+    let is = |name: &str| text(name).is_some_and(|part| node.contains(&part));
+    match (is("card-asleep"), is("card-unknown")) {
+        (true, _) => Some(Power::Asleep),
+        (_, true) => Some(Power::Unknown),
+        _ => None,
+    }
+}
+
+pub fn number(name: &str) -> Option<u32> {
+    text(name)?.parse().ok()
+}
+
+pub(crate) fn hide_created(all: &mut [Raw]) {
+    if let Some(of) = number("created-hidden") {
+        let of = all.iter_mut().filter(|p| p.pid == of);
+        of.for_each(|p| p.created = 0);
+    }
+}
+
+pub(crate) fn hide_sequence(all: &mut HashMap<u32, u64>) {
+    if let Some(of) = number("sequence-hidden") {
+        all.remove(&of);
+    }
+}
+
+/// Before it is looked whether it is the same.
+pub(crate) fn checks(of: Identity) -> Identity {
+    waits_while("checks-hang");
+    match wants("checks-undated") {
+        true => Identity {
+            created: None,
+            ..of
+        },
+        false => of,
+    }
 }

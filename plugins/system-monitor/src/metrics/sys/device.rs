@@ -1,0 +1,365 @@
+//! Every question this program puts to a disk or a volume (SM-REQ-329, 330). A device is asked whether it is at work
+//! before each of the others, by the same call that then asks, so that none can be put to one that sleeps. What is not in
+//! [`Query`] cannot be asked, and `DeviceIoControl` is nowhere else in this program: a test looks for that.
+
+use std::mem::{offset_of, size_of};
+
+use windows::core::{BOOL, HSTRING};
+use windows::Win32::Foundation::*;
+use windows::Win32::Storage::FileSystem::*;
+use windows::Win32::System::Ioctl::*;
+use windows::Win32::System::Power::GetDevicePowerState;
+use windows::Win32::System::IO::DeviceIoControl;
+
+use super::super::rate::Taken;
+use super::{lack, taken, Owned};
+use crate::source::Lack;
+
+/// What may be asked, apart from the state of its power and the free space: the list of the specification, without those
+/// that are not needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Query {
+    /// Which of the disks it is.
+    Number,
+    Name,
+    /// Whether it has to seek, which a hard disk does.
+    Seeks,
+    Size,
+    /// On which disks a volume is.
+    Extents,
+    Performance,
+}
+
+impl Query {
+    pub const ALL: [Query; 6] = [
+        Query::Number,
+        Query::Name,
+        Query::Seeks,
+        Query::Size,
+        Query::Extents,
+        Query::Performance,
+    ];
+
+    /// The code, and the number of the property where there is one.
+    pub const fn code(self) -> (u32, Option<u32>) {
+        match self {
+            Query::Number => (0x002d_1080, None),
+            Query::Name => (0x002d_1400, Some(0)),
+            Query::Seeks => (0x002d_1400, Some(7)),
+            Query::Size => (0x0007_00a0, None),
+            Query::Extents => (0x0056_0000, None),
+            Query::Performance => (0x0007_0020, None),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    On,
+    Asleep,
+    Unknown,
+}
+
+impl Power {
+    pub fn is_on(self) -> Result<(), Lack> {
+        match self {
+            Power::On => Ok(()),
+            Power::Asleep => Err(Lack::Asleep),
+            Power::Unknown => Err(Lack::SleepUnknown),
+        }
+    }
+}
+
+/// A disk or a volume, opened with no right to what is on it. It is not kept open: Windows would not let it be removed.
+pub struct Device {
+    own: Owned,
+    #[cfg(feature = "trial")]
+    path: String,
+}
+
+impl Device {
+    /// `path` is one of the device itself, with no folder in it, so that no file system is asked.
+    pub fn open(path: &str) -> Result<Device, Lack> {
+        // SAFETY: the path outlives the call; the handle is closed by `Owned`.
+        let opened = unsafe {
+            CreateFileW(
+                &HSTRING::from(path),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        };
+        opened.map_err(|e| lack(e.code())).map(|own| Device {
+            own: Owned(own),
+            #[cfg(feature = "trial")]
+            path: path.to_owned(),
+        })
+    }
+
+    pub fn power(&self) -> Power {
+        #[cfg(feature = "trial")]
+        if let Some(power) = crate::trial::power(&self.path) {
+            return power;
+        }
+        let mut on = BOOL(0);
+        // SAFETY: a place that outlives the call.
+        let known = unsafe { GetDevicePowerState(self.own.0, &mut on) };
+        match (known.as_bool(), on.as_bool()) {
+            (true, true) => Power::On,
+            (true, false) => Power::Asleep,
+            (false, _) => Power::Unknown,
+        }
+    }
+
+    /// `on` are the disks it is on, when it is a volume. The answer is in words, so that it is aligned, and with its
+    /// length in bytes.
+    fn ask(&self, query: Query, on: &[Device]) -> Result<([u64; 128], usize), Lack> {
+        if on.is_empty() {
+            self.power().is_on()?;
+        }
+        on.iter().try_for_each(|disk| disk.power().is_on())?;
+        let (code, property) = query.code();
+        #[cfg(feature = "trial")]
+        crate::trial::asks(&self.path, code, property)?;
+        // `STORAGE_PROPERTY_QUERY`: the property, that it is to be told and not only whether there is one, and nothing.
+        let input = property.map(|p| [p, 0, 0]);
+        let input = input
+            .as_ref()
+            .map(|i| (i.as_ptr().cast(), size_of_val(i) as u32));
+        let mut out = [0_u64; 128];
+        let mut long = 0;
+        // SAFETY: the buffers are as long as said and outlive the call, which waits for the answer.
+        let asked = unsafe {
+            DeviceIoControl(
+                self.own.0,
+                code,
+                input.map(|i| i.0),
+                input.map_or(0, |i| i.1),
+                Some(out.as_mut_ptr().cast()),
+                size_of_val(&out) as u32,
+                Some(&mut long),
+                None,
+            )
+        };
+        match asked {
+            Ok(()) => Ok((out, long as usize)),
+            // Nothing is in it, as in a reader of memory cards.
+            Err(e) if e.code() == ERROR_NOT_READY.to_hresult() => Err(Lack::NotProvided),
+            Err(e) => Err(lack(e.code())),
+        }
+    }
+
+    pub fn number(&self) -> Result<u32, Lack> {
+        let (out, long) = self.ask(Query::Number, &[])?;
+        let of: STORAGE_DEVICE_NUMBER = whole(&out, long)?;
+        Ok(of.DeviceNumber)
+    }
+
+    /// The maker's name and its own, as the device writes them.
+    pub fn name(&self) -> Result<Vec<u16>, Lack> {
+        let (out, long) = self.ask(Query::Name, &[])?;
+        let bytes = bytes(&out, long);
+        let part = |field: usize| {
+            let at = u32::from_le_bytes(bytes.get(field..field + 4)?.try_into().ok()?);
+            let text = bytes.get(at as usize..).filter(|_| at != 0)?;
+            let end = text.iter().position(|b| *b == 0)?;
+            Some(text[..end].trim_ascii())
+        };
+        let maker = part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset));
+        let name = part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset));
+        let parts = maker.into_iter().chain(name).filter(|p| !p.is_empty());
+        // ASCII by the standards; anything else is kept as the character of that number.
+        let units = parts.map(|p| p.iter().map(|b| u16::from(*b)).collect::<Vec<_>>());
+        Ok(units.collect::<Vec<_>>().join(&u16::from(b' ')))
+    }
+
+    pub fn seeks(&self) -> Result<bool, Lack> {
+        let (out, long) = self.ask(Query::Seeks, &[])?;
+        let of: DEVICE_SEEK_PENALTY_DESCRIPTOR = whole(&out, long)?;
+        Ok(of.IncursSeekPenalty != 0)
+    }
+
+    /// In bytes.
+    pub fn size(&self) -> Result<u64, Lack> {
+        let (out, long) = self.ask(Query::Size, &[])?;
+        let at = offset_of!(DISK_GEOMETRY_EX, DiskSize) / 8;
+        match out[at] {
+            size if long >= (at + 1) * 8 && size > 0 && size < 1 << 63 => Ok(size),
+            _ => Err(Lack::Unreasonable),
+        }
+    }
+
+    pub fn performance(&self) -> Result<(Performance, Taken), Lack> {
+        let (asked, taken) = taken(|| self.ask(Query::Performance, &[]));
+        let (out, long) = asked?;
+        let of: DISK_PERFORMANCE = whole(&out, long)?;
+        let performance = Performance {
+            read: of.BytesRead as u64,
+            written: of.BytesWritten as u64,
+            idle: of.IdleTime as u64,
+        };
+        Ok((performance, taken))
+    }
+
+    /// The numbers of the disks a volume is on. `on` are those it may be on.
+    pub fn extents(&self, on: &[Device]) -> Result<Vec<u32>, Lack> {
+        let (out, long) = self.ask(Query::Extents, on)?;
+        let bytes = bytes(&out, long);
+        let count = bytes.get(..4).ok_or(Lack::Unreasonable)?;
+        let count = u32::from_le_bytes(count.try_into().unwrap_or_default());
+        let first = offset_of!(VOLUME_DISK_EXTENTS, Extents);
+        let of = |n: u32| {
+            let at = first + n as usize * size_of::<DISK_EXTENT>();
+            let number = bytes
+                .get(at..at + size_of::<DISK_EXTENT>())?
+                .first_chunk()?;
+            Some(u32::from_le_bytes(*number))
+        };
+        // More than fit are an error of the call already.
+        let mut all = (0..count.min(64))
+            .map(of)
+            .collect::<Option<Vec<_>>>()
+            .filter(|all| !all.is_empty())
+            .ok_or(Lack::Unreasonable)?;
+        all.sort_unstable();
+        all.dedup();
+        Ok(all)
+    }
+}
+
+/// What a disk has done since it was first asked, by anybody. Times are in 100 ns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Performance {
+    pub read: u64,
+    pub written: u64,
+    pub idle: u64,
+}
+
+/// How large the volume is, and how much of it is free, in bytes. `volume` is the name of its device, and `on` the disks
+/// it is on.
+pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
+    if on.is_empty() {
+        return Err(Lack::SleepUnknown);
+    }
+    on.iter().try_for_each(|disk| disk.power().is_on())?;
+    #[cfg(feature = "trial")]
+    crate::trial::asks(volume, 0, None)?;
+    let (mut size, mut free) = (0, 0);
+    // Not by its letter, which may be a network drive's by now.
+    let root = HSTRING::from(format!(r"\\?\GLOBALROOT{volume}\"));
+    // SAFETY: all outlive the call.
+    unsafe { GetDiskFreeSpaceExW(&root, None, Some(&mut size), Some(&mut free)) }
+        .map_err(|e| lack(e.code()))?;
+    if free > size {
+        return Err(Lack::Unreasonable);
+    }
+    Ok((size, free))
+}
+
+/// The path to open a volume's device by.
+pub fn volume_path(volume: &str) -> String {
+    format!(r"\\?\GLOBALROOT{volume}")
+}
+
+fn bytes(out: &[u64; 128], long: usize) -> &[u8] {
+    let long = long.min(size_of_val(out));
+    // SAFETY: a part of the buffer, which has no gaps and may be looked at as bytes.
+    unsafe { std::slice::from_raw_parts(out.as_ptr().cast(), long) }
+}
+
+/// The structure Windows wrote, if it is there whole.
+fn whole<T: Copy>(out: &[u64; 128], long: usize) -> Result<T, Lack> {
+    if long < size_of::<T>() || size_of::<T>() > size_of_val(out) || align_of::<T>() > 8 {
+        return Err(Lack::Unreasonable);
+    }
+    // SAFETY: just checked to be long enough and aligned; the types this is called with hold only numbers.
+    Ok(unsafe { out.as_ptr().cast::<T>().read() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The table "對磁碟允許的查詢" of the specification: codes, and of properties 0 and 7 alone.
+    #[test]
+    fn nothing_is_asked_that_is_not_allowed() {
+        for query in Query::ALL {
+            let (code, property) = query.code();
+            let allowed = [
+                0x002d_1080,
+                0x002d_1400,
+                0x0007_0000,
+                0x0007_00a0,
+                0x0056_0000,
+                0x0007_0020,
+            ];
+            assert!(allowed.contains(&code), "{query:?}");
+            assert_eq!(property.is_some(), code == 0x002d_1400);
+            assert!(property.is_none_or(|p| [0, 7].contains(&p)));
+        }
+        // They are what Windows' own names stand for.
+        let code = |q: Query| q.code().0;
+        assert_eq!(code(Query::Number), IOCTL_STORAGE_GET_DEVICE_NUMBER);
+        assert_eq!(code(Query::Name), IOCTL_STORAGE_QUERY_PROPERTY);
+        assert_eq!(code(Query::Size), IOCTL_DISK_GET_DRIVE_GEOMETRY_EX);
+        assert_eq!(code(Query::Extents), IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS);
+        assert_eq!(code(Query::Performance), IOCTL_DISK_PERFORMANCE);
+        assert_eq!(Query::Name.code().1, Some(StorageDeviceProperty.0 as u32));
+        let seeks = StorageDeviceSeekPenaltyProperty.0 as u32;
+        assert_eq!(Query::Seeks.code().1, Some(seeks));
+    }
+
+    /// The ways to ask a device there are in Windows' libraries, and ways to have something else ask one.
+    #[test]
+    fn devices_are_asked_nowhere_else() {
+        const NEVER: [&str; 12] = [
+            "NtDeviceIoControlFile",
+            "SHGetFileInfo",
+            "SHGetStockIconInfo",
+            "GetVolumeInformation",
+            "GetDriveType",
+            "GetVolumePathName",
+            "PdhOpen",
+            "PdhAdd",
+            "CoCreateInstance",
+            "IWbem",
+            "ReadDirectoryChanges",
+            "nvml",
+        ];
+        const HERE: [&str; 3] = ["DeviceIoControl", "GetDiskFreeSpace", "GetDevicePowerState"];
+        fn look(folder: &std::path::Path, found: &mut Vec<String>) {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    look(&path, found);
+                    continue;
+                }
+                let is_here = path.ends_with("metrics/sys/device.rs");
+                let text = std::fs::read(&path).unwrap();
+                let text = String::from_utf8_lossy(&text);
+                let text = text.split("#[cfg(test)]\nmod tests").next().unwrap();
+                let not = NEVER.iter().chain(HERE.iter().filter(|_| !is_here));
+                for name in not.filter(|n| text.contains(**n)) {
+                    found.push(format!("{}: {name}", path.display()));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        look(&source, &mut found);
+        assert!(found.is_empty(), "{found:#?}");
+    }
+
+    #[test]
+    fn what_is_cut_short_is_unreasonable() {
+        let out = [1; 128];
+        assert_eq!(
+            whole::<STORAGE_DEVICE_NUMBER>(&out, 8).err(),
+            Some(Lack::Unreasonable)
+        );
+        assert!(whole::<STORAGE_DEVICE_NUMBER>(&out, 12).is_ok());
+    }
+}

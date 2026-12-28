@@ -5,12 +5,14 @@
 #![cfg(windows)]
 
 mod person;
+mod sample;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use person::{pause, until, windows, Place, LONG};
 use serde_json::{json, Value};
+use system_monitor::metrics::outside::Outside;
 use system_monitor::words;
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -520,6 +522,62 @@ fn a_silent_source_holds_nothing_up() {
     let took = person.closes();
     println!("closed in {took:?}");
     assert!(took < seconds(5));
+}
+
+/// SM-REQ-322 to 324 and 335 to 338 as a screen reader has them, on the page with every value.
+#[test]
+fn values_and_why_there_is_none_are_said_apart() {
+    use words::trial::*;
+    let place = Place::new("values");
+    // Its command line is one that turns the letters round, and says what this program says.
+    let program = format!(
+        "{}\\System32\\where.exe",
+        std::env::var("SystemRoot").unwrap()
+    );
+    let line = format!("{program} <b>\u{202e}exe</b> {}", t(words::BLANK));
+    let made = sample::Made::of(&line);
+    place.wish_with("chosen", &made.id().to_string());
+    let person = place.open(exe());
+    person.presses(&t(ALL_VALUES));
+    let why = |word: words::Word| words::UNAVAILABLE_WHY.with(&[&t(word)]).to_string();
+    // Its path, what its file says of itself, that it has no window, and what the numbers are.
+    person.waits_for(&program, seconds(20));
+    person.waits_for("Microsoft Corporation", seconds(20));
+    let line = Outside::of(&line, 32_767);
+    assert!(person.finds(&line.spoken()));
+    assert!(line.spoken().len() > line.shown().len());
+    person.waits_for(&t(words::BLANK), seconds(20));
+    for what in [
+        words::PROCESSOR_WHAT,
+        words::PRIVATE_WHAT,
+        words::MOVED_WHAT,
+        words::CLAIMS_WHAT,
+        words::COMMAND_WHAT,
+    ] {
+        assert!(person.finds(&t(what)), "{}", t(what));
+    }
+    assert!(person.reacts_within(500));
+    for (wish, word) in [
+        ("processors-refused", words::LACK_ADMINISTRATOR),
+        ("processors-fails", words::LACK_UNKNOWN),
+        ("processors-odd", words::LACK_UNREASONABLE),
+        ("processors-hangs", words::NO_ANSWER),
+        ("power-asleep", words::LACK_ASLEEP),
+        ("power-unknown", words::LACK_SLEEP_UNKNOWN),
+    ] {
+        let was = person.finds(&why(word));
+        place.wish(wish);
+        // A card may sleep, or not be known, by itself.
+        person.waits_for(&why(word), seconds(8));
+        place.unwish(wish);
+        if !was && wish.starts_with("processors") {
+            person.waits_without(&why(word), seconds(8));
+        }
+    }
+    place.wish("battery-unknown");
+    person.waits_without(&t(words::NO_BATTERY), seconds(5));
+    made.end();
+    person.quits();
 }
 
 #[test]
