@@ -105,6 +105,7 @@ impl Board {
         self.leave_page();
         self.show_film(None);
         self.watch(false);
+        self.shine.again();
         if let Some(panel) = &mut self.panel {
             panel.open = false;
         }
@@ -327,7 +328,7 @@ impl Board {
         if panel.is_some_and(|p| p.turn.moves(now)) {
             window.request_animation_frame();
         }
-        self.shine.places.clear();
+        self.shine.frame();
         if self.shine.moves(now) {
             window.request_animation_frame();
         }
@@ -351,7 +352,7 @@ impl Board {
         } else if searches && shown {
             self.results(live, cx).into_any_element()
         } else {
-            self.shines(now, cx);
+            self.shines(now, window, cx);
             let left = self.stage(shape, cx).into_any_element();
             let before = (!shown).then_some(view);
             // As wide as it will be all the while, so that no line of the words breaks anew.
@@ -637,12 +638,13 @@ impl Board {
     }
 
     /// What the person pays for comes once the cover is there, and all that it flies between.
-    fn shines(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+    fn shines(&mut self, now: std::time::Instant, window: &mut Window, cx: &mut Context<Self>) {
         let ready = |p: &Panel| p.open && p.turn.there(now);
         let ready = self.panel.as_ref().is_some_and(ready);
         let plan = self.paid(self.source).is_some();
-        if ready || !plan {
-            self.shine.stands(plan, ready, cx);
+        if self.shine.stands(plan, ready, cx) {
+            // Nothing else may move now.
+            window.request_animation_frame();
         }
         if ready && plan && self.shine.waits.is_none() {
             self.shine.waits = Some(cx.spawn(async move |board, cx| loop {

@@ -45,15 +45,6 @@ pub(super) struct Places {
     pub plan: Place,
 }
 
-impl Places {
-    /// They are put anew in every frame, those that are there.
-    pub fn clear(&self) {
-        for place in [&self.cover, &self.face, &self.plan] {
-            place.set(None);
-        }
-    }
-}
-
 /// Hears where it is put.
 pub(super) fn mark(place: &Place) -> Canvas<()> {
     let place = place.clone();
@@ -86,21 +77,33 @@ fn since(begun: Option<Instant>, now: Instant) -> Option<f32> {
 }
 
 impl Shine {
+    /// Another frame begins. The places are put anew in every one, those that are there.
+    pub fn frame(&mut self) {
+        // Names that are not there any more do not say that the pointer left them.
+        if self.places.plan.take().is_none() {
+            self.near = None;
+        }
+        self.places.cover.set(None);
+        self.places.face.set(None);
+    }
+
     /// It is to come anew.
     pub fn again(&mut self) {
-        (self.came, self.opens) = (false, None);
+        (self.came, self.opens, self.near) = (false, None, None);
         (self.glints, self.bursts, self.waits) = (None, None, None);
     }
 
-    /// The names are under the cover, where it is to be seen.
-    pub fn stands(&mut self, plan: bool, ready: bool, cx: &App) {
+    /// The names are under the cover, where it is to be seen. Whether it begins to come now.
+    pub fn stands(&mut self, plan: bool, ready: bool, cx: &App) -> bool {
         if !plan {
             self.again();
         } else if !self.came && ready {
             let now = cx.background_executor().now();
             (self.came, self.last) = (true, Some(now));
             self.opens = (!cx.reduce_motion()).then_some(now);
+            return self.opens.is_some();
         }
+        false
     }
 
     /// Whether anything of it still moves. What does not any more is put away.
@@ -137,7 +140,9 @@ impl Shine {
         if cx.reduce_motion() {
             return;
         }
-        self.near = Some((on, now));
+        if on || self.near.is_some() {
+            self.near = Some((on, now));
+        }
         // What is on its way is not cut short.
         if on && self.came && self.opens.is_none() && self.bursts.is_none() {
             (self.bursts, self.glints, self.last) = (Some(now), None, Some(now));
@@ -779,7 +784,21 @@ mod tests {
         assert!(!now(&mut shine, cx, Duration::from_secs(2)));
         cx.update(|cx| shine.pointed(true, cx));
         assert!(shine.bursts.is_some());
+        let far = |shine: &Shine, cx: &mut gpui::TestAppContext| {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            shine.nearness(cx.executor().now())
+        };
+        assert_eq!(far(&shine, cx), 1.);
         shine.again();
+        assert_eq!(far(&shine, cx), 0., "it is not known to be there any more");
+        cx.update(|cx| shine.pointed(false, cx));
+        assert_eq!(shine.nearness(cx.executor().now()), 0., "nothing goes out");
+        cx.update(|cx| shine.pointed(true, cx));
+        shine.places.plan.set(Some(Bounds::default()));
+        shine.frame();
+        assert_eq!(far(&shine, cx), 1.);
+        shine.frame();
+        assert_eq!(far(&shine, cx), 0., "the names were not there");
         cx.update(|cx| {
             cx.set_reduce_motion(true);
             shine.stands(true, true, cx);

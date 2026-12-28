@@ -198,6 +198,46 @@ fn who_pays_for_it_sees_that_in_its_name(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_is_paid_for_comes_each_time_the_panel_opens(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("paused", true, &mut t, &board, cx);
+    let frames = |cx: &mut VisualTestContext| cx.update(|w, cx| w.simulate_next_frame(cx));
+    while frames(cx) > 0 {
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+    let who = Who {
+        name: "林夜".into(),
+        image: None,
+        plan: Some(Plan::Lite),
+    };
+    let standing = Standing {
+        who: Some(who),
+        ..signed()
+    };
+    stands(standing, &t, &board, cx);
+    let moves = |cx: &mut VisualTestContext| {
+        let now = cx.executor().now();
+        board.update(cx, |b, _| b.shine.moves(now))
+    };
+    // Nothing else moves, and it goes on by itself.
+    assert!(moves(cx) && frames(cx) > 0);
+    cx.executor().advance_clock(Duration::from_secs(3));
+    changed(&board, cx);
+    assert!(!moves(cx));
+    // Under the pointer it bursts. Closed, nothing of it goes on, and nothing waits.
+    let names = at("source-youtube", cx).center();
+    cx.simulate_mouse_move(names, None, gpui::Modifiers::default());
+    assert!(moves(cx));
+    board.update(cx, |b, cx| b.closed(cx));
+    cx.run_until_parked();
+    assert!(!moves(cx) && board.update(cx, |b, _| b.shine.waits.is_none()));
+    board.update(cx, |b, cx| b.again_open(Host::default().remote(), cx));
+    cx.run_until_parked();
+    assert!(moves(cx) && board.update(cx, |b, _| b.shine.waits.is_some()));
+}
+
+#[gpui::test]
 fn it_goes_from_one_width_to_the_other_bit_by_bit(cx: &mut TestAppContext) {
     let remote = Host::default().remote();
     let (mut t, board, cx) = open_as(Some(place(remote, Some(7))), LARGE, cx);
