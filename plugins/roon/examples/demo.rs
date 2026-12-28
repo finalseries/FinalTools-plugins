@@ -1,7 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
 //! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `plain`, `youtube` (a wide picture),
-//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
+//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `youtube-ad-waits` (which cannot be skipped yet), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 //!
@@ -22,7 +22,7 @@ use roon::link::News;
 use roon::lyrics::sheet::{Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
-use roon::tube::{Standing, Who, OUTPUT};
+use roon::tube::{Ad, Plan, Standing, Who, OUTPUT};
 use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
@@ -143,6 +143,7 @@ fn tube(wide: bool, signed: bool, tv: bool) -> [News; 3] {
         who: signed.then(|| Who {
             name: "林夜".into(),
             image: Some("4".into()),
+            plan: Some(Plan::Lite),
         }),
         tv: tv.then_some(1),
         tvs: if tv { tvs.into() } else { vec![] },
@@ -450,8 +451,8 @@ fn main() {
         kept.tube.muted = true;
     }
     let words = match state.as_str() {
-        "words" | "youtube" | "youtube-tv" | "youtube-ad" | "youtube-song" | "youtube-nobody"
-        | "foreign" | "foreign-alone" => Some(timed(&state)),
+        "words" | "youtube" | "youtube-tv" | "youtube-ad" | "youtube-ad-waits" | "youtube-song"
+        | "youtube-nobody" | "foreign" | "foreign-alone" => Some(timed(&state)),
         "plain" => {
             let lines = WORDS.iter().map(|l| l.to_string());
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))
@@ -468,10 +469,16 @@ fn main() {
     let mut tube = match state.as_str() {
         "youtube" => Some(tube(true, true, false)),
         "youtube-tv" => Some(tube(true, true, true)),
-        "youtube-ad" => {
+        "youtube-ad" | "youtube-ad-waits" => {
             let mut news = tube(false, true, false);
             if let News::Tube(now) = &mut news[1] {
-                (now.compat, now.ad, now.skips) = (true, true, true);
+                now.compat = true;
+                now.ad = Some(Ad {
+                    skips: state == "youtube-ad",
+                    waits: (state == "youtube-ad-waits").then_some(5),
+                    left: Some(20),
+                    nth: Some((1, 2)),
+                });
             }
             Some(news)
         }

@@ -14,6 +14,7 @@ mod now;
 mod over;
 mod panel;
 mod parts;
+mod shine;
 mod source;
 pub mod theme;
 mod tube;
@@ -198,6 +199,7 @@ pub struct Board {
     chosen: Option<usize>,
     toast: Option<Told>,
     toasts: u64,
+    shine: shine::Shine,
     /// Where the bars were drawn.
     song_bar: Rc<Cell<Bounds<Pixels>>>,
     follows: Option<Task<()>>,
@@ -292,6 +294,7 @@ impl Board {
             chosen: None,
             toast: None,
             toasts: 0,
+            shine: shine::Shine::default(),
             song_bar: Rc::default(),
             follows: None,
             turned: 0.,
@@ -447,6 +450,7 @@ impl Board {
             crate::win::front(window, look.front);
         }
         self.follow_source(cx);
+        self.shine_with_song(cx);
         self.code_done();
         if self.losses != losses {
             self.losses = losses;

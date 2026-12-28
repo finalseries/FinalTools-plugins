@@ -67,6 +67,55 @@ impl Account {
 pub struct Who {
     pub name: String,
     pub image: Option<String>,
+    /// None for who pays for none, and where that is not known.
+    pub plan: Option<Plan>,
+}
+
+/// What a person pays YouTube for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    Premium,
+    /// Without music, which has ads all the same.
+    Lite,
+    /// Music alone.
+    Music,
+}
+
+impl Plan {
+    /// As the site calls it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Plan::Premium => "Premium",
+            Plan::Lite => "Premium Lite",
+            Plan::Music => "Music Premium",
+        }
+    }
+
+    /// From what is written on the site's own sign, in English.
+    fn on_sign(answer: &Value) -> Option<Plan> {
+        let sign = first(answer, "topbarLogoRenderer");
+        let words = text(&sign["tooltipText"]).to_lowercase();
+        if words.contains("premium lite") {
+            Some(Plan::Lite)
+        } else if words.contains("premium")
+            || sign["iconImage"]["iconType"] == "YOUTUBE_PREMIUM_LOGO"
+        {
+            Some(Plan::Premium)
+        } else {
+            None
+        }
+    }
+
+    /// From the menu of music's page: who has it is offered it no more, and has a page of what they pay for. A channel may be
+    /// on that as well, so neither is enough alone.
+    fn in_menu(answer: &Value) -> Option<Plan> {
+        let has = |icon: &str, page: &str| {
+            let is = |of: &Value| of["iconType"] == icon || of["browseId"] == page;
+            any(answer, &is)
+        };
+        let music = !has("UNLIMITED", "SPunlimited") && has("MONETIZATION_ON", "SPmemberships");
+        music.then_some(Plan::Music)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -239,17 +288,22 @@ impl Client {
         Ok(content)
     }
 
-    fn ask(&self, what: &str, mut body: Value) -> Result<Value, Wrong> {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH);
-        let now = now.map_or(0, |n| n.as_secs());
-        body["context"] = json!({"client": {
-            "clientName": "WEB_REMIX", "clientVersion": version(now), "hl": "zh-CN",
-        }});
+    fn ask(&self, what: &str, body: Value) -> Result<Value, Wrong> {
+        let version = version(seconds());
+        let client = json!({"clientName": "WEB_REMIX", "clientVersion": version, "hl": "zh-CN"});
+        self.may_ask()?;
+        let (ask, signed) = self.asking(client, what, body);
+        self.answer(&ask, signed)
+    }
+
+    /// What to send, and whether somebody asks it.
+    fn asking(&self, client: Value, what: &str, mut body: Value) -> (Ask, bool) {
+        let now = seconds();
+        body["context"] = json!({"client": client});
         let mut headers = vec![
             ("Content-Type", "application/json".into()),
             ("Origin", SITE.into()),
         ];
-        self.may_ask()?;
         let account = lock(&self.about).account.clone();
         if let Some((account, proof)) = account.as_ref().and_then(|a| Some((a, a.proof(now)?))) {
             let cookies: Vec<String> = account
@@ -269,7 +323,7 @@ impl Client {
             headers,
             body: Some(body.to_string().into_bytes()),
         };
-        self.answer(&ask, account.is_some())
+        (ask, account.is_some())
     }
 
     fn may_ask(&self) -> Result<(), Wrong> {
@@ -440,7 +494,21 @@ impl Client {
             false => Ok(Who {
                 name,
                 image: image(&own["accountPhoto"]),
+                plan: Plan::in_menu(&answer),
             }),
+        }
+    }
+
+    /// What the person pays for, as YouTube's front page has it, which knows more than music's menu. Music's own address has
+    /// that page too, so that nobody else is sent who asks. Nothing hangs on it: when it is not told, all else is asked on.
+    pub fn plan(&self) -> Option<Plan> {
+        self.may_ask().ok()?;
+        let version = version(seconds()).replacen("1.", "2.", 1);
+        let client = json!({"clientName": "WEB", "clientVersion": version, "hl": "en"});
+        let (ask, _) = self.asking(client, "browse", json!({"browseId": "FEwhat_to_watch"}));
+        match (self.fetch)(&ask)? {
+            (200, answer) => Plan::on_sign(&serde_json::from_slice(&answer).ok()?),
+            _ => None,
         }
     }
 
@@ -485,6 +553,20 @@ fn knows(answer: &Value) -> bool {
     let all = about.as_array().into_iter().flatten();
     let mut all = all.flat_map(|s| s["params"].as_array().into_iter().flatten());
     !all.any(|p| p["key"] == "logged_in" && p["value"] == "0")
+}
+
+fn seconds() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.map_or(0, |n| n.as_secs())
+}
+
+/// Whether there is such a thing, wherever it is.
+fn any(of: &Value, is: &dyn Fn(&Value) -> bool) -> bool {
+    match of {
+        Value::Object(all) => is(of) || all.values().any(|v| any(v, is)),
+        Value::Array(all) => all.iter().any(|v| any(v, is)),
+        _ => false,
+    }
 }
 
 /// The first thing of this name, wherever it is.
@@ -1309,6 +1391,66 @@ pub mod tests {
             proof.unwrap(),
             "SAPISIDHASH 1700000000_2f3ec011e870f3fbd0238c090c2062c208cead32"
         );
+    }
+
+    #[test]
+    fn what_a_person_pays_for_is_read_from_the_sign_or_the_menu() {
+        let menu = |links: &[(&str, &str)]| {
+            let link = |(icon, page): &(&str, &str)| json!({"compactLinkRenderer": {"icon": {"iconType": icon}, "navigationEndpoint": {"browseEndpoint": {"browseId": page}}}});
+            let links: Vec<Value> = links.iter().map(link).collect();
+            let own = json!({"accountName": {"runs": [{"text": "林夜"}]}});
+            (
+                200,
+                json!({"header": {"activeAccountHeaderRenderer": own}, "items": links}),
+            )
+        };
+        let sign = |icon: &str, words: &str| {
+            let sign = json!({"iconImage": {"iconType": icon}, "tooltipText": {"runs": [{"text": words}]}});
+            (
+                200,
+                json!({"topbar": {"logo": {"topbarLogoRenderer": sign}}}),
+            )
+        };
+        let (offer, pays) = (
+            ("UNLIMITED", "SPunlimited"),
+            ("MONETIZATION_ON", "SPmemberships"),
+        );
+        let none = || sign("YOUTUBE_LOGO", "YouTube Home");
+        for (menu, sign, plan) in [
+            (menu(&[offer]), none(), None),
+            (
+                menu(&[pays]),
+                sign("YOUTUBE_PREMIUM_LOGO", "YouTube Premium Home"),
+                Some(Plan::Premium),
+            ),
+            (
+                menu(&[pays]),
+                sign("NEW_LOGO", "YouTube Premium Home"),
+                Some(Plan::Premium),
+            ),
+            (
+                menu(&[offer, pays]),
+                sign("YOUTUBE_PREMIUM_LOGO", "YouTube Premium Lite Home"),
+                Some(Plan::Lite),
+            ),
+            (menu(&[pays]), none(), Some(Plan::Music)),
+            // A channel is paid for, or music cannot be paid for there.
+            (menu(&[offer, pays]), none(), None),
+            (menu(&[]), none(), None),
+            // The name is there all the same.
+            (menu(&[offer]), (429, json!({})), None),
+            (menu(&[pays]), (403, json!({})), Some(Plan::Music)),
+        ] {
+            let (client, asked) = client(vec![menu, sign]);
+            client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
+            let who = client.who().unwrap();
+            assert_eq!(who.name, "林夜");
+            assert_eq!(client.plan().or(who.plan), plan);
+            assert_eq!(client.may_ask(), Ok(()), "music is asked for on");
+            let asked = lock(&asked);
+            assert_eq!(asked.len(), 2);
+            assert!(asked.iter().all(|a| a.url.starts_with(SITE)));
+        }
     }
 
     #[test]

@@ -451,7 +451,7 @@ impl Board {
             let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 board.turn_to_source(of, cx);
             });
-            item(id, super::source::name(of), source == of).on_click(turn)
+            item(id, self.called(of), source == of).on_click(turn)
         };
         let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
         let head = head.text_color(theme::soft()).child("音乐来源");
@@ -691,7 +691,7 @@ pub(super) fn small(text: &str) -> gpui::Div {
 
 pub(super) fn item(
     id: &'static str,
-    words: &'static str,
+    words: impl Into<gpui::SharedString>,
     ticked: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -704,7 +704,7 @@ pub(super) fn item(
         .justify_between()
         .rounded(px(7.))
         .hover(|s| s.bg(theme::fill()))
-        .child(words)
+        .child(words.into())
         .when(ticked, |d| d.child(icon(icons::tick, 15., theme::text())))
 }
 
