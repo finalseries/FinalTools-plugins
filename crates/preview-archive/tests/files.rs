@@ -69,6 +69,7 @@ fn what_is_in_it_is_shown_and_what_cannot_be_is_said() {
     let preview = preview();
     let some = [zipped("a/", ""), zipped("a/b.txt", "hello")];
     let tarred = tar(&[tarred("a/", b'5', ""), tarred("a/b.txt", b'0', "hello")]);
+    let sevens = [seven("a/", None), seven("a/b.txt", Some(5))];
     for (name, bytes, is) in [
         ("a.zip", zip(&some), Format::Zip),
         ("a.ZIP", large_zip(&some, None), Format::Zip),
@@ -78,6 +79,8 @@ fn what_is_in_it_is_shown_and_what_cannot_be_is_said() {
         ("a.tgz", gz(&tarred, None, 0), Format::Gzip),
         ("a.tar.gz", gz(&tarred, None, 0), Format::Gzip),
         ("a.gz", gz(&tarred, None, 0), Format::Gzip),
+        ("a.7z", seven_of(&seven_index(&sevens)), Format::SevenZ),
+        ("other", seven_of(&seven_index(&sevens)), Format::SevenZ),
     ] {
         let view = preview.show(folder.file(name, bytes));
         assert_eq!(names(&view), ["a/", "a/b.txt"], "{name}");
@@ -93,6 +96,18 @@ fn what_is_in_it_is_shown_and_what_cannot_be_is_said() {
     let view = preview.show(folder.file("locked.zip", locked));
     assert_eq!(why(&view), Why::Closed(Closed::Locked));
     assert_eq!((view.notes().len(), view.action()), (1, None));
+    let index = seven_index(&sevens);
+    let of = |coder| packed_index(coder, &index, index.len() as u64, crc32fast::hash(&index));
+    let view = preview.show(folder.file("locked.7z", of(LOCKED)));
+    assert_eq!(why(&view), Why::Closed(Closed::Locked));
+    let view = preview.show(folder.file("deflate.7z", of(DEFLATE)));
+    assert_eq!(why(&view), Why::Unsupported(Some(Format::SevenZ)));
+    // The first part of one that was cut has no index, and one that was given another name does not say so.
+    let first = &of(STORED)[..60];
+    let view = preview.show(folder.file("a.7z.001", first));
+    assert_eq!(why(&view), Why::Closed(Closed::Part));
+    let view = preview.show(folder.file("first.7z", first));
+    assert_eq!(failed(&view), Reason::Damaged);
     let whole = zip(&some);
     let view = preview.show(folder.file("cut.zip", &whole[..whole.len() - 30]));
     assert_eq!(failed(&view), Reason::Damaged);
@@ -139,7 +154,13 @@ fn it_stays_as_it_is_and_nothing_is_beside_it() {
     let zipped = zip(&bad.map(|name| zipped(name, "out")));
     let tarred = tar(&bad.map(|name| tarred(name, b'0', "out")));
     let packed = gz(&tarred, None, 0);
-    for (name, bytes) in [("a.zip", zipped), ("a.tar", tarred), ("a.tgz", packed)] {
+    let sevens = seven_of(&seven_index(&bad.map(|name| seven(name, Some(3)))));
+    for (name, bytes) in [
+        ("a.zip", zipped),
+        ("a.tar", tarred),
+        ("a.tgz", packed),
+        ("a.7z", sevens),
+    ] {
         let path = folder.file(name, &bytes);
         // As it comes from the web.
         let mark = format!("{}:Zone.Identifier", path.display());
@@ -265,19 +286,68 @@ fn a_hundred_thousand_are_listed_within_the_memory_there_is() {
     assert_eq!(limit, Limit::Memory(preview_archive::INDEX));
 }
 
+/// The largest index there may be, claimed to need all the memory there is to unpack it.
+#[test]
+fn an_index_of_a_7z_is_unpacked_within_the_memory_there_is() {
+    let folder = Folder::new("index");
+    let preview = preview();
+    let many: Vec<_> = (0..ITEMS)
+        .map(|n| seven(&format!("{:文>300}/{n}", ""), Some(1)))
+        .collect();
+    let mut index = seven_index(&many);
+    // The rest of it is of no use, up to the last byte that is read.
+    let end = index.split_off(index.len() - 2);
+    let rest = preview_archive::INDEX as usize - index.len() - end.len() - 6;
+    let filling = [&[0x19][..], &binary_number(rest), &vec![0; rest]].concat();
+    index.extend(filling);
+    index.extend(end);
+    assert_eq!(index.len() as u64, preview_archive::INDEX);
+    for more in [0, 1] {
+        index.resize(index.len() + more, 0);
+        let (coder, packed) = lzma(&index, u32::MAX);
+        let sum = crc32fast::hash(&index);
+        let bytes = packed_index(&coder, &packed, index.len() as u64, sum);
+        let path = folder.file("large.7z", &bytes);
+        let began = Instant::now();
+        let view = preview.show(path);
+        println!("{} bytes: {:?}", bytes.len(), began.elapsed());
+        let names = names(&view);
+        assert_eq!(names.len() as u64, ITEMS);
+        assert!(names.last().unwrap().ends_with("文/99999"));
+        assert_eq!(view.notes().len(), more, "{:?}", view.notes());
+    }
+    // Hardly anything, that would be 4 GB.
+    let (coder, packed) = lzma(&vec![0; 100 << 20], u32::MAX);
+    let bytes = packed_index(&coder, &packed, 4 << 30, 0);
+    let began = Instant::now();
+    let view = preview.show(folder.file("bomb.7z", &bytes));
+    println!("a bomb of {} bytes: {:?}", bytes.len(), began.elapsed());
+    assert_eq!(failed(&view), Reason::Damaged);
+}
+
+/// In five bytes, however small it is.
+fn binary_number(n: usize) -> Vec<u8> {
+    let mut number = vec![0xF0];
+    number.extend((n as u32).to_le_bytes());
+    number
+}
+
 #[test]
 fn whatever_is_in_them_the_reader_goes_on() {
     let folder = Folder::new("damaged");
     let preview = preview();
     let whole = zip(&[zipped("a", "1"), zipped("b", "2")]);
+    let sevens = seven_of(&seven_index(&[seven("a", Some(1)), seven("b", Some(2))]));
     let mut state = 1;
     for n in 0..200 {
-        let mut bytes = whole.clone();
+        let is_zip = n % 2 == 0;
+        let mut bytes = if is_zip { &whole } else { &sevens }.clone();
         for _ in 0..4 {
             let at = common::random(&mut state) % bytes.len();
             bytes[at] = common::random(&mut state) as u8;
         }
-        let view = preview.show(folder.file(&format!("{n}.zip"), bytes));
+        let view =
+            preview.show(folder.file(&format!("{n}.{}", if is_zip { "zip" } else { "7z" }), bytes));
         let is_fine = match &view.state {
             State::Content(_) => true,
             State::Card(_) => !matches!(why(&view), Why::Failed(Reason::Unreadable)),

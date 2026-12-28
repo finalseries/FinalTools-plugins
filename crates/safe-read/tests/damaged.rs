@@ -29,6 +29,7 @@ fn damaged(seed: u64) -> (String, Vec<u8>) {
         // Nothing is looked for there.
         Format::Tar => b"a.txt\0\0\0",
         Format::Gzip => b"\x1F\x8B\x08\0",
+        Format::SevenZ => b"7z\xBC\xAF\x27\x1C\0\x04",
     };
     let mut bytes = begin.to_vec();
     bytes.extend((0..random(&mut state) % 9_000).map(|n| (n % 253) as u8));

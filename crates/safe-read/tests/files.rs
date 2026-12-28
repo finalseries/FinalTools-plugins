@@ -55,6 +55,10 @@ fn samples() -> Vec<(Format, Vec<u8>)> {
         (Format::Bmp, b"BM\0\0 and so on".to_vec()),
         (Format::Tiff, b"II\x2A\0 and so on".to_vec()),
         (Format::Zip, b"PK\x03\x04\0 and so on".to_vec()),
+        (
+            Format::SevenZ,
+            b"7z\xBC\xAF\x27\x1C\0\x04 and so on".to_vec(),
+        ),
         (Format::Heic, ftyp(b"heic")),
         (Format::Avif, ftyp(b"avif")),
     ]
@@ -77,7 +81,9 @@ fn a_file_is_what_it_begins_like() {
             match format {
                 // Its beginning is too short to tell against the extension, and there are zeros in it or not.
                 _ if short && other => assert_eq!(view.actual, None),
-                Format::Zip => assert_eq!(why(&view), Why::Unsupported(Some(format))),
+                Format::Zip | Format::SevenZ => {
+                    assert_eq!(why(&view), Why::Unsupported(Some(format)));
+                }
                 Format::Avif => {
                     assert_eq!(why(&view), Why::NoSupport(format));
                     assert_eq!(view.action(), None);
@@ -125,6 +131,9 @@ fn a_file_that_begins_like_nothing_goes_by_its_extension_or_as_text() {
         let view = preview.show(folder.file(name, "words"));
         assert_eq!(with_format(&view), ("words".into(), None), "{name}");
     }
+    let first = b"7z\xBC\xAF\x27\x1C\0\x04 and so on";
+    let view = preview.show(folder.file("a.7z.001", first));
+    assert_eq!(why(&view), Why::Closed(Closed::Part));
     // What it begins with says more than that.
     let view = preview.show(folder.file("b.001", png(2_000, 1)));
     assert_eq!(with_format(&view), (png(2_000, 1), Some(Format::Png)));

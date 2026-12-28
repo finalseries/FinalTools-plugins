@@ -32,6 +32,7 @@ pub enum Format {
     TarGz,
     /// One file alone, packed.
     Gz,
+    SevenZ,
 }
 
 /// What is to be said of the list as a whole.
@@ -75,7 +76,7 @@ pub enum Kind {
     File,
     Folder,
     Link,
-    /// A device, a pipe.
+    /// A device, a pipe, or a note that a file is to be removed.
     Special,
 }
 
@@ -114,7 +115,13 @@ const ITEM: u8 = 1;
 const REACHED: u8 = 2;
 const MARK: u8 = 3;
 
-const FORMATS: [Format; 4] = [Format::Zip, Format::Tar, Format::TarGz, Format::Gz];
+const FORMATS: [Format; 5] = [
+    Format::Zip,
+    Format::Tar,
+    Format::TarGz,
+    Format::Gz,
+    Format::SevenZ,
+];
 const MARKS: [Mark; 6] = [
     Mark::Doubtful,
     Mark::Scattered,

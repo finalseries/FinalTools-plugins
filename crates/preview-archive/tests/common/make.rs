@@ -220,3 +220,221 @@ pub fn gz(bytes: &[u8], name: Option<&[u8]>, time: u32) -> Vec<u8> {
     to.write_all(bytes).unwrap();
     to.finish().unwrap()
 }
+
+/// A number as a 7z has it, as short as it can be.
+pub fn number(n: u64) -> Vec<u8> {
+    let more = (0..8).find(|more| n >> (7 * more + 7) == 0).unwrap_or(8);
+    let low = &n.to_le_bytes()[..more as usize];
+    let first = !(0xFF_u32 >> more) as u8;
+    let high = if more < 8 { (n >> (8 * more)) as u8 } else { 0 };
+    [&[first | high], low].concat()
+}
+
+pub fn numbers(all: impl IntoIterator<Item = u64>) -> Vec<u8> {
+    all.into_iter().flat_map(number).collect()
+}
+
+/// The first is the highest one of a byte.
+pub fn bits(all: &[bool]) -> Vec<u8> {
+    let byte = |some: &[bool]| (0..8).fold(0, |b, n| b << 1 | u8::from(some.get(n) == Some(&true)));
+    all.chunks(8).map(byte).collect()
+}
+
+/// Something of all files, with how long that is.
+pub fn column(what: u8, bytes: &[u8]) -> Vec<u8> {
+    [&[what], &*number(bytes.len() as u64), bytes].concat()
+}
+
+/// A file of a 7z. Its content is only counted.
+#[derive(Clone, Default)]
+pub struct Seven {
+    pub name: String,
+    /// None for a folder.
+    pub size: Option<u64>,
+    /// So many of 100 nanoseconds since 1601.
+    pub time: Option<u64>,
+    pub attributes: Option<u32>,
+}
+
+pub fn seven(name: &str, size: Option<u64>) -> Seven {
+    Seven {
+        name: name.to_owned(),
+        size,
+        ..Seven::default()
+    }
+}
+
+pub fn names(all: &[Seven]) -> Vec<u8> {
+    let units = |one: &Seven| one.name.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let units = all.iter().flat_map(units);
+    let mut bytes = vec![0];
+    bytes.extend(units.flat_map(u16::to_le_bytes));
+    column(0x11, &bytes)
+}
+
+/// The columns of these files, and the end of all of the index.
+pub fn columns(all: &[Seven]) -> Vec<u8> {
+    let mut index = [&[5][..], &number(all.len() as u64)].concat();
+    let empty: Vec<_> = all.iter().map(|one| one.size.unwrap_or(0) == 0).collect();
+    if empty.contains(&true) {
+        index.extend(column(0x0E, &bits(&empty)));
+        let empty = all.iter().filter(|one| one.size.unwrap_or(0) == 0);
+        let files: Vec<_> = empty.map(|one| one.size.is_some()).collect();
+        index.extend(column(0x0F, &bits(&files)));
+    }
+    // What is there to have the next one begin at an even place.
+    index.extend(column(0x19, &[0; 3]));
+    index.extend(names(all));
+    let which = |has: &dyn Fn(&Seven) -> bool| {
+        let which: Vec<_> = all.iter().map(has).collect();
+        if which.contains(&false) {
+            [vec![0], bits(&which), vec![0]].concat()
+        } else {
+            vec![1, 0]
+        }
+    };
+    let mut times = which(&|one| one.time.is_some());
+    times.extend(
+        all.iter()
+            .filter_map(|one| one.time)
+            .flat_map(u64::to_le_bytes),
+    );
+    index.extend(column(0x14, &times));
+    let mut attributes = which(&|one| one.attributes.is_some());
+    let has = all.iter().filter_map(|one| one.attributes);
+    attributes.extend(has.flat_map(u32::to_le_bytes));
+    index.extend(column(0x15, &attributes));
+    index.extend([0, 0]);
+    index
+}
+
+/// The one coder of a group.
+pub const STORED: &[u8] = &[1, 1, 0];
+pub const DEFLATE: &[u8] = &[1, 3, 4, 1, 8];
+/// Encrypted, and then packed: what comes out of the first goes into the other.
+pub const LOCKED: &[u8] = &[
+    2, 0x24, 6, 0xF1, 7, 1, 2, 0x13, 0, 0x23, 3, 1, 1, 5, 0x5D, 0, 0, 1, 0, 1, 0,
+];
+
+/// A group: its coders, how much of the archive it is, what comes out of each coder, and the files in it.
+pub type Together<'a> = (&'a [u8], u64, &'a [u64], &'a [u64]);
+
+/// What is packed, up to the end of it.
+pub fn streams(groups: &[Together]) -> Vec<u8> {
+    let count = number(groups.len() as u64);
+    let each = |of: &dyn Fn(&Together) -> Vec<u8>| groups.iter().flat_map(of).collect::<Vec<_>>();
+    let parts = each(&|g| numbers(g.3.iter().rev().skip(1).rev().copied()));
+    [
+        &[6, 0][..],
+        &count,
+        &[9],
+        &each(&|g| number(g.1)),
+        &[0, 7, 11],
+        &count,
+        &[0],
+        &each(&|g| g.0.to_vec()),
+        &[12],
+        &each(&|g| numbers(g.2.iter().copied())),
+        &[0, 8, 13],
+        &each(&|g| number(g.3.len() as u64)),
+        &[9],
+        &parts,
+        &[0, 0],
+    ]
+    .concat()
+}
+
+/// All of the index of these, stored one by one.
+pub fn seven_index(all: &[Seven]) -> Vec<u8> {
+    let sizes: Vec<_> = all
+        .iter()
+        .filter_map(|one| one.size.filter(|n| *n > 0))
+        .collect();
+    let mut groups: Vec<Together> = Vec::new();
+    for size in &sizes {
+        let one = std::slice::from_ref(size);
+        groups.push((STORED, *size, one, one));
+    }
+    [&[1, 4][..], &streams(&groups), &columns(all)].concat()
+}
+
+/// With the front of a 7z: `packed` comes behind that, and then the index.
+pub fn with_front(packed: &[u8], index: &[u8]) -> Vec<u8> {
+    let mut rest = (packed.len() as u64).to_le_bytes().to_vec();
+    rest.extend((index.len() as u64).to_le_bytes());
+    rest.extend(crc32fast::hash(index).to_le_bytes());
+    let sum = crc32fast::hash(&rest).to_le_bytes();
+    [b"7z\xBC\xAF\x27\x1C\0\x04", &sum[..], &rest, packed, index].concat()
+}
+
+/// Where the sum of an index is written down that is packed.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sum {
+    Group(u32),
+    /// As that of the only file in the group.
+    File(u32),
+    /// Of what is packed, before it is unpacked.
+    Packed(u32),
+}
+
+/// The index says where another one is, of so many bytes and this sum, and how to unpack it.
+pub fn packed_index(coder: &[u8], packed: &[u8], size: u64, sum: u32) -> Vec<u8> {
+    packed_index_so(coder, packed, size, Sum::Group(sum))
+}
+
+pub fn packed_index_so(coder: &[u8], packed: &[u8], size: u64, sum: Sum) -> Vec<u8> {
+    let of = |sum: u32| [&[10, 1][..], &sum.to_le_bytes()].concat();
+    let (mut before, mut group, mut file) = (vec![], vec![], vec![]);
+    match sum {
+        Sum::Group(sum) => group = of(sum),
+        Sum::File(sum) => file = [&[8][..], &of(sum), &[0]].concat(),
+        Sum::Packed(sum) => before = of(sum),
+    }
+    let index = [
+        &[0x17, 6, 0, 1, 9][..],
+        &number(packed.len() as u64),
+        &before,
+        &[0, 7, 11, 1, 0],
+        coder,
+        &[12],
+        // One for each coder.
+        &number(size).repeat(coder[0].into()),
+        &group,
+        &[0],
+        &file,
+        &[0],
+    ];
+    with_front(packed, &index.concat())
+}
+
+fn options(back: u32) -> lzma_rust2::LzmaOptions {
+    let mut options = lzma_rust2::LzmaOptions::with_preset(0);
+    options.dict_size = back;
+    options
+}
+
+/// The coder and what it made of it, with the way back that is claimed.
+pub fn lzma(bytes: &[u8], back: u32) -> (Vec<u8>, Vec<u8>) {
+    let options = options(1 << 16);
+    let mut to = lzma_rust2::LzmaWriter::new_no_header(Vec::new(), &options, false).unwrap();
+    to.write_all(bytes).unwrap();
+    let mut coder = vec![1, 0x23, 3, 1, 1, 5, options.get_props()];
+    coder.extend(back.to_le_bytes());
+    (coder, to.finish().unwrap())
+}
+
+pub fn lzma2(bytes: &[u8], back: u8) -> (Vec<u8>, Vec<u8>) {
+    let options = lzma_rust2::Lzma2Options {
+        lzma_options: options(1 << 16),
+        ..Default::default()
+    };
+    let mut to = lzma_rust2::Lzma2Writer::new(Vec::new(), options);
+    to.write_all(bytes).unwrap();
+    (vec![1, 0x21, 0x21, 1, back], to.finish().unwrap())
+}
+
+/// All of a 7z whose index is packed with LZMA, as most are.
+pub fn seven_of(index: &[u8]) -> Vec<u8> {
+    let (coder, packed) = lzma(index, 1 << 16);
+    packed_index(&coder, &packed, index.len() as u64, crc32fast::hash(index))
+}
