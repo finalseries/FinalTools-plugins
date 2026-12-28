@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::book::{Answer, Ask as Wish, Book, Failed, Tell};
 use crate::facts::{About, Count, Counting, Drive, Fact, Halt, Picture, Tree};
 use crate::film::{Ask, Film, Frame};
 use crate::kind::Format;
@@ -20,6 +21,10 @@ const SILENCE: Duration = Duration::from_secs(8);
 /// How long the decoder may be at work before something shows, and again before more does. What it waits for the disk does
 /// not count.
 const WORK: Duration = Duration::from_secs(10);
+/// The same for one thing that is asked for of a file that is read as it is looked at.
+const MAKE: Duration = Duration::from_secs(8);
+/// And if nobody wants it any more, while there is something else to do.
+const UNWANTED: Duration = Duration::from_secs(1);
 /// How long a folder may be counted in all. That is no work of a decoder's, nor does it end with its first ten seconds.
 const COUNT: Duration = Duration::from_secs(60);
 /// Another computer's file nothing was heard of for this long is out of reach. It is looked at more often than that.
@@ -73,6 +78,8 @@ pub(crate) enum Effect {
     Unwatch,
     /// Have the worker make so many more pictures.
     Next(u32),
+    /// Have it make what is wanted now. A new one is asked first what it has to know.
+    Want(bool),
     Log(Problem),
 }
 
@@ -109,6 +116,9 @@ pub(crate) struct Session {
     ask: Ask,
     /// The content is there and moves, so its worker is as well.
     moves: Option<Moves>,
+    want: Tell,
+    /// It is read as it is looked at, for which there is a worker too.
+    reads: Option<Reads>,
 }
 
 /// The pictures after the first one.
@@ -118,6 +128,37 @@ struct Moves {
     parts: Vec<Arc<[u8]>>,
     bytes: u64,
     work: Work,
+}
+
+/// What is read as it is looked at.
+struct Reads {
+    book: Book,
+    /// What came of the next answer.
+    parts: Vec<Arc<[u8]>>,
+    bytes: u64,
+    work: Work,
+    /// The number of what is being made, and what it is if somebody wanted it still.
+    at: Option<(u64, Option<Wish>)>,
+    /// Another worker took the place of the one before and is not as far yet.
+    is_new: bool,
+    /// Whether this worker was of any use. If not, one more would not be.
+    has_answered: bool,
+}
+
+impl Reads {
+    /// How long the worker may be at what it does.
+    fn limit(&self) -> Duration {
+        let is_wanted = |n: u64| n == 0 || self.book.asked(n).is_some();
+        match &self.at {
+            _ if self.is_new => WORK,
+            Some((n, _)) if !is_wanted(*n) && self.book.waits() => UNWANTED,
+            _ => MAKE,
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.work.due(self.limit())
+    }
 }
 
 /// What the worker is at when it makes them.
@@ -131,10 +172,10 @@ enum Work {
 }
 
 impl Work {
-    fn due(self) -> Option<Instant> {
+    fn due(self, limit: Duration) -> Option<Instant> {
         match self {
             Work::Rest => None,
-            Work::Working(since, before) => Some(since + WORK.saturating_sub(before)),
+            Work::Working(since, before) => Some(since + limit.saturating_sub(before)),
             Work::Waiting(since, _) => Some(since + SILENCE),
         }
     }
@@ -156,11 +197,13 @@ enum Phase {
 }
 
 impl Session {
-    pub fn new(budget: u64, ask: Ask) -> Session {
+    pub fn new(budget: u64, ask: Ask, want: Tell) -> Session {
         Session {
             budget,
             ask,
             moves: None,
+            want,
+            reads: None,
             chosen: None,
             choice: 0,
             run: 0,
@@ -198,12 +241,12 @@ impl Session {
             return Vec::new();
         };
         let run = self.run + 1;
-        self.stop_moving();
+        self.let_go();
         *self = Session {
             run,
             chosen: self.chosen.take(),
             choice: self.choice,
-            ..Session::new(self.budget, self.ask.clone())
+            ..Session::new(self.budget, self.ask.clone(), self.want.clone())
         };
         let mut effects = vec![];
         match chosen {
@@ -253,10 +296,10 @@ impl Session {
     }
 
     pub fn close(&mut self) -> Vec<Effect> {
-        self.stop_moving();
+        self.let_go();
         *self = Session {
             run: self.run + 1,
-            ..Session::new(self.budget, self.ask.clone())
+            ..Session::new(self.budget, self.ask.clone(), self.want.clone())
         };
         vec![Effect::Stop, Effect::Unwatch]
     }
@@ -268,6 +311,7 @@ impl Session {
     fn reads(&self, run: u64) -> bool {
         run == self.run
             && (self.moves.is_some()
+                || self.reads.is_some()
                 || matches!(
                     self.phase,
                     Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching | Phase::Telling(..)
@@ -276,8 +320,9 @@ impl Session {
 
     /// Whether the worker has anything to do.
     pub fn is_busy(&self) -> bool {
-        match &self.moves {
-            Some(moves) => !matches!(moves.work, Work::Rest),
+        let moves = self.moves.as_ref().map(|m| m.work);
+        match moves.or(self.reads.as_ref().map(|r| r.work)) {
+            Some(work) => !matches!(work, Work::Rest),
             None => self.reads(self.run),
         }
     }
@@ -288,6 +333,9 @@ impl Session {
         }
         if self.moves.is_some() {
             return self.moved(said, payload, now);
+        }
+        if self.reads.is_some() {
+            return self.answered(said, payload, now);
         }
         let beside = self.counts() && matches!(said, Said::Kind(_) | Said::Icon(_));
         if let Phase::Telling(_, heard) = &mut self.phase {
@@ -345,6 +393,7 @@ impl Session {
             Said::Count(_) | Said::Counted(_) | Said::Drives(_) | Said::Bin(_) | Said::Done => {}
             // Nobody asked for one.
             Said::Strip | Said::Frame(_) => {}
+            Said::Begun(_) | Said::Answer { .. } | Said::Rests => {}
         }
         Vec::new()
     }
@@ -401,7 +450,7 @@ impl Session {
                     End::Failed(why) => (Some(why), false),
                     _ => (None, false),
                 };
-                self.stop_moving();
+                self.let_go();
                 let mut effects = vec![Effect::Stop];
                 effects.extend(why.map(|why| self.log(why)));
                 if changed && !self.view.changed {
@@ -417,14 +466,155 @@ impl Session {
 
     /// No more pictures come. The one that is seen stays, and whoever shows it says so.
     fn moved_badly(&mut self, why: Reason) -> Vec<Effect> {
-        self.stop_moving();
+        self.let_go();
         vec![Effect::Stop, self.log(why)]
     }
 
-    fn stop_moving(&mut self) {
+    /// Nothing more comes of what is there.
+    fn let_go(&mut self) {
         if let Some(moves) = self.moves.take() {
             moves.film.end();
         }
+        if let Some(reads) = self.reads.take() {
+            reads.book.end(None);
+        }
+    }
+
+    /// Something else is wanted. The book knows what.
+    pub fn want(&mut self, run: u64, now: Instant) -> Vec<Effect> {
+        let Some(reads) = self.reads.as_mut().filter(|_| run == self.run) else {
+            return Vec::new();
+        };
+        // It is asked as soon as it can be.
+        if reads.is_new {
+            return Vec::new();
+        }
+        if matches!(reads.work, Work::Rest) && reads.book.waits() {
+            reads.work = Work::Working(now, Duration::ZERO);
+        }
+        vec![Effect::Want(false)]
+    }
+
+    /// What the worker is to be told of that.
+    pub fn wanted(&self, is_new: bool) -> Vec<u8> {
+        let reads = self.reads.as_ref();
+        reads.map_or(Vec::new(), |r| r.book.frame(is_new))
+    }
+
+    /// What the worker says of a file that is read as it is looked at.
+    fn answered(&mut self, said: Said, payload: &[u8], now: Instant) -> Vec<Effect> {
+        let (budget, held) = (self.budget, self.held);
+        let Some(reads) = &mut self.reads else {
+            return Vec::new();
+        };
+        match (said, reads.work) {
+            (Said::Waiting, Work::Working(since, before)) => {
+                reads.work = Work::Waiting(now, before + (now - since));
+            }
+            (Said::Working, Work::Waiting(_, before)) => reads.work = Work::Working(now, before),
+            // The one before it read this file, and not one that took its place.
+            (Said::Found(mark), _) if reads.is_new => {
+                if self.found.as_ref().is_some_and(|(_, m)| *m != mark) {
+                    return self.read_out(None, true);
+                }
+            }
+            (Said::End(End::Opens), _) if reads.is_new => {
+                (reads.is_new, reads.work) = (false, Work::Working(now, Duration::ZERO));
+                return vec![Effect::Want(true)];
+            }
+            (Said::Begun(number), _) => {
+                reads.at = Some((number, reads.book.asked(number)));
+                reads.work = Work::Working(now, Duration::ZERO);
+            }
+            (Said::Strip, _) => {
+                reads.bytes += payload.len() as u64;
+                if held + reads.book.bytes() + reads.bytes > budget {
+                    return self.too_much(now);
+                }
+                reads.parts.push(payload.into());
+            }
+            (Said::Answer { number, keep }, _) => {
+                let at = reads.at.take();
+                if at.as_ref().map(|(n, _)| *n) != number {
+                    return self.read_out(Some(Reason::Unreadable), false);
+                }
+                let ask = at.and_then(|(_, ask)| ask);
+                if let Some(ask) = ask.clone().filter(|_| keep) {
+                    reads.book.keep(ask);
+                }
+                let parts = std::mem::take(&mut reads.parts);
+                (reads.bytes, reads.has_answered) = (0, true);
+                reads.work = Work::Working(now, Duration::ZERO);
+                // Nobody waits for the others.
+                if number.is_none() || ask.is_some() {
+                    let failed = None;
+                    reads.book.put(Answer { ask, parts, failed });
+                }
+            }
+            // What is wanted since is on its way there.
+            (Said::Rests, _) if !reads.book.waits() => reads.work = Work::Rest,
+            (Said::End(end), _) => {
+                let (why, changed) = match end {
+                    End::Part { why, changed } => (why, changed),
+                    End::Failed(why) => (Some(why), false),
+                    End::Whole { changed } => (None, changed),
+                    // It is no longer what it was.
+                    _ => (None, true),
+                };
+                return self.read_out(why, changed);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Nothing more is read. What is seen stays, and whoever shows it says so.
+    fn read_out(&mut self, why: Option<Reason>, changed: bool) -> Vec<Effect> {
+        if let Some(reads) = self.reads.take() {
+            reads.book.end(why);
+        }
+        let mut effects = vec![Effect::Stop];
+        effects.extend(why.map(|why| self.log(why)));
+        if changed && !self.view.changed {
+            self.view.changed = true;
+            effects.push(self.show());
+        }
+        effects
+    }
+
+    /// The worker is of no more use. What it was at has failed, and another one goes on with the rest.
+    fn read_badly(&mut self, failed: Failed, why: Reason, now: Instant) -> Vec<Effect> {
+        let path = match &self.chosen {
+            Some(Selected::File(path) | Selected::Folder(path)) => path.clone().into_os_string(),
+            _ => OsString::new(),
+        };
+        let run = self.run;
+        let Some(reads) = &mut self.reads else {
+            return Vec::new();
+        };
+        let ask = match reads.at.take() {
+            // Without what it has to know it is of no use.
+            Some((0, _)) => return self.read_out(Some(why), false),
+            None if reads.is_new || !reads.has_answered => {
+                return self.read_out(Some(why), false);
+            }
+            Some((_, ask)) => ask,
+            None => None,
+        };
+        reads.parts.clear();
+        (reads.bytes, reads.is_new, reads.has_answered) = (0, true, false);
+        reads.work = Work::Working(now, Duration::ZERO);
+        let is_wanted = |ask: &Wish| reads.book.wanted().contains(ask);
+        let ask = ask.filter(is_wanted);
+        let is_lost = ask.is_some();
+        if is_lost {
+            let (parts, failed) = (Vec::new(), Some(failed));
+            reads.book.put(Answer { ask, parts, failed });
+        }
+        let order = Order::Look { fetch: None };
+        let mut effects = vec![Effect::Stop, Effect::Start { run, path, order }];
+        effects.extend(is_lost.then(|| self.log(why)));
+        effects
     }
 
     fn kind(&mut self, said: Said, payload: &[u8]) {
@@ -549,6 +739,20 @@ impl Session {
                 });
                 return self.content_ended(None, changed, now);
             }
+            End::Opens => {
+                let book = Book::new(self.run, self.want.clone());
+                self.content().book = Some(book.clone());
+                self.reads = Some(Reads {
+                    book,
+                    parts: Vec::new(),
+                    bytes: 0,
+                    work: Work::Working(now, Duration::ZERO),
+                    at: None,
+                    is_new: false,
+                    has_answered: false,
+                });
+                return self.content_ended(None, false, now);
+            }
             End::Failed(reason) => {
                 if let State::Content(_) = self.view.state {
                     return self.failed(reason, now);
@@ -595,6 +799,7 @@ impl Session {
             End::Unsupported => Some(Why::Unsupported(self.format)),
             End::Encoding => Some(Why::Encoding),
             End::NoText => Some(Why::NoText),
+            End::Protected => Some(Why::Protected),
             End::NoSupport => Some(match self.format {
                 Some(format) => Why::NoSupport(format),
                 None => Why::Unsupported(None),
@@ -640,8 +845,9 @@ impl Session {
         self.view.changed |= changed;
         self.phase = Phase::Watching(now);
         let mut effects = vec![self.show()];
-        // What moves is made as it is seen.
-        effects.extend(self.moves.is_none().then_some(Effect::Stop));
+        // What moves is made as it is seen, and some is read so.
+        let is_done = self.moves.is_none() && self.reads.is_none();
+        effects.extend(is_done.then_some(Effect::Stop));
         effects.extend(why.map(|why| self.log(why)));
         if let Some((path, mark)) = self.found.clone() {
             let run = self.run;
@@ -684,6 +890,9 @@ impl Session {
         if self.moves.is_some() {
             return self.moved_badly(Reason::Unreadable);
         }
+        if self.reads.is_some() {
+            return self.read_badly(Failed::Broke, Reason::Unreadable, now);
+        }
         if let Phase::Telling(..) = self.phase {
             return self.finish(Halt::Broken);
         }
@@ -701,7 +910,9 @@ impl Session {
     pub fn uses(&mut self, run: u64, memory: u64, now: Instant) -> Vec<Effect> {
         let moves = self.moves.as_ref();
         let moves = moves.map_or(0, |m| m.film.bytes() + m.bytes);
-        if !self.reads(run) || memory + self.held + moves <= self.budget {
+        let reads = self.reads.as_ref();
+        let reads = reads.map_or(0, |r| r.book.bytes() + r.bytes);
+        if !self.reads(run) || memory + self.held + moves + reads <= self.budget {
             return Vec::new();
         }
         if let Phase::Telling(..) = self.phase {
@@ -716,6 +927,9 @@ impl Session {
         let why = Reason::TooLarge { size, limit };
         if self.moves.is_some() {
             return self.moved_badly(why);
+        }
+        if self.reads.is_some() {
+            return self.read_badly(Failed::Memory, why, now);
         }
         self.failed(why, now)
     }
@@ -734,12 +948,18 @@ impl Session {
         if was == (self.view.gone, self.view.changed) {
             return Vec::new();
         }
-        vec![self.show()]
+        let mut effects = vec![self.show()];
+        // What comes would not go with what is seen, and whoever changes it has it for themselves.
+        if self.reads.is_some() {
+            effects.extend(self.read_out(None, false));
+        }
+        effects
     }
 
     /// When [`Session::tick`] has something to say though nothing happens.
     pub fn due(&self) -> Option<Instant> {
-        let next = self.moves.as_ref().and_then(|m| m.work.due());
+        let next = self.moves.as_ref().and_then(|m| m.work.due(WORK));
+        let reads = self.reads.as_ref().and_then(Reads::due);
         let phase = match self.phase {
             Phase::Working(since, before) => Some(since + WORK.saturating_sub(before)),
             Phase::Waiting(since, _) => Some(since + SILENCE),
@@ -750,7 +970,7 @@ impl Session {
             Phase::Watching(at) if self.is_network() && !self.view.gone => Some(at + UNHEARD),
             _ => None,
         };
-        phase.into_iter().chain(next).min()
+        phase.into_iter().chain(next).chain(reads).min()
     }
 
     fn is_network(&self) -> bool {
@@ -763,14 +983,24 @@ impl Session {
         }
         if let Some(moves) = &self.moves {
             match moves.work {
-                Work::Working(..) if moves.work.due() <= Some(now) => {
+                Work::Working(..) if moves.work.due(WORK) <= Some(now) => {
                     return self.moved_badly(Reason::Unreadable);
                 }
-                Work::Waiting(..) if moves.work.due() <= Some(now) => {
+                Work::Waiting(..) if moves.work.due(WORK) <= Some(now) => {
                     return self.moved_badly(Reason::TimedOut);
                 }
                 _ => {}
             }
+        }
+        if let Some(reads) = self
+            .reads
+            .as_ref()
+            .filter(|r| r.due().is_some_and(|d| d <= now))
+        {
+            return match reads.work {
+                Work::Waiting(..) => self.read_out(Some(Reason::TimedOut), false),
+                _ => self.read_badly(Failed::Late, Reason::Unreadable, now),
+            };
         }
         match self.phase {
             Phase::Working(..) => self.failed(Reason::Unreadable, now),
@@ -820,7 +1050,7 @@ mod tests {
 
     impl Test {
         fn new() -> Test {
-            let session = Session::new(1_000, Arc::new(|_, _| {}));
+            let session = Session::new(1_000, Arc::new(|_, _| {}), Arc::new(|_| {}));
             let now = Instant::now();
             Test { session, now }
         }
@@ -1000,6 +1230,187 @@ mod tests {
         let film = content.film.clone().unwrap();
         assert!(!content.coming && film.time() == Duration::from_millis(20));
         (test, film)
+    }
+
+    /// One that is read as it is looked at, and what it was asked for so far.
+    fn reading() -> (Test, Book) {
+        let mut test = Test::found(false);
+        test.part();
+        let effects = test.say(Said::End(End::Opens));
+        assert!(!effects.contains(&Effect::Stop), "its worker is needed");
+        let State::Content(content) = &test.session.view.state else {
+            panic!("no content");
+        };
+        let book = content.book.clone().unwrap();
+        assert!(!content.coming && test.session.is_busy());
+        assert_eq!(test.say(Said::Rests), []);
+        assert!(!test.session.is_busy());
+        (test, book)
+    }
+
+    fn wish(name: &str) -> Wish {
+        Wish::new(name.as_bytes())
+    }
+
+    fn answer(number: u64) -> Said {
+        Said::Answer {
+            number: Some(number),
+            keep: false,
+        }
+    }
+
+    impl Test {
+        fn want(&mut self, book: &Book, all: &[&str]) -> Vec<Effect> {
+            book.want(all.iter().map(|a| wish(a)).collect());
+            self.session.want(self.session.run, self.now)
+        }
+
+        /// The worker that took the place of another has the same file.
+        fn found_again(&mut self) -> Vec<Effect> {
+            let mark = self.session.found.as_ref().unwrap().1;
+            assert_eq!(self.say(Said::Found(mark)), []);
+            assert_eq!(self.part(), [], "it is there already");
+            self.say(Said::End(End::Opens))
+        }
+    }
+
+    fn is_another(effects: &[Effect], test: &Test) -> bool {
+        let run = test.session.run;
+        effects.starts_with(&[
+            Effect::Stop,
+            Effect::Start {
+                run,
+                path: PATH.into(),
+                order: Order::Look { fetch: None },
+            },
+        ])
+    }
+
+    #[test]
+    fn what_is_asked_for_has_eight_seconds_and_another_worker_goes_on_with_the_rest() {
+        let (mut test, book) = reading();
+        assert_eq!(test.pass(1_000.0), [], "nothing is expected of it");
+        assert_eq!(test.want(&book, &["a", "b"]), [Effect::Want(false)]);
+        assert!(test.session.is_busy());
+        test.say(Said::Begun(1));
+        assert_eq!(test.pass(7.9), []);
+        test.say(Said::Waiting);
+        assert_eq!(test.pass(7.9), [], "that is the disk's");
+        test.say(Said::Working);
+        let effects = test.pass(0.2);
+        assert!(is_another(&effects, &test));
+        assert!(matches!(effects[2], Effect::Log(_)));
+        let late = book.next().unwrap();
+        assert_eq!(
+            (late.ask, late.failed),
+            (Some(wish("a")), Some(Failed::Late))
+        );
+        // What is wanted meanwhile is asked once it has opened the file.
+        assert_eq!(test.want(&book, &["b", "c"]), []);
+        assert_eq!(test.found_again(), [Effect::Want(true)]);
+        test.say(Said::Begun(2));
+        test.say(Said::Strip);
+        test.say(answer(2));
+        let answer = book.next().unwrap();
+        assert_eq!((answer.ask, answer.parts.len()), (Some(wish("b")), 1));
+        assert_eq!(test.partial(), None);
+        // It says so before it has heard of the last one.
+        test.say(Said::Rests);
+        assert!(test.session.is_busy());
+    }
+
+    #[test]
+    fn what_nobody_wants_any_more_does_not_hold_up_the_rest_for_long() {
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        test.pass(2.0);
+        assert_eq!(test.pass(2.0), []);
+        test.want(&book, &["b"]);
+        let effects = test.pass(0.0);
+        assert!(is_another(&effects, &test));
+        assert_eq!(effects.len(), 2, "nothing is wrong with it");
+        assert_eq!(book.next(), None);
+        assert_eq!(book.wanted(), [wish("b")]);
+    }
+
+    #[test]
+    fn a_worker_that_is_of_no_use_is_not_started_again_and_again() {
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        let run = test.session.run;
+        assert!(is_another(&test.session.broke(run, test.now), &test));
+        assert_eq!(book.next().unwrap().failed, Some(Failed::Broke));
+        let effects = test.session.broke(run, test.now);
+        assert_eq!(effects[0], Effect::Stop);
+        assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
+        assert_eq!(book.is_over(), Some(Some(Reason::Unreadable)));
+        assert!(matches!(test.session.view.state, State::Content(_)));
+    }
+
+    #[test]
+    fn the_next_worker_is_told_the_key_first_and_nobody_hears_of_its_answer() {
+        let (mut test, book) = reading();
+        test.want(&book, &["key", "a"]);
+        test.say(Said::Begun(1));
+        test.say(Said::Answer {
+            number: Some(1),
+            keep: true,
+        });
+        assert!(book.next().is_some());
+        test.say(Said::Begun(2));
+        let run = test.session.run;
+        // Too much memory, which counts what came of it.
+        assert_eq!(test.session.uses(run, 900, test.now), []);
+        assert!(is_another(&test.session.uses(run, 1_001, test.now), &test));
+        assert_eq!(book.next().unwrap().failed, Some(Failed::Memory));
+        assert_eq!(test.found_again(), [Effect::Want(true)]);
+        let frame = test.session.wanted(true);
+        assert!(frame.ends_with(b"key") && test.session.wanted(false).is_empty());
+        test.say(Said::Begun(0));
+        test.say(Said::Strip);
+        test.say(answer(0));
+        assert_eq!((book.next(), book.bytes()), (None, 0));
+        // Without it nothing else would be of use.
+        test.say(Said::Begun(0));
+        test.pass(8.1);
+        assert!(book.is_over().is_some());
+        assert!(test.session.wanted(true).is_empty(), "it is not kept");
+    }
+
+    #[test]
+    fn another_file_is_not_read_in_the_place_of_the_one_that_is_seen() {
+        for look in [Look::Changed, Look::Gone] {
+            let (mut test, book) = reading();
+            test.want(&book, &["a"]);
+            let effects = test.session.looked(test.session.run, look, test.now);
+            assert!(effects.contains(&Effect::Stop));
+            assert_eq!(book.is_over(), Some(None));
+        }
+        let (mut test, book) = reading();
+        test.want(&book, &["a", "b"]);
+        test.say(Said::Begun(1));
+        test.pass(8.1);
+        // It took the name since.
+        let effects = test.say(Said::Found(Mark {
+            size: 8,
+            ..Mark::default()
+        }));
+        assert!(effects.contains(&Effect::Stop) && test.session.view.changed);
+        assert!(book.next().is_some());
+        assert_eq!(book.is_over(), Some(None));
+        // And the disk is asked for nothing any more.
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        test.say(Said::Waiting);
+        test.pass(8.1);
+        assert_eq!(book.is_over(), Some(Some(Reason::TimedOut)));
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.session.close();
+        assert_eq!(book.is_over(), Some(None));
     }
 
     impl Test {

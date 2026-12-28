@@ -14,10 +14,13 @@ use ft_plugin_core::process::read_frame;
 use ft_plugin_core::wire;
 use serde::{Deserialize, Serialize};
 
+use crate::book::{Ask, Wants};
 use crate::count::{self, count};
 use crate::facts::{Aim, Bin, Count, Drive, DriveKind, Fact, Halt};
 use crate::kind::{self, Format, HEAD};
 use crate::location::{self, visible, Location, Root};
+use crate::near::{Kept, AHEAD, PIECE};
+use crate::previewer;
 use crate::reason::{Limit, Reason};
 use crate::shell::{self, Kind};
 use crate::shortcut;
@@ -87,6 +90,8 @@ pub enum Problem {
     Encoding,
     /// There is no text in it.
     NoText,
+    /// It takes more than a password to open it.
+    Protected,
     /// The file is over this many bytes, and no part of it can be shown alone.
     TooLarge(u64),
     /// It would take more memory than this.
@@ -147,7 +152,14 @@ impl Input<'_> {
             got = head.len().min(into.len());
             into[..got].copy_from_slice(&head[..got]);
         }
-        while got < into.len() {
+        let is_near = into.len() as u64 <= AHEAD * PIECE && self.source.near().is_on();
+        while is_near && got < into.len() {
+            match self.read_near(offset + got as u64, &mut into[got..])? {
+                0 => break,
+                n => got += n,
+            }
+        }
+        while !is_near && got < into.len() {
             match read(
                 &mut self.source,
                 self.pipe,
@@ -162,6 +174,51 @@ impl Input<'_> {
             return Err(Fault::Replaced);
         }
         Ok(got)
+    }
+
+    /// Up to the end of the piece it is in, all of which is kept.
+    fn read_near(&mut self, offset: u64, into: &mut [u8]) -> Result<usize, Fault> {
+        let number = offset / PIECE;
+        let piece = match self.source.near().get(number) {
+            Ok(piece) => piece,
+            Err(time) => {
+                // Whoever has read the one before it goes on with those after it.
+                let goes_on = number > 0 && self.source.near().has(number - 1);
+                let count = if goes_on { AHEAD } else { 1 };
+                let (mut all, mut got) = (vec![0; (count * PIECE) as usize], 0);
+                while got < all.len() {
+                    let at = number * PIECE + got as u64;
+                    match read(&mut self.source, self.pipe, at, &mut all[got..])? {
+                        0 => break,
+                        n => got += n,
+                    }
+                }
+                all.truncate(got);
+                let mut pieces = all.chunks(PIECE as usize).map(Arc::<[u8]>::from);
+                let first = pieces.next().unwrap_or_else(|| [].into());
+                self.source.near().put(number, time, first.clone());
+                for (n, piece) in (number + 1..).zip(pieces) {
+                    if !self.source.near().has(n) {
+                        self.source.near().put(n, time, piece);
+                    }
+                }
+                first
+            }
+        };
+        let from = piece.get((offset % PIECE) as usize..).unwrap_or_default();
+        let got = from.len().min(into.len());
+        into[..got].copy_from_slice(&from[..got]);
+        Ok(got)
+    }
+
+    /// Of small pieces that are read again, up to so many bytes are kept from now on, until the file is let go of.
+    pub fn remember(&mut self, most: usize) {
+        self.source.near().keep(most);
+    }
+
+    /// The same for another thread, which reads what is kept without asking this one.
+    pub fn kept(&self) -> Kept {
+        Kept(self.source.near().clone())
     }
 
     /// Reads all of it now if it is no longer than `most`, and has nothing more to do with the file from then on. Whether it
@@ -199,6 +256,9 @@ pub struct Out<'a> {
     unit: Unit,
     asks: Arc<Asks>,
     moves: bool,
+    /// The number of what is being made, once it is read as it is looked at.
+    makes: Option<u64>,
+    opened: bool,
 }
 
 impl Out<'_> {
@@ -208,7 +268,7 @@ impl Out<'_> {
         assert!(bytes.len() <= MAX_PART, "a part is too long");
         self.began = true;
         let unit = self.unit;
-        let said = if self.moves {
+        let said = if self.moves || self.opened {
             Said::Strip
         } else {
             Said::Part { shown, total, unit }
@@ -235,6 +295,46 @@ impl Out<'_> {
         self.asks.began.store(true, Ordering::Relaxed);
         self.pipe.say(&Said::End(End::Moves { time, changed }));
         Ok(())
+    }
+
+    /// What was shown so far is what is known at once, and the rest is made as it is asked for ([`Out::next`]). Whoever is
+    /// done with that has nothing more to show, for a reason.
+    pub fn opens(&mut self, input: &mut Input) -> Result<(), Fault> {
+        input.source.check()?;
+        input.strict = true;
+        // What comes would be of another one than what is seen.
+        if input.source.changed() {
+            return Err(Fault::Replaced);
+        }
+        self.opened = true;
+        win::full_speed();
+        self.asks.began.store(true, Ordering::Relaxed);
+        self.pipe.say(&Said::End(End::Opens));
+        Ok(())
+    }
+
+    /// What is wanted most. To wait for it the file is let go of; without that there may be nothing.
+    pub fn next(&mut self, input: &mut Input, waits: bool) -> Option<Ask> {
+        loop {
+            if let Some((number, ask)) = self.asks.wants.take() {
+                self.makes = Some(number);
+                self.pipe.say(&Said::Begun(number));
+                return Some(ask);
+            }
+            if !waits {
+                return None;
+            }
+            input.rest();
+            self.pipe.say(&Said::Rests);
+            self.asks.wants.wait();
+        }
+    }
+
+    /// The parts since the last one are the answer to what [`Out::next`] gave; or, without that, something that is to be
+    /// known besides. With `keep` a process that takes the place of this one is asked the same first.
+    pub fn answer(&mut self, keep: bool) {
+        let number = self.makes.take();
+        self.pipe.say(&Said::Answer { number, keep });
     }
 
     pub fn asks(&self) -> Arc<Asks> {
@@ -267,6 +367,7 @@ pub struct Asks {
     more: Condvar,
     /// Its first picture is shown, so no card comes any more.
     began: AtomicBool,
+    wants: Wants,
 }
 
 impl Asks {
@@ -314,8 +415,10 @@ pub(crate) enum Order {
     Kind(String),
     Computer,
     Bin,
-    /// So many more pictures of what moves. This is the only one that comes after another.
+    /// So many more pictures of what moves. This and the next one are the only ones that come after another.
     Next(u32),
+    /// The payload is what is wanted of a file that is read as it is looked at.
+    Want,
 }
 
 pub(crate) fn path_to_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
@@ -352,6 +455,15 @@ pub(crate) enum Said {
     Strip,
     /// That is all of it.
     Frame(Shown),
+    /// What was asked for with this number is being made.
+    Begun(u64),
+    /// The strips since the last one are the answer to it.
+    Answer {
+        number: Option<u64>,
+        keep: bool,
+    },
+    /// All that was asked for is made.
+    Rests,
     // What a card is told besides, after its `End`; the first two also before.
     Kind(Option<String>),
     /// The payload is an icon this wide and high.
@@ -407,6 +519,8 @@ pub(crate) enum End {
         time: u64,
         changed: bool,
     },
+    /// What is known at once was, and the rest comes as it is asked for.
+    Opens,
     /// Not all of it: by the decoder's limit, or for this reason.
     Part {
         why: Option<Reason>,
@@ -432,6 +546,8 @@ pub(crate) enum End {
     Encoding,
     /// There is only the mark of its encoding in it.
     NoText,
+    /// It takes more than a password to open it.
+    Protected,
     /// Windows lacks what it takes to show this format.
     NoSupport,
     Failed(Reason),
@@ -477,11 +593,13 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let asks = Arc::<Asks>::default();
     let to = asks.clone();
     std::thread::spawn(move || {
-        while let Ok(Some(frame)) = read_frame(&mut input) {
-            let Ok((Order::Next(more), _)) = wire::decode(&frame) else {
-                break;
-            };
-            to.give(more);
+        while let Ok(Some(mut frame)) = previewer::read_frame(&mut input) {
+            match wire::decode(&frame) {
+                Ok((Order::Next(more), _)) => to.give(more),
+                Ok((Order::Want, all)) => to.wants.set(all),
+                _ => break,
+            }
+            win::wipe(&mut frame);
         }
         std::process::exit(0);
     });
@@ -507,7 +625,7 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
             Looks::start(&pipe, || None).show(Kind::Bin(full));
         }
         // Nothing is shown yet.
-        Order::Next(_) => {}
+        Order::Next(_) | Order::Want => {}
     }
     pipe.say(&Said::Done);
     std::process::exit(0)
@@ -803,6 +921,8 @@ fn preview(
             unit: Unit::Things,
             asks: asks.clone(),
             moves: false,
+            makes: None,
+            opened: false,
         };
         let source = match Source::new(file, false) {
             Ok(source) => source,
@@ -816,8 +936,11 @@ fn preview(
             Problem::Unsupported if !out.began => return End::Unsupported,
             Problem::Encoding if !out.began => return End::Encoding,
             Problem::NoText if !out.began => return End::NoText,
+            Problem::Protected if !out.began => return End::Protected,
             // Too late for that.
-            Problem::Unsupported | Problem::Encoding | Problem::NoText => Some(Reason::Unreadable),
+            Problem::Unsupported | Problem::Encoding | Problem::NoText | Problem::Protected => {
+                Some(Reason::Unreadable)
+            }
             Problem::Reading(Fault::Replaced) if !out.began => continue,
             Problem::Reading(Fault::Replaced) => None,
             Problem::Reading(Fault::Online) if !out.began => return End::Online,
