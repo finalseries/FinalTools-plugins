@@ -533,51 +533,84 @@ fn small_png(png: &[u8], longest: u32) -> Option<Vec<u8>> {
         }
     };
     let (tw, th) = (fit(width), fit(height));
-    // Each small pixel is the mean of the pixels over it.
-    let columns: Vec<usize> = (0..width)
-        .map(|x| (u64::from(x) * u64::from(tw) / u64::from(width)) as usize * 3)
-        .collect();
-    let mut sums = vec![0u32; tw as usize * 3];
-    let mut counts = vec![0u32; tw as usize];
     let mut out = Vec::with_capacity(tw as usize * th as usize * 3);
-    let mut finish = |sums: &mut Vec<u32>, counts: &mut Vec<u32>| {
-        for (sum, count) in sums.chunks_mut(3).zip(counts.iter_mut()) {
-            out.extend(sum.iter().map(|s| (s / (*count).max(1)) as u8));
-            sum.fill(0);
-            *count = 0;
-        }
-    };
-    let mut current = 0;
-    for y in 0..height {
-        let row = reader.next_row().ok()??;
-        let target = (u64::from(y) * u64::from(th) / u64::from(height)) as u32;
-        if target != current {
-            finish(&mut sums, &mut counts);
-            current = target;
-        }
-        for (pixel, at) in row.data().chunks_exact(channels).zip(&columns) {
-            let (r, g, b, a) = match *pixel {
-                [v] => (v, v, v, 255),
-                [v, a] => (v, v, v, a),
-                [r, g, b] => (r, g, b, 255),
-                [r, g, b, a] => (r, g, b, a),
-                _ => return None,
-            };
-            let on_white = |v: u8| {
-                if a == 255 {
-                    u32::from(v)
-                } else {
-                    (u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255
+    if longer <= longest {
+        for _ in 0..height {
+            let row = reader.next_row().ok()??;
+            if channels == 3 {
+                out.extend_from_slice(row.data());
+            } else {
+                for pixel in row.data().chunks_exact(channels) {
+                    out.extend(on_white(pixel)?.map(|v| v as u8));
                 }
-            };
-            sums[*at] += on_white(r);
-            sums[*at + 1] += on_white(g);
-            sums[*at + 2] += on_white(b);
-            counts[*at / 3] += 1;
+            }
+        }
+        return jpeg(&out, tw, th);
+    }
+
+    let columns: Vec<_> = spans(width, tw).collect();
+    let mut sums = vec![[0u32; 3]; tw as usize];
+    for rows in spans(height, th) {
+        for _ in 0..rows {
+            let row = reader.next_row().ok()??;
+            let data = row.data();
+            match channels {
+                1 => add_png_row(data.as_chunks::<1>().0, &columns, &mut sums),
+                2 => add_png_row(data.as_chunks::<2>().0, &columns, &mut sums),
+                3 => add_png_row(data.as_chunks::<3>().0, &columns, &mut sums),
+                4 => add_png_row(data.as_chunks::<4>().0, &columns, &mut sums),
+                _ => return None,
+            }?;
+        }
+        for (&cols, sum) in columns.iter().zip(&mut sums) {
+            let count = (cols * rows).max(1);
+            out.extend(sum.map(|v| (v / count) as u8));
+            *sum = [0; 3];
         }
     }
-    finish(&mut sums, &mut counts);
     jpeg(&out, tw, th)
+}
+
+/// The number of source pixels along one axis for each output pixel. Mapping x to floor(x * target / source)
+/// puts the first pixel of group i at ceil(i * source / target).
+fn spans(source: u32, target: u32) -> impl Iterator<Item = u32> {
+    let start = move |i: u32| (u64::from(i) * u64::from(source)).div_ceil(u64::from(target)) as u32;
+    (0..target).map(move |i| start(i + 1) - start(i))
+}
+
+fn add_png_row<const N: usize>(
+    mut pixels: &[[u8; N]],
+    columns: &[u32],
+    sums: &mut [[u32; 3]],
+) -> Option<()> {
+    for (&cols, sum) in columns.iter().zip(sums) {
+        let (run, rest) = pixels.split_at_checked(cols as usize)?;
+        pixels = rest;
+        for pixel in run {
+            let [r, g, b] = on_white(pixel)?;
+            sum[0] += r;
+            sum[1] += g;
+            sum[2] += b;
+        }
+    }
+    Some(())
+}
+
+fn on_white(pixel: &[u8]) -> Option<[u32; 3]> {
+    let (rgb, a) = match *pixel {
+        [v] => ([v; 3], 255),
+        [v, a] => ([v; 3], a),
+        [r, g, b] => ([r, g, b], 255),
+        [r, g, b, a] => ([r, g, b], a),
+        _ => return None,
+    };
+    Some(rgb.map(|v| {
+        if a == 255 {
+            u32::from(v)
+        } else {
+            (u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255
+        }
+    }))
 }
 
 #[cfg(test)]
@@ -924,6 +957,39 @@ pub(crate) mod tests {
         }
         assert_eq!(size(&other), Some((8, 8)));
         assert_eq!(size(b""), None);
+    }
+
+    #[test]
+    fn png_spans_group_the_same_pixels_as_scaling_each_coordinate() {
+        for source in 1..=64 {
+            for target in 1..=source {
+                let mut counts = vec![0; target as usize];
+                for x in 0..source {
+                    counts[(x * target / source) as usize] += 1;
+                }
+                assert_eq!(spans(source, target).collect::<Vec<_>>(), counts);
+            }
+        }
+    }
+
+    #[test]
+    fn an_indexed_png_is_put_on_white_before_averaging() {
+        let mut bytes = Vec::new();
+        let mut e = png::Encoder::new(&mut bytes, 3, 3);
+        e.set_color(png::ColorType::Indexed);
+        e.set_palette(&[0, 127, 255, 8, 9, 10, 1, 2, 3][..]);
+        e.set_trns(&[128, 0, 255][..]);
+        e.write_header()
+            .unwrap()
+            .write_image_data(&[0, 1, 2, 2, 0, 1, 0, 1, 2])
+            .unwrap();
+
+        let (a, b, c) = ([127, 190, 255], [255; 3], [1, 2, 3]);
+        let full = [a, b, c, c, a, b, a, b, c];
+        assert_eq!(small(&bytes, 3), jpeg(full.as_flattened(), 3, 3));
+        // Groups of 2 and 1 on each axis, with the mean rounded down.
+        let fitted = [[127, 159, 192], [128, 128, 129], [191, 222, 255], c];
+        assert_eq!(small(&bytes, 2), jpeg(fitted.as_flattened(), 2, 2));
     }
 
     #[test]
