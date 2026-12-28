@@ -75,6 +75,18 @@ pub enum Cargo {
 }
 
 impl Cargo {
+    /// Only the exact ids sent by `offered` may be requested, even when other strings parse to the same index.
+    fn offered_size(&self, id: &str) -> Option<u64> {
+        let index = id.parse::<usize>().ok()?;
+        if id != index.to_string() {
+            return None;
+        }
+        match self {
+            Cargo::Files(items) => Some(items.get(index)?.size),
+            Cargo::Text(text) => (index == 0).then_some(text.len() as u64),
+        }
+    }
+
     fn what(&self) -> String {
         match self {
             Cargo::Files(items) => what(items.len(), items.iter().map(|i| i.name.as_str())),
@@ -568,7 +580,7 @@ impl Hub {
     fn ask_who(&self, at: Address) -> Option<bool> {
         let mut client = Client::new(self.identity()?, at, None, Arc::default());
         let body = serde_json::to_vec(&self.info()?).unwrap_or_default();
-        let answer = client.ask("register", Load::Json(&body), Some(SOON));
+        let answer = client.ask("register", Load::Json(body), Some(SOON));
         let answer = answer.ok().filter(|a| a.status == 200)?;
         let mut who = serde_json::from_slice::<Info>(&answer.body).ok()?;
         // What it has shown counts, and not what it says.
@@ -702,13 +714,12 @@ impl Hub {
         let only = device.at.secure.then_some(device.fingerprint.as_str());
         let mut client = Client::new(identity, device.at, only, stop.clone());
         let files = offered(cargo);
-        let offer = Offer { info, files };
-        let body = serde_json::to_vec(&offer).unwrap_or_default();
+        let body = serde_json::to_vec(&Offer { info, files }).unwrap_or_default();
         let path = match pin {
             Some(pin) => format!("prepare-upload?pin={}", encode(pin)),
             None => "prepare-upload".into(),
         };
-        let answer = match client.ask(&path, Load::Json(&body), None) {
+        let answer = match client.ask(&path, Load::Json(body), None) {
             Ok(answer) => answer,
             Err(e) => return failed(why(e)),
         };
@@ -721,6 +732,7 @@ impl Hub {
             429 => return failed("PIN 错的次数太多，对方暂时不接受"),
             other => return failed(&format!("对方出错了（{other}）")),
         };
+        drop(answer);
         let Ok(accepted) = accepted else {
             return failed("看不懂对方的回应");
         };
@@ -729,20 +741,20 @@ impl Hub {
             let path = format!("cancel?sessionId={session}");
             let _ = client.ask(&path, Load::Nothing, Some(SOON));
         };
-        let known = |name: &String| offer.files.contains_key(name);
-        if accepted.files.is_empty() || !accepted.files.keys().all(known) {
+        // The person may want only some of them. The original selection is unchanged while we wait.
+        let total = accepted.files.keys().try_fold(0u64, |sum, name| {
+            Some(sum.saturating_add(cargo.offered_size(name)?))
+        });
+        let Some(total) = total.filter(|_| !accepted.files.is_empty()) else {
             end(&mut client);
             return failed("对方的回应不对，没有传任何文件");
-        }
+        };
         let moved = self.change(|state| {
             let transfer = state.transfer(id).filter(|t| !t.stage.over())?;
             transfer.stage = Stage::Moving;
             transfer.at_file = (1, accepted.files.len());
             transfer.session = Some((device.at.ip, accepted.session_id.clone()));
-            // The person may want only some of them.
-            let wanted = |file: &FileInfo| accepted.files.contains_key(&file.id);
-            let sizes = offer.files.values().filter(|f| wanted(f)).map(|f| f.size);
-            transfer.total = sizes.fold(0, u64::saturating_add);
+            transfer.total = total;
             Some(transfer.moved.clone())
         });
         let Some(moved) = moved else {
@@ -751,7 +763,6 @@ impl Hub {
         // By their places, those that did not get there.
         let (mut lost, mut unsent) = (Vec::new(), false);
         for (at, (name, token)) in accepted.files.iter().enumerate() {
-            let file = &offer.files[name];
             self.change(|state| {
                 if let Some(transfer) = state.transfer(id) {
                     transfer.at_file.0 = at + 1;
@@ -762,7 +773,7 @@ impl Hub {
                 encode(name),
                 encode(token)
             );
-            match self.upload(&mut client, &path, cargo, file, &moved) {
+            match self.upload(&mut client, &path, cargo, name, &moved) {
                 Ok(200..=299) => {}
                 // It no longer knows of the transfer.
                 Ok(403 | 409) => {
@@ -826,7 +837,7 @@ impl Hub {
         client: &mut Client,
         path: &str,
         cargo: &Cargo,
-        file: &FileInfo,
+        name: &str,
         moved: &AtomicU64,
     ) -> Result<u16, Failure> {
         let mut last = Instant::now();
@@ -840,11 +851,11 @@ impl Hub {
         let patience = Some(STORED);
         let answer = match cargo {
             Cargo::Text(text) => {
-                let load = Load::File(&mut text.as_bytes(), file.size, &mut tell);
+                let load = Load::File(&mut text.as_bytes(), text.len() as u64, &mut tell);
                 client.ask(path, load, patience)
             }
             Cargo::Files(items) => {
-                let at: usize = file.id.parse().map_err(|_| Failure::Changed)?;
+                let at: usize = name.parse().map_err(|_| Failure::Changed)?;
                 let item = items.get(at).ok_or(Failure::Changed)?;
                 let mut open = std::fs::File::open(&item.path).map_err(|_| Failure::Changed)?;
                 let same = open.metadata().is_ok_and(|m| m.len() == item.size);
@@ -946,5 +957,41 @@ fn why(e: Failure) -> &'static str {
         Failure::Another => "这个地址现在是另一台设备，请重新搜索",
         Failure::Broken => "连接断了",
         Failure::Changed => "文件变了，或者读不了",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_exact_ids_in_the_offer_have_sizes() {
+        let items = (0..12)
+            .map(|i| Item {
+                path: PathBuf::new(),
+                name: format!("{i}.bin"),
+                size: i,
+            })
+            .collect();
+        for cargo in [Cargo::Files(Arc::new(items)), Cargo::Text("文字".into())] {
+            let files = offered(&cargo);
+            for (id, file) in &files {
+                assert_eq!(cargo.offered_size(id), Some(file.size));
+            }
+            for id in [
+                "",
+                "00",
+                "01",
+                "+0",
+                "+1",
+                "-1",
+                " 1",
+                "12",
+                "18446744073709551616",
+            ] {
+                assert_eq!(cargo.offered_size(id), None, "{id:?}");
+            }
+        }
+        assert_eq!(Cargo::Text("文字".into()).offered_size("1"), None);
     }
 }
