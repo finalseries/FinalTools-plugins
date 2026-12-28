@@ -114,13 +114,21 @@ impl Doc {
                 doc.starts.push(start as u32);
             }
             if end - start > LONGEST {
-                let mut rest = Characters(&text[start..end]);
-                if rest.by_ref().take(LONGEST).count() == LONGEST && !rest.0.is_empty() {
+                let line = &text[start..end];
+                let (shown, left) = if line.is_ascii() {
+                    // CRLF is the only multi-byte ASCII grapheme, and line endings are already excluded.
+                    (start + LONGEST, line.len() - LONGEST)
+                } else {
+                    let mut rest = Characters(line);
+                    rest.nth(LONGEST - 1);
+                    (end - rest.0.len(), rest.count())
+                };
+                if left > 0 {
                     doc.long.push(Long {
                         line: doc.lines,
-                        end: (end - rest.0.len()) as u32,
+                        end: shown as u32,
                         stop: end as u32,
-                        left: rest.count(),
+                        left,
                     });
                 }
             }
@@ -310,6 +318,28 @@ mod tests {
                 assert!(is == left && doc.text(range) == shown, "{one} {n}");
             }
         }
+    }
+
+    #[test]
+    fn ascii_controls_count_once_and_line_endings_do_not_count() {
+        let shown = "a".repeat(LONGEST - 2) + "\t\0";
+        for ending in ["\r", "\n", "\r\n"] {
+            let doc = Doc::new(format!("x\n{shown}\x0B\x1B\x7F{ending}y"));
+            assert_eq!(doc.line(1), (2..2 + LONGEST, 3));
+            assert_eq!(doc.next(1), 2 + LONGEST + 3 + ending.len());
+            assert_eq!(doc.text(doc.line(2).0), "y");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_suffix_can_extend_the_last_visible_character() {
+        let prefix = "a".repeat(LONGEST);
+        let shown = format!("{prefix}\u{301}");
+        let doc = Doc::new(format!("{shown}\n{shown}b👩‍🚀"));
+        assert_eq!(doc.line(0), (0..shown.len(), 0));
+        let (range, left) = doc.line(1);
+        assert_eq!(doc.text(range), shown);
+        assert_eq!(left, 2);
     }
 
     #[test]
