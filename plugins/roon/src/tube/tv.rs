@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use super::api::{Ask, Fetch};
 use super::deck::Track;
-use super::{Heard, Sound, Voice, Why};
+use super::{Ad, Heard, Sound, Voice, Why};
 use crate::link::Input;
 use crate::lyrics::written;
 use crate::zones::clean;
@@ -80,6 +80,14 @@ pub enum Unlinked {
 }
 
 /// Name and value of each, written for an address or as what is sent.
+/// The TV tells whether its ad can be skipped, and not in how long.
+fn ad(skips: bool) -> Sound {
+    Sound::Ad(Ad {
+        skips,
+        ..Ad::default()
+    })
+}
+
 fn form(all: &[(&str, &str)]) -> String {
     let each = all.iter().map(|(n, v)| format!("{n}={}", written(v)));
     each.collect::<Vec<_>>().join("&")
@@ -428,7 +436,7 @@ impl Song {
             return None;
         }
         if let Some(skips) = self.ad {
-            return Some(Sound::Ad { skips });
+            return Some(ad(skips));
         }
         let (when, of) = (self.when.filter(|_| self.goes)?, self.of);
         let at = self.at + now.duration_since(when).as_secs_f64();
@@ -473,7 +481,7 @@ impl Song {
             "onAdStateChange" | "adPlaying" if self.ours && self.ad.is_some() => {
                 let skips = event.is("isSkipEnabled");
                 self.ad = Some(skips);
-                Some(Sound::Ad { skips })
+                Some(ad(skips))
             }
             "onVolumeChanged" => Some(Sound::Volume {
                 part: (event.number("volume")? / 100.0).clamp(0.0, 1.0),
@@ -503,7 +511,7 @@ impl Song {
             // The times are the ad's.
             let skips = self.ad.unwrap_or_default();
             (self.ad, self.goes) = (Some(skips), false);
-            return Some(Sound::Ad { skips });
+            return Some(ad(skips));
         }
         let at = event.number("currentTime").unwrap_or_default();
         let of = event.number("duration").filter(|of| *of > 0.0);
@@ -1041,7 +1049,7 @@ mod tests {
         let mut song = Song::default();
         song.start("a", 0.0);
         song.hear(&shows("a"), now);
-        let ad = |skips| Some(Sound::Ad { skips });
+        let ad = |skips| Some(super::ad(skips));
         assert_eq!(song.hear(&state(1081, 3.0, "1"), now), ad(false));
         let skips = json!({"adState": "1", "isSkipEnabled": "true"});
         assert_eq!(song.hear(&event("onAdStateChange", skips), now), ad(true));

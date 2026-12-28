@@ -10,6 +10,11 @@ use crate::zones::{State, Zone};
 
 /// A few words to press.
 pub(super) fn pill(id: &'static str, words: &'static str) -> gpui::Stateful<gpui::Div> {
+    flat(id, words).hover(|s| s.opacity(0.8))
+}
+
+/// One that cannot be pressed.
+fn flat(id: &'static str, words: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .debug_selector(|| id.into())
@@ -21,8 +26,7 @@ pub(super) fn pill(id: &'static str, words: &'static str) -> gpui::Stateful<gpui
         .rounded_full()
         .bg(theme::fill())
         .text_size(px(12.))
-        .hover(|s| s.opacity(0.8))
-        .child(words)
+        .child(words.into())
 }
 
 impl Board {
@@ -54,6 +58,7 @@ impl Board {
                 panel.tab = super::panel::Tab::Next;
             }
             panel.turn.go(source, cx);
+            self.shine.again();
             // It is still in FinalTools' box.
             self.waits = Some(panel.query.clone()).filter(|q| !q.is_empty());
         }
@@ -94,12 +99,19 @@ impl Board {
             } => Some(why.text().into()),
             // Here only the site's own page has them. On a TV they are that one's.
             Standing {
-                ad: true, tv: None, ..
-            } if short => Some("兼容模式的广告".into()),
-            Standing {
-                ad: true, tv: None, ..
-            } => Some("兼容模式会放广告，之后就是这首歌".into()),
-            Standing { ad: true, .. } => Some("广告之后就是这首歌".into()),
+                ad: Some(ad),
+                tv: None,
+                ..
+            } => Some(match (ad.left, ad.nth) {
+                (Some(left), _) if short => format!("广告 {left} 秒").into(),
+                (Some(left), Some((n, of))) => {
+                    format!("兼容模式的广告 {n}/{of}，还有 {left} 秒").into()
+                }
+                (Some(left), None) => format!("兼容模式的广告，还有 {left} 秒").into(),
+                (None, _) if short => "兼容模式的广告".into(),
+                (None, _) => "兼容模式会放广告，之后就是这首歌".into(),
+            }),
+            Standing { ad: Some(_), .. } => Some("广告之后就是这首歌".into()),
             Standing {
                 fetches: Some(part),
                 ..
@@ -114,15 +126,25 @@ impl Board {
 
     /// Beside that, during an ad: past it once the site lets it be skipped, and to the way that has none.
     pub(super) fn ad_pills(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let now = self.tube().filter(|s| s.ad && s.trouble.is_none())?;
+        let now = self.tube().filter(|s| s.trouble.is_none())?;
+        let ad = now.ad?;
         let order = |id, words, order: Order| {
             let press = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 board.player().order(order.clone());
                 cx.notify();
             });
-            pill(id, words).h(px(22.)).on_click(press)
+            let pill = pill(id, words).h(px(22.)).text_color(theme::text());
+            pill.on_click(press)
         };
-        let skip = now.skips.then(|| order("skip-ad", "跳过广告", Order::Skip));
+        let skip = match ad.waits {
+            _ if ad.skips => Some(order("skip-ad", "跳过广告", Order::Skip)),
+            Some(waits) => {
+                let words = format!("{waits} 秒后可跳过");
+                let soon = flat("skip-soon", words).h(px(22.));
+                Some(soon.text_color(theme::soft()).opacity(0.7))
+            }
+            None => None,
+        };
         let back = (now.compat && now.tv.is_none())
             .then(|| order("no-ads", "换回默认方式", Order::Compat(false)));
         // An empty one would still take the room beside the words.

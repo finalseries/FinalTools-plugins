@@ -7,7 +7,7 @@ use super::panel::{place, press};
 use super::*;
 use crate::stage::Nest;
 use crate::tube::tv::Unlinked;
-use crate::tube::{shelf::LIBRARY, Linking, Standing, Why, OUTPUT};
+use crate::tube::{shelf::LIBRARY, Ad, Linking, Plan, Standing, Who, Why, OUTPUT};
 
 /// The panel with YouTube as the source, and nothing to play yet.
 fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
@@ -149,6 +149,52 @@ fn what_youtube_plays_is_wide_with_all_of_it_in_one_row(cx: &mut TestAppContext)
     let sheet = at("sheet", cx);
     assert!(sheet.bottom() <= button.top() && sheet.right() <= button.right() + px(1.));
     assert!(sheet.left() > px(0.) && sheet.top() > px(0.));
+}
+
+#[gpui::test]
+fn who_pays_for_it_sees_that_in_its_name(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    let mut title = None;
+    for (plan, name) in [
+        (None, "YouTube"),
+        (Some(Plan::Premium), "YouTube Premium"),
+        (Some(Plan::Lite), "YouTube Premium Lite"),
+        (Some(Plan::Music), "YouTube Music Premium"),
+    ] {
+        let who = Who {
+            name: "林夜".into(),
+            image: None,
+            plan,
+        };
+        let standing = Standing {
+            who: Some(who),
+            ..signed()
+        };
+        stands(standing, &t, &board, cx);
+        board.update(cx, |b, _| {
+            assert_eq!(b.called(Source::YouTube), name);
+            assert_eq!(b.called(Source::Roon), "Roon");
+        });
+        let row = ["source-roon", "source-youtube", "films"].map(|id| at(id, cx));
+        for (one, next) in row.iter().zip(&row[1..]) {
+            assert!(one.right() <= next.left(), "{name}: {one:?} {next:?}");
+        }
+        let cover = at("cover", cx);
+        assert!(row[2].right() <= cover.right() + px(1.), "{name}");
+        // What is paid for is a line of its own, which moves nothing.
+        assert_eq!(there("plan", cx), plan.is_some(), "{name}");
+        assert_eq!(*title.get_or_insert(at("title", cx)), at("title", cx));
+        if plan.is_some() {
+            let (line, title) = (at("plan", cx), at("title", cx));
+            assert!(
+                line.top() > cover.bottom() && line.bottom() <= title.top(),
+                "{line:?} {title:?}"
+            );
+        }
+    }
+    stands(Standing::default(), &t, &board, cx);
+    board.update(cx, |b, _| assert_eq!(b.called(Source::YouTube), "YouTube"));
 }
 
 #[gpui::test]
@@ -396,12 +442,37 @@ fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
     zoned("loading", true, &mut t, &board, cx);
     let ad = |skips| Standing {
         compat: true,
-        ad: true,
-        skips,
+        ad: Some(Ad {
+            skips,
+            ..Ad::default()
+        }),
         ..Standing::default()
     };
+    // One that cannot be skipped, or of which that is not known.
     stands(ad(false), &t, &board, cx);
-    assert!(!there("skip-ad", cx) && there("no-ads", cx));
+    assert!(!there("skip-ad", cx) && !there("skip-soon", cx) && there("no-ads", cx));
+    let soon = Standing {
+        ad: Some(Ad {
+            waits: Some(5),
+            left: Some(20),
+            nth: Some((1, 2)),
+            skips: false,
+        }),
+        ..ad(false)
+    };
+    stands(soon, &t, &board, cx);
+    let said = |short| {
+        board.read_with(cx, |b, _| {
+            let zone = b.player().shown().cloned();
+            b.no_bar(zone.as_ref(), short)
+        })
+    };
+    assert_eq!(said(false).unwrap(), "兼容模式的广告 1/2，还有 20 秒");
+    assert_eq!(said(true).unwrap(), "广告 20 秒");
+    // It is too early for that.
+    assert!(!there("skip-ad", cx));
+    click("skip-soon", cx);
+    assert_eq!(t.ordered(), []);
     stands(ad(true), &t, &board, cx);
     click("skip-ad", cx);
     assert_eq!(t.ordered(), [Order::Skip]);
@@ -414,7 +485,7 @@ fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
         ..ad(true)
     };
     stands(away, &t, &board, cx);
-    assert!(there("skip-ad", cx) && !there("no-ads", cx));
+    assert!(there("skip-ad", cx) && !there("skip-soon", cx) && !there("no-ads", cx));
     stands(Standing::default(), &t, &board, cx);
     assert!(!there("skip-ad", cx) && !there("no-ads", cx));
 }

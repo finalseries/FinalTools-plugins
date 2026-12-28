@@ -31,8 +31,8 @@ use crate::queue::{self, Queued};
 use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
 use crate::{lock, net, random, win};
-pub use api::Who;
 use api::{Account, Client, Fetch, Wrong};
+pub use api::{Plan, Who};
 use deck::{Deck, Track};
 use shelf::Shelf;
 use tv::{Screen, Site, Unlinked};
@@ -118,6 +118,19 @@ impl Why {
     }
 }
 
+/// What comes before a song.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ad {
+    /// The person may skip it by now.
+    pub skips: bool,
+    /// Or may in so many seconds. None for one that cannot be skipped, or where that is not known.
+    pub waits: Option<u32>,
+    /// So many seconds of it are left, where that is known.
+    pub left: Option<u32>,
+    /// Which one of how many, where there are more.
+    pub nth: Option<(u32, u32)>,
+}
+
 /// What a voice tells of the song it was given.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Sound {
@@ -127,10 +140,8 @@ pub enum Sound {
         of: Option<f64>,
         plays: bool,
     },
-    /// Something else comes first, which the person may skip by now or not.
-    Ad {
-        skips: bool,
-    },
+    /// Something else comes first.
+    Ad(Ad),
     /// There is a film to be seen, or none any more.
     Film(bool),
     /// How loud it is, where that is not decided here.
@@ -213,9 +224,8 @@ pub struct Standing {
     /// Once it is known.
     pub who: Option<Who>,
     pub trouble: Option<Why>,
-    /// Something is played before the song, and it can be skipped.
-    pub ad: bool,
-    pub skips: bool,
+    /// This is played before the song.
+    pub ad: Option<Ad>,
     /// So much of what fetches songs is here, of a hundred, while it is not all.
     pub fetches: Option<u8>,
     /// Songs are played as in their films, where they have one, and one is looked for just now.
@@ -800,8 +810,7 @@ impl<W: Way> Tube<W> {
         (self.standing.is_film, self.standing.film) = (track.film, false);
         (self.at, self.of) = (from, track.length);
         (self.ordered, self.heard, self.sought) = (now, now, None);
-        (self.standing.trouble, self.standing.ad) = (None, false);
-        self.standing.skips = false;
+        (self.standing.trouble, self.standing.ad) = (None, None);
         let Some(own) = self.as_heard(&track) else {
             self.awaits = true;
             // The one before is not to go on meanwhile.
@@ -928,8 +937,20 @@ impl<W: Way> Tube<W> {
         let (client, back, person) = (self.client.clone(), self.back.clone(), self.persons);
         std::thread::spawn(move || {
             // That it is nobody any more is told once something is wanted that needs them.
-            if let Ok(who) = client.who() {
+            let Ok(who) = client.who() else {
+                return;
+            };
+            let tell = |plan| {
+                let who = Who {
+                    plan,
+                    ..who.clone()
+                };
                 let _ = back.send(Input::Tube(Heard::Who(person, who)));
+            };
+            // Their name does not wait for what they pay for.
+            tell(None);
+            if let Some(plan) = client.plan().or(who.plan) {
+                tell(Some(plan));
             }
         });
     }
@@ -938,8 +959,8 @@ impl<W: Way> Tube<W> {
     fn go_on(&mut self) {
         let wanted = self.wants || self.standing.trouble.is_some();
         self.run = None;
-        (self.standing.trouble, self.standing.ad) = (None, false);
-        (self.standing.skips, self.standing.film) = (false, false);
+        (self.standing.trouble, self.standing.ad) = (None, None);
+        self.standing.film = false;
         self.awaits = false;
         if wanted && !self.dry && self.deck.current().is_some() {
             self.begin(self.at);
@@ -951,7 +972,7 @@ impl<W: Way> Tube<W> {
     /// Nothing is heard any more, and pressing play begins with this song from here.
     fn rest(&mut self, at: f64) {
         (self.run, self.wants, self.state, self.at) = (None, false, State::Stopped, at);
-        (self.standing.ad, self.standing.skips) = (false, false);
+        self.standing.ad = None;
         (self.standing.film, self.awaits) = (false, false);
     }
 
@@ -1142,16 +1163,13 @@ impl<W: Way> Tube<W> {
                 self.begun = true;
                 (self.at, self.of) = (at, of.or(self.of));
                 self.state = if plays { State::Playing } else { State::Paused };
-                if self.standing.ad {
-                    (self.standing.ad, self.standing.skips) = (false, false);
+                if self.standing.ad.take().is_some() {
                     self.stand();
                 }
                 self.tell();
             }
-            Sound::Ad { skips } => {
-                let before = (self.standing.ad, self.standing.skips);
-                (self.standing.ad, self.standing.skips) = (true, skips);
-                if before != (true, skips) {
+            Sound::Ad(ad) => {
+                if self.standing.ad.replace(ad) != Some(ad) {
                     self.stand();
                 }
             }

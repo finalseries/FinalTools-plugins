@@ -327,6 +327,10 @@ impl Board {
         if panel.is_some_and(|p| p.turn.moves(now)) {
             window.request_animation_frame();
         }
+        self.shine.places.clear();
+        if self.shine.moves(now) {
+            window.request_animation_frame();
+        }
         let (shape, then) = self.shape(window, cx);
         let page = |body: AnyElement| {
             let page = div().w(px(PAGE)).h_full().mx_auto().pt(px(12.)).flex();
@@ -347,6 +351,7 @@ impl Board {
         } else if searches && shown {
             self.results(live, cx).into_any_element()
         } else {
+            self.shines(now, cx);
             let left = self.stage(shape, cx).into_any_element();
             let before = (!shown).then_some(view);
             // As wide as it will be all the while, so that no line of the words breaks anew.
@@ -379,6 +384,8 @@ impl Board {
         let remote = place.map(|p| p.remote.clone());
         let stand = place.and_then(|p| p.stand.clone());
         let signs = self.signs;
+        let plan = self.paid(self.source);
+        let shine = plan.and_then(|plan| self.shine.over(plan, cx));
         let all = div()
             .id("window")
             .relative()
@@ -417,6 +424,7 @@ impl Board {
             )))
             .children(self.sweep(window, cx))
             .child(div().relative().size_full().child(body))
+            .children(shine)
             .when(!shown && !stays && !self.keys, |d| {
                 let line = div().absolute().top(px(11.)).right(px(20.));
                 let line = line.flex().items_center().gap(px(12.));
@@ -620,11 +628,46 @@ impl Board {
                     .items_center()
                     .justify_center()
                     .relative()
+                    .child(super::shine::mark(&self.shine.places.cover))
                     .child(picture)
                     .children(self.film_over(shape, cx)),
             )
             .child(self.source_names(shape.broad, cx).mt(px(10.)))
             .child(under)
+    }
+
+    /// What the person pays for comes once the cover is there, and all that it flies between.
+    fn shines(&mut self, now: std::time::Instant, cx: &mut Context<Self>) {
+        let ready = |p: &Panel| p.open && p.turn.there(now);
+        let ready = self.panel.as_ref().is_some_and(ready);
+        let plan = self.paid(self.source).is_some();
+        if ready || !plan {
+            self.shine.stands(plan, ready, cx);
+        }
+        if ready && plan && self.shine.waits.is_none() {
+            self.shine.waits = Some(cx.spawn(async move |board, cx| loop {
+                cx.background_executor().timer(super::shine::RESTS).await;
+                let asked = board.update(cx, |board, cx| {
+                    if board.shine_with_song(cx) {
+                        cx.notify();
+                    }
+                });
+                if asked.is_err() {
+                    break;
+                }
+            }));
+        }
+    }
+
+    /// The song may be another. Whether a light goes over the letters now.
+    pub(super) fn shine_with_song(&mut self, cx: &mut Context<Self>) -> bool {
+        let (song, plays) = {
+            let player = self.player();
+            let plays = player.shown().is_some_and(|z| z.state == State::Playing);
+            (player.song(), plays)
+        };
+        let open = self.panel.as_ref().is_some_and(|p| p.open);
+        self.shine.heard(song, open && plays, cx)
     }
 
     /// Puts the film over the cover once it is known where that is.

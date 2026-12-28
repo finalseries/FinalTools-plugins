@@ -353,6 +353,8 @@ impl Board {
             .hover(|s| s.bg(theme::fill()))
             .when(self.over.is_none(), |d| d.tooltip(tip(name)))
             .on_click(press)
+            .relative()
+            .child(super::shine::mark(&self.shine.places.face))
             .child(self.face(&standing, 26.));
         Some(round.into_any_element())
     }
@@ -378,13 +380,18 @@ impl Board {
     pub(super) fn who_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let standing = self.tube().unwrap_or_default();
         let name = standing.who.as_ref().map(|w| w.name.clone());
+        let plan = standing.who.as_ref().and_then(|w| w.plan);
+        let under = match plan {
+            Some(plan) => format!("尊贵的 {} 用户", plan.name()),
+            None => "YouTube".into(),
+        };
         let leave = cx.listener(|board, _: &ClickEvent, _, cx| {
             board.over = None;
             board.finder.clear();
             board.player().order(Order::SignOut);
             cx.notify();
         });
-        let wide = 236.;
+        let wide = 252.;
         sheet()
             .debug_selector(|| "who-sheet".into())
             .left(window.viewport_size().width - px(wide + 20.))
@@ -409,7 +416,7 @@ impl Board {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(name.unwrap_or("已登录".into())),
                             )
-                            .child(faint("YouTube")),
+                            .child(faint(under)),
                     ),
             )
             .child(super::over::rule())
