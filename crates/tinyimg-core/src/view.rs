@@ -1,6 +1,8 @@
 //! The same part of a picture before and after, pixel for pixel, for the person to judge the loss by. A whole picture made
 //! small enough for a panel would hide what the compression did.
 
+mod region;
+
 use image::metadata::Orientation;
 use image::{DynamicImage, RgbaImage};
 
@@ -18,17 +20,9 @@ pub fn compare(before: &[u8], after: &[u8], width: u32, height: u32) -> Result<V
     let target = (new.width, new.height);
     let (w, h) = (width.clamp(1, new.width), height.clamp(1, new.height));
     let (x, y) = busiest(&new, w, h);
-    let part = |image: &Image| pixels(crop(image, x, y, w, h));
-    let right = part(&new)?;
+    let right = pixels(crop(&new, x, y, w, h))?;
     drop(new);
-    let old = shown(before)?;
-    // The whole of it, as the result was made: a part cut out first would start and end between two pixels.
-    let left = if (old.width, old.height) == target {
-        part(&old)?
-    } else {
-        part(&resize::to(&old, target.0, target.1))?
-    };
-    drop(old);
+    let left = pixels(region::original(shown(before)?, target, x, y, w, h))?;
     let mut both = RgbaImage::new(2 * w + BETWEEN, h);
     image::imageops::replace(&mut both, &left, 0, 0);
     image::imageops::replace(&mut both, &right, i64::from(w + BETWEEN), 0);
