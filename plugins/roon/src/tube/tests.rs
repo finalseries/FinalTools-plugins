@@ -112,8 +112,10 @@ fn made(folder: &Folder) -> Tube<Out> {
         tvs: folder.0.join("tvs.bin"),
         sign_in: Box::new(|_, _| ()),
         forget: Box::new(|| true),
+        renew: Arc::new(|| Err(Unrenewed::Nobody)),
         patience: (NATIVE, WEB),
         file: folder.0.join("account.bin"),
+        notes: folder.0.join("sign-in.txt"),
     };
     let (orders, inputs) = channel();
     let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
@@ -186,6 +188,7 @@ impl Run {
         let (signs, forgets, tvs) = (say.clone(), say.clone(), say.clone());
         // With this in the folder the browser cannot forget.
         let stuck = folder.0.join("stuck");
+        let newer = folder.0.join("newer");
         let tools = Tools {
             fetch,
             native: make(false),
@@ -201,8 +204,14 @@ impl Run {
                 let _ = forgets.send((true, Told::Forget));
                 !stuck.exists()
             }),
+            // With this in it there is somebody the site knows.
+            renew: Arc::new(move || match newer.exists() {
+                true => Ok(cookies("new")),
+                false => Err(Unrenewed::Nobody),
+            }),
             patience,
             file: file.clone(),
+            notes: folder.0.join("sign-in.txt"),
         };
         let desk = Desk::new(Out(tell, saved.clone()), kept);
         let tube = Tube::new(desk, tools, orders.clone(), inputs);
@@ -699,6 +708,85 @@ fn an_account_is_kept_sealed_until_the_person_leaves() {
     // Nowhere else is there anything of it.
     let saved = lock(&run.saved).clone();
     assert!(!saved.iter().any(|k| format!("{k:?}").contains(secret)));
+}
+
+fn cookies(other: &str) -> Account {
+    let own = ("SAPISID".into(), "a secret of the person".into());
+    Account(vec![own, ("SIDCC".into(), other.into())])
+}
+
+/// Knows the person by the newer cookies only.
+fn strict(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
+    if !ask.url.contains("account_menu") {
+        return site(ask);
+    }
+    let known = |h: &(&str, String)| h.0 == "Cookie" && h.1.contains("SIDCC=new");
+    if !ask.headers.iter().any(known) {
+        return Some((401, b"{}".to_vec()));
+    }
+    let name = json!({"simpleText": "林夜"});
+    let answer = json!({"activeAccountHeaderRenderer": {"accountName": name}});
+    Some((200, answer.to_string().into_bytes()))
+}
+
+#[test]
+fn newer_cookies_are_kept_and_the_person_need_not_sign_in_again() {
+    let mut run = Run::at_site(Kept::default(), Arc::new(strict));
+    std::fs::write(run.file.with_file_name("newer"), "").unwrap();
+    run.hears(Heard::Account(Some(cookies("old"))));
+    let standing = run.stands(|s| s.who.is_some());
+    assert!(standing.signed);
+    assert_eq!(standing.who.unwrap().name, "林夜");
+    assert!(read(&run.file).unwrap() == cookies("new"));
+    // The page that plays has newer ones still, and somebody else's are not taken.
+    run.hears(Heard::Cookies(cookies("newest")));
+    let other = Account(vec![("SAPISID".into(), "another".into())]);
+    run.hears(Heard::Cookies(other));
+    run.order(Order::SignIn(None));
+    run.stands(|s| s.signing);
+    assert!(read(&run.file).unwrap() == cookies("newest"));
+    // What was on its way when the person left brings nobody back, and says nothing.
+    run.order(Order::SignOut);
+    run.stands(|s| !s.signed);
+    run.hears(Heard::Cookies(cookies("late")));
+    run.hears(Heard::Renewed(Ok(())));
+    run.hears(Heard::SignedOut);
+    run.end();
+    assert!(!run.file.exists() && !run.file.with_extension("new").exists());
+    let said = |n: News| matches!(n, News::Said { wrong: true, .. });
+    assert!(!run.news.try_iter().any(said));
+    let notes = std::fs::read_to_string(run.file.with_file_name("sign-in.txt")).unwrap();
+    assert!(notes.contains("已从浏览器取得新的") && !notes.contains("secret"));
+}
+
+#[test]
+fn who_is_known_nowhere_is_asked_to_sign_in_and_the_reason_is_noted() {
+    let mut run = Run::at_site(Kept::default(), Arc::new(|_| Some((401, b"{}".to_vec()))));
+    run.hears(Heard::Account(Some(cookies("old"))));
+    run.stands(|s| s.signed);
+    // Music like it is asked for with the account.
+    run.does(Act::Now, &["a"]);
+    run.news(|n| match n {
+        News::Said { text, wrong: true } if text.contains("重新登录") => Some(()),
+        _ => None,
+    });
+    assert!(!run.stands(|_| true).signed && !run.file.exists());
+    run.end();
+    let notes = std::fs::read_to_string(run.file.with_file_name("sign-in.txt")).unwrap();
+    assert!(notes.contains("Google 也要求重新登录"));
+}
+
+#[test]
+fn few_lines_are_kept_of_what_became_of_the_account() {
+    let folder = Folder::new();
+    let file = folder.0.join("sign-in.txt");
+    for n in 0..LINES + 5 {
+        note(&file, &format!("n{n}"));
+    }
+    let notes = std::fs::read_to_string(&file).unwrap();
+    let lines: Vec<&str> = notes.lines().collect();
+    assert_eq!(lines.len(), LINES);
+    assert!(lines[0].ends_with("UTC  n5") && lines[LINES - 1].ends_with("n24"));
 }
 
 #[test]
