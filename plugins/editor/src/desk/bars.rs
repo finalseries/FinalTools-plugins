@@ -129,7 +129,7 @@ impl Desk {
                 let count = if known == now {
                     count
                 } else {
-                    word::edit::count(&editor.text())
+                    editor.word_count()
                 };
                 self.count.set((now, count));
                 format!("{count} 字")
