@@ -793,3 +793,14 @@ fn the_smallest_window_with_the_largest_text_has_room_for_all(cx: &mut TestAppCo
     next_frame(&shell, cx);
     assert!(shell.update(cx, |s, _| s.processes.aside) > px(0.));
 }
+
+#[test]
+fn why_there_is_no_answer_is_said_as_a_sentence_after_it() {
+    use crate::processes::field::{Part, State};
+    let answer = vec![
+        Part::Own(words::UNSURE.text()),
+        Part::State(State::Unavailable(crate::source::Lack::Denied)),
+    ];
+    let said = crate::shell::values::spoken(&answer);
+    assert_eq!(said, "无法确认，无法取得：Windows 拒绝");
+}

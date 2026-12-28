@@ -17,7 +17,7 @@ use super::super::controls::{Kind, Region};
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Page, PageDown, PageUp, Shell, Up};
-use super::{name_of, Pause, LIST, SEARCH};
+use super::{name_of, Pause, RowSaid, LIST, SEARCH};
 use crate::processes::field::{missing, Cell, Field, Part, State};
 use crate::processes::search::Hit;
 use crate::processes::table::{Go, Key, Of, Row, Seen, View};
@@ -473,7 +473,8 @@ impl Shell {
         let button = self
             .pressable(
                 id.into(),
-                Role::ColumnHeader,
+                // Of a heading of a column it is not said that it can be pressed.
+                Role::Button,
                 label,
                 Some(Region::Page),
                 cx,
@@ -530,6 +531,7 @@ impl Shell {
         let is_flat = processes.table.how().view == View::List;
         let (handle, mark) = self.controls.borrow_mut().part_in_page(LIST, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Page)));
+        let is_focused = handle.is_focused(window);
         let count = rows.len();
         let list = uniform_list(
             "processes-rows",
@@ -542,7 +544,7 @@ impl Shell {
             .id(LIST)
             .role(if is_flat { Role::ListBox } else { Role::Tree })
             .aria_label(words::PROCESSES.text())
-            .aria_size_of_set(count)
+            .aria_size_of_set(self.seat(is_focused).1)
             .track_focus(&handle)
             .flex_1()
             .min_h_0()
@@ -567,7 +569,7 @@ impl Shell {
                 }
             }))
             // The one the keyboard is at first: it is what a screen reader is at, also when it is out of sight.
-            .children(self.row_at_keyboard(window, cx))
+            .children(self.row_at_keyboard(is_focused, window, cx))
             .child(mark)
             .child(div().absolute().inset_0().right(BAR).child(list))
             .children(self.down_bar(count, window, cx))
@@ -611,39 +613,72 @@ impl Shell {
         cx.stop_propagation();
     }
 
+    /// Which row the keyboard is at, and of how many. As long as it stays there these are what they were when it came:
+    /// Narrator reads the whole row out again when they change (SM-REQ-440). What they are now is among the words then.
+    fn seat(&self, is_focused: bool) -> (usize, usize) {
+        let table = &self.processes.table;
+        let now = (table.at(), table.rows().len());
+        let said = self.processes.said.borrow();
+        let id = table.row_at().map(|row| said_id(&row.key));
+        // As the keyboard leaves, a screen reader is still at it.
+        let last = said
+            .as_ref()
+            .filter(|last| Some(&last.id) == id.as_ref() && (is_focused || last.was_focused));
+        last.map_or(now, |last| last.seat)
+    }
+
     /// Nothing to be seen: the row as a screen reader has it. It is the same one from one update to the next, and only
     /// another when the keyboard comes to another.
-    fn row_at_keyboard(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn row_at_keyboard(
+        &self,
+        is_focused: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
         let table = &self.processes.table;
         let row = table.row_at()?;
         let view = self.processes.list.0.borrow().base_handle.bounds();
         let place = self.row_place(table.at(), window);
+        let id = said_id(&row.key);
+        let seat = self.seat(is_focused);
+        let mut name = self.name_of(row);
+        if seat != (table.at(), table.rows().len()) {
+            let now = [table.at() + 1, table.rows().len()].map(|n| n.to_string());
+            name.push_str(&words::AND.text());
+            name.push_str(&words::NOW_AT.with(&[&now[0], &now[1]]));
+        }
+        let mut place = (place.top() - view.top(), place.size.height);
+        let mut said = self.processes.said.borrow_mut();
+        // Of something that changes in any other way at the same time, another name is told, and the whole row read out
+        // again (SM-REQ-440). So it goes to its new place one frame after its words have changed.
+        if let Some(last) = said.as_ref().filter(|last| last.id == id) {
+            if last.name != name && last.place != place {
+                place = last.place;
+                let shell = cx.entity_id();
+                window.on_next_frame(move |_, cx| cx.notify(shell));
+            }
+        }
+        *said = Some(RowSaid {
+            id: id.clone(),
+            name: name.clone(),
+            place,
+            seat,
+            was_focused: is_focused,
+        });
         Some(
-            self.said_of(
-                format!("at-{}", id_of(&row.key)).into(),
-                table.at(),
-                row,
-                cx,
-            )
-            .aria_active_descendant()
-            .absolute()
-            .left_0()
-            .top(place.top() - view.top())
-            .w_full()
-            .h(place.size.height),
+            self.said_of(id, seat.0, name, row, cx)
+                .aria_active_descendant()
+                .absolute()
+                .left_0()
+                .top(place.0)
+                .w_full()
+                .h(place.1),
         )
     }
 
-    /// What a screen reader has of a row, and does with it.
-    fn said_of(
-        &self,
-        id: SharedString,
-        n: usize,
-        row: &Row,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<Div> {
+    /// What is said of a row, all of it as it is now.
+    fn name_of(&self, row: &Row) -> String {
         let table = &self.processes.table;
-        let is_flat = table.how().view == View::List;
         let mut said: Vec<String> = Vec::new();
         for field in self.settings.columns() {
             let cell = spoken(&self.cell_of(&row.of, field, row.has_ended));
@@ -653,13 +688,24 @@ impl Shell {
             });
         }
         said.splice(1..1, beside_name(row).iter().map(|w| w.to_string()));
-        if table.how().view == View::Tree && row.level > 0 {
-            said.push(
-                words::LEVEL_IS
-                    .with(&[&(row.level + 1).to_string()])
-                    .to_string(),
-            );
+        if table.how().view != View::List {
+            let level = (row.level + 1).to_string();
+            said.push(words::LEVEL_IS.with(&[&level]).to_string());
         }
+        said.join(&words::AND.text())
+    }
+
+    /// What a screen reader has of a row, and does with it.
+    fn said_of(
+        &self,
+        id: SharedString,
+        n: usize,
+        name: String,
+        row: &Row,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let table = &self.processes.table;
+        let is_flat = table.how().view == View::List;
         let on = |key: &Key, does: fn(&mut Shell, &Key, &mut Window, &mut Context<Shell>)| {
             let key = key.clone();
             let does = cx.listener(move |this, _: &(), window, cx| {
@@ -682,10 +728,9 @@ impl Shell {
             true => Role::ListBoxOption,
             false => Role::TreeItem,
         });
-        named_quietly(node, said.join(&words::AND.text()))
+        named_quietly(node, name)
             .aria_position_in_set(n)
             .aria_selected(table.chosen() == Some(&row.key))
-            .when(!is_flat, |d| d.aria_level(row.level + 1))
             .when_some(row.is_open, |d, is_open| d.aria_expanded(is_open))
             .on_a11y_action(Action::Focus, on(&row.key, come_to))
             .on_a11y_action(Action::Click, on(&row.key, come_to))
@@ -794,7 +839,7 @@ impl Shell {
         let row = match is_at {
             true => div().into_any_element(),
             false => self
-                .said_of(id_of(&row.key).into(), n, row, cx)
+                .said_of(id_of(&row.key).into(), n, self.name_of(row), row, cx)
                 .absolute()
                 .inset_0()
                 .into_any_element(),
@@ -1202,6 +1247,11 @@ fn field_is_right(field: Field) -> bool {
             | Field::Cards
             | Field::Threads
     )
+}
+
+/// Of the row the keyboard is at.
+fn said_id(key: &Key) -> SharedString {
+    format!("at-{}", id_of(key)).into()
 }
 
 /// The same for the same row, wherever it is.

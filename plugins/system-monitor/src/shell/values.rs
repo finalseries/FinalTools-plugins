@@ -10,7 +10,7 @@ use gpui::{div, AnyElement, Div, Role, SharedString, Stateful};
 use super::view::words_of;
 use super::Shell;
 use crate::metrics::outside::{mark, Outside, Piece};
-use crate::processes::field::{missing, Cell, Part, State};
+use crate::processes::field::{before, missing, Cell, Part, State};
 #[cfg(feature = "trial")]
 use crate::source::Shown;
 use crate::theme::{color, Palette};
@@ -201,5 +201,10 @@ pub fn spoken(cell: &Cell) -> String {
         Part::Outside(of) => of.spoken(),
         Part::State(state) => state.whole().to_string(),
     };
-    cell.iter().map(part).collect()
+    let mut all = String::new();
+    for (n, of) in cell.iter().enumerate() {
+        all.push_str(&before(cell, n));
+        all.push_str(&part(of));
+    }
+    all
 }

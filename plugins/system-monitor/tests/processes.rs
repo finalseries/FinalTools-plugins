@@ -598,7 +598,8 @@ fn a_tree_of_two_hundred_levels_can_be_walked_to_its_end() {
     });
     for made in &round {
         let row = until("the circle", LONG, || person.row(&number(made.id())));
-        assert!(!row.name.contains("第 "), "{}", row.name);
+        let level = words::LEVEL_IS.with(&["1"]);
+        assert!(row.name.contains(&*level), "{}", row.name);
     }
     person.presses_row(&number(ids[0]));
     for (n, id) in ids.iter().enumerate().skip(1) {
@@ -792,7 +793,7 @@ fn nothing_is_read_out_while_the_person_does_nothing() {
             assert_eq!(person.hears(), "", "{view}, {what}");
             let told = std::mem::take(&mut *renamed.lock().unwrap());
             let of_rows = [UIA_TreeItemControlTypeId, UIA_ListItemControlTypeId];
-            let told = told.iter().filter(|k| of_rows.contains(k)).count();
+            let told = told.iter().filter(|t| of_rows.contains(&t.kind)).count();
             assert_eq!(told, 0, "{view}, {what}");
         };
         watch("the row", &|| person.row(&own).map(name));
@@ -812,6 +813,51 @@ fn nothing_is_read_out_while_the_person_does_nothing() {
                 person.things().into_iter().find(field).map(name)
             });
         }
+        person.quits();
+    }
+}
+
+/// Its place among the others and how many there are change by themselves, which is no reason to say the row again.
+#[test]
+fn nothing_is_read_out_when_the_row_comes_to_another_place() {
+    let place = Place::new("place");
+    let still = Made::new();
+    let own = number(still.id());
+    // As groups the new ones would be one with it.
+    for view in ["list", "tree"] {
+        let person = open(&place, view, "created", false);
+        search_for(&person, &still.id().to_string());
+        person.presses_row(&own);
+        search_for(&person, "");
+        person.presses_row(&own);
+        let renamed = person.renamed();
+        pause(1500);
+        person.hears();
+        renamed.lock().unwrap().clear();
+        let before = person.row(&own).unwrap().place;
+        assert!(before.0 > 0 && before.1 >= before.0, "{before:?}");
+        let above: Vec<Made> = (0..3).map(|_| Made::new()).collect();
+        // Rows keep their places for three seconds after what the person did. Whoever asks has where it is now.
+        let now_at = t(words::NOW_AT);
+        let now_at = now_at.split("{}").next().unwrap();
+        let now = until("another place", LONG, || {
+            person.row(&own).filter(|r| r.name.contains(now_at))
+        });
+        assert_eq!((now.place, now.chosen), (before, Some(true)));
+        // What is told comes a little later.
+        pause(1500);
+        let told = std::mem::take(&mut *renamed.lock().unwrap());
+        // What the keyboard is not at is not read out.
+        let told: Vec<_> = told.iter().filter(|t| t.name.contains(&own)).collect();
+        assert!(told.is_empty(), "{view}: {told:?}");
+        assert_eq!(person.hears(), "", "{view}");
+        // When the keyboard has left, it is the place of now again.
+        person.goes_to(&t(words::SEARCH));
+        until("its place", LONG, || {
+            let row = person.row(&own)?;
+            (row.place.0 != before.0 && !row.name.contains(now_at)).then_some(())
+        });
+        drop(above);
         person.quits();
     }
 }

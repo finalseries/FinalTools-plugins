@@ -383,12 +383,13 @@ fn a_full_disk_is_told_and_asked_about_and_tried_again() {
     place.wish("save-fails");
     person.presses(&t(words::APPEARANCE_LIGHT));
     person.waits_for(&words::UNSAVED.text(), seconds(5));
+    let closed = Instant::now();
     person.post(WM_CLOSE, 0, 0);
     person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
-    // Too early.
     person.presses(&t(words::LEAVE));
     pause(100);
-    assert!(person.is_there());
+    // Too early, unless the computer is so busy that this came after the wait (src/shell/tests.rs has it by a clock).
+    assert!(person.is_there() || closed.elapsed() > Duration::from_millis(500));
     // The wait begins anew when another test's window takes the front.
     until("end", LONG, || {
         person.tries_to_press(&t(words::LEAVE));

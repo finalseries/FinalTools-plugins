@@ -3,7 +3,7 @@
 use std::net::Ipv6Addr;
 use std::ops::Range;
 
-use super::field::{missing, Cell, Field, Part};
+use super::field::{before, missing, Cell, Field, Part};
 use crate::metrics::outside::{mark, Outside};
 use crate::words;
 
@@ -49,7 +49,8 @@ pub fn row(cells: Vec<(Field, Cell)>, names: &Names) -> Copied {
 /// `field` is one that may be copied.
 pub fn cell(cell: &Cell, names: &Names) -> Copied {
     let mut copied = Copied::default();
-    for part in cell {
+    for (n, part) in cell.iter().enumerate() {
+        copied.text.push_str(&before(cell, n));
         match part {
             Part::Own(text) => copied.text.push_str(text),
             Part::Missing(count) => copied.text.push_str(&missing(*count)),
@@ -398,6 +399,17 @@ mod tests {
         names.accounts = vec!["USERPROFILE".into(), "U".into()];
         let of = redacted(&outside("C:\\Users\\mia\\x\u{202e}"), &names);
         assert_eq!(of, (r"%USERPROFILE%\x[U+202E]".into(), 1));
+    }
+
+    #[test]
+    fn why_there_is_no_answer_is_a_sentence_after_it() {
+        let answer = vec![
+            Part::Own(words::UNSURE.text()),
+            Part::State(State::Unavailable(Lack::Denied)),
+        ];
+        assert_eq!(cell(&answer, &names()).text, "无法确认，无法取得");
+        let alone = vec![Part::State(State::Unavailable(Lack::Denied))];
+        assert_eq!(cell(&alone, &names()).text, "无法取得");
     }
 
     #[test]

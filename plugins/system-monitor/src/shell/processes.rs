@@ -8,7 +8,7 @@ mod popup;
 #[cfg(test)]
 mod tests;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -72,6 +72,8 @@ pub struct Processes {
     pub table: Table,
     still: Option<Instant>,
     list: UniformListScrollHandle,
+    /// What a screen reader had of the row the keyboard is at the last time it was drawn.
+    said: RefCell<Option<RowSaid>>,
     /// How much of the columns beside the name is left of the window.
     aside: Pixels,
     /// How wide the person made them, by [`Field::key`].
@@ -100,6 +102,16 @@ pub struct Processes {
     /// Tests give it what it shows.
     #[cfg(test)]
     is_given: bool,
+}
+
+/// Which row it was, what was said of it, how far down and how high it was, and which one of how many when the keyboard
+/// came to it.
+struct RowSaid {
+    id: SharedString,
+    name: String,
+    place: (Pixels, Pixels),
+    seat: (usize, usize),
+    was_focused: bool,
 }
 
 type Clipboard = Arc<dyn Fn(&[u16], bool) -> bool + Send + Sync>;
@@ -168,6 +180,7 @@ impl Processes {
             table: Table::new(settings.how()),
             still: None,
             list: UniformListScrollHandle::new(),
+            said: RefCell::default(),
             aside: px(0.),
             widths,
             drag: Default::default(),

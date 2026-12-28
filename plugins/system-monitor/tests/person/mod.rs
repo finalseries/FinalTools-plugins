@@ -247,9 +247,15 @@ impl IUIAutomationEventHandler_Impl for Hears_Impl {
     }
 }
 
-/// Whose name was told to have changed.
+/// Whose name or place was told to have changed.
+#[derive(Clone, Debug)]
+pub struct Told {
+    pub kind: UIA_CONTROLTYPE_ID,
+    pub name: String,
+}
+
 #[implement(IUIAutomationPropertyChangedEventHandler)]
-struct Renamed(Arc<Mutex<Vec<UIA_CONTROLTYPE_ID>>>);
+struct Renamed(Arc<Mutex<Vec<Told>>>);
 
 impl IUIAutomationPropertyChangedEventHandler_Impl for Renamed_Impl {
     fn HandlePropertyChangedEvent(
@@ -258,9 +264,11 @@ impl IUIAutomationPropertyChangedEventHandler_Impl for Renamed_Impl {
         _: UIA_PROPERTY_ID,
         _: &VARIANT,
     ) -> windows::core::Result<()> {
-        // SAFETY: a call by value.
-        let kind = unsafe { sender.ok()?.CurrentControlType()? };
-        self.0.lock().unwrap().push(kind);
+        let of = sender.ok()?;
+        // SAFETY: calls by value.
+        let (kind, name) = unsafe { (of.CurrentControlType()?, of.CurrentName().ok()) };
+        let name = text(name);
+        self.0.lock().unwrap().push(Told { kind, name });
         Ok(())
     }
 }
@@ -290,6 +298,8 @@ pub struct Thing {
     pub chosen: Option<bool>,
     /// Whether what is under it is shown, if there is any.
     pub open: Option<bool>,
+    /// Which one it is, and of how many. 0 is neither.
+    pub place: (i32, i32),
     pub focused: bool,
 }
 
@@ -374,6 +384,8 @@ impl Person {
                 UIA_IsSelectionItemPatternAvailablePropertyId,
                 UIA_ExpandCollapseExpandCollapseStatePropertyId,
                 UIA_IsExpandCollapsePatternAvailablePropertyId,
+                UIA_PositionInSetPropertyId,
+                UIA_SizeOfSetPropertyId,
             ] {
                 with.AddProperty(of)?;
             }
@@ -409,6 +421,9 @@ impl Person {
             )?;
             let open = open.and_then(|v| i32::try_from(&v).ok());
             let about = e.GetCachedPropertyValue(UIA_FullDescriptionPropertyId)?;
+            let number = |of| -> windows_core::Result<i32> {
+                Ok(i32::try_from(&e.GetCachedPropertyValue(of)?).unwrap_or(0))
+            };
             Ok(Thing {
                 kind: e.CachedControlType()?,
                 name: text(Some(e.CachedName()?)),
@@ -418,6 +433,10 @@ impl Person {
                 open: open
                     .filter(|o| *o != ExpandCollapseState_LeafNode.0)
                     .map(|o| o == ExpandCollapseState_Expanded.0),
+                place: (
+                    number(UIA_PositionInSetPropertyId)?,
+                    number(UIA_SizeOfSetPropertyId)?,
+                ),
                 // Never so in what is read together.
                 focused: e.CachedIsKeyboardFocusable()?.as_bool()
                     && e.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool()),
@@ -619,15 +638,20 @@ impl Person {
         unsafe { PostMessageW(Some(self.window), message, WPARAM(w), LPARAM(l)).unwrap() };
     }
 
-    /// From now on, what the kind is of each whose name is said to have changed: some screen readers read that out of what
-    /// the keyboard is at.
-    pub fn renamed(&self) -> Arc<Mutex<Vec<UIA_CONTROLTYPE_ID>>> {
+    /// From now on, what the kind is of each whose name or place is said to have changed: some screen readers read all of
+    /// what the keyboard is at out again then.
+    pub fn renamed(&self) -> Arc<Mutex<Vec<Told>>> {
         let all = Arc::new(Mutex::new(Vec::new()));
         let handler: IUIAutomationPropertyChangedEventHandler = Renamed(all.clone()).into();
         // SAFETY: as above.
         unsafe {
             let root = self.ui.ElementFromHandle(self.window).unwrap();
-            let of = [UIA_NamePropertyId];
+            let of = [
+                UIA_NamePropertyId,
+                UIA_PositionInSetPropertyId,
+                UIA_SizeOfSetPropertyId,
+                UIA_LevelPropertyId,
+            ];
             self.ui
                 .AddPropertyChangedEventHandlerNativeArray(
                     &root,

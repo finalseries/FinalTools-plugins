@@ -180,6 +180,7 @@ words! {
     FOUND_BELOW = "本身不符合";
     FOUND_MEMBERS = "{} 个符合，合计含全部成员";
     LEVEL_IS = "第 {} 层";
+    NOW_AT = "现在第 {} 行，共 {} 行";
     AND = "，";
     /// A column and what is in it, as they are said.
     IS = "{}：{}";

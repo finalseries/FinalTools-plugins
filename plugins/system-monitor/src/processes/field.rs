@@ -457,6 +457,14 @@ impl Group {
     }
 }
 
+/// What is between a part and the one before it, where all of a cell is one text: a state after an answer says why.
+pub fn before(cell: &Cell, n: usize) -> SharedString {
+    match (n.checked_sub(1).map(|n| &cell[n]), &cell[n]) {
+        (Some(Part::Own(_)), Part::State(_)) => words::AND.text(),
+        _ => SharedString::default(),
+    }
+}
+
 /// What is in the cell of a group: what its members have together, and how many of them are not in it (SM-REQ-403).
 pub fn cell_of_group(of: &Group, field: Field, cards: &[Outside], has_ended: bool) -> Cell {
     if has_ended && field.is_of_now() {
