@@ -1,10 +1,15 @@
 //! Windows' own player, Media Foundation, with what is in memory: a song, and the film to it, which has a picture and no
-//! sound. The film goes after the song, whose clock is the one that counts.
+//! sound. Either may still be coming ([`tape`]). The film goes after the song, whose clock is the one that counts.
+//!
+//! [`tape`]: super::tape
 
 use std::ffi::c_void;
+use std::sync::Arc;
 
 use windows::core::{implement, s, w, IUnknown, Interface, BSTR, HRESULT};
-use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Foundation::{
+    E_NOTIMPL, E_POINTER, HMODULE, RECT, STG_E_INVALIDFUNCTION, STG_E_READFAULT, S_OK,
+};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11Multithread, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -12,12 +17,16 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::{CoCreateInstance, IStream, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Com::{
+    CoCreateInstance, ISequentialStream_Impl, IStream, IStream_Impl, CLSCTX_INPROC_SERVER,
+    LOCKTYPE, STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
+    STREAM_SEEK_SET,
+};
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
-use windows::Win32::UI::Shell::SHCreateMemStream;
 
+use super::tape::{Reader, Tape};
 use crate::stage;
 
 /// Further apart than this the film is put to where the song is; nearer, it goes a little faster or slower until it is.
@@ -124,8 +133,103 @@ impl Drop for Media {
     }
 }
 
+/// A tape as Windows reads a file. It is only read, on whatever thread Media Foundation does that on.
+#[implement(IStream)]
+struct Stream(Arc<Reader>);
+
+impl ISequentialStream_Impl for Stream_Impl {
+    fn Read(&self, to: *mut c_void, room: u32, came: *mut u32) -> HRESULT {
+        if to.is_null() {
+            return E_POINTER;
+        }
+        // SAFETY: whoever calls has so much room there, and a place for how much came or none.
+        let got = unsafe {
+            to.cast::<u8>().write_bytes(0, room as usize);
+            let to = std::slice::from_raw_parts_mut(to.cast(), room as usize);
+            let got = self.0.read(to);
+            if !came.is_null() {
+                *came = got.unwrap_or(0) as u32;
+            }
+            got
+        };
+        got.map_or(STG_E_READFAULT, |_| S_OK)
+    }
+
+    fn Write(&self, _: *const c_void, _: u32, _: *mut u32) -> HRESULT {
+        E_NOTIMPL
+    }
+}
+
+impl IStream_Impl for Stream_Impl {
+    fn Seek(&self, by: i64, from: STREAM_SEEK, now: *mut u64) -> windows::core::Result<()> {
+        let from = match from {
+            STREAM_SEEK_SET => 0,
+            STREAM_SEEK_CUR => self.0.at(),
+            STREAM_SEEK_END => self.0.size(),
+            _ => return Err(STG_E_INVALIDFUNCTION.into()),
+        };
+        let to = (from as i64).checked_add(by);
+        let to = to.and_then(|to| usize::try_from(to).ok());
+        let to = to.ok_or(STG_E_INVALIDFUNCTION)?;
+        self.0.go_to(to);
+        if !now.is_null() {
+            // SAFETY: whoever calls gave a place for it.
+            unsafe { *now = to as u64 };
+        }
+        Ok(())
+    }
+
+    fn Stat(&self, to: *mut STATSTG, _: &STATFLAG) -> windows::core::Result<()> {
+        if to.is_null() {
+            return Err(E_POINTER.into());
+        }
+        let about = STATSTG {
+            r#type: STGTY_STREAM.0 as u32,
+            cbSize: self.0.size() as u64,
+            ..STATSTG::default()
+        };
+        // SAFETY: as above. Nothing is there yet that would have to be let go of.
+        unsafe { to.write(about) };
+        Ok(())
+    }
+
+    fn SetSize(&self, _: u64) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn CopyTo(
+        &self,
+        _: windows::core::Ref<IStream>,
+        _: u64,
+        _: *mut u64,
+        _: *mut u64,
+    ) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Commit(&self, _: &STGC) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Revert(&self) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn LockRegion(&self, _: u64, _: u64, _: &LOCKTYPE) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn UnlockRegion(&self, _: u64, _: u64, _: u32) -> windows::core::Result<()> {
+        Err(E_NOTIMPL.into())
+    }
+
+    fn Clone(&self) -> windows::core::Result<IStream> {
+        Err(E_NOTIMPL.into())
+    }
+}
+
 /// Plays one thing. Silent once it is dropped.
-struct Engine(IMFMediaEngineEx);
+struct Engine(IMFMediaEngineEx, Arc<Reader>);
 
 #[implement(IMFMediaEngineNotify)]
 struct Ear(Hears);
@@ -141,12 +245,12 @@ impl Engine {
     /// `film` is what a picture is drawn with and to. Without it there is none.
     fn new(
         media: &Media,
-        data: &[u8],
+        tape: &Arc<Tape>,
         film: Option<(&IMFDXGIDeviceManager, &IUnknown)>,
         hears: Hears,
     ) -> windows::core::Result<Engine> {
-        // SAFETY: COM and Media Foundation were started on this thread, or the calls fail. The stream copies the data, and
-        // each thing made here is counted by whoever holds it.
+        // SAFETY: COM and Media Foundation were started on this thread, or the calls fail. Each thing made here is counted by
+        // whoever holds it.
         unsafe {
             let class = &CLSID_MFMediaEngineClassFactory;
             let factory: IMFMediaEngineClassFactory =
@@ -166,9 +270,8 @@ impl Engine {
             };
             let engine: IMFMediaEngineEx =
                 factory.CreateInstance(flags.0 as u32, &about)?.cast()?;
-            let engine = Engine(engine);
-            let stream = SHCreateMemStream(Some(data)).ok_or_else(windows::core::Error::empty)?;
-            let stream = media.stream(&stream)?;
+            let engine = Engine(engine, Arc::new(Reader::new(tape.clone())));
+            let stream = media.stream(&Stream(engine.1.clone()).into())?;
             // The name tells what is in it.
             let name = BSTR::from(if film.is_some() {
                 "film.mp4"
@@ -210,6 +313,8 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // It may wait for something of the tape, and would be waited for.
+        self.1.shut();
         // SAFETY: nothing is asked of it after this.
         let _ = unsafe { self.0.Shutdown() };
     }
@@ -219,7 +324,7 @@ impl Drop for Engine {
 pub struct Machine(Engine);
 
 impl Machine {
-    pub fn new(media: &Media, song: &[u8], hears: Hears) -> windows::core::Result<Machine> {
+    pub fn new(media: &Media, song: &Arc<Tape>, hears: Hears) -> windows::core::Result<Machine> {
         Engine::new(media, song, None, hears).map(Machine)
     }
 
@@ -257,7 +362,7 @@ pub struct Film {
 }
 
 impl Film {
-    pub fn new(media: &Media, film: &[u8], hears: Hears) -> windows::core::Result<Film> {
+    pub fn new(media: &Media, film: &Arc<Tape>, hears: Hears) -> windows::core::Result<Film> {
         let to: IUnknown = stage::visual()
             .ok_or_else(windows::core::Error::empty)?
             .cast()?;

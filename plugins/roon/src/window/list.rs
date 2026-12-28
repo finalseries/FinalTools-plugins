@@ -641,10 +641,14 @@ impl Board {
         let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);
-        if !entry.opens {
-            return row.into_any_element();
-        }
         let entries = entries.clone();
+        if !entry.opens {
+            let looks = cx.listener(move |board: &mut Board, over: &bool, _, cx| match over {
+                true => board.look_at(&entries[n], cx),
+                false => board.look_away(&entries[n]),
+            });
+            return row.when(live, |d| d.on_hover(looks)).into_any_element();
+        }
         let open = cx.listener(move |board, _: &ClickEvent, _, cx| board.open(&entries[n], cx));
         row.child(icon(icons::forth, 16., theme::faint()))
             .when(live, |d| d.cursor_pointer().on_click(open))

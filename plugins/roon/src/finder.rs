@@ -520,6 +520,21 @@ impl Finder {
         }
     }
 
+    /// The person may be about to play `entry`. To walk there is what tells it. Only YouTube is told: a server has all it needs.
+    pub fn look_at(&self, entry: &Entry, output: &str) {
+        if output != OUTPUT || entry.kind != Kind::Track || entry.opens || self.acting() {
+            return;
+        }
+        let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
+        std::thread::spawn(move || {
+            let slot = finder.slot(way.slot);
+            let wanted = || !finder.acting();
+            let _ = finder
+                .walk(way.slot, &slot, &output, false, &wanted)
+                .go(&way);
+        });
+    }
+
     fn do_it(&self, way: Way, act: Act, output: String) {
         let finder = self;
         {

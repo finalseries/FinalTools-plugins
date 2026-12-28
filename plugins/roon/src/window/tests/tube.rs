@@ -401,6 +401,41 @@ fn a_song_is_put_into_the_queue_by_the_button_at_its_end(cx: &mut TestAppContext
 }
 
 #[gpui::test]
+fn a_song_is_made_ready_where_the_pointer_or_the_keys_stay(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    board.update(cx, |b, cx| b.typed("月光", cx));
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+    let looked = |cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| {
+            let Rows::Entries(entries) = &b.rows else {
+                panic!()
+            };
+            entries.iter().position(|e| b.looked.as_ref() == Some(e))
+        })
+    };
+    let over = |id: &'static str, cx: &mut VisualTestContext| {
+        let to = at(id, cx).center();
+        cx.simulate_mouse_move(to, None, Modifiers::default());
+        cx.run_until_parked();
+    };
+    // Whoever only passes over it does not want it.
+    over("row-0", cx);
+    over("row-1", cx);
+    assert_eq!(looked(cx), None);
+    cx.executor().advance_clock(LOOKS);
+    cx.run_until_parked();
+    assert_eq!(looked(cx), Some(1));
+    press("down", &board, cx);
+    cx.executor().advance_clock(LOOKS);
+    cx.run_until_parked();
+    assert_eq!(looked(cx), Some(0));
+    assert_eq!(t.done(), [] as [String; 0]);
+}
+
+#[gpui::test]
 fn a_song_is_played_as_in_its_film_when_the_person_wants_it(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     zoned("stopped", false, &mut t, &board, cx);

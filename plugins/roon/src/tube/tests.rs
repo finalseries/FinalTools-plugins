@@ -15,6 +15,7 @@ const SOON: Duration = Duration::from_secs(10);
 enum Told {
     Start(u64, String, f64),
     Ahead(Option<String>),
+    Soon(String),
     Pause(bool),
     Seek(f64),
     Volume(f64, bool),
@@ -42,6 +43,10 @@ impl Voice for Fake {
 
     fn ahead(&mut self, track: Option<&Track>) {
         self.say(Told::Ahead(track.map(|t| t.id.clone())));
+    }
+
+    fn soon(&mut self, track: &Track) {
+        self.say(Told::Soon(track.id.clone()));
     }
 
     fn pause(&mut self, on: bool) {
@@ -843,6 +848,38 @@ fn a_song_is_played_as_in_its_film_where_it_has_one() {
 }
 
 #[test]
+fn a_song_that_is_looked_at_is_made_ready_as_it_will_be_heard() {
+    let mut kept = Kept::default();
+    kept.tube.radio = false;
+    let mut run = Run::at_site(kept, Arc::new(films));
+    let soon = |id: &str| Told::Soon(id.repeat(11).chars().take(11).collect());
+    run.hears(Heard::Soon(track("f")));
+    run.told(soon("f"));
+    run.order(Order::Film(true));
+    run.hears(Heard::Soon(track("f")));
+    run.told(Told::Soon("m".repeat(11)));
+    // There is none to this one.
+    run.hears(Heard::Soon(track("g")));
+    run.told(soon("g"));
+    // It is known by now, and begins without a word to the site.
+    run.does(Act::Now, &["f"]);
+    assert_eq!(run.started(), (false, "m".into(), 0.0));
+    // What plays by itself in a browser cannot be made ready.
+    run.order(Order::Compat(true));
+    assert_eq!(run.started(), (true, "m".into(), 0.0));
+    run.hears(Heard::Soon(track("g")));
+    run.does(Act::Now, &["g"]);
+    loop {
+        match run.voice.recv_timeout(SOON).unwrap().1 {
+            Told::Soon(id) => panic!("{id}"),
+            Told::Start(..) => break,
+            _ => {}
+        }
+    }
+    run.end();
+}
+
+#[test]
 fn a_song_that_waits_for_its_film_can_be_told_to_rest() {
     let (go, wait) = channel::<()>();
     let wait = Mutex::new(wait);
@@ -852,7 +889,10 @@ fn a_song_that_waits_for_its_film_can_be_told_to_rest() {
         }
         films(ask)
     };
-    let mut run = Run::at_site(Kept::default(), Arc::new(slow));
+    let mut kept = Kept::default();
+    // Those that come after it have films to be looked for too.
+    kept.tube.radio = false;
+    let mut run = Run::at_site(kept, Arc::new(slow));
     run.order(Order::Film(true));
     run.does(Act::Now, &["f"]);
     run.zone(|z| z.state == State::Loading);
@@ -1095,4 +1135,65 @@ fn a_tv_that_cannot_be_taken_off_the_list_stays_on_it() {
     run.order(Order::Unlink(1));
     run.stands(|s| s.tv.is_none() && s.tvs.is_empty());
     run.end();
+}
+
+/// From the press to the sound, with all there is between them: the search, the film that is looked for, and the song.
+#[test]
+#[ignore = "asks YouTube, over the network"]
+fn a_real_song_that_was_found_begins_at_once() {
+    use crate::finder::{Entry, Finder};
+    let folder = Folder::new();
+    let (orders, inputs) = channel();
+    let (tell, news) = channel();
+    let mut kept = Kept::default();
+    (kept.tube.film, kept.tube.muted, kept.tube.radio) = (true, true, false);
+    let desk = Desk::new(Out(tell, Arc::default()), kept);
+    let tube = Tube::new(desk, Tools::new(&folder.0), orders.clone(), inputs);
+    let work = std::thread::spawn(move || drop(tube.work()));
+    let finder = Finder::new(orders.clone(), Arc::new(|| ()));
+    let song = |words: &str| -> Entry {
+        finder.search(words, OUTPUT);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let found = finder.found().filter(|f| !f.busy);
+            if let Some(found) = found {
+                let mut all = found.sections.iter().flat_map(|s| s.entries.clone());
+                return all.find(|e| !e.opens).unwrap();
+            }
+        }
+    };
+    let plays = |entry: &Entry| {
+        while news.try_recv().is_ok() {}
+        let began = Instant::now();
+        finder.act(entry, Act::Now, OUTPUT);
+        loop {
+            match news.recv_timeout(Duration::from_secs(30)).unwrap() {
+                News::Zones(z)
+                    if z.all[0].state == State::Playing
+                        && z.all[0].playing.as_ref().unwrap().lines.line1.as_ref()
+                            == Some(&entry.title) =>
+                {
+                    return began.elapsed();
+                }
+                News::Tube(s) if s.trouble.is_some() => panic!("{:?}", s.trouble),
+                _ => {}
+            }
+        }
+    };
+    for (words, waits) in [("杨坤 空城", 0), ("周杰伦 晴天", 0), ("陈奕迅 十年", 700)]
+    {
+        let entry = song(words);
+        if waits > 0 {
+            finder.look_at(&entry, OUTPUT);
+            std::thread::sleep(Duration::from_millis(waits));
+        }
+        let took = plays(&entry);
+        eprintln!(
+            "{} {} after {waits} ms: {took:?}",
+            entry.title, entry.subtitle
+        );
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    orders.send(Input::Order(Order::Stop)).unwrap();
+    work.join().unwrap();
 }
