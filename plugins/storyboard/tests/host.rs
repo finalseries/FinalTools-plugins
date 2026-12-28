@@ -26,8 +26,9 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_ERASER, PEN_FLAG_NONE,
-    PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_ERASER,
+    PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE, SWP_NOSIZE,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 /// One window at a time, for the pen goes to the one in front.
@@ -210,7 +211,7 @@ fn a_pen_draws_with_its_pressure() {
         unsafe { InjectSyntheticPointerInput(pen, &[info]).unwrap() };
         std::thread::sleep(Duration::from_millis(8));
     };
-    for end in [PEN_FLAG_NONE, PEN_FLAG_ERASER] {
+    for end in [PEN_FLAG_NONE, PEN_FLAG_INVERTED | PEN_FLAG_ERASER] {
         let on = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
         touch(on | POINTER_FLAG_DOWN, 0, 100, end);
         for step in 1..=20 {
@@ -223,12 +224,18 @@ fn a_pen_draws_with_its_pressure() {
     unsafe { DestroySyntheticPointerDevice(pen) };
     run.quit_and(|_| {
         let marks = marks(&boards);
+        let pressures = |mark: &Value| -> Vec<i64> {
+            let dots = mark["dots"].as_array().unwrap().chunks(3);
+            dots.map(|d| d[2].as_i64().unwrap()).collect()
+        };
+        for mark in &marks {
+            println!("{} {:?}", mark["kind"], pressures(mark));
+        }
+        // A mouse would have 500 everywhere.
+        let pen = pressures(&marks[0]);
+        assert!(pen.len() > 10);
+        assert!(pen[0] < 150 && *pen.iter().max().unwrap() > 700);
         let kinds: Vec<_> = marks.iter().map(|m| m["kind"].as_str().unwrap()).collect();
         assert_eq!(kinds, ["pen", "erase"]);
-        let dots = marks[0]["dots"].as_array().unwrap();
-        let pressures: Vec<_> = dots.chunks(3).map(|d| d[2].as_i64().unwrap()).collect();
-        println!("{} dots: {pressures:?}", pressures.len());
-        assert!(pressures.len() > 10);
-        assert!(pressures[0] < 150 && *pressures.iter().max().unwrap() > 700);
     });
 }

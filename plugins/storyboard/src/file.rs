@@ -29,8 +29,17 @@ pub const LARGEST_PICTURE: u64 = 64 << 20;
 /// A reference with a longer side is made smaller: no picture on a page is that large.
 const LONGEST: u32 = 1920;
 
-/// The bytes of the file.
+/// The most that the references of a board have together, so that it can be saved with all else that is in it.
+const REFERENCES: usize = 768 << 20;
+/// A PNG larger than this is a photo, and is kept as a JPEG if nothing shines through.
+const PHOTO: usize = 1 << 20;
+
+/// The bytes of the file. What could not be opened again is not saved as if all were well.
 pub fn pack(board: &Board) -> Result<Vec<u8>, String> {
+    pack_within(board, LARGEST_JSON, LARGEST)
+}
+
+fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, String> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let mut pictures: Vec<(*const Reference, String)> = Vec::new();
     let small = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -75,8 +84,23 @@ pub fn pack(board: &Board) -> Result<Vec<u8>, String> {
         "shots": shots,
     });
     zip.start_file("board.json", small).map_err(|e| no(&e))?;
-    serde_json::to_writer(&mut zip, &all).map_err(|e| no(&e))?;
-    Ok(zip.finish().map_err(|e| no(&e))?.into_inner())
+    let json = all.to_string();
+    zip.write_all(json.as_bytes()).map_err(|e| no(&e))?;
+    let bytes = zip.finish().map_err(|e| no(&e))?.into_inner();
+    if json.len() as u64 > most_json || bytes.len() as u64 > most {
+        return Err("这个分镜太大了，没有存下来。请拿掉几张参考图，或分成两个分镜".into());
+    }
+    Ok(bytes)
+}
+
+/// Whether there is room for one more reference.
+pub fn has_room(board: &Board, more: &Reference) -> bool {
+    let shots = board.shots.iter().flat_map(|s| [&s.first, &s.last]);
+    let mut all: Vec<_> = shots.filter_map(|p| p.reference.as_ref()).collect();
+    all.sort_by_key(|r| Arc::as_ptr(r));
+    all.dedup_by_key(|r| Arc::as_ptr(r));
+    let size: usize = all.iter().map(|r| r.bytes.len()).sum();
+    size + more.bytes.len() <= REFERENCES
 }
 
 fn tenth(v: f32) -> i64 {
@@ -253,7 +277,13 @@ pub fn reference(bytes: Vec<u8>) -> Result<Reference, String> {
         image = image.thumbnail(LONGEST, LONGEST);
     }
     let (width, height) = (image.width(), image.height());
-    if !large && !turned && matches!(kind, ImageFormat::Jpeg | ImageFormat::Png) {
+    let opaque = !image.color().has_alpha() || image.to_rgba8().pixels().all(|p| p.0[3] == 255);
+    let small = match kind {
+        ImageFormat::Jpeg => true,
+        ImageFormat::Png => !opaque || bytes.len() <= PHOTO,
+        _ => false,
+    };
+    if small && !large && !turned {
         return Ok(Reference {
             bytes,
             width,
@@ -261,7 +291,7 @@ pub fn reference(bytes: Vec<u8>) -> Result<Reference, String> {
         });
     }
     let mut out = Cursor::new(Vec::new());
-    let done = if image.color().has_alpha() {
+    let done = if !opaque {
         image.write_to(&mut out, ImageFormat::Png)
     } else {
         let coder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
@@ -312,7 +342,14 @@ pub fn save(board: &Board, path: &Path, before: Seen) -> Result<(PathBuf, Seen),
     if path.exists() && seen(&path) != before {
         path = free(&path);
     }
-    write(&path, &bytes).map_err(no)?;
+    if let Err(e) = write(&path, &bytes) {
+        // It may be read-only, or another program may hold it.
+        if !path.exists() {
+            return Err(no(e));
+        }
+        path = free(&path);
+        write(&path, &bytes).map_err(|_| no(e))?;
+    }
     let now = seen(&path);
     Ok((path, now))
 }
@@ -551,6 +588,64 @@ pub(crate) mod tests {
         let left = fs::read_dir(path.parent().unwrap()).unwrap().count();
         assert_eq!(left, 2, "nothing that was in between is left");
         assert_eq!(list(path.parent().unwrap()).len(), 2);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_over_is_left_and_another_is_made() {
+        let folder = Folder::new("read-only");
+        let path = folder.0.join("分镜.ftboard");
+        let (_, seen) = save(&sample(), &path, None).unwrap();
+        let old = fs::read(&path).unwrap();
+        let lock = |on| {
+            let mut may = fs::metadata(&path).unwrap().permissions();
+            may.set_readonly(on);
+            fs::set_permissions(&path, may).unwrap();
+        };
+        lock(true);
+        let done = save(&full(), &path, seen);
+        lock(false);
+        let (at, _) = done.unwrap();
+        assert_eq!(at.file_name().unwrap(), "分镜 (2).ftboard");
+        assert_eq!(fs::read(&path).unwrap(), old);
+        assert_eq!(open(&at).unwrap().used(), 4);
+        assert_eq!(fs::read_dir(&folder.0).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn what_could_not_be_opened_again_is_not_saved() {
+        let board = full();
+        let size = pack(&board).unwrap().len() as u64;
+        assert!(pack_within(&board, LARGEST_JSON, size).is_ok());
+        assert!(pack_within(&board, LARGEST_JSON, size - 1).is_err());
+        assert!(pack_within(&board, 100, LARGEST).is_err());
+        let large = |len| Reference {
+            bytes: vec![0; len],
+            width: 1,
+            height: 1,
+        };
+        assert!(has_room(&board, &large(1000)));
+        assert!(!has_room(&board, &large(REFERENCES)));
+    }
+
+    #[test]
+    fn a_photo_as_png_becomes_a_jpeg_unless_something_shines_through() {
+        let noise = |alpha| {
+            let mut n = 1u32;
+            let image = RgbaImage::from_fn(900, 700, |_, _| {
+                n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                let [a, b, c, _] = n.to_be_bytes();
+                image::Rgba([a, b, c, alpha])
+            });
+            let mut out = Cursor::new(Vec::new());
+            image.write_to(&mut out, ImageFormat::Png).unwrap();
+            out.into_inner()
+        };
+        let photo = noise(255);
+        assert!(photo.len() > PHOTO);
+        let made = reference(photo.clone()).unwrap();
+        assert!(made.bytes.starts_with(b"\xff\xd8") && made.bytes.len() < photo.len());
+        let glass = noise(100);
+        assert_eq!(reference(glass.clone()).unwrap().bytes, glass);
     }
 
     #[test]

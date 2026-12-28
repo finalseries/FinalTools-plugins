@@ -273,7 +273,10 @@ impl Desk {
             Ok(path) => {
                 self.saved = changes;
                 if path != self.path {
-                    let said = format!("原来的文件被别的程序改过，现在存到「{}」", name(&path));
+                    let said = format!(
+                        "原来的文件写不进去，或被别的程序改过，现在存到「{}」",
+                        name(&path)
+                    );
                     self.say(said, cx);
                 }
                 if self.store.last.as_ref() != Some(&path) {
@@ -501,6 +504,9 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let made: Result<Reference, String> = made.await;
             let _ = this.update(cx, |desk, cx| match made {
+                Ok(made) if !file::has_room(&desk.board, &made) => {
+                    desk.say("参考图太多了，再放分镜就存不下来。先拿掉几张", cx);
+                }
                 Ok(made) if Arc::ptr_eq(&place.0, &desk.place.0) => {
                     desk.show.reference = true;
                     desk.edit(slot, cx, |picture| picture.reference = Some(Arc::new(made)));
