@@ -707,6 +707,8 @@ impl Board {
             board.held = Some(Held::Song(song, part));
             cx.notify();
         });
+        let held = held.is_some();
+        let look = Line { held, ..look };
         let line = bar("song", part, place, look, may.then_some(press));
         Some((at, length, line))
     }
