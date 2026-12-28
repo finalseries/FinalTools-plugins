@@ -30,6 +30,7 @@ impl Desk {
             field,
             with,
             nth,
+            ..
         } = self.entry.as_ref()?;
         let boxed = |field: &Entity<PlainView>, most: f32, cx: &App| {
             div()
@@ -129,7 +130,7 @@ impl Desk {
                 let count = if known == now {
                     count
                 } else {
-                    word::edit::count(&editor.text())
+                    editor.word_count()
                 };
                 self.count.set((now, count));
                 format!("{count} 字")
@@ -307,7 +308,8 @@ impl Desk {
             let name = draft.path.as_deref().map_or("未命名".into(), short);
             let (one, lost) = (place.clone(), name.clone());
             let kind = draft.kind;
-            let draft = draft.clone();
+            // Keep the snapshot this button shows. Only copy its contents on restore.
+            let draft = Rc::clone(draft);
             row(("draft", i))
                 .mx_0()
                 .child(badge(kind))
@@ -328,13 +330,15 @@ impl Desk {
                             );
                         },
                     )
+                    .debug_selector(|| format!("drop-{i}"))
                     .px(px(10.))
                     .child("丢弃"),
                 )
                 .child(
                     self.button(("back", i), "", true, cx, move |d, w, cx| {
-                        d.open(Begin::Draft(one.clone(), draft.clone()), w, cx);
+                        d.open(Begin::Draft(one.clone(), draft.as_ref().clone()), w, cx);
                     })
+                    .debug_selector(|| format!("restore-{i}"))
                     .px(px(12.))
                     .bg(theme::button())
                     .hover(|d| d.bg(theme::button().opacity(0.88)))

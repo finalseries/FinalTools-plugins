@@ -209,16 +209,39 @@ fn box_of_code(body: AnyElement, label: Option<String>, raw: bool) -> gpui::Div 
         }))
 }
 
+// A top-level paragraph ends at another top-level boundary. GPDoc normally visits
+// paragraphs in order, so we can skip resolving from the start of the document
+// for consecutive ones. Each file opens in its own view. IME previews can change
+// the displayed positions without changing the committed revision.
+#[derive(Default)]
+struct ParagraphSpacing {
+    next: std::cell::Cell<Option<(gpui::EntityId, u64, usize)>>,
+}
+
+impl ParagraphSpacing {
+    fn space(&self, block: &gpdoc::NodeView<'_>, cx: &App) -> f32 {
+        let view = block.view.read(cx);
+        let key = |pos| (block.view.entity_id(), view.editor().revision(), pos);
+        if view.is_composing() || self.next.get() != Some(key(block.before.0)) {
+            match block.displayed_position(cx) {
+                Ok(at) if at.depth() == 0 => {}
+                Ok(at) if matches!(&*at.parent().kind, "tableCell" | "tableHeader") => return 0.,
+                _ => return 0.25,
+            }
+        }
+        if !view.is_composing() {
+            self.next.set(Some(key(block.before.0 + block.node.size())));
+        }
+        0.75
+    }
+}
+
 /// How blocks look.
 fn blocks() -> ViewPlugin {
+    let spacing = ParagraphSpacing::default();
     ViewPlugin::named("blocks")
-        .wrap_node("paragraph", |block, body, _, cx| {
-            let space = match block.displayed_position(cx) {
-                Ok(at) if at.depth() == 0 => 0.75,
-                Ok(at) if matches!(&*at.parent().kind, "tableCell" | "tableHeader") => 0.,
-                _ => 0.25,
-            };
-            div().pb(rems(space)).child(body)
+        .wrap_node("paragraph", move |block, body, _, cx| {
+            div().pb(rems(spacing.space(&block, cx))).child(body)
         })
         .wrap_node("heading", |block, body, _, cx| {
             let level = block.node.attrs.get("level").and_then(Value::as_u64);
@@ -782,15 +805,62 @@ pub fn all(editor: &Editor, what: &str) -> Vec<(usize, usize)> {
     hits
 }
 
-/// The next of them after the selection or before it: which one, from 1, and how many there are.
-pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<(Selection, usize, usize)> {
+/// Only the open find bar owns these positions. Revisions are local to a view.
+pub struct Matches {
+    view: gpui::EntityId,
+    revision: u64,
+    what: String,
+    hits: Vec<(usize, usize)>,
+}
+
+pub fn find(
+    editor: &Editor,
+    view: gpui::EntityId,
+    what: &str,
+    forward: bool,
+    cache: &mut Option<Matches>,
+) -> Option<(Selection, usize, usize)> {
+    let revision = editor.revision();
+    if let Some(saved) = cache {
+        if saved.view == view && saved.revision == revision && saved.what == what {
+            return next(editor, &saved.hits, forward);
+        }
+    }
+    *cache = None;
     let hits = all(editor, what);
+    let result = next(editor, &hits, forward);
+    // Keep at most 256 KiB of positions on 64-bit Windows and 4 KiB of query text.
+    // Denser results are still searched in full.
+    if hits.capacity() <= 16_384 && what.len() <= 4096 {
+        *cache = Some(Matches {
+            view,
+            revision,
+            what: what.into(),
+            hits,
+        });
+    }
+    result
+}
+
+/// The next hit after the selection or before it, its one-based index and the total.
+fn next(
+    editor: &Editor,
+    hits: &[(usize, usize)],
+    forward: bool,
+) -> Option<(Selection, usize, usize)> {
     let now = editor.selection().bounds(editor.document());
     let nth = if forward {
-        hits.iter().position(|h| h.0 >= now.end.0).unwrap_or(0)
+        let after = hits.partition_point(|h| h.0 < now.end.0);
+        if after == hits.len() {
+            0
+        } else {
+            after
+        }
     } else {
-        let before = hits.iter().rposition(|h| h.1 <= now.start.0);
-        before.unwrap_or(hits.len().saturating_sub(1))
+        let before = hits.partition_point(|h| h.1 <= now.start.0);
+        before
+            .checked_sub(1)
+            .unwrap_or(hits.len().saturating_sub(1))
     };
     let &(from, to) = hits.get(nth)?;
     let hit = Selection::Text {
@@ -798,6 +868,57 @@ pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<(Selection, us
         head: DocPos(to),
     };
     Some((hit, nth + 1, hits.len()))
+}
+
+/// A single edit also maps the gaps between hits as replaced. We set the final caret
+/// explicitly and the view only tracks folds at block boundaries through that map.
+fn paragraph_edit(editor: &Editor, places: &[(usize, usize)], with: &str) -> Option<Edit> {
+    if places.len() < 2
+        || !matches!(editor.selection(), Selection::Text { anchor, head } if anchor == head)
+        || with.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    let from = places.first()?.0;
+    let to = places.last()?.1;
+    let at = editor.document().resolve(DocPos(from)).ok()?;
+    let paragraph = at.parent();
+    let mut pos = at.pos - at.parent_offset;
+    if &*paragraph.kind != "paragraph"
+        || paragraph.child_count() != 1
+        || to > pos + paragraph.content.size()
+    {
+        return None;
+    }
+    let ContentRef::Text(run) = paragraph.child(0).content() else {
+        return None;
+    };
+    if !run.marks.is_empty() || run.text.contains(['\r', '\n']) {
+        return None;
+    }
+
+    // Walk the run once. Reject unordered hits and positions inside a surrogate pair.
+    let mut chars = run.text.char_indices();
+    let mut byte_at = |target| {
+        while pos < target {
+            pos += chars.next()?.1.len_utf16();
+        }
+        (pos == target).then_some(chars.offset())
+    };
+    let mut previous = byte_at(from)?;
+    let mut text = String::new();
+    for &(start, end) in places {
+        if start >= end {
+            return None;
+        }
+        text.push_str(&run.text[previous..byte_at(start)?]);
+        text.push_str(with);
+        previous = byte_at(end)?;
+    }
+    Some(Edit::ReplaceText {
+        range: DocPos(from)..DocPos(to),
+        text,
+    })
 }
 
 /// Puts a text in these places, in one step. Gives how many it was put in.
@@ -812,12 +933,21 @@ pub fn replace(
         return 0;
     };
     let mut tx = view.editor().transaction();
-    // From the last on, so that the places before stay where they are.
-    for &(from, to) in places.iter().rev() {
-        tx.push(Edit::ReplaceText {
-            range: DocPos(from)..DocPos(to),
-            text: with.into(),
-        });
+    let batch = if view.is_composing() {
+        None
+    } else {
+        paragraph_edit(view.editor(), places, with)
+    };
+    if let Some(edit) = batch {
+        tx.push(edit);
+    } else {
+        // From the last on, so that the places before stay where they are.
+        for &(from, to) in places.iter().rev() {
+            tx.push(Edit::ReplaceText {
+                range: DocPos(from)..DocPos(to),
+                text: with.into(),
+            });
+        }
     }
     let end = DocPos(first.0 + with.encode_utf16().count());
     tx.select(Selection::caret(end));

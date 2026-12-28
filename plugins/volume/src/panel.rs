@@ -241,7 +241,16 @@ impl Panel {
     /// How loud each is that is heard now, by id and from 0 to 100. The sliders stay where they are.
     pub fn sounds(&mut self, levels: Vec<(u32, u8)>) {
         self.sounds = levels.into_iter().collect();
-        self.draw();
+        if self.closed {
+            return;
+        }
+        let Some(tree) = &mut self.drawn else {
+            return self.draw();
+        };
+        // Everything but the levels, including a pending mute, was settled by the last draw.
+        if Self::sound(&mut tree.root, &self.sounds, None) {
+            self.pictures.shown.show(&self.remote, tree.clone());
+        }
     }
 
     pub fn typed(&mut self, text: &str) {
@@ -389,18 +398,22 @@ impl Panel {
             return;
         }
         let mut tree = self.tree();
-        self.sound(&mut tree.root);
+        Self::sound(&mut tree.root, &self.sounds, Some(self));
         if self.drawn.as_ref() != Some(&tree) {
             self.pictures.shown.show(&self.remote, tree.clone());
             self.drawn = Some(tree);
         }
     }
 
-    /// Puts on each slider how loud what it is for is now, or that it is muted, also when it is only about to be.
-    fn sound(&self, node: &mut Node) {
+    /// Updates every slider and tells whether any level changed. Only a new tree needs to ask which are muted.
+    fn sound(node: &mut Node, levels: &HashMap<u32, u8>, panel: Option<&Self>) -> bool {
         match &mut node.kind {
             Kind::Column { children } | Kind::Row { children } => {
-                children.iter_mut().for_each(|child| self.sound(child));
+                let mut changed = false;
+                for child in children {
+                    changed |= Self::sound(child, levels, panel);
+                }
+                changed
             }
             Kind::Slider {
                 sounds,
@@ -408,13 +421,18 @@ impl Panel {
                 enabled: true,
                 ..
             } => {
-                if let Some(id) = number(&node.id, "volume.") {
-                    *muted = self.is_muted(id);
-                    let level = self.sounds.get(&id).copied().unwrap_or(0);
-                    *sounds = (!*muted).then_some(level);
+                let Some(id) = number(&node.id, "volume.") else {
+                    return false;
+                };
+                if let Some(panel) = panel {
+                    *muted = panel.is_muted(id);
                 }
+                let next = (!*muted).then(|| levels.get(&id).copied().unwrap_or(0));
+                let changed = *sounds != next;
+                *sounds = next;
+                changed
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -1665,9 +1683,11 @@ mod tests {
         // Muted, it is not heard, and that shows with the press. The others are.
         p.event(clicked("mute.4"));
         assert_eq!(heard().unwrap()[1], (4, 55, None));
+        p.sounds(vec![(1, 90), (4, 25)]);
+        assert_eq!(heard(), None, "the mute is still on its way");
         // Set louder it is to be heard again, and shows that as soon.
         p.event(slid(4, 60));
-        assert_eq!(heard().unwrap()[1], (4, 60, Some(0)));
+        assert_eq!(heard().unwrap()[1], (4, 60, Some(25)));
         p.event(clicked("mute.4"));
         assert_eq!(heard().unwrap()[1], (4, 60, None));
         now[0].muted = true;
@@ -1679,6 +1699,25 @@ mod tests {
         p.close();
         p.sounds(vec![(1, 90)]);
         assert_eq!(heard(), None);
+    }
+
+    #[test]
+    fn a_device_shows_what_was_heard_while_another_was_chosen() {
+        let (mut p, _rx) = panel();
+        p.sounds(vec![(1, 30)]);
+        assert_eq!(drawn().unwrap(), ["正在读取音量…"]);
+        let mut two = speakers(40);
+        two.push(device(7, "耳机", false, vec![]));
+        found(&mut p, Some(two), 0);
+        assert_eq!(heard().unwrap()[0], (1, 60, Some(30)));
+        p.sounds(vec![(1, 30), (7, 80)]);
+        assert_eq!(heard(), None);
+        p.event(choose(7));
+        assert_eq!(heard().unwrap(), [(7, 60, Some(80))]);
+        p.sounds(vec![(1, 50)]);
+        assert_eq!(heard().unwrap(), [(7, 60, Some(0))]);
+        p.event(choose(1));
+        assert_eq!(heard().unwrap()[0], (1, 60, Some(50)));
     }
 
     #[test]
@@ -1816,6 +1855,8 @@ mod tests {
         now[2] = "Music 80% off [稍候 wait.5 off]".into();
         now[3] = "web 55% off [稍候 wait.4 off]".into();
         assert_eq!(drawn().unwrap(), now);
+        p.sounds(vec![(4, 90), (5, 50)]);
+        assert_eq!(drawn(), None, "disabled sliders stay silent");
         p.typed("music");
         assert_eq!(drawn().unwrap()[..1], now[2..3]);
         p.typed("");

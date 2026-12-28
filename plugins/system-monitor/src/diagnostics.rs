@@ -204,6 +204,7 @@ impl Log {
 
 enum Ask {
     Note(Event, i64),
+    Done(Sender<()>),
     Summary(Sender<Option<Summary>>),
     Last(Sender<Option<String>>),
     Clear(Sender<Result<(), NotCleared>>),
@@ -223,6 +224,7 @@ fn work(mut log: Log, asks: &Receiver<Ask>) {
     for ask in asks {
         match ask {
             Ask::Note(event, time) => log.write(event, time),
+            Ask::Done(to) => drop(to.send(())),
             Ask::Summary(to) => drop(to.send(log.summary().ok())),
             Ask::Last(to) => drop(to.send(log.last().ok())),
             Ask::Clear(to) => drop(to.send(log.clear())),
@@ -259,10 +261,10 @@ pub fn clear() -> Result<(), NotCleared> {
     rx.recv().unwrap_or(Err((None, Failure::Late)))
 }
 
-/// Waits, no longer than `limit`, until what was noted is written.
+/// Waits up to `limit` for the writer to process earlier requests, even if a write failed.
 pub fn finish(limit: Duration) {
     let (tx, rx) = channel();
-    ask(Ask::Summary(tx));
+    ask(Ask::Done(tx));
     let _ = rx.recv_timeout(limit);
 }
 
@@ -271,6 +273,38 @@ mod tests {
     use super::*;
     use crate::disk::tests::Temp;
     use crate::disk::Step;
+
+    #[test]
+    fn the_writer_answers_after_earlier_notes_without_listing_the_files_again() {
+        let temp = Temp::new();
+        let (listed, lists) = channel();
+        let folder = Folder::with_fault(&temp.0, move |step, _| {
+            if step == Step::List {
+                listed.send(()).unwrap();
+            }
+            None
+        });
+        let (tx, rx) = channel();
+        let writer = std::thread::spawn(move || work(Log::new(folder), &rx));
+        tx.send(Ask::Note(Event::Started, 0)).unwrap();
+        let (late, gone) = channel();
+        drop(gone);
+        tx.send(Ask::Done(late)).unwrap();
+        tx.send(Ask::Note(Event::Ended(End::Window), 1)).unwrap();
+        let (done, reply) = channel();
+        tx.send(Ask::Done(done)).unwrap();
+        reply.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(lists.try_iter().count(), 1, "only to open the log");
+        let text = std::fs::read_to_string(temp.0.join("log-000001.txt")).unwrap();
+        assert!(text.ends_with("ended by=1\n"));
+
+        let (summary, reply) = channel();
+        tx.send(Ask::Summary(summary)).unwrap();
+        drop(tx);
+        writer.join().unwrap();
+        assert_eq!(reply.recv().unwrap().unwrap().bytes, text.len() as u64);
+        assert_eq!(lists.try_iter().count(), 1, "the requested summary");
+    }
 
     #[test]
     fn it_never_gets_longer_than_it_may_and_the_newest_stays() {

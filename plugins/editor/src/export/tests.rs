@@ -184,6 +184,23 @@ fn plain_text_has_the_words_and_the_marks_of_lists() {
 }
 
 #[test]
+fn plain_text_keeps_picture_words_without_taking_the_file() {
+    let folder = std::env::temp_dir().join(format!("ft-editor-txt-{}", std::process::id()));
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("a.png"), png(4, 2)).unwrap();
+    let source = "<!-- hidden -->\n\n![红](a.png) ![](a.png) ![缺](missing.png)";
+    let export = |format| text(blocks(source), Some(&folder), format, Path::new("out"));
+    let txt = export(Format::Text);
+    let html = export(Format::Html);
+    fs::remove_dir_all(folder).unwrap();
+
+    assert!(matches!(&txt, Taken::Said { pictures, .. } if pictures.is_empty()));
+    assert_eq!(made(txt.make()).bytes, "[红] [图片] [缺]\r\n".as_bytes());
+    let page = String::from_utf8(made(html.make()).bytes).unwrap();
+    assert!(page.contains("data:image/png;base64,"));
+}
+
+#[test]
 fn lines_of_a_source_are_put_together() {
     let say = |text: &str| plain::make(&blocks::shown(blocks(text)));
     assert_eq!(say("中文\n接着\n"), "中文接着\n");
@@ -285,17 +302,25 @@ fn numbers_of_more_levels_are_those_of_their_own() {
     assert_eq!(back, "1. a\n   1. b\n   2. c\n2. d\n   1. e\n");
 }
 
-#[test]
-fn word_links_use_the_first_relation_for_each_id() {
+fn word_with_rels(body: &str, rels: &str) -> Editor {
     let pack = Pack::open(pack::new().into()).unwrap();
     let mut parts = Parts::new();
+    let main = pack::text(&pack, &parts, &pack.main).unwrap();
+    let main = main.replacen("<w:p/>", body, 1);
+    parts.insert(pack.main.clone(), main.into_bytes().into());
+    parts.insert(
+        "word/_rels/document.xml.rels".into(),
+        rels.as_bytes().into(),
+    );
+    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
+}
+
+#[test]
+fn word_links_use_the_first_relation_for_each_id() {
     let ids = ["a", "b", "c", "absent", "a"];
     let body = ids.map(|id| {
         format!(r#"<w:p><w:hyperlink r:id="{id}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#)
     });
-    let main = pack::text(&pack, &parts, &pack.main).unwrap();
-    let main = main.replacen("<w:p/>", &body.concat(), 1);
-    parts.insert(pack.main.clone(), main.into_bytes().into());
     let rels = r#"<Relationships>
         <Relationship Id="a" Target="../media/a"/>
         <Relationship Id="a" Target="ignored"/>
@@ -303,11 +328,7 @@ fn word_links_use_the_first_relation_for_each_id() {
         <Relationship Id="b" Target="ignored"/>
         <Relationship Id="c" Target="https://a.b/?x=1&amp;y=2" TargetMode="External"/>
     </Relationships>"#;
-    parts.insert(
-        "word/_rels/document.xml.rels".into(),
-        rels.as_bytes().into(),
-    );
-    let editor = Editor::open(pack.write(&parts).unwrap().into()).unwrap();
+    let editor = word_with_rels(&body.concat(), rels);
     let blocks = of_word(&editor);
     assert_eq!(blocks.len(), ids.len());
     for (block, id) in blocks.iter().zip(ids) {
@@ -462,6 +483,101 @@ fn on_pages(inside: &str, cx: &mut TestAppContext) -> Drawn {
     let editor = word_of(inside);
     let cx = cx.add_empty_window();
     cx.update(|window, _| print::pages(&editor, window))
+}
+
+/// Each address and the letters inside its rectangle on that page.
+fn linked_text(drawn: &Drawn) -> Vec<(&str, String)> {
+    let mut links = Vec::new();
+    for page in &drawn.pages {
+        for thing in page {
+            let Thing::Link { area, to } = thing else {
+                continue;
+            };
+            let mut text = String::new();
+            for words in page {
+                let Thing::Words { base, letters, .. } = words else {
+                    continue;
+                };
+                // Allow for rounding when the right edge is computed from the width.
+                let across = area.x0..area.x1 - 0.001;
+                for &(ch, x) in letters {
+                    if (area.y0..area.y1).contains(base) && across.contains(&x) {
+                        text.push(ch);
+                    }
+                }
+            }
+            links.push((to.as_str(), text));
+        }
+    }
+    links
+}
+
+#[gpui::test]
+fn pdf_links_cover_only_their_runs(cx: &mut TestAppContext) {
+    let body = r#"<w:p>
+        <w:hyperlink w:anchor="here"><w:r><w:t>a</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="one"><w:r><w:t>b</w:t></w:r><w:r><w:t>cd</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="absent"><w:r><w:t>e</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="empty"><w:r><w:t>f</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="file"><w:r><w:t>g</w:t></w:r></w:hyperlink>
+    </w:p><w:p>
+        <w:pPr><w:pageBreakBefore/></w:pPr>
+        <w:hyperlink r:id="two"><w:r><w:t>h</w:t></w:r></w:hyperlink>
+        <w:hyperlink r:id="one"><w:r><w:t>i</w:t></w:r></w:hyperlink>
+    </w:p>"#;
+    let rels = r#"<Relationships>
+        <Relationship Target="https://no-id" TargetMode="External"/>
+        <Relationship Id="one" Target="HTTPS://a.b" TargetMode="External"/>
+        <Relationship Id="one" Target="https://ignored" TargetMode="External"/>
+        <Relationship Id="empty"/>
+        <Relationship Id="empty" Target="https://ignored" TargetMode="External"/>
+        <Relationship Id="file" Target="file:///a" TargetMode="External"/>
+        <Relationship Id="two" Target="mailto:a@b" TargetMode="External"/>
+    </Relationships>"#;
+    let editor = word_with_rels(body, rels);
+    let window = cx.add_empty_window();
+    let drawn = window.update(|window, _| print::pages(&editor, window));
+    assert_eq!(said_on(&drawn), ["abcdefg", "hi"]);
+    assert_eq!(
+        linked_text(&drawn),
+        [
+            ("HTTPS://a.b", "b".into()),
+            ("HTTPS://a.b", "cd".into()),
+            ("mailto:a@b", "h".into()),
+            ("HTTPS://a.b", "i".into()),
+        ]
+    );
+}
+
+#[gpui::test]
+fn pdf_links_follow_markdown_and_unsaved_word_edits(cx: &mut TestAppContext) {
+    let path = Path::new("out.pdf");
+    let source = blocks("[first](https://a.b) and [last](https://a.b)");
+    let Next::Lay(bytes) = text(source, None, Format::Pdf, path).make().unwrap() else {
+        panic!("expected a Word file for layout");
+    };
+    let window = cx.add_empty_window();
+    let Taken::Drawn(drawn) = window.update(|w, _| lay(bytes.clone(), w).unwrap()) else {
+        panic!("expected pages");
+    };
+    assert_eq!(
+        linked_text(&drawn),
+        [
+            ("https://a.b", "first".into()),
+            ("https://a.b", "last".into())
+        ]
+    );
+    let mut editor = Editor::open(bytes.into()).unwrap();
+    let mut pages = |editor: &Editor| window.update(|w, _| print::pages(editor, w));
+    assert_eq!(linked_text(&pages(&editor)), linked_text(&drawn));
+    assert!(editor.set_link("http://changed.test"));
+    assert_eq!(
+        linked_text(&pages(&editor)),
+        [
+            ("http://changed.test", "first".into()),
+            ("https://a.b", "last".into())
+        ]
+    );
 }
 
 #[gpui::test]

@@ -328,7 +328,7 @@ impl Client {
             found.extend(albums.filter(|f| matches!(f, Found::List(l) if l.kind == Kind::Album)));
             return Ok(((title, found), true));
         }
-        let whole = self.read_on(on(shelf), &mut found)?;
+        let whole = self.read_on(on(shelf), &mut found, &|| true)?;
         found.retain(|f| matches!(f, Found::Track(_)));
         found.truncate(MOST);
         if id.starts_with("MPRE") {
@@ -348,11 +348,20 @@ impl Client {
 
     /// The parts of a list that come after the first, from this one on. Tells whether that was all; some of it is better than
     /// nothing, but for what the person has to know of.
-    fn read_on(&self, mut next: Option<String>, found: &mut Vec<Found>) -> Result<bool, Wrong> {
+    fn read_on(
+        &self,
+        mut next: Option<String>,
+        found: &mut Vec<Found>,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, Wrong> {
         let mut asked = Vec::new();
         while let Some(token) = next.take().filter(|_| found.len() < MOST) {
             if asked.len() == PARTS || asked.contains(&token) {
                 return Ok(false);
+            }
+            // Losing interest discards the list. A lost connection can still give us part of it.
+            if !wanted() {
+                return Err(Wrong::Silent);
             }
             let more = match self.ask("browse", json!({"continuation": token})) {
                 Ok(more) => more,
@@ -368,13 +377,13 @@ impl Client {
     }
 
     /// The lists of the person who signed in.
-    pub fn library(&self) -> Result<Vec<Found>, Wrong> {
+    pub fn library(&self, wanted: &dyn Fn() -> bool) -> Result<Vec<Found>, Wrong> {
         let answer = self.ask("browse", json!({"browseId": "FEmusic_liked_playlists"}))?;
         if !knows(&answer) {
             return Err(Wrong::SignedOut);
         }
         let mut found = read(&answer);
-        self.read_on(on(first(&answer, "gridRenderer")), &mut found)?;
+        self.read_on(on(first(&answer, "gridRenderer")), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
         Ok(found)
     }
@@ -1225,7 +1234,7 @@ pub mod tests {
             assert_eq!(client.list("VLPL1").as_ref(), Err(&wrong));
             let page = json!({"gridRenderer": [square("VLLM", "喜欢"), more("1")]});
             let client = signed(vec![(200, page), (status, json!({}))]);
-            assert_eq!(client.library(), Err(wrong));
+            assert_eq!(client.library(&|| true), Err(wrong));
         }
     }
 
@@ -1277,10 +1286,10 @@ pub mod tests {
             ("SAPISID".into(), "own".into()),
         ]);
         client.sign(Some(account));
-        let lists = client.library().unwrap();
+        let lists = client.library(&|| true).unwrap();
         assert!(matches!(&lists[..], [Found::List(l)] if l.id == "VLLM"));
-        assert_eq!(client.library(), Err(Wrong::SignedOut));
-        assert_eq!(client.library(), Err(Wrong::SignedOut));
+        assert_eq!(client.library(&|| true), Err(Wrong::SignedOut));
+        assert_eq!(client.library(&|| true), Err(Wrong::SignedOut));
         client.picture(&format!("{GOOGLE}/x"), Side::Small);
         let asked = lock(&asked);
         let header = |n: usize, name: &str| {
@@ -1307,7 +1316,7 @@ pub mod tests {
         for status in [403, 429] {
             let (client, asked) = client(vec![(status, json!({})), (200, json!({}))]);
             client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
-            assert_eq!(client.library(), Err(Wrong::Busy));
+            assert_eq!(client.library(&|| true), Err(Wrong::Busy));
             assert!(client.is_signed_in());
             // Nobody is asked meanwhile, whatever it is about.
             assert_eq!(client.search(Kind::Song, "x"), Err(Wrong::Busy));

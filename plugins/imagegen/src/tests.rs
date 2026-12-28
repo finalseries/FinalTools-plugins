@@ -2107,6 +2107,8 @@ fn a_late_press_is_about_what_was_there() {
     assert_eq!(p.settings.gemini_model, model);
 }
 
+mod preview;
+
 /// The gallery shows what comes, and never takes the person's eyes off what they chose.
 #[test]
 fn what_comes_late_does_not_take_the_place_of_what_is_looked_at() {

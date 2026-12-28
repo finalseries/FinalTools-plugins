@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Serialize, Serializer};
 use serde_json::{json, Value};
 
 use crate::history::is_day;
@@ -20,6 +21,12 @@ pub enum Source {
     Frankfurter,
     /// CC0, on Cloudflare's servers.
     CurrencyApi,
+}
+
+impl Serialize for Source {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.name())
+    }
 }
 
 impl Source {
@@ -49,11 +56,12 @@ impl Source {
 }
 
 /// How much of each currency one US dollar is, and the day that is from, as `2026-12-24`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Rates {
     pub source: Source,
     /// When they were fetched, in seconds since 1970.
     pub at: i64,
+    #[serde(rename = "usd")]
     of: BTreeMap<&'static str, (f64, String)>,
 }
 
@@ -114,7 +122,7 @@ impl Rates {
     }
 
     pub fn to_json(&self) -> Value {
-        json!({ "source": self.source.name(), "at": self.at, "usd": self.of })
+        json!(self)
     }
 
     pub fn from_json(kept: &Value) -> Option<Rates> {

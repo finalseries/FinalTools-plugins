@@ -50,6 +50,7 @@ impl Test {
             method: MARK,
             body: Value::Null,
             answer,
+            opening: None,
         };
         self.inputs.send(mark).unwrap();
         answered.recv_timeout(Duration::from_secs(10)).unwrap();
@@ -110,6 +111,7 @@ fn open_as(
                     method,
                     body,
                     answer,
+                    ..
                 } => {
                     if let Some(body) = lock(&own).answer(method, &body) {
                         let _ = answer.send(body);
@@ -160,6 +162,29 @@ fn opening_on_a_quiet_player_requests_its_cover(cx: &mut TestAppContext) {
         Board::new(running, Arc::new(|| ()), Rc::default(), None, window, cx)
     });
     assert!(inputs.try_iter().any(|i| matches!(i, Input::Order(Order::Picture { side: Side::Large, key, .. }) if key == "cover of A")));
+}
+
+#[gpui::test]
+fn only_the_window_waiting_for_a_thumbnail_redraws_when_it_is_ready(cx: &mut TestAppContext) {
+    let (_test, board, cx) = open(cx);
+    let notified = Rc::new(Cell::new(false));
+    let seen = notified.clone();
+    let _observe = cx.update(|_, cx| cx.observe(&board, move |_, _| seen.set(true)));
+    let key = middle("a");
+    let other = Covers::default().small(&key).1.unwrap();
+    let own = board.update(cx, |b, _| b.covers.small(&key).1.unwrap());
+    let mut answer = |ask| {
+        notified.set(false);
+        let photo = include_bytes!("../../../../testdata/photo.jpg");
+        let picture = ("a".into(), Side::Middle, ask, Some(photo.to_vec()));
+        board.update_in(cx, |b, w, cx| b.read(picture, w, cx));
+        cx.run_until_parked();
+        notified.get()
+    };
+    assert!(!answer(other));
+    assert!(answer(own));
+    assert!(!answer(own), "already received");
+    assert!(board.update(cx, |b, _| b.covers.there(&key).is_some()));
 }
 
 /// With two zones, the first of them playing, and a queue of three.

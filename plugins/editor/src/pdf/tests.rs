@@ -172,6 +172,27 @@ fn notes_are_put_moved_and_taken_away() {
 }
 
 #[test]
+fn widest_page_tracks_edits_within_a_step_and_after_rollback() {
+    let mut paper = Paper::open(sample(&[""], 0)).unwrap();
+    assert_eq!(paper.widest(), 400.);
+    let rotate = |p: &mut Paper| {
+        assert_eq!(p.widest(), 400.);
+        p.page(0, |d| d.set("Rotate", 90));
+        p.renew(0)?;
+        assert_eq!(p.widest(), 300.);
+        Ok(())
+    };
+    let failed = paper.change(0, |p| {
+        rotate(p)?;
+        Err::<(), _>("cancel".into())
+    });
+    assert!(failed.is_err());
+    assert_eq!(paper.widest(), 400.);
+    paper.change(0, rotate).unwrap();
+    assert_eq!(paper.widest(), 300.);
+}
+
+#[test]
 fn words_are_drawn_where_they_are_said_to_be() {
     let mut paper = Paper::open(sample(&[""], 90)).unwrap();
     let look = Look {
@@ -205,6 +226,110 @@ fn words_are_drawn_where_they_are_said_to_be() {
     let ink = ink.unwrap();
     assert!(area.contains_rect(ink), "{area:?} {ink:?}");
     assert!(ink.width() > 35. && ink.height() > 25., "upright: {ink:?}");
+}
+
+#[gpui::test]
+fn fit_follows_the_widest_page_of_the_current_paper(cx: &mut gpui::TestAppContext) {
+    use gpui::{point, px, size, AppContext, Bounds};
+
+    let paper = Paper::open(sample(&["", ""], 90)).unwrap();
+    let view = cx.new(|cx| super::PdfView::new(paper, cx));
+    view.update(cx, |v, cx| {
+        v.bounds = Bounds::new(point(px(12.), px(8.)), size(px(332.), px(240.)));
+        v.lay();
+        assert_eq!(v.scale(), 1.);
+        v.paper.turn(1, 1).unwrap();
+        assert_eq!(v.scale(), 0.75);
+        v.paper.remove(1).unwrap();
+        assert_eq!(v.scale(), 1.);
+        for (redo, scale) in [(false, 0.75), (false, 1.), (true, 0.75), (true, 1.)] {
+            v.back(redo, cx);
+            assert_eq!(v.scale(), scale);
+        }
+        v.back(false, cx);
+        v.back(false, cx);
+        assert_eq!(v.paper.revision(), 0);
+        assert_eq!(v.scale(), 1.);
+        v.paper = Paper::open(sample(&["", ""], 0)).unwrap();
+        assert_eq!(v.paper.revision(), 0);
+        v.lay();
+        assert_eq!(v.scale(), 0.75);
+
+        let mouse = point(px(120.), px(108.));
+        v.mouse = Some(mouse);
+        let (page, at) = v.spot(mouse).unwrap();
+        for (zoom, scale) in [(Some(1.5), 2.), (None, 0.75)] {
+            v.set_zoom(zoom, cx);
+            v.lay();
+            assert_eq!(v.scale(), scale);
+            let (now, p) = v.spot(mouse).unwrap();
+            assert_eq!(now, page);
+            assert!(p.distance(at) < 0.001);
+        }
+    });
+}
+
+#[test]
+fn a_step_keeps_the_first_version_of_each_page_even_if_pages_move() {
+    let mut paper = Paper::open(sample(&[HELLO, "", HELLO], 0)).unwrap();
+    paper.turn(0, 1).unwrap();
+    let state = |p: &Paper| {
+        let pages: Vec<_> = p
+            .leaves()
+            .iter()
+            .map(|l| (l.id, l.rev, l.size, l.view))
+            .collect();
+        (p.revision(), pages, p.write().unwrap())
+    };
+    let before = state(&paper);
+    for (another_page, move_page) in [(false, false), (true, false), (false, true)] {
+        let edit = |p: &mut Paper| {
+            for angle in [180, 270] {
+                p.page(0, |d| d.set("Rotate", angle));
+                p.renew(0)?;
+            }
+            if another_page {
+                p.page(1, |d| d.set("Rotate", 90));
+                p.renew(1)?;
+            }
+            if move_page {
+                let root = p.flatten()?;
+                let leaf = p.leaves_mut().remove(0);
+                p.leaves_mut().push(leaf);
+                p.arrange(root);
+                p.page(0, |d| d.set("Rotate", 180));
+                p.renew(0)?;
+            }
+            Ok(())
+        };
+        paper.change(1, edit).unwrap();
+        let after = state(&paper);
+        assert_ne!(before, after);
+        assert_eq!(paper.back(false), Some(1));
+        assert_eq!(state(&paper), before);
+        let failed = paper.change(1, |p| {
+            edit(p)?;
+            Err::<(), _>("cancel".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(state(&paper), before);
+        assert_eq!(paper.back(true), Some(1));
+        assert_eq!(state(&paper), after);
+        assert_eq!(paper.back(false), Some(1));
+    }
+    paper.turn(1, -1).unwrap();
+    assert!(!paper.can(true));
+}
+
+#[test]
+fn turning_a_page_does_not_double_the_output_buffer() {
+    let bytes = sample(&[&" ".repeat(16 * 1024)], 0);
+    let mut paper = Paper::open(bytes.clone()).unwrap();
+    paper.turn(0, 1).unwrap();
+    let written = paper.write().unwrap();
+    assert!(written.starts_with(&bytes));
+    assert!(written.capacity() < 2 * bytes.len());
+    assert_eq!(Paper::open(written).unwrap().leaves()[0].size, (300., 400.));
 }
 
 #[test]

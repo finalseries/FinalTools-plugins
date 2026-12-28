@@ -114,13 +114,21 @@ impl Doc {
                 doc.starts.push(start as u32);
             }
             if end - start > LONGEST {
-                let mut rest = Characters(&text[start..end]);
-                if rest.by_ref().take(LONGEST).count() == LONGEST && !rest.0.is_empty() {
+                let line = &text[start..end];
+                let (shown, left) = if line.is_ascii() {
+                    // CRLF is the only multi-byte ASCII grapheme, and line endings are already excluded.
+                    (start + LONGEST, line.len() - LONGEST)
+                } else {
+                    let mut rest = Characters(line);
+                    rest.nth(LONGEST - 1);
+                    (end - rest.0.len(), rest.count())
+                };
+                if left > 0 {
                     doc.long.push(Long {
                         line: doc.lines,
-                        end: (end - rest.0.len()) as u32,
+                        end: shown as u32,
                         stop: end as u32,
-                        left: rest.count(),
+                        left,
                     });
                 }
             }
@@ -146,17 +154,20 @@ impl Doc {
         let Some(&start) = start else {
             return (0..0, 0);
         };
-        let end = |start: usize| {
-            let end = memchr2(b'\r', b'\n', &bytes[start..]);
-            end.map_or(bytes.len(), |n| start + n)
-        };
+        let i = self.long.partition_point(|long| long.line < line);
+        let mut first = line / EVERY * EVERY;
         let mut start = start as usize;
-        for _ in 0..line % EVERY {
-            start = after(bytes, end(start));
+        // The last truncated line in this block also tells us where the next one starts.
+        if let Some(prev) = self.long[..i].last().filter(|prev| prev.line >= first) {
+            first = prev.line + 1;
+            start = after(bytes, prev.stop as usize);
         }
-        match self.long.binary_search_by_key(&line, |long| long.line) {
-            Ok(n) => (start..self.long[n].end as usize, self.long[n].left),
-            Err(_) => (start..end(start), 0),
+        for _ in first..line {
+            start = after(bytes, line_end(bytes, start));
+        }
+        match self.long.get(i) {
+            Some(long) if long.line == line => (start..long.end as usize, long.left),
+            _ => (start..line_end(bytes, start), 0),
         }
     }
 
@@ -172,10 +183,25 @@ impl Doc {
     /// The line with that byte in it, or in what ends it.
     pub fn line_of(&self, at: usize) -> usize {
         let block = self.starts.partition_point(|start| *start as usize <= at);
-        let first = block.saturating_sub(1) * EVERY;
-        let last = (first + EVERY).min(self.lines).saturating_sub(1);
-        let mut line = first;
-        while line < last && self.next(line) <= at {
+        if block == 0 {
+            return 0;
+        }
+        let bytes = self.text.as_bytes();
+        let mut line = (block - 1) * EVERY;
+        let mut start = self.starts[block - 1] as usize;
+        let mut i = self.long.partition_point(|long| long.line < line);
+        while line + 1 < (block * EVERY).min(self.lines) {
+            let end = match self.long.get(i) {
+                Some(long) if long.line == line => {
+                    i += 1;
+                    long.stop as usize
+                }
+                _ => line_end(bytes, start),
+            };
+            start = after(bytes, end);
+            if start > at {
+                break;
+            }
             line += 1;
         }
         line
@@ -254,6 +280,10 @@ impl Doc {
     }
 }
 
+fn line_end(bytes: &[u8], start: usize) -> usize {
+    memchr2(b'\r', b'\n', &bytes[start..]).map_or(bytes.len(), |n| start + n)
+}
+
 /// Where the line begins that comes after the one that ends there.
 fn after(bytes: &[u8], end: usize) -> usize {
     match bytes.get(end..) {
@@ -313,6 +343,28 @@ mod tests {
     }
 
     #[test]
+    fn ascii_controls_count_once_and_line_endings_do_not_count() {
+        let shown = "a".repeat(LONGEST - 2) + "\t\0";
+        for ending in ["\r", "\n", "\r\n"] {
+            let doc = Doc::new(format!("x\n{shown}\x0B\x1B\x7F{ending}y"));
+            assert_eq!(doc.line(1), (2..2 + LONGEST, 3));
+            assert_eq!(doc.next(1), 2 + LONGEST + 3 + ending.len());
+            assert_eq!(doc.text(doc.line(2).0), "y");
+        }
+    }
+
+    #[test]
+    fn a_non_ascii_suffix_can_extend_the_last_visible_character() {
+        let prefix = "a".repeat(LONGEST);
+        let shown = format!("{prefix}\u{301}");
+        let doc = Doc::new(format!("{shown}\n{shown}b👩‍🚀"));
+        assert_eq!(doc.line(0), (0..shown.len(), 0));
+        let (range, left) = doc.line(1);
+        assert_eq!(doc.text(range), shown);
+        assert_eq!(left, 2);
+    }
+
+    #[test]
     fn places_are_in_lines() {
         let text: String = (0..100)
             .map(|n| "ab".repeat(n % 3) + ["\n", "\r\n"][n % 2])
@@ -331,6 +383,40 @@ mod tests {
         assert_eq!(doc.place(text.len()), Place { line: 99, at: 0 });
         assert_eq!(Doc::default().place(0), Place::default());
         assert_eq!(Doc::default().next(0), 0);
+    }
+
+    #[test]
+    fn every_byte_belongs_to_its_line_even_after_truncation() {
+        let long = "a".repeat(LONGEST);
+        let mut text = String::new();
+        let mut lines = Vec::new();
+        for n in 0..=64 {
+            let start = text.len();
+            let truncated = matches!(n, 0 | 2 | 31 | 32 | 34 | 64);
+            text.push_str(if truncated { &long } else { "中" });
+            let shown = start..text.len();
+            if truncated {
+                text.push_str("尾巴");
+            }
+            if n < 64 {
+                text.push_str(["\r", "\n", "\r\n"][n % 3]);
+            }
+            lines.push((shown, if truncated { 2 } else { 0 }, text.len()));
+        }
+        let doc = Doc::new(text);
+        for (line, (shown, left, next)) in lines.into_iter().enumerate() {
+            assert_eq!(doc.line(line), (shown.clone(), left));
+            assert_eq!(doc.next(line), next);
+            for byte in shown.start..next {
+                let at = byte.min(shown.end) - shown.start;
+                assert_eq!(doc.place(byte), Place { line, at }, "{byte}");
+            }
+        }
+        let last = Place {
+            line: 64,
+            at: LONGEST,
+        };
+        assert_eq!(doc.place(doc.end()), last);
     }
 
     #[test]

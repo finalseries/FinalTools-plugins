@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use serde::Deserialize;
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::money::by_code;
 use crate::typed::Money;
@@ -74,7 +74,7 @@ impl Span {
 }
 
 /// How much of each currency, and of each coin the source has, one US dollar was, on each of some days.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct History {
     /// When it was fetched, in seconds since 1970.
     pub at: i64,
@@ -102,12 +102,20 @@ impl History {
         days.dedup();
         let mut of = BTreeMap::new();
         for one in all.iter().filter(good) {
-            if let (Some(money), Ok(day)) = (by_code(one.quote), days.binary_search(&one.date)) {
-                let rates = of
-                    .entry(money.code)
-                    .or_insert_with(|| vec![None; days.len()]);
-                rates[day] = Some(one.rate);
-            }
+            let Ok(day) = days.binary_search(&one.date) else {
+                continue;
+            };
+            // The same codes come back each day. Only by_code supplies keys for the table.
+            let rates = if let Some(rates) = of.get_mut(one.quote) {
+                rates
+            } else {
+                let Some(money) = by_code(one.quote) else {
+                    continue;
+                };
+                of.entry(money.code)
+                    .or_insert_with(|| vec![None; days.len()])
+            };
+            rates[day] = Some(one.rate);
         }
         of.insert("USD", vec![Some(1.0); days.len()]);
         let days: Vec<String> = days.into_iter().map(Into::into).collect();
@@ -123,10 +131,6 @@ impl History {
         let both = self.days.iter().zip(from.iter().zip(to));
         both.filter_map(|(day, (from, to))| Some((day.as_str(), (*to)? / (*from)?)))
             .collect()
-    }
-
-    pub fn to_json(&self) -> Value {
-        json!({ "at": self.at, "days": self.days, "of": self.of })
     }
 
     pub fn from_json(kept: &Value) -> Option<History> {
@@ -186,6 +190,7 @@ fn day_number(day: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn money(code: &str) -> Money {
         by_code(code).unwrap()
@@ -237,10 +242,28 @@ mod tests {
         assert_eq!(of(&all, "EUR", "CNY"), [("2026-12-24".into(), 16.0)]);
         assert_eq!(of(&all, "BTC", "USD"), days(2.0, 4.0));
         assert!(of(&all, "GBP", "CNY").is_empty() && of(&all, "USD", "THB").is_empty());
-        assert_eq!(History::from_json(&all.to_json()), Some(all));
+        assert_eq!(History::from_json(&json!(all)), Some(all));
         assert_eq!(History::read(b"[]", 7), None);
         assert_eq!(History::read(b"{\"message\":\"no\"}", 7), None);
         assert_eq!(History::from_json(&json!({ "days": ["x", "y"] })), None);
+    }
+
+    #[test]
+    fn repeated_quotes_share_a_column_and_the_last_good_rate_wins() {
+        let body = br#"[
+            {"date":"2026-12-24","base":"USD","quote":"cNy","rate":6.0},
+            {"date":"2026-12-23","base":"USD","quote":"CNY","rate":7.0},
+            {"date":"2026-12-24","base":"USD","quote":"CNY","rate":8.0},
+            {"date":"2026-12-23","base":"USD","quote":"cny","rate":9.0},
+            {"date":"2026-12-24","base":"USD","quote":"CNY","rate":-1.0},
+            {"date":"2026-12-24","base":"USD","quote":"USD","rate":2.0},
+            {"date":"2026-12-22","base":"USD","quote":"XYZ","rate":3.0}
+        ]"#;
+        let past = History::read(body, 7).unwrap();
+        assert_eq!(past.days, ["2026-12-22", "2026-12-23", "2026-12-24"]);
+        assert_eq!(past.of.len(), 2);
+        assert_eq!(past.of["CNY"], [None, Some(9.0), Some(8.0)]);
+        assert_eq!(past.of["USD"], [Some(1.0); 3]);
     }
 
     #[test]

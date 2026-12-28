@@ -447,9 +447,6 @@ impl Board {
             self.losses = losses;
             self.covers.lost();
         }
-        for picture in pictures {
-            self.read(picture, window, cx);
-        }
         match wanted {
             None => {
                 self.covers.want(None);
@@ -462,6 +459,10 @@ impl Board {
                 }
             }
             Some(_) => {}
+        }
+        // A change of song and the previous cover can arrive together.
+        for picture in pictures {
+            self.read(picture, window, cx);
         }
         self.follow_lists(cx);
         let found = self.finder.told().into_iter().chain(self.lists.told());
@@ -483,6 +484,19 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Both windows hear every answer. Check again after decoding in case the request changed.
+        let key = if side == Side::Middle {
+            middle(&key)
+        } else {
+            key
+        };
+        let requested = match side {
+            Side::Large => self.covers.wanted(&key, ask),
+            Side::Middle | Side::Small => self.covers.asked(&key, ask),
+        };
+        if !requested {
+            return;
+        }
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |board, cx| match side {
             Side::Large => {
@@ -503,11 +517,6 @@ impl Board {
                 });
             }
             Side::Middle | Side::Small => {
-                let key = if side == Side::Middle {
-                    middle(&key)
-                } else {
-                    key
-                };
                 let small = async move { covers::small(&picture?) };
                 let small = executor.spawn(small).await;
                 let _ = board.update_in(cx, |board, window, cx| {

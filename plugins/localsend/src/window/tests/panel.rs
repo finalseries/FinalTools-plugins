@@ -126,6 +126,22 @@ fn what_is_typed_in_finaltools_is_sent_with_enter(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn replacing_the_text_after_clear_still_checks_its_length(cx: &mut TestAppContext) {
+    let (view, heard, cx) = hosted(board(vec![]), vec![], cx);
+    let old = "字".repeat(16_000);
+    let new = "x".repeat(16_000);
+    typed(&old, &view, cx);
+    click_on("empty", cx);
+    assert_eq!(said(&heard), [words(&old), words("")]);
+    typed(&"x".repeat(50_001), &view, cx);
+    assert_eq!(said(&heard), []);
+    assert_eq!(note(&view, cx), Some("这段文字太长了，请存成文件再发。"));
+    typed(&new, &view, cx);
+    assert_eq!(said(&heard), [words(&new)]);
+    assert_eq!(note(&view, cx), None);
+}
+
+#[gpui::test]
 fn a_text_with_lines_is_pasted_with_a_button(cx: &mut TestAppContext) {
     let (view, heard, cx) = hosted(board(vec![]), vec![], cx);
     click_on("paste", cx);
@@ -162,17 +178,36 @@ fn a_text_with_lines_is_pasted_with_a_button(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_rejected_paste_leaves_the_text_and_the_box_alone(cx: &mut TestAppContext) {
+    let (view, heard, cx) = hosted(board(vec![]), vec![], cx);
+    cx.write_to_clipboard(ClipboardItem::new_string("一\r\n".into()));
+    press("alt-v", &view, cx);
+    typed("二", &view, cx);
+    assert_eq!(said(&heard), [words("一\n"), words("一\n二")]);
+
+    let full = "🦀".repeat(50_000);
+    cx.write_to_clipboard(ClipboardItem::new_string(format!("{full}x")));
+    press("alt-v", &view, cx);
+    assert_eq!(note(&view, cx), Some("这段文字太长了，请存成文件再发。"));
+    cx.write_to_clipboard(ClipboardItem::new_string("　\r\n".repeat(50_000)));
+    press("alt-v", &view, cx);
+    assert_eq!(note(&view, cx), Some("剪贴板里没有文件或文字。"));
+    assert_eq!(said(&heard), []);
+    typed("二三", &view, cx);
+    assert_eq!(said(&heard), [words("一\n二三")]);
+
+    click_on("empty", cx);
+    cx.write_to_clipboard(ClipboardItem::new_string(full.clone()));
+    press("alt-v", &view, cx);
+    assert_eq!(said(&heard), [words(""), words(&full)]);
+    assert_eq!(note(&view, cx), None);
+}
+
+#[gpui::test]
 fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
-    let wants = PeerState::Pin {
-        id: 5,
-        wrong: false,
-    };
-    let wants_again = PeerState::Pin {
-        id: 6,
-        wrong: false,
-    };
+    let wants = |id| PeerState::Pin { id, wrong: false };
     let idle = || board(vec![peer(1, PeerState::Idle)]);
-    let (view, heard, cx) = hosted(board(vec![peer(1, wants)]), vec![], cx);
+    let (view, heard, cx) = hosted(board(vec![peer(1, wants(5))]), vec![], cx);
     typed("1234", &view, cx);
     press("enter", &view, cx);
     tell(&view, idle(), cx);
@@ -189,7 +224,7 @@ fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
     assert_eq!((said(&heard), note(&view, cx)), (vec![words("你好")], None));
 
     // Behind a text, which is then taken away before it.
-    tell(&view, board(vec![peer(1, wants_again)]), cx);
+    tell(&view, board(vec![peer(1, wants(6))]), cx);
     typed("你好1234", &view, cx);
     press("enter", &view, cx);
     tell(&view, idle(), cx);
@@ -203,6 +238,17 @@ fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
     typed("", &view, cx);
     typed("5", &view, cx);
     assert_eq!(said(&heard), [words(""), words("5")]);
+
+    // Clearing the message does not clear the PIN still in FinalTools' box.
+    tell(&view, board(vec![peer(1, wants(7))]), cx);
+    typed("51234", &view, cx);
+    press("enter", &view, cx);
+    tell(&view, idle(), cx);
+    click_on("empty", cx);
+    assert_eq!(said(&heard), [Act::Pin(7, "1234".into()), words("")]);
+    typed("5234", &view, cx);
+    assert_eq!(said(&heard), []);
+    assert!(note(&view, cx).unwrap().contains("请先清空"));
 }
 
 #[gpui::test]

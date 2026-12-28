@@ -70,8 +70,9 @@ impl Typed {
     /// was changed: then nothing that is there counts, nor what comes to it.
     fn now(&mut self, text: &str) -> Option<String> {
         self.all = text.into();
-        // Nothing of it is left, wherever it was.
-        if !text.contains(|c| self.spent.contains(c)) {
+        // With both flags clear, disjoint texts already give the same result below:
+        // neither can be a prefix of the other unless one is empty.
+        if (self.apart || self.unclear) && !text.contains(|c| self.spent.contains(c)) {
             (self.spent, self.apart, self.unclear) = Default::default();
             return Some(text.into());
         }
@@ -84,7 +85,7 @@ impl Typed {
                 return Some(new.into());
             }
             if !self.apart {
-                self.spent.clear();
+                self.spent = String::new();
                 return Some(text.into());
             }
         }
@@ -322,15 +323,21 @@ impl BoardView {
             return self.take(&files, window, cx);
         }
         let text = held.and_then(|held| held.text()).unwrap_or_default();
-        let text = text.replace("\r\n", "\n");
-        let all = self.words.read(cx).text().to_owned() + &text;
-        if text.trim().is_empty() {
+        if text.trim_start().is_empty() {
             self.own_note = Some("剪贴板里没有文件或文字。");
-        } else if self.write(&all, cx) {
-            if let Some(panel) = &mut self.panel {
-                (panel.before, panel.pasted) = (all, true);
-                // It is before the pasted one, and cannot be changed there any more.
-                panel.typed.turn(true);
+        } else if text.len() > 4 * LONGEST {
+            // Each character after replacing CRLF accounts for at most four input bytes.
+            cx.notify();
+            self.own_note = Some(TOO_LONG);
+        } else {
+            let text = text.replace("\r\n", "\n");
+            let all = self.words.read(cx).text().to_owned() + &text;
+            if self.write(&all, cx) {
+                if let Some(panel) = &mut self.panel {
+                    (panel.before, panel.pasted) = (all, true);
+                    // It is before the pasted one, and cannot be changed there any more.
+                    panel.typed.turn(true);
+                }
             }
         }
         cx.notify();
@@ -783,6 +790,32 @@ impl BoardView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_text_only_keeps_a_prefix_of_the_old_text() {
+        let samples = ["", "a", "ab", "ba", "你", "你好", "好a", "🦀", "e\u{301}"];
+        for old in samples {
+            for new in samples {
+                let mut typed = Typed::default();
+                typed.now(old);
+                typed.turn(false);
+                // Compare with first ruling out any shared character, as for a change of field.
+                let spent = if !new.contains(|c| old.contains(c)) {
+                    ""
+                } else if old.starts_with(new) {
+                    new
+                } else if new.starts_with(old) {
+                    old
+                } else {
+                    ""
+                };
+                assert_eq!(typed.now(new).as_deref(), Some(&new[spent.len()..]));
+                assert_eq!(typed.spent, spent);
+                assert_eq!(typed.all, new);
+                assert!(!typed.apart && !typed.unclear);
+            }
+        }
+    }
 
     #[test]
     fn what_was_typed_for_one_thing_is_not_for_the_next() {

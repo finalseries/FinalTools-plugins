@@ -8,6 +8,7 @@ use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::Pdf;
 use hayro::kurbo::Affine;
 use hayro::vello_cpu::color::palette::css::WHITE;
+use hayro::vello_cpu::peniko::ImageAlphaType;
 use hayro::vello_cpu::{Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit};
 use hayro::{RenderCache, RenderSettings};
 
@@ -221,7 +222,7 @@ fn draw<'a>(page: &'a Page<'a>, cache: &RenderCache<'a>, shot: Shot) -> Vec<u8> 
         ..Default::default()
     };
     context.render_with(&mut pixels, &mut Resources::default(), settings);
-    let mut out = pixels.data_as_u8_slice().to_vec();
+    let mut out = pixels.take_rgba8(ImageAlphaType::AlphaPremultiplied);
     for pixel in out.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
         pixel[3] = 255;
@@ -236,6 +237,18 @@ mod tests {
 
     use super::*;
     use crate::pdf::{tests::sample, Paper};
+
+    #[test]
+    fn draws_opaque_bgra_on_white() {
+        let paper = Paper::open(sample(&["1 0 0 rg 0 0 10 10 re f"], 0)).unwrap();
+        let shot = Shot {
+            rev: paper.leaves()[0].rev,
+            scale: 1000,
+            area: (9, 295, 2, 1),
+        };
+        let pixels = draw(&paper.file().pages()[0], &RenderCache::new(), shot);
+        assert_eq!(pixels, [0, 0, 255, 255, 255, 255, 255, 255]);
+    }
 
     #[test]
     fn no_workers_reports_failure_and_never_queues_jobs() {

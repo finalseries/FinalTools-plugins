@@ -139,6 +139,56 @@ fn typing_and_saving_changes_only_that_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn paragraph_spacing_follows_the_displayed_blocks(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
+    let folder = Folder::new("paragraph-spacing");
+    let file = folder.file(
+        "a.md",
+        "one\n\ntwo\n\n- a\n  - b\n\n|h|\n|---|\n|x|\n\nlast\n",
+    );
+    let (desk, cx) = folder.open(Begin::File(file), cx);
+    let view = desk.update(cx, |d, _| {
+        let Page::Rich { view, .. } = &d.page else {
+            panic!()
+        };
+        view.clone()
+    });
+    let heights = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |v, window, _| {
+            let doc = v.editor().document().clone();
+            doc.iter_blocks()
+                .filter(|(_, block)| block.kind() == "paragraph")
+                .map(|(pos, _)| v.child_bounds(pos, window).unwrap().size.height)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = heights(cx);
+    let [top, second, item, nested, header, cell, last] = before[..] else {
+        panic!()
+    };
+    assert_eq!(top, second);
+    assert_eq!(top, last);
+    assert_eq!(item, nested);
+    assert_eq!(header, cell);
+    assert!(top > item && item > cell);
+    view.update_in(cx, |v, window, cx| {
+        v.replace_and_mark_text_in_range(None, "字🙂", None, window, cx);
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |v, window, cx| {
+        assert!(v.is_composing());
+        // The preview shifts the second paragraph by three UTF-16 units.
+        assert_eq!(v.child_bounds(DocPos(8), window).unwrap().size.height, top);
+        v.unmark_text(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(heights(cx), before);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(heights(cx), before);
+}
+
+#[gpui::test]
 fn the_keys_of_the_document(cx: &mut TestAppContext) {
     let folder = Folder::new("keys");
     let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
@@ -228,6 +278,45 @@ fn closing_asks_and_another_programs_change_is_not_lost(cx: &mut TestAppContext)
     assert_eq!(text(&desk, cx), "once more");
 }
 
+#[cfg(debug_assertions)] // GPUI records button bounds only in debug builds.
+#[gpui::test]
+fn cancelling_discard_keeps_the_draft_shown_on_the_start_page(cx: &mut TestAppContext) {
+    let folder = Folder::new("start-draft");
+    let store = Store::new(&folder.0.join("data"));
+    let at = store.place().with_file_name("0-0.json");
+    let path = folder.file("a.txt", "original");
+    let draft = Draft {
+        path: Some(path.clone()),
+        known: hash(b"original"),
+        kind: Kind::Text,
+        body: Body::Text("unsaved".into()),
+        typing: Default::default(),
+    };
+    assert!(store.keep(&at, &draft));
+    let (desk, cx) = folder.open(Begin::Start, cx);
+    let shown = desk.update(cx, |d, _| Rc::downgrade(&d.drafts[0].1));
+    let drop_button = cx.debug_bounds("drop-0").unwrap().center();
+    cx.simulate_click(drop_button, Default::default());
+    desk.update(cx, |d, _| assert!(d.question.is_some()));
+    fs::write(&at, b"{").unwrap();
+    fs::write(&path, "external").unwrap();
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(d.question.is_none()));
+    assert!(
+        shown.strong_count() >= 2,
+        "the list and button share the draft"
+    );
+
+    let restore = cx.debug_bounds("restore-0").unwrap().center();
+    cx.simulate_click(restore, Default::default());
+    assert_eq!(text(&desk, cx), "unsaved");
+    assert!(!at.exists());
+    desk.update(cx, |d, _| assert!(d.kept && d.place.exists()));
+    cx.simulate_keystrokes("ctrl-s");
+    desk.update(cx, |d, _| assert!(d.question.is_some()));
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+}
+
 #[gpui::test]
 fn what_was_not_saved_comes_back(cx: &mut TestAppContext) {
     let folder = Folder::new("draft");
@@ -267,6 +356,104 @@ fn source_and_back(cx: &mut TestAppContext) {
     cx.simulate_input("y");
     assert_eq!(text(&desk, cx), "# 一\n\n**yx** 二\n\n* 三\n* 四\n");
     desk.update(cx, |d, cx| assert!(d.dirty(cx)));
+}
+
+#[test]
+fn markdown_search_uses_utf16_bounds_and_limits_saved_positions() {
+    let config = rich::config().unwrap();
+    let document = |text: &str| {
+        let blocks = vec![Node::textblock("paragraph", text)];
+        gpdoc_plugin::prelude::Editor::from_document(&config, blocks).unwrap()
+    };
+    let range = |anchor, head| Selection::Text {
+        anchor: DocPos(anchor),
+        head: DocPos(head),
+    };
+    let mut cache = None;
+    let mut editor = document("😀a a a");
+    editor.select(range(6, 5)).unwrap();
+    assert_eq!(
+        rich::find(&editor, 1.into(), "a", true, &mut cache),
+        Some((range(7, 8), 3, 3))
+    );
+    assert!(cache.is_some());
+    assert_eq!(
+        rich::find(&editor, 1.into(), "a", false, &mut cache),
+        Some((range(3, 4), 1, 3))
+    );
+    let other = document("b");
+    assert_eq!(editor.revision(), other.revision());
+    assert_eq!(rich::find(&other, 2.into(), "a", true, &mut cache), None);
+    assert!(cache.is_some());
+    let dense = document(&"a".repeat(20_000));
+    let last = rich::find(&dense, 3.into(), "a", false, &mut cache);
+    assert_eq!(last, Some((range(20_000, 20_001), 20_000, 20_000)));
+    assert!(cache.is_none());
+}
+
+#[gpui::test]
+fn finding_in_markdown_follows_the_selection_and_the_open_file(cx: &mut TestAppContext) {
+    let folder = Folder::new("find-markdown");
+    let path = folder.file("one.md", "😀cat **CAT** Cat dog");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let check = |cx: &mut VisualTestContext, nth, selected| {
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.entry.as_ref().unwrap().nth, Some(nth));
+            assert_eq!(d.chosen(cx), selected);
+        });
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("cat");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 3), "cat");
+    cx.simulate_keystrokes("shift-enter");
+    check(cx, (3, 3), "Cat");
+    cx.simulate_keystrokes("f3 f3");
+    check(cx, (2, 3), "CAT");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("dog");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 1), "dog");
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(d.entry.is_none()));
+    cx.simulate_keystrokes("ctrl-f enter");
+    let other = folder.file("two.md", "DOG dog");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(d.load(&other, window, cx));
+        assert!(d.entry.is_none());
+        d.focus_page(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("dog");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 2), "DOG");
+}
+
+#[gpui::test]
+fn finding_in_markdown_after_replace_undo_and_redo(cx: &mut TestAppContext) {
+    let folder = Folder::new("find-after-replace");
+    let path = folder.file("a.md", "one ONE one");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let count = |cx: &mut VisualTestContext| {
+        desk.update(cx, |d, _| d.entry.as_ref().unwrap().nth.unwrap().1)
+    };
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    cx.simulate_input("😀");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(count(cx), 2);
+    desk.update_in(cx, |d, window, cx| {
+        assert_eq!(d.chosen(cx), "ONE");
+        d.focus_page(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-z f3");
+    assert_eq!(count(cx), 3);
+    cx.simulate_keystrokes("ctrl-shift-z f3");
+    assert_eq!(count(cx), 2);
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("f3");
+    assert_eq!(count(cx), 1);
 }
 
 #[gpui::test]
@@ -311,6 +498,39 @@ fn finding_and_links(cx: &mut TestAppContext) {
         "{}",
         text(&desk, cx)
     );
+}
+
+#[gpui::test]
+fn plain_find_counts_across_files_and_replacements(cx: &mut TestAppContext) {
+    let folder = Folder::new("plain-find");
+    let a = folder.file("a.txt", "One one ONE");
+    let b = folder.file("b.txt", "One one");
+    let (desk, cx) = folder.open(Begin::File(a), cx);
+    let check = |cx: &mut VisualTestContext, nth, selected| {
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.entry.as_ref().and_then(|e| e.nth), Some(nth));
+            assert_eq!(d.chosen(cx), selected);
+        });
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("ONE");
+    cx.simulate_keystrokes("enter f3");
+    check(cx, (2, 3), "one");
+    cx.simulate_keystrokes("shift-enter shift-f3");
+    check(cx, (3, 3), "ONE");
+    cx.simulate_keystrokes("escape");
+    desk.update_in(cx, |d, w, cx| d.begin(Begin::File(b), w, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    check(cx, (1, 2), "One");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 1), "one");
+    cx.simulate_keystrokes("ctrl-enter f3");
+    check(cx, (0, 0), "");
+    assert_eq!(text(&desk, cx), "two two");
 }
 
 #[gpui::test]
@@ -521,6 +741,80 @@ fn menus_open_and_close(cx: &mut TestAppContext) {
             "the last cell adds a row"
         );
     });
+}
+
+#[gpui::test]
+fn replace_all_in_one_markdown_paragraph(cx: &mut TestAppContext) {
+    let folder = Folder::new("paragraph-replace");
+    let old = "🙂舊e\u{301}👩‍💻舊舊。\n";
+    let new = "🙂新🚀e\u{301}👩‍💻新🚀新🚀。\n";
+    let path = folder.file("a.md", old);
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = desk.update(cx, |d, _| match &d.page {
+        Page::Rich { view, .. } => view.clone(),
+        _ => panic!(),
+    });
+    for find_first in [false, true] {
+        cx.simulate_keystrokes("ctrl-home ctrl-h");
+        cx.simulate_input("舊");
+        if find_first {
+            cx.simulate_keystrokes("enter");
+        }
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("新🚀");
+        let (before, selection) = view.update(cx, |v, _| {
+            let e = v.editor();
+            (e.document().clone(), e.selection())
+        });
+        assert_eq!(selection.bounds(&before).is_empty(), !find_first);
+        cx.simulate_keystrokes("ctrl-enter escape");
+        assert_eq!(text(&desk, cx), new);
+        let caret = Selection::caret(DocPos(6));
+        view.update(cx, |v, _| {
+            let e = v.editor();
+            let map = e.map_since(&before).unwrap();
+            assert_eq!(map.changes().count(), if find_first { 3 } else { 1 });
+            assert_eq!(e.selection(), caret);
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&desk, cx), old);
+        assert_eq!(view.update(cx, |v, _| v.editor().selection()), selection);
+        cx.simulate_keystrokes("ctrl-shift-z");
+        assert_eq!(text(&desk, cx), new);
+        assert_eq!(view.update(cx, |v, _| v.editor().selection()), caret);
+        cx.simulate_keystrokes("ctrl-z");
+    }
+}
+
+#[gpui::test]
+fn failed_markdown_replacements_preserve_the_document_and_preedit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
+    let folder = Folder::new("failed-replace");
+    let path = folder.file("a.md", "x🙂x🙂x\n");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = desk.update(cx, |d, _| match &d.page {
+        Page::Rich { view, .. } => view.clone(),
+        _ => panic!(),
+    });
+    view.update_in(cx, |v, w, cx| {
+        let before = v.editor().document().clone();
+        let revision = v.editor().revision();
+        // The middle hit starts inside a surrogate pair. Even the valid last edit must roll back.
+        let invalid = [(1, 2), (3, 4), (7, 8)];
+        assert_eq!(rich::replace(v, &invalid, "y", w, cx), 0);
+        assert_eq!(v.editor().document(), &before);
+        v.replace_and_mark_text_in_range(None, "字", None, w, cx);
+        let hits = rich::all(v.editor(), "x");
+        assert_eq!(rich::replace(v, &hits, "y", w, cx), 0);
+        assert!(v.is_composing());
+        assert_eq!(v.editor().revision(), revision);
+        assert_eq!(v.editor().document(), &before);
+        v.unmark_text(w, cx);
+    });
+    assert_eq!(text(&desk, cx), "字x🙂x🙂x\n");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&desk, cx), "x🙂x🙂x\n");
 }
 
 #[gpui::test]

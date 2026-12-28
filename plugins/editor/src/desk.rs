@@ -76,7 +76,6 @@ enum For {
 }
 
 /// The row below the buttons, with a box to type in.
-#[derive(Clone)]
 struct Entry {
     what: For,
     field: Entity<PlainView>,
@@ -84,6 +83,7 @@ struct Entry {
     with: Option<Entity<PlainView>>,
     /// Which of all that were found this is.
     nth: Option<(usize, usize)>,
+    matches: Option<rich::Matches>,
 }
 
 /// What an answer to a question does.
@@ -168,7 +168,7 @@ pub struct Desk {
     count: std::cell::Cell<(u64, usize)>,
     /// For the page a window begins with.
     recent: Vec<PathBuf>,
-    drafts: Vec<(PathBuf, Draft)>,
+    drafts: Vec<(PathBuf, Rc<Draft>)>,
 }
 
 impl Desk {
@@ -246,7 +246,11 @@ impl Desk {
     fn home(&mut self, cx: &mut Context<Self>) {
         let store = &cx.global::<Shared>().store;
         self.recent = store.recent();
-        self.drafts = store.left();
+        self.drafts = store
+            .left()
+            .into_iter()
+            .map(|(place, draft)| (place, Rc::new(draft)))
+            .collect();
         cx.notify();
     }
 
@@ -1360,6 +1364,7 @@ impl Desk {
                 desk.mark(what, cx);
                 if let Some(entry) = &mut desk.entry {
                     entry.nth = None;
+                    entry.matches = None;
                 }
                 cx.notify();
             })
@@ -1369,6 +1374,7 @@ impl Desk {
             field,
             with: None,
             nth: None,
+            matches: None,
         });
         if what == For::Find {
             self.mark(text.to_lowercase(), cx);
@@ -1430,10 +1436,11 @@ impl Desk {
 
     /// Enter in the box, with or without Shift.
     fn entered(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(Entry { what, field, .. }) = self.entry.clone() else {
+        let Some(entry) = &self.entry else {
             return;
         };
-        let text = field.read(cx).buffer.text();
+        let what = entry.what;
+        let text = entry.field.read(cx).buffer.text();
         if what == For::Find {
             return self.find(&text.to_lowercase(), !back, window, cx);
         }
@@ -1484,7 +1491,8 @@ impl Desk {
                 v.find(forward, cx)
             }),
             Page::Rich { view, .. } => view.update(cx, |v, cx| {
-                let (hit, nth, all) = rich::find(v.editor(), what, forward)?;
+                let cache = &mut self.entry.as_mut()?.matches;
+                let (hit, nth, all) = rich::find(v.editor(), cx.entity_id(), what, forward, cache)?;
                 v.select_document(hit, window, cx).ok()?;
                 Some((nth, all))
             }),
@@ -1521,7 +1529,7 @@ impl Desk {
             field,
             with: Some(with),
             ..
-        }) = self.entry.clone()
+        }) = &self.entry
         else {
             return;
         };

@@ -232,6 +232,34 @@ fn a_batch_of_eight_is_asked_for_made_saved_and_remembered_by_the_program() {
         let actions = s.tell(|h| h.written(write, Ok(PathBuf::from(&name))));
         save(&mut s, actions, &mut record);
     }
+    // Two of the PNGs, neither shown large yet. FinalTools needs the JPEG again on every switch.
+    let gallery = tiles(&s.tell(|h| h.input("一只猫")));
+    let mut first = None;
+    let mut large = None;
+    for (step, at) in [5, 6, 5, 5].into_iter().enumerate() {
+        let actions = timed(&format!("gallery click {step}"), || {
+            s.tell(|h| {
+                if let Some(id) = large {
+                    let jpeg = h.picture(id).unwrap();
+                    match step {
+                        1 => first = Some(jpeg.to_vec()),
+                        2 => assert!(first.as_deref() != Some(jpeg)),
+                        3 => assert!(first.as_deref() == Some(jpeg)),
+                        _ => unreachable!(),
+                    }
+                }
+                h.event(Event::TileClicked {
+                    id: "gallery".into(),
+                    tile: gallery[at].id.clone(),
+                });
+            })
+        });
+        match &actions[..] {
+            [Action::Picture(id), Action::Ui(_)] if step < 3 => large = Some(*id),
+            [Action::Ui(_)] if step == 3 => {}
+            _ => panic!("unexpected gallery actions at step {step}"),
+        }
+    }
     // One by Gemini, as large as it draws them: a JPEG.
     let actions = choose(&mut s, "lane", "gemini");
     save(&mut s, actions, &mut record);

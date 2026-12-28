@@ -151,8 +151,8 @@ impl Folder {
         self.read(FETCHED).unwrap_or_default()
     }
 
-    pub fn keep_fetched(&self, fetched: &Value) -> bool {
-        self.write(FETCHED, fetched.to_string().as_bytes())
+    pub fn keep_fetched(&self, fetched: &impl serde::Serialize) -> bool {
+        serde_json::to_vec(fetched).is_ok_and(|bytes| self.write(FETCHED, &bytes))
     }
 }
 
@@ -186,6 +186,30 @@ pub mod tests {
 
     fn codes(chosen: &Chosen) -> Vec<&str> {
         chosen.common.iter().map(|c| c.code).collect()
+    }
+
+    #[test]
+    fn failed_saves_leave_the_previous_file_and_can_be_retried() {
+        let folder = Temporary::new();
+        let old = json!({"past": {}});
+        assert!(folder.0.keep_fetched(&old));
+
+        // A tuple cannot be a JSON object key.
+        let invalid = std::collections::BTreeMap::from([((1, 2), 3)]);
+        assert!(!folder.0.keep_fetched(&invalid));
+        assert_eq!(folder.0.fetched(), old);
+
+        let temp = folder
+            .0
+            .path()
+            .join(format!("{FETCHED}.{}.new", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let new = json!({"rates": null, "prices": null, "past": {}});
+        assert!(!folder.0.keep_fetched(&new));
+        assert_eq!(folder.0.fetched(), old);
+        fs::remove_dir(temp).unwrap();
+        assert!(folder.0.keep_fetched(&new));
+        assert_eq!(folder.0.fetched(), new);
     }
 
     #[test]

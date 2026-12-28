@@ -26,6 +26,7 @@ mod record;
 
 use std::cmp::Reverse;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 use ft_plugin_guest::core::protocol::{
@@ -62,6 +63,8 @@ pub const HELD_BUDGET: usize = 96 << 20;
 const PICTURES: u32 = (MAX_ENTRIES + MAX_REFERENCES + MAX_AT_ONCE) as u32;
 /// The number of the one shown large.
 const LARGE: PictureId = PictureId(PICTURES);
+/// At most one extra JPEG, for switching back to the previous picture.
+const PREVIOUS_LIMIT: usize = 1 << 20;
 /// Tiles side by side.
 const COLUMNS: usize = 4;
 /// Pictures made since the panel opened that are in sight without asking for all.
@@ -289,6 +292,8 @@ struct Entry {
     icon: Option<PictureId>,
     /// The file's bytes, while they are held.
     bytes: Option<Rc<Vec<u8>>>,
+    /// Shared with Pictures for the current large picture, kept for one more turn.
+    preview: Option<Arc<[u8]>>,
     writing: Option<RequestId>,
     /// The number the host gave the file, this time the panel is open.
     written: Option<FileId>,
@@ -331,6 +336,9 @@ impl Plugin for ImageGen {
             ToPlugin::Written { request, outcome } => self.on_written(request, outcome, host),
             ToPlugin::Saved { request, outcome } => self.on_saved(request, outcome, host),
             ToPlugin::Close => {
+                for e in &mut self.entries {
+                    e.preview = None;
+                }
                 host.close();
                 return;
             }
@@ -417,6 +425,7 @@ impl ImageGen {
                 thumb: e.thumb,
                 icon,
                 bytes: None,
+                preview: None,
                 writing: None,
                 written: None,
                 note: None,
@@ -424,27 +433,6 @@ impl ImageGen {
         }
         self.entries.reverse();
         self.restored = self.next_id;
-    }
-
-    fn record(&self) -> Vec<u8> {
-        let entries = self
-            .entries
-            .iter()
-            .map(|e| record::Entry {
-                origin: e.origin.clone(),
-                file: e.file.clone(),
-                thumb: e.thumb.clone(),
-            })
-            .collect();
-        Record {
-            lane: self.lane,
-            session: self.session.clone(),
-            key: self.openai.key.clone(),
-            gemini_key: self.gemini.key.clone(),
-            settings: self.settings.clone(),
-            entries,
-        }
-        .encode()
     }
 
     /// Saves when something changed: nothing is heard after `Close`, so it is not left for then.
@@ -768,14 +756,27 @@ impl ImageGen {
         if self.large == Some(id) {
             return;
         }
-        let entry = self.entries.iter().find(|e| e.id == id);
-        let large = entry
-            .and_then(|e| e.bytes.as_ref())
-            .and_then(|b| picture::small(b, picture::LARGE_SIDE));
-        if let Some(large) = large {
-            self.pictures.put(host, LARGE, large);
-            self.large = Some(id);
+        let Some(at) = self.entries.iter().position(|e| e.id == id) else {
+            return;
+        };
+        let entry = &self.entries[at];
+        let Some(bytes) = &entry.bytes else { return };
+        let Some(large) = entry
+            .preview
+            .clone()
+            .or_else(|| picture::small(bytes, picture::LARGE_SIDE).map(Arc::from))
+        else {
+            return;
+        };
+        // Only the picture being replaced can be worth keeping alongside the new one.
+        for e in &mut self.entries {
+            if Some(e.id) != self.large {
+                e.preview = None;
+            }
         }
+        self.entries[at].preview = (large.len() <= PREVIOUS_LIMIT).then(|| large.clone());
+        self.pictures.put(host, LARGE, large);
+        self.large = Some(id);
     }
 
     /// The jobs that failed and may do better.
@@ -1533,6 +1534,7 @@ impl ImageGen {
                 thumb,
                 icon,
                 bytes: Some(Rc::new(bytes)),
+                preview: None,
                 writing: None,
                 written: None,
                 note: None,
@@ -1561,6 +1563,7 @@ impl ImageGen {
             }
             if e.file.is_some() {
                 held -= e.bytes.take().map_or(0, |b| b.len());
+                e.preview = None;
             }
         }
     }

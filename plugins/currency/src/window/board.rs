@@ -177,7 +177,7 @@ impl Board {
 
     /// The last thing that is done. Prices come every minute, and are kept only now.
     pub fn close(&mut self) {
-        self.folder.keep_fetched(&self.book.to_json());
+        self.folder.keep_fetched(&self.book);
     }
 
     /// `text` is in FinalTools' box now.
@@ -291,7 +291,7 @@ impl Board {
             .answered(ask, good.then_some(body), self.desktop.now());
         self.fetch(came.next);
         if came.new && !matches!(ask, Ask::Prices(_)) {
-            self.cache_failed = !self.folder.keep_fetched(&self.book.to_json());
+            self.cache_failed = !self.folder.keep_fetched(&self.book);
             // The line may have other days now.
             (self.hover, self.pinned) = (None, None);
         }

@@ -52,6 +52,45 @@ fn at(editor: &mut Editor, path: &[usize], a: usize, b: usize) {
 }
 
 #[test]
+fn word_count_follows_edits_and_undo_across_blocks() {
+    let check = |editor: &Editor| {
+        let expected = count(&editor.text());
+        assert_eq!(editor.word_count(), expected);
+        assert_eq!(editor.word_count(), expected);
+    };
+    let mut editor = open(&format!(
+        "<w:p><w:r><w:t>hel</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>lo</w:t></w:r></w:p>\
+         {}<w:p/><w:sdt><w:sdtContent>{}</w:sdtContent></w:sdt><w:altChunk r:id='rId3'/>",
+        p("world"),
+        table(&[&["甲", "one two", ""]])
+    ));
+    check(&editor);
+    assert_eq!(editor.word_count(), 5);
+    at(&mut editor, &[3, 0, 0, 1, 0], 0, 3);
+    editor.insert("三四五");
+    check(&editor);
+    assert_eq!(editor.word_count(), 7);
+
+    at(&mut editor, &[0], 3, 3);
+    editor.enter();
+    check(&editor);
+    editor.delete(false, false);
+    check(&editor);
+    editor.insert(" \t\u{a0}");
+    check(&editor);
+    editor.insert("甲");
+    check(&editor);
+    editor.insert("乙");
+    check(&editor);
+    while editor.back(false) {
+        check(&editor);
+    }
+    while editor.back(true) {
+        check(&editor);
+    }
+}
+
+#[test]
 fn only_the_paragraph_that_is_typed_in_changes() {
     let odd = "<w:p w:rsidR='00A1' ><w:pPr><w:jc w:val=\"center\"/></w:pPr><w:r w:rsidRPr=\"7\"><w:rPr><w:b/></w:rPr><w:t xml:space='preserve'>甲 </w:t></w:r><x:new a=\"1\"/></w:p>\r\n  ";
     let table = "<w:tbl><w:tblPr/><w:tblGrid><w:gridCol w:w=\"100\"/></w:tblGrid><w:tr><w:tc><w:p/></w:tc></w:tr></w:tbl>";
@@ -532,6 +571,33 @@ fn shape(editor: &Editor, block: usize) -> String {
 }
 
 #[gpui::test]
+fn justified_lines_draw_each_moved_character_separately(cx: &mut gpui::TestAppContext) {
+    let text = "甲乙".repeat(100);
+    let editor = open(&format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+    ));
+    let mut layout = super::layout::Layouter::default();
+    layout.reset(1.);
+    let sheet = cx
+        .add_empty_window()
+        .update(|window, _| layout.document(&editor, None, window));
+    let lines = &sheet.pars[0].par.lines;
+    assert!(lines.len() > 1);
+    let (last, rest) = lines.split_last().unwrap();
+    for line in rest {
+        assert_eq!(line.pieces.len(), line.end - line.start);
+        for (i, piece) in line.pieces.iter().enumerate() {
+            assert_eq!(piece.x, line.xs[i]);
+        }
+    }
+    assert_eq!(last.pieces.len(), 1);
+    assert_eq!(
+        last.pieces[0].line.text.chars().count(),
+        last.end - last.start
+    );
+}
+
+#[gpui::test]
 fn nested_bottom_aligned_cells_move_the_hit_area_with_the_picture(cx: &mut gpui::TestAppContext) {
     let bottom = r#"<w:vAlign w:val="bottom"/>|"#;
     let tall = |height: u32, contents: &str| {
@@ -822,6 +888,7 @@ fn pictures_go_into_the_file() {
     editor.edge(true, false);
     assert!(editor.picture(b"\x89PNG", "png", (914400, 457200)));
     let picture = editor.picture_at(&Pos::new(&[0], 1)).unwrap();
+    assert_eq!(editor.media_reader()(&picture.rel).unwrap(), b"\x89PNG");
     let (name, bytes) = editor.media(&picture.rel).unwrap();
     assert_eq!(
         (&*name, &bytes[..]),
