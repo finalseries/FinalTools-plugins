@@ -424,6 +424,49 @@ fn songs_that_cannot_be_played_are_passed_over_and_all_else_is_told() {
 }
 
 #[test]
+fn the_browser_that_helped_out_is_left_when_the_player_is_opened_again() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(12.0, true);
+    run.sound(Sound::Wrong(Why::NoProgram));
+    run.stands(|s| s.trouble.is_some());
+    run.order(Order::CompatOnce);
+    assert_eq!(run.started(), (true, "a".into(), 12.0));
+    run.at(20.0, true);
+    // What plays is not cut off.
+    run.order(Order::Now);
+    run.control("pause");
+    run.told(Told::Pause(true));
+    run.order(Order::Now);
+    run.told(Told::Gone);
+    run.stands(|s| !s.compat);
+    assert!(run.voice.try_recv().is_err(), "nobody pressed play");
+    run.control("play");
+    assert_eq!(run.started(), (false, "a".into(), 20.0));
+    // What went wrong with it is not taken for a wish to hear it.
+    run.sound(Sound::Wrong(Why::Refused));
+    run.order(Order::CompatOnce);
+    assert!(run.started().0);
+    run.sound(Sound::Wrong(Why::NoSound));
+    run.stands(|s| s.compat && s.trouble.is_some());
+    run.order(Order::Now);
+    assert_eq!(run.stands(|s| !s.compat).trouble, None);
+    run.told(Told::Gone);
+    assert!(run.voice.try_recv().is_err());
+    // Who chose it for good keeps it.
+    run.order(Order::Compat(true));
+    run.stands(|s| s.compat);
+    run.order(Order::Now);
+    run.control("play");
+    assert!(run.started().0);
+    run.end();
+    let saved = lock(&run.saved);
+    let first = saved.iter().position(|k| k.tube.compat);
+    assert_eq!(first, Some(saved.iter().filter(|k| !k.tube.compat).count()));
+}
+
+#[test]
 fn a_paused_song_waits_for_the_person_when_the_way_is_another() {
     let mut run = Run::plain();
     run.does(Act::Now, &["a"]);

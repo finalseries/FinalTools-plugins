@@ -150,14 +150,14 @@ impl Board {
             });
             pill(id, words).on_click(press)
         };
-        let words = if compat {
-            "默认模式"
+        let (words, way) = if compat {
+            ("默认模式", Order::Compat(false))
         } else {
-            "兼容模式"
+            ("这次用兼容模式", Order::CompatOnce)
         };
         let other = match tv {
             Some(_) => order("play-here", "在这台电脑上放", Order::Place(None), cx),
-            None => order("other-way", words, Order::Compat(!compat), cx),
+            None => order("other-way", words, way, cx),
         };
         let again = order("retry", "重试", Order::Retry, cx);
         let line = div().w_full().flex().justify_center().gap(px(8.));

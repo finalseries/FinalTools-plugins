@@ -1,7 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
 //! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `plain`, `youtube` (a wide picture),
-//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
+//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `youtube-wrong` (it could not be played), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 //!
@@ -450,8 +450,8 @@ fn main() {
         kept.tube.muted = true;
     }
     let words = match state.as_str() {
-        "words" | "youtube" | "youtube-tv" | "youtube-ad" | "youtube-song" | "youtube-nobody"
-        | "foreign" | "foreign-alone" => Some(timed(&state)),
+        "words" | "youtube" | "youtube-tv" | "youtube-ad" | "youtube-wrong" | "youtube-song"
+        | "youtube-nobody" | "foreign" | "foreign-alone" => Some(timed(&state)),
         "plain" => {
             let lines = WORDS.iter().map(|l| l.to_string());
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))
@@ -472,6 +472,13 @@ fn main() {
             let mut news = tube(false, true, false);
             if let News::Tube(now) = &mut news[1] {
                 (now.compat, now.ad, now.skips) = (true, true, true);
+            }
+            Some(news)
+        }
+        "youtube-wrong" => {
+            let mut news = tube(false, true, false);
+            if let News::Tube(now) = &mut news[1] {
+                now.trouble = Some(roon::tube::Why::NoProgram);
             }
             Some(news)
         }
