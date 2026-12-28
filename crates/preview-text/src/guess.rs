@@ -85,8 +85,31 @@ fn character(bytes: &[u8], encoding: &'static rs::Encoding) -> Option<char> {
     text.chars().next()
 }
 
+#[derive(Clone, Copy)]
+enum Rating {
+    Unseen,
+    Invalid,
+    Points(i8),
+}
+
+fn rating(bytes: &[u8], encoding: Encoding) -> Rating {
+    let Some(c) = character(bytes, encoding.0) else {
+        return Rating::Invalid;
+    };
+    let bonus = match c {
+        // The syllables of Japanese are among the characters of the others, where nobody writes them.
+        'ぁ'..='ん' if encoding == Encoding::SHIFT_JIS => 2,
+        '가'..='힣' if KOREAN.contains(c) => 2,
+        '一'..='鿿' if CHINESE.contains(c) => 2,
+        _ => 0,
+    };
+    Rating::Points(usual(bytes, encoding) + bonus)
+}
+
 /// Of an encoding with characters of more than one byte.
 fn double(sample: &[u8], encoding: Encoding) -> i32 {
+    let mut ratings = None;
+    let mut seen = 0;
     let is_japanese = encoding == Encoding::SHIFT_JIS;
     let (mut score, mut at) = (0, 0);
     while let Some(&first) = sample.get(at) {
@@ -108,21 +131,32 @@ fn double(sample: &[u8], encoding: Encoding) -> i32 {
         if bytes.len() < long && !encoding.decode(bytes, true).broken {
             break;
         }
-        let Some(c) = character(bytes, encoding.0) else {
+        // Wait for enough non-ASCII characters to justify a table, even on a long line.
+        seen += 1;
+        if seen == 64 && sample.len() >= 512 {
+            ratings = Some(vec![Rating::Unseen; 128 * 256]);
+        }
+        // A single byte is determined by its lead alone. Four-byte GB18030 and incomplete
+        // characters cannot be identified by a pair, so always decode those in full.
+        let value = match &mut ratings {
+            Some(table) if long <= 2 && bytes.len() == long => {
+                let pair = [first - 128, bytes.get(1).copied().unwrap_or(0)];
+                let entry = &mut table[usize::from(u16::from_be_bytes(pair))];
+                if matches!(entry, Rating::Unseen) {
+                    *entry = rating(bytes, encoding);
+                }
+                *entry
+            }
+            _ => rating(bytes, encoding),
+        };
+        let Rating::Points(points) = value else {
             score += BROKEN;
             // ASCII is there still.
             let is_ascii = second.is_some_and(|b| b.is_ascii());
             at += if long == 1 || is_ascii { 1 } else { 2 };
             continue;
         };
-        score += usual(bytes, encoding);
-        score += match c {
-            // The syllables of Japanese are among the characters of the others, where nobody writes them.
-            'ぁ'..='ん' if is_japanese => 2,
-            '가'..='힣' if KOREAN.contains(c) => 2,
-            '一'..='鿿' if CHINESE.contains(c) => 2,
-            _ => 0,
-        };
+        score += i32::from(points);
         // An accent in the middle of a word is more like it.
         let before = at.checked_sub(1).map(|n| sample[n]);
         let in_word = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_alphabetic());
@@ -136,7 +170,7 @@ fn double(sample: &[u8], encoding: Encoding) -> i32 {
 
 /// 1 for a character that is written often, 0 for one that is not, less for one that hardly anybody writes: by the part of
 /// the encoding it is in, as each has its usual ones together.
-fn usual(bytes: &[u8], encoding: Encoding) -> i32 {
+fn usual(bytes: &[u8], encoding: Encoding) -> i8 {
     let (first, second) = (bytes[0], bytes.get(1).copied().unwrap_or(0));
     let late = second >= 0xA1;
     match encoding.0.name() {
@@ -166,46 +200,64 @@ fn usual(bytes: &[u8], encoding: Encoding) -> i32 {
 
 /// Of an encoding with one byte for each character.
 fn single(sample: &[u8], encoding: Encoding) -> i32 {
+    // A letter's contribution depends on the length of its run and its ASCII neighbours.
+    let mut ratings = [[[None; 128]; 2]; 2];
     let mut score = 0;
-    let mut run: Vec<char> = Vec::new();
-    let mut before = None;
-    for &byte in sample.iter().chain([&b'\n']) {
-        if !byte.is_ascii() {
-            run.push(character(&[byte], encoding.0).unwrap_or('\0'));
+    let mut start = 0;
+    while let Some(byte) = sample.get(start) {
+        if byte.is_ascii() {
+            start += 1;
             continue;
         }
-        if !run.is_empty() {
-            let in_word = |b: Option<u8>| b.is_some_and(|b| b.is_ascii_alphabetic());
-            score += word(&run, in_word(before) || in_word(Some(byte)));
-            run.clear();
+        let rest = &sample[start..];
+        let len = rest.iter().position(u8::is_ascii).unwrap_or(rest.len());
+        let run = &rest[..len];
+        let end = start + len;
+        let beside = (start > 0 && sample[start - 1].is_ascii_alphabetic())
+            || sample.get(end).is_some_and(u8::is_ascii_alphabetic);
+        let long = run.len() > 2;
+        let letters = &mut ratings[usize::from(long)][usize::from(beside)];
+        let mut lower = false;
+        for &byte in run {
+            let letter = letters[usize::from(byte - 128)].get_or_insert_with(|| {
+                let c = character(&[byte], encoding.0).unwrap_or('\0');
+                Letter {
+                    points: points(c, long, beside),
+                    upper: c.is_uppercase(),
+                    lower: c.is_lowercase(),
+                }
+            });
+            score += letter.points;
+            if lower && letter.upper {
+                score -= 3;
+            }
+            lower = letter.lower;
         }
-        before = Some(byte);
+        start = end + 1;
     }
     score
 }
 
-/// Of so many characters beside one another that are not ASCII, and whether a letter that is stands beside them.
-fn word(run: &[char], beside: bool) -> i32 {
+#[derive(Clone, Copy)]
+struct Letter {
+    points: i32,
+    upper: bool,
+    lower: bool,
+}
+
+fn points(c: char, long: bool, beside: bool) -> i32 {
     let is_latin = |c: char| c.is_alphabetic() && c < '\u{250}';
-    let mut score = 0;
-    for (n, &c) in run.iter().enumerate() {
-        score += match c {
-            c if c.is_control() => BROKEN,
-            // Accents stand alone, or two of them.
-            c if is_latin(c) => [2, -1][usize::from(run.len() > 2)],
-            // Another script has words of its own.
-            c if c.is_alphabetic() => [1, -1][usize::from(beside)],
-            '\u{A0}' | '«' | '»' | '·' | '°' | '§' | '©' | '®' | '£' | '€' | '–'..='•' | '…' => {
-                1
-            }
-            _ => 0,
-        };
-        let before = n.checked_sub(1).map(|n| run[n]);
-        if c.is_uppercase() && before.is_some_and(char::is_lowercase) {
-            score -= 3;
+    match c {
+        c if c.is_control() => BROKEN,
+        // Accents stand alone, or two of them.
+        c if is_latin(c) => [2, -1][usize::from(long)],
+        // Another script has words of its own.
+        c if c.is_alphabetic() => [1, -1][usize::from(beside)],
+        '\u{A0}' | '«' | '»' | '·' | '°' | '§' | '©' | '®' | '£' | '€' | '–'..='•' | '…' => {
+            1
         }
+        _ => 0,
     }
-    score
 }
 
 #[cfg(test)]
@@ -359,6 +411,32 @@ mod tests {
             let bytes: Vec<u8> = (0..seed % 40).map(byte).collect();
             guess(&bytes, seed % 2 == 0, Encoding::BIG5);
         }
+    }
+
+    #[test]
+    fn repeated_bytes_keep_their_context_and_error_boundaries() {
+        // The same pair inside and outside a word, single-byte kana and euro,
+        // and four-byte sequences with a common prefix but different validity.
+        let bytes =
+            b" \xa4A a\xa4A \x80 a\x80A \x81\x30\x81\x30 \x81\x30\xff\xff \xfe\xfe \x81\x30\x81\n";
+        for encoding in DOUBLE {
+            for end in 1..=bytes.len() {
+                let mut sample = bytes.repeat(32);
+                sample.extend_from_slice(&bytes[..end]);
+                assert_eq!(
+                    double(&sample, encoding),
+                    32 * double(bytes, encoding) + double(&bytes[..end], encoding),
+                    "{encoding:?} at {end}"
+                );
+            }
+        }
+        // éÉ, É, ééé. Only the first uppercase letter follows a lowercase one.
+        assert_eq!(
+            single(b"\xe9\xc9 \xc9 \xe9\xe9\xe9", Encoding::WINDOWS_1252),
+            0
+        );
+        // Cyrillic а alone and next to an ASCII letter on either side.
+        assert_eq!(single(b"\xe0 a\xe0 \xe0a", Encoding(rs::WINDOWS_1251)), -1);
     }
 
     #[test]
