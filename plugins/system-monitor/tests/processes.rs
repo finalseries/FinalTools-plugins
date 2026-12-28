@@ -844,6 +844,18 @@ fn nothing_is_read_out_when_the_row_comes_to_another_place() {
             person.row(&own).filter(|r| r.name.contains(now_at))
         });
         assert_eq!((now.place, now.chosen), (before, Some(true)));
+        // The others are of as many as there are now.
+        let has_number = t(words::OF_PID);
+        until("the others by the new count", LONG, || {
+            let things = person.things();
+            let (at, others): (Vec<_>, Vec<_>) = things
+                .iter()
+                .filter(|t| t.place.0 > 0 && t.name.contains(&has_number))
+                .partition(|t| t.name.contains(&own));
+            let count = at.first()?.name.rsplit("共 ").next()?.to_owned();
+            let is_so = |t: &&person::Thing| count.starts_with(&format!("{} ", t.place.1));
+            (!others.is_empty() && others.iter().all(is_so)).then_some(())
+        });
         // What is told comes a little later.
         pause(1500);
         let told = std::mem::take(&mut *renamed.lock().unwrap());

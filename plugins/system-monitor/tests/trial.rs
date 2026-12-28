@@ -387,9 +387,10 @@ fn a_full_disk_is_told_and_asked_about_and_tried_again() {
     person.post(WM_CLOSE, 0, 0);
     person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
     person.presses(&t(words::LEAVE));
+    // On a busy computer it comes after the wait (src/shell/tests.rs has that by a clock).
+    let is_early = closed.elapsed() < Duration::from_millis(500);
     pause(100);
-    // Too early, unless the computer is so busy that this came after the wait (src/shell/tests.rs has it by a clock).
-    assert!(person.is_there() || closed.elapsed() > Duration::from_millis(500));
+    assert!(person.is_there() || !is_early);
     // The wait begins anew when another test's window takes the front.
     until("end", LONG, || {
         person.tries_to_press(&t(words::LEAVE));

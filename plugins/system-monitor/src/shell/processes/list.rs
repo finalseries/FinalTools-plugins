@@ -544,7 +544,7 @@ impl Shell {
             .id(LIST)
             .role(if is_flat { Role::ListBox } else { Role::Tree })
             .aria_label(words::PROCESSES.text())
-            .aria_size_of_set(self.seat(is_focused).1)
+            .aria_size_of_set(self.seat().1)
             .track_focus(&handle)
             .flex_1()
             .min_h_0()
@@ -571,7 +571,17 @@ impl Shell {
             // The one the keyboard is at first: it is what a screen reader is at, also when it is out of sight.
             .children(self.row_at_keyboard(is_focused, window, cx))
             .child(mark)
-            .child(div().absolute().inset_0().right(BAR).child(list))
+            .child(
+                // How many there are is taken from what the rows are in, and only the one above keeps what it was.
+                div()
+                    .id("processes-others")
+                    .role(Role::Group)
+                    .aria_size_of_set(count)
+                    .absolute()
+                    .inset_0()
+                    .right(BAR)
+                    .child(list),
+            )
             .children(self.down_bar(count, window, cx))
             .into_any_element()
     }
@@ -615,15 +625,15 @@ impl Shell {
 
     /// Which row the keyboard is at, and of how many. As long as it stays there these are what they were when it came:
     /// Narrator reads the whole row out again when they change (SM-REQ-440). What they are now is among the words then.
-    fn seat(&self, is_focused: bool) -> (usize, usize) {
+    fn seat(&self) -> (usize, usize) {
         let table = &self.processes.table;
         let now = (table.at(), table.rows().len());
         let said = self.processes.said.borrow();
         let id = table.row_at().map(|row| said_id(&row.key));
-        // As the keyboard leaves, a screen reader is still at it.
+        // Also as the keyboard leaves, when a screen reader is still at it, but not when it comes back.
         let last = said
             .as_ref()
-            .filter(|last| Some(&last.id) == id.as_ref() && (is_focused || last.was_focused));
+            .filter(|last| Some(&last.id) == id.as_ref() && last.was_focused);
         last.map_or(now, |last| last.seat)
     }
 
@@ -640,7 +650,7 @@ impl Shell {
         let view = self.processes.list.0.borrow().base_handle.bounds();
         let place = self.row_place(table.at(), window);
         let id = said_id(&row.key);
-        let seat = self.seat(is_focused);
+        let seat = self.seat();
         let mut name = self.name_of(row);
         if seat != (table.at(), table.rows().len()) {
             let now = [table.at() + 1, table.rows().len()].map(|n| n.to_string());

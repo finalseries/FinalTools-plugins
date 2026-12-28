@@ -296,6 +296,27 @@ fn a_press_as_the_rows_move_is_for_what_was_seen(cx: &mut TestAppContext) {
     assert!(moved > 90, "another was there by then: {moved}");
 }
 
+/// SM-REQ-440: not read out again as it moves, and said as it is now when the keyboard comes back, however soon.
+#[gpui::test]
+fn which_row_it_is_stays_as_long_as_the_keyboard_does(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    in_order(&shell, cx);
+    let goes_to = |cx: &mut VisualTestContext, name| {
+        shell.update_in(cx, |s, window, cx| s.focus_on(name, window, cx));
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.processes.said.borrow().as_ref().unwrap().seat)
+    };
+    shell.update(cx, |s, cx| s.press_row(&Key::Process(id(2)), cx));
+    assert_eq!(goes_to(cx, LIST), (1, 4));
+    shell.update(cx, |s, _| s.processes.still = None);
+    give(&shell, cx, few().split_off(1));
+    assert_eq!(shown(&shell, cx), [2, 3, 4]);
+    assert_eq!(goes_to(cx, LIST), (1, 4), "it stayed there");
+    assert_eq!(goes_to(cx, SEARCH), (1, 4), "just as it leaves");
+    assert_eq!(goes_to(cx, LIST), (0, 3), "back again");
+}
+
 #[gpui::test]
 fn whoever_gets_the_number_next_gets_nothing_else(cx: &mut TestAppContext) {
     let stage = Stage::new();
