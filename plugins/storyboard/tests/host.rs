@@ -99,7 +99,7 @@ fn middle(window: HWND) -> (i32, i32, f32) {
         GetDpiForWindow(window) as f32 / 96.
     };
     // The tools and what is known of the shot are beside it; the picture is left of the middle of its page.
-    let x = (client.right as f32 - 172. * scale) / 2. - 60. * scale;
+    let x = (client.right as f32 - 212. * scale) / 2. - 60. * scale;
     (x as i32, client.bottom / 2, scale)
 }
 

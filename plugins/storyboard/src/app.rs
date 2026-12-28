@@ -155,7 +155,7 @@ fn open(folder: &Path, front: bool, cx: &mut App) {
     );
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, size_, cx))),
-        window_min_size: Some(size(px(860.), px(560.))),
+        window_min_size: Some(size(px(1000.), px(640.))),
         titlebar: Some(TitlebarOptions {
             title: Some("分镜速写板".into()),
             ..Default::default()
