@@ -29,9 +29,6 @@ const KEPT: usize = 32;
 const FRESH: Duration = Duration::from_secs(300);
 /// The browser is not asked for who signed in more often than this: what it said a moment ago is all it knows.
 const AGAIN: Duration = Duration::from_secs(60);
-/// So often something is asked where the site does not know the person: as before, with what the page that plays has by then,
-/// and with what the browser got.
-const TRIES: usize = 3;
 
 pub struct Ask {
     pub url: String,
@@ -422,14 +419,11 @@ impl Client {
             };
             (answer, account)
         };
-        let mut tries = 1;
+        // What came is always tried, and only then is the person nobody. This ends: there are others only once the person signed
+        // in anew, or from the browser and from the page that plays, and those have some once in a minute.
         loop {
             match once() {
-                (Err(Wrong::SignedOut), Some(account))
-                    if self.renews(&account) && tries < TRIES =>
-                {
-                    tries += 1;
-                }
+                (Err(Wrong::SignedOut), Some(account)) if self.renews(&account) => {}
                 (answer, _) => return answer,
             }
         }
@@ -1645,6 +1639,26 @@ pub mod tests {
             // They know each other.
             lock(&client).take();
         }
+    }
+
+    #[test]
+    fn what_the_browser_gets_is_tried_however_often_there_was_something_else() {
+        let (back, told) = channel();
+        let client: Arc<Mutex<Option<Client>>> = Arc::default();
+        let (page, site) = (client.clone(), knows_only("SIDCC=new", 401));
+        let others = Mutex::new(["b", "c", "d"].into_iter());
+        let fetch: Fetch = Arc::new(move |ask| {
+            if let (Some(own), Some(other)) = (&*lock(&page), lock(&others).next()) {
+                own.freshen(&somebody("own", other));
+            }
+            site(ask)
+        });
+        let renew: Renew = Arc::new(|| Ok(somebody("own", "new")));
+        let own = Client::new(fetch, Some(somebody("own", "a"))).renewing(renew, back);
+        *lock(&client) = Some(own.clone());
+        assert_eq!(own.library(&|| true).map(|l| l.len()), Ok(1));
+        assert_eq!(renewed(&told), [Ok(())]);
+        lock(&client).take();
     }
 
     #[test]
