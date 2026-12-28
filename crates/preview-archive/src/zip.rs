@@ -269,7 +269,7 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
     let mut last = vec![0; long as usize];
     let read = file.read_at(from, &mut last)?;
     last.truncate(read);
-    let (mut moved, mut whole, mut other) = (None, None, None);
+    let (mut empty, mut moved, mut whole, mut other) = (None, None, None, None);
     for at in (0..(last.len() + 1).saturating_sub(LONG_END)).rev() {
         let end = &last[at..];
         if !end.starts_with(END) {
@@ -286,14 +286,17 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
         }
         if note == left {
             // Any other may only look like one, in the note of the one that is looked for or in what is in front of it. So the
-            // one of which all is right is the first choice, and then one with an index that is elsewhere than it says.
+            // one with an index where it says is the first choice, then one that says right where there is none to be seen, and
+            // then one with an index that is elsewhere.
             let has_index = end.has_index(file)?;
             let is_empty = end.size == 0 && end.count == 0;
-            let is_right = has_index || is_empty || end.locked;
-            if is_right && end.is_in_place() && end.begins_in == end.part {
-                return Ok(Some(end));
-            }
-            let kept = if has_index { &mut moved } else { &mut whole };
+            let is_right = end.is_in_place() && end.begins_in == end.part;
+            let kept = match (is_right, has_index) {
+                (true, true) => return Ok(Some(end)),
+                (true, false) if is_empty || end.locked => &mut empty,
+                (false, true) => &mut moved,
+                _ => &mut whole,
+            };
             kept.get_or_insert(end);
         } else if end.is_in_place() {
             // Not the last thing in the file. It may be that of an archive within this one, whose own end is missing.
@@ -301,7 +304,7 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
             other = Some(end);
         }
     }
-    Ok(moved.or(whole).or(other))
+    Ok(empty.or(moved).or(whole).or(other))
 }
 
 fn read_end(file: &mut impl File, end: &[u8], at: u64) -> Result<End, Problem> {

@@ -342,7 +342,13 @@ fn a_count_that_is_wrong_is_doubted() {
         assert_eq!(seen.came, Ok(Extent::Whole));
         assert_eq!((seen.all.len(), seen.marks.len()), (0, 0));
     }
-    for note in [end(1, 60, 5, (3, 2)), end(9, 9_999, 9_999, (0, 0))] {
+    // The last one says rightly where it is, and has nothing in it.
+    let there = with(3, b"", b"").len();
+    for note in [
+        end(1, 60, 5, (3, 2)),
+        end(9, 9_999, 9_999, (0, 0)),
+        end(0, 0, there, (0, 0)),
+    ] {
         let seen = see("a.zip", &with(3, &note, &note));
         assert_eq!(seen.came, Ok(Extent::Whole));
         assert_eq!((seen.all.len(), seen.marks.len()), (3, 0));
