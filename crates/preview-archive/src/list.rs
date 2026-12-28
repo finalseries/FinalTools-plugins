@@ -76,7 +76,7 @@ pub enum Kind {
     File,
     Folder,
     Link,
-    /// A device, a pipe.
+    /// A device, a pipe, or a note that a file is to be removed.
     Special,
 }
 

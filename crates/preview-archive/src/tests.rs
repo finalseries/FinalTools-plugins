@@ -1376,6 +1376,80 @@ fn what_is_left_of_a_damaged_7z() {
 }
 
 #[test]
+fn every_sum_of_a_packed_index_is_looked_at() {
+    let index = seven_index(&some_seven());
+    let long = index.len() as u64;
+    let of = crc32fast::hash;
+    for (coder, packed) in [
+        (STORED.to_vec(), index.clone()),
+        lzma(&index, 1 << 16),
+        lzma2(&index, 8),
+        // Something behind it, which is not needed.
+        {
+            let (coder, packed) = lzma(&index, 1 << 16);
+            (coder, [packed, vec![7; 200_000]].concat())
+        },
+    ] {
+        for sum in [Sum::Group, Sum::File, Sum::Packed] {
+            let right = if sum(0) == Sum::Packed(0) {
+                of(&packed)
+            } else {
+                of(&index)
+            };
+            let seen = see("a.7z", &packed_index_so(&coder, &packed, long, sum(right)));
+            assert_eq!((seen.came, seen.all.len()), (Ok(Extent::Whole), 7));
+            assert_eq!(seen.marks, []);
+            let bytes = packed_index_so(&coder, &packed, long, sum(right ^ 1));
+            failed(Problem::Damaged, &see("a.7z", &bytes));
+        }
+    }
+}
+
+#[test]
+fn there_are_as_many_pieces_as_are_needed() {
+    let files = ["a", "b"].map(|name| seven(name, Some(1)));
+    let groups: [Together; 2] = [(STORED, 5, &[5], &[5]), (STORED, 6, &[6], &[6])];
+    let right = streams(&groups);
+    assert_eq!(right[..6], [6, 0, 2, 9, 5, 6]);
+    let see = |pieces: &[u8]| {
+        let index = [&[1, 4, 6, 0][..], pieces, &right[6..], &columns(&files)].concat();
+        see("a.7z", &with_front(b"", &index))
+    };
+    let is = Packed::Is;
+    for (pieces, packed, marks) in [
+        (&[2, 9, 5, 6][..], [is(5), is(6)], &[][..]),
+        // What comes behind the only one is no size.
+        (&[1, 9, 5], [is(5), Packed::Unknown], &[Mark::Doubtful]),
+        (&[3, 9, 5, 6, 7], [is(5), is(6)], &[Mark::Doubtful]),
+    ] {
+        let seen = see(pieces);
+        assert_eq!((seen.came, &*seen.marks), (Ok(Extent::Whole), marks));
+        assert_eq!([seen.all[0].packed, seen.all[1].packed], packed);
+        assert_eq!(seen.sizes(), [Some(5), Some(6)]);
+    }
+}
+
+#[test]
+fn what_is_to_be_removed_is_no_file() {
+    let all = [
+        seven("content", Some(1)),
+        seven("empty", Some(0)),
+        seven("old", Some(0)),
+        seven("folder", None),
+        seven("old folder", None),
+    ];
+    let mut index = seven_index(&all);
+    index.truncate(index.len() - 2);
+    index.extend(column(0x10, &bits(&[false, true, false, true])));
+    index.extend([0, 0]);
+    let seen = see("a.7z", &with_front(b"", &index));
+    assert_eq!((seen.came, seen.marks.len()), (Ok(Extent::Whole), 0));
+    use Kind::*;
+    assert_eq!(seen.kinds(), [File, File, Special, Folder, Special]);
+    assert_eq!(seen.sizes(), [Some(1), Some(0), None, None, None]);
+}
+
+#[test]
 fn a_long_name_in_a_7z() {
     let long = "名字/".repeat(LONG / 4) + "real.exe";
     let all = [seven(&long, Some(1)), seven("next", Some(1))];

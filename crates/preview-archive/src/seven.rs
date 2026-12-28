@@ -45,6 +45,7 @@ mod is {
     pub const COUNTS: u8 = 0x0D;
     pub const EMPTY: u8 = 0x0E;
     pub const EMPTY_FILES: u8 = 0x0F;
+    pub const REMOVED: u8 = 0x10;
     pub const NAMES: u8 = 0x11;
     pub const TIMES: u8 = 0x14;
     pub const ATTRIBUTES: u8 = 0x15;
@@ -67,7 +68,14 @@ pub(crate) fn list(file: &mut impl File, tell: &mut Tell) -> Result<(), Stop> {
         // There is nothing in it, and so nothing to be said.
         return Ok(());
     }
-    let from = Packing::Stored.of(eight(12), eight(20), eight(20), Some(four(28)));
+    let from = Place {
+        packing: Packing::Stored,
+        at: eight(12),
+        packed: eight(20),
+        packed_sum: None,
+        size: eight(20),
+        sum: Some(four(28)),
+    };
     let mut index = Index::read(file, &from, tell.limits.index)?;
     for _ in 0..DEPTH {
         match index.bytes.first() {
@@ -103,21 +111,12 @@ struct Place {
     /// Behind the front.
     at: u64,
     packed: u64,
+    packed_sum: Option<u32>,
     size: u64,
     sum: Option<u32>,
 }
 
 impl Packing {
-    fn of(self, at: u64, packed: u64, size: u64, sum: Option<u32>) -> Place {
-        Place {
-            packing: self,
-            at,
-            packed,
-            size,
-            sum,
-        }
-    }
-
     fn new(id: &[u8], how: &[u8]) -> Result<Packing, Stop> {
         match (id, how) {
             ([0], _) => Ok(Packing::Stored),
@@ -150,9 +149,14 @@ fn within(index: &[u8]) -> Result<Place, Stop> {
     let (Some((id, how)), 1) = (group.only, streams.groups) else {
         return Err(UNSUPPORTED);
     };
-    let packed = streams.packs.number()?;
-    let size = streams.sizes.number()?;
-    Ok(Packing::new(id, how)?.of(streams.at, packed, size, streams.sum))
+    Ok(Place {
+        packing: Packing::new(id, how)?,
+        at: streams.at,
+        packed: streams.packs.number()?,
+        packed_sum: streams.packed_sum,
+        size: streams.sizes.number()?,
+        sum: streams.sum,
+    })
 }
 
 /// The index as it is, or as much of it as may be read.
@@ -174,6 +178,7 @@ impl Index {
             file,
             at,
             end,
+            sum: crc32fast::Hasher::new(),
             stop: None,
         };
         let long = place.size.min(most);
@@ -196,7 +201,11 @@ impl Index {
         let wrong = if place.size > most {
             Some(Stop::Limit(Mark::Index))
         } else {
-            let is_other = place.sum.is_some_and(|sum| sum != crc32fast::hash(&bytes));
+            let is_other = place.sum.is_some_and(|sum| sum != crc32fast::hash(&bytes))
+                || match place.packed_sum {
+                    Some(sum) => raw.whole(most)? != Some(sum),
+                    None => false,
+                };
             is_other.then_some(DAMAGED)
         };
         Ok(Index { bytes, wrong })
@@ -226,8 +235,28 @@ struct Raw<'a, F> {
     file: &'a mut F,
     at: u64,
     end: u64,
+    /// Of what was read.
+    sum: crc32fast::Hasher,
     /// Why it said that there was an error.
     stop: Option<Stop>,
+}
+
+impl<F: File> Raw<'_, F> {
+    /// The sum of all of it, for which what nobody asked for is read as well. None if that would be more than `most`: so much
+    /// is never left of what comes to an index.
+    fn whole(mut self, most: u64) -> Result<Option<u32>, Stop> {
+        if self.end - self.at > most {
+            return Ok(None);
+        }
+        let mut piece = vec![0; PIECE];
+        while self.at < self.end {
+            match self.read(&mut piece) {
+                Ok(1..) => {}
+                _ => return Err(self.stop.unwrap_or(DAMAGED)),
+            }
+        }
+        Ok(Some(self.sum.finalize()))
+    }
 }
 
 impl<F: File> Read for Raw<'_, F> {
@@ -237,6 +266,7 @@ impl<F: File> Read for Raw<'_, F> {
         match self.file.read_at(self.at, &mut into[..most]) {
             Ok(read) => {
                 self.at += read as u64;
+                self.sum.update(&into[..read]);
                 Ok(read)
             }
             Err(problem) => {
@@ -274,8 +304,16 @@ impl<'a> Bytes<'a> {
         Ok(low | high.checked_shl(8 * more).unwrap_or(0))
     }
 
-    fn numbers(&mut self, count: u64) -> Result<(), Stop> {
-        (0..count).try_for_each(|_| self.number().map(|_| ()))
+    /// So many of them, and nothing of what is behind these.
+    fn numbers(&mut self, count: u64) -> Result<Bytes<'a>, Stop> {
+        let all = *self;
+        (0..count).try_for_each(|_| self.number().map(|_| ()))?;
+        Ok(all.until(self))
+    }
+
+    /// What is in front of `rest`, which is the end of it.
+    fn until(self, rest: &Bytes) -> Bytes<'a> {
+        Bytes(&self.0[..self.0.len() - rest.0.len()])
     }
 
     fn bits(&mut self, count: u64) -> Result<Bits<'a>, Stop> {
@@ -401,6 +439,10 @@ struct Streams<'a> {
     /// Where the first piece begins.
     at: u64,
     packs: Bytes<'a>,
+    /// Of the first piece.
+    packed_sum: Option<u32>,
+    /// There are more or fewer pieces than the groups are made of.
+    is_uneven: bool,
     /// How many are left, and what they are.
     groups: u64,
     folders: Bytes<'a>,
@@ -434,19 +476,15 @@ impl<'a> Streams<'a> {
     fn read(from: &mut Bytes<'a>) -> Result<Streams<'a>, Stop> {
         let mut all = Streams::default();
         let mut next = from.byte()?;
+        let (mut packs, mut needed) = (0, 0_u64);
         if next == is::PACKS {
             all.at = from.number()?;
-            let count = from.number()?;
+            packs = from.number()?;
             loop {
                 match from.byte()? {
                     is::END => break,
-                    is::SIZES => {
-                        all.packs = *from;
-                        from.numbers(count)?;
-                    }
-                    is::SUMS => {
-                        from.sums(count)?;
-                    }
+                    is::SIZES => all.packs = from.numbers(packs)?,
+                    is::SUMS => all.packed_sum = from.sums(packs)?.1,
                     _ => return Err(DAMAGED),
                 }
             }
@@ -462,16 +500,18 @@ impl<'a> Streams<'a> {
             if from.byte()? != 0 {
                 return Err(UNSUPPORTED);
             }
-            all.folders = *from;
+            let begin = *from;
             let mut outs = 0;
             for _ in 0..all.groups {
-                outs += Group::read(from)?.outs;
+                let group = Group::read(from)?;
+                outs += group.outs;
+                needed += group.packs;
             }
+            all.folders = begin.until(from);
             if from.byte()? != is::GROUP_SIZES {
                 return Err(DAMAGED);
             }
-            all.sizes = *from;
-            from.numbers(outs)?;
+            all.sizes = from.numbers(outs)?;
             loop {
                 match from.byte()? {
                     is::END => break,
@@ -484,31 +524,36 @@ impl<'a> Streams<'a> {
             }
             next = from.byte()?;
         }
+        all.is_uneven = packs != needed;
         if next == is::PARTS {
             next = from.byte()?;
             if next == is::COUNTS {
-                all.counts = Some(*from);
-                from.numbers(all.groups)?;
+                all.counts = Some(from.numbers(all.groups)?);
                 next = from.byte()?;
             }
             if next == is::SIZES {
-                all.parts = *from;
+                let begin = *from;
                 let mut counts = all.counts;
                 for _ in 0..all.groups {
                     from.numbers(count_of(&mut counts)?.saturating_sub(1))?;
                 }
+                all.parts = begin.until(from);
                 next = from.byte()?;
             }
             if next == is::SUMS {
                 let (mut counts, mut unknown) = (all.counts, 0_u64);
+                let mut is_first = false;
                 for n in 0..all.groups {
                     let count = count_of(&mut counts)?;
                     let has_one = has_sums && which.is_none_or(|bits| bits.has(n));
                     if count != 1 || !has_one {
+                        // The first of them is that of all of the first group.
+                        is_first |= n == 0 && count == 1;
                         unknown = unknown.checked_add(count).ok_or(DAMAGED)?;
                     }
                 }
-                from.sums(unknown)?;
+                let first = from.sums(unknown)?.1;
+                all.sum = all.sum.or(first.filter(|_| is_first));
                 next = from.byte()?;
             }
             if next != is::END {
@@ -580,6 +625,8 @@ struct Columns<'a> {
     /// Which have no content, and of these which are files nevertheless.
     empty: Option<Bits<'a>>,
     empty_files: Option<Bits<'a>>,
+    /// And which only say that there is no such file any more, for who has an older archive of the same.
+    removed: Option<Bits<'a>>,
     times: Column<'a>,
     attributes: Column<'a>,
 }
@@ -625,6 +672,7 @@ impl<'a> Columns<'a> {
             match what {
                 is::EMPTY => self.empty = Some(Bits(of.0)),
                 is::EMPTY_FILES => self.empty_files = Some(Bits(of.0)),
+                is::REMOVED => self.removed = Some(Bits(of.0)),
                 is::NAMES => {
                     if of.byte()? != 0 {
                         return Err(UNSUPPORTED);
@@ -706,13 +754,18 @@ fn files(index: &Index, tell: &mut Tell) -> Result<(), Stop> {
                 break;
             }
         }
-        let mut is_folder = false;
+        let (mut is_folder, mut is_removed) = (false, false);
         if is_empty {
+            is_removed = all.removed.is_some_and(|bits| bits.has(empties));
             is_folder = !all.empty_files.is_some_and(|bits| bits.has(empties));
             empties += 1;
         }
         let attributes = all.attributes.next(n).map_or(0, u32::from_le_bytes);
-        let kind = kind(attributes, is_folder);
+        let kind = if is_removed {
+            Kind::Special
+        } else {
+            kind(attributes, is_folder)
+        };
         let nothing = Stream {
             size: is_empty.then_some(0),
             packed: if is_empty {
@@ -741,7 +794,7 @@ fn files(index: &Index, tell: &mut Tell) -> Result<(), Stop> {
         return Err(wrong);
     }
     let is_over = all.names.is_some_and(|names| !names.0.is_empty());
-    if !is_same || is_over || streams.next().is_some() {
+    if !is_same || is_over || streams.is_uneven || streams.next().is_some() {
         tell.mark(Mark::Doubtful);
     }
     Ok(())

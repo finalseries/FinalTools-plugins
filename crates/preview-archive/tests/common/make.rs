@@ -367,20 +367,42 @@ pub fn with_front(packed: &[u8], index: &[u8]) -> Vec<u8> {
     [b"7z\xBC\xAF\x27\x1C\0\x04", &sum[..], &rest, packed, index].concat()
 }
 
+/// Where the sum of an index is written down that is packed.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sum {
+    Group(u32),
+    /// As that of the only file in the group.
+    File(u32),
+    /// Of what is packed, before it is unpacked.
+    Packed(u32),
+}
+
 /// The index says where another one is, of so many bytes and this sum, and how to unpack it.
 pub fn packed_index(coder: &[u8], packed: &[u8], size: u64, sum: u32) -> Vec<u8> {
-    let long = number(packed.len() as u64);
+    packed_index_so(coder, packed, size, Sum::Group(sum))
+}
+
+pub fn packed_index_so(coder: &[u8], packed: &[u8], size: u64, sum: Sum) -> Vec<u8> {
+    let of = |sum: u32| [&[10, 1][..], &sum.to_le_bytes()].concat();
+    let (mut before, mut group, mut file) = (vec![], vec![], vec![]);
+    match sum {
+        Sum::Group(sum) => group = of(sum),
+        Sum::File(sum) => file = [&[8][..], &of(sum), &[0]].concat(),
+        Sum::Packed(sum) => before = of(sum),
+    }
     let index = [
         &[0x17, 6, 0, 1, 9][..],
-        &long,
+        &number(packed.len() as u64),
+        &before,
         &[0, 7, 11, 1, 0],
         coder,
         &[12],
         // One for each coder.
         &number(size).repeat(coder[0].into()),
-        &[10, 1],
-        &sum.to_le_bytes(),
-        &[0, 0],
+        &group,
+        &[0],
+        &file,
+        &[0],
     ];
     with_front(packed, &index.concat())
 }
