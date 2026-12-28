@@ -574,6 +574,80 @@ fn menus_open_and_close(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn replace_all_in_one_markdown_paragraph(cx: &mut TestAppContext) {
+    let folder = Folder::new("paragraph-replace");
+    let old = "🙂舊e\u{301}👩‍💻舊舊。\n";
+    let new = "🙂新🚀e\u{301}👩‍💻新🚀新🚀。\n";
+    let path = folder.file("a.md", old);
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = desk.update(cx, |d, _| match &d.page {
+        Page::Rich { view, .. } => view.clone(),
+        _ => panic!(),
+    });
+    for find_first in [false, true] {
+        cx.simulate_keystrokes("ctrl-home ctrl-h");
+        cx.simulate_input("舊");
+        if find_first {
+            cx.simulate_keystrokes("enter");
+        }
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("新🚀");
+        let (before, selection) = view.update(cx, |v, _| {
+            let e = v.editor();
+            (e.document().clone(), e.selection())
+        });
+        assert_eq!(selection.bounds(&before).is_empty(), !find_first);
+        cx.simulate_keystrokes("ctrl-enter escape");
+        assert_eq!(text(&desk, cx), new);
+        let caret = Selection::caret(DocPos(6));
+        view.update(cx, |v, _| {
+            let e = v.editor();
+            let map = e.map_since(&before).unwrap();
+            assert_eq!(map.changes().count(), if find_first { 3 } else { 1 });
+            assert_eq!(e.selection(), caret);
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(text(&desk, cx), old);
+        assert_eq!(view.update(cx, |v, _| v.editor().selection()), selection);
+        cx.simulate_keystrokes("ctrl-shift-z");
+        assert_eq!(text(&desk, cx), new);
+        assert_eq!(view.update(cx, |v, _| v.editor().selection()), caret);
+        cx.simulate_keystrokes("ctrl-z");
+    }
+}
+
+#[gpui::test]
+fn failed_markdown_replacements_preserve_the_document_and_preedit(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
+    let folder = Folder::new("failed-replace");
+    let path = folder.file("a.md", "x🙂x🙂x\n");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let view = desk.update(cx, |d, _| match &d.page {
+        Page::Rich { view, .. } => view.clone(),
+        _ => panic!(),
+    });
+    view.update_in(cx, |v, w, cx| {
+        let before = v.editor().document().clone();
+        let revision = v.editor().revision();
+        // The middle hit starts inside a surrogate pair. Even the valid last edit must roll back.
+        let invalid = [(1, 2), (3, 4), (7, 8)];
+        assert_eq!(rich::replace(v, &invalid, "y", w, cx), 0);
+        assert_eq!(v.editor().document(), &before);
+        v.replace_and_mark_text_in_range(None, "字", None, w, cx);
+        let hits = rich::all(v.editor(), "x");
+        assert_eq!(rich::replace(v, &hits, "y", w, cx), 0);
+        assert!(v.is_composing());
+        assert_eq!(v.editor().revision(), revision);
+        assert_eq!(v.editor().document(), &before);
+        v.unmark_text(w, cx);
+    });
+    assert_eq!(text(&desk, cx), "字x🙂x🙂x\n");
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&desk, cx), "x🙂x🙂x\n");
+}
+
+#[gpui::test]
 fn replacing_in_markdown_and_text(cx: &mut TestAppContext) {
     let folder = Folder::new("replace");
     let path = folder.file("a.md", "**one** two\n\n- one\n");

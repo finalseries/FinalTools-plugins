@@ -823,6 +823,57 @@ pub fn find(editor: &Editor, what: &str, forward: bool) -> Option<(Selection, us
     Some((hit, nth + 1, hits.len()))
 }
 
+/// A single edit also maps the gaps between hits as replaced. We set the final caret
+/// explicitly and the view only tracks folds at block boundaries through that map.
+fn paragraph_edit(editor: &Editor, places: &[(usize, usize)], with: &str) -> Option<Edit> {
+    if places.len() < 2
+        || !matches!(editor.selection(), Selection::Text { anchor, head } if anchor == head)
+        || with.contains(['\r', '\n'])
+    {
+        return None;
+    }
+    let from = places.first()?.0;
+    let to = places.last()?.1;
+    let at = editor.document().resolve(DocPos(from)).ok()?;
+    let paragraph = at.parent();
+    let mut pos = at.pos - at.parent_offset;
+    if &*paragraph.kind != "paragraph"
+        || paragraph.child_count() != 1
+        || to > pos + paragraph.content.size()
+    {
+        return None;
+    }
+    let ContentRef::Text(run) = paragraph.child(0).content() else {
+        return None;
+    };
+    if !run.marks.is_empty() || run.text.contains(['\r', '\n']) {
+        return None;
+    }
+
+    // Walk the run once. Reject unordered hits and positions inside a surrogate pair.
+    let mut chars = run.text.char_indices();
+    let mut byte_at = |target| {
+        while pos < target {
+            pos += chars.next()?.1.len_utf16();
+        }
+        (pos == target).then_some(chars.offset())
+    };
+    let mut previous = byte_at(from)?;
+    let mut text = String::new();
+    for &(start, end) in places {
+        if start >= end {
+            return None;
+        }
+        text.push_str(&run.text[previous..byte_at(start)?]);
+        text.push_str(with);
+        previous = byte_at(end)?;
+    }
+    Some(Edit::ReplaceText {
+        range: DocPos(from)..DocPos(to),
+        text,
+    })
+}
+
 /// Puts a text in these places, in one step. Gives how many it was put in.
 pub fn replace(
     view: &mut EditorView,
@@ -835,12 +886,21 @@ pub fn replace(
         return 0;
     };
     let mut tx = view.editor().transaction();
-    // From the last on, so that the places before stay where they are.
-    for &(from, to) in places.iter().rev() {
-        tx.push(Edit::ReplaceText {
-            range: DocPos(from)..DocPos(to),
-            text: with.into(),
-        });
+    let batch = if view.is_composing() {
+        None
+    } else {
+        paragraph_edit(view.editor(), places, with)
+    };
+    if let Some(edit) = batch {
+        tx.push(edit);
+    } else {
+        // From the last on, so that the places before stay where they are.
+        for &(from, to) in places.iter().rev() {
+            tx.push(Edit::ReplaceText {
+                range: DocPos(from)..DocPos(to),
+                text: with.into(),
+            });
+        }
     }
     let end = DocPos(first.0 + with.encode_utf16().count());
     tx.select(Selection::caret(end));
