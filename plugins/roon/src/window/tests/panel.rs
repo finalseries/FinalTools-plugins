@@ -500,7 +500,7 @@ fn each_place_has_its_own_volume(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("zone-0").is_some(), "it was not chosen");
     let asked = t.ordered();
     assert!(
-        matches!(&asked[..], [Order::Volume { output, to, .. }] if output == "o2" && *to == 41.),
+        matches!(&asked[..], [Order::Volume { output, to, .. }] if output == "o2" && *to == 95.),
         "{asked:?}"
     );
     // Nor when it is let go beside the bar, on the place itself.

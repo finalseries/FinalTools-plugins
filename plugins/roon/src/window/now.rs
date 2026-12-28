@@ -3,7 +3,7 @@
 use gpui::{img, Animation, AnimationExt, MouseDownEvent, WindowControlArea};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, cover, plain, shadow, time, tip};
+use super::parts::{bar, button, cover, plain, shadow, time, tip, Line};
 use super::*;
 use crate::zones::{State, Zone};
 
@@ -172,7 +172,10 @@ impl Board {
                         "song",
                         part,
                         place,
-                        plain(),
+                        Line {
+                            held: held.is_some(),
+                            ..plain()
+                        },
                         may.then_some(press),
                     )))
                     .child(times)

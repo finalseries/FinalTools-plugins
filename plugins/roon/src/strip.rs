@@ -15,7 +15,6 @@ use ft_plugin_guest::core::strip::{
 };
 use ft_plugin_guest::Remote;
 
-use crate::link::Order;
 use crate::lock;
 use crate::lyrics::sheet::Verse;
 use crate::lyrics::Words;
@@ -23,7 +22,7 @@ use crate::player::Player;
 use crate::rest::{Now, Rest};
 use crate::zones::{Output, Playing, State, Zone};
 
-/// While a volume is held it is followed this often.
+/// While a volume is held or on its way it is followed this often.
 const FOLLOWS: Duration = Duration::from_millis(100);
 /// The server tells whole seconds, about when they begin. This far from what FinalTools counted, it is told anew.
 const OFF: u32 = 400;
@@ -317,20 +316,10 @@ pub fn did(player: &mut Player, act: &Act) {
                 None => own(item, "main").or_else(|| own(item, "o")),
             };
             if let Some(output) = output {
-                let zone = zone.as_deref();
-                let volume = player.volume(zone, &output);
-                let muted = volume.and_then(|v| v.muted) == Some(true);
-                // The step next to it: the place of one, rounded to a whole number, may be a hair under it.
-                let half = volume.and_then(|v| v.step_part()).unwrap_or_default() / 2.0;
-                let part = f64::from(*value) / f64::from(STEPS) + half;
-                let held = player.hold_in(zone, &output, part);
+                let part = f64::from(*value) / f64::from(STEPS);
+                player.hold_in(zone.as_deref(), &output, part);
                 if *done {
                     player.let_go();
-                    // Who sets how loud it is wants to hear it.
-                    if held && muted {
-                        let on = false;
-                        player.order(Order::Mute { output, on });
-                    }
                 }
             }
         }
@@ -419,11 +408,11 @@ impl Sent {
     }
 }
 
-/// How long to wait for the next ring: while a volume is held it is followed, and what does not play any more goes when it is
-/// time.
-fn wait(holds: bool, left: Option<Duration>) -> Option<Duration> {
+/// How long to wait for the next ring: while a volume is on its way it is followed, and what does not play any more goes
+/// when it is time.
+fn wait(moves: bool, left: Option<Duration>) -> Option<Duration> {
     let left = left.filter(|l| !l.is_zero());
-    let follows = holds.then_some(FOLLOWS);
+    let follows = moves.then_some(FOLLOWS);
     left.into_iter().chain(follows).min()
 }
 
@@ -450,7 +439,7 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     false => of(&player),
                 };
                 let strip = strip.filter(|_| left != Some(Duration::ZERO));
-                let wait = wait(player.holds(), left);
+                let wait = wait(player.waits(), left);
                 (strip, cover, player.song(), told, wait)
             };
             for told in told {
