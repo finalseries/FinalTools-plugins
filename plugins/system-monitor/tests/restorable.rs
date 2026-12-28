@@ -645,9 +645,12 @@ impl Drop for Clock {
         let done = Command::new("powershell")
             .args(["-NoProfile", "-Command", &what])
             .status();
-        // A panic within another one would hide the first.
-        if !matches!(&done, Ok(done) if done.success()) {
+        let is_back = matches!(&done, Ok(done) if done.success());
+        // A panic within another one would end all of it, and hide the first.
+        if !is_back && std::thread::panicking() {
             eprintln!("THE CLOCK IS NOT SET BACK: {done:?}");
+        } else {
+            assert!(is_back, "the clock is not set back: {done:?}");
         }
     }
 }
