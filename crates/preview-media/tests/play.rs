@@ -76,6 +76,12 @@ fn a_song_has_its_picture_and_who_it_is_by() {
     for name in ["song.mp3", "song.m4a", "song.wma", "song.flac", "song.ogg"] {
         let view = preview.show(sample(name));
         if !has_sound {
+            // The picture in this one is a film of one picture, which is shown when there is no sound to go with it.
+            if let Some(play) = play_of(&view).filter(|_| name == "song.wma") {
+                let tracks = (play.media().picture, play.media().sound);
+                assert_eq!(tracks, (Track::Plays, Track::Unheard));
+                continue;
+            }
             let is = Some(Why::Unplayable(Unplayable::Unheard));
             assert_eq!(why(&view), is, "{name}");
             continue;
