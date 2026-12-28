@@ -19,6 +19,7 @@ mod marks;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod pen;
+mod prompt;
 mod sheet;
 mod store;
 #[allow(dead_code)]

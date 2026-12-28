@@ -20,6 +20,36 @@ pub const RATIOS: [(&str, f32); 5] = [
     ("1:1", 1.),
 ];
 
+/// The longest a shot is, in tenths of a second.
+pub const LONGEST: u32 = 6000;
+
+/// 「2.5」, from tenths of a second.
+pub fn seconds(tenths: u32) -> String {
+    match (tenths / 10, tenths % 10) {
+        (whole, 0) => whole.to_string(),
+        (whole, part) => format!("{whole}.{part}"),
+    }
+}
+
+/// The reverse. Nothing at all is no time; what is no number is not understood.
+pub fn tenths(text: &str) -> Option<u32> {
+    let plain = |c| match c {
+        '。' | '．' | '，' | ',' => '.',
+        '０'..='９' => char::from(b'0' + (c as u32 - '０' as u32) as u8),
+        c => c,
+    };
+    let text: String = text.trim().chars().map(plain).collect();
+    let text = text.trim_end_matches(['秒', 's', 'S']).trim_end();
+    if text.is_empty() {
+        return Some(0);
+    }
+    if !text.chars().all(|c| c.is_ascii_digit() || c == '.') {
+        return None;
+    }
+    let tenths = (text.parse::<f64>().ok()? * 10.).round();
+    (tenths <= f64::from(LONGEST)).then_some(tenths as u32)
+}
+
 /// No board has more, so a damaged file cannot ask for all the memory.
 pub const SHOTS: usize = 2000;
 
@@ -62,6 +92,18 @@ pub enum Mark {
     Subject(Vec<Dot>),
     /// What the camera sees at its end.
     Frame(Dot, Dot),
+    Words(Note),
+}
+
+/// A line of text in a picture.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    /// Where it begins, half way up its letters.
+    pub at: Dot,
+    pub text: String,
+    pub size: f32,
+    /// 0xrrggbb.
+    pub color: u32,
 }
 
 /// A picture under the drawing, as the file that it came from or a smaller one.
@@ -94,6 +136,12 @@ impl Picture {
     pub fn blank(&self) -> bool {
         self.marks.is_empty() && self.reference.is_none()
     }
+
+    /// Whether something is drawn in it that is no draft.
+    pub fn inked(&self) -> bool {
+        let ink = |m: &Mark| matches!(m, Mark::Stroke(s) if s.layer == Layer::Ink && !s.erase);
+        self.marks.iter().any(|m| ink(m))
+    }
 }
 
 /// A shot: what is known of it, its picture, and for 首尾帧 the one at its end.
@@ -102,13 +150,22 @@ pub struct Shot {
     /// One of [`SIZES`] and one of [`WAYS`], or nothing.
     pub size: &'static str,
     pub way: &'static str,
+    /// How long it is, in tenths of a second, or 0 when nobody has said.
+    pub time: u32,
+    /// What is done in it, and what is said and heard.
+    pub act: String,
+    pub say: String,
     pub first: Arc<Picture>,
     pub last: Arc<Picture>,
 }
 
 impl Shot {
     pub fn blank(&self) -> bool {
-        self.size.is_empty() && self.way.is_empty() && self.first.blank() && self.last.blank()
+        let told = [self.size, self.way, &self.act, &self.say];
+        self.time == 0
+            && told.iter().all(|t| t.is_empty())
+            && self.first.blank()
+            && self.last.blank()
     }
 
     /// What stands beside the picture in red.
@@ -211,6 +268,29 @@ impl Board {
         })
     }
 
+    /// Another shot comes before the n-th.
+    pub fn insert(&mut self, n: usize, shot: Arc<Shot>) {
+        if self.shots.len() < n {
+            self.shots.resize_with(n, Arc::default);
+        }
+        self.shots.insert(n, shot);
+    }
+
+    pub fn remove(&mut self, n: usize) {
+        if n < self.shots.len() {
+            self.shots.remove(n);
+        }
+    }
+
+    /// The shot goes before the one that is the n-th now. Says which one it is then.
+    pub fn carry(&mut self, shot: usize, before: usize) -> usize {
+        let moved = self.shots.get(shot).cloned().unwrap_or_default();
+        self.remove(shot);
+        let to = before - usize::from(before > shot);
+        self.insert(to, moved);
+        to
+    }
+
     /// How many shots there are up to the last one with something in it.
     pub fn used(&self) -> usize {
         self.shots
@@ -242,6 +322,14 @@ impl History {
         }
     }
 
+    /// Nothing came of the last step: it is not one.
+    pub fn drop_empty(&mut self, board: &Board) {
+        let same = |old: &Shots| changed(old, &board.shots).is_none();
+        if self.past.last().is_some_and(same) {
+            self.past.pop();
+        }
+    }
+
     pub fn can(&self) -> (bool, bool) {
         (!self.past.is_empty(), !self.next.is_empty())
     }
@@ -255,23 +343,22 @@ impl History {
         };
         let shots = from.pop()?;
         let old = std::mem::replace(&mut board.shots, shots);
-        let slot = changed(&old, &board.shots);
+        let slot = changed(&old, &board.shots).unwrap_or_default();
         to.push(old);
         Some(slot)
     }
 }
 
-fn changed(a: &Shots, b: &Shots) -> Slot {
+/// The first picture or shot that is another one.
+fn changed(a: &Shots, b: &Shots) -> Option<Slot> {
     let get = |all: &Shots, n: usize| all.get(n).cloned().unwrap_or_default();
     let all = 0..a.len().max(b.len());
     let mut all = all.map(|n| (n, get(a, n), get(b, n)));
-    let Some((shot, a, b)) = all.find(|(_, a, b)| !Arc::ptr_eq(a, b) && a != b) else {
-        return Slot::default();
-    };
-    Slot {
+    let (shot, a, b) = all.find(|(_, a, b)| !Arc::ptr_eq(a, b) && a != b)?;
+    Some(Slot {
         shot,
         last: a.first == b.first && a.last != b.last,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -326,6 +413,77 @@ mod tests {
         board.shot_mut(4).size = SIZES[0];
         assert_eq!(board.used(), 5);
         assert!(board.shot(100).blank());
+    }
+
+    #[test]
+    fn seconds_are_read_as_they_are_written() {
+        for (text, is) in [
+            ("3", Some(30)),
+            (" 2.5 秒", Some(25)),
+            ("２。５", Some(25)),
+            ("", Some(0)),
+            ("600", Some(6000)),
+            ("601", None),
+            ("1e9", None),
+            ("-1", None),
+            ("三", None),
+            ("1.2.3", None),
+        ] {
+            assert_eq!(tenths(text), is, "{text}");
+        }
+        for time in [0, 5, 10, 25, 6000] {
+            assert_eq!(tenths(&seconds(time)), Some(time));
+        }
+    }
+
+    #[test]
+    fn a_shot_is_carried_and_the_others_keep_their_order() {
+        let named = |board: &Board| -> String {
+            let all = board.shots.iter().map(|s| s.act.as_str());
+            all.map(|a| if a.is_empty() { "_" } else { a }).collect()
+        };
+        let start = || {
+            let mut board = Board::default();
+            for (n, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
+                board.shot_mut(n).act = name.into();
+            }
+            board
+        };
+        for (shot, before, to, all) in [
+            (0, 2, 1, "bacd"),
+            (3, 0, 0, "dabc"),
+            (1, 1, 1, "abcd"),
+            (1, 2, 1, "abcd"),
+            (0, 4, 3, "bcda"),
+            (0, 6, 5, "bcd__a"),
+            (5, 1, 1, "a_bcd"),
+        ] {
+            let mut board = start();
+            assert_eq!(board.carry(shot, before), to);
+            assert_eq!(named(&board), all, "{shot} before {before}");
+        }
+        let mut board = start();
+        board.remove(1);
+        board.remove(9);
+        board.insert(5, Arc::default());
+        assert_eq!(named(&board), "acd___");
+        assert_eq!(board.used(), 3);
+    }
+
+    #[test]
+    fn a_step_that_changed_nothing_is_none() {
+        let (mut board, mut history) = (Board::default(), History::default());
+        draw(&mut board, &mut history, Slot::default());
+        history.keep(&board);
+        board.shot_mut(0).act = "x".into();
+        history.drop_empty(&board);
+        assert!(history.step(&mut board, true).is_some());
+        history.keep(&board);
+        board.shot_mut(0).act.clear();
+        history.drop_empty(&board);
+        assert_eq!(board.shot(0).first.marks.len(), 1);
+        history.step(&mut board, true);
+        assert!(board.shot(0).blank());
     }
 
     #[test]

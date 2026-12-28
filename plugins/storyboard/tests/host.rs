@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,9 +11,16 @@ use std::time::{Duration, Instant};
 use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
 use serde_json::{json, Value};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
+use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_ALL, HWND, LPARAM, POINT, RECT, TRUE, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW};
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, POINTER_FEEDBACK_NONE,
     POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -42,8 +50,8 @@ fn windows(pid: u32) -> Vec<HWND> {
         TRUE
     }
     let mut all: Vec<HWND> = Vec::new();
-    // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)).unwrap() };
+    // SAFETY: the list outlives the call, and only `each` touches it meanwhile. A desktop without a window is an error.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
     all.retain(|window| {
         let (mut title, mut owner) = ([0; 200], 0);
         // SAFETY: a window that is gone has no title and no owner.
@@ -99,7 +107,7 @@ fn middle(window: HWND) -> (i32, i32, f32) {
         GetDpiForWindow(window) as f32 / 96.
     };
     // The tools and what is known of the shot are beside it; the picture is left of the middle of its page.
-    let x = (client.right as f32 - 172. * scale) / 2. - 60. * scale;
+    let x = (client.right as f32 - 212. * scale) / 2. - 60. * scale;
     (x as i32, client.bottom / 2, scale)
 }
 
@@ -123,9 +131,73 @@ fn marks(boards: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Runs one of the tests here again, in a process whose windows are on a desktop of their own. The window comes to the
+/// front, so on the person's desktop it would get what they type and where their mouse is, and draw something else.
+/// False in that process, which is to do the test.
+fn aside(test: &str) -> bool {
+    const ASIDE: &str = "FT_ASIDE";
+    if std::env::var_os(ASIDE).is_some() {
+        return false;
+    }
+    let name = format!("ft-storyboard-{}", std::process::id());
+    let exe = std::env::current_exe().unwrap();
+    let line = format!("\"{}\" --exact {test} --nocapture", exe.display());
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let mut on: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut environment: Vec<u16> = Vec::new();
+    for (key, value) in std::env::vars_os().chain([(ASIDE.into(), "1".into())]) {
+        environment.extend(key.encode_wide().chain([u16::from(b'=')]));
+        environment.extend(value.encode_wide().chain([0]));
+    }
+    environment.push(0);
+    let start = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(on.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    let mut code = 1;
+    // SAFETY: what the calls are given outlives them, and the handles are closed once, after the process has ended.
+    let ended = unsafe {
+        let name = HSTRING::from(name);
+        let desktop =
+            CreateDesktopW(&name, None, None, Default::default(), GENERIC_ALL.0, None).unwrap();
+        CreateProcessW(
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.as_ptr().cast()),
+            None,
+            &start,
+            &mut process,
+        )
+        .unwrap();
+        // The program is built already.
+        let ended = WaitForSingleObject(process.hProcess, 120_000) == WAIT_OBJECT_0;
+        if !ended {
+            let _ = TerminateProcess(process.hProcess, 1);
+        }
+        GetExitCodeProcess(process.hProcess, &mut code).unwrap();
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+        let _ = CloseDesktop(desktop);
+        ended
+    };
+    assert!(ended, "{test} did not end in two minutes");
+    assert_eq!(code, 0, "{test} failed on its own desktop");
+    true
+}
+
 #[test]
 fn what_is_drawn_outlives_the_end() {
     let _alone = SCREEN.lock();
+    build("storyboard");
+    if aside("what_is_drawn_outlives_the_end") {
+        return;
+    }
     let (mut run, window, boards) = start();
     // Chosen again it is the same window.
     run.tell(|h| h.close());

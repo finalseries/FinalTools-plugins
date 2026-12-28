@@ -4,7 +4,7 @@
   "name": "分镜速写板",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "用数位笔画分镜：日式直式、横式多格、缩图、首尾帧四种版面，运镜箭头、画框、景别标记，草稿和线稿分层。自动保存，按 Ctrl+C 把整页复制成图片。不联网。",
+  "description": "用数位笔画分镜：日式直式、横式多格、缩图、首尾帧四种版面，运镜箭头、画框、景别标记，草稿和线稿分层；每个镜头可以写秒数、内容和台词，拖动就能换顺序。自动保存，按 Ctrl+C 把整页复制成图片。不联网。",
   "keywords": ["分镜", "速写板", "storyboard", "sketch", "fenjing", "fj", "sxb", "draw"],
   "entry": "storyboard.exe",
   "panel": false
