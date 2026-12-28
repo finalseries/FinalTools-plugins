@@ -86,7 +86,9 @@ pub struct Menu {
 pub struct Field {
     /// What is to be written there, for who does not see it.
     pub name: &'static str,
-    /// What is written in it, as far as it is taken.
+    /// One of the signs Windows has, before it.
+    pub sign: &'static str,
+    /// What is written in it, as far as it is taken. When it comes that is there already.
     pub text: String,
     /// What came of it, in a few words beside it.
     pub says: String,

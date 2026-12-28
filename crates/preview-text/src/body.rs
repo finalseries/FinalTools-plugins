@@ -1197,6 +1197,7 @@ impl body::Body for Body {
         let exact = if search.exact { "开" } else { "关" };
         Some(Field {
             name: "搜索文字",
+            sign: "\u{E721}",
             text: search.text.clone(),
             says: search.says.clone(),
             buttons: vec![
