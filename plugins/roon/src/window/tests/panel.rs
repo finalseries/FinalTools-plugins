@@ -300,6 +300,26 @@ fn no_row_that_is_chosen_is_under_the_bar(cx: &mut TestAppContext) {
     walk(&board, cx);
 }
 
+/// What is beside the bar is hardly seen, and is not pressed by mistake.
+#[gpui::test]
+fn nothing_beside_the_bar_is_pressed(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    let foot = at("foot", cx);
+    let rows = ["row-5", "row-6", "row-7"].map(|id| at(id, cx));
+    for y in [foot.top() + px(4.), foot.center().y, foot.bottom() + px(5.)] {
+        let on = point(px(46.), y);
+        assert!(on.x < foot.left());
+        assert!(rows.iter().any(|r| r.contains(&on)), "no row at {on:?}");
+        cx.simulate_mouse_move(on, None, Modifiers::none());
+        cx.simulate_click(on, Modifiers::none());
+        cx.run_until_parked();
+        assert!(!board.update(cx, |b, _| b.finder.acting()));
+    }
+    assert_eq!((t.done().len(), t.ordered().len()), (0, 0));
+    assert!(cx.debug_bounds("back").is_none());
+}
+
 /// The first press on a cover plays, and it is seen there that it does; the next one pauses, and the one after goes on.
 #[gpui::test]
 fn a_cover_plays_and_then_pauses(cx: &mut TestAppContext) {
@@ -523,6 +543,30 @@ fn each_of_a_group_is_put_to_sleep_by_itself(cx: &mut TestAppContext) {
         cx.run_until_parked();
         let asked = format!("{:?}", t.ordered());
         assert!(asked.contains(id) && asked.contains("Sleep"), "{asked}");
+    }
+}
+
+/// Of two of which one sleeps, each button says what it does itself.
+#[gpui::test]
+fn each_of_a_group_says_what_its_own_button_does(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    let mut group = zone(1, "playing", "歌", 30);
+    let other = zone(2, "playing", "歌", 40)["outputs"][0].clone();
+    group["outputs"].as_array_mut().unwrap().push(other);
+    for (n, status) in ["standby", "selected"].into_iter().enumerate() {
+        group["outputs"][n]["source_controls"] = json!([{
+            "control_key": "1", "display_name": "x", "status": status, "supports_standby": true,
+        }]);
+    }
+    t.zones(json!([group]), &board, cx);
+    click("devices", cx);
+    for (part, says) in [("part-0", "tip-唤醒"), ("part-1", "tip-待机")] {
+        let part = at(part, cx);
+        let power = point(part.left() - px(22.), part.center().y);
+        cx.simulate_mouse_move(power, None, Modifiers::none());
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(says).is_some(), "{says}");
     }
 }
 
