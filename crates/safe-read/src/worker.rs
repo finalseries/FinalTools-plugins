@@ -323,7 +323,8 @@ impl Out<'_> {
         if input.source.changed() {
             return Err(Fault::Replaced);
         }
-        self.opened = true;
+        // Even if nothing was shown: whoever asks has it from now on, and it is not begun anew with another file.
+        (self.began, self.opened) = (true, true);
         win::full_speed();
         self.asks.began.store(true, Ordering::Relaxed);
         self.pipe.say(&Said::End(End::Opens));

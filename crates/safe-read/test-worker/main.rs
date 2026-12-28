@@ -187,7 +187,9 @@ mod book {
         fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
             let head = String::from_utf8_lossy(input.head()).into_owned();
             input.remember(256 << 10);
-            out.part(b"cover", 1, Some(1));
+            if !head.starts_with("bare") {
+                out.part(b"cover", 1, Some(1));
+            }
             out.opens(input)?;
             if head.starts_with("lost") {
                 std::process::exit(3);

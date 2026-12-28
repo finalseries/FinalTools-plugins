@@ -173,6 +173,41 @@ fn one_that_cannot_go_on_ends_and_is_not_begun_again() {
     assert!(matches!(view.state, State::Content(c) if c.book.is_some()));
 }
 
+#[test]
+fn one_that_shows_nothing_before_it_is_asked_ends_with_its_file_too() {
+    let folder = Folder::new("book");
+    let path = folder.file("bare.book", content("bare"));
+    let preview = Preview::new();
+    let view = preview.show(&path);
+    let State::Content(shown) = view.state else {
+        panic!("{:?}", common::brief(&view));
+    };
+    assert!(shown.parts.is_empty());
+    let (tell, news) = channel();
+    let book = shown.book.unwrap();
+    book.listen(move || {
+        let _ = tell.send(());
+    });
+    let reading = Reading {
+        preview,
+        book,
+        news,
+    };
+    reading.want(&["page 4"]);
+    assert_eq!(reading.said(SOON).unwrap(), "page 4 [] 4");
+    std::fs::rename(&path, folder.path("other")).unwrap();
+    folder.file("bare.book", content("bare, and another"));
+    reading.want(&["page 5"]);
+    let by = Instant::now() + SOON;
+    while reading.book.is_over().is_none() {
+        let next = reading.book.next();
+        let is_empty = next.is_none_or(|a| a.ask.is_none() || a.parts.is_empty());
+        assert!(is_empty && Instant::now() < by, "{:?}", reading.book);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(reading.book.is_over(), Some(None));
+}
+
 /// Somebody else has the file for themselves within two seconds, and nothing that was kept of it is given out afterwards.
 #[test]
 fn it_is_in_nobodys_way_and_ends_with_its_file() {

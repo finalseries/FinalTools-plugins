@@ -547,8 +547,8 @@ impl Session {
                     return self.read_out(Some(Reason::Unreadable), false);
                 }
                 let ask = at.and_then(|(_, ask)| ask);
-                if let Some(ask) = ask.clone().filter(|_| keep) {
-                    reads.book.keep(ask);
+                if let Some(ask) = ask.as_ref().filter(|_| keep) {
+                    reads.book.keep(ask.clone());
                 }
                 let parts = std::mem::take(&mut reads.parts);
                 reads.bytes = 0;
