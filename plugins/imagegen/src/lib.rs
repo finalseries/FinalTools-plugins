@@ -426,27 +426,6 @@ impl ImageGen {
         self.restored = self.next_id;
     }
 
-    fn record(&self) -> Vec<u8> {
-        let entries = self
-            .entries
-            .iter()
-            .map(|e| record::Entry {
-                origin: e.origin.clone(),
-                file: e.file.clone(),
-                thumb: e.thumb.clone(),
-            })
-            .collect();
-        Record {
-            lane: self.lane,
-            session: self.session.clone(),
-            key: self.openai.key.clone(),
-            gemini_key: self.gemini.key.clone(),
-            settings: self.settings.clone(),
-            entries,
-        }
-        .encode()
-    }
-
     /// Saves when something changed: nothing is heard after `Close`, so it is not left for then.
     fn save(&mut self, host: &mut Host) {
         if !self.changed || !self.keeps {
