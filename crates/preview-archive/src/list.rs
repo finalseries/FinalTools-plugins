@@ -212,10 +212,9 @@ fn write_name(name: &Name, to: &mut Vec<u8>) {
     if let Some(End { bytes, found }) = name.end {
         write(bytes);
         to.extend([found.odd, found.folder, found.half]);
-        found
-            .hash
-            .iter()
-            .for_each(|hash| to.extend(hash.to_le_bytes()));
+        to.push(found.is_ascii.into());
+        let hashes = found.hash.iter().chain([&found.exact]);
+        hashes.for_each(|hash| to.extend(hash.to_le_bytes()));
     }
 }
 
@@ -264,9 +263,10 @@ impl<'a> Records<'a> {
                 odd: self.byte()?,
                 folder: self.byte()?,
                 half: self.byte()?,
+                is_ascii: self.byte()? != 0,
                 ..Found::default()
             };
-            for hash in &mut found.hash {
+            for hash in found.hash.iter_mut().chain([&mut found.exact]) {
                 *hash = self.number()?;
             }
             Some(End { bytes, found })

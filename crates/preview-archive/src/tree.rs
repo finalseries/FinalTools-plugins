@@ -212,7 +212,7 @@ impl Tree {
             let text = reading.text(&item.name.bytes[at.step.clone()], item.name.sure);
             // Of those that are in the same folder only one needs it.
             let key = (!at.is_inner).then(|| key.of(&text));
-            let whole = reading.hash(&item.name).filter(|_| !at.is_inner);
+            let whole = reading.hash(&item.name, false).filter(|_| !at.is_inner);
             Some((whole.unwrap_or_else(|| self.hash_of(&text)), key, at))
         });
         for (n, known) in here.iter().copied().zip(known) {
@@ -310,7 +310,9 @@ impl Tree {
         let known = each(all.len(), |at| {
             let name = items.get(self.order[all.start as usize + at]).name;
             let text = reading.text(name.bytes, name.sure);
-            let hash = reading.hash(&name).unwrap_or_else(|| self.hash_of(&text));
+            let hash = reading
+                .hash(&name, true)
+                .unwrap_or_else(|| self.hash_of(&text));
             (hash, key.of(&text))
         });
         for (hash, _) in &known {
@@ -996,6 +998,46 @@ pub(crate) mod tests {
             .collect();
         // Of the first one there is less, for more of what is kept is its folder.
         assert_eq!(ends, ["txt*", "doc", "exe", "txt*", "txt*"]);
+    }
+
+    #[test]
+    fn long_names_are_the_same_only_if_they_are_read_and_written_so() {
+        let count = |names: &[(&[u8], bool)], code| {
+            let mut items = Items::default();
+            let one = |(name, sure): &(&[u8], bool)| {
+                let bytes = [name, &[b'x'; 5 * LETTERS][..]].concat();
+                (bytes, *sure)
+            };
+            let bytes: Vec<_> = names.iter().map(one).collect();
+            let all: Vec<_> = bytes
+                .iter()
+                .map(|(bytes, sure)| Item {
+                    name: Name::new(bytes, *sure),
+                    ..item(b"")
+                })
+                .collect();
+            items.add(&part(&all), |_| (), |_| ());
+            let reading = Reading::new(Encoding::BIG5, Some(code));
+            let mut all = All {
+                tree: Tree::new(&items, &reading),
+                items,
+                reading,
+            };
+            all.open_everything();
+            all.seen().iter().filter(|name| name.ends_with('*')).count()
+        };
+        let (utf8, big5) = (Code::UTF_8, Code::Of(Encoding::BIG5));
+        let e = "é".as_bytes();
+        assert_eq!(count(&[(e, true), (e, false)], utf8), 2);
+        assert_eq!(count(&[(e, true), (e, false)], big5), 0);
+        assert_eq!(count(&[(e, false), (e, false)], big5), 2);
+        assert_eq!(count(&[(b"a", true), (b"a", false)], big5), 2);
+        // From the root of the disk, and on another computer.
+        let (root, server) = (&b"\\server\\share\\"[..], &b"\\\\server\\share\\"[..]);
+        for code in [utf8, big5] {
+            assert_eq!(count(&[(root, false), (server, false)], code), 0);
+            assert_eq!(count(&[(server, false), (server, true)], code), 2);
+        }
     }
 
     #[test]

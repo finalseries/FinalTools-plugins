@@ -136,10 +136,18 @@ impl Reading {
         ways >> self.way(sure) & 1 != 0
     }
 
-    /// The same for each that is the same path, if it is too long to be there whole.
-    pub fn hash(&self, name: &Name) -> Option<u64> {
-        let way = usize::from(self.way(name.sure));
-        name.end.map(|end| end.found.hash[way])
+    /// The same for each that is the same, if it is too long to be there whole: that leads to the same place, or if that is
+    /// to be `exact`, is written in the same way.
+    pub fn hash(&self, name: &Name, exact: bool) -> Option<u64> {
+        let found = name.end?.found;
+        let hash = if exact {
+            found.exact
+        } else {
+            found.hash[usize::from(self.way(name.sure))]
+        };
+        // The same bytes are other letters if only one of them says it is UTF-8.
+        let is_other = !found.is_ascii && !name.sure && self.code != Code::UTF_8;
+        Some(hash ^ u64::from(is_other))
     }
 
     pub fn code(&self) -> Code {

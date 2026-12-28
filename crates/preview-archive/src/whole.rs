@@ -73,6 +73,10 @@ pub struct Found {
     /// Of all of its path, for each way: the same for two that are the same file of the same folder, whichever separators
     /// they have.
     pub(crate) hash: [u64; WAYS],
+    /// Of all of it as it is written.
+    pub(crate) exact: u64,
+    /// It is the same in every encoding.
+    pub(crate) is_ascii: bool,
 }
 
 /// Where one is in it, in one of the ways.
@@ -89,7 +93,9 @@ struct Place {
     before: u64,
 }
 
-/// FNV-1a.
+/// FNV-1a, from this on.
+const BASIS: u64 = 0xCBF2_9CE4_8422_2325;
+
 fn hash(before: u64, byte: u8) -> u64 {
     (before ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
 }
@@ -100,8 +106,8 @@ impl Place {
         up: 0,
         is_odd: false,
         is_folder: false,
-        hash: 0xCBF2_9CE4_8422_2325,
-        before: 0xCBF2_9CE4_8422_2325,
+        hash: BASIS,
+        before: BASIS,
     };
 
     /// Behind one step of the path. Nothing at all and `.` are none.
@@ -122,6 +128,8 @@ pub(crate) struct Walk {
     /// For each of the last bytes in which ways it is the second half of a letter.
     halves: [u8; LAST],
     count: usize,
+    exact: u64,
+    is_ascii: bool,
 }
 
 impl Walk {
@@ -130,6 +138,8 @@ impl Walk {
             places: [Place::FIRST; WAYS],
             halves: [0; LAST],
             count: 0,
+            exact: BASIS,
+            is_ascii: true,
         }
     }
 
@@ -169,6 +179,8 @@ impl Walk {
             }
         }
         self.count += piece.len();
+        self.exact = piece.iter().fold(self.exact, |all, byte| hash(all, *byte));
+        self.is_ascii &= piece.is_ascii();
     }
 
     /// For one with more bytes than those that are kept of its end.
@@ -184,6 +196,8 @@ impl Walk {
             folder: bits(|place| place.is_folder),
             half: self.halves[self.count % LAST],
             hash: places.map(|place| place.hash),
+            exact: self.exact,
+            is_ascii: self.is_ascii,
         }
     }
 }
