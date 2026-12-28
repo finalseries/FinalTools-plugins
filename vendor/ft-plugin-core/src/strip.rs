@@ -183,22 +183,24 @@ impl Strip {
         }
         let cover = Node::new(Kind::Image { index: 0 }).fixed(52).high(52).click(Click::Open);
         let mut title = vec![Node::text(&self.title, Style::Heading)];
-        if !self.detail.is_empty() {
-            title.push(Node::text(&self.detail, Style::Detail));
+        let detail = Node::text(&self.detail, Style::Detail);
+        if self.quiet {
+            title.push(Node::hover(Node::default(), detail));
+        } else if !self.detail.is_empty() {
+            title.push(detail);
         }
         let mut second = vec![];
         if !self.note.is_empty() {
             second.push(Node::text(&self.note, Style::Badge));
         }
-        second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
         if self.quiet {
             // At rest the place is all that stands beside `detail`, a line lower.
             let place = self.choice.as_ref().map_or("", |c| &c.label);
             let rest = [self.detail.as_str(), place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-            title.truncate(1);
-            title.push(Node::hover(Node::default(), Node::text(&self.detail, Style::Detail)));
-            second.pop();
+            let rest: String = rest.chars().take(MAX_TEXT).collect();
             second.push(Node::hover(Node::text(rest, Style::Secondary).fill(), Node::new(Kind::Cue { rest: false }).fill()));
+        } else {
+            second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
         }
         let title = Node::new(Kind::Row(Stack { children: title, gap: 7, justify: crate::blocks::Align::Start, ..Stack::default() }));
         let meta = Node::column(2, vec![title.high(18), Node::row(6, second).high(18)]).fill().click(Click::Open);
@@ -454,10 +456,14 @@ mod tests {
             let item = |(n, on): (usize, &bool)| Item { id: format!("i{n}"), title: "a".into(), on: *on, amount: Some(Amount { value: 5, text: String::new() }), ..Item::default() };
             let items = on.iter().enumerate().map(item).collect();
             let s = Strip { choice: Some(Choice { label: "a".into(), title: String::new(), items }), ..quiet.clone() };
-            let (tree, found) = (s.blocks().into_owned(), s.offers(&Act::ItemSet { item: "i1".into(), value: 1, done: true }));
-            (0..on.len()).any(|n| tree.has_slider(&format!("i{n}"))) && found
+            let tree = s.blocks().into_owned();
+            (0..on.len()).filter(|n| tree.has_slider(&format!("i{n}"))).collect::<Vec<_>>()
         };
-        assert_eq!([slides(&[false, true]), slides(&[true, true]), slides(&[false, false])], [true, false, false]);
+        assert_eq!([slides(&[false, true]), slides(&[true, true]), slides(&[false, false])], [vec![1], vec![], vec![]]);
+        let long = "长".repeat(MAX_TEXT);
+        let choice = Some(Choice { label: long.clone(), ..quiet.choice.clone().unwrap() });
+        let full = Strip { detail: long, choice, ..quiet.clone() };
+        assert!(full.fits(3) && full.blocks().fits(3), "both as long as they may be");
         assert!(Strip { choice: None, ..quiet.clone() }.blocks().fits(3));
         // It is not sent when it is not so: an older host is told nothing new.
         let sent = |s: &Strip| serde_json::to_value(s).unwrap().get("quiet").cloned();

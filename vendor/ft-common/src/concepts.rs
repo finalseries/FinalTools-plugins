@@ -46,14 +46,9 @@ pub fn plugin_synonyms(id: &str, name: &str, keywords: &[String], description: &
 
 /// Compound terms consume the whole query. Keep them out of first-word
 /// matching so they cannot change the input forwarded after a keyword.
-pub fn plugin_phrases(terms: &[&str]) -> &'static [&'static str] {
-    if terms.contains(&"compress") {
-        &["image compress"]
-    } else if terms.contains(&"player") {
-        &["music player"]
-    } else {
-        &[]
-    }
+pub fn plugin_phrases(terms: &[&str]) -> Vec<&'static str> {
+    let of = |(term, phrase): (&str, _)| terms.contains(&term).then_some(phrase);
+    [("compress", "image compress"), ("player", "music player")].into_iter().filter_map(of).collect()
 }
 
 #[cfg(test)]
@@ -71,6 +66,8 @@ mod tests {
     fn a_music_player_is_not_all_that_names_music() {
         let player = plugin_synonyms("roon", "音乐", &["音樂播放器".into()], "");
         assert!(player.contains(&"播放器") && plugin_phrases(&player) == ["music player"]);
+        let both = plugin_synonyms("both", "", &["音乐播放器".into(), "压缩".into()], "");
+        assert_eq!(plugin_phrases(&both), ["image compress", "music player"]);
         assert!(plugin_synonyms("volume", "音量", &[], "正在放音乐的应用和播放器").is_empty());
     }
 
