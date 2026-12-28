@@ -1,5 +1,7 @@
 //! The bytes of a text file to text and back: its encoding and the ends of its lines are kept.
 
+use std::borrow::Cow;
+
 use encoding_rs::{Encoding, BIG5, GB18030, GBK};
 
 use crate::md::matches;
@@ -80,7 +82,18 @@ pub struct Text {
 /// The text of a file; none when it is no text.
 pub fn read(bytes: &[u8]) -> Option<Text> {
     let (code, raw) = decode(bytes, chinese())?;
-    let (text, ends) = lines(&raw);
+    let damaged = match code {
+        Code::Utf8 => false,
+        // from_utf8_lossy only allocates when it replaces invalid bytes.
+        Code::Marked => matches!(raw, Cow::Owned(_)),
+        _ => encode(&raw, code).as_deref() != Ok(bytes),
+    };
+    let (text, ends) = if raw.as_bytes().contains(&b'\r') {
+        lines(&raw)
+    } else {
+        // With no CR the text is ready and LF wins even if there are no ends.
+        (raw.into_owned(), Vec::new())
+    };
     let count = |end| ends.iter().filter(|e| **e == end).count();
     let kinds = [End::Lf, End::CrLf, End::Cr].map(|end| (count(end), end));
     // The first of those with the most.
@@ -94,7 +107,6 @@ pub fn read(bytes: &[u8]) -> Option<Text> {
         end: most,
         mixed: count(most) < ends.len(),
     };
-    let damaged = encode(&raw, code).as_deref() != Ok(bytes);
     Some(Text {
         text,
         form,
@@ -198,17 +210,17 @@ fn more_like(bytes: &[u8]) -> Option<&'static Encoding> {
     }
 }
 
-fn decode(bytes: &[u8], old: [&'static Encoding; 2]) -> Option<(Code, String)> {
+fn decode<'a>(bytes: &'a [u8], old: [&'static Encoding; 2]) -> Option<(Code, Cow<'a, str>)> {
     let wide = |bytes: &[u8], one: fn([u8; 2]) -> u16| {
         let units: Vec<u16> = bytes
             .chunks(2)
             .map(|c| one([c[0], *c.get(1).unwrap_or(&0)]))
             .collect();
-        String::from_utf16_lossy(&units)
+        Cow::Owned(String::from_utf16_lossy(&units))
     };
     match bytes {
         [0xEF, 0xBB, 0xBF, rest @ ..] => {
-            return Some((Code::Marked, String::from_utf8_lossy(rest).into()))
+            return Some((Code::Marked, String::from_utf8_lossy(rest)))
         }
         [0xFF, 0xFE, rest @ ..] => return Some((Code::Utf16Le, wide(rest, u16::from_le_bytes))),
         [0xFE, 0xFF, rest @ ..] => return Some((Code::Utf16Be, wide(rest, u16::from_be_bytes))),
@@ -231,7 +243,7 @@ fn decode(bytes: &[u8], old: [&'static Encoding; 2]) -> Option<(Code, String)> {
                 let (same, _, missing) = GBK.encode(&text);
                 !missing && *same == *bytes
             };
-            return Some((Code::Old(if small { GBK } else { code }), text.into()));
+            return Some((Code::Old(if small { GBK } else { code }), text));
         }
     }
     // Text with a few bad bytes is still worth a look; anything else is not text.
@@ -240,7 +252,7 @@ fn decode(bytes: &[u8], old: [&'static Encoding; 2]) -> Option<(Code, String)> {
         .chars()
         .filter(|c| *c == '\u{FFFD}' || c.is_control() && !c.is_whitespace());
     let code = if old[0] == GB18030 { GBK } else { old[0] };
-    (bad.count() * 50 < text.chars().count()).then(|| (Code::Old(code), text.into()))
+    (bad.count() * 50 < text.chars().count()).then_some((Code::Old(code), text))
 }
 
 fn encode(text: &str, code: Code) -> Result<Vec<u8>, char> {
@@ -281,8 +293,10 @@ mod tests {
             b"a\nb\r\nc\rd",
             b"\xEF\xBB\xBFa\r\n",
             "中文\n\n".as_bytes(),
+            &big5,
             &gbk,
             &wide,
+            b"\xFE\xFF\x00a\x00\n",
         ] {
             let text = read(bytes).unwrap();
             assert!(!text.damaged, "{bytes:?}");
@@ -300,6 +314,37 @@ mod tests {
         let text = read(&large).unwrap();
         assert_eq!((text.form.code, text.damaged), (Code::Old(GB18030), false));
         assert_eq!(write(&text.text, &text.form, None).unwrap(), *large);
+    }
+
+    #[test]
+    fn line_end_ties_prefer_lf_then_crlf() {
+        for (raw, end, mixed) in [
+            ("a", End::Lf, false),
+            ("\n\n\n", End::Lf, false),
+            ("\r\n\r\n", End::CrLf, false),
+            ("\r\r", End::Cr, false),
+            ("a\rb\r\nc\n", End::Lf, true),
+            ("a\rb\r\n", End::CrLf, true),
+            ("a\nb\rc\r", End::Cr, true),
+        ] {
+            let text = read(raw.as_bytes()).unwrap();
+            assert_eq!((text.form.end, text.form.mixed), (end, mixed), "{raw:?}");
+            assert_eq!(
+                write(&text.text, &text.form, Some(raw.as_bytes())).unwrap(),
+                raw.as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn marked_utf8_can_contain_nul_and_a_real_replacement_character() {
+        let raw = "\u{feff}a\0\u{fffd}\n";
+        let text = read(raw.as_bytes()).unwrap();
+        assert_eq!(text.form.code, Code::Marked);
+        assert_eq!(text.text, "a\0\u{fffd}\n");
+        assert!(!text.damaged);
+        assert_eq!(write(&text.text, &text.form, None).unwrap(), raw.as_bytes());
+        assert!(read(text.text.as_bytes()).is_none());
     }
 
     #[test]
