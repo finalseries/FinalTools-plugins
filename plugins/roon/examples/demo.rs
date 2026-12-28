@@ -6,7 +6,7 @@
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 //!
 //! Started by FinalTools as a plug-in, with a `demo.txt` in its data folder, it is only the strip over the input box, of the
-//! state in that file. `steps` is one whose volume goes by steps.
+//! state in that file. `steps` is one whose volume goes by steps. `classic` is the strip as it was up to 0.7.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
@@ -348,6 +348,7 @@ impl Default for OnStrip {
             ..Kept::default()
         };
         kept.look.lyrics = true;
+        kept.look.classic = state == "classic";
         roon::kept::Store::new(folder.clone()).write(&kept);
         let words = match state.as_str() {
             "plain" => Words::Plain(vec![WORDS[0].into()].into()),
@@ -477,6 +478,10 @@ fn main() {
                 continue;
             };
             let mut player = player.lock().unwrap();
+            // In FinalTools there is a strip, and the menu has the choice of it.
+            if hosted {
+                player.want_covers();
+            }
             let sung = player.sung().filter(|_| player.words().is_none());
             if let Some(song) = sung {
                 player.learn(song, words.clone());

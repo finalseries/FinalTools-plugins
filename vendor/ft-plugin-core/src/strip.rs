@@ -44,6 +44,11 @@ pub struct Strip {
     /// In the order they stand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Button>,
+    /// `choice` and `buttons` are there only while the pointer is on the strip, with the amount of the one item that holds.
+    /// Until then the line that is due stands in their place, the next one under it; it slides to the second line as the
+    /// pointer comes. An older host shows the buttons always.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub quiet: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -178,24 +183,44 @@ impl Strip {
         }
         let cover = Node::new(Kind::Image { index: 0 }).fixed(52).high(52).click(Click::Open);
         let mut title = vec![Node::text(&self.title, Style::Heading)];
-        if !self.detail.is_empty() {
-            title.push(Node::text(&self.detail, Style::Detail));
+        let detail = Node::text(&self.detail, Style::Detail);
+        if self.quiet {
+            title.push(Node::hover(Node::default(), detail));
+        } else if !self.detail.is_empty() {
+            title.push(detail);
         }
         let mut second = vec![];
         if !self.note.is_empty() {
             second.push(Node::text(&self.note, Style::Badge));
         }
-        second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
+        if self.quiet {
+            // At rest the place is all that stands beside `detail`, a line lower.
+            let place = self.choice.as_ref().map_or("", |c| &c.label);
+            let rest = [self.detail.as_str(), place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            let rest: String = rest.chars().take(MAX_TEXT).collect();
+            second.push(Node::hover(Node::text(rest, Style::Secondary).fill(), Node::new(Kind::Cue { rest: false }).fill()));
+        } else {
+            second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
+        }
         let title = Node::new(Kind::Row(Stack { children: title, gap: 7, justify: crate::blocks::Align::Start, ..Stack::default() }));
         let meta = Node::column(2, vec![title.high(18), Node::row(6, second).high(18)]).fill().click(Click::Open);
-        let mut controls = vec![];
-        if let Some(choice) = &self.choice {
-            controls.push(Node::new(Kind::Capsule { text: choice.label.clone() }).click(Click::List));
-        }
+        let capsule = self.choice.as_ref().map(|c| Node::new(Kind::Capsule { text: c.label.clone() }).click(Click::List));
         let icon = |icon, strong, disabled| Node::new(Kind::Icon { icon, mask: None, strong, disabled }).fixed(if strong { 32 } else { 28 });
-        controls.extend(self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone()))));
-        controls.push(icon(Icon::Expand, false, false).click(Click::Open));
-        let mut body = vec![Node::row(10, vec![meta, Node::row(5, controls)]).high(38)];
+        let buttons = self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone())));
+        let controls = if self.quiet {
+            let mut held = self.choice.iter().flat_map(|c| &c.items).filter(|i| i.on);
+            // Of several each has its own in the list.
+            let amount = held.next().filter(|_| held.next().is_none()).and_then(|i| Some((i.id.clone(), i.amount.as_ref()?.value)));
+            let slider = amount.map(|(id, value)| {
+                let slider = Node::new(Kind::Slider { id, value, muted: false, neutral: true, wheel: STEPS / 50 }).fixed(74);
+                Node::row(5, vec![Node::new(Kind::Icon { icon: Icon::Volume, mask: None, strong: false, disabled: false }).fixed(20), slider])
+            });
+            let over = Node::row(10, [Node::row(5, buttons.collect())].into_iter().chain(slider).chain(capsule).collect());
+            Node::hover(Node::new(Kind::Cue { rest: true }), over)
+        } else {
+            Node::row(5, capsule.into_iter().chain(buttons).chain([icon(Icon::Expand, false, false).click(Click::Open)]).collect())
+        };
+        let mut body = vec![Node::row(10, vec![meta, controls]).high(38)];
         if self.progress.is_some_and(|p| p.of > 0) {
             body.push(Node::new(Kind::Progress { times: true, remaining: false }).high(11));
         }
@@ -227,6 +252,7 @@ impl Strip {
                 && self.lines.is_empty()
                 && self.buttons.is_empty()
                 && self.choice.is_none()
+                && !self.quiet
                 && self.progress.is_none();
         }
         let items = self.choice.as_ref().map_or(&[][..], |c| &c.items);
@@ -317,6 +343,7 @@ mod tests {
                 }],
             }),
             buttons: vec![button("back", Icon::Previous), button("play", Icon::Pause)],
+            quiet: false,
         }
     }
 
@@ -392,6 +419,57 @@ mod tests {
         assert!(Act::Sought { at: 1 }.gives_way(&Act::Sought { at: 2 }));
         let press = Act::Pressed { button: "next".into() };
         assert!(!press.gives_way(&press), "two presses are two");
+    }
+
+    #[test]
+    fn a_quiet_strip_has_its_buttons_under_the_pointer_only() {
+        let split = |s: &Strip| {
+            let mut found = None;
+            s.blocks().root.visit(&mut |n| {
+                if let Kind::Hover { idle, over } = &n.kind {
+                    found = Some((idle.clone(), over.clone()));
+                }
+            });
+            found
+        };
+        assert!(split(&strip()).is_none());
+        let quiet = Strip { quiet: true, ..strip() };
+        assert!(quiet.fits(3) && quiet.blocks().fits(3));
+        let (idle, over) = split(&quiet).unwrap();
+        let clicks = |n: &Node| {
+            let mut all = 0;
+            n.visit(&mut |n| all += usize::from(n.click.is_some()));
+            all
+        };
+        // Two buttons and the place. The picture opens the panel.
+        assert_eq!((clicks(&idle), clicks(&over)), (0, 3));
+        // Beside the title at rest, from the left as the line is that takes its place.
+        let mut widths = vec![];
+        quiet.blocks().root.visit(&mut |n| {
+            if let Kind::Hover { idle, .. } = &n.kind {
+                widths.extend(matches!(&idle.kind, Kind::Text { .. }).then_some(idle.width));
+            }
+        });
+        assert_eq!(widths, [crate::blocks::Width::Fill]);
+        // How loud it is, where one item alone holds.
+        let slides = |on: &[bool]| {
+            let item = |(n, on): (usize, &bool)| Item { id: format!("i{n}"), title: "a".into(), on: *on, amount: Some(Amount { value: 5, text: String::new() }), ..Item::default() };
+            let items = on.iter().enumerate().map(item).collect();
+            let s = Strip { choice: Some(Choice { label: "a".into(), title: String::new(), items }), ..quiet.clone() };
+            let tree = s.blocks().into_owned();
+            (0..on.len()).filter(|n| tree.has_slider(&format!("i{n}"))).collect::<Vec<_>>()
+        };
+        assert_eq!([slides(&[false, true]), slides(&[true, true]), slides(&[false, false])], [vec![1], vec![], vec![]]);
+        let long = "长".repeat(MAX_TEXT);
+        let choice = Some(Choice { label: long.clone(), ..quiet.choice.clone().unwrap() });
+        let full = Strip { detail: long, choice, ..quiet.clone() };
+        assert!(full.fits(3) && full.blocks().fits(3), "both as long as they may be");
+        assert!(Strip { choice: None, ..quiet.clone() }.blocks().fits(3));
+        // It is not sent when it is not so: an older host is told nothing new.
+        let sent = |s: &Strip| serde_json::to_value(s).unwrap().get("quiet").cloned();
+        assert_eq!((sent(&strip()), sent(&quiet)), (None, Some(true.into())));
+        let layout = Some(Box::new(quiet.blocks().into_owned()));
+        assert!(!Strip { layout, picture: 3, quiet: true, ..Strip::default() }.fits(3), "a layout says it itself");
     }
 
     #[test]

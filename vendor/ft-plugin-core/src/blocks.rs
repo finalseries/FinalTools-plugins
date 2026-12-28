@@ -151,6 +151,11 @@ pub enum Kind {
         #[serde(default)]
         fallback: Box<Node>,
     },
+    /// Room for the line that is due, on the right at rest and on the left under the pointer. Only of a quiet strip.
+    #[serde(skip)]
+    Cue {
+        rest: bool,
+    },
     Hover {
         idle: Box<Node>,
         over: Box<Node>,

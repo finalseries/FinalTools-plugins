@@ -1,4 +1,4 @@
-//! Roon 播放器, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
+//! 音乐, a FinalTools plug-in: what a Roon Server on the local network is playing, its transport, zones and
 //! volumes, without Roon's own program open.
 //!
 //! Or, when the person switched to it, YouTube, played on this computer ([`tube`]).

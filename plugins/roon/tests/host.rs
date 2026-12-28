@@ -54,7 +54,7 @@ fn windows(process: u32) -> Vec<HWND> {
         };
         of == process
             && seen.as_bool()
-            && String::from_utf16_lossy(&title[..len as usize]) == "Roon 播放器"
+            && String::from_utf16_lossy(&title[..len as usize]) == "音乐"
     });
     all
 }

@@ -888,6 +888,17 @@ impl Board {
         cx.notify();
     }
 
+    /// Which of the two strips is over FinalTools' input box.
+    fn classic(&mut self, classic: bool, cx: &mut Context<Self>) {
+        {
+            let mut player = self.player();
+            let look = player.look();
+            player.set_look(Look { classic, ..look });
+        }
+        self.over = None;
+        cx.notify();
+    }
+
     /// Keys that work wherever the caret is.
     fn key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
