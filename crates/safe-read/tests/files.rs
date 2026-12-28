@@ -17,7 +17,7 @@ use safe_read::facts::{About, Fact, Tree};
 use safe_read::kind::Format;
 use safe_read::source::{Fault, Source};
 use safe_read::survey::{survey, Stop, Surveyed};
-use safe_read::{Action, Reason, State, View, Why};
+use safe_read::{Action, Closed, Reason, State, View, Why};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
@@ -117,6 +117,17 @@ fn a_file_that_begins_like_nothing_goes_by_its_extension_or_as_text() {
         let view = preview.show(folder.file(name, text));
         assert_eq!(with_format(&view), (text.into(), None), "{name}");
     }
+    // Called like a part of an archive: a text is one still, and of any other it is said what it may be.
+    for name in ["a.001", "a.zip.002", "a.Z01", "a.r00"] {
+        let view = preview.show(folder.file(name, &noise));
+        assert_eq!(why(&view), Why::Closed(Closed::Part), "{name}");
+        assert_eq!((view.action(), view.notes().len()), (None, 1));
+        let view = preview.show(folder.file(name, "words"));
+        assert_eq!(with_format(&view), ("words".into(), None), "{name}");
+    }
+    // What it begins with says more than that.
+    let view = preview.show(folder.file("b.001", png(2_000, 1)));
+    assert_eq!(with_format(&view), (png(2_000, 1), Some(Format::Png)));
     // One that is damaged, and no text by its name.
     let view = preview.show(folder.file("a.gif", "GIF89a is a plaintext beginning"));
     assert_eq!(failed(&view), Reason::Damaged);

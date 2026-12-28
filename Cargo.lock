@@ -3636,6 +3636,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-archive"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "flate2",
+ "safe-read",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "preview-image"
 version = "0.1.0"
 dependencies = [

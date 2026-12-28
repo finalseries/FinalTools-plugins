@@ -23,7 +23,7 @@ use crate::shell::{self, Kind};
 use crate::shortcut;
 use crate::source::{Fault, Source};
 use crate::survey::{survey, Place, Stop, Surveyed};
-use crate::view::Unit;
+use crate::view::{Closed, Unit};
 use crate::win;
 
 /// The most one piece of what is shown may be.
@@ -87,6 +87,7 @@ pub enum Problem {
     Encoding,
     /// There is no text in it.
     NoText,
+    Closed(Closed),
     /// The file is over this many bytes, and no part of it can be shown alone.
     TooLarge(u64),
     /// It would take more memory than this.
@@ -106,6 +107,7 @@ impl From<Fault> for Problem {
 pub struct Input<'a> {
     source: Source,
     head: Vec<u8>,
+    name: &'a str,
     extension: Option<&'a str>,
     pipe: &'a Pipe,
     /// All of it, if it was kept.
@@ -118,6 +120,11 @@ impl Input<'_> {
     /// The first 4,096 bytes, or all there are.
     pub fn head(&self) -> &[u8] {
         &self.head
+    }
+
+    /// Of the file, as far as it is text.
+    pub fn name(&self) -> &str {
+        self.name
     }
 
     /// Of the file, in lower case and without the dot.
@@ -176,6 +183,11 @@ impl Input<'_> {
         self.all = Some(all);
         self.rest();
         Ok(true)
+    }
+
+    /// From now on nothing is read once it is another version than it was: that is [`Fault::Replaced`].
+    pub fn keep_to_one(&mut self) {
+        self.strict = true;
     }
 
     /// Lets go of the file until more is read of it: who waits is in nobody's way.
@@ -432,6 +444,7 @@ pub(crate) enum End {
     Encoding,
     /// There is only the mark of its encoding in it.
     NoText,
+    Closed(Closed),
     /// Windows lacks what it takes to show this format.
     NoSupport,
     Failed(Reason),
@@ -797,6 +810,8 @@ fn preview(
         };
         found(&file, pipe);
         let extension = file.at.extension();
+        let name = file.at.name().unwrap_or_default().to_string_lossy();
+        let name = name.into_owned();
         let mut out = Out {
             pipe,
             began: false,
@@ -808,7 +823,7 @@ fn preview(
             Ok(source) => source,
             Err(_) => return End::Failed(Reason::Unreadable),
         };
-        let (end, changed) = match show(source, extension.as_deref(), decoders, &mut out) {
+        let (end, changed) = match show(source, (&name, extension.as_deref()), decoders, &mut out) {
             Ok(end) => return end,
             Err(failed) => failed,
         };
@@ -816,8 +831,11 @@ fn preview(
             Problem::Unsupported if !out.began => return End::Unsupported,
             Problem::Encoding if !out.began => return End::Encoding,
             Problem::NoText if !out.began => return End::NoText,
+            Problem::Closed(closed) if !out.began => return End::Closed(closed),
             // Too late for that.
-            Problem::Unsupported | Problem::Encoding | Problem::NoText => Some(Reason::Unreadable),
+            Problem::Unsupported | Problem::Encoding | Problem::NoText | Problem::Closed(_) => {
+                Some(Reason::Unreadable)
+            }
             Problem::Reading(Fault::Replaced) if !out.began => continue,
             Problem::Reading(Fault::Replaced) => None,
             Problem::Reading(Fault::Online) if !out.began => return End::Online,
@@ -855,7 +873,7 @@ struct Left {
 
 fn show(
     mut source: Source,
-    extension: Option<&str>,
+    (name, extension): (&str, Option<&str>),
     decoders: &[&dyn Decoder],
     out: &mut Out,
 ) -> Result<End, (Problem, Left)> {
@@ -873,6 +891,7 @@ fn show(
     let mut input = Input {
         source,
         head,
+        name,
         extension,
         pipe,
         all: None,
@@ -946,8 +965,13 @@ fn by_kind(
                 return Err(Problem::Damaged);
             }
         }
+        // Who shows it is told what it was taken for.
+        if named.is_some_and(|d| of.is_some_and(|f| d.formats().contains(&f))) {
+            input.pipe.say(&Said::Format(of));
+        }
         return match named.or_else(|| text(input)) {
             Some(decoder) => have_shown(*decoder, input, out),
+            None if extension.is_some_and(kind::is_part) => Ok(Err(End::Closed(Closed::Part))),
             None => Ok(Err(End::Unsupported)),
         };
     };
