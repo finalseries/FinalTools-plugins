@@ -591,18 +591,11 @@ impl Layouter {
         self.flow(work, set, &mark, shown, width)
     }
 
-    /// The end of the stretch from `i` that is drawn in one: one look, one font.
-    fn stretch(shown: &Shown, wide: &[bool], i: usize) -> usize {
-        let same = |&e: &usize| {
-            wide[e] == wide[i]
-                && Rc::ptr_eq(&shown.looks[e], &shown.looks[i])
-                && !matches!(shown.chars[e], '\t' | '\n' | OBJECT)
-        };
-        (i + 1..shown.chars.len())
-            .take_while(same)
-            .last()
-            .unwrap_or(i)
-            + 1
+    /// Can the next character be shaped with this run?
+    fn continues(shown: &Shown, wide: &[bool], i: usize, e: usize) -> bool {
+        wide[e] == wide[i]
+            && Rc::ptr_eq(&shown.looks[e], &shown.looks[i])
+            && !matches!(shown.chars[e], '\t' | '\n' | OBJECT)
     }
 
     /// How wide each character is, and how large each picture.
@@ -636,7 +629,10 @@ impl Layouter {
                 i += 1;
                 continue;
             }
-            let e = Self::stretch(shown, wide, i);
+            let mut e = i + 1;
+            while e < n && Self::continues(shown, wide, i, e) {
+                e += 1;
+            }
             let line = self.shape(
                 &shown.looks[i],
                 wide[i],
@@ -827,8 +823,7 @@ impl Layouter {
             if !matches!(shown.chars[i], '\t' | '\n') {
                 // What was moved apart is drawn apart.
                 let same = |k: usize| (adv[k - r.start] - natural[k]).abs() < 0.01;
-                let end = Self::stretch(shown, wide, i).min(r.end);
-                while e < end && same(e - 1) {
+                while e < r.end && same(e - 1) && Self::continues(shown, wide, i, e) {
                     e += 1;
                 }
                 let line = self.shape(

@@ -532,6 +532,33 @@ fn shape(editor: &Editor, block: usize) -> String {
 }
 
 #[gpui::test]
+fn justified_lines_draw_each_moved_character_separately(cx: &mut gpui::TestAppContext) {
+    let text = "甲乙".repeat(100);
+    let editor = open(&format!(
+        r#"<w:p><w:pPr><w:jc w:val="both"/></w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>"#
+    ));
+    let mut layout = super::layout::Layouter::default();
+    layout.reset(1.);
+    let sheet = cx
+        .add_empty_window()
+        .update(|window, _| layout.document(&editor, None, window));
+    let lines = &sheet.pars[0].par.lines;
+    assert!(lines.len() > 1);
+    let (last, rest) = lines.split_last().unwrap();
+    for line in rest {
+        assert_eq!(line.pieces.len(), line.end - line.start);
+        for (i, piece) in line.pieces.iter().enumerate() {
+            assert_eq!(piece.x, line.xs[i]);
+        }
+    }
+    assert_eq!(last.pieces.len(), 1);
+    assert_eq!(
+        last.pieces[0].line.text.chars().count(),
+        last.end - last.start
+    );
+}
+
+#[gpui::test]
 fn nested_bottom_aligned_cells_move_the_hit_area_with_the_picture(cx: &mut gpui::TestAppContext) {
     let bottom = r#"<w:vAlign w:val="bottom"/>|"#;
     let tall = |height: u32, contents: &str| {
