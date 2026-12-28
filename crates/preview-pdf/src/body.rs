@@ -16,7 +16,7 @@ use safe_read::{Answer, Book, Content, Failed};
 
 use crate::held::{Held, Not, Piece};
 use crate::part::{asked, About, Asked, Draw, Lost, Page, Said, PAGES, POINTS};
-use crate::place::{How, Place};
+use crate::place::{How, Part, Place};
 
 /// An arrow key goes so far, in units.
 const LINE: f32 = 48.0;
@@ -252,11 +252,14 @@ impl Body {
 
     fn arrive_or_say(&mut self) {
         if let Some(page) = self.arrive() {
-            self.missing = Some(format!(
-                "没有第 {} 页，共 {} 页。没有翻页",
-                number(page + 1),
-                number(self.pages.len())
-            ));
+            let page = number(page + 1);
+            // Of a file that was not read to its end nobody knows what else is in there.
+            self.missing = Some(if self.about.is_whole {
+                let count = number(self.pages.len());
+                format!("没有第 {page} 页，共 {count} 页。没有翻页")
+            } else {
+                format!("读取已停止，无法确认有没有第 {page} 页。没有翻页")
+            });
         }
     }
 
@@ -377,19 +380,23 @@ impl Body {
 
     /// Goes there now, or once it is known. Whether there is such a page at all.
     fn go(&mut self, page: usize, why: Why) -> Did {
-        if page < self.pages.len() || self.about.is_whole || self.over.is_some() {
+        let is_last = self.over.is_some() && why != Why::Asked;
+        if page < self.pages.len() || self.about.is_whole || is_last {
             return self.seen(|place| place.go(page));
         }
         if self.shows != Shows::Pages || !self.is_drawn.get() {
             return Did::Nothing;
         }
         self.goal.set(Some(Goal { page, why }));
+        if self.over.is_some() {
+            self.arrive_or_say();
+        }
         Did::Redraw
     }
 
     /// How many pages there are to go to, as far as that is known.
     fn count(&self) -> Option<usize> {
-        if self.about.is_whole || self.over.is_some() {
+        if self.about.is_whole {
             return Some(self.pages.len());
         }
         let total = usize::try_from(self.about.total?).unwrap_or(PAGES);
@@ -409,27 +416,35 @@ impl Body {
 
     /// Why that page is not there, if it will not be.
     fn why(&self, page: usize) -> Option<String> {
+        self.lacks(page).map(|(why, _)| why)
+    }
+
+    /// That, and which parts of what is seen of it are missing. None: the page as a whole.
+    fn lacks(&self, page: usize) -> Option<(String, Option<Vec<Part>>)> {
         if let Some(Page::Lost(lost)) = self.pages.get(page) {
-            return Some(of_lost(*lost));
+            return Some((of_lost(*lost), None));
         }
         let place = self.place.borrow();
         let size = place.size(page);
         if let Some(not) = self.held.not(page, size) {
-            return Some(match not {
+            let why = match not {
                 Not::Lost(lost) => of_lost(lost),
                 Not::Failed(Failed::Late) => "这一页处理超过 8 秒，没有显示".into(),
                 Not::Failed(Failed::Memory) => of_lost(Lost::Memory),
                 Not::Failed(Failed::Broke) => "这一页无法处理，没有显示".into(),
-            });
+            };
+            return Some((why, None));
         }
         let over = self.over?;
-        if self.held.gaps(page, &place).is_empty() {
+        let gaps = self.held.gaps(page, &place);
+        if gaps.is_empty() {
             return None;
         }
-        Some(match over {
+        let why = match over {
             Some(reason) => format!("没有载入这一页：{}", reason.text()),
             None => "文件已更改或已不在原来的位置，没有载入这一页".into(),
-        })
+        };
+        Some((why, Some(gaps)))
     }
 
     /// Which page, of how many, and how large.
@@ -481,11 +496,8 @@ impl Body {
             // One dot beside it on each side, for where a page ends is to be seen on any ground.
             let edge = units((at.0 - 1, at.1 - 1), (part.area.0 + 2, part.area.1 + 2));
             to.fill(edge, look.quiet);
-            let why = self.why(page);
-            if let Some(why) = why
-                .as_ref()
-                .filter(|_| self.held.not(page, size).is_some() || !self.is_page(page))
-            {
+            let lacks = self.lacks(page);
+            if let Some((why, None)) = &lacks {
                 to.fill(inside, look.back);
                 to.within(inside, || missing(to, inside, page, why));
                 continue;
@@ -495,9 +507,9 @@ impl Body {
             for piece in &there {
                 draw(to, piece, corner, size, room);
             }
-            if let Some(why) = why {
+            if let Some((why, Some(gaps))) = lacks {
                 // Of what was there once the rest does not come any more.
-                for (n, gap) in self.held.gaps(page, &place).into_iter().enumerate() {
+                for (n, gap) in gaps.into_iter().enumerate() {
                     let at = (
                         corner.0 + i64::from(gap.at.0),
                         corner.1 + i64::from(gap.at.1),
@@ -1284,6 +1296,29 @@ mod tests {
         assert_eq!(did, Did::Say("没有第 4,000 页，共 5 页。没有翻页".into()));
         assert_eq!((at(&body), body.goal.get()), (1, None));
         assert_eq!(body.notes(), ["文件不完整，总页数未知"]);
+        // Whether there is one is not to be told when the file was not read to its end.
+        for (total, line, count) in [
+            (None, "第 1 页 · 100%", None),
+            (Some(20), "第 1 / 20 页 · 100%", Some(20)),
+        ] {
+            let some = About { total, ..none };
+            let (mut body, book) = new(&pages(0, 3, some), None, false);
+            body.press(GO);
+            body.written("12");
+            body.find(false);
+            book.end(None);
+            let says = "读取已停止，无法确认有没有第 12 页。没有翻页";
+            assert_eq!(body.tick(Instant::now()), Did::Say(says.into()));
+            assert_eq!((at(&body), body.goal.get()), (1, None));
+            assert_eq!((body.line().as_str(), body.count()), (line, count));
+            assert_eq!(body.notes(), ["没有读到后面的页"]);
+            // Nor is it when that is asked later.
+            body.press(GO);
+            body.written("12");
+            body.find(false);
+            assert_eq!(body.tick(Instant::now()), Did::Say(says.into()));
+            assert_eq!(at(&body), 1);
+        }
         // The last one is another matter.
         let (mut body, book) = new(&pages(0, 3, none), None, false);
         body.moved(Motion::End);

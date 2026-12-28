@@ -324,7 +324,15 @@ impl Held {
             let stays = |p: &Piece| {
                 p.draw == new || is_behind(p) && !is_all || is_strip(&p.draw) && is_strip(&new)
             };
-            self.pieces.retain(|p| p.draw.page != new.page || stays(p));
+            let is_kept = |p: &Piece| p.draw.page != new.page || stays(p);
+            let (kept, old) = std::mem::take(&mut self.pieces)
+                .into_iter()
+                .partition(is_kept);
+            self.pieces = kept;
+            // It may be what was there before that makes it clear, and not the new one.
+            if !self.is_clear(page, place) {
+                self.pieces.extend::<Vec<_>>(old);
+            }
         }
         self.make_room(place, &[]);
     }
@@ -699,6 +707,7 @@ mod tests {
                     .map(|_| (side(next(6)), side(next(6))))
                     .collect::<Vec<_>>(),
             );
+            let mut late: Vec<Draw> = Vec::new();
             for _ in 0..25 {
                 match next(6) {
                     0 => {
@@ -710,9 +719,21 @@ mod tests {
                     3 => _ = place.fit([How::Width, How::Whole][next(2) as usize]),
                     _ => _ = place.by(next(900) as f64 - 450.0, next(3_000) as f64 - 1_500.0),
                 }
+                // What was asked for before comes late, and nothing that is clear is less so for that.
+                if let Some(draw) = late.pop() {
+                    let is_clear = |held: &Held| {
+                        let clear = place.seen().filter(|p| held.is_clear(*p, &place));
+                        clear.collect::<Vec<_>>()
+                    };
+                    let was = is_clear(&held);
+                    held.add(piece(draw), &place);
+                    let now = is_clear(&held);
+                    assert!(was.iter().all(|p| now.contains(p)), "{draw:?} of {place:?}");
+                }
                 // Now and then somebody goes on before all of it is there.
                 if next(3) == 0 {
                     let wants = held.wants(&place, |_| true, &[]);
+                    late.clone_from(&wants);
                     held.make_room(&place, &wants);
                     if let Some(draw) = wants.first() {
                         held.add(piece(*draw), &place);
@@ -725,6 +746,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn what_is_clear_stays_so_when_a_part_comes_that_is_not_seen() {
+        let mut place = Place::default();
+        place.add(vec![(4_000.0, 2_000.0)]);
+        // So large a window that only what is seen is made.
+        place.set_room((7_680, 1_000), 1.0);
+        place.set(1.0, None);
+        place.by(0.0, 1e6);
+        let mut held = Held::default();
+        let size = size_of(&place, 0);
+        let part = place.part(0).unwrap();
+        let seen = around(0, size, &part, 1.5);
+        held.add(piece(seen), &place);
+        place.set_room((3_000, 600), 1.0);
+        place.by(0.0, 1e6);
+        assert!(tight(&place).is_none() && held.is_clear(0, &place));
+        let part = place.part(0).unwrap();
+        let (now, later): (Vec<_>, Vec<_>) = strips(0, size).partition(|s| is_in(s, size, &part));
+        assert!(!now.is_empty() && !later.is_empty());
+        for strip in later.into_iter().chain(now) {
+            held.add(piece(strip), &place);
+            assert!(held.is_clear(0, &place), "{strip:?}");
+        }
+        // By now it is not needed any more.
+        assert!(!held.is_there(&seen));
     }
 
     #[test]
