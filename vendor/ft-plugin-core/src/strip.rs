@@ -44,8 +44,9 @@ pub struct Strip {
     /// In the order they stand.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub buttons: Vec<Button>,
-    /// `choice` and `buttons` are there only while the pointer is on the strip. Until then the label of `choice` is all that
-    /// stands in their place, as plain text. An older host shows them always.
+    /// `choice` and `buttons` are there only while the pointer is on the strip, with the amount of the one item that holds.
+    /// Until then the line that is due stands in their place, the next one under it; it slides to the second line as the
+    /// pointer comes. An older host shows the buttons always.
     #[serde(default, skip_serializing_if = "is_no")]
     pub quiet: bool,
 }
@@ -190,20 +191,33 @@ impl Strip {
             second.push(Node::text(&self.note, Style::Badge));
         }
         second.push(Node::new(Kind::Lines { three: false, fallback: Box::new(Node::text(&self.text, Style::Body)) }).fill());
+        if self.quiet {
+            // At rest the place is all that stands beside `detail`, a line lower.
+            let place = self.choice.as_ref().map_or("", |c| &c.label);
+            let rest = [self.detail.as_str(), place].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            title.truncate(1);
+            title.push(Node::hover(Node::default(), Node::text(&self.detail, Style::Detail)));
+            second.pop();
+            second.push(Node::hover(Node::text(rest, Style::Secondary).fill(), Node::new(Kind::Cue { rest: false }).fill()));
+        }
         let title = Node::new(Kind::Row(Stack { children: title, gap: 7, justify: crate::blocks::Align::Start, ..Stack::default() }));
         let meta = Node::column(2, vec![title.high(18), Node::row(6, second).high(18)]).fill().click(Click::Open);
-        let mut controls = vec![];
-        if let Some(choice) = &self.choice {
-            controls.push(Node::new(Kind::Capsule { text: choice.label.clone() }).click(Click::List));
-        }
+        let capsule = self.choice.as_ref().map(|c| Node::new(Kind::Capsule { text: c.label.clone() }).click(Click::List));
         let icon = |icon, strong, disabled| Node::new(Kind::Icon { icon, mask: None, strong, disabled }).fixed(if strong { 32 } else { 28 });
-        controls.extend(self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone()))));
-        controls.push(icon(Icon::Expand, false, false).click(Click::Open));
-        let mut controls = Node::row(5, controls);
-        if self.quiet {
-            let place = self.choice.as_ref().map(|c| Node::text(&c.label, Style::Secondary));
-            controls = Node::hover(Node::row(0, place.into_iter().collect()), controls);
-        }
+        let buttons = self.buttons.iter().map(|b| icon(b.icon, b.strong, !b.enabled).click(Click::Press(b.id.clone())));
+        let controls = if self.quiet {
+            let mut held = self.choice.iter().flat_map(|c| &c.items).filter(|i| i.on);
+            // Of several each has its own in the list.
+            let amount = held.next().filter(|_| held.next().is_none()).and_then(|i| Some((i.id.clone(), i.amount.as_ref()?.value)));
+            let slider = amount.map(|(id, value)| {
+                let slider = Node::new(Kind::Slider { id, value, muted: false, neutral: true, wheel: STEPS / 50 }).fixed(74);
+                Node::row(5, vec![Node::new(Kind::Icon { icon: Icon::Volume, mask: None, strong: false, disabled: false }).fixed(20), slider])
+            });
+            let over = Node::row(10, [Node::row(5, buttons.collect())].into_iter().chain(slider).chain(capsule).collect());
+            Node::hover(Node::new(Kind::Cue { rest: true }), over)
+        } else {
+            Node::row(5, capsule.into_iter().chain(buttons).chain([icon(Icon::Expand, false, false).click(Click::Open)]).collect())
+        };
         let mut body = vec![Node::row(10, vec![meta, controls]).high(38)];
         if self.progress.is_some_and(|p| p.of > 0) {
             body.push(Node::new(Kind::Progress { times: true, remaining: false }).high(11));
@@ -425,8 +439,25 @@ mod tests {
             n.visit(&mut |n| all += usize::from(n.click.is_some()));
             all
         };
-        // The place, two buttons and the one that opens the panel.
-        assert_eq!((clicks(&idle), clicks(&over)), (0, 4));
+        // Two buttons and the place. The picture opens the panel.
+        assert_eq!((clicks(&idle), clicks(&over)), (0, 3));
+        // Beside the title at rest, from the left as the line is that takes its place.
+        let mut widths = vec![];
+        quiet.blocks().root.visit(&mut |n| {
+            if let Kind::Hover { idle, .. } = &n.kind {
+                widths.extend(matches!(&idle.kind, Kind::Text { .. }).then_some(idle.width));
+            }
+        });
+        assert_eq!(widths, [crate::blocks::Width::Fill]);
+        // How loud it is, where one item alone holds.
+        let slides = |on: &[bool]| {
+            let item = |(n, on): (usize, &bool)| Item { id: format!("i{n}"), title: "a".into(), on: *on, amount: Some(Amount { value: 5, text: String::new() }), ..Item::default() };
+            let items = on.iter().enumerate().map(item).collect();
+            let s = Strip { choice: Some(Choice { label: "a".into(), title: String::new(), items }), ..quiet.clone() };
+            let (tree, found) = (s.blocks().into_owned(), s.offers(&Act::ItemSet { item: "i1".into(), value: 1, done: true }));
+            (0..on.len()).any(|n| tree.has_slider(&format!("i{n}"))) && found
+        };
+        assert_eq!([slides(&[false, true]), slides(&[true, true]), slides(&[false, false])], [true, false, false]);
         assert!(Strip { choice: None, ..quiet.clone() }.blocks().fits(3));
         // It is not sent when it is not so: an older host is told nothing new.
         let sent = |s: &Strip| serde_json::to_value(s).unwrap().get("quiet").cloned();
