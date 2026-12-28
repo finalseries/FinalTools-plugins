@@ -441,7 +441,7 @@ impl Shell {
             ("chosen-company", own::ALL_COMPANY, 1),
             ("chosen-version", own::ALL_VERSION, 2),
         ] {
-            let value = self.shown(key, file, |this, id, about| match about {
+            let value = self.shown(key, file, |this, id, about| match &**about {
                 About::Said(claims) => {
                     let all = [&claims.description, &claims.company, &claims.version];
                     this.shown(id, all[part].as_ref(), outside)

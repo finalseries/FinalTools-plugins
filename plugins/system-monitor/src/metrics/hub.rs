@@ -49,6 +49,8 @@ trait Any {
     fn ask(&mut self, now: Instant, interval: Duration);
     fn every(&mut self, interval: Duration, now: Instant);
     fn changes_at(&self) -> Option<Instant>;
+    fn begin_again(&mut self, now: Instant);
+    fn is_asked(&self) -> bool;
     fn is_silent(&self, now: Instant) -> bool;
 }
 
@@ -64,6 +66,12 @@ impl<T: Send + 'static> Any for Source<T> {
     }
     fn changes_at(&self) -> Option<Instant> {
         Source::changes_at(self)
+    }
+    fn begin_again(&mut self, now: Instant) {
+        Source::begin_again(self, now);
+    }
+    fn is_asked(&self) -> bool {
+        Source::is_asked(self)
     }
     fn is_silent(&self, now: Instant) -> bool {
         self.is_asked() && matches!(self.shown(now), Shown::Unavailable(Lack::NoAnswer))
@@ -92,6 +100,14 @@ impl Latest {
     }
 }
 
+/// What is read. Whatever nobody looks at is left alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wants {
+    All,
+    /// The processes, and what the cards do for them.
+    Processes,
+}
+
 /// A device, what is known of it, and when that was read.
 #[derive(Clone, Copy, Debug)]
 pub struct Row<'a, K, T> {
@@ -111,14 +127,15 @@ pub struct Hub {
     disks: BTreeMap<Plugged, Source<Disk>>,
     volumes: BTreeMap<OnDisks, Source<Space>>,
     cards: BTreeMap<Plugged, (Card, Source<Load>)>,
-    details: Worker<Identity, Details>,
+    details: Worker<Identity, Arc<Details>>,
     /// By the process too: another program may be at the path by the time another process is started from it.
-    files: Worker<(Identity, Vec<u16>), About>,
+    files: Worker<(Identity, Vec<u16>), Arc<About>>,
     numbers: Numbers,
     places: Places,
     latest: Latest,
     wake: Arc<dyn Fn() + Send + Sync>,
     interval: Duration,
+    wants: Wants,
     /// When the next update is due.
     next: Option<Instant>,
     updates: u64,
@@ -148,13 +165,15 @@ impl Hub {
             volumes: BTreeMap::new(),
             cards: BTreeMap::new(),
             details: Worker::new(
-                move |of| details.read(of),
-                || Details::lacking(Lack::Unknown),
+                move |of| Arc::new(details.read(of)),
+                || Arc::new(Details::lacking(Lack::Unknown)),
                 to(),
             ),
             files: Worker::new(
-                move |(_, path): &(Identity, Vec<u16>)| about(path, |volume| of.power(volume)),
-                || About::Unavailable(Lack::Unknown),
+                move |(_, path): &(Identity, Vec<u16>)| {
+                    Arc::new(about(path, |volume| of.power(volume)))
+                },
+                || Arc::new(About::Unavailable(Lack::Unknown)),
                 to(),
             ),
             numbers: Numbers::default(),
@@ -162,6 +181,7 @@ impl Hub {
             latest: Latest::default(),
             wake,
             interval,
+            wants: Wants::All,
             next: None,
             updates: 0,
         }
@@ -177,16 +197,41 @@ impl Hub {
         self.each(|_, source| source.every(interval, now));
     }
 
-    /// By a number of its own for the log.
+    pub fn only(mut self, wants: Wants) -> Hub {
+        self.wants = wants;
+        self
+    }
+
+    /// Somebody looks again after nobody did, who had not called [`Hub::tick`] either: all is asked at once.
+    pub fn begin_again(&mut self, now: Instant) {
+        self.each(|_, source| source.begin_again(now));
+        self.next = None;
+    }
+
+    /// An answer is still to come to what was asked.
+    pub fn is_waiting(&mut self) -> bool {
+        let mut is_waiting = self.details.is_waiting() || self.files.is_waiting();
+        self.each(|_, source| is_waiting |= source.is_asked());
+        is_waiting
+    }
+
+    /// All that is wanted, by a number of its own for the log.
     fn each(&mut self, mut to: impl FnMut(u32, &mut dyn Any)) {
-        to(1, &mut self.processors);
-        to(2, &mut self.memory);
-        to(3, &mut self.battery);
-        to(4, &mut self.network);
+        let all = self.wants == Wants::All;
+        if all {
+            to(1, &mut self.processors);
+            to(2, &mut self.memory);
+            to(3, &mut self.battery);
+            to(4, &mut self.network);
+        }
         to(5, &mut self.processes);
         to(6, &mut self.devices);
-        self.disks.values_mut().for_each(|s| to(7, s));
-        self.volumes.values_mut().for_each(|s| to(8, s));
+        // The file of a program is read only where it is certain that its disk is awake, and for that it has to be known
+        // once which one that is.
+        if all || !self.places.are_known() {
+            self.disks.values_mut().for_each(|s| to(7, s));
+            self.volumes.values_mut().for_each(|s| to(8, s));
+        }
         self.cards.values_mut().for_each(|(_, s)| to(9, s));
     }
 
@@ -249,7 +294,7 @@ impl Hub {
         self.latest.set(&list.all);
         let all: Vec<Identity> = list.all.iter().map(|p| p.id).collect();
         let known = all.into_iter().filter(Identity::is_known);
-        self.details.want(known, Details::is_due, now);
+        self.details.want(known, |details| details.is_due(), now);
     }
 
     /// Asks about the files that are new, and once an update about those that were left alone.
@@ -364,16 +409,10 @@ impl Hub {
 
     /// What the process has used of all cards, by their places in [`Hub::cards`].
     pub fn cards_of(&self, id: &Identity, now: Instant) -> Shown<Used> {
-        self.cards(now).map(|cards| {
-            used(cards.iter().map(|card| {
-                let load = card.shown.as_ref();
-                // One that began after the card was asked is there the next time.
-                load.and_then(|l| l.processes.get(id).copied().unwrap_or(Shown::Reading))
-            }))
-        })
+        self.cards(now).map(|cards| used_of(&cards, id))
     }
 
-    pub fn details(&self, id: &Identity, now: Instant) -> Shown<&Details> {
+    pub fn details(&self, id: &Identity, now: Instant) -> Shown<&Arc<Details>> {
         // Of one that is gone, or cannot be told from the next, there will be none.
         match id.is_known() && self.details.knows(id) {
             true => self.details.shown(id, now),
@@ -382,7 +421,7 @@ impl Hub {
     }
 
     /// What the file of the program says, if it is known which that is.
-    pub fn file(&self, id: &Identity, now: Instant) -> Shown<&About> {
+    pub fn file(&self, id: &Identity, now: Instant) -> Shown<&Arc<About>> {
         self.details(id, now)
             .and_then(|details| match &details.native {
                 Some(path) => self.files.shown(&(*id, path.clone()), now),
@@ -397,6 +436,15 @@ impl Hub {
     pub fn read_again(&mut self, id: &Identity, now: Instant) {
         self.details.again(id, now);
     }
+}
+
+/// What the process has used of `cards`, by their places among them.
+pub fn used_of(cards: &[Row<'_, Card, Load>], id: &Identity) -> Used {
+    used(cards.iter().map(|card| {
+        let load = card.shown.as_ref();
+        // One that began after the card was asked is there the next time.
+        load.and_then(|l| l.processes.get(id).copied().unwrap_or(Shown::Reading))
+    }))
 }
 
 fn row<'a, K, T: Send + 'static>(of: &'a K, source: &'a Source<T>, now: Instant) -> Row<'a, K, T> {
@@ -452,7 +500,10 @@ mod tests {
                 && hub.cards(now).value().is_some()
                 && own.is_some_and(|own| {
                     hub.details(&own, now).value().is_some()
-                        && matches!(hub.file(&own, now), Shown::Value(About::Said(_)))
+                        && hub
+                            .file(&own, now)
+                            .value()
+                            .is_some_and(|about| matches!(**about, About::Said(_)))
                 })
         });
         let before = hub.updates();
@@ -461,6 +512,36 @@ mod tests {
             .disks
             .values()
             .all(|d| d.shown(Instant::now()).value().is_some()));
+    }
+
+    #[test]
+    fn only_what_is_wanted_is_read_and_the_disks_until_their_volumes_are_known() {
+        let (woken, wake) = channel();
+        let woken = Mutex::new(woken);
+        let mut hub = Hub::new(EVERY, move || {
+            let _ = woken.lock().unwrap().send(());
+        })
+        .only(Wants::Processes);
+        until(&mut hub, &wake, |hub, now| {
+            let list = hub.processes.shown(now).value();
+            let own = list.and_then(|l| l.all.iter().find(|p| p.id.pid == std::process::id()));
+            let file = own.and_then(|own| hub.file(&own.id, now).value());
+            file.is_some_and(|about| matches!(**about, About::Said(_)))
+                && hub.places.are_known()
+                && !hub.disks.values().any(Source::is_asked)
+        });
+        let read = |hub: &Hub| hub.disks.values().map(Source::read_at).collect::<Vec<_>>();
+        let (disks, before) = (read(&hub), hub.updates());
+        until(&mut hub, &wake, |hub, _| hub.updates() >= before + 2);
+        assert_eq!(read(&hub), disks);
+        let now = Instant::now();
+        assert_eq!(hub.processors.shown(now), Shown::Reading);
+        assert!(!hub.processors.is_asked() && !hub.network.is_asked());
+        // Nobody looks for a while.
+        let later = now + Duration::from_secs(60);
+        hub.begin_again(later);
+        assert!(hub.processes.shown(later).value().is_none());
+        assert_eq!(hub.due(later), later);
     }
 
     #[test]

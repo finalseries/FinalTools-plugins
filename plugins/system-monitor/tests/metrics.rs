@@ -727,7 +727,7 @@ fn details_fail(wish: &str, wishes: &Wishes) {
     let mut watch = Watch::new(SECOND);
     let own = watch.find(std::process::id()).unwrap().id;
     let state = |hub: &Hub, now| -> (Shown<()>, Shown<()>) {
-        let file = hub.file(&own, now).and_then(|about| match about {
+        let file = hub.file(&own, now).and_then(|about| match &**about {
             About::Said(_) => Shown::Value(()),
             About::Unavailable(lack) => Shown::Unavailable(*lack),
             About::Left(why) => panic!("{why:?}"),
