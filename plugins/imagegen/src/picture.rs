@@ -120,7 +120,9 @@ pub fn complete(bytes: &[u8]) -> bool {
         return parts.any(|(kind, data, _)| kind == b"IDAT" && !data.is_empty())
             && parts.any(|(kind, _, _)| kind == b"IEND");
     }
-    bytes.windows(2).any(|pair| pair == [0xff, 0xd9])
+    // A JPEG usually ends at EOI, but we also accept trailing data.
+    const EOI: [u8; 2] = [0xff, 0xd9];
+    bytes.ends_with(&EOI) || bytes.windows(2).any(|pair| pair == EOI)
 }
 
 /// A PNG's or JPEG's width and height, from its header, the way up it is to be seen.
@@ -678,6 +680,16 @@ pub(crate) mod tests {
             height,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_jpeg_reference_needs_a_readable_header_and_an_end_marker() {
+        let mut bytes = jpg(12, 6);
+        assert!(complete(&bytes));
+        assert!(!complete(&bytes[..bytes.len() - 1]));
+        bytes.extend_from_slice(b"trailing data");
+        assert!(complete(&bytes));
+        assert!(!complete(&[0xff, 0xd8, 0xff, 0xd9]));
     }
 
     #[test]
