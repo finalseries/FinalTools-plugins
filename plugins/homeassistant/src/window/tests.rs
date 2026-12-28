@@ -280,10 +280,13 @@ fn one_enter_opens_the_panel_and_turns_the_light_on(cx: &mut TestAppContext) {
 #[gpui::test]
 fn enter_takes_the_first_or_the_one_the_keys_are_at(cx: &mut TestAppContext) {
     let (house, folder) = at_home();
+    // Keep the first snapshot from arriving before the early Enter.
+    let loading = house.state();
     let mut t = open(&folder, None, cx);
     // Too early to see what is found: only what is surely meant.
     t.typed("灯");
     t.keys("enter");
+    drop(loading);
     t.ready();
     t.done();
     assert!(services(&house).is_empty());
