@@ -261,8 +261,7 @@ impl Field {
         }
         let mut new = self.text.clone();
         new.replace_range(range.clone(), &text);
-        // Less than there was is never too much.
-        if new.len() > self.text.len() && self.is_too_long(&new, cx) {
+        if self.is_too_long(&new, cx) {
             return false;
         }
         self.text = new;
@@ -702,6 +701,8 @@ mod tests {
         // Counted as Windows counts: two for each of these.
         assert_eq!(paste(cx, "𝄞𝄞𝄞"), ("𝄞𝄞𝄞".into(), vec![]));
         assert_eq!(paste(cx, "𝄞𝄞𝄞\n"), ("𝄞𝄞𝄞".into(), vec![Left::LineEnd]));
+        // Fewer bytes than there were, and too much all the same.
+        assert_eq!(paste(cx, "1234567").1, [Left::TooLong(7)]);
         assert_eq!(
             paste(cx, "1\n2 "),
             ("1|2 ".into(), vec![]),

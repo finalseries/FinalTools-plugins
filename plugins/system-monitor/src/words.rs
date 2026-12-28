@@ -185,6 +185,7 @@ words! {
     IS = "{}：{}";
     NOT_CHOSEN_UNSURE = "不能选取：读不到这个进程的建立时间，无法确认它是哪一个";
     NOT_CHOSEN_ENDED = "不能选取：这个进程已经结束";
+    NOT_CHOSEN_UNSEEN = "不能选取：它已经不符合搜索";
     NOTHING_CHOSEN = "还没有选取进程";
     LOST_ENDED = "选取的进程已结束：{}";
     LOST_UNSURE = "无法再确认选取的进程，已取消选取：{}";

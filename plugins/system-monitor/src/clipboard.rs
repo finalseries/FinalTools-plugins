@@ -88,6 +88,11 @@ fn put(text: &[u16], is_private: bool) -> Result<()> {
     }
 }
 
+/// All that can go wrong is done before: the formats are known, and the memory is there. If Windows should still refuse one
+/// after it was emptied, what was in it is gone. It is not read beforehand to be put back: that would have the program it
+/// is of make each of its formats, a table or a picture among them, for every copy; what is drawn cannot be put back at
+/// all; and it is the person's, which nothing here has a reason to read.
+///
 /// SAFETY: the clipboard is open on this thread.
 unsafe fn fill(all: Vec<(u32, Owned<HGLOBAL>)>) -> Result<()> {
     // SAFETY: by the above. The clipboard has the memory from when it took it.

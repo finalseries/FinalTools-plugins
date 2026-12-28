@@ -60,7 +60,7 @@ fn few() -> Vec<Entry> {
 /// As a list, by their numbers.
 fn in_order(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |s, cx| {
-        s.show_by(VIEW, 1, cx);
+        s.show_by([(VIEW, 1)], cx);
         s.sort_by(Field::Pid, cx);
         s.sort_by(Field::Pid, cx);
     });
@@ -393,7 +393,7 @@ fn a_row_is_copied_without_what_is_the_persons_own(cx: &mut TestAppContext) {
     let (shell, cx, taken) = open(&stage, cx, secret());
     shell.update(cx, |s, cx| {
         for n in 0..14 {
-            s.show_by(COLUMN + n, 0, cx);
+            s.show_by([(COLUMN + n, 0)], cx);
         }
         // What is said beside the name is not copied (it was found by its command line).
         s.search_commands(cx);
@@ -619,6 +619,80 @@ fn what_is_old_is_not_shown_again(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn it_is_said_when_the_chosen_one_ended_while_nothing_was_known(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    in_order(&shell, cx);
+    shell.update(cx, |s, cx| s.press_row(&Key::Process(id(2)), cx));
+    for _ in 0..2 {
+        shell.update(cx, |s, cx| {
+            s.show_processes(Shown::Unavailable(Lack::NoAnswer), cx);
+        });
+    }
+    give(&shell, cx, vec![entry(1, "top.exe", 0)]);
+    let start = words::LOST_ENDED.text();
+    let start = start.split('{').next().unwrap();
+    let said = word(&shell, cx);
+    assert!(said.starts_with(start) && said.contains("a.exe"), "{said}");
+}
+
+/// The last that was asked for is what is in the clipboard in the end.
+#[gpui::test]
+fn what_is_copied_last_stays(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, taken) = open(&stage, cx, few());
+    in_order(&shell, cx);
+    let to = taken.clone();
+    shell.update(cx, |s, cx| {
+        s.processes.clipboard = Arc::new(move |text, is_private| {
+            // The one that is asked for first takes longer.
+            if !is_private {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let text = String::from_utf16_lossy(text);
+            to.lock().unwrap().push((text, is_private));
+            true
+        });
+        s.press_row(&Key::Process(id(2)), cx);
+        s.copy_row(cx);
+        s.copy_command_line("a.exe --run".encode_utf16().collect());
+    });
+    let end = Instant::now() + Duration::from_secs(20);
+    while taken.lock().unwrap().len() < 2 {
+        assert!(Instant::now() < end, "not both");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(taken.lock().unwrap()[1].1);
+}
+
+#[gpui::test]
+fn a_wide_column_is_shown_from_its_name_on(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    let path = crate::processes::field::COLUMNS
+        .iter()
+        .position(|f| *f == Field::Path);
+    shell.update_in(cx, |s, window, cx| {
+        s.show_by([(COLUMN + path.unwrap() - 1, 0)], cx);
+        s.widen(Field::Path, 60., window, cx);
+    });
+    cx.simulate_resize(gpui::size(px(640.), px(480.)));
+    tab_to(&shell, cx, "title-path");
+    next_frame(&shell, cx);
+    // Behind five columns, which are all to the left of the window now.
+    let (aside, before) = shell.update(cx, |s, _| {
+        let others = s.settings.columns().into_iter().skip(1);
+        let others = others.take_while(|f| *f != Field::Path);
+        (
+            s.processes.aside,
+            others.map(|f| s.processes.width(f)).sum::<f32>(),
+        )
+    });
+    let rem = cx.update(|window, _| window.rem_size());
+    assert_eq!(aside, rem * before);
+}
+
+#[gpui::test]
 fn a_search_that_finds_nothing_says_so_and_one_too_long_changes_nothing(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx, _) = open(&stage, cx, few());
@@ -653,7 +727,7 @@ fn how_it_is_shown_is_kept_and_the_rest_is_not(cx: &mut TestAppContext) {
     let (shell, cx, _) = open(&stage, cx, few());
     in_order(&shell, cx);
     shell.update_in(cx, |s, window, cx| {
-        s.show_by(COLUMN + 7, 0, cx);
+        s.show_by([(COLUMN + 7, 0)], cx);
         s.widen(Field::Path, 33., window, cx);
         s.search_commands(cx);
         s.processes.search.update(cx, |f, cx| f.set("a", cx));

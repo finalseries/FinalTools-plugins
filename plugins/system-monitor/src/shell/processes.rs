@@ -35,6 +35,7 @@ use crate::system::NoPlace;
 use crate::theme::{color, Palette};
 use crate::words;
 use closer::{Closer, Fate};
+use copying::Copying;
 pub use copying::{CommandLine, Copied, NotCopied};
 use popup::Popup;
 
@@ -93,6 +94,9 @@ pub struct Processes {
     /// Takes a text, and whether it is to be kept from the history and other devices. Tests have one of their own: the
     /// computer's is the person's.
     clipboard: Clipboard,
+    copying: Copying,
+    /// What was chosen when there was a list the last time, to say what it was if it is gone in the next.
+    last_chosen: Option<Of>,
     /// Tests give it what it shows.
     #[cfg(test)]
     is_given: bool,
@@ -188,6 +192,8 @@ impl Processes {
                 };
                 copy(text).is_ok()
             }),
+            copying: Copying::default(),
+            last_chosen: None,
             #[cfg(test)]
             is_given: false,
         }
@@ -316,6 +322,7 @@ impl Shell {
             processes.pause = Pause::No;
         }
         let was = processes.table.chosen_one();
+        let was = was.or_else(|| processes.last_chosen.take());
         let is_still =
             is_asked || processes.popup.is_some() || processes.still.is_some_and(|s| now < s);
         processes.state = shown.as_ref().map(|_| ());
@@ -324,6 +331,9 @@ impl Shell {
             _ => None,
         };
         let lost = processes.table.take(shown.value(), is_still, now);
+        if processes.table.snapshot().is_none() {
+            processes.last_chosen = was.clone();
+        }
         if let Some(closer) = &mut processes.closer {
             match processes.table.snapshot() {
                 Some(snapshot) => closer.follow(snapshot),
@@ -382,18 +392,21 @@ impl Shell {
     }
 
     /// Changes how the page is shown, which is kept like all settings (SM-REQ-407).
-    fn show_by(&mut self, item: usize, choice: usize, cx: &mut Context<Self>) {
+    fn show_by<const N: usize>(&mut self, choices: [(usize, usize); N], cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
-        let ask = self.settings.show_by(item, choice);
-        self.keep(ask);
+        for (item, choice) in choices {
+            let ask = self.settings.show_by(item, choice);
+            self.keep(ask);
+        }
+        // Once: what is in between is never to be seen.
         self.list_as_set(cx);
         cx.notify();
     }
 
     fn view_by(&mut self, choice: usize, cx: &mut Context<Self>) {
-        self.show_by(VIEW, choice, cx);
+        self.show_by([(VIEW, choice)], cx);
     }
 
     /// By this column; the other way round if it was already (SM-REQ-409).
@@ -406,8 +419,8 @@ impl Shell {
         let place = crate::processes::field::COLUMNS
             .iter()
             .position(|c| *c == field);
-        self.show_by(ORDER, usize::from(!falling), cx);
-        self.show_by(SORT, place.unwrap_or_default(), cx);
+        let order = (ORDER, usize::from(!falling));
+        self.show_by([order, (SORT, place.unwrap_or_default())], cx);
         let word = match falling {
             true => words::SORTED_FALLING,
             false => words::SORTED_RISING,
@@ -520,7 +533,7 @@ impl Shell {
             return;
         }
         if !self.press_row(key, cx) {
-            return self.say_why_not_chosen(cx);
+            return self.say_why_not_chosen(key, cx);
         }
         if let Some(Of::Process(of)) = self.processes.table.chosen_one() {
             self.look_closer(of);
@@ -530,13 +543,17 @@ impl Shell {
         }
     }
 
-    fn say_why_not_chosen(&mut self, cx: &mut Context<Self>) {
-        let has_ended = self.processes.table.row_at().is_some_and(|r| r.has_ended);
-        let why = match has_ended {
-            true => words::NOT_CHOSEN_ENDED,
-            false => words::NOT_CHOSEN_UNSURE,
+    fn say_why_not_chosen(&mut self, key: &Key, cx: &mut Context<Self>) {
+        self.say(self.why_not_chosen(key), cx);
+    }
+
+    fn why_not_chosen(&self, key: &Key) -> SharedString {
+        let why = match self.processes.table.why_not(key) {
+            Lost::Ended => words::NOT_CHOSEN_ENDED,
+            Lost::Unseen => words::NOT_CHOSEN_UNSEEN,
+            Lost::Unsure | Lost::Ungrouped => words::NOT_CHOSEN_UNSURE,
         };
-        self.say(why.text(), cx);
+        why.text()
     }
 
     fn open_or_close(&mut self, key: &Key, is_open: bool, cx: &mut Context<Self>) {

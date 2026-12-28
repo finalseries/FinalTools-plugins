@@ -61,7 +61,7 @@ impl Query {
         (self.with_commands && is(of.text(|d| &d.command))).then_some(Hit::Command)
     }
 
-    /// As it came, as it is shown, or without what cannot be seen (SM-REQ-427).
+    /// As it came, as it is shown, as it would be when it is pasted, or without what cannot be seen (SM-REQ-427).
     fn is_in(&self, of: &Outside) -> bool {
         let raw = lower(&String::from_utf16_lossy(of.kept()));
         if raw.contains(&self.text) {
@@ -76,7 +76,9 @@ impl Query {
             Piece::Mark(_) => "",
         });
         let bare: String = bare.collect();
-        lower(&of.shown()).contains(&self.text) || lower(&bare).contains(&self.text)
+        [of.shown(), of.unspaced(), bare]
+            .iter()
+            .any(|text| lower(text).contains(&self.text))
     }
 }
 
@@ -158,6 +160,8 @@ mod tests {
         assert_eq!(find(&of, "[U+200C]"), None);
         let spaced = entry(1, "a  b.exe", 0);
         assert!(find(&spaced, "a  b").is_some() && find(&spaced, "a[U+0020]").is_some());
+        let both = "a  b\u{200b}c.exe";
+        assert!(find(&entry(1, both, 0), &pasted(both).0).is_some());
     }
 
     #[test]

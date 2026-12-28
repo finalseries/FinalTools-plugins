@@ -10,7 +10,9 @@
 mod person;
 mod sample;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use person::{pause, until, Person, Place, LONG};
@@ -229,7 +231,9 @@ const LOOKED_FOR: &str = "7f3a9c51lookedfor";
 #[test]
 fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     let place = Place::new("copies");
-    let folder = std::env::temp_dir().join(format!("sm-copies-{}", std::process::id()));
+    // In the person's own folder, wherever the one for what is temporary is.
+    let own = PathBuf::from(std::env::var_os("USERPROFILE").unwrap()).join(r"AppData\Local\Temp");
+    let folder = own.join(format!("sm-copies-{}", std::process::id()));
     std::fs::create_dir_all(&folder).unwrap();
     let computer = std::env::var("COMPUTERNAME").unwrap();
     let account = std::env::var("USERNAME").unwrap();
@@ -243,9 +247,18 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
     let person = open(&place, "groups", "name", true);
 
     let is_clean = |text: &str| {
-        let low = text.to_lowercase();
-        for never in [COMMAND, TITLE, "192.0.2.7", &computer, &account, "\u{202e}"] {
+        // What stands for a name may have the letters of one.
+        let low = text.replace("%USERPROFILE%", "").to_lowercase();
+        for never in [COMMAND, TITLE, "192.0.2.7", "\u{202e}"] {
             assert!(!low.contains(&never.to_lowercase()), "{never} in {text}");
+        }
+        for name in [&computer, &account] {
+            let is_in = low.match_indices(&name.to_lowercase()).any(|(at, name)| {
+                let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+                let (before, behind) = (&low[..at], &low[at + name.len()..]);
+                !letter(before.chars().next_back()) && !letter(behind.chars().next())
+            });
+            assert!(!is_in, "{name} in {text}");
         }
     };
     search_for(&person, &pid.to_string());
@@ -344,10 +357,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
             .unwrap()
             .to_string_lossy()
             .to_lowercase();
-        let sends = [
-            "ws2_32", "mswsock", "winhttp", "wininet", "urlmon", "dnsapi",
-        ];
-        assert!(!sends.contains(&&*name), "{name}");
+        assert!(!person::NETWORK.contains(&&*name), "{name}");
     }
 
     // What is looked for is nowhere, and an error is made on the way.
@@ -627,16 +637,15 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
     until("the group", LONG, || person.row(&members));
     let mut worst = Duration::ZERO;
     let mut does = |what: &str, act: &dyn Fn(), is_seen: &dyn Fn() -> bool| {
-        act();
         let began = Instant::now();
+        act();
         assert!(person.reacts_within(500), "{what}");
         let reacted = began.elapsed();
         until(what, LONG, || is_seen().then_some(()));
-        println!(
-            "{what}: reacts in {reacted:?}, read back in {:?}",
-            began.elapsed()
-        );
-        worst = worst.max(reacted);
+        let done = began.elapsed();
+        println!("{what}: reacts in {reacted:?}, done and read back in {done:?}");
+        assert!(done < Duration::from_millis(500), "{what}: {done:?}");
+        worst = worst.max(done);
         // A key right after the rows changed is for those that were there before (SM-REQ-414).
         pause(100);
     };
@@ -683,7 +692,7 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
         chosen().map(|r| r.name.split('，').nth(1).unwrap().to_owned()),
         was
     );
-    println!("the longest until it reacts: {worst:?}");
+    println!("the longest until it was done and read back: {worst:?}");
     person.quits();
 }
 
@@ -824,19 +833,17 @@ fn the_place_of_a_file_is_shown_with_the_file_marked() {
     person.presses_row(&number(made.id()));
     person.key(ENTER);
     person.presses(&t(words::OPEN_PLACE));
-    let ask = format!(
-        "[Console]::OutputEncoding = [Text.Encoding]::UTF8
-        foreach ($w in (New-Object -ComObject Shell.Application).Windows()) {{
-            if ($w.Document.Folder.Self.Path -eq '{}') {{
-                foreach ($i in $w.Document.SelectedItems()) {{ $i.Path }}
-                if ($w.Document.SelectedItems().Count) {{ $w.Quit() }}
-            }}
-        }}",
-        folder.display()
-    );
+    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+        foreach ($w in (New-Object -ComObject Shell.Application).Windows()) {
+            if ($w.Document.Folder.Self.Path -eq $env:PLACE) {
+                foreach ($i in $w.Document.SelectedItems()) { $i.Path }
+                if ($w.Document.SelectedItems().Count) { $w.Quit() }
+            }
+        }";
     let marked = until("the marked file", LONG, || {
         let done = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-Command", &ask])
+            .args(["-NoProfile", "-Command", ask])
+            .env("PLACE", &folder)
             .output()
             .unwrap();
         let said = String::from_utf8_lossy(&done.stdout).trim().to_owned();
@@ -864,6 +871,7 @@ fn in_clipboard() -> (Option<Vec<u16>>, Vec<Option<u32>>) {
             let all = GetClipboardData(format).ok()?;
             let all = HGLOBAL(all.0);
             let (at, long) = (GlobalLock(all).cast::<u16>(), GlobalSize(all) / 2);
+            assert!(!at.is_null());
             let units = std::slice::from_raw_parts(at, long).to_vec();
             let _ = GlobalUnlock(all);
             Some(units)
@@ -882,15 +890,20 @@ fn in_clipboard() -> (Option<Vec<u16>>, Vec<Option<u32>>) {
     }
 }
 
-/// Leaves the clipboard of this process's window station empty, however the test ends.
-struct Emptied;
+/// Leaves the clipboard of this process's window station empty, however the test ends, unless somebody else has put
+/// something there since.
+struct Emptied {
+    last: Rc<Cell<u32>>,
+}
 
 impl Drop for Emptied {
     fn drop(&mut self) {
         // SAFETY: calls by value.
         unsafe {
             if OpenClipboard(None).is_ok() {
-                let _ = EmptyClipboard();
+                if GetClipboardSequenceNumber() == self.last.get() {
+                    let _ = EmptyClipboard();
+                }
                 let _ = CloseClipboard();
             }
         }
@@ -923,26 +936,29 @@ fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
     }
     let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
     let plain = units("known text");
-    let left = in_clipboard().0;
-    let is_ours = left.is_none_or(|left| left == plain);
-    assert!(
-        is_ours,
-        "another program without a window has something in the clipboard"
-    );
-    let emptied = Emptied;
-    clipboard::copy(&plain).unwrap();
+    // SAFETY: a call by value.
+    let formats = unsafe { CountClipboardFormats() };
+    assert_eq!(formats, 0, "another program without a window uses it");
+    let last = Rc::new(Cell::new(0));
+    let emptied = Emptied { last: last.clone() };
+    let copies = |copy: fn(&[u16]) -> windows::core::Result<()>, text: &[u16]| {
+        copy(text).unwrap();
+        // SAFETY: as above.
+        last.set(unsafe { GetClipboardSequenceNumber() });
+    };
+    copies(clipboard::copy, &plain);
     assert_eq!(in_clipboard(), (Some(plain.clone()), vec![None; 3]));
 
     let mut odd = units("one\r\ntwo\u{202e}三 😀  ");
     odd.push(0xd800);
     let long: Vec<u16> = (0..32_766).map(|n| 0x4e00 + n % 20_000).collect();
     for text in [&odd, &long] {
-        clipboard::copy_private(text).unwrap();
+        copies(clipboard::copy_private, text);
         // Zero is no: neither to the history nor to the other devices.
         assert_eq!(in_clipboard(), (Some(text.clone()), vec![Some(0); 3]));
     }
     // The marks do not stay for the next one.
-    clipboard::copy(&plain).unwrap();
+    copies(clipboard::copy, &plain);
     assert_eq!(in_clipboard(), (Some(plain.clone()), vec![None; 3]));
 
     // Another program has it and does not let go.

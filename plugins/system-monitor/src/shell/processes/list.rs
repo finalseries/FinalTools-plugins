@@ -3,6 +3,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::accesskit::Action;
 use gpui::prelude::*;
@@ -138,8 +139,12 @@ impl Shell {
         let across = self.across(window);
         let mut others = across.others.iter();
         let of = others.find(|(field, _, _)| name.strip_prefix(TITLE) == Some(field.key()));
-        if let Some((_, from, wide)) = of {
-            let to = across.aside.min(*from).max(*from + *wide - across.seen);
+        if let Some((field, from, wide)) = of {
+            let to = match *wide > across.seen && !field_is_right(*field) {
+                // Not all of it has room, and its name is at its beginning.
+                true => *from,
+                false => across.aside.min(*from).max(*from + *wide - across.seen),
+            };
             if to != across.aside {
                 self.move_aside(to, window, cx);
             }
@@ -362,7 +367,7 @@ impl Shell {
             .border_1()
             .border_color(color(colors.line))
             .bg(color(colors.card))
-            .child(self.titles(&across, window, cx))
+            .child(self.titles(&across, cx))
             .child(body)
             .when(across.whole > across.seen, |d| {
                 d.child(self.aside_bar(&across, cx))
@@ -399,10 +404,10 @@ impl Shell {
             .into_any_element()
     }
 
-    fn titles(&self, across: &Across, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn titles(&self, across: &Across, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         let others = across.others.iter().map(|(field, from, wide)| {
-            self.title(*field, *wide, window, cx)
+            self.title(*field, *wide, cx)
                 .absolute()
                 .top_0()
                 .left(*from - across.aside)
@@ -416,7 +421,7 @@ impl Shell {
             .border_b_1()
             .border_color(color(colors.line))
             .bg(color(colors.side))
-            .child(self.title(Field::Name, across.name, window, cx).flex_none())
+            .child(self.title(Field::Name, across.name, cx).flex_none())
             .child(
                 div()
                     .flex_1()
@@ -428,7 +433,7 @@ impl Shell {
             )
     }
 
-    fn title(&self, field: Field, wide: Pixels, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn title(&self, field: Field, wide: Pixels, cx: &mut Context<Self>) -> Div {
         let colors = self.colors();
         let how = self.processes.table.how();
         let is_by = how.sort == field;
@@ -479,7 +484,6 @@ impl Shell {
             .p_0()
             .size_full()
             .tooltip(tip);
-        let wide_now = window.rem_size() * self.processes.width(field);
         let edge = div()
             .id(format!("edge-{}", field.key()))
             .absolute()
@@ -493,7 +497,7 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, e: &MouseDownEvent, _, cx| {
-                    this.processes.drag = (e.position.x, wide_now);
+                    this.processes.drag = (e.position.x, wide);
                     cx.stop_propagation();
                 }),
             )
@@ -593,7 +597,8 @@ impl Shell {
             // Held down it is one press.
             (false, false, "enter") if e.is_held => {}
             (false, false, "enter") => {
-                let key = self.processes.table.row_at().map(|r| r.key.clone());
+                let row = self.processes.table.row_seen(Instant::now());
+                let key = row.map(|r| r.key.clone());
                 if let Some(key) = key {
                     self.open_row(&key, true, window, cx);
                 }

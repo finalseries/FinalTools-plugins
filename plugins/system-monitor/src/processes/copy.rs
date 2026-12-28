@@ -121,6 +121,11 @@ fn is_slash(c: Option<&char>) -> bool {
     matches!(c, Some('\\' | '/'))
 }
 
+/// Whether the name of a folder ends before it: it is the end, or nothing that a name may have.
+fn ends_name(c: Option<&char>) -> bool {
+    c.is_none_or(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+}
+
 /// The text as it is shown, with other words for the names in it, and how many there were. It is looked for them in what
 /// came, not in the marks.
 fn redacted(of: &Outside, names: &Names) -> (String, usize) {
@@ -193,8 +198,9 @@ fn folders(text: &Letters, names: &Names) -> Vec<Replaced> {
     let mut at = 0;
     while at < text.len() {
         let is_known = |(folder, _): &&(Vec<char>, Instead)| {
-            let whole = at..at + folder.len();
-            begins(text, at, folder) && is_whole(text, &whole)
+            let before = at.checked_sub(1).and_then(|n| text.get(n));
+            // `mia` is not the beginning of `mia-2`.
+            begins(text, at, folder) && !is_word(before) && ends_name(text.get(at + folder.len()))
         };
         let longest = known.iter().filter(is_known).max_by_key(|(f, _)| f.len());
         let here = match longest {
@@ -236,7 +242,7 @@ fn usual_folder(text: &Letters, at: usize) -> Option<usize> {
         return None;
     }
     let name = &text[end + 1..];
-    let long = name.iter().take_while(|c| !is_slash(Some(c))).count();
+    let long = name.iter().take_while(|c| !ends_name(Some(c))).count();
     let name: String = name[..long].iter().collect();
     let is_shared = SHARED.iter().any(|s| s.eq_ignore_ascii_case(&name));
     (long > 0 && !is_shared).then_some(end + 1 + long - at)
@@ -337,6 +343,9 @@ mod tests {
         is(r"c:\users\MIA", "%USERPROFILE%", 1);
         is(r"C:\Users\mia.PC\a.exe", r"<用户文件夹>\a.exe", 1);
         is(r"C:\Users\miaow\a.exe", r"<用户文件夹>\a.exe", 1);
+        is(r"C:\Users\mia-chen\a.exe", r"<用户文件夹>\a.exe", 1);
+        is(r"C:\Users\mia chen", "<用户文件夹>", 1);
+        is(r#""C:\Users\mia" x"#, r#""%USERPROFILE%" x"#, 1);
         is(r"C:\Users\some body\a.exe", r"<用户文件夹>\a.exe", 1);
         is(r"\\?\C:\Users\x\a.exe", r"\\?\<用户文件夹>\a.exe", 1);
         is(r"D:\people\jÖrg\a.exe", r"<用户文件夹>\a.exe", 1);

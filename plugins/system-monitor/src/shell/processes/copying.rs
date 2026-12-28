@@ -1,6 +1,9 @@
 //! What goes from the page into the clipboard. All but the command line is without what is the person's own (SM-REQ-431 to
 //! 438).
 
+use std::cell::OnceCell;
+use std::sync::mpsc::{channel, Sender};
+
 use gpui::{Context, SharedString, Window};
 
 use super::super::{Letter, Question, Shell};
@@ -32,6 +35,23 @@ pub struct CommandLine {
     pub name: SharedString,
     text: Outside,
     marks: usize,
+}
+
+/// Does what is to be copied one after the other, in the order in which it was asked for: what is copied last stays.
+#[derive(Default)]
+pub struct Copying(OnceCell<Sender<Job>>);
+
+type Job = Box<dyn FnOnce() + Send>;
+
+impl Copying {
+    fn add(&self, job: impl FnOnce() + Send + 'static) {
+        let jobs = self.0.get_or_init(|| {
+            let (jobs, next) = channel::<Job>();
+            std::thread::spawn(move || next.into_iter().for_each(|job| job()));
+            jobs
+        });
+        let _ = jobs.send(Box::new(job));
+    }
 }
 
 impl CommandLine {
@@ -121,7 +141,7 @@ impl Shell {
     /// Windows is asked for the names each time, which may take a moment: they may be others by now.
     fn copy(&self, made: impl FnOnce(&copy::Names) -> Done + Send + 'static) {
         let (mail, clipboard) = (self.mail.clone(), self.processes.clipboard.clone());
-        std::thread::spawn(move || {
+        self.processes.copying.add(move || {
             let copied = match names::read() {
                 None => Err(NotCopied::NoNames),
                 Some(names) => {
@@ -185,7 +205,7 @@ impl Shell {
 
     pub(in super::super) fn copy_command_line(&self, text: Vec<u16>) {
         let (mail, clipboard) = (self.mail.clone(), self.processes.clipboard.clone());
-        std::thread::spawn(move || {
+        self.processes.copying.add(move || {
             mail.send(Letter::CommandCopied(clipboard(&text, true)));
         });
     }

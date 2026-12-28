@@ -33,6 +33,7 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::frame::{Area, Screen};
+use crate::metrics::sys::plug;
 use crate::running::Process;
 
 /// `%LOCALAPPDATA%` of the account the program runs as.
@@ -685,8 +686,10 @@ pub fn show_file(path: &[u16]) -> Result<(), NoPlace> {
     if has_other || is_device || !(is_network || has_drive) {
         return Err(NoPlace::Odd);
     }
+    let letter = char::from_u32(path[0].into()).unwrap_or_default();
+    let is_here = !is_network && plug::is_here(letter);
     let path = OsString::from_wide(path);
-    if !is_network && !Path::new(&path).is_file() {
+    if is_here && !Path::new(&path).is_file() {
         return Err(NoPlace::Gone);
     }
     let mut select = OsString::from("/select,\"");

@@ -298,6 +298,49 @@ fn what_is_not_looked_for_any_more_is_let_go_as_it_changes() {
 }
 
 #[test]
+fn what_is_found_is_counted_while_the_rows_stay() {
+    let now = Instant::now();
+    let mut table = table(View::List, family());
+    table.look_for(Query::new("a.exe", false), now);
+    table.press(&key(3));
+    let mut all = family();
+    all[2].of.name = Arc::new(outside("other.exe"));
+    details(&mut all[2], |d| d.path = Shown::Reading);
+    all.remove(1);
+    assert_eq!(
+        table.take(Some(snapshot(all)), true, now),
+        Some(Lost::Unseen)
+    );
+    assert_eq!(drawn(&table), ["2!", "3", "5"]);
+    assert_eq!((table.count(), chosen(&table)), ((1, 4), None));
+    assert_eq!(table.rows()[1].seen, Seen::Above);
+    assert!(!table.press(&key(3)));
+    assert_eq!(table.why_not(&key(3)), Lost::Unseen);
+}
+
+#[test]
+fn a_group_that_comes_back_can_be_chosen_and_one_that_is_new_is_closed() {
+    let now = Instant::now();
+    let mut table = table(View::Groups, family());
+    let others = |with: &[u32]| {
+        let all = family().into_iter();
+        let all = all.filter(|e| [1, 4].contains(&e.id().pid) || with.contains(&e.id().pid));
+        Some(snapshot(all.collect()))
+    };
+    table.take(others(&[]), true, now);
+    assert!(table.rows()[1].has_ended);
+    table.take(others(&[2, 3]), true, now);
+    let group = group_of(&table);
+    assert!(table.press(&group));
+
+    let mut table = self::table(View::Groups, family());
+    table.take(others(&[2]), false, now);
+    table.open_all(true, now);
+    table.take(Some(snapshot(family())), false, now);
+    assert_eq!(drawn(&table), ["1", "a.exex3+", "4"]);
+}
+
+#[test]
 fn a_parent_is_brought_into_sight_from_wherever() {
     let now = Instant::now();
     let mut table = table(View::Groups, family());
@@ -375,8 +418,25 @@ fn a_key_that_is_pressed_as_the_rows_move_is_for_those_that_were_seen() {
     // 5 4 3 2 1 now, and 1 2 3 4 5 on the screen.
     table.go(Go::By(1), now + Duration::from_millis(10));
     assert_eq!(chosen(&table), Some(3));
+    // The same once more at once goes on from there.
+    table.go(Go::By(1), now + Duration::from_millis(20));
+    assert_eq!(chosen(&table), Some(4));
     table.go(Go::By(1), now + Duration::from_secs(1));
-    assert_eq!(chosen(&table), Some(2));
+    assert_eq!(chosen(&table), Some(3));
+
+    // From where the keyboard was, although that one is gone.
+    let now = now + Duration::from_secs(2);
+    let mut table = self::table(View::List, family());
+    table.press(&key(2));
+    let without = |pid| {
+        let all = family().into_iter().filter(|e| e.id().pid != pid);
+        Some(snapshot(all.collect()))
+    };
+    table.take(without(2), false, now);
+    assert_eq!(table.row_seen(now).unwrap().key, key(2));
+    assert_eq!(table.why_not(&key(2)), Lost::Ended);
+    table.go(Go::By(1), now + Duration::from_millis(10));
+    assert_eq!(chosen(&table), Some(3));
 }
 
 #[test]
@@ -404,6 +464,10 @@ fn nothing_is_shown_of_what_is_not_known_and_the_chosen_one_comes_back() {
     assert!(table.rows().is_empty() && table.chosen_one().is_none());
     assert_eq!(table.take(Some(snapshot(family())), true, now), None);
     assert_eq!((table.rows().len(), chosen(&table)), (5, Some(2)));
+    table.look_for(Query::new("a.exe", false), now);
+    assert_eq!(table.count(), (3, 5));
+    table.take(None, false, now);
+    assert_eq!(table.count(), (0, 0));
 }
 
 /// Three times over, each order of thousands is far below what a person waits for (SM-EDGE-404).

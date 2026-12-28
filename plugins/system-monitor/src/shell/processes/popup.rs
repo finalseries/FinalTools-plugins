@@ -1,6 +1,8 @@
 //! What comes over the page until something in it is chosen: what can be done with a row, and which columns there are.
 //! Nothing here does anything to a process.
 
+use std::time::Instant;
+
 use gpui::prelude::*;
 use gpui::{
     anchored, deferred, div, point, px, relative, rems, AnyElement, Context, KeyDownEvent, Pixels,
@@ -125,10 +127,7 @@ impl Shell {
             let columns = columns.into_iter().filter(|f| !f.is_private());
             acts.extend(columns.map(Act::CopyCell));
         }
-        let why_not = (!can).then(|| match row.is_some_and(|r| r.has_ended) {
-            true => words::NOT_CHOSEN_ENDED.text(),
-            false => words::NOT_CHOSEN_UNSURE.text(),
-        });
+        let why_not = (!can).then(|| self.why_not_chosen(key));
         if let Some(why) = &why_not {
             self.say(why.clone(), cx);
         }
@@ -144,7 +143,7 @@ impl Shell {
     /// Of the row the keyboard is at, and at its place.
     pub(super) fn open_menu_by_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let table = &self.processes.table;
-        let Some(key) = table.row_at().map(|r| r.key.clone()) else {
+        let Some(key) = table.row_seen(Instant::now()).map(|r| r.key.clone()) else {
             return;
         };
         let place = self.row_place(table.at(), window);
@@ -334,7 +333,7 @@ impl Shell {
             let is_shown = shown.contains(&field);
             let kind = Kind::Check(is_shown);
             self.control(id, label, kind, region, cx, move |this, _, cx| {
-                this.show_by(COLUMN + n - 1, usize::from(is_shown), cx);
+                this.show_by([(COLUMN + n - 1, usize::from(is_shown))], cx);
             })
             .into_any_element()
         });

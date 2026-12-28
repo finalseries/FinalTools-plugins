@@ -32,6 +32,12 @@ pub fn until<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T
     }
 }
 
+/// Nothing is sent or asked for with any of these. `iphlpapi` is not among them: it says which addresses this computer has,
+/// which are not to be copied (SM-REQ-636).
+pub const NETWORK: [&str; 6] = [
+    "ws2_32", "mswsock", "winhttp", "wininet", "urlmon", "dnsapi",
+];
+
 /// The libraries a process holds.
 pub fn modules(pid: u32) -> Vec<PathBuf> {
     // SAFETY: the buffers are as long as said and outlive the calls; the handle is closed once.

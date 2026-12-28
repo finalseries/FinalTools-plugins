@@ -10,14 +10,8 @@ use std::time::Duration;
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
-use person::{modules, pause, until, windows, Person};
+use person::{modules, pause, until, windows, Person, NETWORK};
 use system_monitor::{system, words};
-
-/// Nothing is sent or asked for with any of these. `iphlpapi` is not among them: it says which addresses this computer has,
-/// which are not to be copied (SM-REQ-636).
-const NETWORK: [&str; 6] = [
-    "ws2_32", "mswsock", "winhttp", "wininet", "urlmon", "dnsapi",
-];
 
 fn open(exe: &Path) -> Person {
     Person::at(Run::open(exe, Record::Empty).0)

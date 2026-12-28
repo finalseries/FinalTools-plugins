@@ -124,6 +124,13 @@ struct Looked {
     seen: HashSet<Key>,
 }
 
+/// The rows that were shown before, and the one of them the keyboard was at.
+struct Before {
+    until: Instant,
+    rows: Arc<Vec<Row>>,
+    at: usize,
+}
+
 pub struct Table {
     how: How,
     opened: Opened,
@@ -131,7 +138,7 @@ pub struct Table {
     found: usize,
     snapshot: Option<Arc<Snapshot>>,
     rows: Arc<Vec<Row>>,
-    before: Option<(Instant, Arc<Vec<Row>>)>,
+    before: Option<Before>,
     chosen: Option<Key>,
     /// The row the keyboard is at, and what it stood for.
     at: usize,
@@ -218,6 +225,10 @@ impl Table {
         let had_rows = self.snapshot.is_some() && !self.rows.is_empty();
         self.snapshot = snapshot;
         let Some(snapshot) = self.snapshot.clone() else {
+            self.found = 0;
+            if let Some(looked) = &mut self.looked {
+                looked.seen.clear();
+            }
             self.show(Vec::new(), now);
             return None;
         };
@@ -238,8 +249,12 @@ impl Table {
         self.follow()
     }
 
-    /// The same rows, with what is in them now.
-    fn hold(&mut self, snapshot: &Snapshot) {
+    /// The same rows, with what is in them now. What is found is counted anew all the same.
+    fn hold(&mut self, snapshot: &Arc<Snapshot>) {
+        let found: Option<HashMap<Key, Seen>> = self.looked.is_some().then(|| {
+            let rows = self.arranged(snapshot).into_iter();
+            rows.map(|r| (r.key, r.seen)).collect()
+        });
         let mut groups: HashMap<&Arc<[u16]>, Vec<Arc<Entry>>> = HashMap::new();
         for entry in &snapshot.all {
             if let Some(program) = entry.program() {
@@ -260,9 +275,13 @@ impl Table {
                 Key::Group(program) => match groups.remove(program) {
                     Some(members) => {
                         row.of = Of::Group(Arc::new(Group::new(program.clone(), members)));
+                        row.has_ended = false;
                     }
                     None => row.has_ended = true,
                 },
+            }
+            if let (Some(found), false) = (&found, row.has_ended) {
+                row.seen = found.get(&row.key).copied().unwrap_or(Seen::Above);
             }
         }
         self.at_key = rows.get(self.at).map(|r| r.key.clone());
@@ -296,14 +315,19 @@ impl Table {
 
     /// Puts all in the order that is wanted, at once.
     fn arrange(&mut self, now: Instant) {
-        let Some(snapshot) = self.snapshot.clone() else {
-            return;
-        };
+        if let Some(snapshot) = self.snapshot.clone() {
+            let rows = self.arranged(&snapshot);
+            self.show(rows, now);
+        }
+    }
+
+    /// All rows in the order that is wanted. What is found is counted, too.
+    fn arranged(&mut self, snapshot: &Snapshot) -> Vec<Row> {
         let opened = match &self.looked {
             Some(looked) => &looked.opened,
             None => &self.opened,
         };
-        let mut arranging = Arranging::new(&snapshot, self.how, opened);
+        let mut arranging = Arranging::new(snapshot, self.how, opened);
         if let Some(looked) = &self.looked {
             let hits = snapshot.all.iter().map(|e| looked.query.find(e)).collect();
             arranging.hits = Some(hits);
@@ -319,12 +343,20 @@ impl Table {
         if let Some(looked) = &mut self.looked {
             looked.seen = seen;
         }
-        self.show(rows, now);
+        rows
     }
 
     fn show(&mut self, rows: Vec<Row>, now: Instant) {
         let before = std::mem::replace(&mut self.rows, Arc::new(rows));
-        self.before = Some((now, before));
+        let until = now + LATE;
+        // More than once in the same moment: only the first of them was to be seen.
+        if self.before.as_ref().is_none_or(|b| b.until != until) {
+            self.before = Some(Before {
+                until,
+                rows: before,
+                at: self.at,
+            });
+        }
         // The keyboard stays with what it was at. If that is under one that is closed it is at that one, and if it is
         // gone at what is in its place.
         let place = self.at_key.clone().and_then(|key| {
@@ -415,8 +447,16 @@ impl Table {
         };
         let keys: HashSet<Key> = match self.how.view {
             View::Groups => {
-                let programs = snapshot.all.iter().filter_map(|e| e.program().cloned());
-                programs.map(Key::Group).collect()
+                let mut members: HashMap<&Arc<[u16]>, usize> = HashMap::new();
+                for program in snapshot.all.iter().filter_map(|e| e.program()) {
+                    *members.entry(program).or_default() += 1;
+                }
+                // One that becomes a group later is closed like any other.
+                let is = |(_, n): &(&Arc<[u16]>, usize)| *n > 1 || !is_open;
+                let groups = members.into_iter().filter(is);
+                groups
+                    .map(|(program, _)| Key::Group(program.clone()))
+                    .collect()
             }
             View::Tree => {
                 let parents = snapshot.all.iter().filter_map(|e| e.parent.as_ref());
@@ -437,12 +477,7 @@ impl Table {
             above = self.above(&of);
         }
         self.arrange(now);
-        let place = self.place_of(key);
-        if let Some(place) = place {
-            self.at = place;
-            self.at_key = Some(key.clone());
-        }
-        place.is_some()
+        self.put_keyboard(key)
     }
 
     /// Chooses a process wherever it is, such as a parent (SM-REQ-423). Nothing is looked for any more. False when it is
@@ -465,11 +500,39 @@ impl Table {
 
     /// A row was pressed: `key` is what was drawn there. Whether it could be chosen.
     pub fn press(&mut self, key: &Key) -> bool {
-        if let Some(place) = self.place_of(key) {
-            self.at = place;
-            self.at_key = Some(key.clone());
-        }
+        self.put_keyboard(key);
         self.choose(key)
+    }
+
+    /// Whether it is there to be gone to.
+    fn put_keyboard(&mut self, key: &Key) -> bool {
+        if let Some(before) = &mut self.before {
+            let place = before.rows.iter().position(|r| r.key == *key);
+            before.at = place.unwrap_or(before.at);
+        }
+        let Some(place) = self.place_of(key) else {
+            return false;
+        };
+        self.at = place;
+        self.at_key = Some(key.clone());
+        true
+    }
+
+    /// Why it cannot be chosen.
+    pub fn why_not(&self, key: &Key) -> Lost {
+        let row = self.place_of(key).map(|n| &self.rows[n]);
+        let is_gone = match (key, &self.snapshot) {
+            (Key::Process(id), Some(snapshot)) => matches!(snapshot.find(id), Found::Gone),
+            _ => row.is_none(),
+        };
+        if is_gone || row.is_some_and(|r| r.has_ended) {
+            return Lost::Ended;
+        }
+        let is_unseen = |l: &Looked| !l.seen.contains(key);
+        match row.is_none_or(Row::can_be_chosen) && self.looked.as_ref().is_some_and(is_unseen) {
+            true => Lost::Unseen,
+            false => Lost::Unsure,
+        }
     }
 
     /// Chooses it if it can be, or else nothing.
@@ -495,20 +558,25 @@ impl Table {
         false
     }
 
-    /// The rows as the person saw them at `now`.
-    fn seen(&self, now: Instant) -> &Arc<Vec<Row>> {
+    /// The rows as the person saw them at `now`, and which the keyboard was at.
+    fn seen(&self, now: Instant) -> (&Arc<Vec<Row>>, usize) {
         match &self.before {
-            Some((at, before)) if now.saturating_duration_since(*at) < LATE => before,
-            _ => &self.rows,
+            Some(before) if now < before.until => (&before.rows, before.at),
+            _ => (&self.rows, self.at),
         }
+    }
+
+    /// The row a key is for that is pressed at `now`.
+    pub fn row_seen(&self, now: Instant) -> Option<&Row> {
+        let (rows, at) = self.seen(now);
+        rows.get(at)
     }
 
     /// Moves the keyboard, and chooses the row it comes to. Whether that could be chosen; None when there is no row.
     pub fn go(&mut self, go: Go, now: Instant) -> Option<bool> {
-        let seen = self.seen(now).clone();
+        let (seen, at) = self.seen(now);
+        let seen = seen.clone();
         let last = seen.len().checked_sub(1)?;
-        let is_at = |r: &Row| Some(&r.key) == self.at_key.as_ref();
-        let at = seen.iter().position(is_at).unwrap_or(self.at.min(last));
         let to = match go {
             Go::By(n) => at.saturating_add_signed(n).min(last),
             Go::First => 0,
@@ -522,6 +590,9 @@ impl Table {
             Some(_) => self.press(key),
             // It has gone since: the keyboard is where it was, and nothing is chosen.
             None => {
+                if let Some(before) = &mut self.before {
+                    before.at = place;
+                }
                 self.at = place.min(self.rows.len().saturating_sub(1));
                 self.at_key = self.rows.get(self.at).map(|r| r.key.clone());
                 self.chosen = None;
@@ -530,7 +601,7 @@ impl Table {
         }
     }
 
-    /// The row the keyboard is at, as the person saw it.
+    /// The row the keyboard is at.
     pub fn row_at(&self) -> Option<&Row> {
         self.rows.get(self.at)
     }
@@ -538,7 +609,9 @@ impl Table {
     /// The key to the right: opens, or goes to the first below. The one to the left: closes, or goes to what it is under.
     /// Whether anything came of it.
     pub fn aside(&mut self, is_right: bool, now: Instant) -> bool {
-        let Some(row) = self.row_at() else {
+        let (seen, at) = self.seen(now);
+        let seen = seen.clone();
+        let Some(row) = seen.get(at) else {
             return false;
         };
         let (key, level) = (row.key.clone(), row.level);
@@ -546,14 +619,15 @@ impl Table {
             (true, Some(false)) => self.open(&key, true, now),
             (false, Some(true)) => self.open(&key, false, now),
             (true, Some(true)) => {
-                let below = self.rows[self.at + 1].key.clone();
-                self.come(&below, self.at + 1);
+                let Some(below) = seen.get(at + 1) else {
+                    return false;
+                };
+                self.come(&below.key, at + 1);
             }
             (false, _) if level > 0 => {
-                let above = self.rows[..self.at].iter().rposition(|r| r.level < level);
+                let above = seen[..at].iter().rposition(|r| r.level < level);
                 let Some(above) = above else { return false };
-                let key = self.rows[above].key.clone();
-                self.come(&key, above);
+                self.come(&seen[above].key, above);
             }
             _ => return false,
         }

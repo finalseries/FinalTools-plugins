@@ -228,10 +228,14 @@ impl Hub {
         to(6, &mut self.devices);
         // The file of a program is read only where it is certain that its disk is awake, and for that it has to be known
         // once which one that is.
-        if all || !self.places.are_known() {
-            self.disks.values_mut().for_each(|s| to(7, s));
-            self.volumes.values_mut().for_each(|s| to(8, s));
-        }
+        let all = all || !self.places.are_known();
+        // What was asked before that is still taken in.
+        let disks = self.disks.values_mut();
+        disks.filter(|s| all || s.is_asked()).for_each(|s| to(7, s));
+        let volumes = self.volumes.values_mut();
+        volumes
+            .filter(|s| all || s.is_asked())
+            .for_each(|s| to(8, s));
         self.cards.values_mut().for_each(|(_, s)| to(9, s));
     }
 
@@ -529,6 +533,7 @@ mod tests {
             file.is_some_and(|about| matches!(**about, About::Said(_)))
                 && hub.places.are_known()
                 && !hub.disks.values().any(Source::is_asked)
+                && !hub.volumes.values().any(Source::is_asked)
         });
         let read = |hub: &Hub| hub.disks.values().map(Source::read_at).collect::<Vec<_>>();
         let (disks, before) = (read(&hub), hub.updates());

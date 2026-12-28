@@ -216,6 +216,11 @@ pub fn volumes() -> Result<Vec<Volume>, Lack> {
     Ok(('A'..='Z').filter_map(of).collect())
 }
 
+/// Whether the letter is one of a volume of this computer's disks, and not of a network drive.
+pub fn is_here(letter: char) -> bool {
+    stands_for(&format!("{letter}:")).is_some_and(|device| is_on_a_disk(&device))
+}
+
 pub fn is_on_a_disk(device: &str) -> bool {
     let Some(name) = device.strip_prefix(r"\Device\") else {
         return false;
