@@ -130,6 +130,16 @@ pub(crate) enum Event {
     Front,
     Screens,
     Look,
+    /// Nobody sees or hears any of it now, for this reason, or that is over.
+    Away(Away, bool),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Away {
+    Locked,
+    /// Somebody else is at this computer, or this one is not seen from afar any more.
+    Apart,
+    Asleep,
 }
 
 thread_local! {

@@ -43,6 +43,10 @@ const COVER: f32 = 200.0;
 const COVERS: (f32, f32) = (96.0, 360.0);
 
 const STOPPED: &str = "已经停下，重新加载后才能继续播放（F5）";
+const SHORT: &str = "这个文件不完整，缺少后面的内容，只能播放到断开的地方";
+const SILENT_FILM: &str = "没有可用的声音输出设备，只播放画面；接上后会恢复声音";
+const LOST: &str = "声音输出设备中断过，这个文件无法跳转，按播放会从头开始";
+const SILENT_SONG: &str = "没有可用的声音输出设备，已暂停；接上后可以继续播放";
 
 pub fn is_media(content: &Content) -> bool {
     content.play.is_some()
@@ -93,6 +97,10 @@ struct Body {
     /// When it was looked at last it still played, or it was not known yet what came of what it was told: what became of
     /// that is to be seen too.
     waits: bool,
+    /// Whether it was told to go somewhere, and nobody was told yet where it came to.
+    goes: bool,
+    /// What of [`Body::troubles`] was said.
+    said: Vec<&'static str>,
     scroll: Scroll,
     /// What is written of a song, and where it was seen last.
     rows: RefCell<Vec<(String, Area)>>,
@@ -114,6 +122,8 @@ impl Body {
             held: None,
             next: Instant::now(),
             waits: false,
+            goes: false,
+            said: Vec::new(),
             scroll: Scroll::default(),
             rows: RefCell::default(),
         };
@@ -140,7 +150,10 @@ impl Body {
                 }
             }
             Command::Pause => self.plays = false,
-            Command::Seek(to) => self.to = Some(to),
+            Command::Seek(to) => {
+                self.to = Some(to);
+                self.goes = true;
+            }
             _ => {}
         }
         self.waits = true;
@@ -188,6 +201,23 @@ impl Body {
         all
     }
 
+    /// What became of it since it began.
+    fn troubles(&self) -> Vec<&'static str> {
+        let now = self.play.now();
+        let silent = match self.play.media().size {
+            Some(_) => SILENT_FILM,
+            None => SILENT_SONG,
+        };
+        // That it is lost says more: it does not go on.
+        let all = [
+            (now.short, SHORT),
+            (now.unheard && !now.lost, silent),
+            (now.lost, LOST),
+        ];
+        let all = all.into_iter().filter(|(is, _)| *is);
+        all.map(|(_, says)| says).collect()
+    }
+
     // ---- what it is told ----
 
     fn turn(&mut self) -> Did {
@@ -195,6 +225,9 @@ impl Body {
             return Did::Say(STOPPED.into());
         }
         let is_on = self.is_on();
+        if !is_on && self.play.now().unheard && self.play.media().size.is_none() {
+            return Did::Say(SILENT_SONG.into());
+        }
         self.tell(if is_on { Command::Pause } else { Command::Play });
         Did::Aloud(if is_on { "已暂停" } else { "正在播放" }.into())
     }
@@ -554,7 +587,10 @@ impl body::Body for Body {
             Some((_, to)) => return format!("音量 {to}%"),
             None => {}
         }
-        let time = format!("{} / {}", clock(self.at()), self.total());
+        let mut time = format!("{} / {}", clock(self.at()), self.total());
+        if self.play.now().going == Going::Loads && self.is_on() {
+            time.push_str(" · 正在载入…");
+        }
         let media = self.play.media();
         match (media.size, media.picture) {
             (Some((w, h)), _) => format!("{time} · {w} × {h}"),
@@ -584,6 +620,7 @@ impl body::Body for Body {
         } else if !media.seeks {
             notes.push("这个文件无法跳转，只能从头播放".into());
         }
+        notes.extend(self.troubles().into_iter().map(String::from));
         notes
     }
 
@@ -600,12 +637,26 @@ impl body::Body for Body {
     }
 
     fn due(&self) -> Option<Instant> {
-        (self.waits || self.is_on()).then_some(self.next)
+        // What it is to be heard on may come back also while it is paused.
+        let changes = self.waits || self.is_on() || self.play.now().unheard;
+        (changes && !self.play.is_over() || self.waits).then_some(self.next)
     }
 
     fn tick(&mut self, now: Instant) -> Did {
         self.next = now + LOOK;
-        self.waits = self.is_on() || (self.play.is_waited_for() && !self.play.is_over());
+        let is_waited_for = self.play.is_waited_for();
+        self.waits = self.is_on() || is_waited_for && !self.play.is_over();
+        let troubles = self.troubles();
+        let new = troubles.iter().find(|says| !self.said.contains(says));
+        let new = new.map(|says| (*says).to_owned());
+        self.said = troubles;
+        if let Some(says) = new {
+            return Did::Say(says);
+        }
+        if !is_waited_for && std::mem::take(&mut self.goes) && self.play.now().near {
+            let at = clock(self.play.now().at);
+            return Did::Say(format!("这个文件只能跳到附近，现在是 {at}"));
+        }
         Did::Around
     }
 }
@@ -657,7 +708,7 @@ mod tests {
         let now = Now {
             at: at * SECOND,
             going,
-            speed: 100,
+            ..Now::default()
         };
         assert!(body.play.heard(now, all.len() as u32));
         all
@@ -869,6 +920,69 @@ mod tests {
             assert_eq!(new.moved(motion), Did::Nothing);
         }
         assert!(told.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn what_becomes_of_it_is_said_once() {
+        let hear = |new: &mut Body, told: &Told, now: Now| {
+            let all = std::mem::take(&mut *told.lock().unwrap());
+            assert!(new.play.heard(now, all.len() as u32));
+            new.tick(Instant::now())
+        };
+        let (mut new, told) = body(film(), &[]);
+        let plays = Now {
+            at: 9 * SECOND,
+            going: Going::Plays,
+            ..Now::default()
+        };
+        assert_eq!(hear(&mut new, &told, plays), Did::Around);
+        let going = Going::Loads;
+        assert_eq!(hear(&mut new, &told, Now { going, ..plays }), Did::Around);
+        assert_eq!(new.line(), "0:09 / 1:40 · 正在载入… · 1920 × 1080");
+        // Only as near as it gets, and only once it is there.
+        new.moved(Motion::Right);
+        assert_eq!(new.tick(Instant::now()), Did::Around);
+        let near = Now {
+            near: true,
+            at: 21 * SECOND,
+            ..plays
+        };
+        assert!(matches!(hear(&mut new, &told, near), Did::Say(says) if says.ends_with("0:21")));
+        assert_eq!(new.tick(Instant::now()), Did::Around);
+        // It ends before its end.
+        let short = Now {
+            short: true,
+            going: Going::Ended,
+            ..plays
+        };
+        assert_eq!(hear(&mut new, &told, short), Did::Say(SHORT.into()));
+        assert_eq!(new.tick(Instant::now()), Did::Around);
+        assert_eq!((new.notes(), new.due()), (vec![SHORT.to_owned()], None));
+
+        // A song that nobody can hear waits until they can.
+        let (mut new, told) = body(song(), &[]);
+        hear(&mut new, &told, plays);
+        let unheard = Now {
+            unheard: true,
+            going: Going::Paused,
+            ..plays
+        };
+        let says = Did::Say(SILENT_SONG.into());
+        assert_eq!(hear(&mut new, &told, unheard), says);
+        assert_eq!(new.typed('P', false), says);
+        assert!(told.lock().unwrap().is_empty() && new.due().is_some());
+        let lost = Now {
+            lost: true,
+            going: Going::Ended,
+            ..unheard
+        };
+        assert_eq!(hear(&mut new, &told, lost), Did::Say(LOST.into()));
+        assert_eq!(new.notes(), [LOST]);
+        let going = Going::Paused;
+        assert_eq!(hear(&mut new, &told, Now { going, ..plays }), Did::Around);
+        assert_eq!((new.notes().len(), new.due()), (0, None));
+        new.typed('P', false);
+        assert_eq!(*told.lock().unwrap(), [Command::Play]);
     }
 
     #[test]

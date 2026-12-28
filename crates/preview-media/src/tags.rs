@@ -99,14 +99,14 @@ fn put(to: &mut Option<String>, text: String) {
     }
 }
 
-fn be(bytes: &[u8]) -> u64 {
+pub(crate) fn be(bytes: &[u8]) -> u64 {
     bytes
         .iter()
         .take(8)
         .fold(0, |all, byte| all << 8 | u64::from(*byte))
 }
 
-fn le(bytes: &[u8]) -> u64 {
+pub(crate) fn le(bytes: &[u8]) -> u64 {
     let first = &bytes[..bytes.len().min(8)];
     first
         .iter()

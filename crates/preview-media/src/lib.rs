@@ -8,6 +8,7 @@
 
 pub mod body;
 mod container;
+mod cut;
 #[allow(unsafe_code)]
 mod engine;
 mod show;
@@ -16,4 +17,4 @@ mod system;
 pub mod tags;
 
 pub use container::Container;
-pub use show::{Films, WithoutPlayer};
+pub use show::{Films, Rigged};

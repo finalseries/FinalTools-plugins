@@ -22,6 +22,12 @@ use windows::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Power::{
+    RegisterSuspendResumeNotification, UnregisterSuspendResumeNotification, HPOWERNOTIFY,
+};
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::System::Threading::{
     CancelWaitableTimer, CreateWaitableTimerExW, SetWaitableTimer,
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE, TIMER_ALL_ACCESS,
@@ -41,7 +47,7 @@ use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
 use crate::look::Look;
 use crate::open::{self, Came, How};
-use crate::pane::{self, Button, Event, Pane, Text, Turn, WAKE};
+use crate::pane::{self, Away, Button, Event, Pane, Text, Turn, WAKE};
 use crate::place;
 use crate::system::{self, Screen};
 
@@ -146,6 +152,7 @@ impl Drop for Apartment {
 pub struct Windows {
     hub: HWND,
     hook: HWINEVENTHOOK,
+    power: Option<HPOWERNOTIFY>,
     timer: Option<Rc<Timer>>,
     /// Goes after all that needs it.
     _apartment: Apartment,
@@ -207,7 +214,7 @@ impl Windows {
         let failed = |e: windows::core::Error| io::Error::from_raw_os_error(e.code().0);
         let apartment = Apartment::new().map_err(failed)?;
         // SAFETY: the class and its name are there as long as the process, and the window is this thread's.
-        let (hub, hook) = unsafe {
+        let (hub, hook, power) = unsafe {
             let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             pane::register().map_err(failed)?;
             let name = w!("FinalTools.Preview.Hub");
@@ -244,13 +251,18 @@ impl Windows {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
-            (hub, hook)
+            // Without these it only plays on.
+            let _ = WTSRegisterSessionNotification(hub, NOTIFY_FOR_THIS_SESSION);
+            let to = HANDLE(hub.0);
+            let power = RegisterSuspendResumeNotification(to, DEVICE_NOTIFY_WINDOW_HANDLE);
+            (hub, hook, power.ok())
         };
         // From here on it is taken down again, whatever fails.
         let timer = Timer::new().map(Rc::new);
         let windows = Windows {
             hub,
             hook,
+            power,
             timer: timer.clone(),
             _apartment: apartment,
         };
@@ -309,9 +321,13 @@ impl Drop for Windows {
         // What is in it is let go of while the thread is as it was.
         let app = APP.with(|a| a.borrow_mut().take());
         drop(app);
-        // SAFETY: both are this thread's.
+        // SAFETY: all are this thread's.
         unsafe {
             let _ = UnhookWinEvent(self.hook);
+            if let Some(power) = self.power {
+                let _ = UnregisterSuspendResumeNotification(power);
+            }
+            let _ = WTSUnRegisterSessionNotification(self.hub);
             let _ = DestroyWindow(self.hub);
         }
     }
@@ -326,10 +342,35 @@ extern "system" fn hub_procedure(window: HWND, message: u32, w: WPARAM, l: LPARA
             pane::told(Event::Look);
         }
         WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_TIMECHANGE => pane::told(Event::Look),
+        WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
+            if let Some((why, is)) = away(message, w.0 as u32) {
+                pane::told(Event::Away(why, is));
+                // Now: the computer sleeps as soon as this returns.
+                turn();
+            }
+        }
         _ => {}
     }
     // SAFETY: as it came.
     unsafe { DefWindowProcW(window, message, w, l) }
+}
+
+/// Of which the person is away now, or no more:
+/// <https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change>,
+/// <https://learn.microsoft.com/en-us/windows/win32/power/wm-powerbroadcast>
+fn away(message: u32, what: u32) -> Option<(Away, bool)> {
+    Some(match (message, what) {
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK) => (Away::Locked, true),
+        (WM_WTSSESSION_CHANGE, WTS_SESSION_UNLOCK) => (Away::Locked, false),
+        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT) => {
+            (Away::Apart, true)
+        }
+        (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => (Away::Apart, false),
+        (WM_POWERBROADCAST, PBT_APMSUSPEND) => (Away::Asleep, true),
+        // Always, and at once. The other one waits for the person, who may have it play by then.
+        (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC) => (Away::Asleep, false),
+        _ => return None,
+    })
 }
 
 extern "system" fn another_in_front(
@@ -477,6 +518,8 @@ struct App {
     chooses: Option<Id>,
     /// The one that plays, or did last.
     plays: Option<Id>,
+    /// Why nobody sees or hears any of it.
+    away: Vec<Away>,
     /// Whether there was a window when all was done last: a key may close one before the rest is.
     had: bool,
 }
@@ -517,6 +560,7 @@ impl App {
             menu: None,
             chooses: None,
             plays: None,
+            away: Vec::new(),
             had: false,
         })
     }
@@ -539,6 +583,9 @@ impl App {
         self.time(Instant::now());
         // Only now: what was read already is drawn instead.
         self.stand();
+        if !self.away.is_empty() {
+            self.hush();
+        }
         let has = self.desk.windows().next().is_some();
         // Also when there was none before: whoever ends this process may have waited for this order.
         if !has && (had || self.orders != before) {
@@ -866,7 +913,10 @@ impl App {
 
     fn event(&mut self, event: Event) {
         match event {
-            Event::Press(id, button) => self.press(id, button),
+            Event::Press(id, button) => {
+                self.away.clear();
+                self.press(id, button);
+            }
             Event::Close(id) => self.close(id),
             Event::Moving(id, moves) => {
                 if let Some(open) = self.open.get(&id).filter(|_| !moves) {
@@ -949,6 +999,14 @@ impl App {
                     }
                 }
                 self.rewrite();
+            }
+            Event::Away(why, is) => {
+                self.away.retain(|other| *other != why);
+                if is {
+                    self.away.push(why);
+                }
+                // Also when it is over: Windows may not have said that it began.
+                self.hush();
             }
         }
     }
@@ -1154,6 +1212,8 @@ impl App {
         if held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN) {
             return false;
         }
+        // Whoever does this is here, whatever Windows said.
+        self.away.clear();
         let again = message.lParam.0 & (1 << 30) != 0;
         if held(VK_CONTROL) {
             if focus != Focus::Field {
@@ -1496,6 +1556,14 @@ impl App {
         }
     }
 
+    /// Nothing plays any more, and does not go on by itself.
+    fn hush(&mut self) {
+        let all: Vec<Id> = self.open.keys().copied().collect();
+        for id in all {
+            self.body(id, |body| body.hush());
+        }
+    }
+
     /// Only one plays at a time: when another one begins the one before pauses, and does not go on by itself.
     fn quiet(&mut self) {
         let plays = |open: &Open| open.pane.with_body(|b| b.plays()).unwrap_or(false);
@@ -1569,6 +1637,28 @@ fn test_windows() -> Windows {
         said: Box::new(|_| {}),
     };
     Windows::new(setup).unwrap().0
+}
+
+#[test]
+fn nobody_is_there_as_long_as_there_is_a_reason() {
+    let windows = test_windows();
+    let away = || APP.with(|a| a.borrow().as_ref().unwrap().away.clone());
+    let says = |message, what: u32| {
+        // SAFETY: to the window of this thread.
+        unsafe { SendMessageW(windows.hub, message, Some(WPARAM(what as usize)), None) };
+        away()
+    };
+    let (session, power) = (WM_WTSSESSION_CHANGE, WM_POWERBROADCAST);
+    assert_eq!(says(session, WTS_SESSION_LOCK), [Away::Locked]);
+    assert_eq!(says(session, WTS_SESSION_LOCK), [Away::Locked]);
+    assert_eq!(says(power, PBT_APMSUSPEND), [Away::Locked, Away::Asleep]);
+    // Awake again, it is still locked.
+    assert_eq!(says(power, PBT_APMRESUMEAUTOMATIC), [Away::Locked]);
+    assert_eq!(says(power, PBT_APMPOWERSTATUSCHANGE), [Away::Locked]);
+    let apart = [Away::Locked, Away::Apart];
+    assert_eq!(says(session, WTS_CONSOLE_DISCONNECT), apart);
+    assert_eq!(says(session, WTS_REMOTE_CONNECT), [Away::Locked]);
+    assert_eq!(says(session, WTS_SESSION_UNLOCK), []);
 }
 
 #[test]
