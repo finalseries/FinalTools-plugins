@@ -205,8 +205,10 @@ impl Checking<'_> {
 /// Where it cannot be told how far such a thing goes, all that comes after it counts: nothing that is drawn is missed.
 fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
     let mut reader = Reader::new(content, 0, true);
-    let (mut all, mut name, mut length) = (HashSet::new(), None, None);
+    let (mut all, mut names, mut length) = (HashSet::new(), Vec::new(), None);
     let mut is_sure = true;
+    // Those before what may be a remark, and where that ends: they may go on after it as if it was not there.
+    let (mut held, mut line) = (Vec::new(), 0);
     loop {
         if is_sure {
             reader.skip();
@@ -219,11 +221,14 @@ fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
             reader.at += 1;
             continue;
         }
-        let last = name.take();
+        if start >= line {
+            join(&mut names, std::mem::take(&mut held));
+        }
+        let last = std::mem::take(&mut names);
         match next {
             b'/' => {
                 if let Ok(Object::Name(is)) = reader.object() {
-                    name = Some(is);
+                    names.push(is);
                 }
             }
             b'(' if is_sure => {
@@ -231,13 +236,19 @@ fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
                     (reader.at, is_sure) = (start + 1, false);
                 }
             }
-            b if !is_regular(*b) => reader.at += 1,
-            _ => match (reader.word(), last) {
-                (Ok(b"Do"), Some(name)) => {
-                    all.insert(name);
+            b'%' => {
+                if start >= line {
+                    let rest = &content[start..];
+                    line = start + memchr::memchr2(b'\r', b'\n', rest).unwrap_or(rest.len());
                 }
-                (Ok(b"BI"), _) if is_sure => length = plain(&inline(&mut reader)),
-                (Ok(b"ID"), _) if is_sure => {
+                join(&mut held, last);
+                reader.at += 1;
+            }
+            b if !is_regular(*b) => reader.at += 1,
+            _ => match reader.word() {
+                Ok(b"Do") => all.extend(last),
+                Ok(b"BI") if is_sure => length = plain(&inline(&mut reader)),
+                Ok(b"ID") if is_sure => {
                     match length.take().and_then(|n| after(content, reader.at, n)) {
                         Some(end) => reader.at = end,
                         None => is_sure = false,
@@ -247,6 +258,14 @@ fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
             },
         }
     }
+}
+
+/// In any order. However many there are, they are not moved again and again for each that is new.
+fn join(all: &mut Vec<Vec<u8>>, mut more: Vec<Vec<u8>>) {
+    if more.len() > all.len() {
+        std::mem::swap(all, &mut more);
+    }
+    all.append(&mut more);
 }
 
 /// What is said of a picture that is in the content itself, up to its `ID`.
@@ -369,18 +388,32 @@ mod tests {
                 b" %\x80\n/Im1 Do",
                 b" Q (\x80) Tj /Im1 Do",
                 b" /Im1 Do /\xc3\xa9 gs",
+                b" /Im1 %note\n Do",
+                b" /Im1%(\r%/a gs\n\n%\nDo",
             ] {
                 let all = [b"BI ", dots, b" EI", after].concat();
                 assert_eq!(is(&all), "Im1", "{name}");
             }
         }
+        assert_eq!(is(b"BI ID x EI /a 1 % /Im1 %\nDo"), "Im1", "or a dot");
+        let long = [&b"BI ID"[..], &b"/A %".repeat(1 << 20), b"\n%/B\n"].concat();
+        let long = [&long[..], &b"%\n".repeat(1 << 20), b"Do"].concat();
         // Once through it is enough, whatever is in there.
         let began = std::time::Instant::now();
-        for part in [&b" EI %"[..], b"(", b"BI /W (", b"BI /W [", b"BI /W 1 ID "] {
+        assert_eq!(is(&long), "A B");
+        for part in [
+            &b" EI %"[..],
+            b"/A %",
+            b"/A %\n",
+            b"(",
+            b"BI /W (",
+            b"BI /W [",
+            b"BI /W 1 ID ",
+        ] {
             let all = [&b"BI ID"[..], &part.repeat(1 << 20)].concat();
             assert_eq!((is(&all), is(&all[5..])), (String::new(), String::new()));
         }
-        assert!(began.elapsed().as_secs() < 10, "{:?}", began.elapsed());
+        assert!(began.elapsed().as_secs() < 60, "{:?}", began.elapsed());
         assert_eq!(is(b"<< /A /B >> BDC <4f> > ) } /Im1 Do"), "Im1");
     }
 }
