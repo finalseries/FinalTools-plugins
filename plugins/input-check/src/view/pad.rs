@@ -56,7 +56,8 @@ fn ink(pad: Option<&Pad>, button: u8) -> Hsla {
 pub fn picture(pad: Option<&Pad>, wide: f32) -> Div {
     let scale = wide / SIZE.0;
     let own = pad.cloned();
-    let picture = drawn(CORNER, SIZE, scale, move |sheet, window, _| {
+    let id = Some("pad-body".into());
+    let picture = drawn(id, CORNER, SIZE, scale, move |sheet, window, _| {
         draw(own.as_ref(), sheet, window);
     });
     let at = |(x, y): (f32, f32)| (x - CORNER.0, y - CORNER.1);
@@ -183,14 +184,16 @@ fn arc(trigger: &Trigger, sheet: &Sheet, window: &mut gpui::Window) {
 }
 
 /// A stick from above: where it is, the circle it should go along and the way it went.
-fn scope(stick: &Stick, scale: f32) -> Div {
+fn scope(side: usize, stick: &Stick, scale: f32) -> Div {
     const FAR: f32 = 54.;
     const MIDDLE: (f32, f32) = (65., 65.);
     let bad = stick.drifts();
     let (x, y) = stick.at;
     let round = stick.round;
     let whole = stick.error().is_some();
-    drawn((0., 0.), (130., 130.), scale, move |sheet, window, _| {
+    let id = Some(("pad-scope", side).into());
+    let size = (130., 130.);
+    drawn(id, (0., 0.), size, scale, move |sheet, window, _| {
         let color = if bad { theme::alert() } else { theme::blue() };
         sheet.disc(MIDDLE, 62., theme::well(), window);
         let faint = theme::dim().opacity(0.5);
@@ -268,7 +271,7 @@ impl View {
                 .flex_col()
                 .items_center()
                 .text_size(s(13.))
-                .child(scope(stick, scale))
+                .child(scope(side, stick, scale))
                 .child(ink(name, theme::ink()).child(["左摇杆", "右摇杆"][side]))
                 .child(ink(says, theme::dim()).child(say::stick(stick)))
                 .when_some(slot.filter(|_| pad.there), |d, slot| {

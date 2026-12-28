@@ -933,11 +933,12 @@ fn drawing(
     scale: f32,
     draw: impl Fn(&Sheet, &mut Window, &mut gpui::App) + 'static,
 ) -> Div {
-    drawn((0., 0.), (w, h), scale, draw)
+    drawn(None, (0., 0.), (w, h), scale, draw)
 }
 
 /// As [`drawing`], of a view box that begins at `corner`.
 fn drawn(
+    device: Option<ElementId>,
     corner: (f32, f32),
     (w, h): (f32, f32),
     scale: f32,
@@ -945,7 +946,13 @@ fn drawn(
 ) -> Div {
     let paint = canvas(
         |_, _, _| (),
-        move |bounds, _, window, cx| draw(&Sheet::new(bounds, corner, scale), window, cx),
+        move |bounds, _, window, cx| {
+            let sheet = Sheet::new(bounds, corner, scale);
+            match device {
+                Some(id) => sheet.with_paths(id, window, |sheet, window| draw(sheet, window, cx)),
+                None => draw(&sheet, window, cx),
+            }
+        },
     );
     div()
         .relative()
