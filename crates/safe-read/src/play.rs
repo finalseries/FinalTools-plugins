@@ -93,6 +93,8 @@ pub struct Now {
     pub unheard: bool,
     /// Where it was told to go last it cannot go, only near it.
     pub near: bool,
+    /// It stopped, and can only begin again: what it was heard on was gone, and it cannot go to where it was.
+    pub lost: bool,
 }
 
 impl Default for Now {
@@ -104,14 +106,15 @@ impl Default for Now {
             short: false,
             unheard: false,
             near: false,
+            lost: false,
         }
     }
 }
 
 impl Now {
     /// What is said of it beside where it is.
-    pub(crate) fn news(&self) -> (Going, bool, bool) {
-        (self.going, self.short, self.unheard)
+    pub(crate) fn news(&self) -> (Going, bool, bool, bool) {
+        (self.going, self.short, self.unheard, self.lost)
     }
 }
 

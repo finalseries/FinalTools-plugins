@@ -72,6 +72,11 @@ impl Decoder for Rigged {
                 Player::start
             },
             is_mute: || is_rigged("mute") || is_mute(),
+            // Once.
+            fails: || {
+                let of = RIGGED.get().map(|folder| folder.join("fail"));
+                of.is_some_and(|file| std::fs::remove_file(file).is_ok())
+            },
             before: || {
                 while is_rigged("stall") {
                     std::thread::sleep(Duration::from_millis(5));
@@ -87,6 +92,8 @@ impl Decoder for Rigged {
 struct With {
     start: fn() -> Option<Player>,
     is_mute: fn() -> bool,
+    /// Whether what it is heard on is to fail now.
+    fails: fn() -> bool,
     /// Done before some of the file is read.
     before: fn(),
 }
@@ -103,6 +110,7 @@ impl Decoder for Films {
         let with = With {
             start: Player::start,
             is_mute,
+            fails: || false,
             before: || {},
         };
         show(input, out, with)
@@ -138,7 +146,14 @@ fn show(input: &mut Input, out: &mut Out, with: With) -> Result<Extent, Problem>
     // Where to go stands at the end of these, and Windows does not say that it cannot do without.
     opened.media.seeks &= !(is_cut && container == Container::Matroska);
     let picture = picture.filter(|_| opened.media.size.is_none());
-    play(opened, container, is_cut, out, picture.unwrap_or_default())
+    play(
+        opened,
+        container,
+        is_cut,
+        with.fails,
+        out,
+        picture.unwrap_or_default(),
+    )
 }
 
 fn container(input: &mut Input) -> Result<Container, Problem> {
@@ -406,6 +421,7 @@ fn play(
     opened: Opened,
     container: Container,
     is_cut: bool,
+    fails: fn() -> bool,
     out: &mut Out,
     with: Vec<u8>,
 ) -> Result<Extent, Problem> {
@@ -449,6 +465,7 @@ fn play(
         short: is_cut,
         near: false,
         unheard: false,
+        lost: false,
         deaf: false,
         doubts: false,
         looked: Instant::now(),
@@ -479,10 +496,14 @@ fn play(
             }
         }
         state.step();
+        if fails() {
+            state.fell(0x8889_0004)?;
+        }
         state.listen()?;
         state.steer();
         let now = state.now();
-        light.keep(state.is_film && now.going == Going::Plays);
+        let is_seen = now.going == Going::Plays && state.trip.is_none();
+        light.keep(state.is_film && is_seen);
         if now != said || state.done > 0 {
             out.now(now, std::mem::take(&mut state.done));
             said = now;
@@ -499,6 +520,7 @@ struct Trip {
     is_again: bool,
     /// It cannot go on from there.
     ends: bool,
+    since: Instant,
 }
 
 struct Playing<'a> {
@@ -542,6 +564,8 @@ struct Playing<'a> {
     short: bool,
     near: bool,
     unheard: bool,
+    /// It stopped as it could not be heard, and cannot go to where it was.
+    lost: bool,
     /// What it was heard on is gone, and Windows plays no more of it.
     deaf: bool,
     /// Nothing was there to be heard on when that was looked for last.
@@ -566,8 +590,10 @@ impl Playing<'_> {
                     None if !has_ended => {}
                     None if self.seeks => self.go(0.0, false),
                     None => {
-                        self.tries = 0;
-                        self.anew(0.0, false)?;
+                        (self.tries, self.lost) = (0, false);
+                        // What it is told meanwhile comes after this.
+                        (self.wants, self.done) = (true, self.done + 1);
+                        return self.anew(0.0, false);
                     }
                 }
                 // Only now: at its end it does not want to any more.
@@ -675,6 +701,7 @@ impl Playing<'_> {
                 is_told,
                 is_again: false,
                 ends: edge.is_some(),
+                since: Instant::now(),
             });
         } else {
             self.done += u32::from(is_told);
@@ -702,8 +729,10 @@ impl Playing<'_> {
         (self.last, self.from) = (at, at);
         self.near |= is_off && trip.is_told;
         self.done += u32::from(trip.is_told);
-        self.stop = trip.ends.then_some(at);
-        self.wants &= !trip.ends;
+        // Not if it goes on to somewhere else at once.
+        let ends = trip.ends && self.waiting.is_none();
+        self.stop = ends.then_some(at);
+        self.wants &= !ends;
         self.trip = None;
         tidy();
         if let Some(to) = self.waiting.take() {
@@ -730,7 +759,9 @@ impl Playing<'_> {
         if self.origin.file.fault().is_some() {
             return Err(self.end());
         }
-        if self.is_heard && (self.unheard || is_of_ears(code) || (self.origin.is_mute)()) {
+        // A film that is only seen by now fails for another reason.
+        let may_be = !self.is_film || !self.unheard;
+        if self.is_heard && (is_of_ears(code) || may_be && (self.origin.is_mute)()) {
             // What it is to be heard on now is seen in a moment.
             self.deaf = true;
             return Ok(());
@@ -758,22 +789,28 @@ impl Playing<'_> {
         let is_sure = std::mem::replace(&mut self.doubts, is_mute && !self.unheard);
         let to = self.trip.as_ref().map_or(self.last, |trip| trip.to);
         let to = self.waiting.unwrap_or(to);
-        // Otherwise that would be to begin with it again.
-        let can = self.seeks || self.deaf;
-        let ends = self.trip.is_none() && self.has_ended();
-        if is_mute && is_sure && !self.unheard {
+        let is_new = is_mute && is_sure && !self.unheard;
+        if is_new {
             (self.unheard, self.doubts) = (true, false);
-            if self.is_film && can {
-                return self.anew(to, ends);
-            }
             self.wants &= self.is_film;
-        } else if !is_mute && (self.unheard || self.deaf) {
-            self.unheard = false;
-            if can {
-                return self.anew(to, ends);
-            }
         }
-        Ok(())
+        let is_back = !is_mute && (self.unheard || self.deaf);
+        self.unheard &= is_mute;
+        // A film is seen all the same, also if Windows gave it up once more.
+        let is_only_seen = self.is_film && self.unheard && (is_new || self.deaf);
+        if !is_back && !is_only_seen {
+            return Ok(());
+        }
+        let ends = self.trip.is_none() && self.has_ended();
+        if self.seeks {
+            self.anew(to, ends)
+        } else if self.deaf {
+            // It would begin again by itself.
+            (self.wants, self.lost) = (false, !ends);
+            self.anew(to, true)
+        } else {
+            Ok(())
+        }
     }
 
     /// Begins with the file again, and goes there. With `ends` it cannot go on from there.
@@ -812,6 +849,7 @@ impl Playing<'_> {
                 is_told: false,
                 is_again: true,
                 ends,
+                since: Instant::now(),
             });
         } else {
             self.stop = ends.then_some(to);
@@ -831,11 +869,12 @@ impl Playing<'_> {
 
     fn how(&self) -> Going {
         let is_there = self.trip.is_none();
+        let is_late = matches!(&self.trip, Some(trip) if trip.since.elapsed() > LATE);
         if self.trip.as_ref().is_some_and(|trip| trip.ends) || is_there && self.has_ended() {
             Going::Ended
         } else if !self.wants {
             Going::Paused
-        } else if self.loads || self.deaf || is_there && !self.engine.is_ready() {
+        } else if self.loads || self.deaf || is_late || is_there && !self.engine.is_ready() {
             Going::Loads
         } else {
             Going::Plays
@@ -858,6 +897,7 @@ impl Playing<'_> {
             short: self.short,
             unheard: self.unheard,
             near: self.near,
+            lost: self.lost,
         }
     }
 

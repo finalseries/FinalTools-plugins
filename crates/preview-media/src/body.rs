@@ -45,6 +45,7 @@ const COVERS: (f32, f32) = (96.0, 360.0);
 const STOPPED: &str = "已经停下，重新加载后才能继续播放（F5）";
 const SHORT: &str = "这个文件不完整，缺少后面的内容，只能播放到断开的地方";
 const SILENT_FILM: &str = "没有可用的声音输出设备，只播放画面；接上后会恢复声音";
+const LOST: &str = "声音输出设备中断过，这个文件无法跳转，按播放会从头开始";
 const SILENT_SONG: &str = "没有可用的声音输出设备，已暂停；接上后可以继续播放";
 
 pub fn is_media(content: &Content) -> bool {
@@ -207,7 +208,7 @@ impl Body {
             Some(_) => SILENT_FILM,
             None => SILENT_SONG,
         };
-        let all = [(now.short, SHORT), (now.unheard, silent)];
+        let all = [(now.short, SHORT), (now.unheard, silent), (now.lost, LOST)];
         let all = all.into_iter().filter(|(is, _)| *is);
         all.map(|(_, says)| says).collect()
     }

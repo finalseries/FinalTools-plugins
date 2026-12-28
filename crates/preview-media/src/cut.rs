@@ -121,7 +121,7 @@ fn riff(file: &mut dyn Bytes) -> Result<bool, Fault> {
         if matches!(length, 0 | 0xFFFF_FFFF) {
             return Ok(false);
         }
-        at = at.saturating_add(8 + length + length % 2);
+        at = at.saturating_add(8 + length % 2).saturating_add(length);
         // Some count their first eight bytes as well, and some leave out the last one.
         if at > size + 9 {
             return Ok(true);
@@ -250,6 +250,7 @@ mod tests {
             [&head.concat()[..], &[0; 100]].concat()
         };
         check(&long(120), Container::Wave, &[60]);
+        assert!(is_cut(&mut &long(u64::MAX)[..], Container::Wave).unwrap());
         // An AVI goes on in another one.
         let two = [riff(b"RIFF", 104, 100), riff(b"RIFF", 204, 200)].concat();
         check(&two, Container::Avi, &[100, 200, 300]);
