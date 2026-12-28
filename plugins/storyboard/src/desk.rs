@@ -17,6 +17,7 @@ use crate::board::{
 };
 use crate::export::{self, Made, Show};
 use crate::file::{self, Seen};
+use crate::hand::Hand;
 use crate::marks;
 use crate::pdf;
 use crate::pen::{self, Pen};
@@ -27,6 +28,7 @@ use bars::Menu;
 use canvas::{Cell, Growth};
 use play::Player;
 use shots::{Carried, Held};
+use tip::{ERASERS, LETTERS, PENS, USUAL};
 use words::{Fields, Writing};
 
 mod bars;
@@ -35,6 +37,7 @@ mod play;
 mod shots;
 #[cfg(test)]
 mod tests;
+mod tip;
 mod words;
 
 /// How long after a change the board is saved. While somebody draws on, it is again and again.
@@ -44,9 +47,6 @@ const AGAIN: Duration = Duration::from_secs(15);
 
 const DRAFTS: [u32; 5] = [0x8db9ec, 0xf0a39b, 0x9ccc9c, 0xc9b3e6, 0xc4c4ca];
 const INKS: [u32; 5] = [0x1c1c1e, 0xd9372c, 0x1f6fd6, 0x2e7d4f, 0x8a8a90];
-const PENS: [f32; 3] = [3., 6., 14.];
-const ERASERS: [f32; 3] = [16., 40., 100.];
-const LETTERS: [f32; 3] = [28., 42., 64.];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
@@ -73,6 +73,7 @@ struct Live {
     slot: Slot,
     area: Area,
     mark: Mark,
+    hand: Hand,
     /// How it is on the layer so far. Marks that are no strokes are not on one.
     growth: Option<Growth>,
 }
@@ -111,7 +112,7 @@ pub struct Desk {
 
     tool: Tool,
     layer: Layer,
-    /// Which of the widths a pen and an eraser have and of the sizes letters have, and of the colours each layer.
+    /// Which of [`PENS`], [`ERASERS`] and [`LETTERS`], and which of the colours each layer has.
     widths: [usize; 3],
     colors: [usize; 2],
     show: Show,
@@ -143,6 +144,8 @@ pub struct Desk {
     /// What is typed now, and in the shot of which number. All of it is one step.
     typing: Option<(usize, What)>,
     note: Option<Writing>,
+    /// Where the mouse or the pen is, if it is in the drawing.
+    over: Option<Point<Pixels>>,
     /// Where the hand holds the page.
     pan: Option<Point<Pixels>>,
     space: bool,
@@ -209,7 +212,7 @@ impl Desk {
             warned: false,
             tool: Tool::Pen,
             layer: Layer::Ink,
-            widths: [1, 1, 1],
+            widths: [USUAL[1]; 3],
             colors: [0, 0],
             show: Show::default(),
             plain: false,
@@ -233,6 +236,7 @@ impl Desk {
             fields: Fields::new(window, cx),
             typing: None,
             note: None,
+            over: None,
             pan: None,
             space: false,
             menu: None,
@@ -495,14 +499,20 @@ impl Desk {
         }
     }
 
-    fn ask_save_picture(&mut self, cx: &mut Context<Self>) {
+    /// The page, or `one` picture of it.
+    fn ask_save_picture(&mut self, one: bool, cx: &mut Context<Self>) {
         self.settle(cx);
         let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
         let plain = if self.plain { " 线稿" } else { "" };
-        let name_ = format!("{stem} 第 {} 页{plain}.png", self.page + 1);
+        let which = if one {
+            self.title()
+        } else {
+            format!("第 {} 页", self.page + 1).into()
+        };
+        let name_ = format!("{stem} {which}{plain}.png");
         let folder = self.path.parent().unwrap_or(&self.store.folder);
         let asked = cx.prompt_for_new_path(&existing(folder), Some(&name_));
-        let (board, page, show) = (self.board.clone(), self.page, self.shows());
+        let (board, slot, page, show) = (self.board.clone(), self.slot, self.page, self.shows());
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(mut path))) = asked.await else {
                 return;
@@ -513,7 +523,12 @@ impl Desk {
             }
             let to = path.clone();
             let done = cx.background_spawn(async move {
-                let png = export::page(&board, page, show).png()?;
+                let made = if one {
+                    export::cell(&board, slot, show)
+                } else {
+                    export::page(&board, page, show)
+                };
+                let png = made.png()?;
                 file::write(&to, &png).map_err(|e| format!("图片没有存下来：{e}"))
             });
             let done = done.await;
@@ -556,6 +571,49 @@ impl Desk {
             let done = done.await;
             let _ = this.update(cx, |desk, cx| match done {
                 Ok(n) => desk.say(format!("已存成「{}」，共 {n} 页", name(&path)), cx),
+                Err(e) => desk.say(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// Every picture for a program, one file each, and what is said about them.
+    fn ask_files(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
+        if prompt::files(&self.board).0.is_empty() {
+            return self.say("线稿层还没有画，没有图可以给 AI", cx);
+        }
+        let asked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("存到这里".into()),
+        });
+        let name_ = format!("{} 给 AI", name(&self.path));
+        let board = self.board.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = asked.await else {
+                return;
+            };
+            let Some(folder) = paths.first() else {
+                return;
+            };
+            // Another time it is another folder, so nothing in one is lost.
+            let to = file::free(&folder.join(name_));
+            let _ = this.update(cx, |desk, cx| desk.say("正在导出…", cx));
+            let done = cx.background_spawn({
+                let to = to.clone();
+                async move { export::files(&board, &to) }
+            });
+            let done = done.await;
+            let _ = this.update(cx, |desk, cx| match done {
+                Ok(n) => {
+                    let folder = to.file_name().unwrap_or_default().to_string_lossy();
+                    desk.say(
+                        format!("已导出 {n} 张图和提示词，在「{folder}」文件夹里"),
+                        cx,
+                    );
+                }
                 Err(e) => desk.say(e, cx),
             });
         })
@@ -801,13 +859,21 @@ impl Desk {
         let straight = window.modifiers().alt;
         for what in what {
             match what {
-                Pen::Down(touch) => {
-                    draws = self.press(at(touch), touch.p, touch.eraser, window, cx);
+                Pen::Down(touch) | Pen::Grab(touch) => {
+                    self.hover(at(touch), cx);
+                    draws = if matches!(what, Pen::Grab(_)) {
+                        self.grab(at(touch), cx)
+                    } else {
+                        self.press(at(touch), touch.p, touch.eraser, window, cx)
+                    };
                     if draws {
                         (self.touched, self.heard, self.warns) = (true, true, false);
                     }
                 }
-                Pen::Move(touch) => self.drag(at(touch), touch.p, straight),
+                Pen::Move(touch) => {
+                    self.hover(at(touch), cx);
+                    self.drag(at(touch), touch.p, straight);
+                }
                 Pen::Up => {
                     self.touched = false;
                     self.let_go(window, cx);
@@ -850,6 +916,24 @@ impl Desk {
         }
     }
 
+    /// Whether something can be pressed there that is no button.
+    fn free(&self, at: Point<Pixels>) -> bool {
+        // A note has a box of its own.
+        let note = self.note_place().is_some_and(|b| b.contains(&at));
+        self.menu.is_none() && self.bounds.contains(&at) && !note
+    }
+
+    /// The hand takes the page. False when it is not there.
+    fn grab(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        let free = self.free(at);
+        if free {
+            self.lift(cx);
+            self.pan = Some(at);
+            cx.notify();
+        }
+        free
+    }
+
     /// The pen or the mouse goes down. False when there is nothing to draw on.
     fn press(
         &mut self,
@@ -859,11 +943,7 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.menu.is_some() || !self.bounds.contains(&at) {
-            return false;
-        }
-        // That is for the box of the note.
-        if self.note_place().is_some_and(|b| b.contains(&at)) {
+        if !self.free(at) {
             return false;
         }
         let wrote = self.note.is_some();
@@ -930,6 +1010,7 @@ impl Desk {
             slot,
             area,
             mark,
+            hand: Hand::new(dot),
             growth,
         });
         self.grow(cx);
@@ -954,22 +1035,28 @@ impl Desk {
         let dot = self.dot(at, area, p);
         // Half a pixel, in units.
         let near = 0.5 / self.view.k * WIDE / area.w;
+        let reach = self.reach(area);
         let Some(live) = &mut self.live else {
             return;
         };
+        let erases = matches!(&live.mark, Mark::Stroke(s) if s.erase);
         match &mut live.mark {
             Mark::Camera(_, to) | Mark::Frame(_, to) => *to = dot,
             Mark::Stroke(Stroke { dots, .. }) | Mark::Subject(dots) => {
-                let first = dots[0];
                 if straight {
+                    live.hand.jump(dot);
+                    let first = dots[0];
                     // As wide as the hardest press, for a pen is lifted softly.
                     let p = dots.iter().fold(p, |p, d| p.max(d.p));
                     *dots = vec![Dot { p, ..first }, Dot { p, ..dot }];
                     if let Some(growth) = &mut live.growth {
                         growth.anew = true;
                     }
-                } else if dots.last().is_none_or(|d| d.far(dot) >= near) {
-                    dots.push(dot);
+                } else {
+                    let dot = live.hand.go(dot, if erases { 0. } else { reach });
+                    if dots.last().is_none_or(|d| d.far(dot) >= near) {
+                        dots.push(dot);
+                    }
                 }
             }
             // It is written, not drawn.
@@ -1000,18 +1087,35 @@ impl Desk {
     }
 
     fn drop_live(&mut self, cx: &mut Context<Self>) {
-        let Some(live) = self.live.take() else {
+        let Some(mut live) = self.live.take() else {
             return;
         };
-        if !marks::stays(&live.mark) {
+        // The line ends where the hand has.
+        if let Mark::Stroke(Stroke { dots, .. }) | Mark::Subject(dots) = &mut live.mark {
+            if dots.last().is_some_and(|d| d.far(live.hand.at) > 0.5) {
+                dots.push(live.hand.at);
+            }
+        }
+        let slot = live.slot;
+        let erased = match &live.mark {
+            Mark::Stroke(stroke) if stroke.erase => Some(stroke.layer),
+            _ => None,
+        };
+        // Where nothing is, nothing is erased.
+        let nothing = erased.is_some_and(|layer| !self.board.picture(slot).drawn(layer));
+        if nothing || !marks::stays(&live.mark) {
             cx.notify();
             return;
         }
         self.keep(cx);
-        let slot = live.slot;
         self.board.picture_mut(slot).marks.push(Arc::new(live.mark));
         if let Some(growth) = live.growth {
             self.grown(slot, growth);
+        }
+        // With nothing left of it a layer is as it was before anybody drew.
+        if let Some(layer) = erased.filter(|layer| self.cleared(slot, *layer)) {
+            self.board.picture_mut(slot).clear(layer);
+            self.picked = None;
         }
         self.changed(cx);
     }
@@ -1102,7 +1206,8 @@ impl Desk {
             (true, "c") if !held => self.copy(shift, window, cx),
             (true, "v") if !held => self.paste(cx),
             (true, "s") if !held && shift => self.ask_save_as(cx),
-            (true, "s") if !held => self.ask_save_picture(cx),
+            (true, "s") if !held => self.ask_save_picture(false, cx),
+            (true, "e") if !held && shift => self.ask_files(cx),
             (true, "e") if !held => self.ask_save_pdf(cx),
             (true, "o") if !held => self.ask_open(cx),
             (true, "n") if !held => self.begin_new(cx),
@@ -1119,7 +1224,11 @@ impl Desk {
             (false, "1") => self.draw_on(Layer::Draft, cx),
             (false, "2") => self.draw_on(Layer::Ink, cx),
             (false, "f") if !held => self.look(!self.alone, cx),
-            (false, "0") => self.look(false, cx),
+            (_, "0") => self.look(false, cx),
+            (true, "=" | "+") => self.zoom_by_key(true, cx),
+            (true, "-" | "_") => self.zoom_by_key(false, cx),
+            (false, "[") => self.widen(false, cx),
+            (false, "]") => self.widen(true, cx),
             (false, "tab") => self.go_by(if shift { -1 } else { 1 }, cx),
             (false, "pageup") => self.go_page(self.page.saturating_sub(1), cx),
             (false, "pagedown") => self.go_page(self.page + 1, cx),

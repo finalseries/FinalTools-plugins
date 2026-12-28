@@ -139,8 +139,28 @@ impl Picture {
 
     /// Whether something is drawn in it that is no draft.
     pub fn inked(&self) -> bool {
-        let ink = |m: &Mark| matches!(m, Mark::Stroke(s) if s.layer == Layer::Ink && !s.erase);
-        self.marks.iter().any(|m| ink(m))
+        self.drawn(Layer::Ink)
+    }
+
+    pub fn drawn(&self, on: Layer) -> bool {
+        let drawn = |m: &Mark| matches!(m, Mark::Stroke(s) if s.layer == on && !s.erase);
+        self.marks.iter().any(|m| drawn(m))
+    }
+
+    /// Takes away all strokes of a layer.
+    pub fn clear(&mut self, layer: Layer) {
+        self.marks
+            .retain(|m| !matches!(&**m, Mark::Stroke(s) if s.layer == layer));
+    }
+
+    /// What is drawn in it and lies under it, without what is said about it: arrows, frames and words.
+    pub fn bare(&self) -> Picture {
+        let strokes = self.marks.iter();
+        let strokes = strokes.filter(|m| matches!(&***m, Mark::Stroke(_)));
+        Picture {
+            marks: strokes.cloned().collect(),
+            ..self.clone()
+        }
     }
 }
 

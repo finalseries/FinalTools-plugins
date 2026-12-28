@@ -34,9 +34,9 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_ERASER,
-    PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE, SWP_NOSIZE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_BARREL,
+    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE,
+    SWP_NOSIZE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 /// One window at a time, for the pen goes to the one in front.
@@ -231,8 +231,8 @@ fn what_is_drawn_outlives_the_end() {
     });
 }
 
-/// A pen made by Windows draws, with its pressure, and erases with its other end. It is as if somebody held one to the
-/// screen, so it runs where nobody sits: in CI, or with `FT_PEN=1`.
+/// A pen made by Windows draws, with its pressure, erases with its other end, and holds the page with its button. It is
+/// as if somebody held one to the screen, so it runs where nobody sits: in CI, or with `FT_PEN=1`.
 #[test]
 fn a_pen_draws_with_its_pressure() {
     if std::env::var_os("CI").is_none() && std::env::var_os("FT_PEN").is_none() {
@@ -283,7 +283,12 @@ fn a_pen_draws_with_its_pressure() {
         unsafe { InjectSyntheticPointerInput(pen, &[info]).unwrap() };
         std::thread::sleep(Duration::from_millis(8));
     };
-    for end in [PEN_FLAG_NONE, PEN_FLAG_INVERTED | PEN_FLAG_ERASER] {
+    // Not all of the line is erased, for then there would be nothing in the file.
+    for (end, steps) in [
+        (PEN_FLAG_NONE, 20),
+        (PEN_FLAG_INVERTED | PEN_FLAG_ERASER, 6),
+        (PEN_FLAG_BARREL, 20),
+    ] {
         let on = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
         // It comes near, as a real one does, and goes away again: a pen is turned around in the air.
         touch(
@@ -293,16 +298,16 @@ fn a_pen_draws_with_its_pressure() {
             end & PEN_FLAG_INVERTED,
         );
         touch(on | POINTER_FLAG_DOWN, 0, 100, end);
-        for step in 1..=20 {
+        for step in 1..=steps {
             touch(on | POINTER_FLAG_UPDATE, step, 100 + step as u32 * 40, end);
         }
         touch(
             POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-            20,
+            steps,
             0,
             end & PEN_FLAG_INVERTED,
         );
-        touch(POINTER_FLAG_UPDATE, 20, 0, PEN_FLAG_NONE);
+        touch(POINTER_FLAG_UPDATE, steps, 0, PEN_FLAG_NONE);
         std::thread::sleep(Duration::from_millis(100));
     }
     // SAFETY: nobody uses it any more.

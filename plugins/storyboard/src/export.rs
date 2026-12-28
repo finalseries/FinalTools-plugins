@@ -125,32 +125,54 @@ pub fn still(picture: &Picture, width: u32, ratio: f32, show: Show) -> Arc<gpui:
     ink::picture(size.0, size.1, pixels.collect())
 }
 
-/// All pages with something on them, as PNGs. Several are made at a time.
-pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
-    let pages = (board.layout.cell(Slot {
-        shot: board.used().saturating_sub(1),
-        last: false,
-    })) / per(board.layout)
-        + 1;
+/// Does something for each number below `count`, several at a time.
+fn many<T: Send>(
+    count: usize,
+    each: impl Fn(usize) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
     let next = AtomicUsize::new(0);
     let some = || {
         let numbers = std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)));
-        let numbers = numbers.take_while(|n| *n < pages);
-        let made = numbers.map(|n| Ok((n, page(board, n, show).png()?)));
+        let numbers = numbers.take_while(|n| *n < count);
+        let made = numbers.map(|n| Ok((n, each(n)?)));
         made.collect::<Result<Vec<_>, String>>()
     };
     // The rest of the computer wants to do something, too.
     let hands = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
     let mut all = Vec::new();
     std::thread::scope(|scope| {
-        let hands: Vec<_> = (0..hands.min(pages)).map(|_| scope.spawn(some)).collect();
+        let hands: Vec<_> = (0..hands.min(count)).map(|_| scope.spawn(some)).collect();
         for hand in hands {
-            all.extend(hand.join().map_err(|_| "有一页没有画出来")??);
+            all.extend(hand.join().map_err(|_| "有一张没有画出来")??);
         }
         Ok::<_, String>(())
     })?;
     all.sort_by_key(|(n, _)| *n);
-    Ok(all.into_iter().map(|(_, png)| png).collect())
+    Ok(all.into_iter().map(|(_, made)| made).collect())
+}
+
+/// The pictures of a board for a program, and what is said about them, as files in a new folder. Says how many pictures.
+pub fn files(board: &Board, folder: &Path) -> Result<usize, String> {
+    let (pictures, words) = crate::prompt::files(board);
+    let failed = |e: std::io::Error| format!("没有全部存下来：{e}");
+    std::fs::create_dir_all(folder).map_err(failed)?;
+    crate::file::write(&folder.join("提示词.txt"), words.as_bytes()).map_err(failed)?;
+    many(pictures.len(), |n| {
+        let (slot, name) = &pictures[n];
+        let png = cell(board, *slot, Show::PLAIN).png()?;
+        crate::file::write(&folder.join(name), &png).map_err(failed)
+    })?;
+    Ok(pictures.len())
+}
+
+/// All pages with something on them, as PNGs.
+pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
+    let pages = (board.layout.cell(Slot {
+        shot: board.used().saturating_sub(1),
+        last: false,
+    })) / per(board.layout)
+        + 1;
+    many(pages, |n| page(board, n, show).png())
 }
 
 /// A page, counted from 0.

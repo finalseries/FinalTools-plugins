@@ -93,12 +93,15 @@ impl Desk {
         film::takes(&self.board, held)
     }
 
-    /// The board is seen as a film, from its beginning.
+    /// The board is seen as a film, from the shot that is worked on.
     pub(super) fn play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settle(cx);
         self.end_typing(cx);
         self.picked = None;
-        let whole = film::whole(&self.takes());
+        let takes = self.takes();
+        let whole = film::whole(&takes);
+        // Those without anything in them are not in it.
+        let from = takes.iter().find(|t| t.shot >= self.slot.shot);
         if whole == 0. {
             return self.say("还没有画东西，先画一格再播放", cx);
         }
@@ -106,7 +109,7 @@ impl Desk {
         // All of it is seen at once if that is not too small to work with.
         let wide = f32::from(window.viewport_size().width);
         self.player = Some(Player {
-            at: 0.,
+            at: from.map_or(0., |t| t.from as f32 / 10.),
             runs: Some(Instant::now()),
             k: ((wide - ROOM * 2.) / whole).clamp(40., USUAL),
             scroll: 0.,
@@ -114,6 +117,7 @@ impl Desk {
             grab: None,
             prints: HashMap::new(),
         });
+        self.follow(cx);
         cx.notify();
     }
 
@@ -269,6 +273,7 @@ impl Desk {
             }
             (true, "z") => self.play_step(!key.modifiers.shift, cx),
             (true, "y") => self.play_step(false, cx),
+            (true, "e") if !held && key.modifiers.shift => self.ask_files(cx),
             (true, "e") if !held => self.ask_save_pdf(cx),
             _ => return,
         }

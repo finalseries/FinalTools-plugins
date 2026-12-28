@@ -207,6 +207,12 @@ impl Desk {
         baked.picture = picture;
     }
 
+    /// Whether nothing is seen of a layer of a picture as it is on the screen.
+    pub(super) fn cleared(&self, slot: Slot, layer: Layer) -> bool {
+        let made = self.cells.get(&slot).and_then(|c| c.made.as_ref());
+        made.is_some_and(|b| b.layers.empty(layer))
+    }
+
     pub(super) fn ungrown(&mut self, slot: Slot, layer: Layer, mut growth: Growth) {
         if let Some(baked) = self.cells.get_mut(&slot).and_then(|c| c.made.as_mut()) {
             if let Some(part) = growth.growing.back(&mut baked.layers, layer) {
@@ -391,6 +397,7 @@ impl Desk {
             window.paint_quad(line);
         }
         self.paint_carried(sheet, window, cx);
+        self.paint_tip(sheet, window);
     }
 
     /// The shot that is held, and where it would go.
@@ -513,8 +520,13 @@ impl Desk {
                 });
                 let desk = me.clone();
                 window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                    if phase.bubble() && event.button != MouseButton::Right {
-                        desk.update(cx, |desk, cx| desk.mouse_lifted(window, cx));
+                    if phase.bubble() {
+                        desk.update(cx, |desk, cx| {
+                            // The other button holds the page only.
+                            if event.button != MouseButton::Right || desk.pan.is_some() {
+                                desk.mouse_lifted(window, cx);
+                            }
+                        });
                     }
                 });
             },
@@ -558,6 +570,7 @@ impl Desk {
             .cursor(look)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::mouse_down))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::mouse_down))
             .on_scroll(cx.listener(|desk, event: &ScrollEvent, _, cx| {
                 let far = f32::from(event.delta.pixel_delta(px(40.)).y);
                 desk.zoom(event.position, (far * 0.0025).exp(), cx);
@@ -586,19 +599,23 @@ impl Desk {
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // What is pressed says who has the keyboard, and not the window around it.
         window.prevent_default();
+        // Pressed by accident while the other one draws.
+        if event.button == MouseButton::Right && self.live.is_some() {
+            return;
+        }
         window.focus(&self.focus, cx);
         // Whatever a pen did, it is not told of its end any more.
         self.touched = false;
-        if event.button == MouseButton::Middle {
-            self.lift(cx);
-            self.pan = Some(event.position);
-        } else {
+        if event.button == MouseButton::Left {
             self.press(event.position, 0.5, false, window, cx);
+        } else {
+            self.grab(event.position, cx);
         }
         cx.notify();
     }
 
     fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &Window, cx: &mut Context<Self>) {
+        self.hover(event.position, cx);
         let holds = self.held.is_some() || self.carried.is_some();
         if self.touched || self.live.is_none() && self.pan.is_none() && !holds {
             return;
