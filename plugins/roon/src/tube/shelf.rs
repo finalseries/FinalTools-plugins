@@ -198,6 +198,7 @@ impl Shelf {
                 Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
                 Node::List(list) => self.list(&list),
                 Node::Track(track) => {
+                    let _ = self.back.send(Input::Tube(Heard::Soon(track.clone())));
                     let mut acts = acts(Arc::new(vec![track]));
                     acts.retain(|a| !matches!(a, Node::Does(_, Act::Shuffle, _)));
                     Ok(acts)
@@ -406,6 +407,40 @@ mod tests {
             shelf.answer("load", &load, &|| true).unwrap()["items"][0]["title"],
             "Tracks"
         );
+    }
+
+    #[test]
+    fn a_song_that_is_looked_at_is_told_and_nothing_is_done_with_it() {
+        let (orders, inputs) = channel();
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders.clone());
+        let (say, told) = channel();
+        std::thread::spawn(move || {
+            for input in inputs {
+                match input {
+                    Input::Call {
+                        method,
+                        body,
+                        answer,
+                        opening,
+                    } => shelf.call(method, body, answer, opening),
+                    Input::Tube(heard) => drop(say.send(heard)),
+                    _ => {}
+                }
+            }
+        });
+        let finder = Finder::new(orders, Arc::new(|| ()));
+        finder.search("月光", super::super::OUTPUT);
+        let sections = found(&finder);
+        let all = || sections.iter().flat_map(|s| &s.entries);
+        // A list is not played before it was opened, and a server needs no telling.
+        let list = all().find(|e| e.opens).unwrap();
+        let song = all().find(|e| !e.opens).unwrap();
+        finder.look_at(list, super::super::OUTPUT);
+        finder.look_at(song, "a server's");
+        finder.look_at(song, super::super::OUTPUT);
+        let soon = told.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(soon, Heard::Soon(track) if track.title == "月光"));
+        assert!(told.recv_timeout(Duration::from_millis(50)).is_err());
     }
 
     #[test]

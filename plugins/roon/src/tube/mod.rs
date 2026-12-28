@@ -1,7 +1,7 @@
 //! YouTube as a source. It is spoken with as with a Roon Server: the same orders come in, and the same news of one zone, its
 //! queue and its covers go out, so that the window, the strip and the hotkeys need not know the difference. What is played
-//! is kept here ([`deck`]), found on the site ([`api`], [`shelf`]), and heard through one of two voices: yt-dlp and Windows'
-//! own player ([`native`]), or the site's own page in a browser that is not seen ([`web`]). A third one is a TV that the person
+//! is kept here ([`deck`]), found on the site ([`api`], [`shelf`]), and heard through one of two voices: Windows' own player
+//! ([`native`]), or the site's own page in a browser that is not seen ([`web`]). A third one is a TV that the person
 //! linked ([`tv`]). What has a film shows it in the place of the cover ([`crate::stage`]), and where the person wants to see
 //! one, a song is played as in its film.
 
@@ -12,7 +12,9 @@ mod kit;
 mod media;
 #[allow(unsafe_code)]
 mod native;
+mod quick;
 pub mod shelf;
+mod tape;
 pub mod tv;
 #[allow(unsafe_code)]
 mod web;
@@ -162,6 +164,8 @@ pub trait Voice: Send {
     fn start(&mut self, run: u64, track: &Track, from: f64);
     /// The song that comes after it, as far as that is known.
     fn ahead(&mut self, track: Option<&Track>);
+    /// The person may want to hear this one at any moment. It is only made ready.
+    fn soon(&mut self, _: &Track) {}
     fn pause(&mut self, on: bool);
     fn seek(&mut self, to: f64);
     /// A part of all there is.
@@ -176,6 +180,8 @@ pub trait Voice: Send {
 pub enum Heard {
     Sound(u64, Sound),
     Do(Act, Arc<Vec<Track>>),
+    /// The person looks at this song, or is about to do something with it.
+    Soon(Track),
     /// More songs, for the request with this number.
     More(u64, Vec<Track>),
     Picture {
@@ -279,12 +285,22 @@ impl Tools {
         let web = folder.join("web");
         let (own, signs, renews) = (web.clone(), web.clone(), web.clone());
         let kit = Arc::new(kit::Kit::new(folder.join("tools")));
-        let fetch: Fetch = Arc::new(|a| net::ask(&a.url, &a.headers, a.body.as_deref()));
-        let site = Site::new(fetch.clone());
+        let line = Arc::new(net::Line::default());
+        let quick = Arc::new(quick::Quick::new(
+            line.clone(),
+            Some(folder.join("visitor.txt")),
+        ));
+        let fetch: Fetch = Arc::new(move |a| line.ask(&a.url, &a.headers, a.body.as_deref()));
+        // What a TV is told is to be done once.
+        let site = Site::new(Arc::new(|a| {
+            net::ask(&a.url, &a.headers, a.body.as_deref())
+        }));
         let links = site.clone();
         Tools {
             fetch,
-            native: Box::new(move |back| Box::new(native::Native::new(kit.clone(), back))),
+            native: Box::new(move |back| {
+                Box::new(native::Native::new(kit.clone(), quick.clone(), back))
+            }),
             web: Box::new(move |back| Box::new(web::Web::new(own.clone(), back))),
             tv: Box::new(move |screen, back| Box::new(tv::Tv::new(site.clone(), screen, back))),
             link: Arc::new(move |code| tv::link(&links, code)),
@@ -403,6 +419,8 @@ pub struct Tube<W> {
     watched: bool,
     /// Songs in a row that could not be played.
     passed: usize,
+    /// The song that the person looks at.
+    soon: Option<Track>,
     /// More songs are on their way: the number of the request, and the song they are to be like.
     more: Option<(u64, String)>,
     /// All was played, and it goes on once there are more.
@@ -505,6 +523,7 @@ impl<W: Way> Tube<W> {
             as_film: false,
             watched: false,
             passed: 0,
+            soon: None,
             more: None,
             dry: false,
             queue: None,
@@ -879,11 +898,29 @@ impl<W: Way> Tube<W> {
             if let Some(voice) = &mut self.voice {
                 voice.pause(true);
             }
+            if self.makes_ready() {
+                // Many have no film, and are heard by themselves.
+                self.voice().soon(&track);
+            }
             self.stand();
             return self.changed();
         };
         self.as_film = own.film && !track.film;
         self.of = own.length.or(track.length);
+        let (loud, here) = (self.desk.kept.tube, self.standing.tv.is_none());
+        let (run, watched) = (self.runs, self.watched);
+        let voice = self.voice();
+        if here {
+            voice.volume(loud.volume / 100.0, loud.muted);
+        }
+        voice.watch(watched);
+        voice.start(run, &own, from);
+        self.stand();
+        self.changed();
+    }
+
+    /// What makes it heard, which is made when there is none.
+    fn voice(&mut self) -> &mut dyn Voice {
         let tv = self.tvs.iter().find(|s| Some(s.id) == self.standing.tv);
         let voice = self.voice.get_or_insert_with(|| {
             let make = match (tv, self.standing.compat) {
@@ -893,14 +930,23 @@ impl<W: Way> Tube<W> {
             };
             make(self.back.clone())
         });
-        if tv.is_none() {
-            let loud = self.desk.kept.tube;
-            voice.volume(loud.volume / 100.0, loud.muted);
+        voice.as_mut()
+    }
+
+    /// A browser and a TV fetch what they play by themselves.
+    fn makes_ready(&self) -> bool {
+        !self.standing.compat && self.standing.tv.is_none()
+    }
+
+    /// The song that the person looks at begins at once when it is played.
+    fn make_ready(&mut self) {
+        let Some(track) = self.soon.clone().filter(|_| self.makes_ready()) else {
+            return;
+        };
+        if let Some(own) = self.as_heard(&track) {
+            self.soon = None;
+            self.voice().soon(&own);
         }
-        voice.watch(self.watched);
-        voice.start(self.runs, &own, from);
-        self.stand();
-        self.changed();
     }
 
     /// The song as it is to be heard: by itself, or as in its film. None while that is looked for.
@@ -1084,6 +1130,10 @@ impl<W: Way> Tube<W> {
             Heard::Sound(run, sound) if self.run == Some(run) => self.sound(sound),
             Heard::Sound(..) => {}
             Heard::Do(act, tracks) => self.act(act, &tracks),
+            Heard::Soon(track) => {
+                self.soon = Some(track);
+                self.make_ready();
+            }
             Heard::More(ask, tracks) => {
                 if self.more.as_ref().is_none_or(|m| m.0 != ask) {
                     return;
@@ -1127,6 +1177,7 @@ impl<W: Way> Tube<W> {
                     }
                 }
                 self.film_is_known(&id);
+                self.make_ready();
                 // It may be the one that comes next.
                 self.changed();
             }

@@ -61,6 +61,8 @@ const LEAST: f32 = 560.;
 const PAUSE: Duration = Duration::from_millis(400);
 /// YouTube counts what it is asked, and refuses all for a while when it is too much.
 const LONGER: Duration = Duration::from_millis(700);
+/// Whoever only passes over a song with the pointer is faster.
+const LOOKS: Duration = Duration::from_millis(100);
 /// How long the button of a song that was put into the queue says so.
 const ADDED: Duration = Duration::from_millis(1600);
 /// How long something is said.
@@ -217,6 +219,9 @@ pub struct Board {
     added: Vec<Entry>,
     /// What the person last chose here to play.
     played: Option<Entry>,
+    /// What they look at, and when they have done so for long enough.
+    looked: Option<Entry>,
+    looks: Option<(Entry, Task<()>)>,
     /// The person signs in on a page in the panel, which is there.
     signs: bool,
     page_was: Option<Spot>,
@@ -305,6 +310,8 @@ impl Board {
             folded: true,
             added: Vec::new(),
             played: None,
+            looked: None,
+            looks: None,
             signs: false,
             page_was: None,
             film: None,
@@ -718,6 +725,13 @@ impl Board {
         if let Some(n) = self.chosen {
             self.show_row(n);
         }
+        let entry = match (&self.rows, self.chosen) {
+            (Rows::Entries(entries), Some(n)) => entries.get(n).cloned(),
+            _ => None,
+        };
+        if let Some(entry) = entry {
+            self.look_at(&entry, cx);
+        }
         cx.notify();
     }
 
@@ -797,6 +811,31 @@ impl Board {
             "stop" => icons::stop,
             _ => icons::play,
         })
+    }
+
+    /// The pointer or the keys came to it. What stays there for a moment is most likely played next, and begins at once then.
+    fn look_at(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        if self.looked.as_ref() == Some(entry) || self.is_on(entry) {
+            self.looks = None;
+            return;
+        }
+        let own = entry.clone();
+        let waits = cx.spawn(async move |board, cx| {
+            cx.background_executor().timer(LOOKS).await;
+            let _ = board.update(cx, |board, _| {
+                let output = board.player().output().map(String::from);
+                if let Some(output) = output {
+                    board.finds().look_at(&own, &output);
+                }
+                board.looked = Some(own);
+            });
+        });
+        self.looks = Some((entry.clone(), waits));
+    }
+
+    /// The pointer left it. It may be told only after it came to another.
+    fn look_away(&mut self, entry: &Entry) {
+        self.looks = self.looks.take().filter(|(of, _)| of != entry);
     }
 
     /// Plays it, or pauses and goes on when it is what plays.

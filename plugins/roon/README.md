@@ -73,12 +73,12 @@
 
 | | 默认 | 兼容模式 |
 | --- | --- | --- |
-| 怎么放 | 用 yt-dlp 取得声音和 MV，由 Windows 播放 | 用一个看不见的网页（WebView2）放 YouTube Music 自己的播放器 |
-| 要先装 | 不用。第一次播放时自动下载 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 和 [QuickJS](https://github.com/quickjs-ng/quickjs)，约 25 MB | 不用，Windows 11 自带 WebView2 |
-| 第一首 | 大约 12 到 15 秒，其中一半是 YouTube 要求的等待，MV 的画面再晚几秒；后面的歌会提前取好，接着就放 | 大约 3 秒，但可能先放广告 |
+| 怎么放 | 直接向 YouTube 取得声音和 MV，由 Windows 播放，一边下载一边放；取不到的歌改用 yt-dlp | 用一个看不见的网页（WebView2）放 YouTube Music 自己的播放器 |
+| 要先装 | 不用。第一次播放时在后台自动下载备用的 [yt-dlp](https://github.com/yt-dlp/yt-dlp) 和 [QuickJS](https://github.com/quickjs-ng/quickjs)，约 25 MB | 不用，Windows 11 自带 WebView2 |
+| 第一首 | 不到半秒；鼠标或方向键先在歌上停一下的，按下就有声音。MV 的画面再晚半秒左右，后面的歌会提前取好。要改用 yt-dlp 的歌大约 10 到 15 秒，其中一半是 YouTube 要求的等待 | 大约 3 秒，但可能先放广告 |
 | 广告 | 没有 | 和在网页上听一样，写着还有几秒、几秒后可以跳过（有些广告不能跳过），到时出现「跳过广告」；旁边的「换回默认方式」换到没有广告的那一种 |
 | 内存 | 一两首歌的大小，放 MV 时再加上画面，通常几十 MB | 一个浏览器的大小 |
-| YouTube 改版时 | 要等 yt-dlp 更新；插件每天看一次有没有新版，放不了时最快一小时再看一次 | 一般不受影响 |
+| YouTube 改版时 | 先改用 yt-dlp，会变慢；yt-dlp 也不行时要等它更新；插件每天看一次有没有新版，放不了时最快一小时再看一次 | 一般不受影响 |
 
 默认方式放不了时，画面上会写原因，旁边有「这次用兼容模式」和「重试」。前一个只管这一次：再打开播放器时，没有歌正在放就回到默认方式，正在放的不会打断。想一直用兼容模式，在「更多」里勾选「兼容播放模式」。网络中断这类一时的问题，插件会先自己再试一次。YouTube 暂时限制访问时不会自动重试，过一会儿再放就好。FinalTools 刚更新完时，Windows 会挡住它和插件走别的程序建立的文件夹链接；插件只让 yt-dlp 看见它用得上的文件夹，所以不受影响。最近一次失败的完整原因在插件数据文件夹的 `tools\last-error.txt`，只留在这台电脑上。
 
@@ -156,7 +156,7 @@ Roon 和 YouTube 都不提供歌词，插件里也没有附带任何歌词，只
 - 让这台电脑当音箱时，另外和同一台 Roon Server 保持连线：TCP 3483 听它要放什么，再从它说的端口（一般是 TCP 9000）取音乐，只向这一台取（都是明文，这是 Squeezebox 的连接方式）。告诉它这台电脑的名字和一个随机的编号，不发送真的网卡地址。没有打开时不连接。
 - 「显示歌词」默认打开：播放时向 lrclib.net（HTTPS）发送歌名、歌手、专辑和时长，不发送其他资料，来源是 Roon 或 YouTube 都一样。另外从 raw.githubusercontent.com（HTTPS）下载 AMLL 的歌单（约 0.5 MB，每 7 天更新，存成插件文件夹里的 `amll-list.json`）和正在播放的这首歌的歌词。在「更多」里关掉后就不再查；来源是 Roon 时，关掉后完全不连接互联网。从 0.7.0 或更早的版本更新后也会打开，以前关着的要再关一次。停留不到一秒就切走的歌不查。没有找到带时间的歌词，或不知道每个字的时间时，还会按歌名和歌手搜索 lrclib。GitHub 没有回应时，10 分钟内不再问它。查询失败会间隔 20 秒重试，连同首次最多三次。最近 60 首的查询结果只留在内存里。
 - 按了「用 Claude 翻译这首」才会运行这台电脑上的 Claude Code，把歌词交给它，由它用你的登录连接 Anthropic；它的工具、MCP 和设置都不带进去。译文存在插件文件夹的 `translations` 里。没有按就不运行。
-- 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字、会员问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。默认方式由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
+- 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字、会员问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），默认方式取歌也问它（不带账号，只有这首歌的编号，和它发给插件的一个匿名访客编号，存在插件自己的文件夹的 `visitor.txt` 里，和账号无关），声音和 MV 来自 googlevideo.com；鼠标或方向键在一首歌上停留 0.1 秒，就会先查它的 MV、取它的开头，封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。取不到时由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
 - 连接了电视时，由 www.youtube.com 转达给电视：放哪个视频、从哪里开始、暂停和音量，不带你的 Google 账号，电视上显示的名字是「FinalTools」。哪几台电视连接过，按 Windows 账户加密存在插件自己的文件夹里（`tvs.bin`）；拿到它的人可以在那台电视上放视频，移除电视时一起删掉。
 - 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。YouTube 会不断换新 cookie：用兼容模式播放时，每分钟把新的存回来；YouTube 不认得登录时，插件先在看不见的浏览器里打开 Google 的登录页取新的（最多等 10 秒），Google 也要求登录才请你重新登录。最近 20 次的结果和时间写在同一个文件夹的 `sign-in.txt`，没有账号和 cookie，只留在这台电脑上。退出登录时两边的登录记录都删掉。
 - 在「我的插件」里关掉「在后台运行」，关掉面板后插件就结束。
@@ -178,7 +178,7 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/source.rs` | 音乐从哪里来：在同一个线程上，从 Roon Server 换到 YouTube，或换回来 |
 | `src/here/` | 这台电脑当 Roon 的音箱。`wire.rs` 和服务器说的话，`decode.rs` 把收到的变成声音，`tape.rs` 收到了还没放的，`desk.rs` 收的、放的和听指挥的三个线程共用的，`sound.rs` 交给 Windows（WASAPI） |
-| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`kit.rs` 下载它要的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
+| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`native.rs` 默认的播放方式，`quick.rs` 直接问 YouTube 一首歌在哪里，`tape.rs` 一边下载一边给人读，`kit.rs` 下载备用的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
 | `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
