@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::time::Instant;
 
-use safe_read::{Content, State, View};
+use safe_read::{Content, Play, State, View};
 
 use crate::canvas::{Painter, Style};
 use crate::card::Info;
@@ -132,8 +132,36 @@ pub struct Lock {
     pub is_busy: bool,
 }
 
+/// Something of the content's own that goes from 0 to `most`, by the mouse and by keys. The first one is above its buttons, as
+/// wide as there is room and with the first of the buttons before it; the other one is beside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Slider {
+    /// What it is for, and its keys.
+    pub name: &'static str,
+    pub at: u32,
+    pub most: u32,
+    /// Where it is, in words.
+    pub says: String,
+    /// It can be moved now.
+    pub can: bool,
+}
+
+/// What the person does with a [`Slider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slide {
+    /// It is there, and is held still.
+    Hold(u32),
+    /// It is not held any more.
+    Let,
+    To(u32),
+    /// By a key: to the right and up is more.
+    By(Motion),
+}
+
 /// No content has more buttons.
 pub const OWN: usize = 8;
+/// Nor more of these.
+pub const SLIDERS: usize = 2;
 /// And no more beside a [`Field`].
 pub const BESIDE: usize = 4;
 
@@ -192,8 +220,12 @@ pub enum Did {
     Redraw,
     /// It does by itself, as a film does all the time: nothing else about it is news, and nothing is said of it.
     Frame,
+    /// The same of what is around it: what is beside its buttons, what they are called, where its [`Slider`]s are.
+    Around,
     /// It does, and the person likes it so: of what, and how.
     Like(String, i64),
+    /// The same for all of these, and then this is to be said as with [`Did::Say`].
+    Likes(Vec<(String, i64)>, String),
     /// It may look different, and this is to be said of it: seen on the last line for a while, and read aloud.
     Say(String),
     /// The same, but whoever sees it sees it already: it is only read aloud.
@@ -277,6 +309,30 @@ pub trait Body {
 
     /// The button with this number was pressed: below it, or from [`OWN`] on beside its field.
     fn press(&mut self, _button: usize) -> Did {
+        Did::Nothing
+    }
+
+    /// Up to [`SLIDERS`]. There are buttons as well then.
+    fn sliders(&self) -> Vec<Slider> {
+        Vec::new()
+    }
+
+    fn slid(&mut self, _slider: usize, _how: Slide) -> Did {
+        Did::Nothing
+    }
+
+    /// What plays, if there is a picture of it. That is seen over whatever is drawn, as large as there is room for all of it.
+    fn film(&self) -> Option<&Play> {
+        None
+    }
+
+    /// Whether it plays by now, or is about to. Of all windows only one does.
+    fn plays(&self) -> bool {
+        false
+    }
+
+    /// Another one does now.
+    fn hush(&mut self) -> Did {
         Did::Nothing
     }
 
@@ -443,7 +499,7 @@ pub(crate) fn of(
 
 /// How far something is moved up, how high it is and how much of that is seen, as it was drawn last.
 #[derive(Debug, Default)]
-pub(crate) struct Scroll {
+pub struct Scroll {
     up: Cell<f32>,
     whole: Cell<f32>,
     seen: Cell<f32>,

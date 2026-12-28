@@ -8,7 +8,7 @@ use crate::book::Book;
 use crate::facts::{About, Fact, Picture};
 use crate::film::Film;
 use crate::kind::Format;
-use crate::play::{clock, Play};
+use crate::play::{clock, Play, Track};
 use crate::reason::{self, Reason, Unplayable};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -194,7 +194,9 @@ impl View {
             },
             State::Content(content) => {
                 let failed = content.partial.is_some_and(|p| p.why.is_some());
-                failed
+                let play = content.play.as_ref();
+                let unheard = play.is_some_and(|play| play.media().sound == Track::Unheard);
+                (failed || unheard)
                     .then_some((Action::Reload, RETRY))
                     .or(self.changed.then_some((Action::Reload, "重新加载")))
             }
@@ -327,6 +329,25 @@ mod tests {
         };
         assert_eq!(time(Some(3_600_000_000)).text(), "已停在 1:02 / 1:00:00");
         assert_eq!(time(None).text(), "已停在 1:02");
+    }
+
+    #[test]
+    fn once_there_is_something_to_be_heard_on_it_can_be_tried_again() {
+        let retry = Some((Action::Reload, "重试"));
+        assert_eq!(card(Why::Unplayable(Unplayable::Unheard)).action(), retry);
+        assert_eq!(card(Why::Unplayable(Unplayable::Unknown)).action(), None);
+        // The same of a film that is only seen for now.
+        for (sound, action) in [(Track::Unheard, retry), (Track::Cannot, None)] {
+            let media = crate::play::Media {
+                sound,
+                ..Default::default()
+            };
+            let content = Content {
+                play: Some(Play::by_hand(media, |_| {})),
+                ..Content::default()
+            };
+            assert_eq!(view(State::Content(content)).action(), action);
+        }
     }
 
     #[test]

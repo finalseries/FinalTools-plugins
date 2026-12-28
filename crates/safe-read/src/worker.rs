@@ -354,15 +354,18 @@ impl Out<'_> {
     }
 
     /// It is ready to play, and paused at its beginning. `picture` is the number the surface it is seen on has in this
-    /// process. What was shown so far is a picture that goes with it. From now on `told` hears what it is to do, and each of
-    /// these is answered in [`Out::now`]. Whoever is done with that has nothing more to play, for a reason.
+    /// process, and `with` a part that goes with it, if there is something in it: alone it would be taken for the whole. From
+    /// now on `told` hears what it is to do, and each of these is answered in [`Out::now`]. Whoever is done with that has
+    /// nothing more to play, for a reason.
     pub fn plays(
         &mut self,
         input: &mut Input,
         media: Media,
         picture: Option<u64>,
+        with: &[u8],
         told: impl Fn(Command) + Send + 'static,
     ) -> Result<(), Fault> {
+        assert!(with.len() <= MAX_PART, "a part is too long");
         input.source.check()?;
         input.strict = true;
         if input.source.changed() {
@@ -372,7 +375,8 @@ impl Out<'_> {
         win::full_speed();
         self.asks.began.store(true, Ordering::Relaxed);
         *self.asks.told() = Some(Box::new(told));
-        self.pipe.say(&Said::End(End::Plays { media, picture }));
+        self.pipe
+            .send(&Said::End(End::Plays { media, picture }), with);
         Ok(())
     }
 

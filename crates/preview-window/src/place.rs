@@ -80,11 +80,23 @@ pub fn fit(content: Size, around: Size, work: Rect, dpi: u32) -> Size {
 
 /// `size` as it is seen in `room`: whole, not larger than it is, and as wide for its height as it is.
 pub fn within(size: Size, room: Size) -> Size {
+    let least = |size: Size| Size {
+        w: size.w.max(1),
+        h: size.h.max(1),
+    };
+    let (size, room) = (least(size), least(room));
+    if size.w <= room.w && size.h <= room.h {
+        size
+    } else {
+        filled(size, room)
+    }
+}
+
+/// The largest of that shape in `room`.
+pub fn filled(size: Size, room: Size) -> Size {
     let (w, h) = (i64::from(size.w.max(1)), i64::from(size.h.max(1)));
     let (rw, rh) = (i64::from(room.w.max(1)), i64::from(room.h.max(1)));
-    let (w, h) = if w <= rw && h <= rh {
-        (w, h)
-    } else if w * rh >= h * rw {
+    let (w, h) = if w * rh >= h * rw {
         (rw, (h * rw + w / 2) / w)
     } else {
         ((w * rh + h / 2) / h, rh)
@@ -157,6 +169,8 @@ pub struct Layout {
     pub notes: Rect,
     pub field: Rect,
     pub content: Rect,
+    /// What can be slid of the content's own, above the rest of that.
+    pub slide: Rect,
     pub own: Rect,
     pub status: Rect,
     /// The list at the left of the content, if there is one.
@@ -181,6 +195,9 @@ pub const BUTTON: i32 = 36;
 /// Of a button of the content's own: a line of text is beside them in the least window as well.
 pub const OWN: i32 = 28;
 const BAR: i32 = 34;
+/// Of the row above that, and of a slider that is beside the buttons.
+const SLIDE: i32 = 32;
+pub const SHORT: i32 = 84;
 const NAME: i32 = 36;
 const TOOLS: i32 = 40;
 const NOTE: i32 = 22;
@@ -197,6 +214,11 @@ const SAYS: i32 = 22;
 pub fn chrome(notes: i32, action: bool, own: bool, dpi: u32) -> i32 {
     let bar = if own { units(BAR, dpi) } else { 0 };
     units(NAME, dpi) + units(TOOLS, dpi) + noted(notes, action, dpi) + bar + units(STATUS, dpi)
+}
+
+/// What is added to that for a row with a slider.
+pub fn slide(dpi: u32) -> i32 {
+    units(SLIDE, dpi)
 }
 
 fn noted(notes: i32, action: bool, dpi: u32) -> i32 {
@@ -224,6 +246,7 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dp
         notes: row(name + tools, noted),
         field: row(name + tools + noted, field),
         content: row(name + tools + noted + field, free - noted),
+        slide: Rect::default(),
         own: row(name + tools + field + free, bar),
         status: row(name + tools + field + free + bar, status),
         side: Rect::default(),
@@ -232,6 +255,17 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dp
 }
 
 impl Layout {
+    /// Has a row for what can be slid between the content and its buttons.
+    pub fn slide(&mut self, dpi: u32) {
+        let h = slide(dpi).min(self.content.h);
+        self.content.h -= h;
+        self.slide = Rect {
+            y: self.content.y + self.content.h,
+            h,
+            ..self.content
+        };
+    }
+
     /// Has a list of that width, in units, at the left of the content. False if there is no room for both.
     pub fn beside(&mut self, width: i32, dpi: u32) -> bool {
         let width = units(width, dpi);
@@ -340,6 +374,9 @@ mod tests {
         assert_eq!(within(at(10, 8_000), at(344, 574)), at(1, 574));
         assert_eq!(within(at(300, 200), at(344, 574)), at(300, 200));
         assert_eq!(within(at(688, 100), at(344, 574)), at(344, 50));
+        // A film is made larger too.
+        assert_eq!(filled(at(300, 200), at(1_200, 700)), at(1_050, 700));
+        assert_eq!(filled(at(4_000, 1_000), at(1_200, 700)), at(1_200, 300));
     }
 
     #[test]
@@ -508,6 +545,11 @@ mod tests {
                     assert_eq!(all.field.h > 0, field);
                     assert_eq!(all.content.y + all.content.h, all.own.y);
                     assert_eq!(all.own.y + all.own.h, all.status.y);
+                    let mut slid = all;
+                    slid.slide(dpi);
+                    assert_eq!(slid.content.y + slid.content.h, slid.slide.y);
+                    assert_eq!(slid.slide.y + slid.slide.h, slid.own.y);
+                    assert!(slid.slide.h > 0);
                 }
             }
             // Seven buttons and the two that are always there.

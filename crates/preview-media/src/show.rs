@@ -68,7 +68,6 @@ fn show(
     let picture = tags.cover.take().filter(|_| !tags.has_picture);
     let picture = picture.and_then(|bytes| cover(input, out, bytes, COVER));
     let player = start().ok_or(Problem::Unplayable(Unplayable::NoPlayer))?;
-    let size = input.size();
     let file = Lent::new(input);
     let mut opened = open(&player, &file, container, &tags).map_err(|stop| match stop {
         Stop::Fault(fault) => Problem::Reading(fault),
@@ -84,10 +83,8 @@ fn show(
     })?;
     opened.media.title = tags.title;
     opened.media.artist = tags.artist;
-    if let Some(part) = picture.filter(|_| opened.media.size.is_none()) {
-        out.part(&part, size, Some(size));
-    }
-    play(opened, &file, out)
+    let picture = picture.filter(|_| opened.media.size.is_none());
+    play(opened, &file, out, picture.unwrap_or_default())
 }
 
 fn container(input: &mut Input) -> Result<Container, Problem> {
@@ -300,7 +297,7 @@ fn is_licence(code: u32) -> bool {
 }
 
 /// Does what it is told until something is wrong with the file, or nobody listens any more.
-fn play(opened: Opened, file: &Lent, out: &mut Out) -> Result<Extent, Problem> {
+fn play(opened: Opened, file: &Lent, out: &mut Out, with: Vec<u8>) -> Result<Extent, Problem> {
     let Opened {
         engine,
         events,
@@ -323,7 +320,8 @@ fn play(opened: Opened, file: &Lent, out: &mut Out) -> Result<Extent, Problem> {
     let told = move |command| {
         let _ = tell.send(Event::Told(command));
     };
-    file.with(|input| out.plays(input, media, picture, told))?;
+    file.with(|input| out.plays(input, media, picture, &with, told))?;
+    drop(with);
     let mut said = Now::default();
     loop {
         // One that is paused has nothing to say.

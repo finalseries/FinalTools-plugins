@@ -33,7 +33,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{self, Did, Make, Menu, Motion, OWN};
+use crate::body::{self, Did, Make, Menu, Motion, Slide, OWN};
 use crate::canvas::Tools;
 use crate::card::brief;
 use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
@@ -475,6 +475,8 @@ struct App {
     /// The person is to choose something, and in which window they do.
     menu: Option<(Id, Menu)>,
     chooses: Option<Id>,
+    /// The one that plays, or did last.
+    plays: Option<Id>,
     /// Whether there was a window when all was done last: a key may close one before the rest is.
     had: bool,
 }
@@ -514,6 +516,7 @@ impl App {
             lost: None,
             menu: None,
             chooses: None,
+            plays: None,
             had: false,
         })
     }
@@ -884,6 +887,9 @@ impl App {
                 }
                 self.body(id, |body| body.pick(n));
             }
+            Event::Slid(id, slider, how) => {
+                self.body(id, |body| body.slid(slider, how));
+            }
             Event::Written(id) => {
                 let Some(pane) = self.open.get(&id).map(|open| open.pane.clone()) else {
                     return;
@@ -984,14 +990,27 @@ impl App {
             open.pane.redraw_content();
             return false;
         }
+        if did == Did::Around {
+            open.pane.renew();
+            return false;
+        }
         open.pane.measure();
         open.pane.renew();
         open.pane.redraw_content();
         match did {
-            Did::Nothing | Did::Frame | Did::Redraw => {}
+            Did::Nothing | Did::Frame | Did::Around | Did::Redraw => {}
             Did::Like(what, how) => {
                 self.desk.like(id, &what, how);
                 (self.setup.said)(Said::Like(what, how));
+            }
+            Did::Likes(all, says) => {
+                open.pane.name_content();
+                open.was = open.pane.says();
+                for (what, how) in all {
+                    self.desk.like(id, &what, how);
+                    (self.setup.said)(Said::Like(what, how));
+                }
+                self.say(id, &says);
             }
             Did::Say(says) => {
                 open.pane.name_content();
@@ -1165,6 +1184,13 @@ impl App {
                 let motion = motion(code);
                 motion.into_iter().for_each(|m| pane.side_moved(m));
                 return motion.is_some();
+            }
+            _ if focus == Focus::Slider => {
+                let slider = pane.focused_slide().zip(motion(code));
+                if let Some((n, motion)) = slider {
+                    self.body(id, |body| body.slid(n, Slide::By(motion)));
+                }
+                return slider.is_some() || self.typed(id, code, false, again);
             }
             _ => {
                 return focus == Focus::Content
@@ -1459,6 +1485,7 @@ impl App {
                 ticks.push(id);
             }
         }
+        self.quiet();
         for id in ticks {
             if self.body(id, |body| body.tick(now)) {
                 // What it says may be something else now, and is read aloud then.
@@ -1466,6 +1493,25 @@ impl App {
                     open.aloud.get_or_insert(now + ALOUD);
                 }
             }
+        }
+    }
+
+    /// Only one plays at a time: when another one begins the one before pauses, and does not go on by itself.
+    fn quiet(&mut self) {
+        let plays = |open: &Open| open.pane.with_body(|b| b.plays()).unwrap_or(false);
+        let all: Vec<Id> = self
+            .open
+            .iter()
+            .filter(|(_, open)| plays(open))
+            .map(|(id, _)| *id)
+            .collect();
+        let new = all.iter().rfind(|id| Some(**id) != self.plays);
+        let Some(&one) = new.or(all.first()) else {
+            return;
+        };
+        self.plays = Some(one);
+        for id in all.into_iter().filter(|id| *id != one) {
+            self.body(id, |body| body.hush());
         }
     }
 

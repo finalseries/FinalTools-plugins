@@ -206,7 +206,8 @@ impl Play {
         state.now.going = Going::Paused;
     }
 
-    pub(crate) fn is_waited_for(&self) -> bool {
+    /// Something it was told is not done yet: how it goes is as it was before that.
+    pub fn is_waited_for(&self) -> bool {
         self.state().asked > 0
     }
 }

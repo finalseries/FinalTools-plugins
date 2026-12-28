@@ -429,7 +429,16 @@ impl Session {
                 self.phase = Phase::Working(now, Duration::ZERO);
                 return vec![self.show()];
             }
-            Said::End(end) => return self.ended(end, now),
+            Said::End(end) => {
+                let plays = matches!(end, End::Plays { .. }) && !payload.is_empty();
+                let held = self.held + payload.len() as u64;
+                // It plays without it too.
+                if plays && held <= self.budget {
+                    self.held = held;
+                    self.content().parts.push(Arc::from(payload));
+                }
+                return self.ended(end, now);
+            }
             // The disk takes its time, and this is known without it.
             Said::Kind(_) | Said::Icon(_) => self.kind(said, payload),
             Said::Count(_) | Said::Counted(_) | Said::Drives(_) | Said::Bin(_) | Said::Done => {}
@@ -1773,20 +1782,36 @@ mod tests {
 
     /// One that is ready to play.
     fn playing(network: bool) -> (Test, Play) {
+        let (test, play, parts) = playing_with(network, b"");
+        assert_eq!(parts, 0);
+        (test, play)
+    }
+
+    fn playing_with(network: bool, with: &[u8]) -> (Test, Play, usize) {
         let mut test = Test::found(network);
         let media = crate::play::Media {
             length: Some(9_000_000),
             ..Default::default()
         };
         let picture = None;
-        let effects = test.say(Said::End(End::Plays { media, picture }));
+        let said = Said::End(End::Plays { media, picture });
+        let effects = test.session.said(test.session.run, said, with, test.now);
         assert!(!effects.contains(&Effect::Stop), "its worker is needed");
         let State::Content(content) = &test.session.view.state else {
             panic!("no content");
         };
         let play = content.play.clone().unwrap();
         assert!(!content.coming && content.partial.is_none());
-        (test, play)
+        let parts = content.parts.len();
+        (test, play, parts)
+    }
+
+    #[test]
+    fn what_goes_with_what_plays_is_there_with_it_or_not_at_all() {
+        assert_eq!(playing_with(false, b"cover").2, 1);
+        // It plays all the same.
+        let budget = Test::new().session.budget as usize;
+        assert_eq!(playing_with(false, &vec![0; budget + 1]).2, 0);
     }
 
     impl Test {
