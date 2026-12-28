@@ -94,6 +94,18 @@ fn what_is_kept_apart_is_joined_and_what_is_hidden_is_left() {
     let length = sevens(whole.len() - 10);
     whole[6..10].copy_from_slice(&length);
     assert_eq!(of(&whole, Container::Mp3).cover.as_deref(), Some(COVER));
+    // One of a group says of which first, and then how long it is.
+    let title = [&[3][..], "歌".as_bytes()].concat();
+    let grouped = |before: &[u8]| [before, &title].concat();
+    for (version, how, body) in [
+        (3, 0x20, grouped(&[9])),
+        (4, 0x40, grouped(&[9])),
+        (4, 0x01, grouped(&[0, 0, 0, 4])),
+        (4, 0x41, grouped(&[9, 0, 0, 0, 4])),
+    ] {
+        let tags = of(&id3(version, 0, &[(b"TIT2", how, body)]), Container::Mp3);
+        assert_eq!(tags.title.as_deref(), Some("歌"), "{version} {how}");
+    }
     // Compressed or encrypted, or somewhere else.
     let elsewhere = b"\0-->\0\x03\0https://example.com/a.jpg".to_vec();
     for (version, how, body) in [
@@ -390,6 +402,10 @@ fn ts_says_also_what_windows_does_not_know() {
         of_kinds(&[(0x0F, b""), (6, b"\x6A\0"), (6, b"\x59\0")]),
         (false, 2)
     );
+    let named = b"\x0A\x04eng\0\x6A\x01\0";
+    let other = b"\x0A\x04eng\0\x59\0";
+    let short = b"\x0A\x90eng\0\x6A";
+    assert_eq!(of_kinds(&[(6, named), (6, other), (6, short)]), (false, 1));
     assert_eq!(of_kinds(&[]), (false, 0));
 }
 

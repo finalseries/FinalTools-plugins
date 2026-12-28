@@ -498,8 +498,12 @@ impl Session {
                 if !play.heard(state, more) {
                     return self.played_out(Some(Reason::Unreadable));
                 }
-                if more > 0 && !matches!(work, Work::Waiting(..)) {
-                    *work = done(play, Duration::ZERO);
+                if more > 0 {
+                    *work = match *work {
+                        // What it is told next has its own ten seconds, but no more of the file has come.
+                        Work::Waiting(since, _) => Work::Waiting(since, Duration::ZERO),
+                        _ => done(play, Duration::ZERO),
+                    };
                 }
                 if before != state.going {
                     return vec![self.show()];
@@ -1363,6 +1367,17 @@ mod tests {
         let effects = test.pass(1.0);
         test.is_out(&play, &effects, Some(Reason::TimedOut));
         assert_eq!(test.partial().unwrap().shown, 3_000_000);
+        // Nor has what it did before anything to do with what it is told then.
+        let (mut test, play) = playing(false);
+        test.tell(&play, Command::Seek(1));
+        assert!(test.pass(9.0).is_empty());
+        test.say(Said::Waiting);
+        test.at(1, Going::Paused, 1);
+        test.tell(&play, Command::Seek(2));
+        test.say(Said::Working);
+        assert!(test.pass(9.0).is_empty());
+        let effects = test.pass(1.0);
+        test.is_out(&play, &effects, Some(Reason::Unreadable));
     }
 
     #[test]

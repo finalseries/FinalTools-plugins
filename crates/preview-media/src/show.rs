@@ -12,7 +12,7 @@ use safe_read::Unplayable;
 
 use crate::container::{is_text, Container};
 use crate::engine::{event, missing, Engine, Event, Events, Kind, Lent, Player};
-use crate::system::tidy;
+use crate::system::{is_mute, tidy};
 use crate::tags::{self, Tags};
 
 /// Neither side of a film is longer.
@@ -23,8 +23,8 @@ const COVER: u32 = 1_000;
 const STEP: Duration = Duration::from_millis(250);
 /// A picture comes in this time once there is all it takes.
 const SEEN: Duration = Duration::from_secs(2);
-/// What fails before so many microseconds of it were played did not play.
-const BEGINS: u64 = 500_000;
+/// What fails before so many seconds of it were played did not play.
+const BEGINS: f64 = 0.5;
 
 /// Plays what Windows can.
 pub struct Films;
@@ -123,6 +123,18 @@ enum Stop {
     Not(Unplayable),
 }
 
+impl Stop {
+    /// Without anything to be heard on Windows does not play the best of songs, and does not say why.
+    fn or_unheard(self, has_sound: bool) -> Stop {
+        match self {
+            Stop::Not(Unplayable::Unknown) if has_sound && is_mute() => {
+                Stop::Not(Unplayable::Unheard)
+            }
+            _ => self,
+        }
+    }
+}
+
 fn open(player: &Player, file: &Lent, container: Container, tags: &Tags) -> Result<Opened, Stop> {
     let is_sound = match container {
         Container::Mp3 | Container::Adts | Container::Flac | Container::Wave | Container::Ogg => {
@@ -140,13 +152,14 @@ fn open(player: &Player, file: &Lent, container: Container, tags: &Tags) -> Resu
     match first {
         // Its sound may be good all the same.
         Err(Stop::Not(Unplayable::Unknown)) if !is_sound => {
-            let mut opened = ready(player, file, &name, true, tags, &mut false)?;
+            let opened = ready(player, file, &name, true, tags, &mut false);
+            let mut opened = opened.map_err(|stop| stop.or_unheard(!tags.sounds.is_empty()))?;
             if has_picture || tags.has_picture {
                 opened.media.picture = Track::Cannot;
             }
             Ok(opened)
         }
-        first => first,
+        first => first.map_err(|stop| stop.or_unheard(is_sound)),
     }
 }
 
@@ -212,7 +225,10 @@ fn ready(
     };
     // Of what it knows nothing of Windows does not speak at all.
     let sounds = count(Kind::Sound).max(tags.sounds.len());
-    let sound = track(engine.has_sound(), sounds > 0, Kind::Sound);
+    let sound = match track(engine.has_sound(), sounds > 0, Kind::Sound) {
+        Track::Cannot if is_mute() => Track::Unheard,
+        sound => sound,
+    };
     let there = count(Kind::Picture) > 0 || tags.has_picture;
     let picture = track(size.is_some(), there, Kind::Picture);
     if sound != Track::Plays && picture != Track::Plays {
@@ -248,12 +264,13 @@ fn seen((width, height): (u32, u32), shape: (u32, u32)) -> (u32, u32) {
     if across == 0 || down == 0 {
         return (width, height);
     }
-    let wide = (u64::from(height) * across).div_ceil(down) as u32;
+    let wide = (u64::from(height) * across).div_ceil(down);
+    let wide = wide.clamp(1, u64::from(SIDE)) as u32;
     // Rounded it would be another one.
     if wide.abs_diff(width) <= 1 {
         (width, height)
     } else {
-        (wide.clamp(1, SIDE), height)
+        (wide, height)
     }
 }
 
@@ -299,7 +316,8 @@ fn play(opened: Opened, file: &Lent, out: &mut Out) -> Result<Extent, Problem> {
         going: None,
         waiting: None,
         done: 0,
-        has_played: false,
+        last: 0.0,
+        played: 0.0,
     };
     let picture = media.size.and_then(|_| engine.picture());
     let told = move |command| {
@@ -319,7 +337,8 @@ fn play(opened: Opened, file: &Lent, out: &mut Out) -> Result<Extent, Problem> {
                 Event::Told(command) => state.told(command),
                 Event::Player(event::THERE, _) => state.there(),
                 Event::Player(event::FAILED, _) | Event::Broke => {
-                    let other = if state.has_played {
+                    state.step();
+                    let other = if state.played > BEGINS {
                         Problem::Damaged
                     } else {
                         Problem::Unplayable(Unplayable::Unknown)
@@ -329,8 +348,8 @@ fn play(opened: Opened, file: &Lent, out: &mut Out) -> Result<Extent, Problem> {
                 _ => {}
             }
         }
+        state.step();
         let now = state.now();
-        state.has_played |= now.at > BEGINS;
         if now != said || state.done > 0 {
             out.now(now, std::mem::take(&mut state.done));
             said = now;
@@ -344,13 +363,15 @@ struct Playing<'a> {
     length: Option<f64>,
     seeks: bool,
     speed: u32,
-    /// Where it is on its way to, and how it was before.
+    /// Where it is on its way to, and how it will be there.
     going: Option<(f64, Going)>,
     /// Where it is to go after that. Only the last one counts.
     waiting: Option<f64>,
     /// What it was told and has done since that was last said.
     done: u32,
-    has_played: bool,
+    /// Where it was when it was looked at last, and how much of it was played until then: to go somewhere is not to play.
+    last: f64,
+    played: f64,
 }
 
 impl Playing<'_> {
@@ -358,24 +379,41 @@ impl Playing<'_> {
         let engine = self.engine;
         let done = match command {
             Command::Play => {
-                if engine.has_ended() {
+                // On its way to somewhere it is not at its end any more.
+                if self.going.is_none() && engine.has_ended() {
                     let _ = engine.seek(0.0);
                 }
-                engine.play()
+                engine.play().map(|()| self.will_be(Going::Plays))
             }
-            Command::Pause => engine.pause(),
+            Command::Pause => engine.pause().map(|()| self.will_be(Going::Paused)),
             Command::Seek(to) => return self.seek(to as f64 / 1e6),
             Command::Volume(percent) => engine.volume(f64::from(percent.min(100)) / 100.0),
             Command::Mute(is_on) => engine.mute(is_on),
             Command::Speed(percent) => {
-                self.speed = percent.clamp(50, 200);
-                engine.speed(f64::from(self.speed) / 100.0)
+                let percent = percent.clamp(50, 200);
+                let done = engine.speed(f64::from(percent) / 100.0);
+                done.map(|()| self.speed = percent)
             }
             Command::Repeat(is_on) => engine.repeat(is_on),
         };
         // What it cannot do it stays without: how it goes is said in any case.
         let _ = done;
         self.done += 1;
+    }
+
+    fn will_be(&mut self, how: Going) {
+        if let Some((_, going)) = &mut self.going {
+            *going = how;
+        }
+    }
+
+    /// Adds what was played since.
+    fn step(&mut self) {
+        if self.going.is_none() {
+            let at = self.engine.at();
+            self.played += (at - self.last).max(0.0);
+            self.last = at;
+        }
     }
 
     fn seek(&mut self, to: f64) {
@@ -393,6 +431,7 @@ impl Playing<'_> {
     }
 
     fn go(&mut self, to: f64) {
+        self.step();
         let before = self.how();
         if self.engine.seek(to).is_ok() {
             self.going = Some((to, before));
@@ -405,6 +444,7 @@ impl Playing<'_> {
     fn there(&mut self) {
         if self.going.take().is_some() {
             self.done += 1;
+            self.last = self.engine.at();
             tidy();
         }
         if let Some(to) = self.waiting.take() {
@@ -456,6 +496,9 @@ mod tests {
             ((854, 480), (16, 9), (854, 480)),
             ((640, 360), (0, 0), (640, 360)),
             ((8_192, 4_320), (u32::MAX, 1), (SIDE, 4_320)),
+            // As wide as no number of 32 bits is.
+            ((4_096, 4_096), (1 << 20, 1), (SIDE, 4_096)),
+            ((4_096, 4_096), (1, 1 << 20), (1, 4_096)),
         ] {
             assert_eq!(seen(stored, shape), is, "{stored:?} {shape:?}");
         }

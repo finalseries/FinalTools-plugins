@@ -232,9 +232,11 @@ fn frames(all: &[u8], version: u8, flags: u8, tags: &mut Tags) {
             }
             continue;
         }
-        if version == 4 && how & 1 != 0 {
-            body = body.get(4..).unwrap_or_default();
-        }
+        // Before what it says comes which group it is of, and then how long it is.
+        let is_of_group = how & if version == 4 { 0x40 } else { 0x20 } != 0;
+        let has_length = version == 4 && how & 1 != 0;
+        let more = usize::from(is_of_group) + 4 * usize::from(has_length);
+        body = body.get(more..).unwrap_or_default();
         let apart = (version == 4 && (how & 2 != 0 || is_joined)).then(|| joined(body));
         let body = apart.as_deref().unwrap_or(body);
         match name {
@@ -863,12 +865,7 @@ fn transport(file: &mut dyn Bytes, tags: &mut Tags) -> Result<(), Fault> {
                     1 | 2 | 0x10 | 0x1B | 0x24 | 0xEA => tags.has_picture = true,
                     3 | 4 | 0x0F | 0x11 | 0x80..=0x87 | 0xA1 | 0xA2 => tags.sounds.push(false),
                     // In Europe what it is comes after it: AC-3, its successor, or DTS.
-                    6 if said
-                        .first()
-                        .is_some_and(|kind| [0x6A, 0x7A, 0x7B].contains(kind)) =>
-                    {
-                        tags.sounds.push(false);
-                    }
+                    6 if is_sound(said) => tags.sounds.push(false),
                     _ => {}
                 }
                 rest = more;
@@ -877,6 +874,17 @@ fn transport(file: &mut dyn Bytes, tags: &mut Tags) -> Result<(), Fault> {
         }
     }
     Ok(())
+}
+
+/// Whether one of these says so. There may be others before it, such as the language.
+fn is_sound(mut said: &[u8]) -> bool {
+    while let [kind, length, after @ ..] = said {
+        if matches!(kind, 0x6A | 0x7A | 0x7B) {
+            return true;
+        }
+        said = after.get(usize::from(*length)..).unwrap_or_default();
+    }
+    false
 }
 
 #[cfg(test)]

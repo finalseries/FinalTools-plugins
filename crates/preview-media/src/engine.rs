@@ -224,8 +224,69 @@ impl Shared {
     }
 }
 
+/// Where it is read. What was asked for is told apart by its number, the first of which is 1.
+#[derive(Default)]
+struct Place {
+    at: u64,
+    /// Where what is asked for next begins: after all that was asked for and is not there yet.
+    next: u64,
+    asked: u64,
+    /// Up to this one they were asked for before it was moved.
+    moved: u64,
+    /// Up to this one nobody wants them any more.
+    dropped: u64,
+    is_closed: bool,
+}
+
+impl Place {
+    fn open(&self) -> Result<()> {
+        let is_open = !self.is_closed;
+        is_open.then_some(()).ok_or(MF_E_SHUTDOWN.into())
+    }
+
+    /// Its number, and where it begins.
+    fn ask(&mut self, length: usize, size: u64) -> Result<(u64, u64)> {
+        self.open()?;
+        let from = self.next;
+        self.next = from.saturating_add(length as u64).min(size.max(from));
+        self.asked += 1;
+        Ok((self.asked, from))
+    }
+
+    /// An error if nobody wants it any more.
+    fn wants(&self, number: u64) -> Result<()> {
+        self.open()?;
+        let is_wanted = number > self.dropped;
+        is_wanted.then_some(()).ok_or(E_ABORT.into())
+    }
+
+    /// So much of that one was read, from there.
+    fn read(&mut self, number: u64, from: u64, got: usize) -> Result<()> {
+        self.wants(number)?;
+        if number > self.moved {
+            self.at = from + got as u64;
+            // There may have been less of it than was asked for.
+            if number == self.asked {
+                self.next = self.at;
+            }
+        }
+        Ok(())
+    }
+
+    fn go(&mut self, to: u64, drops: bool) -> Result<()> {
+        self.open()?;
+        (self.at, self.next, self.moved) = (to, to, self.asked);
+        if drops {
+            self.dropped = self.asked;
+        }
+        Ok(())
+    }
+}
+
 /// The room for what was asked for, and whom to tell.
 struct Ask {
+    number: u64,
+    from: u64,
     into: *mut u8,
     length: usize,
     answer: IMFAsyncResult,
@@ -237,7 +298,7 @@ unsafe impl Send for Ask {}
 #[implement(IMFByteStream)]
 struct Stream {
     file: Arc<Shared>,
-    at: Arc<Mutex<u64>>,
+    place: Arc<Mutex<Place>>,
     library: Library,
     asks: Mutex<Sender<Ask>>,
 }
@@ -250,23 +311,26 @@ impl Stream {
         tell: Sender<Event<T>>,
     ) -> Result<IMFByteStream> {
         let (asks, asked) = channel::<Ask>();
-        let at = Arc::new(Mutex::new(0));
-        let (from, place) = (file.clone(), at.clone());
+        let place = Arc::new(Mutex::new(Place::default()));
+        let (read, places) = (file.clone(), place.clone());
         std::thread::spawn(move || {
-            for ask in asked {
+            let get = |ask: &Ask| -> Result<usize> {
+                lock(&places).wants(ask.number)?;
                 // SAFETY: there is room for so many until the answer is given. Nothing may have been written there yet, so that
                 // is done first.
                 let into = unsafe {
                     ask.into.write_bytes(0, ask.length);
                     std::slice::from_raw_parts_mut(ask.into, ask.length)
                 };
-                let mut at = lock(&place);
-                let got = from.read(*at, into);
-                *at += *got.as_ref().unwrap_or(&0) as u64;
-                drop(at);
-                if got.is_err() {
+                // Nobody who wants to be elsewhere waits for this.
+                let got = read.read(ask.from, into).inspect_err(|_| {
                     let _ = tell.send(Event::Broke);
-                }
+                })?;
+                lock(&places).read(ask.number, ask.from, got)?;
+                Ok(got)
+            };
+            for ask in asked {
+                let got = get(&ask);
                 // SAFETY: only calls to Windows, with what it made. The object is the one it was made with.
                 unsafe {
                     let how = got.map_or_else(|error| error.code(), |got| note(&ask.answer, got));
@@ -277,7 +341,7 @@ impl Stream {
         });
         Ok(Stream {
             file: file.clone(),
-            at,
+            place,
             library,
             asks: Mutex::new(asks),
         }
@@ -314,16 +378,15 @@ impl IMFByteStream_Impl for Stream_Impl {
     }
 
     fn GetCurrentPosition(&self) -> Result<u64> {
-        Ok(*lock(&self.at))
+        Ok(lock(&self.place).at)
     }
 
     fn SetCurrentPosition(&self, at: u64) -> Result<()> {
-        *lock(&self.at) = at;
-        Ok(())
+        lock(&self.place).go(at, false)
     }
 
     fn IsEndOfStream(&self) -> Result<BOOL> {
-        Ok((*lock(&self.at) >= self.file.size).into())
+        Ok((lock(&self.place).at >= self.file.size).into())
     }
 
     fn Read(&self, into: *mut u8, length: u32, read: *mut u32) -> Result<()> {
@@ -335,9 +398,9 @@ impl IMFByteStream_Impl for Stream_Impl {
             into.write_bytes(0, length as usize);
             std::slice::from_raw_parts_mut(into, length as usize)
         };
-        let mut at = lock(&self.at);
-        let got = self.file.read(*at, into)?;
-        *at += got as u64;
+        let (number, from) = lock(&self.place).ask(into.len(), self.file.size)?;
+        let got = self.file.read(from, into)?;
+        lock(&self.place).read(number, from, got)?;
         if !read.is_null() {
             // SAFETY: it is there to be written to.
             unsafe { *read = got as u32 };
@@ -366,12 +429,17 @@ impl IMFByteStream_Impl for Stream_Impl {
         }
         let answer = answer.ok_or(E_POINTER)?;
         let length = length as usize;
+        // One after another gets there in the order of its number.
+        let asks = lock(&self.asks);
+        let (number, from) = lock(&self.place).ask(length, self.file.size)?;
         let ask = Ask {
+            number,
+            from,
             into,
             length,
             answer,
         };
-        lock(&self.asks).send(ask).map_err(|_| E_ABORT.into())
+        asks.send(ask).map_err(|_| E_ABORT.into())
     }
 
     fn EndRead(&self, answer: Ref<IMFAsyncResult>) -> Result<u32> {
@@ -401,18 +469,21 @@ impl IMFByteStream_Impl for Stream_Impl {
         Err(E_ACCESSDENIED.into())
     }
 
-    fn Seek(&self, from: MFBYTESTREAM_SEEK_ORIGIN, by: i64, _: u32) -> Result<u64> {
-        let mut at = lock(&self.at);
-        let from = if from == msoBegin { 0 } else { *at };
-        *at = from.checked_add_signed(by).ok_or(E_INVALIDARG)?;
-        Ok(*at)
+    fn Seek(&self, from: MFBYTESTREAM_SEEK_ORIGIN, by: i64, how: u32) -> Result<u64> {
+        let mut place = lock(&self.place);
+        let from = if from == msoBegin { 0 } else { place.at };
+        let to = from.checked_add_signed(by).ok_or(E_INVALIDARG)?;
+        place.go(to, how & MFBYTESTREAM_SEEK_FLAG_CANCEL_PENDING_IO != 0)?;
+        Ok(to)
     }
 
     fn Flush(&self) -> Result<()> {
         Ok(())
     }
 
+    /// What was asked for and is not there yet is answered with an error, on the thread that reads.
     fn Close(&self) -> Result<()> {
+        lock(&self.place).is_closed = true;
         Ok(())
     }
 }
@@ -669,3 +740,53 @@ pub mod event {
 }
 
 pub type Events<T> = Receiver<Event<T>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn code(of: Result<()>) -> HRESULT {
+        of.map_or_else(|error| error.code(), |()| S_OK)
+    }
+
+    #[test]
+    fn what_was_asked_for_is_read_from_where_it_was_then() {
+        let mut place = Place::default();
+        assert_eq!(place.ask(10, 25).unwrap(), (1, 0));
+        assert_eq!(place.ask(10, 25).unwrap(), (2, 10));
+        assert_eq!((place.at, code(place.read(1, 0, 10))), (0, S_OK));
+        assert_eq!(place.at, 10);
+        // The second one is still wanted, but it is somewhere else by now.
+        place.go(20, false).unwrap();
+        assert_eq!((code(place.read(2, 10, 10)), place.at), (S_OK, 20));
+        assert_eq!(place.ask(10, 25).unwrap(), (3, 20));
+        assert_eq!((code(place.read(3, 20, 5)), place.at), (S_OK, 25));
+        place.go(0, false).unwrap();
+        let (number, from) = place.ask(10, 25).unwrap();
+        place.read(number, from, 4).unwrap();
+        assert_eq!(place.ask(10, 25).unwrap().1, 4);
+        // Beyond the end it stays where it is.
+        place.go(40, false).unwrap();
+        assert_eq!(place.ask(10, 25).unwrap(), (6, 40));
+        assert_eq!(place.ask(10, 25).unwrap(), (7, 40));
+    }
+
+    #[test]
+    fn what_nobody_wants_any_more_is_not_read() {
+        let mut place = Place::default();
+        for _ in 0..2 {
+            place.ask(10, 100).unwrap();
+        }
+        assert_eq!(code(place.wants(1)), S_OK);
+        place.go(50, true).unwrap();
+        // One was just being read.
+        assert_eq!(code(place.read(1, 0, 10)), E_ABORT);
+        assert_eq!((code(place.wants(2)), place.at), (E_ABORT, 50));
+        let (number, from) = place.ask(10, 100).unwrap();
+        assert_eq!((code(place.wants(number)), from), (S_OK, 50));
+        place.is_closed = true;
+        assert_eq!(code(place.wants(number)), MF_E_SHUTDOWN);
+        assert_eq!(code(place.go(0, false)), MF_E_SHUTDOWN);
+        assert_eq!(code(place.ask(1, 100).map(|_| ())), MF_E_SHUTDOWN);
+    }
+}

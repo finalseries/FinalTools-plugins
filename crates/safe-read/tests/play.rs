@@ -34,11 +34,16 @@ fn until(what: &str, done: impl Fn() -> bool) {
 
 /// How it ended.
 fn end(preview: &Preview) -> (View, Option<Reason>) {
-    let over = |v: &View| play_of(v).is_some_and(Play::is_over);
+    // All of them have the same `Play`: one from before knows of its end too, and not how it came.
+    let over = |v: &View| match &v.state {
+        State::Content(content) => content.partial.is_some(),
+        _ => false,
+    };
     let view = preview.until(Duration::from_secs(12), over);
     let State::Content(content) = &view.state else {
         unreachable!();
     };
+    assert!(content.play.as_ref().unwrap().is_over());
     let partial = content.partial.unwrap();
     assert_eq!(partial.unit, Unit::Time);
     (view, partial.why)

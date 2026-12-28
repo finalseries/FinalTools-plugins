@@ -201,6 +201,25 @@ pub fn has_player() -> bool {
     is_here
 }
 
+/// Whether there is anything to be heard on here. Without it a film is only seen, and a song is not played.
+pub fn has_sound() -> bool {
+    use std::io::Write;
+    use windows::Win32::Media::Audio::*;
+    use windows::Win32::System::Com::*;
+    // SAFETY: only calls to Windows.
+    let is_here = unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let all: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        all.GetDefaultAudioEndpoint(eRender, eMultimedia).is_ok()
+    };
+    if !is_here {
+        let said = "NOT TESTED HERE: nothing is there to be heard on\n";
+        let _ = std::io::stderr().write_all(said.as_bytes());
+    }
+    is_here
+}
+
 /// 16 bits, one after another.
 pub fn wav(seconds: u32) -> Vec<u8> {
     const HERTZ: u32 = 8_000;

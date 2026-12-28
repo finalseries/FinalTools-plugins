@@ -141,7 +141,7 @@ fn both_processes_together_stay_below_300_mb() {
             play.tell(Command::Seek(length * (n * 7 % 90) / 100));
         }
         std::thread::sleep(Duration::from_millis(10));
-        let now = (memory(own) - before.min(memory(own)), memory(worker));
+        let now = (memory(own).saturating_sub(before), memory(worker));
         if now.0 + now.1 > most.0 + most.1 {
             most = now;
         }

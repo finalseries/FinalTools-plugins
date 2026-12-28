@@ -166,7 +166,9 @@ impl View {
                 Why::Online => Some((Action::Fetch, "下载并预览")),
                 // To look at it again would only find it online, as before.
                 Why::Failed(Reason::DownloadFailed) => Some((Action::Fetch, RETRY)),
-                Why::Failed(_) | Why::Drive(_) => Some((Action::Reload, RETRY)),
+                Why::Failed(_) | Why::Drive(_) | Why::Unplayable(Unplayable::Unheard) => {
+                    Some((Action::Reload, RETRY))
+                }
                 _ => None,
             },
             State::Content(content) => {

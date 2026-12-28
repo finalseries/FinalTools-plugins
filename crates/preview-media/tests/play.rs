@@ -22,12 +22,13 @@ fn a_film_does_as_it_is_told_and_nothing_before() {
     let preview = Preview::new();
     let play = preview.play(sample("film.mp4"));
     let media = play.media().clone();
+    let sound = [Track::Unheard, Track::Plays][usize::from(has_sound())];
     let is = Media {
         size: Some((160, 90)),
         length: Some(2_000_000),
         seeks: true,
         picture: Track::Plays,
-        sound: Track::Plays,
+        sound,
         sounds: 1,
         title: Some("影片".into()),
         artist: Some("某人".into()),
@@ -71,8 +72,14 @@ fn a_song_has_its_picture_and_who_it_is_by() {
         return;
     }
     let preview = Preview::new();
+    let has_sound = has_sound();
     for name in ["song.mp3", "song.m4a", "song.wma", "song.flac", "song.ogg"] {
         let view = preview.show(sample(name));
+        if !has_sound {
+            let is = Some(Why::Unplayable(Unplayable::Unheard));
+            assert_eq!(why(&view), is, "{name}");
+            continue;
+        }
         let State::Content(content) = &view.state else {
             panic!("{name}: {:?}", view.notes());
         };
@@ -89,6 +96,9 @@ fn a_song_has_its_picture_and_who_it_is_by() {
             (!["song.ogg", "song.wma"].contains(&name)).then_some((96, 96)),
             "{name}"
         );
+    }
+    if !has_sound {
+        return;
     }
     let folder = Folder::new();
     let play = preview.play(folder.file("a.wav", wav(3)));
@@ -109,10 +119,18 @@ fn one_without_the_other_is_played_and_said() {
         (media.picture, media.sound, media.size)
     };
     let (is, not) = (Track::Plays, Track::Cannot);
-    assert_eq!(of("ten.mp4"), (not, is, None));
-    assert_eq!(of("ac3.mkv"), (is, not, Some((160, 90))));
-    assert_eq!(of("turned.mp4"), (is, is, Some((90, 160))));
-    assert_eq!(of("film.ts"), (is, is, Some((160, 90))));
+    let (heard, silent) = if has_sound() {
+        assert_eq!(of("ten.mp4"), (not, is, None));
+        (is, not)
+    } else {
+        // Which of them is why it is not heard nobody can tell then.
+        let is = Some(Why::Unplayable(Unplayable::Unheard));
+        assert_eq!(why(&preview.show(sample("ten.mp4"))), is);
+        (Track::Unheard, Track::Unheard)
+    };
+    assert_eq!(of("ac3.mkv"), (is, silent, Some((160, 90))));
+    assert_eq!(of("turned.mp4"), (is, heard, Some((90, 160))));
+    assert_eq!(of("film.ts"), (is, heard, Some((160, 90))));
     // What it is called does not matter.
     let folder = Folder::new();
     let film = std::fs::read(sample("film.mp4")).unwrap();
@@ -158,13 +176,18 @@ fn everybody_else_does_with_the_file_what_they_want() {
     wait("it goes on", || at(&play) > 0.2);
     std::fs::rename(&path, folder.0.join("b.mp4")).unwrap();
     std::fs::write(&path, "another").unwrap();
-    let over = |v: &safe_read::View| play_of(v).is_none_or(|play| play.is_over());
+    // A view from before knows of the end too, and not how it came.
+    let over = |v: &safe_read::View| match &v.state {
+        State::Content(content) => content.partial.is_some(),
+        _ => true,
+    };
     let view = preview.until(Duration::from_secs(2), over);
     let State::Content(content) = &view.state else {
         panic!("{:?}", view.notes());
     };
     // What was seen last stays.
-    assert!(content.play.as_ref().unwrap().picture().is_some());
+    let play = content.play.as_ref().unwrap();
+    assert!(play.is_over() && play.picture().is_some());
     let partial = content.partial.unwrap();
     assert_eq!((partial.unit, partial.why), (Unit::Time, None));
     assert!(view.gone || view.changed);

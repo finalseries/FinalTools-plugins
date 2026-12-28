@@ -32,6 +32,8 @@ pub enum Unplayable {
     Protected,
     /// There is neither sound nor picture in it.
     Nothing,
+    /// There is only sound in it, and this computer has nothing to be heard on.
+    Unheard,
 }
 
 impl Unplayable {
@@ -43,6 +45,7 @@ impl Unplayable {
             }
             Unplayable::Protected => "文件受到版权保护，无法预览",
             Unplayable::Nothing => "文件里没有可以播放的内容",
+            Unplayable::Unheard => "这台电脑没有可用的声音输出设备，无法播放",
         }
     }
 }

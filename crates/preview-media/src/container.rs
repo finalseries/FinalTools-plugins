@@ -41,8 +41,16 @@ impl Container {
 
     /// `head` is the first 4,096 bytes, or all there are. What begins with a tag is told by what comes `after` it.
     pub fn of(head: &[u8], after: Option<&[u8]>) -> Option<Container> {
+        // Some of these names are words that a text may begin with.
+        if is_text(head) {
+            return None;
+        }
         let found = match head {
-            [_, _, _, _, a, b, c, d, ..] if is_box([*a, *b, *c, *d]) => Container::Mp4,
+            [w, x, y, z, a, b, c, d, ..]
+                if is_box([*a, *b, *c, *d]) && is_length([*w, *x, *y, *z]) =>
+            {
+                Container::Mp4
+            }
             [0x1A, 0x45, 0xDF, 0xA3, ..] => Container::Matroska,
             [0x30, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, ..] => Container::Asf,
             [b'R', b'I', b'F', b'F', _, _, _, _, b'A', b'V', b'I', b' ', ..] => Container::Avi,
@@ -57,8 +65,7 @@ impl Container {
             },
             _ if is_transport(head) => Container::Transport,
             // Something else may be before the first one.
-            _ if !is_text(head) => return frames(head),
-            _ => return None,
+            _ => return frames(head),
         };
         Some(found)
     }
@@ -70,6 +77,11 @@ fn is_box(kind: [u8; 4]) -> bool {
         &kind,
         b"ftyp" | b"moov" | b"mdat" | b"free" | b"skip" | b"wide" | b"pnot" | b"styp"
     )
+}
+
+/// With its own eight bytes. 0 is up to the end of the file, and after 1 comes a longer number.
+fn is_length(bytes: [u8; 4]) -> bool {
+    matches!(u32::from_be_bytes(bytes), 0 | 1 | 8..)
 }
 
 /// Packets of 188 bytes, or of 192 with the time before each.
@@ -170,8 +182,8 @@ mod tests {
             (b"\0\0\0\x08wide\0\0", Container::Mp4),
             (b"\x1A\x45\xDF\xA3....", Container::Matroska),
             (b"\x30\x26\xB2\x75\x8E\x66\xCF\x11\xA6", Container::Asf),
-            (b"RIFF....AVI LIST", Container::Avi),
-            (b"RIFF....WAVEfmt ", Container::Wave),
+            (b"RIFF\x24\0\0\0AVI LIST", Container::Avi),
+            (b"RIFF\x24\0\0\0WAVEfmt ", Container::Wave),
             (b"\0\0\x01\xBA....", Container::Program),
             (b"fLaC\0\0", Container::Flac),
             (b"OggS\0\x02", Container::Ogg),
@@ -228,10 +240,15 @@ mod tests {
             "\u{FEFF}影片\n".as_bytes(),
             &"影".as_bytes()[..2],
             &wide,
+            b"let free = 1;\n",
+            b"let skip: number[] = [];",
+            b"ID3 = 1;",
+            b"OggS();",
         ] {
             assert!(is_text(text) && of(text).is_none(), "{text:?}");
         }
         assert!(!is_text(b"") && !is_text(b"\0\0") && !is_text(&[0x80, 0x81, 0xFF]));
         assert_eq!(of(b"\0\x01\x02"), None);
+        assert_eq!(of(b"\0\0\0\x07free\0\0"), None);
     }
 }

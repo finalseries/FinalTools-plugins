@@ -39,6 +39,8 @@ pub enum Track {
     Plays,
     /// It is there, and Windows does not play it.
     Cannot,
+    /// It is there, and this computer has nothing to be heard on.
+    Unheard,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,12 +168,16 @@ impl Play {
 
     /// Where it is, reckoned from when that was heard last.
     pub fn now(&self) -> Now {
-        let state = self.state();
+        self.reckoned(&self.state())
+    }
+
+    fn reckoned(&self, state: &State) -> Now {
         let mut now = state.now;
         if now.going == Going::Plays && !state.over {
             // It is heard of more often than that.
             let since = state.since.elapsed().min(Duration::from_secs(1));
-            now.at += since.as_micros() as u64 * u64::from(now.speed) / 100;
+            let more = since.as_micros() as u64 * u64::from(now.speed) / 100;
+            now.at = now.at.saturating_add(more);
             now.at = now.at.min(self.0.media.length.unwrap_or(u64::MAX));
         }
         now
@@ -194,8 +200,8 @@ impl Play {
     }
 
     pub fn end(&self) {
-        let now = self.now();
         let mut state = self.state();
+        let now = self.reckoned(&state);
         (state.now, state.asked, state.over) = (now, 0, true);
         state.now.going = Going::Paused;
     }
@@ -281,6 +287,12 @@ mod tests {
         assert!(play.heard(Now { at, going, speed }, 0));
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(play.now().at, 1_000);
+        // Whoever says it may say anything.
+        let play = Play::by_hand(Media::default(), |_| {});
+        let (at, speed) = (u64::MAX, u32::MAX);
+        assert!(play.heard(Now { at, going, speed }, 0));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(play.now().at, u64::MAX);
     }
 
     #[test]
