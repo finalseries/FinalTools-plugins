@@ -177,9 +177,16 @@ impl Processes {
             popup_scroll: ScrollHandle::new(),
             moved: Cell::new(false),
             word: SharedString::default(),
-            clipboard: Arc::new(|text, is_private| match is_private {
-                true => clipboard::copy_private(text).is_ok(),
-                false => clipboard::copy(text).is_ok(),
+            clipboard: Arc::new(|text, is_private| {
+                #[cfg(feature = "trial")]
+                if let Some(done) = crate::trial::copies(text, is_private) {
+                    return done;
+                }
+                let copy = match is_private {
+                    true => clipboard::copy_private,
+                    false => clipboard::copy,
+                };
+                copy(text).is_ok()
             }),
             #[cfg(test)]
             is_given: false,

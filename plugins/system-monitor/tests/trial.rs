@@ -79,12 +79,19 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         .filter(|t| t.kind == UIA_RadioButtonControlTypeId && t.chosen == Some(true))
         .map(|t| t.name.clone())
         .collect();
-    assert_eq!(chosen, [t(words::APPEARANCE_SYSTEM), t(words::INTERVAL_1)]);
+    let defaults = [
+        words::APPEARANCE_SYSTEM,
+        words::INTERVAL_1,
+        words::VIEW_GROUPS,
+        words::OF_PROCESSOR,
+        words::FALLING,
+    ];
+    assert_eq!(chosen, defaults.map(t));
     let groups: Vec<_> = things
         .iter()
         .filter(|t| t.about.contains(&*words::DEFAULT_IS.with(&[""])))
         .collect();
-    assert_eq!(groups.len(), 2, "{things:#?}");
+    assert_eq!(groups.len(), 6, "{things:#?}");
     assert_eq!(marks(&place), 1);
     assert!(person.closes() < seconds(5));
     assert_eq!(marks(&place), 0);
@@ -95,7 +102,12 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
 fn every_control_says_what_it_is() {
     let place = Place::new("controls");
     let person = place.open(exe());
-    for page in [words::SETTINGS, words::PRIVACY, words::ABOUT] {
+    for page in [
+        words::PROCESSES,
+        words::SETTINGS,
+        words::PRIVACY,
+        words::ABOUT,
+    ] {
         person.presses(&t(page));
         pause(300);
         for thing in person.things() {
@@ -737,7 +749,9 @@ fn in_the_language_for_tests_every_word_is_marked() {
                 "System",
                 "系统",
             ];
-            if of_windows.contains(&thing.kind) || window.contains(&name.as_str()) {
+            // A row begins with a name, which is of others.
+            let is_row = thing.kind == UIA_TreeItemControlTypeId;
+            if is_row || of_windows.contains(&thing.kind) || window.contains(&name.as_str()) {
                 continue;
             }
             for words in [name, about].into_iter().filter(|w| !w.is_empty()) {
@@ -749,6 +763,7 @@ fn in_the_language_for_tests_every_word_is_marked() {
         }
     };
     for page in [
+        words::PROCESSES,
         words::SETTINGS,
         words::PRIVACY,
         words::ABOUT,
@@ -874,6 +889,7 @@ fn a_page_is_there_at_once() {
     let person = place.open(exe());
     for _ in 0..3 {
         for page in [
+            words::PROCESSES,
             words::SETTINGS,
             words::PRIVACY,
             words::ABOUT,
@@ -886,7 +902,7 @@ fn a_page_is_there_at_once() {
     person.quits();
     let shown = place.said("shown.txt");
     println!("ms: {}", shown.join(", "));
-    assert_eq!(shown.len(), 12);
+    assert_eq!(shown.len(), 15);
     for line in shown {
         let ms: u32 = line.split_once(' ').unwrap().1.parse().unwrap();
         assert!(ms <= 300, "{line}");

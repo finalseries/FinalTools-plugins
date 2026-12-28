@@ -18,6 +18,7 @@ fn main() {
             "dxgi",
             "icuuc",
             "iphlpapi",
+            "netapi32",
             "uiautomationcore",
             "userenv",
             "winmm",

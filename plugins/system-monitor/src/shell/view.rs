@@ -33,7 +33,9 @@ impl Render for Shell {
         let question = self.question_view(cx);
 
         let focused = self.controls.get_mut().focused(window);
-        let instead = self.controls.get_mut().instead(focused.as_ref());
+        let controls = self.controls.borrow();
+        let instead = controls.instead(focused.as_ref(), |region| self.is_reached(region));
+        drop(controls);
         if let Some(name) = instead {
             let handle = self.controls.get_mut().handle(name, cx);
             cx.defer_in(window, move |_, window, cx| window.focus(&handle, cx));

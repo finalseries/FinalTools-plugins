@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "系统监控, a FinalTools plug-in in a window of its own: what this computer is doing. So far its shell: settings, privacy, diagnostics."
+description = "系统监控, a FinalTools plug-in in a window of its own: what this computer is doing, and which processes do it."
 
 [features]
 # The ways to make it fail, and the language for tests, which the acceptance needs (docs/system-monitor-m1.md). Never in
@@ -29,6 +29,10 @@ required-features = ["trial"]
 
 [[test]]
 name = "metrics"
+required-features = ["trial"]
+
+[[test]]
+name = "processes"
 required-features = ["trial"]
 
 [target.'cfg(windows)'.dependencies]
@@ -99,6 +103,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Variant",
     "Win32_UI_Input_KeyboardAndMouse",
 ]

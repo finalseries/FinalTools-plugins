@@ -494,6 +494,27 @@ fn a_command_line_is_copied_as_it_is_or_after_a_question(cx: &mut TestAppContext
     }
 }
 
+/// A screen reader can put the keyboard anywhere.
+#[gpui::test]
+fn the_keyboard_stays_in_the_question(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    copy_command(&shell, cx, Shown::Value(outside("a\nb")));
+    for behind in [SEARCH, LIST, closer::FIELDS] {
+        shell.update_in(cx, |s, window, cx| s.focus_on(behind, window, cx));
+        next_frame(&shell, cx);
+        assert_eq!(at(&shell, cx), controls::CANCEL, "{behind}");
+    }
+    assert!(matches!(asks(&shell, cx), Some(Question::CopyCommand(_))));
+    key(cx, "escape");
+    // The same goes for what is over the page.
+    press(&shell, cx, "processes-columns");
+    let was = at(&shell, cx);
+    shell.update_in(cx, |s, window, cx| s.focus_on(SEARCH, window, cx));
+    next_frame(&shell, cx);
+    assert_eq!(at(&shell, cx), was);
+}
+
 #[gpui::test]
 fn what_is_paused_stays_and_says_so(cx: &mut TestAppContext) {
     let stage = Stage::new();

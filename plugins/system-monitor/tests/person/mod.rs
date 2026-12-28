@@ -8,13 +8,14 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
+use windows::core::{implement, BOOL, BSTR, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -244,6 +245,17 @@ fn text(of: Option<BSTR>) -> String {
     of.map_or_else(String::new, |b| String::from_utf16_lossy(&b))
 }
 
+fn letters(of: &VARIANT) -> String {
+    // SAFETY: what is in it is read as what it says it is.
+    unsafe {
+        let of = &of.Anonymous.Anonymous;
+        match of.vt == VT_BSTR {
+            true => String::from_utf16_lossy(&of.Anonymous.bstrVal),
+            false => String::new(),
+        }
+    }
+}
+
 /// One thing in the window, as it is read out.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Thing {
@@ -252,6 +264,8 @@ pub struct Thing {
     pub about: String,
     pub value: String,
     pub chosen: Option<bool>,
+    /// Whether what is under it is shown, if there is any.
+    pub open: Option<bool>,
     pub focused: bool,
 }
 
@@ -309,17 +323,38 @@ impl Person {
         loop {
             match self.elements().and_then(|all| of(&all)) {
                 Ok(read) => return read,
-                Err(e) => assert!(Instant::now() < end, "the window cannot be read: {e}"),
+                Err(e) => assert!(
+                    self.is_there() && Instant::now() < end,
+                    "the window cannot be read: {e}, {}",
+                    self.end()
+                ),
             }
             pause(20);
         }
     }
 
+    /// With all that is asked of them later: one by one that would take so long that the list has others by then.
     fn elements(&self) -> windows_core::Result<Vec<IUIAutomationElement>> {
         // SAFETY: as above.
         unsafe {
             let root = self.ui.ElementFromHandle(self.window)?;
-            let all = root.FindAll(TreeScope_Descendants, &self.ui.ControlViewCondition()?)?;
+            let with = self.ui.CreateCacheRequest()?;
+            for of in [
+                UIA_ControlTypePropertyId,
+                UIA_NamePropertyId,
+                UIA_FullDescriptionPropertyId,
+                UIA_IsKeyboardFocusablePropertyId,
+                UIA_ValueValuePropertyId,
+                UIA_IsValuePatternAvailablePropertyId,
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_IsExpandCollapsePatternAvailablePropertyId,
+            ] {
+                with.AddProperty(of)?;
+            }
+            let any = self.ui.ControlViewCondition()?;
+            let all = root.FindAllBuildCache(TreeScope_Descendants, &any, &with)?;
             // There is a title bar at least.
             let count = all.Length()?;
             if count == 0 {
@@ -332,24 +367,36 @@ impl Person {
     fn thing(e: &IUIAutomationElement) -> windows_core::Result<Thing> {
         // SAFETY: as above.
         unsafe {
-            let of_value: Result<IUIAutomationValuePattern, _> =
-                e.GetCurrentPatternAs(UIA_ValuePatternId);
-            let item: Result<IUIAutomationSelectionItemPattern, _> =
-                e.GetCurrentPatternAs(UIA_SelectionItemPatternId);
+            let flag = |of, has| -> windows_core::Result<Option<VARIANT>> {
+                let has = bool::try_from(&e.GetCachedPropertyValue(has)?).unwrap_or(false);
+                has.then(|| e.GetCachedPropertyValue(of)).transpose()
+            };
+            let value = flag(
+                UIA_ValueValuePropertyId,
+                UIA_IsValuePatternAvailablePropertyId,
+            )?;
+            let chosen = flag(
+                UIA_SelectionItemIsSelectedPropertyId,
+                UIA_IsSelectionItemPatternAvailablePropertyId,
+            )?;
+            let open = flag(
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+                UIA_IsExpandCollapsePatternAvailablePropertyId,
+            )?;
+            let open = open.and_then(|v| i32::try_from(&v).ok());
+            let about = e.GetCachedPropertyValue(UIA_FullDescriptionPropertyId)?;
             Ok(Thing {
-                kind: e.CurrentControlType()?,
-                name: text(Some(e.CurrentName()?)),
-                about: text(
-                    e.cast::<IUIAutomationElement6>()
-                        .ok()
-                        .and_then(|e| e.CurrentFullDescription().ok()),
-                ),
-                value: text(of_value.ok().and_then(|v| v.CurrentValue().ok())),
-                chosen: item
-                    .ok()
-                    .and_then(|i| i.CurrentIsSelected().ok())
-                    .map(|s| s.as_bool()),
-                focused: e.CurrentHasKeyboardFocus()?.as_bool(),
+                kind: e.CachedControlType()?,
+                name: text(Some(e.CachedName()?)),
+                about: letters(&about),
+                value: value.as_ref().map_or_else(String::new, letters),
+                chosen: chosen.and_then(|v| bool::try_from(&v).ok()),
+                open: open
+                    .filter(|o| *o != ExpandCollapseState_LeafNode.0)
+                    .map(|o| o == ExpandCollapseState_Expanded.0),
+                // Never so in what is read together.
+                focused: e.CachedIsKeyboardFocusable()?.as_bool()
+                    && e.CurrentHasKeyboardFocus().is_ok_and(|f| f.as_bool()),
             })
         }
     }
@@ -394,8 +441,8 @@ impl Person {
     ) -> windows_core::Result<Option<UIA_CONTROLTYPE_ID>> {
         // SAFETY: as above.
         unsafe {
-            let is_it = text(Some(e.CurrentName()?)) == name;
-            is_it.then(|| e.CurrentControlType()).transpose()
+            let is_it = text(Some(e.CachedName()?)) == name;
+            is_it.then(|| e.CachedControlType()).transpose()
         }
     }
 
@@ -451,6 +498,71 @@ impl Person {
         Self::press(&button).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 
+    /// The row of the page of processes in whose name that is, with a comma after it.
+    pub fn row(&self, words: &str) -> Option<Thing> {
+        let words = format!("{words}，");
+        let all = self.things().into_iter();
+        let mut rows = all.filter(|t| Self::is_row(t.kind));
+        rows.find(|t| t.name.contains(&words))
+    }
+
+    fn is_row(kind: UIA_CONTROLTYPE_ID) -> bool {
+        [UIA_TreeItemControlTypeId, UIA_ListItemControlTypeId].contains(&kind)
+    }
+
+    /// All of them that are drawn.
+    pub fn rows(&self) -> Vec<Thing> {
+        let all = self.things().into_iter();
+        all.filter(|t| Self::is_row(t.kind)).collect()
+    }
+
+    /// Chooses that row, as a screen reader does. Its name may be another by the next moment.
+    pub fn presses_row(&self, words: &str) {
+        let words = format!("{words}，");
+        until(&format!("row “{words}”"), LONG, || {
+            let one = self.reads(|all| {
+                for e in all {
+                    // SAFETY: as above.
+                    let (kind, name) = unsafe { (e.CachedControlType()?, e.CachedName()?) };
+                    if Self::is_row(kind) && text(Some(name)).contains(&words) {
+                        return Ok(Some(e.clone()));
+                    }
+                }
+                Ok(None)
+            });
+            one.and_then(|e| Self::press(&e).ok())
+        });
+    }
+
+    /// Brings the keyboard to what has this name, as a screen reader does.
+    pub fn goes_to(&self, name: &str) {
+        until(&format!("“{name}” to go to"), LONG, || {
+            let one = self.reads(|all| {
+                for e in all {
+                    if Self::kind_of(e, name)?.is_some() {
+                        // SAFETY: as above.
+                        let can = unsafe { e.CachedIsKeyboardFocusable()? };
+                        if can.as_bool() {
+                            return Ok(Some(e.clone()));
+                        }
+                    }
+                }
+                Ok(None)
+            });
+            // SAFETY: as above.
+            one.and_then(|e| unsafe { e.SetFocus() }.ok())
+        });
+        pause(60);
+    }
+
+    /// Letters and numbers alone: each is a key.
+    pub fn types(&self, text: &str) {
+        for c in text.chars() {
+            assert!(c.is_ascii_alphanumeric());
+            self.key(c.to_ascii_uppercase() as u16);
+        }
+    }
+
     /// Once, and it is no matter if the window is gone by then.
     pub fn tries_to_press(&self, name: &str) {
         let all = self.elements().unwrap_or_default();
@@ -494,6 +606,17 @@ impl Person {
             all.push_str(&self.hears());
             all.contains(words).then_some(())
         });
+    }
+
+    /// Whether the process is there, and what it said as it ended.
+    fn end(&self) -> String {
+        let mut code = 0;
+        // SAFETY: the handle lives, and has the right for it.
+        let _ = unsafe { GetExitCodeProcess(self.process, &mut code) };
+        match self.is_there() {
+            true => "the process is there".to_owned(),
+            false => format!("the process has ended with {code:#x}"),
+        }
     }
 
     pub fn is_there(&self) -> bool {

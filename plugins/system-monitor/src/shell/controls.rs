@@ -126,10 +126,21 @@ impl Controls {
         self.now.iter().any(|s| s.name == name)
     }
 
-    /// What the keyboard is to go to, when what it was at is not there any more: the nearest that is (SM-REQ-138).
-    pub fn instead(&self, focused: Option<&SharedString>) -> Option<SharedString> {
-        if focused.is_some_and(|f| self.is_there(f)) {
-            return None;
+    /// What the keyboard is to go to, when what it was at is not there any more: the nearest that is (SM-REQ-138). A screen
+    /// reader can bring it to what is behind a question, too: from there it goes back to where it was.
+    pub fn instead(
+        &self,
+        focused: Option<&SharedString>,
+        is_reached: impl Fn(Option<Region>) -> bool,
+    ) -> Option<SharedString> {
+        let at = focused.and_then(|f| self.now.iter().find(|s| s.name == *f));
+        if let Some(at) = at {
+            if is_reached(at.region) {
+                return None;
+            }
+            let mut reached = self.now.iter().filter(|s| is_reached(s.region));
+            let before = reached.clone().find(|s| Some(&s.name) == self.at.as_ref());
+            return before.or(reached.next()).map(|s| s.name.clone());
         }
         let was = focused.or(self.at.as_ref());
         let at = was
