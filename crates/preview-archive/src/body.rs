@@ -24,6 +24,9 @@ const ROW: f32 = 28.0;
 /// Further in for each folder it is in.
 const DEEPER: f32 = 16.0;
 const SIGN: f32 = 20.0;
+/// Between those and the name, of which there is always room for so much.
+const GAP: f32 = 6.0;
+const LEAST_NAME: f32 = 100.0;
 const SIZE: f32 = 92.0;
 const TIME: f32 = 180.0;
 /// So much there has to be of the names before there is room for anything beside them.
@@ -50,6 +53,8 @@ const END: usize = 40;
 
 const READING: &str = "正在读取…";
 const EMPTY: &str = "这个压缩文件是空的";
+/// There may be something in it for all anybody knows.
+const NONE: &str = "没能列出里面的项目";
 const UNKNOWN: &str = "未知";
 const ONLY: &str = "这里只列出清单，不会打开或解压里面的文件";
 
@@ -141,7 +146,10 @@ impl Body {
                 Record::Mark(mark) if !marks.contains(&mark) => marks.push(mark),
                 _ => {}
             };
-            self.items.add(part, other, |item| reading.hear(&item.name));
+            self.items.add(part, other, |item| {
+                reading.hear(&item.name);
+                item.target.iter().for_each(|target| reading.hear(target));
+            });
         }
         self.partly = content.partial.is_some();
         self.coming = content.coming;
@@ -158,21 +166,30 @@ impl Body {
     /// Anew from all that is known by now. What is open stays so, and what one looks at where it is.
     fn build(&mut self) {
         let since = Instant::now();
-        self.reading.guess();
-        let place = |tree: &Tree, row: usize| tree.rows.get(row).map(|n| tree.place(*n));
+        // All this by how the names were read until now.
+        let place = |tree: &Tree, row: usize| {
+            let n = tree.rows.get(row)?;
+            Some(tree.place(&self.items, &self.reading, *n))
+        };
         let top = (self.up.get() / f64::from(ROW)) as usize;
         // The selected one as long as it is seen, or else the first that is.
         let seen = (self.list.get().h / ROW) as usize;
         let is_seen = (top..=top + seen).contains(&self.now);
         let still = if is_seen { self.now } else { top };
         let (now, held) = (place(&self.tree, self.now), place(&self.tree, still));
-        let (opened, coming) = (self.tree.opened(), self.coming);
+        let opened = self.tree.opened(&self.items, &self.reading);
+        self.reading.guess();
+        let coming = self.coming;
         let (items, reading) = (&self.items, &self.reading);
+        let shown = now.filter(|_| self.touched);
         // The two know nothing of each other, and the person waits for both.
         (self.tree, self.sum) = std::thread::scope(|scope| {
             let sum = (!coming).then(|| scope.spawn(|| tree::sum(items, reading)));
             let mut tree = Tree::new(items, reading);
             tree.open_all(items, reading, &opened);
+            if let Some(place) = shown {
+                tree.reveal(items, reading, place);
+            }
             (tree, sum.and_then(|sum| sum.join().ok()))
         });
         if self.touched {
@@ -232,7 +249,7 @@ impl Body {
     /// Where the sign is that opens it.
     fn is_on_sign(&self, row: usize, x: f32) -> bool {
         let node = self.tree.node(self.tree.rows[row]);
-        let from = inset(node, self.list.get().w);
+        let from = inset(node.deep, self.list.get().w);
         node.what != What::One && x < from + SIGN
     }
 
@@ -294,9 +311,10 @@ impl Body {
     }
 }
 
-/// How far to the right a row begins in a window so wide.
-fn inset(node: &Node, width: f32) -> f32 {
-    EDGE + (f32::from(node.deep) * DEEPER).min((width * 0.35).max(0.0))
+/// How far to the right a row begins in a window so wide. However deep it is, there is room for some of its name.
+fn inset(deep: u8, width: f32) -> f32 {
+    let room = Columns::of(width).name - 2.0 * SIGN - GAP - LEAST_NAME;
+    EDGE + (f32::from(deep) * DEEPER).min((width * 0.35).min(room).max(0.0))
 }
 
 /// What is said of the items.
@@ -455,10 +473,25 @@ impl Body {
         if !words.is_empty() {
             all.push((Style::Plain, words));
         }
+        if node.is_own && self.items.get(node.item).name.end.is_some() {
+            let says = "名称中间的部分没有检查：那里有没有异常、和别的是否重复，无法确定。";
+            all.push((Style::Quiet, says.into()));
+        }
         if is_long {
             all.push(path);
         }
         all
+    }
+
+    /// What is there instead of a list without anything in it.
+    fn nothing(&self) -> &'static str {
+        if self.coming {
+            READING
+        } else if self.partly || !self.marks.is_empty() {
+            NONE
+        } else {
+            EMPTY
+        }
     }
 
     /// What there is to know of the archive as such.
@@ -625,7 +658,7 @@ impl Body {
         } else {
             (look.text, look.quiet)
         };
-        let mut x = row.x + inset(node, row.w);
+        let mut x = row.x + inset(node.deep, row.w);
         let end = row.x + EDGE + columns.name;
         let mut sign = |sign: &str| {
             to.sign(sign, quiet, Area { x, w: SIGN, ..row });
@@ -645,7 +678,7 @@ impl Body {
             "特殊项目" => "\u{E9CE}",
             _ => sign_of(&label),
         });
-        x += 6.0;
+        x += GAP;
         let words = self.words(node).join(" · ");
         // The name has at least half of the room, and whatever the words leave.
         let room = (end - x).max(0.0);
@@ -764,7 +797,7 @@ impl body::Body for Body {
         if self.tree.rows.is_empty() {
             self.list.set(Area::default());
             self.card.set(Area::default());
-            let text = if self.coming { READING } else { EMPTY };
+            let text = self.nothing();
             let h = to.height(text, Style::Title, w);
             let y = y + ((below.h - h) / 2.0).max(0.0);
             let at = Area { y, h, ..below };
@@ -832,7 +865,7 @@ impl body::Body for Body {
         // While it is read, nothing that changes with every one of them.
         let mut says = self.summary();
         if self.tree.rows.is_empty() && !self.coming {
-            says.push(EMPTY.into());
+            says.push(self.nothing().into());
         }
         if self.reading.is_unsure() {
             says.push(format!("名称编码 {}", self.encoding()));
@@ -1017,7 +1050,9 @@ impl body::Body for Body {
 
     fn notes(&self) -> Vec<String> {
         let text = |mark: &Mark| match mark {
-            Mark::Doubtful => "压缩文件记录的项目数和实际读到的不同，清单可能不完整",
+            Mark::Doubtful => {
+                "清单前后不一致（例如没有正常结束，或项目数和记录的不同），可能不完整"
+            }
             Mark::Scattered => "这是分卷压缩文件，内容分散在其他分卷里",
             Mark::Items => "项目超过 100,000 个，只列出前 100,000 个",
             Mark::Index => "清单超过 64 MB，只列出已经读到的部分",
@@ -1372,10 +1407,12 @@ mod tests {
         assert_eq!(labels(&body).len(), 4);
         assert!(labels(&body).contains(&"é".into()) && !labels(&body).contains(&"功能".into()));
         assert!(selected(&body).contains(".txt，文件，第 2 层"));
-        // In this one `\` is no part of a letter, so that there are other folders. Nothing is lost by it.
+        // In this one `\` is no part of a letter, so that there are other folders. The same one is selected still.
         body.chose(to("IBM 437"));
         assert!(labels(&body).contains(&"Ñ".into()));
+        assert!(selected(&body).contains(".txt，文件，第 3 层"));
         body.chose(to("Big5"));
+        assert!(selected(&body).starts_with("說明.txt，文件，第 2 层"));
         assert_eq!(body.sum.unwrap().folders, 2);
         // For the same file it stays, and for another one it is guessed again.
         body.chose(to("Shift_JIS"));
@@ -1385,6 +1422,57 @@ mod tests {
         assert!(again.line().ends_with("Shift_JIS"));
         let other = body_of(&same, kept.as_deref(), false);
         assert!(other.line().ends_with("Big5（推测）"));
+    }
+
+    #[test]
+    fn where_a_link_leads_is_guessed_as_well() {
+        let link = Item {
+            kind: Kind::Link,
+            target: Some(Name::new(b"\xA5\x5C\xAF\xE0/\xBB\xA1\xA9\xFA.txt", false)),
+            ..item(b"link")
+        };
+        let mut body = of(&[link]);
+        assert_eq!(body.buttons().len(), 1);
+        is_said(Did::Aloud(selected(&body)), &["目标：功能/說明.txt"]);
+        let choices = body.reading.choices();
+        body.chose(choices.iter().position(|c| *c == Code::Ibm437).unwrap());
+        assert!(!selected(&body).contains("功能"));
+    }
+
+    #[test]
+    fn it_is_empty_only_if_all_was_read() {
+        let of = |mark: Option<Mark>, why: bool| {
+            let mut all = vec![head(Format::TarGz, 9)];
+            all.extend(mark.map(Record::Mark));
+            let mut content = content(&[part(&all)], false);
+            content.partial = why.then_some(safe_read::Partial {
+                shown: 0,
+                total: None,
+                unit: safe_read::Unit::Things,
+                why: None,
+            });
+            body_of(&content, None, false).says()
+        };
+        assert!(of(None, false).ends_with(EMPTY));
+        for (mark, why) in [
+            (None, true),
+            (Some(Mark::Late), true),
+            (Some(Mark::Doubtful), false),
+        ] {
+            assert!(of(mark, why).ends_with(NONE));
+        }
+    }
+
+    #[test]
+    fn of_one_that_is_very_deep_there_is_some_name_to_see() {
+        for width in [400.0, 620.0, 800.0, 1_600.0] {
+            let name = EDGE + Columns::of(width).name;
+            for deep in 0..tree::DEEP as u8 {
+                let x = inset(deep, width) + 2.0 * SIGN + GAP;
+                assert!(name - x >= LEAST_NAME, "{deep} in {width}");
+                assert!(inset(deep, width) >= inset(deep.saturating_sub(1), width));
+            }
+        }
     }
 
     #[test]

@@ -144,9 +144,9 @@ impl Reading {
         Code::all(self.system)
     }
 
+    /// From the next [`Reading::guess`] on.
     pub fn choose(&mut self, code: Code) {
         self.chosen = Some(code);
-        self.set(code);
     }
 
     /// One more to guess by.
@@ -161,10 +161,11 @@ impl Reading {
 
     /// With what there is by now. True if they are read in another way than before.
     pub fn guess(&mut self) -> bool {
-        if self.chosen.is_some() || self.sample.is_empty() {
-            return false;
-        }
-        let code = guess(&self.sample, self.system);
+        let code = match self.chosen {
+            Some(code) => code,
+            None if self.sample.is_empty() => return false,
+            None => guess(&self.sample, self.system),
+        };
         let is_new = code != self.code;
         if is_new {
             self.set(code);
@@ -234,19 +235,44 @@ impl Reading {
         None
     }
 
-    /// One that leads out of where it is unpacked to: it is said, and is in no folder.
+    /// The last bytes of a name that is not there whole, from the first one on that surely begins a letter.
+    fn tail<'a>(&self, name: &Name<'a>) -> Option<Name<'a>> {
+        let end = name.end?;
+        let begins = |at: usize| {
+            if name.sure || self.code == Code::UTF_8 {
+                return !(0x80..0xC0).contains(&end[at]);
+            }
+            // Of two that are ASCII the second is in no letter of several.
+            end[at] < 0x30 || at > 0 && end[at - 1].is_ascii() && end[at].is_ascii()
+        };
+        let from = (0..end.len()).find(|at| begins(*at)).unwrap_or(0);
+        Some(Name::new(&end[from..], name.sure))
+    }
+
+    /// One that leads out of where it is unpacked to: it is said, and is in no folder. Of a name that is not there whole only
+    /// what is there can be looked at.
     pub fn is_odd(&self, name: &Name) -> bool {
+        matches!(name.bytes.first(), Some(b'/' | b'\\'))
+            || self.has_odd(name, false, name.end.is_some())
+            || self
+                .tail(name)
+                .is_some_and(|tail| self.has_odd(&tail, true, false))
+    }
+
+    /// Whether a part of it leads elsewhere. The first or the last one may be only a piece of what it is.
+    fn has_odd(&self, name: &Name, cut_before: bool, cut_behind: bool) -> bool {
         let bytes = name.bytes;
-        let mut from = 0;
         let up = b"..";
-        if matches!(bytes.first(), Some(b'/' | b'\\')) || bytes.contains(&b':') {
+        if bytes.contains(&b':') {
             return true;
         }
         if !bytes.windows(2).any(|two| two == up) {
             return false;
         }
+        let mut from = 0;
         while let Some((step, next)) = self.step(name, from) {
-            if &bytes[step] == up {
+            let is_piece = cut_before && step.start == 0 || cut_behind && step.end == bytes.len();
+            if &bytes[step] == up && !is_piece {
                 return true;
             }
             from = next;
@@ -258,12 +284,13 @@ impl Reading {
     pub fn is_folder(&self, name: &Name, kind: Kind) -> bool {
         match kind {
             Kind::Folder => true,
-            Kind::File if name.end.is_none() => match name.bytes.last() {
+            Kind::File => match name.end.unwrap_or(name.bytes).last() {
                 Some(b'/') => true,
                 Some(b'\\') => {
+                    let name = self.tail(name).unwrap_or(*name);
                     let mut from = 0;
                     let last = name.bytes.len() - 1;
-                    while let Some(at) = self.separator(name, from) {
+                    while let Some(at) = self.separator(&name, from) {
                         if at == last {
                             return true;
                         }
@@ -385,6 +412,40 @@ mod tests {
                 "{plain}"
             );
         }
+    }
+
+    #[test]
+    fn of_a_name_that_is_not_there_whole_the_end_counts_as_well() {
+        let big5 = read(Code::Of(Encoding::BIG5));
+        let utf8 = read(Code::UTF_8);
+        let long = |first: &[u8], end: &[u8]| {
+            let mut all = first.repeat(20_000);
+            all.extend(end);
+            all
+        };
+        let is_odd = |reading: &Reading, bytes: &[u8]| reading.is_odd(&Name::new(bytes, false));
+        for end in [&b"/../x"[..], b"\\..\\x", b"/..", b"a:b", b"/a/../"] {
+            assert!(is_odd(&utf8, &long(b"x", end)), "{end:?}");
+            assert!(is_odd(&utf8, &long("中".as_bytes(), end)), "{end:?}");
+            assert!(is_odd(&big5, &long(b"\xA4\xA4", &[b"xx", end].concat())));
+        }
+        for end in [&b"x.."[..], b"/..x", b"/.../x", b".txt"] {
+            assert!(!is_odd(&utf8, &long(b"x", end)), "{end:?}");
+        }
+        // The `\` is in "功", and what is cut off in the middle may go on.
+        assert!(!is_odd(&big5, &long(b"\xA5\x5C", b"..")));
+        let cut = |before: usize| [&vec![b'x'; before][..], b"/..", &[b'y'; 999]].concat();
+        assert!(!is_odd(&utf8, &cut(crate::list::LONG - 3)));
+        assert!(!is_odd(&utf8, &cut(20_000 - crate::list::LAST - 3)));
+
+        let is_folder = |reading: &Reading, bytes: &[u8]| {
+            reading.is_folder(&Name::new(bytes, false), Kind::File)
+        };
+        assert!(is_folder(&utf8, &long(b"x", b"\\")));
+        assert!(is_folder(&utf8, &long("中".as_bytes(), b"/")));
+        assert!(!is_folder(&utf8, &long(b"x", b"\\x")));
+        assert!(!is_folder(&big5, &long(b"x", b"\xA5\x5C")));
+        assert!(is_folder(&big5, &long(b"x", b"\xA5\x5C\x5C")));
     }
 
     #[test]

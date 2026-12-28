@@ -97,14 +97,16 @@ pub(crate) struct Node {
     hash: u64,
 }
 
-/// Which node it was, whatever its name is read as now.
+/// Which node it was, whatever its name is read as now. How deep it is may be another thing then: in some encodings a letter
+/// has a `\` in it that is one of its own in others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Place {
     item: u32,
-    /// None for the one of the odd.
-    deep: Option<u8>,
-    is_one: bool,
+    /// How many bytes of the item's name are that of the folder, or all of them. None for the one of the odd.
+    end: Option<u32>,
 }
+
+const ALL: Option<u32> = Some(u32::MAX);
 
 /// How much there is of all.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -210,7 +212,8 @@ impl Tree {
             let text = reading.text(&item.name.bytes[at.step.clone()], item.name.sure);
             // Of those that are in the same folder only one needs it.
             let key = (!at.is_inner).then(|| key.of(&text));
-            Some((self.hash_of(&text), key, at))
+            let end = item.name.end.filter(|_| !at.is_inner);
+            Some((self.hash_of(&text, end), key, at))
         });
         for (n, known) in here.iter().copied().zip(known) {
             let Some((hash, made, at)) = known else {
@@ -279,7 +282,7 @@ impl Tree {
         let of = |(node, key): (&Node, Box<[u8]>)| {
             let item = items.get(node.item);
             let is_folder = node.what == What::Folder || reading.is_folder(&item.name, item.kind);
-            (!is_folder, key, item.name.bytes)
+            (!is_folder, key, item.name.bytes, item.name.end)
         };
         let ranks: Vec<_> = new.iter().zip(keys).map(of).collect();
         let mut sorted: Vec<u32> = (0..new.len() as u32).collect();
@@ -302,7 +305,7 @@ impl Tree {
         let known = each(all.len(), |at| {
             let name = items.get(self.order[all.start as usize + at]).name;
             let text = reading.text(name.bytes, name.sure);
-            (self.hash_of(&text), key.of(&text))
+            (self.hash_of(&text, name.end), key.of(&text))
         });
         for (hash, _) in &known {
             *names.entry(*hash).or_default() += 1;
@@ -326,8 +329,10 @@ impl Tree {
         from..self.nodes.len() as u32
     }
 
-    fn hash_of(&self, text: &str) -> u64 {
-        hash_of(&self.hash, 0, text)
+    /// Two that are not there whole may still differ in their last bytes.
+    fn hash_of(&self, text: &str, end: Option<&[u8]>) -> u64 {
+        let before = end.map_or(0, |end| self.hash.hash_one(end));
+        hash_of(&self.hash, before, text)
     }
 
     /// Whether it is one that can be opened. [`Tree::list`] is to be called then.
@@ -378,22 +383,24 @@ impl Tree {
         }
     }
 
-    pub fn place(&self, n: u32) -> Place {
+    pub fn place(&self, items: &Items, reading: &Reading, n: u32) -> Place {
         let node = self.node(n);
-        Place {
-            item: node.item,
-            deep: (node.what != What::Odd).then_some(node.deep),
-            is_one: node.what == What::One,
-        }
+        let end = match node.what {
+            What::Odd => None,
+            _ if node.is_own => ALL,
+            _ => locate(reading, &items.get(node.item), node.deep).map(|at| at.step.end as u32),
+        };
+        let item = node.item;
+        Place { item, end }
     }
 
     /// All that are open, and the closed ones they are in, each before those that are in it.
-    pub fn opened(&self) -> Vec<(Place, bool)> {
+    pub fn opened(&self, items: &Items, reading: &Reading) -> Vec<(Place, bool)> {
         let mut all = Vec::new();
         let mut needed = vec![false; self.nodes.len()];
         for (n, node) in self.nodes.iter().enumerate().rev() {
             if node.open || needed[n] {
-                all.push((self.place(n as u32), node.open));
+                all.push((self.place(items, reading, n as u32), node.open));
                 if let Some(parent) = node.parent {
                     needed[parent as usize] = true;
                 }
@@ -406,7 +413,11 @@ impl Tree {
     /// Opens what was open before, though more came since, or the names are read in another way.
     pub fn open_all(&mut self, items: &Items, reading: &Reading, places: &[(Place, bool)]) {
         for (place, open) in places {
-            if let Some(n) = self.find(items, reading, *place, false) {
+            // What is odd only now is in no folder that was open.
+            if place.end.is_some() && reading.is_odd(&items.get(place.item).name) {
+                continue;
+            }
+            if let Some(n) = self.make(items, reading, *place) {
                 self.open(items, reading, n);
                 self.nodes[n as usize].open &= open;
             }
@@ -414,52 +425,71 @@ impl Tree {
         self.list();
     }
 
-    /// That one. If it is not made, `nearest` is the deepest folder it is in that is.
-    fn find(&self, items: &Items, reading: &Reading, place: Place, nearest: bool) -> Option<u32> {
+    /// That one is seen, if only folders are around it that there were not before.
+    pub fn reveal(&mut self, items: &Items, reading: &Reading, place: Place) {
+        self.make(items, reading, place);
+        self.list();
+    }
+
+    /// That one, with all it is in. What is made for it is open: nobody closed it.
+    fn make(&mut self, items: &Items, reading: &Reading, place: Place) -> Option<u32> {
+        loop {
+            let (n, is_it) = self.find(items, reading, place)?;
+            if is_it {
+                return Some(n);
+            }
+            if self.node(n).inside.is_some() || !self.open(items, reading, n) {
+                return None;
+            }
+        }
+    }
+
+    /// That one, and true. If it is not made, the deepest folder it is in that is.
+    fn find(&self, items: &Items, reading: &Reading, place: Place) -> Option<(u32, bool)> {
         let item = items.get(place.item);
-        let is_odd = place.deep.is_none() || reading.is_odd(&item.name);
-        if is_odd {
+        let own = |n: &u32| self.node(*n).is_own && self.node(*n).item == place.item;
+        let Some(end) = place.end.filter(|_| !reading.is_odd(&item.name)) else {
             let head = Some(self.first.start).filter(|n| self.first.contains(n));
             let head = head.filter(|n| self.node(*n).what == What::Odd)?;
-            let inside = self.node(head).inside.clone();
-            let own = |n: &u32| self.node(*n).item == place.item;
-            let one = inside.and_then(|mut all| all.find(own));
-            return match place.deep {
-                None => Some(head),
-                Some(_) => one.or(nearest.then_some(head)),
-            };
-        }
-        let deep = place.deep.unwrap_or(0);
+            if place.end.is_none() {
+                return Some((head, true));
+            }
+            let one = self
+                .node(head)
+                .inside
+                .clone()
+                .and_then(|mut all| all.find(own));
+            return Some(one.map_or((head, false), |one| (one, true)));
+        };
         let mut found = None;
         let mut all = self.first.clone();
-        for level in 0..=deep {
-            let at = locate(reading, &item, level)?;
-            let hash = self.hash_of(&reading.text(&item.name.bytes[at.step], item.name.sure));
-            let is_one = level == deep && place.is_one;
-            let is_it = |n: &u32| {
-                let node = self.node(*n);
-                if is_one {
-                    node.what == What::One && node.item == place.item
-                } else {
+        let way = way(reading, &item, end as usize);
+        for (level, at) in way.iter().enumerate() {
+            let one = if at.is_inner {
+                let text = reading.text(&item.name.bytes[at.step.clone()], item.name.sure);
+                let hash = self.hash_of(&text, None);
+                all.clone().find(|n| {
+                    let node = self.node(*n);
                     node.what == What::Folder && node.hash == hash
-                }
+                })
+            } else {
+                all.clone().find(own)
             };
-            let Some(n) = all.clone().find(is_it) else {
+            let Some(n) = one else {
                 break;
             };
-            found = Some((n, level));
+            found = Some((n, level + 1 == way.len()));
             let Some(inside) = self.node(n).inside.clone() else {
                 break;
             };
             all = inside;
         }
-        let (n, level) = found?;
-        (level == deep || nearest).then_some(n)
+        found
     }
 
     /// The row it has now, or that of the first closed folder it is in.
     pub fn row(&self, items: &Items, reading: &Reading, place: Place) -> Option<usize> {
-        let mut n = self.find(items, reading, place, true)?;
+        let (mut n, _) = self.find(items, reading, place)?;
         let mut at = n;
         while let Some(parent) = self.node(at).parent {
             if !self.node(parent).open {
@@ -704,27 +734,52 @@ fn locate(reading: &Reading, item: &Item, deep: u8) -> Option<At> {
     for _ in 0..deep {
         from = reading.step(name, from)?.1;
     }
+    locate_from(reading, item, deep, from).map(|(at, _)| at)
+}
+
+/// The same for who knows where its name goes on there. Gives as well where it does behind that.
+fn locate_from(reading: &Reading, item: &Item, deep: u8, from: usize) -> Option<(At, usize)> {
+    let name = &item.name;
+    let all = name.bytes.len();
+    let whole = |step| At {
+        step,
+        is_folder: false,
+        is_inner: false,
+    };
     let Some((step, next)) = reading.step(name, from) else {
         // Without any name, or one that says nothing.
-        return (deep == 0).then_some(At {
-            step: 0..name.bytes.len(),
-            is_folder: false,
-            is_inner: false,
-        });
+        return (deep == 0).then(|| (whole(0..all), all));
     };
     let is_last = reading.step(name, next).is_none();
     if usize::from(deep) == DEEP - 1 && !is_last {
-        return Some(At {
-            step: step.start..name.bytes.len(),
-            is_folder: false,
-            is_inner: false,
-        });
+        return Some((whole(step.start..all), all));
     }
-    Some(At {
+    let at = At {
         step,
         is_folder: !is_last || reading.is_folder(name, item.kind),
         is_inner: !is_last,
-    })
+    };
+    Some((at, next))
+}
+
+/// All an item is in, one in the other, and then itself. Of a folder that ends there in its name, only up to that.
+fn way(reading: &Reading, item: &Item, end: usize) -> Vec<At> {
+    let (mut all, mut from) = (Vec::new(), 0);
+    for deep in 0..DEEP as u8 {
+        let Some((at, next)) = locate_from(reading, item, deep, from) else {
+            break;
+        };
+        if deep > 0 && at.step.start >= end {
+            break;
+        }
+        from = next;
+        let is_inner = at.is_inner;
+        all.push(at);
+        if !is_inner {
+            break;
+        }
+    }
+    all
 }
 
 #[cfg(test)]
@@ -813,6 +868,39 @@ pub(crate) mod tests {
         }
     }
 
+    impl All {
+        /// One of the rows is still that item when the names are read in another way, and when they are as before again.
+        fn is_kept_in_others(&self, any: usize, what: &str) {
+            let own = |row: &&u32| self.tree.node(**row).is_own;
+            let own: Vec<&u32> = self.tree.rows.iter().filter(own).collect();
+            if own.is_empty() {
+                return;
+            }
+            let n = *own[any % own.len()];
+            let item = self.tree.node(n).item;
+            let place = self.tree.place(&self.items, &self.reading, n);
+            let opened = self.tree.opened(&self.items, &self.reading);
+            for code in [Code::UTF_8, Code::Of(Encoding::BIG5), Code::Ibm437] {
+                let other = Reading::new(Encoding::BIG5, Some(code));
+                if is_root(&other, &self.items.get(item)) {
+                    continue;
+                }
+                let made = |reading: &Reading, place, opened: &[_]| {
+                    let mut tree = Tree::new(&self.items, reading);
+                    tree.open_all(&self.items, reading, opened);
+                    tree.reveal(&self.items, reading, place);
+                    let row = tree.row(&self.items, reading, place).unwrap();
+                    let node = tree.node(tree.rows[row]);
+                    assert!(node.is_own && node.item == item, "{code:?} {item} {what}");
+                    let opened = tree.opened(&self.items, reading);
+                    (tree.place(&self.items, reading, tree.rows[row]), opened)
+                };
+                let (place, opened) = made(&other, place, &opened);
+                made(&self.reading, place, &opened);
+            }
+        }
+    }
+
     #[test]
     fn folders_come_first_and_are_closed() {
         let mut all = All::of(&[
@@ -856,6 +944,27 @@ pub(crate) mod tests {
         assert_eq!(all.seen()[2], " e");
         let sum = sum(&all.items, &all.reading);
         assert_eq!((sum.files, sum.folders), (8, 4));
+    }
+
+    #[test]
+    fn names_that_differ_only_at_their_end_are_not_the_same() {
+        let long = |end: &str| [&[b'x'; 5 * LETTERS][..], end.as_bytes()].concat();
+        let odd = |end: &str| [b"/", &long(end)[..]].concat();
+        let mut all = All::of(&[
+            &long(".txt"),
+            &long(".exe"),
+            &long(".exe"),
+            &long("\\"),
+            &odd(".txt"),
+            &odd(".exe"),
+        ]);
+        all.turn(0);
+        let seen = all.seen();
+        let ends = |of: &str| seen.iter().filter(|name| name.ends_with(of)).count();
+        assert_eq!((ends(".txt"), ends(".exe*"), ends(".exe")), (2, 2, 1));
+        assert!(seen[3].ends_with("\\+"), "{}", seen[3]);
+        let sum = sum(&all.items, &all.reading);
+        assert_eq!((sum.files, sum.folders), (5, 1));
     }
 
     #[test]
@@ -945,16 +1054,17 @@ pub(crate) mod tests {
         for (n, some) in names.chunks(20).enumerate() {
             let some: Vec<_> = some.iter().map(|name| item(name)).collect();
             items.add(&part(&some), |_| (), |_| ());
-            let opened = tree.opened();
+            let opened = tree.opened(&items, &reading);
             tree = Tree::new(&items, &reading);
             tree.open_all(&items, &reading, &opened);
-            assert_eq!(tree.opened(), opened, "{n}");
+            assert_eq!(tree.opened(&items, &reading), opened, "{n}");
             if n == 0 {
                 for row in [3, 5] {
                     let n = tree.rows[row];
                     tree.turn(&items, &reading, n);
                 }
-                held = Some((tree.place(tree.rows[6]), label(&items, &tree, 6)));
+                let place = tree.place(&items, &reading, tree.rows[6]);
+                held = Some((place, label(&items, &tree, 6)));
             }
             let (place, name) = held.as_ref().unwrap();
             let row = tree.row(&items, &reading, *place).unwrap();
@@ -1029,10 +1139,11 @@ pub(crate) mod tests {
                 let what = format!("{names:X?} {:?}", all.seen());
                 assert_eq!(sum.folders, folders, "{what}");
                 assert_eq!(sum.files, ones - folders, "{what}");
-                let opened = all.tree.opened();
+                let opened = all.tree.opened(&all.items, &all.reading);
                 let mut again = Tree::new(&all.items, &all.reading);
                 again.open_all(&all.items, &all.reading, &opened);
                 assert_eq!(again.rows.len(), all.tree.rows.len(), "{what}");
+                all.is_kept_in_others(next(1_000), &what);
                 items = all.items;
             }
         }

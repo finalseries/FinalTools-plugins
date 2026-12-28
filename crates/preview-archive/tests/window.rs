@@ -6,7 +6,7 @@ mod make;
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -64,6 +64,17 @@ impl Stage {
         // One that failed has cleaned up as well.
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         assert!(!Archives.formats().is_empty());
+        static FOLDERS: AtomicU32 = AtomicU32::new(0);
+        // Its own, for all in it is deleted at the end: there may be one by that name from another time.
+        let folder = std::iter::repeat_with(|| FOLDERS.fetch_add(1, Ordering::Relaxed))
+            .map(|n| format!("preview-archive-{}-{n}", std::process::id()))
+            .map(|name| std::env::temp_dir().join(name))
+            .find(|folder| match std::fs::create_dir(folder) {
+                Ok(()) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+                Err(e) => panic!("{}: {e}", folder.display()),
+            })
+            .unwrap();
         let (give, given) = channel();
         let thread = std::thread::spawn(move || {
             let mut config = Config::new(WORKER);
@@ -80,8 +91,6 @@ impl Stage {
             give.send(remote).unwrap();
             windows.run().unwrap();
         });
-        let folder = std::env::temp_dir().join(format!("preview-archive-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
         Stage {
             folder,
             remote: given.recv().unwrap(),
@@ -386,7 +395,7 @@ fn started() -> Vec<u32> {
 /// The most there is of [`memory`] as long as this lives.
 struct Watch {
     stop: Arc<AtomicBool>,
-    thread: JoinHandle<usize>,
+    thread: Option<JoinHandle<usize>>,
 }
 
 impl Watch {
@@ -401,12 +410,24 @@ impl Watch {
             }
             most
         });
+        let thread = Some(thread);
         Watch { stop, thread }
     }
 
-    fn end(self) -> usize {
+    fn stop(&mut self) -> Option<std::thread::Result<usize>> {
         self.stop.store(true, Ordering::Relaxed);
-        self.thread.join().unwrap()
+        self.thread.take().map(JoinHandle::join)
+    }
+
+    fn end(mut self) -> usize {
+        self.stop().unwrap().unwrap()
+    }
+}
+
+/// A test that fails leaves nobody behind who takes time from the next.
+impl Drop for Watch {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
