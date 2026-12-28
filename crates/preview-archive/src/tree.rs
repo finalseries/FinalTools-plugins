@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::list::{Item, Kind, Name, Record, Records};
+use crate::list::{End, Item, Kind, Name, Record, Records};
 use crate::names::Reading;
 use crate::order::Keys;
 
@@ -282,7 +282,7 @@ impl Tree {
         let of = |(node, key): (&Node, Box<[u8]>)| {
             let item = items.get(node.item);
             let is_folder = node.what == What::Folder || reading.is_folder(&item.name, item.kind);
-            (!is_folder, key, item.name.bytes, item.name.end)
+            (!is_folder, key, item.name.bytes)
         };
         let ranks: Vec<_> = new.iter().zip(keys).map(of).collect();
         let mut sorted: Vec<u32> = (0..new.len() as u32).collect();
@@ -329,9 +329,9 @@ impl Tree {
         from..self.nodes.len() as u32
     }
 
-    /// Two that are not there whole may still differ in their last bytes.
-    fn hash_of(&self, text: &str, end: Option<&[u8]>) -> u64 {
-        let before = end.map_or(0, |end| self.hash.hash_one(end));
+    /// Two that are not there whole may still differ behind that.
+    fn hash_of(&self, text: &str, end: Option<End>) -> u64 {
+        let before = end.map_or(0, |end| end.found.hash);
         hash_of(&self.hash, before, text)
     }
 
@@ -425,9 +425,14 @@ impl Tree {
         self.list();
     }
 
-    /// That one is seen, if only folders are around it that there were not before.
+    /// Opens all that one is in.
     pub fn reveal(&mut self, items: &Items, reading: &Reading, place: Place) {
-        self.make(items, reading, place);
+        let mut inner = self.make(items, reading, place);
+        // Names that were in other folders may be in one now that is there already, and closed.
+        while let Some(parent) = inner.and_then(|n| self.node(n).parent) {
+            self.nodes[parent as usize].open = true;
+            inner = Some(parent);
+        }
         self.list();
     }
 
@@ -516,7 +521,7 @@ impl Tree {
         let is_last = node.is_own;
         let text = reading.text(&name.bytes[step], name.sure);
         match name.end.filter(|_| is_last) {
-            Some(end) => format!("{text}…{}", reading.last(end, name.sure, LAST)),
+            Some(end) => format!("{text}…{}", reading.last(&end, name.sure, LAST)),
             None => named(text).into_owned(),
         }
     }
@@ -704,7 +709,7 @@ pub(crate) fn shorten(
     let end = name.end.filter(|_| is_whole);
     let cut = text.char_indices().nth(LETTERS).map(|(at, _)| at);
     let last = match end {
-        Some(end) => Some(reading.last(end, name.sure, LAST)),
+        Some(end) => Some(reading.last(&end, name.sure, LAST)),
         None => cut.map(|_| {
             let from = text
                 .char_indices()
@@ -950,10 +955,13 @@ pub(crate) mod tests {
     fn names_that_differ_only_at_their_end_are_not_the_same() {
         let long = |end: &str| [&[b'x'; 5 * LETTERS][..], end.as_bytes()].concat();
         let odd = |end: &str| [b"/", &long(end)[..]].concat();
+        let mut middle = long(".exe");
+        middle[LETTERS * 9 / 2] = b'y';
         let mut all = All::of(&[
             &long(".txt"),
             &long(".exe"),
             &long(".exe"),
+            &middle,
             &long("\\"),
             &odd(".txt"),
             &odd(".exe"),
@@ -961,10 +969,38 @@ pub(crate) mod tests {
         all.turn(0);
         let seen = all.seen();
         let ends = |of: &str| seen.iter().filter(|name| name.ends_with(of)).count();
-        assert_eq!((ends(".txt"), ends(".exe*"), ends(".exe")), (2, 2, 1));
+        assert_eq!((ends(".txt"), ends(".exe*"), ends(".exe")), (2, 2, 2));
         assert!(seen[3].ends_with("\\+"), "{}", seen[3]);
         let sum = sum(&all.items, &all.reading);
-        assert_eq!((sum.files, sum.folders), (5, 1));
+        assert_eq!((sum.files, sum.folders), (6, 1));
+    }
+
+    #[test]
+    fn what_is_selected_is_seen_in_a_folder_that_was_closed() {
+        let sure = Item {
+            name: Name::new("Ñ/in/a".as_bytes(), true),
+            ..item(b"")
+        };
+        let mut all = All::of(&[]);
+        // "功能/說明.txt", which is in "Ñ" as well in the other encoding.
+        let name = b"\xA5\x5C\xAF\xE0/\xBB\xA1\xA9\xFA.txt";
+        all.items.add(&part(&[sure, item(name)]), |_| (), |_| ());
+        all.reading = Reading::new(Encoding::BIG5, Some(Code::Of(Encoding::BIG5)));
+        all.tree = Tree::new(&all.items, &all.reading);
+        all.open_everything();
+        let row = |all: &All, name: &str| all.seen().iter().position(|n| n.trim() == name);
+        let closed = row(&all, "Ñ-").unwrap();
+        all.turn(closed);
+        let n = all.tree.rows[row(&all, "說明.txt").unwrap()];
+        let place = all.tree.place(&all.items, &all.reading, n);
+        let opened = all.tree.opened(&all.items, &all.reading);
+        let other = Reading::new(Encoding::BIG5, Some(Code::Ibm437));
+        let mut tree = Tree::new(&all.items, &other);
+        tree.open_all(&all.items, &other, &opened);
+        tree.reveal(&all.items, &other, place);
+        let row = tree.row(&all.items, &other, place).unwrap();
+        let node = tree.node(tree.rows[row]);
+        assert_eq!((node.item, node.deep, node.what), (1, 2, What::One));
     }
 
     #[test]

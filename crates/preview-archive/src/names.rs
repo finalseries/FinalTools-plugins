@@ -7,7 +7,8 @@ use std::sync::LazyLock;
 
 use preview_text::encoding::Encoding;
 
-use crate::list::{Kind, Name};
+use crate::list::{End, Kind, Name};
+use crate::whole::{self, Leads};
 
 /// The upper half of IBM 437, that of the first PCs, which many programs write to a ZIP to this day.
 /// <https://www.unicode.org/Public/MAPPINGS/VENDORS/MICSFT/PC/CP437.TXT>
@@ -89,10 +90,9 @@ pub(crate) struct Reading {
     sample: Vec<u8>,
     /// Whether that is enough: it is not guessed again then.
     full: bool,
-    /// The first bytes that `\` may follow within a letter.
-    before_slash: [bool; 256],
-    /// All the first bytes of a letter of two, of an encoding that has any of the others.
-    pairs: [bool; 256],
+    leads: Leads,
+    /// Which one of those it is that very long names are looked at in.
+    way: u8,
 }
 
 impl Reading {
@@ -103,8 +103,8 @@ impl Reading {
             chosen,
             sample: Vec::new(),
             full: false,
-            before_slash: [false; 256],
-            pairs: [false; 256],
+            leads: Leads::NONE,
+            way: 0,
         };
         reading.set(reading.code);
         reading
@@ -112,23 +112,21 @@ impl Reading {
 
     fn set(&mut self, code: Code) {
         self.code = code;
-        (self.before_slash, self.pairs) = ([false; 256], [false; 256]);
-        let Code::Of(encoding) = code else {
-            return;
+        let encoding = match code {
+            Code::Of(encoding) if code != Code::UTF_8 => Some(encoding),
+            _ => None,
         };
-        if encoding == Encoding::UTF_8 {
-            return;
+        self.way = whole::way_of(encoding);
+        self.leads = encoding.map_or(Leads::NONE, Leads::of);
+        if !self.leads.before_slash.contains(&true) {
+            self.leads = Leads::NONE;
         }
-        for byte in 0x80..=0xFF_u8 {
-            let at = usize::from(byte);
-            // Nothing is made of it as long as it may go on.
-            self.pairs[at] = encoding.decode(&[byte], true) == Default::default();
-            let with = encoding.decode(&[byte, b'\\'], false);
-            self.before_slash[at] = self.pairs[at] && !with.text.ends_with('\\');
-        }
-        if !self.before_slash.contains(&true) {
-            self.pairs = [false; 256];
-        }
+    }
+
+    /// Whether it is one of those in how this name is read.
+    fn is_in(&self, ways: u8, sure: bool) -> bool {
+        let way = if sure { whole::way_of(None) } else { self.way };
+        ways >> way & 1 != 0
     }
 
     pub fn code(&self) -> Code {
@@ -182,7 +180,8 @@ impl Reading {
     }
 
     /// The end of the last bytes of a long name, whose first may be the middle of a letter.
-    pub fn last(&self, bytes: &[u8], sure: bool, count: usize) -> String {
+    pub fn last(&self, end: &End, sure: bool, count: usize) -> String {
+        let bytes = end.bytes;
         let from = if sure || self.code == Code::UTF_8 {
             bytes.iter().position(|b| !(0x80..0xC0).contains(b))
         } else {
@@ -190,7 +189,7 @@ impl Reading {
             let half = &bytes[..bytes.len() / 2];
             half.iter().position(|b| *b < 0x30)
         };
-        let from = from.unwrap_or(0);
+        let from = from.unwrap_or_else(|| self.is_in(end.found.half, sure).into());
         let text = self.text(&bytes[from..], sure);
         let skip = text.chars().count().saturating_sub(count);
         text.chars().skip(skip).collect()
@@ -209,13 +208,8 @@ impl Reading {
             if is(&byte) {
                 return Some(from + at);
             }
-            let (lead, next) = (usize::from(byte), bytes.get(at + 1));
-            let is_two = match next {
-                Some(b'\\') => self.before_slash[lead],
-                Some(0x80..) => self.pairs[lead],
-                // Whether it is in the letter or not, the next one begins behind it.
-                _ => false,
-            };
+            let next = bytes.get(at + 1);
+            let is_two = next.is_some_and(|next| self.leads.is_two(byte, *next));
             at += if is_two { 2 } else { 1 };
         }
         None
@@ -235,44 +229,22 @@ impl Reading {
         None
     }
 
-    /// The last bytes of a name that is not there whole, from the first one on that surely begins a letter.
-    fn tail<'a>(&self, name: &Name<'a>) -> Option<Name<'a>> {
-        let end = name.end?;
-        let begins = |at: usize| {
-            if name.sure || self.code == Code::UTF_8 {
-                return !(0x80..0xC0).contains(&end[at]);
-            }
-            // Of two that are ASCII the second is in no letter of several.
-            end[at] < 0x30 || at > 0 && end[at - 1].is_ascii() && end[at].is_ascii()
-        };
-        let from = (0..end.len()).find(|at| begins(*at)).unwrap_or(0);
-        Some(Name::new(&end[from..], name.sure))
-    }
-
-    /// One that leads out of where it is unpacked to: it is said, and is in no folder. Of a name that is not there whole only
-    /// what is there can be looked at.
+    /// One that leads out of where it is unpacked to: it is said, and is in no folder.
     pub fn is_odd(&self, name: &Name) -> bool {
-        matches!(name.bytes.first(), Some(b'/' | b'\\'))
-            || self.has_odd(name, false, name.end.is_some())
-            || self
-                .tail(name)
-                .is_some_and(|tail| self.has_odd(&tail, true, false))
-    }
-
-    /// Whether a part of it leads elsewhere. The first or the last one may be only a piece of what it is.
-    fn has_odd(&self, name: &Name, cut_before: bool, cut_behind: bool) -> bool {
         let bytes = name.bytes;
+        let mut from = 0;
         let up = b"..";
-        if bytes.contains(&b':') {
+        if matches!(bytes.first(), Some(b'/' | b'\\')) || bytes.contains(&b':') {
             return true;
+        }
+        if let Some(end) = name.end {
+            return self.is_in(end.found.odd, name.sure);
         }
         if !bytes.windows(2).any(|two| two == up) {
             return false;
         }
-        let mut from = 0;
         while let Some((step, next)) = self.step(name, from) {
-            let is_piece = cut_before && step.start == 0 || cut_behind && step.end == bytes.len();
-            if &bytes[step] == up && !is_piece {
+            if &bytes[step] == up {
                 return true;
             }
             from = next;
@@ -284,13 +256,15 @@ impl Reading {
     pub fn is_folder(&self, name: &Name, kind: Kind) -> bool {
         match kind {
             Kind::Folder => true,
-            Kind::File => match name.end.unwrap_or(name.bytes).last() {
+            Kind::File => match name.bytes.last() {
+                _ if name.end.is_some() => name
+                    .end
+                    .is_some_and(|end| self.is_in(end.found.folder, name.sure)),
                 Some(b'/') => true,
                 Some(b'\\') => {
-                    let name = self.tail(name).unwrap_or(*name);
                     let mut from = 0;
                     let last = name.bytes.len() - 1;
-                    while let Some(at) = self.separator(&name, from) {
+                    while let Some(at) = self.separator(name, from) {
                         if at == last {
                             return true;
                         }
@@ -308,6 +282,8 @@ impl Reading {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::feed::Long;
+    use crate::list::{LAST, LONG};
 
     fn read(code: Code) -> Reading {
         Reading::new(Encoding::BIG5, Some(code))
@@ -414,38 +390,92 @@ mod tests {
         }
     }
 
+    /// Of one that is not kept whole the same is said as of a short one.
     #[test]
-    fn of_a_name_that_is_not_there_whole_the_end_counts_as_well() {
+    fn a_very_long_name_is_looked_at_whole() {
+        let steps: [&[u8]; 9] = [
+            b"/..",
+            b"\\..",
+            b"/",
+            b"\\",
+            b":",
+            b"..",
+            b"x",
+            b"\xA5\x5C",
+            b"\xA4\xA4",
+        ];
+        for first in [
+            &b"x"[..],
+            b"\xA4\xA4",
+            b"\xA5\x5C",
+            b"\x81\x30\x81\x30",
+            b"\xB1",
+        ] {
+            // On either side of what is kept, and of its middle.
+            for count in [LONG - 2, LONG + 1, LONG + LAST, 20_000, 20_001] {
+                for (n, step) in steps.iter().enumerate() {
+                    let other = steps[(n * 5 + count) % steps.len()];
+                    let mut bytes = first.repeat(count / first.len() + 1);
+                    bytes.truncate(count);
+                    bytes.extend(*step);
+                    let at_end = [&bytes[..], other].concat();
+                    bytes.extend(other);
+                    bytes.extend(first.repeat(300));
+                    for bytes in [&at_end, &bytes] {
+                        let name = Name::new(bytes, false);
+                        let mut long = Long::default();
+                        bytes.chunks(777).for_each(|piece| long.add(piece));
+                        assert_eq!(long.name(false), name);
+                        let whole = Name {
+                            end: None,
+                            bytes,
+                            sure: false,
+                        };
+                        for code in Code::all(Encoding::BIG5) {
+                            let reading = read(code);
+                            let what =
+                                format!("{} {first:X?} {count} {step:X?} {other:X?}", code.name());
+                            assert_eq!(reading.is_odd(&name), reading.is_odd(&whole), "{what}");
+                            let is_folder = |name| reading.is_folder(name, Kind::File);
+                            assert_eq!(is_folder(&name), is_folder(&whole), "{what}");
+                            let text = reading.text(bytes, false);
+                            // Of letters of four bytes nobody knows where one begins.
+                            let is_clear = first.len() < 4 && !text.contains('\u{FFFD}');
+                            if let Some(end) = name.end.filter(|_| is_clear) {
+                                let from = text.char_indices().nth_back(31).unwrap().0;
+                                assert_eq!(reading.last(&end, false, 32), text[from..], "{what}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A colon that is the first of those that are kept of the end, and ten thousand times "中" in a folder.
+        let colon = [&[b'x'; 20_000][..], b":", &[b'x'; LAST - 1]].concat();
+        assert!(read(Code::Ibm437).is_odd(&Name::new(&colon, false)));
+        let folder = [&b"\xA4\xA4".repeat(10_000)[..], b"\\"].concat();
         let big5 = read(Code::Of(Encoding::BIG5));
-        let utf8 = read(Code::UTF_8);
-        let long = |first: &[u8], end: &[u8]| {
-            let mut all = first.repeat(20_000);
-            all.extend(end);
-            all
-        };
-        let is_odd = |reading: &Reading, bytes: &[u8]| reading.is_odd(&Name::new(bytes, false));
-        for end in [&b"/../x"[..], b"\\..\\x", b"/..", b"a:b", b"/a/../"] {
-            assert!(is_odd(&utf8, &long(b"x", end)), "{end:?}");
-            assert!(is_odd(&utf8, &long("中".as_bytes(), end)), "{end:?}");
-            assert!(is_odd(&big5, &long(b"\xA4\xA4", &[b"xx", end].concat())));
-        }
-        for end in [&b"x.."[..], b"/..x", b"/.../x", b".txt"] {
-            assert!(!is_odd(&utf8, &long(b"x", end)), "{end:?}");
-        }
-        // The `\` is in "功", and what is cut off in the middle may go on.
-        assert!(!is_odd(&big5, &long(b"\xA5\x5C", b"..")));
-        let cut = |before: usize| [&vec![b'x'; before][..], b"/..", &[b'y'; 999]].concat();
-        assert!(!is_odd(&utf8, &cut(crate::list::LONG - 3)));
-        assert!(!is_odd(&utf8, &cut(20_000 - crate::list::LAST - 3)));
+        assert!(big5.is_folder(&Name::new(&folder, false), Kind::File));
+    }
 
-        let is_folder = |reading: &Reading, bytes: &[u8]| {
-            reading.is_folder(&Name::new(bytes, false), Kind::File)
-        };
-        assert!(is_folder(&utf8, &long(b"x", b"\\")));
-        assert!(is_folder(&utf8, &long("中".as_bytes(), b"/")));
-        assert!(!is_folder(&utf8, &long(b"x", b"\\x")));
-        assert!(!is_folder(&big5, &long(b"x", b"\xA5\x5C")));
-        assert!(is_folder(&big5, &long(b"x", b"\xA5\x5C\x5C")));
+    /// There is no other encoding a `\` may be in a letter of, whatever this Windows is in.
+    #[test]
+    fn every_encoding_with_such_letters_is_looked_at() {
+        for system in [
+            Encoding::BIG5,
+            Encoding::WINDOWS_1252,
+            Encoding::of_system(),
+        ] {
+            for code in Code::all(system) {
+                let reading = Reading::new(system, Some(code));
+                let has = reading.leads.before_slash.contains(&true);
+                assert!(
+                    !has || reading.way != whole::way_of(None),
+                    "{}",
+                    code.name()
+                );
+            }
+        }
     }
 
     #[test]
@@ -562,9 +592,13 @@ mod tests {
     fn the_end_of_a_long_name_begins_with_a_whole_letter() {
         let utf8 = read(Code::UTF_8);
         let bytes = "中文名称.txt".as_bytes();
-        assert_eq!(utf8.last(&bytes[1..], true, 7), "文名称.txt");
-        assert_eq!(utf8.last(&bytes[1..], true, 5), "称.txt");
+        let end = |bytes| End {
+            bytes,
+            found: Default::default(),
+        };
+        assert_eq!(utf8.last(&end(&bytes[1..]), true, 7), "文名称.txt");
+        assert_eq!(utf8.last(&end(&bytes[1..]), true, 5), "称.txt");
         let big5 = read(Code::Of(Encoding::BIG5));
-        assert_eq!(big5.last(b"\x5C \xA5\x5C.txt", false, 32), " 功.txt");
+        assert_eq!(big5.last(&end(b"\x5C \xA5\x5C.txt"), false, 32), " 功.txt");
     }
 }

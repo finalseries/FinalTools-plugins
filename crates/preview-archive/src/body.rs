@@ -473,10 +473,6 @@ impl Body {
         if !words.is_empty() {
             all.push((Style::Plain, words));
         }
-        if node.is_own && self.items.get(node.item).name.end.is_some() {
-            let says = "名称中间的部分没有检查：那里有没有异常、和别的是否重复，无法确定。";
-            all.push((Style::Quiet, says.into()));
-        }
         if is_long {
             all.push(path);
         }

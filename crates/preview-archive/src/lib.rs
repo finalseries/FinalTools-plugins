@@ -27,6 +27,7 @@ mod tell;
 mod tests;
 pub mod time;
 mod tree;
+mod whole;
 mod zip;
 
 pub use decoder::Archives;

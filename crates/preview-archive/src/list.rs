@@ -2,6 +2,8 @@
 //! not rely on that: a file that broke that process may have it say anything.
 
 use crate::time::{Clock, Time};
+pub use crate::whole::Found;
+use crate::whole::Walk;
 
 /// A name has no character of more than four bytes in any encoding, so one of more bytes than this has over 4,096 of them.
 pub const LONG: usize = 4 * 4_096;
@@ -93,15 +95,30 @@ pub enum Packed {
 pub struct Name<'a> {
     /// All of it, or the first [`LONG`].
     pub bytes: &'a [u8],
-    /// Its last bytes, if it is longer. They may begin within a character.
-    pub end: Option<&'a [u8]>,
+    /// If it is longer.
+    pub end: Option<End<'a>>,
     /// It is UTF-8, as the archive says itself. Of others nobody knows what they are in.
     pub sure: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct End<'a> {
+    /// The last [`LAST`]. They may begin within a character.
+    pub bytes: &'a [u8],
+    /// What can be said only by all of it.
+    pub found: Found,
+}
+
 impl<'a> Name<'a> {
     pub fn new(bytes: &'a [u8], sure: bool) -> Name<'a> {
-        let end = (bytes.len() > LONG).then(|| &bytes[bytes.len() - LAST..]);
+        let end = (bytes.len() > LONG).then(|| {
+            let mut walk = Walk::new();
+            walk.add(bytes);
+            End {
+                bytes: &bytes[bytes.len() - LAST..],
+                found: walk.found(),
+            }
+        });
         Name {
             bytes: &bytes[..bytes.len().min(LONG)],
             end,
@@ -185,9 +202,15 @@ pub(crate) fn write(record: &Record, to: &mut Vec<u8>) {
 
 fn write_name(name: &Name, to: &mut Vec<u8>) {
     to.push(u8::from(name.sure) | u8::from(name.end.is_some()) << 1);
-    for bytes in [Some(name.bytes), name.end].into_iter().flatten() {
+    let mut write = |bytes: &[u8]| {
         to.extend((bytes.len() as u32).to_le_bytes());
         to.extend(bytes);
+    };
+    write(name.bytes);
+    if let Some(End { bytes, found }) = name.end {
+        write(bytes);
+        to.extend([found.odd, found.folder, found.half]);
+        to.extend(found.hash.to_le_bytes());
     }
 }
 
@@ -231,7 +254,15 @@ impl<'a> Records<'a> {
         let flags = self.byte()?;
         let bytes = self.bytes()?;
         let end = if flags & 2 != 0 {
-            Some(self.bytes()?)
+            Some(End {
+                bytes: self.bytes()?,
+                found: Found {
+                    odd: self.byte()?,
+                    folder: self.byte()?,
+                    half: self.byte()?,
+                    hash: self.number()?,
+                },
+            })
         } else {
             None
         };
@@ -381,7 +412,8 @@ mod tests {
         bytes.extend(b".exe");
         let name = Name::new(&bytes, true);
         assert_eq!(name.bytes.len(), LONG);
-        assert_eq!(name.end.map(<[u8]>::len), Some(LAST));
-        assert!(name.end.unwrap().ends_with(b"a.exe"));
+        let end = name.end.unwrap().bytes;
+        assert_eq!(end.len(), LAST);
+        assert!(end.ends_with(b"a.exe"));
     }
 }
