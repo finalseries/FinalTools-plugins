@@ -600,19 +600,9 @@ impl PlainView {
 
     /// Selects the next place that is looked for: which one, from 1, and how many there are.
     pub fn find(&mut self, forward: bool, cx: &mut Context<Self>) -> Option<(usize, usize)> {
-        let hit = self.buffer.find(&self.finding, forward)?;
-        let (mut nth, mut all) = (0, 0);
-        for (n, line) in self.buffer.lines().iter().enumerate() {
-            for found in found(line, &self.finding) {
-                all += 1;
-                if (n, found.start) <= (hit.start.line, hit.start.at) {
-                    nth = all;
-                }
-            }
-        }
-        (self.buffer.anchor, self.buffer.caret) = (hit.start, hit.end);
+        let position = self.buffer.find_and_select(&self.finding, forward)?;
         self.moved(cx);
-        Some((nth, all))
+        Some(position)
     }
 
     /// Puts another text in all places that say `what`. Gives how many there were.

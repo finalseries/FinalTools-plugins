@@ -462,6 +462,39 @@ fn finding_and_links(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn plain_find_counts_across_files_and_replacements(cx: &mut TestAppContext) {
+    let folder = Folder::new("plain-find");
+    let a = folder.file("a.txt", "One one ONE");
+    let b = folder.file("b.txt", "One one");
+    let (desk, cx) = folder.open(Begin::File(a), cx);
+    let check = |cx: &mut VisualTestContext, nth, selected| {
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.entry.as_ref().and_then(|e| e.nth), Some(nth));
+            assert_eq!(d.chosen(cx), selected);
+        });
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("ONE");
+    cx.simulate_keystrokes("enter f3");
+    check(cx, (2, 3), "one");
+    cx.simulate_keystrokes("shift-enter shift-f3");
+    check(cx, (3, 3), "ONE");
+    cx.simulate_keystrokes("escape");
+    desk.update_in(cx, |d, w, cx| d.begin(Begin::File(b), w, cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    check(cx, (1, 2), "One");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 1), "one");
+    cx.simulate_keystrokes("ctrl-enter f3");
+    check(cx, (0, 0), "");
+    assert_eq!(text(&desk, cx), "two two");
+}
+
+#[gpui::test]
 fn a_character_the_file_cannot_have(cx: &mut TestAppContext) {
     let folder = Folder::new("code");
     let path = folder.0.join("a.txt");

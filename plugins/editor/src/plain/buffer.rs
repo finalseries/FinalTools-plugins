@@ -34,6 +34,12 @@ impl Change {
     }
 }
 
+struct Search {
+    what: Box<str>,
+    /// Last selection and its one-based position, or no matches anywhere.
+    last: Option<(Range<Place>, usize, usize)>,
+}
+
 pub struct Buffer {
     lines: Vec<String>,
     /// Where the selection began, and where it goes on.
@@ -48,6 +54,7 @@ pub struct Buffer {
     next: u64,
     /// End of the last change in `done`, independent of where the caret has moved.
     last_end: Option<Place>,
+    search: Option<Box<Search>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -96,6 +103,7 @@ impl Buffer {
             revision: 0,
             next: 1,
             last_end: None,
+            search: None,
         }
     }
 
@@ -143,6 +151,8 @@ impl Buffer {
     }
 
     fn put(&mut self, range: Range<Place>, text: &str) -> Place {
+        // All text changes come through here, including undo and redo.
+        self.search = None;
         let (from, to) = (range.start, range.end);
         if from.line == to.line && !text.contains('\n') {
             self.lines[from.line].replace_range(from.at..to.at, text);
@@ -311,6 +321,58 @@ impl Buffer {
             range = self.caret.min(to)..self.caret.max(to);
         }
         self.replace(range, "");
+    }
+
+    /// Select a match and report its position and the total for the find bar.
+    pub(super) fn find_and_select(&mut self, what: &str, forward: bool) -> Option<(usize, usize)> {
+        let mut previous = self.search.take().filter(|s| &*s.what == what);
+        if let Some(search) = &mut previous {
+            let Some((hit, nth, all)) = &mut search.last else {
+                self.search = previous;
+                return None;
+            };
+            // found returns ordered, non-overlapping ranges. Starting from the
+            // last match, find therefore moves exactly one place, even at wrap.
+            if (self.anchor, self.caret) == (hit.start, hit.end) {
+                if *all > 1 {
+                    *hit = self.find(what, forward)?;
+                    *nth = if forward {
+                        *nth % *all + 1
+                    } else if *nth == 1 {
+                        *all
+                    } else {
+                        *nth - 1
+                    };
+                    (self.anchor, self.caret) = (hit.start, hit.end);
+                }
+                let position = (*nth, *all);
+                self.search = previous;
+                return Some(position);
+            }
+        }
+
+        let last = self.find(what, forward).map(|hit| {
+            let (mut nth, mut all) = (0, 0);
+            for (n, line) in self.lines.iter().enumerate() {
+                for found in found(line, what) {
+                    all += 1;
+                    if (n, found.start) <= (hit.start.line, hit.start.at) {
+                        nth = all;
+                    }
+                }
+            }
+            (self.anchor, self.caret) = (hit.start, hit.end);
+            (hit, nth, all)
+        });
+        let position = last.as_ref().map(|(_, nth, all)| (*nth, *all));
+        // find lowercases its argument, while found expects an already lowercase query.
+        if what.len() <= 4096 && !what.is_empty() && what == what.to_lowercase() {
+            self.search = Some(Box::new(Search {
+                what: what.into(),
+                last,
+            }));
+        }
+        position
     }
 
     /// The next `what` after the selection, or the one before it, going on at the other end. Case does not count.
@@ -742,5 +804,63 @@ mod tests {
         assert_eq!(b.find("one", false), Some(first));
         assert_eq!(b.find("一", true), Some(at(2, 6)..at(2, 9)));
         assert_eq!(b.find("nothing", true), None);
+    }
+
+    #[test]
+    fn match_numbers_follow_the_selection_in_both_directions() {
+        let mut b = Buffer::new("aaaaa\naa");
+        for (forward, nth, start) in [
+            (false, 3, at(1, 0)),
+            (true, 1, at(0, 0)),
+            (true, 2, at(0, 2)),
+            (false, 1, at(0, 0)),
+        ] {
+            assert_eq!(b.find_and_select("aa", forward), Some((nth, 3)));
+            assert_eq!(b.anchor, start);
+            assert_eq!(b.selected(), "aa");
+        }
+        b.select(at(0, 4), false);
+        b.select(at(0, 2), true);
+        assert_eq!(b.find_and_select("aa", true), Some((3, 3)));
+        assert_eq!(b.anchor, at(1, 0));
+        assert_eq!(b.find_and_select("a", false), Some((5, 7)));
+    }
+
+    #[test]
+    fn match_numbers_do_not_survive_edits_or_undo_branches() {
+        let mut b = Buffer::new("İ");
+        let q = "i\u{307}";
+        assert_eq!(b.find_and_select(q, true), Some((1, 1)));
+        assert_eq!(b.find_and_select(q, false), Some((1, 1)));
+        assert_eq!(b.selected(), "İ");
+        b.insert("i\u{307}İ");
+        let revision = b.revision();
+        assert_eq!(b.find_and_select(q, true), Some((1, 2)));
+        assert_eq!(b.selected(), q);
+        assert_eq!(b.find_and_select(q, true), Some((2, 2)));
+        assert_eq!(b.selected(), "İ");
+        assert!(b.undo());
+        assert_eq!(b.find_and_select(q, true), Some((1, 1)));
+        assert!(b.redo());
+        assert_eq!(b.revision(), revision);
+        assert_eq!(b.find_and_select(q, false), Some((2, 2)));
+        assert!(b.undo());
+        b.insert("x");
+        assert_ne!(b.revision(), revision);
+        assert!(!b.redo());
+        assert_eq!(b.find_and_select(q, true), None);
+        assert_eq!(b.find_and_select(q, false), None);
+        assert!(b.undo());
+        assert_eq!(b.find_and_select(q, false), Some((1, 1)));
+    }
+
+    #[test]
+    fn oversized_queries_are_not_kept() {
+        let q = "字".repeat(4096);
+        let mut b = Buffer::new(&q);
+        assert_eq!(b.find_and_select("字", true), Some((1, 4096)));
+        assert_eq!(b.find_and_select(&q, true), Some((1, 1)));
+        assert!(b.search.is_none());
+        assert_eq!(b.find_and_select("", false), None);
     }
 }
