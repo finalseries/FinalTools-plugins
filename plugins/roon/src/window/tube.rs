@@ -45,6 +45,7 @@ impl Board {
             return;
         }
         self.clear_search();
+        self.played = None;
         self.finder.forget();
         self.lists.forget();
         if let Some(panel) = &mut self.panel {

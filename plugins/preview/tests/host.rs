@@ -115,6 +115,33 @@ fn drop_file(run: &mut Run, path: &Path) {
     run.tell(|h| h.drop_files("file", vec![file]));
 }
 
+/// Each has its place in the archive before the list of them.
+fn zip(name: &str, content: &str) -> Vec<u8> {
+    let long = |n: usize| (n as u32).to_le_bytes();
+    // The version, no flags, stored, a time, no sum, how large it is packed and not, and how long its name is.
+    let same = |version: &[u8]| {
+        let mut same = [version, &[0, 0, 0, 0, 0, 0, 0x21, 0x58, 0, 0, 0, 0]].concat();
+        same.extend([long(content.len()), long(content.len()), long(name.len())].concat());
+        same
+    };
+    let entry = [
+        b"PK\x03\x04",
+        &same(&[20, 0])[..],
+        name.as_bytes(),
+        content.as_bytes(),
+    ]
+    .concat();
+    let mut list = [b"PK\x01\x02", &same(&[20, 0, 20, 0])[..]].concat();
+    list.extend([0; 14]);
+    list.extend(name.as_bytes());
+    let end = [
+        &b"PK\x05\x06\0\0\0\0\x01\0\x01\0"[..],
+        &long(list.len()),
+        &long(entry.len()),
+    ];
+    [entry, list, end.concat(), vec![0, 0]].concat()
+}
+
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     let exe = build("preview");
@@ -144,6 +171,13 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     icon.extend(22_u32.to_le_bytes());
     icon.extend(inside);
     let icon = file("private-icon.ico", &icon);
+
+    // An archive with one stored file in it, written down byte by byte.
+    // <https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT>
+    let list = file(
+        "private-list.zip",
+        &zip("folder/private-needle.txt", "needle"),
+    );
 
     // In the background it is small, and without a file. It hears the keys, and so far nobody could be told that its
     // settings are none.
@@ -204,6 +238,15 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &["private-icon.ico", "宽 256、高 256 像素", "ICO", "100%"],
     );
 
+    drop_file(&mut run, &list);
+    let words = [
+        "private-list.zip",
+        "ZIP · ",
+        "1 个文件 · 1 个文件夹",
+        "6 字节",
+    ];
+    shows(preview, &words);
+
     let alone = |path: &Path| {
         let mut options = std::fs::File::options();
         options.read(true).share_mode(0).open(path)
@@ -240,7 +283,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         gone(&[preview]) && started_by(preview).is_empty()
     });
     assert!(!gone(&[plugin]));
-    for path in [&large, &small, &locked, &picture] {
+    for path in [&large, &small, &locked, &picture, &list] {
         alone(path).unwrap();
     }
 
@@ -268,6 +311,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     assert!(left.contains("not mine"), "what was damaged is kept");
     assert!(left.contains(r#""enabled": false"#));
     assert!(left.contains("png") && !left.contains("private"), "{left}");
+    assert!(!left.contains("needle"), "{left}");
 
     // It is told to end with two windows open.
     run.tell(|h| h.open(Some(Record::Empty)));

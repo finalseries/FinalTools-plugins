@@ -45,7 +45,8 @@ impl Board {
         let tab = self.panel.as_ref().is_some_and(|p| p.tab == Tab::Lists);
         let typed = self.panel.as_ref().is_some_and(|p| !p.query.is_empty());
         let finds = self.waits.is_some() || self.finder.found().is_some();
-        tab && !typed && !finds && self.finder.opened().is_none()
+        let finds = typed || finds || self.finder.opened().is_some();
+        tab && (!finds || self.is_aside())
     }
 
     /// What answers for the rows that are there.
@@ -161,8 +162,9 @@ impl Board {
             });
             let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                board.act(&plays[n], Act::Now, cx);
+                board.play(&plays[n], cx);
             });
+            let of = self.main_of(entry).unwrap_or(icons::play);
             let chosen = self.chosen == Some(n);
             let round = div()
                 .id("list-play")
@@ -177,11 +179,11 @@ impl Board {
                 .rounded_full()
                 .bg(tint.color)
                 .shadow(super::parts::shadow(gpui::black().opacity(0.35), 3., 10.))
-                .when(!chosen, |d| {
+                .when(!chosen && !self.is_on(entry), |d| {
                     d.invisible().group_hover("tile", |s| s.visible())
                 })
                 .hover(|s| s.opacity(0.88))
-                .child(icon(icons::play, 15., tint.on))
+                .child(icon(of, 15., tint.on))
                 .on_click(play);
             tiles.push(
                 div()
