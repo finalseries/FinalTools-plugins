@@ -14,6 +14,7 @@ mod now;
 mod over;
 mod panel;
 mod parts;
+mod shine;
 mod source;
 pub mod theme;
 mod tube;
@@ -64,8 +65,6 @@ const LONGER: Duration = Duration::from_millis(700);
 const ADDED: Duration = Duration::from_millis(1600);
 /// How long something is said.
 const SAID: Duration = Duration::from_secs(3);
-/// From here on a press on the volume is no click any more.
-const MOVED: f32 = 3.;
 
 /// How long it takes to unfold and to fold.
 const FOLDS: Duration = Duration::from_millis(220);
@@ -130,8 +129,8 @@ enum Held {
         zone: Option<String>,
         output: String,
         place: Bounds<Pixels>,
-        from: Point<Pixels>,
-        moved: bool,
+        /// How far from the middle of its knob it was taken.
+        off: Pixels,
     },
 }
 
@@ -200,9 +199,12 @@ pub struct Board {
     chosen: Option<usize>,
     toast: Option<Told>,
     toasts: u64,
+    shine: shine::Shine,
     /// Where the bars were drawn.
     song_bar: Rc<Cell<Bounds<Pixels>>>,
     follows: Option<Task<()>>,
+    /// How far the wheel was turned over a volume and it was no whole step yet.
+    turned: f64,
     sections: ScrollHandle,
     list: UniformListScrollHandle,
     /// The person's own lists, which stay there while something is searched for.
@@ -292,8 +294,10 @@ impl Board {
             chosen: None,
             toast: None,
             toasts: 0,
+            shine: shine::Shine::default(),
             song_bar: Rc::default(),
             follows: None,
+            turned: 0.,
             sections: ScrollHandle::new(),
             list: UniformListScrollHandle::new(),
             lists_at: UniformListScrollHandle::new(),
@@ -446,6 +450,7 @@ impl Board {
             crate::win::front(window, look.front);
         }
         self.follow_source(cx);
+        self.shine_with_song(cx);
         self.code_done();
         if self.losses != losses {
             self.losses = losses;
@@ -1040,28 +1045,30 @@ impl Board {
         let Some(held) = &mut self.held else { return };
         if e.pressed_button != Some(MouseButton::Left) {
             // It was let go of outside.
-            return self.let_go(e.position, cx);
+            return self.let_go(cx);
         }
         let bar = self.song_bar.get();
         match held {
             Held::Song(_, part) => *part = parts::part(bar, e.position),
-            Held::Volume {
-                zone,
-                output,
-                place,
-                from,
-                moved,
-            } => {
-                *moved |= f32::from(e.position.x - from.x).abs() > MOVED;
-                if *moved {
-                    let (zone, output) = (zone.clone(), output.clone());
-                    let part = parts::part(*place, e.position).into();
-                    self.player().hold_in(zone.as_deref(), &output, part);
-                    self.follow(window, cx);
-                }
-            }
+            Held::Volume { .. } => self.pull(e.position, window, cx),
         }
         cx.notify();
+    }
+
+    /// The volume that is held goes to where the pointer is.
+    fn pull(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Held::Volume {
+            zone,
+            output,
+            place,
+            off,
+        }) = &self.held
+        else {
+            return;
+        };
+        let part = parts::part(*place, gpui::point(at.x - *off, at.y)).into();
+        self.player().hold_in(zone.as_deref(), output, part);
+        self.follow(window, cx);
     }
 
     /// Hears where the pointer goes, also over what is on top.
@@ -1081,7 +1088,7 @@ impl Board {
                     if phase.capture() {
                         me.update(cx, |board, cx| {
                             if e.button == MouseButton::Left {
-                                board.let_go(e.position, cx);
+                                board.let_go(cx);
                             }
                             // A press beside the field is not to take the keys from it.
                             board.focus(window, cx);
@@ -1094,7 +1101,7 @@ impl Board {
         .size_0()
     }
 
-    fn let_go(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+    fn let_go(&mut self, cx: &mut Context<Self>) {
         match self.held.take() {
             Some(Held::Song(song, part)) => {
                 let player = self.player();
@@ -1103,28 +1110,13 @@ impl Board {
                     player.seek(song, (length * f64::from(part)) as i32);
                 }
             }
-            Some(Held::Volume { moved: true, .. }) => self.player().let_go(),
-            // A click is one step, to the side it is on.
-            Some(Held::Volume {
-                zone,
-                output,
-                place,
-                ..
-            }) => {
-                let mut player = self.player();
-                let zones = player.view().zones();
-                let volume = zones.and_then(|z| z.output(&output)?.volume.as_ref());
-                if let Some(now) = volume.and_then(|v| v.part()) {
-                    let up = f64::from(parts::part(place, at)) > now;
-                    player.nudge_in(zone.as_deref(), &output, up);
-                }
-            }
+            Some(Held::Volume { .. }) => self.player().let_go(),
             None => return,
         }
         cx.notify();
     }
 
-    /// While the volume is held, it goes on towards where it is.
+    /// While the volume is held, it is sent where it is.
     fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.follows.is_some() {
             return;
@@ -1135,12 +1127,12 @@ impl Board {
             let goes_on = board.update(cx, |board, _| {
                 let mut player = board.player();
                 player.follow();
-                let holds = player.holds();
+                let waits = player.waits();
                 drop(player);
-                if !holds {
+                if !waits {
                     board.follows = None;
                 }
-                holds
+                waits
             });
             if !matches!(goes_on, Ok(true)) {
                 return;

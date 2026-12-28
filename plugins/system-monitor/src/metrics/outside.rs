@@ -59,7 +59,8 @@ impl Outside {
         self.units.is_empty()
     }
 
-    pub fn pieces(&self) -> Vec<Piece> {
+    /// Each character, or half of one, and the number of the mark that is in its place.
+    pub fn letters(&self) -> Vec<(char, Option<u32>)> {
         let all: Vec<Result<char, u16>> = char::decode_utf16(self.units.iter().copied())
             .map(|c| c.map_err(|e| e.unpaired_surrogate()))
             .collect();
@@ -67,27 +68,30 @@ impl Outside {
             let of = at.and_then(|at| all.get(at));
             matches!(of, Some(Ok(' ' | '\u{3000}')))
         };
+        let letter = |(at, c): (usize, &Result<char, u16>)| match *c {
+            Err(unit) => (char::REPLACEMENT_CHARACTER, Some(unit.into())),
+            Ok(c) => {
+                let is_edge = at == 0 || at + 1 == all.len();
+                let is_one_of_many = is_space(at.checked_sub(1)) || is_space(Some(at + 1));
+                let is_lost = is_space(Some(at)) && (is_edge || is_one_of_many);
+                (c, (is_lost || is_hidden(c)).then_some(c.into()))
+            }
+        };
+        all.iter().enumerate().map(letter).collect()
+    }
+
+    pub fn pieces(&self) -> Vec<Piece> {
         let mut pieces = Vec::new();
         let mut plain = String::new();
-        for (at, c) in all.iter().enumerate() {
-            let mark = match *c {
-                Err(unit) => Some(unit.into()),
-                Ok(c) => {
-                    let is_edge = at == 0 || at + 1 == all.len();
-                    let is_one_of_many = is_space(at.checked_sub(1)) || is_space(Some(at + 1));
-                    let is_lost = is_space(Some(at)) && (is_edge || is_one_of_many);
-                    (is_lost || is_hidden(c)).then_some(c.into())
-                }
+        for (c, mark) in self.letters() {
+            let Some(mark) = mark else {
+                plain.push(c);
+                continue;
             };
-            match (mark, *c) {
-                (None, Ok(c)) => plain.push(c),
-                (mark, _) => {
-                    if !plain.is_empty() {
-                        pieces.push(Piece::Plain(std::mem::take(&mut plain)));
-                    }
-                    pieces.extend(mark.map(Piece::Mark));
-                }
+            if !plain.is_empty() {
+                pieces.push(Piece::Plain(std::mem::take(&mut plain)));
             }
+            pieces.push(Piece::Mark(mark));
         }
         if !plain.is_empty() {
             pieces.push(Piece::Plain(plain));
@@ -105,6 +109,15 @@ impl Outside {
             }
         }
         out
+    }
+
+    /// The same but for spaces, which stay whatever is beside them: for a field, where a person types them too.
+    pub fn unspaced(&self) -> String {
+        let letter = |(c, of): (char, Option<u32>)| match of {
+            Some(of) if !matches!(c, ' ' | '\u{3000}') => mark(of),
+            _ => c.into(),
+        };
+        self.letters().into_iter().map(letter).collect()
     }
 
     /// For a place among this program's own words, such as an error or a question. Letters that are written from the

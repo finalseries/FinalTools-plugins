@@ -11,14 +11,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::make::{mark, plain, Doc, Lock, PASSWORD};
-use common::{open, Folder, Not, Pdf, SOON};
+use common::{has, open, Folder, Not, Pdf, SOON};
 use preview_pdf::part::{unlock, Draw, Lost, Page, Said};
 use safe_read::Failed;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Ioctl::FSCTL_SET_SPARSE;
-use windows::Win32::System::Memory::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::IO::DeviceIoControl;
@@ -74,27 +72,8 @@ impl Worker {
         (how.ReadTransferCount, how.WriteTransferCount)
     }
 
-    /// How often that is in what it can write to. What is looked for is said in another way, not to be found itself.
     fn has(&self, hidden: &[u8]) -> usize {
-        let (mut at, mut count) = (0_usize, 0);
-        let mut info = MEMORY_BASIC_INFORMATION::default();
-        let size = size_of_val(&info);
-        // SAFETY: what is read is copied to where there is room for it, and what cannot be read is left out.
-        while unsafe { VirtualQueryEx(self.0, Some(at as *const _), &mut info, size) } == size {
-            let is_there = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE;
-            if is_there && info.Protect == PAGE_READWRITE {
-                let mut bytes = vec![0; info.RegionSize];
-                let mut got = 0;
-                let to = bytes.as_mut_ptr().cast();
-                let from = info.BaseAddress;
-                // SAFETY: as above.
-                let _ = unsafe { ReadProcessMemory(self.0, from, to, bytes.len(), Some(&mut got)) };
-                let is_it = |w: &&[u8]| w.iter().zip(hidden).all(|(a, b)| a ^ 0x55 == *b);
-                count += bytes[..got].windows(hidden.len()).filter(is_it).count();
-            }
-            at = info.BaseAddress as usize + info.RegionSize;
-        }
-        count
+        has(self.0, hidden)
     }
 }
 

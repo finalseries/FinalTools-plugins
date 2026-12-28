@@ -32,7 +32,7 @@ use windows062::Win32::UI::WindowsAndMessaging::*;
 
 use super::api::{is_song, Account};
 use super::deck::Track;
-use super::{Heard, Sound, Voice, Why};
+use super::{Ad, Heard, Sound, Voice, Why};
 use crate::link::Input;
 use crate::stage::{self, Frame, Nest};
 
@@ -92,6 +92,18 @@ const TELLS: &str = r#"(() => {
     const b = skip()?.getBoundingClientRect();
     return b && b.width > 0 ? [b.x + b.width / 2, b.y + b.height / 2] : null;
   };
+  const words = (of) => [...document.querySelectorAll(of)].filter((e) => e.offsetParent !== null).map((e) => e.textContent);
+  // In how many seconds it can be skipped: the one number in what the site says of that, in any language. One that cannot be
+  // skipped at all has no such words.
+  const waits = () => {
+    const numbers = words('.ytp-ad-preview-text-modern')[0]?.match(/\d+/g) || [];
+    return numbers.length === 1 && Number(numbers[0]) < 100 ? Number(numbers[0]) : null;
+  };
+  // Which one of how many it is, where there are more.
+  const nth = () => {
+    const of = words('.ytp-ad-simple-ad-badge')[0]?.match(/(\d{1,2})\s*\/\s*(\d{1,2})/);
+    return of ? [Number(of[1]), Number(of[2])] : null;
+  };
   // Where the button is right now. Whatever the site may have laid over it lets the click that comes next through.
   window.finaltoolsSkip = () => {
     const [at, b, all] = [place(), skip(), document.documentElement.classList];
@@ -110,10 +122,11 @@ const TELLS: &str = r#"(() => {
     }
     fill(p);
     const song = p.getVideoData();
+    const film = p.querySelector('video');
     say({
       run: window.finaltoolsRun, id: String(song.video_id || ''), wrong: String(song.errorCode || ''), at: p.getCurrentTime() || 0, of: p.getDuration() || 0,
-      state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skips: !!place(),
-      film: p.querySelector('video')?.currentTime || 0,
+      state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skips: !!place(), waits: waits(), nth: nth(),
+      film: film?.currentTime || 0, film_of: Number.isFinite(film?.duration) ? film.duration : 0,
       volume: p.getVolume(), muted: !!p.isMuted(),
     });
   };
@@ -148,8 +161,12 @@ struct Report {
     ad: bool,
     /// The page has a button to skip the ad by now.
     skips: bool,
-    /// Where the film is that is seen, which may be the ad.
+    /// In so many seconds, as the page says.
+    waits: Option<u32>,
+    nth: Option<(u32, u32)>,
+    /// Where the film is that is seen, which may be the ad, and how long that is.
     film: f64,
+    film_of: f64,
     volume: f64,
     muted: bool,
     /// The site's word for what is wrong with this very song. It is the player's own, and is gone with the song: what an event
@@ -264,6 +281,19 @@ enum Do {
     Load,
 }
 
+impl Report {
+    /// What there is to say of the ad.
+    fn as_ad(&self) -> Ad {
+        let left = (self.film_of - self.film).ceil();
+        Ad {
+            skips: self.skips,
+            waits: self.waits.filter(|_| !self.skips),
+            left: (self.film_of > 0.0 && left >= 0.0).then_some(left as u32),
+            nth: self.nth,
+        }
+    }
+}
+
 impl Want {
     /// The page's volume, which may be from another time.
     fn loud(&self) -> String {
@@ -306,7 +336,7 @@ impl Want {
             // One that hangs is not told, so that it is missed.
             let goes = self.film.replace(now.film) != Some(now.film);
             if goes || !self.plays {
-                todo.push(Do::Tell(Sound::Ad { skips: now.skips }));
+                todo.push(Do::Tell(Sound::Ad(now.as_ad())));
             }
             match (now.state, self.plays) {
                 (1, false) => todo.push(script("p.pauseVideo();")),
@@ -1285,17 +1315,43 @@ mod tests {
     }
 
     #[test]
+    fn how_long_an_ad_goes_on_is_told_as_the_page_says_it() {
+        let read = |text: &str| serde_json::from_str::<Report>(text).unwrap().as_ad();
+        let first =
+            r#"{"ad":true,"skips":false,"waits":4,"nth":[1,2],"film":1.6,"film_of":20.041}"#;
+        let (left, nth) = (Some(19), Some((1, 2)));
+        let ad = Ad {
+            waits: Some(4),
+            left,
+            nth,
+            skips: false,
+        };
+        assert_eq!(read(first), ad);
+        // The words are there for a moment beside the button.
+        let skips = Ad {
+            skips: true,
+            waits: None,
+            ..ad
+        };
+        assert_eq!(read(&first.replace("false", "true")), skips);
+        // One that cannot be skipped, and one that has not come yet.
+        let alone = r#"{"ad":true,"waits":null,"nth":null,"film":0.05,"film_of":15.041}"#;
+        assert_eq!((read(alone).waits, read(alone).left), (None, Some(15)));
+        assert_eq!(read(r#"{"ad":true,"film":0,"film_of":0}"#), Ad::default());
+    }
+
+    #[test]
     fn an_ad_is_told_and_a_page_that_hangs_is_loaded_once_more() {
         let mut want = want();
         let ad = Report {
             ad: true,
             ..report("c", 1, 1.0)
         };
-        assert_eq!(want.hear(&ad), [Do::Tell(Sound::Ad { skips: false })]);
+        assert_eq!(want.hear(&ad), [Do::Tell(Sound::Ad(Ad::default()))]);
         // One that hangs is not told.
         assert_eq!(want.hear(&ad), []);
         let goes = Report { film: 1.5, ..ad };
-        assert_eq!(want.hear(&goes), [Do::Tell(Sound::Ad { skips: false })]);
+        assert_eq!(want.hear(&goes), [Do::Tell(Sound::Ad(Ad::default()))]);
         let Some(long_ago) = Instant::now().checked_sub(GOES * 2) else {
             return;
         };

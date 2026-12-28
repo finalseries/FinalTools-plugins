@@ -186,7 +186,7 @@ mod tests {
         let changes = Changes::from([(APPEARANCE, 2), (INTERVAL, 1)]);
         let new = Document::empty().with(&ITEMS, &changes, -5);
         let again = Document::read(&new.bytes()).unwrap();
-        assert_eq!(again.values(&ITEMS), (vec![2, 1], vec![]));
+        assert_eq!(again.values(&ITEMS[..2]), (vec![2, 1], vec![]));
         assert_eq!(again.saved(), Some(-5));
         assert_eq!(again.bytes(), new.bytes());
         let text = String::from_utf8(new.bytes()).unwrap();
@@ -199,7 +199,7 @@ mod tests {
     fn unknown_and_unusable_things_are_kept_to_the_letter() {
         let text = r#"{ "format": 1, "later": [1.50, 1e999], "items": {"new thing": {"a" : 1.0}, "interval": "never", "appearance":"light"} }"#;
         let old = read(text).unwrap();
-        assert_eq!(old.values(&ITEMS), (vec![1, 0], vec![INTERVAL]));
+        assert_eq!(old.values(&ITEMS[..2]), (vec![1, 0], vec![INTERVAL]));
         let new = old.with(&ITEMS, &Changes::from([(APPEARANCE, 0)]), 9);
         let out = String::from_utf8(new.bytes()).unwrap();
         for kept in [
@@ -209,9 +209,9 @@ mod tests {
         ] {
             assert!(out.contains(kept), "{out}");
         }
-        assert_eq!(new.values(&ITEMS), (vec![0, 0], vec![INTERVAL]));
+        assert_eq!(new.values(&ITEMS[..2]), (vec![0, 0], vec![INTERVAL]));
         let mended = new.with(&ITEMS, &Changes::from([(INTERVAL, 0)]), 9);
-        assert_eq!(mended.values(&ITEMS), (vec![0, 0], vec![]));
+        assert_eq!(mended.values(&ITEMS[..2]), (vec![0, 0], vec![]));
     }
 
     #[test]

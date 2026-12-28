@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use crate::file;
+use crate::hand::REACH;
 
 pub struct Store {
     settings: PathBuf,
@@ -15,6 +16,8 @@ pub struct Store {
     pub last: Option<PathBuf>,
     /// The person knows that the pen's pressure does not come.
     pub knows: bool,
+    /// Which one of [`REACH`]: how much a hand that shakes is held.
+    pub steady: usize,
 }
 
 impl Store {
@@ -31,6 +34,11 @@ impl Store {
             }),
             last: path("last"),
             knows: all["knows"].as_bool().unwrap_or(false),
+            steady: all["steady"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| *n < REACH.len())
+                .unwrap_or(2),
         }
     }
 
@@ -43,6 +51,7 @@ impl Store {
         }
         all["last"] = json!(self.last);
         all["knows"] = json!(self.knows);
+        all["steady"] = json!(self.steady);
         let done = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
         let done = done.and_then(|()| file::write(&self.settings, all.to_string().as_bytes()));
         if let Err(e) = done {
@@ -103,11 +112,16 @@ mod tests {
         let mut store = Store::new(&folder.0);
         assert_eq!(store.folder, boards);
         store.last = Some(boards.join("a.ftboard"));
-        store.knows = true;
+        assert_eq!(store.steady, 2);
+        (store.knows, store.steady) = (true, 0);
         store.keep();
         let again = Store::new(&folder.0);
         assert_eq!((again.folder, again.last), (store.folder, store.last));
-        assert!(again.knows);
+        assert!(again.knows && again.steady == 0);
+        // One that is not there is the usual one.
+        let text = json!({ "folder": boards, "steady": 9 }).to_string();
+        fs::write(folder.0.join("settings.json"), text).unwrap();
+        assert_eq!(Store::new(&folder.0).steady, 2);
     }
 
     #[test]

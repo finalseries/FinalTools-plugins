@@ -121,6 +121,11 @@ impl Layers {
         }
     }
 
+    /// Whether nothing is seen of a layer. An eraser leaves a trace at its edges that nobody sees.
+    pub fn empty(&self, layer: Layer) -> bool {
+        self.layer(layer).pixels().iter().all(|p| p.alpha() < 8)
+    }
+
     fn layer_mut(&mut self, layer: Layer) -> &mut Pixmap {
         match layer {
             Layer::Draft => &mut self.draft,

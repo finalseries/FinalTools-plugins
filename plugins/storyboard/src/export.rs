@@ -10,9 +10,12 @@ use tiny_skia::{
     PremultipliedColorU8, Rect, Stroke, Transform,
 };
 
-use crate::board::{Board, Picture, Slot, WIDE};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
+
+use crate::board::{Board, Mark, Note, Picture, Slot, WIDE};
 use crate::ink::{self, Layers};
-use crate::marks::{pieces, Piece};
+use crate::marks::{base, pieces, Piece};
 use crate::sheet::{per, Area, Sheet, Words};
 
 /// How many pixels one unit of a page becomes.
@@ -25,6 +28,19 @@ pub struct Show {
     pub ink: bool,
     pub marks: bool,
     pub reference: bool,
+    /// What is written around the pictures of a page.
+    pub words: bool,
+}
+
+impl Show {
+    /// For programs that make a video of it, which would draw words, arrows and drafts as things that are there.
+    pub const PLAIN: Show = Show {
+        draft: false,
+        ink: true,
+        marks: false,
+        reference: false,
+        words: false,
+    };
 }
 
 impl Default for Show {
@@ -34,6 +50,7 @@ impl Default for Show {
             ink: true,
             marks: true,
             reference: true,
+            words: true,
         }
     }
 }
@@ -95,18 +112,75 @@ impl Made {
 /// One picture, as large as a video.
 pub fn cell(board: &Board, slot: Slot, show: Show) -> Made {
     let w = if board.ratio() >= 1. { 1920 } else { 1080 };
-    Made(drawn(
-        board.picture(slot),
-        ink::size(w, board.ratio()),
-        show,
-    ))
+    let size = ink::size(w, board.ratio());
+    Made(drawn(board.picture(slot), size, show, &Fonts::default()))
+}
+
+/// A picture as the screen shows images, for the film.
+pub fn still(picture: &Picture, width: u32, ratio: f32, show: Show) -> Arc<gpui::RenderImage> {
+    let size = ink::size(width, ratio);
+    let made = Made(drawn(picture, size, show, &Fonts::default()));
+    let pixels = made.0.pixels().iter();
+    let pixels = pixels.flat_map(|p| [p.blue(), p.green(), p.red(), 255]);
+    ink::picture(size.0, size.1, pixels.collect())
+}
+
+/// Does something for each number below `count`, several at a time.
+fn many<T: Send>(
+    count: usize,
+    each: impl Fn(usize) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+    let next = AtomicUsize::new(0);
+    let some = || {
+        let numbers = std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)));
+        let numbers = numbers.take_while(|n| *n < count);
+        let made = numbers.map(|n| Ok((n, each(n)?)));
+        made.collect::<Result<Vec<_>, String>>()
+    };
+    // The rest of the computer wants to do something, too.
+    let hands = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
+    let mut all = Vec::new();
+    std::thread::scope(|scope| {
+        let hands: Vec<_> = (0..hands.min(count)).map(|_| scope.spawn(some)).collect();
+        for hand in hands {
+            all.extend(hand.join().map_err(|_| "有一张没有画出来")??);
+        }
+        Ok::<_, String>(())
+    })?;
+    all.sort_by_key(|(n, _)| *n);
+    Ok(all.into_iter().map(|(_, made)| made).collect())
+}
+
+/// The pictures of a board for a program, and what is said about them, as files in a new folder. Says how many pictures.
+pub fn files(board: &Board, folder: &Path) -> Result<usize, String> {
+    let (pictures, words) = crate::prompt::files(board);
+    let failed = |e: std::io::Error| format!("没有全部存下来：{e}");
+    std::fs::create_dir_all(folder).map_err(failed)?;
+    crate::file::write(&folder.join("提示词.txt"), words.as_bytes()).map_err(failed)?;
+    many(pictures.len(), |n| {
+        let (slot, name) = &pictures[n];
+        let png = cell(board, *slot, Show::PLAIN).png()?;
+        crate::file::write(&folder.join(name), &png).map_err(failed)
+    })?;
+    Ok(pictures.len())
+}
+
+/// All pages with something on them, as PNGs.
+pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
+    let pages = (board.layout.cell(Slot {
+        shot: board.used().saturating_sub(1),
+        last: false,
+    })) / per(board.layout)
+        + 1;
+    many(pages, |n| page(board, n, show).png())
 }
 
 /// A page, counted from 0.
 pub fn page(board: &Board, page: usize, show: Show) -> Made {
-    let sheet = Sheet::new(board, page);
+    let sheet = Sheet::new(board, page, show.words);
+    let fonts = Fonts::default();
     let side = |v: f32| (v * SHARP).round() as u32;
-    let mut out = Pixmap::new(side(sheet.w), side(sheet.h)).expect("a page is not empty");
+    let mut out = Pixmap::new(side(sheet.w), side(sheet.end)).expect("a page is not empty");
     out.fill(ink::color(0xffffff, 1.));
     let first = page * per(board.layout);
     for (n, area) in sheet.cells.iter().enumerate() {
@@ -116,7 +190,7 @@ pub fn page(board: &Board, page: usize, show: Show) -> Made {
         }
         let (left, top) = (side(area.x), side(area.y));
         let size = (side(area.x + area.w) - left, side(area.y + area.h) - top);
-        let drawn = drawn(picture, size, show);
+        let drawn = drawn(picture, size, show, &fonts);
         out.draw_pixmap(
             left as i32,
             top as i32,
@@ -133,11 +207,12 @@ pub fn page(board: &Board, page: usize, show: Show) -> Made {
             out.fill_rect(rect, &paint(rule.color, 1.), big, None);
         }
     }
-    let fonts = Fonts::load();
     let mut end = 0.;
-    for words in &sheet.words {
+    let measured = |c: char| fonts.wide(c);
+    let blocks = sheet.blocks.iter().flat_map(|b| b.wrapped(measured));
+    for words in sheet.words.iter().cloned().chain(blocks) {
         let x = words.after.map_or(words.x, |gap| end + gap);
-        end = fonts.write(&mut out, words, x);
+        end = fonts.write(&mut out, &words, x, SHARP, (0., 0.));
     }
     Made(out)
 }
@@ -160,7 +235,7 @@ pub fn placed((w, h): (u32, u32), (rw, rh): (u32, u32)) -> Area {
     }
 }
 
-fn drawn(picture: &Picture, size: (u32, u32), show: Show) -> Pixmap {
+fn drawn(picture: &Picture, size: (u32, u32), show: Show, fonts: &Fonts) -> Pixmap {
     let mut out = Pixmap::new(size.0.max(1), size.1.max(1)).expect("a size that is not zero");
     out.fill(ink::color(0xffffff, 1.));
     let over = |out: &mut Pixmap, what: &Pixmap| {
@@ -199,11 +274,30 @@ fn drawn(picture: &Picture, size: (u32, u32), show: Show) -> Pixmap {
     if show.marks {
         let k = size.0 as f32 / WIDE;
         let place = Transform::from_row(k, 0., 0., k, 0., size.1 as f32 / 2.);
-        for piece in picture.marks.iter().flat_map(|m| pieces(m)) {
-            draw_piece(&mut out, piece, place);
+        for mark in &picture.marks {
+            for piece in pieces(mark) {
+                draw_piece(&mut out, piece, place);
+            }
+            if let Mark::Words(note) = &**mark {
+                let words = words(note);
+                fonts.write(&mut out, &words, words.x, k, (0., size.1 as f32 / 2.));
+            }
         }
     }
     out
+}
+
+/// A note as words, in units of its picture.
+pub fn words(note: &Note) -> Words {
+    Words {
+        text: note.text.clone(),
+        x: note.at.x,
+        base: base(note),
+        size: note.size,
+        bold: false,
+        color: note.color,
+        after: None,
+    }
 }
 
 fn draw_piece(out: &mut Pixmap, piece: Piece, place: Transform) {
@@ -241,57 +335,81 @@ fn draw_piece(out: &mut Pixmap, piece: Piece, place: Transform) {
     }
 }
 
-/// The fonts the words on a page are written with, in the order they are asked for a letter.
+/// The fonts the words on a page are written with, in the order they are asked for a letter. They are read when the first
+/// one is.
 struct Fonts {
-    plain: Vec<Vec<u8>>,
-    bold: Vec<Vec<u8>>,
+    plain: LazyLock<Vec<Vec<u8>>>,
+    bold: LazyLock<Vec<Vec<u8>>>,
+}
+
+impl Default for Fonts {
+    fn default() -> Fonts {
+        Fonts {
+            plain: LazyLock::new(|| {
+                read_fonts(&[
+                    "msyh.ttc",
+                    "simsun.ttc",
+                    "msjh.ttc",
+                    "segoeui.ttf",
+                    "arial.ttf",
+                ])
+            }),
+            bold: LazyLock::new(|| {
+                read_fonts(&[
+                    "msyhbd.ttc",
+                    "simhei.ttf",
+                    "msjhbd.ttc",
+                    "segoeuib.ttf",
+                    "arialbd.ttf",
+                ])
+            }),
+        }
+    }
+}
+
+fn read_fonts(names: &[&str]) -> Vec<Vec<u8>> {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let folder = Path::new(&root).join("Fonts");
+    let all = names
+        .iter()
+        .filter_map(|n| std::fs::read(folder.join(n)).ok());
+    all.take(2).collect()
+}
+
+fn faces(fonts: &[Vec<u8>]) -> Vec<FontRef<'_>> {
+    // The second in a collection of 微软雅黑 is the one for user interfaces, which the screen has, too.
+    let fonts = fonts.iter().filter_map(|bytes| {
+        let second = FontRef::from_index(bytes, 1);
+        second.or_else(|_| FontRef::from_index(bytes, 0)).ok()
+    });
+    fonts.collect()
 }
 
 impl Fonts {
-    fn load() -> Fonts {
-        let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let folder = Path::new(&root).join("Fonts");
-        let read = |names: &[&str]| -> Vec<Vec<u8>> {
-            let all = names
-                .iter()
-                .filter_map(|n| std::fs::read(folder.join(n)).ok());
-            all.take(2).collect()
-        };
-        Fonts {
-            plain: read(&[
-                "msyh.ttc",
-                "simsun.ttc",
-                "msjh.ttc",
-                "segoeui.ttf",
-                "arial.ttf",
-            ]),
-            bold: read(&[
-                "msyhbd.ttc",
-                "simhei.ttf",
-                "msjhbd.ttc",
-                "segoeuib.ttf",
-                "arialbd.ttf",
-            ]),
-        }
+    /// How wide a letter is that is 1 high, as the screen has it: one that the first font does not have is a square.
+    fn wide(&self, letter: char) -> f32 {
+        let font = self.plain.first().map(std::slice::from_ref);
+        let faces = faces(font.unwrap_or_default());
+        let wide = faces.first().and_then(|f| {
+            let glyph = f.charmap().map(letter)?;
+            let metrics = f.glyph_metrics(Size::new(1.), LocationRef::default());
+            metrics.advance_width(glyph)
+        });
+        wide.unwrap_or(1.)
     }
 
-    /// Says where they end.
-    fn write(&self, out: &mut Pixmap, words: &Words, x: f32) -> f32 {
-        let fonts = if words.bold { &self.bold } else { &self.plain };
-        // The second in a collection of 微软雅黑 is the one for user interfaces, which the screen has, too.
-        let fonts = fonts.iter().filter_map(|bytes| {
-            let second = FontRef::from_index(bytes, 1);
-            second.or_else(|_| FontRef::from_index(bytes, 0)).ok()
-        });
-        let fonts: Vec<FontRef> = fonts.collect();
-        let size = Size::new(words.size * SHARP);
-        let mut path = Letters(PathBuilder::new(), x * SHARP, words.base * SHARP);
+    /// Writes words whose places are units of `scale` pixels, counted from `from`. Says where they end.
+    fn write(&self, out: &mut Pixmap, words: &Words, x: f32, scale: f32, from: (f32, f32)) -> f32 {
+        let fonts = faces(if words.bold { &self.bold } else { &self.plain });
+        let size = Size::new(words.size * scale);
+        let start = from.0 + x * scale;
+        let mut path = Letters(PathBuilder::new(), start, from.1 + words.base * scale);
         for letter in words.text.chars() {
             let found = fonts
                 .iter()
                 .find_map(|f| f.charmap().map(letter).map(|glyph| (f, glyph)));
             let Some((font, glyph)) = found else {
-                path.1 += words.size * SHARP;
+                path.1 += words.size * scale;
                 continue;
             };
             if let Some(shape) = font.outline_glyphs().get(glyph) {
@@ -301,16 +419,11 @@ impl Fonts {
             let metrics = font.glyph_metrics(size, LocationRef::default());
             path.1 += metrics.advance_width(glyph).unwrap_or_default();
         }
-        let end = path.1 / SHARP;
+        let end = (path.1 - from.0) / scale;
         if let Some(path) = path.0.finish() {
             let paint = paint(words.color, 1.);
-            out.fill_path(
-                &path,
-                &paint,
-                FillRule::Winding,
-                Transform::identity(),
-                None,
-            );
+            let place = Transform::identity();
+            out.fill_path(&path, &paint, FillRule::Winding, place, None);
         }
         end
     }
@@ -404,7 +517,7 @@ pub(crate) mod tests {
     fn a_page_has_the_picture_the_number_and_the_tag() {
         let board = sample();
         let made = page(&board, 0, Show::default());
-        let sheet = Sheet::new(&board, 0);
+        let sheet = Sheet::new(&board, 0, true);
         assert_eq!(
             made.size(),
             ((sheet.w * 2.) as u32, (sheet.h * 2.).round() as u32)
@@ -434,6 +547,7 @@ pub(crate) mod tests {
             ink: false,
             marks: false,
             reference: false,
+            words: false,
         };
         let count = |show| {
             let made = cell(&board, Slot::default(), show);
@@ -456,6 +570,78 @@ pub(crate) mod tests {
             },
         ];
         assert!(one.into_iter().all(|show| count(show) > 1000));
+    }
+
+    #[test]
+    fn words_are_written_on_a_page_and_in_a_picture() {
+        let mut board = sample();
+        let shot = board.shot_mut(1);
+        (shot.time, shot.act, shot.say) = (30, "她推开门，走进来。".into(), "谁？".into());
+        let made = page(&board, 0, Show::default());
+        let sheet = Sheet::new(&board, 0, true);
+        for (area, shot, what) in &sheet.fields {
+            let row = sheet.shots[*shot];
+            // Below the tag, and not on the lines around it.
+            let inside = Area {
+                x: area.x + 4.,
+                y: row.y
+                    + if *what == crate::sheet::What::Act {
+                        32.
+                    } else {
+                        4.
+                    },
+                w: area.w - 8.,
+                h: row.h - 40.,
+            };
+            assert_eq!(dark(&made, inside) > 20, *shot == 1, "{what:?} {shot}");
+        }
+        let slot = Slot {
+            shot: 2,
+            last: false,
+        };
+        let note = Note {
+            at: Dot {
+                x: 100.,
+                y: 0.,
+                p: 0.,
+            },
+            text: "推".into(),
+            size: 60.,
+            color: 0,
+        };
+        board.picture_mut(slot).marks = vec![Arc::new(Mark::Words(note))];
+        let made = cell(&board, slot, Show::default());
+        let place = |x: f32, y: f32| Area {
+            x: x * 0.96,
+            y: 270. + (y - 40.) * 0.96,
+            w: 58.,
+            h: 77.,
+        };
+        assert!(dark(&made, place(100., 0.)) > 200);
+        assert_eq!(dark(&made, place(180., 0.)), 0);
+        assert_eq!(dark(&made, place(100., 90.)), 0);
+        assert_eq!(dark(&cell(&board, slot, Show::PLAIN), place(100., 0.)), 0);
+    }
+
+    #[test]
+    fn for_a_program_a_page_is_the_line_art_and_nothing_else() {
+        let mut board = sample();
+        board.shot_mut(0).act = "她推开门".into();
+        for (layout, ..) in Layout::ALL {
+            board.layout = layout;
+            let made = page(&board, 0, Show::PLAIN);
+            let sheet = Sheet::new(&board, 0, false);
+            assert_eq!(made.size().1, (sheet.end * SHARP).round() as u32);
+            // The arrows are red and blue, the draft is light blue; the ink is grey.
+            let color = |p: &PremultipliedColorU8| {
+                let all = [p.red(), p.green(), p.blue()];
+                all.iter().max().unwrap() - all.iter().min().unwrap() > 20
+            };
+            let colored = made.0.pixels().iter().filter(|p| color(p)).count();
+            // Only the last picture of the first shot is drawn in red.
+            assert_eq!(colored > 0, layout == Layout::Pairs, "{layout:?}");
+            assert!(dark(&made, sheet.cells[0]) > 500);
+        }
     }
 
     #[test]
@@ -497,10 +683,33 @@ pub(crate) mod tests {
     fn sheets_to_look_at() {
         let folder = std::path::PathBuf::from(std::env::var_os("FT_SHEETS").unwrap());
         let mut board = sample();
+        let act = "她推开门，慢慢走进 kitchen，停在桌边。窗外的雨声越来越大，灯闪了一下。";
+        for n in 0..3 {
+            let shot = board.shot_mut(n);
+            (shot.time, shot.act, shot.say) =
+                (25 + n as u32 * 5, act.repeat(n + 1), "「谁？」".into());
+        }
         for (layout, name, _) in Layout::ALL {
             board.layout = layout;
             let png = page(&board, 0, Show::default()).png().unwrap();
             std::fs::write(folder.join(format!("{name}.png")), png).unwrap();
+            let png = page(&board, 0, Show::PLAIN).png().unwrap();
+            std::fs::write(folder.join(format!("{name}-plain.png")), png).unwrap();
+            for n in 3..60 {
+                board.shots.resize_with(n + 1, Arc::default);
+                board.shots[n] = board.shots[n % 3].clone();
+            }
+            let began = std::time::Instant::now();
+            let all = pages(&board, Show::default()).unwrap();
+            let made = crate::pdf::file(&all).unwrap();
+            println!(
+                "{name}: {} pages, {:?}, {} KB",
+                all.len(),
+                began.elapsed(),
+                made.len() / 1000
+            );
+            std::fs::write(folder.join(format!("{name}.pdf")), made).unwrap();
+            board.shots.truncate(3);
         }
     }
 }

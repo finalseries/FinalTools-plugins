@@ -176,6 +176,16 @@ impl<T: Send + 'static> Source<T> {
         }
     }
 
+    /// Somebody looks again after nobody did for a while. What is too old by now is as if it had not been read yet: the next
+    /// answer is on its way, and nothing is wrong (SM-REQ-325).
+    pub fn begin_again(&mut self, now: Instant) {
+        self.look(now);
+        if self.old_at().is_some_and(|old| now >= old) {
+            self.shown = Shown::Reading;
+            self.was_late = self.late_at().is_some_and(|late| now >= late);
+        }
+    }
+
     /// Takes in what has come, or that nothing has for too long. Whether something else is to be shown now.
     pub fn look(&mut self, now: Instant) -> bool {
         let new = match self.answers.try_recv() {
@@ -258,6 +268,25 @@ mod tests {
         // Nobody has looked in between, as when the window was minimized.
         assert_eq!(source.shown(old - MOMENT), Shown::Value(&0));
         assert_eq!(source.shown(old), Shown::Unavailable(Lack::NoAnswer));
+    }
+
+    #[test]
+    fn after_a_break_nothing_old_is_shown_and_nothing_is_said_to_be_wrong() {
+        let (woken, wake) = channel();
+        let mut source = Source::new(|_| Ok(0), move || woken.send(()).unwrap());
+        // The answer came while nobody looked.
+        source.ask(Instant::now(), EVERY);
+        wake.recv().unwrap();
+        let soon = Instant::now();
+        source.begin_again(soon);
+        assert_eq!(source.shown(soon), Shown::Value(&0));
+        let later = soon + EVERY + LIMIT;
+        source.begin_again(later);
+        assert_eq!(source.shown(later), Shown::Reading);
+        source.ask(later, EVERY);
+        wake.recv().unwrap();
+        source.look(Instant::now());
+        assert_eq!(source.shown(Instant::now()), Shown::Value(&0));
     }
 
     #[test]

@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,9 +11,16 @@ use std::time::{Duration, Instant};
 use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
 use serde_json::{json, Value};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE, WPARAM};
+use windows::core::{BOOL, HSTRING, PWSTR};
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_ALL, HWND, LPARAM, POINT, RECT, TRUE, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::System::StationsAndDesktops::{CloseDesktop, CreateDesktopW};
+use windows::Win32::System::Threading::{
+    CreateProcessW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+    CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+};
 use windows::Win32::UI::Controls::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, POINTER_FEEDBACK_NONE,
     POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
@@ -26,9 +34,9 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_ERASER,
-    PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE, SWP_NOSIZE,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_BARREL,
+    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE,
+    SWP_NOSIZE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
 };
 
 /// One window at a time, for the pen goes to the one in front.
@@ -42,8 +50,8 @@ fn windows(pid: u32) -> Vec<HWND> {
         TRUE
     }
     let mut all: Vec<HWND> = Vec::new();
-    // SAFETY: the list outlives the call, and only `each` touches it meanwhile.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)).unwrap() };
+    // SAFETY: the list outlives the call, and only `each` touches it meanwhile. A desktop without a window is an error.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut all as isize)) };
     all.retain(|window| {
         let (mut title, mut owner) = ([0; 200], 0);
         // SAFETY: a window that is gone has no title and no owner.
@@ -99,7 +107,7 @@ fn middle(window: HWND) -> (i32, i32, f32) {
         GetDpiForWindow(window) as f32 / 96.
     };
     // The tools and what is known of the shot are beside it; the picture is left of the middle of its page.
-    let x = (client.right as f32 - 172. * scale) / 2. - 60. * scale;
+    let x = (client.right as f32 - 212. * scale) / 2. - 60. * scale;
     (x as i32, client.bottom / 2, scale)
 }
 
@@ -123,9 +131,73 @@ fn marks(boards: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Runs one of the tests here again, in a process whose windows are on a desktop of their own. The window comes to the
+/// front, so on the person's desktop it would get what they type and where their mouse is, and draw something else.
+/// False in that process, which is to do the test.
+fn aside(test: &str) -> bool {
+    const ASIDE: &str = "FT_ASIDE";
+    if std::env::var_os(ASIDE).is_some() {
+        return false;
+    }
+    let name = format!("ft-storyboard-{}", std::process::id());
+    let exe = std::env::current_exe().unwrap();
+    let line = format!("\"{}\" --exact {test} --nocapture", exe.display());
+    let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
+    let mut on: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut environment: Vec<u16> = Vec::new();
+    for (key, value) in std::env::vars_os().chain([(ASIDE.into(), "1".into())]) {
+        environment.extend(key.encode_wide().chain([u16::from(b'=')]));
+        environment.extend(value.encode_wide().chain([0]));
+    }
+    environment.push(0);
+    let start = STARTUPINFOW {
+        cb: size_of::<STARTUPINFOW>() as u32,
+        lpDesktop: PWSTR(on.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut process = PROCESS_INFORMATION::default();
+    let mut code = 1;
+    // SAFETY: what the calls are given outlives them, and the handles are closed once, after the process has ended.
+    let ended = unsafe {
+        let name = HSTRING::from(name);
+        let desktop =
+            CreateDesktopW(&name, None, None, Default::default(), GENERIC_ALL.0, None).unwrap();
+        CreateProcessW(
+            None,
+            Some(PWSTR(line.as_mut_ptr())),
+            None,
+            None,
+            true,
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(environment.as_ptr().cast()),
+            None,
+            &start,
+            &mut process,
+        )
+        .unwrap();
+        // The program is built already.
+        let ended = WaitForSingleObject(process.hProcess, 120_000) == WAIT_OBJECT_0;
+        if !ended {
+            let _ = TerminateProcess(process.hProcess, 1);
+        }
+        GetExitCodeProcess(process.hProcess, &mut code).unwrap();
+        let _ = CloseHandle(process.hThread);
+        let _ = CloseHandle(process.hProcess);
+        let _ = CloseDesktop(desktop);
+        ended
+    };
+    assert!(ended, "{test} did not end in two minutes");
+    assert_eq!(code, 0, "{test} failed on its own desktop");
+    true
+}
+
 #[test]
 fn what_is_drawn_outlives_the_end() {
     let _alone = SCREEN.lock();
+    build("storyboard");
+    if aside("what_is_drawn_outlives_the_end") {
+        return;
+    }
     let (mut run, window, boards) = start();
     // Chosen again it is the same window.
     run.tell(|h| h.close());
@@ -159,8 +231,8 @@ fn what_is_drawn_outlives_the_end() {
     });
 }
 
-/// A pen made by Windows draws, with its pressure, and erases with its other end. It is as if somebody held one to the
-/// screen, so it runs where nobody sits: in CI, or with `FT_PEN=1`.
+/// A pen made by Windows draws, with its pressure, erases with its other end, and holds the page with its button. It is
+/// as if somebody held one to the screen, so it runs where nobody sits: in CI, or with `FT_PEN=1`.
 #[test]
 fn a_pen_draws_with_its_pressure() {
     if std::env::var_os("CI").is_none() && std::env::var_os("FT_PEN").is_none() {
@@ -211,7 +283,12 @@ fn a_pen_draws_with_its_pressure() {
         unsafe { InjectSyntheticPointerInput(pen, &[info]).unwrap() };
         std::thread::sleep(Duration::from_millis(8));
     };
-    for end in [PEN_FLAG_NONE, PEN_FLAG_INVERTED | PEN_FLAG_ERASER] {
+    // Not all of the line is erased, for then there would be nothing in the file.
+    for (end, steps) in [
+        (PEN_FLAG_NONE, 20),
+        (PEN_FLAG_INVERTED | PEN_FLAG_ERASER, 6),
+        (PEN_FLAG_BARREL, 20),
+    ] {
         let on = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
         // It comes near, as a real one does, and goes away again: a pen is turned around in the air.
         touch(
@@ -221,16 +298,16 @@ fn a_pen_draws_with_its_pressure() {
             end & PEN_FLAG_INVERTED,
         );
         touch(on | POINTER_FLAG_DOWN, 0, 100, end);
-        for step in 1..=20 {
+        for step in 1..=steps {
             touch(on | POINTER_FLAG_UPDATE, step, 100 + step as u32 * 40, end);
         }
         touch(
             POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
-            20,
+            steps,
             0,
             end & PEN_FLAG_INVERTED,
         );
-        touch(POINTER_FLAG_UPDATE, 20, 0, PEN_FLAG_NONE);
+        touch(POINTER_FLAG_UPDATE, steps, 0, PEN_FLAG_NONE);
         std::thread::sleep(Duration::from_millis(100));
     }
     // SAFETY: nobody uses it any more.

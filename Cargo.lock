@@ -3634,6 +3634,7 @@ dependencies = [
  "ft-plugin-run",
  "preview-archive",
  "preview-image",
+ "preview-pdf",
  "preview-text",
  "preview-window",
  "safe-read",
@@ -3672,11 +3673,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-media"
+version = "0.1.0"
+dependencies = [
+ "preview-image",
+ "safe-read",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "preview-pdf"
 version = "0.1.0"
 dependencies = [
  "flate2",
  "memchr",
+ "preview-window",
  "safe-read",
  "serde",
  "serde_json",
@@ -4199,7 +4211,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "claxon",
  "ft-plugin-guest",
@@ -4846,6 +4858,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "line-field",
  "own-window",
  "raw-window-handle",
  "serde",

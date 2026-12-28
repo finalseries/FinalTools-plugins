@@ -20,8 +20,9 @@ use crate::facts::{Aim, Bin, Count, Drive, DriveKind, Fact, Halt};
 use crate::kind::{self, Format, HEAD};
 use crate::location::{self, visible, Location, Root};
 use crate::near::{Kept, AHEAD, PIECE};
+use crate::play::{Command, Media, Now};
 use crate::previewer;
-use crate::reason::{Limit, Reason};
+use crate::reason::{Limit, Reason, Unplayable};
 use crate::shell::{self, Kind};
 use crate::shortcut;
 use crate::source::{Fault, Source};
@@ -100,6 +101,8 @@ pub enum Problem {
     Reading(Fault),
     /// It is over this one.
     Over(Limit),
+    /// Nothing of it plays.
+    Unplayable(Unplayable),
 }
 
 impl From<Fault> for Problem {
@@ -139,7 +142,23 @@ impl Input<'_> {
 
     /// The bytes there were at the beginning. There may be fewer by now, and are never more to read.
     pub fn size(&self) -> u64 {
-        self.source.facts().size
+        match &self.all {
+            Some(all) => all.len() as u64,
+            None => self.source.facts().size,
+        }
+    }
+
+    /// `with` sees these bytes in place of the file: a picture that was in it, for the decoder of such.
+    pub fn instead<T>(&mut self, bytes: Vec<u8>, with: impl FnOnce(&mut Input) -> T) -> T {
+        let head = bytes[..bytes.len().min(HEAD)].to_vec();
+        let before = (
+            std::mem::replace(&mut self.head, head),
+            self.all.replace(bytes),
+            self.extension.take(),
+        );
+        let done = with(self);
+        (self.head, self.all, self.extension) = before;
+        done
     }
 
     /// Reads from `offset` on until `into` is full or the file ends: how much that was.
@@ -201,6 +220,12 @@ impl Input<'_> {
                         // What was wanted is there. The source has forgotten the rest, so nothing of this is kept as if the
                         // file ended here.
                         Err(Fault::Failed(_)) if got as u64 > offset % PIECE => break,
+                        // It may be only what nobody wanted yet that cannot be read.
+                        Err(Fault::Failed(Reason::InUse | Reason::Unreadable))
+                            if all.len() as u64 > PIECE =>
+                        {
+                            all.truncate(PIECE as usize);
+                        }
                         Err(fault) => return Err(fault),
                     }
                 }
@@ -273,17 +298,31 @@ pub struct Out<'a> {
     unit: Unit,
     asks: Arc<Asks>,
     moves: bool,
+    /// The parts that are not for whoever listens.
+    caught: Option<Vec<Vec<u8>>>,
     /// The number of what is being made, once it is read as it is looked at.
     makes: Option<u64>,
     opened: bool,
 }
 
 impl Out<'_> {
+    /// What `with` shows, without anybody seeing it.
+    pub fn catch<T>(&mut self, with: impl FnOnce(&mut Out) -> T) -> (T, Vec<Vec<u8>>) {
+        let before = (self.began, self.caught.replace(Vec::new()));
+        let done = with(self);
+        self.began = before.0;
+        let caught = std::mem::replace(&mut self.caught, before.1);
+        (done, caught.unwrap_or_default())
+    }
+
     /// One more part, no longer than [`MAX_PART`]. `shown` of `total` have been shown with it, in what the format counts;
     /// without a total nobody knows.
     pub fn part(&mut self, bytes: &[u8], shown: u64, total: Option<u64>) {
         assert!(bytes.len() <= MAX_PART, "a part is too long");
         self.began = true;
+        if let Some(caught) = &mut self.caught {
+            return caught.push(bytes.to_vec());
+        }
         let unit = self.unit;
         let said = if self.moves || self.opened {
             Said::Strip
@@ -312,6 +351,34 @@ impl Out<'_> {
         self.asks.began.store(true, Ordering::Relaxed);
         self.pipe.say(&Said::End(End::Moves { time, changed }));
         Ok(())
+    }
+
+    /// It is ready to play, and paused at its beginning. `picture` is the number the surface it is seen on has in this
+    /// process. What was shown so far is a picture that goes with it. From now on `told` hears what it is to do, and each of
+    /// these is answered in [`Out::now`]. Whoever is done with that has nothing more to play, for a reason.
+    pub fn plays(
+        &mut self,
+        input: &mut Input,
+        media: Media,
+        picture: Option<u64>,
+        told: impl Fn(Command) + Send + 'static,
+    ) -> Result<(), Fault> {
+        input.source.check()?;
+        input.strict = true;
+        if input.source.changed() {
+            return Err(Fault::Replaced);
+        }
+        self.began = true;
+        win::full_speed();
+        self.asks.began.store(true, Ordering::Relaxed);
+        *self.asks.told() = Some(Box::new(told));
+        self.pipe.say(&Said::End(End::Plays { media, picture }));
+        Ok(())
+    }
+
+    /// How it goes, with so much more of what it was told done.
+    pub fn now(&mut self, now: Now, done: u32) {
+        self.pipe.say(&Said::Now { now, done });
     }
 
     /// What was shown so far is what is known at once, and the rest is made as it is asked for ([`Out::next`]). Whoever is
@@ -385,10 +452,18 @@ pub struct Asks {
     more: Condvar,
     /// Its first picture is shown, so no card comes any more.
     began: AtomicBool,
+    /// Who does what it is told, if it plays.
+    told: Mutex<Option<Told>>,
     wants: Wants,
 }
 
+type Told = Box<dyn Fn(Command) + Send>;
+
 impl Asks {
+    fn told(&self) -> std::sync::MutexGuard<'_, Option<Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits until one is asked for. `idle` is called if that takes a while.
     pub fn take(&self, idle: impl FnOnce()) {
         let count = || self.count.lock().unwrap_or_else(PoisonError::into_inner);
@@ -433,8 +508,10 @@ pub(crate) enum Order {
     Kind(String),
     Computer,
     Bin,
-    /// So many more pictures of what moves. This and the next one are the only ones that come after another.
+    /// So many more pictures of what moves. This and the next two are the only ones that come after another.
     Next(u32),
+    /// To what plays.
+    Play(Command),
     /// The payload is what is wanted of a file that is read as it is looked at.
     Want,
 }
@@ -473,6 +550,11 @@ pub(crate) enum Said {
     Strip,
     /// That is all of it.
     Frame(Shown),
+    /// How it goes with what plays, and how much more of what it was told is done.
+    Now {
+        now: Now,
+        done: u32,
+    },
     /// What was asked for with this number is being made.
     Begun(u64),
     /// The strips since the last one are the answer to it.
@@ -537,6 +619,11 @@ pub(crate) enum End {
         time: u64,
         changed: bool,
     },
+    /// It plays as it is told. The number is the one its picture has in the worker.
+    Plays {
+        media: Media,
+        picture: Option<u64>,
+    },
     /// What is known at once was, and the rest comes as it is asked for.
     Opens,
     /// Not all of it: by the decoder's limit, or for this reason.
@@ -569,6 +656,7 @@ pub(crate) enum End {
     Closed(Closed),
     /// Windows lacks what it takes to show this format.
     NoSupport,
+    Unplayable(Unplayable),
     Failed(Reason),
 }
 
@@ -613,19 +701,7 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let to = asks.clone();
     std::thread::spawn(move || {
         while let Ok(Some(mut frame)) = previewer::read_frame(&mut input) {
-            let is_known = match wire::decode(&frame) {
-                Ok((Order::Next(more), _)) => {
-                    to.give(more);
-                    true
-                }
-                Ok((Order::Want, all)) => {
-                    to.wants.set(all);
-                    true
-                }
-                _ => false,
-            };
-            win::wipe(&mut frame);
-            if !is_known {
+            if !heard(&mut frame, &to) {
                 break;
             }
         }
@@ -653,10 +729,34 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
             Looks::start(&pipe, || None).show(Kind::Bin(full));
         }
         // Nothing is shown yet.
-        Order::Next(_) | Order::Want => {}
+        Order::Next(_) | Order::Play(_) | Order::Want => {}
     }
     pipe.say(&Said::Done);
     std::process::exit(0)
+}
+
+/// Does what somebody said who asked before. False if that is no such thing. Nothing of it is left in memory either way: it
+/// may have been a password.
+fn heard(frame: &mut [u8], asks: &Asks) -> bool {
+    let is_known = match wire::decode(frame) {
+        Ok((Order::Next(more), _)) => {
+            asks.give(more);
+            true
+        }
+        Ok((Order::Want, all)) => {
+            asks.wants.set(all);
+            true
+        }
+        Ok((Order::Play(command), _)) => {
+            if let Some(told) = &*asks.told() {
+                told(command);
+            }
+            true
+        }
+        _ => false,
+    };
+    win::wipe(frame);
+    is_known
 }
 
 /// Previews what is at `path`, and of what has no content to show says what else there is to know.
@@ -951,6 +1051,7 @@ fn preview(
             unit: Unit::Things,
             asks: asks.clone(),
             moves: false,
+            caught: None,
             makes: None,
             opened: false,
         };
@@ -966,6 +1067,8 @@ fn preview(
             Problem::Unsupported if !out.began => return End::Unsupported,
             Problem::Encoding if !out.began => return End::Encoding,
             Problem::NoText if !out.began => return End::NoText,
+            // That may show only when it is to begin.
+            Problem::Unplayable(why) => return End::Unplayable(why),
             Problem::Protected if !out.began => return End::Protected,
             Problem::Closed(closed) if !out.began => return End::Closed(closed),
             // Too late for that.
@@ -1089,12 +1192,12 @@ fn by_kind(
     let Some(format) = format else {
         // By the extension alone; what it holds is then found to be damaged, and not something else.
         let of = extension.and_then(Format::of_extension);
-        let named = extension.and_then(|e| {
-            let takes = |d: &&&dyn Decoder| {
-                d.extensions().contains(&e) || of.is_some_and(|f| d.formats().contains(&f))
-            };
-            decoders.iter().find(takes)
-        });
+        let takes = |d: &&&dyn Decoder| {
+            extension.is_some_and(|e| d.extensions().contains(&e))
+                || of.is_some_and(|f| d.formats().contains(&f))
+        };
+        let mut takers = decoders.iter().filter(takes);
+        let named = takers.next();
         // Every file of the formats Windows may lack something for begins as `by_head` knows. This one does not, whatever its
         // extension says: its content is not what it should be, and to blame Windows would be wrong. `End::NoSupport` is for
         // files that are of the format. The decoder is not asked, since it could not tell.
@@ -1107,11 +1210,23 @@ fn by_kind(
         if named.is_some_and(|d| of.is_some_and(|f| d.formats().contains(&f))) {
             input.pipe.say(&Said::Format(of));
         }
-        return match named.or_else(|| text(input)) {
-            Some(decoder) => have_shown(*decoder, input, out),
-            None if extension.is_some_and(kind::is_part) => Ok(Err(End::Closed(Closed::Part))),
-            None => Ok(Err(End::Unsupported)),
+        let Some(decoder) = named.or_else(|| text(input)) else {
+            let is_part = extension.is_some_and(kind::is_part);
+            return Ok(Err(if is_part {
+                End::Closed(Closed::Part)
+            } else {
+                End::Unsupported
+            }));
         };
+        let mut shown = have_shown(*decoder, input, out);
+        // Two kinds of files may share an extension: the first decoder says that this one is not of its kind.
+        while shown == Err(Problem::Unsupported) && !out.began {
+            let Some(other) = takers.next() else {
+                break;
+            };
+            shown = have_shown(*other, input, out);
+        }
+        return shown;
     };
     let decoder = decoders.iter().find(|d| d.formats().contains(&format));
     let shown = match decoder {
@@ -1190,6 +1305,96 @@ fn fetch_all(path: &std::ffi::OsStr, seen: &Mark, pipe: &Pipe) -> Result<(), End
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was said into that file.
+    fn all_said(path: &std::path::Path) -> Vec<Said> {
+        let bytes = std::fs::read(path).unwrap();
+        let mut from = &bytes[..];
+        let mut all = Vec::new();
+        while let Ok(Some(frame)) = read_frame(&mut from) {
+            all.push(wire::decode::<Said>(&frame).unwrap().0);
+        }
+        all
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn what_cannot_be_read_further_on_is_not_taken_for_the_end_and_never_counts_as_work() {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Storage::FileSystem::*;
+        use windows::Win32::System::IO::OVERLAPPED;
+
+        const P: usize = PIECE as usize;
+        let folder = crate::testing::Folder::new();
+        let content: Vec<u8> = (0..40 * P).map(|n| (n / 7 % 251) as u8).collect();
+        // Of a disk it is read at once, and of what comes slowly in several goes.
+        for slowly in [false, true] {
+            let path = folder.0.join(format!("{slowly}.bin"));
+            std::fs::write(&path, &content).unwrap();
+            let said = folder.0.join(format!("{slowly}.said"));
+            let pipe = Pipe(Mutex::new(std::fs::File::create_new(&said).unwrap()));
+            let file = survey(path.as_os_str(), false).ok().unwrap();
+            let mut input = Input {
+                source: Source::new(file, slowly).unwrap(),
+                head: Vec::new(),
+                name: "",
+                extension: None,
+                pipe: &pipe,
+                all: None,
+                strict: false,
+            };
+            input.remember(64 * P);
+            // Nobody else gets at what comes after the first six pieces.
+            let other = std::fs::File::open(&path).unwrap();
+            let handle = HANDLE(other.as_raw_handle());
+            let mut from = OVERLAPPED::default();
+            from.Anonymous.Anonymous.Offset = 6 * PIECE as u32;
+            let how = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+            // SAFETY: the file is open, and that says which part of it.
+            unsafe { LockFileEx(handle, how, None, u32::MAX, 0, &mut from) }.unwrap();
+            let mut into = vec![0; 100];
+            for at in [0, P, 2 * P + 9, 6 * P - 100] {
+                assert_eq!(input.read_at(at as u64, &mut into), Ok(100), "{at}");
+                assert_eq!(into, content[at..at + 100]);
+            }
+            // Neither what is there no more nor that there is an end is made up.
+            for at in [6 * P - 50, 6 * P, 20 * P] {
+                let read = input.read_at(at as u64, &mut into);
+                assert!(matches!(read, Err(Fault::Failed(_))), "{at}: {read:?}");
+            }
+            // SAFETY: as above.
+            unsafe { UnlockFileEx(handle, None, u32::MAX, 0, &mut from) }.unwrap();
+            for at in [6 * P - 50, 6 * P, 20 * P] {
+                assert_eq!(input.read_at(at as u64, &mut into), Ok(100), "{at}");
+                assert_eq!(into, content[at..at + 100]);
+            }
+            assert_eq!(input.read_at(40 * PIECE - 30, &mut into), Ok(30));
+            drop(input);
+            // One waits for the disk only as long as it reads, also if nothing comes of that.
+            let all = all_said(&said);
+            assert!(all.len() > 10);
+            for pair in all.chunks(2) {
+                assert!(matches!(pair, [Said::Waiting, Said::Working]), "{pair:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nothing_of_what_was_asked_is_left_even_if_nobody_knows_what_it_is() {
+        let asks = Asks::default();
+        let book = crate::Book::by_hand(|| {});
+        book.want(vec![Ask::new(b"secret")]);
+        let known = wire::encode(&Order::Want, &book.frame(true));
+        let not_now = wire::encode(&Order::Computer, b"secret");
+        let unknown = b"\xff\xffsecret".to_vec();
+        for (mut frame, is_known) in [(known, true), (not_now, false), (unknown, false)] {
+            assert!(frame.ends_with(b"secret"));
+            assert_eq!(heard(&mut frame, &asks), is_known);
+            assert!(frame.iter().all(|b| *b == 0), "{frame:?}");
+        }
+        assert_eq!(asks.wants.take().unwrap().1, Ask::new(b"secret"));
+    }
 
     #[test]
     fn whoever_asks_late_waits_for_what_was_asked() {

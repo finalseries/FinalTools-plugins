@@ -27,9 +27,8 @@ use crate::Bell;
 /// How long to wait for the server to tell a volume that was sent. It may never: when the output does not obey, or when
 /// somebody else was quicker.
 const REPORT: Duration = Duration::from_secs(2);
-/// How much louder it gets while the volume is held and moved: so much of all there is, in so long.
-const LOUDER: f64 = 0.05;
-const AT_ONCE: Duration = Duration::from_millis(250);
+/// While a volume is held and moved it is sent this often at the most, and not before the last one was answered.
+const PACE: Duration = Duration::from_millis(50);
 
 pub struct Player {
     orders: Sender<Input>,
@@ -37,8 +36,7 @@ pub struct Player {
     view: View,
     /// An output of the zone that is shown. A zone that is grouped anew is another one, with this output in it.
     chosen: Option<String>,
-    /// The volume on its way to each output. Until it is there a press on that output's volume does nothing: one is
-    /// counted from what is shown, and what is shown is what the server says.
+    /// The volume on its way to each output. It is what is shown until it is there, and what the next step is counted from.
     aims: BTreeMap<String, Aim>,
     held: Option<Held>,
     asks: u64,
@@ -94,23 +92,36 @@ type Song = (String, Lines, Option<f64>);
 /// With the number it was asked for with.
 pub type Picture = (String, Side, u64, Option<Vec<u8>>);
 
-/// A volume that was sent.
+/// Where the person wants a volume. [`Player::view`] has it already.
 struct Aim {
+    to: f64,
+    /// What the server says it is meanwhile, which is shown again when it does not get there.
+    told: f64,
+    sent: Option<Sent>,
+}
+
+struct Sent {
     ask: u64,
     to: f64,
     at: Instant,
+    /// The server took it.
+    taken: bool,
 }
 
-/// The volume the person holds, and where they moved it.
+impl Aim {
+    /// It is there, and nothing that was sent before takes it away again. Until the server took the last one, it may tell a
+    /// volume from before that happens to be the same.
+    fn arrived(&self) -> bool {
+        let last = |s: &Sent| s.taken && near(s.to, self.to);
+        near(self.told, self.to) && self.sent.as_ref().is_some_and(last)
+    }
+}
+
+/// The volume the person holds.
 struct Held {
     /// The zone it is in, unless that is the one that is shown.
     zone: Option<String>,
     output: String,
-    to: f64,
-    /// When it got louder last.
-    louder: Option<Instant>,
-    /// They let go of it, and it is on its way down.
-    free: bool,
 }
 
 /// What the shown zone plays next.
@@ -388,23 +399,34 @@ impl Player {
                 };
                 self.view = View::Lost(zones);
             }
-            News::Zones(zones) => {
+            News::Zones(mut zones) => {
                 self.first_choice(&zones);
                 self.aims.retain(|id, aim| {
-                    let volume = zones.output(id).and_then(|o| o.volume.as_ref());
-                    !volume
-                        .and_then(|v| v.value)
-                        .is_some_and(|v| near(v, aim.to))
+                    let Some(value) = zones.value_mut(id) else {
+                        return false;
+                    };
+                    aim.told = std::mem::replace(value, aim.to);
+                    !aim.arrived()
                 });
                 self.view = View::Zones(zones);
                 self.follow();
             }
-            News::Volume { done: true, .. } => return,
-            News::Volume { ask, .. } => {
+            News::Volume { ask, done } => {
                 // One that was sent since, or to another output, is still on its way.
-                let of = self.aims.iter().find(|(_, a)| a.ask == ask);
-                if let Some(output) = of.map(|(output, _)| output.clone()) {
-                    self.aims.remove(&output);
+                let of = |a: &Aim| a.sent.as_ref().is_some_and(|s| s.ask == ask);
+                let of = self.aims.iter().find(|(_, a)| of(a));
+                let output = of.map(|(output, _)| output.clone());
+                if done {
+                    let aim = output.and_then(|o| self.aims.get_mut(&o));
+                    if let Some(sent) = aim.and_then(|a| a.sent.as_mut()) {
+                        sent.taken = true;
+                    }
+                    self.aims.retain(|_, aim| !aim.arrived());
+                    self.follow();
+                    return;
+                }
+                if let Some(output) = output {
+                    self.give_up(&output);
                     self.held.take_if(|h| h.output == output);
                 }
             }
@@ -687,12 +709,6 @@ impl Player {
         output.volume.as_ref()
     }
 
-    /// Whether a volume is on its way there.
-    fn waits(&self, output: &str) -> bool {
-        let aim = self.aims.get(output);
-        aim.is_some_and(|a| a.at.elapsed() < REPORT)
-    }
-
     /// One step louder or quieter, unless the output left the zone since the button or the bar was drawn: another zone's
     /// volume is left alone.
     pub fn nudge(&mut self, output: &str, up: bool) {
@@ -708,105 +724,142 @@ impl Player {
             let output = output.into();
             return self.order(Order::Nudge { output, up });
         }
-        let to = volume.value.and_then(|v| volume.stepped(v, up));
-        if let Some(to) = to.filter(|_| !self.waits(output)) {
-            self.send(output, to);
+        if let Some(to) = volume.value.and_then(|v| volume.stepped(v, up)) {
+            self.aim(output, to);
+            self.send(output);
         }
     }
 
-    fn send(&mut self, output: &str, to: f64) {
+    /// The person wants it there, and sees it there from now on.
+    fn aim(&mut self, output: &str, to: f64) {
+        let View::Zones(zones) = &mut self.view else {
+            return;
+        };
+        let Some(value) = zones.value_mut(output).filter(|v| !near(**v, to)) else {
+            return;
+        };
+        let told = std::mem::replace(value, to);
+        let aim = self.aims.entry(output.into());
+        aim.and_modify(|a| a.to = to).or_insert(Aim {
+            to,
+            told,
+            sent: None,
+        });
+    }
+
+    /// It does not get there: what the server says is shown again.
+    fn give_up(&mut self, output: &str) {
+        let Some(aim) = self.aims.remove(output) else {
+            return;
+        };
+        if let View::Zones(zones) = &mut self.view {
+            if let Some(value) = zones.value_mut(output) {
+                *value = aim.told;
+            }
+        }
+    }
+
+    /// Asks the server for where that output is wanted, unless it was asked for that already.
+    fn send(&mut self, output: &str) {
+        let Some(aim) = self.aims.get_mut(output) else {
+            return;
+        };
+        let to = aim.to;
+        if aim.sent.as_ref().is_some_and(|s| near(s.to, to)) {
+            return;
+        }
         self.asks += 1;
-        let (ask, at, output) = (self.asks, Instant::now(), output.to_string());
-        self.aims.insert(output.clone(), Aim { ask, to, at });
+        let ask = self.asks;
+        aim.sent = Some(Sent {
+            ask,
+            to,
+            at: Instant::now(),
+            taken: false,
+        });
+        let output = output.into();
         self.order(Order::Volume { output, to, ask });
+        // It is to be looked again whether it got there.
+        (self.bell)();
     }
 
     /// The person holds the volume and moved it here, as a part of all there is.
+    #[cfg(test)]
     pub fn hold(&mut self, output: &str, part: f64) {
         self.hold_in(None, output, part);
     }
 
-    /// The same as with [`Self::nudge_in`]. Whether there is a volume to be held.
-    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) -> bool {
-        let Some(to) = self.volume(zone, output).and_then(|v| v.at(part)) else {
-            return false;
+    /// The same as with [`Self::nudge_in`].
+    pub fn hold_in(&mut self, zone: Option<&str>, output: &str, part: f64) {
+        let volume = self.volume(zone, output).filter(|v| v.value.is_some());
+        let Some(to) = volume.and_then(|v| v.at(part)) else {
+            return;
         };
-        match &mut self.held {
-            Some(held) if held.output == output && !held.free => held.to = to,
-            _ => {
-                self.held = Some(Held {
-                    zone: zone.map(String::from),
-                    output: output.into(),
-                    to,
-                    louder: None,
-                    free: false,
-                });
-            }
+        if self.held.as_ref().is_some_and(|h| h.output != output) {
+            self.let_go();
         }
+        self.held = Some(Held {
+            zone: zone.map(String::from),
+            output: output.into(),
+        });
+        self.aim(output, to);
         self.follow();
-        true
     }
 
-    /// Goes on towards where the volume is held: down at once, up bit by bit. To be called again while [`Self::holds`].
+    /// Sends where the volume is held, and gives up what did not get there. To be called again while [`Self::waits`].
     pub fn follow(&mut self) {
-        let Some(held) = &self.held else { return };
-        let Some(volume) = self.volume(held.zone.as_deref(), &held.output) else {
-            self.held = None;
-            return;
-        };
-        let Some(value) = volume.value else {
-            self.held = None;
-            return;
-        };
-        if self.waits(&held.output) {
-            return;
-        }
-        let up = held.to > value;
-        if near(held.to, value) || up && held.free {
-            if held.free {
-                self.held = None;
-            }
-            return;
-        }
-        if up && held.louder.is_some_and(|at| at.elapsed() < AT_ONCE) {
-            return;
-        }
-        let to = match up {
-            true => volume.towards(held.to, LOUDER),
-            false => Some(held.to),
-        };
-        if let Some(to) = to {
+        if let Some(held) = &self.held {
+            let volume = self.volume(held.zone.as_deref(), &held.output);
             let output = held.output.clone();
-            // Let go of, this is the last: whatever becomes of it, the volume is not the person's from here any more.
-            self.held.take_if(|h| h.free);
-            if let Some(held) = self.held.as_mut().filter(|_| up) {
-                held.louder = Some(Instant::now());
+            if volume.is_none_or(|v| v.value.is_none()) {
+                self.held = None;
+                // Nor is it sent any more: it is another zone's now.
+                self.give_up(&output);
+            } else {
+                let sent = self.aims.get(&output).map(|a| a.sent.as_ref());
+                let may = |s: &Sent| {
+                    let since = s.at.elapsed();
+                    since >= REPORT || s.taken && since >= PACE
+                };
+                if sent.is_some_and(|s| s.is_none_or(may)) {
+                    self.send(&output);
+                }
             }
-            self.send(&output, to);
+        }
+        let late = |a: &Aim| a.sent.as_ref().is_none_or(|s| s.at.elapsed() >= REPORT);
+        let late = self.aims.iter().filter(|(_, a)| late(a));
+        let late: Vec<String> = late.map(|(output, _)| output.clone()).collect();
+        if !late.is_empty() {
+            late.iter().for_each(|output| self.give_up(output));
+            (self.bell)();
         }
     }
 
-    /// Where to.
+    /// Where it is held.
     #[cfg(test)]
     pub fn held_at(&self) -> Option<f64> {
-        self.held.as_ref().map(|h| h.to)
+        let held = self.held.as_ref()?;
+        self.volume(held.zone.as_deref(), &held.output)?.value
     }
 
+    #[cfg(test)]
     pub fn holds(&self) -> bool {
         self.held.is_some()
     }
 
-    /// The person let go of it. Nothing gets louder from here on.
+    /// Whether [`Self::follow`] has something to do.
+    pub fn waits(&self) -> bool {
+        self.held.is_some() || !self.aims.is_empty()
+    }
+
+    /// The person let go of it: that is where it goes.
     pub fn let_go(&mut self) {
         let Some(held) = self.held.take() else { return };
+        self.send(&held.output);
+        // Who sets how loud it is wants to hear it.
         let volume = self.volume(held.zone.as_deref(), &held.output);
-        let value = volume.and_then(|v| v.value);
-        // What was sent last is where it will be.
-        let now = self.aims.get(&held.output).map(|a| a.to).or(value);
-        if now.is_some_and(|now| held.to < now) {
-            let free = true;
-            self.held = Some(Held { free, ..held });
-            self.follow();
+        if volume.and_then(|v| v.muted) == Some(true) {
+            let (output, on) = (held.output, false);
+            self.order(Order::Mute { output, on });
         }
     }
 
@@ -1118,75 +1171,126 @@ mod tests {
         assert_eq!(sent(&t), [49.]);
     }
 
-    #[test]
-    fn a_volume_that_is_held_goes_down_at_once_and_up_bit_by_bit() {
-        let mut t = test(None);
-        t.told("Subscribed", volume(30., 60));
-        // A bar's end is the limit, not all there is.
-        t.player.hold("o1", 1.);
-        assert_eq!(sent(&t), [33.]);
-        t.player.follow();
-        assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", volume(33., 60));
-        assert_eq!(sent(&t), [0.; 0], "not so soon");
-        std::thread::sleep(AT_ONCE);
-        t.player.follow();
-        assert_eq!(sent(&t), [36.]);
-        // Let go: that was the last.
-        t.player.let_go();
-        t.told("Subscribed", volume(36., 60));
-        std::thread::sleep(AT_ONCE);
-        t.player.follow();
-        assert_eq!((sent(&t), t.player.holds()), (vec![], false));
-        t.player.hold("o1", 0.25);
-        assert_eq!(sent(&t), [15.]);
-        // Further down, and let go before the first was answered.
-        t.player.hold("o1", 0.1);
-        t.player.let_go();
-        assert_eq!(sent(&t), [0.; 0]);
-        t.told("Subscribed", volume(15., 60));
-        assert_eq!(sent(&t), [6.]);
-        t.told("Subscribed", volume(6., 60));
-        t.player.let_go();
-        assert!(!t.player.holds());
+    /// What is shown of it.
+    fn shown(t: &Test) -> f64 {
+        t.player.volume(None, "o1").unwrap().value.unwrap()
+    }
+
+    fn answer(t: &mut Test, done: bool) {
+        let ask = t.player.asks;
+        t.player.news(News::Volume { ask, done });
     }
 
     #[test]
-    fn a_volume_that_was_let_go_of_is_sent_once() {
+    fn a_volume_goes_up_as_it_goes_down_and_is_shown_there_at_once() {
+        for (part, to) in [(1., 60.), (0.1, 6.)] {
+            let mut t = test(None);
+            t.told("Subscribed", volume(30., 60));
+            // A bar's end is the limit, not all there is.
+            t.player.hold("o1", part);
+            assert_eq!((sent(&t), shown(&t)), (vec![to], to));
+            // What the server says meanwhile is from before.
+            t.told("Subscribed", volume(30., 60));
+            assert_eq!((sent(&t), shown(&t)), (vec![], to));
+            t.player.let_go();
+            // The answer comes before what it is by then, or after it.
+            if part == 1. {
+                answer(&mut t, true);
+                t.told("Subscribed", volume(to, 60));
+            } else {
+                t.told("Subscribed", volume(to, 60));
+                answer(&mut t, true);
+            }
+            assert_eq!((sent(&t), shown(&t)), (vec![], to));
+            assert!(!t.player.waits());
+        }
+    }
+
+    #[test]
+    fn a_volume_that_is_taken_back_does_not_stay_where_it_was_sent() {
         let mut t = test(None);
-        let both = |one: f64, two: f64| {
-            let mut told = zone(1, "playing", "A", 30);
-            let mut other = zone(2, "playing", "A", 30)["outputs"][0].clone();
-            told["outputs"][0]["volume"]["value"] = json!(one);
-            other["volume"]["value"] = json!(two);
-            told["outputs"].as_array_mut().unwrap().push(other);
-            json!({"zones": [told]})
-        };
-        t.told("Subscribed", both(50., 50.));
-        t.ordered();
+        t.told("Subscribed", volume(30., 100));
+        t.player.hold("o1", 0.8);
         t.player.hold("o1", 0.3);
+        // From before the first of them.
+        t.told("Subscribed", volume(30., 100));
+        t.player.let_go();
+        assert_eq!(sent(&t), [80., 30.]);
+        // Still from before, and then what the first one did.
+        for value in [30., 80.] {
+            t.told("Subscribed", volume(value, 100));
+            assert_eq!(shown(&t), 30.);
+        }
+        answer(&mut t, true);
+        t.told("Subscribed", volume(30., 100));
+        assert_eq!((sent(&t), shown(&t)), (vec![], 30.));
+        assert!(!t.player.waits());
+    }
+
+    #[test]
+    fn a_volume_that_is_moved_is_sent_no_faster_than_it_is_answered() {
+        let mut t = test(None);
+        t.told("Subscribed", volume(30., 100));
+        t.player.hold("o1", 0.4);
+        t.player.hold("o1", 0.5);
+        std::thread::sleep(PACE);
+        t.player.follow();
+        assert_eq!((sent(&t), shown(&t)), (vec![40.], 50.));
+        // Without a word of how loud it is by now.
+        answer(&mut t, true);
+        assert_eq!(sent(&t), [50.]);
+        answer(&mut t, true);
+        t.player.hold("o1", 0.6);
+        assert_eq!(sent(&t), [0.; 0], "not so soon");
+        // Where it is let go is where it goes, whatever is on its way.
+        t.player.hold("o1", 0.8);
+        t.player.let_go();
+        assert_eq!((sent(&t), t.player.holds()), (vec![80.], false));
+        t.told("Subscribed", volume(50., 100));
+        assert_eq!(shown(&t), 80.);
+    }
+
+    #[test]
+    fn a_volume_that_does_not_get_there_is_shown_as_it_is() {
+        let mut t = test(None);
+        t.told("Subscribed", volume(30., 100));
+        t.player.hold("o1", 0.9);
+        t.told("Subscribed", volume(35., 100));
+        answer(&mut t, false);
+        assert_eq!((shown(&t), t.player.holds()), (35., false));
+        // It is taken, and nothing comes of it.
+        t.player.nudge("o1", true);
+        answer(&mut t, true);
+        assert_eq!(shown(&t), 36.);
+        let sent = t.player.aims.get_mut("o1").unwrap().sent.as_mut().unwrap();
+        sent.at = Instant::now().checked_sub(REPORT).unwrap();
+        t.player.follow();
+        assert_eq!((shown(&t), t.player.waits()), (35., false));
+    }
+
+    #[test]
+    fn steps_are_counted_from_where_it_goes() {
+        let mut t = test(None);
+        t.told("Subscribed", volume(30., 100));
+        (0..3).for_each(|_| t.player.nudge("o1", true));
+        assert_eq!(sent(&t), [31., 32., 33.]);
+    }
+
+    #[test]
+    fn what_failed_is_nothing_to_another_that_is_held() {
+        let mut t = test(None);
+        let mut told = zone(1, "playing", "A", 30);
+        let other = zone(2, "playing", "A", 50)["outputs"][0].clone();
+        told["outputs"].as_array_mut().unwrap().push(other);
+        t.told("Subscribed", json!({"zones": [told]}));
         t.player.hold("o1", 0.2);
         t.player.let_go();
-        assert!(t.player.holds());
-        // It gets there, and the rest of the way is sent.
-        t.told("Subscribed", both(30., 50.));
-        assert_eq!(t.ordered().len(), 2);
-        // Somebody else was quicker, who is not to be fought.
-        assert!(!t.player.holds());
-        // What failed there is nothing to the one that is held now.
         let failed = t.player.asks;
         t.player.hold("o2", 0.4);
-        t.player.hold("o2", 0.1);
-        t.player.news(News::Volume {
-            ask: failed,
-            done: false,
-        });
+        let (ask, done) = (failed, false);
+        t.player.news(News::Volume { ask, done });
         assert!(t.player.holds() && !t.player.aims.contains_key("o1"));
-        let own = t.player.asks;
-        t.player.news(News::Volume {
-            ask: own,
-            done: false,
-        });
+        answer(&mut t, false);
         assert!(!t.player.holds());
     }
 

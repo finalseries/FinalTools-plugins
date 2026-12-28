@@ -1,6 +1,7 @@
 //! Windows' own PDF renderer (`Windows.Data.Pdf`), on a thread of its own. It reads through a stream that asks the thread
 //! that has the file; so nothing is read but by that one, and nothing is written anywhere.
 
+use std::cell::RefCell;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -323,7 +324,11 @@ struct Easel {
     canvas: ID2D1Device,
     context: ID2D1DeviceContext,
     renderer: IPdfRendererNative,
+    /// What was drawn on last, and what it is read from: the next one of that size needs no more memory.
+    sheets: RefCell<Option<((u32, u32), Sheets)>>,
 }
+
+type Sheets = (ID2D1Bitmap1, ID2D1Bitmap1);
 
 const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 1.0,
@@ -358,12 +363,14 @@ impl Easel {
                 canvas,
                 context,
                 renderer,
+                sheets: RefCell::default(),
             })
         }
     }
 
     /// Gives back what was kept for pages that are not there any more.
     fn clear(&self) {
+        *self.sheets.borrow_mut() = None;
         // SAFETY: nothing is being drawn.
         unsafe {
             self.canvas.ClearResources(0);
@@ -391,17 +398,31 @@ impl Easel {
         }
     }
 
+    fn sheets(&self, size: (u32, u32)) -> Result<Sheets> {
+        if let Some((_, sheets)) = self.sheets.borrow().as_ref().filter(|(s, _)| *s == size) {
+            return Ok(sheets.clone());
+        }
+        // Without that Windows still has the last ones while there are new ones.
+        self.clear();
+        let read = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
+        let sheets = (
+            self.sheet(size, D2D1_BITMAP_OPTIONS_TARGET)?,
+            self.sheet(size, read)?,
+        );
+        *self.sheets.borrow_mut() = Some((size, sheets.clone()));
+        Ok(sheets)
+    }
+
     /// Band after band, so that a large one takes no more memory than one of them.
     fn draw(&self, page: &PdfPage, draw: &Draw, tell: &SyncSender<Event>) -> Result<()> {
         let is = page.Size()?;
         let (wide, high) = draw.area;
         // Nor is one longer than a sheet can be.
         let most = (BAND / wide).min(WIDE).clamp(1, high);
-        let read = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
         let mut row = 0;
         while row < high {
             let rows = most.min(high - row);
-            let sheet = self.sheet((wide, rows), D2D1_BITMAP_OPTIONS_TARGET)?;
+            let (sheet, copy) = self.sheets((wide, rows))?;
             // Where that is on the page, in the units Windows has for it.
             let x =
                 |dots: u32| (f64::from(dots) / f64::from(draw.size.0) * f64::from(is.Width)) as f32;
@@ -441,9 +462,7 @@ impl Easel {
                 c.SetTarget(None);
                 drawn?;
                 ended?;
-                let copy = self.sheet((wide, rows), read)?;
                 copy.CopyFromBitmap(None, &sheet, None)?;
-                drop(sheet);
                 let map = copy.Map(D2D1_MAP_OPTIONS_READ)?;
                 let length = wide as usize * 4;
                 let lines = MAX_PART / length;

@@ -4,11 +4,13 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod clipboard;
 pub mod diagnostics;
 pub mod disk;
 pub mod ending;
 pub mod frame;
 pub mod metrics;
+pub mod processes;
 pub mod running;
 pub mod settings;
 pub mod shell;
@@ -21,8 +23,5 @@ pub mod time;
 pub mod trial;
 pub mod words;
 
-#[path = "../../../shared/clipboard_text.rs"]
-#[allow(unsafe_code)]
-mod clipboard_text;
 #[path = "../../../shared/mail.rs"]
 mod mail;

@@ -16,6 +16,8 @@
 //!   quiet          nothing is read and none of the others is looked for later on: for measuring
 //!   flood          20 MB go to the log, once
 //!   breaks         every kind of mistake is made once, with the words of that file in the panic
+//!   clipboard      what the page of processes copies goes to copied.txt, and not into the clipboard of the person at this
+//!                  computer; with clipboard-busy another program has that
 //!
 //! For the sources of `metrics` (processors, memory, battery, network, processes, titles, devices, disks, volumes, cards,
 //! details, files), each by its name:
@@ -29,6 +31,9 @@
 //!   NAME-stops     its numbers stay what they were; of a disk only what it read and wrote
 //!
 //!   battery-unknown    Windows does not know of the battery
+//!
+//!   parents        lines of a number and the number of its parent, which is taken for certain
+//!   private-hidden the memory of the process of that number is not known
 //!
 //!   paused         nothing is asked at all
 //!   chosen         the process of that number is the one the page of values looks at
@@ -282,6 +287,30 @@ pub(crate) fn card_power(node: &str) -> Option<Power> {
 
 pub fn number(name: &str) -> Option<u32> {
     text(name)?.parse().ok()
+}
+
+/// Whether it was copied, if that is not to be to where all programs copy to: a line of whether it is to be kept from the
+/// history, and the text as numbers.
+pub(crate) fn copies(text: &[u16], is_private: bool) -> Option<bool> {
+    if !wants("clipboard") {
+        return None;
+    }
+    let is_free = !wants("clipboard-busy");
+    if is_free {
+        let units: Vec<String> = text.iter().map(|u| format!("{u:x}")).collect();
+        say("copied.txt", &format!("{is_private} {}", units.join(" ")));
+    }
+    Some(is_free)
+}
+
+/// Who is to have started whom.
+pub(crate) fn parents() -> HashMap<u32, u32> {
+    let all = text("parents").unwrap_or_default();
+    let pair = |line: &str| {
+        let (own, parent) = line.split_once(' ')?;
+        Some((own.parse().ok()?, parent.parse().ok()?))
+    };
+    all.lines().filter_map(pair).collect()
 }
 
 pub(crate) fn hide_created(all: &mut [Raw]) {

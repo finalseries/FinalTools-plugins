@@ -31,7 +31,7 @@ use windows::Win32::UI::Input::Touch::*;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{Body, Field, Go, Hand, Letters, Menu, Own, BESIDE, NOTCH, OWN};
+use crate::body::{Body, Field, Go, Hand, Letters, Lock, Menu, Own, BESIDE, NOTCH, OWN};
 use crate::canvas::{Canvas, Painter, Tools};
 use crate::desk::Id;
 use crate::keys::Focus;
@@ -41,14 +41,24 @@ use crate::place::{self, units, Layout, Rect, Size};
 use crate::reader::Reader;
 use crate::system::{self, Screen};
 
+mod lock;
+mod side;
+
+pub(crate) use side::Turn;
+
 pub(crate) const CLASS: PCWSTR = w!("FinalTools.Preview");
 const CONTENT: PCWSTR = w!("FinalTools.Preview.Content");
 
 /// In the order Tab goes through them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Button {
+    /// Has the secret that is written be seen, and has it open the file.
+    Show,
+    Unlock,
     /// Beside the line to write in, with this number.
     Beside(u8),
+    /// Closes and opens the list beside the content.
+    Side,
     /// Of the content's own, with this number.
     Own(u8),
     /// What can be done about what is seen: look again, have it brought here.
@@ -65,11 +75,14 @@ pub(crate) enum Button {
     Close,
 }
 
-const ALL: [Button; 11 + OWN + BESIDE] = [
+const ALL: [Button; 14 + OWN + BESIDE] = [
+    Button::Show,
+    Button::Unlock,
     Button::Beside(0),
     Button::Beside(1),
     Button::Beside(2),
     Button::Beside(3),
+    Button::Side,
     Button::Own(0),
     Button::Own(1),
     Button::Own(2),
@@ -100,6 +113,8 @@ pub(crate) enum Event {
     /// It went to the taskbar or came back.
     Least(Id, bool),
     Hand(Id, Hand),
+    /// This entry of the list beside the content.
+    Pick(Id, usize),
     /// Something else is written in the field.
     Written(Id),
     /// A screen reader wants that of a part of the text.
@@ -189,6 +204,16 @@ pub(crate) struct Pane {
     /// Where the person writes, if the content has something like that, and what is around it.
     edit: Cell<HWND>,
     field: RefCell<Option<Field>>,
+    /// The same for a secret, whether that can be read there, and whether there was more of it than may be.
+    secret: Cell<HWND>,
+    lock: RefCell<Option<Lock>>,
+    shows: Cell<bool>,
+    over: Cell<bool>,
+    /// What is written there was not changed since it was sent.
+    sent: Cell<bool>,
+    /// What an input method will put its letters in the place of.
+    chosen: Cell<(usize, usize)>,
+    side: side::Aside,
     /// Where the fingers were last, and how far from each other.
     fingers: Cell<(POINT, u64)>,
     canvas: RefCell<Option<Canvas>>,
@@ -244,6 +269,7 @@ pub(crate) fn register() -> windows::core::Result<()> {
             Ok(())
         };
         class(CLASS, WNDCLASS_STYLES(0), Some(procedure))?;
+        class(side::SIDE, WNDCLASS_STYLES(0), Some(side::side_procedure))?;
         class(CONTENT, CS_DBLCLKS, Some(content_procedure))
     }
 }
@@ -268,6 +294,13 @@ impl Pane {
             own: RefCell::default(),
             edit: Cell::default(),
             field: RefCell::default(),
+            secret: Cell::default(),
+            lock: RefCell::default(),
+            shows: Cell::default(),
+            over: Cell::default(),
+            sent: Cell::default(),
+            chosen: Cell::default(),
+            side: side::Aside::default(),
             fingers: Cell::default(),
             canvas: RefCell::default(),
             keyboard: Cell::new(false),
@@ -337,8 +370,11 @@ impl Pane {
             pane.content.set(content);
             let _ = pane.reader.set(Reader::new(id, content));
             pane.edit.set(child(w!("EDIT"), ES_AUTOHSCROLL as u32)?);
+            pane.side.window.set(child(side::SIDE, 0)?);
             // No key is for an input method where nothing is written.
-            let _ = ImmAssociateContext(content, HIMC::default());
+            for window in [content, pane.side.window.get()] {
+                let _ = ImmAssociateContext(window, HIMC::default());
+            }
             for (_, button) in pane.buttons.borrow().iter() {
                 let _ = ImmAssociateContext(*button, HIMC::default());
             }
@@ -367,6 +403,8 @@ impl Pane {
     /// Ends it, and what of it Windows still knows.
     pub fn end(&self) {
         // Let go of before the window is.
+        self.end_lock();
+        self.end_side();
         self.canvas.take();
         self.body.take();
         if let Some(reader) = self.reader.get() {
@@ -387,9 +425,10 @@ impl Pane {
         let (dpi, look) = (self.dpi.get(), self.look.get());
         let fonts = fonts(dpi);
         if let Some(fonts) = &fonts {
-            let font = WPARAM(fonts.text.0 as usize);
-            // SAFETY: the window is this thread's, and has another font before this one is let go of.
-            unsafe { SendMessageW(self.edit.get(), WM_SETFONT, Some(font), Some(LPARAM(1))) };
+            // They have another font before the one there is now is let go of.
+            for field in [self.edit.get(), self.secret.get()] {
+                dress_field(field, fonts);
+            }
         }
         *self.fonts.borrow_mut() = fonts;
         set(
@@ -437,7 +476,11 @@ impl Pane {
 
     /// The whole of what is seen, from one moment to the next.
     pub fn show(&self, mut text: Text, body: Option<Box<dyn Body>>) {
+        let was_locked = body.is_some() && self.is_locked();
         if let Some(body) = body {
+            // Whatever was written there was for the one before.
+            self.end_lock();
+            self.reset_side();
             *self.body.borrow_mut() = Some(body);
         }
         self.notes.borrow_mut().clone_from(&text.notes);
@@ -455,7 +498,10 @@ impl Pane {
         if self.renew() {
             return;
         }
-        if changed {
+        if was_locked {
+            self.label();
+        }
+        if changed || was_locked {
             self.arrange();
             self.redraw();
         } else {
@@ -493,7 +539,9 @@ impl Pane {
         let of = |field: &Option<Field>| field.as_ref().map(|f| f.buttons.clone());
         let is_field = of(&before) != of(&field);
         drop(field);
+        let (is_aside, is_lock) = (self.renew_side(), self.renew_lock());
         let changed = changed || had != self.has_own() || is_noted || is_field;
+        let changed = changed || is_aside || is_lock;
         if is_field {
             self.name_content();
         }
@@ -502,12 +550,15 @@ impl Pane {
             self.arrange();
             self.redraw();
         }
+        if is_lock {
+            self.show_lock();
+        }
         changed
     }
 
     fn has_own(&self) -> bool {
         let own = self.own.borrow();
-        !own.0.is_empty() || !own.1.is_empty()
+        !own.0.is_empty() || !own.1.is_empty() || self.has_side()
     }
 
     /// What the content is called for who does not see it: all that is written there.
@@ -577,6 +628,8 @@ impl Pane {
         self.show_field(beside.is_some(), focus);
         for (button, window) in self.buttons.borrow().iter().copied() {
             let there = match button {
+                Button::Show | Button::Unlock => self.is_locked(),
+                Button::Side => self.has_side(),
                 Button::Own(n) => usize::from(n) < own,
                 Button::Beside(n) => beside.is_some_and(|count| usize::from(n) < count),
                 Button::Act => text.act.is_some(),
@@ -608,6 +661,7 @@ impl Pane {
             if there {
                 let field = self.field.borrow();
                 let _ = call_it(edit, field.as_ref().map_or("", |field| field.name));
+                title(edit, field.as_ref().map_or("", |field| &field.text));
             } else {
                 if focus == edit {
                     self.focus_content();
@@ -642,7 +696,8 @@ impl Pane {
 
     /// Whatever is written there is replaced by what is written next.
     pub fn focus_field(&self) {
-        let edit = self.edit.get();
+        let field = [self.edit.get(), self.secret.get()];
+        let edit = field[usize::from(self.is_locked())];
         // SAFETY: the window is this thread's.
         unsafe {
             let _ = SetFocus(Some(edit));
@@ -690,6 +745,8 @@ impl Pane {
         let most = unsafe { IsZoomed(self.window.get()) }.as_bool();
         let (own, field) = (self.own.borrow(), self.field.borrow());
         let name = match button {
+            Button::Show | Button::Unlock => return self.name_of_lock(button),
+            Button::Side => return self.name_of_side(),
             Button::Own(n) => own.0.get(usize::from(n)).map_or("", |own| &own.name),
             Button::Beside(n) => beside(&field, n).map_or("", |own| &own.name),
             Button::Act => text.act.unwrap_or_default(),
@@ -712,6 +769,18 @@ impl Pane {
     }
 
     fn layout(&self) -> Layout {
+        let (mut layout, dpi) = (self.layout_without(), self.dpi.get());
+        if let Some(width) = self.side_width() {
+            layout.beside(width, dpi);
+        }
+        if self.is_locked() {
+            layout.lock(dpi);
+        }
+        layout
+    }
+
+    /// As if nothing were beside the content or below it.
+    fn layout_without(&self) -> Layout {
         let mut inside = RECT::default();
         // SAFETY: the window is this thread's.
         let _ = unsafe { GetClientRect(self.window.get(), &mut inside) };
@@ -744,7 +813,7 @@ impl Pane {
                 continue;
             }
             let at = match button {
-                Button::Own(_) => {
+                Button::Own(_) | Button::Side => {
                     own_right -= own;
                     Rect {
                         x: own_right,
@@ -802,6 +871,9 @@ impl Pane {
                     | Button::Act
                     | Button::Own(_)
                     | Button::Beside(_)
+                    | Button::Side
+                    | Button::Show
+                    | Button::Unlock
             );
             if there && tool {
                 let h = size.min(layout.tools.h);
@@ -821,6 +893,18 @@ impl Pane {
         if layout.field.h > 0 {
             let [_, edit, _] = self.parts_of_field(layout.field);
             put(self.edit.get(), edit);
+        }
+        if self.is_locked() {
+            let parts = self.parts_of_lock(&layout);
+            put(self.secret.get(), parts.line);
+            put(self.button(Button::Show), parts.show);
+            put(self.button(Button::Unlock), parts.open);
+        }
+        if self.put_side(layout.side) {
+            let button = self.button(Button::Side);
+            title(button, &self.name_of(Button::Side));
+            // SAFETY: the window is this thread's.
+            let _ = unsafe { InvalidateRect(Some(button), None, false) };
         }
         put(self.content.get(), layout.content);
         self.tell_tip();
@@ -844,6 +928,9 @@ impl Pane {
         if focus.is_invalid() || !unsafe { IsChild(self.window.get(), focus) }.as_bool() {
             return None;
         }
+        if self.has_side_focus() {
+            return Some(Focus::Side);
+        }
         Some(match system::class(focus.0 as isize).as_str() {
             "Button" => Focus::Button,
             "Edit" => Focus::Field,
@@ -858,9 +945,11 @@ impl Pane {
         all.iter().find(|(_, h)| *h == focus).map(|(b, _)| *b)
     }
 
+    /// The content, or where the secret is written without which there is none.
     pub fn focus_content(&self) {
+        let to = [self.content.get(), self.secret.get()];
         // SAFETY: the window is this thread's.
-        let _ = unsafe { SetFocus(Some(self.content.get())) };
+        let _ = unsafe { SetFocus(Some(to[usize::from(self.is_locked())])) };
     }
 
     /// From the content through all the buttons there are and back.
@@ -873,8 +962,9 @@ impl Pane {
                 .iter()
                 .map(|(_, h)| *h)
                 .filter(|h| IsWindowVisible(*h).as_bool());
-            let edit = Some(self.edit.get()).filter(|h| IsWindowVisible(*h).as_bool());
-            let ring = [self.content.get()].into_iter().chain(edit).chain(there);
+            let fields = [self.side.window.get(), self.edit.get(), self.secret.get()];
+            let fields = fields.into_iter().filter(|h| IsWindowVisible(*h).as_bool());
+            let ring = [self.content.get()].into_iter().chain(fields).chain(there);
             let ring: Vec<HWND> = ring.collect();
             let at = ring.iter().position(|h| *h == GetFocus()).unwrap_or(0);
             let step = if back { ring.len() - 1 } else { 1 };
@@ -1144,6 +1234,7 @@ impl Pane {
 
     /// Release the old swap chain before creating another for the same window.
     pub fn prepare(&self, tools: &Rc<Tools>) -> windows::core::Result<()> {
+        self.lose_side();
         self.canvas.take();
         #[cfg(test)]
         if FAIL_CANVASES.get() > 0 {
@@ -1274,17 +1365,20 @@ impl Pane {
                 w: units(30, dpi),
                 ..edge
             };
-            write_in_the_middle(dc, "\u{E721}", sign, *fonts.signs, look.quiet);
             let field = self.field.borrow();
+            let shown = field.as_ref().map_or("", |field| field.sign);
+            write_in_the_middle(dc, shown, sign, *fonts.signs, look.quiet);
             let what = field.as_ref().map_or("", |field| &field.says);
             let what = measured(*fonts.text, |width| shorten(what, says.w, width));
             write(dc, &what, says, *fonts.text, look.text);
             line(dc, layout.content.y - 1, layout.field.w, look.line);
         });
+        self.draw_lock(to, &layout);
         paint(to, layout.own, look.back, |dc| {
             let own = self.own.borrow();
             line(dc, layout.own.y, layout.own.w, look.line);
-            let taken = own.0.len() as i32 * units(place::OWN, dpi) + units(4, dpi);
+            let buttons = own.0.len() as i32 + i32::from(self.has_side());
+            let taken = buttons * units(place::OWN, dpi) + units(4, dpi);
             let at = Rect {
                 x: gap,
                 w: (layout.own.w - 2 * gap - taken).max(0),
@@ -1326,6 +1420,8 @@ impl Pane {
         let hot = pressed || self.hot.get() == Some(button);
         let on = match button {
             Button::Top => self.top.get(),
+            Button::Side => self.is_side_open(),
+            Button::Show => self.shows_secret(),
             Button::Own(n) => {
                 let own = self.own.borrow();
                 own.0.get(usize::from(n)).is_some_and(|own| own.on)
@@ -1374,6 +1470,9 @@ impl Pane {
             }
             Button::Beside(n) => beside(&self.field.borrow(), n).map_or("", |own| own.sign),
             Button::Act => "",
+            Button::Show => "\u{E7B3}",
+            Button::Unlock => "\u{E72A}",
+            Button::Side => "\u{E8A0}",
             Button::Pin => "\u{E718}",
             Button::Top => "\u{E74A}",
             Button::Full if self.is_full() => "\u{E73F}",
@@ -1542,6 +1641,26 @@ impl Pane {
                 }
                 DONE
             }
+            WM_COMMAND if self.is_locked() && l.0 == self.secret.get().0 as isize => {
+                match (w.0 >> 16) as u32 {
+                    // While its memory is written over nobody wrote anything.
+                    EN_CHANGE if !lock::is_own() => {
+                        self.is_written();
+                        told(Event::Written(self.id));
+                    }
+                    EN_MAXTEXT => {
+                        if let Some(says) = self.is_over() {
+                            self.announce(&says);
+                        }
+                    }
+                    EN_SETFOCUS | EN_KILLFOCUS => {
+                        self.redraw_lock();
+                        self.redraw_status();
+                    }
+                    _ => {}
+                }
+                DONE
+            }
             WM_CTLCOLOREDIT => {
                 let look = self.look.get();
                 let dc = HDC(w.0 as _);
@@ -1635,6 +1754,9 @@ impl Pane {
     }
 
     fn wheel(&self, w: WPARAM, l: LPARAM) {
+        if self.wheel_side(w, l) {
+            return;
+        }
         let at = self.on_content(point(l));
         self.hand(Hand::Wheel {
             at,
@@ -2008,6 +2130,13 @@ fn fonts(dpi: u32) -> Option<Fonts> {
     }
 }
 
+/// Has what is written in it be in the font of the window.
+fn dress_field(field: HWND, fonts: &Fonts) {
+    let font = WPARAM(fonts.text.0 as usize);
+    // SAFETY: the window is this thread's, if there is one, and is told of another font before this one is let go of.
+    unsafe { SendMessageW(field, WM_SETFONT, Some(font), Some(LPARAM(1))) };
+}
+
 /// Which font Windows takes for this one.
 fn face(font: HFONT) -> String {
     let mut name = [0; 64];
@@ -2327,7 +2456,13 @@ extern "system" fn button_procedure(
                     pane.focus_content();
                 }
             }
-            WM_SETFOCUS | WM_KILLFOCUS => pane.redraw_status(),
+            WM_SETFOCUS | WM_KILLFOCUS => {
+                let to = HWND(w.0 as _);
+                if button == Button::Show && message == WM_KILLFOCUS && to != pane.secret.get() {
+                    pane.show_secret(false);
+                }
+                pane.redraw_status();
+            }
             _ => {}
         }
         done

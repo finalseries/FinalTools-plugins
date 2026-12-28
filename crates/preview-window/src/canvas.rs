@@ -3,6 +3,7 @@
 //! other; only this file would know.
 
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use windows::core::{w, Interface, Result, PCWSTR};
@@ -121,6 +122,11 @@ pub(crate) struct Canvas {
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 impl Canvas {
+    /// For another one on the same device.
+    pub fn tools(&self) -> Rc<Tools> {
+        self.tools.clone()
+    }
+
     pub fn new(tools: Rc<Tools>, window: HWND) -> Result<Canvas> {
         // SAFETY: the window is one of this thread's, and the structures outlive the calls.
         unsafe {
@@ -388,6 +394,61 @@ impl Painter<'_> {
                 context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
                 let exact = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
                 context.DrawBitmap(&bitmap, Some(&at), 1.0, exact, None, None);
+                context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
+                // Otherwise all of a window's would be there at once until the end.
+                let _ = context.Flush(None, None);
+            }
+        }
+    }
+
+    /// The same for a part of a picture that is `width` dots wide, as large as `size`: `columns` and `rows` of it are seen,
+    /// and nothing else of it is looked at.
+    pub fn part(
+        &self,
+        at: (i32, i32),
+        size: (u32, u32),
+        width: u32,
+        (columns, rows): (Range<u32>, Range<u32>),
+        dots: &[u8],
+    ) {
+        let row = width as usize * 4;
+        assert!(columns.end <= width && dots.len() >= rows.end as usize * row);
+        if columns.is_empty() || rows.is_empty() {
+            return;
+        }
+        let own = D2D_SIZE_U {
+            width: columns.end - columns.start,
+            height: rows.end - rows.start,
+        };
+        let how = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: FORMAT,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let from = &dots[rows.start as usize * row + columns.start as usize * 4..];
+        let (x, y) = (at.0 as f32, at.1 as f32);
+        let to = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + size.0 as f32,
+            bottom: y + size.1 as f32,
+        };
+        let how_drawn = if size == (own.width, own.height) {
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+        } else {
+            D2D1_INTERPOLATION_MODE_LINEAR
+        };
+        // SAFETY: as in `fill`; the last row that is read ends where the last dot of it does, which was seen above.
+        unsafe {
+            let context = &self.canvas.context;
+            let target: &ID2D1RenderTarget = context;
+            let from = Some(from.as_ptr().cast());
+            if let Ok(bitmap) = target.CreateBitmap(own, from, row as u32, &how) {
+                context.SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+                context.DrawBitmap(&bitmap, Some(&to), 1.0, how_drawn, None, None);
                 context.SetUnitMode(D2D1_UNIT_MODE_DIPS);
                 // Otherwise all of a window's would be there at once until the end.
                 let _ = context.Flush(None, None);

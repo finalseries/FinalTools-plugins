@@ -412,14 +412,24 @@ fn songs_that_cannot_be_played_are_passed_over_and_all_else_is_told() {
     run.order(Order::Compat(true));
     assert_eq!(run.started(), (true, "c".into(), 30.0));
     assert!(lock(&run.saved).last().unwrap().tube.compat);
-    run.sound(Sound::Ad { skips: false });
-    assert!(!run.stands(|s| s.ad).skips);
-    run.sound(Sound::Ad { skips: true });
-    assert!(run.stands(|s| s.skips).compat);
+    let mut ad = Ad {
+        waits: Some(5),
+        left: Some(20),
+        ..Ad::default()
+    };
+    run.sound(Sound::Ad(ad));
+    assert_eq!(run.stands(|s| s.ad.is_some()).ad, Some(ad));
+    // Each second is told.
+    (ad.waits, ad.left) = (Some(4), Some(19));
+    run.sound(Sound::Ad(ad));
+    run.stands(|s| s.ad == Some(ad));
+    (ad.skips, ad.waits) = (true, None);
+    run.sound(Sound::Ad(ad));
+    assert!(run.stands(|s| s.ad == Some(ad)).compat);
     run.order(Order::Skip);
     run.told(Told::Skip);
     run.at(30.0, true);
-    assert_eq!(run.stands(|s| !s.ad).trouble, None);
+    assert_eq!(run.stands(|s| s.ad.is_none()).trouble, None);
     run.end();
 }
 
@@ -842,6 +852,7 @@ fn what_comes_late_is_not_taken_for_this_person_or_song() {
     let who = |name: &str| Who {
         name: name.into(),
         image: None,
+        plan: None,
     };
     let account = || Heard::Account(Some(Account(vec![("SAPISID".into(), "own".into())])));
     tube.hear(account());

@@ -7,12 +7,37 @@ fn main() {}
 #[cfg(windows)]
 fn main() {
     match std::env::args().nth(1).as_deref() {
-        Some("--read") => safe_read::worker::run(&[&preview_image::Pictures]),
+        Some("--read") => safe_read::worker::run(&[&preview_image::Pictures, &Covers]),
         Some("--copy") => {
             aside::go();
             preview_image::copy::run()
         }
         _ => {}
+    }
+}
+
+/// Of a file that is one from its sixth byte on.
+#[cfg(windows)]
+struct Covers;
+
+#[cfg(windows)]
+impl safe_read::worker::Decoder for Covers {
+    fn extensions(&self) -> &'static [&'static str] {
+        &["cover"]
+    }
+
+    fn show(
+        &self,
+        input: &mut safe_read::worker::Input,
+        out: &mut safe_read::worker::Out,
+    ) -> Result<safe_read::worker::Extent, safe_read::worker::Problem> {
+        let mut bytes = vec![0; input.size() as usize];
+        input.read_at(0, &mut bytes)?;
+        let part = preview_image::cover::cover(input, out, bytes.split_off(5), 64);
+        assert!(!out.has_begun() && input.head().starts_with(b"cover"));
+        let part = part.ok_or(safe_read::worker::Problem::Damaged)?;
+        out.part(&part, 1, Some(1));
+        Ok(safe_read::worker::Extent::Whole)
     }
 }
 

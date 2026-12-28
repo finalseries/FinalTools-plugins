@@ -26,6 +26,9 @@ colors! {
     foot 0xffffffff 0x303036ff
     foot_under 0xf7f7faff 0x242429ff
     rim 0x00000013 0xffffff1f
+    /// The gold in which what the person pays for comes, and the brightest of it.
+    glint 0xf0a52eff 0xffcf78ff
+    spark 0xffd98aff 0xfff3d6ff
     /// What is on the air.
     live 0xd92d48ff 0xff5c72ff
     selection 0x3b82f64d 0x5b8def66

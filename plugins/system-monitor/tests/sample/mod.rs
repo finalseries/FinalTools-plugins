@@ -32,9 +32,16 @@ impl Sample {
     }
 
     pub fn of(exe: &Path, does: &str) -> Sample {
+        Sample::with(exe, does, &[])
+    }
+
+    /// The more words, which mean nothing to it, are in its command line, and in its environment.
+    pub fn with(exe: &Path, does: &str, more: &[&str]) -> Sample {
         let mut child = Command::new(exe)
             .args(["sample", "--exact", "--ignored", "--nocapture"])
+            .args(more)
             .env("SAMPLE", does)
+            .env("SAMPLE_MORE", more.concat())
             .creation_flags(NO_WINDOW)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

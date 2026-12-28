@@ -1,5 +1,5 @@
-//! PDF files in a preview. This side is in the process that reads (`safe_read::worker`): [`Pdf`] finds the pages of a file
-//! and has Windows draw what is asked for of them ([`part`]).
+//! PDF files in a preview. In the process that reads (`safe_read::worker`) [`Pdf`] finds the pages of a file and has Windows
+//! draw what is asked for of them ([`part`]). In the one with the windows [`body`] asks for what is seen, and shows it.
 //!
 //! Windows' renderer cannot read every file: not those with the newest encryption, those of which one page is broken, those
 //! that were cut off, or those over 2 GB. So this crate reads the structure of a file itself, and has the renderer see one page
@@ -10,6 +10,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod body;
 mod check;
 #[allow(unsafe_code)]
 mod cng;
@@ -18,10 +19,13 @@ mod crypt;
 mod engine;
 mod file;
 mod filter;
+mod held;
 mod object;
 mod pages;
 pub mod part;
+mod place;
 mod show;
 mod single;
+mod thumbs;
 
 pub use show::Pdf;

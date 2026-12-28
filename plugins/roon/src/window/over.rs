@@ -10,6 +10,11 @@ use crate::zones::{Output, State, Zone};
 
 const MENU: f32 = 188.;
 const LINE: f32 = 34.;
+/// This near to where a volume is, a press is on its knob.
+const KNOB: f32 = 7.;
+/// What a notch of the wheel moves a volume by at the least, as a part of all there is, and how far a notch is.
+const WHEEL: f64 = 0.02;
+const NOTCH: f64 = 60.;
 
 /// The keys as they are written, or why they cannot be a hotkey.
 pub fn combo(mods: &Modifiers, key: &str) -> Result<String, &'static str> {
@@ -111,23 +116,36 @@ impl Board {
         let (of, at) = (output.id.clone(), place.clone());
         let zone = zone.map(String::from);
         let within = zone.clone();
-        let press = cx.listener(move |board, e: &MouseDownEvent, _, _| {
+        let press = cx.listener(move |board, e: &MouseDownEvent, window, cx| {
+            let place = at.get();
+            // Taken by its knob it does not move yet. Beside that it is there at once.
+            let off = e.position.x - place.left() - place.size.width * part as f32;
+            let on = off.abs() <= px(KNOB);
             board.held = Some(Held::Volume {
                 zone: within.clone(),
                 output: of.clone(),
-                place: at.get(),
-                from: e.position,
-                moved: false,
+                place,
+                off: if on { off } else { px(0.) },
             });
+            if !on {
+                board.pull(e.position, window, cx);
+            }
+            cx.notify();
         });
+        let held = match &self.held {
+            Some(Held::Volume {
+                zone: within,
+                output: of,
+                ..
+            }) => *of == output.id && *within == zone,
+            _ => false,
+        };
+        let look = Line { held, ..look };
         let of = output.id.clone();
         let wheel = cx.listener(move |board, e: &gpui::ScrollEvent, _, cx| {
-            let by = e.delta.pixel_delta(px(20.)).y;
-            if by != px(0.) {
-                let mut player = board.player();
-                player.nudge_in(zone.as_deref(), &of, by > px(0.));
-            }
+            board.turn(zone.as_deref(), &of, e.delta);
             cx.stop_propagation();
+            cx.notify();
         });
         let words = volume.shown().unwrap_or_default();
         bar(
@@ -137,9 +155,36 @@ impl Board {
             look,
             live.then_some(press),
         )
+        .h(px(24.))
         .when(live, |d| d.on_scroll(wheel))
         .tooltip(tip(format!("音量 {words}")))
         .into_any_element()
+    }
+
+    /// The wheel was turned over that volume. A touchpad tells it in small bits, which count once they are a step.
+    fn turn(&mut self, zone: Option<&str>, output: &str, by: gpui::ScrollDelta) {
+        let by = f64::from(f32::from(by.pixel_delta(px(20.)).y)) / NOTCH;
+        if by == 0. || self.held.is_some() {
+            return;
+        }
+        let left = self.turned;
+        let mut player = self.player();
+        let Some(volume) = player.volume(zone, output) else {
+            return;
+        };
+        let (Some(part), Some(step)) = (volume.part(), volume.step_part()) else {
+            return;
+        };
+        let may = volume.may(by > 0.);
+        let left = if left * by < 0. { 0. } else { left };
+        let all = left + by * WHEEL.max(step);
+        let steps = (all / step + 1e-6 * by.signum()).trunc();
+        if may && steps != 0. {
+            player.hold_in(zone, output, part + steps * step);
+            player.let_go();
+        }
+        drop(player);
+        self.turned = if may { all - steps * step } else { 0. };
     }
 
     /// One step quieter or louder for all of these.
@@ -406,7 +451,7 @@ impl Board {
             let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 board.turn_to_source(of, cx);
             });
-            item(id, super::source::name(of), source == of).on_click(turn)
+            item(id, self.called(of), source == of).on_click(turn)
         };
         let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
         let head = head.text_color(theme::soft()).child("音乐来源");
@@ -646,7 +691,7 @@ pub(super) fn small(text: &str) -> gpui::Div {
 
 pub(super) fn item(
     id: &'static str,
-    words: &'static str,
+    words: impl Into<gpui::SharedString>,
     ticked: bool,
 ) -> gpui::Stateful<gpui::Div> {
     div()
@@ -659,7 +704,7 @@ pub(super) fn item(
         .justify_between()
         .rounded(px(7.))
         .hover(|s| s.bg(theme::fill()))
-        .child(words)
+        .child(words.into())
         .when(ticked, |d| d.child(icon(icons::tick, 15., theme::text())))
 }
 

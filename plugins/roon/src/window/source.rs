@@ -8,6 +8,7 @@ use gpui::{img, linear_color_stop, linear_gradient, App, ClickEvent, FontWeight,
 use super::icons::{self, icon};
 use super::parts::{shadow, tip};
 use super::*;
+use crate::tube::Plan;
 
 /// How long the cover takes to become as wide as the other source's, and the light to go over the panel.
 const TURNS: Duration = Duration::from_millis(440);
@@ -85,6 +86,11 @@ impl Turn {
         self.shows = (!cx.reduce_motion()).then(|| cx.background_executor().now());
     }
 
+    /// Whether the cover is as wide as it will be.
+    pub fn there(&self, now: Instant) -> bool {
+        Self::part(self.since, TURNS, now) >= 1.
+    }
+
     /// Whether anything of it still moves.
     pub fn moves(&mut self, now: Instant) -> bool {
         let over = |since: &Instant, long| now.saturating_duration_since(*since) >= long;
@@ -147,12 +153,27 @@ impl Board {
         eased(Turn::part(since, TURNS, now))
     }
 
+    /// What the person pays for there, once it is known.
+    pub(super) fn paid(&self, source: Source) -> Option<Plan> {
+        let who = self.tube().filter(|_| source == Source::YouTube)?.who;
+        who?.plan
+    }
+
+    /// Its name and what the person pays for there, in one line.
+    pub(super) fn called(&self, source: Source) -> gpui::SharedString {
+        match self.paid(source) {
+            Some(plan) => format!("{} {}", name(source), plan.name()).into(),
+            None => name(source).into(),
+        }
+    }
+
     /// The names. The one that it is has its colour and is larger, and the others are pressed.
     pub(super) fn source_names(&self, broad: f32, cx: &mut Context<Self>) -> gpui::Div {
         let one = |id: &'static str, of: Source, cx: &mut Context<Self>| {
             let on = self.source == of;
             let part = 1. - (goal(of) - broad).abs();
             let color = theme::tint(Some(hue(of))).color;
+            let plan = self.paid(of).filter(|_| on);
             let turn = cx.listener(move |board, _: &ClickEvent, _, cx| {
                 board.turn_to_source(of, cx);
             });
@@ -165,18 +186,27 @@ impl Board {
                 .items_center()
                 .gap(px(6.))
                 .text_size(px(between(14., 17., part)))
-                .map(|d| match on {
-                    true => d
+                .map(|d| match (on, plan) {
+                    (true, Some(plan)) => d
+                        .on_hover(cx.listener(|board, over: &bool, _, cx| {
+                            board.shine.pointed(*over, cx);
+                            cx.notify();
+                        }))
+                        // The cover's edge shines where the pointer is.
+                        .on_mouse_move(cx.listener(|_, _: &MouseMoveEvent, _, cx| cx.notify()))
+                        .child(self.shine.names((glyph(of), name(of)), plan, color, cx)),
+                    (true, None) => d
                         .text_color(color)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(icon(glyph(of), between(14., 18., part), color)),
-                    false => d
+                        .child(icon(glyph(of), between(14., 18., part), color))
+                        .child(name(of)),
+                    (false, _) => d
                         .text_color(theme::soft())
                         .hover(|s| s.text_color(theme::text()))
                         .tooltip(tip(format!("换成 {}", name(of))))
-                        .on_click(turn),
+                        .on_click(turn)
+                        .child(name(of)),
                 })
-                .child(name(of))
         };
         div()
             .h(px(24.))

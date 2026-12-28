@@ -33,6 +33,8 @@ const MOST: u32 = 256;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Pen {
     Down(Touch),
+    /// It goes down with a button held: the hand moves the page.
+    Grab(Touch),
     Move(Touch),
     Up,
 }
@@ -68,8 +70,8 @@ pub fn handle(window: &Window) -> Option<HWND> {
 
 const ID: usize = 1;
 
-/// Tells what the pen does in a window. The answer to [`Pen::Down`] is whether it draws there: if not, it is a mouse until it
-/// is lifted.
+/// Tells what the pen does in a window. The answer to [`Pen::Down`] and [`Pen::Grab`] is whether it does something there:
+/// if not, it is a mouse until it is lifted.
 pub fn listen(
     window: &Window,
     cx: &App,
@@ -129,8 +131,8 @@ unsafe extern "system" fn messages(
     match message {
         ASKS_FOR_GESTURES => return LRESULT(NO_GESTURES),
         WM_POINTERDOWN => {
-            if let Some(touch) = down(hwnd, id) {
-                if own.now(vec![Pen::Down(touch)]) == Some(true) {
+            if let Some(down) = down(hwnd, id) {
+                if own.now(vec![down]) == Some(true) {
                     own.drawing.set(Some(id));
                     return LRESULT(0);
                 }
@@ -188,8 +190,8 @@ impl Listener {
     }
 }
 
-/// The pen that touches, if it is one and none of its buttons is held.
-fn down(hwnd: HWND, id: u32) -> Option<Touch> {
+/// The pen that touches, if it is one.
+fn down(hwnd: HWND, id: u32) -> Option<Pen> {
     let mut kind = POINTER_INPUT_TYPE::default();
     let mut info = POINTER_PEN_INFO::default();
     // SAFETY: both outlive the calls that write them.
@@ -201,7 +203,12 @@ fn down(hwnd: HWND, id: u32) -> Option<Touch> {
         GetPointerPenInfo(id, &mut info).ok()?;
     }
     let second = info.pointerInfo.pointerFlags.0 & POINTER_FLAG_SECONDBUTTON.0 != 0;
-    (!second && info.penFlags & PEN_FLAG_BARREL == 0).then(|| touch(hwnd, &info))
+    let touch = touch(hwnd, &info);
+    Some(if second || info.penFlags & PEN_FLAG_BARREL != 0 {
+        Pen::Grab(touch)
+    } else {
+        Pen::Down(touch)
+    })
 }
 
 fn touches(id: u32) -> bool {

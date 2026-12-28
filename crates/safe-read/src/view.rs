@@ -8,7 +8,8 @@ use crate::book::Book;
 use crate::facts::{About, Fact, Picture};
 use crate::film::Film;
 use crate::kind::Format;
-use crate::reason::{self, Reason};
+use crate::play::{clock, Play};
+use crate::reason::{self, Reason, Unplayable};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -46,6 +47,8 @@ pub struct Content {
     pub format: Option<Format>,
     /// What comes after that, one picture in place of the other, if it moves.
     pub film: Option<Film>,
+    /// What plays. The parts are the picture that goes with it, if it has one: in the way of `preview-image`.
+    pub play: Option<Play>,
     /// What there is to be had of it when it is asked for, if it is read as it is looked at.
     pub book: Option<Book>,
 }
@@ -56,6 +59,8 @@ pub enum Unit {
     /// Whatever it has: pages, pictures.
     Things,
     Bytes,
+    /// Microseconds of what plays.
+    Time,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +126,8 @@ pub enum Why {
     Protected,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
+    /// Nothing of it can be played.
+    Unplayable(Unplayable),
     Closed(Closed),
 }
 
@@ -163,6 +170,7 @@ impl Why {
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
+            Why::Unplayable(why) => why.text().into(),
             Why::Closed(Closed::Locked) => "压缩文件的清单已加密，因此无法列出".into(),
             Why::Closed(Closed::Parts) => "这是分卷压缩文件的其中一个，需要其他分卷才能列出".into(),
             Why::Closed(Closed::Part) => "这可能是分卷压缩文件的其中一个，不能单独预览".into(),
@@ -179,7 +187,9 @@ impl View {
                 Why::Online => Some((Action::Fetch, "下载并预览")),
                 // To look at it again would only find it online, as before.
                 Why::Failed(Reason::DownloadFailed) => Some((Action::Fetch, RETRY)),
-                Why::Failed(_) | Why::Drive(_) => Some((Action::Reload, RETRY)),
+                Why::Failed(_) | Why::Drive(_) | Why::Unplayable(Unplayable::Unheard) => {
+                    Some((Action::Reload, RETRY))
+                }
                 _ => None,
             },
             State::Content(content) => {
@@ -222,8 +232,13 @@ impl Partial {
         let of = |n: u64| match self.unit {
             Unit::Things => n.to_string(),
             Unit::Bytes => reason::size(n),
+            Unit::Time => clock(n),
         };
         let part = match self.total {
+            _ if self.unit == Unit::Time => {
+                let total = self.total.map(|t| format!(" / {}", of(t)));
+                format!("已停在 {}{}", of(self.shown), total.unwrap_or_default())
+            }
             // There is some of each, and not all of that.
             Some(total) if total == self.shown => "内容不完整".into(),
             // Rounded they are the same.
@@ -270,6 +285,7 @@ mod tests {
             (Why::Empty, None),
             (Why::Encoding, None),
             (Why::NoText, None),
+            (Why::Unplayable(Unplayable::Unknown), None),
             (Why::Protected, None),
             (Why::Closed(Closed::Locked), None),
             (Why::Shortcut, None),
@@ -304,6 +320,13 @@ mod tests {
         assert_eq!(text(None), "只显示了一部分：8 MB，总量未知");
         assert!(of(None, None).text().ends_with("总量未知"));
         assert!(of(Some(9), Some(Reason::TimedOut)).text().contains("超时"));
+        let time = |total| Partial {
+            shown: 62_500_000,
+            unit: Unit::Time,
+            ..of(total, None)
+        };
+        assert_eq!(time(Some(3_600_000_000)).text(), "已停在 1:02 / 1:00:00");
+        assert_eq!(time(None).text(), "已停在 1:02");
     }
 
     #[test]

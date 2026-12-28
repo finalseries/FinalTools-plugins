@@ -46,7 +46,10 @@ impl Decoder for Pictures {
         match format.ok_or(Problem::Damaged)? {
             Format::Gif => gif(input, out)?,
             Format::WebP => webp(input, out)?,
-            Format::Png => png(input, out)?,
+            Format::Png => {
+                let marks = marks::png(input)?;
+                png(input, marks, out)?
+            }
             format => {
                 let marks = match format {
                     Format::Jpeg => marks::jpeg(input)?,
@@ -285,8 +288,7 @@ impl Rows {
 }
 
 /// <https://www.w3.org/TR/png-3/>
-fn png(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
-    let marks = marks::png(input)?;
+pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem> {
     let bytes = input.size();
     let mut plays = None;
     if marks.moves {

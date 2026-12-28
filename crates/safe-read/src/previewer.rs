@@ -15,12 +15,13 @@ use ft_plugin_core::process::{write_frame, MAX_FRAME};
 use ft_plugin_core::wire;
 
 use crate::book::Ask;
+use crate::play;
 use crate::problems::Log;
 use crate::session::{Effect, Look, Selected, Session};
 use crate::view::View;
 use crate::watch::Watch;
 use crate::win::{self, Job};
-use crate::worker::{path_to_bytes, Order, Said, MAX_PART};
+use crate::worker::{path_to_bytes, End, Order, Said, MAX_PART};
 
 /// Between two looks at the worker's memory.
 const MEASURE: Duration = Duration::from_millis(100);
@@ -69,6 +70,8 @@ enum Told {
     Looked(u64, Look),
     /// More pictures are asked for, in this run.
     Next(u64, u32),
+    /// What plays in this run is told to do this.
+    Play(u64, play::Command),
     /// And something else of a file that is read as it is looked at.
     Want(u64),
 }
@@ -226,8 +229,17 @@ impl<S: FnMut(View)> Driver<S> {
         let ask = move |run, more| {
             let _ = next.send(Told::Next(run, more));
         };
+        let to = tell.clone();
+        let tell_it = move |run, command| {
+            let _ = to.send(Told::Play(run, command));
+        };
         Driver {
-            session: Session::new(config.budget, Arc::new(ask), Arc::new(want)),
+            session: Session::new(
+                config.budget,
+                Arc::new(ask),
+                Arc::new(tell_it),
+                Arc::new(want),
+            ),
             log: config.problems.clone().map(Log::new),
             config,
             tell,
@@ -316,6 +328,7 @@ impl<S: FnMut(View)> Driver<S> {
             Told::Worker(number, heard) => self.heard(number, heard, now),
             Told::Looked(run, look) => self.session.looked(run, look, now),
             Told::Next(run, more) => self.session.next(run, more, now),
+            Told::Play(run, command) => self.session.tell(run, command, now),
             Told::Want(run) => self.session.want(run, now),
         };
         self.act(effects);
@@ -329,9 +342,13 @@ impl<S: FnMut(View)> Driver<S> {
             return Vec::new();
         }
         let of = |(_, worker): &&(u64, Worker)| worker.number == number;
-        let Some(&(run, _)) = self.worker.as_ref().filter(of) else {
+        let Some(&(run, ref worker)) = self.worker.as_ref().filter(of) else {
             return Vec::new();
         };
+        if let Heard::Said(Said::End(End::Plays { picture, .. }), _) = &heard {
+            let picture = picture.and_then(|number| win::take(&worker.process, number));
+            self.session.picture = picture;
+        }
         match (heard, self.unsaid.take()) {
             (Heard::Said(said, payload), _) => self.session.said(run, said, &payload.bytes, now),
             (Heard::Gone, Some(frame)) => {
@@ -380,6 +397,13 @@ impl<S: FnMut(View)> Driver<S> {
                         let _ = worker
                             .input
                             .send(wire::encode(&Order::Want, asks.bytes()).into());
+                    }
+                }
+                Effect::Play(command) => {
+                    if let Some((_, worker)) = &self.worker {
+                        let _ = worker
+                            .input
+                            .send(wire::encode(&Order::Play(command), &[]).into());
                     }
                 }
                 Effect::Log(problem) => {
