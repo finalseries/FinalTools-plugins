@@ -257,14 +257,15 @@ mod tests {
             let first = match reader.read(&card, &ids, GAP) {
                 Ok(first) => first,
                 Err(lack) => {
-                    // It sleeps, or Windows itself says nothing of it, as of the one a virtual computer has.
+                    // Its power may be another from one moment to the next.
+                    if [Lack::Asleep, Lack::SleepUnknown].contains(&lack) {
+                        continue;
+                    }
+                    // Windows itself says nothing of it, as of the one a virtual computer has.
                     let asked = plug::power(&card).is_on();
                     let asked = asked.and_then(|()| card::is_software(&card));
                     let asked = asked.and_then(|_| card::whole(&card));
-                    // Its power may be another from one moment to the next.
-                    if ![Lack::Asleep, Lack::SleepUnknown].contains(&lack) {
-                        assert!([Some(lack), Some(Lack::Asleep)].contains(&asked.err()));
-                    }
+                    assert!([Some(lack), Some(Lack::Asleep)].contains(&asked.err()));
                     continue;
                 }
             };

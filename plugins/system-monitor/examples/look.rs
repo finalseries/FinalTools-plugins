@@ -894,9 +894,12 @@ fn disk() {
 // --- the values ---
 
 /// Has all values read for so long, and gives each new state to `each`.
-fn read(seconds: u64, mut each: impl FnMut(&Hub, Instant)) {
+fn read(seconds: u64, each: impl FnMut(&Hub, Instant)) {
+    read_until(Instant::now() + Duration::from_secs(seconds), each);
+}
+
+fn read_until(end: Instant, mut each: impl FnMut(&Hub, Instant)) {
     let mut hub = Hub::new(Duration::from_secs(1), || {});
-    let end = Instant::now() + Duration::from_secs(seconds);
     while Instant::now() < end {
         let now = Instant::now();
         if hub.tick(now) {
@@ -998,9 +1001,11 @@ fn pairs(ours: &Samples, theirs: &Samples) -> Vec<(f64, f64)> {
 
 /// SM-REQ-321: the means over the same time.
 fn agree(seconds: u64) {
-    let stop = Arc::new(AtomicBool::new(false));
+    // Both begin and end at the same moment, and are read at the same moments: a second after the first, and so on.
+    let began = Instant::now() + Duration::from_millis(500);
+    let end = began + Duration::from_secs(seconds);
+    let wait_for = |at: Instant| std::thread::sleep(at.saturating_duration_since(Instant::now()));
     let theirs = std::thread::spawn({
-        let stop = stop.clone();
         // SAFETY: the handles are used while the query is open, and the buffers are as long as said.
         move || unsafe {
             let paths = [
@@ -1023,11 +1028,12 @@ fn agree(seconds: u64) {
             let (one, many) = (paths.map(add), network.map(add));
             // The first is only what the next is compared with.
             let is_there = |of: &PDH_FMT_COUNTERVALUE| of.CStatus <= PDH_CSTATUS_NEW_DATA;
+            wait_for(began);
             let mut had = PdhCollectQueryData(query);
             let mut one_by_one = [(); 4].map(|()| Samples::new());
             let mut each: BTreeMap<String, [Samples; 2]> = BTreeMap::new();
-            while !stop.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_secs(1));
+            for second in 1..seconds {
+                wait_for(began + Duration::from_secs(second));
                 let at = Instant::now();
                 let has = PdhCollectQueryData(query);
                 if std::mem::replace(&mut had, has) != 0 || has != 0 {
@@ -1076,7 +1082,8 @@ fn agree(seconds: u64) {
     // Of each disk, when what was counted of it last was read.
     let mut counted: BTreeMap<String, Instant> = BTreeMap::new();
     let mut total = 0.;
-    read(seconds, |hub, now| {
+    wait_for(began);
+    read_until(end, |hub, now| {
         if last.0.replace(hub.processors.read_at()) != Some(hub.processors.read_at()) {
             let all = hub.processors.shown(now).and_then(|p| p.all).value();
             processors.extend(all.map(|all| (hub.processors.read_at(), all)));
@@ -1120,7 +1127,6 @@ fn agree(seconds: u64) {
             disks_moved[1].extend(sum(|d| d.written).map(|v| (at, v)));
         }
     });
-    stop.store(true, Ordering::Relaxed);
     let (one, each) = theirs.join().unwrap();
     // The mean of each, and of how many pairs. None if there are none.
     let means = |ours: &Samples, theirs: &Samples| {

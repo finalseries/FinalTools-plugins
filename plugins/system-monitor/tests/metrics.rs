@@ -1412,13 +1412,15 @@ fn two_thousand_processes_are_read_within_a_second() {
             let list = watch.list();
             let found = list.all.iter().filter(|p| ids.contains(&p.id.pid)).count();
             assert_eq!(found, made.len());
+            let has_cards = watch.hub.cards(Instant::now()).value();
+            let has_cards = !has_cards.expect("a list of cards").is_empty();
+            let text = std::fs::read_to_string(wishes.0.join("reads.txt")).expect("what was read");
+            let until = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
             let mut began = HashMap::new();
-            let mut longest = HashMap::new();
-            let mut last = 0;
-            for line in wishes.said("reads.txt") {
+            let mut longest: BTreeMap<String, u128> = BTreeMap::new();
+            for line in text.lines() {
                 let parts: Vec<&str> = line.split(' ').collect();
                 let at: u128 = parts[0].parse().unwrap();
-                last = at.max(last);
                 let of = (parts[1].to_owned(), parts[3].to_owned());
                 if parts[2] == "begins" {
                     began.insert(of, at);
@@ -1431,13 +1433,16 @@ fn two_thousand_processes_are_read_within_a_second() {
                 "{} processes, the longest readings in us: {longest:?}",
                 list.all.len()
             );
-            assert!(longest.values().all(|l| *l < 1_000_000));
-            for source in SOURCES.iter().filter(|s| **s != "cards") {
-                assert!(longest.contains_key(*source), "{source} was not read");
+            for source in SOURCES.iter().filter(|s| has_cards || **s != "cards") {
+                let long = longest.get(*source);
+                let long = long.unwrap_or_else(|| panic!("no reading of {source} has ended"));
+                assert!(*long < 1_000_000, "{source}: {long} us");
             }
-            // What was asked last may still be on its way, and no longer than that.
+            assert!(longest.values().all(|l| *l < 1_000_000));
+            // What was asked last may still be on its way.
             for (of, from) in &began {
-                assert!(last - from < 1_000_000, "{of:?} has not ended");
+                let long = until.saturating_sub(*from);
+                assert!(long < 1_000_000, "{of:?} has not ended after {long} us");
             }
         },
     );

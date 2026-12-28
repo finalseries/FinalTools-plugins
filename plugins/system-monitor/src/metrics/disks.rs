@@ -270,6 +270,10 @@ impl Places {
         self.with(|known| {
             let mut before = std::mem::take(&mut known.all);
             for (volume, may_be) in there {
+                // One may have two letters.
+                if known.all.contains_key(&volume.device) {
+                    continue;
+                }
                 let is_same = |p: &Place| p.path == volume.path && p.may_be == *may_be;
                 let place = before.remove(&volume.device).filter(is_same);
                 let place = place.unwrap_or_else(|| {
@@ -281,8 +285,7 @@ impl Places {
                         on: None,
                     }
                 });
-                // One may have two letters.
-                known.all.entry(volume.device.clone()).or_insert(place);
+                known.all.insert(volume.device.clone(), place);
             }
         });
     }
