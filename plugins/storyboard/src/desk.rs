@@ -18,17 +18,20 @@ use crate::board::{
 use crate::export::{self, Made, Show};
 use crate::file::{self, Seen};
 use crate::marks;
+use crate::pdf;
 use crate::pen::{self, Pen};
 use crate::prompt;
 use crate::sheet::{per, Area, Sheet, What};
 use crate::store::Store;
 use bars::Menu;
 use canvas::{Cell, Growth};
+use play::Player;
 use shots::{Carried, Held};
 use words::{Fields, Writing};
 
 mod bars;
 mod canvas;
+mod play;
 mod shots;
 #[cfg(test)]
 mod tests;
@@ -133,6 +136,8 @@ pub struct Desk {
     picked: Option<(Slot, usize)>,
     held: Option<Held>,
     carried: Option<Carried>,
+    /// The board is seen as a film, and not as a page.
+    player: Option<Player>,
     /// What is known of the shot that is worked on.
     fields: Fields,
     /// What is typed now, and in the shot of which number. All of it is one step.
@@ -224,6 +229,7 @@ impl Desk {
             picked: None,
             held: None,
             carried: None,
+            player: None,
             fields: Fields::new(window, cx),
             typing: None,
             note: None,
@@ -359,6 +365,7 @@ impl Desk {
         self.history = History::default();
         self.end_typing(cx);
         self.picked = None;
+        self.drop_player();
         (self.changes, self.saved, self.alarm) = (0, 0, false);
         self.forget();
         (self.slot, self.page, self.alone, self.fits) = (Slot::default(), 0, false, true);
@@ -512,6 +519,43 @@ impl Desk {
             let done = done.await;
             let _ = this.update(cx, |desk, cx| match done {
                 Ok(()) => desk.say(format!("已存成「{}」", name(&path)), cx),
+                Err(e) => desk.say(e, cx),
+            });
+        })
+        .detach();
+    }
+
+    /// All pages in one file, to print or to send.
+    fn ask_save_pdf(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
+        let used = self.board.used();
+        if used == 0 {
+            return self.say("还没有画东西，先画一格再存 PDF", cx);
+        }
+        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
+        let plain = if self.plain { " 线稿" } else { "" };
+        let folder = self.path.parent().unwrap_or(&self.store.folder);
+        let asked = cx.prompt_for_new_path(&existing(folder), Some(&format!("{stem}{plain}.pdf")));
+        let (board, show) = (self.board.clone(), self.shows());
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(mut path))) = asked.await else {
+                return;
+            };
+            if path.extension().is_none() {
+                // The dialog has not asked about this one.
+                path = file::free(&path.with_extension("pdf"));
+            }
+            let _ = this.update(cx, |desk, cx| desk.say("正在存 PDF…", cx));
+            let to = path.clone();
+            let done = cx.background_spawn(async move {
+                let pages = export::pages(&board, show)?;
+                let made = pdf::file(&pages)?;
+                file::write(&to, &made).map_err(|e| format!("PDF 没有存下来：{e}"))?;
+                Ok::<_, String>(pages.len())
+            });
+            let done = done.await;
+            let _ = this.update(cx, |desk, cx| match done {
+                Ok(n) => desk.say(format!("已存成「{}」，共 {n} 页", name(&path)), cx),
                 Err(e) => desk.say(e, cx),
             });
         })
@@ -747,6 +791,10 @@ impl Desk {
     // The hand.
 
     fn pen(&mut self, what: &[Pen], window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // There is nothing to draw on: it presses the buttons, as a mouse.
+        if self.player.is_some() {
+            return false;
+        }
         let scale = window.scale_factor();
         let at = |t: &pen::Touch| point(px(t.x / scale), px(t.y / scale));
         let mut draws = true;
@@ -1016,6 +1064,9 @@ impl Desk {
         if key.modifiers.platform || key.modifiers.alt && !ctrl && self.live.is_none() {
             return;
         }
+        if self.player.is_some() {
+            return self.play_key(event, cx);
+        }
         if self.menu.take().is_some() {
             cx.notify();
             if key.key == "escape" {
@@ -1037,7 +1088,7 @@ impl Desk {
                     return cx.stop_propagation();
                 }
                 (false, "pageup" | "pagedown") => {}
-                (true, "s" | "o" | "n" | "z" | "y" | "v") => {}
+                (true, "s" | "e" | "o" | "n" | "z" | "y" | "v") => {}
                 _ => return,
             }
         }
@@ -1052,10 +1103,12 @@ impl Desk {
             (true, "v") if !held => self.paste(cx),
             (true, "s") if !held && shift => self.ask_save_as(cx),
             (true, "s") if !held => self.ask_save_picture(cx),
+            (true, "e") if !held => self.ask_save_pdf(cx),
             (true, "o") if !held => self.ask_open(cx),
             (true, "n") if !held => self.begin_new(cx),
             (true, "z") => self.step(!shift, cx),
             (true, "y") => self.step(false, cx),
+            (false, "p") if !held => self.play(window, cx),
             (false, "v") => self.take(Tool::Hand, cx),
             (false, "t") => self.take(Tool::Words, cx),
             (false, "b") => self.take(Tool::Pen, cx),

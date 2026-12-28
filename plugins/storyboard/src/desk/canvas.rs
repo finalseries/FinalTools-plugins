@@ -262,9 +262,7 @@ impl Desk {
         if self.fits && self.live.is_none() {
             self.fit(&sheet);
         }
-        for image in self.old.drain(..) {
-            let _ = window.drop_image(image);
-        }
+        self.drop_old(window);
         let scale = window.scale_factor();
         let first = self.page * per(self.board.layout);
         for (n, area) in sheet.cells.iter().enumerate() {
@@ -304,6 +302,12 @@ impl Desk {
             }));
         }
         sheet
+    }
+
+    pub(super) fn drop_old(&mut self, window: &mut Window) {
+        for image in self.old.drain(..) {
+            let _ = window.drop_image(image);
+        }
     }
 
     /// Where a picture is on the page, if it is on this one.

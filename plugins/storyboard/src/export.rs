@@ -10,7 +10,8 @@ use tiny_skia::{
     PremultipliedColorU8, Rect, Stroke, Transform,
 };
 
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 
 use crate::board::{Board, Mark, Note, Picture, Slot, WIDE};
 use crate::ink::{self, Layers};
@@ -113,6 +114,43 @@ pub fn cell(board: &Board, slot: Slot, show: Show) -> Made {
     let w = if board.ratio() >= 1. { 1920 } else { 1080 };
     let size = ink::size(w, board.ratio());
     Made(drawn(board.picture(slot), size, show, &Fonts::default()))
+}
+
+/// A picture as the screen shows images, for the film.
+pub fn still(picture: &Picture, width: u32, ratio: f32, show: Show) -> Arc<gpui::RenderImage> {
+    let size = ink::size(width, ratio);
+    let made = Made(drawn(picture, size, show, &Fonts::default()));
+    let pixels = made.0.pixels().iter();
+    let pixels = pixels.flat_map(|p| [p.blue(), p.green(), p.red(), 255]);
+    ink::picture(size.0, size.1, pixels.collect())
+}
+
+/// All pages with something on them, as PNGs. Several are made at a time.
+pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
+    let pages = (board.layout.cell(Slot {
+        shot: board.used().saturating_sub(1),
+        last: false,
+    })) / per(board.layout)
+        + 1;
+    let next = AtomicUsize::new(0);
+    let some = || {
+        let numbers = std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)));
+        let numbers = numbers.take_while(|n| *n < pages);
+        let made = numbers.map(|n| Ok((n, page(board, n, show).png()?)));
+        made.collect::<Result<Vec<_>, String>>()
+    };
+    // The rest of the computer wants to do something, too.
+    let hands = std::thread::available_parallelism().map_or(1, |n| (n.get() / 2).clamp(1, 4));
+    let mut all = Vec::new();
+    std::thread::scope(|scope| {
+        let hands: Vec<_> = (0..hands.min(pages)).map(|_| scope.spawn(some)).collect();
+        for hand in hands {
+            all.extend(hand.join().map_err(|_| "有一页没有画出来")??);
+        }
+        Ok::<_, String>(())
+    })?;
+    all.sort_by_key(|(n, _)| *n);
+    Ok(all.into_iter().map(|(_, png)| png).collect())
 }
 
 /// A page, counted from 0.
@@ -635,6 +673,21 @@ pub(crate) mod tests {
             std::fs::write(folder.join(format!("{name}.png")), png).unwrap();
             let png = page(&board, 0, Show::PLAIN).png().unwrap();
             std::fs::write(folder.join(format!("{name}-plain.png")), png).unwrap();
+            for n in 3..60 {
+                board.shots.resize_with(n + 1, Arc::default);
+                board.shots[n] = board.shots[n % 3].clone();
+            }
+            let began = std::time::Instant::now();
+            let all = pages(&board, Show::default()).unwrap();
+            let made = crate::pdf::file(&all).unwrap();
+            println!(
+                "{name}: {} pages, {:?}, {} KB",
+                all.len(),
+                began.elapsed(),
+                made.len() / 1000
+            );
+            std::fs::write(folder.join(format!("{name}.pdf")), made).unwrap();
+            board.shots.truncate(3);
         }
     }
 }
