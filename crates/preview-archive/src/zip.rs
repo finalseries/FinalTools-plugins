@@ -244,11 +244,15 @@ impl End {
         begin.is_some_and(|begin| begin > self.from)
     }
 
+    fn is_in_place(&self) -> bool {
+        self.from.checked_add(self.size) == Some(self.at)
+    }
+
     /// The first entry is where it should be. There is none if the index is empty, encrypted or in another part.
     fn has_index(&self, file: &mut impl File) -> Result<bool, Problem> {
         let mut first = [0; 4];
         match self.at.checked_sub(self.size) {
-            Some(begin) if self.size > 0 => file.read_at(begin, &mut first)?,
+            Some(begin) if self.size >= LONG_ENTRY as u64 => file.read_at(begin, &mut first)?,
             _ => return Ok(false),
         };
         Ok(first == *ENTRY)
@@ -265,7 +269,7 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
     let mut last = vec![0; long as usize];
     let read = file.read_at(from, &mut last)?;
     last.truncate(read);
-    let (mut whole, mut other) = (None, None);
+    let (mut moved, mut whole, mut other) = (None, None, None);
     for at in (0..(last.len() + 1).saturating_sub(LONG_END)).rev() {
         let end = &last[at..];
         if !end.starts_with(END) {
@@ -281,18 +285,23 @@ fn find_end(file: &mut impl File, size: u64) -> Result<Option<End>, Problem> {
             continue;
         }
         if note == left {
-            // Any other may only look like one, in the note of the one that is looked for or in what is in front of it.
-            if end.has_index(file)? {
+            // Any other may only look like one, in the note of the one that is looked for or in what is in front of it. So the
+            // one of which all is right is the first choice, and then one with an index that is elsewhere than it says.
+            let has_index = end.has_index(file)?;
+            let is_empty = end.size == 0 && end.count == 0;
+            let is_right = has_index || is_empty || end.locked;
+            if is_right && end.is_in_place() && end.begins_in == end.part {
                 return Ok(Some(end));
             }
-            whole = whole.or(Some(end));
-        } else if end.from.checked_add(end.size) == Some(end.at) {
+            let kept = if has_index { &mut moved } else { &mut whole };
+            kept.get_or_insert(end);
+        } else if end.is_in_place() {
             // Not the last thing in the file. It may be that of an archive within this one, whose own end is missing.
             end.cut = note > left;
             other = Some(end);
         }
     }
-    Ok(whole.or(other))
+    Ok(moved.or(whole).or(other))
 }
 
 fn read_end(file: &mut impl File, end: &[u8], at: u64) -> Result<End, Problem> {

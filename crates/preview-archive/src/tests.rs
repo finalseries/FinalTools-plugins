@@ -331,6 +331,17 @@ fn a_count_that_is_wrong_is_doubted() {
     let seen = see("a.zip", &front);
     assert_eq!(seen.came, Ok(Extent::Whole));
     assert_eq!((seen.all.len(), seen.marks.len()), (0, 0));
+    // The same with an index too short to be one, and with one that is right in its place.
+    let front = [&b"MZPK\x01\x02"[..], &end(1, 4, 2, (0, 0))].concat();
+    let mut short = [&front[..], &end(0, 0, 28, (0, 0))].concat();
+    short[6 + 20] = 22;
+    let mut noted = [end(0, 0, 0, (0, 0)), end(0, 0, 0, (1, 0))].concat();
+    noted[20] = 22;
+    for bytes in [short, noted] {
+        let seen = see("a.zip", &bytes);
+        assert_eq!(seen.came, Ok(Extent::Whole));
+        assert_eq!((seen.all.len(), seen.marks.len()), (0, 0));
+    }
     for note in [end(1, 60, 5, (3, 2)), end(9, 9_999, 9_999, (0, 0))] {
         let seen = see("a.zip", &with(3, &note, &note));
         assert_eq!(seen.came, Ok(Extent::Whole));
