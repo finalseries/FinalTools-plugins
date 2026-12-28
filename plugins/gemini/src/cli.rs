@@ -516,12 +516,17 @@ fn wrong(words: &str) -> Lost {
     }
     /// Characters of it that are shown.
     const SHOWN: usize = 200;
-    let line = words.split_whitespace().collect::<Vec<_>>().join(" ");
-    let line: String = line.chars().filter(|c| !c.is_control()).collect();
-    match line.char_indices().nth(SHOWN) {
-        Some((at, _)) => Lost::Said(format!("{}…", &line[..at])),
-        None => Lost::Said(line),
+    // Join with spaces before removing controls, but keep only what the panel shows.
+    let mut chars = words
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .filter(|c| !c.is_control());
+    let mut line: String = chars.by_ref().take(SHOWN).collect();
+    if chars.next().is_some() {
+        line.push('…');
     }
+    Lost::Said(line)
 }
 
 /// The words of one answer, which a program may write in several goes with a search between them.
