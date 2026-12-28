@@ -128,6 +128,8 @@ pub struct Lock {
     pub says: String,
     /// It has no more characters than this. What is over that is not taken, and that is said.
     pub most: usize,
+    /// What was written is tried just now. Nothing else is before it is known what came of that.
+    pub is_busy: bool,
 }
 
 /// No content has more buttons.

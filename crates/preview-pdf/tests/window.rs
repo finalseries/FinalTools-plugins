@@ -30,7 +30,8 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::*;
-use windows::Win32::UI::Controls::{EM_SETSEL, EM_UNDO};
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO};
+use windows::Win32::UI::Input::Ime::GCS_RESULTSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -361,6 +362,15 @@ impl Shown {
             picture.at(x as i32, (770.0 * h / 800.0) as i32)[0] < 128
         };
         (0..16).filter(|bit| dark(*bit)).map(|bit| 1 << bit).sum()
+    }
+
+    /// Whether anything of a page is there: what is black on it, and not what is around it.
+    fn is_seen(&self) -> bool {
+        let picture = self.picture(self.content);
+        let dark = (picture.w / 4..picture.w / 4 * 3)
+            .flat_map(|x| (10..picture.h - 10).map(move |y| (x, y)))
+            .filter(|(x, y)| picture.at(*x, *y).iter().take(3).all(|c| *c < 64));
+        dark.count() > 100
     }
 
     /// Until that page is seen. How long that took.
@@ -744,6 +754,11 @@ fn a_page_that_takes_too_long_is_left_out_and_what_was_seen_stays_when_the_file_
     nap(500);
     std::fs::remove_file(&path).unwrap();
     until("the reader is gone", || started().is_empty());
+    // Not a moment without it, though it is made to fit again below what is said of the file.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(1) {
+        assert!(shown.is_seen(), "after {:?}", since.elapsed());
+    }
     assert_eq!(shown.number(), 3);
     shown.keep("gone");
     shown.key(VK_END);
@@ -824,6 +839,30 @@ fn the_pages_are_beside_it_and_each_can_be_gone_to() {
     shown.click_on(side, 60, y);
     shown.becomes("第 3 页，");
     shown.has_focus(shown.content);
+    // Beside the entries is the bar, which is none of them.
+    // SAFETY: only asks, and for what is not to be.
+    unsafe {
+        let mut list = RECT::default();
+        GetWindowRect(side, &mut list).unwrap();
+        let kind = |x: i32| {
+            let at = POINT { x, y: list.top + y };
+            reader.0.ElementFromPoint(at).unwrap().CurrentControlType()
+        };
+        if WindowFromPoint(POINT {
+            x: list.left + 60,
+            y: list.top + y,
+        }) == side
+        {
+            assert_eq!(kind(list.left + 60), Ok(UIA_ListItemControlTypeId));
+            assert_eq!(kind(list.right - 4), Ok(UIA_ListControlTypeId));
+        }
+        let how: IUIAutomationSelectionItemPattern = all[5]
+            .0
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .unwrap();
+        assert!(how.AddToSelection().is_err(), "there is one already");
+    }
+    shown.seen(3);
     // SAFETY: only asks for something to be done.
     unsafe {
         let how: IUIAutomationInvokePattern =
@@ -855,6 +894,12 @@ fn the_pages_are_beside_it_and_each_can_be_gone_to() {
     shown.resize(1_000, 700);
     until("room", || shown.side().is_some());
     // Nor for one page.
+    let few = stage.show(&stage.file("three.pdf", plain(3)));
+    until("another list", || few.side().is_some());
+    // SAFETY: only asks for what is not to be: it is not there any more.
+    unsafe { assert!(all[9].0.SetFocus().is_err()) };
+    nap(200);
+    assert!(few.says().contains("第 1 页，共 3 页"));
     let one = stage.show(&stage.file("one.pdf", plain(1)));
     assert!(one.side().is_none());
     one.key(VK_T);
@@ -1046,6 +1091,50 @@ fn a_password_opens_it_and_is_nowhere_afterwards() {
     send(WM_CHAR, 8);
     send(WM_KEYDOWN, VK_DELETE.0.into());
     assert_eq!(length(), 0);
+
+    // Of an input method somebody thinks better of: all is as it was. Then the letters come, and stand in its place.
+    // SAFETY: only asks.
+    let picked = || unsafe { SendMessageW(field(), EM_GETSEL, None, None) }.0;
+    shown.write(field(), &hide("abc"));
+    pick(0, -1);
+    send(WM_IME_STARTCOMPOSITION, 0);
+    send(WM_IME_ENDCOMPOSITION, 0);
+    assert_eq!((length(), picked()), (3, 3 << 16));
+    send(WM_IME_STARTCOMPOSITION, 0);
+    let result = LPARAM(GCS_RESULTSTR.0 as isize);
+    // SAFETY: the window is this process's.
+    unsafe { SendMessageW(field(), WM_IME_COMPOSITION, None, Some(result)) };
+    shown.write(field(), &hide("密码"));
+    send(WM_IME_ENDCOMPOSITION, 0);
+    assert_eq!((length(), picked()), (2, 2 << 16 | 2));
+
+    // What somebody writes while the one before is tried is not to be written over.
+    pick(0, -1);
+    shown.write(field(), &wrong);
+    shown.enter();
+    shown.write(field(), &hide("z"));
+    nap(800);
+    let at = picked();
+    assert_eq!(at & 0xFFFF, at >> 16, "nothing is chosen");
+    assert!([1, wrong.len() as isize + 1].contains(&length()));
+
+    // As many characters as there may be, also of those that are two units, and no half of one.
+    pick(0, -1);
+    shown.write(field(), &hide(&"😀".repeat(130)));
+    assert_eq!(length(), 254);
+    pick(0, 2);
+    shown.write(field(), &hide("ab"));
+    assert_eq!((length(), picked()), (253, 1 << 16 | 1));
+    pick(0, -1);
+    let many: Vec<u16> = "😀".repeat(200).encode_utf16().chain([0]).collect();
+    // SAFETY: the window is this process's, and the text outlives the calls.
+    unsafe {
+        let text = Some(LPARAM(many.as_ptr() as isize));
+        SendMessageW(field(), EM_REPLACESEL, None, text);
+        assert_eq!(length(), 254);
+        SendMessageW(field(), WM_SETTEXT, None, text);
+        assert_eq!(length(), 254);
+    }
 
     // Too much of it.
     let long = hide(&"密".repeat(130));

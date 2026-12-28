@@ -1044,8 +1044,11 @@ impl App {
 
     /// Has what is written there open the file.
     fn unlock(&mut self, id: Id, pane: &Pane) {
+        if pane.is_busy() {
+            return;
+        }
         if let Some(secret) = pane.secret() {
-            pane.show_secret(false);
+            pane.send_secret();
             self.body(id, |body| body.unlock(&secret));
         }
     }

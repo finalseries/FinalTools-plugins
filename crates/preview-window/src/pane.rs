@@ -209,6 +209,10 @@ pub(crate) struct Pane {
     lock: RefCell<Option<Lock>>,
     shows: Cell<bool>,
     over: Cell<bool>,
+    /// What is written there was not changed since it was sent.
+    sent: Cell<bool>,
+    /// What an input method will put its letters in the place of.
+    chosen: Cell<(usize, usize)>,
     side: side::Aside,
     /// Where the fingers were last, and how far from each other.
     fingers: Cell<(POINT, u64)>,
@@ -294,6 +298,8 @@ impl Pane {
             lock: RefCell::default(),
             shows: Cell::default(),
             over: Cell::default(),
+            sent: Cell::default(),
+            chosen: Cell::default(),
             side: side::Aside::default(),
             fingers: Cell::default(),
             canvas: RefCell::default(),
@@ -1637,7 +1643,8 @@ impl Pane {
             }
             WM_COMMAND if self.is_locked() && l.0 == self.secret.get().0 as isize => {
                 match (w.0 >> 16) as u32 {
-                    EN_CHANGE => {
+                    // While its memory is written over nobody wrote anything.
+                    EN_CHANGE if !lock::is_own() => {
                         self.is_written();
                         told(Event::Written(self.id));
                     }

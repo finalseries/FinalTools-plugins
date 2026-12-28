@@ -6,7 +6,7 @@ use windows::core::w;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, IACE_DEFAULT};
+use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, GCS_RESULTSTR, IACE_DEFAULT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
@@ -14,6 +14,35 @@ use super::*;
 
 /// What stands for each character.
 const DOT: char = '\u{25CF}';
+
+thread_local! {
+    static OWN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether it is this that changes the text just now, and not the person.
+pub(super) fn is_own() -> bool {
+    OWN.get()
+}
+
+/// Has all of that be what is written there. It has to end with a 0.
+fn set(field: HWND, text: &[u16]) {
+    debug_assert_eq!(text.last(), Some(&0));
+    let was = OWN.replace(true);
+    // SAFETY: the window is this thread's, and the text outlives the call and ends with a 0.
+    let _ = unsafe { SetWindowTextW(field, PCWSTR(text.as_ptr())) };
+    OWN.set(was);
+}
+
+/// Tells the window of it as the field does.
+fn tell(field: HWND, what: u32) {
+    // SAFETY: the windows are this thread's.
+    unsafe {
+        if let Ok(parent) = GetParent(field) {
+            let (what, from) = (WPARAM((what << 16) as usize), LPARAM(field.0 as isize));
+            SendMessageW(parent, WM_COMMAND, Some(what), Some(from));
+        }
+    }
+}
 
 /// What was written, as long as somebody needs it.
 pub(crate) struct Secret(String);
@@ -44,7 +73,8 @@ fn make(parent: HWND, lock: &Lock) -> windows::core::Result<HWND> {
             none, class, None, how, 0, 0, 0, 0, parent, None, module, None,
         )?;
         let _ = SetWindowSubclass(made, Some(procedure), 0, 0);
-        SendMessageW(made, EM_SETLIMITTEXT, Some(WPARAM(lock.most)), None);
+        // Windows counts units, of which a character may have two. The characters are counted in `trim`.
+        SendMessageW(made, EM_SETLIMITTEXT, Some(WPARAM(2 * lock.most)), None);
         // Now it has as much memory as it will ever need.
         wipe(made);
         let _ = call_it(made, lock.name);
@@ -105,12 +135,10 @@ fn send(field: HWND, message: u32, w: usize, l: isize) -> isize {
 /// Writes over all the memory the field has for its text. That stays where it is and as large as it is from the first time on,
 /// for it is moved only when more is written, and made smaller only by what is taken out in Windows' own way ([`cut`]).
 fn wipe(field: HWND) {
-    let over = "x".repeat(send(field, EM_GETLIMITTEXT, 0, 0).max(0) as usize);
-    // SAFETY: the window is this thread's, and the text outlives the call.
-    unsafe {
-        let _ = SetWindowTextW(field, &HSTRING::from(over));
-        let _ = SetWindowTextW(field, w!(""));
-    }
+    let mut over = vec![u16::from(b'x'); send(field, EM_GETLIMITTEXT, 0, 0).max(0) as usize];
+    over.push(0);
+    set(field, &over);
+    set(field, &[0]);
 }
 
 /// Takes that out of what is written. Windows would keep it, to be able to undo that.
@@ -125,13 +153,42 @@ fn cut(field: HWND, part: Range<usize>) {
     units.copy_within(to.., from);
     send(field, WM_SETREDRAW, 0, 0);
     wipe(field);
-    // SAFETY: the window is this thread's, and the text outlives the call and ends with a 0.
-    unsafe {
-        let _ = SetWindowTextW(field, PCWSTR(units.as_ptr()));
-        send(field, EM_SETSEL, from, from as isize);
-        send(field, WM_SETREDRAW, 1, 0);
-        let _ = InvalidateRect(Some(field), None, true);
+    // Up to the first 0.
+    set(field, units);
+    send(field, EM_SETSEL, from, from as isize);
+    send(field, WM_SETREDRAW, 1, 0);
+    // SAFETY: the window is this thread's.
+    let _ = unsafe { InvalidateRect(Some(field), None, true) };
+    tell(field, EN_CHANGE);
+}
+
+fn count(units: &[u16]) -> usize {
+    char::decode_utf16(units.iter().copied()).count()
+}
+
+/// How many characters are written there.
+fn length(field: HWND) -> usize {
+    let units = units_of(field);
+    count(&units.0[..units.0.len() - 1])
+}
+
+/// Takes out what is more than may be there: the last of what was just written, which ends where the next letter goes.
+fn trim(field: HWND, is_all: bool) {
+    let most = send(field, EM_GETLIMITTEXT, 0, 0).max(0) as usize / 2;
+    let units = units_of(field);
+    let text = &units.0[..units.0.len() - 1];
+    let over = count(text).saturating_sub(most);
+    if over == 0 {
+        return;
     }
+    let end = if is_all {
+        text.len()
+    } else {
+        picked(field).end.min(text.len())
+    };
+    let from = (0..over).fold(end, |at, _| letter(text, at, true).start);
+    cut(field, from..end);
+    tell(field, EN_MAXTEXT);
 }
 
 /// What is selected, or nothing where the next letter goes.
@@ -141,9 +198,8 @@ fn picked(field: HWND) -> Range<usize> {
 }
 
 /// The letter before that place or the one behind it, of which some are two units.
-fn letter(field: HWND, at: usize, before: bool) -> Range<usize> {
-    let units = units_of(field);
-    let is_half = |at: usize, of: u16| units.0.get(at).is_some_and(|unit| unit & 0xFC00 == of);
+fn letter(units: &[u16], at: usize, before: bool) -> Range<usize> {
+    let is_half = |at: usize, of: u16| units.get(at).is_some_and(|unit| unit & 0xFC00 == of);
     if before {
         let is_pair = at > 1 && is_half(at - 1, 0xDC00) && is_half(at - 2, 0xD800);
         at.saturating_sub(if is_pair { 2 } else { 1 })..at
@@ -153,9 +209,22 @@ fn letter(field: HWND, at: usize, before: bool) -> Range<usize> {
     }
 }
 
+fn choose<T>(field: HWND, how: impl FnOnce(&Cell<(usize, usize)>) -> T) -> Option<T> {
+    // SAFETY: only asks, and the window it is in is of `CLASS`.
+    let pane = unsafe { GetParent(field).ok().and_then(|parent| of(parent)) };
+    pane.map(|pane| how(&pane.chosen))
+}
+
+/// Chooses again what was chosen before an input method began.
+fn back(field: HWND) {
+    if let Some((from, to)) = choose(field, Cell::take).filter(|(from, to)| from < to) {
+        send(field, EM_SETSEL, from, to as isize);
+    }
+}
+
 /// Does what would leave a part of the secret somewhere, or have it be seen elsewhere, in another way. Whether that is all
 /// there is to do.
-fn guard(field: HWND, message: u32, w: WPARAM) -> bool {
+fn guard(field: HWND, message: u32, w: WPARAM, l: LPARAM) -> bool {
     const BACK: usize = 0x08;
     const PASTE: usize = 0x16;
     // SAFETY: only asks.
@@ -174,7 +243,7 @@ fn guard(field: HWND, message: u32, w: WPARAM) -> bool {
         WM_CHAR if [BACK, 0x7F].contains(&w.0) => {
             let at = at();
             let part = if at.is_empty() {
-                letter(field, at.start, true)
+                letter(&units_of(field).0, at.start, true)
             } else {
                 at
             };
@@ -191,7 +260,7 @@ fn guard(field: HWND, message: u32, w: WPARAM) -> bool {
             if !held(VK_SHIFT) {
                 let at = at();
                 let part = if at.is_empty() {
-                    letter(field, at.start, false)
+                    letter(&units_of(field).0, at.start, false)
                 } else {
                     at
                 };
@@ -204,8 +273,24 @@ fn guard(field: HWND, message: u32, w: WPARAM) -> bool {
             cut(field, at());
             false
         }
-        EM_REPLACESEL | WM_IME_STARTCOMPOSITION => {
+        EM_REPLACESEL => {
             cut(field, at());
+            false
+        }
+        // Somebody may think better of it, so what is chosen is there until the letters are. Windows would take it out now.
+        WM_IME_STARTCOMPOSITION => {
+            let at = at();
+            choose(field, |chosen| chosen.set((at.start, at.end)));
+            send(field, EM_SETSEL, at.end, at.end as isize);
+            false
+        }
+        WM_IME_COMPOSITION if l.0 as u32 & GCS_RESULTSTR.0 != 0 => {
+            back(field);
+            cut(field, at());
+            false
+        }
+        WM_IME_ENDCOMPOSITION => {
+            back(field);
             false
         }
         _ => false,
@@ -222,6 +307,17 @@ impl Pane {
         self.is_locked().then(|| read(self.secret.get()))
     }
 
+    /// What was written is tried, and nothing else before it is known what came of it.
+    pub fn is_busy(&self) -> bool {
+        self.lock.borrow().as_ref().is_some_and(|lock| lock.is_busy)
+    }
+
+    /// It is about to be tried.
+    pub fn send_secret(&self) {
+        self.show_secret(false);
+        self.sent.set(true);
+    }
+
     /// The lock its content has now. Whether it came or went.
     pub(super) fn renew_lock(&self) -> bool {
         let lock = self.with_body(|body| body.lock()).flatten();
@@ -230,6 +326,8 @@ impl Pane {
             if let Ok(made) = make(self.window.get(), lock) {
                 self.secret.set(made);
                 self.over.set(false);
+                self.sent.set(false);
+                self.chosen.take();
                 if let Some(fonts) = self.fonts.borrow().as_ref() {
                     dress_field(made, fonts);
                 }
@@ -309,10 +407,10 @@ impl Pane {
         self.show_secret(!self.shows.get());
     }
 
-    /// That was not it. What is written next takes its place.
+    /// That was not it. What is written next takes its place, unless somebody writes another one already.
     pub fn write_again(&self) {
         // Not if the focus is in another window.
-        if self.focus().is_some() && self.is_locked() {
+        if self.sent.take() && self.focus().is_some() && self.is_locked() {
             self.focus_field();
         }
     }
@@ -324,12 +422,11 @@ impl Pane {
         self.lock.borrow().as_ref().filter(|_| !was).map(over)
     }
 
-    /// There is less of it now.
+    /// There is something else in it now.
     pub(super) fn is_written(&self) {
         let most = self.lock.borrow().as_ref().map_or(0, |lock| lock.most);
-        // SAFETY: the window is this thread's.
-        let length = unsafe { GetWindowTextLengthW(self.secret.get()) }.max(0) as usize;
-        if length < most && self.over.replace(false) {
+        self.sent.set(false);
+        if length(self.secret.get()) < most && self.over.replace(false) {
             self.redraw_lock();
         }
     }
@@ -405,9 +502,18 @@ extern "system" fn procedure(
                     }
                 }
             }
-            _ if guard(window, message, w) => return LRESULT(0),
+            _ if guard(window, message, w, l) => return LRESULT(0),
             _ => {}
         }
-        DefSubclassProc(window, message, w, l)
+        let done = DefSubclassProc(window, message, w, l);
+        match message {
+            WM_CHAR | WM_IME_CHAR | WM_IME_COMPOSITION | WM_PASTE | EM_REPLACESEL => {
+                trim(window, false);
+            }
+            // By another program, which may fill it in.
+            WM_SETTEXT if !is_own() => trim(window, true),
+            _ => {}
+        }
+        done
     }
 }

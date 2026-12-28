@@ -1143,6 +1143,7 @@ impl body::Body for Body {
             name: "密码",
             says: self.says.clone(),
             most: LETTERS,
+            is_busy: self.tries,
         })
     }
 
@@ -1166,7 +1167,8 @@ impl body::Body for Body {
     }
 
     fn unlock(&mut self, secret: &str) -> Did {
-        if !matches!(self.shows, Shows::Locked(_)) {
+        // One after the other, so that it is known which of them was wrong.
+        if !matches!(self.shows, Shows::Locked(_)) || self.tries {
             return Did::Nothing;
         }
         if secret.is_empty() {
@@ -1829,6 +1831,8 @@ mod tests {
         for _ in 0..12 {
             assert_eq!(body.unlock("ab"), Did::Redraw);
             assert_eq!(says(&body), "正在打开…");
+            assert!(body.lock().unwrap().is_busy);
+            assert_eq!(body.unlock("another"), Did::Nothing);
             assert_eq!(book.wanted(), [unlock("ab")]);
             assert!(body.due().is_some());
             answers(&book, None, Some(Said::Wrong));

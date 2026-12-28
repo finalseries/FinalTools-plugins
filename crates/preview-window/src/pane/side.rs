@@ -368,16 +368,22 @@ impl Pane {
         true
     }
 
-    fn hold_side(&self, x: f32, y: f32) {
+    /// Where the bar begins, right of the entries.
+    fn bar_at(&self) -> f32 {
         let mut inside = RECT::default();
         // SAFETY: the window is this thread's.
         let _ = unsafe { GetClientRect(self.side.window.get(), &mut inside) };
-        let wide = self.in_units(POINT {
-            x: inside.right,
-            y: 0,
-        });
+        inside.right as f32 * 96.0 / self.dpi.get() as f32 - BAR
+    }
+
+    /// The entry at that place.
+    fn entry_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+        self.list().at(y).filter(|_| x < self.bar_at())
+    }
+
+    fn hold_side(&self, x: f32, y: f32) {
         let list = self.list();
-        if x >= wide.0 - BAR {
+        if x >= self.bar_at() {
             if let Some((from, bar)) = list.bar() {
                 // Beside it, its middle goes there.
                 let is_on = (from..from + bar).contains(&y);
@@ -424,9 +430,10 @@ impl Pane {
         let _ = unsafe { GetClientRect(self.side.window.get(), &mut inside) };
         let dot = |y: f32| ((y * self.dpi.get() as f32 / 96.0) as i32).clamp(0, inside.bottom);
         RECT {
+            left: 0,
             top: dot(list.top(n)),
+            right: (self.bar_at() * self.dpi.get() as f32 / 96.0) as i32,
             bottom: dot(list.top(n + 1)),
-            ..inside
         }
     }
 }
@@ -560,6 +567,15 @@ struct All(isize);
 )]
 struct Entry(isize, usize);
 
+impl Entry {
+    /// As [`ask`]. A screen reader may still hold one that is not there any more.
+    fn ask<T>(&self, how: impl FnOnce(&Pane, &Side) -> Option<T>) -> windows::core::Result<T> {
+        ask(self.0, |pane, side| {
+            (self.1 < side.count).then(|| how(pane, side)).flatten()
+        })
+    }
+}
+
 /// That one, if it is there.
 fn entry(window: isize, n: usize) -> windows::core::Result<IRawElementProviderFragment> {
     match ask(window, |_, side| Some(n < side.count)) {
@@ -653,8 +669,18 @@ impl IRawElementProviderFragmentRoot_Impl for All_Impl {
         };
         // SAFETY: only asks.
         let _ = unsafe { ScreenToClient(system::window(self.0), &mut at) };
-        match ask(self.0, |pane, _| pane.list().at(pane.in_units(at).1)) {
+        let mut inside = RECT::default();
+        // SAFETY: only asks.
+        let is_there = unsafe {
+            GetClientRect(system::window(self.0), &mut inside).is_ok()
+                && PtInRect(&inside, at).as_bool()
+        };
+        if !is_there {
+            return none();
+        }
+        match ask(self.0, |pane, _| pane.entry_at(pane.in_units(at))) {
             Ok(n) => entry(self.0, n),
+            // The bar, or below the last one.
             Err(_) => Ok(self.to_interface()),
         }
     }
@@ -711,7 +737,7 @@ impl IRawElementProviderSimple_Impl for Entry_Impl {
                 let body = pane.body.try_borrow().ok()?;
                 Some(body.as_ref()?.entry(n))
             };
-            BSTR::from(ask(self.0, name)?).into()
+            BSTR::from(self.ask(name)?).into()
         } else if what == UIA_ControlTypePropertyId {
             UIA_ListItemControlTypeId.0.into()
         } else if [
@@ -725,13 +751,14 @@ impl IRawElementProviderSimple_Impl for Entry_Impl {
         } else if what == UIA_HasKeyboardFocusPropertyId {
             let is_it =
                 |pane: &Pane, _: &Side| Some(pane.side_at() == Some(n) && pane.has_side_focus());
-            ask(self.0, is_it)?.into()
+            self.ask(is_it)?.into()
         } else if what == UIA_PositionInSetPropertyId {
             (n as i32 + 1).into()
         } else if what == UIA_SizeOfSetPropertyId {
-            ask(self.0, |_, side| Some(side.count as i32))?.into()
+            self.ask(|_, side| Some(side.count as i32))?.into()
         } else if what == UIA_IsOffscreenPropertyId {
-            ask(self.0, |pane, _| Some(!pane.list().seen().contains(&n)))?.into()
+            self.ask(|pane, _| Some(!pane.list().seen().contains(&n)))?
+                .into()
         } else {
             VARIANT::default()
         })
@@ -766,7 +793,7 @@ impl IRawElementProviderFragment_Impl for Entry_Impl {
     }
 
     fn BoundingRectangle(&self) -> windows::core::Result<UiaRect> {
-        let at = ask(self.0, |pane, _| Some(pane.place_of(self.1)))?;
+        let at = self.ask(|pane, _| Some(pane.place_of(self.1)))?;
         Ok(on_screen(self.0, at))
     }
 
@@ -775,10 +802,10 @@ impl IRawElementProviderFragment_Impl for Entry_Impl {
     }
 
     fn SetFocus(&self) -> windows::core::Result<()> {
-        ask(self.0, |pane, side| {
+        self.ask(|pane, _| {
             // SAFETY: the window is this thread's.
             let _ = unsafe { SetFocus(Some(pane.side.window.get())) };
-            pane.go_aside(self.1.min(side.count.checked_sub(1)?));
+            pane.go_aside(self.1);
             Some(())
         })
     }
@@ -790,13 +817,19 @@ impl IRawElementProviderFragment_Impl for Entry_Impl {
 
 impl ISelectionItemProvider_Impl for Entry_Impl {
     fn Select(&self) -> windows::core::Result<()> {
-        ask(self.0, |pane, side| {
-            (self.1 < side.count).then(|| told(Event::Pick(pane.id, self.1)))
+        self.ask(|pane, _| {
+            told(Event::Pick(pane.id, self.1));
+            Some(())
         })
     }
 
     fn AddToSelection(&self) -> windows::core::Result<()> {
-        self.Select()
+        // There is only one at a time.
+        match self.ask(|_, side| Some(side.now))? {
+            Some(n) if n == self.1 => Ok(()),
+            Some(_) => Err(windows::core::HRESULT(UIA_E_INVALIDOPERATION as i32).into()),
+            None => self.Select(),
+        }
     }
 
     fn RemoveFromSelection(&self) -> windows::core::Result<()> {
@@ -805,7 +838,7 @@ impl ISelectionItemProvider_Impl for Entry_Impl {
     }
 
     fn IsSelected(&self) -> windows::core::Result<windows::core::BOOL> {
-        ask(self.0, |_, side| Some((side.now == Some(self.1)).into()))
+        self.ask(|_, side| Some((side.now == Some(self.1)).into()))
     }
 
     fn SelectionContainer(&self) -> windows::core::Result<IRawElementProviderSimple> {
@@ -821,7 +854,7 @@ impl IInvokeProvider_Impl for Entry_Impl {
 
 impl IScrollItemProvider_Impl for Entry_Impl {
     fn ScrollIntoView(&self) -> windows::core::Result<()> {
-        ask(self.0, |pane, _| {
+        self.ask(|pane, _| {
             pane.move_side(|list| list.show(self.1));
             Some(())
         })

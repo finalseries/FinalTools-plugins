@@ -33,9 +33,14 @@ pub(crate) struct Thumbs {
 impl Thumbs {
     /// Those are seen now, with so many dots for a unit. Whether that is news.
     pub fn see(&mut self, seen: Range<usize>, scale: f32) -> bool {
-        let scale = f64::from(scale).min(DENSE);
+        // As many as are seen at once are all there: the more, the fewer dots each has.
+        // In steps, or one more or less while they are scrolled would have all be made again.
+        let count = seen.len().max(1).next_multiple_of(16);
+        let most = (HOLD as f64 / (count as f64 * WIDE * HIGH * 4.0)).sqrt();
+        let scale = f64::from(scale).min(DENSE).min(most);
         let is_same = self.seen == seen && (self.scale == scale || seen.is_empty());
-        if seen.is_empty() {
+        // Those that have more dots than there is room for now go at once.
+        if seen.is_empty() || scale < self.scale {
             self.pieces = Vec::new();
         }
         (self.seen, self.scale) = (seen, scale);
@@ -51,10 +56,14 @@ impl Thumbs {
         self.lost.contains(&page)
     }
 
+    /// Never more than there is room for; the little is for what a computer has of 140.0.
+    fn dots(&self, n: f64) -> u32 {
+        (n * self.scale + 0.001).max(1.0) as u32
+    }
+
     fn draw(&self, page: usize, size: (f64, f64)) -> Draw {
         let (w, h) = fit(size);
-        let dots = |n: f64| (n * self.scale).round().max(1.0) as u32;
-        Draw::all(page as u32, (dots(w), dots(h)))
+        Draw::all(page as u32, (self.dots(w), self.dots(h)))
     }
 
     /// What is to be made: first the page one is at. `size` knows how many points those have that can be made.
@@ -71,8 +80,9 @@ impl Thumbs {
     }
 
     pub fn add(&mut self, piece: Piece) {
-        // Nobody sees them any more.
-        if self.seen.is_empty() {
+        // Nobody sees them any more, or not with so many dots.
+        let (w, h) = piece.draw.size;
+        if self.seen.is_empty() || w > self.dots(WIDE) || h > self.dots(HIGH) {
             return;
         }
         self.pieces.retain(|p| p.draw.page != piece.draw.page);
@@ -149,6 +159,25 @@ mod tests {
         thumbs.see(0..0, 1.0);
         thumbs.add(late);
         assert_eq!(thumbs.bytes(), 0);
+    }
+
+    #[test]
+    fn however_many_are_seen_at_once_they_are_all_there_and_take_no_more() {
+        let mut thumbs = Thumbs::default();
+        thumbs.see(0..4, 2.0);
+        made(&mut thumbs, 0);
+        let late = thumbs.pieces.pop().unwrap();
+        for count in [28, 29, 30, 111, 113, 400] {
+            thumbs.see(0..count, 2.0);
+            made(&mut thumbs, 0);
+            assert!((0..count).all(|page| thumbs.of(page).is_some()));
+            assert!(thumbs.bytes() <= HOLD && thumbs.bytes() > HOLD / 2);
+            assert_eq!(made(&mut thumbs, 0), [0; 0], "none is made twice");
+        }
+        // One of those that were larger comes only now.
+        thumbs.add(late);
+        assert!(thumbs.bytes() <= HOLD);
+        assert_eq!(made(&mut thumbs, 0), [0; 0]);
     }
 
     #[test]
