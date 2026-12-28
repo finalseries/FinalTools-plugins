@@ -510,9 +510,18 @@ fn installed(folders: &[PathBuf]) -> Option<PathBuf> {
     all.into_iter().find(|f| f.is_file())
 }
 
+/// Those of them that yt-dlp is to look into: where there is what works out YouTube's riddle, and Windows' own. It goes through
+/// all it is given, and gives up at the first that Windows does not let it into. That may be any that goes by way of a link the
+/// person made, as Scoop's do, once FinalTools was started by its installer: Windows does not follow those from there.
+fn useful(folders: &[PathBuf]) -> Vec<PathBuf> {
+    let has = |f: &&PathBuf| ["deno.exe", "node.exe"].iter().any(|p| f.join(p).is_file());
+    let windows = std::env::var_os("SystemRoot").map(|w| PathBuf::from(w).join("System32"));
+    folders.iter().filter(has).cloned().chain(windows).collect()
+}
+
 fn command(programs: &Programs, folders: &[PathBuf], id: &str, what: What) -> Command {
     let mut command = Command::new(&programs.program);
-    let path: OsString = std::env::join_paths(folders).unwrap_or_default();
+    let path: OsString = std::env::join_paths(useful(folders)).unwrap_or_default();
     let mut runtime = OsString::from("quickjs");
     if let Some(own) = &programs.runtime {
         runtime.push(":");
@@ -977,6 +986,24 @@ mod tests {
         assert!(song.contains(&"quickjs:C:\\qjs.exe".into()) && song.contains(&SONG.into()));
         assert!(words(What::Both).contains(&format!("{SONG},{FILM}")));
         assert!(words(What::Film).contains(&FILM.into()));
+    }
+
+    #[test]
+    fn it_looks_only_where_there_is_something_for_it() {
+        let folder = crate::tests::Folder::new();
+        let (with, without) = (folder.0.join("with"), folder.0.join("without"));
+        for of in [&with, &without] {
+            std::fs::create_dir_all(of).unwrap();
+        }
+        std::fs::write(with.join("node.exe"), b"").unwrap();
+        std::fs::write(without.join("postgres.exe"), b"").unwrap();
+        let all = [without, folder.0.join("gone"), with.clone()];
+        let useful = useful(&all);
+        assert_eq!(useful[0], with);
+        assert!(
+            useful.len() == 2 && useful[1].ends_with("System32"),
+            "{useful:?}"
+        );
     }
 
     /// One that gets nothing, and has no folder to put it into: it would be in a file.

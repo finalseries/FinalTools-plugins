@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::near::Near;
 use crate::reason::Reason;
 use crate::survey::{self, Surveyed};
 use crate::win::{self, Departure, Event, Facts, Opened, Piece};
@@ -46,6 +47,7 @@ impl From<Reason> for Fault {
 pub struct Source {
     facts: Facts,
     changed: bool,
+    near: Arc<Near>,
     /// Set when something is asked of the thread, or nothing will be any more.
     wake: Arc<Event>,
     ask: Option<Sender<Ask>>,
@@ -73,12 +75,15 @@ impl Source {
         let wake = Arc::new(Event::new().map_err(failed)?);
         let ((ask, asked), (tell, told)) = (channel(), channel());
         let (facts, woken) = (file.facts, wake.clone());
-        let hold = move || Holder::new(file, fetch).run(&asked, &woken, &tell);
+        let near = Arc::<Near>::default();
+        let forgets = near.clone();
+        let hold = move || Holder::new(file, fetch, forgets).run(&asked, &woken, &tell);
         let thread = std::thread::Builder::new().name("source".into());
         let thread = Some(thread.spawn(hold).map_err(|_| failed(0))?);
         Ok(Source {
             facts,
             changed: false,
+            near,
             wake,
             ask: Some(ask),
             told,
@@ -94,6 +99,11 @@ impl Source {
     /// Whether what was read may be of more than one version.
     pub fn changed(&self) -> bool {
         self.changed
+    }
+
+    /// What is kept of it. It is empty as soon as somebody wants the file.
+    pub(crate) fn near(&self) -> &Arc<Near> {
+        &self.near
     }
 
     /// Reads one piece from `offset` on, at most `into`. 0 at the end, which comes early for a file that was cut.
@@ -139,6 +149,7 @@ impl Drop for Source {
 /// The thread's side.
 struct Holder {
     file: Surveyed,
+    near: Arc<Near>,
     path: std::ffi::OsString,
     fetch: bool,
     /// It was seen to differ.
@@ -154,11 +165,12 @@ struct Holder {
 }
 
 impl Holder {
-    fn new(file: Surveyed, fetch: bool) -> Holder {
+    fn new(file: Surveyed, fetch: bool, near: Arc<Near>) -> Holder {
         Holder {
             path: file.at.path(),
             piece: if file.network || fetch { START } else { LARGE },
             file,
+            near,
             fetch,
             changed: false,
             known: false,
@@ -176,6 +188,7 @@ impl Holder {
                 Ok(Ask::Read(offset, mut into)) => (self.read(offset, &mut into), into),
                 Ok(Ask::Check) => (self.check().map(|()| 0), Vec::new()),
                 Ok(Ask::Rest) => {
+                    self.near.forget();
                     self.let_go();
                     (Ok(0), Vec::new())
                 }
@@ -205,6 +218,7 @@ impl Holder {
             events.extend(self.departure.as_ref().map(Departure::leaving));
         }
         if Event::any(&events) != 0 {
+            self.near.forget();
             self.let_go();
             self.wanted = Some(Instant::now());
         }
@@ -229,6 +243,9 @@ impl Holder {
             } else {
                 drop(file);
                 self.let_go();
+            }
+            if !matches!(piece, Ok(Piece::Read(_))) {
+                self.near.forget();
             }
             match piece {
                 Ok(Piece::Read(n)) => break n,
@@ -328,7 +345,10 @@ impl Holder {
         if !self.fetch && win::is_online(now.attributes) {
             return Err(Fault::Online);
         }
-        self.changed |= differs(&self.file.facts, &now);
+        if differs(&self.file.facts, &now) {
+            self.changed = true;
+            self.near.forget();
+        }
         Ok(())
     }
 }

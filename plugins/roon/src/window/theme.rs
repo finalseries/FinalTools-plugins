@@ -22,6 +22,10 @@ colors! {
     track 0x00000021 0xffffff33
     /// A cover that is not there.
     blank 0xe6e6ebff 0x2c2c30ff
+    /// The bar that floats over a list: above, below, and its rim.
+    foot 0xffffffff 0x303036ff
+    foot_under 0xf7f7faff 0x242429ff
+    rim 0x00000013 0xffffff1f
     /// What is on the air.
     live 0xd92d48ff 0xff5c72ff
     selection 0x3b82f64d 0x5b8def66

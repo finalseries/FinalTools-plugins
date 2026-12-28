@@ -1,6 +1,7 @@
 //! What the rest is made of: buttons, bars, covers.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,12 +14,26 @@ use gpui::{
 use super::icons::{self, icon};
 use super::theme;
 
-/// The words for an icon.
-struct Tip(SharedString);
+thread_local! {
+    /// What a press does now, for the icons where that changes, by their ids. A tip that is up is not made anew.
+    static SAID: RefCell<HashMap<SharedString, SharedString>> = RefCell::default();
+}
+
+/// The words for an icon, or the id of one in [`SAID`].
+enum Tip {
+    Words(SharedString),
+    Of(SharedString),
+}
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+        let words = match self {
+            Tip::Words(words) => words.clone(),
+            Tip::Of(id) => SAID.with_borrow(|said| said.get(id).cloned().unwrap_or_default()),
+        };
+        let name = words.clone();
         div()
+            .debug_selector(move || format!("tip-{name}"))
             .px_2()
             .py(px(4.))
             .rounded(px(6.))
@@ -28,7 +43,7 @@ impl Render for Tip {
             .text_color(theme::text())
             .text_size(px(12.))
             .font_family("Microsoft YaHei UI")
-            .child(self.0.clone())
+            .child(words)
     }
 }
 
@@ -36,12 +51,37 @@ pub fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> A
     let text = text.into();
     move |_, cx| {
         let text = text.clone();
-        cx.new(|_| Tip(text)).into()
+        cx.new(|_| Tip::Words(text)).into()
+    }
+}
+
+/// The same for an icon whose words change while they are looked at.
+pub fn tip_of(
+    id: impl Into<SharedString>,
+    words: impl Into<SharedString>,
+) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    let id = id.into();
+    SAID.with_borrow_mut(|said| said.insert(id.clone(), words.into()));
+    move |_, cx| {
+        let id = id.clone();
+        cx.new(|_| Tip::Of(id)).into()
     }
 }
 
 /// An icon to press, on a round of `size`. One that cannot be pressed now stays in its place.
 pub fn button(
+    id: &'static str,
+    of: &'static str,
+    sizes: (f32, f32),
+    words: &'static str,
+    press: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+) -> Stateful<Div> {
+    button_in(id.into(), id, of, sizes, words, press)
+}
+
+/// The same where there are several of that id with words of their own: `said` is another one for each.
+pub fn button_in(
+    said: SharedString,
     id: &'static str,
     of: &'static str,
     (size, drawn): (f32, f32),
@@ -68,7 +108,7 @@ pub fn button(
         Some(press) => round
             .hover(|s| s.bg(theme::fill()))
             .active(|s| s.opacity(0.6))
-            .when(!words.is_empty(), |d| d.tooltip(tip(words)))
+            .when(!words.is_empty(), |d| d.tooltip(tip_of(said, words)))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 press(e, window, cx);
@@ -85,9 +125,32 @@ pub fn part(bar: Bounds<Pixels>, at: Point<Pixels>) -> f32 {
     (f32::from(at.x - bar.left()) / wide).clamp(0., 1.)
 }
 
+/// How a bar is drawn: its colour, whether it has a knob while the pointer is on it, and how thick it is, before and then.
+#[derive(Clone, Copy)]
+pub struct Line {
+    pub fill: Hsla,
+    pub knob: bool,
+    pub thin: f32,
+    pub thick: f32,
+}
+
+impl Line {
+    pub fn of(fill: Hsla) -> Line {
+        Line {
+            fill,
+            knob: true,
+            thin: 4.,
+            thick: 6.,
+        }
+    }
+}
+
 /// The bars of the window that is not in FinalTools' panel.
-pub fn plain() -> (Hsla, bool) {
-    (theme::text().opacity(0.75), false)
+pub fn plain() -> Line {
+    Line {
+        knob: false,
+        ..Line::of(theme::text().opacity(0.75))
+    }
 }
 
 /// A thin bar, full up to `part`, that is easy to hit. Where it is drawn is left in `place`.
@@ -95,20 +158,26 @@ pub fn bar(
     id: impl Into<SharedString>,
     part: f32,
     place: Rc<Cell<Bounds<Pixels>>>,
-    (fill, knob): (Hsla, bool),
+    look: Line,
     press: Option<impl Fn(&gpui::MouseDownEvent, &mut Window, &mut App) + 'static>,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
     let name = id.to_string();
     let group = SharedString::from(format!("{id}-bar"));
     let may = press.is_some();
+    let Line {
+        fill,
+        knob,
+        thin,
+        thick,
+    } = look;
     let line = div()
         .relative()
         .w_full()
-        .h(px(4.))
+        .h(px(thin))
         .rounded(px(3.))
         .bg(theme::track())
-        .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(6.))))
+        .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(thick))))
         .child(
             div()
                 .absolute()
@@ -123,7 +192,7 @@ pub fn bar(
                         div()
                             .absolute()
                             .right(px(-5.))
-                            .top(px(-2.))
+                            .top(px(thick / 2. - 5.))
                             .size(px(10.))
                             .rounded_full()
                             // White over every colour, as the knobs of FinalTools' own.

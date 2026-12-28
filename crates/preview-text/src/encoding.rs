@@ -69,6 +69,11 @@ impl Encoding {
         all
     }
 
+    /// The most likely one for bytes that say nothing of it and are no UTF-8: a few names of files, a line each.
+    pub fn likely(bytes: &[u8], system: Encoding) -> Encoding {
+        guess::guess(bytes, false, system)
+    }
+
     pub fn name(self) -> &'static str {
         match self.0.name() {
             "UTF-16LE" => "UTF-16 LE",
