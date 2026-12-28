@@ -386,9 +386,19 @@ impl PlainView {
             self.top.1 -= height;
             self.top.0 += 1;
         }
-        // The last line does not go above the bottom.
-        let mut below = f32::from(self.bounds.size.height) - 16.;
         let mut line = self.buffer.lines().len();
+        // Every line after the partial first line takes at least one row, even
+        // when empty. Here row() is rounded, so subtracting whole rows below
+        // is exact while the viewport fits in f32's consecutive integer range.
+        let screen = f32::from(self.bounds.size.height);
+        let after = line.saturating_sub(self.top.0 + 1);
+        if (0.0..=(1 << f32::MANTISSA_DIGITS) as f32).contains(&screen)
+            && after as f32 * self.row() > screen
+        {
+            return;
+        }
+        // The last line does not go above the bottom.
+        let mut below = screen - 16.;
         while line > 0 {
             line -= 1;
             let height = self.height(line, window);
@@ -987,6 +997,39 @@ mod tests {
         view.update_in(cx, |v, window, cx| {
             v.replace_text_in_range(None, "字", window, cx);
             assert_eq!(v.buffer.text(), "\t字x");
+        });
+    }
+
+    #[gpui::test]
+    fn zoom_skips_layout_of_distant_lines(cx: &mut TestAppContext) {
+        let text = "first\n\n\n\nlast";
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new(text, false, cx));
+        view.update_in(cx, |v, window, cx| {
+            v.top = (0, 3.);
+            v.set_zoom(1.5, cx);
+            let row = v.row();
+            v.bounds.size.height = px(3. * row + 0.5);
+            v.scroll(0., window);
+            assert_eq!(v.top, (0, 4.5));
+            assert!(!v.laid.contains_key(&4));
+
+            v.scroll(10. * row, window);
+            assert_eq!(v.top, (2, 15.5));
+            assert!(v.laid.contains_key(&4));
+            v.scroll(-10. * row, window);
+            assert_eq!(v.top, (0, 0.));
+        });
+    }
+
+    #[gpui::test]
+    fn a_single_line_still_clamps_at_zero_height(cx: &mut TestAppContext) {
+        let (view, cx) = cx.add_window_view(|_, cx| PlainView::new("", false, cx));
+        view.update_in(cx, |v, window, _| {
+            for screen in [0., -1.] {
+                v.bounds.size.height = px(screen);
+                v.scroll(80., window);
+                assert_eq!(v.top, (0, v.row() + 16. - screen));
+            }
         });
     }
 
