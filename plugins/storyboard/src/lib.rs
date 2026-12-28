@@ -11,14 +11,17 @@ mod clip;
 mod desk;
 mod export;
 mod file;
+mod film;
 mod icons;
 mod ink;
 #[path = "../../../shared/mail.rs"]
 mod mail;
 mod marks;
+mod pdf;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod pen;
+mod prompt;
 mod sheet;
 mod store;
 #[allow(dead_code)]

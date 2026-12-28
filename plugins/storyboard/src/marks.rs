@@ -1,8 +1,8 @@
 //! What the arrows and frames look like, in units of the picture. The screen and the copy both fill and draw this.
 
-use crate::board::{Dot, Mark};
+use crate::board::{Dot, Mark, Note};
 use crate::ink;
-use crate::sheet::{BLUE, RED};
+use crate::sheet::{Area, BLUE, RED};
 
 pub enum Piece {
     /// Filled, and how much of it is seen.
@@ -24,20 +24,104 @@ pub fn stays(mark: &Mark) -> bool {
             long >= SHORT
         }
         Mark::Frame(a, b) => (a.x - b.x).abs() >= SHORT && (a.y - b.y).abs() >= SHORT,
+        Mark::Words(note) => !note.text.trim().is_empty(),
     }
 }
 
-/// Strokes have none: they are pixels ([`crate::ink`]).
+/// Strokes have none: they are pixels ([`crate::ink`]). Nor have words, which are letters.
 pub fn pieces(mark: &Mark) -> Vec<Piece> {
     if !stays(mark) {
         return Vec::new();
     }
     match mark {
-        Mark::Stroke(_) => Vec::new(),
+        Mark::Stroke(_) | Mark::Words(_) => Vec::new(),
         Mark::Camera(a, b) => camera(*a, *b),
         Mark::Subject(dots) => subject(dots),
         Mark::Frame(a, b) => frame(*a, *b),
     }
+}
+
+/// Where the letters of a note stand.
+pub fn base(note: &Note) -> f32 {
+    note.at.y + note.size * 0.36
+}
+
+/// The area a mark is in. How `wide` a note is, only the one with the font can say.
+pub fn area(mark: &Mark, wide: impl Fn(&Note) -> f32) -> Area {
+    let around = |dots: &[Dot], more: f32| {
+        let side = |of: fn(&Dot) -> f32| {
+            let all = || dots.iter().map(of);
+            let least = all().fold(f32::MAX, f32::min) - more;
+            (least, all().fold(f32::MIN, f32::max) + more - least)
+        };
+        let ((x, w), (y, h)) = (side(|d| d.x), side(|d| d.y));
+        Area { x, y, w, h }
+    };
+    match mark {
+        Mark::Stroke(s) => around(&s.dots, s.width),
+        Mark::Camera(a, b) => around(&[*a, *b], (b.far(*a) / 3.).min(34.)),
+        Mark::Subject(dots) => around(dots, 17.),
+        Mark::Frame(a, b) => around(&[*a, *b], 0.),
+        Mark::Words(note) => Area {
+            x: note.at.x,
+            y: note.at.y - note.size * 0.65,
+            w: wide(note),
+            h: note.size * 1.3,
+        },
+    }
+}
+
+/// Whether a mark is meant by a press there, which may be off by so much. A frame is held at its edges, for it goes around
+/// what else there is.
+pub fn meant(mark: &Mark, at: Dot, off: f32, wide: impl Fn(&Note) -> f32) -> bool {
+    let near = |dots: &[Dot], half: f32| dots.windows(2).any(|d| gap(at, d[0], d[1]) <= half + off);
+    match mark {
+        Mark::Stroke(_) => false,
+        Mark::Camera(a, b) => near(&[*a, *b], (b.far(*a) / 6.).min(17.)),
+        Mark::Subject(dots) => near(dots, 4.),
+        Mark::Frame(a, b) => {
+            let (right, left) = (Dot { y: a.y, ..*b }, Dot { y: b.y, ..*a });
+            near(&[*a, right, *b, left, *a], 2.)
+        }
+        Mark::Words(_) => {
+            let Area { x, y, w, h } = area(mark, wide);
+            let more = Area {
+                x: x - off,
+                y: y - off,
+                w: w + off * 2.,
+                h: h + off * 2.,
+            };
+            more.has(at.x, at.y)
+        }
+    }
+}
+
+/// How far a place is from a line between two others.
+fn gap(at: Dot, a: Dot, b: Dot) -> f32 {
+    let (x, y) = (b.x - a.x, b.y - a.y);
+    let long = (x * x + y * y).max(0.01);
+    let t = (((at.x - a.x) * x + (at.y - a.y) * y) / long).clamp(0., 1.);
+    at.far(Dot {
+        x: a.x + x * t,
+        y: a.y + y * t,
+        p: 0.,
+    })
+}
+
+/// It somewhere else.
+pub fn moved(mark: &Mark, (x, y): (f32, f32)) -> Mark {
+    let mut mark = mark.clone();
+    let to = |dot: &mut Dot| {
+        dot.x += x;
+        dot.y += y;
+    };
+    match &mut mark {
+        Mark::Stroke(s) => s.dots.iter_mut().for_each(to),
+        Mark::Subject(dots) => dots.iter_mut().for_each(to),
+        Mark::Camera(a, b) | Mark::Frame(a, b) => [a, b].into_iter().for_each(to),
+        Mark::Words(note) => to(&mut note.at),
+    }
+    mark
 }
 
 fn camera(a: Dot, b: Dot) -> Vec<Piece> {
@@ -120,6 +204,39 @@ mod tests {
         ] {
             assert_eq!(!pieces(&mark).is_empty(), seen, "{mark:?}");
             assert_eq!(stays(&mark), seen);
+        }
+    }
+
+    #[test]
+    fn a_mark_is_found_where_it_is_seen_and_goes_as_a_whole() {
+        let dot = |x, y| Dot { x, y, p: 0.5 };
+        let wide = |note: &Note| note.size * note.text.chars().count() as f32;
+        let note = Note {
+            at: dot(100., 0.),
+            text: "推".into(),
+            size: 40.,
+            color: 0,
+        };
+        let (a, b) = (dot(100., 0.), dot(500., 200.));
+        for (mark, on, beside) in [
+            (Mark::Camera(a, b), dot(300., 105.), dot(300., 200.)),
+            (
+                Mark::Subject(vec![a, dot(300., 200.), b]),
+                dot(400., 205.),
+                dot(300., 60.),
+            ),
+            // Not in the middle of it.
+            (Mark::Frame(b, a), dot(105., 100.), dot(300., 100.)),
+            (Mark::Words(note), dot(120., 10.), dot(200., 0.)),
+        ] {
+            assert!(meant(&mark, on, 10., wide), "{mark:?}");
+            assert!(!meant(&mark, beside, 10., wide), "{mark:?}");
+            assert!(area(&mark, wide).has(on.x, on.y));
+            let far = moved(&mark, (1000., -50.));
+            let there = dot(on.x + 1000., on.y - 50.);
+            assert!(meant(&far, there, 10., wide) && !meant(&far, on, 10., wide));
+            let (was, is) = (area(&mark, wide), area(&far, wide));
+            assert!((is.x - was.x - 1000.).abs() < 0.1 && (is.w - was.w).abs() < 0.1);
         }
     }
 

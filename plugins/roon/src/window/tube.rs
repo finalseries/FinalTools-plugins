@@ -84,13 +84,21 @@ impl Board {
     }
 
     /// What is said in the place of the bar while there is none.
-    pub(super) fn no_bar(&self, zone: Option<&Zone>) -> Option<gpui::SharedString> {
+    /// With `short` there is little room for it.
+    pub(super) fn no_bar(&self, zone: Option<&Zone>, short: bool) -> Option<gpui::SharedString> {
         let (standing, zone) = (self.tube()?, zone?);
         let playing = zone.playing.as_ref()?;
         match standing {
             Standing {
                 trouble: Some(why), ..
             } => Some(why.text().into()),
+            // Here only the site's own page has them. On a TV they are that one's.
+            Standing {
+                ad: true, tv: None, ..
+            } if short => Some("兼容模式的广告".into()),
+            Standing {
+                ad: true, tv: None, ..
+            } => Some("兼容模式会放广告，之后就是这首歌".into()),
             Standing { ad: true, .. } => Some("广告之后就是这首歌".into()),
             Standing {
                 fetches: Some(part),
@@ -104,11 +112,24 @@ impl Board {
         }
     }
 
-    /// Beside that, while an ad can be skipped.
-    pub(super) fn skip_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        self.tube().filter(|s| s.skips)?;
-        let skip = cx.listener(|board, _: &ClickEvent, _, _| board.player().order(Order::Skip));
-        Some(pill("skip-ad", "跳过广告").h(px(22.)).on_click(skip))
+    /// Beside that, during an ad: past it once the site lets it be skipped, and to the way that has none.
+    pub(super) fn ad_pills(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let now = self.tube().filter(|s| s.ad && s.trouble.is_none())?;
+        let order = |id, words, order: Order| {
+            let press = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.player().order(order.clone());
+                cx.notify();
+            });
+            pill(id, words).h(px(22.)).on_click(press)
+        };
+        let skip = now.skips.then(|| order("skip-ad", "跳过广告", Order::Skip));
+        let back = (now.compat && now.tv.is_none())
+            .then(|| order("no-ads", "换回默认方式", Order::Compat(false)));
+        // An empty one would still take the room beside the words.
+        (skip.is_some() || back.is_some()).then(|| {
+            let line = div().flex_none().flex().items_center().gap(px(6.));
+            line.children(skip).children(back)
+        })
     }
 
     /// In the place of the volume, when nothing is to be heard: what can be done about it.

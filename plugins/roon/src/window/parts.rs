@@ -126,12 +126,14 @@ pub fn part(bar: Bounds<Pixels>, at: Point<Pixels>) -> f32 {
 }
 
 /// How a bar is drawn: its colour, whether it has a knob while the pointer is on it, and how thick it is, before and then.
+/// One that is `held` is drawn so wherever the pointer went.
 #[derive(Clone, Copy)]
 pub struct Line {
     pub fill: Hsla,
     pub knob: bool,
     pub thin: f32,
     pub thick: f32,
+    pub held: bool,
 }
 
 impl Line {
@@ -141,6 +143,7 @@ impl Line {
             knob: true,
             thin: 4.,
             thick: 6.,
+            held: false,
         }
     }
 }
@@ -170,11 +173,12 @@ pub fn bar(
         knob,
         thin,
         thick,
+        held,
     } = look;
     let line = div()
         .relative()
         .w_full()
-        .h(px(thin))
+        .h(px(if held { thick } else { thin }))
         .rounded(px(3.))
         .bg(theme::track())
         .when(may, |d| d.group_hover(group.clone(), |s| s.h(px(thick))))
@@ -203,8 +207,9 @@ pub fn bar(
                                 BoxShadow::new(px(0.), px(1.), gpui::black().opacity(0.25))
                                     .blur_radius(px(3.)),
                             ])
-                            .invisible()
-                            .group_hover(group.clone(), |s| s.visible()),
+                            .when(!held, |d| {
+                                d.invisible().group_hover(group.clone(), |s| s.visible())
+                            }),
                     )
                 }),
         );

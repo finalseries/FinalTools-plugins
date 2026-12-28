@@ -74,12 +74,16 @@ const TELLS: &str = r#"(() => {
       height: 100vh !important; object-fit: contain !important; }
     .finaltools-film #movie_player :is(.ytp-chrome-top, .ytp-chrome-bottom, .ytp-gradient-top, .ytp-gradient-bottom,
       .ytp-pause-overlay, .ytp-ce-element, .ytp-cards-teaser, .ytp-cards-button, .iv-branding, .ytp-bezel,
-      .ytp-large-play-button, .ytp-cued-thumbnail-overlay) { display: none !important; }`);
+      .ytp-large-play-button, .ytp-cued-thumbnail-overlay) { display: none !important; }
+    .finaltools-skips * { pointer-events: none !important; }
+    .finaltools-skips .finaltools-skip, .finaltools-skips .finaltools-skip * { pointer-events: auto !important; }`);
   document.adoptedStyleSheets = [...document.adoptedStyleSheets, look];
   window.finaltoolsFilm = new URLSearchParams(location.search).has('finaltools-film');
+  // So does an ad, whatever it is before: its button is then on the page and not beyond its edge.
   const fill = (p) => {
-    document.documentElement.classList.toggle('finaltools-film', window.finaltoolsFilm);
-    if (window.finaltoolsFilm) {
+    const fills = window.finaltoolsFilm || p.classList.contains('ad-showing');
+    document.documentElement.classList.toggle('finaltools-film', fills);
+    if (fills) {
       for (let e = p.parentElement; e && e !== document.body; e = e.parentElement) e.classList.add('finaltools-above');
     }
   };
@@ -87,6 +91,15 @@ const TELLS: &str = r#"(() => {
   const place = () => {
     const b = skip()?.getBoundingClientRect();
     return b && b.width > 0 ? [b.x + b.width / 2, b.y + b.height / 2] : null;
+  };
+  // Where the button is right now. Whatever the site may have laid over it lets the click that comes next through.
+  window.finaltoolsSkip = () => {
+    const [at, b, all] = [place(), skip(), document.documentElement.classList];
+    if (!at || !document.querySelector('#movie_player.ad-showing')) return null;
+    b.classList.add('finaltools-skip');
+    all.add('finaltools-skips');
+    setTimeout(() => { b.classList.remove('finaltools-skip'); all.remove('finaltools-skips'); }, 400);
+    return at;
   };
   const tell = () => {
     const p = document.querySelector('#movie_player');
@@ -99,7 +112,7 @@ const TELLS: &str = r#"(() => {
     const song = p.getVideoData();
     say({
       run: window.finaltoolsRun, id: String(song.video_id || ''), wrong: String(song.errorCode || ''), at: p.getCurrentTime() || 0, of: p.getDuration() || 0,
-      state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skip: place(),
+      state: p.getPlayerState(), ad: p.classList.contains('ad-showing'), skips: !!place(),
       film: p.querySelector('video')?.currentTime || 0,
       volume: p.getVolume(), muted: !!p.isMuted(),
     });
@@ -133,8 +146,8 @@ struct Report {
     /// −1 before it begins, 0 at the end, 1 while it plays, 2 while it rests, 3 while it waits, 5 when it could begin.
     state: i32,
     ad: bool,
-    /// Where the page's own button to skip the ad is, once it has one.
-    skip: Option<(f64, f64)>,
+    /// The page has a button to skip the ad by now.
+    skips: bool,
     /// Where the film is that is seen, which may be the ad.
     film: f64,
     volume: f64,
@@ -293,8 +306,7 @@ impl Want {
             // One that hangs is not told, so that it is missed.
             let goes = self.film.replace(now.film) != Some(now.film);
             if goes || !self.plays {
-                let skips = now.skip.is_some();
-                todo.push(Do::Tell(Sound::Ad { skips }));
+                todo.push(Do::Tell(Sound::Ad { skips: now.skips }));
             }
             match (now.state, self.plays) {
                 (1, false) => todo.push(script("p.pauseVideo();")),
@@ -369,7 +381,6 @@ struct Work {
     browser: Option<Browser>,
     want: Option<Want>,
     volume: (f64, bool),
-    skip: Option<(f64, f64)>,
     /// The page has its player, which can be told what to do.
     ready: bool,
     /// Nothing of the page is heard, until it is as loud as it is to be.
@@ -387,7 +398,6 @@ impl Work {
             browser: None,
             want: None,
             volume: (1.0, false),
-            skip: None,
             ready: false,
             hushed: false,
             deaf: 0,
@@ -473,8 +483,8 @@ impl Work {
                 }
             }
             Say::Skip => {
-                if let (Some(browser), Some(at)) = (&self.browser, self.skip.take()) {
-                    browser.click(at);
+                if let Some(browser) = &self.browser {
+                    browser.skip();
                 }
             }
             Say::Page(report) => {
@@ -482,7 +492,6 @@ impl Work {
                     return true;
                 };
                 let fits = want.fits(&report);
-                self.skip = report.skip.filter(|_| report.ad);
                 self.ready = true;
                 if self.hushed {
                     self.hushed = !(fits && self.hush(false));
@@ -749,18 +758,18 @@ impl Browser {
         let _ = unsafe { self.view.ExecuteScript(&HSTRING::from(script), &done) };
     }
 
-    /// The person's click on what is there. The page's own buttons do nothing for one that a script makes.
-    fn click(&self, (x, y): (f64, f64)) {
-        for kind in ["mousePressed", "mouseReleased"] {
-            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-            let about = json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
-            let (what, about) = (
-                w!("Input.dispatchMouseEvent"),
-                HSTRING::from(about.to_string()),
-            );
-            // SAFETY: as above.
-            let _ = unsafe { self.view.CallDevToolsProtocolMethod(what, &about, &done) };
-        }
+    /// The person's click on the page's own button to skip the ad, wherever it is by now.
+    fn skip(&self) {
+        let view = self.view.clone();
+        let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, place| {
+            if let Ok(Some(at)) = serde_json::from_str(&place) {
+                click(&view, at);
+            }
+            Ok(())
+        }));
+        let script = w!("window.finaltoolsSkip ? window.finaltoolsSkip() : null");
+        // SAFETY: as above.
+        let _ = unsafe { self.view.ExecuteScript(script, &done) };
     }
 
     /// Nobody sees it, so it is not to ask anybody or open anything.
@@ -811,6 +820,20 @@ impl Browser {
     fn cookies(&self) -> Result<ICoreWebView2CookieManager> {
         // SAFETY: as above.
         unsafe { self.view.cast::<ICoreWebView2_2>()?.CookieManager() }
+    }
+}
+
+/// The person's click on what is there. The page's own buttons do nothing for one that a script makes.
+fn click(view: &ICoreWebView2, (x, y): (f64, f64)) {
+    for kind in ["mousePressed", "mouseReleased"] {
+        let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+        let about = json!({"type": kind, "x": x, "y": y, "button": "left", "clickCount": 1});
+        let (what, about) = (
+            w!("Input.dispatchMouseEvent"),
+            HSTRING::from(about.to_string()),
+        );
+        // SAFETY: called on the browser's thread, and the texts outlive the call.
+        let _ = unsafe { view.CallDevToolsProtocolMethod(what, &about, &done) };
     }
 }
 
