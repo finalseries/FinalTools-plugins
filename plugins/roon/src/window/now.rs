@@ -144,7 +144,7 @@ impl Board {
             Some(Held::Song(of, part)) if of == song => Some(part),
             _ => None,
         };
-        let no_bar = self.no_bar(zone);
+        let no_bar = self.no_bar(zone, true);
         let middle = match length.filter(|_| no_bar.is_none()) {
             Some(length) => {
                 let part = held.unwrap_or((at / length) as f32);
@@ -190,7 +190,7 @@ impl Board {
                 .when(playing.is_some(), |d| {
                     d.child(no_bar.unwrap_or("直播".into()))
                 })
-                .children(self.skip_pill(cx)),
+                .children(self.ad_pills(cx)),
         };
         div()
             .w_full()

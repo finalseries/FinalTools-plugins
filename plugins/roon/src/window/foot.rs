@@ -238,10 +238,10 @@ impl Board {
     fn foot_line(&self, zone: &Zone, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let line = div().w_full().max_w(px(LINE)).min_h(px(15.)).flex_none();
         let line = line.flex().items_center().justify_center().gap(px(8.));
-        if let Some(words) = self.no_bar(Some(zone)) {
+        if let Some(words) = self.no_bar(Some(zone), true) {
             let words = div().min_w_0().truncate().child(words);
             let line = line.text_size(px(11.)).text_color(theme::soft());
-            return line.child(words).children(self.skip_pill(cx));
+            return line.child(words).children(self.ad_pills(cx));
         }
         let look = Line {
             thin: 2.5,

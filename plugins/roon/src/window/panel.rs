@@ -651,13 +651,13 @@ impl Board {
     fn progress(&self, zone: Option<&Zone>, live: bool, cx: &mut Context<Self>) -> gpui::Div {
         let playing = zone.and_then(|z| z.playing.as_ref());
         let whole = div().w_full().h(px(32.)).mt(px(8.)).flex_none();
-        if let Some(words) = self.no_bar(zone) {
+        if let Some(words) = self.no_bar(zone, false) {
             let line = div().h_full().flex().items_center().text_size(px(12.));
             let line = line
                 .text_color(theme::soft())
                 .justify_between()
                 .child(words);
-            return whole.child(line.children(self.skip_pill(cx)));
+            return whole.child(line.children(self.ad_pills(cx)));
         }
         let look = Line::of(self.tint().color);
         let Some((at, length, line)) = self.wind(zone, live, look, cx) else {
