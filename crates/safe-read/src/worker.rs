@@ -188,9 +188,13 @@ impl Input<'_> {
                 let (mut all, mut got) = (vec![0; (count * PIECE) as usize], 0);
                 while got < all.len() {
                     let at = number * PIECE + got as u64;
-                    match read(&mut self.source, self.pipe, at, &mut all[got..])? {
-                        0 => break,
-                        n => got += n,
+                    match read(&mut self.source, self.pipe, at, &mut all[got..]) {
+                        Ok(0) => break,
+                        Ok(n) => got += n,
+                        // What was wanted is there. The source has forgotten the rest, so nothing of this is kept as if the
+                        // file ended here.
+                        Err(Fault::Failed(_)) if got as u64 > offset % PIECE => break,
+                        Err(fault) => return Err(fault),
                     }
                 }
                 all.truncate(got);
@@ -594,12 +598,21 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let to = asks.clone();
     std::thread::spawn(move || {
         while let Ok(Some(mut frame)) = previewer::read_frame(&mut input) {
-            match wire::decode(&frame) {
-                Ok((Order::Next(more), _)) => to.give(more),
-                Ok((Order::Want, all)) => to.wants.set(all),
-                _ => break,
-            }
+            let is_known = match wire::decode(&frame) {
+                Ok((Order::Next(more), _)) => {
+                    to.give(more);
+                    true
+                }
+                Ok((Order::Want, all)) => {
+                    to.wants.set(all);
+                    true
+                }
+                _ => false,
+            };
             win::wipe(&mut frame);
+            if !is_known {
+                break;
+            }
         }
         std::process::exit(0);
     });

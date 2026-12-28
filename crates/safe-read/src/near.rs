@@ -54,7 +54,10 @@ impl Near {
 
     /// Nothing is kept before this is said.
     pub fn keep(&self, bytes: usize) {
-        self.now().most = bytes / PIECE as usize;
+        let mut now = self.now();
+        now.most = bytes / PIECE as usize;
+        let over = now.all.len().saturating_sub(now.most);
+        now.all.drain(..over);
     }
 
     pub fn is_on(&self) -> bool {
@@ -115,6 +118,11 @@ mod tests {
         assert_eq!(near.get(0).as_deref(), Ok(&[0][..]));
         assert!(near.has(3) && !near.has(1));
         assert_eq!(near.now().all.len(), 3);
+        near.keep(PIECE as usize);
+        assert!(near.has(0) && near.now().all.len() == 1, "less is kept now");
+        near.keep(0);
+        assert!(!near.has(0));
+        near.keep(3 * PIECE as usize);
         near.forget();
         assert_eq!(near.get(0), Err(1));
         // It was on its way when somebody wanted the file.

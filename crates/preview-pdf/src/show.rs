@@ -227,8 +227,9 @@ impl Book {
         if self.open != Some(n) {
             self.open = None;
             let catalog = self.catalog.as_ref();
-            let Some(single) = single(&mut self.file, input, catalog, leaf)? else {
-                return Ok(Err(Lost::Damaged));
+            let single = match single(&mut self.file, input, catalog, leaf)? {
+                Ok(single) => single,
+                Err(lost) => return Ok(Err(lost)),
             };
             let words = self
                 .file

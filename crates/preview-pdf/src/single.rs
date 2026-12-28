@@ -11,6 +11,7 @@ use crate::crypt::Method;
 use crate::file::{Bytes, File};
 use crate::object::{Dict, Object};
 use crate::pages::Leaf;
+use crate::part::Lost;
 
 /// How many objects one page may need.
 const MANY: usize = 50_000;
@@ -98,19 +99,19 @@ struct Making<'a> {
     next: Vec<u32>,
 }
 
-/// None if Windows could not read it either.
+/// Or why there can be none.
 pub fn single(
     file: &mut File,
     from: &mut dyn Bytes,
     catalog: Option<&Dict>,
     leaf: &Leaf,
-) -> Result<Option<Single>, Fault> {
+) -> Result<Result<Single, Lost>, Fault> {
     let (tree, root) = (file.top, file.top + 1);
     let Some(thing) = file.thing(from, leaf.number)? else {
-        return Ok(None);
+        return Ok(Err(Lost::Damaged));
     };
     let Object::Dict(mut page) = thing.object else {
-        return Ok(None);
+        return Ok(Err(Lost::Damaged));
     };
     for (name, value) in &leaf.above.0 {
         if !page.has(name) {
@@ -127,6 +128,7 @@ pub fn single(
     let catalog_has = |key: &[u8]| catalog.map_or(Object::Null, |c| c.get(key).clone());
     if let Object::Dict(mut form) = file.follow(from, &catalog_has(b"AcroForm"))? {
         // Its fields are those of this page.
+        form.0.retain(|(key, _)| !LEFT_OUT.contains(&&key[..]));
         form.set(b"Fields", notes);
         kept.set(b"AcroForm", Object::Dict(form));
     }
@@ -150,11 +152,13 @@ pub fn single(
     making.put(root, 0, Object::Dict(kept), false);
     making.put(leaf.number, leaf.generation, Object::Dict(page), false);
     while let Some(number) = making.next.pop() {
-        if making.places.len() < MANY {
-            making.add(number)?;
+        // Without one of them it would be another page.
+        if making.places.len() >= MANY {
+            return Ok(Err(Lost::Memory));
         }
+        making.add(number)?;
     }
-    Ok(making.finish(root))
+    Ok(making.finish(root).ok_or(Lost::Memory))
 }
 
 fn dict(all: Vec<(&str, Object)>) -> Dict {
@@ -271,8 +275,7 @@ fn leave_out(object: &mut Object) {
             let is_one = has_name(b"Type")
                 || has_name(b"Subtype")
                 || has_name(b"FT")
-                || dict.get(b"T").text().is_some()
-                || dict.has(b"Fields");
+                || dict.get(b"T").text().is_some();
             dict.0.retain(|(key, value)| {
                 *value != Object::Null && !(is_one && LEFT_OUT.contains(&&key[..]))
             });
@@ -326,6 +329,10 @@ mod tests {
         assert_eq!(
             read("<</Font <</A 1 0 R /AA 2 0 R>>>>"),
             "<</Font <</A 1 0 R/AA 2 0 R>>>>"
+        );
+        assert_eq!(
+            read("<</XObject <</Fields 1 0 R /A 2 0 R>>>>"),
+            "<</XObject <</Fields 1 0 R/A 2 0 R>>>>"
         );
         assert_eq!(
             read("<</Subtype /Link /A <</S /URI>>>>"),

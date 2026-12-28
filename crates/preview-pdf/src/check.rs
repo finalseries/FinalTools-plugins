@@ -8,7 +8,7 @@ use safe_read::source::Fault;
 
 use crate::file::{Bytes, File, Thing};
 use crate::filter::Came;
-use crate::object::{is_regular, Dict, Object};
+use crate::object::{is_regular, is_space, Dict, Object, Reader};
 use crate::pages::{own, page, Leaf};
 use crate::part::{Drawn, Lost};
 
@@ -107,11 +107,12 @@ impl Checking<'_> {
             return Ok(());
         };
         let things = self.file.follow(self.from, resources.get(b"XObject"))?;
+        let drawn = drawn(content);
         for (name, value) in things.dict().map_or(&[][..], |d| &d.0) {
             let Object::Ref(number, _) = value else {
                 continue;
             };
-            if !draws(content, name) || self.seen.len() >= THINGS || !self.seen.insert(*number) {
+            if !drawn.contains(name) || self.seen.len() >= THINGS || !self.seen.insert(*number) {
                 continue;
             }
             let thing = self.file.thing(self.from, *number)?;
@@ -171,6 +172,13 @@ impl Checking<'_> {
         Ok(match first.name().unwrap_or_default() {
             b"DeviceRGB" | b"CalRGB" | b"Lab" => 3,
             b"DeviceCMYK" => 4,
+            b"DeviceN" => {
+                let names = space.array().and_then(|a| a.get(1)).cloned();
+                let names = self
+                    .file
+                    .follow(self.from, &names.unwrap_or(Object::Null))?;
+                names.array().map_or(1, |all| all.len().max(1) as u64)
+            }
             b"ICCBased" => {
                 let profile = space.array().and_then(|a| a.get(1)).cloned();
                 let profile = self
@@ -194,16 +202,49 @@ impl Checking<'_> {
     }
 }
 
-/// Whether `/name Do` is in there. A name that is written in another way is not found, and nothing is said of it then.
-fn draws(content: &[u8], name: &[u8]) -> bool {
-    let name = [b"/", name].concat();
-    memmem::find_iter(content, &name).any(|at| {
-        let rest = &content[at + name.len()..];
-        let word = rest
-            .iter()
-            .position(|b| is_regular(*b))
-            .unwrap_or(rest.len());
-        word > 0 && rest[word..].starts_with(b"Do")
+/// The names before a `Do`, which are what is drawn. What only looks like one, in a text or in the dots of a picture, is none.
+fn drawn(content: &[u8]) -> HashSet<Vec<u8>> {
+    let mut reader = Reader::new(content, 0, true);
+    let (mut all, mut name) = (HashSet::new(), None);
+    loop {
+        reader.skip();
+        let Some(next) = content.get(reader.at) else {
+            return all;
+        };
+        let last = name.take();
+        match next {
+            b'/' => match reader.object() {
+                Ok(Object::Name(is)) => name = Some(is),
+                _ => return all,
+            },
+            // One that does not end takes all the rest with it.
+            b'(' if reader.object().is_err() => return all,
+            b'(' => {}
+            b if !is_regular(*b) => reader.at += 1,
+            _ => match (reader.word(), last) {
+                (Ok(b"Do"), Some(name)) => {
+                    all.insert(name);
+                }
+                (Ok(b"ID"), _) => match dots(&content[reader.at..]) {
+                    Some(length) => reader.at += length,
+                    None => return all,
+                },
+                (Ok(_), _) => {}
+                (Err(_), _) => return all,
+            },
+        }
+    }
+}
+
+/// How long the dots of a picture are that is in the content itself, with the `EI` after them. Nothing says so but what comes
+/// there.
+fn dots(rest: &[u8]) -> Option<usize> {
+    let is_plain = |b: &u8| is_space(*b) || (b' '..=b'~').contains(b);
+    let mut ends = memmem::find_iter(rest, b"EI").map(|at| at + 2);
+    ends.find(|end| {
+        let after = &rest[*end..];
+        let is_word = after.first().is_none_or(|b| !is_regular(*b));
+        is_word && after.iter().take(10).all(is_plain)
     })
 }
 
@@ -236,4 +277,30 @@ pub fn whole(
     let fields = file.follow(from, &fields.unwrap_or(Object::Null))?;
     let is_empty = fields.array().is_none_or(<[_]>::is_empty);
     Ok((has_files, has_other && (needs || is_empty)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_drawn_counts() {
+        let is = |content: &[u8]| {
+            let mut all: Vec<_> = drawn(content)
+                .into_iter()
+                .map(|n| String::from_utf8(n).unwrap())
+                .collect();
+            all.sort();
+            all.join(" ")
+        };
+        assert_eq!(is(b"q /Im1 Do Q/Im2\nDo"), "Im1 Im2");
+        assert_eq!(is(b"/I#6d1 Do"), "Im1", "written in another way");
+        assert_eq!(is(b"% /Im1 Do\n(a \\( /Im2 Do) Tj [(/Im3 Do)] TJ"), "");
+        assert_eq!(is(b"/Im1 gs /Im2 1 Do [/Im3] Do /Im4 Done"), "");
+        let picture = b"BI /W 9 ID \x00 /Im1 Do ( EI\x90 \xff EI Q /Im2 Do";
+        assert_eq!(is(picture), "Im2");
+        assert_eq!(is(b"/Im1 Do (never ends /Im2 Do"), "Im1");
+        assert_eq!(is(b"/Im1 Do BI ID /Im2 Do"), "Im1");
+        assert_eq!(is(b"<< /A /B >> BDC <4f> > ) } /Im1 Do"), "Im1");
+    }
 }

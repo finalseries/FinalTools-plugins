@@ -26,7 +26,7 @@ use windows::Win32::System::WinRT::*;
 
 use crate::crypt::Wide;
 use crate::file::Bytes;
-use crate::part::Draw;
+use crate::part::{Draw, WIDE};
 use crate::single::{Piece, Single};
 use safe_read::worker::MAX_PART;
 
@@ -395,7 +395,8 @@ impl Easel {
     fn draw(&self, page: &PdfPage, draw: &Draw, tell: &SyncSender<Event>) -> Result<()> {
         let is = page.Size()?;
         let (wide, high) = draw.area;
-        let most = (BAND / wide).clamp(1, high);
+        // Nor is one longer than a sheet can be.
+        let most = (BAND / wide).min(WIDE).clamp(1, high);
         let read = D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW;
         let mut row = 0;
         while row < high {

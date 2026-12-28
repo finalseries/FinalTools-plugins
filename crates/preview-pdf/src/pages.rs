@@ -260,6 +260,10 @@ fn measure(
         90 => (h, w),
         _ => (w, h),
     };
+    // Numbers of any length can be written, and more than there are cannot be told.
+    if !(w.is_finite() && h.is_finite()) {
+        return Ok(Page::Lost(Lost::Damaged));
+    }
     // What is less than a hundredth of a point over it is over it by how it was counted.
     let is_large = w.max(h) > POINTS + 0.01;
     Ok(if is_large {

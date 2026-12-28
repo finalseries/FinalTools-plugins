@@ -94,11 +94,11 @@ pub fn unpredict(bytes: Vec<u8>, how: &Dict) -> Option<Vec<u8>> {
         return Some(bytes);
     }
     let mut all: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut above = vec![0; row];
+    // A row is as long as is said there, but there is no more of one than came.
+    let mut above = vec![0; row.min(bytes.len())];
     for line in bytes.chunks(row + 1) {
         let mut is = line[1..].to_vec();
-        is.resize(row, 0);
-        for at in 0..row {
+        for at in 0..is.len() {
             let left = if at >= dot { is[at - dot] } else { 0 };
             let corner = if at >= dot { above[at - dot] } else { 0 };
             let add = match line[0] {
@@ -178,5 +178,13 @@ mod tests {
         );
         assert_eq!(unpredict(vec![9, 1, 1, 2], &how(15)), None);
         assert_eq!(unpredict(vec![9, 1], &how(1)).unwrap(), [9, 1]);
+        // The last one ends too early.
+        let part = unpredict(vec![0, 1, 2, 3, 2, 1, 1], &how(12)).unwrap();
+        assert_eq!(part, [1, 2, 3, 2, 3]);
+        let mut long = how(15);
+        for name in [&b"Columns"[..], b"Colors", b"BitsPerComponent"] {
+            long.set(name, Object::Int(1 << 20));
+        }
+        assert_eq!(unpredict(vec![1, 5, 5], &long).unwrap(), [5, 5]);
     }
 }

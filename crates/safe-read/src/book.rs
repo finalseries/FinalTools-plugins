@@ -173,21 +173,33 @@ impl Book {
 
     /// The answer to that, if it is wanted still.
     pub fn put(&self, answer: Answer) {
+        let is_it = |_, ask: &Ask| Some(ask) == answer.ask.as_ref();
+        self.add(answer.ask.is_some(), is_it, &answer);
+    }
+
+    /// The answer to what was asked for with this number. When the same was asked for once more since, that is another one.
+    /// Whether anybody waited for it.
+    pub(crate) fn put_to(&self, number: u64, answer: &Answer) -> bool {
+        self.add(true, |n, _| n == number, answer)
+    }
+
+    fn add(&self, is_asked: bool, is_it: impl Fn(u64, &Ask) -> bool, answer: &Answer) -> bool {
         let mut now = self.now();
         if now.over.is_some() {
-            return;
+            return false;
         }
-        if let Some(ask) = &answer.ask {
-            let Some(at) = now.wants.iter().position(|(_, a)| a == ask) else {
-                return;
+        if is_asked {
+            let Some(at) = now.wants.iter().position(|(n, a)| is_it(*n, a)) else {
+                return false;
             };
             now.wants.remove(at);
         }
         now.parts.retain(|p| p.strong_count() > 0);
         now.parts.extend(answer.parts.iter().map(Arc::downgrade));
-        now.ready.push_back(answer);
+        now.ready.push_back(answer.clone());
         drop(now);
         self.tell();
+        true
     }
 
     pub(crate) fn asked(&self, number: u64) -> Option<Ask> {
@@ -219,7 +231,9 @@ impl Book {
 
     /// In bytes, whoever has them.
     pub(crate) fn bytes(&self) -> u64 {
-        let now = self.now();
+        let mut now = self.now();
+        // The memory of a part is there as long as something knows of it.
+        now.parts.retain(|p| p.strong_count() > 0);
         let there = now.parts.iter().filter_map(Weak::upgrade);
         there.map(|p| p.len() as u64).sum()
     }
@@ -285,6 +299,8 @@ struct List {
     next: VecDeque<(u64, Ask)>,
     /// Those that were taken last: whoever asks may not have heard of them yet.
     taken: VecDeque<u64>,
+    /// Something was said since [`Wants::wait`] was over, even if it was that nothing is wanted.
+    is_told: bool,
 }
 
 /// So many answers are never on their way.
@@ -303,7 +319,7 @@ impl Wants {
         // What comes first for a new process is not taken back.
         let first: Vec<_> = state.next.drain(..).filter(|(n, _)| *n == 0).collect();
         first.into_iter().rev().for_each(|f| next.push_front(f));
-        state.next = next;
+        (state.next, state.is_told) = (next, true);
         self.more.notify_all();
     }
 
@@ -319,10 +335,10 @@ impl Wants {
         Some((number, ask))
     }
 
-    /// Until there is something to take.
+    /// Until something is said. That may be that nothing is wanted: whoever waits for this one is to hear that it has seen it.
     pub fn wait(&self) {
-        let is_empty = |state: &mut List| state.next.is_empty();
-        drop(self.more.wait_while(self.state(), is_empty));
+        let state = self.more.wait_while(self.state(), |s| !s.is_told);
+        state.unwrap_or_else(PoisonError::into_inner).is_told = false;
     }
 }
 
@@ -368,10 +384,13 @@ mod tests {
         assert_eq!(book.bytes(), 2, "whoever has it");
         drop(got);
         assert_eq!(book.bytes(), 0);
+        assert!(book.now().parts.is_empty(), "nor is its memory held");
         // It has another number when it is asked for once more.
         book.want(asks(&["b"]));
-        assert_ne!(book.now().wants[0].0, second);
-        book.put(answer("b", b"3"));
+        let third = book.now().wants[0].0;
+        assert_ne!(third, second);
+        assert!(!book.put_to(second, &answer("b", b"3")), "that was another");
+        assert!(book.next().is_none() && book.put_to(third, &answer("b", b"3")));
         book.end(Some(Reason::NotFound));
         book.end(None);
         assert_eq!(book.is_over(), None, "that one is there still");
@@ -400,6 +419,10 @@ mod tests {
         assert_eq!(next(), Some(b"a".to_vec()));
         assert_eq!(next(), Some(b"c".to_vec()));
         assert_eq!(next(), None);
+        wants.wait();
+        // Asked for and taken back before anybody looked: it is told all the same.
+        wants.set(&[]);
+        wants.wait();
         // What is no frame is not taken for one.
         wants.set(&[1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0, 1]);
         assert_eq!(next(), None);

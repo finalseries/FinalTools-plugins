@@ -119,6 +119,24 @@ fn one_that_goes_wrong_is_that_ones_own_and_the_key_need_not_be_given_again() {
     });
 }
 
+/// While it rests something is asked for and taken back at once. Nothing is late then.
+#[test]
+fn what_was_taken_back_at_once_is_not_waited_for_either() {
+    let folder = Folder::new("book");
+    let reading = open(&folder.file("a.book", content("")));
+    for _ in 0..200 {
+        reading.want(&["page 9"]);
+        reading.want(&[]);
+    }
+    std::thread::sleep(Duration::from_millis(8_500));
+    while let Some(answer) = reading.book.next() {
+        assert_eq!(answer.failed, None);
+    }
+    assert_eq!(reading.book.is_over(), None);
+    reading.want(&["page 3"]);
+    assert_eq!(reading.said(SOON).unwrap(), "page 3 [] 3");
+}
+
 #[test]
 fn what_nobody_wants_any_more_is_not_waited_for() {
     let folder = Folder::new("book");
@@ -181,12 +199,15 @@ fn it_is_in_nobodys_way_and_ends_with_its_file() {
                 let view = reading.preview.until(SOON, |v| v.changed || v.gone);
                 assert!(matches!(view.state, State::Content(_)));
                 let by = Instant::now() + SOON;
-                while let Some(answer) = reading.book.next() {
-                    assert_ne!(answer.parts.concat(), b"page 4 [] 99", "{how}");
-                }
-                while reading.book.is_over().is_none() {
+                loop {
+                    while let Some(answer) = reading.book.next() {
+                        let is_empty = answer.ask.is_none() || answer.parts.is_empty();
+                        assert!(is_empty, "{how}: {answer:?}");
+                    }
+                    if reading.book.is_over().is_some() {
+                        break;
+                    }
                     assert!(Instant::now() < by, "{how}: {:?}", reading.book);
-                    reading.book.next();
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });

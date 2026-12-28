@@ -141,8 +141,10 @@ struct Reads {
     at: Option<(u64, Option<Wish>)>,
     /// Another worker took the place of the one before and is not as far yet.
     is_new: bool,
-    /// Whether this worker was of any use. If not, one more would not be.
+    /// Whether this worker has made anything that was asked for.
     has_answered: bool,
+    /// How often it told something that nobody asked for, and the most any one before it did.
+    told: (u32, u32),
 }
 
 impl Reads {
@@ -158,6 +160,12 @@ impl Reads {
 
     fn due(&self) -> Option<Instant> {
         self.work.due(self.limit())
+    }
+
+    /// Whether this worker was of any use. If not, one more would not be; and one that only got as far as another did is of
+    /// none.
+    fn is_of_use(&self) -> bool {
+        self.has_answered || self.told.0 > self.told.1
     }
 }
 
@@ -543,12 +551,21 @@ impl Session {
                     reads.book.keep(ask);
                 }
                 let parts = std::mem::take(&mut reads.parts);
-                (reads.bytes, reads.has_answered) = (0, true);
+                reads.bytes = 0;
                 reads.work = Work::Working(now, Duration::ZERO);
-                // Nobody waits for the others.
-                if number.is_none() || ask.is_some() {
-                    let failed = None;
-                    reads.book.put(Answer { ask, parts, failed });
+                let failed = None;
+                let answer = Answer { ask, parts, failed };
+                match number {
+                    None => {
+                        reads.told.0 += 1;
+                        reads.book.put(answer);
+                    }
+                    // Nobody waits for what a new one has to know.
+                    Some(0) => {}
+                    Some(number) => {
+                        reads.has_answered = true;
+                        reads.book.put_to(number, &answer);
+                    }
                 }
             }
             // What is wanted since is on its way there.
@@ -592,25 +609,22 @@ impl Session {
         let Some(reads) = &mut self.reads else {
             return Vec::new();
         };
-        let ask = match reads.at.take() {
+        let at = match reads.at.take() {
             // Without what it has to know it is of no use.
             Some((0, _)) => return self.read_out(Some(why), false),
-            None if reads.is_new || !reads.has_answered => {
+            None if reads.is_new || !reads.is_of_use() => {
                 return self.read_out(Some(why), false);
             }
-            Some((_, ask)) => ask,
-            None => None,
+            at => at,
         };
         reads.parts.clear();
         (reads.bytes, reads.is_new, reads.has_answered) = (0, true, false);
+        reads.told = (0, reads.told.0.max(reads.told.1));
         reads.work = Work::Working(now, Duration::ZERO);
-        let is_wanted = |ask: &Wish| reads.book.wanted().contains(ask);
-        let ask = ask.filter(is_wanted);
-        let is_lost = ask.is_some();
-        if is_lost {
+        let is_lost = at.is_some_and(|(number, ask)| {
             let (parts, failed) = (Vec::new(), Some(failed));
-            reads.book.put(Answer { ask, parts, failed });
-        }
+            reads.book.put_to(number, &Answer { ask, parts, failed })
+        });
         let order = Order::Look { fetch: None };
         let mut effects = vec![Effect::Stop, Effect::Start { run, path, order }];
         effects.extend(is_lost.then(|| self.log(why)));
@@ -750,6 +764,7 @@ impl Session {
                     at: None,
                     is_new: false,
                     has_answered: false,
+                    told: (0, 0),
                 });
                 return self.content_ended(None, false, now);
             }
@@ -1347,6 +1362,46 @@ mod tests {
         assert!(!effects.iter().any(|e| matches!(e, Effect::Start { .. })));
         assert_eq!(book.is_over(), Some(Some(Reason::Unreadable)));
         assert!(matches!(test.session.view.state, State::Content(_)));
+    }
+
+    #[test]
+    fn a_worker_that_gets_no_further_than_the_one_before_is_the_last() {
+        let (mut test, book) = reading();
+        let run = test.session.run;
+        let news = || Said::Answer {
+            number: None,
+            keep: false,
+        };
+        test.say(news());
+        assert!(is_another(&test.session.broke(run, test.now), &test));
+        test.found_again();
+        // One more than that one.
+        test.say(news());
+        test.say(news());
+        assert!(is_another(&test.session.broke(run, test.now), &test));
+        test.found_again();
+        test.say(news());
+        test.say(news());
+        assert_eq!(book.is_over(), None);
+        assert_eq!(test.session.broke(run, test.now)[0], Effect::Stop);
+        while book.next().is_some() {}
+        assert_eq!(book.is_over(), Some(Some(Reason::Unreadable)));
+    }
+
+    #[test]
+    fn what_became_of_one_is_not_said_of_the_same_that_was_asked_for_later() {
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        test.want(&book, &[]);
+        test.want(&book, &["a"]);
+        let run = test.session.run;
+        assert!(is_another(&test.session.broke(run, test.now), &test));
+        assert_eq!((book.next(), book.wanted()), (None, vec![wish("a")]));
+        test.found_again();
+        test.say(Said::Begun(2));
+        test.say(answer(2));
+        assert_eq!(book.next().unwrap().failed, None);
     }
 
     #[test]

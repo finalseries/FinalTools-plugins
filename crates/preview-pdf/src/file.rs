@@ -150,7 +150,7 @@ fn reading<T>(
         let mut reader = Reader::new(&bytes, 0, is_all);
         match read(&mut reader) {
             Ok(found) => return Ok(Some((found, at + reader.at as u64))),
-            Err(Bad::Short) if !is_all && length < LONG => length *= 4,
+            Err(Bad::Short) if !is_all && length < LONG => length = (length * 4).min(LONG),
             Err(_) => return Ok(None),
         }
     }
@@ -1029,6 +1029,18 @@ mod tests {
         let mut from = Slow::new(loose(3, 100, false));
         let file = File::open(&mut from, soon()).unwrap();
         assert_eq!(file.pages(), [10, 7, 12, 14]);
+    }
+
+    #[test]
+    fn an_object_that_is_too_long_is_none() {
+        for (length, is_there) in [(LONG - 100, true), (LONG + 100, false)] {
+            let mut file = b"1 0 obj(".to_vec();
+            file.resize(length, b' ');
+            file.extend(b")endobj ");
+            file.resize(LONG * 2, b' ');
+            let found = reading(&mut Slow::new(file), 0, whole).unwrap();
+            assert_eq!(found.is_some(), is_there, "{length}");
+        }
     }
 
     #[test]

@@ -320,14 +320,34 @@ fn a_page_that_is_too_large_says_how_large_and_so_does_a_picture() {
                 /ColorSpace /DeviceRGB /Filter /FlateDecode";
     let picture = doc.raw(what, &packed.finish().unwrap());
     let used = format!("/XObject <</X {picture} 0 R>>");
+    let colors = "[/DeviceN [/A /B /C /D] /DeviceCMYK 9 0 R]";
+    let four = doc.raw(
+        &format!(
+            "/Type /XObject /Subtype /Image /Width 8000 /Height 8000 /BitsPerComponent 8 \
+             /ColorSpace {colors} /Filter /FlateDecode"
+        ),
+        b"",
+    );
     let draws = b"q 500 0 0 500 50 50 cm /X Do Q".to_vec();
+    let four = format!("/XObject <</X {four} 0 R>>");
+    let endless = format!("/MediaBox [0 0 {} 10]", "9".repeat(400));
+    let many: Vec<_> = (0..50_001).map(|_| doc.add("0")).collect();
+    let many: String = many.iter().map(|n| format!("{n} 0 R ")).collect();
     let all = [
         (mark(1), "/MediaBox [0 0 14400 10]", ""),
         (mark(2), "/MediaBox [0 0 14401 10]", ""),
         (mark(3), "/MediaBox [0 0 10 9000] /UserUnit 2", ""),
-        (draws, "", &used[..]),
+        (draws.clone(), "", &used[..]),
         // It could, and does not.
-        (mark(5), "", &used[..]),
+        ([mark(5), b" % /X Do".to_vec()].concat(), "", &used[..]),
+        (draws.clone(), "", &four[..]),
+        (mark(7), &endless[..], ""),
+        (mark(8), "", &format!("/Properties <</P [{many}]>>")[..]),
+        (
+            b"0 0 1 rg 0 0 100 100 re f".to_vec(),
+            "/MediaBox [0 0 50 10000]",
+            "",
+        ),
     ];
     let (_, root) = doc.pages(&all, "");
     let pdf = open(&folder.file("large.pdf", doc.save(root)));
@@ -338,6 +358,15 @@ fn a_page_that_is_too_large_says_how_large_and_so_does_a_picture() {
     assert!(pdf.draw(Draw::all(0, (14_400, 10))).is_ok());
     assert_eq!(pdf.page(4).err(), Some(Not::Lost(Lost::Memory)));
     assert_eq!(pdf.page(5).unwrap().number(), 5);
+    assert_eq!(pdf.page(6).err(), Some(Not::Lost(Lost::Memory)));
+    assert_eq!(pages[6], Page::Lost(Lost::Damaged));
+    // It would be drawn without some of what it needs.
+    assert_eq!(pdf.page(8).err(), Some(Not::Lost(Lost::Memory)));
+    // Longer than Windows has a sheet for.
+    let long = pdf.draw(Draw::all(8, (100, 20_000))).unwrap();
+    assert_eq!(long.dots.len(), 100 * 20_000 * 4);
+    assert_eq!(long.at(50, 19_900), [255, 0, 0]);
+    assert_eq!(long.at(50, 100), [255; 3]);
 }
 
 #[test]
