@@ -318,12 +318,12 @@ impl Desk {
             )
             .child(
                 self.icon_button(icons::UNDO, "撤销（Ctrl+Z）", undo, cx, |desk, cx| {
-                    desk.step(true, cx)
+                    desk.play_step(true, cx)
                 }),
             )
             .child(
                 self.icon_button(icons::REDO, "重做（Ctrl+Y）", redo, cx, |desk, cx| {
-                    desk.step(false, cx)
+                    desk.play_step(false, cx)
                 }),
             )
     }

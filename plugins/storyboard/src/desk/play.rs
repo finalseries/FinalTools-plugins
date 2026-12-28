@@ -163,8 +163,23 @@ impl Desk {
         let whole = film::whole(&self.takes());
         if let Some(player) = &mut self.player {
             player.at = second.clamp(0., whole);
+            // The film may be shorter than it was.
+            player.scroll_to(player.scroll, whole);
             cx.notify();
         }
+    }
+
+    /// A step back or forward. What is held is let go as it was, and the film may be shorter afterwards, or gone.
+    pub(super) fn play_step(&mut self, back: bool, cx: &mut Context<Self>) {
+        if let Some(player) = &mut self.player {
+            player.grab = None;
+        }
+        self.step(back, cx);
+        if self.takes().is_empty() {
+            return self.leave(cx);
+        }
+        let at = self.player.as_ref().map_or(0., |p| p.at);
+        self.seek(at, cx);
     }
 
     /// To where the next shot begins, or this one, or the one before when this one has only begun.
@@ -252,14 +267,10 @@ impl Desk {
                 self.seek(whole, cx);
                 self.follow(cx);
             }
-            (true, "z") => self.step(!key.modifiers.shift, cx),
-            (true, "y") => self.step(false, cx),
+            (true, "z") => self.play_step(!key.modifiers.shift, cx),
+            (true, "y") => self.play_step(false, cx),
             (true, "e") if !held => self.ask_save_pdf(cx),
             _ => return,
-        }
-        // What was taken back may have been all there is.
-        if self.takes().is_empty() {
-            self.leave(cx);
         }
         cx.stop_propagation();
     }
@@ -315,7 +326,6 @@ impl Desk {
                 self.board.shot_mut(shot).time = is;
                 self.changed(cx);
             }
-            // The film may be shorter now.
             let at = self.player.as_ref().map_or(0., |p| p.at);
             self.seek(at, cx);
         }

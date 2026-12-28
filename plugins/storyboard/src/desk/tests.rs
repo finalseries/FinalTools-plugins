@@ -1014,3 +1014,40 @@ fn all_pages_go_into_one_file(cx: &mut TestAppContext) {
     assert!(text.contains("/Count 2 "));
     desk.update(cx, |d, _| assert!(d.said.contains("共 2 页"), "{}", d.said));
 }
+
+#[gpui::test]
+fn a_step_back_leaves_the_film_within_its_length(cx: &mut TestAppContext) {
+    let folder = Folder::new("film-step");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    cx.simulate_keystrokes("p");
+    still(&desk, cx);
+    let end = |second: f32, cx: Cx| {
+        cx.run_until_parked();
+        let at = cx.update(|window, cx| desk.read(cx).line_at(second, window));
+        at - point(px(5.), px(0.))
+    };
+    let none = Modifiers::none();
+    // The last one is 9 seconds long instead of 3, and the film is at its end.
+    let (from, to) = (end(6., cx), end(12., cx));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    cx.simulate_keystrokes("end");
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 12.)));
+    // With the button above the film, as with the keys.
+    desk.update(cx, |d, cx| d.play_step(true, cx));
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 6.)));
+    // An end that is held is let go: what the mouse does then is not kept.
+    cx.simulate_keystrokes("ctrl-y");
+    let from = end(1., cx);
+    let to = from + point(px(90.), px(0.));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    cx.simulate_keystrokes("ctrl-z");
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    desk.update(cx, |d, _| {
+        let times = [0, 1, 3].map(|n| d.board.shot(n).time);
+        assert_eq!(times, [10, 0, 30]);
+    });
+}
