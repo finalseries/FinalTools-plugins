@@ -228,6 +228,45 @@ fn closing_asks_and_another_programs_change_is_not_lost(cx: &mut TestAppContext)
     assert_eq!(text(&desk, cx), "once more");
 }
 
+#[cfg(debug_assertions)] // GPUI records button bounds only in debug builds.
+#[gpui::test]
+fn cancelling_discard_keeps_the_draft_shown_on_the_start_page(cx: &mut TestAppContext) {
+    let folder = Folder::new("start-draft");
+    let store = Store::new(&folder.0.join("data"));
+    let at = store.place().with_file_name("0-0.json");
+    let path = folder.file("a.txt", "original");
+    let draft = Draft {
+        path: Some(path.clone()),
+        known: hash(b"original"),
+        kind: Kind::Text,
+        body: Body::Text("unsaved".into()),
+        typing: Default::default(),
+    };
+    assert!(store.keep(&at, &draft));
+    let (desk, cx) = folder.open(Begin::Start, cx);
+    let shown = desk.update(cx, |d, _| Rc::downgrade(&d.drafts[0].1));
+    let drop_button = cx.debug_bounds("drop-0").unwrap().center();
+    cx.simulate_click(drop_button, Default::default());
+    desk.update(cx, |d, _| assert!(d.question.is_some()));
+    fs::write(&at, b"{").unwrap();
+    fs::write(&path, "external").unwrap();
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(d.question.is_none()));
+    assert!(
+        shown.strong_count() >= 2,
+        "the list and button share the draft"
+    );
+
+    let restore = cx.debug_bounds("restore-0").unwrap().center();
+    cx.simulate_click(restore, Default::default());
+    assert_eq!(text(&desk, cx), "unsaved");
+    assert!(!at.exists());
+    desk.update(cx, |d, _| assert!(d.kept && d.place.exists()));
+    cx.simulate_keystrokes("ctrl-s");
+    desk.update(cx, |d, _| assert!(d.question.is_some()));
+    assert_eq!(fs::read_to_string(path).unwrap(), "external");
+}
+
 #[gpui::test]
 fn what_was_not_saved_comes_back(cx: &mut TestAppContext) {
     let folder = Folder::new("draft");
