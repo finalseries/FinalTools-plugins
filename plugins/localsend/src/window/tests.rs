@@ -323,6 +323,54 @@ fn the_pages_lead_back_and_the_window_closes(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_large_paste_is_accepted_or_refused_whole(cx: &mut TestAppContext) {
+    let (view, heard, cx) = open(board(vec![]), vec![], cx);
+    let words = view.update(cx, |v, _| v.words.clone());
+    cx.simulate_input("原文");
+    cx.simulate_keystrokes("ctrl-a");
+    said(&heard);
+
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("😀".repeat(50_002)));
+    cx.simulate_keystrokes("ctrl-v");
+    assert!(view.update(cx, |v, _| v.own_note).is_some());
+    assert_eq!(said(&heard), []);
+    assert_eq!(text(&words, cx), "原文");
+
+    // The selection survived. Only the characters that will be inserted count.
+    let held = format!("{}新\r\n文\t😀", "\u{7f}".repeat(210_000));
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(held));
+    cx.simulate_keystrokes("ctrl-v");
+    assert_eq!(view.update(cx, |v, _| v.own_note), None);
+    assert_eq!(said(&heard), [Act::Words("新\n文\t😀".into())]);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&words, cx), "原文");
+    // Refusing the first paste left no undo step between the paste and typing 文.
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&words, cx), "原");
+}
+
+#[gpui::test]
+fn a_paste_may_replace_an_already_overlong_name(cx: &mut TestAppContext) {
+    let (view, _, cx) = open(board(vec![]), vec![], cx);
+    let name = view.update(cx, |v, _| v.name.clone());
+    view.update(cx, |v, _| v.page = Page::Settings);
+    name.update_in(cx, |f, window, cx| {
+        f.set(&"字".repeat(201), cx);
+        f.select_all(cx);
+        window.focus(&f.focus_handle(cx), cx);
+    });
+    cx.run_until_parked();
+    for n in [202, 201] {
+        let held = format!("  {}\r\n\t😀  ", "😀".repeat(n - 1));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(held));
+        cx.simulate_keystrokes("ctrl-v");
+    }
+    assert_eq!(text(&name, cx), "😀".repeat(201));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&name, cx), "字".repeat(201));
+}
+
+#[gpui::test]
 fn files_are_pasted_and_dropped(cx: &mut TestAppContext) {
     let (_, heard, cx) = open(board(vec![]), vec![], cx);
     let paths = vec![std::path::PathBuf::from("C:\\a.jpg")];
