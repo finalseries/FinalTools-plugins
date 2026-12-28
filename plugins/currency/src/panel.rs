@@ -269,7 +269,7 @@ impl Panel {
         let came = self.book.answered(ask, body, self.desktop.now());
         self.fetch(came.next);
         if came.new {
-            self.cache_failed = !self.folder.keep_fetched(&self.book.to_json());
+            self.cache_failed = !self.folder.keep_fetched(&self.book);
         }
         self.draw();
     }
