@@ -7,16 +7,20 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
-use preview_window::body::{self, Area, Did, Field, Hand, Motion, New, Own, NOTCH, OWN};
+use preview_window::body::{
+    self, Area, Did, Field, Hand, Lock, Motion, New, Own, Side, NOTCH, OWN,
+};
 use preview_window::look::Color;
 use preview_window::{Painter, Style};
 use safe_read::kind::Format;
 use safe_read::reason::Reason;
 use safe_read::{Answer, Book, Content, Failed};
 
+use crate::crypt;
 use crate::held::{Held, Not, Piece};
-use crate::part::{asked, About, Asked, Draw, Lost, Page, Said, PAGES, POINTS};
+use crate::part::{asked, unlock, About, Asked, Draw, Lost, Page, Said, PAGES, POINTS};
 use crate::place::{How, Part, Place};
+use crate::thumbs::{fit, Thumbs};
 
 /// An arrow key goes so far, in units.
 const LINE: f32 = 48.0;
@@ -50,7 +54,18 @@ const BUTTONS: [(&str, &str); 6] = [
 ];
 const GO: usize = 5;
 
-const LOCKED: &str = "这个 PDF 需要密码才能打开，现在还不能在这里输入密码";
+const LOCKED: &str = "这个 PDF 需要密码才能打开，请在下面输入";
+/// So many characters of a password can be written.
+const LETTERS: usize = 127;
+const WRONG: &str = "密码不正确，请重新输入";
+
+/// The list of the pages, and what there is in an entry around the page and below it, all in units.
+const SIDE: i32 = 180;
+const LIKING: &str = "pdf.thumbs";
+const INSIDE: f32 = 6.0;
+const LABEL: f32 = 22.0;
+/// The window has so much between two entries.
+const BETWEEN: f32 = 4.0;
 const BROKEN: &str = "文件损坏，没有可以显示的页";
 
 /// Whether that is what this shows.
@@ -95,7 +110,8 @@ enum Why {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Shows {
     Pages,
-    Locked,
+    /// So many bytes of a password count.
+    Locked(usize),
     Broken,
 }
 
@@ -126,6 +142,16 @@ pub struct Body {
     asked: Vec<Draw>,
     asked_at: Option<Instant>,
     looked: Instant,
+    /// The list of the pages: what there is of them, how high the highest is, and which of them were asked for.
+    thumbs: RefCell<Thumbs>,
+    high_thumb: f32,
+    asked_thumbs: Vec<Draw>,
+    news: u64,
+    /// What there is to say where the password is written, and whether it is tried now.
+    says: String,
+    tries: bool,
+    /// What came of something while nobody asked for that.
+    late: Option<Did>,
     /// Something else may be wanted now.
     is_new: Cell<bool>,
     is_drawn: Cell<bool>,
@@ -160,6 +186,13 @@ impl Body {
             asked: Vec::new(),
             asked_at: None,
             looked: Instant::now(),
+            thumbs: RefCell::default(),
+            high_thumb: fit(PLAIN).1 as f32,
+            asked_thumbs: Vec::new(),
+            news: 0,
+            says: String::new(),
+            tries: false,
+            late: None,
             is_new: Cell::new(true),
             is_drawn: Cell::new(false),
             waits: Cell::default(),
@@ -190,7 +223,9 @@ impl Body {
         }
         // Whatever is over is seen at the next look.
         self.looked = Instant::now();
-        self.listen();
+        let did = self.listen();
+        let before = self.late.take().unwrap_or(Did::Nothing);
+        self.late = Some(more(before, did)).filter(|did| weight(did) > 2);
     }
 
     /// What is said of the file as such.
@@ -214,13 +249,22 @@ impl Body {
                     })
                     .collect();
                 self.pages.extend(new);
+                let highest = sizes.iter().map(|size| fit(*size).1 as f32);
+                let is_first = self.pages.len() == sizes.len();
+                let before = if is_first { 1.0 } else { self.high_thumb };
+                self.high_thumb = highest.fold(before, f32::max);
                 self.place.borrow_mut().add(sizes);
                 let has_files = self.about.has_files || about.has_files;
                 self.about = About { has_files, ..about };
                 self.arrive_or_say();
                 self.is_new.set(true);
             }
-            Said::Locked { .. } => self.shows = Shows::Locked,
+            Said::Locked { most } => {
+                self.shows = Shows::Locked(most as usize);
+                // Whoever opens it begins at its beginning.
+                self.goal.set(None);
+                self.place.take();
+            }
             Said::Broken => self.shows = Shows::Broken,
             Said::Wrong | Said::Drawn(_) | Said::Lost(_) => return Did::Nothing,
         }
@@ -276,8 +320,13 @@ impl Body {
             self.over = book.is_over();
             if self.over.is_some() {
                 self.asked.clear();
+                self.asked_thumbs.clear();
+                self.news += 1;
                 self.arrive_or_say();
-                did = Did::Redraw;
+                did = more(did, Did::Redraw);
+                if std::mem::take(&mut self.tries) {
+                    did = self.wrong(self.closed());
+                }
             }
         }
         did
@@ -288,35 +337,98 @@ impl Body {
         let Some(ask) = &answer.ask else {
             return said.map_or(Did::Nothing, |said| self.hear(said));
         };
-        let Some(Asked::Draw(draw)) = asked(ask) else {
-            return Did::Nothing;
+        let draw = match asked(ask) {
+            Some(Asked::Draw(draw)) => draw,
+            Some(Asked::Unlock(_)) => return self.tried(answer.failed, said),
+            None => return Did::Nothing,
         };
-        self.asked.retain(|asked| *asked != draw);
+        // The same may have been asked for by both.
+        let take = |all: &mut Vec<Draw>| {
+            let before = all.len();
+            all.retain(|asked| *asked != draw);
+            all.len() < before
+        };
+        let (is_asked, is_thumb) = (take(&mut self.asked), take(&mut self.asked_thumbs));
+        // What came before something else was asked for is of use as well.
+        let is_asked = is_asked || !is_thumb;
         self.is_new.set(true);
         let page = draw.page as usize;
+        if is_thumb {
+            self.news += 1;
+        }
         let not = match (answer.failed, said) {
             (Some(failed), _) => Not::Failed(failed),
             (None, Some(Said::Lost(lost))) => Not::Lost(lost),
             (None, Some(Said::Drawn(drawn))) => {
                 let mut rows = answer.parts;
                 rows.pop();
+                let thumb = is_thumb.then(|| Piece::new(draw, rows.clone())).flatten();
                 if let Some(piece) = Piece::new(draw, rows) {
-                    self.held.add(piece, &self.place.borrow());
+                    if let Some(thumb) = thumb {
+                        self.thumbs.get_mut().add(thumb);
+                    }
+                    if is_asked {
+                        self.held.add(piece, &self.place.borrow());
+                    }
                     let is_new = drawn.has_files && !self.about.has_files;
                     self.about.has_files |= drawn.has_files;
                     if drawn.is_unsure && !self.unsure.contains(&page) {
                         self.unsure.push(page);
                     }
-                    return if is_new { Did::Redraw } else { Did::Frame };
+                    return if is_new || is_thumb {
+                        Did::Redraw
+                    } else {
+                        Did::Frame
+                    };
                 }
                 Not::Failed(Failed::Broke)
             }
             (None, _) => Not::Failed(Failed::Broke),
         };
-        if self.held.fail(&draw, not, &self.place.borrow()) {
+        if is_thumb {
+            self.thumbs.get_mut().fail(page);
+        }
+        if is_asked && self.held.fail(&draw, not, &self.place.borrow()) {
+            self.news += 1;
+            return Did::Redraw;
+        }
+        if is_thumb {
             Did::Redraw
         } else {
             Did::Nothing
+        }
+    }
+
+    /// What came of the password that was written.
+    fn tried(&mut self, failed: Option<Failed>, said: Option<Said>) -> Did {
+        self.tries = false;
+        match (failed, said) {
+            (None, Some(Said::Wrong)) => self.wrong(WRONG.into()),
+            (None, Some(said @ (Said::Pages { .. } | Said::Broken))) => {
+                self.shows = Shows::Pages;
+                self.says.clear();
+                self.hear(said);
+                if self.shows == Shows::Broken {
+                    return Did::Aloud(BROKEN.into());
+                }
+                Did::Aloud(format!("已打开。{}", self.here()))
+            }
+            (Some(Failed::Late), _) => self.wrong("没有打开：处理超过 8 秒".into()),
+            (Some(Failed::Memory), _) => self.wrong("没有打开：需要的内存超过上限".into()),
+            _ => self.wrong("没有打开：处理这个文件时出错".into()),
+        }
+    }
+
+    fn wrong(&mut self, says: String) -> Did {
+        self.says.clone_from(&says);
+        Did::Wrong(says)
+    }
+
+    /// Why no password opens it any more.
+    fn closed(&self) -> String {
+        match self.over.flatten() {
+            Some(reason) => format!("没有打开：{}", reason.text()),
+            None => "没有打开：文件已更改或已不在原来的位置，请重新加载".into(),
         }
     }
 
@@ -328,30 +440,50 @@ impl Body {
         };
         let place = self.place.borrow();
         let is_there = |page: usize| self.is_page(page);
-        let wants = if self.least || self.hides() {
-            Vec::new()
-        } else {
-            self.held.wants(&place, is_there, &self.asked)
-        };
-        if wants == self.asked {
+        let is_seen = !self.least && !self.hides() && self.shows == Shows::Pages;
+        let mut wants = Vec::new();
+        let mut thumbs = Vec::new();
+        if is_seen {
+            wants = self.held.needs(&place, is_there, &self.asked);
+        }
+        // Nothing of the list keeps anybody from seeing the page.
+        if is_seen && wants.is_empty() {
+            let size = |page: usize| match self.pages.get(page) {
+                Some(Page::Size(w, h)) => Some((*w, *h)),
+                _ => None,
+            };
+            let size = |page: usize| size(page).filter(|_| self.held.not(page, (1, 1)).is_none());
+            thumbs = self.thumbs.borrow().wants(place.current(), size);
+            wants = self.held.likes(&place, is_there);
+        }
+        if (&wants, &thumbs) == (&self.asked, &self.asked_thumbs) {
             return;
         }
+        if self.held.is_alone(&wants) {
+            self.thumbs.get_mut().clear();
+        }
         self.held.make_room(&place, &wants);
-        book.want(wants.iter().map(Draw::ask).collect());
-        (self.asked, self.asked_at) = (wants, Some(now));
+        let all = thumbs.iter().chain(&wants);
+        book.want(all.map(Draw::ask).collect());
+        (self.asked, self.asked_thumbs, self.asked_at) = (wants, thumbs, Some(now));
+    }
+
+    fn is_asked(&self) -> bool {
+        !self.asked.is_empty() || !self.asked_thumbs.is_empty()
     }
 
     /// When something else may be asked for.
     fn may_ask(&self) -> Option<Instant> {
         let is_it = self.is_new.get() && self.is_drawn.get() && self.book.is_some();
         // The first time at once, and what comes next when all that was asked for is there.
-        let after = self.asked_at.filter(|_| !self.asked.is_empty());
+        let after = self.asked_at.filter(|_| self.is_asked());
         is_it.then(|| after.map_or(self.looked, |at| at + OFTEN))
     }
 
     fn waits_for_more(&self) -> bool {
         let is_open = self.shows == Shows::Pages && !self.about.is_whole;
-        self.book.is_some() && self.over.is_none() && (is_open || !self.asked.is_empty())
+        let is_waiting = is_open || self.is_asked() || self.tries;
+        self.book.is_some() && self.over.is_none() && is_waiting
     }
 
     /// As long as the page one was at is not known, no other is seen in its place.
@@ -593,10 +725,19 @@ fn size_of(page: &Page) -> Option<(f64, f64)> {
 
 /// What is more to be done of the two.
 fn more(a: Did, b: Did) -> Did {
-    match (a, b) {
-        (Did::Nothing, b) => b,
-        (Did::Frame, Did::Redraw) => Did::Redraw,
-        (a, _) => a,
+    if weight(&b) > weight(&a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn weight(did: &Did) -> u8 {
+    match did {
+        Did::Nothing => 0,
+        Did::Frame => 1,
+        Did::Redraw => 2,
+        _ => 3,
     }
 }
 
@@ -711,18 +852,23 @@ impl body::Body for Body {
         let says = match self.shows {
             Shows::Pages if self.hides() => "正在载入…",
             Shows::Pages => return self.paint(to, area),
-            Shows::Locked => LOCKED,
+            Shows::Locked(_) => LOCKED,
             Shows::Broken => BROKEN,
         };
         let (x, w) = (area.x + 24.0, (area.w - 48.0).max(1.0));
         let h = to.height(says, Style::Plain, w);
-        let y = area.y + ((area.h - h) / 2.0).max(0.0);
+        // The password is written right below it.
+        let y = match self.shows {
+            Shows::Locked(_) => area.h - h - 14.0,
+            _ => (area.h - h) / 2.0,
+        };
+        let y = area.y + y.max(0.0);
         to.text(says, Style::Plain, Area { x, y, w, h });
     }
 
     fn says(&self) -> String {
         match self.shows {
-            Shows::Locked => return LOCKED.into(),
+            Shows::Locked(_) => return LOCKED.into(),
             Shows::Broken => return BROKEN.into(),
             Shows::Pages if self.hides() => return "PDF 文档。正在载入".into(),
             Shows::Pages => {}
@@ -840,15 +986,13 @@ impl body::Body for Body {
             return Vec::new();
         }
         let how = self.place.borrow().how();
-        let own = |(n, (name, sign)): (usize, (&str, _))| Own {
-            name: name.into(),
-            sign,
-            on: match n {
-                2 => how == How::Width,
-                4 => how == How::Whole,
-                GO => self.asks.is_some(),
-                _ => false,
-            },
+        let own = |(n, (name, sign)): (usize, (&str, _))| {
+            let is_fit = n == 2 && how == How::Width || n == 4 && how == How::Whole;
+            Own {
+                name: format!("{name}{}", if is_fit { "：使用中" } else { "" }),
+                sign,
+                on: is_fit || n == GO && self.asks.is_some(),
+            }
         };
         BUTTONS.into_iter().enumerate().map(own).collect()
     }
@@ -901,6 +1045,140 @@ impl body::Body for Body {
             }
             _ => Did::Nothing,
         }
+    }
+
+    fn side(&self) -> Option<Side> {
+        let is_one = self.count().unwrap_or(self.pages.len()) < 2;
+        let not = match self.shows {
+            Shows::Broken => return None,
+            Shows::Locked(_) => Some("输入密码后才有缩略图"),
+            Shows::Pages if is_one && self.waits_for_more() => Some("还没有读到其他页"),
+            Shows::Pages if is_one => Some("只有一页，没有缩略图可选"),
+            Shows::Pages => None,
+        };
+        let is_there = !self.pages.is_empty() && !self.hides();
+        Some(Side {
+            name: "缩略图",
+            liking: LIKING,
+            width: SIDE,
+            entry: self.high_thumb.ceil() + 2.0 * INSIDE + LABEL + BETWEEN,
+            count: self.pages.len(),
+            now: is_there.then(|| self.place.borrow().current()),
+            news: self.news,
+            not: not.map(Into::into),
+        })
+    }
+
+    fn entry(&self, n: usize) -> String {
+        let why = self.why(n).map(|why| format!("。{why}"));
+        format!("第 {} 页{}", number(n + 1), why.unwrap_or_default())
+    }
+
+    fn draw_entry(&self, to: &Painter, n: usize, area: Area, with: Color) {
+        let label = number(n + 1);
+        let w = to.width(&label);
+        let below = Area {
+            x: area.x + ((area.w - w) / 2.0).max(0.0),
+            y: area.y + area.h - LABEL - 2.0,
+            w,
+            h: LABEL,
+        };
+        to.row(&label, with, below, false);
+        let scale = to.scale();
+        let page = self.pages.get(n).and_then(size_of).unwrap_or(PLAIN);
+        let (wide, high) = fit(page);
+        let dots = |n: f64| (n * f64::from(scale)).round().max(1.0) as u32;
+        let size = (dots(wide), dots(high));
+        let units = |n: u32| n as f32 / scale;
+        let corner = (
+            ((area.x + (area.w - units(size.0)) / 2.0) * scale).round() as i64,
+            ((below.y - INSIDE - units(size.1)) * scale).round() as i64,
+        );
+        let at = Area {
+            x: corner.0 as f32 / scale,
+            y: corner.1 as f32 / scale,
+            w: units(size.0),
+            h: units(size.1),
+        };
+        let edge = 1.0 / scale;
+        let around = Area {
+            x: at.x - edge,
+            y: at.y - edge,
+            w: at.w + 2.0 * edge,
+            h: at.h + 2.0 * edge,
+        };
+        to.fill(around, to.look.quiet);
+        let thumbs = self.thumbs.borrow();
+        let is_lost = !self.is_page(n) || self.held.not(n, (1, 1)).is_some() || thumbs.is_lost(n);
+        let says = match thumbs.of(n) {
+            Some(piece) => {
+                to.fill(at, PAPER);
+                draw(to, piece, corner, size, EVERY);
+                return;
+            }
+            None if is_lost => "无法显示",
+            None if self.over.is_some() => "没有载入",
+            None => return to.fill(at, PAPER),
+        };
+        to.fill(at, to.look.back);
+        let w = to.width(says);
+        let x = at.x + ((at.w - w) / 2.0).max(0.0);
+        to.within(at, || {
+            to.row(says, to.look.text, Area { x, w, ..at }, false);
+        });
+    }
+
+    fn aside(&self, seen: Range<usize>, scale: f32) {
+        if self.thumbs.borrow_mut().see(seen, scale) {
+            self.is_new.set(true);
+        }
+    }
+
+    fn pick(&mut self, n: usize) -> Did {
+        self.go(n, Why::Asked)
+    }
+
+    fn lock(&self) -> Option<Lock> {
+        matches!(self.shows, Shows::Locked(_)).then(|| Lock {
+            name: "密码",
+            says: self.says.clone(),
+            most: LETTERS,
+        })
+    }
+
+    fn writes(&mut self, secret: &str) -> Did {
+        let Shows::Locked(most) = self.shows else {
+            return Did::Nothing;
+        };
+        if self.tries {
+            return Did::Nothing;
+        }
+        let says = if crypt::over(secret, most) > 0 {
+            format!("超出 {most} 字节的部分依标准忽略")
+        } else {
+            String::new()
+        };
+        if self.says == says {
+            return Did::Nothing;
+        }
+        self.says = says;
+        Did::Redraw
+    }
+
+    fn unlock(&mut self, secret: &str) -> Did {
+        if !matches!(self.shows, Shows::Locked(_)) {
+            return Did::Nothing;
+        }
+        if secret.is_empty() {
+            return self.wrong("请先输入密码".into());
+        }
+        let Some(book) = self.book.as_ref().filter(|_| self.over.is_none()) else {
+            return self.wrong(self.closed());
+        };
+        book.want(vec![unlock(secret)]);
+        self.tries = true;
+        self.says = "正在打开…".into();
+        Did::Redraw
     }
 
     /// Enter in the line with the number.
@@ -1007,19 +1285,20 @@ impl body::Body for Body {
             return None;
         }
         let since = self.asked_at.unwrap_or(self.looked);
-        let is_quick = !self.asked.is_empty() && self.looked < since + SLOW;
+        let is_quick = self.is_asked() && self.looked < since + SLOW;
         let look = if is_quick { LOOK } else { SELDOM };
         let look = self.waits_for_more().then(|| self.looked + look);
         let waits = self.waits.get().filter(|_| !self.is_long.get());
         let still = self.changed.map(|at| at + STILL);
-        let says = self.missing.as_ref().map(|_| self.looked);
+        let says = (self.missing.is_some() || self.late.is_some()).then_some(self.looked);
         let waits = waits.map(|at| at + LONG);
         let all = [self.may_ask(), look, waits, still, says];
         all.into_iter().flatten().min()
     }
 
     fn tick(&mut self, now: Instant) -> Did {
-        let mut did = self.listen();
+        let mut did = self.late.take().unwrap_or(Did::Nothing);
+        did = more(did, self.listen());
         if self.may_ask().is_some_and(|at| now >= at) {
             self.ask(now);
         }
@@ -1073,6 +1352,8 @@ impl body::Body for Body {
 }
 
 const UNSURE: &str = "这一页可能不完整";
+/// More room than any window has.
+const EVERY: (u32, u32) = (1 << 20, 1 << 20);
 
 #[cfg(test)]
 mod tests {
@@ -1522,6 +1803,165 @@ mod tests {
         }
     }
 
+    fn answers(book: &Book, failed: Option<Failed>, said: Option<Said>) {
+        let ask = book.wanted().remove(0);
+        assert!(matches!(asked(&ask), Some(Asked::Unlock(_))));
+        book.put(Answer {
+            ask: Some(ask),
+            parts: said.iter().map(|s| s.to_bytes().into()).collect(),
+            failed,
+        });
+    }
+
+    #[test]
+    fn a_password_is_tried_as_often_as_somebody_likes() {
+        let (mut body, book) = new(&Said::Locked { most: 127 }, None, false);
+        let says = |body: &Body| body.lock().unwrap().says;
+        assert_eq!(body.lock().unwrap().most, 127);
+        assert_eq!(body.unlock(""), Did::Wrong("请先输入密码".into()));
+        assert_eq!(book.wanted(), []);
+        // What was wrong is not said of what is written next.
+        assert_eq!(body.writes("a"), Did::Redraw);
+        assert_eq!(
+            (says(&body), body.writes("ab")),
+            (String::new(), Did::Nothing)
+        );
+        for _ in 0..12 {
+            assert_eq!(body.unlock("ab"), Did::Redraw);
+            assert_eq!(says(&body), "正在打开…");
+            assert_eq!(book.wanted(), [unlock("ab")]);
+            assert!(body.due().is_some());
+            answers(&book, None, Some(Said::Wrong));
+            assert_eq!(body.tick(Instant::now()), Did::Wrong(WRONG.into()));
+            assert_eq!((says(&body), book.wanted()), (WRONG.into(), Vec::new()));
+        }
+        body.unlock("ab");
+        answers(&book, Some(Failed::Late), None);
+        // It is heard of also when the window happens to look for something else first.
+        body.more(&content(&Said::Locked { most: 127 }, &book));
+        assert!(matches!(body.tick(Instant::now()), Did::Wrong(says) if says.contains("8 秒")));
+        // Nothing of the pages is to be had before.
+        assert!(body.side().unwrap().not.is_some() && body.notes().is_empty());
+        body.unlock("密 码");
+        answers(&book, None, Some(pages(0, 20, ALL)));
+        let did = body.tick(Instant::now());
+        assert_eq!(did, Did::Aloud("已打开。第 1 页，共 20 页，100%".into()));
+        assert!(body.lock().is_none() && body.side().unwrap().not.is_none());
+        assert_eq!((at(&body), body.unlock("ab")), (1, Did::Nothing));
+        pass(&mut body, LOOK);
+        assert_eq!(book.wanted().iter().map(page_of).collect::<Vec<_>>(), [1]);
+
+        // And one that opens, but has nothing to be seen.
+        let (mut body, book) = new(&Said::Locked { most: 32 }, None, false);
+        body.unlock("ab");
+        answers(&book, None, Some(Said::Broken));
+        assert_eq!(body.tick(Instant::now()), Did::Aloud(BROKEN.into()));
+        assert!(body.lock().is_none() && body.side().is_none());
+    }
+
+    #[test]
+    fn what_does_not_count_of_a_password_is_said_and_no_password_opens_what_is_gone() {
+        let (mut body, book) = new(&Said::Locked { most: 127 }, None, false);
+        let says = |body: &Body| body.lock().unwrap().says;
+        body.writes(&"密".repeat(42));
+        assert_eq!(says(&body), "");
+        body.writes(&"密".repeat(43));
+        assert_eq!(says(&body), "超出 127 字节的部分依标准忽略");
+        body.writes("密");
+        assert_eq!(says(&body), "");
+        body.unlock("密");
+        book.end(None);
+        let gone = "没有打开：文件已更改或已不在原来的位置，请重新加载";
+        assert_eq!(body.tick(Instant::now()), Did::Wrong(gone.into()));
+        assert_eq!(body.unlock("密"), Did::Wrong(gone.into()));
+        assert!(!body.waits_for_more());
+    }
+
+    #[test]
+    fn whoever_opens_a_file_again_with_its_password_is_at_its_beginning() {
+        let (mut body, _book) = twenty();
+        body.go(6, Why::Asked);
+        let kept = body.keep().unwrap();
+        let (mut again, book) = new(&Said::Locked { most: 127 }, Some(&*kept), true);
+        again.unlock("a");
+        answers(&book, None, Some(pages(0, 20, ALL)));
+        again.tick(Instant::now());
+        assert_eq!((at(&again), again.hides()), (1, false));
+    }
+
+    #[test]
+    fn the_list_has_its_pages_made_once_all_that_is_seen_is_there() {
+        let (mut body, book) = twenty();
+        let side = body.side().unwrap();
+        assert_eq!((side.count, side.now, side.not), (20, Some(0), None));
+        body.aside(0..4, 1.0);
+        pass(&mut body, LOOK);
+        let first = book.wanted();
+        assert_eq!(first.iter().map(page_of).collect::<Vec<_>>(), [1]);
+        drawn(&book, &first[0], Drawn::default());
+        pass(&mut body, OFTEN + LOOK);
+        // Those come before the pages that may be seen next.
+        let next = book.wanted();
+        let of: Vec<_> = next.iter().map(page_of).collect();
+        assert_eq!(of, [1, 2, 3, 4, 2, 3]);
+        assert_eq!(body.asked_thumbs.len(), 4);
+        drawn(&book, &next[0], Drawn::default());
+        fails(&book, &next[1], Failed::Broke);
+        assert_eq!(body.tick(Instant::now()), Did::Redraw);
+        assert_ne!(body.side().unwrap().news, side.news);
+        let there = |body: &Body, n| body.thumbs.borrow().of(n).is_some();
+        assert!(there(&body, 0) && !there(&body, 1) && body.thumbs.borrow().is_lost(1));
+        assert_eq!(body.held.of(1, (1, 1)).len(), 0);
+        assert!(
+            body.why(1).is_none(),
+            "the page itself may be seen all the same"
+        );
+        // Another page is gone to: nothing of the list is in its way.
+        assert_eq!(body.pick(9), Did::Redraw);
+        pass(&mut body, OFTEN + LOOK);
+        assert_eq!(book.wanted().iter().map(page_of).collect::<Vec<_>>(), [10]);
+        assert_eq!((at(&body), body.side().unwrap().now), (10, Some(9)));
+        assert_eq!(body.pick(9), Did::Nothing);
+        // Closed: nothing is kept or made for it any more.
+        body.aside(0..0, 1.0);
+        drawn(&book, &book.wanted()[0], Drawn::default());
+        pass(&mut body, OFTEN + LOOK);
+        assert!(!there(&body, 0) && body.asked_thumbs.is_empty());
+    }
+
+    #[test]
+    fn why_there_is_no_list_is_said() {
+        let not = |body: &Body| body.side().unwrap().not;
+        let one = |is_whole| About {
+            total: None,
+            is_whole,
+            ..ALL
+        };
+        let (body, _book) = new(&pages(0, 1, one(true)), None, false);
+        assert_eq!(not(&body).unwrap(), "只有一页，没有缩略图可选");
+        let (mut body, book) = new(&pages(0, 1, one(false)), None, false);
+        assert_eq!(not(&body).unwrap(), "还没有读到其他页");
+        book.put(Answer {
+            ask: None,
+            parts: vec![pages(1, 1, one(true)).to_bytes().into()],
+            failed: None,
+        });
+        body.tick(Instant::now());
+        assert_eq!(not(&body), None);
+        // Each entry is as high as the highest page.
+        let entry = body.side().unwrap().entry;
+        let lost = Lost::Large(1.0, 20_000.0);
+        let (mut body, _book) = twenty();
+        body.hear(Said::Pages {
+            first: 20,
+            pages: vec![Page::Lost(lost)],
+            about: ALL,
+        });
+        assert!(body.side().unwrap().entry > entry);
+        assert!(body.entry(20).starts_with("第 21 页。这一页太大"));
+        assert_eq!(body.entry(3), "第 4 页");
+    }
+
     #[test]
     fn the_keys_and_the_wheel_do_what_their_buttons_do() {
         let (mut body, _book) = twenty();
@@ -1542,7 +1982,7 @@ mod tests {
         body.typed('1', false);
         assert_eq!(how(&body), "100%");
         body.typed('0', false);
-        assert!(on(&body)[2]);
+        assert!(on(&body)[2] && body.buttons()[2].name.ends_with("使用中"));
         // The wheel by itself goes on, and what is held goes with the hand.
         let top = |body: &Body| body.place.borrow().corner(0).1;
         let before = top(&body);
