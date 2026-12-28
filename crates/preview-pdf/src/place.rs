@@ -267,10 +267,13 @@ impl Place {
         was != (self.at, self.how)
     }
 
-    /// The upper edge of that page at the upper edge.
+    /// The upper edge of that page at the upper edge. It is seen also if one was at the side of a wider one.
     pub fn go(&mut self, page: usize) -> bool {
-        let last = self.pages.len().saturating_sub(1);
-        self.moves(|place| place.at.1 = place.tops[page.min(last)])
+        let page = page.min(self.pages.len().saturating_sub(1));
+        let over = ((f64::from(self.size(page).0) - self.room.0) / 2.0).max(0.0);
+        self.moves(|place| {
+            place.at = (place.at.0.clamp(-over, over), place.tops[page]);
+        })
     }
 
     /// By so many dots to the right and down.
@@ -439,6 +442,17 @@ mod tests {
         place.fit(How::Whole);
         assert_eq!((place.current(), place.corner(1)), (1, (175, 0)));
         assert_eq!(place.size(1), (450, 600));
+    }
+
+    #[test]
+    fn a_narrow_page_is_seen_also_from_the_side_of_a_wide_one() {
+        let mut place = place(&[(5_000.0, 300.0), (200.0, 100.0), (5_000.0, 300.0)]);
+        place.set(1.0, None);
+        place.by(9_000.0, 0.0);
+        assert!(place.part(1).is_none());
+        assert!(place.go(1));
+        assert_eq!(place.corner(1), (266, 0));
+        assert!(place.seen().contains(&2), "the wide one is seen as well");
     }
 
     #[test]

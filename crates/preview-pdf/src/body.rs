@@ -79,8 +79,17 @@ struct Kept {
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Goal {
     page: usize,
-    /// Of one that was read again: how far down it, and nothing else is seen before that.
-    part: Option<f64>,
+    why: Why,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Why {
+    /// It was written. If there is none, nothing is gone to.
+    Asked,
+    /// It is the last one, whichever that turns out to be.
+    Last,
+    /// One was there before it was read again, so far down. Nothing else is seen before that.
+    Was(f64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,7 +118,9 @@ pub struct Body {
     unsure: Vec<usize>,
     /// Nothing more comes, and why.
     over: Option<Option<Reason>>,
-    goal: Option<Goal>,
+    goal: Cell<Option<Goal>>,
+    /// The one that was written is not there after all: what is still to be said of that.
+    missing: Option<String>,
     asks: Option<Asks>,
     /// What is waited for, since when, and when it was looked for last.
     asked: Vec<Draw>,
@@ -143,7 +154,8 @@ impl Body {
             held: Held::default(),
             unsure: Vec::new(),
             over: None,
-            goal: None,
+            goal: Cell::default(),
+            missing: None,
             asks: None,
             asked: Vec::new(),
             asked_at: None,
@@ -160,8 +172,8 @@ impl Body {
             least: false,
         };
         if let Some(kept) = kept {
-            let (page, part) = (kept.page, Some(kept.part));
-            body.goal = Some(Goal { page, part });
+            let (page, why) = (kept.page, Why::Was(kept.part));
+            body.goal.set(Some(Goal { page, why }));
             body.place.borrow_mut().restore(kept.how, page, 0.0);
         }
         if let Some(said) = content.parts.last().and_then(|p| Said::from_bytes(p)) {
@@ -205,7 +217,7 @@ impl Body {
                 self.place.borrow_mut().add(sizes);
                 let has_files = self.about.has_files || about.has_files;
                 self.about = About { has_files, ..about };
-                self.arrive();
+                self.arrive_or_say();
                 self.is_new.set(true);
             }
             Said::Locked { .. } => self.shows = Shows::Locked,
@@ -215,20 +227,37 @@ impl Body {
         Did::Redraw
     }
 
-    /// Goes to the page that is to be gone to, if it is known by now or never will be.
-    fn arrive(&mut self) {
-        let Some(goal) = self.goal else { return };
+    /// Goes to the page that is to be gone to, if it is known by now or never will be. That one, if it was asked for and there
+    /// is none.
+    fn arrive(&self) -> Option<usize> {
+        let goal = self.goal.get()?;
         let is_all = self.about.is_whole || self.over.is_some();
-        let place = self.place.get_mut();
+        let mut place = self.place.borrow_mut();
         let is_there = goal.page < place.count();
-        if !(is_there || is_all) || place.count() == 0 {
-            return;
+        // How far down it is seen is not to be told before it is known how large it is.
+        if !(is_there || is_all) || place.count() == 0 || !self.is_drawn.get() {
+            return None;
         }
-        match goal.part.filter(|_| is_there) {
-            Some(part) => place.restore(place.how(), goal.page, part),
-            None => drop(place.go(goal.page)),
+        self.goal.set(None);
+        match goal.why {
+            Why::Was(part) if is_there => {
+                let how = place.how();
+                place.restore(how, goal.page, part);
+            }
+            Why::Asked if !is_there => return Some(goal.page),
+            _ => drop(place.go(goal.page)),
         }
-        self.goal = None;
+        None
+    }
+
+    fn arrive_or_say(&mut self) {
+        if let Some(page) = self.arrive() {
+            self.missing = Some(format!(
+                "没有第 {} 页，共 {} 页。没有翻页",
+                number(page + 1),
+                number(self.pages.len())
+            ));
+        }
     }
 
     /// What came since, and what became of it.
@@ -244,7 +273,7 @@ impl Body {
             self.over = book.is_over();
             if self.over.is_some() {
                 self.asked.clear();
-                self.arrive();
+                self.arrive_or_say();
                 did = Did::Redraw;
             }
         }
@@ -295,7 +324,7 @@ impl Body {
             return;
         };
         let place = self.place.borrow();
-        let is_there = |page: usize| matches!(self.pages.get(page), Some(Page::Size(..)));
+        let is_there = |page: usize| self.is_page(page);
         let wants = if self.least || self.hides() {
             Vec::new()
         } else {
@@ -324,7 +353,11 @@ impl Body {
 
     /// As long as the page one was at is not known, no other is seen in its place.
     fn hides(&self) -> bool {
-        self.goal.is_some_and(|goal| goal.part.is_some())
+        matches!(self.goal.get(), Some(goal) if matches!(goal.why, Why::Was(_)))
+    }
+
+    fn is_page(&self, page: usize) -> bool {
+        matches!(self.pages.get(page), Some(Page::Size(..)))
     }
 
     /// Has another part or size of it be seen.
@@ -343,14 +376,14 @@ impl Body {
     }
 
     /// Goes there now, or once it is known. Whether there is such a page at all.
-    fn go(&mut self, page: usize) -> Did {
+    fn go(&mut self, page: usize, why: Why) -> Did {
         if page < self.pages.len() || self.about.is_whole || self.over.is_some() {
             return self.seen(|place| place.go(page));
         }
         if self.shows != Shows::Pages || !self.is_drawn.get() {
             return Did::Nothing;
         }
-        self.goal = Some(Goal { page, part: None });
+        self.goal.set(Some(Goal { page, why }));
         Did::Redraw
     }
 
@@ -389,8 +422,10 @@ impl Body {
                 Not::Failed(Failed::Broke) => "这一页无法处理，没有显示".into(),
             });
         }
-        let has_any = !self.held.of(page, size).is_empty();
-        let over = self.over.filter(|_| !has_any)?;
+        let over = self.over?;
+        if self.held.gaps(page, &place).is_empty() {
+            return None;
+        }
         Some(match over {
             Some(reason) => format!("没有载入这一页：{}", reason.text()),
             None => "文件已更改或已不在原来的位置，没有载入这一页".into(),
@@ -413,16 +448,18 @@ impl Body {
         }
     }
 
-    fn paint(&self, to: &Painter, area: Area) {
-        let (scale, look) = (to.scale(), to.look);
-        let mut place = self.place.borrow_mut();
-        let wide = ((area.w - BAR) * scale).floor().max(1.0) as u32;
-        let room = (wide, (area.h * scale).round().max(1.0) as u32);
-        self.high.set(area.h);
-        if place.set_room(room, scale.into()) || !self.is_drawn.replace(true) {
+    /// It is drawn now, with that much room.
+    fn stand(&self, room: (u32, u32), unit: f64) {
+        let is_first = !self.is_drawn.replace(true);
+        if self.place.borrow_mut().set_room(room, unit) || is_first {
             self.is_new.set(true);
         }
-        drop(place);
+        self.arrive();
+    }
+
+    fn paint(&self, to: &Painter, area: Area) {
+        let (scale, look) = (to.scale(), to.look);
+        let room = room(to, area);
         let place = self.place.borrow();
         let units = |(x, y): (i64, i64), (w, h): (u32, u32)| Area {
             x: x as f32 / scale,
@@ -444,9 +481,13 @@ impl Body {
             // One dot beside it on each side, for where a page ends is to be seen on any ground.
             let edge = units((at.0 - 1, at.1 - 1), (part.area.0 + 2, part.area.1 + 2));
             to.fill(edge, look.quiet);
-            if let Some(why) = self.why(page) {
+            let why = self.why(page);
+            if let Some(why) = why
+                .as_ref()
+                .filter(|_| self.held.not(page, size).is_some() || !self.is_page(page))
+            {
                 to.fill(inside, look.back);
-                to.within(inside, || missing(to, inside, page, &why));
+                to.within(inside, || missing(to, inside, page, why));
                 continue;
             }
             to.fill(inside, PAPER);
@@ -454,7 +495,22 @@ impl Body {
             for piece in &there {
                 draw(to, piece, corner, size, room);
             }
-            if self.held.is_clear(page, size, &part) {
+            if let Some(why) = why {
+                // Of what was there once the rest does not come any more.
+                for (n, gap) in self.held.gaps(page, &place).into_iter().enumerate() {
+                    let at = (
+                        corner.0 + i64::from(gap.at.0),
+                        corner.1 + i64::from(gap.at.1),
+                    );
+                    let gap = units(at, gap.area);
+                    to.fill(gap, look.back);
+                    if n == 0 {
+                        to.within(gap, || missing(to, gap, page, &why));
+                    }
+                }
+                continue;
+            }
+            if self.held.is_clear(page, &place) {
                 continue;
             }
             is_clear = false;
@@ -571,6 +627,12 @@ fn read(text: &str) -> Option<usize> {
     is_number.then(|| text.parse().unwrap_or(usize::MAX))
 }
 
+/// How many dots the pages have there.
+fn room(to: &Painter, area: Area) -> (u32, u32) {
+    let wide = ((area.w - BAR) * to.scale()).floor().max(1.0) as u32;
+    (wide, (area.h * to.scale()).round().max(1.0) as u32)
+}
+
 /// The part of the bar that stands for what is seen: from where, and how high.
 fn thumb(place: &Place, high: f32) -> Option<(f32, f32)> {
     let (from, part) = place.bar()?;
@@ -632,14 +694,14 @@ fn draw(to: &Painter, piece: &Piece, corner: (i64, i64), size: (u32, u32), room:
 
 impl body::Body for Body {
     fn draw(&self, to: &Painter, area: Area) {
+        self.high.set(area.h);
+        self.stand(room(to, area), to.scale().into());
         let says = match self.shows {
             Shows::Pages if self.hides() => "正在载入…",
             Shows::Pages => return self.paint(to, area),
             Shows::Locked => LOCKED,
             Shows::Broken => BROKEN,
         };
-        // How large the window is, is of no use yet.
-        self.is_drawn.set(true);
         let (x, w) = (area.x + 24.0, (area.w - 48.0).max(1.0));
         let h = to.height(says, Style::Plain, w);
         let y = area.y + ((area.h - h) / 2.0).max(0.0);
@@ -698,8 +760,11 @@ impl body::Body for Body {
             Motion::Right => self.by(LINE, 0.0),
             Motion::PageUp => self.seen(Place::before),
             Motion::PageDown => self.seen(Place::next),
-            Motion::Home => self.go(0),
-            Motion::End => self.go(self.count().unwrap_or(PAGES).max(1) - 1),
+            Motion::Home => self.go(0, Why::Asked),
+            Motion::End => {
+                let last = self.count().unwrap_or(PAGES).max(1) - 1;
+                self.go(last, Why::Last)
+            }
         }
     }
 
@@ -850,7 +915,7 @@ impl body::Body for Body {
             }
             (Some(n), _) => {
                 self.asks = None;
-                self.go(n - 1);
+                self.go(n - 1, Why::Asked);
                 return Did::Redraw;
             }
         };
@@ -871,7 +936,7 @@ impl body::Body for Body {
             None => format!("第 {} 页", number(page + 1)),
         };
         line = format!("{line} · {}", place.percent());
-        if let Some(goal) = self.goal.filter(|goal| goal.page < PAGES - 1) {
+        if let Some(goal) = self.goal.get().filter(|goal| goal.why == Why::Asked) {
             line = format!("{line} · 正在找第 {} 页…", number(goal.page + 1));
         } else if self.is_long.get() {
             line.push_str(" · 正在载入…");
@@ -935,7 +1000,9 @@ impl body::Body for Body {
         let look = self.waits_for_more().then(|| self.looked + look);
         let waits = self.waits.get().filter(|_| !self.is_long.get());
         let still = self.changed.map(|at| at + STILL);
-        let all = [self.may_ask(), look, waits.map(|at| at + LONG), still];
+        let says = self.missing.as_ref().map(|_| self.looked);
+        let waits = waits.map(|at| at + LONG);
+        let all = [self.may_ask(), look, waits, still, says];
         all.into_iter().flatten().min()
     }
 
@@ -949,6 +1016,9 @@ impl body::Body for Body {
         if waits.is_some_and(|at| now >= at + LONG) {
             self.is_long.set(true);
             did = more(did, Did::Frame);
+        }
+        if let Some(says) = self.missing.take() {
+            return Did::Say(says);
         }
         if self.changed.is_some_and(|at| now >= at + STILL) {
             self.changed = None;
@@ -981,8 +1051,9 @@ impl body::Body for Body {
         }
         let place = self.place.borrow();
         let (mut page, mut part) = place.now();
-        if let Some(goal) = self.goal {
-            (page, part) = (goal.page, goal.part.unwrap_or(0.0));
+        if let Some(goal) = self.goal.get() {
+            let part_of = |why| if let Why::Was(part) = why { part } else { 0.0 };
+            (page, part) = (goal.page, part_of(goal.why));
         }
         let how = place.how();
         Some(Box::new(Kept { page, part, how }))
@@ -1046,9 +1117,7 @@ mod tests {
 
     /// As if it was drawn, with room for 800 by 600 dots.
     fn see(body: &Body) {
-        body.place.borrow_mut().set_room((800, 600), 1.0);
-        body.is_drawn.set(true);
-        body.is_new.set(true);
+        body.stand((800, 600), 1.0);
     }
 
     fn twenty() -> (Body, Book) {
@@ -1210,15 +1279,23 @@ mod tests {
             .into()],
             failed: None,
         });
-        pass(&mut body, LOOK);
-        assert_eq!(at(&body), 5);
+        assert_eq!(body.line(), "第 1 页 · 100% · 正在找第 4,000 页…");
+        let did = body.tick(Instant::now());
+        assert_eq!(did, Did::Say("没有第 4,000 页，共 5 页。没有翻页".into()));
+        assert_eq!((at(&body), body.goal.get()), (1, None));
         assert_eq!(body.notes(), ["文件不完整，总页数未知"]);
+        // The last one is another matter.
+        let (mut body, book) = new(&pages(0, 3, none), None, false);
+        body.moved(Motion::End);
+        book.end(None);
+        pass(&mut body, LOOK);
+        assert_eq!(at(&body), 3);
     }
 
     #[test]
     fn a_file_that_is_read_again_is_where_it_was_or_at_its_last_page() {
         let (mut body, _book) = twenty();
-        body.go(6);
+        body.go(6, Why::Asked);
         body.press(1);
         body.by(0.0, 100.0);
         let kept = body.keep().unwrap();
@@ -1231,6 +1308,9 @@ mod tests {
             is_whole: false,
             ..ALL
         };
+        // It is there from the first, and how large the window is is not.
+        let (again, _book) = new(&pages(0, 20, ALL), Some(&*kept), true);
+        assert_eq!(place(&again), was);
         // Nothing else is seen until that page is known.
         let (mut again, book) = new(&pages(0, 3, some), Some(&*kept), true);
         assert!(again.hides() && again.line().is_empty() && again.rows().is_empty());
@@ -1285,7 +1365,7 @@ mod tests {
         pass(&mut body, OFTEN + LOOK);
         assert!(!book.wanted().iter().any(|ask| page_of(ask) == 1));
         // One of them breaks what reads it.
-        body.go(9);
+        body.go(9, Why::Asked);
         pass(&mut body, OFTEN + LOOK);
         fails(&book, &book.wanted()[0], Failed::Broke);
         pass(&mut body, OFTEN + LOOK);
@@ -1309,12 +1389,41 @@ mod tests {
             let size = body.place.borrow().size(0);
             assert_eq!(body.held.of(0, size).len(), 1);
             assert!(body.why(0).is_none());
-            let says = body.why(1).unwrap();
-            assert!(says == why || over.is_some() && says.starts_with("没有载入这一页："));
             assert!(!body.waits_for_more());
             assert_eq!(body.moved(Motion::PageDown), Did::Redraw);
+            let says = body.why(1).unwrap();
+            assert!(says == why || over.is_some() && says.starts_with("没有载入这一页："));
             assert_eq!(at(&body), 2);
         }
+    }
+
+    #[test]
+    fn what_did_not_come_of_a_page_says_why_though_the_rest_of_it_is_seen() {
+        let (mut body, book) = twenty();
+        body.place.borrow_mut().set(8.0, None);
+        body.go(0, Why::Asked);
+        pass(&mut body, LOOK);
+        drawn(&book, &book.wanted()[0], Drawn::default());
+        pass(&mut body, LOOK);
+        book.end(None);
+        pass(&mut body, OFTEN + LOOK);
+        assert!(body.why(0).is_none());
+        body.by(0.0, 3_000.0);
+        assert_eq!(at(&body), 1);
+        assert!(body.why(0).unwrap().contains("没有载入这一页"));
+        assert!(body.says().contains("没有载入这一页"));
+    }
+
+    #[test]
+    fn what_is_drawn_first_is_asked_for_at_once() {
+        let book = Book::by_hand(|| {});
+        let mut body = Body::new(&content(&pages(0, 20, ALL), &book), None);
+        assert_eq!(body.moved(Motion::PageDown), Did::Nothing);
+        body.stand((800, 600), 1.0);
+        assert!(body.may_ask().is_some() && body.due().is_some());
+        body.tick(Instant::now());
+        assert_eq!(book.wanted().len(), 1);
+        assert_eq!(body.moved(Motion::PageDown), Did::Redraw);
     }
 
     #[test]

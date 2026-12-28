@@ -12,12 +12,18 @@ use crate::place::{Part, Place};
 
 /// So many bytes of pages are there at most. Whoever makes them has the rest of the memory there may be.
 const HOLD: u64 = 96 << 20;
+/// What is seen takes no more of that, so that there is room for something behind it.
+const SEEN: u64 = 80 << 20;
 /// A page with more dots is not made at once: what is seen of it comes first.
 const FEW: u64 = 6_000_000;
 /// Up to [`DOTS`] all of it is made, in strips of so many: whoever makes one has it twice for a moment.
 const STRIP: u64 = 4_000_000;
-/// Beside what is seen as much more is made as there is room for in this.
+/// Beside what is seen of any other as much more is made as there is room for in this.
 const PART: u64 = 8_000_000;
+/// The same for all pages together, when they would take too much otherwise.
+const TIGHT: u64 = 12_000_000;
+/// In a window with more dots than this what is seen is made a little smaller than it is.
+const DENSE: u64 = 16_000_000;
 /// A page that is never made as a whole is there this large, so that something is seen before it is clear.
 const SMALL: f64 = 1_000_000.0;
 
@@ -85,11 +91,14 @@ impl Held {
         all
     }
 
-    /// Whether all of that part is there, and clear.
-    pub fn is_clear(&self, page: usize, size: (u32, u32), part: &Part) -> bool {
-        let is_it = |p: &Piece| p.draw.page as usize == page && has(&p.draw, size, part);
+    /// Whether all that is seen of that page is there, as clear as it gets.
+    pub fn is_clear(&self, page: usize, place: &Place) -> bool {
+        let Some((size, part)) = aim(place, page) else {
+            return true;
+        };
+        let is_it = |p: &Piece| p.draw.page as usize == page && has(&p.draw, size, &part);
         let mut strips = strips(page as u32, size)
-            .filter(|s| is_in(s, size, part))
+            .filter(|s| is_in(s, size, &part))
             .peekable();
         self.pieces.iter().any(is_it)
             || strips.peek().is_some() && strips.all(|strip| self.is_there(&strip))
@@ -97,6 +106,71 @@ impl Held {
 
     fn is_there(&self, draw: &Draw) -> bool {
         self.pieces.iter().any(|p| p.draw == *draw)
+    }
+
+    /// The parts of what is seen of a page of which nothing is there, however unclear. The largest is the first.
+    pub fn gaps(&self, page: usize, place: &Place) -> Vec<Part> {
+        let (size, Some(part)) = (place.size(page), place.part(page)) else {
+            return Vec::new();
+        };
+        let cut = |from: f64, to: f64, at: u32, length: u32| {
+            let side = |n: f64| (n.round() as u32).clamp(at, at + length);
+            (side(from), side(to))
+        };
+        let side = |at: u32, length: u32, all: u32, now: u32| {
+            let by = f64::from(now) / f64::from(all);
+            (f64::from(at) * by, f64::from(at + length) * by)
+        };
+        let of = self.pieces.iter().filter(|p| p.draw.page as usize == page);
+        let there: Vec<_> = of
+            .map(|p| {
+                let d = &p.draw;
+                let (left, right) = side(d.at.0, d.area.0, d.size.0, size.0);
+                let (top, under) = side(d.at.1, d.area.1, d.size.1, size.1);
+                (
+                    cut(left, right, part.at.0, part.area.0),
+                    cut(top, under, part.at.1, part.area.1),
+                )
+            })
+            .collect();
+        let edges = |all: &mut Vec<u32>| {
+            all.sort_unstable();
+            all.dedup();
+        };
+        let mut xs = vec![part.at.0, part.at.0 + part.area.0];
+        let mut ys = vec![part.at.1, part.at.1 + part.area.1];
+        xs.extend(there.iter().flat_map(|((a, b), _)| [*a, *b]));
+        ys.extend(there.iter().flat_map(|(_, (a, b))| [*a, *b]));
+        edges(&mut xs);
+        edges(&mut ys);
+        let mut gaps: Vec<Part> = Vec::new();
+        for y in ys.windows(2) {
+            let mut from = None;
+            for x in xs.windows(2) {
+                let is_it = |((a, b), (c, d)): &((u32, u32), (u32, u32))| {
+                    *a <= x[0] && x[1] <= *b && *c <= y[0] && y[1] <= *d
+                };
+                if !there.iter().any(is_it) {
+                    from.get_or_insert(x[0]);
+                    if x[1] < part.at.0 + part.area.0 {
+                        continue;
+                    }
+                }
+                let Some(left) = from.take() else { continue };
+                let right = if there.iter().any(is_it) { x[0] } else { x[1] };
+                let (at, area) = ((left, y[0]), (right - left, y[1] - y[0]));
+                // One with that one right above it is the same.
+                let above = gaps
+                    .iter_mut()
+                    .find(|g| (g.at.0, g.area.0) == (at.0, area.0) && g.at.1 + g.area.1 == at.1);
+                match above {
+                    Some(gap) => gap.area.1 += area.1,
+                    None => gaps.push(Part { at, area }),
+                }
+            }
+        }
+        gaps.sort_by_key(|g| std::cmp::Reverse(dots(g.area)));
+        gaps
     }
 
     pub fn not(&self, page: usize, size: (u32, u32)) -> Option<Not> {
@@ -111,25 +185,29 @@ impl Held {
         is_there: impl Fn(usize) -> bool,
         asked: &[Draw],
     ) -> Vec<Draw> {
-        let (seen, current) = (place.seen(), place.current());
+        let (seen, current, tight) = (place.seen(), place.current(), tight(place));
         let may = |page: &usize| is_there(*page) && self.not(*page, place.size(*page)).is_none();
         let first = [current].into_iter().filter(|c| seen.contains(c));
         let pages = first.chain(seen.clone().filter(|p| *p != current));
         let mut all = Vec::new();
         for page in pages.clone().filter(may) {
-            let (size, Some(part)) = (place.size(page), place.part(page)) else {
+            let Some((size, part)) = aim(place, page) else {
                 continue;
             };
-            if self.is_clear(page, size, &part) {
+            if self.is_clear(page, place) {
                 continue;
             }
             let is_it = |d: &&Draw| d.page as usize == page && has(d, size, &part);
+            let waits = asked.iter().find(is_it).copied();
             let mut draws: Vec<_> = strips(page as u32, size)
-                .filter(|s| is_in(s, size, &part) && !self.is_there(s))
+                .filter(|s| tight.is_none() && is_in(s, size, &part) && !self.is_there(s))
                 .collect();
             if draws.is_empty() {
-                let draw = asked.iter().find(is_it).copied();
-                draws.push(draw.unwrap_or_else(|| first_of(page as u32, size, &part)));
+                let new = || match tight {
+                    Some(more) => around(page as u32, size, &part, more),
+                    None => first_of(page as u32, size, &part),
+                };
+                draws.push(waits.unwrap_or_else(new));
             }
             if self.alone.contains(&(page as u32)) {
                 draws.truncate(1);
@@ -151,17 +229,18 @@ impl Held {
         let fits = |d: &Draw| there + bytes(d) <= HOLD;
         let is_new = |d: &Draw| !self.is_there(d) && !self.less.contains(&(d.page, d.size));
         let mut rest = pages.clone().filter(may).filter_map(|page| {
-            let size = place.size(page);
+            let size = size_of(place, page);
             let missing = strips(page as u32, size).find(|s| !self.is_there(s));
-            if let Some(strip) = missing.filter(fits) {
+            if let Some(strip) = missing.filter(|s| tight.is_none() && fits(s)) {
                 return Some(strip);
             }
-            if missing.is_none() && dots(size) <= DOTS && size.0 <= WIDE {
-                return Some(Draw::all(page as u32, size)).filter(|d| dots(d.size) <= FEW);
+            let is_whole = |p: &Piece| p.draw.page as usize == page && p.is_whole();
+            let is_all =
+                dots(size) <= DOTS && missing.is_none() && strips(0, size).next().is_some();
+            if is_all || self.pieces.iter().any(is_whole) {
+                return None;
             }
-            let is_whole = |p: &&Piece| p.draw.page as usize == page && p.is_whole();
-            let has_any = self.pieces.iter().any(|p| is_whole(&p));
-            (!has_any).then(|| Draw::all(page as u32, small(place.size(page))))
+            Some(Draw::all(page as u32, small(size))).filter(fits)
         });
         if let Some(draw) = rest.find(is_new) {
             return vec![draw];
@@ -171,12 +250,14 @@ impl Held {
             seen.start.checked_sub(1),
             Some(seen.end + 1),
         ];
-        let beside = beside.into_iter().flatten().filter(|p| *p < place.count());
+        let is_near = |p: &usize| tight.is_none() && *p < place.count();
+        let beside = beside.into_iter().flatten().filter(is_near);
         let mut left = HOLD.saturating_sub(there);
         beside
             .filter(may)
-            .filter(|p| dots(place.size(*p)) <= FEW && !self.alone.contains(&(*p as u32)))
+            .filter(|p| !self.alone.contains(&(*p as u32)))
             .map(|page| Draw::all(page as u32, place.size(page)))
+            .filter(|draw| draw.is_fair() && dots(draw.size) <= FEW)
             .take_while(|draw| {
                 left = left.saturating_sub(bytes(draw));
                 left > 0
@@ -185,24 +266,24 @@ impl Held {
             .collect()
     }
 
-    /// Lets go of what is far from what is seen until there is room for that.
+    /// Lets go of what is far from what is seen until there is room for that, and then of what is seen but not needed.
     pub fn make_room(&mut self, place: &Place, all: &[Draw]) {
-        let is_new = |d: &&Draw| !self.pieces.iter().any(|p| p.draw == **d);
+        let is_new = |d: &&Draw| !self.is_there(d);
         let more: u64 = all.iter().filter(is_new).map(bytes).sum();
-        let seen = place.seen();
         let is_alone = all.iter().any(|d| self.alone.contains(&d.page));
-        let most = if is_alone {
-            0
+        let (most, least) = if is_alone {
+            (0, FAR)
         } else {
-            HOLD.saturating_sub(more)
+            (HOLD.saturating_sub(more), 1)
         };
+        let (seen, tight) = (place.seen(), tight(place));
         while self.bytes() > most {
-            let far = |p: &Piece| match far(p.draw.page as usize, &seen) {
-                0 => usize::from(!is_seen(&p.draw, place)),
-                far => far + 1,
+            let use_of = |n: &usize| {
+                let draw = &self.pieces[*n].draw;
+                (rank(draw, place, &seen, tight, all), waste(draw, place))
             };
-            let last = (0..self.pieces.len()).max_by_key(|n| far(&self.pieces[*n]));
-            match last.filter(|n| far(&self.pieces[*n]) > 0) {
+            let last = (0..self.pieces.len()).max_by_key(use_of);
+            match last.filter(|n| use_of(n).0 >= least) {
                 Some(n) => drop(self.pieces.swap_remove(n)),
                 None => break,
             }
@@ -215,39 +296,44 @@ impl Held {
 
     /// It came.
     pub fn add(&mut self, piece: Piece, place: &Place) {
-        let new = &piece.draw;
+        let new = piece.draw;
         self.were.insert(new.page);
         self.alone.remove(&new.page);
         let page = new.page as usize;
-        let size = (page < place.count()).then(|| place.size(page));
-        let is_now = |p: &Piece| Some(p.draw.size) == size;
-        // What is there of the whole page is seen until all is clear, and is behind what is. What comes for another size than
-        // it has by now takes nothing away.
-        let stays = |p: &Piece| is_now(p) && !is_now(&piece) || p.is_whole() && !piece.is_whole();
-        let is_strip = size.is_some_and(|size| strips(new.page, size).any(|s| s == *new));
-        let number = new.page;
-        if !is_strip {
-            self.pieces.retain(|p| p.draw.page != number || stays(p));
+        if page >= place.count() {
+            return;
+        }
+        let size = size_of(place, page);
+        let is_now = new.size == size;
+        // What comes late for another size than it has by now is of no use beside what is clear.
+        if !is_now && !piece.is_whole() && self.is_clear(page, place) {
+            return;
+        }
+        self.pieces.retain(|p| p.draw != new);
+        let is_behind = |p: &Piece| p.is_whole() && p.draw.size != size;
+        let is_strip = |d: &Draw| strips(d.page, size).any(|s| s == *d);
+        if piece.is_whole() && !is_now {
+            let is_old = |p: &Piece| p.draw.page == new.page && is_behind(p);
+            self.pieces.retain(|p| !is_old(p));
         }
         self.pieces.push(piece);
-        // What was there before all of what is seen came is seen through the gaps.
-        let part = place.part(page).filter(|_| is_strip).zip(size);
-        if part.is_some_and(|(part, size)| self.is_clear(page, size, &part)) {
-            let is_all = size.is_some_and(|size| strips(number, size).all(|s| self.is_there(&s)));
-            let stays = |p: &Piece| match Some(p.draw.size) == size {
-                true => strips(number, p.draw.size).any(|s| s == p.draw),
-                false => p.is_whole() && !is_all,
+        // What was there before is seen through the gaps until there are none.
+        if is_now && self.is_clear(page, place) {
+            let is_all = new.area == size
+                || is_strip(&new) && strips(new.page, size).all(|s| self.is_there(&s));
+            let stays = |p: &Piece| {
+                p.draw == new || is_behind(p) && !is_all || is_strip(&p.draw) && is_strip(&new)
             };
-            self.pieces.retain(|p| p.draw.page != number || stays(p));
+            self.pieces.retain(|p| p.draw.page != new.page || stays(p));
         }
+        self.make_room(place, &[]);
     }
 
     /// It will not come. Whether anything looks different for that.
     pub fn fail(&mut self, draw: &Draw, not: Not, place: &Place) -> bool {
         let page = draw.page as usize;
         if let Not::Failed(failed) = not {
-            let part = (page < place.count()).then(|| place.part(page)).flatten();
-            if part.is_some_and(|part| self.is_clear(page, place.size(page), &part)) {
+            if page < place.count() && self.is_clear(page, place) {
                 self.less.insert((draw.page, draw.size));
                 return false;
             }
@@ -263,8 +349,116 @@ impl Held {
     }
 }
 
-fn far(page: usize, seen: &Range<usize>) -> usize {
-    seen.start.saturating_sub(page) + (page + 1).saturating_sub(seen.end)
+/// From this on nothing of it is seen.
+const FAR: usize = 3;
+
+/// How soon it is let go of: what is needed never is.
+fn rank(
+    draw: &Draw,
+    place: &Place,
+    seen: &Range<usize>,
+    tight: Option<f64>,
+    all: &[Draw],
+) -> usize {
+    let page = draw.page as usize;
+    if !seen.contains(&page) {
+        // In the order in which those beside it are made, and after those that would have to be made anew.
+        let far = if page < seen.start {
+            2 * (seen.start - page)
+        } else {
+            2 * (page - seen.end) + 1
+        };
+        let is_old = page >= place.count() || draw.size != place.size(page);
+        return FAR + far + if is_old { usize::MAX / 2 } else { 0 };
+    }
+    let Some((size, part)) = aim(place, page).filter(|_| page < place.count()) else {
+        return FAR;
+    };
+    if !is_in(draw, size, &part) {
+        return FAR;
+    }
+    let is_strip = tight.is_none() && strips(draw.page, size).any(|s| s == *draw);
+    let most = match tight {
+        Some(more) => around(draw.page, size, &part, more),
+        None => first_of(draw.page, size, &part),
+    };
+    // There may be a little more of one that was made further on.
+    let most = dots(most.area) + dots(most.area) / 8;
+    if draw.size != size || !is_strip && dots(draw.area) > most {
+        return 2;
+    }
+    let is_replaced = !is_strip && all.iter().any(|d| d.page == draw.page && d != draw);
+    usize::from(is_replaced)
+}
+
+/// How many dots of it are not seen, or not as they are to be.
+fn waste(draw: &Draw, place: &Place) -> u64 {
+    let of = dots(draw.area);
+    let page = draw.page as usize;
+    let aim = (page < place.count()).then(|| aim(place, page)).flatten();
+    let Some((_, part)) = aim.filter(|(size, _)| *size == draw.size) else {
+        return of;
+    };
+    let side = |at: u32, length: u32, from: u32, long: u32| {
+        (at + length).min(from + long).saturating_sub(at.max(from))
+    };
+    let seen = (
+        side(draw.at.0, draw.area.0, part.at.0, part.area.0),
+        side(draw.at.1, draw.area.1, part.at.1, part.area.1),
+    );
+    of - dots(seen)
+}
+
+/// How large a page is to be made, and what is seen of it then. That is as large as it is seen, unless there are more dots
+/// of it than may be made. None if nothing of it is seen.
+fn aim(place: &Place, page: usize) -> Option<((u32, u32), Part)> {
+    let (size, part) = (place.size(page), place.part(page)?);
+    let by = (DENSE as f64 / dots(place.room()) as f64)
+        .sqrt()
+        .min(f64::from(WIDE) / f64::from(part.area.0));
+    if by >= 1.0 {
+        return Some((size, part));
+    }
+    // A little less, for a part of a dot is one.
+    let by = by * 0.99;
+    let side = |at: u32, length: u32, all: u32| {
+        let now = ((f64::from(all) * by) as u32).max(1);
+        let by = f64::from(now) / f64::from(all);
+        let from = ((f64::from(at) * by) as u32).min(now - 1);
+        let to = ((f64::from(at + length) * by).ceil() as u32).clamp(from + 1, now);
+        (now, from, to - from)
+    };
+    let (w, x, wide) = side(part.at.0, part.area.0, size.0);
+    let (h, y, high) = side(part.at.1, part.area.1, size.1);
+    let part = Part {
+        at: (x, y),
+        area: (wide, high),
+    };
+    Some(((w, h), part))
+}
+
+fn size_of(place: &Place, page: usize) -> (u32, u32) {
+    aim(place, page).map_or_else(|| place.size(page), |(size, _)| size)
+}
+
+/// If all that would be made for what is seen is too much: how much larger than what is seen of a page the part of it may be
+/// that is made instead.
+fn tight(place: &Place) -> Option<f64> {
+    let (mut all, mut seen) = (0, 0);
+    for page in place.seen() {
+        let Some((size, part)) = aim(place, page) else {
+            continue;
+        };
+        seen += dots(part.area);
+        let mut strips = strips(page as u32, size)
+            .filter(|s| is_in(s, size, &part))
+            .peekable();
+        all += match strips.peek() {
+            Some(_) => strips.map(|s| bytes(&s)).sum(),
+            None => bytes(&first_of(page as u32, size, &part)),
+        };
+    }
+    (all > SEEN).then(|| (TIGHT as f64 / seen as f64).sqrt().clamp(1.0, 2.0))
 }
 
 /// All of a page that is made in strips, from the top. None of one that is made at once, or never as a whole.
@@ -291,30 +485,30 @@ fn is_in(draw: &Draw, size: (u32, u32), part: &Part) -> bool {
         && side(draw.at.1, draw.area.1, of.1, part.at.1, part.area.1, size.1)
 }
 
-fn is_seen(draw: &Draw, place: &Place) -> bool {
-    let page = draw.page as usize;
-    place
-        .part(page)
-        .is_some_and(|part| is_in(draw, place.size(page), &part))
-}
-
 /// All of a page, or as much around what is seen as is made soon.
 fn first_of(page: u32, size: (u32, u32), part: &Part) -> Draw {
     let all = Draw::all(page, size);
     if dots(size) <= FEW && size.0 <= WIDE {
         return all;
     }
-    let (w, h) = (f64::from(part.area.0), f64::from(part.area.1));
     // Half as much on each side, or less.
-    let more = (PART as f64 / (w * h)).sqrt().clamp(1.0, 2.0);
+    let more = (PART as f64 / dots(part.area) as f64)
+        .sqrt()
+        .clamp(1.0, 2.0);
+    around(page, size, part, more)
+}
+
+/// What is seen of a page, and what is around that, so that it is `more` times as wide and high.
+fn around(page: u32, size: (u32, u32), part: &Part, more: f64) -> Draw {
     let side = |at: u32, length: u32, all: u32, most: u32| {
         let beside = (f64::from(length) * (more - 1.0) / 2.0) as u32;
+        let beside = beside.min(most.saturating_sub(length) / 2);
         let from = at.saturating_sub(beside);
         let to = (at + length).saturating_add(beside).min(all);
-        (from, (to - from).min(most))
+        (from, to - from)
     };
     let (x, w) = side(part.at.0, part.area.0, size.0, WIDE);
-    let (y, h) = side(part.at.1, part.area.1, size.1, (DOTS / u64::from(w)) as u32);
+    let (y, h) = side(part.at.1, part.area.1, size.1, u32::MAX);
     Draw {
         page,
         size,
@@ -405,7 +599,7 @@ mod tests {
             2,
             "the small one is seen in the gap"
         );
-        assert!(!held.is_clear(1, size, &place.part(1).unwrap()));
+        assert!(!held.is_clear(1, &place));
         assert_eq!(held.wants(&place, |_| true, &two), two[1..]);
         all(&mut held, &place);
         let of = held.of(1, size);
@@ -448,10 +642,112 @@ mod tests {
         let made = all(&mut fresh, &place);
         assert_eq!((made.len(), made[1].area == made[1].size), (2, true));
         assert!(dots(made[1].size) <= SMALL as u64);
-        // Not even what is seen may be more than is made at once.
-        let mut wall = self::place(1, (9_000, 6_000));
+    }
+
+    /// A window that is larger than any, and pages that are wider.
+    #[test]
+    fn all_that_is_seen_is_made_however_much_that_is() {
+        let mut wall = place(1, (9_000, 6_000));
         wall.set(8.0, None);
-        assert!(held.wants(&wall, |_| true, &[])[0].is_fair());
+        all_seen(&wall);
+        // One that is seen in all its width, and one beside it.
+        let mut wide = Place::default();
+        wide.add([(13_500.0, 150.0); 3]);
+        wide.set_room((18_000, 180), 1.0);
+        wide.set(1.0, None);
+        assert_eq!(wide.size(0), (18_000, 200));
+        all_seen(&wide);
+        wide.set_room((1_000, 180), 1.0);
+        all_seen(&wide);
+        // Six at a time, of which each might be made at once, but not all.
+        let mut six = Place::default();
+        six.add([(11_250.0, 262.5); 9]);
+        six.set_room((3_840, 2_160), 1.0);
+        six.set(1.0, None);
+        six.go(0);
+        assert_eq!((six.size(0), six.seen()), ((15_000, 350), 0..6));
+        let made = all_seen(&six);
+        assert!(made.iter().take(6).all(|d| d.area.0 < 15_000));
+    }
+
+    /// Until all that is seen is there, with nothing there before.
+    fn all_seen(place: &Place) -> Vec<Draw> {
+        let mut held = Held::default();
+        let made = all(&mut held, place);
+        for page in place.seen() {
+            assert!(held.is_clear(page, place), "{page} of {place:?}");
+            assert_eq!(held.gaps(page, place), []);
+        }
+        made
+    }
+
+    #[test]
+    fn whatever_one_does_it_is_clear_in_the_end_and_never_too_much() {
+        let mut number = 7_u64;
+        let mut next = |below: u64| {
+            number = number
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695);
+            (number >> 33) % below
+        };
+        for _ in 0..60 {
+            let mut place = Place::default();
+            let mut held = Held::default();
+            let side = |n: u64| [60.0, 300.0, 600.0, 842.0, 3_000.0, 14_400.0][n as usize];
+            place.add(
+                (0..12)
+                    .map(|_| (side(next(6)), side(next(6))))
+                    .collect::<Vec<_>>(),
+            );
+            for _ in 0..25 {
+                match next(6) {
+                    0 => {
+                        let room = [(700, 500), (1_900, 1_000), (3_840, 2_100), (7_680, 4_320)];
+                        place.set_room(room[next(4) as usize], [1.0, 1.5, 2.0][next(3) as usize]);
+                    }
+                    1 => _ = place.set([0.25, 1.0, 2.5, 8.0][next(4) as usize], None),
+                    2 => _ = place.go(next(12) as usize),
+                    3 => _ = place.fit([How::Width, How::Whole][next(2) as usize]),
+                    _ => _ = place.by(next(900) as f64 - 450.0, next(3_000) as f64 - 1_500.0),
+                }
+                // Now and then somebody goes on before all of it is there.
+                if next(3) == 0 {
+                    let wants = held.wants(&place, |_| true, &[]);
+                    held.make_room(&place, &wants);
+                    if let Some(draw) = wants.first() {
+                        held.add(piece(*draw), &place);
+                    }
+                    continue;
+                }
+                all(&mut held, &place);
+                for page in place.seen() {
+                    assert!(held.is_clear(page, &place), "{page} of {place:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_not_there_of_a_page_is_known() {
+        let mut place = place(1, (1_000, 1_000));
+        place.set(8.0, None);
+        place.go(0);
+        let mut held = Held::default();
+        let part = place.part(0).unwrap();
+        assert_eq!(held.gaps(0, &place), [part]);
+        held.add(piece(held.wants(&place, |_| true, &[])[0]), &place);
+        assert_eq!(held.gaps(0, &place), []);
+        let end = held.pieces[0].draw.area.1;
+        place.by(0.0, f64::from(end) - 300.0);
+        let part = place.part(0).unwrap();
+        let gap = Part {
+            at: (part.at.0, end),
+            area: (1_000, 700),
+        };
+        assert_eq!(held.gaps(0, &place), [gap]);
+        // It is seen anyhow if all of it is there, however small.
+        held.add(piece(Draw::all(0, (60, 80))), &place);
+        assert_eq!(held.gaps(0, &place), []);
     }
 
     #[test]

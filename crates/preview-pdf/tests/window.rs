@@ -350,6 +350,11 @@ impl Picture {
 
 /// What this process has for itself, and those it started, whichever they are.
 fn memory() -> usize {
+    let (own, others) = memories();
+    own + others
+}
+
+fn memories() -> (usize, usize) {
     let own = |process: HANDLE| {
         let mut how = PROCESS_MEMORY_COUNTERS_EX2::default();
         // SAFETY: the structure says how long it is.
@@ -362,14 +367,14 @@ fn memory() -> usize {
     };
     // SAFETY: only asks; the handle that is opened is closed.
     unsafe {
-        let mut all = own(GetCurrentProcess());
+        let mut others = 0;
         for id in started() {
             if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) {
-                all += own(process);
+                others += own(process);
                 let _ = CloseHandle(process);
             }
         }
-        all
+        (own(GetCurrentProcess()), others)
     }
 }
 
@@ -408,11 +413,16 @@ impl Watch {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         let thread = std::thread::spawn(move || {
-            let mut most = 0;
+            let (mut most, mut each) = (0, (0, 0, 0));
             while !stopped.load(Ordering::Relaxed) {
-                most = most.max(memory());
+                let (own, others) = memories();
+                if own + others > most {
+                    most = own + others;
+                    each = (own >> 20, others >> 20, started().len());
+                }
                 nap(4);
             }
+            println!("at most {each:?}");
             most
         });
         let thread = Some(thread);
