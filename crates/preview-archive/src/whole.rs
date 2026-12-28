@@ -15,7 +15,7 @@ const SEVERAL: [Encoding; 4] = [
     Encoding::EUC_KR,
 ];
 /// Those and all the others, where every `/`, `\` and `.` is what it looks like.
-const WAYS: usize = SEVERAL.len() + 1;
+pub(crate) const WAYS: usize = SEVERAL.len() + 1;
 
 /// Which bytes begin a letter of two.
 #[derive(Clone, Debug)]
@@ -70,12 +70,13 @@ pub struct Found {
     pub(crate) folder: u8,
     /// The first of the last bytes that are kept is the second half of a letter.
     pub(crate) half: u8,
-    /// Of all of it: two that differ only in the middle are not the same.
-    pub(crate) hash: u64,
+    /// Of all of its path, for each way: the same for two that are the same file of the same folder, whichever separators
+    /// they have.
+    pub(crate) hash: [u64; WAYS],
 }
 
 /// Where one is in it, in one of the ways.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 struct Place {
     /// The byte before, if a letter began with it that may go on.
     lead: Option<u8>,
@@ -83,6 +84,35 @@ struct Place {
     up: u8,
     is_odd: bool,
     is_folder: bool,
+    /// Of all up to there, and of all up to the last separator.
+    hash: u64,
+    before: u64,
+}
+
+/// FNV-1a.
+fn hash(before: u64, byte: u8) -> u64 {
+    (before ^ u64::from(byte)).wrapping_mul(0x100_0000_01B3)
+}
+
+impl Place {
+    const FIRST: Place = Place {
+        lead: None,
+        up: 0,
+        is_odd: false,
+        is_folder: false,
+        hash: 0xCBF2_9CE4_8422_2325,
+        before: 0xCBF2_9CE4_8422_2325,
+    };
+
+    /// Behind one step of the path. Nothing at all and `.` are none.
+    fn end(&mut self) {
+        if self.up > 1 {
+            self.before = hash(self.hash, b'/');
+        }
+        self.hash = self.before;
+        self.is_odd |= self.up == 2;
+        self.up = 0;
+    }
 }
 
 /// Goes through a name, in pieces of any size.
@@ -92,16 +122,14 @@ pub(crate) struct Walk {
     /// For each of the last bytes in which ways it is the second half of a letter.
     halves: [u8; LAST],
     count: usize,
-    hash: u64,
 }
 
 impl Walk {
     pub fn new() -> Walk {
         Walk {
-            places: Default::default(),
+            places: [Place::FIRST; WAYS],
             halves: [0; LAST],
             count: 0,
-            hash: 0xCBF2_9CE4_8422_2325,
         }
     }
 
@@ -120,13 +148,14 @@ impl Walk {
                 {
                     *half |= 1 << way;
                     place.up = 3;
+                    place.hash = hash(place.hash, byte);
                     continue;
                 }
                 match byte {
                     b'/' | b'\\' => {
-                        place.is_odd |= place.up == 2;
-                        place.up = 0;
+                        place.end();
                         place.is_folder = true;
+                        continue;
                     }
                     b'.' => place.up = (place.up + 1).min(3),
                     _ => {
@@ -136,26 +165,25 @@ impl Walk {
                         place.lead = Some(byte);
                     }
                 }
+                place.hash = hash(place.hash, byte);
             }
         }
         self.count += piece.len();
-        // FNV-1a.
-        for byte in piece {
-            self.hash = (self.hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01B3);
-        }
     }
 
     /// For one with more bytes than those that are kept of its end.
     pub fn found(&self) -> Found {
+        let mut places = self.places;
+        places.iter_mut().for_each(Place::end);
         let bits = |is: fn(&Place) -> bool| {
-            let bits = self.places.iter().rev();
+            let bits = places.iter().rev();
             bits.fold(0, |all, place| all << 1 | u8::from(is(place)))
         };
         Found {
-            odd: bits(|place| place.is_odd || place.up == 2),
+            odd: bits(|place| place.is_odd),
             folder: bits(|place| place.is_folder),
             half: self.halves[self.count % LAST],
-            hash: self.hash,
+            hash: places.map(|place| place.hash),
         }
     }
 }

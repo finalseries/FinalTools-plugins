@@ -7,7 +7,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::list::{End, Item, Kind, Name, Record, Records};
+use crate::list::{Item, Kind, Name, Record, Records};
 use crate::names::Reading;
 use crate::order::Keys;
 
@@ -212,8 +212,8 @@ impl Tree {
             let text = reading.text(&item.name.bytes[at.step.clone()], item.name.sure);
             // Of those that are in the same folder only one needs it.
             let key = (!at.is_inner).then(|| key.of(&text));
-            let end = item.name.end.filter(|_| !at.is_inner);
-            Some((self.hash_of(&text, end), key, at))
+            let whole = reading.hash(&item.name).filter(|_| !at.is_inner);
+            Some((whole.unwrap_or_else(|| self.hash_of(&text)), key, at))
         });
         for (n, known) in here.iter().copied().zip(known) {
             let Some((hash, made, at)) = known else {
@@ -282,7 +282,12 @@ impl Tree {
         let of = |(node, key): (&Node, Box<[u8]>)| {
             let item = items.get(node.item);
             let is_folder = node.what == What::Folder || reading.is_folder(&item.name, item.kind);
-            (!is_folder, key, item.name.bytes)
+            (
+                !is_folder,
+                key,
+                item.name.bytes,
+                item.name.end.map(|end| end.bytes),
+            )
         };
         let ranks: Vec<_> = new.iter().zip(keys).map(of).collect();
         let mut sorted: Vec<u32> = (0..new.len() as u32).collect();
@@ -305,7 +310,8 @@ impl Tree {
         let known = each(all.len(), |at| {
             let name = items.get(self.order[all.start as usize + at]).name;
             let text = reading.text(name.bytes, name.sure);
-            (self.hash_of(&text, name.end), key.of(&text))
+            let hash = reading.hash(&name).unwrap_or_else(|| self.hash_of(&text));
+            (hash, key.of(&text))
         });
         for (hash, _) in &known {
             *names.entry(*hash).or_default() += 1;
@@ -329,10 +335,8 @@ impl Tree {
         from..self.nodes.len() as u32
     }
 
-    /// Two that are not there whole may still differ behind that.
-    fn hash_of(&self, text: &str, end: Option<End>) -> u64 {
-        let before = end.map_or(0, |end| end.found.hash);
-        hash_of(&self.hash, before, text)
+    fn hash_of(&self, text: &str) -> u64 {
+        hash_of(&self.hash, 0, text)
     }
 
     /// Whether it is one that can be opened. [`Tree::list`] is to be called then.
@@ -472,7 +476,7 @@ impl Tree {
         for (level, at) in way.iter().enumerate() {
             let one = if at.is_inner {
                 let text = reading.text(&item.name.bytes[at.step.clone()], item.name.sure);
-                let hash = self.hash_of(&text, None);
+                let hash = self.hash_of(&text);
                 all.clone().find(|n| {
                     let node = self.node(*n);
                     node.what == What::Folder && node.hash == hash
@@ -973,6 +977,25 @@ pub(crate) mod tests {
         assert!(seen[3].ends_with("\\+"), "{}", seen[3]);
         let sum = sum(&all.items, &all.reading);
         assert_eq!((sum.files, sum.folders), (6, 1));
+
+        // The same one, however its folder is written, and others beside it in the order of their ends.
+        let in_folder = |path: &str, end: &str| [path.as_bytes(), &long(end)].concat();
+        let mut all = All::of(&[
+            &in_folder("d/", ".txt"),
+            &in_folder("d/", ".exe"),
+            &in_folder("d\\", ".txt"),
+            &in_folder("./d//./", ".txt"),
+            &in_folder("d/", ".doc"),
+            &in_folder("e/", ".doc"),
+        ]);
+        all.turn(0);
+        let seen = all.seen();
+        let ends: Vec<_> = seen[1..6]
+            .iter()
+            .map(|n| n.rsplit('.').next().unwrap())
+            .collect();
+        // Of the first one there is less, for more of what is kept is its folder.
+        assert_eq!(ends, ["txt*", "doc", "exe", "txt*", "txt*"]);
     }
 
     #[test]

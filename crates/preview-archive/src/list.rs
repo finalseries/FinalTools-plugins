@@ -11,6 +11,8 @@ pub const LONG: usize = 4 * 4_096;
 pub const LAST: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// They are made one at a time from what was sent, and none is kept.
+#[allow(clippy::large_enum_variant)]
 pub enum Record<'a> {
     /// The first of all, once.
     Head(Head),
@@ -210,7 +212,10 @@ fn write_name(name: &Name, to: &mut Vec<u8>) {
     if let Some(End { bytes, found }) = name.end {
         write(bytes);
         to.extend([found.odd, found.folder, found.half]);
-        to.extend(found.hash.to_le_bytes());
+        found
+            .hash
+            .iter()
+            .for_each(|hash| to.extend(hash.to_le_bytes()));
     }
 }
 
@@ -254,15 +259,17 @@ impl<'a> Records<'a> {
         let flags = self.byte()?;
         let bytes = self.bytes()?;
         let end = if flags & 2 != 0 {
-            Some(End {
-                bytes: self.bytes()?,
-                found: Found {
-                    odd: self.byte()?,
-                    folder: self.byte()?,
-                    half: self.byte()?,
-                    hash: self.number()?,
-                },
-            })
+            let bytes = self.bytes()?;
+            let mut found = Found {
+                odd: self.byte()?,
+                folder: self.byte()?,
+                half: self.byte()?,
+                ..Found::default()
+            };
+            for hash in &mut found.hash {
+                *hash = self.number()?;
+            }
+            Some(End { bytes, found })
         } else {
             None
         };

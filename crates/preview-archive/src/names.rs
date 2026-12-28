@@ -123,10 +123,23 @@ impl Reading {
         }
     }
 
+    fn way(&self, sure: bool) -> u8 {
+        if sure {
+            whole::way_of(None)
+        } else {
+            self.way
+        }
+    }
+
     /// Whether it is one of those in how this name is read.
     fn is_in(&self, ways: u8, sure: bool) -> bool {
-        let way = if sure { whole::way_of(None) } else { self.way };
-        ways >> way & 1 != 0
+        ways >> self.way(sure) & 1 != 0
+    }
+
+    /// The same for each that is the same path, if it is too long to be there whole.
+    pub fn hash(&self, name: &Name) -> Option<u64> {
+        let way = usize::from(self.way(name.sure));
+        name.end.map(|end| end.found.hash[way])
     }
 
     pub fn code(&self) -> Code {
@@ -190,7 +203,8 @@ impl Reading {
             half.iter().position(|b| *b < 0x30)
         };
         let from = from.unwrap_or_else(|| self.is_in(end.found.half, sure).into());
-        let text = self.text(&bytes[from..], sure);
+        // Who says these may be wrong about them.
+        let text = self.text(bytes.get(from..).unwrap_or_default(), sure);
         let skip = text.chars().count().saturating_sub(count);
         text.chars().skip(skip).collect()
     }
@@ -598,6 +612,9 @@ mod tests {
         };
         assert_eq!(utf8.last(&end(&bytes[1..]), true, 7), "文名称.txt");
         assert_eq!(utf8.last(&end(&bytes[1..]), true, 5), "称.txt");
+        let mut none = end(b"");
+        none.found.half = !0;
+        assert_eq!(read(Code::Of(Encoding::BIG5)).last(&none, false, 5), "");
         let big5 = read(Code::Of(Encoding::BIG5));
         assert_eq!(big5.last(&end(b"\x5C \xA5\x5C.txt"), false, 32), " 功.txt");
     }
