@@ -200,6 +200,39 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_mouse_that_moves_along_with_a_pen_does_not_lift_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("along");
+    let (desk, cx) = open(&folder, cx);
+    let line: Vec<_> = WAVE.iter().map(|p| spot(&desk, 0, *p, cx)).collect();
+    for (n, at) in line.iter().enumerate() {
+        cx.update(|window, cx| {
+            let scale = window.scale_factor();
+            let touch = Touch {
+                x: f32::from(at.x) * scale,
+                y: f32::from(at.y) * scale,
+                p: 0.7,
+                eraser: false,
+            };
+            let what = if n == 0 {
+                Pen::Down(touch)
+            } else {
+                Pen::Move(touch)
+            };
+            desk.update(cx, |d, cx| d.pen(&[what], window, cx));
+        });
+        cx.simulate_mouse_move(*at, None, Modifiers::none());
+        cx.simulate_mouse_up(*at, MouseButton::Left, Modifiers::none());
+    }
+    assert!(marks(&desk, 0, cx).is_empty(), "it still touches");
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.pen(&[Pen::Up], window, cx)));
+    let all = marks(&desk, 0, cx);
+    let Mark::Stroke(stroke) = &*all[0] else {
+        panic!("another mark");
+    };
+    assert_eq!((all.len(), stroke.dots.len()), (1, WAVE.len()));
+}
+
+#[gpui::test]
 fn a_board_is_saved_by_itself_and_open_the_next_time(cx: &mut TestAppContext) {
     let folder = Folder::new("save");
     let (desk, cx) = open(&folder, cx);

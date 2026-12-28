@@ -479,6 +479,8 @@ impl Desk {
 
     fn mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        // Whatever a pen did, it is not told of its end any more.
+        self.touched = false;
         if event.button == MouseButton::Middle {
             self.lift(cx);
             self.pan = Some(event.position);
@@ -489,7 +491,7 @@ impl Desk {
     }
 
     fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &Window, cx: &mut Context<Self>) {
-        if self.live.is_none() && self.pan.is_none() {
+        if self.touched || self.live.is_none() && self.pan.is_none() {
             return;
         }
         // It was let go where nobody told of it.

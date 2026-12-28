@@ -127,6 +127,8 @@ pub struct Desk {
     ratios: Rc<std::cell::Cell<Pixels>>,
     said: SharedString,
     hush: Option<Task<()>>,
+    /// A pen touches. The mouse that Windows moves along with it does not count.
+    touched: bool,
     /// A pen was here, so its pressure comes.
     heard: bool,
     /// It says that no pressure comes.
@@ -201,6 +203,7 @@ impl Desk {
             ratios: Rc::default(),
             said: SharedString::default(),
             hush: None,
+            touched: false,
             heard: false,
             warns: false,
         };
@@ -666,12 +669,13 @@ impl Desk {
                 Pen::Down(touch) => {
                     draws = self.press(at(touch), touch.p, touch.eraser, cx);
                     if draws {
-                        (self.heard, self.warns) = (true, false);
+                        (self.touched, self.heard, self.warns) = (true, true, false);
                         window.focus(&self.focus, cx);
                     }
                 }
                 Pen::Move(touch) => self.drag(at(touch), touch.p, straight),
                 Pen::Up => {
+                    self.touched = false;
                     self.lift(cx);
                     // Not when it goes down: the pen would be taken from the window in the middle of the stroke.
                     if !window.is_window_active() {
@@ -840,6 +844,9 @@ impl Desk {
     }
 
     fn mouse_lifted(&mut self, cx: &mut Context<Self>) {
+        if self.touched {
+            return;
+        }
         let drew = matches!(
             self.live,
             Some(Live {
