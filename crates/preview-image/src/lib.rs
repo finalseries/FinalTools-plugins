@@ -2,6 +2,7 @@
 //!
 //! - [`Pictures`]: decodes one in the process that reads (`safe_read::worker`), and hands it over in strips ([`part`]);
 //! - [`body`]: shows them in a window (`preview_window`), at any size and the right way up;
+//! - [`cover`]: a picture that is inside of another file, by the same decoders in the same process;
 //! - [`copy`]: puts one on the clipboard, in a process of its own that ends with that.
 
 #![cfg(windows)]
@@ -12,6 +13,7 @@ pub mod body;
 mod clipboard;
 mod color;
 pub mod copy;
+pub mod cover;
 mod file;
 mod film;
 mod grain;
