@@ -6,6 +6,7 @@
 //! comes as [`Board::changed`].
 
 mod covers;
+mod foot;
 pub mod icons;
 mod list;
 mod lists;
@@ -212,6 +213,8 @@ pub struct Board {
     folded: bool,
     /// Songs that were put into the queue a moment ago.
     added: Vec<Entry>,
+    /// What the person last chose here to play.
+    played: Option<Entry>,
     /// The person signs in on a page in the panel, which is there.
     signs: bool,
     page_was: Option<Spot>,
@@ -297,6 +300,7 @@ impl Board {
             lists_grid: ScrollHandle::new(),
             folded: true,
             added: Vec::new(),
+            played: None,
             signs: false,
             page_was: None,
             film: None,
@@ -637,6 +641,7 @@ impl Board {
         match self.chosen.filter(|&n| n < self.rows.len()) {
             Some(n) => self.enter_row(n, cx),
             None if text.is_empty() => self.play_or_pause(),
+            None if self.is_aside() => self.go_aside(false, cx),
             None => {
                 let found = self.finder.found();
                 let same = found.is_some_and(|f| f.text == text && !f.failed);
@@ -669,10 +674,12 @@ impl Board {
             self.wrong = None;
         } else if self.keys {
             self.keys = false;
-        } else if self.finder.back()
+        } else if !self.is_aside() && self.finder.back()
             || self.in_lists() && self.lists.depth() > 1 && self.lists.back()
         {
             self.chosen = None;
+        } else if self.is_searching() {
+            self.go_aside(true, cx);
         } else if !self.search.read(cx).text().is_empty() || self.finder.found().is_some() {
             self.leave_search(cx);
         } else if self.panel.is_none() {
@@ -715,6 +722,7 @@ impl Board {
             Rows::Empty => {}
             Rows::Queued(items) => {
                 let (ask, item) = items[n];
+                self.played = None;
                 self.player().play_from(ask, item);
             }
             Rows::Entries(entries) => {
@@ -722,7 +730,7 @@ impl Board {
                 if entries[n].opens {
                     self.open(&entries[n], cx);
                 } else {
-                    self.act(&entries[n], Act::Now, cx);
+                    self.play(&entries[n], cx);
                 }
             }
         }
@@ -752,10 +760,56 @@ impl Board {
         cx.notify();
     }
 
+    /// What plays, or rests, is this one, or was chosen as part of it.
+    fn is_on(&self, entry: &Entry) -> bool {
+        let player = self.player();
+        let Some(playing) = player.live().and_then(|z| z.playing.as_ref()) else {
+            return false;
+        };
+        let last = self.played.as_ref();
+        let alike = |of: &Entry| {
+            (&of.title, &of.subtitle, &of.image) == (&entry.title, &entry.subtitle, &entry.image)
+        };
+        if entry.opens {
+            return last.is_some_and(alike);
+        }
+        let is = |of: &Entry| {
+            let by = playing.lines.line2.as_deref().unwrap_or_default();
+            // It may be of several, who are not written in the same way everywhere.
+            let first = by.split([',', '、', '&', '/']).next().unwrap_or_default();
+            playing.lines.line1.as_ref() == Some(&of.title) && of.subtitle.contains(first.trim())
+        };
+        // Of several of the same name it is the one that was pressed.
+        is(entry) && last.filter(|l| is(l)).is_none_or(alike)
+    }
+
+    /// The icon of what a press on its cover does then.
+    fn main_of(&self, entry: &Entry) -> Option<&'static str> {
+        let on = self.is_on(entry);
+        let main = self.player().live().filter(|_| on)?.main()?;
+        Some(match main {
+            "pause" => icons::pause,
+            "stop" => icons::stop,
+            _ => icons::play,
+        })
+    }
+
+    /// Plays it, or pauses and goes on when it is what plays.
+    fn play(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        match self.main_of(entry) {
+            Some(_) => self.play_or_pause(),
+            None => self.act(entry, Act::Now, cx),
+        }
+        cx.notify();
+    }
+
     fn act(&mut self, entry: &Entry, act: Act, cx: &mut Context<Self>) {
         self.over = None;
         let output = self.player().output().map(String::from);
         if let Some(output) = output {
+            if matches!(act, Act::Now | Act::Shuffle) {
+                self.played = Some(entry.clone());
+            }
             self.finds().act(entry, act, &output);
         }
         cx.notify();

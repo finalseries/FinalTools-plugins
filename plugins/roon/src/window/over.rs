@@ -3,7 +3,7 @@
 use gpui::{point, AnyElement, ClickEvent, Modifiers, MouseDownEvent};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, plain, shadow, tip};
+use super::parts::{bar, button, button_in, plain, shadow, tip, Line};
 use super::*;
 use crate::keys::Combo;
 use crate::zones::{Output, State, Zone};
@@ -94,7 +94,7 @@ impl Board {
         id: &str,
         zone: Option<&str>,
         output: &Output,
-        look: (gpui::Hsla, bool),
+        look: Line,
         live: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -244,7 +244,8 @@ impl Board {
                 let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().sleep(&id, !sleeps);
                 });
-                button("power", icons::power, (28., 16.), words, Some(switch))
+                let said = format!("power-{n}").into();
+                button_in(said, "power", icons::power, (28., 16.), words, Some(switch))
             });
             let mut name = output.name.clone();
             if sleeps == Some(true) {
@@ -608,7 +609,11 @@ impl Board {
         Some(
             div()
                 .absolute()
-                .bottom(px(if small { 60. } else { 16. }))
+                .bottom(px(match small {
+                    true if self.has_foot() => foot::ROOM,
+                    true => 60.,
+                    false => 16.,
+                }))
                 .left(px(left))
                 .right_0()
                 .flex()
