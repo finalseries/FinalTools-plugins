@@ -35,6 +35,10 @@ required-features = ["trial"]
 name = "processes"
 required-features = ["trial"]
 
+[[test]]
+name = "ending"
+required-features = ["trial"]
+
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 line-field = { path = "../../crates/line-field", version = "0.1.0" }

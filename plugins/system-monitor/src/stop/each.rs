@@ -64,10 +64,7 @@ pub fn each<T: Send + Sync + 'static, R: Send + 'static>(
             }
         }
     }
-    queue
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    queue.lock().unwrap_or_else(PoisonError::into_inner).clear();
     out
 }
 

@@ -60,9 +60,19 @@ impl Looker {
                 _ => false,
             };
             // As many steps as there are processes: where it goes round in a circle that is an end.
-            let above = std::iter::successors(list.parent(n), |n| list.parent(*n));
-            let mut above = above.take(list.all.len()).map(|n| list.all[n].id);
-            if is_member || above.any(|id| targets.contains(&id) || self.new.contains(&id)) {
+            let above = std::iter::successors(Some(n), |n| list.parent(*n));
+            let is_below = above.take(list.all.len()).any(|n| {
+                let is_one = |id: &Identity| targets.contains(id) || self.new.contains(id);
+                match list.parent(n) {
+                    Some(parent) => is_one(&list.all[parent].id),
+                    // The one that started it is mostly gone by the last time, and it is asked for by that very look.
+                    None => {
+                        let mut all = targets.iter().chain(&self.new);
+                        all.any(|id| list.is_started_by(n, id))
+                    }
+                }
+            });
+            if is_member || is_below {
                 self.new.insert(one.id);
             }
         }

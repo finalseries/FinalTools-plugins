@@ -8,6 +8,7 @@ use gpui::SharedString;
 use super::Entry;
 use crate::metrics::cards::Used;
 use crate::metrics::details::{About, Integrity as Level};
+use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
 use crate::metrics::program::Claims;
 use crate::metrics::rate::{sum, Sum};
@@ -311,9 +312,14 @@ fn a_second(count: f64) -> SharedString {
 }
 
 pub fn created(of: &Entry) -> Shown<SharedString> {
+    created_at(of.id())
+}
+
+/// When it began, with the date and to the second.
+pub fn created_at(of: &Identity) -> Shown<SharedString> {
     // From 1601 to 1970, in tenths of microseconds.
     const EPOCH: i64 = 116_444_736_000_000_000;
-    let created = of.id().created.ok_or(Lack::Unknown);
+    let created = of.created.ok_or(Lack::Unknown);
     let text = |created: u64| {
         let since = (created as i64).saturating_sub(EPOCH) / 10_000;
         time::text(system::local(since)).into()

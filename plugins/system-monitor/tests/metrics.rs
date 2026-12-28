@@ -6,16 +6,17 @@
 //! Each runs in a process of its own, with a folder of its own for what it has go wrong (src/trial.rs).
 #![cfg(windows)]
 
+mod alone;
 mod sample;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use alone::{alone, Wishes};
 use sample::{again, Grandchild, Made, Sample, NO_WINDOW};
 use system_monitor::metrics::details::About;
 use system_monitor::metrics::hub::Hub;
@@ -33,51 +34,6 @@ const SECOND: Duration = Duration::from_secs(1);
 #[ignore = "what the other processes of these tests run"]
 fn sample() {
     sample::does();
-}
-
-/// Runs `case` in a process of its own. `with` tells several of one test from each other.
-fn alone(name: &str, with: &str, case: impl FnOnce(&Wishes)) {
-    if std::env::var("CASE").as_deref() == Ok(&format!("{name} {with}")) {
-        let place = std::env::var_os("SYSTEM_MONITOR_TRIAL").unwrap();
-        return case(&Wishes(place.into()));
-    }
-    let folder = format!("sm-metrics-{}-{name}-{with}", std::process::id());
-    let place = std::env::temp_dir().join(folder);
-    std::fs::create_dir_all(&place).unwrap();
-    let out = Command::new(std::env::current_exe().unwrap())
-        .args([name, "--exact", "--include-ignored", "--nocapture"])
-        .env("CASE", format!("{name} {with}"))
-        .env("WITH", with)
-        .env("SYSTEM_MONITOR_TRIAL", &place)
-        .creation_flags(NO_WINDOW)
-        .output()
-        .unwrap();
-    let said = String::from_utf8_lossy(&out.stdout);
-    print!("{said}");
-    let failed = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "{name} {with}: {failed}");
-    let _ = std::fs::remove_dir_all(&place);
-}
-
-struct Wishes(PathBuf);
-
-impl Wishes {
-    fn wish(&self, name: &str) {
-        self.wish_with(name, "");
-    }
-
-    fn wish_with(&self, name: &str, text: &str) {
-        std::fs::write(self.0.join(name), text).unwrap();
-    }
-
-    fn unwish(&self, name: &str) {
-        std::fs::remove_file(self.0.join(name)).unwrap();
-    }
-
-    fn said(&self, name: &str) -> Vec<String> {
-        let text = std::fs::read_to_string(self.0.join(name)).unwrap_or_default();
-        text.lines().map(str::to_owned).collect()
-    }
 }
 
 struct Watch {

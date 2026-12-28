@@ -3,6 +3,7 @@
 
 mod closer;
 mod copying;
+mod ends;
 mod list;
 mod popup;
 #[cfg(test)]
@@ -31,12 +32,14 @@ use crate::processes::table::{Go, How, Key, Lost, Of, Table};
 use crate::processes::{Entry, Found, Snapshot};
 use crate::settings::{Settings, INTERVAL, ORDER, SECONDS, SORT, VIEW};
 use crate::source::{Shown, LIMIT};
+use crate::stop::Stopper;
 use crate::system::NoPlace;
 use crate::theme::{color, Palette};
 use crate::words;
 use closer::{Closer, Fate};
 use copying::Copying;
 pub use copying::{CommandLine, Copied, NotCopied};
+use ends::Ends;
 use popup::Popup;
 
 /// The list, and the box to search in, among the controls.
@@ -97,6 +100,7 @@ pub struct Processes {
     /// computer's is the person's.
     clipboard: Clipboard,
     copying: Copying,
+    pub(super) ends: Ends,
     /// What was chosen when there was a list the last time, to say what it was if it is gone in the next.
     last_chosen: Option<Of>,
     /// Tests give it what it shows.
@@ -145,6 +149,7 @@ impl Processes {
         settings: &Settings,
         widths: Option<BTreeMap<String, f32>>,
         colors: Palette,
+        stopper: Stopper,
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Processes {
@@ -206,6 +211,7 @@ impl Processes {
                 copy(text).is_ok()
             }),
             copying: Copying::default(),
+            ends: Ends::new(stopper),
             last_chosen: None,
             #[cfg(test)]
             is_given: false,

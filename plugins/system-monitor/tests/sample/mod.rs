@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 
 use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Security::Authorization::{
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -322,45 +328,107 @@ fn windows(of: &str) {
     }
 }
 
+/// The path of a program of Windows' own: those are made many times faster than one that is looked at for viruses first.
+pub fn of_windows(name: &str) -> String {
+    let root = std::env::var("SystemRoot").unwrap();
+    format!("{root}\\System32\\{name}")
+}
+
 /// A process that was made and has not run yet.
 pub struct Made(PROCESS_INFORMATION);
 
 // SAFETY: handles are the process's.
 unsafe impl Send for Made {}
+// SAFETY: as above, and none is changed or closed through a reference.
+unsafe impl Sync for Made {}
 
 impl Made {
-    /// Always the same program with the same command line. One of Windows' own: those are made many times faster than one
-    /// that is looked at for viruses first.
+    /// Always the same program with the same command line.
     pub fn new() -> Made {
-        let root = std::env::var("SystemRoot").unwrap();
-        Made::of(&format!("{root}\\System32\\where.exe"))
+        Made::of(&of_windows("where.exe"))
     }
 
     /// With that command line.
     pub fn of(line: &str) -> Made {
+        Made::below(line, None).unwrap()
+    }
+
+    /// Windows has that one as what started it. None if that has ended.
+    pub fn below(line: &str, parent: Option<&Made>) -> Option<Made> {
         let mut line: Vec<u16> = line.encode_utf16().chain([0]).collect();
-        let start = STARTUPINFOW {
-            cb: size_of::<STARTUPINFOW>() as u32,
-            ..Default::default()
-        };
+        let mut start = STARTUPINFOEXW::default();
+        start.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         let mut made = PROCESS_INFORMATION::default();
-        // SAFETY: all outlive the call; the handles are closed once, by `drop`.
+        let mut more = [0_usize; 32];
+        let parent = parent.map(|p| p.0.hProcess);
+        // SAFETY: all outlive the calls, and there is more room than one more thing to say needs; the handles are closed
+        // once, by `drop`.
         unsafe {
+            if let Some(parent) = &parent {
+                let list = LPPROC_THREAD_ATTRIBUTE_LIST(more.as_mut_ptr().cast());
+                let mut size = size_of_val(&more);
+                InitializeProcThreadAttributeList(Some(list), 1, None, &mut size).unwrap();
+                let of = PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize;
+                let (at, long) = (&raw const *parent, size_of::<HANDLE>());
+                UpdateProcThreadAttribute(list, 0, of, Some(at.cast()), long, None, None).unwrap();
+                start.lpAttributeList = list;
+            }
             CreateProcessW(
                 PCWSTR::null(),
                 Some(PWSTR(line.as_mut_ptr())),
                 None,
                 None,
                 false,
-                CREATE_SUSPENDED | CREATE_NO_WINDOW,
+                CREATE_SUSPENDED | CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
                 None,
                 PCWSTR::null(),
-                &start,
+                &start.StartupInfo,
                 &mut made,
             )
-            .unwrap();
+            .map_err(|e| assert!(parent.is_some(), "{line:?}: {e}"))
+            .ok()?;
         }
-        Made(made)
+        Some(Made(made))
+    }
+
+    /// From now on nobody else may do more than look at it.
+    pub fn may_only_be_seen(&self) {
+        let mut of = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: the process is this one's own; what Windows made of the text is freed once.
+        unsafe {
+            let text = w!("D:(A;;0x101410;;;WD)");
+            let version = SDDL_REVISION_1;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(text, version, &mut of, None)
+                .unwrap();
+            SetKernelObjectSecurity(self.0.hProcess, DACL_SECURITY_INFORMATION, of).unwrap();
+            LocalFree(Some(HLOCAL(of.0)));
+        }
+    }
+
+    pub fn runs(&self) -> bool {
+        // SAFETY: the handle lives.
+        unsafe { WaitForSingleObject(self.0.hProcess, 0) == WAIT_TIMEOUT }
+    }
+
+    /// How many handles to it there are in all processes, with that of this test.
+    pub fn holders(&self) -> u32 {
+        windows::core::link!("ntdll.dll" "system" fn NtQueryObject(of: HANDLE, what: u32, to: *mut u32, long: u32, had: *mut u32) -> NTSTATUS);
+        // Its attributes, the rights of this handle, how many handles, and more.
+        let mut basic = [0_u32; 14];
+        let long = size_of_val(&basic) as u32;
+        // SAFETY: the place is as long as is said, and the handle lives.
+        let asked = unsafe { NtQueryObject(self.0.hProcess, 0, basic.as_mut_ptr(), long, &mut 0) };
+        asked.ok().unwrap();
+        basic[2]
+    }
+
+    /// Ends it, as [`Made::end`], and this test keeps hold of it, so that nobody has its number.
+    pub fn stops(&self) {
+        // SAFETY: the process is this one's own, and the handle lives.
+        unsafe {
+            let _ = TerminateProcess(self.0.hProcess, 0);
+            assert_eq!(WaitForSingleObject(self.0.hProcess, 10_000), WAIT_OBJECT_0);
+        }
     }
 
     pub fn id(&self) -> u32 {
@@ -369,11 +437,7 @@ impl Made {
 
     /// Ends it, and waits until it is gone: Windows takes its time.
     pub fn end(self) {
-        // SAFETY: the process is this one's own, and the handle lives.
-        unsafe {
-            let _ = TerminateProcess(self.0.hProcess, 0);
-            assert_eq!(WaitForSingleObject(self.0.hProcess, 10_000), WAIT_OBJECT_0);
-        }
+        self.stops();
     }
 }
 
@@ -391,13 +455,18 @@ impl Drop for Made {
 /// "重用程式": makes processes that do nothing and ends them, until enough of the numbers have been given again or the
 /// time is over. Those that have one stay. Some other program may have got one and keep it.
 pub fn again(numbers: &[u32], enough: usize, long: Duration) -> Vec<Made> {
+    again_of(&of_windows("where.exe"), numbers, enough, long)
+}
+
+/// The same with a program of that command line.
+pub fn again_of(line: &str, numbers: &[u32], enough: usize, long: Duration) -> Vec<Made> {
     let end = Instant::now() + long;
     let found = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..4 {
             scope.spawn(|| {
                 while Instant::now() < end && found.lock().unwrap().len() < enough {
-                    let made = Made::new();
+                    let made = Made::of(line);
                     if numbers.contains(&made.id()) {
                         found.lock().unwrap().push(made);
                     }

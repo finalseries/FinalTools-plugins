@@ -26,6 +26,8 @@ use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{Settings, Tell, APPEARANCE, COLUMN, ITEMS};
 use crate::source::{Lack, Shown};
+use crate::stop::guard::Ours;
+use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
@@ -56,6 +58,8 @@ pub enum Letter {
     CommandCopied(bool),
     /// Whether the place of a file was shown.
     Place(Result<(), system::NoPlace>),
+    /// Of the operation of that number.
+    Ends(u64, stop::News),
     /// Whether all was kept, before the window closes.
     Kept(Result<(), Failure>),
     #[cfg(feature = "trial")]
@@ -75,6 +79,8 @@ pub struct Start {
     pub shown_as: String,
     /// It was made sure that nobody else may read what is in it.
     pub private: bool,
+    /// What is never ended because it is this program's own.
+    pub ours: Arc<Ours>,
     pub frame: Option<Frame>,
 }
 
@@ -142,6 +148,8 @@ enum Question {
     CopyInfo(SharedString),
     /// With what was shown when it was asked (SM-EDGE-411).
     CopyCommand(CommandLine),
+    /// To end processes: which, [`processes`] has.
+    End,
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
 }
@@ -168,6 +176,10 @@ enum Does {
     Dismiss,
     Retry,
     Choose(Pick),
+    /// Shows what became of each process.
+    Each,
+    /// Goes to where the rights are explained.
+    About,
 }
 
 pub struct Shell {
@@ -286,7 +298,8 @@ impl Shell {
         ];
         let widths = start.frame.as_ref().map(|f| f.columns.clone());
         let colors = palette(start.settings.value(APPEARANCE), &start.look);
-        let processes = Processes::new(&start.settings, widths, colors, window, cx);
+        let stopper = Stopper::new(start.ours, start.ending.brake.clone());
+        let processes = Processes::new(&start.settings, widths, colors, stopper, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
@@ -411,6 +424,7 @@ impl Shell {
             Letter::Copied(result) => self.copied(result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),
             Letter::Place(result) => self.place_shown(result, cx),
+            Letter::Ends(number, news) => self.ends_news(number, news, window, cx),
             Letter::News(News::Minimized(is)) => {
                 self.minimized = is;
                 self.begin_or_end_looking(window, cx);
@@ -543,6 +557,9 @@ impl Shell {
         if let Some(done) = &self.done {
             add("done", done.clone(), &[Does::Dismiss]);
         }
+        for (key, text, does) in self.processes.ends.notices() {
+            add(key, text, &does);
+        }
         all
     }
 
@@ -569,17 +586,19 @@ impl Shell {
         self.told = now.into_iter().collect();
     }
 
-    fn does(&mut self, does: Does, key: &'static str, cx: &mut Context<Self>) {
+    fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match does {
             Does::Dismiss => {
                 if key == "done" {
                     self.done = None;
-                } else {
+                } else if !self.processes.ends.dismiss(key) {
                     self.dismissed.insert(key);
                 }
                 // The same is something new when it comes again.
                 self.read_out(cx);
             }
+            Does::Each => self.show_each(window, cx),
+            Does::About => self.go(Page::About, window, cx),
             Does::Retry | Does::Choose(_) if self.closing => {}
             Does::Retry => {
                 let ask = self.settings.save();
@@ -622,6 +641,10 @@ impl Shell {
         });
         self.question_scroll.set_offset(gpui::Point::default());
         window.focus(&cancel, cx);
+        // It counts from when it can be seen, and a long one takes a moment to be drawn.
+        cx.on_next_frame(window, |_, window, cx| {
+            cx.on_next_frame(window, |this, _, _| this.wait_again());
+        });
         cx.notify();
     }
 
@@ -636,6 +659,9 @@ impl Shell {
     /// The question goes, and the keyboard is where it was before it (SM-REQ-138).
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
         let asking = self.asking.take()?;
+        if asking.question == Question::End {
+            self.processes.ends.cancel();
+        }
         let back = asking.back.unwrap_or_else(|| self.page.key().into());
         let back = self.controls.get_mut().handle(back, cx);
         window.focus(&back, cx);
@@ -659,6 +685,9 @@ impl Shell {
         {
             return;
         }
+        if self.asks_to_end() {
+            return self.end_confirmed(window, cx);
+        }
         match self.settle(window, cx) {
             Some(Question::Reset) if self.closing => {}
             Some(Question::Reset) => self.keep(Some(Keep::Reset)),
@@ -677,6 +706,7 @@ impl Shell {
                 self.read_out(cx);
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
+            Some(Question::End) => {}
             Some(Question::Leave(_)) => {
                 let ask = self.settings.drop_changes();
                 self.keep(Some(ask));
@@ -745,6 +775,8 @@ impl Shell {
 
     /// Whether the window may close at once. If something is not kept yet it closes later, or asks (SM-REQ-208, 210).
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Whatever is being ended is not gone on with, even if the window stays after all (SM-EDGE-506).
+        self.ending.brake.pull();
         if !self.settings.has_changes() {
             self.ending.finish(Ended::Window);
             return true;
@@ -825,6 +857,9 @@ impl Shell {
     /// keyboard is there and not all of it fits, or else the page.
     fn scroll(&self, by: impl Fn(Pixels) -> Pixels, window: &Window, cx: &mut Context<Self>) {
         let is_at_notices = self.controls.borrow().region(window) == Some(Region::Notices);
+        if self.asks_to_end() {
+            return;
+        }
         let handle = match self.asking {
             Some(_) => &self.question_scroll,
             None if self.has_popup() => &self.processes.popup_scroll,

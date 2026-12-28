@@ -66,6 +66,11 @@ impl Listing {
         (is_certain && parent != n).then_some(parent)
     }
 
+    /// Whether `of` started it, which may have ended since.
+    pub fn is_started_by(&self, n: usize, of: &Identity) -> bool {
+        self.all[n].parent == of.pid && self.all[n].id.has_parent(of)
+    }
+
     /// Those below `top`, each after the one that started it and with how far down it is. The page has the same (04).
     fn below(&self, top: &[usize]) -> Vec<(usize, usize)> {
         let mut children: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -113,12 +118,28 @@ pub struct Plan {
     pub(super) known: HashSet<Identity>,
 }
 
+#[cfg(test)]
+impl Plan {
+    /// One that nothing was read for.
+    pub fn given(op: Op, targets: Vec<Target>, below: usize, still: usize) -> Plan {
+        Plan {
+            op,
+            targets,
+            below,
+            still,
+            known: HashSet::new(),
+        }
+    }
+}
+
 /// Why one is not to be ended, and with it none of the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
     Kept(Kept),
-    /// It cannot be told whether it is protected, or which it is.
+    /// It cannot be told whether it is protected.
     Unsure(Lack),
+    /// It cannot be told whether it is the one that was meant.
+    Unknown,
 }
 
 #[derive(Clone, Debug)]
@@ -171,7 +192,7 @@ fn chosen(op: &Op, list: &Listing, letters: &mut Letters) -> Result<Vec<(usize, 
     let of = |id: &Identity| match list.at(id.pid) {
         Some(n) if list.all[n].id.is(id) => Ok(n),
         Some(n) if !list.all[n].id.is_other(id) => {
-            Err(NoPlan::Refused(vec![list.refusal(n, Lack::Unknown)]))
+            Err(NoPlan::Refused(vec![list.refusal(n, Why::Unknown)]))
         }
         _ => Err(NoPlan::Gone),
     };
@@ -201,11 +222,11 @@ fn chosen(op: &Op, list: &Listing, letters: &mut Letters) -> Result<Vec<(usize, 
 }
 
 impl Listing {
-    fn refusal(&self, n: usize, lack: Lack) -> Refusal {
+    fn refusal(&self, n: usize, why: Why) -> Refusal {
         Refusal {
             id: self.all[n].id,
             name: Outside::new(&self.all[n].name, LONG),
-            why: Why::Unsure(lack),
+            why,
         }
     }
 }
@@ -234,7 +255,7 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
     for (n, _) in &all {
         let id = &list.all[*n].id;
         if !id.is_known() || id.sequence == Sequence::Unread {
-            unsure.push(list.refusal(*n, Lack::Unknown));
+            unsure.push(list.refusal(*n, Why::Unknown));
         }
     }
     if !unsure.is_empty() {
@@ -249,10 +270,7 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
     let numbers = list::sequences();
     let (mut targets, mut places, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for ((n, level), looked) in all.into_iter().zip(looked) {
-        let refuse = |why| Refusal {
-            why,
-            ..list.refusal(n, Lack::Unknown)
-        };
+        let mut refuse = |why| refused.push(list.refusal(n, why));
         let safety = match looked {
             None => Safety::Unsure(Lack::NoAnswer),
             Some(Err(NotHeld::Gone)) => continue,
@@ -260,12 +278,15 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
             Some(Ok((safety, held))) => match held.told(&numbers) {
                 Verdict::Gone => continue,
                 Verdict::Same(_) => safety,
-                Verdict::Unsure => Safety::Unsure(Lack::Unknown),
+                Verdict::Unsure => {
+                    refuse(Why::Unknown);
+                    continue;
+                }
             },
         };
         match safety {
-            Safety::Kept(why) => refused.push(refuse(Why::Kept(why))),
-            Safety::Unsure(lack) => refused.push(refuse(Why::Unsure(lack))),
+            Safety::Kept(why) => refuse(Why::Kept(why)),
+            Safety::Unsure(lack) => refuse(Why::Unsure(lack)),
             Safety::Free(whose) => {
                 places.push(n);
                 targets.push(Target {

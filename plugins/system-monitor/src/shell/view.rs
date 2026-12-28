@@ -30,7 +30,7 @@ impl Render for Shell {
         let notices = self.notices_view(cx);
         let page = self.page_view(window, cx);
         let popup = self.popup_view(window, cx);
-        let question = self.question_view(cx);
+        let question = self.question_view(window, cx);
 
         let focused = self.controls.get_mut().focused(window);
         let controls = self.controls.borrow();
@@ -164,13 +164,15 @@ impl Shell {
                     Does::Retry => ("retry", words::RETRY.text()),
                     Does::Choose(Pick::Defaults) => ("defaults", words::USE_DEFAULTS.text()),
                     Does::Choose(Pick::Previous) => ("previous", self.previous_label()),
+                    Does::Each => ("each", words::END_EACH.text()),
+                    Does::About => ("about", words::TO_ABOUT.text()),
                 };
                 self.button(
                     format!("{key}-{name}"),
                     label,
                     Region::Notices,
                     cx,
-                    move |this, _, cx| this.does(does, key, cx),
+                    move |this, window, cx| this.does(does, key, window, cx),
                 )
             });
             let buttons: Vec<_> = buttons.collect();
@@ -291,10 +293,11 @@ impl Shell {
             .into_any_element()
     }
 
-    fn question_view(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+    fn question_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let colors = self.colors();
         let asking = self.asking.as_ref()?;
         let mut other = None;
+        let ending = self.asked_to_end();
         let (title, what, confirm, cancel) = match &asking.question {
             Question::Reset => (
                 words::RESET_ASK,
@@ -333,6 +336,12 @@ impl Shell {
                 other = marked;
                 (words::COPY_COMMAND_ASK, what, confirm, words::CANCEL)
             }
+            Question::End => (
+                words::END_PROCESS,
+                words::END_WHAT.text(),
+                Some(words::END_CONFIRM),
+                words::CANCEL,
+            ),
             Question::Leave(why) => {
                 let names: Vec<_> = self
                     .settings
@@ -374,11 +383,22 @@ impl Shell {
                 this.settle(window, cx);
             },
         );
+        // A key that was down before the question came up is no answer to it, not even this one (SM-REQ-515).
+        let cancel = cancel.capture_key_down(|event, window, _| {
+            if event.is_held && matches!(&*event.keystroke.key, "enter" | "space") {
+                window.prevent_default();
+            }
+        });
         let answer = |name, word: Word, cx: &mut Context<Self>| {
             let is_other = name == OTHER;
-            let button = self.button(
+            let (label, why) = match &ending {
+                Some(ending) => (ending.confirm.clone(), ending.why_not.clone()),
+                None => (word.text(), None),
+            };
+            let button = self.button_or_why(
                 name,
-                word.text(),
+                label,
+                why,
                 Region::Question,
                 cx,
                 move |this, window, cx| this.confirm(is_other, window, cx),
@@ -398,7 +418,13 @@ impl Shell {
             Question::CopyCommand(of) => title.with(&[&of.name]),
             _ => title.text(),
         };
-        let whole = format!("{title} {what}");
+        let title = ending.as_ref().map_or(title, |e| e.title.clone());
+        let mut whole = format!("{title} {what}");
+        if let Some(ending) = &ending {
+            whole.push_str(&ending.spoken);
+        }
+        let lines = self.ends_lines(window, cx);
+        let is_ending = lines.is_some();
         let frame = div()
             .id("question")
             .role(Role::AlertDialog)
@@ -406,13 +432,15 @@ impl Shell {
             .aria_description(whole)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
-            .w(rems(30.))
+            .w(rems(if is_ending { 38. } else { 30. }))
             .max_w(relative(0.94))
             .max_h(relative(0.94))
             .flex()
             .flex_col()
-            .p_4()
-            .gap_3()
+            .map(|d| match is_ending {
+                true => d.p_3().gap_2(),
+                false => d.p_4().gap_3(),
+            })
             .rounded_lg()
             .border_1()
             .border_color(color(colors.edge))
@@ -420,8 +448,11 @@ impl Shell {
             .child(
                 div()
                     .id("question-text")
-                    .flex_1()
-                    .min_h_0()
+                    // What is asked stays in sight, and what it is about is scrolled below it (SM-EDGE-508).
+                    .map(|d| match is_ending {
+                        true => d.flex_none(),
+                        false => d.flex_1().min_h_0(),
+                    })
                     .overflow_y_scroll()
                     .track_scroll(&self.question_scroll)
                     .flex()
@@ -431,6 +462,7 @@ impl Shell {
                     .child(words_of("question-what", what))
                     .children(info),
             )
+            .children(lines)
             .child(
                 div()
                     .flex_none()

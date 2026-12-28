@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, BOOL, BSTR, HSTRING};
+use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -323,6 +323,9 @@ impl Person {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let ui: IUIAutomation =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            // Before each press it would bring the window to the front, and where that cannot be it waits two seconds.
+            let ui2: IUIAutomation2 = ui.cast().unwrap();
+            ui2.SetAutoSetFocus(false).unwrap();
             let rights =
                 PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
             let process = OpenProcess(rights, false, pid).unwrap();
@@ -463,9 +466,15 @@ impl Person {
     }
 
     pub fn waits_without(&self, words: &str, limit: Duration) {
-        until(&format!("end of “{words}”"), limit, || {
-            (!self.finds(words)).then_some(())
-        });
+        let end = Instant::now() + limit;
+        while self.finds(words) {
+            assert!(
+                Instant::now() < end,
+                "“{words}” is there after {limit:?}: {:#?}",
+                self.things()
+            );
+            pause(30);
+        }
     }
 
     /// Presses what has this name, as a screen reader does.
@@ -672,10 +681,16 @@ impl Person {
 
     pub fn waits_to_hear(&self, words: &str, limit: Duration) {
         let mut all = String::new();
-        until(&format!("“{words}” read out"), limit, || {
+        let end = Instant::now() + limit;
+        while !all.contains(words) {
+            assert!(
+                Instant::now() < end,
+                "“{words}” is not read out in {limit:?}, but {all:?}: {:#?}",
+                self.things()
+            );
+            pause(30);
             all.push_str(&self.hears());
-            all.contains(words).then_some(())
-        });
+        }
     }
 
     /// Whether the process is there, and what it said as it ended.

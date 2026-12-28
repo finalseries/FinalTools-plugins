@@ -31,7 +31,10 @@ pub enum End {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotDone {
     Kept(Kept),
+    /// It cannot be told whether it is protected.
     Unsure(Lack),
+    /// It cannot be told whether it is the one that was shown.
+    Unknown(Lack),
     /// Because of one of the others.
     Others,
     /// This program is closing.
@@ -91,7 +94,7 @@ pub fn act(
     let mut held = Vec::new();
     let mut is_well = true;
     for (n, loose) in loose.into_iter().enumerate() {
-        let unsure = |lack| End::NotDone(NotDone::Unsure(lack));
+        let unsure = |lack| End::NotDone(NotDone::Unknown(lack));
         ends[n] = match loose {
             None => unsure(Lack::NoAnswer),
             Some(Err(NotHeld::Gone)) => End::Before,

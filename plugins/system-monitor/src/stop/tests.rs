@@ -101,7 +101,7 @@ fn if_one_of_them_cannot_be_told_none_is_ended() {
     let (ends, _) = act(&plan, &ours(), || true);
     let others = End::NotDone(NotDone::Others);
     assert_eq!([ends[0], ends[2]], [others; 2]);
-    assert!(matches!(ends[1], End::NotDone(NotDone::Unsure(_))));
+    assert!(matches!(ends[1], End::NotDone(NotDone::Unknown(_))));
     assert!(all.iter_mut().all(runs));
     // And one that has ended holds up none of the others.
     plan.targets[1].id = id(all[1].0.id());
@@ -154,10 +154,7 @@ fn nothing_is_begun_with_once_the_brake_is_pulled() {
     assert!(go());
     brake.pull();
     assert!(!go() && brake.go()());
-    assert_eq!(
-        act(&plan, &ours(), go).0,
-        [End::NotDone(NotDone::Closing)]
-    );
+    assert_eq!(act(&plan, &ours(), go).0, [End::NotDone(NotDone::Closing)]);
     brake.hold();
     assert!(!brake.go()());
     brake.let_go();

@@ -1,6 +1,8 @@
 //! Which processes are never ended, whoever asks and with whatever rights (SM-REQ-507 to 511, C7). It goes by what Windows
 //! says of the one that is held, and never by a name.
 
+use std::time::{Duration, Instant};
+
 use ft_plugin_guest::core::process::ToProcess;
 use ft_plugin_guest::core::wire;
 
@@ -57,14 +59,26 @@ fn host(pid: u32) -> Option<Process> {
 }
 
 /// The number FinalTools says that it has, in the first thing it says. Only looked at: the SDK is to read it still, and
-/// does not pass it on. None when it does not say one, or nobody says anything.
-pub fn said_host(input: &[u8]) -> Option<u32> {
+/// does not pass it on. None as long as not all of it is there, and in it None when it does not say one.
+fn said_host(input: &[u8]) -> Option<Option<u32>> {
     let (length, rest) = input.split_first_chunk::<4>()?;
     let frame = rest.get(..u32::from_le_bytes(*length) as usize)?;
-    match wire::decode(frame).ok()?.0 {
-        ToProcess::Hello { host, .. } => Some(host).filter(|pid| *pid != 0),
+    Some(match wire::decode(frame) {
+        Ok((ToProcess::Hello { host, .. }, _)) => Some(host).filter(|pid| *pid != 0),
         _ => None,
+    })
+}
+
+/// The same from this program's own input. FinalTools says it at once; it is not waited for longer than this.
+pub fn hear_host() -> Option<u32> {
+    let until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < until {
+        if let Some(said) = said_host(&system::waiting_input(1 << 16)?) {
+            return said;
+        }
+        std::thread::sleep(Duration::from_millis(2));
     }
+    None
 }
 
 impl Ours {
@@ -202,10 +216,7 @@ mod tests {
         let service = judge(|s| (s.account, s.session) = (Ok(system()), Ok(0)));
         assert_eq!(service, Safety::Free(Whose::System));
         let other = account(5, &[21, 1, 2, 3, 1002]);
-        assert_eq!(
-            judge(|s| s.account = Ok(other)),
-            Safety::Free(Whose::Other)
-        );
+        assert_eq!(judge(|s| s.account = Ok(other)), Safety::Free(Whose::Other));
     }
 
     #[test]
@@ -263,18 +274,18 @@ mod tests {
             all
         };
         let whole = framed(&hello);
-        assert_eq!(said_host(&whole), Some(4321));
+        assert_eq!(said_host(&whole), Some(Some(4321)));
         let mut more = whole.clone();
         more.extend(framed(&ToProcess::Shown));
-        assert_eq!(said_host(&more), Some(4321));
+        assert_eq!(said_host(&more), Some(Some(4321)));
         assert_eq!(said_host(&whole[..whole.len() - 1]), None);
         assert_eq!(said_host(&[]), None);
-        assert_eq!(said_host(&framed(&ToProcess::Shown)), None);
+        assert_eq!(said_host(&framed(&ToProcess::Shown)), Some(None));
         // A FinalTools from before it was said.
         let mut old = hello;
         if let ToProcess::Hello { host, .. } = &mut old {
             *host = 0;
         }
-        assert_eq!(said_host(&framed(&old)), None);
+        assert_eq!(said_host(&framed(&old)), Some(None));
     }
 }

@@ -1,5 +1,5 @@
-//! What comes over the page until something in it is chosen: what can be done with a row, and which columns there are.
-//! Nothing here does anything to a process.
+//! What comes over the page until something in it is chosen: what can be done with a row, which columns there are, and what
+//! became of each process that was to be ended. Nothing here does anything to a process: [`super::ends`] asks first.
 
 use std::time::Instant;
 
@@ -9,9 +9,10 @@ use gpui::{
     Point, Role, SharedString, Window,
 };
 
-use super::super::controls::{Kind, Region};
+use super::super::controls::{switched_off, Kind, Region};
 use super::super::view::words_of;
 use super::super::Shell;
+use super::ends::{Kind as End, EACH};
 use super::LIST;
 use crate::processes::field::{Field, COLUMNS};
 use crate::processes::table::{Key, Of};
@@ -29,6 +30,7 @@ pub enum Act {
     CopyRow,
     CopyCell(Field),
     Place,
+    End(End),
 }
 
 pub enum What {
@@ -40,6 +42,8 @@ pub enum What {
         why_not: Option<SharedString>,
     },
     Columns,
+    /// What became of each.
+    Each,
 }
 
 pub struct Popup {
@@ -126,6 +130,12 @@ impl Shell {
             };
             let columns = columns.into_iter().filter(|f| !f.is_private());
             acts.extend(columns.map(Act::CopyCell));
+            // Below all that changes nothing.
+            match self.processes.table.chosen_one() {
+                Some(Of::Process(_)) => acts.extend([Act::End(End::One), Act::End(End::Tree)]),
+                Some(Of::Group(_)) => acts.push(Act::End(End::Group)),
+                None => {}
+            }
         }
         let why_not = (!can).then(|| self.why_not_chosen(key));
         if let Some(why) = &why_not {
@@ -186,8 +196,14 @@ impl Shell {
                     self.open_place(&of, cx);
                 }
             }
+            Act::End(kind) => self.end(kind, &of, false, cx),
             Act::Open(_) => {}
         }
+    }
+
+    pub(in super::super) fn show_each(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popup(window, cx);
+        self.open_popup(What::Each, EACH.into(), window, cx);
     }
 
     pub(in super::super) fn popup_view(
@@ -211,6 +227,13 @@ impl Shell {
                 .justify_center()
                 .child(self.columns_view(cx))
                 .into_any_element(),
+            What::Each => div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.each_view(window, cx))
+                .into_any_element(),
         };
         // A press beside it only takes it away.
         let behind = div()
@@ -225,7 +248,7 @@ impl Shell {
         Some(deferred(behind).into_any_element())
     }
 
-    fn popup_box(&self) -> gpui::Stateful<gpui::Div> {
+    pub(super) fn popup_box(&self) -> gpui::Stateful<gpui::Div> {
         let colors = self.colors();
         div()
             .id("popup")
@@ -265,14 +288,25 @@ impl Shell {
                 Some(Act::CopyRow) => words::COPY_ROW.text(),
                 Some(Act::CopyCell(field)) => words::COPY_CELL.with(&[&field.name().text()]),
                 Some(Act::Place) => words::OPEN_PLACE.text(),
+                Some(Act::End(kind)) => kind.name().text(),
                 None => words::CLOSE.text(),
+            };
+            let why_not = match (act, self.processes.table.chosen_one()) {
+                (Some(Act::End(kind)), Some(of)) => self.end_what(kind, &of, false).err(),
+                _ => None,
             };
             let name = format!("menu-{}", items.len());
             items.push(
-                self.menu_item(name.into(), label, cx, move |this, window, cx| match act {
-                    Some(act) => this.act(act, window, cx),
-                    None => drop(this.close_popup(window, cx)),
-                }),
+                self.menu_item(
+                    name.into(),
+                    label,
+                    why_not,
+                    cx,
+                    move |this, window, cx| match act {
+                        Some(act) => this.act(act, window, cx),
+                        None => drop(this.close_popup(window, cx)),
+                    },
+                ),
             );
         }
         let why = why_not.map(|why| {
@@ -296,20 +330,31 @@ impl Shell {
         &self,
         name: SharedString,
         label: SharedString,
+        why_not: Option<SharedString>,
         cx: &mut Context<Self>,
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> impl IntoElement {
         let colors = self.colors();
+        let is_off = why_not.is_some();
         let inside = div()
             .px_3()
             .py(rems(0.2))
             .rounded_md()
             .hover(|d| d.bg(color(colors.hover)))
-            .child(label.clone());
+            .when(is_off, |d| d.text_color(color(colors.faint)))
+            .child(label.clone())
+            .children(why_not.clone().map(|why| {
+                div()
+                    .max_w(rems(20.))
+                    .text_xs()
+                    .text_color(color(colors.faint))
+                    .child(why)
+            }));
         let region = Some(Region::Popup);
         self.pressable(name, Role::MenuItem, label, region, cx, does)
             .child(inside)
             .flex_none()
+            .when_some(why_not, |d, why| switched_off(d).aria_description(why))
     }
 
     /// Those there are, which of them are shown, and how wide they are. The command line is none of them (SM-REQ-406).

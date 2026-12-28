@@ -327,6 +327,8 @@ impl Shell {
             cx,
             |this, window, cx| this.pause_or_go_on(window, cx),
         ));
+        let chosen = processes.table.chosen_one();
+        buttons.extend(self.end_buttons_of_chosen(chosen.as_ref(), cx));
         let paused = self.paused().map(|paused| {
             div()
                 .px_2()

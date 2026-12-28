@@ -81,6 +81,7 @@ impl Stage {
             build: 26100,
             shown_as: "data".into(),
             private: true,
+            ours: Arc::new(Ours::new(None)),
             frame: Some(Frame {
                 area: Place::default(),
                 maximized: false,
