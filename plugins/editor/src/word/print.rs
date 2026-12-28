@@ -277,6 +277,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
             out.pages[n].push(Thing::Fill { area, color });
         });
     }
+    let mut media = editor.media_reader();
     let mut rels: Vec<String> = Vec::new();
     for p in &sheet.pars {
         let shown = &p.par.shown;
@@ -294,8 +295,7 @@ pub fn pages(editor: &Editor, window: &Window) -> Drawn {
                 let nth = rels.iter().position(|r| *r == shot.rel);
                 let nth = nth.unwrap_or_else(|| {
                     // One that is not in the file is none that can be drawn either.
-                    let bytes = editor.media(&shot.rel).map(|m| m.1.to_vec());
-                    out.pictures.push(bytes.unwrap_or_default());
+                    out.pictures.push(media(&shot.rel).unwrap_or_default());
                     rels.push(shot.rel.clone());
                     rels.len() - 1
                 });

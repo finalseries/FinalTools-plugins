@@ -32,6 +32,15 @@ fn archive(bytes: &[u8]) -> Option<Archive<'_>> {
     ZipArchive::new(Cursor::new(bytes)).ok()
 }
 
+fn read_part(zip: &mut Archive<'_>, name: &str) -> Option<Vec<u8>> {
+    let part = zip.by_name(name).ok()?;
+    let mut out = Vec::new();
+    // The size it says it has may be a lie.
+    let size = part.size();
+    part.take(size + 1).read_to_end(&mut out).ok()?;
+    (out.len() as u64 == size).then_some(out)
+}
+
 /// Where the relations of a part are.
 fn rels_of(part: &str) -> String {
     let (folder, name) = part.rsplit_once('/').unwrap_or(("", part));
@@ -101,13 +110,7 @@ impl Pack {
     }
 
     fn part(&self, name: &str) -> Option<Vec<u8>> {
-        let mut zip = archive(&self.bytes)?;
-        let part = zip.by_name(name).ok()?;
-        let mut out = Vec::new();
-        // The size it says it has may be a lie.
-        let size = part.size();
-        part.take(size + 1).read_to_end(&mut out).ok()?;
-        (out.len() as u64 == size).then_some(out)
+        read_part(&mut archive(&self.bytes)?, name)
     }
 
     fn text(&self, name: &str) -> Option<String> {
@@ -202,6 +205,28 @@ pub fn bytes(pack: &Pack, parts: &Parts, name: &str) -> Option<Rc<[u8]>> {
     match parts.get(name) {
         Some(new) => Some(new.clone()),
         None => pack.part(name).map(Into::into),
+    }
+}
+
+/// Pictures for one export. Only the first picture needs to read the relations,
+/// and only the first unchanged picture needs the zip directory.
+pub fn media_reader<'a>(
+    pack: &'a Pack,
+    parts: &'a Parts,
+) -> impl FnMut(&str) -> Option<Vec<u8>> + 'a {
+    let mut targets = None;
+    let mut zip = None;
+    move |rel| {
+        let targets = targets.get_or_insert_with(|| Targets::new(pack, parts));
+        let name = targets.get(rel)?;
+        if let Some(bytes) = parts.get(&name) {
+            return Some(bytes.to_vec());
+        }
+        let zip = zip.get_or_insert_with(|| archive(&pack.bytes)).as_mut()?;
+        let mut bytes = read_part(zip, &name)?;
+        // The export holds all the pictures at once.
+        bytes.shrink_to_fit();
+        Some(bytes)
     }
 }
 
@@ -586,6 +611,51 @@ mod tests {
             assert!(targets.by_id.get().is_some());
             assert_eq!(targets.get(first), expected);
         }
+    }
+
+    #[test]
+    fn pictures_use_the_current_parts_and_keep_reading_after_a_bad_entry() {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let stored =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        for (name, data) in [
+            ("_rels/.rels", include_str!("new/rels.xml")),
+            ("word/bad", "corrupt me"),
+            ("word/good", "original"),
+            ("word/changed", "old"),
+        ] {
+            zip.start_file(name, stored).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        let mut bytes = zip.finish().unwrap().into_inner();
+        let at = bytes.windows(10).position(|w| w == b"corrupt me").unwrap();
+        bytes[at] ^= 1; // Wrong CRC, intact directory.
+        let pack = Pack::open(bytes.into()).unwrap();
+        let rels = r#"<Relationships>
+            <Relationship Id="bad" Target="bad"/>
+            <Relationship Id="missing" Target="missing"/>
+            <Relationship Id="outside" Target="good" TargetMode="External"/>
+            <Relationship Id="empty"/>
+            <Relationship Id="empty" Target="good"/>
+            <Relationship Id="good" Target="./good"/>
+            <Relationship Id="good" Target="changed"/>
+            <Relationship Id="changed" Target="changed"/>
+        </Relationships>"#;
+        let mut parts = Parts::new();
+        parts.insert(rels_of(&pack.main), rels.as_bytes().into());
+        parts.insert("word/changed".into(), b"new".as_slice().into());
+        {
+            let mut read = media_reader(&pack, &parts);
+            assert_eq!(read("bad"), None);
+            assert_eq!(read("good").unwrap(), b"original");
+            for id in ["missing", "outside", "empty", "unknown", "bad"] {
+                assert_eq!(read(id), None);
+            }
+            assert_eq!(read("changed").unwrap(), b"new");
+            assert_eq!(read("good").unwrap(), b"original");
+        }
+        parts.insert(rels_of(&pack.main), b"\x80".as_slice().into());
+        assert_eq!(media_reader(&pack, &parts)("good"), None);
     }
 
     #[test]

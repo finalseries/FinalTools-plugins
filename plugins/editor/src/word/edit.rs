@@ -251,6 +251,10 @@ impl Editor {
         Some((name, bytes))
     }
 
+    pub fn media_reader(&self) -> impl FnMut(&str) -> Option<Vec<u8>> + '_ {
+        pack::media_reader(&self.pack, &self.now.parts)
+    }
+
     /// Where a link leads.
     pub fn address(&self, rel: &str) -> Option<String> {
         pack::target(&self.pack, &self.now.parts, rel)

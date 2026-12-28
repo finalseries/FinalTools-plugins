@@ -822,6 +822,7 @@ fn pictures_go_into_the_file() {
     editor.edge(true, false);
     assert!(editor.picture(b"\x89PNG", "png", (914400, 457200)));
     let picture = editor.picture_at(&Pos::new(&[0], 1)).unwrap();
+    assert_eq!(editor.media_reader()(&picture.rel).unwrap(), b"\x89PNG");
     let (name, bytes) = editor.media(&picture.rel).unwrap();
     assert_eq!(
         (&*name, &bytes[..]),

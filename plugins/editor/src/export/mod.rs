@@ -177,8 +177,7 @@ pub fn word(editor: &Editor, format: Format, to: &Path, window: &Window) -> Take
     if format == Format::Pdf {
         return Taken::Drawn(print::pages(editor, window));
     }
-    let media = |rel: &str| editor.media(rel).map(|m| m.1.to_vec());
-    take(of_word(editor), &media, format, to)
+    take(of_word(editor), editor.media_reader(), format, to)
 }
 
 /// Blocks from a document in `folder`, to become another file at `to`.
@@ -187,10 +186,15 @@ pub fn text(blocks: Vec<Block>, folder: Option<&Path>, format: Format, to: &Path
         let name = pictures::name(folder.unwrap_or(Path::new("")), address)?;
         Some(Pictures.load(&name).ok()??.into_owned())
     };
-    take(blocks::shown(blocks), &near, format, to)
+    take(blocks::shown(blocks), near, format, to)
 }
 
-fn take(mut blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Taken {
+fn take(
+    mut blocks: Vec<Block>,
+    mut images: impl FnMut(&str) -> Option<Vec<u8>>,
+    format: Format,
+    to: &Path,
+) -> Taken {
     let mut pictures = HashMap::new();
     blocks::pictures(&mut blocks, &mut |src| {
         if !pictures.contains_key(src) {
