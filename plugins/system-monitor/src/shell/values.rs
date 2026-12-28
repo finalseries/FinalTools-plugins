@@ -2,10 +2,9 @@
 //! round it, and so has a mark: neither can be taken for text of others, with or without colours (SM-REQ-322 to 324, 335
 //! to 339).
 
+use gpui::accesskit::Node;
 use gpui::prelude::*;
-#[cfg(feature = "trial")]
-use gpui::Role;
-use gpui::{div, AnyElement, SharedString};
+use gpui::{div, AnyElement, Div, Role, SharedString, Stateful};
 
 #[cfg(feature = "trial")]
 use super::view::words_of;
@@ -177,6 +176,21 @@ pub fn whole_of(of: &Outside, colors: Palette) -> gpui::Div {
         .flex_wrap()
         .items_center()
         .children(pieces(of, false, colors))
+}
+
+/// The name of something the keyboard may be at while its values change. Said of the element itself, each change would be told
+/// to a screen reader, and some read that out though nobody asked (SM-REQ-440). So the name is of a part of it that is not
+/// to be seen: whoever asks has it as it is now, and nobody is told.
+pub fn named_quietly(of: Stateful<Div>, name: String) -> Stateful<Div> {
+    of.a11y_synthetic_children(move |parts| {
+        let id = parts.synthetic_node_id("name");
+        let mut part = Node::new(Role::Label);
+        part.set_value(name);
+        part.set_hidden();
+        if parts.push_child(id, part) {
+            parts.parent_node().set_labelled_by(vec![id]);
+        }
+    })
 }
 
 /// A cell as a screen reader says it.

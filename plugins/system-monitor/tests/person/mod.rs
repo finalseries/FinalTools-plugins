@@ -241,6 +241,24 @@ impl IUIAutomationEventHandler_Impl for Hears_Impl {
     }
 }
 
+/// Whose name was told to have changed.
+#[implement(IUIAutomationPropertyChangedEventHandler)]
+struct Renamed(Arc<Mutex<Vec<UIA_CONTROLTYPE_ID>>>);
+
+impl IUIAutomationPropertyChangedEventHandler_Impl for Renamed_Impl {
+    fn HandlePropertyChangedEvent(
+        &self,
+        sender: windows::core::Ref<IUIAutomationElement>,
+        _: UIA_PROPERTY_ID,
+        _: &VARIANT,
+    ) -> windows::core::Result<()> {
+        // SAFETY: a call by value.
+        let kind = unsafe { sender.ok()?.CurrentControlType()? };
+        self.0.lock().unwrap().push(kind);
+        Ok(())
+    }
+}
+
 fn text(of: Option<BSTR>) -> String {
     of.map_or_else(String::new, |b| String::from_utf16_lossy(&b))
 }
@@ -593,6 +611,28 @@ impl Person {
     pub fn post(&self, message: u32, w: usize, l: isize) {
         // SAFETY: a message without pointers.
         unsafe { PostMessageW(Some(self.window), message, WPARAM(w), LPARAM(l)).unwrap() };
+    }
+
+    /// From now on, what the kind is of each whose name is said to have changed: some screen readers read that out of what
+    /// the keyboard is at.
+    pub fn renamed(&self) -> Arc<Mutex<Vec<UIA_CONTROLTYPE_ID>>> {
+        let all = Arc::new(Mutex::new(Vec::new()));
+        let handler: IUIAutomationPropertyChangedEventHandler = Renamed(all.clone()).into();
+        // SAFETY: as above.
+        unsafe {
+            let root = self.ui.ElementFromHandle(self.window).unwrap();
+            let of = [UIA_NamePropertyId];
+            self.ui
+                .AddPropertyChangedEventHandlerNativeArray(
+                    &root,
+                    TreeScope_Subtree,
+                    None,
+                    &handler,
+                    &of,
+                )
+                .unwrap();
+        }
+        all
     }
 
     /// What was read out by itself since it was last asked.

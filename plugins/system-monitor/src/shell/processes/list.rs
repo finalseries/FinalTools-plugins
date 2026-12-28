@@ -13,7 +13,7 @@ use gpui::{
 };
 
 use super::super::controls::{Kind, Region};
-use super::super::values::spoken;
+use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Page, PageDown, PageUp, Shell, Up};
 use super::{name_of, Pause, LIST, SEARCH};
@@ -673,13 +673,11 @@ impl Shell {
                 this.focus_on(LIST, window, cx);
                 this.press_row(key, cx);
             };
-        div()
-            .id(id)
-            .role(match is_flat {
-                true => Role::ListBoxOption,
-                false => Role::TreeItem,
-            })
-            .aria_label(said.join(&words::AND.text()))
+        let node = div().id(id).role(match is_flat {
+            true => Role::ListBoxOption,
+            false => Role::TreeItem,
+        });
+        named_quietly(node, said.join(&words::AND.text()))
             .aria_position_in_set(n)
             .aria_selected(table.chosen() == Some(&row.key))
             .when(!is_flat, |d| d.aria_level(row.level + 1))

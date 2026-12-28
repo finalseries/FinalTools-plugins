@@ -12,7 +12,7 @@ use gpui::{
 };
 
 use super::super::controls::Region;
-use super::super::values::spoken;
+use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{scroll_by, Down, End, Home, PageDown, PageUp, Shell, Up};
 use super::{name_of_process, time_of};
@@ -389,10 +389,8 @@ impl Shell {
             }
             _ => self.in_full(&value).into_any_element(),
         };
-        div()
-            .id(field.key())
-            .role(Role::ListBoxOption)
-            .aria_label(said)
+        let option = div().id(field.key()).role(Role::ListBoxOption);
+        named_quietly(option, said.to_string())
             .aria_position_in_set(n)
             .aria_selected(is_at)
             .when_some(what, |d, what| d.aria_description(what.text()))

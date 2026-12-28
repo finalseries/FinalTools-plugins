@@ -24,7 +24,10 @@ use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::StationsAndDesktops::*;
-use windows::Win32::UI::Accessibility::{UIA_HeaderControlTypeId, UIA_TextControlTypeId};
+use windows::Win32::UI::Accessibility::{
+    UIA_HeaderControlTypeId, UIA_ListItemControlTypeId, UIA_TextControlTypeId,
+    UIA_TreeItemControlTypeId,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ENTER: u16 = 0x0d;
@@ -746,7 +749,109 @@ fn nothing_is_read_while_nobody_can_see_it() {
     person.quits();
 }
 
-// --- 6. a real clipboard ---
+// --- 6. what a screen reader is told ---
+
+/// SM-REQ-440: the values change all the time, and whoever has them read out hears of it only when they ask.
+#[test]
+fn nothing_is_read_out_while_the_person_does_nothing() {
+    let place = Place::new("quiet");
+    let busy = Sample::new("busy=1");
+    let own = number(busy.id());
+    for view in ["groups", "list", "tree"] {
+        let person = open(&place, view, "name", false);
+        search_for(&person, &busy.id().to_string());
+        person.presses_row(&own);
+        let renamed = person.renamed();
+        // What was found is said when nobody types any more.
+        pause(1500);
+        person.hears();
+        renamed.lock().unwrap().clear();
+        let name = |t: person::Thing| t.name;
+        let watch = |what: &str, now: &dyn Fn() -> Option<String>| {
+            let mut all = std::collections::HashSet::new();
+            let end = Instant::now() + seconds(8);
+            while Instant::now() < end {
+                all.insert(now().unwrap());
+                pause(200);
+            }
+            // Whoever asks has what is so now.
+            assert!(all.len() > 1, "{view}, {what}: {all:?}");
+            assert_eq!(person.hears(), "", "{view}, {what}");
+            let told = std::mem::take(&mut *renamed.lock().unwrap());
+            let of_rows = [UIA_TreeItemControlTypeId, UIA_ListItemControlTypeId];
+            let told = told.iter().filter(|k| of_rows.contains(k)).count();
+            assert_eq!(told, 0, "{view}, {what}");
+        };
+        watch("the row", &|| person.row(&own).map(name));
+        if view == "groups" {
+            person.key(ENTER);
+            person.waits_for(&format!("（{}）", busy.id()), LONG);
+            person.goes_to(&t(words::DETAILS));
+            for _ in 0..3 {
+                person.key(DOWN);
+            }
+            pause(1500);
+            person.hears();
+            renamed.lock().unwrap().clear();
+            let field = words::IS.with(&[&words::OF_PROCESSOR.text(), ""]);
+            let field = |t: &person::Thing| t.chosen == Some(true) && t.name.starts_with(&*field);
+            watch("the field", &|| {
+                person.things().into_iter().find(field).map(name)
+            });
+        }
+        person.quits();
+    }
+}
+
+// --- 7. the place of a file ---
+
+/// SM-REQ-424, with Windows' own file manager: its window is asked what is marked in it, and closed again.
+#[test]
+#[ignore = "opens a window of the file manager"]
+fn the_place_of_a_file_is_shown_with_the_file_marked() {
+    let place = Place::new("place");
+    let folder = std::env::temp_dir().join(format!("sm-place, a & b {}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let root = std::env::var("SystemRoot").unwrap();
+    let file = folder.join("one, two (3) %TEMP% & 'x'.exe");
+    std::fs::copy(format!("{root}\\System32\\where.exe"), &file).unwrap();
+    std::fs::write(folder.join("another.txt"), "").unwrap();
+    let made = Made::of(&format!("\"{}\"", file.display()));
+    let person = open(&place, "list", "name", false);
+    search_for(&person, &made.id().to_string());
+    person.presses_row(&number(made.id()));
+    person.key(ENTER);
+    person.presses(&t(words::OPEN_PLACE));
+    let ask = format!(
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+        foreach ($w in (New-Object -ComObject Shell.Application).Windows()) {{
+            if ($w.Document.Folder.Self.Path -eq '{}') {{
+                foreach ($i in $w.Document.SelectedItems()) {{ $i.Path }}
+                if ($w.Document.SelectedItems().Count) {{ $w.Quit() }}
+            }}
+        }}",
+        folder.display()
+    );
+    let marked = until("the marked file", LONG, || {
+        let done = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ask])
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&done.stdout).trim().to_owned();
+        (!said.is_empty()).then_some(said)
+    });
+    assert_eq!(marked, file.display().to_string());
+
+    // The process is still there, and the file is not where it was.
+    std::fs::rename(&file, folder.join("moved.exe")).unwrap();
+    person.presses(&t(words::OPEN_PLACE));
+    person.waits_for(&t(words::OPEN_PLACE_GONE), LONG);
+    person.quits();
+    made.end();
+    removes(&folder);
+}
+
+// --- 8. a real clipboard ---
 
 /// What is in the clipboard as text, and which of the formats that keep it from others.
 fn in_clipboard() -> (Option<Vec<u16>>, Vec<Option<u32>>) {
