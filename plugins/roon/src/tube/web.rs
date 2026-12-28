@@ -3,10 +3,12 @@
 //! since the page loads nothing while it takes itself for hidden. The person signs in with the same browser, in a window
 //! that is seen.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -30,10 +32,11 @@ use windows062::Win32::System::Threading::GetCurrentThreadId;
 use windows062::Win32::UI::HiDpi::GetDpiForSystem;
 use windows062::Win32::UI::WindowsAndMessaging::*;
 
-use super::api::{is_song, Account};
+use super::api::{is_song, Account, Unrenewed};
 use super::deck::Track;
 use super::{Ad, Heard, Sound, Voice, Why};
 use crate::link::Input;
+use crate::lock;
 use crate::stage::{self, Frame, Nest};
 
 const ESCAPE: u32 = 0x1b;
@@ -47,6 +50,10 @@ const SIGN_IN: &str =
 const GOES: Duration = Duration::from_secs(12);
 /// To forget who signed in.
 const FORGETS: Duration = Duration::from_secs(15);
+/// To ask Google who is signed in. Who waits for the person's lists waits for this as well, and not for ever.
+const RENEWS: Duration = Duration::from_secs(10);
+/// While the page plays, the site gives it other cookies for the same person. What it has is handed on this often.
+const HANDS: Duration = Duration::from_secs(60);
 /// A page that is at another song after this is told once more, before it is loaded anew.
 const TWICE: Duration = Duration::from_secs(3);
 /// It has gone to the place in the song by then, or goes on from where it is.
@@ -417,6 +424,8 @@ struct Work {
     hushed: bool,
     /// How often it told since that it plays.
     deaf: u32,
+    /// When the page's cookies were handed on.
+    handed: Option<Instant>,
 }
 
 impl Work {
@@ -431,6 +440,7 @@ impl Work {
             ready: false,
             hushed: false,
             deaf: 0,
+            handed: None,
         }
     }
 
@@ -518,6 +528,7 @@ impl Work {
                 }
             }
             Say::Page(report) => {
+                self.hand_on();
                 let Some(want) = self.want.as_ref().filter(|w| w.is_told_of(&report)) else {
                     return true;
                 };
@@ -550,6 +561,21 @@ impl Work {
             }
         }
         true
+    }
+
+    /// The page's cookies, if somebody is signed in there, for what is asked without it.
+    fn hand_on(&mut self) {
+        if self.handed.is_some_and(|at| at.elapsed() < HANDS) {
+            return;
+        }
+        self.handed = Some(Instant::now());
+        let back = self.back.clone();
+        if let Some(browser) = &self.browser {
+            // Without them all goes on as it was.
+            let _ = browser.account(move |account| {
+                let _ = back.send(Input::Tube(Heard::Cookies(account)));
+            });
+        }
     }
 
     /// To the song, on the page that is there if it has come so far: it need not be loaded once more.
@@ -851,6 +877,56 @@ impl Browser {
         // SAFETY: as above.
         unsafe { self.view.cast::<ICoreWebView2_2>()?.CookieManager() }
     }
+
+    /// Hands over the site's cookies, if they are somebody's.
+    fn account(&self, on: impl FnOnce(Account) + 'static) -> Result<()> {
+        account_of(&self.cookies()?, on)
+    }
+
+    /// Google's page leads to the site once somebody is signed in. Says who then, and ends what waits for messages.
+    fn arrives(&self, say: Sender<Account>) -> Result<()> {
+        let cookies = self.cookies()?;
+        let arrived = NavigationCompletedEventHandler::create(Box::new(move |view, _| {
+            let Some(view) = view else { return Ok(()) };
+            if !place(&view)?.starts_with(SITE) {
+                return Ok(());
+            }
+            let say = say.clone();
+            account_of(&cookies, move |account| {
+                let _ = say.send(account);
+                // SAFETY: no pointers.
+                unsafe { PostQuitMessage(0) };
+            })
+        }));
+        let mut token = 0;
+        // SAFETY: called on the browser's thread with a place that outlives the call.
+        unsafe { self.view.add_NavigationCompleted(&arrived, &mut token) }
+    }
+}
+
+fn account_of(
+    cookies: &ICoreWebView2CookieManager,
+    on: impl FnOnce(Account) + 'static,
+) -> Result<()> {
+    let read = GetCookiesCompletedHandler::create(Box::new(move |_, all| {
+        let account = Account(all.map_or(Ok(vec![]), |all| pairs(&all))?);
+        if account.is_somebody() {
+            on(account);
+        }
+        Ok(())
+    }));
+    // SAFETY: called on the browser's thread, and the text outlives the call.
+    unsafe { cookies.GetCookies(&HSTRING::from(SITE), &read) }
+}
+
+/// The address of its page.
+fn place(view: &ICoreWebView2) -> Result<String> {
+    let mut place = PWSTR::null();
+    // SAFETY: called on the browser's thread; the text is freed by whoever takes it.
+    unsafe {
+        view.Source(&mut place)?;
+        Ok(take_pwstr(place))
+    }
 }
 
 /// The person's click on what is there. The page's own buttons do nothing for one that a script makes.
@@ -1057,40 +1133,11 @@ fn signs(
     // Who is asked for a password should see by whom.
     let named = SourceChangedEventHandler::create(Box::new(move |view, _| {
         let Some(view) = view else { return Ok(()) };
-        let mut place = PWSTR::null();
-        // SAFETY: called on the window's thread; the text is freed by whoever takes it.
-        unsafe {
-            view.Source(&mut place)?;
-            let place = take_pwstr(place);
-            let title = format!("登录 Google（{}）", host(&place));
-            let _ = back.send(Input::Tube(Heard::Asks(host(&place).into())));
-            SetWindowTextW(window, &HSTRING::from(title))
-        }
-    }));
-    let (cookies, say) = (browser.cookies()?, say.clone());
-    let arrived = NavigationCompletedEventHandler::create(Box::new(move |view, _| {
-        let Some(view) = view else { return Ok(()) };
-        let mut place = PWSTR::null();
-        // SAFETY: as above.
-        let place = unsafe {
-            view.Source(&mut place)?;
-            take_pwstr(place)
-        };
-        if !place.starts_with(SITE) {
-            return Ok(());
-        }
-        let say = say.clone();
-        let read = GetCookiesCompletedHandler::create(Box::new(move |_, all| {
-            let account = Account(all.map_or(Ok(vec![]), |all| pairs(&all))?);
-            if account.is_somebody() {
-                let _ = say.send(account);
-                // SAFETY: no pointers.
-                unsafe { PostQuitMessage(0) };
-            }
-            Ok(())
-        }));
-        // SAFETY: as above.
-        unsafe { cookies.GetCookies(&HSTRING::from(SITE), &read) }
+        let place = place(&view)?;
+        let title = format!("登录 Google（{}）", host(&place));
+        let _ = back.send(Input::Tube(Heard::Asks(host(&place).into())));
+        // SAFETY: called on the window's thread, and the text outlives the call.
+        unsafe { SetWindowTextW(window, &HSTRING::from(title)) }
     }));
     let mut token = 0;
     // SAFETY: as above.
@@ -1104,8 +1151,8 @@ fn signs(
             let _ = browser.controller.MoveFocus(why);
         }
         browser.view.add_SourceChanged(&named, &mut token)?;
-        browser.view.add_NavigationCompleted(&arrived, &mut token)?;
     }
+    browser.arrives(say.clone())?;
     browser.go(SIGN_IN)?;
     while pump() {}
     Ok(())
@@ -1128,8 +1175,88 @@ fn pairs(all: &ICoreWebView2CookieList) -> Result<Vec<(String, String)>> {
     }
 }
 
+/// Held while the browser is asked for who signed in, and while it is to forget them: a page on its way through Google's would
+/// have it know the person again.
+static ASKS: Mutex<()> = Mutex::new(());
+/// Counts how often it was to forget. What was asked before ends then.
+static FORGOT: AtomicU64 = AtomicU64::new(0);
+
+/// What the browser knows of who signed in by now. Google's page leads from one site to the next without a word as long as it
+/// knows the person itself, and the site has new cookies then. Nobody sees it, and it takes a while.
+pub fn renew(folder: &Path) -> std::result::Result<Account, Unrenewed> {
+    if matches!(folder.try_exists(), Ok(false)) {
+        return Err(Unrenewed::Nobody);
+    }
+    let (done, is_done) = channel();
+    let folder = folder.to_path_buf();
+    let forgot = FORGOT.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        let _own = lock(&ASKS);
+        with_com(|| {
+            let came = renews(&folder, forgot).unwrap_or(Err(Unrenewed::NoWeb));
+            let _ = done.send(came);
+        });
+    });
+    let came = is_done.recv_timeout(RENEWS);
+    came.unwrap_or(Err(Unrenewed::Late))
+}
+
+fn renews(folder: &Path, forgot: u64) -> Result<std::result::Result<Account, Unrenewed>> {
+    let by = Instant::now() + RENEWS;
+    let goes_on = || Instant::now() < by && FORGOT.load(Ordering::SeqCst) == forgot;
+    let browser = Browser::open(folder, unseen()?, false)?;
+    browser.quiet()?;
+    browser.hush(true)?;
+    let (say, came) = channel();
+    browser.arrives(say)?;
+    let asks = Rc::new(Cell::new(false));
+    let own = asks.clone();
+    let asked = SourceChangedEventHandler::create(Box::new(move |view, _| {
+        let Some(view) = view else { return Ok(()) };
+        if asks_the_person(&place(&view)?) {
+            own.set(true);
+            // SAFETY: no pointers.
+            unsafe { PostQuitMessage(0) };
+        }
+        Ok(())
+    }));
+    let mut token = 0;
+    // SAFETY: called on the browser's thread with a place that outlives the call. The timer has no function and no window: it
+    // is a message for this thread, which looks whether to go on then, and goes with it.
+    unsafe {
+        browser.view.add_SourceChanged(&asked, &mut token)?;
+        SetTimer(None, 0, 200, None);
+    }
+    if goes_on() {
+        browser.go(SIGN_IN)?;
+        while pump() && goes_on() {}
+    }
+    let nobody = match asks.get() {
+        true => Unrenewed::Nobody,
+        false => Unrenewed::Late,
+    };
+    Ok(came.try_iter().last().ok_or(nobody))
+}
+
+/// Google's page wants a name, a password or a choice, and leads nowhere by itself.
+fn asks_the_person(address: &str) -> bool {
+    let page = address.split(['?', '#']).next().unwrap_or_default();
+    host(address) == "accounts.google.com" && page.contains("/signin/")
+}
+
 /// The browser forgets who signed in. Waits until it did; false when it still may know.
 pub fn forget(folder: &Path) -> bool {
+    FORGOT.fetch_add(1, Ordering::SeqCst);
+    let by = Instant::now() + RENEWS;
+    // One that hangs has not begun to go anywhere, so it is not waited for for ever.
+    let _own = loop {
+        match ASKS.try_lock() {
+            Ok(own) => break Some(own),
+            Err(TryLockError::Poisoned(own)) => break Some(own.into_inner()),
+            Err(TryLockError::WouldBlock) if Instant::now() > by => break None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    };
     // What cannot be looked at may still be there.
     let is_gone = || matches!(folder.try_exists(), Ok(false));
     if is_gone() || clears(folder) {
@@ -1382,6 +1509,38 @@ mod tests {
         assert_eq!(want.hear(&report("b", 1, 0.0)), [rest]);
         let other = [Do::Tell(Sound::Wrong(Why::Unplayable))];
         assert_eq!(self::want().hear(&wrong("", "a", "fmt.x")), other);
+    }
+
+    #[test]
+    fn google_asks_the_person_on_its_own_pages_only() {
+        let page = "https://accounts.google.com/v3/signin/identifier?service=youtube";
+        assert!(asks_the_person(page));
+        assert!(!asks_the_person(SIGN_IN));
+        assert!(!asks_the_person(
+            "https://www.youtube.com/signin/?action_handle_signin=true"
+        ));
+    }
+
+    #[test]
+    #[ignore = "opens Google's page, over the network, in a browser that knows nobody"]
+    fn a_browser_that_knows_nobody_says_so_soon() {
+        let folder = crate::tests::Folder::new();
+        let web = folder.0.join("web");
+        assert!(renew(&web) == Err(Unrenewed::Nobody));
+        std::fs::create_dir(&web).unwrap();
+        let began = Instant::now();
+        let came = renew(&web);
+        println!("{:?} after {:?}", came.as_ref().err(), began.elapsed());
+        assert!(came == Err(Unrenewed::Nobody));
+        // One that is to forget who signed in does not wait until the other is through, nor does that one say anybody.
+        let own = web.clone();
+        let asked = std::thread::spawn(move || self::renew(&own));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(forget(&web));
+        assert!(asked.join().unwrap().is_err());
+        assert!(ASKS.try_lock().is_ok());
+        // The browser lets go of its files a moment later.
+        std::thread::sleep(Duration::from_secs(2));
     }
 
     #[test]

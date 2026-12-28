@@ -2,13 +2,15 @@
 //! of the person who signed in. It is what the site's own page asks. Nobody wrote down what it answers, so an answer is
 //! searched for the things that are known, and all else is passed over.
 
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 use super::deck::Track;
-use crate::link::Side;
+use super::Heard;
+use crate::link::{Input, Side};
 use crate::lock;
 use crate::zones::clean;
 
@@ -25,6 +27,8 @@ const REST: Duration = Duration::from_secs(60);
 /// long.
 const KEPT: usize = 32;
 const FRESH: Duration = Duration::from_secs(300);
+/// The browser is not asked for who signed in more often than this: what it said a moment ago is all it knows.
+const AGAIN: Duration = Duration::from_secs(60);
 
 pub struct Ask {
     pub url: String,
@@ -46,11 +50,14 @@ impl Account {
         own.map(|c| c.1.as_str()).filter(|v| !v.is_empty())
     }
 
+    /// The one that stays the same as long as the person is signed in. The site changes others all the time.
+    fn own(&self) -> Option<&str> {
+        self.cookie("SAPISID").or(self.cookie("__Secure-3PAPISID"))
+    }
+
     /// What proves to the site that the cookies are the asker's own. None when these are nobody's.
     fn proof(&self, now: u64) -> Option<String> {
-        let own = self
-            .cookie("SAPISID")
-            .or(self.cookie("__Secure-3PAPISID"))?;
+        let own = self.own()?;
         let hash = crate::win::sha1(format!("{now} {own} {SITE}").as_bytes())?;
         let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
         Some(format!("SAPISIDHASH {now}_{hash}"))
@@ -166,6 +173,39 @@ pub enum Wrong {
     Busy,
 }
 
+/// Why there are no better cookies for who signed in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unrenewed {
+    /// Google wants the person to sign in there as well.
+    Nobody,
+    /// No WebView2.
+    NoWeb,
+    Late,
+    /// They came, and the site does not know the person by them either.
+    Useless,
+}
+
+/// Asks the browser that the person signed in with for its cookies. The site gave it others since, and does not take the old
+/// ones for ever.
+pub type Renew = Arc<dyn Fn() -> Result<Account, Unrenewed> + Send + Sync>;
+
+struct Renewal {
+    renew: Renew,
+    /// What became of it is told here.
+    back: Sender<Input>,
+    /// Held while the browser is asked: whoever else needs it waits, and has what came then.
+    asked: Mutex<Option<Asked>>,
+}
+
+/// When the browser was asked last.
+struct Asked {
+    /// For which sign-in.
+    person: u64,
+    when: Instant,
+    /// What it had, until the site does not know that either.
+    came: Option<Account>,
+}
+
 /// What a pasted address leads to.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Link {
@@ -237,6 +277,7 @@ struct About {
 pub struct Client {
     fetch: Fetch,
     about: Arc<Mutex<About>>,
+    renewal: Option<Arc<Renewal>>,
 }
 
 impl Client {
@@ -247,6 +288,17 @@ impl Client {
                 account,
                 ..About::default()
             })),
+            renewal: None,
+        }
+    }
+
+    /// It gets better cookies this way once the site does not know the person any more, before it says so.
+    pub fn renewing(self, renew: Renew, back: Sender<Input>) -> Client {
+        let asked = Mutex::default();
+        let renewal = Renewal { renew, back, asked };
+        Client {
+            renewal: Some(Arc::new(renewal)),
+            ..self
         }
     }
 
@@ -259,6 +311,65 @@ impl Client {
 
     pub fn is_signed_in(&self) -> bool {
         lock(&self.about).account.is_some()
+    }
+
+    pub fn account(&self) -> Option<Account> {
+        lock(&self.about).account.clone()
+    }
+
+    /// The browser has these by now. They are taken when they are newer ones of the same person, who may have left or be another
+    /// since they were read.
+    pub fn freshen(&self, account: &Account) -> bool {
+        let mut about = lock(&self.about);
+        let is_newer = |own: &Account| own.own() == account.own() && own != account;
+        let fits = about.account.as_ref().is_some_and(is_newer);
+        if fits {
+            about.account = Some(account.clone());
+        }
+        fits
+    }
+
+    /// Whether there is another account now than this one, which the site did not know. Takes as long as the browser does.
+    fn renews(&self, was: &Account) -> bool {
+        let Some(renewal) = &self.renewal else {
+            return false;
+        };
+        let mut asked = lock(&renewal.asked);
+        let person = {
+            let about = lock(&self.about);
+            match &about.account {
+                // The person left.
+                None => return false,
+                // They signed in anew, the page that plays had newer ones, or somebody else asked the browser before.
+                Some(now) if now != was => return true,
+                Some(_) => about.accounts,
+            }
+        };
+        let recent = |a: &&mut Asked| a.person == person && a.when.elapsed() < AGAIN;
+        if let Some(last) = asked.as_mut().filter(recent) {
+            if last.came.take_if(|came| came == was).is_some() {
+                self.tell(renewal, Err(Unrenewed::Useless));
+            }
+            return false;
+        }
+        let came = (renewal.renew)();
+        *asked = Some(Asked {
+            person,
+            when: Instant::now(),
+            came: came.clone().ok(),
+        });
+        let mut about = lock(&self.about);
+        // It took a while, and what the person did meanwhile counts. What the page that plays had meanwhile is not that.
+        if about.account.is_none() || about.accounts != person {
+            return about.account.is_some();
+        }
+        let how = came.map(|account| about.account = Some(account));
+        self.tell(renewal, how);
+        about.account.as_ref() != Some(was)
+    }
+
+    fn tell(&self, renewal: &Renewal, how: Result<(), Unrenewed>) {
+        let _ = renewal.back.send(Input::Tube(Heard::Renewed(how)));
     }
 
     /// What is kept of this, or else what `ask` gets, which also tells whether that is all of it.
@@ -289,15 +400,37 @@ impl Client {
     }
 
     fn ask(&self, what: &str, body: Value) -> Result<Value, Wrong> {
-        let version = version(seconds());
-        let client = json!({"clientName": "WEB_REMIX", "clientVersion": version, "hl": "zh-CN"});
-        self.may_ask()?;
-        let (ask, signed) = self.asking(client, what, body);
-        self.answer(&ask, signed)
+        self.ask_known(what, body, false)
     }
 
-    /// What to send, and whether somebody asks it.
-    fn asking(&self, client: Value, what: &str, mut body: Value) -> (Ask, bool) {
+    /// With `own` an answer for nobody is none.
+    fn ask_known(&self, what: &str, body: Value, own: bool) -> Result<Value, Wrong> {
+        let once = || {
+            if let Err(wrong) = self.may_ask() {
+                return (Err(wrong), None);
+            }
+            let version = version(seconds());
+            let client =
+                json!({"clientName": "WEB_REMIX", "clientVersion": version, "hl": "zh-CN"});
+            let (ask, account) = self.asking(client, what, body.clone());
+            let answer = match self.answer(&ask, account.is_some()) {
+                Ok(answer) if own && !knows(&answer) => Err(Wrong::SignedOut),
+                answer => answer,
+            };
+            (answer, account)
+        };
+        // What came is always tried, and only then is the person nobody. This ends: there are others only once the person signed
+        // in anew, or from the browser and from the page that plays, and those have some once in a minute.
+        loop {
+            match once() {
+                (Err(Wrong::SignedOut), Some(account)) if self.renews(&account) => {}
+                (answer, _) => return answer,
+            }
+        }
+    }
+
+    /// What to send, and who asks it, if somebody does.
+    fn asking(&self, client: Value, what: &str, mut body: Value) -> (Ask, Option<Account>) {
         let now = seconds();
         body["context"] = json!({"client": client});
         let mut headers = vec![
@@ -323,7 +456,7 @@ impl Client {
             headers,
             body: Some(body.to_string().into_bytes()),
         };
-        (ask, account.is_some())
+        (ask, account)
     }
 
     fn may_ask(&self) -> Result<(), Wrong> {
@@ -432,10 +565,8 @@ impl Client {
 
     /// The lists of the person who signed in.
     pub fn library(&self, wanted: &dyn Fn() -> bool) -> Result<Vec<Found>, Wrong> {
-        let answer = self.ask("browse", json!({"browseId": "FEmusic_liked_playlists"}))?;
-        if !knows(&answer) {
-            return Err(Wrong::SignedOut);
-        }
+        let body = json!({"browseId": "FEmusic_liked_playlists"});
+        let answer = self.ask_known("browse", body, true)?;
         let mut found = read(&answer);
         self.read_on(on(first(&answer, "gridRenderer")), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
@@ -485,12 +616,11 @@ impl Client {
 
     /// Who signed in: the name, and the picture as a key for [`Self::picture`].
     pub fn who(&self) -> Result<Who, Wrong> {
-        let answer = self.ask("account/account_menu", json!({}))?;
+        let answer = self.ask_known("account/account_menu", json!({}), true)?;
         let own = first(&answer, "activeAccountHeaderRenderer");
         let name = clean(&text(&own["accountName"]));
         match name.is_empty() {
-            true if knows(&answer) => Err(Wrong::Silent),
-            true => Err(Wrong::SignedOut),
+            true => Err(Wrong::Silent),
             false => Ok(Who {
                 name,
                 image: image(&own["accountPhoto"]),
@@ -533,6 +663,12 @@ pub fn tracks(found: Vec<Found>) -> Vec<Track> {
 /// The page's own version, which has its day in it. An old one is refused at some time.
 fn version(now: u64) -> String {
     // Days since the first of March of the year 0, which leaves the odd day of a leap year at the end.
+    let (year, month, date) = date(now);
+    format!("1.{year:04}{month:02}{date:02}.01.00")
+}
+
+/// The year, the month and the day at so many seconds since 1970, in Greenwich.
+pub fn date(now: u64) -> (u64, u64, u64) {
     let days = now / 86_400 + 719_468;
     let (era, day) = (days / 146_097, days % 146_097);
     let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
@@ -544,7 +680,7 @@ fn version(now: u64) -> String {
     } else {
         (month - 9, 1)
     };
-    format!("1.{:04}{month:02}{date:02}.01.00", era * 400 + year + next)
+    (era * 400 + year + next, month, date)
 }
 
 /// Whether the site knew who asked.
@@ -555,7 +691,7 @@ fn knows(answer: &Value) -> bool {
     !all.any(|p| p["key"] == "logged_in" && p["value"] == "0")
 }
 
-fn seconds() -> u64 {
+pub fn seconds() -> u64 {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     now.map_or(0, |n| n.as_secs())
 }
@@ -977,6 +1113,7 @@ fn picture(key: &str, side: Side) -> Vec<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use std::sync::mpsc::{channel, Receiver};
 
     /// What YouTube has of one that was found: `badge` is its owner's.
     pub fn video(id: &str, title: &str, by: &str, badge: &str, length: &str) -> Value {
@@ -1391,6 +1528,158 @@ pub mod tests {
             proof.unwrap(),
             "SAPISIDHASH 1700000000_2f3ec011e870f3fbd0238c090c2062c208cead32"
         );
+    }
+
+    fn somebody(own: &str, other: &str) -> Account {
+        let pair = |name: &str, value: &str| (name.to_string(), value.to_string());
+        Account(vec![pair("SAPISID", own), pair("SIDCC", other)])
+    }
+
+    /// Knows the person by these cookies only, and says to others what a site says that does not.
+    fn knows_only(cookies: &'static str, status: u32) -> Fetch {
+        Arc::new(move |ask| {
+            let mut own = ask.headers.iter().filter(|h| h.0 == "Cookie");
+            let known = own.any(|h| h.1.contains(cookies));
+            let params = json!([{"key": "logged_in", "value": if known { "1" } else { "0" }}]);
+            let answer = json!({"responseContext": {"serviceTrackingParams": [{"params": params}]}, "gridRenderer": [square("VLLM", "喜欢")]});
+            let status = if known { 200 } else { status };
+            Some((status, answer.to_string().into_bytes()))
+        })
+    }
+
+    type Came = Result<Account, Unrenewed>;
+
+    /// One that the site does not know, with a browser that has this. Counts how often that is asked.
+    fn outdated(fetch: Fetch, came: Came) -> (Client, Arc<Mutex<usize>>, Receiver<Input>) {
+        let (count, (back, told)) = (Arc::new(Mutex::new(0)), channel());
+        let own = count.clone();
+        let renew: Renew = Arc::new(move || {
+            *lock(&own) += 1;
+            std::thread::sleep(Duration::from_millis(50));
+            came.clone()
+        });
+        let client = Client::new(fetch, Some(somebody("own", "old"))).renewing(renew, back);
+        (client, count, told)
+    }
+
+    fn renewed(told: &Receiver<Input>) -> Vec<Result<(), Unrenewed>> {
+        let how = |told| match told {
+            Input::Tube(Heard::Renewed(how)) => how,
+            _ => panic!("nothing else is told"),
+        };
+        told.try_iter().map(how).collect()
+    }
+
+    #[test]
+    fn who_is_not_known_any_more_is_asked_of_the_browser_once_for_all() {
+        for status in [200, 401] {
+            let newer = Ok(somebody("own", "new"));
+            let (client, count, told) = outdated(knows_only("SIDCC=new", status), newer);
+            std::thread::scope(|s| {
+                let all = [(); 4].map(|()| s.spawn(|| client.library(&|| true)));
+                for one in all {
+                    assert_eq!(one.join().unwrap().unwrap().len(), 1);
+                }
+            });
+            assert_eq!((*lock(&count), renewed(&told)), (1, vec![Ok(())]));
+            assert!(client.account() == Some(somebody("own", "new")));
+        }
+    }
+
+    #[test]
+    fn a_browser_with_nothing_better_is_not_asked_again_at_once() {
+        // It has nobody, or has what the site does not know either.
+        let useless = Err(Unrenewed::Useless);
+        let nobody = Err(Unrenewed::Nobody);
+        for (came, all) in [
+            (Err(Unrenewed::Nobody), vec![nobody]),
+            (Ok(somebody("own", "other")), vec![Ok(()), useless]),
+        ] {
+            let (client, count, told) = outdated(knows_only("SIDCC=new", 401), came);
+            for _ in 0..3 {
+                assert_eq!(client.library(&|| true), Err(Wrong::SignedOut));
+            }
+            assert_eq!((*lock(&count), renewed(&told)), (1, all));
+        }
+        // What needs nobody goes on without a word.
+        let nobody = Err(Unrenewed::Nobody);
+        let (client, count, _told) = outdated(knows_only("SIDCC=new", 200), nobody);
+        assert!(client.search(Kind::Song, "x").is_ok());
+        assert_eq!(*lock(&count), 0);
+    }
+
+    #[test]
+    fn what_the_page_that_plays_has_meanwhile_does_not_stand_in_for_what_the_browser_gets() {
+        // While the browser is asked, or before.
+        for before in [false, true] {
+            let old = somebody("own", "old");
+            let (back, told) = channel();
+            let client: Arc<Mutex<Option<Client>>> = Arc::default();
+            let page = client.clone();
+            let freshens = move || {
+                let own = lock(&page).clone();
+                own.is_some_and(|own| own.freshen(&somebody("own", "outdated too")))
+            };
+            let (site, pages) = (knows_only("SIDCC=new", 401), freshens.clone());
+            let fetch: Fetch = Arc::new(move |ask| {
+                if before {
+                    pages();
+                }
+                site(ask)
+            });
+            let renew: Renew = Arc::new(move || {
+                freshens();
+                Ok(somebody("own", "new"))
+            });
+            let own = Client::new(fetch, Some(old)).renewing(renew, back);
+            *lock(&client) = Some(own.clone());
+            assert_eq!(own.library(&|| true).map(|l| l.len()), Ok(1));
+            assert_eq!(renewed(&told), [Ok(())]);
+            assert!(own.account() == Some(somebody("own", "new")) || before);
+            // They know each other.
+            lock(&client).take();
+        }
+    }
+
+    #[test]
+    fn what_the_browser_gets_is_tried_however_often_there_was_something_else() {
+        let (back, told) = channel();
+        let client: Arc<Mutex<Option<Client>>> = Arc::default();
+        let (page, site) = (client.clone(), knows_only("SIDCC=new", 401));
+        let others = Mutex::new(["b", "c", "d"].into_iter());
+        let fetch: Fetch = Arc::new(move |ask| {
+            if let (Some(own), Some(other)) = (&*lock(&page), lock(&others).next()) {
+                own.freshen(&somebody("own", other));
+            }
+            site(ask)
+        });
+        let renew: Renew = Arc::new(|| Ok(somebody("own", "new")));
+        let own = Client::new(fetch, Some(somebody("own", "a"))).renewing(renew, back);
+        *lock(&client) = Some(own.clone());
+        assert_eq!(own.library(&|| true).map(|l| l.len()), Ok(1));
+        assert_eq!(renewed(&told), [Ok(())]);
+        lock(&client).take();
+    }
+
+    #[test]
+    fn who_leaves_while_the_browser_is_asked_stays_away() {
+        let (back, told) = channel();
+        let client = Client::new(knows_only("SIDCC=new", 401), Some(somebody("own", "old")));
+        let own = client.clone();
+        let renew: Renew = Arc::new(move || {
+            own.sign(None);
+            Ok(somebody("own", "new"))
+        });
+        let client = client.renewing(renew, back);
+        assert_eq!(client.library(&|| true), Err(Wrong::SignedOut));
+        assert!(!client.is_signed_in() && renewed(&told).is_empty());
+        // Nor does what the browser had before bring anybody back.
+        assert!(!client.freshen(&somebody("own", "new")));
+        client.sign(Some(somebody("another", "old")));
+        assert!(!client.freshen(&somebody("own", "new")));
+        assert!(!client.freshen(&somebody("another", "old")));
+        assert!(client.freshen(&somebody("another", "new")));
+        assert!(client.account() == Some(somebody("another", "new")));
     }
 
     #[test]

@@ -1,5 +1,5 @@
 {
-  "version": "0.11.1",
+  "version": "0.11.2",
   "released": "2026-12-29",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
@@ -13,7 +13,7 @@
     "可以设全局快捷键，不打开面板就暂停和切歌"
   ],
   "changes": [
-    "YouTube 的歌放不出来时，按「这次用兼容模式」只管这一次；下次打开播放器，没有歌在放就回到没有广告的默认方式"
+    "登录过 Google 之后，不再那么常要求重新登录：YouTube 不认得时，插件先自己取得新的登录"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
   "network": "局域网里的 Roon Server；选了 YouTube 时连接 YouTube、Google 和 GitHub；查歌词时连接 lrclib.net（收到歌名、歌手、专辑和时长）和 GitHub，可关",

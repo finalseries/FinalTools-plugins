@@ -31,7 +31,7 @@ use crate::queue::{self, Queued};
 use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
 use crate::{lock, net, random, win};
-use api::{Account, Client, Fetch, Wrong};
+use api::{Account, Client, Fetch, Renew, Unrenewed, Wrong};
 pub use api::{Plan, Who};
 use deck::{Deck, Track};
 use shelf::Shelf;
@@ -59,6 +59,8 @@ const NATIVE: Duration = Duration::from_secs(180);
 const WEB: Duration = Duration::from_secs(45);
 /// One search is refused for each kind there is, and that is said once.
 const ONCE: Duration = Duration::from_secs(10);
+/// So many lines are kept of what became of the account.
+const LINES: usize = 20;
 /// What could not be asked is asked again after this.
 const LATER: Duration = Duration::from_secs(60);
 
@@ -196,7 +198,11 @@ pub enum Heard {
     Who(u64, Who),
     /// There is no window to sign in with.
     NoWindow,
-    /// The site does not know the account any more.
+    /// The site did not know the account any more, and what the browser had for it.
+    Renewed(Result<(), Unrenewed>),
+    /// What the browser has for the account by now, while it plays.
+    Cookies(Account),
+    /// The site does not know the account any more, and there is no better one.
     SignedOut,
     /// The site was asked too much, and says no to all for a while.
     Busy,
@@ -257,17 +263,21 @@ pub struct Tools {
     pub sign_in: Box<dyn Fn(Option<Nest>, Sender<Input>) + Send>,
     /// The browser is to know nobody any more. False when it still may.
     pub forget: Box<dyn Fn() -> bool + Send>,
+    /// Asks the browser for what it knows of the person by now.
+    pub renew: Renew,
     /// How long nothing may be heard of a voice, [`NATIVE`] and [`WEB`].
     pub patience: (Duration, Duration),
     /// The account's file, and that of the TVs.
     pub file: PathBuf,
     pub tvs: PathBuf,
+    /// What became of the account, for whoever looks into it. Nothing of the account is in it.
+    pub notes: PathBuf,
 }
 
 impl Tools {
     pub fn new(folder: &Path) -> Tools {
         let web = folder.join("web");
-        let (own, signs) = (web.clone(), web.clone());
+        let (own, signs, renews) = (web.clone(), web.clone(), web.clone());
         let kit = Arc::new(kit::Kit::new(folder.join("tools")));
         let fetch: Fetch = Arc::new(|a| net::ask(&a.url, &a.headers, a.body.as_deref()));
         let site = Site::new(fetch.clone());
@@ -280,9 +290,11 @@ impl Tools {
             link: Arc::new(move |code| tv::link(&links, code)),
             sign_in: Box::new(move |nest, back| web::sign_in(signs.clone(), nest, back)),
             forget: Box::new(move || web::forget(&web)),
+            renew: Arc::new(move || web::renew(&renews)),
             patience: (NATIVE, WEB),
             file: folder.join("account.bin"),
             tvs: folder.join("tvs.bin"),
+            notes: folder.join("sign-in.txt"),
         }
     }
 }
@@ -296,8 +308,45 @@ fn read(file: &Path) -> Option<Account> {
 
 fn write(file: &Path, account: &Account) -> bool {
     let open = serde_json::to_vec(&account.0).unwrap_or_default();
-    let sealed = win::seal(&open);
-    sealed.is_some_and(|sealed| std::fs::write(file, sealed).is_ok())
+    let new = file.with_extension("new");
+    let written = win::seal(&open).is_some_and(|sealed| {
+        std::fs::write(&new, sealed).is_ok() && std::fs::rename(&new, file).is_ok()
+    });
+    if !written {
+        // The one from before stays.
+        let _ = std::fs::remove_file(&new);
+    }
+    written
+}
+
+/// False when it may still be there.
+fn remove(file: &Path) -> bool {
+    // Of the second one there is something only when a write was cut off.
+    let gone = [file, &file.with_extension("new")].map(|file| match std::fs::remove_file(file) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    });
+    gone == [true, true]
+}
+
+/// Adds a line with the time, and lets go of the oldest.
+fn note(file: &Path, words: &str) {
+    let now = api::seconds();
+    let ((year, month, day), minutes) = (api::date(now), now / 60 % 1440);
+    let (hour, minute) = (minutes / 60, minutes % 60);
+    let line = format!("{year}-{month:02}-{day:02} {hour:02}:{minute:02} UTC  {words}");
+    let before = std::fs::read_to_string(file).unwrap_or_default();
+    let mut lines: Vec<&str> = before.lines().collect();
+    lines.push(&line);
+    let last = &lines[lines.len().saturating_sub(LINES)..];
+    let _ = std::fs::write(
+        file,
+        last.join(
+            "
+",
+        ) + "
+",
+    );
 }
 
 /// Whoever reads it can play something on these TVs.
@@ -411,7 +460,11 @@ impl<W: Way> Tube<W> {
         inputs: Receiver<Input>,
     ) -> Tube<W> {
         let account = read(&tools.file);
+        if account.is_none() && tools.file.exists() {
+            note(&tools.notes, "这个 Windows 账户读不出保存的登录记录");
+        }
         let client = Client::new(tools.fetch.clone(), account);
+        let client = client.renewing(tools.renew.clone(), back.clone());
         let mut deck = Deck::default();
         deck.set_shuffle(desk.kept.tube.shuffle);
         let now = Instant::now();
@@ -1116,8 +1169,33 @@ impl<W: Way> Tube<W> {
                 let text = "打不开登录窗口：没有找到 WebView2".into();
                 self.desk.way.tell(News::Said { text, wrong: true });
             }
+            Heard::Renewed(how) => {
+                let words = match how {
+                    Ok(()) => "YouTube 不认得原来的登录，已从浏览器取得新的",
+                    Err(Unrenewed::Nobody) => "YouTube 不认得登录了，Google 也要求重新登录",
+                    Err(Unrenewed::NoWeb) => "YouTube 不认得登录了，打不开 WebView2 去取新的",
+                    Err(Unrenewed::Late) => "YouTube 不认得登录了，浏览器没有及时取得新的",
+                    Err(Unrenewed::Useless) => "从浏览器取得的登录，YouTube 也不认得",
+                };
+                note(&self.tools.notes, words);
+                // The one there is now: the person may have left since.
+                if let (Ok(()), Some(account)) = (how, self.client.account()) {
+                    write(&self.tools.file, &account);
+                    if self.standing.who.is_none() {
+                        self.ask_who();
+                    }
+                }
+            }
+            Heard::Cookies(account) => {
+                if self.client.freshen(&account) {
+                    write(&self.tools.file, &account);
+                }
+            }
+            // It was asked before the person left.
+            Heard::SignedOut if !self.standing.signed => {}
             Heard::SignedOut => {
-                let _ = std::fs::remove_file(&self.tools.file);
+                remove(&self.tools.file);
+                note(&self.tools.notes, "已请用户重新登录");
                 self.client.sign(None);
                 self.persons += 1;
                 (self.standing.signed, self.standing.who) = (false, None);
@@ -1140,11 +1218,7 @@ impl<W: Way> Tube<W> {
         let web = here && self.standing.compat && self.voice.take().is_some();
         let forgot = (self.tools.forget)();
         // As long as the browser may know the person, the file says so, also after the next start.
-        let gone = forgot
-            && match std::fs::remove_file(&self.tools.file) {
-                Ok(()) => true,
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-            };
+        let gone = forgot && remove(&self.tools.file);
         if gone {
             self.client.sign(None);
             self.persons += 1;

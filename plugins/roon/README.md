@@ -158,7 +158,7 @@ Roon 和 YouTube 都不提供歌词，插件里也没有附带任何歌词，只
 - 按了「用 Claude 翻译这首」才会运行这台电脑上的 Claude Code，把歌词交给它，由它用你的登录连接 Anthropic；它的工具、MCP 和设置都不带进去。译文存在插件文件夹的 `translations` 里。没有按就不运行。
 - 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字、会员问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。默认方式由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
 - 连接了电视时，由 www.youtube.com 转达给电视：放哪个视频、从哪里开始、暂停和音量，不带你的 Google 账号，电视上显示的名字是「FinalTools」。哪几台电视连接过，按 Windows 账户加密存在插件自己的文件夹里（`tvs.bin`）；拿到它的人可以在那台电视上放视频，移除电视时一起删掉。
-- 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。退出登录时两边的登录记录都删掉。
+- 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。YouTube 会不断换新 cookie：用兼容模式播放时，每分钟把新的存回来；YouTube 不认得登录时，插件先在看不见的浏览器里打开 Google 的登录页取新的（最多等 10 秒），Google 也要求登录才请你重新登录。最近 20 次的结果和时间写在同一个文件夹的 `sign-in.txt`，没有账号和 cookie，只留在这台电脑上。退出登录时两边的登录记录都删掉。
 - 在「我的插件」里关掉「在后台运行」，关掉面板后插件就结束。
 - 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，窗口的样子、要不要歌词和翻译、歌词来源，这台电脑是不是音箱和它的编号，以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键，或在 Roon 里启用之后，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开面板时 FinalTools 不会把记录交给插件。
 
