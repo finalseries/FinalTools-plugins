@@ -208,6 +208,17 @@ fn words_are_drawn_where_they_are_said_to_be() {
 }
 
 #[test]
+fn turning_a_page_does_not_double_the_output_buffer() {
+    let bytes = sample(&[&" ".repeat(16 * 1024)], 0);
+    let mut paper = Paper::open(bytes.clone()).unwrap();
+    paper.turn(0, 1).unwrap();
+    let written = paper.write().unwrap();
+    assert!(written.starts_with(&bytes));
+    assert!(written.capacity() < 2 * bytes.len());
+    assert_eq!(Paper::open(written).unwrap().leaves()[0].size, (300., 400.));
+}
+
+#[test]
 fn pages_are_turned_moved_removed_and_added() {
     let page = |n: usize| format!("BT /F1 12 Tf 50 200 Td (Page {n}) Tj ET");
     let all: Vec<_> = (1..=4).map(page).collect();
