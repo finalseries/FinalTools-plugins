@@ -668,13 +668,16 @@ impl Desk {
                     if draws {
                         (self.heard, self.warns) = (true, false);
                         window.focus(&self.focus, cx);
-                        if !window.is_window_active() {
-                            window.activate_window();
-                        }
                     }
                 }
                 Pen::Move(touch) => self.drag(at(touch), touch.p, straight),
-                Pen::Up => self.lift(cx),
+                Pen::Up => {
+                    self.lift(cx);
+                    // Not when it goes down: the pen would be taken from the window in the middle of the stroke.
+                    if !window.is_window_active() {
+                        window.activate_window();
+                    }
+                }
             }
         }
         self.grow(cx);

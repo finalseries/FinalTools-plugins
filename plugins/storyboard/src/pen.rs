@@ -14,7 +14,7 @@ use windows::Win32::UI::Controls::{
 };
 use windows::Win32::UI::Input::Pointer::{
     GetPointerDeviceRects, GetPointerPenInfo, GetPointerPenInfoHistory, GetPointerType,
-    POINTER_FLAG_SECONDBUTTON, POINTER_PEN_INFO,
+    POINTER_FLAG_INCONTACT, POINTER_FLAG_SECONDBUTTON, POINTER_PEN_INFO,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -140,6 +140,8 @@ unsafe extern "system" fn messages(
             own.tell(between(hwnd, id));
             return LRESULT(0);
         }
+        // A window that comes to the front takes the pen from itself for a moment. It still draws.
+        WM_POINTERCAPTURECHANGED if drawing && touches(id) => return LRESULT(0),
         WM_POINTERUP | WM_POINTERCAPTURECHANGED if drawing => {
             own.drawing.set(None);
             own.tell(vec![Pen::Up]);
@@ -190,6 +192,13 @@ fn down(hwnd: HWND, id: u32) -> Option<Touch> {
     }
     let second = info.pointerInfo.pointerFlags.0 & POINTER_FLAG_SECONDBUTTON.0 != 0;
     (!second && info.penFlags & PEN_FLAG_BARREL == 0).then(|| touch(hwnd, &info))
+}
+
+fn touches(id: u32) -> bool {
+    let mut info = POINTER_PEN_INFO::default();
+    // SAFETY: it outlives the call that writes it.
+    let known = unsafe { GetPointerPenInfo(id, &mut info).is_ok() };
+    known && info.pointerInfo.pointerFlags.0 & POINTER_FLAG_INCONTACT.0 != 0
 }
 
 /// Where it was since the last message, in the order it was there.

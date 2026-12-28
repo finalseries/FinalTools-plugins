@@ -213,11 +213,24 @@ fn a_pen_draws_with_its_pressure() {
     };
     for end in [PEN_FLAG_NONE, PEN_FLAG_INVERTED | PEN_FLAG_ERASER] {
         let on = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT;
+        // It comes near, as a real one does, and goes away again: a pen is turned around in the air.
+        touch(
+            POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+            0,
+            0,
+            end & PEN_FLAG_INVERTED,
+        );
         touch(on | POINTER_FLAG_DOWN, 0, 100, end);
         for step in 1..=20 {
             touch(on | POINTER_FLAG_UPDATE, step, 100 + step as u32 * 40, end);
         }
-        touch(POINTER_FLAG_INRANGE | POINTER_FLAG_UP, 20, 0, end);
+        touch(
+            POINTER_FLAG_INRANGE | POINTER_FLAG_UP,
+            20,
+            0,
+            end & PEN_FLAG_INVERTED,
+        );
+        touch(POINTER_FLAG_UPDATE, 20, 0, PEN_FLAG_NONE);
         std::thread::sleep(Duration::from_millis(100));
     }
     // SAFETY: nobody uses it any more.
@@ -231,7 +244,7 @@ fn a_pen_draws_with_its_pressure() {
         for mark in &marks {
             println!("{} {:?}", mark["kind"], pressures(mark));
         }
-        // A mouse would have 500 everywhere.
+        // A mouse would have 500 everywhere. The window may not be in front, and still has all of the first stroke.
         let pen = pressures(&marks[0]);
         assert!(pen.len() > 10);
         assert!(pen[0] < 150 && *pen.iter().max().unwrap() > 700);
