@@ -81,7 +81,7 @@ fn see_so(name: &str, bytes: &[u8], limits: Limits) -> Seen {
                 }
                 Record::Item(item) => seen.all.push(One {
                     name: text(item.name.bytes),
-                    end: item.name.end.map(text),
+                    end: item.name.end.map(|end| text(end.bytes)),
                     sure: item.name.sure,
                     kind: item.kind,
                     size: item.size,

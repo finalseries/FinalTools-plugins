@@ -119,7 +119,7 @@ fn item(block: &Block, notes: &Notes, size: Option<i64>, tell: &mut Tell) -> Res
         b'1' | b'2' => Kind::Link,
         b'3' | b'4' | b'6' => Kind::Special,
         b'5' | b'D' => Kind::Folder,
-        _ if name.end.unwrap_or(name.bytes).ends_with(b"/") => Kind::Folder,
+        _ if name.end.map_or(name.bytes, |end| end.bytes).ends_with(b"/") => Kind::Folder,
         _ => Kind::File,
     };
     let size = size.and_then(|size| u64::try_from(size).ok());
