@@ -163,7 +163,7 @@ fn exchange(
         Load::Nothing => {}
         Load::Json(text) => sent = sent.and_then(|()| to.write_all(&text)),
         Load::File(from, mut left, tell) => {
-            let mut piece = vec![0; PIECE];
+            let mut piece = vec![0; left.min(PIECE as u64) as usize];
             while left > 0 && sent.is_ok() {
                 let most = piece.len().min(usize::try_from(left).unwrap_or(PIECE));
                 let read = from.read(&mut piece[..most]).unwrap_or(0);

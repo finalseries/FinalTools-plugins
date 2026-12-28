@@ -403,6 +403,54 @@ fn upload(accepted: &Accepted, file: &str) -> String {
 }
 
 #[test]
+fn a_chunked_upload_must_end_at_the_offered_size() {
+    use std::io::{BufReader, Write};
+    use std::net::TcpStream;
+
+    use crate::http::Head;
+    use crate::proto::BASE;
+
+    let b = Side::new("乙", Some(Answer::Yes));
+    let mut raw = Raw::new(&b);
+    for (size, chunks, expected) in [
+        (0, "1\r\nx\r\n0\r\n\r\n", None),
+        (2, "1\r\na\r\n0\r\n\r\n", None),
+        (2, "2\r\nab\r\n1\r\nx\r\n0\r\n\r\n", None),
+        (2, "2\r\nab\r\nbad-end\r\n", None),
+        (0, "0\r\n\r\n", Some("")),
+        (2, "1\r\na\r\n1\r\nb\r\n0\r\n\r\n", Some("ab")),
+    ] {
+        let name = format!("{size}.bin");
+        let accepted = raw.accepted(&[(&name, size, None)]);
+        let path = upload(&accepted, &name);
+        let tcp = TcpStream::connect((Ipv4Addr::LOCALHOST, b.port())).unwrap();
+        let config = raw.identity.client(None).unwrap();
+        let tls = rustls::ClientConnection::new(config, b.at().ip.into()).unwrap();
+        let mut wire = rustls::StreamOwned::new(tls, tcp);
+        write!(
+            wire,
+            "POST {BASE}{path} HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+        )
+        .unwrap();
+        wire.flush().unwrap();
+        let reply = Head::read(&mut BufReader::new(wire)).unwrap().unwrap();
+        assert_eq!(
+            reply.first[1],
+            if expected.is_some() { "200" } else { "500" }
+        );
+        assert_eq!(b.got(&name).as_deref(), expected.map(str::as_bytes));
+        let moved = b.hub.state().transfers[0].moved.load(Ordering::Relaxed);
+        assert_eq!(moved, if expected.is_some() { size } else { 0 });
+        if expected.is_none() {
+            assert_eq!(
+                std::fs::read_dir(b.folder.0.join("收到")).unwrap().count(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
 fn a_damaged_file_may_come_again_and_a_wrong_one_is_not_kept() {
     let b = Side::new("乙", Some(Answer::Yes));
     let sum = hex(ring::digest::digest(&ring::digest::SHA256, b"right").as_ref());
