@@ -168,7 +168,7 @@ pub struct Desk {
     count: std::cell::Cell<(u64, usize)>,
     /// For the page a window begins with.
     recent: Vec<PathBuf>,
-    drafts: Vec<(PathBuf, Draft)>,
+    drafts: Vec<(PathBuf, Rc<Draft>)>,
 }
 
 impl Desk {
@@ -246,7 +246,11 @@ impl Desk {
     fn home(&mut self, cx: &mut Context<Self>) {
         let store = &cx.global::<Shared>().store;
         self.recent = store.recent();
-        self.drafts = store.left();
+        self.drafts = store
+            .left()
+            .into_iter()
+            .map(|(place, draft)| (place, Rc::new(draft)))
+            .collect();
         cx.notify();
     }
 
