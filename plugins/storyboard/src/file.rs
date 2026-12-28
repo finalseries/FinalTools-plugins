@@ -15,13 +15,15 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::board::{
-    Board, Dot, Layer, Layout, Mark, Picture, Reference, Shot, Stroke, RATIOS, SHOTS, SIZES, WAYS,
+    Board, Dot, Layer, Layout, Mark, Note, Picture, Reference, Shot, Stroke,
+    LONGEST as LONGEST_SHOT, RATIOS, SHOTS, SIZES, WAYS,
 };
 
 /// How the files end.
 pub const END: &str = "ftboard";
 /// Files of a later version say a higher number, and are not opened, for what is new in them would be lost.
-const VERSION: u64 = 1;
+/// Those of the first one have no time and no text, and are read as if there were none.
+const VERSION: u64 = 2;
 /// The most that is read of a file, of `board.json` in it, and of one picture.
 const LARGEST: u64 = 1 << 30;
 const LARGEST_JSON: u64 = 256 << 20;
@@ -73,7 +75,8 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
         }
         let last = both.pop();
         shots.push(json!({
-            "size": shot.size, "move": shot.way, "first": both.pop(), "last": last,
+            "size": shot.size, "move": shot.way, "time": shot.time, "act": shot.act, "say": shot.say,
+            "first": both.pop(), "last": last,
         }));
     }
     let layout = Layout::ALL.iter().find(|l| l.0 == board.layout);
@@ -124,6 +127,13 @@ fn mark(mark: &Mark) -> Value {
         Mark::Camera(a, b) => json!({ "kind": "camera", "dots": numbers(&[*a, *b]) }),
         Mark::Subject(dots) => json!({ "kind": "subject", "dots": numbers(dots) }),
         Mark::Frame(a, b) => json!({ "kind": "frame", "dots": numbers(&[*a, *b]) }),
+        Mark::Words(note) => json!({
+            "kind": "text",
+            "text": note.text,
+            "color": format!("{:06x}", note.color),
+            "size": tenth(note.size),
+            "dots": numbers(&[note.at]),
+        }),
     }
 }
 
@@ -134,7 +144,7 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
     let json = entry(&mut zip, "board.json", LARGEST_JSON).ok_or_else(broken)?;
     let all: Value = serde_json::from_slice(&json).map_err(|_| broken())?;
     match all["version"].as_u64() {
-        Some(VERSION) => {}
+        Some(1..=VERSION) => {}
         Some(later) if later > VERSION => {
             return Err("这个分镜是更新的版本画的，请先更新插件".into());
         }
@@ -189,9 +199,14 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             }
             Some(Arc::new(picture))
         };
+        let text = |what: &Value| what.as_str().unwrap_or_default().to_string();
+        let time = shot["time"].as_u64().unwrap_or_default();
         board.shots.push(Arc::new(Shot {
             size: one(&SIZES, &shot["size"]),
             way: one(&WAYS, &shot["move"]),
+            time: time.min(LONGEST_SHOT.into()) as u32,
+            act: text(&shot["act"]),
+            say: text(&shot["say"]),
             first: picture(&shot["first"]).ok_or_else(broken)?,
             last: picture(&shot["last"]).ok_or_else(broken)?,
         }));
@@ -222,6 +237,7 @@ fn unmark(value: &Value) -> Option<Mark> {
     });
     let dots: Vec<Dot> = dots.collect::<Option<_>>()?;
     let first = *dots.first()?;
+    let color = |v: &Value| Some(u32::from_str_radix(v.as_str()?, 16).ok()? & 0xffffff);
     let two = || (dots.len() == 2).then(|| (first, dots[1]));
     Some(match value["kind"].as_str()? {
         kind @ ("pen" | "erase") => Mark::Stroke(Stroke {
@@ -231,13 +247,19 @@ fn unmark(value: &Value) -> Option<Mark> {
                 _ => return None,
             },
             erase: kind == "erase",
-            color: u32::from_str_radix(value["color"].as_str()?, 16).ok()? & 0xffffff,
+            color: color(&value["color"])?,
             width: place(&value["width"])?.clamp(0.1, 500.),
             dots,
         }),
         "camera" => two().map(|(a, b)| Mark::Camera(a, b))?,
         "subject" => Mark::Subject(dots),
         "frame" => two().map(|(a, b)| Mark::Frame(a, b))?,
+        "text" => Mark::Words(Note {
+            at: first,
+            text: value["text"].as_str()?.into(),
+            size: place(&value["size"])?.clamp(4., 500.),
+            color: color(&value["color"])?,
+        }),
         _ => return None,
     })
 }
@@ -495,6 +517,20 @@ pub(crate) mod tests {
             to.reference = Some(picture.clone());
             to.opacity = 25;
         }
+        let shot = board.shot_mut(2);
+        (shot.time, shot.act, shot.say) = (25, "她推开门\n「走」".into(), "雨声".into());
+        let note = Note {
+            at: Dot {
+                x: 20.5,
+                y: -80.,
+                p: 0.5,
+            },
+            text: "慢 \"推\"".into(),
+            size: 40.,
+            color: 0xd9372c,
+        };
+        let note = Arc::new(Mark::Words(note));
+        board.picture_mut(Slot::default()).marks.push(note);
         board.shot_mut(9);
         board
     }
@@ -509,6 +545,7 @@ pub(crate) mod tests {
         assert_eq!((back.layout, back.ratio), (board.layout, board.ratio));
         for (a, b) in board.shots.iter().zip(&back.shots) {
             assert_eq!((a.size, a.way), (b.size, b.way));
+            assert_eq!((a.time, &a.act, &a.say), (b.time, &b.act, &b.say));
             for (a, b) in [(&a.first, &b.first), (&a.last, &b.last)] {
                 assert_eq!((a.opacity, &a.reference), (b.opacity, &b.reference));
                 assert_eq!(a.marks.len(), b.marks.len());
@@ -546,10 +583,17 @@ pub(crate) mod tests {
             "version": 1, "layout": "grid", "ratio": "1:1",
             "shots": [{ "size": "近景", "move": "no such", "first": empty, "last": empty }],
         });
+        // It is of the first version, that had no time and no text.
         let board = with(good.clone()).unwrap();
         assert_eq!((board.shot(0).size, board.shot(0).way), ("近景", ""));
+        assert_eq!((board.shot(0).time, &*board.shot(0).act), (0, ""));
+        let mut long = good.clone();
+        long["shots"][0]["time"] = 1e9.into();
+        assert_eq!(with(long.clone()).unwrap().shot(0).time, 0);
+        long["shots"][0]["time"] = 1_000_000_000.into();
+        assert_eq!(with(long).unwrap().shot(0).time, LONGEST_SHOT);
         let mut later = good.clone();
-        later["version"] = 2.into();
+        later["version"] = (VERSION + 1).into();
         assert!(with(later).unwrap_err().contains("更新"));
         for dots in [json!([1, 2]), json!([]), json!(["a", 1, 1]), json!(3)] {
             let mut bad = good.clone();

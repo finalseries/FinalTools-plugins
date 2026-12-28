@@ -1,8 +1,9 @@
-//! A box for text, of one line or of many: what is typed, the caret, a selection, the clipboard and the input method.
+//! A box for text, of one line or of many: what is typed, the caret, a selection, the clipboard and the input method. The
+//! module that has it has a `theme` with the colours, too.
 
-#[path = "../../../../shared/field_text.rs"]
+#[path = "field_text.rs"]
 mod field_text;
-#[path = "../../../../shared/utf16.rs"]
+#[path = "utf16.rs"]
 mod utf16;
 
 use std::ops::Range;
@@ -253,7 +254,8 @@ impl Field {
                 self.put("", cx);
             }
             (true, "a") => self.select_all(cx),
-            (true, "z") if !shift => self.back(cx),
+            // With nothing left to take back, it is for what is around the box.
+            (true, "z") if !shift && !self.before.is_empty() => self.back(cx),
             (true, "c") if !selection.is_empty() => self.copy(cx),
             (true, "x") if !selection.is_empty() => {
                 self.copy(cx);
@@ -271,7 +273,8 @@ impl Field {
                     (Some(files), _) if self.lines.is_some() => cx.emit(Said::Files(files)),
                     (_, Some(text)) if self.lines.is_some() => self.put(&text, cx),
                     (_, Some(text)) => self.put(text.trim(), cx),
-                    _ => {}
+                    // A picture, for instance.
+                    _ => return,
                 }
             }
             _ => return,

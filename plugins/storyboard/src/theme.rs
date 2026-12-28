@@ -20,5 +20,7 @@ colors! {
     accent 0xe8552dff 0xe8552dff
     /// Behind the tool in the hand.
     tinted 0xe8552d1f 0xe8552d40
+    /// Behind text that is selected.
+    selection 0xe8552d40 0xe8552d66
     danger 0xb42318ff 0xff9c8fff
 }

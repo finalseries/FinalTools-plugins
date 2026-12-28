@@ -30,7 +30,7 @@ fn open<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a
 /// Where something in the n-th cell of the page is in the window: parts of its size from its corner.
 fn spot(desk: &Entity<Desk>, n: usize, (x, y): (f32, f32), cx: Cx) -> Point<Pixels> {
     desk.update(cx, |d, _| {
-        let cell = Sheet::new(&d.board, d.page).cells[n];
+        let cell = d.sheet().cells[n];
         let (v, o) = (d.view, d.bounds.origin);
         point(
             o.x + px(v.x + (cell.x + cell.w * x) * v.k),
@@ -319,7 +319,7 @@ fn copies_are_pictures_of_the_page_and_of_the_cell(cx: &mut TestAppContext) {
             .dimensions()
     };
     assert_eq!(size("ctrl-shift-c"), (1920, 1080));
-    let sheet = Sheet::new(&Board::default(), 0);
+    let sheet = Sheet::new(&Board::default(), 0, true);
     let page = ((sheet.w * 2.).round() as u32, (sheet.h * 2.).round() as u32);
     assert_eq!(size("ctrl-c"), page);
 }
@@ -462,4 +462,339 @@ fn the_page_is_held_with_the_space_bar_and_grows_at_the_mouse(cx: &mut TestAppCo
     let held = view(cx);
     assert_eq!((held.x - zoomed.x, held.y - zoomed.y), (30., -9.));
     assert!(marks(&desk, 0, cx).is_empty());
+}
+
+/// The middle of an area of the page, in the window.
+fn on(desk: &Entity<Desk>, area: impl Fn(&Sheet) -> Area, cx: Cx) -> Point<Pixels> {
+    desk.update(cx, |d, _| {
+        let (a, v, o) = (area(&d.sheet()), d.view, d.bounds.origin);
+        let (x, y) = (a.x + a.w / 2., a.y + a.h / 2.);
+        point(o.x + px(v.x + x * v.k), o.y + px(v.y + y * v.k))
+    })
+}
+
+fn click(at: Point<Pixels>, cx: Cx) {
+    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn acts(desk: &Entity<Desk>, cx: Cx) -> Vec<String> {
+    desk.update(cx, |d, _| {
+        let used = d.board.used();
+        d.board.shots[..used]
+            .iter()
+            .map(|s| s.act.clone())
+            .collect()
+    })
+}
+
+/// A board with shots that are told apart by what is done in them.
+fn told<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    let (desk, cx) = open(folder, cx);
+    desk.update(cx, |d, cx| {
+        for (n, act) in ["a", "b", "c", "d"].into_iter().enumerate() {
+            d.board.shot_mut(n).act = act.into();
+        }
+        d.changed(cx);
+    });
+    cx.run_until_parked();
+    (desk, cx)
+}
+
+#[gpui::test]
+fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
+    let folder = Folder::new("typed");
+    let (desk, cx) = open(&folder, cx);
+    let shot = |n: usize, cx: Cx| {
+        desk.update(cx, |d, _| {
+            let shot = d.board.shot(n);
+            (shot.time, shot.act.clone(), shot.say.clone())
+        })
+    };
+    let is = |time: u32, act: &str, say: &str| (time, act.to_string(), say.to_string());
+    // Where it stands on the page it is pressed to be written.
+    let act = on(&desk, |s| s.fields.iter().find(|f| f.1 == 1).unwrap().0, cx);
+    click(act, cx);
+    // Letters that are tools elsewhere, and numbers that are layers.
+    cx.simulate_input("bear 12");
+    assert_eq!(shot(1, cx), is(0, "bear 12", ""));
+    desk.update(cx, |d, _| {
+        assert_eq!((d.tool, d.layer, d.slot.shot), (Tool::Pen, Layer::Ink, 1));
+        assert_eq!(d.changes, 7);
+    });
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("wind");
+    // From the last box to the first one of the next shot.
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("2.5");
+    cx.simulate_keystrokes("enter");
+    cx.simulate_input("x");
+    assert_eq!(shot(1, cx), is(0, "bear 12", "wind"));
+    assert_eq!(shot(2, cx), is(25, "x", ""));
+    cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    cx.simulate_input("s");
+    assert_eq!(shot(1, cx), is(0, "bear 12s", "wind"));
+    // The keys are for the drawing again.
+    cx.simulate_keystrokes("escape e");
+    assert_eq!(desk.update(cx, |d, _| d.tool), Tool::Eraser);
+    let steps = [
+        (1, is(0, "bear 12", "wind")),
+        (2, is(25, "", "")),
+        (2, is(0, "", "")),
+        (1, is(0, "bear 12", "")),
+        (1, is(0, "", "")),
+    ];
+    for (n, want) in steps {
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert_eq!(shot(n, cx), want);
+        // The boxes have it, too.
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.slot.shot, n);
+            assert_eq!(d.fields.act.read(cx).text(), want.1);
+        });
+    }
+    assert!(!desk.update(cx, |d, _| d.history.can().0));
+}
+
+#[gpui::test]
+fn what_is_no_time_changes_nothing(cx: &mut TestAppContext) {
+    let folder = Folder::new("time");
+    let (desk, cx) = open(&folder, cx);
+    let time = |cx: Cx| {
+        desk.update(cx, |d, cx| {
+            let text = d.fields.time.read(cx).text().to_string();
+            (d.board.shot(0).time, text)
+        })
+    };
+    let field = |s: &Sheet| s.fields.iter().find(|f| f.2 == What::Time).unwrap().0;
+    let at = on(&desk, field, cx);
+    click(at, cx);
+    cx.simulate_input("3");
+    assert_eq!(time(cx), (30, "3".into()));
+    cx.simulate_input("x");
+    assert_eq!(time(cx), (30, "3x".into()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert_eq!(time(cx), (30, "3".into()));
+    // It is typed and taken away again: that is no step.
+    let at = on(&desk, |s| s.fields[0].0, cx);
+    click(at, cx);
+    cx.simulate_input("k");
+    cx.simulate_keystrokes("backspace escape ctrl-z");
+    cx.run_until_parked();
+    assert_eq!(time(cx), (0, String::new()));
+}
+
+#[gpui::test]
+fn a_note_is_written_moved_changed_and_taken_away(cx: &mut TestAppContext) {
+    let folder = Folder::new("note");
+    let (desk, cx) = open(&folder, cx);
+    let note = |cx: Cx| {
+        let all = marks(&desk, 0, cx);
+        assert!(all.len() <= 1, "{all:?}");
+        all.first().map(|m| match &**m {
+            Mark::Words(note) => (note.text.clone(), note.at.x, note.at.y),
+            _ => panic!("another mark"),
+        })
+    };
+    cx.simulate_keystrokes("t");
+    let at = spot(&desk, 0, (0.3, 0.5), cx);
+    click(at, cx);
+    cx.simulate_input("tea");
+    assert_eq!(note(cx), None, "it is still written");
+    // Beside it is its end, and not another one.
+    let beside = spot(&desk, 0, (0.3, 0.9), cx);
+    click(beside, cx);
+    assert!(desk.update(cx, |d, _| d.note.is_none()));
+    let (text, x, y) = note(cx).unwrap();
+    assert_eq!(text, "tea");
+    assert!((x - 300.).abs() < 3. && y.abs() < 3., "{x} {y}");
+    // One without text is none.
+    click(beside, cx);
+    assert!(desk.update(cx, |d, _| d.note.is_some()));
+    cx.simulate_keystrokes("enter");
+    assert_eq!(desk.update(cx, |d, _| d.changes), 1);
+
+    // It goes with the hand, and its middle stays in the picture.
+    cx.simulate_keystrokes("v");
+    let on_it = spot(&desk, 0, (0.31, 0.5), cx);
+    let to = spot(&desk, 0, (0.51, 0.7), cx);
+    let drag = |from, to, cx: Cx| {
+        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+    };
+    drag(on_it, to, cx);
+    let (_, x, y) = note(cx).unwrap();
+    assert!((x - 500.).abs() < 5. && (y - 112.5).abs() < 5., "{x} {y}");
+    let far = spot(&desk, 0, (5., 5.), cx);
+    drag(to, far, cx);
+    let (_, x, y) = note(cx).unwrap();
+    assert!(x < 1000. && y < 282., "{x} {y}");
+    cx.simulate_keystrokes("ctrl-z");
+    // The first press picks it, the second one is for its text.
+    click(to, cx);
+    assert!(desk.update(cx, |d, _| d.note.is_none() && d.picked.is_some()));
+    click(to, cx);
+    assert!(desk.update(cx, |d, _| d.note.is_some()));
+    cx.simulate_input("s");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(note(cx).unwrap().0, "teas");
+    click(to, cx);
+    cx.simulate_keystrokes("delete");
+    assert_eq!(note(cx), None);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(note(cx).unwrap().0, "teas");
+    // With no text left it is gone.
+    cx.simulate_keystrokes("t");
+    click(to, cx);
+    cx.simulate_keystrokes("ctrl-a backspace escape");
+    assert_eq!(note(cx), None);
+}
+
+#[gpui::test]
+fn marks_are_picked_and_strokes_are_not(cx: &mut TestAppContext) {
+    let folder = Folder::new("picked");
+    let (desk, cx) = open(&folder, cx);
+    let line = [(0.2, 0.5), (0.8, 0.5)];
+    draw(&desk, 0, &line, Modifiers::none(), cx);
+    cx.simulate_keystrokes("v");
+    let middle = spot(&desk, 0, (0.5, 0.5), cx);
+    click(middle, cx);
+    assert_eq!(desk.update(cx, |d, _| d.picked), None);
+    cx.simulate_keystrokes("a");
+    draw(&desk, 0, &line, Modifiers::none(), cx);
+    cx.simulate_keystrokes("v");
+    draw(&desk, 0, &[(0.5, 0.5), (0.5, 0.7)], Modifiers::none(), cx);
+    let all = marks(&desk, 0, cx);
+    let Mark::Camera(a, b) = &*all[1] else {
+        panic!("another mark");
+    };
+    assert!((a.y - 112.5).abs() < 4. && (a.y - b.y).abs() < 0.1 && (a.x - 200.).abs() < 4.);
+    assert_shown(&desk, Slot::default(), cx);
+    // Escape lets it go where it was.
+    let from = spot(&desk, 0, (0.5, 0.7), cx);
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(middle, MouseButton::Left, Modifiers::none());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::none());
+    assert_eq!(marks(&desk, 0, cx), all);
+    // Not from another picture.
+    cx.simulate_keystrokes("tab delete shift-tab delete");
+    assert_eq!(marks(&desk, 0, cx), all);
+    click(from, cx);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(marks(&desk, 0, cx).len(), 1);
+    // What is not seen is not picked.
+    cx.simulate_keystrokes("ctrl-z");
+    desk.update(cx, |d, _| d.show.marks = false);
+    click(from, cx);
+    assert_eq!(desk.update(cx, |d, _| d.picked), None);
+}
+
+#[gpui::test]
+fn shots_change_their_order(cx: &mut TestAppContext) {
+    let folder = Folder::new("order");
+    let (desk, cx) = told(&folder, cx);
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    // The number of the first is held and let go below the third.
+    let grip = on(&desk, |s| s.grips[0], cx);
+    let low = |s: &Sheet| Area {
+        y: s.shots[2].y + s.shots[2].h * 0.7,
+        h: 4.,
+        ..s.shots[2]
+    };
+    let to = on(&desk, low, cx);
+    cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(acts(&desk, cx), ["b", "c", "a", "d"]);
+    let slot = Slot {
+        shot: 2,
+        last: false,
+    };
+    desk.update(cx, |d, _| {
+        assert_eq!(d.slot, slot);
+        // What the picture looks like went with it.
+        assert!(d.cells[&slot].shown().is_some());
+    });
+    cx.run_until_parked();
+    assert_shown(&desk, slot, cx);
+    // A press alone picks the shot, and Escape lets it stay.
+    let grip = on(&desk, |s| s.grips[1], cx);
+    click(grip, cx);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (1, 3));
+    cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    assert_eq!(acts(&desk, cx), ["b", "c", "a", "d"]);
+
+    cx.simulate_keystrokes("ctrl-right ctrl-right ctrl-right");
+    assert_eq!(acts(&desk, cx), ["b", "a", "d", "c"]);
+    cx.simulate_keystrokes("ctrl-left ctrl-d");
+    assert_eq!(acts(&desk, cx), ["b", "a", "c", "c", "d"]);
+    cx.simulate_keystrokes("ctrl-enter");
+    assert_eq!(acts(&desk, cx), ["b", "a", "c", "c", "", "d"]);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.page)), (4, 0));
+    cx.simulate_keystrokes("ctrl-delete shift-tab ctrl-delete");
+    assert_eq!(acts(&desk, cx), ["b", "a", "c", "d"]);
+    // At the end there is an empty one: that is no step.
+    let steps = desk.update(cx, |d, _| d.changes);
+    cx.simulate_keystrokes("tab ctrl-enter ctrl-delete ctrl-d ctrl-right");
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (5, steps));
+    for _ in 0..8 {
+        cx.simulate_keystrokes("ctrl-z");
+    }
+    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+}
+
+#[gpui::test]
+fn the_page_for_a_program_has_line_art_only(cx: &mut TestAppContext) {
+    let folder = Folder::new("plain");
+    let (desk, cx) = told(&folder, cx);
+    draw(&desk, 1, &WAVE, Modifiers::none(), cx);
+    desk.update(cx, |d, cx| d.set_plain(true, cx));
+    cx.run_until_parked();
+    let slot = |shot| Slot { shot, last: false };
+    desk.update(cx, |d, _| {
+        assert!(d.sheet().words.is_empty());
+        assert_eq!(d.area(slot(1)), Some(d.sheet().cells[1]));
+    });
+    let changes = desk.update(cx, |d, _| d.changes);
+    // Arrows and drafts would not be seen.
+    for keys in ["a", "t", "1"] {
+        cx.simulate_keystrokes(keys);
+        draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+        desk.update(cx, |d, _| {
+            assert!(d.said.contains("给人看"));
+            assert!(d.note.is_none() && d.changes == changes);
+        });
+    }
+    cx.simulate_keystrokes("2");
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    assert_eq!(marks(&desk, 0, cx).len(), 1);
+    desk.update(cx, |d, cx| d.copy_prompt(cx));
+    let said = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    assert!(said.starts_with("@图1 是 2 格分镜"), "{said}");
+    assert!(said.contains("镜头 2（图上第 2 格）：b。"), "{said}");
+    cx.simulate_keystrokes("ctrl-c");
+    cx.run_until_parked();
+    let item = cx.read_from_clipboard().unwrap();
+    let Some(ClipboardEntry::Image(image)) = item.entries().first() else {
+        panic!("no picture");
+    };
+    let size = image::load_from_memory(&image.bytes).unwrap().into_rgb8();
+    let sheet = desk.update(cx, |d, _| d.sheet());
+    assert_eq!(size.dimensions().1, (sheet.end * 2.).round() as u32);
+    // Nothing of it is kept in the file, and all is there again.
+    desk.update(cx, |d, cx| {
+        d.set_plain(false, cx);
+        assert_eq!(d.show, Show::default());
+        assert!(!d.sheet().words.is_empty());
+    });
 }
