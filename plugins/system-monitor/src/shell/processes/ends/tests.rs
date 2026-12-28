@@ -3,7 +3,7 @@
 use gpui::{Entity, KeyDownEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
 
 use super::super::super::tests::{asks, at, key, press, tab_to, wait, Stage};
-use super::super::super::{controls, Letter};
+use super::super::super::{controls, Duration, Letter, READY};
 use super::super::tests::{few, give, in_order, open, word};
 use super::super::{LIST, SEARCH, VIEW};
 use super::*;
@@ -83,7 +83,7 @@ fn nothing_is_done_until_the_button_is_pressed_that_says_so(cx: &mut TestAppCont
         assert_eq!(op, Op::One(id(1)));
         assert_eq!(asks(&shell, cx), Some(Question::End));
         assert_eq!(at(&shell, cx), controls::CANCEL);
-        wait();
+        wait(&shell, cx);
         key(cx, with);
         assert_eq!(asks(&shell, cx), None, "{with}");
         assert_eq!(at(&shell, cx), "processes-end", "{with}");
@@ -94,7 +94,7 @@ fn nothing_is_done_until_the_button_is_pressed_that_says_so(cx: &mut TestAppCont
     // Beside it, and in the list, nothing answers.
     cx.simulate_click(gpui::point(px(3.), px(3.)), Modifiers::default());
     tab_to(&shell, cx, TARGETS);
-    wait();
+    wait(&shell, cx);
     for with in ["enter", "space", "down", "end", "pageup", "delete"] {
         key(cx, with);
         assert_eq!(asks(&shell, cx), Some(Question::End), "{with}");
@@ -191,7 +191,7 @@ fn a_yes_that_is_too_early_or_was_held_down_is_none(cx: &mut TestAppContext) {
     // Down since before it came up: neither a yes nor a no.
     for name in ["enter", "space"] {
         held(cx, name);
-        wait();
+        wait(&shell, cx);
         held(cx, name);
         up(cx, name);
         assert_eq!(asks(&shell, cx), Some(Question::End), "{name}");
@@ -207,7 +207,7 @@ fn a_yes_that_is_too_early_or_was_held_down_is_none(cx: &mut TestAppContext) {
     assert_eq!(asks(&shell, cx), Some(Question::End));
     // Held there from before: none however long.
     held(cx, "space");
-    wait();
+    wait(&shell, cx);
     held(cx, "space");
     up(cx, "space");
     assert_eq!(confirmed(&shell, cx), 0);
@@ -293,7 +293,7 @@ fn those_that_end_meanwhile_are_marked_and_none_takes_their_place(cx: &mut TestA
     assert_eq!(why(cx), None);
     news(&shell, cx, seen([true, true]));
     assert_eq!(why(cx), Some(words::END_ALL_ENDED.text()));
-    wait();
+    wait(&shell, cx);
     press(&shell, cx, controls::CONFIRM);
     assert_eq!(asks(&shell, cx), Some(Question::End));
     assert_eq!(confirmed(&shell, cx), 0);
@@ -361,7 +361,7 @@ fn what_came_of_each_is_told_and_goes_on_being_right(cx: &mut TestAppContext) {
     let (shell, cx) = start(&stage, cx);
     let mut done = |plan: Plan, ends: Vec<End>, new| {
         ask(&shell, cx, plan.clone());
-        wait();
+        wait(&shell, cx);
         press(&shell, cx, controls::CONFIRM);
         let plan = Arc::new(plan);
         news(&shell, cx, News::Done(Report { plan, ends, new }));
@@ -407,6 +407,47 @@ fn what_came_of_each_is_told_and_goes_on_being_right(cx: &mut TestAppContext) {
     press(&shell, cx, "ends-earlier-dismiss");
     assert!(told(&shell, cx).is_empty());
     assert!(shell.update(cx, |s, _| s.processes.ends.still.is_empty()));
+}
+
+#[gpui::test]
+fn a_name_is_told_as_it_is(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx);
+    let name = "甲。。乙.exe";
+    for end in [End::Ended, End::Refused(Lack::Denied)] {
+        ask(&shell, cx, one(1, name));
+        let plan = Arc::new(one(1, name));
+        let ends = vec![end];
+        news(&shell, cx, News::Done(Report { plan, ends, new: 0 }));
+        let told = told(&shell, cx).pop().unwrap();
+        assert!(told.contains(name), "{told}");
+        assert!(!told.replace(name, "").contains("。。"), "{told}");
+        key(cx, "escape");
+    }
+}
+
+/// However long the first of it takes to be drawn, nothing counts before it is there.
+#[gpui::test]
+fn a_question_nobody_has_seen_yet_has_no_answer(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx);
+    ask(&shell, cx, one(1, "top.exe"));
+    let before = shell.update(cx, |s, _| s.asked - 1);
+    std::thread::sleep(READY + Duration::from_millis(20));
+    // Chosen again meanwhile, which only ever makes it later, as does one before it that is drawn only now.
+    shell.update_in(cx, |s, window, cx| {
+        s.take(Letter::Show, window, cx);
+        s.is_drawn(before);
+    });
+    std::thread::sleep(READY + Duration::from_millis(20));
+    tab_to(&shell, cx, controls::CONFIRM);
+    key(cx, "enter");
+    assert_eq!(asks(&shell, cx), Some(Question::End));
+    assert_eq!(confirmed(&shell, cx), 0);
+
+    wait(&shell, cx);
+    key(cx, "enter");
+    assert_eq!(confirmed(&shell, cx), 1);
 }
 
 #[gpui::test]

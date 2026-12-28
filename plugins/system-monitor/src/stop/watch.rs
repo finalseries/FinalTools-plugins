@@ -1,7 +1,7 @@
 //! Looks on from the moment the person is asked until it is done: which of the processes have ended by themselves, and how
 //! many came that would have belonged to them. Those are counted and never added (SM-REQ-517, 528). It holds nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -23,8 +23,8 @@ pub struct Seen {
 struct Looker {
     plan: Arc<Plan>,
     ended: Vec<bool>,
-    new: HashSet<Identity>,
-    /// Those that came, and whether they are of the group.
+    new: Vec<Identity>,
+    /// Those that came, and whether they are of the group, once that is known.
     asked: HashMap<Identity, bool>,
     letters: Letters,
 }
@@ -33,7 +33,7 @@ impl Looker {
     fn new(plan: Arc<Plan>) -> Looker {
         Looker {
             ended: vec![false; plan.targets.len()],
-            new: HashSet::new(),
+            new: Vec::new(),
             asked: HashMap::new(),
             letters: Letters::default(),
             plan,
@@ -46,34 +46,45 @@ impl Looker {
             // One that has ended stays so, whoever has its number.
             *ended |= list.is_gone(&target.id);
         }
-        let targets: HashSet<_> = self.plan.targets.iter().map(|t| t.id).collect();
+        let targets: HashMap<_, _> = self.plan.targets.iter().map(|t| (t.id.pid, t.id)).collect();
         for (n, one) in list.all.iter().enumerate() {
-            let is_old = self.plan.known.contains(&one.id) || self.new.contains(&one.id);
+            // One of which less can be read than before is no other for that.
+            let is_same = |id: &Identity| !id.is_other(&one.id);
+            let was_there = self.plan.known.get(&one.id.pid).is_some_and(is_same);
+            let is_old = was_there || self.new.iter().any(is_same);
             if is_old || !one.id.is_known() {
                 continue;
             }
             let is_member = match &self.plan.op {
-                Op::Group(program) => *self
-                    .asked
-                    .entry(one.id)
-                    .or_insert_with(|| is_of(program, &one.id, &mut self.letters)),
+                Op::Group(program) => match self.asked.get(&one.id) {
+                    Some(is) => *is,
+                    None => {
+                        let is = is_of(program, &one.id, &mut self.letters);
+                        self.asked.extend(is.map(|is| (one.id, is)));
+                        is == Some(true)
+                    }
+                },
                 _ => false,
             };
             // As many steps as there are processes: where it goes round in a circle that is an end.
             let above = std::iter::successors(Some(n), |n| list.parent(*n));
             let is_below = above.take(list.all.len()).any(|n| {
-                let is_one = |id: &Identity| targets.contains(id) || self.new.contains(id);
+                let is_one = |id: &Identity| {
+                    let target = targets.get(&id.pid);
+                    let mut all = target.into_iter().chain(&self.new);
+                    all.any(|of| !of.is_other(id))
+                };
                 match list.parent(n) {
                     Some(parent) => is_one(&list.all[parent].id),
                     // The one that started it is mostly gone by the last time, and it is asked for by that very look.
                     None => {
-                        let mut all = targets.iter().chain(&self.new);
+                        let mut all = targets.values().chain(&self.new);
                         all.any(|id| list.is_started_by(n, id))
                     }
                 }
             });
             if is_member || is_below {
-                self.new.insert(one.id);
+                self.new.push(one.id);
             }
         }
     }

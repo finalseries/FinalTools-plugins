@@ -526,7 +526,7 @@ fn a_command_line_is_copied_as_it_is_or_after_a_question(cx: &mut TestAppContext
         assert_eq!(at(&shell, cx), controls::CANCEL);
         // It is gone while the person thinks, and what is copied is what was asked about.
         give(&shell, cx, vec![again(7, "tool.exe", 0)]);
-        wait();
+        wait(&shell, cx);
         press(&shell, cx, answer);
         assert_eq!(asks(&shell, cx), None);
         match expected {

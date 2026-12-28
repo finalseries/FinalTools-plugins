@@ -226,7 +226,7 @@ fn result(of: End) -> Word {
 fn why_so(of: End) -> Option<SharedString> {
     Some(match of {
         End::Ended | End::Before => return None,
-        End::Refused(Lack::Denied) => words::REFUSED_ALWAYS.text(),
+        End::Refused(Lack::Denied) => clause(&words::REFUSED_ALWAYS.text()),
         End::Refused(lack) => why(lack).text(),
         End::NotYet => words::END_NOT_YET_WHY.text(),
         End::NotDone(NotDone::Kept(of)) => kept(of),
@@ -246,12 +246,9 @@ fn is_for_administrator(of: End) -> bool {
     )
 }
 
-/// One after the other, as sentences.
-fn whole(text: &str) -> SharedString {
-    let end = words::END_LASTS.text();
-    let stop = end.chars().last().unwrap_or_default();
-    let doubled = format!("{stop}{stop}");
-    text.replace(&doubled, &stop.to_string()).into()
+/// A sentence of this program's own as a part of another, which has a stop itself.
+fn clause(text: &str) -> SharedString {
+    text.trim_end_matches('\u{3002}').to_owned().into()
 }
 
 fn refused(all: Vec<Refusal>) -> Told {
@@ -277,7 +274,7 @@ fn refused(all: Vec<Refusal>) -> Told {
     });
     let each = (all.len() > 1).then(|| Lines::new(lines.collect()));
     Told {
-        text: whole(&text),
+        text: text.into(),
         each,
         may_be_let,
         report: None,
@@ -364,7 +361,7 @@ impl Told {
     /// As the report is now.
     fn again(&mut self) {
         let Some(report) = &self.report else { return };
-        self.text = whole(&text_of(report));
+        self.text = text_of(report).into();
         self.may_be_let = report.ends.iter().any(|e| is_for_administrator(*e));
         let targets = &report.plan.targets;
         let line = |(of, end): (&Target, &End)| {
@@ -422,7 +419,6 @@ impl Asked {
     }
 
     fn lines(&self) -> Vec<Line> {
-        let is_one = self.plan.targets.len() == 1;
         let note = |note| Line {
             cell: vec![Part::Own(note)],
             level: 0,
@@ -458,7 +454,7 @@ impl Asked {
         let mut all: Vec<_> = self.notes().into_iter().map(note).collect();
         all.extend(self.plan.targets.iter().enumerate().map(target));
         // Of one alone it is a line of its own.
-        if let (true, [only]) = (is_one, &self.plan.targets[..]) {
+        if let [only] = &self.plan.targets[..] {
             let path = match &only.path {
                 Shown::Value(path) => Part::Outside(path.clone()),
                 Shown::Reading => Part::State(State::Reading),

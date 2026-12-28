@@ -14,8 +14,8 @@ const THREADS: usize = 4;
 const HANGING: usize = 16;
 
 enum Told<R> {
-    Began(usize),
-    Done(usize, R),
+    Began(usize, Instant),
+    Done(usize, R, Instant),
 }
 
 type Queue<T> = Arc<Mutex<VecDeque<(usize, Arc<T>)>>>;
@@ -36,17 +36,19 @@ pub fn each<T: Send + Sync + 'static, R: Send + 'static>(
     // When each that is at work has to be done, and how many are neither done nor given up.
     let mut at_work: Vec<(usize, Instant)> = Vec::new();
     let (mut left, mut hanging) = (all.len(), 0);
-    while left > 0 {
+    // Whatever is told after that is too late, even if it is there to be heard.
+    while left > 0 && Instant::now() < until {
         let first = at_work.iter().map(|(_, end)| *end).min();
         let next = first.unwrap_or(until).min(until);
         let wait = next.saturating_duration_since(Instant::now());
         match told.recv_timeout(wait) {
-            Ok(Told::Began(n)) => at_work.push((n, Instant::now() + LIMIT)),
-            Ok(Told::Done(n, is)) => {
+            Ok(Told::Began(n, at)) => at_work.push((n, at + LIMIT)),
+            Ok(Told::Done(n, is, at_end)) => {
                 // Not one that was given up.
                 if let Some(at) = at_work.iter().position(|(of, _)| *of == n) {
-                    at_work.swap_remove(at);
-                    out[n] = Some(is);
+                    // It counts when it was done, and not when that is heard.
+                    let (_, end) = at_work.swap_remove(at);
+                    out[n] = (at_end < end.min(until)).then_some(is);
                     left -= 1;
                 }
             }
@@ -79,13 +81,13 @@ fn work<T: Send + Sync + 'static, R: Send + 'static>(
             .unwrap_or_else(PoisonError::into_inner)
             .pop_front();
         let Some((n, of)) = next else { return };
-        if tell.send(Told::Began(n)).is_err() {
+        if tell.send(Told::Began(n, Instant::now())).is_err() {
             return;
         }
         let is = does(&of);
         // Before it is told: whoever hears it may count on nothing being held here.
         drop(of);
-        if tell.send(Told::Done(n, is)).is_err() {
+        if tell.send(Told::Done(n, is, Instant::now())).is_err() {
             return;
         }
     });
@@ -126,6 +128,21 @@ mod tests {
         // Only the ones that hang are still in use.
         let used = all.iter().filter(|a| Arc::strong_count(a) > 1).count();
         assert!(used <= 5, "{used}");
+    }
+
+    #[test]
+    fn what_was_done_too_late_counts_for_nothing() {
+        // All of it is there to be heard before anybody asks.
+        assert!(each(&many(50), Instant::now(), |n| *n)
+            .iter()
+            .all(Option::is_none));
+        let until = Instant::now() + Duration::from_millis(200);
+        let done = each(&many(4000), until, |_| {
+            std::thread::sleep(Duration::from_millis(1));
+            Instant::now()
+        });
+        assert!(done.iter().any(Option::is_some) && done.iter().any(Option::is_none));
+        assert!(done.iter().flatten().all(|at| *at < until));
     }
 
     #[test]

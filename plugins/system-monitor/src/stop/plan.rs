@@ -114,8 +114,8 @@ pub struct Plan {
     pub below: usize,
     /// So many were left out: they were asked to end before, and are still to stop.
     pub still: usize,
-    /// All that ran when it was made.
-    pub(super) known: HashSet<Identity>,
+    /// All that ran when it was made, by their numbers.
+    pub(super) known: HashMap<u32, Identity>,
 }
 
 #[cfg(test)]
@@ -127,7 +127,7 @@ impl Plan {
             targets,
             below,
             still,
-            known: HashSet::new(),
+            known: HashMap::new(),
         }
     }
 }
@@ -181,10 +181,11 @@ fn path_of(id: &Identity, letters: &mut Letters) -> Shown<Outside> {
     read().map(|path| letters.path(&path)).into()
 }
 
-/// Whether it is of that program. The path of one whose time is not known counts too: it cannot be left out in silence.
-pub(super) fn is_of(program_is: &[u16], id: &Identity, letters: &mut Letters) -> bool {
-    let path = path_of(id, letters).value();
-    path.is_some_and(|p| !p.is_empty() && *program(&p) == *program_is)
+/// Whether it is of that program, or None if its path cannot be read now. The path of one whose time is not known counts
+/// too: it cannot be left out in silence.
+pub(super) fn is_of(program_is: &[u16], id: &Identity, letters: &mut Letters) -> Option<bool> {
+    let path = path_of(id, letters).value()?;
+    Some(!path.is_empty() && *program(&path) == *program_is)
 }
 
 /// Those of `op`, by their places in the list and with their levels.
@@ -200,7 +201,7 @@ fn chosen(op: &Op, list: &Listing, letters: &mut Letters) -> Result<Vec<(usize, 
         Op::One(id) => Ok(vec![(of(id)?, 0)]),
         Op::Group(program) => {
             let mut all: Vec<usize> = (0..list.all.len()).collect();
-            all.retain(|n| is_of(program, &list.all[*n].id, letters));
+            all.retain(|n| is_of(program, &list.all[*n].id, letters) == Some(true));
             all.sort_by_key(|n| list.all[*n].id.pid);
             match all.is_empty() {
                 true => Err(NoPlan::Gone),
@@ -233,8 +234,8 @@ impl Listing {
 
 pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan, NoPlan> {
     let until = Instant::now() + WHOLE;
-    if let Op::One(id) | Op::Tree(id) = op {
-        if matches!(op, Op::One(_)) && still.contains(id) {
+    if let Op::One(id) = op {
+        if still.contains(id) {
             return Err(NoPlan::Still);
         }
     }
@@ -313,7 +314,7 @@ pub fn plan(op: &Op, still: &HashSet<Identity>, ours: &Arc<Ours>) -> Result<Plan
         only.path = path_of(&only.id, &mut letters);
     }
     let below = list.below(&places);
-    let known = list.all.iter().map(|p| p.id).collect();
+    let known = list.all.iter().map(|p| (p.id.pid, p.id)).collect();
     Ok(Plan {
         op: op.clone(),
         targets,

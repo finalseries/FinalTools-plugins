@@ -90,9 +90,30 @@ fn numbers<'a>(of: impl IntoIterator<Item = &'a Made>) -> BTreeSet<u32> {
     of.into_iter().map(Made::id).collect()
 }
 
+/// Whether Windows has the numbers that say for certain who started whom. `SM_NO_NUMBERS` has all of these tests take it
+/// for one that has none.
+fn has_numbers() -> bool {
+    let own = |p: &&system_monitor::stop::plan::Listed| p.id.pid == std::process::id();
+    let list = Listing::read().unwrap();
+    std::env::var_os("SM_NO_NUMBERS").is_none()
+        && list.all.iter().find(own).unwrap().id.may_decide()
+}
+
+/// Does it when it goes, however the test ends: whoever waits for it is waited for as well.
+struct AtLast<F: Fn()>(F);
+
+impl<F: Fn()> Drop for AtLast<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 impl<'a> Ends<'a> {
     fn new(wishes: &'a Wishes) -> Ends<'a> {
         wishes.wish("rights");
+        if std::env::var_os("SM_NO_NUMBERS").is_some() {
+            wishes.wish("sequences-unsupported");
+        }
         let host = system_monitor::system::host_process().unwrap().id;
         let ours = Arc::new(Ours::new(Some(host)));
         Ends { ours, wishes }
@@ -115,10 +136,23 @@ impl<'a> Ends<'a> {
         plan
     }
 
+    /// None where Windows cannot say for certain who started whom, and then it is refused for that.
+    fn tree(&self, top: Identity) -> Option<Plan> {
+        let plan = self.plan(&Op::Tree(top));
+        if !has_numbers() {
+            assert!(matches!(plan, Err(NoPlan::NoSequence)), "{plan:?}");
+            return None;
+        }
+        Some(plan.unwrap())
+    }
+
     /// Nothing but what `own` has. The right to end is asked for those alone, and once.
     fn act(&self, plan: &Plan, own: &[&[Made]]) -> (Vec<End>, Still) {
-        let own = numbers(own.iter().copied().flatten());
-        assert!(pids(plan).is_subset(&own), "not the test's own");
+        self.act_on(plan, &numbers(own.iter().copied().flatten()))
+    }
+
+    fn act_on(&self, plan: &Plan, own: &BTreeSet<u32>) -> (Vec<End>, Still) {
+        assert!(pids(plan).is_subset(own), "not the test's own");
         let before = to_end(self.wishes.said("rights.txt")).len();
         let ends = act(plan, &self.ours, || true);
         let asked = to_end(self.wishes.said("rights.txt")).split_off(before);
@@ -200,16 +234,21 @@ fn numbers_given_again_before_the_question_are_of_others() {
         // What the first of that number had started is not the second's.
         let now = ends.ids(&second);
         for id in now.iter().filter(|id| kinds[2].contains(&id.pid)) {
-            assert!(matches!(ends.plan(&Op::Tree(*id)), Err(NoPlan::Alone)));
+            let plan = ends.plan(&Op::Tree(*id));
+            match has_numbers() {
+                true => assert!(matches!(plan, Err(NoPlan::Alone))),
+                false => assert!(matches!(plan, Err(NoPlan::NoSequence))),
+            }
         }
         let of = ends.plan(&group(&of_group)).unwrap();
         assert_eq!(pids(&of), numbers(&stay));
         let done = ends.act(&of, &[&stay]).0;
         assert!(done.iter().all(|e| *e == End::Ended));
-        let of = ends.plan(&Op::Tree(ends.ids(&top)[0])).unwrap();
-        assert_eq!(pids(&of), numbers(top.iter().chain(&certain)));
-        let done = ends.act(&of, &[&top, &certain]).0;
-        assert!(done.iter().all(|e| *e == End::Ended));
+        if let Some(of) = ends.tree(ends.ids(&top)[0]) {
+            assert_eq!(pids(&of), numbers(top.iter().chain(&certain)));
+            let done = ends.act(&of, &[&top, &certain]).0;
+            assert!(done.iter().all(|e| *e == End::Ended));
+        }
         assert!(second.iter().chain(&lowest).all(Made::runs));
         println!("{} given again", second.len());
     });
@@ -233,22 +272,25 @@ fn numbers_given_again_during_the_question_are_of_others() {
         let of_ones: Vec<_> = of_ones.iter().map(|op| ends.plan(op).unwrap()).collect();
         let of_group = ends.plan(&group(&line)).unwrap();
         assert_eq!(pids(&of_group), numbers(members.iter().chain(&stay)));
-        let of_tree = ends.plan(&Op::Tree(ends.ids(&top)[0])).unwrap();
-        assert_eq!(of_tree.targets.len(), 1 + FIRST + 2);
+        let of_tree = ends.tree(ends.ids(&top)[0]);
+        assert!(of_tree.iter().all(|of| of.targets.len() == 1 + FIRST + 2));
 
         let kinds = [&ones, &members, &children].map(numbers);
         let gone = kinds.iter().flatten().copied().collect::<BTreeSet<_>>();
-        let seen = [&of_group, &of_tree].map(|of| Watch::new(Arc::new(of.clone()), |_| ()));
+        let seen = Watch::new(Arc::new(of_group.clone()), |_| ());
         drop((ones, members, children));
         let mut second = all_again(&of_windows("where.exe"), &[&kinds[0], &kinds[2]], TIMES);
         second.extend(all_again(&line, &[&kinds[1]], TIMES));
 
         // Whoever has a number of the test's own by now is the test's own, or is left alone all the same.
-        let own: [&[Made]; 3] = [&stay, &top, &certain];
+        let own: Vec<&Made> = match of_tree {
+            Some(_) => stay.iter().chain(&top).chain(&certain).collect(),
+            None => stay.iter().collect(),
+        };
         for of in &of_ones {
             assert_eq!(act(of, &ends.ours, || true).0, [End::Before]);
         }
-        for of in [&of_group, &of_tree] {
+        for of in std::iter::once(&of_group).chain(&of_tree) {
             let (done, still) = act(of, &ends.ours, || true);
             assert!(still.is_empty());
             for (target, end) in of.targets.iter().zip(done) {
@@ -257,15 +299,14 @@ fn numbers_given_again_during_the_question_are_of_others() {
             }
         }
         assert!(second.iter().all(Made::runs));
-        assert!(!own.into_iter().flatten().any(Made::runs));
+        assert!(!own.iter().any(|made| made.runs()));
         // The right was asked for those alone that were still the same.
         let asked = to_end(wishes.said("rights.txt"));
         let asked: BTreeSet<_> = asked.into_iter().collect();
-        assert_eq!(asked, numbers(own.into_iter().flatten()));
-        let [of_group, _of_tree] = seen;
+        assert_eq!(asked, numbers(own));
         // New ones of the group are counted, and no more than that.
         let new = second.iter().filter(|m| kinds[1].contains(&m.id())).count();
-        assert!(of_group.finish() >= new);
+        assert!(seen.finish() >= new);
         println!("{} given again", second.len());
     });
 }
@@ -277,8 +318,8 @@ fn numbers_are_not_given_again_once_they_are_looked_at() {
     alone(name, "", |wishes| {
         let ends = Ends::new(wishes);
         let line = of_windows("fc.exe");
-        let ones: Vec<_> = (0..TIMES).map(|_| Made::new()).collect();
-        let members: Vec<_> = (0..TIMES + 3).map(|_| Made::of(&line)).collect();
+        let mut ones: Vec<_> = (0..TIMES).map(|_| Made::new()).collect();
+        let mut members: Vec<_> = (0..TIMES + 3).map(|_| Made::of(&line)).collect();
         let mut tree = vec![Made::new()];
         for _ in 0..TIMES + 2 {
             let made = Made::below(&of_windows("where.exe"), Some(&tree[0]));
@@ -286,16 +327,20 @@ fn numbers_are_not_given_again_once_they_are_looked_at() {
         }
         let mut plans: Vec<_> = ends.ids(&ones).into_iter().map(Op::One).collect();
         plans.push(group(&line));
-        plans.push(Op::Tree(ends.ids(&tree[..1])[0]));
-        let plans: Vec<_> = plans.iter().map(|op| ends.plan(op).unwrap()).collect();
+        let mut plans: Vec<_> = plans.iter().map(|op| ends.plan(op).unwrap()).collect();
+        let of_tree = ends.tree(ends.ids(&tree[..1])[0]);
+        let kinds = if of_tree.is_some() { 3 } else { 2 };
+        plans.extend(of_tree);
         let count: usize = plans.iter().map(|p| p.targets.len()).sum();
-        assert_eq!(count, TIMES * 3 + 6);
+        assert_eq!(count, TIMES * kinds + (kinds - 1) * 3);
 
         wishes.wish("end-waits");
         wishes.wish("beside");
-        let own: [&[Made]; 3] = [&ones, &members, &tree];
-        let act = |of: &Plan| ends.act(of, &own).0;
+        let own = numbers(ones.iter().chain(&members).chain(&tree));
+        let act = |of: &Plan| ends.act_on(of, &own).0;
+        let mut gone = Vec::new();
         std::thread::scope(|scope| {
+            let goes_on = AtLast(|| wishes.unwish("end-waits"));
             let act = &act;
             let done: Vec<_> = plans
                 .iter()
@@ -304,14 +349,16 @@ fn numbers_are_not_given_again_once_they_are_looked_at() {
             until("the right to end all of them", seconds(10), || {
                 (to_end(wishes.said("rights.txt")).len() == count).then_some(())
             });
-            // Let go of by this test, so that this program alone holds them.
-            let ended = ones.iter().chain(&members[3..]).chain(&tree[3..]);
-            let ended: Vec<_> = ended.collect();
-            ended.iter().for_each(|made| made.stops());
-            let gone: Vec<_> = ended.iter().map(|made| made.id()).collect();
-            assert_eq!(gone.len(), TIMES * 3);
+            // They end, and this test lets go of them: what is to be ended alone keeps their numbers from others.
+            let mut ended: Vec<_> = ones.drain(..).chain(members.drain(3..)).collect();
+            if kinds == 3 {
+                ended.extend(tree.drain(3..));
+            }
+            gone.extend(ended.iter().map(Made::id));
+            assert_eq!(gone.len(), TIMES * kinds);
+            ended.into_iter().for_each(Made::end);
             assert!(again(&gone, 1, seconds(10)).is_empty());
-            wishes.unwish("end-waits");
+            drop(goes_on);
             for (of, done) in plans.iter().zip(done) {
                 for (target, end) in of.targets.iter().zip(done.join().unwrap()) {
                     let is_gone = gone.contains(&target.id.pid);
@@ -319,7 +366,12 @@ fn numbers_are_not_given_again_once_they_are_looked_at() {
                 }
             }
         });
-        are_let_go(ones.iter().chain(&members).chain(&tree), 1);
+        // Once it has let go of them, the same finds them soon.
+        assert!(!again(&gone, 1, seconds(60)).is_empty());
+        if kinds == 3 {
+            are_let_go(&tree, 1);
+        }
+        are_let_go(&members, 1);
     });
 }
 
@@ -346,7 +398,7 @@ fn those_in_the_list_are_ended_and_no_others() {
         std::fs::copy(of_windows("choice.exe"), &elsewhere).unwrap();
         let elsewhere = elsewhere.to_str().unwrap();
         let line = of_windows("choice.exe");
-        for round in 0..TIMES as u64 {
+        for round in 0..TIMES as u64 * 2 {
             let mut dice = Dice(round);
             let mut all = vec![Made::of(&line)];
             let mut parents = vec![0];
@@ -365,6 +417,10 @@ fn those_in_the_list_are_ended_and_no_others() {
             // The same name in another place; the same place, started by nobody of the tree.
             let mut others: Vec<_> = (0..5).map(|_| Made::of(elsewhere)).collect();
             let op = match round % 2 {
+                0 if ends.tree(ends.ids(&all[..1])[0]).is_none() => {
+                    all.into_iter().chain(others).for_each(Made::end);
+                    continue;
+                }
                 0 => Op::Tree(ends.ids(&all[..1])[0]),
                 _ => group(&line),
             };
@@ -384,9 +440,10 @@ fn those_in_the_list_are_ended_and_no_others() {
             let is_done = AtomicBool::new(false);
             let new = std::thread::scope(|scope| {
                 let (all, is_done, first) = (&all, &is_done, all[0].id());
+                let stops = AtLast(|| is_done.store(true, Ordering::SeqCst));
                 let new = scope.spawn(move || {
                     let mut new = Vec::new();
-                    while !is_done.load(Ordering::SeqCst) {
+                    while !is_done.load(Ordering::SeqCst) && new.len() < 2000 {
                         let parent = dice.below(50);
                         let made = Made::below(&of_windows("choice.exe"), Some(&all[parent]));
                         new.extend(made.map(|made| (parent, made)));
@@ -396,7 +453,7 @@ fn those_in_the_list_are_ended_and_no_others() {
                 });
                 pause(30);
                 let (done, still) = ends.act(&of, &[all]);
-                is_done.store(true, Ordering::SeqCst);
+                drop(stops);
                 assert!(still.is_empty() && pids(&of).contains(&first));
                 assert!(done.iter().all(|e| *e == End::Ended), "{done:?}");
                 new.join().unwrap()
@@ -435,8 +492,10 @@ fn one_that_is_protected_protects_the_group_and_the_tree() {
         for wish in ["guard-critical", "guard-unknown"] {
             wishes.wish_with(wish, &all[6].id().to_string());
             for op in [group(&line), Op::Tree(top), Op::One(ends.ids(&all)[6])] {
-                let Err(NoPlan::Refused(why)) = ends.plan(&op) else {
-                    panic!("{op:?}")
+                let why = match ends.plan(&op) {
+                    Err(NoPlan::Refused(why)) => why,
+                    Err(NoPlan::NoSequence) if !has_numbers() => continue,
+                    other => panic!("{op:?}: {other:?}"),
                 };
                 assert_eq!(why.len(), 1);
                 assert_eq!(why[0].id.pid, all[6].id());
@@ -622,6 +681,9 @@ fn open(place: &Place, view: &str) -> Person {
     let all = json!({"format": 1, "saved": 1, "items": items});
     place.put("settings.json", all.to_string().as_bytes());
     place.wish("rights");
+    if std::env::var_os("SM_NO_NUMBERS").is_some() {
+        place.wish("sequences-unsupported");
+    }
     let person = place.open(exe());
     person.stays_back();
     person.presses(&t(words::PROCESSES));
@@ -660,6 +722,19 @@ fn asks(person: &Person, pid: u32, what: Word) {
     chooses(person, pid);
     person.presses(&t(what));
     person.waits_for(&words::END_WHAT.text(), LONG);
+}
+
+/// Whether that can be done to a tree here. If not, the window says why and its button does nothing.
+fn can_end_trees(person: &Person, pid: u32) -> bool {
+    if has_numbers() {
+        return true;
+    }
+    chooses(person, pid);
+    person.waits_for(&words::END_NO_NUMBERS.text(), LONG);
+    person.tries_to_press(&t(words::END_TREE));
+    pause(500);
+    assert!(!is_asked(person));
+    false
 }
 
 /// Yes, as soon as that counts: whenever another window comes before this one, the wait begins anew.
@@ -800,11 +875,12 @@ fn the_window_and_its_host_are_not_ended() {
     let host = std::process::id();
     for (pid, why) in [(host, words::KEPT_HOST), (person.pid, words::KEPT_OWN)] {
         for what in [words::END_PROCESS, words::END_TREE] {
-            chooses(&person, pid);
-            if what.text() == words::END_TREE.text() && pid != host {
-                // There is nothing below the window.
+            // There is nothing below the window.
+            let is_tree = what.text() == words::END_TREE.text();
+            if is_tree && (pid != host || !can_end_trees(&person, pid)) {
                 continue;
             }
+            chooses(&person, pid);
             person.presses(&t(what));
             if what.text() == words::END_TREE.text() {
                 // Both of them are in it, and each has its reason.
@@ -852,6 +928,9 @@ fn what_did_not_end_is_told_and_nobody_else_is_asked() {
     person.waits_for(&words::INFO_COPY.text(), LONG);
     person.presses(&t(words::PROCESSES));
 
+    if !can_end_trees(&person, slow.id()) {
+        return person.quits();
+    }
     place.wish_with("end-ignored", &slow.id().to_string());
     asks(&person, slow.id(), words::END_TREE);
     let new = [0, 1].map(|_| Made::below(&line, Some(&slow)).unwrap());
@@ -902,6 +981,9 @@ fn a_window_that_closes_ends_no_more() {
     all.insert(0, top);
     let top = all[0].id();
     let person = open(&place, "tree");
+    if !can_end_trees(&person, top) {
+        return person.quits();
+    }
     asks(&person, top, words::END_TREE);
     person.closes();
     assert!(all.iter().all(Made::runs));

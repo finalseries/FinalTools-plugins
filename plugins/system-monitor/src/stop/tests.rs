@@ -1,5 +1,6 @@
 //! With processes that these tests start themselves, and no others.
 
+use std::io::Write;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -22,8 +23,12 @@ impl Drop for Own {
 }
 
 fn waits() -> Own {
+    does("pause")
+}
+
+fn does(what: &str) -> Own {
     let child = Command::new("cmd")
-        .args(["/c", "pause"])
+        .args(["/c", what])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .spawn();
@@ -182,4 +187,39 @@ fn what_comes_later_is_counted_and_what_ends_is_seen() {
         }
     }
     assert_eq!(watch.finish(), 0);
+}
+
+/// What could be read of it before may be unreadable for a moment, or the other way round.
+#[test]
+fn one_that_was_there_is_not_new_when_less_was_read_of_it() {
+    // The second is started when the first is told to go on.
+    let mut one = does("cmd /c pause & cmd /c pause");
+    let of = id(one.0.id());
+    let below = || {
+        let list = plan::Listing::read().unwrap();
+        let at = list.all.iter().position(|p| p.id == of).unwrap();
+        (0..list.all.len()).any(|n| list.is_started_by(n, &of) && n != at)
+    };
+    let until = Instant::now() + Duration::from_secs(5);
+    while !below() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let mut plan = planned(Op::One(of)).unwrap();
+    for known in plan.known.values_mut() {
+        known.sequence = Sequence::Unread;
+    }
+    let plan = Arc::new(plan);
+    assert_eq!(Watch::new(plan.clone(), |_| ()).finish(), 0);
+
+    let (tell, told) = channel();
+    let _watch = Watch::new(plan, move |seen| drop(tell.send(seen)));
+    one.0.stdin.as_mut().unwrap().write_all(b"x").unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    while told
+        .recv_timeout(until.saturating_duration_since(Instant::now()))
+        .unwrap()
+        .new
+        != 1
+    {}
 }

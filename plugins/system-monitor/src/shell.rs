@@ -156,12 +156,18 @@ enum Question {
 
 struct Asking {
     question: Question,
-    /// An answer other than the one that changes nothing counts from then on.
-    ready: Instant,
+    /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
+    ready: Option<Instant>,
     /// The press of the button began when it counted.
     armed: bool,
     /// The control that brought it up.
     back: Option<SharedString>,
+}
+
+impl Asking {
+    fn is_ready(&self) -> bool {
+        self.ready.is_some_and(|ready| Instant::now() >= ready)
+    }
 }
 
 /// Something told at the top. It takes nothing away from the person: all else can be used meanwhile.
@@ -200,6 +206,8 @@ pub struct Shell {
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
+    /// How many questions there have been.
+    asked: u64,
     log: Shown<Summary>,
     /// The word on what was just done.
     done: Option<SharedString>,
@@ -318,6 +326,7 @@ impl Shell {
             processes,
             broken: HashSet::new(),
             asking: None,
+            asked: 0,
             log: Shown::Reading,
             done: None,
             dismissed: HashSet::new(),
@@ -633,25 +642,36 @@ impl Shell {
         let controls = self.controls.get_mut();
         let back = controls.focused(window);
         let cancel = controls.handle(controls::CANCEL, cx);
+        self.asked += 1;
+        let number = self.asked;
         self.asking = Some(Asking {
             question,
-            ready: Instant::now() + READY,
+            ready: None,
             armed: false,
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
         window.focus(&cancel, cx);
-        // It counts from when it can be seen, and a long one takes a moment to be drawn.
-        cx.on_next_frame(window, |_, window, cx| {
-            cx.on_next_frame(window, |this, _, _| this.wait_again());
+        // It counts from when it can be seen, however long that takes: the second frame begins when the first is there.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, _| this.is_drawn(number));
+            cx.notify();
         });
         cx.notify();
     }
 
-    /// The question is as if it had just come up.
+    /// The question of that number can be seen. Another may have come instead of it.
+    fn is_drawn(&mut self, number: u64) {
+        let asking = self.asking.as_mut().filter(|_| self.asked == number);
+        if let Some(asking) = asking {
+            asking.ready.get_or_insert_with(|| Instant::now() + READY);
+        }
+    }
+
+    /// The question is as if it had just come up. One that has not been drawn waits for that all the same.
     fn wait_again(&mut self) {
         if let Some(asking) = &mut self.asking {
-            asking.ready = Instant::now() + READY;
+            asking.ready = asking.ready.map(|_| Instant::now() + READY);
             asking.armed = false;
         }
     }
@@ -672,7 +692,7 @@ impl Shell {
     /// Begins a press of the button that does it.
     fn arm(&mut self) {
         if let Some(asking) = &mut self.asking {
-            asking.armed = Instant::now() >= asking.ready;
+            asking.armed = asking.is_ready();
         }
     }
 
@@ -681,7 +701,7 @@ impl Shell {
         if !self
             .asking
             .as_ref()
-            .is_some_and(|a| a.armed && Instant::now() >= a.ready)
+            .is_some_and(|a| a.armed && a.is_ready())
         {
             return;
         }
