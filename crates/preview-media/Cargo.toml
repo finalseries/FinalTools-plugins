@@ -1,0 +1,56 @@
+[package]
+name = "preview-media"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Films and sound in a preview: plays them with what Windows has, in the process that reads."
+
+[lib]
+doctest = false
+
+# The process of the tests that reads. Nothing that ships has it in it.
+[[bin]]
+name = "preview-media-test-worker"
+path = "test-worker/main.rs"
+test = false
+
+[dependencies]
+preview-image = { path = "../preview-image", version = "0.1.0" }
+safe-read = { path = "../safe-read", version = "0.1.0" }
+
+[target.'cfg(windows)'.dependencies]
+# What `implement` writes is of this.
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+]
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Graphics_DirectComposition",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_Xps",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_UI_WindowsAndMessaging",
+]

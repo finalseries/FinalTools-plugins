@@ -18,8 +18,9 @@ pub struct Marks {
     pub described: Described,
     pub costs: Costs,
     pub moves: bool,
-    /// Of a PNG, and how many bytes come of one of its dots.
+    /// Of a PNG or JPEG.
     pub size: (u32, u32),
+    /// How many bytes come of one of a PNG's dots.
     pub dot: usize,
     /// All of it is there before the first row is.
     pub waits: bool,
@@ -61,6 +62,7 @@ pub fn jpeg(input: &mut Input) -> Result<Marks, Fault> {
     let mut kept = 0.0;
     let mut colours = 0;
     let mut waits = false;
+    let mut size = (0, 0);
     // A profile may be in several pieces, each with its number.
     let mut profile = std::collections::BTreeMap::new();
     let mut look = || -> std::io::Result<()> {
@@ -104,6 +106,10 @@ pub fn jpeg(input: &mut Input) -> Result<Marks, Fault> {
             } else {
                 waits = [0xC2, 0xC6, 0xCA, 0xCE].contains(&mark);
                 colours = bytes.get(5).copied().unwrap_or(0);
+                if let Some([_, h1, h2, w1, w2]) = bytes.first_chunk() {
+                    let side = |a: &u8, b: &u8| u16::from_be_bytes([*a, *b]).into();
+                    size = (side(w1, w2), side(h1, h2));
+                }
                 let parts = bytes.get(6..).unwrap_or_default().as_chunks::<3>().0;
                 let of = |p: &[u8; 3]| (f64::from(p[1] >> 4), f64::from(p[1] & 15));
                 let most = parts
@@ -122,6 +128,7 @@ pub fn jpeg(input: &mut Input) -> Result<Marks, Fault> {
     if let safe_read::worker::Problem::Reading(fault) = failed.why() {
         return Err(fault);
     }
+    marks.size = size;
     if waits {
         marks.costs.each = kept;
     }

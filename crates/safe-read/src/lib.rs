@@ -9,6 +9,7 @@
 //! - [`Previewer`]: where the preview is shown. It starts the workers, ends the ones that are late, grew too large or are
 //!   not wanted any more, and says what to show ([`View`]). None of its calls waits.
 //! - [`Film`]: the pictures of a file that moves, for which its worker stays: each is made when it is asked for.
+//! - [`Play`]: a file that plays, by its worker as well: it does what it is told, and says how far it is.
 //! - [`Book`]: the parts of a file that is read as it is looked at, for which its worker stays as well. One that goes wrong
 //!   takes a worker with it, and not the rest.
 //! - [`facts`]: what is said of what has no content to show, or not yet: a folder and what is in it ([`count`]), a drive, a
@@ -25,6 +26,7 @@ mod film;
 pub mod kind;
 pub mod location;
 mod near;
+pub mod play;
 mod previewer;
 pub mod problems;
 pub mod reason;
@@ -45,8 +47,9 @@ pub mod worker;
 pub use book::{Answer, Ask, Book, Failed};
 pub use film::{Film, Frame};
 pub use near::Kept;
+pub use play::Play;
 pub use previewer::{Config, Previewer};
-pub use reason::Reason;
+pub use reason::{Reason, Unplayable};
 pub use session::{Place, Selected};
 pub use view::{Action, Card, Closed, Content, Partial, State, Unit, View, Why};
 pub use win::{quiet, wipe, wipe_wide};

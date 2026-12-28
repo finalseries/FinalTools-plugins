@@ -3673,6 +3673,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "preview-media"
+version = "0.1.0"
+dependencies = [
+ "preview-image",
+ "safe-read",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "preview-pdf"
 version = "0.1.0"
 dependencies = [
