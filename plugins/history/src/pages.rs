@@ -111,7 +111,7 @@ impl Pages {
     }
 
     /// The pages with every word of `text`, visited since `since` (as [`Hit::time`], and so is `now`) in a source that `counts`.
-    /// Without a word the last visited is first. With words the likeliest is ([`likely`]), and after all of them come those
+    /// Without a word the last visited is first. With words the likeliest comes first. Last are those
     /// where a word is only in the part of the address for the server: often that is a long key with every short word in it
     /// somewhere. Several with the same title and in [`essence`] the same address are one, as it was visited last.
     pub fn find(
@@ -121,6 +121,20 @@ impl Pages {
         now: i64,
         counts: impl Fn(&Source) -> bool,
     ) -> Vec<Hit<'_>> {
+        self.first(text, since, now, counts, usize::MAX, &mut None)
+            .0
+    }
+
+    /// The first hits and the exact total. Only pass candidates from the same pages, sources and cutoff.
+    pub(crate) fn first(
+        &self,
+        text: &str,
+        since: i64,
+        now: i64,
+        counts: impl Fn(&Source) -> bool,
+        limit: usize,
+        previous: &mut Option<Candidates>,
+    ) -> (Vec<Hit<'_>>, usize) {
         let words: Vec<String> = text
             .split_whitespace()
             .map(|w| {
@@ -130,71 +144,217 @@ impl Pages {
             .filter(|w| !w.is_empty())
             .collect();
         let counts: Vec<bool> = self.sources.iter().map(counts).collect();
-        let mut found: Vec<(bool, f64, Hit)> = Vec::new();
-        for page in &self.pages {
-            let visits = || page.visits.iter().filter(|v| counts[v.source]);
-            // Of two at the same moment the first source.
-            let order = |v: &&Last| (Reverse(v.time), v.source);
-            let Some(last) = visits().min_by_key(order).filter(|v| v.time >= since) else {
-                continue;
-            };
-            let titles = visits().filter_map(|v| Some((v.source, v.title.as_ref()?)));
-            let title = titles.min_by_key(|(source, (time, _))| (Reverse(*time), *source));
-            let title = title.map(|(_, (_, title))| title);
-            let named = |w: &String| title.is_some_and(|t| t.searched.contains(w));
-            if words.iter().all(|w| named(w) || page.address.contains(w)) {
-                let front = &page.address[..page.tail];
-                let far = !words.iter().all(|w| named(w) || front.contains(w));
-                let hit = Hit {
+        let keep = limit != usize::MAX && !words.is_empty() && text.len() <= 4096;
+        let mut groups = self.rank(words, &counts, since, now, keep, previous);
+        // The first matching address breaks ties just as in a stable sort of the groups.
+        let order = |a: &Group, b: &Group| {
+            a.far
+                .cmp(&b.far)
+                .then_with(|| b.best.total_cmp(&a.best))
+                .then_with(|| b.time.cmp(&a.time))
+                .then_with(|| a.first.cmp(&b.first))
+        };
+        let total = groups.len();
+        if total > limit {
+            groups.select_nth_unstable_by(limit, order);
+            groups.truncate(limit);
+        }
+        groups.sort_unstable_by(order);
+        let hits = groups
+            .into_iter()
+            .map(|group| {
+                let page = &self.pages[group.latest];
+                let (last, title) = page.current(&counts, since).unwrap();
+                Hit {
                     page,
                     title: title.map_or("", |t| &t.shown),
                     source: last.source,
                     time: last.time,
-                };
-                let searched = title.map_or("", |t| &t.searched);
-                let count = visits().map(|v| v.count).max().unwrap_or(0);
-                let likely = likely(&words, searched, front, count, now - last.time);
-                found.push((far, likely, hit));
+                }
+            })
+            .collect();
+        (hits, total)
+    }
+
+    fn rank(
+        &self,
+        words: Vec<String>,
+        counts: &[bool],
+        since: i64,
+        now: i64,
+        mut keep: bool,
+        previous: &mut Option<Candidates>,
+    ) -> Vec<Group> {
+        let mut groups = Vec::new();
+        if let Some(old) = previous.as_ref().filter(|old| old.words == words) {
+            // Each address ages separately, including those hidden behind another address or below the limit.
+            for hit in &old.hits {
+                hit.rank(now, &mut groups);
+            }
+            return groups;
+        }
+
+        // Test normalized words: another character can complete a percent escape or change the case folding.
+        let first_word = previous
+            .as_mut()
+            .filter(|old| old.words.first() == words.first())
+            .and_then(|old| {
+                // Backspacing through later words can bring back pages hidden by them.
+                // Keep only the original indices, at most 32 KiB on 64-bit.
+                if old.words.len() == 1 && words.len() > 1 && old.hits.len() <= 4096 {
+                    Some(old.hits.iter().map(|hit| hit.index).collect())
+                } else {
+                    old.first_word.take()
+                }
+            });
+        let subset = previous.take().filter(|old| {
+            old.words.len() <= words.len()
+                && old
+                    .words
+                    .iter()
+                    .zip(&words)
+                    .all(|(old, new)| new.starts_with(old))
+        });
+        let mut places = HashMap::new();
+        let unfiltered = words.is_empty() && since == i64::MIN && counts.iter().all(|&yes| yes);
+        let mut check = |index: usize| {
+            // Estimate from the first eighth of the initial list. Many pages can be untitled or aliases.
+            if unfiltered && index == self.pages.len() / 8 {
+                places.reserve(7 * places.len().min(MAX_HITS / 8));
+            }
+            let page = &self.pages[index];
+            let (last, title) = page.current(counts, since)?;
+            let named = |w: &String| title.is_some_and(|t| t.searched.contains(w));
+            if !words.iter().all(|w| page.address.contains(w) || named(w)) {
+                return None;
+            }
+            let front = &page.address[..page.tail];
+            let far = !words.iter().all(|w| named(w) || front.contains(w));
+            let count = page
+                .visits
+                .iter()
+                .filter(|v| counts[v.source])
+                .map(|v| v.count)
+                .max()
+                .unwrap_or(0);
+            let weight = weight(&words, title.map_or("", |t| &t.searched), front, count);
+            // Without a title nothing says two addresses are the same page.
+            let group = match title {
+                Some(t) => *places
+                    .entry((page.essence, t.shown.as_str()))
+                    .or_insert(groups.len()),
+                None => groups.len(),
+            };
+            let hit = Candidate {
+                index,
+                group,
+                time: last.time,
+                far,
+                weight,
+            };
+            hit.rank(now, &mut groups);
+            Some(hit)
+        };
+        // At most 10 MiB of hits on 64-bit. If we run out, finish ranking but keep no partial list.
+        const MAX_HITS: usize = 1 << 18;
+        let mut hits = Vec::new();
+        if let Some(old) = subset {
+            hits = old
+                .hits
+                .into_iter()
+                .filter_map(|hit| check(hit.index))
+                .collect();
+            hits.shrink_to_fit();
+        } else if let Some(indices) = &first_word {
+            hits = indices.iter().copied().filter_map(check).collect();
+        } else {
+            for hit in (0..self.pages.len()).filter_map(check) {
+                if keep && hits.len() < MAX_HITS {
+                    hits.push(hit);
+                } else if keep {
+                    keep = false;
+                    hits = Vec::new();
+                }
             }
         }
-        let mut found = together(found);
-        found.sort_by(|(far, likely, hit), (far_b, likely_b, hit_b)| {
-            let order = far.cmp(far_b).then(likely_b.total_cmp(likely));
-            order.then(hit_b.time.cmp(&hit.time))
-        });
-        found.into_iter().map(|(_, _, hit)| hit).collect()
+        if keep {
+            *previous = Some(Candidates {
+                words,
+                hits,
+                first_word,
+            });
+        }
+        groups
     }
 }
 
-/// Makes one of those that are the same page: the last visited, as likely as the likeliest of them. Without a title nothing
-/// says that they are the same.
-fn together(found: Vec<(bool, f64, Hit)>) -> Vec<(bool, f64, Hit)> {
-    let mut places: HashMap<(u64, &str), usize> = HashMap::new();
-    let mut all: Vec<(bool, f64, Hit)> = Vec::with_capacity(found.len());
-    for (far, likely, hit) in found {
-        if hit.title.trim().is_empty() {
-            all.push((far, likely, hit));
-            continue;
+impl Page {
+    #[inline]
+    fn current(&self, counts: &[bool], since: i64) -> Option<(&Last, Option<&Title>)> {
+        if let [last] = self.visits.as_slice() {
+            return (counts[last.source] && last.time >= since)
+                .then(|| (last, last.title.as_ref().map(|(_, t)| t.as_ref())));
         }
-        let at = *places
-            .entry((hit.page.essence, hit.title))
-            .or_insert(all.len());
-        let Some((far_too, likely_too, last)) = all.get_mut(at) else {
-            all.push((far, likely, hit));
-            continue;
-        };
-        *far_too &= far;
-        *likely_too = likely_too.max(likely);
-        if hit.time > last.time {
-            *last = hit;
-        }
+        let visits = || self.visits.iter().filter(|v| counts[v.source]);
+        // Of two at the same moment the first source.
+        let last = visits()
+            .min_by_key(|v| (Reverse(v.time), v.source))
+            .filter(|v| v.time >= since)?;
+        let titles = visits().filter_map(|v| Some((v.source, v.title.as_ref()?)));
+        let title = titles.min_by_key(|(source, (time, _))| (Reverse(*time), *source));
+        Some((last, title.map(|(_, (_, title))| title.as_ref())))
     }
-    all
 }
 
-/// How likely a page is the one the words are for: how well they fit, how often it was visited and how long ago. All the
-/// same without words. `front` is the address without what is for the server.
-fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f64 {
+/// Every matching address before grouping, in page order.
+pub(crate) struct Candidates {
+    words: Vec<String>,
+    hits: Vec<Candidate>,
+    first_word: Option<Vec<usize>>,
+}
+
+struct Candidate {
+    index: usize,
+    group: usize,
+    time: i64,
+    far: bool,
+    weight: f64,
+}
+
+struct Group {
+    first: usize,
+    latest: usize,
+    time: i64,
+    far: bool,
+    best: f64,
+}
+
+impl Candidate {
+    fn rank(&self, now: i64, groups: &mut Vec<Group>) {
+        const DAY: f64 = 86_400e6;
+        let days = (now - self.time).max(0) as f64 / DAY;
+        let likely = self.weight / (1.0 + days / 2.0);
+        if let Some(group) = groups.get_mut(self.group) {
+            group.far &= self.far;
+            group.best = group.best.max(likely);
+            if self.time > group.time {
+                group.latest = self.index;
+                group.time = self.time;
+            }
+        } else {
+            groups.push(Group {
+                first: self.index,
+                latest: self.index,
+                time: self.time,
+                far: self.far,
+                best: likely,
+            });
+        }
+    }
+}
+
+/// The part of the score that does not age. The tenth visit adds less than the second.
+fn weight(words: &[String], title: &str, front: &str, count: u32) -> f64 {
     if words.is_empty() {
         return 0.0;
     }
@@ -212,10 +372,7 @@ fn likely(words: &[String], title: &str, front: &str, count: u32, ago: i64) -> f
         }
     };
     let fit = words.iter().map(fits).sum::<f64>() / words.len() as f64;
-    const DAY: f64 = 86_400e6;
-    let days = ago.max(0) as f64 / DAY;
-    // A page of today is worth twice one of two days ago; the tenth visit adds less than the second.
-    fit * (1.0 + f64::from(count.max(1)).ln()) / (1.0 + days / 2.0)
+    fit * (1.0 + f64::from(count.max(1)).ln())
 }
 
 /// What is left of an address without what does not change the page: `https:` or `http:`, `www.`, the last `/`, where the
