@@ -354,7 +354,8 @@ impl Desk {
         self.place = Place::new(path.clone(), seen);
         (self.path, self.board) = (path, board);
         self.history = History::default();
-        (self.typing, self.picked) = (None, None);
+        self.end_typing(cx);
+        self.picked = None;
         (self.changes, self.saved, self.alarm) = (0, 0, false);
         self.forget();
         (self.slot, self.page, self.alone, self.fits) = (Slot::default(), 0, false, true);
@@ -411,6 +412,7 @@ impl Desk {
     }
 
     fn ask_save_as(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
         let folder = self.path.parent().unwrap_or(&self.store.folder);
         let asked = cx.prompt_for_new_path(&existing(folder), Some(&name(&self.path)));
         cx.spawn(async move |this, cx| {
@@ -427,6 +429,7 @@ impl Desk {
 
     /// The person was asked whether a file that is there may go.
     fn save_as(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.settle(cx);
         let place = Place::new(path.clone(), file::seen(&path));
         match place.save(&self.board) {
             Ok(path) => {
@@ -587,14 +590,14 @@ impl Desk {
     /// One step that can be taken back, in a picture.
     fn edit(&mut self, slot: Slot, cx: &mut Context<Self>, f: impl FnOnce(&mut Picture)) {
         self.settle(cx);
-        self.keep();
+        self.keep(cx);
         f(self.board.picture_mut(slot));
         self.changed(cx);
     }
 
     fn edit_shot(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut Shot)) {
         self.settle(cx);
-        self.keep();
+        self.keep(cx);
         f(self.board.shot_mut(self.slot.shot));
         self.changed(cx);
     }
@@ -606,7 +609,7 @@ impl Desk {
             return cx.notify();
         }
         self.settle(cx);
-        self.end_typing();
+        self.end_typing(cx);
         self.picked = None;
         match self.history.step(&mut self.board, back) {
             Some(slot) => {
@@ -656,7 +659,7 @@ impl Desk {
     /// The picture is on the page already.
     fn work_on(&mut self, slot: Slot, cx: &mut Context<Self>) {
         if slot.shot != self.slot.shot {
-            self.end_typing();
+            self.end_typing(cx);
         }
         // What is picked is seen: nothing else is to be taken away with a key.
         self.picked = self.picked.filter(|p| p.0 == slot);
@@ -953,7 +956,7 @@ impl Desk {
             cx.notify();
             return;
         }
-        self.keep();
+        self.keep(cx);
         let slot = live.slot;
         self.board.picture_mut(slot).marks.push(Arc::new(live.mark));
         if let Some(growth) = live.growth {

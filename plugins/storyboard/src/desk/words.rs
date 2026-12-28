@@ -35,7 +35,7 @@ impl Fields {
             .detach();
             let focus = field.focus_handle(cx);
             cx.on_focus_out(&focus, window, |desk, _, _, cx| {
-                desk.end_typing();
+                desk.end_typing(cx);
                 // What was no time is gone.
                 desk.refill(cx);
             })
@@ -125,23 +125,27 @@ impl Desk {
         }
         // All that is typed in one go is one step.
         if self.typing != Some((n, what)) {
-            self.keep();
+            self.keep(cx);
             self.typing = Some((n, what));
         }
         *self.board.shot_mut(n) = shot;
         self.changed(cx);
     }
 
-    /// What was typed is a step, unless all is as it was before.
-    pub(super) fn end_typing(&mut self) {
+    /// What was typed is a step, unless all is as it was before. The boxes forget it: from here on the board takes it back,
+    /// and what is typed next may be of another shot.
+    pub(super) fn end_typing(&mut self, cx: &mut Context<Self>) {
         if self.typing.take().is_some() {
             self.history.drop_empty(&self.board);
+        }
+        for what in ALL {
+            self.fields.of(what).update(cx, |f, _| f.forget());
         }
     }
 
     /// Before a step.
-    pub(super) fn keep(&mut self) {
-        self.end_typing();
+    pub(super) fn keep(&mut self, cx: &mut Context<Self>) {
+        self.end_typing(cx);
         self.history.keep(&self.board);
     }
 
@@ -264,7 +268,7 @@ impl Desk {
                 color: INKS[self.colors[1]],
             },
         };
-        self.keep();
+        self.keep(cx);
         let marks = &mut self.board.picture_mut(note.slot).marks;
         match old {
             Some(n) if mark.text.is_empty() => {

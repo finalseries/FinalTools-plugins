@@ -103,6 +103,12 @@ impl Field {
         self.go(self.text.len(), false, cx);
     }
 
+    /// What was typed so far cannot be taken back any more.
+    #[allow(dead_code)]
+    pub fn forget(&mut self) {
+        self.before.clear();
+    }
+
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         (self.anchor, self.caret) = (0, self.text.len());
         cx.notify();

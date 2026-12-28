@@ -99,7 +99,7 @@ impl Desk {
             let note = matches!(*mark, Mark::Words(_));
             return (held.again && note).then_some((slot, n));
         }
-        self.keep();
+        self.keep(cx);
         self.board.picture_mut(slot).marks[n] = Arc::new(marks::moved(&mark, held.by));
         self.changed(cx);
         None
@@ -111,7 +111,7 @@ impl Desk {
             return;
         };
         if n < self.board.picture(slot).marks.len() {
-            self.keep();
+            self.keep(cx);
             self.board.picture_mut(slot).marks.remove(n);
             self.changed(cx);
         }
@@ -154,6 +154,9 @@ impl Desk {
     }
 
     pub(super) fn move_carried(&mut self, at: Point<Pixels>) {
+        if self.carried.is_none() {
+            return;
+        }
         let (x, y) = self.on_page(at);
         let to = self.sheet().between(x, y);
         if let Some(carried) = &mut self.carried {
@@ -179,12 +182,15 @@ impl Desk {
 
     /// The shot goes before another one, by its number now.
     fn put_before(&mut self, shot: usize, before: usize, cx: &mut Context<Self>) {
-        if before == shot || before == shot + 1 {
+        let used = self.board.used();
+        if before == shot || before == shot + 1 || shot >= used && before >= used {
             return;
         }
         self.settle(cx);
-        self.keep();
+        self.keep(cx);
         let to = self.board.carry(shot, before);
+        // Two that are alike have changed places.
+        self.history.drop_empty(&self.board);
         self.reordered(to, cx);
         self.say(format!("镜头 {} 现在是镜头 {}", shot + 1, to + 1), cx);
     }
@@ -200,7 +206,9 @@ impl Desk {
     /// One place on, or back.
     pub(super) fn shift_shot(&mut self, back: bool, cx: &mut Context<Self>) {
         let shot = self.slot.shot;
-        if back && shot == 0 {
+        if shot >= self.board.used() {
+            self.say("这个镜头还空着", cx);
+        } else if back && shot == 0 {
             self.say("已经是第一个镜头了", cx);
         } else if !back && shot + 1 >= self.board.used() {
             self.say("已经是最后一个镜头了", cx);
@@ -233,7 +241,7 @@ impl Desk {
             );
         }
         if !self.full(cx) {
-            self.keep();
+            self.keep(cx);
             self.board.insert(next, Arc::default());
             self.reordered(next, cx);
         }
@@ -247,7 +255,7 @@ impl Desk {
             return self.say("这个镜头还空着", cx);
         }
         if !self.full(cx) {
-            self.keep();
+            self.keep(cx);
             let copy = self.board.shots[shot].clone();
             self.board.insert(shot + 1, copy);
             self.reordered(shot + 1, cx);
@@ -260,7 +268,7 @@ impl Desk {
         if shot >= self.board.used() {
             return self.say("这个镜头还空着", cx);
         }
-        self.keep();
+        self.keep(cx);
         self.board.remove(shot);
         self.reordered(shot, cx);
         let said = format!("删掉了镜头 {}，按 Ctrl+Z 拿回来", shot + 1);

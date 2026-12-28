@@ -1,6 +1,8 @@
 //! The page on the screen. Strokes are pixels that are made aside and go to the screen in pieces; all else is drawn anew each
 //! time. While a stroke grows, only the pieces it touches are made again.
 
+use std::cell::RefCell;
+
 use gpui::{
     canvas, fill, font, outline, size, BorderStyle, ContentMask, CursorStyle, FontWeight, Hitbox,
     HitboxBehavior, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
@@ -616,12 +618,22 @@ fn at_base(x: f32, words: &Words) -> Area {
     }
 }
 
+thread_local! {
+    /// What [`letter`] has said before. A page full of text asks for each of its letters whenever it is drawn.
+    static LETTERS_WIDE: RefCell<HashMap<char, f32>> = RefCell::default();
+}
+
 /// How wide a letter is that is 1 high.
 pub(super) fn letter(letter: char, cx: &App) -> f32 {
+    if let Some(wide) = LETTERS_WIDE.with_borrow(|all| all.get(&letter).copied()) {
+        return wide;
+    }
     let system = cx.text_system();
     let font = system.resolve_font(&font(FACE));
     let wide = system.advance(font, px(100.), letter);
-    wide.map_or(1., |s| f32::from(s.width) / 100.)
+    let wide = wide.map_or(1., |s| f32::from(s.width) / 100.);
+    LETTERS_WIDE.with_borrow_mut(|all| all.insert(letter, wide));
+    wide
 }
 
 /// Writes words, `k` times as large, whose letters stand here. Says how wide they are.
