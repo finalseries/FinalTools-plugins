@@ -556,10 +556,15 @@ impl<W: Way> Tube<W> {
             Order::Picture { key, side, ask } => {
                 let _ = self.pictures.send((key, side, ask));
             }
-            Order::Compat(on) if self.standing.compat != on => {
-                self.desk.kept.tube.compat = on;
-                self.desk.save_or_warn();
-                self.play_by(on);
+            Order::Compat(on) => {
+                // It may be so for now only, and is to stay.
+                if self.desk.kept.tube.compat != on {
+                    self.desk.kept.tube.compat = on;
+                    self.desk.save_or_warn();
+                }
+                if self.standing.compat != on {
+                    self.play_by(on);
+                }
             }
             Order::CompatOnce if !self.standing.compat => self.play_by(true),
             // The player was opened. What plays goes on as it is, and is asked about again the next time.
@@ -567,8 +572,10 @@ impl<W: Way> Tube<W> {
                 if self.standing.compat != self.desk.kept.tube.compat
                     && !matches!(self.state, State::Playing | State::Loading) =>
             {
-                // It was of the way that is left, and nobody pressed play.
-                self.standing.trouble = None;
+                // It was of the way that is left, and nobody pressed play. A TV's is still that one's.
+                if self.standing.tv.is_none() {
+                    self.standing.trouble = None;
+                }
                 self.play_by(self.desk.kept.tube.compat);
             }
             Order::Place(tv) => self.move_to(tv),

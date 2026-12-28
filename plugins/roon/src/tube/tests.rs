@@ -467,6 +467,51 @@ fn the_browser_that_helped_out_is_left_when_the_player_is_opened_again() {
 }
 
 #[test]
+fn the_browser_that_helped_out_can_be_chosen_for_good() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.sound(Sound::Wrong(Why::NoProgram));
+    run.stands(|s| s.trouble.is_some());
+    run.order(Order::CompatOnce);
+    assert!(run.started().0);
+    run.at(12.0, true);
+    run.order(Order::Compat(true));
+    run.control("pause");
+    // The song was not begun anew for that.
+    let (_, told) = run.voice.recv_timeout(SOON).unwrap();
+    let told = match told {
+        Told::Volume(..) | Told::Ahead(_) => run.voice.recv_timeout(SOON).unwrap().1,
+        told => told,
+    };
+    assert_eq!(told, Told::Pause(true));
+    run.order(Order::Now);
+    run.control("play");
+    run.told(Told::Pause(false));
+    run.end();
+    assert!(lock(&run.saved).last().unwrap().tube.compat);
+}
+
+#[test]
+fn what_is_wrong_with_a_tv_is_still_said_when_the_player_is_opened_again() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.order(Order::CompatOnce);
+    assert!(run.started().0);
+    run.order(Order::Link(Some("1".into())));
+    run.stands(|s| s.tv.is_some());
+    run.started();
+    run.sound(Sound::Wrong(Why::Silent));
+    run.stands(|s| s.trouble.is_some());
+    run.order(Order::Now);
+    let standing = run.stands(|s| !s.compat);
+    assert!(standing.tv.is_some());
+    assert_eq!(standing.trouble, Some(Why::Silent));
+    run.end();
+}
+
+#[test]
 fn a_paused_song_waits_for_the_person_when_the_way_is_another() {
     let mut run = Run::plain();
     run.does(Act::Now, &["a"]);
