@@ -849,3 +849,168 @@ fn the_page_for_a_program_has_line_art_only(cx: &mut TestAppContext) {
         assert!(!d.sheet().words.is_empty());
     });
 }
+
+/// It is not running any more, and every picture that is needed is there.
+fn still(desk: &Entity<Desk>, cx: Cx) {
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!(!d.runs()));
+}
+
+/// Three shots of 1, 2 (nobody has said) and 3 seconds, with a blank one between.
+fn film(desk: &Entity<Desk>, cx: Cx) {
+    draw(desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(desk, 1, &WAVE, Modifiers::none(), cx);
+    draw(desk, 3, &WAVE, Modifiers::none(), cx);
+    desk.update(cx, |d, _| {
+        d.board.shot_mut(0).time = 10;
+        d.board.shot_mut(3).time = 30;
+    });
+}
+
+#[gpui::test]
+fn a_film_runs_from_shot_to_shot_and_stops_at_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new("film");
+    let (desk, cx) = open(&folder, cx);
+    // There is nothing to see yet.
+    cx.simulate_keystrokes("p");
+    desk.update(cx, |d, _| assert!(d.player.is_none() && !d.said.is_empty()));
+    film(&desk, cx);
+    cx.simulate_keystrokes("p");
+    still(&desk, cx);
+    desk.update(cx, |d, cx| {
+        cx.notify();
+        let pass = |d: &mut Desk, seconds: f32, cx: &mut Context<Desk>| {
+            for _ in 0..(seconds / 0.1).round() as usize {
+                d.pass(0.1, cx);
+            }
+            d.now()
+        };
+        let start = d.now().1;
+        assert!(start < 0.5, "{start}");
+        assert_eq!(pass(d, 0.4, cx).0, 0);
+        // A window that was not drawn for a while has not missed any of it.
+        let before = d.now().1;
+        d.pass(60., cx);
+        assert!(d.now().1 < before + 0.3);
+    });
+    cx.simulate_keystrokes("home right");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert_eq!(d.now(), (1, 1.)));
+    cx.simulate_keystrokes("right");
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.now(), (3, 3.));
+        for _ in 0..40 {
+            d.pass(0.1, cx);
+        }
+        assert_eq!(d.now(), (3, 6.));
+    });
+    cx.simulate_keystrokes("left left");
+    desk.update(cx, |d, _| assert_eq!(d.now(), (1, 1.)));
+    // Back to the page, at the shot that was looked at.
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        assert!(d.player.is_none());
+        assert_eq!(d.slot.shot, 1);
+    });
+    // Keys are the page's again.
+    cx.simulate_keystrokes("e");
+    desk.update(cx, |d, _| assert_eq!(d.tool, Tool::Eraser));
+}
+
+#[gpui::test]
+fn the_end_of_a_shot_is_dragged_and_taken_back_in_one_step(cx: &mut TestAppContext) {
+    let folder = Folder::new("drag-end");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    cx.simulate_keystrokes("p");
+    still(&desk, cx);
+    let steps = desk.update(cx, |d, _| d.history.can());
+    let time = |shot: usize, cx: Cx| desk.update(cx, |d, _| d.board.shot(shot).time);
+    let end = |second: f32, cx: Cx| {
+        cx.run_until_parked();
+        cx.update(|window, cx| desk.read(cx).line_at(second, window))
+    };
+    let (from, to) = (end(3., cx), end(4.5, cx));
+    let from = from - point(px(5.), px(0.));
+    let to = to - point(px(5.), px(0.));
+    let none = Modifiers::none();
+    // Only pressed: nobody has said how long it is.
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_up(from, MouseButton::Left, none);
+    assert_eq!((time(1, cx), steps), (0, (true, false)));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    for n in 1..=5 {
+        let at = from + (to - from) * (n as f32 / 5.);
+        cx.simulate_mouse_move(at, MouseButton::Left, none);
+    }
+    assert_eq!(time(1, cx), 0, "not before it is let go");
+    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    assert_eq!(time(1, cx), 35);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(time(1, cx), 0);
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(time(1, cx), 35);
+    // As short as it goes, and Esc leaves it as it was.
+    let from = end(4.5, cx) - point(px(5.), px(0.));
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(point(px(0.), from.y), MouseButton::Left, none);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(point(px(0.), from.y), MouseButton::Left, none);
+    assert_eq!(time(1, cx), 35);
+    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_move(point(px(0.), from.y), MouseButton::Left, none);
+    cx.simulate_mouse_up(point(px(0.), from.y), MouseButton::Left, none);
+    assert_eq!(time(1, cx), 5);
+    // A press elsewhere on the line goes there.
+    let at = end(2., cx);
+    cx.simulate_mouse_down(at, MouseButton::Left, none);
+    cx.simulate_mouse_up(at, MouseButton::Left, none);
+    desk.update(cx, |d, _| assert!((d.now().1 - 2.).abs() < 0.05));
+}
+
+#[gpui::test]
+fn a_film_without_shots_goes_away_and_a_pen_draws_nothing_on_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("film-gone");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    cx.simulate_keystrokes("p");
+    still(&desk, cx);
+    let touch = Touch {
+        x: 500.,
+        y: 300.,
+        p: 0.5,
+        eraser: false,
+    };
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            assert!(!d.pen(&[Pen::Down(touch)], window, cx));
+            assert!(d.live.is_none());
+        });
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!(d.player.is_none()));
+}
+
+#[gpui::test]
+fn all_pages_go_into_one_file(cx: &mut TestAppContext) {
+    let folder = Folder::new("pdf");
+    let (desk, cx) = open(&folder, cx);
+    cx.simulate_keystrokes("ctrl-e");
+    assert!(!cx.did_prompt_for_new_path());
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    desk.update(cx, |d, _| d.board.shot_mut(6).act = "x".into());
+    cx.simulate_keystrokes("ctrl-e");
+    cx.run_until_parked();
+    let to = folder.0.join("all.pdf");
+    cx.simulate_new_path_selection(|_| Some(to.clone()));
+    cx.run_until_parked();
+    let made = fs::read(&to).unwrap();
+    assert!(made.starts_with(b"%PDF-") && made.ends_with(b"%%EOF\n"));
+    let text = String::from_utf8_lossy(&made);
+    assert!(text.contains("/Count 2 "));
+    desk.update(cx, |d, _| assert!(d.said.contains("共 2 页"), "{}", d.said));
+}

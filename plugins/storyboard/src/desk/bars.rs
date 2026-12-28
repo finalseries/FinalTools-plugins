@@ -16,6 +16,7 @@ const FONT: &str = "Microsoft YaHei UI";
 const TOP: f32 = 48.;
 const LEFT: f32 = 60.;
 const RIGHT: f32 = 272.;
+pub(super) const BELOW: f32 = 28.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Menu {
@@ -43,12 +44,12 @@ impl Render for Tip {
     }
 }
 
-fn tip(words: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
+pub(super) fn tip(words: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView {
     let words = words.into();
     move |_, cx| AnyView::from(cx.new(|_| Tip(words.clone())))
 }
 
-fn icon(data: &'static str, color: Hsla) -> gpui::Svg {
+pub(super) fn icon(data: &'static str, color: Hsla) -> gpui::Svg {
     svg()
         .data(data.as_bytes())
         .size(px(18.))
@@ -78,7 +79,7 @@ fn chips(all: impl IntoIterator<Item = AnyElement>) -> Div {
 type Act = dyn Fn(&mut Desk, &ClickEvent, &mut Window, &mut Context<Desk>);
 
 impl Desk {
-    fn button(
+    pub(super) fn button(
         &self,
         id: impl Into<ElementId>,
         cx: &mut Context<Self>,
@@ -100,7 +101,7 @@ impl Desk {
             }))
     }
 
-    fn icon_button(
+    pub(super) fn icon_button(
         &self,
         data: &'static str,
         says: &'static str,
@@ -227,6 +228,19 @@ impl Desk {
             )
             .child(div().flex_1())
             .child(
+                self.button("play", cx, |desk, _, window, cx| desk.play(window, cx))
+                    .h(px(30.))
+                    .pl(px(9.))
+                    .pr(px(12.))
+                    .gap(px(5.))
+                    .rounded(px(8.))
+                    .bg(theme::well())
+                    .hover(|d| d.bg(theme::hover()))
+                    .tooltip(tip("按秒数一格一格播放，还能拖动改时长（P）"))
+                    .child(icon(icons::PLAY, theme::text()).size(px(13.)))
+                    .child("播放"),
+            )
+            .child(
                 self.icon_button(icons::UNDO, "撤销（Ctrl+Z）", undo, cx, |desk, cx| {
                     desk.step(true, cx)
                 }),
@@ -264,6 +278,53 @@ impl Desk {
                 .hover(|d| d.bg(theme::accent().opacity(0.88)))
                 .tooltip(tip(says))
                 .child(copy),
+            )
+    }
+
+    /// The bar above the film.
+    fn film_top(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (undo, redo) = self.history.can();
+        div()
+            .h(px(TOP))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .bg(theme::bar())
+            .border_b_1()
+            .border_color(theme::line())
+            .child(
+                self.button("leave", cx, |desk, _, _, cx| desk.leave(cx))
+                    .h(px(30.))
+                    .pl(px(6.))
+                    .pr(px(12.))
+                    .gap(px(3.))
+                    .rounded(px(8.))
+                    .bg(theme::well())
+                    .hover(|d| d.bg(theme::hover()))
+                    .tooltip(tip("回到画面（Esc）"))
+                    .child(icon(icons::LEFT, theme::text()))
+                    .child("继续画"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_center()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(name(&self.path)),
+            )
+            .child(
+                self.icon_button(icons::UNDO, "撤销（Ctrl+Z）", undo, cx, |desk, cx| {
+                    desk.step(true, cx)
+                }),
+            )
+            .child(
+                self.icon_button(icons::REDO, "重做（Ctrl+Y）", redo, cx, |desk, cx| {
+                    desk.step(false, cx)
+                }),
             )
     }
 
@@ -347,6 +408,13 @@ impl Desk {
                         false,
                         cx,
                         |desk, cx| desk.ask_save_picture(cx),
+                    ),
+                    self.item(
+                        "把全部页存成 PDF…",
+                        "Ctrl+E",
+                        false,
+                        cx,
+                        |desk, cx| desk.ask_save_pdf(cx),
                     ),
                     self.item(
                         "打开分镜所在的文件夹",
@@ -741,7 +809,7 @@ impl Desk {
     /// The line at the bottom: what was said last, or how it is with the file.
     fn below(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let line = div()
-            .h(px(28.))
+            .h(px(BELOW))
             .flex_none()
             .flex()
             .items_center()
@@ -783,7 +851,11 @@ impl Desk {
         } else {
             theme::faint()
         };
+        let film = self.player.is_some();
         let hint = match self.tool {
+            _ if film => {
+                "空格播放和暂停 · ← → 换镜头 · 滚轮左右移动时间轴，按住 Ctrl 缩放 · Esc 继续画"
+            }
             _ if self.picked.is_some() => "拖动它来移动 · Delete 删掉 · 文字再点一下可以改",
             Tool::Hand => "点一下箭头、画框或文字来选中它 · 拖动镜号可以换镜头的顺序",
             Tool::Words => "点一下画面就可以写字 · 回车写完",
@@ -793,7 +865,9 @@ impl Desk {
         let all: u32 = self.board.shots.iter().map(|s| s.time).sum();
         let sum = match (used, all) {
             (0, _) => String::new(),
+            // The film has a length of its own, for it guesses those that nobody has said.
             (_, 0) => format!("{used} 个镜头"),
+            _ if film => format!("{used} 个镜头"),
             _ => format!("{used} 个镜头 · {} 秒", seconds(all)),
         };
         let says = if self.said.is_empty() {
@@ -811,16 +885,32 @@ impl Desk {
         )
         .child(div().flex_none().child(sum))
         .child(div().flex_none().text_color(color).child(kept))
-        .child(
-            self.button("zoom", cx, |desk, _, _, cx| desk.look(false, cx))
+        .when(!film, |d| {
+            let zoom = self
+                .button("zoom", cx, |desk, _, _, cx| desk.look(false, cx))
                 .tooltip(tip("回到整页（0）"))
-                .child(format!("{}%", (self.view.k * 100.).round())),
-        )
+                .child(format!("{}%", (self.view.k * 100.).round()));
+            d.child(zoom)
+        })
     }
 }
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let inside = match self.player {
+            Some(_) => [self.film_top(cx).into_any_element(), self.film(window, cx)],
+            None => [
+                self.top(cx).into_any_element(),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.tools(cx))
+                    .child(self.drawing(cx))
+                    .child(self.panel(window, cx))
+                    .into_any_element(),
+            ],
+        };
         div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
@@ -834,16 +924,7 @@ impl Render for Desk {
             .line_height(px(18.))
             .text_color(theme::text())
             .bg(theme::bar())
-            .child(self.top(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.tools(cx))
-                    .child(self.drawing(cx))
-                    .child(self.panel(window, cx)),
-            )
+            .children(inside)
             .child(self.below(cx))
             .when_some(self.menu, |d, menu| d.child(self.menu(menu, cx)))
     }
