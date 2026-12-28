@@ -77,10 +77,11 @@ pub fn read(text: &str) -> Option<Vec<Verse>> {
         let last = words.last().map(|w| (w.from, w.to));
         // The last may not say when it is over.
         let end = line.to.or(last.and_then(|l| l.1));
-        let end = end.or(begins.get(n + 1).copied()).unwrap_or(match last {
-            Some((Some(from), _)) => from + WORD,
-            _ => at + LINE,
-        });
+        let end = match (end.or(begins.get(n + 1).copied()), last) {
+            (Some(end), _) => end,
+            (None, Some((Some(from), _))) => from.checked_add(WORD)?,
+            _ => at.checked_add(LINE)?,
+        };
         let mut pieces = Pieces::default();
         let starts: Vec<Option<u32>> = words.iter().map(|w| w.from).collect();
         for (k, word) in words.into_iter().enumerate() {
@@ -131,6 +132,9 @@ mod tests {
         );
         let all = read(&format!("{last}    end_ms: 2500\n")).unwrap();
         assert_eq!((all[1].at, all[0].sung.last()), (2_500, Some(&(1_500, 5))));
+        let far = last.replace("2000", "4294967295");
+        assert_eq!(read(&far), None);
+        assert!(read(&format!("{far}    end_ms: 2500\n")).is_some());
         for none in [
             "",
             "lines:\n- text: a\n  start_ms: 1\n",

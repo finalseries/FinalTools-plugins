@@ -167,7 +167,7 @@ impl Sheet {
     }
 
     /// The other, which has the same words so much later, has something nearly wherever this has: it can stand in its place.
-    /// Not by how many lines there are, as one may have each line in two languages.
+    /// It has at least half as many lines: one may have each in two languages.
     fn is_all_in(&self, other: &Sheet, later: i64) -> bool {
         let lines = |s: &Sheet| -> Vec<i64> {
             let lines = s.verses.iter().filter(|v| !v.text.is_empty());
@@ -175,7 +175,7 @@ impl Sheet {
         };
         let (own, their) = (lines(self), lines(other));
         let near = |at: &&i64| their.iter().any(|t| (t - later - **at).abs() <= NEARBY);
-        own.iter().filter(near).count() * 10 >= own.len() * 8
+        their.len() * 2 >= own.len() && own.iter().filter(near).count() * 10 >= own.len() * 8
     }
 
     /// The other has the same words at the same time.
@@ -207,8 +207,10 @@ impl Sheet {
         let as_exact = amll.is_by_word() || !self.is_by_word();
         let better = |by| as_exact && self.is_all_in(&amll, by);
         match self.later(&amll, &shared) {
-            Some((by, true)) if better(by) && by.abs() <= SAME => amll,
-            Some((by, true)) if better(by) => amll.moved(by),
+            Some((by, true)) if better(by) => match by.abs() <= SAME {
+                true => amll,
+                false => amll.moved(by),
+            },
             // Another recording or only some of it, but the same words.
             Some(_) => self.meaning(&amll),
             None => self,
@@ -496,8 +498,21 @@ mod tests {
             (own.from, own.verses.len(), own.verses[0].under.as_str()),
             (Site::Lrclib, 7, "译one two")
         );
+        // Three of sixty are not the song, nor are some that are spread over all of it.
+        let all: Vec<_> = (0..60).map(|n| (n * 3_000, format!("line {n}"))).collect();
+        let some = |step| -> Sheet { all.iter().step_by(step).cloned().collect::<Vec<_>>().into() };
+        let song = Sheet::from(all.clone());
+        let first = Sheet::from(all[..3].to_vec());
+        for few in [first, some(3), some(5)] {
+            assert!(!song.agrees(&few));
+            assert_eq!(song.clone().with(few).verses.len(), 60);
+        }
+        assert!(song.agrees(&some(2)) && song.agrees(&song));
         // One that has each line in two languages.
-        let two = OWN.iter().flat_map(|l| [*l, (l.0, "in another language")]);
+        let two = OWN
+            .iter()
+            .filter(|l| !l.1.is_empty())
+            .flat_map(|l| [*l, (l.0, "in another language")]);
         let two: Vec<_> = two.collect();
         assert_eq!(sheet(&two).with(there.clone()), there);
         let mut known = sheet(&OWN);
