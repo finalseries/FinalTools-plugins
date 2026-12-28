@@ -265,6 +265,7 @@ impl Board {
                 };
                 let id = item.id;
                 let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                    board.played = None;
                     board.player().play_from(ask, id);
                 });
                 let by = item.lines.line2.clone().unwrap_or_default();
@@ -276,7 +277,7 @@ impl Board {
                 // Under the lists they are not what the keys are for.
                 let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
-                    .row(n, chosen, (picture, None), title, by, right, acts)
+                    .row(n, chosen, (picture, None, false), title, by, right, acts)
                     .into_any_element()
             };
             range.map(one).collect::<Vec<_>>()
@@ -418,11 +419,18 @@ impl Board {
     fn play_over(
         &self,
         n: usize,
+        // What a press does, when it is what plays or rests just now.
+        main: Option<&'static str>,
         press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
+        let (of, words) = match main {
+            Some(icons::pause) => (icons::pause, "暂停"),
+            Some(icons::stop) => (icons::stop, "停止"),
+            _ => (icons::play, "播放"),
+        };
         div()
             .id(("play", n))
-            .debug_selector(|| format!("play-{n}"))
+            .debug_selector(move || format!("{of}-{n}"))
             .size(px(40.))
             .flex()
             .items_center()
@@ -431,8 +439,8 @@ impl Board {
             .bg(gpui::black().opacity(0.5))
             .hover(|s| s.bg(gpui::black().opacity(0.62)))
             .active(|s| s.opacity(0.7))
-            .tooltip(tip("播放"))
-            .child(icon(icons::play, 18., gpui::white()))
+            .tooltip(tip(words))
+            .child(icon(of, 18., gpui::white()))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 press(e, window, cx);
@@ -485,8 +493,8 @@ impl Board {
         &self,
         n: usize,
         chosen: bool,
-        // With what is over it while the pointer is on the row.
-        (picture, over): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>),
+        // With what is over it while the pointer is on the row, or always.
+        (picture, over, stays): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>, bool),
         title: String,
         by: String,
         right: Option<String>,
@@ -515,7 +523,7 @@ impl Board {
                     .child(cover(picture, 40., 5.))
                     .children(over.map(|over| {
                         let over = div().absolute().top_0().left_0().child(over);
-                        over.when(!chosen, |d| {
+                        over.when(!chosen && !stays, |d| {
                             d.invisible().group_hover("row", |s| s.visible())
                         })
                     })),
@@ -603,10 +611,18 @@ impl Board {
         }
         let more = button("entry-more", icons::more, (30., 17.), "更多", Some(menu));
         acts.push(div().id(("entry-more", n)).child(more).into_any_element());
-        let play = live.then(|| self.play_over(n, act(Act::Now)).into_any_element());
+        let play = {
+            let entries = entries.clone();
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.play(&entries[n], cx);
+            })
+        };
+        let play = live.then(|| self.play_over(n, self.main_of(entry), play).into_any_element());
+        // It is seen which one plays, without looking for it with the pointer.
+        let on = self.is_on(entry);
         let (title, by) = (entry.title.clone(), entry.subtitle.clone());
         let chosen = self.chosen == Some(n);
-        let picture = (picture, play);
+        let picture = (picture, play, on);
         let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);

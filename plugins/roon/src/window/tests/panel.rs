@@ -164,19 +164,108 @@ fn what_is_typed_is_searched_for_and_can_be_only_of_one_kind(cx: &mut TestAppCon
     press("down enter", &board, cx);
     until(&board, cx, |b| !b.finder.acting());
     assert_eq!(t.done().len(), 1);
-    // An album opens, and Esc is for the way back.
-    stood();
+    // Esc is for the way back, from what was found and from an album that opens.
+    assert_eq!(stood(), [(false, false), (true, false)]);
     finds("叶惠美", &board, cx);
     click("kind-0", cx);
     press("down enter", &board, cx);
     let opened = |b: &mut Board| b.finder.opened().is_some_and(|o| !o.busy);
     until(&board, cx, opened);
-    assert_eq!(stood(), [(true, false)]);
+    assert_eq!(stood(), []);
     press("escape", &board, cx);
-    assert_eq!(stood(), [(false, false)]);
+    assert_eq!(stood(), [], "what was found is something to go back from too");
     typed("", &board, cx);
+    assert_eq!(stood(), [(false, false)]);
     assert!(cx.debug_bounds("main").is_some() && cx.debug_bounds("kind-0").is_none());
     assert_eq!(t.ordered(), []);
+}
+
+/// Nobody has to take the words out of the box to see what plays, and they lead back.
+#[gpui::test]
+fn what_plays_is_gone_back_to_with_the_words_still_there(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    let plays = |cx: &mut VisualTestContext| {
+        let mut at = |id| cx.debug_bounds(id).is_some();
+        (at("main"), at("kind-0"))
+    };
+    finds("周杰伦", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    stood();
+    click("to-playing", cx);
+    assert_eq!((plays(cx), stood()), ((true, false), vec![(false, false)]));
+    click("to-found", cx);
+    assert_eq!((plays(cx), stood()), ((false, true), vec![(true, false)]));
+    press("escape", &board, cx);
+    assert_eq!((plays(cx), stood()), ((true, false), vec![(false, false)]));
+    press("tab enter", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    click("strip-song", cx);
+    assert_eq!(plays(cx), (true, false));
+    // Other words are looked for at once.
+    finds("叶惠美", &board, cx);
+    assert_eq!(plays(cx), (false, true));
+    // From a list that was opened, and back into it.
+    press("down enter", &board, cx);
+    until(&board, cx, |b| b.finder.opened().is_some_and(|o| !o.busy));
+    click("strip-song", cx);
+    assert_eq!(plays(cx), (true, false));
+    click("to-found", cx);
+    assert!(cx.debug_bounds("back").is_some());
+}
+
+/// What plays is under what was found, and does as it does by itself.
+#[gpui::test]
+fn it_is_paused_and_skipped_from_what_was_found(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    assert!(cx.debug_bounds("strip").is_none());
+    finds("周杰伦", &board, cx);
+    for high in [LARGE.1, LARGE.1 - 40., LARGE.1 - 64.] {
+        cx.simulate_resize(size(px(LARGE.0), px(high)));
+        cx.run_until_parked();
+        assert_eq!(at("strip", cx).bottom(), px(high));
+    }
+    let row = ["strip-song", "strip-main", "strip-next", "song", "volume"].map(|id| at(id, cx));
+    for (one, other) in row.iter().zip(&row[1..]) {
+        assert!(one.right() <= other.left(), "{one:?} {other:?}");
+    }
+    click("strip-main", cx);
+    click("strip-previous", cx);
+    click("strip-next", cx);
+    let three = [control("pause"), control("previous"), control("next")];
+    assert_eq!(t.ordered(), three);
+    let middle = along("song", 0.5, cx);
+    cx.simulate_click(middle, Modifiers::none());
+    assert!(matches!(&t.ordered()[..], [Order::Seek { .. }]));
+}
+
+/// The first press on a cover plays, and it is seen there that it does; the next one pauses, and the one after goes on.
+#[gpui::test]
+fn a_cover_plays_and_then_pauses(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = hosted(cx);
+    finds("周杰伦", &board, cx);
+    click("kind-1", cx);
+    let first = board.update(cx, |b, _| match &b.rows {
+        Rows::Entries(entries) => entries[0].clone(),
+        _ => panic!(),
+    });
+    click_in("row-0", "play-0", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    assert_eq!(t.done().len(), 1);
+    let mut now = |state: &str, cx: &mut VisualTestContext| {
+        let mut zone = zone(1, state, &first.title, 30);
+        zone["now_playing"]["three_line"] = json!({"line1": first.title, "line2": first.subtitle});
+        t.zones(json!([zone]), &board, cx);
+    };
+    now("playing", cx);
+    click("pause-0", cx);
+    now("paused", cx);
+    assert!(cx.debug_bounds("pause-0").is_none());
+    click("play-0", cx);
+    assert_eq!(t.ordered(), [control("pause"), control("play")]);
+    // With the keys too, and nothing is begun anew.
+    press("down enter", &board, cx);
+    assert_eq!(t.ordered(), [control("play")]);
+    assert_eq!(t.done().len(), 0);
 }
 
 #[gpui::test]
