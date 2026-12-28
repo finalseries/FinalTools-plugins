@@ -26,5 +26,6 @@ pub mod part;
 mod place;
 mod show;
 mod single;
+mod thumbs;
 
 pub use show::Pdf;

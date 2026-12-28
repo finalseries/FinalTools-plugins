@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use common::make::*;
-use common::{Folder, WORKER};
+use common::{has, Folder, WORKER};
 use preview_pdf::{body, Pdf};
 use preview_window::desk::{Subject, What};
 use preview_window::{tick, Order, Remote, Setup, Windows};
@@ -22,9 +22,16 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Controls::{EM_GETSEL, EM_REPLACESEL, EM_SETSEL, EM_UNDO};
+use windows::Win32::UI::Input::Ime::GCS_RESULTSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -211,9 +218,73 @@ impl Shown {
     }
 
     fn key(&self, key: VIRTUAL_KEY) {
+        self.key_to(self.content, key);
+    }
+
+    fn key_to(&self, to: HWND, key: VIRTUAL_KEY) {
         let key = WPARAM(key.0.into());
         // SAFETY: the window is this process's.
-        unsafe { PostMessageW(Some(self.content), WM_KEYDOWN, key, LPARAM(0)) }.unwrap();
+        unsafe { PostMessageW(Some(to), WM_KEYDOWN, key, LPARAM(0)) }.unwrap();
+    }
+
+    /// Down and up again, for whatever has the focus.
+    fn enter(&self) {
+        let (to, key) = (self.focus(), WPARAM(VK_RETURN.0.into()));
+        // SAFETY: the window is this process's.
+        unsafe {
+            PostMessageW(Some(to), WM_KEYDOWN, key, LPARAM(0)).unwrap();
+            PostMessageW(Some(to), WM_KEYUP, key, LPARAM(0)).unwrap();
+        }
+    }
+
+    /// What has the focus on the thread of the window.
+    fn focus(&self) -> HWND {
+        let mut how = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..GUITHREADINFO::default()
+        };
+        // SAFETY: the structure says how long it is.
+        unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(self.window, None), &mut how) }.unwrap();
+        how.hwndFocus
+    }
+
+    #[track_caller]
+    fn has_focus(&self, window: HWND) {
+        until("the focus", || self.focus() == window);
+    }
+
+    /// The list of its pages, if that is there.
+    fn side(&self) -> Option<HWND> {
+        // SAFETY: only asks.
+        unsafe {
+            let name = w!("FinalTools.Preview.Side");
+            let side = FindWindowExW(Some(self.window), None, name, PCWSTR::null());
+            side.ok().filter(|s| IsWindowVisible(*s).as_bool())
+        }
+    }
+
+    /// As with the mouse, so many dots from the upper left corner of that window.
+    fn click_on(&self, window: HWND, x: i32, y: i32) {
+        let at = Some(LPARAM((y << 16 | x) as isize));
+        // SAFETY: the window is this process's.
+        unsafe {
+            SendMessageW(window, WM_LBUTTONDOWN, Some(WPARAM(1)), at);
+            SendMessageW(window, WM_LBUTTONUP, None, at);
+        }
+    }
+
+    fn resize(&self, w: i32, h: i32) {
+        let how = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
+        // SAFETY: the window is this process's.
+        unsafe { SetWindowPos(self.window, None, 0, 0, w, h, how) }.unwrap();
+    }
+
+    /// Writes that there, one after another. They are said in another way, not to be found where they are looked for.
+    fn write(&self, to: HWND, hidden: &[u16]) {
+        for unit in hidden {
+            // SAFETY: the window is this process's.
+            unsafe { SendMessageW(to, WM_CHAR, Some(WPARAM(usize::from(unit ^ 0x55))), None) };
+        }
     }
 
     /// So that it hears of the keys.
@@ -227,12 +298,16 @@ impl Shown {
     }
 
     fn wheel(&self, notches: i16) {
+        self.wheel_on(self.content, notches);
+    }
+
+    fn wheel_on(&self, window: HWND, notches: i16) {
         let turned = WPARAM(usize::from((notches * 120) as u16) << 16);
         let mut inside = RECT::default();
         // SAFETY: the window is this process's.
         unsafe {
-            GetWindowRect(self.content, &mut inside).unwrap();
-            let (x, y) = (inside.left + 200, inside.top + 200);
+            GetWindowRect(window, &mut inside).unwrap();
+            let (x, y) = (inside.left + 60, inside.top + 200);
             let at = LPARAM((y << 16 | x & 0xFFFF) as isize);
             SendMessageW(self.content, WM_MOUSEWHEEL, Some(turned), Some(at));
         }
@@ -240,11 +315,17 @@ impl Shown {
 
     /// Where the number of a page is written, if that is there.
     fn field(&self) -> Option<HWND> {
+        let mut at = None;
         // SAFETY: only asks.
         unsafe {
-            let field = FindWindowExW(Some(self.window), None, w!("EDIT"), PCWSTR::null());
-            field.ok().filter(|f| IsWindowVisible(*f).as_bool())
+            while let Ok(field) = FindWindowExW(Some(self.window), at, w!("EDIT"), PCWSTR::null()) {
+                if IsWindowVisible(field).as_bool() {
+                    return Some(field);
+                }
+                at = Some(field);
+            }
         }
+        None
     }
 
     /// Writes that number there, and presses Enter.
@@ -281,6 +362,15 @@ impl Shown {
             picture.at(x as i32, (770.0 * h / 800.0) as i32)[0] < 128
         };
         (0..16).filter(|bit| dark(*bit)).map(|bit| 1 << bit).sum()
+    }
+
+    /// Whether anything of a page is there: what is black on it, and not what is around it.
+    fn is_seen(&self) -> bool {
+        let picture = self.picture(self.content);
+        let dark = (picture.w / 4..picture.w / 4 * 3)
+            .flat_map(|x| (10..picture.h - 10).map(move |y| (x, y)))
+            .filter(|(x, y)| picture.at(*x, *y).iter().take(3).all(|c| *c < 64));
+        dark.count() > 100
     }
 
     /// Until that page is seen. How long that took.
@@ -443,6 +533,43 @@ impl Watch {
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+/// What a screen reader has of a window, and of what is in it.
+struct Reader(IUIAutomation);
+
+impl Reader {
+    fn new() -> Reader {
+        // SAFETY: this thread has an apartment as long as it runs.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            Reader(CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap())
+        }
+    }
+
+    fn of(&self, window: HWND) -> IUIAutomationElement {
+        // SAFETY: only asks.
+        unsafe { self.0.ElementFromHandle(window) }.unwrap()
+    }
+
+    /// The entries of a list, up to so many: what each is called, and whether it is the one that is seen.
+    fn entries(&self, list: HWND, most: usize) -> Vec<(IUIAutomationElement, String, bool)> {
+        let mut all = Vec::new();
+        // SAFETY: only asks.
+        unsafe {
+            let walker = self.0.ControlViewWalker().unwrap();
+            let mut next = walker.GetFirstChildElement(&self.of(list));
+            while let Some(one) = next.ok().filter(|_| all.len() < most) {
+                let how: IUIAutomationSelectionItemPattern =
+                    one.GetCurrentPatternAs(UIA_SelectionItemPatternId).unwrap();
+                let name = String::from_utf16_lossy(&one.CurrentName().unwrap());
+                let is_now = how.CurrentIsSelected().unwrap().as_bool();
+                next = walker.GetNextSiblingElement(&one);
+                all.push((one, name, is_now));
+            }
+        }
+        all
     }
 }
 
@@ -627,12 +754,445 @@ fn a_page_that_takes_too_long_is_left_out_and_what_was_seen_stays_when_the_file_
     nap(500);
     std::fs::remove_file(&path).unwrap();
     until("the reader is gone", || started().is_empty());
+    // Not a moment without it, though it is made to fit again below what is said of the file.
+    let since = Instant::now();
+    while since.elapsed() < Duration::from_secs(1) {
+        assert!(shown.is_seen(), "after {:?}", since.elapsed());
+    }
     assert_eq!(shown.number(), 3);
     shown.keep("gone");
     shown.key(VK_END);
     shown.becomes("第 5 页，共 5 页");
     nap(300);
     shown.keep("gone and not seen");
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn the_pages_are_beside_it_and_each_can_be_gone_to() {
+    let stage = Stage::new();
+    let path = stage.file("twenty.pdf", plain(20));
+    let shown = stage.show(&path);
+    let reader = Reader::new();
+    let side = shown.side().expect("it is there from the first");
+    shown.press("适应整页");
+    shown.seen(1);
+    nap(500);
+    shown.keep("side");
+    let button = |is: &str| {
+        let name = format!("缩略图（T）：{is}");
+        until(&name, || shown.button(&name).is_some());
+    };
+    button("开");
+    // Closed and opened with its key and with its button. The page stays, and all of it is seen.
+    shown.key(VK_T);
+    button("关");
+    until("closed", || shown.side().is_none());
+    shown.seen(1);
+    shown.keep("side closed");
+    shown.press("缩略图");
+    button("开");
+    shown.seen(1);
+
+    // With the keys: from the content to the list, three down, and there.
+    shown.key(VK_TAB);
+    shown.has_focus(side);
+    for _ in 0..3 {
+        shown.key_to(side, VK_DOWN);
+    }
+    let all = reader.entries(side, 100);
+    assert_eq!(all.len(), 20);
+    assert_eq!(
+        (all[0].1.as_str(), all[19].1.as_str()),
+        ("第 1 页", "第 20 页")
+    );
+    assert_eq!(all.iter().filter(|e| e.2).count(), 1);
+    assert!(all[0].2, "it is not gone to before Enter");
+    // SAFETY: only asks.
+    unsafe {
+        let list = reader.of(side);
+        assert_eq!(
+            String::from_utf16_lossy(&list.CurrentName().unwrap()),
+            "缩略图"
+        );
+        assert_eq!(list.CurrentControlType(), Ok(UIA_ListControlTypeId));
+        assert!(all[3].0.CurrentHasKeyboardFocus().unwrap().as_bool());
+        let focused = reader.0.GetFocusedElement();
+        if let Ok(name) = focused.and_then(|e| e.CurrentName()) {
+            println!("a screen reader is at {}", String::from_utf16_lossy(&name));
+        }
+    }
+    shown.keep("side with keys");
+    shown.enter();
+    shown.seen(4);
+    shown.has_focus(shown.content);
+    until("it is the one", || reader.entries(side, 4)[3].2);
+
+    // With the mouse, and as a screen reader does it.
+    let third = &reader.entries(side, 3)[2].0;
+    // SAFETY: only asks.
+    let y = unsafe {
+        let (mut list, one) = (RECT::default(), third.CurrentBoundingRectangle().unwrap());
+        GetWindowRect(side, &mut list).unwrap();
+        (one.top + one.bottom) / 2 - list.top
+    };
+    shown.click_on(side, 60, y);
+    shown.becomes("第 3 页，");
+    shown.has_focus(shown.content);
+    // Beside the entries is the bar, which is none of them.
+    // SAFETY: only asks, and for what is not to be.
+    unsafe {
+        let mut list = RECT::default();
+        GetWindowRect(side, &mut list).unwrap();
+        let kind = |x: i32| {
+            let at = POINT { x, y: list.top + y };
+            reader.0.ElementFromPoint(at).unwrap().CurrentControlType()
+        };
+        if WindowFromPoint(POINT {
+            x: list.left + 60,
+            y: list.top + y,
+        }) == side
+        {
+            assert_eq!(kind(list.left + 60), Ok(UIA_ListItemControlTypeId));
+            assert_eq!(kind(list.right - 4), Ok(UIA_ListControlTypeId));
+        }
+        let how: IUIAutomationSelectionItemPattern = all[5]
+            .0
+            .GetCurrentPatternAs(UIA_SelectionItemPatternId)
+            .unwrap();
+        assert!(how.AddToSelection().is_err(), "there is one already");
+    }
+    shown.seen(3);
+    // SAFETY: only asks for something to be done.
+    unsafe {
+        let how: IUIAutomationInvokePattern =
+            all[11].0.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
+        how.Invoke().unwrap();
+    }
+    shown.seen(12);
+    // The one that is seen is in sight there, however one got to it.
+    for (key, n) in [(VK_END, 20), (VK_HOME, 1), (VK_NEXT, 2)] {
+        shown.key(key);
+        shown.seen(n);
+        let one = &reader.entries(side, 100)[n as usize - 1];
+        // SAFETY: only asks.
+        until("in sight", || unsafe {
+            !one.0.CurrentIsOffscreen().unwrap().as_bool()
+        });
+        assert!(one.2, "{n}");
+    }
+    shown.key(VK_END);
+    nap(600);
+    shown.keep("side at the end");
+
+    // There is no room for it: it says so, and is there again as soon as there is.
+    shown.resize(500, 600);
+    until("no room", || shown.side().is_none());
+    shown.key(VK_T);
+    nap(200);
+    shown.keep("side without room");
+    shown.resize(1_000, 700);
+    until("room", || shown.side().is_some());
+    // Nor for one page.
+    let few = stage.show(&stage.file("three.pdf", plain(3)));
+    until("another list", || few.side().is_some());
+    // SAFETY: only asks for what is not to be: it is not there any more.
+    unsafe { assert!(all[9].0.SetFocus().is_err()) };
+    nap(200);
+    assert!(few.says().contains("第 1 页，共 3 页"));
+    let one = stage.show(&stage.file("one.pdf", plain(1)));
+    assert!(one.side().is_none());
+    one.key(VK_T);
+    nap(200);
+    one.keep("side of one");
+    let again = stage.show(&path);
+    assert!(again.side().is_some());
+    // Space closes the window from there as well.
+    again.key(VK_TAB);
+    again.has_focus(again.side().unwrap());
+    again.key_to(again.side().unwrap(), VK_SPACE);
+    until("closed", || Shown::find().is_none());
+}
+
+#[test]
+#[ignore = "takes the screen, and a while"]
+fn the_list_of_many_pages_takes_little_and_nothing_once_it_is_closed() {
+    let stage = Stage::new();
+    let small = stage.file("small.pdf", plain(1));
+    stage.show(&small);
+    nap(500);
+    let base = memory();
+    let shown = stage.show(&stage.file("many.pdf", plain(5_001)));
+    shown.becomes("只显示了一部分：前 5,000 页");
+    let side = shown.side().unwrap();
+    let watch = Watch::new();
+    // The list from one end to the other and back, and the content with it.
+    for notches in [-3, 3] {
+        for n in 0..250 {
+            shown.wheel_on(side, notches);
+            if n % 5 == 0 {
+                shown.wheel(notches);
+            }
+            nap(8);
+        }
+    }
+    // By its bar, from end to end.
+    let mut inside = RECT::default();
+    // SAFETY: only asks.
+    unsafe { GetClientRect(side, &mut inside) }.unwrap();
+    for part in [2, 9, 1, 5, 10, 0] {
+        shown.click_on(side, inside.right - 6, inside.bottom * part / 10);
+        nap(150);
+    }
+    // Twenty of them one after another: only the last one is there in the end.
+    for n in 0..20 {
+        shown.click_on(side, 60, 100 + (n * 97) % (inside.bottom - 200));
+        nap(20);
+    }
+    for _ in 0..20 {
+        shown.press("放大");
+        nap(20);
+    }
+    nap(1_000);
+    let most = watch.end().saturating_sub(base);
+    println!("with the list both take {} MB at most", most >> 20);
+    assert!(most < MOST, "{} MB", most >> 20);
+    shown.press("适应整页");
+    let page: u32 = {
+        let says = shown.says();
+        let from = says.find("文档。第 ").unwrap() + "文档。第 ".len();
+        says[from..]
+            .chars()
+            .take_while(|c| *c != ' ')
+            .filter(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .unwrap()
+    };
+    shown.seen(page);
+    shown.keep("side of many");
+    // Another file, and the window closed: nothing is left of it.
+    let one = stage.show(&small);
+    until("let go of", || memory() < base + (24 << 20));
+    println!("then {} MB", memory().saturating_sub(base) >> 20);
+    one.key(VK_ESCAPE);
+    until("closed", || Shown::find().is_none() && started().is_empty());
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn a_password_opens_it_and_is_nowhere_afterwards() {
+    let stage = Stage::new();
+    let mut doc = Doc::new();
+    doc.lock = Some(Lock::New256);
+    let root = doc.marked(5);
+    let path = stage.file("locked.pdf", doc.save(root));
+    let shown = stage.show(&path);
+    let reader = Reader::new();
+    let hide = |text: &str| text.encode_utf16().map(|c| c ^ 0x55).collect::<Vec<u16>>();
+    let (right, wrong) = (hide(PASSWORD), hide("not the one 中文"));
+    let field = || shown.field().unwrap();
+    let dots = || shown.button("显示密码：关").is_some();
+    // SAFETY: only asks.
+    let length = || unsafe { SendMessageW(field(), WM_GETTEXTLENGTH, None, None) }.0;
+    assert!(shown.side().is_none() && dots());
+    shown.key(VK_T);
+    nap(200);
+    shown.keep("locked");
+    // Whoever comes to the window writes there at once.
+    // SAFETY: as Windows says it.
+    unsafe {
+        SendMessageW(shown.window, WM_ACTIVATE, Some(WPARAM(0)), None);
+        SendMessageW(shown.window, WM_ACTIVATE, Some(WPARAM(1)), None);
+    }
+    shown.has_focus(field());
+    // SAFETY: only asks.
+    unsafe {
+        let one = reader.of(field());
+        assert_eq!(
+            String::from_utf16_lossy(&one.CurrentName().unwrap()),
+            "密码"
+        );
+        assert!(one.CurrentIsPassword().unwrap().as_bool());
+    }
+
+    // Wrong: that is said, and what is written next takes its place.
+    shown.write(field(), &wrong);
+    shown.press("显示密码：关");
+    until("it is seen", || !dots());
+    shown.keep("password seen");
+    // SAFETY: only asks; a screen reader hears nothing of it though it is seen.
+    unsafe {
+        let one = reader.of(field());
+        assert!(one.CurrentIsPassword().unwrap().as_bool());
+        let value = one
+            .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
+            .unwrap();
+        assert!(!value.to_string().contains("not the"));
+        // Nor is it to be had from there.
+        let number = GetClipboardSequenceNumber();
+        for (what, key) in [(WM_COPY, 0), (WM_CUT, 0), (WM_CHAR, 3), (WM_CHAR, 24)] {
+            SendMessageW(field(), what, Some(WPARAM(key)), None);
+        }
+        assert_eq!(GetClipboardSequenceNumber(), number);
+    }
+    assert_eq!(length(), wrong.len() as isize);
+    shown.enter();
+    until("dots again", dots);
+    until("it was tried", || {
+        !shown.says().is_empty() && started().len() == 1
+    });
+    nap(500);
+    shown.keep("password wrong");
+    // As the focus goes elsewhere, but to the button beside it.
+    let button = shown.button("显示密码").unwrap();
+    shown.press("显示密码");
+    until("it is seen", || !dots());
+    shown.key_to(field(), VK_TAB);
+    shown.has_focus(button);
+    assert!(!dots());
+    shown.key_to(button, VK_TAB);
+    until("dots again", dots);
+    shown.click_on(shown.content, 50, 50);
+    shown.press("显示密码");
+    until("it is seen", || !dots());
+    // SAFETY: the window is this process's.
+    unsafe {
+        SendMessageW(shown.window, WM_ACTIVATE, Some(WPARAM(1)), None);
+        PostMessageW(Some(field()), WM_KILLFOCUS, WPARAM(0), LPARAM(0)).unwrap();
+    }
+    until("dots again", dots);
+
+    // Some of it is taken out again, in all the ways there are.
+    // SAFETY: the window is this process's.
+    let pick = |from: usize, to: isize| unsafe {
+        SendMessageW(field(), EM_SETSEL, Some(WPARAM(from)), Some(LPARAM(to)));
+    };
+    let send = |what: u32, key: usize| {
+        // SAFETY: as above.
+        unsafe { SendMessageW(field(), what, Some(WPARAM(key)), Some(LPARAM(0))) };
+    };
+    pick(0, -1);
+    shown.write(field(), &hide("ab😀cd"));
+    assert_eq!(length(), 6);
+    pick(4, 4);
+    send(WM_CHAR, 8);
+    assert_eq!(length(), 4, "all of a letter that is two units");
+    send(WM_KEYDOWN, VK_DELETE.0.into());
+    assert_eq!(length(), 3);
+    pick(0, 2);
+    send(WM_CHAR, 8);
+    assert_eq!(length(), 1);
+    send(EM_UNDO, 0);
+    send(WM_UNDO, 0);
+    assert_eq!(length(), 1);
+    pick(0, -1);
+    send(WM_CLEAR, 0);
+    send(WM_CHAR, 8);
+    send(WM_KEYDOWN, VK_DELETE.0.into());
+    assert_eq!(length(), 0);
+
+    // Of an input method somebody thinks better of: all is as it was. Then the letters come, and stand in its place.
+    // SAFETY: only asks.
+    let picked = || unsafe { SendMessageW(field(), EM_GETSEL, None, None) }.0;
+    shown.write(field(), &hide("abc"));
+    pick(0, -1);
+    send(WM_IME_STARTCOMPOSITION, 0);
+    send(WM_IME_ENDCOMPOSITION, 0);
+    assert_eq!((length(), picked()), (3, 3 << 16));
+    send(WM_IME_STARTCOMPOSITION, 0);
+    let result = LPARAM(GCS_RESULTSTR.0 as isize);
+    // SAFETY: the window is this process's.
+    unsafe { SendMessageW(field(), WM_IME_COMPOSITION, None, Some(result)) };
+    shown.write(field(), &hide("密码"));
+    send(WM_IME_ENDCOMPOSITION, 0);
+    assert_eq!((length(), picked()), (2, 2 << 16 | 2));
+
+    // What somebody writes while the one before is tried is not to be written over.
+    pick(0, -1);
+    shown.write(field(), &wrong);
+    shown.enter();
+    shown.write(field(), &hide("z"));
+    nap(800);
+    let at = picked();
+    assert_eq!(at & 0xFFFF, at >> 16, "nothing is chosen");
+    assert!([1, wrong.len() as isize + 1].contains(&length()));
+
+    // As many characters as there may be, also of those that are two units, and no half of one.
+    pick(0, -1);
+    shown.write(field(), &hide(&"😀".repeat(130)));
+    assert_eq!(length(), 254);
+    pick(0, 2);
+    shown.write(field(), &hide("ab"));
+    assert_eq!((length(), picked()), (253, 1 << 16 | 1));
+    pick(0, -1);
+    let many: Vec<u16> = "😀".repeat(200).encode_utf16().chain([0]).collect();
+    // SAFETY: the window is this process's, and the text outlives the calls.
+    unsafe {
+        let text = Some(LPARAM(many.as_ptr() as isize));
+        SendMessageW(field(), EM_REPLACESEL, None, text);
+        assert_eq!(length(), 254);
+        SendMessageW(field(), WM_SETTEXT, None, text);
+        assert_eq!(length(), 254);
+    }
+
+    // Too much of it.
+    let long = hide(&"密".repeat(130));
+    // SAFETY: the window is this process's.
+    unsafe { SendMessageW(field(), EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
+    shown.write(field(), &long);
+    assert_eq!(length(), 127);
+    nap(300);
+    shown.keep("password too long");
+    // SAFETY: as above.
+    unsafe { SendMessageW(field(), EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
+    shown.write(field(), &right);
+    assert_eq!(length(), right.len() as isize);
+    shown.press("用这个密码打开");
+    shown.becomes("第 1 页，共 5 页");
+    assert!(shown.field().is_none());
+    until("the list", || shown.side().is_some());
+    shown.press("适应整页");
+    shown.seen(1);
+    shown.has_focus(shown.content);
+    shown.keep("opened");
+    // SAFETY: this one is there for good.
+    let own = unsafe { GetCurrentProcess() };
+    let nowhere = |what: &str| {
+        for (word, name) in [(&right, "right"), (&wrong, "wrong"), (&long, "long")] {
+            let part = &word[..word.len().min(40)];
+            let text: Vec<u16> = part.iter().map(|c| c ^ 0x55).collect();
+            let bytes = String::from_utf16(&text).unwrap().into_bytes();
+            let wide = text.iter().flat_map(|c| c.to_le_bytes());
+            let hidden = [
+                bytes.iter().map(|b| b ^ 0x55).collect(),
+                wide.map(|b| b ^ 0x55).collect::<Vec<u8>>(),
+            ];
+            let (mut text, mut bytes) = (text, bytes);
+            text.fill(0);
+            bytes.fill(0);
+            std::hint::black_box((&text, &bytes));
+            // The program keeps the one that opens it for as long as the file is seen, for when its reader has to be another.
+            let kept = usize::from(name == "right" && what == "open");
+            println!(
+                "{what}, {name}: {} and {}",
+                has(own, &hidden[0]),
+                has(own, &hidden[1])
+            );
+            assert!(has(own, &hidden[0]) <= kept, "{what}: {name}");
+            assert_eq!(has(own, &hidden[1]), 0, "{what}: {name}");
+        }
+    };
+    nowhere("open");
+    // Read again it asks again, and what was written goes with the window.
+    shown.press("重新加载");
+    until("locked again", || shown.field().is_some());
+    assert!(shown.says().contains("需要密码"));
+    shown.write(field(), &wrong);
+    shown.key_to(field(), VK_ESCAPE);
+    until("closed", || Shown::find().is_none() && started().is_empty());
+    nap(200);
+    nowhere("closed");
 }
 
 /// Files of all kinds, for somebody to look at: those in the folder that `PREVIEW_FILES` names.

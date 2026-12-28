@@ -159,6 +159,21 @@ pub struct Layout {
     pub content: Rect,
     pub own: Rect,
     pub status: Rect,
+    /// The list at the left of the content, if there is one.
+    pub side: Rect,
+    /// Where a secret is written, below the content, if one is.
+    pub lock: Rect,
+}
+
+/// How what is needed to write a secret shares its place: the frame around the line, that line, the two buttons, and what
+/// there is to say of it, one line below the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lock {
+    pub frame: Rect,
+    pub line: Rect,
+    pub show: Rect,
+    pub open: Rect,
+    pub says: [Rect; 2],
 }
 
 /// In units.
@@ -171,6 +186,12 @@ const TOOLS: i32 = 40;
 const NOTE: i32 = 22;
 const STATUS: i32 = 26;
 const FIELD: i32 = 40;
+/// Beside a list there is at least so much of the content.
+const LEFT: i32 = 360;
+/// Of what a secret is written in.
+const LOCK: i32 = 440;
+const LINE: i32 = 36;
+const SAYS: i32 = 22;
 
 /// The height of all but the content, in dots.
 pub fn chrome(notes: i32, action: bool, own: bool, dpi: u32) -> i32 {
@@ -205,6 +226,86 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dp
         content: row(name + tools + noted + field, free - noted),
         own: row(name + tools + field + free, bar),
         status: row(name + tools + field + free + bar, status),
+        side: Rect::default(),
+        lock: Rect::default(),
+    }
+}
+
+impl Layout {
+    /// Has a list of that width, in units, at the left of the content. False if there is no room for both.
+    pub fn beside(&mut self, width: i32, dpi: u32) -> bool {
+        let width = units(width, dpi);
+        if self.content.w - width < units(LEFT, dpi) {
+            return false;
+        }
+        self.side = Rect {
+            w: width,
+            ..self.content
+        };
+        self.content.x += width;
+        self.content.w -= width;
+        true
+    }
+
+    /// Has a place for a secret below the content, both in the middle of where that was.
+    pub fn lock(&mut self, dpi: u32) {
+        let all = self.content;
+        let least = units(LINE, dpi) + units(6, dpi) + units(SAYS, dpi);
+        let h = (all.h * 42 / 100).min(all.h - least).max(0);
+        self.content.h = h;
+        self.lock = Rect {
+            y: all.y + h,
+            h: all.h - h,
+            ..all
+        };
+    }
+
+    /// `letters` is how high a line of them is, in dots.
+    pub fn locked(&self, letters: i32, dpi: u32) -> Lock {
+        let at = self.lock;
+        let (h, gap) = (units(LINE, dpi).min(at.h), units(8, dpi));
+        let w = units(LOCK, dpi).min(at.w - units(32, dpi)).max(3 * h);
+        let x = at.x + (at.w - w) / 2;
+        let frame = Rect {
+            x,
+            y: at.y,
+            w: w - h - gap,
+            h,
+        };
+        let (sign, inside) = (units(34, dpi), units(2, dpi));
+        let button = h - 2 * inside;
+        let show = Rect {
+            x: x + frame.w - inside - button,
+            y: at.y + inside,
+            w: button,
+            h: button,
+        };
+        let letters = letters.min(h);
+        let line = Rect {
+            x: x + sign,
+            y: at.y + (h - letters) / 2,
+            w: (show.x - x - sign - units(4, dpi)).max(0),
+            h: letters,
+        };
+        let open = Rect {
+            x: x + w - h,
+            w: h,
+            ..frame
+        };
+        let row = units(SAYS, dpi);
+        let says = [0, 1].map(|n| Rect {
+            x,
+            y: at.y + h + units(6, dpi) + n * row,
+            w,
+            h: row,
+        });
+        Lock {
+            frame,
+            line,
+            show,
+            open,
+            says,
+        }
     }
 }
 
@@ -323,6 +424,70 @@ mod tests {
         assert_eq!(reachable(far(-500, 800), HD, 96), far(-500, 800));
         assert_eq!(reachable(far(-900, 950), HD, 96), far(-552, 864));
         assert_eq!(reachable(far(3_000, -80), HD, 96), far(1_659, 0));
+    }
+
+    #[test]
+    fn a_list_is_beside_the_content_only_if_enough_of_that_is_left() {
+        for dpi in [96, 120, 144, 192] {
+            let width = |w| {
+                layout(
+                    at(units(w, dpi), units(600, dpi)),
+                    0,
+                    false,
+                    true,
+                    false,
+                    dpi,
+                )
+            };
+            let mut all = width(540);
+            assert!(all.beside(180, dpi));
+            assert_eq!(
+                (all.side.w, all.content.w),
+                (units(180, dpi), units(360, dpi))
+            );
+            assert_eq!((all.content.x, all.side.x), (all.side.w, 0));
+            assert_eq!((all.side.y, all.side.h), (all.content.y, all.content.h));
+            let mut all = width(539);
+            let was = all;
+            assert!(!all.beside(180, dpi) && all == was);
+        }
+    }
+
+    #[test]
+    fn a_secret_can_be_written_in_the_least_window() {
+        for dpi in [96, 120, 144, 192] {
+            for (w, h) in [(344, 232), (960, 600), (3_840, 2_100)] {
+                let inside = at(units(w, dpi), units(h, dpi));
+                let mut all = layout(inside, 0, false, true, false, dpi);
+                let was = all.content;
+                all.lock(dpi);
+                assert_eq!(all.content.h + all.lock.h, was.h);
+                assert!(all.content.h >= units(28, dpi), "why is said above it");
+                let parts = all.locked(units(19, dpi), dpi);
+                let has = |r: Rect| {
+                    let (x, y) = (r.x + r.w, r.y + r.h);
+                    r.w > 0
+                        && r.h > 0
+                        && r.x >= all.lock.x
+                        && x <= all.lock.x + all.lock.w
+                        && r.y >= all.lock.y
+                        && y <= all.lock.y + all.lock.h
+                };
+                for part in [
+                    parts.frame,
+                    parts.line,
+                    parts.show,
+                    parts.open,
+                    parts.says[0],
+                ] {
+                    assert!(has(part), "{part:?} of {all:?}");
+                }
+                assert!(parts.line.x + parts.line.w <= parts.show.x);
+                assert!(parts.frame.x + parts.frame.w < parts.open.x);
+                // Each can be hit.
+                assert!(parts.show.w >= units(32, dpi) - 1 && parts.open.w >= units(32, dpi));
+            }
+        }
     }
 
     #[test]

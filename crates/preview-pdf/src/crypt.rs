@@ -356,6 +356,18 @@ impl Key {
     }
 }
 
+/// How many bytes of what is typed do not count, where `most` do.
+pub(crate) fn over(typed: &str, most: usize) -> usize {
+    let is_new = most > 32;
+    let is_latin = !is_new && typed.chars().all(|c| u32::from(c) < 256);
+    let length = match prepared(typed).filter(|_| is_new) {
+        Some(all) => all.0.len(),
+        None if is_latin => typed.chars().count(),
+        None => typed.len(),
+    };
+    length.saturating_sub(most)
+}
+
 /// How a password is written before it is compared (RFC 4013), as far as that changes one that can be typed.
 fn prepared(typed: &str) -> Option<Secret> {
     let mut kept = Secret(Vec::with_capacity(typed.len()));
@@ -459,6 +471,17 @@ mod tests {
         let lock = lock(&chinese.as_bytes()[..127]);
         assert!(lock.open(&chinese).is_some());
         assert!(lock.open(&"密".repeat(42)).is_none());
+    }
+
+    #[test]
+    fn what_does_not_count_of_a_password_is_known() {
+        assert_eq!(over(&"x".repeat(127), 127), 0);
+        assert_eq!(over(&"密".repeat(43), 127), 2);
+        assert_eq!(over(&"\u{ff11}".repeat(127), 127), 0, "a digit is one byte");
+        // Of the older kind each of these is one byte, unless there is one that has none.
+        assert_eq!(over(&"\u{e9}".repeat(33), 32), 1);
+        assert_eq!(over(&"密".repeat(11), 32), 1);
+        assert_eq!(over("", 32), 0);
     }
 
     #[test]

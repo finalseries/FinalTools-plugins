@@ -64,6 +64,10 @@ impl Piece {
         (are_rows && all as u64 == bytes(&draw)).then_some(Piece { draw, rows })
     }
 
+    pub fn bytes(&self) -> u64 {
+        bytes(&self.draw)
+    }
+
     pub fn is_whole(&self) -> bool {
         self.draw.area == self.draw.size
     }
@@ -178,19 +182,29 @@ impl Held {
         from.is_none_or(|from| size.0 >= from).then_some(*not)
     }
 
-    /// `asked` is what is waited for already.
-    pub fn wants(
+    /// Whether one of these is to be made with nothing beside it.
+    pub fn is_alone(&self, all: &[Draw]) -> bool {
+        all.iter().any(|d| self.alone.contains(&d.page))
+    }
+
+    /// Those that are seen, from the one that is seen most of.
+    fn pages(place: &Place) -> impl Iterator<Item = usize> + Clone {
+        let (seen, current) = (place.seen(), place.current());
+        let first = Some(current).filter(|c| seen.contains(c));
+        first.into_iter().chain(seen.filter(move |p| *p != current))
+    }
+
+    /// What is seen and not there. `asked` is what is waited for already.
+    pub fn needs(
         &self,
         place: &Place,
         is_there: impl Fn(usize) -> bool,
         asked: &[Draw],
     ) -> Vec<Draw> {
-        let (seen, current, tight) = (place.seen(), place.current(), tight(place));
+        let tight = tight(place);
         let may = |page: &usize| is_there(*page) && self.not(*page, place.size(*page)).is_none();
-        let first = [current].into_iter().filter(|c| seen.contains(c));
-        let pages = first.chain(seen.clone().filter(|p| *p != current));
         let mut all = Vec::new();
-        for page in pages.clone().filter(may) {
+        for page in Self::pages(place).filter(may) {
             let Some((size, part)) = aim(place, page) else {
                 continue;
             };
@@ -215,10 +229,13 @@ impl Held {
             }
             all.extend(draws);
         }
-        if !all.is_empty() {
-            return all;
-        }
-        // All that is seen is clear. What may be seen next is only worth it if there is room for it beside that.
+        all
+    }
+
+    /// Once all that is seen is clear: what may be seen next, if there is room for it beside that.
+    pub fn likes(&self, place: &Place, is_there: impl Fn(usize) -> bool) -> Vec<Draw> {
+        let (seen, tight) = (place.seen(), tight(place));
+        let may = |page: &usize| is_there(*page) && self.not(*page, place.size(*page)).is_none();
         let near = |p: &&Piece| seen.contains(&(p.draw.page as usize));
         let there: u64 = self
             .pieces
@@ -228,7 +245,7 @@ impl Held {
             .sum();
         let fits = |d: &Draw| there + bytes(d) <= HOLD;
         let is_new = |d: &Draw| !self.is_there(d) && !self.less.contains(&(d.page, d.size));
-        let mut rest = pages.clone().filter(may).filter_map(|page| {
+        let mut rest = Self::pages(place).filter(may).filter_map(|page| {
             let size = size_of(place, page);
             let missing = strips(page as u32, size).find(|s| !self.is_there(s));
             if let Some(strip) = missing.filter(|s| tight.is_none() && fits(s)) {
@@ -270,8 +287,7 @@ impl Held {
     pub fn make_room(&mut self, place: &Place, all: &[Draw]) {
         let is_new = |d: &&Draw| !self.is_there(d);
         let more: u64 = all.iter().filter(is_new).map(bytes).sum();
-        let is_alone = all.iter().any(|d| self.alone.contains(&d.page));
-        let (most, least) = if is_alone {
+        let (most, least) = if self.is_alone(all) {
             (0, FAR)
         } else {
             (HOLD.saturating_sub(more), 1)
@@ -549,6 +565,22 @@ mod tests {
         Piece {
             draw,
             rows: Vec::new(),
+        }
+    }
+
+    impl Held {
+        fn wants(
+            &self,
+            place: &Place,
+            is_there: impl Fn(usize) -> bool,
+            asked: &[Draw],
+        ) -> Vec<Draw> {
+            let needs = self.needs(place, &is_there, asked);
+            if needs.is_empty() {
+                self.likes(place, is_there)
+            } else {
+                needs
+            }
         }
     }
 

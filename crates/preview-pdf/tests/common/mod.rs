@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 
 use preview_pdf::part::{About, Draw, Drawn, Lost, Page, Said};
 use safe_read::{Ask, Book, Config, Failed, Previewer, Selected, State, View, Why};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+use windows::Win32::System::Memory::*;
 
 pub const WORKER: &str = env!("CARGO_BIN_EXE_preview-pdf-test-worker");
 pub const SOON: Duration = Duration::from_secs(20);
@@ -255,4 +258,27 @@ impl Pdf {
     pub fn about(&self) -> About {
         *self.about.borrow()
     }
+}
+
+/// How often that is in what a process can write to. What is looked for is said in another way, not to be found itself.
+pub fn has(process: HANDLE, hidden: &[u8]) -> usize {
+    let (mut at, mut count) = (0_usize, 0);
+    let mut info = MEMORY_BASIC_INFORMATION::default();
+    let size = size_of_val(&info);
+    // SAFETY: what is read is copied to where there is room for it, and what cannot be read is left out.
+    while unsafe { VirtualQueryEx(process, Some(at as *const _), &mut info, size) } == size {
+        let is_there = info.State == MEM_COMMIT && info.Type == MEM_PRIVATE;
+        if is_there && info.Protect == PAGE_READWRITE {
+            let mut bytes = vec![0; info.RegionSize];
+            let mut got = 0;
+            let to = bytes.as_mut_ptr().cast();
+            let from = info.BaseAddress;
+            // SAFETY: as above.
+            let _ = unsafe { ReadProcessMemory(process, from, to, bytes.len(), Some(&mut got)) };
+            let is_it = |w: &&[u8]| w.iter().zip(hidden).all(|(a, b)| a ^ 0x55 == *b);
+            count += bytes[..got].windows(hidden.len()).filter(is_it).count();
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    count
 }

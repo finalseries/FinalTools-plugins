@@ -13,6 +13,7 @@ use safe_read::{Content, State, View};
 use crate::canvas::{Painter, Style};
 use crate::card::Info;
 use crate::desk::{Likings, Subject};
+use crate::look::Color;
 
 /// In units: a dot at 100 %.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -96,6 +97,41 @@ pub struct Field {
     pub buttons: Vec<Own>,
 }
 
+/// A list beside the content, at its left: the pages it has, its headings. The window does the rest. It has the button and
+/// the key `T` that open and close it and keeps which of the two is liked, gives it the focus and has it gone through with
+/// keys and with the mouse, and tells a screen reader of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Side {
+    /// What is in it.
+    pub name: &'static str,
+    /// Under which name it is kept whether it is open ([`crate::desk::Likings`]). It is until somebody closes it.
+    pub liking: &'static str,
+    /// How wide it is, and how high each entry, in units.
+    pub width: i32,
+    pub entry: f32,
+    pub count: usize,
+    /// The one that is seen of the content now.
+    pub now: Option<usize>,
+    /// Another number whenever an entry looks different, or is called something else.
+    pub news: u64,
+    /// Why there is nothing to be seen in it, if so. Then it is not there, whatever is liked.
+    pub not: Option<String>,
+}
+
+/// A secret that has to be written before the content is seen. It has a field in the middle of the content for as long as
+/// that is so, which nothing closes. The window writes over every copy of the secret it had, and nobody can copy it from there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lock {
+    /// What is to be written there, for who does not see it.
+    pub name: &'static str,
+    /// What came of it, or what there is to say of what is written there now.
+    pub says: String,
+    /// It has no more characters than this. What is over that is not taken, and that is said.
+    pub most: usize,
+    /// What was written is tried just now. Nothing else is before it is known what came of that.
+    pub is_busy: bool,
+}
+
 /// No content has more buttons.
 pub const OWN: usize = 8;
 /// And no more beside a [`Field`].
@@ -168,6 +204,8 @@ pub enum Did {
     Copy(String, String),
     /// The person is to write in the [`Field`], in place of what is there.
     Field,
+    /// What was written in the [`Lock`] did not open it. This is read aloud, and what is written next takes its place.
+    Wrong(String),
 }
 
 pub trait Body {
@@ -254,6 +292,42 @@ pub trait Body {
 
     /// That is written in the field now.
     fn written(&mut self, _text: &str) -> Did {
+        Did::Nothing
+    }
+
+    /// The list beside it, as long as there is something like that, whether it can be seen or not.
+    fn side(&self) -> Option<Side> {
+        None
+    }
+
+    /// The entry with this number, in words.
+    fn entry(&self, _n: usize) -> String {
+        String::new()
+    }
+
+    /// Draws it there. What is written is to have that colour.
+    fn draw_entry(&self, _to: &Painter, _n: usize, _area: Area, _with: Color) {}
+
+    /// Those entries are seen from now on, with so many dots for a unit. None of them once the list is closed.
+    fn aside(&self, _seen: Range<usize>, _scale: f32) {}
+
+    /// The person wants to go to this one.
+    fn pick(&mut self, _n: usize) -> Did {
+        Did::Nothing
+    }
+
+    /// As long as it is not open.
+    fn lock(&self) -> Option<Lock> {
+        None
+    }
+
+    /// That is written there now. Nothing of it is to be kept.
+    fn writes(&mut self, _secret: &str) -> Did {
+        Did::Nothing
+    }
+
+    /// This is to open it: whatever has a copy of it writes over that as soon as it can.
+    fn unlock(&mut self, _secret: &str) -> Did {
         Did::Nothing
     }
 

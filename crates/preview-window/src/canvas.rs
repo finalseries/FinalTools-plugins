@@ -122,6 +122,11 @@ pub(crate) struct Canvas {
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 impl Canvas {
+    /// For another one on the same device.
+    pub fn tools(&self) -> Rc<Tools> {
+        self.tools.clone()
+    }
+
     pub fn new(tools: Rc<Tools>, window: HWND) -> Result<Canvas> {
         // SAFETY: the window is one of this thread's, and the structures outlive the calls.
         unsafe {
