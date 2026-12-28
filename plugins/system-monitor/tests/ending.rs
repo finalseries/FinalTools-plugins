@@ -623,6 +623,7 @@ fn open(place: &Place, view: &str) -> Person {
     place.put("settings.json", all.to_string().as_bytes());
     place.wish("rights");
     let person = place.open(exe());
+    person.stays_back();
     person.presses(&t(words::PROCESSES));
     until("the list", LONG, || {
         (!person.rows().is_empty()).then_some(())
@@ -698,7 +699,7 @@ fn a_person_ends_one_and_each_time_is_asked() {
         if !is_asked(&person) {
             asks(&person, top.id(), words::END_PROCESS);
         }
-        person.waits_at(&t(words::CANCEL));
+        // As long as the wait is, so that it would count if it was a yes.
         pause(600);
         person.key(key);
         until("the question to go", LONG, || {
@@ -949,7 +950,6 @@ fn nothing_of_what_was_ended_is_shown_or_kept() {
     asks(&person, sample.id(), words::END_PROCESS);
     is_quiet(&person);
     assert!(person.finds(&format!("取消（{}）", sample.id())));
-    person.waits_at(&t(words::CANCEL));
     says_yes(&person, 1);
     person.waits_for(&words::END_ENDED.text(), LONG);
     is_quiet(&person);

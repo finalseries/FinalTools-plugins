@@ -323,9 +323,6 @@ impl Person {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             let ui: IUIAutomation =
                 CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
-            // Before each press it would bring the window to the front, and where that cannot be it waits two seconds.
-            let ui2: IUIAutomation2 = ui.cast().unwrap();
-            ui2.SetAutoSetFocus(false).unwrap();
             let rights =
                 PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
             let process = OpenProcess(rights, false, pid).unwrap();
@@ -346,6 +343,16 @@ impl Person {
             // What there is to be read is made when somebody first asks.
             until("page", LONG, || (person.things().len() > 5).then_some(()));
             person
+        }
+    }
+
+    /// From now on a press does not bring the window to the front first. On a desktop nobody is at, Windows waits two
+    /// seconds for that each time. What is about where the keyboard is needs it.
+    pub fn stays_back(&self) {
+        // SAFETY: as above.
+        unsafe {
+            let ui: IUIAutomation2 = self.ui.cast().unwrap();
+            ui.SetAutoSetFocus(false).unwrap();
         }
     }
 
