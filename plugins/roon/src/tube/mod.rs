@@ -1195,6 +1195,7 @@ impl<W: Way> Tube<W> {
             Heard::SignedOut if !self.standing.signed => {}
             Heard::SignedOut => {
                 remove(&self.tools.file);
+                note(&self.tools.notes, "已请用户重新登录");
                 self.client.sign(None);
                 self.persons += 1;
                 (self.standing.signed, self.standing.who) = (false, None);

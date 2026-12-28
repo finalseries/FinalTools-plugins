@@ -29,6 +29,9 @@ const KEPT: usize = 32;
 const FRESH: Duration = Duration::from_secs(300);
 /// The browser is not asked for who signed in more often than this: what it said a moment ago is all it knows.
 const AGAIN: Duration = Duration::from_secs(60);
+/// So often something is asked where the site does not know the person: as before, with what the page that plays has by then,
+/// and with what the browser got.
+const TRIES: usize = 3;
 
 pub struct Ask {
     pub url: String,
@@ -193,9 +196,17 @@ struct Renewal {
     renew: Renew,
     /// What became of it is told here.
     back: Sender<Input>,
-    /// For which sign-in the browser was asked, and when. Held while it is asked: whoever else needs it waits, and has what came
-    /// then.
-    asked: Mutex<Option<(u64, Instant)>>,
+    /// Held while the browser is asked: whoever else needs it waits, and has what came then.
+    asked: Mutex<Option<Asked>>,
+}
+
+/// When the browser was asked last.
+struct Asked {
+    /// For which sign-in.
+    person: u64,
+    when: Instant,
+    /// What it had, until the site does not know that either.
+    came: Option<Account>,
 }
 
 /// What a pasted address leads to.
@@ -327,31 +338,41 @@ impl Client {
             return false;
         };
         let mut asked = lock(&renewal.asked);
-        // The person may have left, or signed in anew, or somebody else asked the browser before.
-        let is_settled = |now: &Option<Account>| match now {
-            None => Some(false),
-            Some(now) => (now != was).then_some(true),
-        };
         let person = {
             let about = lock(&self.about);
-            if let Some(done) = is_settled(&about.account) {
-                return done;
+            match &about.account {
+                // The person left.
+                None => return false,
+                // They signed in anew, the page that plays had newer ones, or somebody else asked the browser before.
+                Some(now) if now != was => return true,
+                Some(_) => about.accounts,
             }
-            about.accounts
         };
-        if asked.is_some_and(|(of, at)| of == person && at.elapsed() < AGAIN) {
+        let recent = |a: &&mut Asked| a.person == person && a.when.elapsed() < AGAIN;
+        if let Some(last) = asked.as_mut().filter(recent) {
+            if last.came.take_if(|came| came == was).is_some() {
+                self.tell(renewal, Err(Unrenewed::Useless));
+            }
             return false;
         }
         let came = (renewal.renew)();
-        *asked = Some((person, Instant::now()));
+        *asked = Some(Asked {
+            person,
+            when: Instant::now(),
+            came: came.clone().ok(),
+        });
         let mut about = lock(&self.about);
-        // It took a while, and what the person did meanwhile counts.
-        if let Some(done) = is_settled(&about.account) {
-            return done;
+        // It took a while, and what the person did meanwhile counts. What the page that plays had meanwhile is not that.
+        if about.account.is_none() || about.accounts != person {
+            return about.account.is_some();
         }
         let how = came.map(|account| about.account = Some(account));
+        self.tell(renewal, how);
+        about.account.as_ref() != Some(was)
+    }
+
+    fn tell(&self, renewal: &Renewal, how: Result<(), Unrenewed>) {
         let _ = renewal.back.send(Input::Tube(Heard::Renewed(how)));
-        how.is_ok()
     }
 
     /// What is kept of this, or else what `ask` gets, which also tells whether that is all of it.
@@ -401,16 +422,16 @@ impl Client {
             };
             (answer, account)
         };
-        match once() {
-            (Err(Wrong::SignedOut), Some(account)) if self.renews(&account) => {
-                let (answer, _) = once();
-                if let (Err(Wrong::SignedOut), Some(renewal)) = (&answer, &self.renewal) {
-                    let how = Err(Unrenewed::Useless);
-                    let _ = renewal.back.send(Input::Tube(Heard::Renewed(how)));
+        let mut tries = 1;
+        loop {
+            match once() {
+                (Err(Wrong::SignedOut), Some(account))
+                    if self.renews(&account) && tries < TRIES =>
+                {
+                    tries += 1;
                 }
-                answer
+                (answer, _) => return answer,
             }
-            (answer, _) => answer,
         }
     }
 
@@ -1591,6 +1612,39 @@ pub mod tests {
         let (client, count, _told) = outdated(knows_only("SIDCC=new", 200), nobody);
         assert!(client.search(Kind::Song, "x").is_ok());
         assert_eq!(*lock(&count), 0);
+    }
+
+    #[test]
+    fn what_the_page_that_plays_has_meanwhile_does_not_stand_in_for_what_the_browser_gets() {
+        // While the browser is asked, or before.
+        for before in [false, true] {
+            let old = somebody("own", "old");
+            let (back, told) = channel();
+            let client: Arc<Mutex<Option<Client>>> = Arc::default();
+            let page = client.clone();
+            let freshens = move || {
+                let own = lock(&page).clone();
+                own.is_some_and(|own| own.freshen(&somebody("own", "outdated too")))
+            };
+            let (site, pages) = (knows_only("SIDCC=new", 401), freshens.clone());
+            let fetch: Fetch = Arc::new(move |ask| {
+                if before {
+                    pages();
+                }
+                site(ask)
+            });
+            let renew: Renew = Arc::new(move || {
+                freshens();
+                Ok(somebody("own", "new"))
+            });
+            let own = Client::new(fetch, Some(old)).renewing(renew, back);
+            *lock(&client) = Some(own.clone());
+            assert_eq!(own.library(&|| true).map(|l| l.len()), Ok(1));
+            assert_eq!(renewed(&told), [Ok(())]);
+            assert!(own.account() == Some(somebody("own", "new")) || before);
+            // They know each other.
+            lock(&client).take();
+        }
     }
 
     #[test]
