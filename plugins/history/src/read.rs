@@ -85,7 +85,13 @@ fn once(
     own: &Path,
     wants: &dyn Fn() -> bool,
 ) -> Result<Vec<Visit>, Failed> {
-    pages(engine, &open(file, own, wants)?.db)
+    let opened = open(file, own, wants)?;
+    if engine == Engine::Firefox && opened.is_copy() {
+        // Following Firefox's time index can reread the same large pages thousands of times.
+        // Suggest a 48 MiB page cache for this read. The query also works with the default.
+        let _ = opened.db.each("PRAGMA cache_size=-49152", |_| {});
+    }
+    pages(engine, &opened.db)
 }
 
 /// A browser's database, open to be read.
@@ -520,6 +526,15 @@ pub mod tests {
         assert_eq!(
             pages,
             [visit("https://a.b/", "A", 1_700_000_000_123_456, 3)]
+        );
+        assert!(!own.exists());
+        // The next read must see a change to a page already read, even with the same visit time.
+        db.each("UPDATE moz_places SET title = 'Changed'", |_| ())
+            .unwrap();
+        let pages = read(Engine::Firefox, &file, &own, &|| true).unwrap();
+        assert_eq!(
+            pages,
+            [visit("https://a.b/", "Changed", 1_700_000_000_123_456, 3)]
         );
         assert!(!own.exists());
         drop(db);
