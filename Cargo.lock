@@ -2994,6 +2994,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+
+[[package]]
 name = "maybe-rayon"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3626,12 +3632,27 @@ dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
  "ft-plugin-run",
+ "preview-archive",
  "preview-image",
  "preview-text",
  "preview-window",
  "safe-read",
  "serde",
  "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "preview-archive"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "encoding_rs",
+ "flate2",
+ "lzma-rust2",
+ "preview-text",
+ "preview-window",
+ "safe-read",
  "windows 0.101.0",
 ]
 

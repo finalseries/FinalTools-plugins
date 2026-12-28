@@ -116,6 +116,18 @@ pub enum Why {
     NoText,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
+    Closed(Closed),
+}
+
+/// Why an archive does not say what is in it, though nothing is wrong with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Closed {
+    /// The list itself is encrypted.
+    Locked,
+    /// It is in another part of the archive.
+    Parts,
+    /// It has the name of such a part, and no more is known of it.
+    Part,
 }
 
 /// What the person can do about it.
@@ -145,6 +157,9 @@ impl Why {
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
+            Why::Closed(Closed::Locked) => "压缩文件的清单已加密，因此无法列出".into(),
+            Why::Closed(Closed::Parts) => "这是分卷压缩文件的其中一个，需要其他分卷才能列出".into(),
+            Why::Closed(Closed::Part) => "这可能是分卷压缩文件的其中一个，不能单独预览".into(),
         }
     }
 }
@@ -249,6 +264,7 @@ mod tests {
             (Why::Empty, None),
             (Why::Encoding, None),
             (Why::NoText, None),
+            (Why::Closed(Closed::Locked), None),
             (Why::Shortcut, None),
             (Why::Drive(Reason::Disconnected), Some(Action::Reload)),
             (Why::Elsewhere(r"\\a\b\c".into()), None),
