@@ -72,6 +72,18 @@ pub fn tip_of(
 pub fn button(
     id: &'static str,
     of: &'static str,
+    sizes: (f32, f32),
+    words: &'static str,
+    press: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+) -> Stateful<Div> {
+    button_in(id.into(), id, of, sizes, words, press)
+}
+
+/// The same where there are several of that id with words of their own: `said` is another one for each.
+pub fn button_in(
+    said: SharedString,
+    id: &'static str,
+    of: &'static str,
     (size, drawn): (f32, f32),
     words: &'static str,
     press: Option<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
@@ -96,7 +108,7 @@ pub fn button(
         Some(press) => round
             .hover(|s| s.bg(theme::fill()))
             .active(|s| s.opacity(0.6))
-            .when(!words.is_empty(), |d| d.tooltip(tip_of(id, words)))
+            .when(!words.is_empty(), |d| d.tooltip(tip_of(said, words)))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
                 press(e, window, cx);

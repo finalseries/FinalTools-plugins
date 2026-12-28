@@ -96,8 +96,6 @@ impl Board {
         let bar = div()
             .debug_selector(|| "foot".into())
             .group("foot")
-            // What is under it is not to be pressed through it, and can still be scrolled.
-            .block_mouse_except_scroll()
             .relative()
             .w(px(WIDE))
             .h(px(HIGH))
@@ -145,8 +143,10 @@ impl Board {
                     .child(self.foot_line(&zone, live, cx)),
             )
             .child(self.foot_sound(&zone, live, cx));
-        let place = div().absolute().left_0().right_0().bottom(px(UNDER));
-        Some(place.flex().justify_center().child(bar))
+        // All along the foot: what is beside the bar and under it is hardly seen there, and not to be pressed either.
+        let place = div().absolute().left_0().right_0().bottom_0().h(px(ROOM));
+        let place = place.pb(px(UNDER)).block_mouse_except_scroll();
+        Some(place.flex().items_end().justify_center().child(bar))
     }
 
     /// The song, which is the way back to all of it.

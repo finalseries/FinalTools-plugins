@@ -3,7 +3,7 @@
 use gpui::{point, AnyElement, ClickEvent, Modifiers, MouseDownEvent};
 
 use super::icons::{self, icon};
-use super::parts::{bar, button, plain, shadow, tip, Line};
+use super::parts::{bar, button, button_in, plain, shadow, tip, Line};
 use super::*;
 use crate::keys::Combo;
 use crate::zones::{Output, State, Zone};
@@ -244,7 +244,8 @@ impl Board {
                 let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().sleep(&id, !sleeps);
                 });
-                button("power", icons::power, (28., 16.), words, Some(switch))
+                let said = format!("power-{n}").into();
+                button_in(said, "power", icons::power, (28., 16.), words, Some(switch))
             });
             let mut name = output.name.clone();
             if sleeps == Some(true) {

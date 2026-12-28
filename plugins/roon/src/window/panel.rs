@@ -13,7 +13,7 @@ use own_window::hosted::{Stand, LARGE};
 use super::icons::{self, icon};
 use super::list::{faint, kind, note};
 use super::over::{rule, small};
-use super::parts::{bar, button, shadow, time, tip, tip_of, Line};
+use super::parts::{bar, button, button_in, shadow, time, tip, tip_of, Line};
 use super::source::{Shape, Turn};
 use super::words::Sung;
 use super::*;
@@ -1064,7 +1064,8 @@ impl Board {
                 let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().sleep(&id, !sleeps);
                 });
-                button("power", icons::power, (28., 16.), words, Some(switch))
+                let said = format!("power-{n}").into();
+                button_in(said, "power", icons::power, (28., 16.), words, Some(switch))
             });
             let does = match sleeps {
                 Some(true) => "待机中",
