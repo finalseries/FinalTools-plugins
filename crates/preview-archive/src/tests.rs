@@ -323,6 +323,19 @@ fn a_count_that_is_wrong_is_doubted() {
             assert_eq!((seen.all.len(), seen.marks.len()), (3, 0));
         }
     }
+    // What is in front of one with nothing in it may look like an end that goes on to the last byte, and so may a note that
+    // says that it is of another part.
+    let front = [b"MZ".to_vec(), vec![7; 44], end(1, 46, 0, (0, 0))].concat();
+    let mut front = [front, zip(&[])].concat();
+    front[46 + 20] = 22;
+    let seen = see("a.zip", &front);
+    assert_eq!(seen.came, Ok(Extent::Whole));
+    assert_eq!((seen.all.len(), seen.marks.len()), (0, 0));
+    for note in [end(1, 60, 5, (3, 2)), end(9, 9_999, 9_999, (0, 0))] {
+        let seen = see("a.zip", &with(3, &note, &note));
+        assert_eq!(seen.came, Ok(Extent::Whole));
+        assert_eq!((seen.all.len(), seen.marks.len()), (3, 0));
+    }
     // More than two bytes can count, as some write without ZIP64.
     let many = vec![zipped("a", ""); 65_536 + 5];
     let seen = see("a.zip", &zip(&many));

@@ -43,7 +43,8 @@ pub(crate) fn list(
     feed.no_more_than_asked();
     let begin = first.and_then(|_| feed.peek(BEGIN, tell).map(<[u8]>::len));
     // What is written at the end is less by any number of times 4 GB, and only of the last piece if several were put one
-    // behind the other. Whoever wants to know better has to unpack all of it.
+    // behind the other. Whoever wants to know better has to unpack all of it, which is not done for a number: it goes on as
+    // one that may be wrong, which the window says beside it.
     let whole = u32::from_le_bytes(whole);
     let (size_of, rough, broken) = match begin {
         Ok(all) if all < BEGIN => (Some(all as u64), false, None),
