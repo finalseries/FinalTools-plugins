@@ -3634,6 +3634,7 @@ dependencies = [
  "ft-plugin-run",
  "preview-archive",
  "preview-image",
+ "preview-pdf",
  "preview-text",
  "preview-window",
  "safe-read",
@@ -3677,6 +3678,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "memchr",
+ "preview-window",
  "safe-read",
  "serde",
  "serde_json",
