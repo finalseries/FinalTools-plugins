@@ -125,8 +125,11 @@ impl Board {
         let skip = now.skips.then(|| order("skip-ad", "跳过广告", Order::Skip));
         let back = (now.compat && now.tv.is_none())
             .then(|| order("no-ads", "换回默认方式", Order::Compat(false)));
-        let line = div().flex_none().flex().items_center().gap(px(6.));
-        Some(line.children(skip).children(back))
+        // An empty one would still take the room beside the words.
+        (skip.is_some() || back.is_some()).then(|| {
+            let line = div().flex_none().flex().items_center().gap(px(6.));
+            line.children(skip).children(back)
+        })
     }
 
     /// In the place of the volume, when nothing is to be heard: what can be done about it.
