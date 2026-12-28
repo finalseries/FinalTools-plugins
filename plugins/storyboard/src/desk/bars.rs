@@ -558,9 +558,12 @@ impl Desk {
         let there = shot < used;
         type Act = fn(&mut Desk, &mut Context<Desk>);
         let all: [(&str, &str, bool, Act); 5] = [
-            (icons::BACK, "往前移（Ctrl+←）", shot > 0, |d, cx| {
-                d.shift_shot(true, cx)
-            }),
+            (
+                icons::BACK,
+                "往前移（Ctrl+←）",
+                there && shot > 0,
+                |d, cx| d.shift_shot(true, cx),
+            ),
             (
                 icons::ON,
                 "往后移（Ctrl+→）",

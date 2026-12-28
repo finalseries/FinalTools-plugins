@@ -559,6 +559,57 @@ fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn what_was_typed_in_one_shot_does_not_come_back_in_another(cx: &mut TestAppContext) {
+    let folder = Folder::new("back");
+    let (desk, cx) = open(&folder, cx);
+    let act = |n: usize| move |s: &Sheet| s.fields.iter().find(|f| f.1 == n).unwrap().0;
+    let (one, two) = (on(&desk, act(0), cx), on(&desk, act(1), cx));
+    // Both are empty again, so nothing about the box itself says that it is of another shot.
+    click(one, cx);
+    cx.simulate_input("k");
+    cx.simulate_keystrokes("backspace");
+    click(two, cx);
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(acts(&desk, cx).is_empty());
+    // A stroke was drawn after the word: it is the first to go, and then the word.
+    click(one, cx);
+    cx.simulate_input("a");
+    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    click(one, cx);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(acts(&desk, cx), ["a"]);
+    assert!(marks(&desk, 0, cx).is_empty());
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(acts(&desk, cx).is_empty());
+    // Another board has nothing of it, either.
+    click(one, cx);
+    cx.simulate_input("k");
+    cx.simulate_keystrokes("backspace");
+    desk.update(cx, |d, cx| d.begin_new(cx));
+    click(one, cx);
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(acts(&desk, cx).is_empty());
+}
+
+#[gpui::test]
+fn a_note_that_is_still_written_is_saved_under_another_name(cx: &mut TestAppContext) {
+    let folder = Folder::new("save-as");
+    let (desk, cx) = open(&folder, cx);
+    cx.simulate_keystrokes("t");
+    let at = spot(&desk, 0, (0.3, 0.5), cx);
+    click(at, cx);
+    cx.simulate_input("tea");
+    let path = folder.0.join("other.ftboard");
+    desk.update(cx, |d, cx| d.save_as(path.clone(), cx));
+    let board = file::open(&path).unwrap();
+    let Mark::Words(note) = &*board.shot(0).first.marks[0] else {
+        panic!("another mark");
+    };
+    assert_eq!(note.text, "tea");
+    assert!(desk.update(cx, |d, _| d.saved == d.changes));
+}
+
+#[gpui::test]
 fn what_is_no_time_changes_nothing(cx: &mut TestAppContext) {
     let folder = Folder::new("time");
     let (desk, cx) = open(&folder, cx);
@@ -745,7 +796,7 @@ fn shots_change_their_order(cx: &mut TestAppContext) {
     assert_eq!(acts(&desk, cx), ["b", "a", "c", "d"]);
     // At the end there is an empty one: that is no step.
     let steps = desk.update(cx, |d, _| d.changes);
-    cx.simulate_keystrokes("tab ctrl-enter ctrl-delete ctrl-d ctrl-right");
+    cx.simulate_keystrokes("tab ctrl-enter ctrl-delete ctrl-d ctrl-right ctrl-left");
     assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (5, steps));
     for _ in 0..8 {
         cx.simulate_keystrokes("ctrl-z");
