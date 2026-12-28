@@ -10,7 +10,9 @@
 mod person;
 mod sample;
 
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use person::{pause, until, Person, Place, LONG};
@@ -896,23 +898,32 @@ fn in_clipboard() -> (Option<Vec<u16>>, Vec<Option<u32>>) {
 }
 
 /// Leaves the clipboard of this process's window station empty, however the test ends, unless somebody else has put
-/// something there since.
-struct Emptied {
-    /// What the test copies.
-    own: [Vec<u16>; 3],
+/// something there since. Nothing in it is read for that: its number counts whatever is put there.
+struct Emptied(Rc<Cell<u32>>);
+
+impl Emptied {
+    fn copies(&self, text: &[u16], is_private: bool) {
+        // SAFETY: a call by value.
+        let number = || unsafe { GetClipboardSequenceNumber() };
+        // It is emptied, gets the text and its marks, and Windows adds three forms of the text as it is closed.
+        let (copy, puts): (fn(&[u16]) -> _, _) = match is_private {
+            true => (clipboard::copy_private, 1 + 4 + 3),
+            false => (clipboard::copy, 1 + 1 + 3),
+        };
+        let own = number() + puts;
+        let done: windows::core::Result<()> = copy(text);
+        done.unwrap();
+        assert_eq!(number(), own, "another program has put something there");
+        self.0.set(own);
+    }
 }
 
 impl Drop for Emptied {
     fn drop(&mut self) {
-        // SAFETY: calls by value; the clipboard is open on this thread as long as what is in it is read.
+        // SAFETY: calls by value.
         unsafe {
             if OpenClipboard(None).is_ok() {
-                // The text, what Windows makes of it, and the marks.
-                let marks = clipboard::PRIVATE.map(|name| RegisterClipboardFormatW(name));
-                let next = |of: &u32| Some(EnumClipboardFormats(*of)).filter(|f| *f != 0);
-                let mut formats = std::iter::successors(next(&0), next);
-                let is_own = formats.all(|f| [1, 7, 13, 16].contains(&f) || marks.contains(&f));
-                if is_own && units_of(13).is_some_and(|t| self.own.contains(&t)) {
+                if GetClipboardSequenceNumber() == self.0.get() {
                     let _ = EmptyClipboard();
                 }
                 let _ = CloseClipboard();
@@ -953,18 +964,16 @@ fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
     let mut odd = units("one\r\ntwo\u{202e}三 😀  ");
     odd.push(0xd800);
     let long: Vec<u16> = (0..32_766).map(|n| 0x4e00 + n % 20_000).collect();
-    let emptied = Emptied {
-        own: [plain.clone(), odd.clone(), long.clone()],
-    };
-    clipboard::copy(&plain).unwrap();
+    let own = Emptied(Rc::default());
+    own.copies(&plain, false);
     assert_eq!(in_clipboard(), (Some(plain.clone()), vec![None; 3]));
     for text in [&odd, &long] {
-        clipboard::copy_private(text).unwrap();
+        own.copies(text, true);
         // Zero is no: neither to the history nor to the other devices.
         assert_eq!(in_clipboard(), (Some(text.clone()), vec![Some(0); 3]));
     }
     // The marks do not stay for the next one.
-    clipboard::copy(&plain).unwrap();
+    own.copies(&plain, false);
     assert_eq!(in_clipboard(), (Some(plain.clone()), vec![None; 3]));
 
     // Another program has it and does not let go.
@@ -988,6 +997,6 @@ fn a_real_clipboard_has_all_of_it_and_is_told_to_keep_it_to_itself() {
     let_go.send(()).unwrap();
     other.join().unwrap();
     assert_eq!(in_clipboard(), (Some(plain), vec![None; 3]));
-    drop(emptied);
+    drop(own);
     assert_eq!(in_clipboard().0, None);
 }
