@@ -319,6 +319,104 @@ fn source_and_back(cx: &mut TestAppContext) {
     desk.update(cx, |d, cx| assert!(d.dirty(cx)));
 }
 
+#[test]
+fn markdown_search_uses_utf16_bounds_and_limits_saved_positions() {
+    let config = rich::config().unwrap();
+    let document = |text: &str| {
+        let blocks = vec![Node::textblock("paragraph", text)];
+        gpdoc_plugin::prelude::Editor::from_document(&config, blocks).unwrap()
+    };
+    let range = |anchor, head| Selection::Text {
+        anchor: DocPos(anchor),
+        head: DocPos(head),
+    };
+    let mut cache = None;
+    let mut editor = document("😀a a a");
+    editor.select(range(6, 5)).unwrap();
+    assert_eq!(
+        rich::find(&editor, 1.into(), "a", true, &mut cache),
+        Some((range(7, 8), 3, 3))
+    );
+    assert!(cache.is_some());
+    assert_eq!(
+        rich::find(&editor, 1.into(), "a", false, &mut cache),
+        Some((range(3, 4), 1, 3))
+    );
+    let other = document("b");
+    assert_eq!(editor.revision(), other.revision());
+    assert_eq!(rich::find(&other, 2.into(), "a", true, &mut cache), None);
+    assert!(cache.is_some());
+    let dense = document(&"a".repeat(20_000));
+    let last = rich::find(&dense, 3.into(), "a", false, &mut cache);
+    assert_eq!(last, Some((range(20_000, 20_001), 20_000, 20_000)));
+    assert!(cache.is_none());
+}
+
+#[gpui::test]
+fn finding_in_markdown_follows_the_selection_and_the_open_file(cx: &mut TestAppContext) {
+    let folder = Folder::new("find-markdown");
+    let path = folder.file("one.md", "😀cat **CAT** Cat dog");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let check = |cx: &mut VisualTestContext, nth, selected| {
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.entry.as_ref().unwrap().nth, Some(nth));
+            assert_eq!(d.chosen(cx), selected);
+        });
+    };
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("cat");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 3), "cat");
+    cx.simulate_keystrokes("shift-enter");
+    check(cx, (3, 3), "Cat");
+    cx.simulate_keystrokes("f3 f3");
+    check(cx, (2, 3), "CAT");
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("dog");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 1), "dog");
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(d.entry.is_none()));
+    cx.simulate_keystrokes("ctrl-f enter");
+    let other = folder.file("two.md", "DOG dog");
+    desk.update_in(cx, |d, window, cx| {
+        assert!(d.load(&other, window, cx));
+        assert!(d.entry.is_none());
+        d.focus_page(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-f");
+    cx.simulate_input("dog");
+    cx.simulate_keystrokes("enter");
+    check(cx, (1, 2), "DOG");
+}
+
+#[gpui::test]
+fn finding_in_markdown_after_replace_undo_and_redo(cx: &mut TestAppContext) {
+    let folder = Folder::new("find-after-replace");
+    let path = folder.file("a.md", "one ONE one");
+    let (desk, cx) = folder.open(Begin::File(path), cx);
+    let count = |cx: &mut VisualTestContext| {
+        desk.update(cx, |d, _| d.entry.as_ref().unwrap().nth.unwrap().1)
+    };
+    cx.simulate_keystrokes("ctrl-h");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes("enter tab");
+    cx.simulate_input("😀");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(count(cx), 2);
+    desk.update_in(cx, |d, window, cx| {
+        assert_eq!(d.chosen(cx), "ONE");
+        d.focus_page(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-z f3");
+    assert_eq!(count(cx), 3);
+    cx.simulate_keystrokes("ctrl-shift-z f3");
+    assert_eq!(count(cx), 2);
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("f3");
+    assert_eq!(count(cx), 1);
+}
+
 #[gpui::test]
 fn finding_and_links(cx: &mut TestAppContext) {
     let folder = Folder::new("find");
