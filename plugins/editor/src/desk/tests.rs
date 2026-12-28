@@ -139,6 +139,56 @@ fn typing_and_saving_changes_only_that_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn paragraph_spacing_follows_the_displayed_blocks(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+
+    let folder = Folder::new("paragraph-spacing");
+    let file = folder.file(
+        "a.md",
+        "one\n\ntwo\n\n- a\n  - b\n\n|h|\n|---|\n|x|\n\nlast\n",
+    );
+    let (desk, cx) = folder.open(Begin::File(file), cx);
+    let view = desk.update(cx, |d, _| {
+        let Page::Rich { view, .. } = &d.page else {
+            panic!()
+        };
+        view.clone()
+    });
+    let heights = |cx: &mut VisualTestContext| {
+        view.update_in(cx, |v, window, _| {
+            let doc = v.editor().document().clone();
+            doc.iter_blocks()
+                .filter(|(_, block)| block.kind() == "paragraph")
+                .map(|(pos, _)| v.child_bounds(pos, window).unwrap().size.height)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = heights(cx);
+    let [top, second, item, nested, header, cell, last] = before[..] else {
+        panic!()
+    };
+    assert_eq!(top, second);
+    assert_eq!(top, last);
+    assert_eq!(item, nested);
+    assert_eq!(header, cell);
+    assert!(top > item && item > cell);
+    view.update_in(cx, |v, window, cx| {
+        v.replace_and_mark_text_in_range(None, "字🙂", None, window, cx);
+    });
+    cx.run_until_parked();
+    view.update_in(cx, |v, window, cx| {
+        assert!(v.is_composing());
+        // The preview shifts the second paragraph by three UTF-16 units.
+        assert_eq!(v.child_bounds(DocPos(8), window).unwrap().size.height, top);
+        v.unmark_text(window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(heights(cx), before);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(heights(cx), before);
+}
+
+#[gpui::test]
 fn the_keys_of_the_document(cx: &mut TestAppContext) {
     let folder = Folder::new("keys");
     let (desk, cx) = folder.open(Begin::New(Kind::Markdown), cx);
