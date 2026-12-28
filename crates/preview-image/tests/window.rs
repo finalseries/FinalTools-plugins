@@ -6,22 +6,22 @@ mod common;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use common::make::{self, seen, Dots, Png, BLUE, GREEN, RED, YELLOW};
-use common::{Folder, WORKER};
+use common::make::{self, seen, Dots, Png, Step, BLUE, GREEN, RED, YELLOW};
+use common::{memory, Folder, WORKER};
 use preview_image::body::{make, BACK};
 use preview_image::copy::Copier;
+use preview_window::body::{Area, Body, Did, Hand, Motion, Own};
 use preview_window::desk::{Subject, What};
-use preview_window::{tick, Order, Remote, Setup, Windows};
-use safe_read::Config;
+use preview_window::{tick, Order, Painter, Remote, Setup, Windows};
+use safe_read::{Config, Content};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -57,6 +57,12 @@ fn until(what: &str, done: impl Fn() -> bool) {
 
 impl Stage {
     fn new() -> Stage {
+        Stage::with(&Arc::default())
+    }
+
+    /// `seen`: when each picture after a first one came.
+    fn with(seen: &Arc<Mutex<Vec<Instant>>>) -> Stage {
+        let seen = seen.clone();
         static ONE: Mutex<()> = Mutex::new(());
         let alone = ONE.lock().unwrap_or_else(PoisonError::into_inner);
         let (give, given) = channel();
@@ -67,7 +73,12 @@ impl Stage {
             let picture = make(Copier::new(WORKER.into(), "--copy"));
             let setup = Setup {
                 config,
-                make: Box::new(move |new| picture(new.content)),
+                make: Box::new(move |new| {
+                    Box::new(Counted {
+                        body: picture(new.content),
+                        seen: seen.clone(),
+                    })
+                }),
                 opener: WORKER.into(),
                 open: "--open",
                 said: Box::new(|_| {}),
@@ -108,10 +119,78 @@ impl Stage {
             found.set(Shown::find());
             found.get().is_some_and(|s| {
                 let says = s.says();
-                says.starts_with(&name) && says.contains('%') && !says.contains("正在")
+                says.starts_with(&name) && says.contains('%') && !says.contains("正在读")
             })
         });
         found.get().unwrap()
+    }
+}
+
+/// The body that ships, and when it had another picture.
+struct Counted {
+    body: Box<dyn Body>,
+    seen: Arc<Mutex<Vec<Instant>>>,
+}
+
+impl Body for Counted {
+    fn natural(&self) -> Option<(u32, u32)> {
+        self.body.natural()
+    }
+
+    fn draw(&self, to: &Painter, area: Area) {
+        self.body.draw(to, area);
+    }
+
+    fn says(&self) -> String {
+        self.body.says()
+    }
+
+    fn line(&self) -> String {
+        self.body.line()
+    }
+
+    fn notes(&self) -> Vec<String> {
+        self.body.notes()
+    }
+
+    fn more(&mut self, content: &Content) {
+        self.body.more(content);
+    }
+
+    fn moved(&mut self, motion: Motion) -> Did {
+        self.body.moved(motion)
+    }
+
+    fn hand(&mut self, hand: Hand) -> Did {
+        self.body.hand(hand)
+    }
+
+    fn typed(&mut self, key: char, ctrl: bool) -> Did {
+        self.body.typed(key, ctrl)
+    }
+
+    fn buttons(&self) -> Vec<Own> {
+        self.body.buttons()
+    }
+
+    fn press(&mut self, button: usize) -> Did {
+        self.body.press(button)
+    }
+
+    fn due(&self) -> Option<Instant> {
+        self.body.due()
+    }
+
+    fn tick(&mut self, now: Instant) -> Did {
+        let did = self.body.tick(now);
+        if did == Did::Frame {
+            self.seen.lock().unwrap().push(Instant::now());
+        }
+        did
+    }
+
+    fn least(&mut self, is: bool) {
+        self.body.least(is);
     }
 }
 
@@ -493,7 +572,8 @@ fn what_is_behind_is_seen_and_what_there_is_to_say_is_said() {
     pages.becomes("文件里共 2 张图片，这是第 1 张");
     pages.becomes("宽 200、高 300 像素");
     let moves = stage.show(&stage.folder.file("moves.gif", make::gif(&page, 3, false)));
-    moves.becomes("没有播放动画，显示的是第一张");
+    // Once, as it says nothing of how often.
+    moves.becomes("动图，播放结束");
     moves.keep("moves");
     let long = numbered((1_080, 30_000));
     let long = stage.show(
@@ -512,21 +592,225 @@ fn what_is_behind_is_seen_and_what_there_is_to_say_is_said() {
     long.keep("least");
 }
 
-/// Of this process and those it started, what each has for itself of what is in memory.
-fn memory() -> u64 {
+/// How long this process and those it started had a processor, all in all.
+fn worked() -> Duration {
     let all = common::processes().into_iter().chain([std::process::id()]);
     let of = |process| {
-        // SAFETY: the structure says how long it is, and what is opened is closed.
+        let mut times = [FILETIME::default(); 4];
+        let [made, ended, kernel, user] = &mut times;
+        // SAFETY: no more is written than those, and what is opened is closed.
         unsafe {
             let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
-            let mut how = PROCESS_MEMORY_COUNTERS_EX2::default();
-            let size = size_of_val(&how) as u32;
-            let asked = GetProcessMemoryInfo(process, (&raw mut how).cast(), size);
+            let asked = GetProcessTimes(process, made, ended, kernel, user);
             let _ = CloseHandle(process);
-            asked.ok().map(|()| how.PrivateWorkingSetSize as u64)
+            asked.ok()?;
         }
+        let time = |t: &FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+        Some(Duration::from_nanos((time(kernel) + time(user)) * 100))
     };
     all.filter_map(of).sum()
+}
+
+/// The same of all there are.
+fn busy() -> Duration {
+    let (mut idle, mut kernel, mut user) = Default::default();
+    // SAFETY: no more is written than those.
+    unsafe { GetSystemTimes(Some(&mut idle), Some(&mut kernel), Some(&mut user)) }.unwrap();
+    let time = |t: FILETIME| u64::from(t.dwHighDateTime) << 32 | u64::from(t.dwLowDateTime);
+    // What is idle is within what the kernel had.
+    Duration::from_nanos((time(kernel) + time(user) - time(idle)) * 100)
+}
+
+fn film_of(count: u32, time: u16) -> Vec<Step> {
+    let size = (640, 360);
+    let of = |n: u32| Step {
+        at: (0, 0),
+        dots: Dots::new(size, |x, y| {
+            let is = (x / 40 + y / 40 + n).is_multiple_of(3);
+            [if is { 220 } else { 40 }, (y / 24 * 16) as u8, 90, 255]
+        }),
+        time,
+        goes: 0,
+        over: false,
+    };
+    (0..count).map(of).collect()
+}
+
+#[test]
+#[ignore = "takes the screen"]
+fn a_film_does_nothing_while_nobody_sees_it_and_goes_on_where_it_was() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stage = Stage::with(&seen);
+    let count = || seen.lock().unwrap().len();
+    let steps = film_of(12, 40);
+    let film = make::webp_film((640, 360), &steps, 0);
+    let shown = stage.show(&stage.folder.file("film.webp", &film));
+    shown.becomes("动图，正在播放");
+    until("it goes on", || count() > 20);
+    shown.keep("playing");
+    // How it is seen does not stop it.
+    shown.press("原始大小");
+    shown.wheel(1, 100, 100);
+    let before = count();
+    until("it goes on", || count() > before + 10);
+
+    // What it does by itself in that time. Two that are made ahead may still come.
+    let rests = |what: &str| {
+        nap(400);
+        let (before, had) = (count(), worked());
+        nap(3_000);
+        let took = worked() - had;
+        println!("{what}: {took:?} in 3 s");
+        assert_eq!(count(), before, "{what}");
+        assert!(took < Duration::from_millis(100), "{what}: {took:?}");
+        assert_eq!(common::processes().len(), 1);
+    };
+    shown.press("暂停");
+    shown.becomes("动图，已暂停");
+    rests("paused");
+    shown.keep("paused");
+    // It stays so when its window was away.
+    let show = |how| {
+        // SAFETY: the window is this process's.
+        let _ = unsafe { ShowWindow(shown.window, how) };
+    };
+    show(SW_SHOWMINNOACTIVE);
+    nap(200);
+    show(SW_SHOWNOACTIVATE);
+    nap(200);
+    rests("still paused");
+    shown.press("播放");
+    let before = count();
+    until("it goes on", || count() > before + 10);
+    show(SW_SHOWMINNOACTIVE);
+    rests("away");
+    show(SW_SHOWNOACTIVATE);
+    let before = count();
+    until("it goes on by itself", || count() > before + 10);
+
+    // At the end it stops, and may be seen again.
+    let once = make::webp_film((640, 360), &steps, 1);
+    let once = stage.show(&stage.folder.file("once.webp", &once));
+    once.becomes("动图，播放结束");
+    rests("ended");
+    seen.lock().unwrap().clear();
+    once.press("播放");
+    once.becomes("动图，正在播放");
+    once.becomes("动图，播放结束");
+    // Those that are late are passed over, so on a computer that is busy it may be fewer.
+    assert!((1..=12).contains(&count()), "once: {}", count());
+
+    // Another file, and a window that is closed: nothing is read any more, and at once.
+    let shown = stage.show(&stage.folder.file("film.webp", &film));
+    shown.becomes("动图，正在播放");
+    let small = make::png(&Dots::corners((64, 64)), Png::default());
+    stage.show(&stage.folder.file("small.png", small));
+    until("the film is gone", || common::processes().is_empty());
+    let shown = stage.show(&stage.folder.file("film.webp", &film));
+    shown.becomes("动图，正在播放");
+    // SAFETY: as when somebody closes it.
+    unsafe { SendMessageW(shown.window, WM_CLOSE, None, None) };
+    let since = Instant::now();
+    until("it is closed", || common::processes().is_empty());
+    assert!(since.elapsed() < Duration::from_secs(2));
+}
+
+/// One that is read as it goes on, for it is too large to be kept.
+#[test]
+#[ignore = "takes the screen"]
+fn a_large_film_is_let_go_of_when_another_program_wants_it() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stage = Stage::with(&seen);
+    let mut film = make::webp_film((640, 360), &film_of(12, 40), 0);
+    // Something that nobody knows, and that is passed over.
+    let rest = 70_u32 << 20;
+    film.extend(b"none");
+    film.extend(rest.to_le_bytes());
+    film.resize(film.len() + rest as usize, 0);
+    let length = (film.len() - 8) as u32;
+    film[4..8].copy_from_slice(&length.to_le_bytes());
+    let path = stage.folder.file("film.webp", &film);
+    for n in 0..3 {
+        std::fs::write(&path, &film).unwrap();
+        let shown = stage.show(&path);
+        let before = seen.lock().unwrap().len();
+        until("it goes on", || {
+            seen.lock().unwrap().len() > before + 15 + n * 3
+        });
+        let since = Instant::now();
+        std::fs::remove_file(&path).unwrap();
+        let removed = since.elapsed();
+        assert!(!path.exists());
+        until("that is said", || {
+            title(shown.content).contains("已") || !shown.says().contains("正在播放")
+        });
+        println!(
+            "removed in {removed:?}, said after {:?}: {}",
+            since.elapsed(),
+            shown.says()
+        );
+        assert!(removed < Duration::from_millis(500));
+        assert!(since.elapsed() < Duration::from_secs(2));
+        shown.keep("removed");
+    }
+}
+
+/// The films of the folder that `PREVIEW_FILMS` names, each of which ends by itself.
+#[test]
+#[ignore = "takes the screen, and as long as they take"]
+fn a_film_takes_as_long_as_it_says() {
+    let folder = std::env::var_os("PREVIEW_FILMS").expect("a folder in PREVIEW_FILMS");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stage = Stage::with(&seen);
+    let mut files: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    files.sort();
+    // As the process that shows them has it (`plugins/preview`).
+    // SAFETY: this process's own.
+    unsafe { SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS) }.unwrap();
+    let mut bad = Vec::new();
+    for path in files {
+        // Asked for in the same way as it is read.
+        let (count, plays, time) = make::webp_time(&path);
+        seen.lock().unwrap().clear();
+        let shown = stage.show(&path);
+        let (since, had, all) = (Instant::now(), worked(), busy());
+        let by = since + time * 2;
+        let mut most = 0;
+        while !shown.says().contains("播放结束") && Instant::now() < by {
+            // SAFETY: only asks.
+            let is = unsafe { IsWindow(Some(shown.window)) };
+            assert!(is.as_bool(), "somebody closed the window");
+            most = memory().max(most);
+            nap(100);
+        }
+        // From the first picture on, which is there for a while before it is found here.
+        let took = since.elapsed();
+        let (had, all) = (worked().saturating_sub(had), busy() - all);
+        let seen = seen.lock().unwrap();
+        let gaps = seen.windows(2).map(|w| w[1] - w[0]);
+        let mut gaps: Vec<_> = gaps.collect();
+        gaps.sort();
+        let error = (took.as_secs_f64() / time.as_secs_f64() - 1.0) * 100.0;
+        println!(
+            "{}: {took:.2?} of {time:.2?}, {error:+.2}%; {} of {} seen; gaps {:?}, {:?}, {:?}; {} MB; {:.1} processors, {:.1} for others",
+            path.file_name().unwrap().to_string_lossy(),
+            seen.len() + 1,
+            count * plays,
+            gaps.get(gaps.len() / 2),
+            gaps.get(gaps.len() * 99 / 100),
+            gaps.last(),
+            most / 1_000_000,
+            had.as_secs_f64() / took.as_secs_f64(),
+            all.saturating_sub(had).as_secs_f64() / took.as_secs_f64(),
+        );
+        if error.abs() > 5.0 || most > 300_000_000 {
+            bad.push(path);
+        }
+    }
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 /// The largest there are of each kind, or the files of a folder that `PREVIEW_LOOK` names.

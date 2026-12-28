@@ -2,6 +2,7 @@
 //! Of the songs nothing is written to the disk. The song after it is fetched ahead, since YouTube lets one wait some seconds.
 //! A film comes after its sound, which is heard as soon as it is here.
 
+use std::cell::Cell;
 use std::ffi::OsString;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
@@ -540,6 +541,9 @@ fn command(programs: &Programs, folders: &[PathBuf], id: &str, what: What) -> Co
     command
 }
 
+/// What went wrong for no reason that stays is tried once more after this.
+const ONCE_MORE: Duration = Duration::from_secs(2);
+
 /// Fetches a song on a thread of its own, as long as what it gives back is held.
 fn fetch(
     of: Wanted,
@@ -564,8 +568,8 @@ fn fetch(
             }
             programs
         };
-        let mut sounds = what == What::Film;
-        let mut try_with = |programs: &Programs, folders: &[PathBuf]| {
+        let sounds = Cell::new(what == What::Film);
+        let try_once = |programs: &Programs, folders: &[PathBuf]| {
             let hold = |job| {
                 // Nobody wants it any more, and it ends right here.
                 if let Some(held) = held.upgrade() {
@@ -575,31 +579,50 @@ fn fetch(
             read(
                 command(programs, folders, &of.id, what),
                 hold,
+                // One that was stopped has nothing to say of what went wrong.
+                &|words| {
+                    if held.strong_count() > 0 && !words.trim().is_empty() {
+                        kit.note(words);
+                    }
+                },
                 &mut |song| {
-                    sounds = true;
+                    sounds.set(true);
                     let _ = say.send(Say::Came(number, Ok(song)));
                 },
             )
         };
         let folders = folders();
+        // Most often it is over a moment later.
+        let once_more = |programs: &Programs, got: Result<Song, Why>| match got {
+            Err(why) if why.passes() && !sounds.get() => {
+                std::thread::sleep(ONCE_MORE);
+                match held.strong_count() {
+                    // Nobody waits for it any more.
+                    0 => Err(why),
+                    _ => try_once(programs, &folders),
+                }
+            }
+            got => got,
+        };
         let file = match programs() {
-            Ok(programs) => match try_with(&programs, &folders) {
+            Ok(programs) => match try_once(&programs, &folders) {
                 // YouTube is another than it was, and so may yt-dlp be.
                 Err(Why::Refused) if kit.is_renewed(true) => match self::programs(&kit) {
-                    Ok(programs) => try_with(&programs, &folders),
+                    Ok(programs) => try_once(&programs, &folders),
                     Err(why) => Err(why),
                 },
-                file => file,
+                got => once_more(&programs, got),
             },
             Err(why) => match installed(&folders) {
                 Some(program) => {
                     let runtime = None;
-                    try_with(&Programs { program, runtime }, &folders)
+                    let programs = Programs { program, runtime };
+                    once_more(&programs, try_once(&programs, &folders))
                 }
                 None => Err(why),
             },
         };
-        match sounds {
+        match sounds.get() {
             // Without it the sound goes on by itself.
             true => drop(say.send(Say::Film(number, file.ok()))),
             false => {
@@ -654,10 +677,11 @@ impl Cut {
 }
 
 /// The last file of all a program writes. The one before it, if there is one, goes to `first` as soon as it is whole. The
-/// program ends with the job that `hold` is given.
+/// program ends with the job that `hold` is given. What it says goes to `note` when there is no file.
 fn read(
     mut command: Command,
     hold: impl FnOnce(Job),
+    note: &dyn Fn(&str),
     first: &mut dyn FnMut(Song),
 ) -> Result<Song, Why> {
     let mut child = command.spawn().map_err(|_| Why::NoProgram)?;
@@ -708,7 +732,10 @@ fn read(
             forget_edits(&mut file);
             Ok(Arc::new(file))
         }
-        _ => Err(why(&words)),
+        _ => {
+            note(&words);
+            Err(why(&words))
+        }
     }
 }
 
@@ -748,7 +775,29 @@ fn forget_edits(song: &mut [u8]) {
 /// What it is about, by yt-dlp's own words.
 fn why(words: &str) -> Why {
     let has = |all: &[&str]| all.iter().any(|w| words.contains(w));
-    if has(&[
+    // Warnings on the way may be of something that went well after all.
+    let ends = |all: &[&str]| {
+        let mut errors = words.lines().filter(|l| l.starts_with("ERROR"));
+        errors.any(|l| all.iter().any(|w| l.contains(w)))
+    };
+    if ends(&[
+        "not a bot",
+        "HTTP Error 429",
+        "rate-limited",
+        "try again later",
+    ]) {
+        Why::Limited
+    } else if ends(&[
+        "getaddrinfo failed",
+        "Failed to resolve",
+        "timed out",
+        "Connection refused",
+        "Connection reset",
+        "Connection aborted",
+        "WinError 100",
+    ]) {
+        Why::Offline
+    } else if has(&[
         "Private video",
         "Video unavailable",
         "in your country",
@@ -784,7 +833,7 @@ mod tests {
     }
 
     fn read(command: Command, hold: impl FnOnce(Job)) -> Result<Song, Why> {
-        super::read(command, hold, &mut |_| panic!())
+        super::read(command, hold, &|_| (), &mut |_| panic!())
     }
 
     fn boxed(name: &[u8; 4], within: &[u8]) -> Vec<u8> {
@@ -813,7 +862,9 @@ mod tests {
         std::fs::write(&file, [&song[..], &film].concat()).unwrap();
         let (mut first, mut job) = (Vec::new(), None);
         let line = format!("type {}", file.display());
-        let last = super::read(cmd(&line), |j| job = Some(j), &mut |f| first.push(f));
+        let last = super::read(cmd(&line), |j| job = Some(j), &|_| (), &mut |f| {
+            first.push(f)
+        });
         assert_eq!(first, [Arc::new(song)]);
         assert_eq!(last, Ok(Arc::new(film)));
     }
@@ -875,8 +926,18 @@ mod tests {
     fn it_says_what_is_wrong() {
         assert_eq!(
             why("ERROR: [youtube] x: Sign in to confirm you’re not a bot"),
-            Why::Refused
+            Why::Limited
         );
+        // The same words as for one that is gone, and more.
+        let enough = "ERROR: [youtube] x: Video unavailable. This content isn’t available, try again later. The current session has been rate-limited by YouTube for up to an hour.";
+        assert_eq!(why(enough), Why::Limited);
+        let away = "ERROR: [youtube] x: Unable to download API page: Failed to resolve 'www.youtube.com' ([Errno 11001] getaddrinfo failed)";
+        assert_eq!(why(away), Why::Offline);
+        let once = "WARNING: [youtube] The read operation timed out. Retrying (1/3)...";
+        let other = "ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        assert_eq!(why(&format!("{once}\n{other}")), Why::Refused);
+        let again = [Why::Refused, Why::Offline, Why::Limited, Why::Gone].map(Why::passes);
+        assert_eq!(again, [true, true, false, false]);
         assert_eq!(
             why("ERROR: [youtube] x: Sign in to confirm your age"),
             Why::Gone

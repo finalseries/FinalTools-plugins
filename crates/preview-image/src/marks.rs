@@ -18,6 +18,9 @@ pub struct Marks {
     pub described: Described,
     pub costs: Costs,
     pub moves: bool,
+    /// Of a PNG, and how many bytes come of one of its dots.
+    pub size: (u32, u32),
+    pub dot: usize,
     /// All of it is there before the first row is.
     pub waits: bool,
     /// The end of the file is missing, which Windows may not notice.
@@ -34,6 +37,8 @@ impl Marks {
                 each: 0.0,
             },
             moves: false,
+            size: (0, 0),
+            dot: 0,
             waits: false,
             is_cut: false,
         }
@@ -139,6 +144,14 @@ pub fn png(input: &mut Input) -> Result<Marks, Fault> {
             let info = reader.info();
             marks.described = described(info);
             marks.waits = info.interlaced;
+            marks.size = info.size();
+            let numbers = match info.color_type {
+                png::ColorType::Indexed => 4,
+                // What is not to be seen may be told by its colour.
+                kind => kind.samples() + usize::from(info.trns.is_some()),
+            };
+            let deep = info.bit_depth == png::BitDepth::Sixteen;
+            marks.dot = numbers * if deep { 2 } else { 1 };
             if let Some(notes) = &info.exif_metadata {
                 marks.turn = noted(notes);
             }

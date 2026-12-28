@@ -330,3 +330,151 @@ pub fn unpng(bytes: &[u8]) -> Dots {
         dots: dots.as_chunks::<4>().0.to_vec(),
     }
 }
+
+/// One picture of a film: where it is, and what is said of it in the numbers of its format.
+#[derive(Clone)]
+pub struct Step {
+    pub at: (u32, u32),
+    pub dots: Dots,
+    /// GIF: hundredths of a second. PNG and WebP: thousandths.
+    pub time: u16,
+    /// GIF: how it goes. PNG: the same from 0 on. WebP: 1 if it goes.
+    pub goes: u8,
+    /// What is under it is seen where it is clear. A GIF is always so.
+    pub over: bool,
+}
+
+/// `again`: how often after the first time, 0 for ever. None if it says nothing.
+pub fn gif_film(size: (u32, u32), steps: &[Step], again: Option<u16>) -> Vec<u8> {
+    let mut to = Vec::new();
+    let (w, h) = (size.0 as u16, size.1 as u16);
+    let mut encoder = gif::Encoder::new(&mut to, w, h, &[]).unwrap();
+    if let Some(n) = again {
+        let how = if n == 0 {
+            gif::Repeat::Infinite
+        } else {
+            gif::Repeat::Finite(n)
+        };
+        encoder.set_repeat(how).unwrap();
+    }
+    for step in steps {
+        let mut list: Vec<[u8; 4]> = Vec::new();
+        let mut each = Vec::new();
+        for dot in &step.dots.dots {
+            let n = list.iter().position(|c| c == dot).unwrap_or_else(|| {
+                list.push(*dot);
+                list.len() - 1
+            });
+            each.push(n as u8);
+        }
+        let colours: Vec<u8> = list.iter().flat_map(|c| [c[0], c[1], c[2]]).collect();
+        let clear = list.iter().position(|c| c[3] == 0).map(|n| n as u8);
+        let (w, h) = (step.dots.size.0 as u16, step.dots.size.1 as u16);
+        let mut frame = gif::Frame::from_palette_pixels(w, h, each, colours, clear);
+        (frame.left, frame.top) = (step.at.0 as u16, step.at.1 as u16);
+        frame.delay = step.time;
+        frame.dispose = gif::DisposalMethod::from_u8(step.goes).unwrap();
+        encoder.write_frame(&frame).unwrap();
+    }
+    drop(encoder);
+    to
+}
+
+/// `plays`: 0 for ever. `other`: what is seen by who knows of no film, and is no part of it.
+pub fn png_film(size: (u32, u32), steps: &[Step], plays: u32, other: Option<&Dots>) -> Vec<u8> {
+    let mut to = Vec::new();
+    let mut encoder = png::Encoder::new(&mut to, size.0, size.1);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_animated(steps.len() as u32, plays).unwrap();
+    encoder.set_sep_def_img(other.is_some()).unwrap();
+    let mut writer = encoder.write_header().unwrap();
+    if let Some(other) = other {
+        writer.write_image_data(&other.rgba()).unwrap();
+    }
+    for (n, step) in steps.iter().enumerate() {
+        if n > 0 || other.is_some() {
+            writer.reset_frame_position().unwrap();
+            let (w, h) = step.dots.size;
+            writer.set_frame_dimension(w, h).unwrap();
+            writer.set_frame_position(step.at.0, step.at.1).unwrap();
+        }
+        writer.set_frame_delay(step.time, 1_000).unwrap();
+        let goes = [
+            png::DisposeOp::None,
+            png::DisposeOp::Background,
+            png::DisposeOp::Previous,
+        ];
+        writer.set_dispose_op(goes[usize::from(step.goes)]).unwrap();
+        let blend = if step.over {
+            png::BlendOp::Over
+        } else {
+            png::BlendOp::Source
+        };
+        writer.set_blend_op(blend).unwrap();
+        writer.write_image_data(&step.dots.rgba()).unwrap();
+    }
+    writer.finish().unwrap();
+    to
+}
+
+/// <https://www.rfc-editor.org/rfc/rfc9649#name-animation>, of what [`webp`] made. `plays`: 0 for ever.
+pub fn webp_film(size: (u32, u32), steps: &[Step], plays: u16) -> Vec<u8> {
+    let mut inside = Vec::new();
+    for step in steps {
+        inside.extend(webp_step(step));
+    }
+    webp_around(size, plays, &inside)
+}
+
+pub fn webp_step(step: &Step) -> Vec<u8> {
+    let three = |n: u32| n.to_le_bytes()[..3].to_vec();
+    let one = webp(&step.dots, true, None, None);
+    let (w, h) = step.dots.size;
+    let mut piece = [three(step.at.0 / 2), three(step.at.1 / 2)].concat();
+    piece.extend([three(w - 1), three(h - 1), three(step.time.into())].concat());
+    piece.push(step.goes | u8::from(!step.over) << 1);
+    // Without what says that it is a file.
+    piece.extend(&one[12..]);
+    let mut all = b"ANMF".to_vec();
+    all.extend((piece.len() as u32).to_le_bytes());
+    all.extend(piece);
+    all
+}
+
+pub fn webp_around(size: (u32, u32), plays: u16, steps: &[u8]) -> Vec<u8> {
+    let mut all = b"RIFF\0\0\0\0WEBPVP8X\x0A\0\0\0\x12\0\0\0".to_vec();
+    all.extend(&(size.0 - 1).to_le_bytes()[..3]);
+    all.extend(&(size.1 - 1).to_le_bytes()[..3]);
+    all.extend(b"ANIM\x06\0\0\0\0\0\0\0");
+    all.extend(plays.to_le_bytes());
+    all.extend(steps);
+    let length = (all.len() - 8) as u32;
+    all[4..8].copy_from_slice(&length.to_le_bytes());
+    all
+}
+
+/// How many pictures one has, how often they are seen, and how long that takes.
+pub fn webp_time(path: &std::path::Path) -> (u32, u32, std::time::Duration) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).unwrap();
+    file.seek(SeekFrom::Start(12)).unwrap();
+    let (mut count, mut plays, mut ms) = (0, 1, 0);
+    let mut head = [0; 8];
+    while file.read_exact(&mut head).is_ok() {
+        let length = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
+        let mut inside = vec![0; length.min(16) as usize];
+        file.read_exact(&mut inside).unwrap();
+        match &head[..4] {
+            b"ANIM" => plays = u16::from_le_bytes([inside[4], inside[5]]).into(),
+            b"ANMF" => {
+                count += 1;
+                ms += u32::from_le_bytes([inside[12], inside[13], inside[14], 0]);
+            }
+            _ => {}
+        }
+        let rest = length + (length & 1) - inside.len() as u32;
+        file.seek(SeekFrom::Current(rest.into())).unwrap();
+    }
+    let time = std::time::Duration::from_millis((ms * plays).into());
+    (count, plays, time)
+}

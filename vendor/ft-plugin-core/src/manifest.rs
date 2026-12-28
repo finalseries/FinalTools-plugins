@@ -263,7 +263,7 @@ pub fn is_tool(s: &str) -> bool {
 }
 
 /// A name, an author or a description: no control character, no white space at either end, at most `max` characters.
-fn is_text(s: &str, max: usize, required: bool) -> bool {
+pub(crate) fn is_text(s: &str, max: usize, required: bool) -> bool {
     let n = s.chars().count();
     (!required || n > 0) && n <= max && !s.chars().any(char::is_control) && s.trim() == s
 }

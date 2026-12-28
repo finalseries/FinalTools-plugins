@@ -6,15 +6,17 @@ pub mod make;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::channel;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use preview_image::held::Held;
 use safe_read::kind::Format;
-use safe_read::{Config, Content, Previewer, Selected, State, View, Why};
+use safe_read::{Config, Content, Film, Previewer, Selected, State, View, Why};
 use windows::core::w;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
+use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::StationsAndDesktops::*;
+use windows::Win32::System::Threading::*;
 
 pub const WORKER: &str = env!("CARGO_BIN_EXE_preview-image-test-worker");
 
@@ -89,10 +91,7 @@ impl Seen {
     }
 
     pub fn all(&self) -> Vec<[u8; 4]> {
-        let (w, h) = self.held().size();
-        let mut dots = vec![0; w as usize * h as usize * 4];
-        self.held().draw((w, h), (0..w, 0..h), false, &mut dots);
-        dots.as_chunks::<4>().0.to_vec()
+        all(self.held())
     }
 
     #[track_caller]
@@ -108,6 +107,11 @@ impl Seen {
 }
 
 pub fn see(path: impl Into<PathBuf>) -> Seen {
+    show(path).1
+}
+
+/// The same with what goes on for as long as it is there.
+pub fn show(path: impl Into<PathBuf>) -> (Previewer, Seen) {
     let mut config = Config::new(WORKER);
     config.arguments = vec!["--read".into()];
     config.ahead = false;
@@ -129,8 +133,52 @@ pub fn see(path: impl Into<PathBuf>) -> Seen {
             }
             State::Card(_) => None,
         };
-        return Seen { view, held };
+        return (previewer, Seen { view, held });
     }
+}
+
+/// A picture after the first one, made as soon as it is asked for.
+pub struct Moved {
+    /// As large as it is held, blue first. None if the one before it stays.
+    pub dots: Option<Vec<[u8; 4]>>,
+    pub held: Option<Held>,
+    pub time: Duration,
+    pub last: bool,
+    pub lost: bool,
+}
+
+/// The next one of a film; None if there is none any more.
+pub fn next(film: &Film) -> Option<Moved> {
+    let by = Instant::now() + Duration::from_secs(30);
+    film.want(2);
+    let frame = loop {
+        match film.next() {
+            Some(frame) => break frame,
+            None if film.is_over() => return None,
+            None => assert!(Instant::now() < by, "{film:?}"),
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    };
+    let held = frame.parts.first().map(|first| {
+        let mut held = Held::new(first).unwrap();
+        assert!(frame.parts[1..].iter().all(|part| held.add(part)));
+        assert!(held.has_all());
+        held
+    });
+    Some(Moved {
+        dots: held.as_ref().map(all),
+        held,
+        time: frame.time,
+        last: frame.last,
+        lost: frame.lost,
+    })
+}
+
+pub fn all(held: &Held) -> Vec<[u8; 4]> {
+    let (w, h) = held.size();
+    let mut dots = vec![0; w as usize * h as usize * 4];
+    held.draw((w, h), (0..w, 0..h), false, &mut dots);
+    dots.as_chunks::<4>().0.to_vec()
 }
 
 /// Makes a clipboard of the test's own, and has the process that copies use that and no other (`test-worker`). With `all` it
@@ -181,4 +229,21 @@ pub fn processes() -> Vec<u32> {
         let _ = CloseHandle(snapshot);
     }
     all
+}
+
+/// Of this process and those it started, what each has for itself of what is in memory.
+pub fn memory() -> u64 {
+    let all = processes().into_iter().chain([std::process::id()]);
+    let of = |process| {
+        // SAFETY: the structure says how long it is, and what is opened is closed.
+        unsafe {
+            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
+            let mut how = PROCESS_MEMORY_COUNTERS_EX2::default();
+            let size = size_of_val(&how) as u32;
+            let asked = GetProcessMemoryInfo(process, (&raw mut how).cast(), size);
+            let _ = CloseHandle(process);
+            asked.ok().map(|()| how.PrivateWorkingSetSize as u64)
+        }
+    };
+    all.filter_map(of).sum()
 }

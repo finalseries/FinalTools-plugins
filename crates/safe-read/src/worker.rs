@@ -3,13 +3,14 @@
 //! breaks its decoder.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Write};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_plugin_core::process::{read_frame, write_frame};
+use ft_plugin_core::process::read_frame;
 use ft_plugin_core::wire;
 use serde::{Deserialize, Serialize};
 
@@ -107,6 +108,10 @@ pub struct Input<'a> {
     head: Vec<u8>,
     extension: Option<&'a str>,
     pipe: &'a Pipe,
+    /// All of it, if it was kept.
+    all: Option<Vec<u8>>,
+    /// Nothing is read of it once it is another version than before.
+    strict: bool,
 }
 
 impl Input<'_> {
@@ -127,6 +132,13 @@ impl Input<'_> {
 
     /// Reads from `offset` on until `into` is full or the file ends: how much that was.
     pub fn read_at(&mut self, offset: u64, into: &mut [u8]) -> Result<usize, Fault> {
+        if let Some(all) = &self.all {
+            let rest = usize::try_from(offset).ok().and_then(|at| all.get(at..));
+            let rest = rest.unwrap_or_default();
+            let got = rest.len().min(into.len());
+            into[..got].copy_from_slice(&rest[..got]);
+            return Ok(got);
+        }
         let mut got = 0;
         if let Some(head) = usize::try_from(offset)
             .ok()
@@ -146,7 +158,29 @@ impl Input<'_> {
                 n => got += n,
             }
         }
+        if self.strict && self.source.changed() {
+            return Err(Fault::Replaced);
+        }
         Ok(got)
+    }
+
+    /// Reads all of it now if it is no longer than `most`, and has nothing more to do with the file from then on. Whether it
+    /// did.
+    pub fn keep(&mut self, most: u64) -> Result<bool, Fault> {
+        if self.all.is_some() || self.size() > most {
+            return Ok(self.all.is_some());
+        }
+        let mut all = vec![0; self.size() as usize];
+        let read = self.read_at(0, &mut all)?;
+        all.truncate(read);
+        self.all = Some(all);
+        self.rest();
+        Ok(true)
+    }
+
+    /// Lets go of the file until more is read of it: who waits is in nobody's way.
+    pub fn rest(&mut self) {
+        self.source.rest();
     }
 }
 
@@ -163,6 +197,8 @@ pub struct Out<'a> {
     pipe: &'a Pipe,
     began: bool,
     unit: Unit,
+    asks: Arc<Asks>,
+    moves: bool,
 }
 
 impl Out<'_> {
@@ -172,11 +208,97 @@ impl Out<'_> {
         assert!(bytes.len() <= MAX_PART, "a part is too long");
         self.began = true;
         let unit = self.unit;
-        self.pipe.send(&Said::Part { shown, total, unit }, bytes);
+        let said = if self.moves {
+            Said::Strip
+        } else {
+            Said::Part { shown, total, unit }
+        };
+        self.pipe.send(&said, bytes);
+    }
+
+    /// What was shown so far is the first of several pictures that are seen one after another, this one for so many
+    /// microseconds. From now on each [`Asks::take`] of [`Out::asks`] is answered by one [`Out::frame`], in order, with its parts before it.
+    /// Whoever is done with that has nothing more to show, for a reason.
+    pub fn moves(&mut self, input: &mut Input, time: u64) -> Result<(), Fault> {
+        // Of one that was kept it does not matter any more.
+        if input.all.is_none() {
+            input.source.check()?;
+            input.strict = true;
+        }
+        let changed = input.source.changed();
+        // What comes would be of another one than what is seen.
+        if input.strict && changed {
+            return Err(Fault::Replaced);
+        }
+        self.moves = true;
+        win::full_speed();
+        self.asks.began.store(true, Ordering::Relaxed);
+        self.pipe.say(&Said::End(End::Moves { time, changed }));
+        Ok(())
+    }
+
+    pub fn asks(&self) -> Arc<Asks> {
+        self.asks.clone()
+    }
+
+    /// The parts since the last one are one picture. Without any the one before it stays.
+    pub fn frame(&mut self, shown: Shown) {
+        self.pipe.say(&Said::Frame(shown));
     }
 
     pub fn has_begun(&self) -> bool {
         self.began
+    }
+}
+
+/// When a picture is seen, and what is to be known of it beside.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Shown {
+    /// In microseconds.
+    pub time: u64,
+    pub last: bool,
+    pub lost: bool,
+}
+
+/// How many more pictures are asked for.
+#[derive(Default)]
+pub struct Asks {
+    count: Mutex<u32>,
+    more: Condvar,
+    /// Its first picture is shown, so no card comes any more.
+    began: AtomicBool,
+}
+
+impl Asks {
+    /// Waits until one is asked for. `idle` is called if that takes a while.
+    pub fn take(&self, idle: impl FnOnce()) {
+        let count = || self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        if *count() == 0 {
+            idle();
+        }
+        let more = self.more.wait_while(count(), |count| *count == 0);
+        *more.unwrap_or_else(PoisonError::into_inner) -= 1;
+    }
+
+    /// Waits until `ready`, which is told how many are asked for. It is asked again with each more, and after each
+    /// [`Asks::nudge`].
+    pub fn wait(&self, mut ready: impl FnMut(u32) -> bool) {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(self.more.wait_while(count, |count| !ready(*count)));
+    }
+
+    /// Something else came that somebody may wait for.
+    pub fn nudge(&self) {
+        // Whoever looked already and does not wait yet has this.
+        drop(self.count.lock());
+        self.more.notify_all();
+    }
+
+    /// So many are to be made still, or anew.
+    pub fn give(&self, more: u32) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_add(more);
+        self.more.notify_all();
     }
 }
 
@@ -192,6 +314,8 @@ pub(crate) enum Order {
     Kind(String),
     Computer,
     Bin,
+    /// So many more pictures of what moves. This is the only one that comes after another.
+    Next(u32),
 }
 
 pub(crate) fn path_to_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
@@ -224,6 +348,10 @@ pub(crate) enum Said {
         unit: Unit,
     },
     End(End),
+    /// The payload shows a part of the next picture.
+    Strip,
+    /// That is all of it.
+    Frame(Shown),
     // What a card is told besides, after its `End`; the first two also before.
     Kind(Option<String>),
     /// The payload is an icon this wide and high.
@@ -274,6 +402,11 @@ pub(crate) enum End {
     Whole {
         changed: bool,
     },
+    /// The first picture was, for so many microseconds, and the others come when they are asked for.
+    Moves {
+        time: u64,
+        changed: bool,
+    },
     /// Not all of it: by the decoder's limit, or for this reason.
     Part {
         why: Option<Reason>,
@@ -312,9 +445,16 @@ impl Pipe {
     }
 
     fn send(&self, said: &Said, payload: &[u8]) {
-        let frame = wire::encode(said, payload);
+        // What a part says is written as it is, and not put behind the rest first.
+        let head = wire::encode(said, &[]);
+        let length = (head.len() + payload.len()) as u32;
+        let head = [&length.to_le_bytes()[..], &head].concat();
         let mut to = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if write_frame(&mut *to, &frame).is_err() {
+        if to
+            .write_all(&head)
+            .and_then(|()| to.write_all(payload))
+            .is_err()
+        {
             // Nobody listens any more.
             std::process::exit(0);
         }
@@ -334,8 +474,15 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     };
     let path = path_from_bytes(path);
     // It ends with whoever asked, though Windows does not get it out of what it waits for.
+    let asks = Arc::<Asks>::default();
+    let to = asks.clone();
     std::thread::spawn(move || {
-        let _ = input.read(&mut [0]);
+        while let Ok(Some(frame)) = read_frame(&mut input) {
+            let Ok((Order::Next(more), _)) = wire::decode(&frame) else {
+                break;
+            };
+            to.give(more);
+        }
         std::process::exit(0);
     });
     let Some(output) = win::take_output() else {
@@ -343,12 +490,12 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     };
     let pipe = Arc::new(Pipe(Mutex::new(output)));
     match order {
-        Order::Look { fetch } => look(&path, fetch, decoders, &pipe),
+        Order::Look { fetch } => look(&path, fetch, decoders, &pipe, &asks),
         Order::Kind(extension) => {
-            Looks::start(&pipe, None).show(Kind::File(Some(extension)));
+            Looks::start(&pipe, || None).show(Kind::File(Some(extension)));
         }
         Order::Computer => {
-            let looks = Looks::start(&pipe, None);
+            let looks = Looks::start(&pipe, || None);
             looks.ask(Kind::Computer);
             computer(&pipe);
             looks.wait();
@@ -357,20 +504,32 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
             let bin = shell::bin();
             pipe.say(&Said::Bin(bin));
             let full = bin.is_some_and(|b| b.items > 0);
-            Looks::start(&pipe, None).show(Kind::Bin(full));
+            Looks::start(&pipe, || None).show(Kind::Bin(full));
         }
+        // Nothing is shown yet.
+        Order::Next(_) => {}
     }
     pipe.say(&Said::Done);
     std::process::exit(0)
 }
 
 /// Previews what is at `path`, and of what has no content to show says what else there is to know.
-fn look(path: &std::ffi::OsStr, fetch: Option<Mark>, decoders: &[&dyn Decoder], pipe: &Arc<Pipe>) {
+fn look(
+    path: &std::ffi::OsStr,
+    fetch: Option<Mark>,
+    decoders: &[&dyn Decoder],
+    pipe: &Arc<Pipe>,
+    asks: &Arc<Asks>,
+) {
     let name = Location::parse(path).and_then(|at| at.name().map(OsString::from));
     let by_name = name.map(|n| Kind::File(location::extension(&n)));
-    let looks = Looks::start(pipe, by_name.clone());
+    let moves = asks.clone();
+    let late = by_name.clone();
+    let looks = Looks::start(pipe, move || {
+        late.filter(|_| !moves.began.load(Ordering::Relaxed))
+    });
     let mut place = None;
-    let end = preview(path, fetch, decoders, pipe, &mut place);
+    let end = preview(path, fetch, decoders, pipe, asks, &mut place);
     let kind = match &end {
         End::Whole { .. } | End::Part { .. } => return pipe.say(&Said::End(end)),
         End::Folder { .. } => Some(Kind::Folder),
@@ -402,17 +561,19 @@ struct Looks {
 
 impl Looks {
     /// If nobody asks for another in good time, it is `late` that is looked for.
-    fn start(pipe: &Arc<Pipe>, late: Option<Kind>) -> Looks {
+    fn start(pipe: &Arc<Pipe>, late: impl FnOnce() -> Option<Kind> + Send + 'static) -> Looks {
         let (kinds, asked) = channel::<Kind>();
         let (tell, done) = channel();
         let pipe = pipe.clone();
         std::thread::spawn(move || {
             let mut known = None;
             // Whoever asks is told when it is done, and nobody asked for `late`.
-            let (mut next, mut is_asked) = match (asked.recv_timeout(LATE), late) {
-                (Err(RecvTimeoutError::Timeout), Some(late)) => (Some(late), false),
-                (Err(RecvTimeoutError::Timeout), None) => (asked.recv().ok(), true),
-                (first, _) => (first.ok(), true),
+            let (mut next, mut is_asked) = match asked.recv_timeout(LATE) {
+                Err(RecvTimeoutError::Timeout) => match late() {
+                    Some(late) => (Some(late), false),
+                    None => (asked.recv().ok(), true),
+                },
+                first => (first.ok(), true),
             };
             while let Some(kind) = next {
                 if known.as_ref() != Some(&kind) {
@@ -592,6 +753,7 @@ fn preview(
     fetch: Option<Mark>,
     decoders: &[&dyn Decoder],
     pipe: &Pipe,
+    asks: &Arc<Asks>,
     to_count: &mut Option<Place>,
 ) -> End {
     pipe.say(&Said::Waiting);
@@ -639,6 +801,8 @@ fn preview(
             pipe,
             began: false,
             unit: Unit::Things,
+            asks: asks.clone(),
+            moves: false,
         };
         let source = match Source::new(file, false) {
             Ok(source) => source,
@@ -711,6 +875,8 @@ fn show(
         head,
         extension,
         pipe,
+        all: None,
+        strict: false,
     };
     let shown = read
         .map_err(Problem::from)
@@ -879,7 +1045,7 @@ mod tests {
             kinds
         };
         let pipe = Pipe(Mutex::new(std::fs::File::create_new(&path).unwrap()));
-        let looks = Looks::start(&Arc::new(pipe), Some(Kind::File(Some("txt".into()))));
+        let looks = Looks::start(&Arc::new(pipe), || Some(Kind::File(Some("txt".into()))));
         // By its name first, for the disk took its time.
         let by = std::time::Instant::now() + Duration::from_secs(20);
         while kinds().is_empty() {

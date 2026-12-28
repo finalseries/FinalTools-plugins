@@ -159,16 +159,15 @@ fn centred(s: SurfaceSpec, index: usize, m: &MonitorInfo) -> Placement {
     Placement { surface: s, monitor: index, dpi: m.dpi, x, y, width, max_height, max_lines, centred: true, new_remembered: None }
 }
 
-/// The window placed as `p`, on `m`, as large as `to` while it shows something that needs the room. The input row the person
-/// types in stays at its height on the screen: the window grows to both sides, as far as the work area goes, and down to its
-/// end. Never smaller than it was.
+/// The window placed as `p`, on `m`, as large as `to` while it shows something that needs the room. It grows around its middle,
+/// across and down, as far as the work area goes: one in the middle of the screen is there still. Never smaller than it was.
 pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
     let (width, max_height, _) = size_on(to, m);
-    let width = width.max(p.width);
+    let (width, max_height) = (width.max(p.width), max_height.max(p.max_height));
     let x = (p.x + (p.width - width) / 2).min(m.work.right - width).max(m.work.left);
-    let max_height = max_height.min(m.work.bottom - p.y).max(p.max_height);
+    let y = (p.y + (p.max_height - max_height) / 2).min(m.work.bottom - max_height).max(m.work.top);
     let max_lines = lines_in(to, m.dpi, max_height);
-    Placement { surface: to, x, width, max_height, max_lines, ..*p }
+    Placement { surface: to, x, y, width, max_height, max_lines, ..*p }
 }
 
 /// The window placed as `p`, on `m`, with `room` pixels over it that belong to it: one in the middle goes down until the two
@@ -193,17 +192,24 @@ pub fn under_strip(p: &Placement, room: i32, at_summon: bool, now: bool, m: &Mon
     if now && (at_summon || !p.centred) { lowered(&at, room, m) } else { at }
 }
 
-/// The left edge of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at `left`:
-/// the place [`enlarged`] comes to `left` from. At an edge of the work area several do; then it is the one next to `was`, where
-/// the launcher was before, so a window that was not moved leaves it there.
-pub fn launcher_left(left: i32, was: i32, from: SurfaceSpec, to: SurfaceSpec, m: &MonitorInfo) -> i32 {
-    let width = size_on(from, m).0;
-    let large = size_on(to, m).0.max(width);
-    let aside = (large - width) / 2;
-    let (first, last) = (m.work.left, m.work.right - large);
+/// The top left corner of the launcher's place on `m` when the window, enlarged from `from` to `to`, was let go with its own at
+/// `at`: the place [`enlarged`] comes to `at` from. At an edge of the work area several do; then it is the one next to `was`,
+/// where the launcher was before, so a window that was not moved leaves it there.
+pub fn launcher_corner(at: PointPx, was: PointPx, from: SurfaceSpec, to: SurfaceSpec, m: &MonitorInfo) -> PointPx {
+    let ((width, height, _), (wide, high, _)) = (size_on(from, m), size_on(to, m));
+    PointPx {
+        x: launcher_edge(at.x, was.x, (width, wide.max(width)), (m.work.left, m.work.right)),
+        y: launcher_edge(at.y, was.y, (height, high.max(height)), (m.work.top, m.work.bottom)),
+    }
+}
+
+/// One of its two coordinates: the launcher is `small` that way and the enlarged window `large`, between `start` and `end`.
+fn launcher_edge(at: i32, was: i32, (small, large): (i32, i32), (start, end): (i32, i32)) -> i32 {
+    let aside = (large - small) / 2;
+    let (first, last) = (start, end - large);
     let only = first >= last;
-    let least = if only || left <= first { first } else { left.min(last) + aside };
-    let most = if only || left >= last { m.work.right - width } else { left.max(first) + aside };
+    let least = if only || at <= first { first } else { at.min(last) + aside };
+    let most = if only || at >= last { end - small } else { at.max(first) + aside };
     was.clamp(least, most)
 }
 
