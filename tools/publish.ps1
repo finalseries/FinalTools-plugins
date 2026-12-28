@@ -1,9 +1,10 @@
-# Publishes what CI built from main (docs/store.md). Run by the owner: it needs a gh login that may write releases and, for
-# -Index, the owner's 1Password.
+# Publishes what CI built from main (docs/store.md). Run by the owner, or for the owner: it needs a gh login that may write
+# releases and, for -Index, a 1Password sign-in that may read the signing key.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            what main's build holds; changes nothing
 #   powershell ... tools\publish.ps1 -Packages                                       a Release for each package without one
 #   powershell ... tools\publish.ps1 -Index [-SkipSign]                              the store's index of those Releases
+#   powershell ... tools\publish.ps1 -Index -Op <program> -KeyRef <op://...>         the key read by another 1Password sign-in
 #
 # No package from this machine is taken. Each comes from CI's run for main's newest commit or, when its version was
 # released before, from that Release; and GitHub must have signed that this repository's workflow built it from main.
@@ -13,16 +14,21 @@
 # The private key is read with one `op read`; it is never written to disk or printed. The public key it derives is compared
 # with FinalTools' own before anything is signed. -SkipSign makes the index and stops: nothing is signed or uploaded.
 [CmdletBinding()]
-param([switch]$Packages, [switch]$Index, [switch]$SkipSign)
+param(
+  [switch]$Packages,
+  [switch]$Index,
+  [switch]$SkipSign,
+  # What runs `op`, and the reference to the private half of the key FinalTools' releases are signed with.
+  [string]$Op = 'op',
+  [string]$KeyRef = 'op://Private/FinalTools release signing key/private_key_pkcs8'
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2
 
 $Repo = 'finalseries/FinalTools-plugins'
 $Workflow = 'ci.yml'
 $IndexTag = 'store-index'
-# The key FinalTools' releases are signed with: the reference to its private half, and the public half as FinalTools has it
-# (crates/ft-update-core/src/key.rs).
-$KeyRef = 'op://Private/FinalTools release signing key/private_key_pkcs8'
+# The public half of that key, as FinalTools has it (crates/ft-update-core/src/key.rs).
 $PublicKeyHex = '3abd6b55eab47055592bf563da7f103aea4e0b15f7758f62d26a572c86df201695deb22e47e260d369d16b18ace7dd118f36831ef9096759914c176ea56123bd'
 $root = Split-Path -Parent $PSScriptRoot
 
@@ -115,8 +121,8 @@ function Publish-Images([string]$folder, [string]$work) {
 
 # The 64-byte r||s signature of $bytes, ECDSA P-256 over SHA-256, in base64.
 function Get-Signature([byte[]]$bytes) {
-  Write-Host '== op read (one call; approve it in 1Password)'
-  $b64 = Invoke-Checked 'op read' { op read $KeyRef }
+  Write-Host '== op read (one call; approve it if 1Password asks)'
+  $b64 = Invoke-Checked 'op read' { & $Op read $KeyRef }
   $pkcs8 = [Convert]::FromBase64String(($b64 -join '').Trim())
   $b64 = $null; $key = $null; $ecdsa = $null
   try {

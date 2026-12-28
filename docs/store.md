@@ -97,7 +97,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 
 ## index.json.sig
 
-base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名，签的是 `SHA-256(index.json 发布的原始字节)`，不做任何正规化；可带一个结尾换行，至多 1 KiB。密钥与 `FinalTools-update.json` 的同一把，由所有者用 `tools/publish.ps1` 签；`ft-store` 不碰密钥。
+base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名，签的是 `SHA-256(index.json 发布的原始字节)`，不做任何正规化；可带一个结尾换行，至多 1 KiB。密钥与 `FinalTools-update.json` 的同一把，由 `tools/publish.ps1` 签；`ft-store` 不碰密钥。
 
 ## 发布
 
@@ -105,7 +105,7 @@ base64（标准字母表、补等号）的 64 字节 `r‖s` ECDSA P-256 签名�
 
 1. PR 合并后，CI 在 GitHub 托管的 `windows-latest` 上，从合并后的提交重新编译并打包每个插件（`tools/pack.sh`，`--locked`，不用缓存）。`main` 上只留最新那次提交的 CI：又有 PR 合并时，还没跑完的旧一轮会自动取消，新的一轮已包含它的改动。
 2. GitHub 为每个包的 SHA-256 与提交签一份来源证明（artifact attestation），包留在那次运行的 `packages` 里。
-3. 所有者执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
+3. 所有者（或所有者授权的代理）执行 `tools/publish.ps1`。它只收有这份证明的包：由本仓库的 `ci.yml` 在 GitHub 的机器上从 `main` 编出来，一个字节都没变。
 
 开发者机器上编的包不发布。还不能给人用的插件，在它的文件夹里放一个 `UNRELEASED` 文件：`tools/pack.sh` 跳过它，所以没有包，也不会发布；CI 照样检查和测试它。
 
@@ -122,6 +122,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Index    
 - `-Index` 用的 `store/` 是 `main` 那次提交里的，不是本机的文件。截图先上传，索引后换，所以索引不会指到还没有的图。
 - `-Packages` 与 `-Index` 分开，因为改接口版本时顺序是：插件包、FinalTools、索引。索引先换的话，还没更新的用户会看到装不了的版本。
 - `-Index -SkipSign` 只生成索引，不签名也不上传。
+- 签名密钥默认用 `op` 从所有者的 1Password 读，要当场确认。`-Op` 换成别的 1Password 登录（例如服务账号的启动脚本），`-KeyRef` 写那边的 `op://` 位置。读到的密钥和 FinalTools 里的公钥对不上时不会签。
 
 想在本机看打包结果：
 
