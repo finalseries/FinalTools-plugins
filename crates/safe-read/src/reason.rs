@@ -21,6 +21,32 @@ pub enum Reason {
     DownloadFailed,
 }
 
+/// Why nothing plays of a file that is to be played.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Unplayable {
+    /// This Windows plays nothing at all.
+    NoPlayer,
+    /// It may lack something for this one, or the file is damaged: it does not say which.
+    Unknown,
+    /// It takes a licence.
+    Protected,
+    /// There is neither sound nor picture in it.
+    Nothing,
+}
+
+impl Unplayable {
+    pub fn text(self) -> &'static str {
+        match self {
+            Unplayable::NoPlayer => "这台电脑的系统没有影音播放功能，无法播放",
+            Unplayable::Unknown => {
+                "这台电脑的系统无法播放这个文件：可能缺少对它的支持，也可能文件已损坏"
+            }
+            Unplayable::Protected => "文件受到版权保护，无法预览",
+            Unplayable::Nothing => "文件里没有可以播放的内容",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Limit {
     /// Of the file itself.
@@ -34,6 +60,8 @@ pub enum Limit {
         bytes: u64,
         dots: u64,
     },
+    /// Of the sides of a film that is so wide and high.
+    Film { width: u32, height: u32, side: u32 },
 }
 
 impl Reason {
@@ -129,6 +157,13 @@ fn too_large(size: u64, limit: Limit) -> String {
             "文件太大：{size}，显示它需要的内存超过上限 {}",
             self::size(limit)
         ),
+        Limit::Film {
+            width,
+            height,
+            side,
+        } => {
+            format!("文件太大：{size}，{width} × {height} 像素；视频的宽和高各不能超过 {side} 像素")
+        }
         Limit::Picture {
             width,
             height,

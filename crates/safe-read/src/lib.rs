@@ -9,6 +9,7 @@
 //! - [`Previewer`]: where the preview is shown. It starts the workers, ends the ones that are late, grew too large or are
 //!   not wanted any more, and says what to show ([`View`]). None of its calls waits.
 //! - [`Film`]: the pictures of a file that moves, for which its worker stays: each is made when it is asked for.
+//! - [`Play`]: a file that plays, by its worker as well: it does what it is told, and says how far it is.
 //! - [`facts`]: what is said of what has no content to show, or not yet: a folder and what is in it ([`count`]), a drive, a
 //!   shortcut ([`shortcut`]). The worker finds that out as well, and goes on with it once the card is seen.
 //! - [`problems`]: what went wrong, without a word on which file.
@@ -21,6 +22,7 @@ pub mod facts;
 mod film;
 pub mod kind;
 pub mod location;
+pub mod play;
 mod previewer;
 pub mod problems;
 pub mod reason;
@@ -39,8 +41,9 @@ mod win;
 pub mod worker;
 
 pub use film::{Film, Frame};
+pub use play::Play;
 pub use previewer::{Config, Previewer};
-pub use reason::Reason;
+pub use reason::{Reason, Unplayable};
 pub use session::{Place, Selected};
 pub use view::{Action, Card, Content, Partial, State, Unit, View, Why};
 pub use win::quiet;

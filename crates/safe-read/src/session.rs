@@ -2,6 +2,7 @@
 //! and says what to do about it. Only the last file chosen counts; what is still heard of one before is not listened to.
 
 use std::ffi::OsString;
+use std::os::windows::io::OwnedHandle;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,6 +11,7 @@ use crate::facts::{About, Count, Counting, Drive, Fact, Halt, Picture, Tree};
 use crate::film::{Ask, Film, Frame};
 use crate::kind::Format;
 use crate::location::{extension, visible};
+use crate::play::{Command, Going, Play, Tell};
 use crate::problems::Problem;
 use crate::reason::{Limit, Reason};
 use crate::view::{Card, Content, Partial, State, Unit, View, Why};
@@ -24,6 +26,8 @@ const WORK: Duration = Duration::from_secs(10);
 const COUNT: Duration = Duration::from_secs(60);
 /// Another computer's file nothing was heard of for this long is out of reach. It is looked at more often than that.
 const UNHEARD: Duration = Duration::from_secs(9);
+/// What a worker that plays may take, if that is more than others may: what decodes a film is in there with it.
+const PLAYS: u64 = 280 << 20;
 
 /// What the person chose.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +77,8 @@ pub(crate) enum Effect {
     Unwatch,
     /// Have the worker make so many more pictures.
     Next(u32),
+    /// Have it do this with what plays.
+    Play(Command),
     Log(Problem),
 }
 
@@ -109,6 +115,17 @@ pub(crate) struct Session {
     ask: Ask,
     /// The content is there and moves, so its worker is as well.
     moves: Option<Moves>,
+    /// How what plays is told what to do.
+    tell: Tell,
+    /// The same for what plays.
+    plays: Option<Plays>,
+    /// The surface of what is about to play, as it is known in this process.
+    pub picture: Option<OwnedHandle>,
+}
+
+struct Plays {
+    play: Play,
+    work: Work,
 }
 
 /// The pictures after the first one.
@@ -156,11 +173,14 @@ enum Phase {
 }
 
 impl Session {
-    pub fn new(budget: u64, ask: Ask) -> Session {
+    pub fn new(budget: u64, ask: Ask, tell: Tell) -> Session {
         Session {
             budget,
             ask,
+            tell,
             moves: None,
+            plays: None,
+            picture: None,
             chosen: None,
             choice: 0,
             run: 0,
@@ -203,7 +223,7 @@ impl Session {
             run,
             chosen: self.chosen.take(),
             choice: self.choice,
-            ..Session::new(self.budget, self.ask.clone())
+            ..Session::new(self.budget, self.ask.clone(), self.tell.clone())
         };
         let mut effects = vec![];
         match chosen {
@@ -256,7 +276,7 @@ impl Session {
         self.stop_moving();
         *self = Session {
             run: self.run + 1,
-            ..Session::new(self.budget, self.ask.clone())
+            ..Session::new(self.budget, self.ask.clone(), self.tell.clone())
         };
         vec![Effect::Stop, Effect::Unwatch]
     }
@@ -268,6 +288,7 @@ impl Session {
     fn reads(&self, run: u64) -> bool {
         run == self.run
             && (self.moves.is_some()
+                || self.plays.is_some()
                 || matches!(
                     self.phase,
                     Phase::Working(..) | Phase::Waiting(..) | Phase::Fetching | Phase::Telling(..)
@@ -276,9 +297,13 @@ impl Session {
 
     /// Whether the worker has anything to do.
     pub fn is_busy(&self) -> bool {
-        match &self.moves {
-            Some(moves) => !matches!(moves.work, Work::Rest),
-            None => self.reads(self.run),
+        match (&self.moves, &self.plays) {
+            (Some(moves), _) => !matches!(moves.work, Work::Rest),
+            (_, Some(Plays { play, work })) => {
+                let going = play.now().going;
+                !matches!(work, Work::Rest) || matches!(going, Going::Plays | Going::Loads)
+            }
+            _ => self.reads(self.run),
         }
     }
 
@@ -288,6 +313,9 @@ impl Session {
         }
         if self.moves.is_some() {
             return self.moved(said, payload, now);
+        }
+        if self.plays.is_some() {
+            return self.played(said, now);
         }
         let beside = self.counts() && matches!(said, Said::Kind(_) | Said::Icon(_));
         if let Phase::Telling(_, heard) = &mut self.phase {
@@ -344,7 +372,7 @@ impl Session {
             Said::Kind(_) | Said::Icon(_) => self.kind(said, payload),
             Said::Count(_) | Said::Counted(_) | Said::Drives(_) | Said::Bin(_) | Said::Done => {}
             // Nobody asked for one.
-            Said::Strip | Said::Frame(_) => {}
+            Said::Strip | Said::Frame(_) | Said::Now { .. } => {}
         }
         Vec::new()
     }
@@ -425,6 +453,97 @@ impl Session {
         if let Some(moves) = self.moves.take() {
             moves.film.end();
         }
+        if let Some(plays) = self.plays.take() {
+            plays.play.end();
+        }
+    }
+
+    /// What plays is told to do this. Whoever has one of another run says so in vain.
+    pub fn tell(&mut self, run: u64, command: Command, now: Instant) -> Vec<Effect> {
+        let Some(plays) = self.plays.as_mut().filter(|_| run == self.run) else {
+            return Vec::new();
+        };
+        if let Work::Rest = plays.work {
+            plays.work = Work::Working(now, Duration::ZERO);
+        }
+        vec![Effect::Play(command)]
+    }
+
+    /// What the worker says of one that plays. It may play for as long as it takes, and only does what it is told in time.
+    fn played(&mut self, said: Said, now: Instant) -> Vec<Effect> {
+        let Some(Plays { play, work }) = &mut self.plays else {
+            return Vec::new();
+        };
+        let done = |play: &Play, before| {
+            if play.is_waited_for() {
+                Work::Working(now, before)
+            } else {
+                Work::Rest
+            }
+        };
+        match (said, *work) {
+            (Said::Waiting, Work::Rest) => *work = Work::Waiting(now, Duration::ZERO),
+            (Said::Waiting, Work::Working(since, before)) => {
+                *work = Work::Waiting(now, before + (now - since));
+            }
+            (Said::Working, Work::Waiting(_, before)) => *work = done(play, before),
+            (
+                Said::Now {
+                    now: state,
+                    done: more,
+                },
+                _,
+            ) => {
+                let before = play.now().going;
+                if !play.heard(state, more) {
+                    return self.played_out(Some(Reason::Unreadable));
+                }
+                if more > 0 && !matches!(work, Work::Waiting(..)) {
+                    *work = done(play, Duration::ZERO);
+                }
+                if before != state.going {
+                    return vec![self.show()];
+                }
+            }
+            (Said::End(End::Unplayable(why)), _) => return self.not_played(Why::Unplayable(why)),
+            (Said::End(end), _) => {
+                let (why, changed) = match end {
+                    End::Part { why, changed } => (why, changed),
+                    End::Failed(why) => (Some(why), false),
+                    _ => (None, false),
+                };
+                self.view.changed |= changed;
+                return self.played_out(why);
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// It cannot be played after all: there is nothing to be seen of it.
+    fn not_played(&mut self, why: Why) -> Vec<Effect> {
+        self.stop_moving();
+        self.card(Some(why), About::File);
+        self.complete(Halt::Broken);
+        vec![Effect::Stop, Effect::Unwatch, self.show()]
+    }
+
+    /// It stops where it is, and what is seen stays.
+    fn played_out(&mut self, why: Option<Reason>) -> Vec<Effect> {
+        let play = self.plays.as_ref().map(|p| p.play.clone());
+        self.stop_moving();
+        if let Some(play) = play {
+            let partial = Partial {
+                shown: play.now().at,
+                total: play.media().length,
+                unit: Unit::Time,
+                why,
+            };
+            self.content().partial = Some(partial);
+        }
+        let mut effects = vec![Effect::Stop, self.show()];
+        effects.extend(why.map(|why| self.log(why)));
+        effects
     }
 
     fn kind(&mut self, said: Said, payload: &[u8]) {
@@ -549,6 +668,13 @@ impl Session {
                 });
                 return self.content_ended(None, changed, now);
             }
+            End::Plays { media, .. } => {
+                let play = Play::new(self.run, media, self.picture.take(), self.tell.clone());
+                self.content().play = Some(play.clone());
+                let work = Work::Rest;
+                self.plays = Some(Plays { play, work });
+                return self.content_ended(None, false, now);
+            }
             End::Failed(reason) => {
                 if let State::Content(_) = self.view.state {
                     return self.failed(reason, now);
@@ -595,6 +721,7 @@ impl Session {
             End::Unsupported => Some(Why::Unsupported(self.format)),
             End::Encoding => Some(Why::Encoding),
             End::NoText => Some(Why::NoText),
+            End::Unplayable(why) => Some(Why::Unplayable(why)),
             End::NoSupport => Some(match self.format {
                 Some(format) => Why::NoSupport(format),
                 None => Why::Unsupported(None),
@@ -640,8 +767,9 @@ impl Session {
         self.view.changed |= changed;
         self.phase = Phase::Watching(now);
         let mut effects = vec![self.show()];
-        // What moves is made as it is seen.
-        effects.extend(self.moves.is_none().then_some(Effect::Stop));
+        // What moves is made as it is seen, and what plays is played by its worker.
+        let is_done = self.moves.is_none() && self.plays.is_none();
+        effects.extend(is_done.then_some(Effect::Stop));
         effects.extend(why.map(|why| self.log(why)));
         if let Some((path, mark)) = self.found.clone() {
             let run = self.run;
@@ -684,6 +812,9 @@ impl Session {
         if self.moves.is_some() {
             return self.moved_badly(Reason::Unreadable);
         }
+        if self.plays.is_some() {
+            return self.played_out(Some(Reason::Unreadable));
+        }
         if let Phase::Telling(..) = self.phase {
             return self.finish(Halt::Broken);
         }
@@ -701,7 +832,7 @@ impl Session {
     pub fn uses(&mut self, run: u64, memory: u64, now: Instant) -> Vec<Effect> {
         let moves = self.moves.as_ref();
         let moves = moves.map_or(0, |m| m.film.bytes() + m.bytes);
-        if !self.reads(run) || memory + self.held + moves <= self.budget {
+        if !self.reads(run) || memory + self.held + moves <= self.room() {
             return Vec::new();
         }
         if let Phase::Telling(..) = self.phase {
@@ -710,12 +841,24 @@ impl Session {
         self.too_much(now)
     }
 
+    fn room(&self) -> u64 {
+        match self.plays {
+            Some(_) => self.budget.max(PLAYS),
+            None => self.budget,
+        }
+    }
+
     fn too_much(&mut self, now: Instant) -> Vec<Effect> {
-        let limit = Limit::Memory(self.budget);
+        let limit = Limit::Memory(self.room());
         let size = self.found.as_ref().map_or(0, |(_, mark)| mark.size);
         let why = Reason::TooLarge { size, limit };
         if self.moves.is_some() {
             return self.moved_badly(why);
+        }
+        if self.plays.is_some() {
+            let mut effects = self.not_played(Why::Failed(why));
+            effects.push(self.log(why));
+            return effects;
         }
         self.failed(why, now)
     }
@@ -734,12 +877,18 @@ impl Session {
         if was == (self.view.gone, self.view.changed) {
             return Vec::new();
         }
+        // The rest of it would be another one's.
+        if self.plays.is_some() && look != Look::Same {
+            return self.played_out(None);
+        }
         vec![self.show()]
     }
 
     /// When [`Session::tick`] has something to say though nothing happens.
     pub fn due(&self) -> Option<Instant> {
-        let next = self.moves.as_ref().and_then(|m| m.work.due());
+        let work = self.moves.as_ref().map(|m| m.work);
+        let work = work.or(self.plays.as_ref().map(|p| p.work));
+        let next = work.and_then(Work::due);
         let phase = match self.phase {
             Phase::Working(since, before) => Some(since + WORK.saturating_sub(before)),
             Phase::Waiting(since, _) => Some(since + SILENCE),
@@ -770,6 +919,21 @@ impl Session {
                     return self.moved_badly(Reason::TimedOut);
                 }
                 _ => {}
+            }
+        }
+        if let Some(plays) = &self.plays {
+            match plays.work {
+                Work::Working(..) if plays.work.due() <= Some(now) => {
+                    return self.played_out(Some(Reason::Unreadable));
+                }
+                Work::Waiting(..) if plays.work.due() <= Some(now) => {
+                    return self.played_out(Some(Reason::TimedOut));
+                }
+                // Its file is out of reach.
+                _ => {
+                    self.view.gone = true;
+                    return self.played_out(None);
+                }
             }
         }
         match self.phase {
@@ -820,7 +984,7 @@ mod tests {
 
     impl Test {
         fn new() -> Test {
-            let session = Session::new(1_000, Arc::new(|_, _| {}));
+            let session = Session::new(1_000, Arc::new(|_, _| {}), Arc::new(|_, _| {}));
             let now = Instant::now();
             Test { session, now }
         }
@@ -1109,6 +1273,156 @@ mod tests {
             .session
             .uses(run, 597, test.now)
             .contains(&Effect::Stop));
+    }
+
+    /// One that is ready to play.
+    fn playing(network: bool) -> (Test, Play) {
+        let mut test = Test::found(network);
+        let media = crate::play::Media {
+            length: Some(9_000_000),
+            ..Default::default()
+        };
+        let picture = None;
+        let effects = test.say(Said::End(End::Plays { media, picture }));
+        assert!(!effects.contains(&Effect::Stop), "its worker is needed");
+        let State::Content(content) = &test.session.view.state else {
+            panic!("no content");
+        };
+        let play = content.play.clone().unwrap();
+        assert!(!content.coming && content.partial.is_none());
+        (test, play)
+    }
+
+    impl Test {
+        fn tell(&mut self, play: &Play, command: Command) -> Vec<Effect> {
+            play.tell(command);
+            self.session.tell(self.session.run, command, self.now)
+        }
+
+        fn at(&mut self, seconds: u64, going: Going, done: u32) -> Vec<Effect> {
+            let (at, speed) = (seconds * 1_000_000, 100);
+            let now = crate::play::Now { at, going, speed };
+            self.say(Said::Now { now, done })
+        }
+
+        /// It ended there, and is seen still.
+        fn is_out(&self, play: &Play, effects: &[Effect], why: Option<Reason>) {
+            assert!(play.is_over() && effects[0] == Effect::Stop, "{effects:?}");
+            let partial = self.partial().unwrap();
+            assert_eq!((partial.why, partial.unit), (why, Unit::Time));
+            assert_eq!(partial.total, Some(9_000_000));
+            assert!(!self.session.reads(self.session.run));
+        }
+    }
+
+    #[test]
+    fn what_plays_does_so_for_as_long_as_it_takes_and_what_it_is_told_in_time() {
+        let (mut test, play) = playing(false);
+        assert!(!test.session.is_busy() && test.session.due().is_none());
+        assert_eq!(
+            test.tell(&play, Command::Play),
+            [Effect::Play(Command::Play)]
+        );
+        assert!(test.pass(9.0).is_empty());
+        assert!(matches!(
+            &test.at(0, Going::Plays, 1)[..],
+            [Effect::Show(_)]
+        ));
+        for n in 1..100 {
+            assert!(test.session.is_busy() && test.pass(60.0).is_empty());
+            assert!(test.at(n, Going::Plays, 0).is_empty(), "only news is shown");
+        }
+        // Each of these has its own ten seconds.
+        test.tell(&play, Command::Seek(1));
+        test.tell(&play, Command::Seek(2));
+        assert!(test.pass(9.0).is_empty());
+        test.at(1, Going::Plays, 1);
+        assert!(test.pass(9.0).is_empty());
+        let effects = test.pass(1.0);
+        test.is_out(&play, &effects, Some(Reason::Unreadable));
+        assert!(test
+            .session
+            .tell(test.session.run, Command::Play, test.now)
+            .is_empty());
+    }
+
+    #[test]
+    fn what_plays_waits_eight_seconds_for_its_file() {
+        let (mut test, play) = playing(false);
+        for _ in 0..3 {
+            test.say(Said::Waiting);
+            assert!(test.pass(7.0).is_empty());
+            test.say(Said::Working);
+            assert!(test.pass(100.0).is_empty());
+        }
+        test.say(Said::Waiting);
+        // To be told something meanwhile is not to have got anything.
+        test.tell(&play, Command::Pause);
+        assert!(test.pass(7.0).is_empty());
+        test.at(3, Going::Paused, 1);
+        let effects = test.pass(1.0);
+        test.is_out(&play, &effects, Some(Reason::TimedOut));
+        assert_eq!(test.partial().unwrap().shown, 3_000_000);
+    }
+
+    #[test]
+    fn what_plays_ends_with_its_file() {
+        for look in [Look::Gone, Look::Changed] {
+            let (mut test, play) = playing(false);
+            let run = test.session.run;
+            assert!(test.session.looked(run, Look::Same, test.now).is_empty());
+            let effects = test.session.looked(run, look, test.now);
+            test.is_out(&play, &effects, None);
+            assert_eq!(test.session.view.gone, look == Look::Gone);
+            // It is looked at still.
+            test.session.looked(run, Look::Same, test.now);
+            assert!(!test.session.view.gone);
+        }
+        let (mut test, play) = playing(true);
+        let effects = test.pass(9.0);
+        test.is_out(&play, &effects, None);
+        assert!(test.session.view.gone);
+        let (mut test, play) = playing(false);
+        let why = Some(Reason::Disconnected);
+        let effects = test.say(Said::End(End::Part { why, changed: true }));
+        test.is_out(&play, &effects, why);
+        assert!(test.session.view.changed);
+        for how in 0..3 {
+            let (mut test, play) = playing(false);
+            let run = test.session.run;
+            match how {
+                0 => drop(test.choose("b")),
+                1 => drop(test.session.close()),
+                _ => {
+                    let effects = test.session.broke(run, test.now);
+                    test.is_out(&play, &effects, Some(Reason::Unreadable));
+                }
+            }
+            assert!(play.is_over(), "{how}");
+        }
+        // It says that it did what nobody told it.
+        let (mut test, play) = playing(false);
+        let effects = test.at(1, Going::Paused, 1);
+        test.is_out(&play, &effects, Some(Reason::Unreadable));
+    }
+
+    #[test]
+    fn what_takes_too_much_to_play_is_too_large() {
+        let (mut test, play) = playing(false);
+        let run = test.session.run;
+        assert!(test.session.uses(run, PLAYS, test.now).is_empty());
+        let effects = test.session.uses(run, PLAYS + 1, test.now);
+        assert!(play.is_over() && effects[..2] == [Effect::Stop, Effect::Unwatch]);
+        let why = test.why();
+        assert!(matches!(why, Some(Why::Failed(Reason::TooLarge { .. }))));
+        assert!(test.session.due().is_none());
+        // Some of it shows only when it is to begin.
+        let (mut test, play) = playing(false);
+        let why = crate::reason::Unplayable::Unknown;
+        test.tell(&play, Command::Play);
+        let effects = test.say(Said::End(End::Unplayable(why)));
+        assert!(play.is_over() && effects[..2] == [Effect::Stop, Effect::Unwatch]);
+        assert_eq!(test.why(), Some(Why::Unplayable(why)));
     }
 
     #[test]

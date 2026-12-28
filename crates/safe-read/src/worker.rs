@@ -18,7 +18,8 @@ use crate::count::{self, count};
 use crate::facts::{Aim, Bin, Count, Drive, DriveKind, Fact, Halt};
 use crate::kind::{self, Format, HEAD};
 use crate::location::{self, visible, Location, Root};
-use crate::reason::{Limit, Reason};
+use crate::play::{Command, Media, Now};
+use crate::reason::{Limit, Reason, Unplayable};
 use crate::shell::{self, Kind};
 use crate::shortcut;
 use crate::source::{Fault, Source};
@@ -94,6 +95,8 @@ pub enum Problem {
     Reading(Fault),
     /// It is over this one.
     Over(Limit),
+    /// Nothing of it plays.
+    Unplayable(Unplayable),
 }
 
 impl From<Fault> for Problem {
@@ -127,7 +130,23 @@ impl Input<'_> {
 
     /// The bytes there were at the beginning. There may be fewer by now, and are never more to read.
     pub fn size(&self) -> u64 {
-        self.source.facts().size
+        match &self.all {
+            Some(all) => all.len() as u64,
+            None => self.source.facts().size,
+        }
+    }
+
+    /// `with` sees these bytes in place of the file: a picture that was in it, for the decoder of such.
+    pub fn instead<T>(&mut self, bytes: Vec<u8>, with: impl FnOnce(&mut Input) -> T) -> T {
+        let head = bytes[..bytes.len().min(HEAD)].to_vec();
+        let before = (
+            std::mem::replace(&mut self.head, head),
+            self.all.replace(bytes),
+            self.extension.take(),
+        );
+        let done = with(self);
+        (self.head, self.all, self.extension) = before;
+        done
     }
 
     /// Reads from `offset` on until `into` is full or the file ends: how much that was.
@@ -199,14 +218,28 @@ pub struct Out<'a> {
     unit: Unit,
     asks: Arc<Asks>,
     moves: bool,
+    /// The parts that are not for whoever listens.
+    caught: Option<Vec<Vec<u8>>>,
 }
 
 impl Out<'_> {
+    /// What `with` shows, without anybody seeing it.
+    pub fn catch<T>(&mut self, with: impl FnOnce(&mut Out) -> T) -> (T, Vec<Vec<u8>>) {
+        let before = (self.began, self.caught.replace(Vec::new()));
+        let done = with(self);
+        self.began = before.0;
+        let caught = std::mem::replace(&mut self.caught, before.1);
+        (done, caught.unwrap_or_default())
+    }
+
     /// One more part, no longer than [`MAX_PART`]. `shown` of `total` have been shown with it, in what the format counts;
     /// without a total nobody knows.
     pub fn part(&mut self, bytes: &[u8], shown: u64, total: Option<u64>) {
         assert!(bytes.len() <= MAX_PART, "a part is too long");
         self.began = true;
+        if let Some(caught) = &mut self.caught {
+            return caught.push(bytes.to_vec());
+        }
         let unit = self.unit;
         let said = if self.moves {
             Said::Strip
@@ -235,6 +268,34 @@ impl Out<'_> {
         self.asks.began.store(true, Ordering::Relaxed);
         self.pipe.say(&Said::End(End::Moves { time, changed }));
         Ok(())
+    }
+
+    /// It is ready to play, and paused at its beginning. `picture` is the number the surface it is seen on has in this
+    /// process. What was shown so far is a picture that goes with it. From now on `told` hears what it is to do, and each of
+    /// these is answered in [`Out::now`]. Whoever is done with that has nothing more to play, for a reason.
+    pub fn plays(
+        &mut self,
+        input: &mut Input,
+        media: Media,
+        picture: Option<u64>,
+        told: impl Fn(Command) + Send + 'static,
+    ) -> Result<(), Fault> {
+        input.source.check()?;
+        input.strict = true;
+        if input.source.changed() {
+            return Err(Fault::Replaced);
+        }
+        self.began = true;
+        win::full_speed();
+        self.asks.began.store(true, Ordering::Relaxed);
+        *self.asks.told() = Some(Box::new(told));
+        self.pipe.say(&Said::End(End::Plays { media, picture }));
+        Ok(())
+    }
+
+    /// How it goes, with so much more of what it was told done.
+    pub fn now(&mut self, now: Now, done: u32) {
+        self.pipe.say(&Said::Now { now, done });
     }
 
     pub fn asks(&self) -> Arc<Asks> {
@@ -267,9 +328,17 @@ pub struct Asks {
     more: Condvar,
     /// Its first picture is shown, so no card comes any more.
     began: AtomicBool,
+    /// Who does what it is told, if it plays.
+    told: Mutex<Option<Told>>,
 }
 
+type Told = Box<dyn Fn(Command) + Send>;
+
 impl Asks {
+    fn told(&self) -> std::sync::MutexGuard<'_, Option<Told>> {
+        self.told.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Waits until one is asked for. `idle` is called if that takes a while.
     pub fn take(&self, idle: impl FnOnce()) {
         let count = || self.count.lock().unwrap_or_else(PoisonError::into_inner);
@@ -314,8 +383,10 @@ pub(crate) enum Order {
     Kind(String),
     Computer,
     Bin,
-    /// So many more pictures of what moves. This is the only one that comes after another.
+    /// So many more pictures of what moves. Only this one and the next come after another.
     Next(u32),
+    /// To what plays.
+    Play(Command),
 }
 
 pub(crate) fn path_to_bytes(path: &std::ffi::OsStr) -> Vec<u8> {
@@ -352,6 +423,11 @@ pub(crate) enum Said {
     Strip,
     /// That is all of it.
     Frame(Shown),
+    /// How it goes with what plays, and how much more of what it was told is done.
+    Now {
+        now: Now,
+        done: u32,
+    },
     // What a card is told besides, after its `End`; the first two also before.
     Kind(Option<String>),
     /// The payload is an icon this wide and high.
@@ -407,6 +483,11 @@ pub(crate) enum End {
         time: u64,
         changed: bool,
     },
+    /// It plays as it is told. The number is the one its picture has in the worker.
+    Plays {
+        media: Media,
+        picture: Option<u64>,
+    },
     /// Not all of it: by the decoder's limit, or for this reason.
     Part {
         why: Option<Reason>,
@@ -434,6 +515,7 @@ pub(crate) enum End {
     NoText,
     /// Windows lacks what it takes to show this format.
     NoSupport,
+    Unplayable(Unplayable),
     Failed(Reason),
 }
 
@@ -478,10 +560,15 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
     let to = asks.clone();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {
-            let Ok((Order::Next(more), _)) = wire::decode(&frame) else {
-                break;
-            };
-            to.give(more);
+            match wire::decode(&frame) {
+                Ok((Order::Next(more), _)) => to.give(more),
+                Ok((Order::Play(command), _)) => {
+                    if let Some(told) = &*to.told() {
+                        told(command);
+                    }
+                }
+                _ => break,
+            }
         }
         std::process::exit(0);
     });
@@ -507,7 +594,7 @@ pub fn run(decoders: &[&dyn Decoder]) -> ! {
             Looks::start(&pipe, || None).show(Kind::Bin(full));
         }
         // Nothing is shown yet.
-        Order::Next(_) => {}
+        Order::Next(_) | Order::Play(_) => {}
     }
     pipe.say(&Said::Done);
     std::process::exit(0)
@@ -803,6 +890,7 @@ fn preview(
             unit: Unit::Things,
             asks: asks.clone(),
             moves: false,
+            caught: None,
         };
         let source = match Source::new(file, false) {
             Ok(source) => source,
@@ -816,6 +904,8 @@ fn preview(
             Problem::Unsupported if !out.began => return End::Unsupported,
             Problem::Encoding if !out.began => return End::Encoding,
             Problem::NoText if !out.began => return End::NoText,
+            // That may show only when it is to begin.
+            Problem::Unplayable(why) => return End::Unplayable(why),
             // Too late for that.
             Problem::Unsupported | Problem::Encoding | Problem::NoText => Some(Reason::Unreadable),
             Problem::Reading(Fault::Replaced) if !out.began => continue,
@@ -932,12 +1022,12 @@ fn by_kind(
     let Some(format) = format else {
         // By the extension alone; what it holds is then found to be damaged, and not something else.
         let of = extension.and_then(Format::of_extension);
-        let named = extension.and_then(|e| {
-            let takes = |d: &&&dyn Decoder| {
-                d.extensions().contains(&e) || of.is_some_and(|f| d.formats().contains(&f))
-            };
-            decoders.iter().find(takes)
-        });
+        let takes = |d: &&&dyn Decoder| {
+            extension.is_some_and(|e| d.extensions().contains(&e))
+                || of.is_some_and(|f| d.formats().contains(&f))
+        };
+        let mut takers = decoders.iter().filter(takes);
+        let named = takers.next();
         // Every file of the formats Windows may lack something for begins as `by_head` knows. This one does not, whatever its
         // extension says: its content is not what it should be, and to blame Windows would be wrong. `End::NoSupport` is for
         // files that are of the format. The decoder is not asked, since it could not tell.
@@ -946,10 +1036,18 @@ fn by_kind(
                 return Err(Problem::Damaged);
             }
         }
-        return match named.or_else(|| text(input)) {
-            Some(decoder) => have_shown(*decoder, input, out),
-            None => Ok(Err(End::Unsupported)),
+        let Some(decoder) = named.or_else(|| text(input)) else {
+            return Ok(Err(End::Unsupported));
         };
+        let mut shown = have_shown(*decoder, input, out);
+        // Two kinds of files may share an extension: the first decoder says that this one is not of its kind.
+        while shown == Err(Problem::Unsupported) && !out.began {
+            let Some(other) = takers.next() else {
+                break;
+            };
+            shown = have_shown(*other, input, out);
+        }
+        return shown;
     };
     let decoder = decoders.iter().find(|d| d.formats().contains(&format));
     let shown = match decoder {

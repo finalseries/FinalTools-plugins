@@ -30,7 +30,14 @@ fn main() {
         }
         _ => {}
     }
-    safe_read::worker::run(&[&bytes::Bytes, &text::Text, &naughty::Naughty, &film::Moving])
+    safe_read::worker::run(&[
+        &bytes::Bytes,
+        &text::Text,
+        &naughty::Naughty,
+        &film::Moving,
+        &play::Either,
+        &play::Player,
+    ])
 }
 
 #[cfg(windows)]
@@ -159,6 +166,86 @@ mod film {
                     time: 20_000,
                     ..Shown::default()
                 });
+            }
+            Ok(Extent::Whole)
+        }
+    }
+}
+
+/// Plays nothing, and does as it is told: a seek goes to the byte of the file it reads there. After the word `play` the file
+/// says what goes wrong with it.
+#[cfg(windows)]
+mod play {
+    use std::sync::mpsc::channel;
+
+    use safe_read::play::{Command, Going, Media, Now};
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+    use safe_read::Unplayable;
+
+    /// Of the same extension, for those that are none of the other's.
+    pub struct Either;
+
+    impl Decoder for Either {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["both"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            if !input.head().starts_with(b"text") {
+                return Err(Problem::Unsupported);
+            }
+            super::bytes::all(input, out)
+        }
+    }
+
+    pub struct Player;
+
+    impl Decoder for Player {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["both", "play"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let head = String::from_utf8_lossy(input.head()).into_owned();
+            let how = head.split_whitespace().nth(1).unwrap_or_default();
+            if how == "not" {
+                return Err(Problem::Unplayable(Unplayable::Unknown));
+            }
+            // What is shown to itself is seen by nobody else.
+            let ((), caught) = out.catch(|out| {
+                input.instead(b"cover".to_vec(), |input| {
+                    out.part(input.head(), input.size(), None);
+                });
+            });
+            assert!(!out.has_begun() && input.head() == head.as_bytes());
+            out.part(&caught.concat(), 1, Some(1));
+            let (tell, told) = channel();
+            let media = Media {
+                length: Some(input.size()),
+                title: Some("a\u{202E}b".into()),
+                ..Media::default()
+            };
+            // The number of something it has no such thing of.
+            let picture = (how == "wrong").then_some(0xFFFF_FFF0);
+            out.plays(input, media, picture, move |command| {
+                let _ = tell.send(command);
+            })?;
+            let mut now = Now::default();
+            for command in told {
+                match (how, command) {
+                    ("hang", _) => continue,
+                    ("exit", _) => std::process::exit(3),
+                    (_, Command::Play) => now.going = Going::Plays,
+                    (_, Command::Pause) => now.going = Going::Paused,
+                    (_, Command::Seek(at)) => {
+                        let mut byte = [0];
+                        input.read_at(at, &mut byte)?;
+                        now.at = u64::from(byte[0]);
+                    }
+                    (_, Command::Speed(speed)) => now.speed = speed,
+                    _ => {}
+                }
+                out.now(now, 1);
             }
             Ok(Extent::Whole)
         }

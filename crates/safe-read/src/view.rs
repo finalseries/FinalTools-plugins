@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use crate::facts::{About, Fact, Picture};
 use crate::film::Film;
 use crate::kind::Format;
-use crate::reason::{self, Reason};
+use crate::play::{clock, Play};
+use crate::reason::{self, Reason, Unplayable};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -45,6 +46,8 @@ pub struct Content {
     pub format: Option<Format>,
     /// What comes after that, one picture in place of the other, if it moves.
     pub film: Option<Film>,
+    /// What plays. The parts are the picture that goes with it, if it has one: in the way of `preview-image`.
+    pub play: Option<Play>,
 }
 
 /// What a format counts to say how much of a file is shown.
@@ -53,6 +56,8 @@ pub enum Unit {
     /// Whatever it has: pages, pictures.
     Things,
     Bytes,
+    /// Microseconds of what plays.
+    Time,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -116,6 +121,8 @@ pub enum Why {
     NoText,
     /// Windows lacks what it takes to show this format.
     NoSupport(Format),
+    /// Nothing of it can be played.
+    Unplayable(Unplayable),
 }
 
 /// What the person can do about it.
@@ -145,6 +152,7 @@ impl Why {
             Why::NoSupport(format) => {
                 format!("这是 {} 图片，系统缺少对它的支持", format.name())
             }
+            Why::Unplayable(why) => why.text().into(),
         }
     }
 }
@@ -201,8 +209,13 @@ impl Partial {
         let of = |n: u64| match self.unit {
             Unit::Things => n.to_string(),
             Unit::Bytes => reason::size(n),
+            Unit::Time => clock(n),
         };
         let part = match self.total {
+            _ if self.unit == Unit::Time => {
+                let total = self.total.map(|t| format!(" / {}", of(t)));
+                format!("已停在 {}{}", of(self.shown), total.unwrap_or_default())
+            }
             // There is some of each, and not all of that.
             Some(total) if total == self.shown => "内容不完整".into(),
             // Rounded they are the same.
@@ -249,6 +262,7 @@ mod tests {
             (Why::Empty, None),
             (Why::Encoding, None),
             (Why::NoText, None),
+            (Why::Unplayable(Unplayable::Unknown), None),
             (Why::Shortcut, None),
             (Why::Drive(Reason::Disconnected), Some(Action::Reload)),
             (Why::Elsewhere(r"\\a\b\c".into()), None),
@@ -281,6 +295,13 @@ mod tests {
         assert_eq!(text(None), "只显示了一部分：8 MB，总量未知");
         assert!(of(None, None).text().ends_with("总量未知"));
         assert!(of(Some(9), Some(Reason::TimedOut)).text().contains("超时"));
+        let time = |total| Partial {
+            shown: 62_500_000,
+            unit: Unit::Time,
+            ..of(total, None)
+        };
+        assert_eq!(time(Some(3_600_000_000)).text(), "已停在 1:02 / 1:00:00");
+        assert_eq!(time(None).text(), "已停在 1:02");
     }
 
     #[test]

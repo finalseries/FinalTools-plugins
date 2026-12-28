@@ -508,6 +508,26 @@ fn stands_for(letter: char) -> Option<String> {
     String::from_utf16(to.split(|&c| c == 0).next()?).ok()
 }
 
+/// What has this number in `process`, for this one as well. It may be anything: whoever uses it finds out.
+pub fn take(process: &Child, number: u64) -> Option<OwnedHandle> {
+    let number = usize::try_from(number).ok()?;
+    let mut taken = HANDLE::default();
+    // SAFETY: the process is open as long as `process` is, and what is made has one owner.
+    unsafe {
+        DuplicateHandle(
+            HANDLE(process.as_raw_handle()),
+            HANDLE(std::ptr::with_exposed_provenance_mut(number)),
+            GetCurrentProcess(),
+            &mut taken,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .ok()?;
+        Some(OwnedHandle::from_raw_handle(taken.0))
+    }
+}
+
 /// An event that stays set until it is reset.
 pub struct Event(OwnedHandle);
 
