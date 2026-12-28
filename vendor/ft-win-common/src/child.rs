@@ -221,7 +221,7 @@ fn write_queued(queue: Receiver<Vec<u8>>, mut pipe: File, stopped: &AtomicBool) 
 
 impl Writer {
     pub fn start(pipe: File, name: &str) -> io::Result<Self> {
-        let (tx, rx) = sync_channel::<Vec<u8>>(8);
+        let (tx, rx) = sync_channel::<Vec<u8>>(9);
         let stopped = Arc::new(AtomicBool::new(false));
         let seen = stopped.clone();
         let thread = std::thread::Builder::new()

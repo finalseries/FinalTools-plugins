@@ -97,6 +97,8 @@ pub(crate) enum Event {
     Close(Id),
     /// It was moved or its size changed by the person, or that begins.
     Moving(Id, bool),
+    /// It went to the taskbar or came back.
+    Least(Id, bool),
     Hand(Id, Hand),
     /// Something else is written in the field.
     Written(Id),
@@ -196,6 +198,8 @@ pub(crate) struct Pane {
     down: Cell<bool>,
     /// The mouse is moving it, or changing its size.
     pub moving: Cell<bool>,
+    /// On the taskbar only.
+    least: Cell<bool>,
     /// As it was put here last, if not by the person.
     put: Cell<Option<Rect>>,
     top: Cell<bool>,
@@ -270,6 +274,7 @@ impl Pane {
             hot: Cell::default(),
             down: Cell::default(),
             moving: Cell::default(),
+            least: Cell::default(),
             put: Cell::default(),
             top: Cell::default(),
             before: Cell::default(),
@@ -1018,6 +1023,10 @@ impl Pane {
         }
     }
 
+    pub fn is_least(&self) -> bool {
+        self.least.get()
+    }
+
     pub fn is_full(&self) -> bool {
         self.before.get().is_some()
     }
@@ -1566,7 +1575,11 @@ impl Pane {
                 DONE
             }
             WM_SIZE => {
-                if w.0 as u32 != SIZE_MINIMIZED {
+                let least = w.0 as u32 == SIZE_MINIMIZED;
+                if self.least.replace(least) != least {
+                    told(Event::Least(self.id, least));
+                }
+                if !least {
                     title(self.button(Button::Most), &self.name_of(Button::Most));
                     self.arrange();
                     self.redraw();

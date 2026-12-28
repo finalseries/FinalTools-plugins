@@ -10,8 +10,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use preview_window::body::{self, Area, Did, Hand, Motion, Own};
-use preview_window::{Painter, Style};
-use safe_read::Content;
+use preview_window::{animates, Painter, Style};
+use safe_read::{Content, Film};
 
 use crate::copy::{Came, Copier, Copying};
 use crate::held::Held;
@@ -27,6 +27,18 @@ const PIECE: usize = 4 << 20;
 pub const BACK: [u8; 2] = [0x5C, 0x94];
 /// How large a square of that is, in units.
 const SQUARE: f32 = 8.0;
+
+/// So many pictures are made before they are seen.
+const AHEAD: u32 = 2;
+/// How soon one that is late is looked for again: at first, and when it is this late.
+const LOOK: Duration = Duration::from_millis(4);
+const SELDOM: Duration = Duration::from_millis(30);
+const LATE: Duration = Duration::from_millis(200);
+/// Up to so much later than it is to be, it is made up for by seeing the next ones shorter.
+const BEHIND: Duration = Duration::from_millis(500);
+
+const PLAY: (&str, &str) = ("播放（P）", "\u{E768}");
+const PAUSE: (&str, &str) = ("暂停（P）", "\u{E769}");
 
 const BUTTONS: [(&str, &str); 5] = [
     ("缩小（-）", "\u{E71F}"),
@@ -45,9 +57,9 @@ pub struct Body {
     /// What the window is like is known only when it is drawn.
     zoom: Cell<Zoom>,
     scale: Cell<f32>,
-    /// As it was drawn last, and whether that was only nearly right.
+    /// As it was drawn last, and when, if that was only nearly right.
     drawn: Cell<Option<Drawn>>,
-    rough: Cell<bool>,
+    rough: Cell<Option<Instant>>,
     /// When it changed, until it stands still.
     changed: Cell<Option<Instant>>,
     /// It is to be clear like this.
@@ -58,13 +70,175 @@ pub struct Body {
     holds: Option<(f32, f32)>,
     copier: Rc<Copier>,
     copying: Option<Copying>,
+    /// If it moves.
+    play: Option<Play>,
+    /// How many pictures were seen before this one.
+    number: u32,
+    /// Whether things may move by themselves.
+    animates: bool,
+    least: bool,
 }
 
-/// What it looks like depends on nothing else: where it is seen, and how many rows there are.
-type Drawn = (Zoom, u32);
+/// What it looks like depends on nothing else: where it is seen, how many rows there are, and of which picture.
+type Drawn = (Zoom, u32, u32);
+
+/// How a film goes on.
+struct Play {
+    film: Film,
+    /// How long the picture that is seen is to be.
+    time: Duration,
+    runs: Runs,
+    /// It is the last one.
+    last: bool,
+    /// Not all that the file has is seen.
+    lost: bool,
+    /// Nothing more comes.
+    broken: bool,
+    /// The next one was to be seen and is not there: since when, and when it was looked for.
+    late: Option<(Instant, Instant)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Runs {
+    /// It is seen since then.
+    On(Instant),
+    /// It was seen for so long when the person stopped it.
+    Paused(Duration),
+    /// Or when its window went where nobody sees it.
+    Away(Duration),
+    Ended,
+}
+
+impl Play {
+    fn new(film: Film, now: Instant, runs: bool) -> Play {
+        if runs {
+            film.want(AHEAD);
+        }
+        Play {
+            time: film.time(),
+            film,
+            runs: if runs {
+                Runs::On(now)
+            } else {
+                Runs::Paused(Duration::ZERO)
+            },
+            last: false,
+            lost: false,
+            broken: false,
+            late: None,
+        }
+    }
+
+    fn is_on(&self) -> bool {
+        matches!(self.runs, Runs::On(_) | Runs::Away(_))
+    }
+
+    fn seen(&self, now: Instant) -> Duration {
+        match self.runs {
+            Runs::On(since) => now.saturating_duration_since(since).min(self.time),
+            Runs::Paused(seen) | Runs::Away(seen) => seen,
+            Runs::Ended => self.time,
+        }
+    }
+
+    fn go(&mut self, now: Instant) {
+        self.film.want(AHEAD);
+        let seen = self.seen(now);
+        self.runs = Runs::On(now.checked_sub(seen).unwrap_or(now));
+        self.late = None;
+    }
+
+    /// Whether it goes on now.
+    fn turn(&mut self, now: Instant) -> bool {
+        if self.is_on() {
+            self.runs = Runs::Paused(self.seen(now));
+            return false;
+        }
+        // After the last one comes the first. One that was stopped while it was seen is the last still.
+        self.last &= self.runs != Runs::Ended;
+        self.go(now);
+        true
+    }
+
+    fn least(&mut self, is: bool, now: Instant) {
+        match self.runs {
+            Runs::On(_) if is => self.runs = Runs::Away(self.seen(now)),
+            Runs::Away(_) if !is => self.go(now),
+            _ => {}
+        }
+    }
+
+    fn due(&self) -> Option<Instant> {
+        let Runs::On(since) = self.runs else {
+            return None;
+        };
+        let due = since + self.time;
+        Some(match self.late {
+            Some((since, looked)) if looked >= since + LATE => looked + SELDOM,
+            Some((_, looked)) => looked + LOOK,
+            None => due,
+        })
+    }
+
+    /// The picture that is to be seen by now, if it is another one.
+    fn next(&mut self, now: Instant, like: &Held) -> Option<Held> {
+        let mut seen = None;
+        while let Runs::On(since) = self.runs {
+            if now < since + self.time {
+                break;
+            }
+            if self.last {
+                self.runs = Runs::Ended;
+                break;
+            }
+            let Some(frame) = self.film.next() else {
+                if self.film.is_over() {
+                    (self.runs, self.broken) = (Runs::Ended, true);
+                    break;
+                }
+                self.film.want(AHEAD);
+                let since = self.late.map_or(now, |(since, _)| since);
+                self.late = Some((since, now));
+                break;
+            };
+            self.late = None;
+            self.film.want(AHEAD);
+            let to = since + self.time;
+            // Whoever was away for long, as the whole computer may be, does not see all of it at once.
+            self.runs = Runs::On(if now > to + BEHIND { now } else { to });
+            (self.time, self.last, self.lost) = (frame.time, frame.last, frame.lost);
+            if frame.parts.is_empty() {
+                continue;
+            }
+            let mut held = Held::new(&frame.parts[0]);
+            if let Some(held) = &mut held {
+                let rest = frame.parts[1..].iter();
+                rest.take_while(|part| held.add(part)).count();
+            }
+            // One that is of another file, or not whole, is none.
+            match held.filter(|h| h.has_all() && h.sheet == like.sheet) {
+                Some(held) => seen = Some(held),
+                None => {
+                    self.film.end();
+                    (self.runs, self.broken) = (Runs::Ended, true);
+                }
+            }
+        }
+        seen
+    }
+
+    fn says(&self) -> &'static str {
+        match self.runs {
+            Runs::On(_) | Runs::Away(_) => "正在播放",
+            Runs::Paused(_) => "已暂停",
+            Runs::Ended => "播放结束",
+        }
+    }
+}
 
 impl Body {
-    pub fn new(content: &Content, copier: Rc<Copier>) -> Body {
+    /// `animates`: what moves does so without being asked to.
+    pub fn new(content: &Content, copier: Rc<Copier>, animates: bool) -> Body {
         let held = content.parts.first().and_then(Held::new);
         let zoom = Zoom::new(held.as_ref().map_or((1, 1), Held::size));
         let mut body = Body {
@@ -81,6 +255,10 @@ impl Body {
             holds: None,
             copier,
             copying: None,
+            play: None,
+            number: 0,
+            animates,
+            least: false,
         };
         body.take(content);
         body
@@ -94,6 +272,23 @@ impl Body {
         }
         self.parts = self.parts.max(content.parts.len());
         self.coming = content.coming;
+        let is_whole = self.held.as_ref().is_some_and(Held::has_all);
+        if let (None, Some(film), true) = (&self.play, &content.film, is_whole) {
+            let mut play = Play::new(film.clone(), Instant::now(), self.animates);
+            if self.least {
+                play.least(true, Instant::now());
+            }
+            self.play = Some(play);
+        }
+    }
+
+    /// The button that has it go on or stop, if there is one.
+    fn turn(&mut self) -> Did {
+        let Some(play) = self.play.as_mut().filter(|p| !p.broken) else {
+            return Did::Nothing;
+        };
+        play.turn(Instant::now());
+        Did::Aloud(play.says().into())
     }
 
     /// Has another part or size of it be seen, from dots of the screen.
@@ -126,7 +321,7 @@ impl Body {
     }
 
     fn percent(&self) -> Option<String> {
-        self.drawn.get().map(|(zoom, _)| zoom.percent())
+        self.drawn.get().map(|(zoom, ..)| zoom.percent())
     }
 }
 
@@ -150,8 +345,9 @@ impl body::Body for Body {
         zoom.set_room(room);
         self.zoom.set(zoom);
         self.scale.set(scale);
-        let now = (zoom, held.rows());
-        if self.drawn.replace(Some(now)) != Some(now) {
+        let now = (zoom, held.rows(), self.number);
+        let before = self.drawn.replace(Some(now));
+        if before.map(|b| (b.0, b.1)) != Some((now.0, now.1)) {
             self.changed.set(Some(Instant::now()));
         }
         if self.told.get().is_none() {
@@ -172,7 +368,7 @@ impl body::Body for Body {
         let each = by(own.0, whole.0) * by(own.1, whole.1);
         let is_few = columns.len() as f64 * rows.len() as f64 * each <= FEW;
         let is_clear = is_few || whole == own || self.clear == Some(now);
-        self.rough.set(!is_clear);
+        self.rough.set((!is_clear).then(Instant::now));
         if columns.is_empty() {
             return;
         }
@@ -194,7 +390,10 @@ impl body::Body for Body {
             return NONE.into();
         };
         let ((w, h), format) = (held.size(), held.sheet.format.name());
-        let says = format!("图片。宽 {w}、高 {h} 像素。{format}");
+        let mut says = format!("图片。宽 {w}、高 {h} 像素。{format}");
+        if let Some(play) = &self.play {
+            says = format!("{says}。动图，{}", play.says());
+        }
         match self.percent() {
             Some(percent) => format!("{says}。比例 {percent}"),
             None => says,
@@ -222,7 +421,11 @@ impl body::Body for Body {
         if held.is_less() {
             notes.push("图片太大，显示的是缩小版，细节已简化".into());
         }
-        if sheet.moves {
+        let is_cut = |p: &Play| p.lost || p.broken;
+        if self.play.as_ref().is_some_and(is_cut) {
+            notes.push("动画不完整，后面的画面已损坏或无法读取".into());
+        }
+        if sheet.moves && !self.coming && self.play.is_none() {
             notes.push("没有播放动画，显示的是第一张".into());
         }
         if sheet.count > 1 {
@@ -292,6 +495,7 @@ impl body::Body for Body {
             '0' => self.press(2),
             '1' => self.press(3),
             'C' if ctrl => self.press(4),
+            'P' if !ctrl => self.turn(),
             _ => Did::Nothing,
         }
     }
@@ -305,7 +509,9 @@ impl body::Body for Body {
             sign,
             on: false,
         };
-        BUTTONS.map(own).into()
+        let play = self.play.as_ref().filter(|p| !p.broken);
+        let play = play.map(|p| if p.is_on() { PAUSE } else { PLAY });
+        BUTTONS.into_iter().chain(play).map(own).collect()
     }
 
     fn press(&mut self, button: usize) -> Did {
@@ -319,6 +525,7 @@ impl body::Body for Body {
             }),
             3 => self.seen(|zoom| zoom.set(1.0, None)),
             4 => self.copy(),
+            5 => self.turn(),
             _ => Did::Nothing,
         }
     }
@@ -326,7 +533,10 @@ impl body::Body for Body {
     fn due(&self) -> Option<Instant> {
         let still = self.changed.get().map(|at| at + STILL);
         let copied = self.copying.as_ref().map(Copying::due);
-        still.into_iter().chain(copied).min()
+        let rough = self.rough.get().map(|at| at + STILL);
+        let next = self.play.as_ref().and_then(Play::due);
+        let all = [still, copied, rough, next];
+        all.into_iter().flatten().min()
     }
 
     fn tick(&mut self, now: Instant) -> Did {
@@ -339,19 +549,44 @@ impl body::Body for Body {
                 Came::Failed => "没有复制成功".into(),
             });
         }
-        if self.changed.get().is_none_or(|at| now < at + STILL) {
-            return Did::Nothing;
+        let mut did = Did::Nothing;
+        if let (Some(play), Some(held)) = (&mut self.play, &mut self.held) {
+            let was = (play.is_on(), play.lost, play.broken);
+            if let Some(next) = play.next(now, held) {
+                *held = next;
+                self.number = self.number.wrapping_add(1);
+                did = Did::Frame;
+            }
+            if was.0 != play.is_on() {
+                return Did::Aloud(play.says().into());
+            }
+            if was != (play.is_on(), play.lost, play.broken) {
+                return Did::Redraw;
+            }
         }
-        self.changed.set(None);
-        self.clear = self.drawn.get();
-        let scale = self.zoom.get().scale();
-        if self.told.replace(Some(scale)) != Some(scale) {
-            return Did::Aloud(self.percent().unwrap_or_default());
+        let is_still = |at: &Cell<Option<Instant>>| at.get().is_some_and(|at| now >= at + STILL);
+        if is_still(&self.changed) {
+            self.changed.set(None);
+            let scale = self.zoom.get().scale();
+            if self.told.replace(Some(scale)) != Some(scale) {
+                self.clear = self.drawn.get();
+                self.rough.set(None);
+                return Did::Aloud(self.percent().unwrap_or_default());
+            }
         }
-        if self.rough.get() {
-            Did::Redraw
-        } else {
-            Did::Nothing
+        // The next picture is another one again.
+        if did == Did::Nothing && is_still(&self.rough) {
+            self.clear = self.drawn.get();
+            self.rough.set(None);
+            did = Did::Redraw;
+        }
+        did
+    }
+
+    fn least(&mut self, is: bool) {
+        self.least = is;
+        if let Some(play) = &mut self.play {
+            play.least(is, Instant::now());
         }
     }
 }
@@ -392,7 +627,7 @@ fn back(dots: &mut [u8], width: usize, at: (u32, u32), square: u32) {
 /// What a window makes of a picture, with what copies it.
 pub fn make(copier: Copier) -> impl Fn(&Content) -> Box<dyn body::Body> {
     let copier = Rc::new(copier);
-    move |content| Box::new(Body::new(content, copier.clone()))
+    move |content| Box::new(Body::new(content, copier.clone(), animates()))
 }
 
 #[cfg(test)]
@@ -424,7 +659,7 @@ mod tests {
 
     fn body(content: &Content) -> Body {
         let copier = Copier::new("none".into(), "--copy");
-        Body::new(content, Rc::new(copier))
+        Body::new(content, Rc::new(copier), true)
     }
 
     #[test]
@@ -464,6 +699,219 @@ mod tests {
         assert_eq!((body.natural(), body.says()), (None, NONE.into()));
         assert!(body.buttons().is_empty() && body.line().is_empty());
         assert_eq!(body.press(4), Did::Nothing);
+    }
+
+    const MS: Duration = Duration::from_millis(1);
+
+    fn film() -> Film {
+        Film::by_hand(40 * MS, |_| {})
+    }
+
+    fn one() -> Held {
+        Held::new(&part(&sheet(), 0, 30)).unwrap()
+    }
+
+    fn frame(ms: u32) -> safe_read::Frame {
+        safe_read::Frame {
+            parts: vec![part(&sheet(), 0, 20), part(&sheet(), 20, 10)],
+            time: ms * MS,
+            last: false,
+            lost: false,
+        }
+    }
+
+    /// Plays until `end`, looked at when it wants to be and `late` after that: when each was seen.
+    fn plays(
+        play: &mut Play,
+        film: &Film,
+        from: Instant,
+        end: Duration,
+        late: Duration,
+    ) -> Vec<Duration> {
+        let mut seen = Vec::new();
+        while let Some(due) = play.due() {
+            let now = due + late;
+            if now > from + end {
+                break;
+            }
+            while film.add(frame(33)) {}
+            if play.next(now, &one()).is_some() {
+                seen.push(now - from);
+            }
+        }
+        seen
+    }
+
+    #[test]
+    fn a_minute_takes_a_minute_though_each_look_is_late() {
+        let (film, now) = (film(), Instant::now());
+        let mut play = Play::new(film.clone(), now, true);
+        let seen = plays(&mut play, &film, now, 60_000 * MS, 7 * MS);
+        assert_eq!(seen.len(), 1 + (60_000 - 47) / 33);
+        assert_eq!(seen[0], 47 * MS);
+        assert_eq!(seen[1_000], (47 + 33_000) * MS);
+        // As late as the next one after that: it is not seen at all, and the time is as it was.
+        let mut play = Play::new(film.clone(), now, true);
+        while film.next().is_some() {}
+        play.film.want(AHEAD);
+        while film.add(frame(33)) {}
+        assert!(play.next(now + 80 * MS, &one()).is_some());
+        assert_eq!(play.due(), Some(now + (40 + 33 + 33) * MS));
+        // The computer slept.
+        while film.add(frame(33)) {}
+        assert!(play.next(now + 60_000 * MS, &one()).is_some());
+        assert_eq!(play.due(), Some(now + (60_000 + 33) * MS));
+    }
+
+    #[test]
+    fn what_stops_goes_on_from_there() {
+        let (film, now) = (film(), Instant::now());
+        let mut play = Play::new(film.clone(), now, true);
+        while film.add(frame(33)) {}
+        assert!(!play.turn(now + 30 * MS));
+        assert_eq!((play.due(), play.says()), (None, "已暂停"));
+        assert!(play.next(now + 900 * MS, &one()).is_none());
+        // In the taskbar and back again it is no different.
+        play.least(true, now + 1_000 * MS);
+        play.least(false, now + 1_100 * MS);
+        assert_eq!(play.due(), None);
+        assert!(play.turn(now + 2_000 * MS));
+        assert_eq!(play.due(), Some(now + 2_010 * MS));
+        play.least(true, now + 2_005 * MS);
+        assert_eq!((play.due(), play.says()), (None, "正在播放"));
+        play.least(false, now + 5_000 * MS);
+        assert_eq!(play.due(), Some(now + 5_005 * MS));
+        // If nothing is to move by itself, nothing is made for it either.
+        let film = self::film();
+        let mut play = Play::new(film.clone(), now, false);
+        assert_eq!((play.due(), film.add(frame(33))), (None, false));
+        assert!(play.turn(now) && film.add(frame(33)));
+        assert_eq!(play.due(), Some(now + 40 * MS));
+    }
+
+    #[test]
+    fn after_the_last_one_it_stays_until_it_is_begun_again() {
+        let (film, now) = (film(), Instant::now());
+        for is_empty in [false, true] {
+            let mut play = Play::new(film.clone(), now, true);
+            let mut last = safe_read::Frame {
+                last: true,
+                ..frame(33)
+            };
+            let mut ends = 40 + 33;
+            if is_empty {
+                // Whatever is behind it is damaged.
+                (last.parts, last.time, last.lost) = (Vec::new(), Duration::ZERO, true);
+                ends = 40;
+            }
+            assert!(film.add(last) && film.add(frame(33)));
+            assert_eq!(play.next(now + 40 * MS, &one()).is_some(), !is_empty);
+            assert_eq!(play.lost, is_empty);
+            assert!(play.next(now + ends * MS, &one()).is_none());
+            assert_eq!((play.due(), play.says()), (None, "播放结束"));
+            // The first one is there already.
+            assert!(play.turn(now + 9_000 * MS));
+            assert_eq!(play.due(), Some(now + 9_000 * MS));
+            assert!(play.next(now + 9_000 * MS, &one()).is_some() && play.is_on());
+            while film.add(frame(1)) {}
+            while film.next().is_some() {}
+        }
+    }
+
+    #[test]
+    fn the_last_one_is_the_last_also_after_it_was_stopped() {
+        let (film, now) = (film(), Instant::now());
+        let mut play = Play::new(film.clone(), now, true);
+        let last = safe_read::Frame {
+            last: true,
+            ..frame(33)
+        };
+        assert!(film.add(last) && film.add(frame(33)));
+        assert!(play.next(now + 40 * MS, &one()).is_some());
+        assert!(!play.turn(now + 50 * MS) && play.turn(now + 900 * MS));
+        assert_eq!(play.due(), Some(now + 923 * MS));
+        assert!(play.next(now + 923 * MS, &one()).is_none());
+        assert_eq!((play.due(), play.says()), (None, "播放结束"));
+    }
+
+    #[test]
+    fn one_that_is_late_is_looked_for_and_one_that_never_comes_is_said() {
+        let (film, now) = (film(), Instant::now());
+        let mut play = Play::new(film.clone(), now, true);
+        assert!(play.next(now + 40 * MS, &one()).is_none());
+        assert_eq!(play.due(), Some(now + 44 * MS));
+        assert!(play.next(now + 300 * MS, &one()).is_none());
+        assert_eq!(play.due(), Some(now + 330 * MS));
+        assert!(film.add(frame(33)));
+        assert!(play.next(now + 330 * MS, &one()).is_some());
+        film.end();
+        assert!(play.next(now + 400 * MS, &one()).is_none());
+        assert!(play.broken && !play.is_on() && play.due().is_none());
+
+        // One that is not whole, or no picture of this file.
+        let other = Sheet {
+            size: (41, 30),
+            ..sheet()
+        };
+        for parts in [
+            vec![part(&sheet(), 0, 20)],
+            vec![part(&other, 0, 30)],
+            vec![vec![1, 2].into()],
+        ] {
+            let film = self::film();
+            let mut play = Play::new(film.clone(), now, true);
+            film.add(safe_read::Frame { parts, ..frame(33) });
+            assert!(play.next(now + 40 * MS, &one()).is_none());
+            assert!(play.broken && film.is_over());
+        }
+    }
+
+    #[test]
+    fn a_film_has_a_button_and_says_what_it_does() {
+        let moves = Sheet {
+            moves: true,
+            count: 1,
+            ..sheet()
+        };
+        let mut content = Content {
+            parts: vec![part(&moves, 0, 30)],
+            coming: true,
+            ..Content::default()
+        };
+        let mut body = body(&content);
+        assert!(body.notes().is_empty(), "nobody knows yet");
+        content.coming = false;
+        body.more(&content);
+        assert_eq!(body.notes(), ["没有播放动画，显示的是第一张"]);
+        assert_eq!(
+            (body.buttons().len(), body.typed('P', false)),
+            (5, Did::Nothing)
+        );
+
+        let film = film();
+        content.film = Some(film.clone());
+        body.more(&content);
+        assert!(body.notes().is_empty());
+        let button = |body: &Body| body.buttons()[5].name.clone();
+        assert_eq!(button(&body), "暂停（P）");
+        assert!(body.says().ends_with("动图，正在播放"));
+        assert_eq!(body.typed('P', true), Did::Nothing);
+        assert_eq!(body.typed('P', false), Did::Aloud("已暂停".into()));
+        assert_eq!((button(&body).as_str(), body.due()), ("播放（P）", None));
+        assert_eq!(body.press(5), Did::Aloud("正在播放".into()));
+        // One picture takes the place of the other, and that is no news.
+        let whole = || safe_read::Frame {
+            parts: vec![part(&moves, 0, 30)],
+            ..frame(33)
+        };
+        assert!(film.add(whole()));
+        let due = body.due().unwrap();
+        assert_eq!((body.tick(due), body.number), (Did::Frame, 1));
+        film.end();
+        let due = body.due().unwrap();
+        assert_eq!(body.tick(due), Did::Aloud("播放结束".into()));
+        assert_eq!(body.buttons().len(), 5);
+        assert_eq!(body.notes(), ["动画不完整，后面的画面已损坏或无法读取"]);
     }
 
     #[test]

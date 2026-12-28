@@ -143,6 +143,17 @@ fn png_orientation_beyond_the_head() {
     };
     let path = folder.file("a.png", make::png(&stored, png));
     has_corners(&see(path), dots.size);
+
+    let animated = make::png(&stored, Png { frames: 3, ..png });
+    let (_previewer, first) = common::show(folder.file("moving.png", animated));
+    has_corners(&first, dots.size);
+    let film = first.content().film.as_ref().unwrap();
+    // The other frames, including the first one again after rewinding, use Tape.
+    for _ in 0..3 {
+        let frame = common::next(film).unwrap();
+        assert_eq!(frame.held.unwrap().sheet, first.held().sheet);
+        assert_eq!(frame.dots.unwrap(), first.all());
+    }
 }
 
 #[test]

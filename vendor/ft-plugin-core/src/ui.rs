@@ -967,7 +967,7 @@ impl Node {
                     texts.chain(d.buttons.iter().map(|b| &b.label)).try_for_each(|t| text(t, MAX_TEXT))?;
                 }
                 let fits = |d: &Dial| {
-                    d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.value <= 100) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
+                    d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.fits()) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
                 };
                 if !(1..=MAX_DIALS).contains(&dials.len()) || !dials.iter().all(fits) {
                     return Err(Fault::Dials(self.id.clone()));
@@ -1197,7 +1197,7 @@ mod tests {
     fn dials_are_few_and_a_button_is_pressed_only_where_it_is() {
         let button = |id: &str, enabled, glow| DialButton { id: id.into(), label: "x".into(), enabled, strong: false, glow };
         let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
-        let ring = Ring { value: 100, level: Level::Info };
+        let ring = Ring { value: 100, ..Ring::default() };
         let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
         let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, stays: false }) };
         let ids = ["1", "2", "3", "4", "5", "6"];
@@ -1210,6 +1210,7 @@ mod tests {
         let bad = [
             Dial { rings: vec![ring; MAX_RINGS + 1], ..dial("1") },
             Dial { rings: vec![Ring { value: 101, ..ring }], ..dial("1") },
+            Dial { rings: vec![Ring { mark: Some(101), ..ring }], ..dial("1") },
             Dial { lines: vec![line; MAX_DIAL_LINES + 1], ..dial("1") },
             Dial { buttons: vec![button("a", true, None), button("b", true, None), button("c", true, None)], ..dial("1") },
             Dial { buttons: vec![button("a", true, glow(MAX_GLOW + 1))], ..dial("1") },

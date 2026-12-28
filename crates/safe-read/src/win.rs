@@ -24,12 +24,16 @@ use windows::Win32::System::ErrorReporting::{
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::JobObjects::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentThread, ResetEvent, SetEvent, SetThreadPriority,
-    WaitForMultipleObjects, WaitForSingleObject, INFINITE, THREAD_PRIORITY_HIGHEST,
+    CreateEventW, GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, ResetEvent,
+    SetEvent, SetProcessInformation, SetThreadPriority, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+    THREAD_PRIORITY_HIGHEST,
 };
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 
@@ -83,6 +87,19 @@ pub fn take_output() -> Option<std::fs::File> {
             return None;
         }
         Some(std::fs::File::from_raw_handle(output.0))
+    }
+}
+
+/// The two ends of a pipe, to read and to write. So much may be on its way before whoever writes has to wait.
+pub fn pipe(room: u32) -> io::Result<(OwnedHandle, OwnedHandle)> {
+    let (mut from, mut to) = (HANDLE::default(), HANDLE::default());
+    // SAFETY: both are owned from here on.
+    unsafe {
+        CreatePipe(&mut from, &mut to, None, room)?;
+        Ok((
+            OwnedHandle::from_raw_handle(from.0),
+            OwnedHandle::from_raw_handle(to.0),
+        ))
     }
 }
 
@@ -526,6 +543,26 @@ impl Event {
 pub fn hurry() {
     // SAFETY: sets the priority of this thread.
     let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST) };
+}
+
+/// Has this process run as fast as it can. Without a window that has the focus Windows takes it for one that may be slow, and
+/// has it run where that saves energy: what is made for somebody who watches comes too late then.
+/// <https://learn.microsoft.com/en-us/windows/win32/procthread/quality-of-service>
+pub fn full_speed() {
+    let how = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        StateMask: 0,
+    };
+    // SAFETY: the structure is the one that is named, and outlives the call. Before Windows 10 1709 nothing comes of it.
+    let _ = unsafe {
+        SetProcessInformation(
+            GetCurrentProcess(),
+            ProcessPowerThrottling,
+            std::ptr::from_ref(&how).cast(),
+            size_of_val(&how) as u32,
+        )
+    };
 }
 
 /// A file open to read from.

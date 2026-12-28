@@ -114,6 +114,34 @@ impl<'a, 'b> Send<'a, 'b> {
     }
 }
 
+/// Hands over all of one that is there with four bytes a dot, blue first, and is as large as it is held. `between` is called
+/// after each strip.
+pub fn all(out: &mut Out, sheet: &Sheet, dots: &[u8], between: &mut dyn FnMut()) {
+    let (w, h) = (sheet.held.0 as usize, sheet.held.1);
+    let most = ((MAX_PART - HEAD) / (w * 4)).clamp(1, ROWS);
+    let mut strip = Vec::new();
+    for (n, some) in dots.chunks(w * most * 4).enumerate() {
+        let some = some.as_chunks::<4>().0;
+        let (y, rows) = ((n * most) as u32, (some.len() / w) as u32);
+        let is_clear = |some: &[[u8; 4]]| some.iter().fold(255, |all, d| all & d[3]) != 255;
+        // Much that could be seen through is not.
+        let clear = some.chunks(w).any(is_clear);
+        strip.resize(HEAD + some.len() * bytes_of(clear), 0);
+        part::begin(&mut strip, sheet, y, rows, clear);
+        if clear {
+            strip[HEAD..].copy_from_slice(some.as_flattened());
+        } else {
+            // Not by several threads: where others work as well, the last of them is long in coming.
+            let to = strip[HEAD..].as_chunks_mut::<3>().0;
+            for (to, [b, g, r, _]) in to.iter_mut().zip(some) {
+                *to = [*b, *g, *r];
+            }
+        }
+        out.part(&strip, (y + rows).into(), Some(h.into()));
+        between();
+    }
+}
+
 /// Makes fewer rows of those that come, each with fewer dots.
 struct Smaller {
     clear: bool,
