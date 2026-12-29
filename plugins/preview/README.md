@@ -1,6 +1,6 @@
 # 文件预览
 
-开发中，不发布（`UNRELEASED`）。现在能显示图片、文本与代码、PDF，以及压缩文件里有哪些文件，也能播放影片与声音。其他文件先列出信息，或说明为什么读不了。
+开发中，不发布（`UNRELEASED`）。现在能显示图片、文本与代码、Markdown、PDF，以及压缩文件里有哪些文件，也能播放影片与声音。其他文件先列出信息，或说明为什么读不了。
 
 在文件资源管理器或桌面选一个文件，按空白键；再按一次、按 Esc 或 Enter 关闭。选取改变时跟着换。在输入框打 `预览` 打开面板，也可以把文件拖进去。
 
@@ -77,6 +77,38 @@ JPEG、PNG、GIF、WebP、BMP、TIFF 和 ICO 都能看。HEIC（`.heic`、`.heif
 - **上色**：C、C++、C#、Java、Kotlin、Swift、Go、Rust、Python、Ruby、PHP、JavaScript、TypeScript、CSS、SCSS、HTML、XML、SVG、JSON、YAML、TOML、INI、SQL、Shell、PowerShell、批处理、Lua、R、Dart、diff、Markdown。看起来像什么就上什么颜色，不检查语法，少数写法会上错。超过 1 MB 或用高对比度时不上色。
 - 平常看不见的字符（控制字符、多余的零宽字符、会改变显示顺序的方向字符）写成看得见的符号，例如 `[U+202E]`，代码看起来的顺序就是真正的顺序。
 - 只显示前 8 MB，每行只显示前 20,000 个字符，没有显示的会说明。
+
+## Markdown
+
+`.md`、`.markdown` 和 `.mkd` 打开时是排好版的：标题、段落、列表、待办、引用、表格、代码块和分隔线，粗体、斜体、删除线、行内代码与链接。下方写着现在从文件的第几行看起。
+
+| 操作 | 作用 |
+| --- | --- |
+| `R`，或下方的「原始文字」「排版」 | 在排版与文件里的原文之间切换，停在正在看的那一段附近 |
+| 滚轮、上下键、Page Up、Page Down、Home、End | 移动 |
+| 左右键、两指左右滑动，或拖动下面的横条 | 左右移动放不下的代码块或表格：上次移动的那一个，没有就是最上面的 |
+| Ctrl+滚轮、两指开合，或 `+` `-` | 放大、缩小，60% 到 400%。两种看法一样大 |
+| `0` | 回到 100% |
+
+- 看原文时，上面「文本与代码」的操作都能用。重新加载后维持原来的看法和位置；换文件后回到排版。
+- **编码**的判断和选择与文本一样，改了以后重新排版。
+- **代码块**按写着的语言上色，规则和文本一样；没写或不认识的不上色。
+- **表格**紧接在段落下面、中间没有空行时，第一行以 `|` 开头才是表格，不以 `|` 开头就是那个段落的文字；中间有空行时两种写法都是表格。每一栏最宽 22 个字，再长就换行。
+- **HTML** 照原样显示成文字，不执行也不排版。平常看不见的字符写成看得见的符号，例如 `[U+202E]`。
+- 开头的 `---` 资料区按代码显示。脚注和数学公式按原文显示。
+- 没有用网页引擎，也不联网。
+
+有这些情形时整份显示原文，上方一直写着原因，也不能切换到排版：
+
+- 文件超过 2 MB，或没有读完整；
+- 引用与列表，或强调与链接，一层套一层超过 32 层；
+- 表格一共超过 100,000 格；
+- 重复引用的链接展开后超过 8 MB；
+- 排版超过 3 秒，这时马上停止，不再占用处理器；
+- 需要的内存超过上限；
+- 排版时出错。
+
+还不能做的：图片只写着「[图片：说明]」；链接不能点；排版时不能搜索、选取和复制，没有目录，屏幕阅读器只读得到第几行。需要时按 `R` 看原文。
 
 ## PDF
 
@@ -244,6 +276,4 @@ JPEG、PNG、GIF、WebP、BMP、TIFF 和 ICO 都能看。HEIC（`.heic`、`.heif
 | 打开（`--open`）：请 Windows 打开一个文件。它不受 FinalTools 约束，所以打开的程序在 FinalTools 结束后仍在 | 到打开为止 |
 | 复制（`--copy`）：把一张图片放到剪贴板。复制要用很多内存，所以做完就结束 | 不到一秒 |
 
-触发与跟随在 [`crates/explorer-trigger`](../../crates/explorer-trigger/)，窗口在 [`crates/preview-window`](../../crates/preview-window/)，图片在 [`crates/preview-image`](../../crates/preview-image/)，文本在 [`crates/preview-text`](../../crates/preview-text/)，PDF 在 [`crates/preview-pdf`](../../crates/preview-pdf/)，影片与声音在 [`crates/preview-media`](../../crates/preview-media/)，压缩文件在 [`crates/preview-archive`](../../crates/preview-archive/)，读取、限时与隔离在 [`crates/safe-read`](../../crates/safe-read/)。
-
-Markdown 的解析在 [`crates/preview-markdown`](../../crates/preview-markdown/)，还没有接上，`.md` 现在按文本显示。表格紧接在段落下面、中间没有空行时，第一行以 `|` 开头才是表格，不以 `|` 开头就是那个段落的文字；中间有空行时两种写法都是表格。
+触发与跟随在 [`crates/explorer-trigger`](../../crates/explorer-trigger/)，窗口在 [`crates/preview-window`](../../crates/preview-window/)，图片在 [`crates/preview-image`](../../crates/preview-image/)，文本在 [`crates/preview-text`](../../crates/preview-text/)，Markdown 在 [`crates/preview-markdown`](../../crates/preview-markdown/)，PDF 在 [`crates/preview-pdf`](../../crates/preview-pdf/)，影片与声音在 [`crates/preview-media`](../../crates/preview-media/)，压缩文件在 [`crates/preview-archive`](../../crates/preview-archive/)，读取、限时与隔离在 [`crates/safe-read`](../../crates/safe-read/)。
