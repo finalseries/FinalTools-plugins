@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
+use windows::core::{implement, Interface, BOOL, BSTR, HRESULT, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -603,10 +603,16 @@ impl Person {
     }
 
     fn presses_one(&self, name: &str, last: bool) {
-        let button = until(&format!("“{name}” to press"), LONG, || {
-            self.reads(|all| Self::to_press(all, name, last))
+        // The page may have been drawn anew between the two. Then nobody was told, and it is looked for once more.
+        const GONE: HRESULT = HRESULT(0x8004_0201_u32 as i32);
+        until(&format!("“{name}” to press"), LONG, || {
+            let button = self.reads(|all| Self::to_press(all, name, last))?;
+            match Self::press(&button) {
+                Ok(()) => Some(()),
+                Err(e) if e.code() == GONE => None,
+                Err(e) => panic!("{name}: {e}"),
+            }
         });
-        Self::press(&button).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 
     /// The row of the page of processes in whose name that is, with a comma after it.

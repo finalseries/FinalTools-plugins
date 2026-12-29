@@ -368,8 +368,15 @@ fn is_without(source: &str, hub: &Hub, now: Instant) -> Option<&'static str> {
         "cards" => {
             let cards = hub.cards(now).value()?;
             let asleep = Shown::Unavailable(Lack::Asleep);
-            let is_asleep = cards.iter().all(|c| c.shown.map(|_| ()) == asleep);
-            is_asleep.then_some("no card that is awake")
+            // The one that Windows has when there is no driver, as in a virtual machine, counts nothing.
+            let is_basic = |name: &str| {
+                ["基本显示", "Basic Display"]
+                    .iter()
+                    .any(|b| name.contains(b))
+            };
+            let mut all = cards.iter();
+            all.all(|c| c.shown.map(|_| ()) == asleep || is_basic(&c.of.name.shown()))
+                .then_some("no card that is awake and counts")
         }
         _ => None,
     }
@@ -1215,7 +1222,9 @@ fn private(pid: u32) -> u64 {
 #[test]
 fn bytes_moved_are_those_of_the_files() {
     alone("bytes_moved_are_those_of_the_files", "", |_| {
-        let file = std::env::temp_dir().join(format!("sm-moved-{}", std::process::id()));
+        // `SM_FOLDER` may be on a disk of its own.
+        let folder = std::env::var_os("SM_FOLDER").map_or_else(std::env::temp_dir, Into::into);
+        let file = folder.join(format!("sm-moved-{}", std::process::id()));
         let mut sample = Sample::new(&format!("writes={}", file.display()));
         let mut watch = Watch::new(SECOND);
         let of = watch.find(sample.id()).unwrap();
@@ -1226,7 +1235,7 @@ fn bytes_moved_are_those_of_the_files() {
         });
         sample.tell("go");
         let (mut last, mut sum, mut idle) = (watch.hub.processes.read_at(), 0., 0);
-        watch.until(SECOND * 60, "the file", |hub, now| {
+        watch.until(SECOND * 180, "the file", |hub, now| {
             let at = hub.processes.read_at();
             if at != last {
                 let list = hub.processes.shown(now).value().unwrap();
@@ -1239,7 +1248,7 @@ fn bytes_moved_are_those_of_the_files() {
             idle >= 2
         });
         sample.hears("ready");
-        let real = 512. * f64::from(1 << 20);
+        let real = 2. * sample::megabytes() as f64 * f64::from(1 << 20);
         println!("{sum} against {real}");
         assert!((sum - real).abs() / real < 0.05);
         std::fs::remove_file(&file).unwrap();

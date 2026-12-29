@@ -43,6 +43,11 @@ required-features = ["trial"]
 name = "ending"
 required-features = ["trial"]
 
+# With what is recorded outside meanwhile.
+[[test]]
+name = "whole"
+required-features = ["trial"]
+
 # Only for a virtual machine that can be set back.
 [[test]]
 name = "restorable"

@@ -29,8 +29,13 @@ pub fn number(pid: u32) -> String {
 
 /// The page of processes, the newest first.
 pub fn open(place: &Place, view: &str) -> Person {
+    open_by(place, view, "falling")
+}
+
+/// By when they were started, `rising` or `falling`.
+pub fn open_by(place: &Place, view: &str, order: &str) -> Person {
     let items =
-        json!({"processes_view": view, "processes_sort": "created", "processes_order": "falling"});
+        json!({"processes_view": view, "processes_sort": "created", "processes_order": order});
     let all = json!({"format": 1, "saved": 1, "items": items});
     place.put("settings.json", all.to_string().as_bytes());
     place.wish("rights");

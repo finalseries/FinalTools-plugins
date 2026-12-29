@@ -249,7 +249,13 @@ fn sends(with: &str) {
     }
 }
 
-/// 256 MB to a file and back, not through the memory Windows keeps files in.
+/// How much [`writes`] moves each way, in MB. `SM_MEGABYTES` is another number, for a disk that has nothing else to do.
+pub fn megabytes() -> usize {
+    let set = std::env::var("SM_MEGABYTES").ok();
+    set.map_or(256, |n| n.parse().unwrap())
+}
+
+/// That to a file and back, not through the memory Windows keeps files in.
 fn writes(path: &str) {
     use std::os::windows::fs::OpenOptionsExt;
     const NO_BUFFERING: u32 = 0x2000_0000;
@@ -262,16 +268,12 @@ fn writes(path: &str) {
         open.custom_flags(NO_BUFFERING);
         open
     };
-    let mut file = open()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .unwrap();
-    (0..256).for_each(|_| file.write_all(part).unwrap());
+    // Never one that was there: the test removes it.
+    let mut file = open().write(true).create_new(true).open(path).unwrap();
+    (0..megabytes()).for_each(|_| file.write_all(part).unwrap());
     drop(file);
     let mut file = open().read(true).open(path).unwrap();
-    (0..256).for_each(|_| file.read_exact(part).unwrap());
+    (0..megabytes()).for_each(|_| file.read_exact(part).unwrap());
 }
 
 /// Windows where nobody sees them: visible to Windows, and far off every screen.

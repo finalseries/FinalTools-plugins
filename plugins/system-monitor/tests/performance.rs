@@ -588,6 +588,8 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
     person.key(DOWN);
     let steps = rows.len() - 2;
     for step in 0..steps {
+        // The window comes to the front when that of the test before is closed. Then the keyboard stays at what was pressed.
+        person.goes_to(&t(words::ITEMS));
         person.key(DOWN);
         let at = step + 2;
         let Some((from, _)) = groups.iter().rev().find(|(from, _)| at >= *from) else {
@@ -596,7 +598,7 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
         let n = at - from;
         let Some(name) = names.get(n) else { continue };
         let spoken = samples.get(n).map_or(name.as_str(), |(_, spoken)| *spoken);
-        until(&format!("{name:?} as the title"), LONG, || {
+        until(&format!("{name:?} as the title of row {at}"), LONG, || {
             title(&person.things()).filter(|t| t == spoken)
         });
         // The curves are told of without it.
