@@ -583,7 +583,7 @@ pub(super) extern "system" fn side_procedure(
                 DONE
             }
             WM_MOUSEHOVER => {
-                pane.hint_side(pane.side.hot.get());
+                pane.hint_side(pane.entry_at(pane.in_units(point(l))));
                 DONE
             }
             WM_MOUSELEAVE => {

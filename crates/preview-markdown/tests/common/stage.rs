@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use preview_window::desk::{Subject, What};
-use preview_window::{tick, Order, Remote, Setup, Windows};
+use preview_window::{tick, Order, Remote, Said, Setup, Windows};
 use safe_read::Config;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -52,8 +52,11 @@ fn aside() {
 
 pub struct Stage {
     pub folder: PathBuf,
-    remote: Remote,
+    pub remote: Remote,
     thread: Option<JoinHandle<()>>,
+    /// What the person likes so from now on, as it was told.
+    #[allow(dead_code)]
+    pub liked: Arc<Mutex<Vec<(String, i64)>>>,
     /// Let go of last: there is one desktop, and one folder.
     _alone: MutexGuard<'static, ()>,
 }
@@ -65,6 +68,8 @@ impl Stage {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         aside();
         let (give, given) = channel();
+        let liked: Arc<Mutex<Vec<_>>> = Arc::default();
+        let likes = liked.clone();
         let thread = std::thread::spawn(move || {
             aside();
             let mut config = Config::new(WORKER);
@@ -81,7 +86,11 @@ impl Stage {
                 }),
                 opener: WORKER.into(),
                 open: "--open",
-                said: Box::new(|_| {}),
+                said: Box::new(move |said| {
+                    if let Said::Like(what, how) = said {
+                        likes.lock().unwrap().push((what, how));
+                    }
+                }),
             };
             let (windows, remote) = Windows::new(setup).unwrap();
             give.send(remote).unwrap();
@@ -94,6 +103,7 @@ impl Stage {
             folder,
             remote: given.recv().unwrap(),
             thread: Some(thread),
+            liked,
             _alone: alone,
         }
     }
@@ -362,7 +372,9 @@ impl Shown {
 
     /// For somebody to look at, in the folder that `PREVIEW_PICTURES` names, if it names one.
     pub fn keep(&self, name: &str) {
-        let Some(folder) = std::env::var_os("PREVIEW_PICTURES") else {
+        // An empty name would be the folder of the source.
+        let folder = std::env::var_os("PREVIEW_PICTURES").filter(|name| !name.is_empty());
+        let Some(folder) = folder else {
             return;
         };
         let look = self.look(self.window);

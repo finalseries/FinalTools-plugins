@@ -10,6 +10,9 @@
 //! The process that reads does that ([`Markdown`]), after it handed over the text as it is. The window ([`body`]) makes one
 //! thing under another of it and lays out what is seen, and has the text for whenever there is nothing better: until it is
 //! there, if the person wants it, and if that process fails, takes too long or too much.
+//!
+//! All that is seen is one text as well, with a place for each letter: that is what is looked through, picked and copied, and
+//! what a screen reader has, with the headings, lists and tables it is made of.
 
 #![cfg(windows)]
 #![forbid(unsafe_code)]
@@ -20,6 +23,7 @@ mod document;
 mod flow;
 mod front;
 pub mod link;
+mod outline;
 mod pack;
 mod page;
 mod parse;

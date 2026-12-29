@@ -4,6 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use preview_text::body::{HIGH, NOTCH};
@@ -15,6 +16,7 @@ use preview_window::Painter;
 use crate::document::Block;
 use crate::flow::{Flow, Item, What, NARROWEST, WIDEST};
 use crate::link::Goes;
+use crate::outline::Structure;
 use crate::page::{On, Page};
 use crate::set::{Beside, Inks, Laid, Placed, Press, Room, Words, BAR, PAD};
 
@@ -102,7 +104,8 @@ struct Spot {
 }
 
 pub(crate) struct View {
-    pub flow: Flow,
+    pub flow: Arc<Flow>,
+    outline: Arc<Structure>,
     pub seek: Seek,
     wishes: Vec<Wish>,
     /// Where the mouse is while it selects, and when it moves on because that is outside.
@@ -141,7 +144,9 @@ fn is_in(area: &Area, (x, y): (f32, f32)) -> bool {
 
 impl View {
     pub fn new(flow: Flow) -> View {
+        let flow = Arc::new(flow);
         View {
+            outline: Arc::new(Structure::new(flow.clone())),
             seek: Seek::of(&flow.reading),
             wishes: Vec::new(),
             drag: None,
@@ -1044,6 +1049,7 @@ impl View {
         let last = self.at((area.x + area.w, area.y + area.h - 1.0));
         Script {
             letters: self.flow.reading.letters(),
+            outline: Some(self.outline.clone()),
             picked: self.seek.here(first),
             seen: first..last.max(first),
         }

@@ -345,9 +345,13 @@ impl Body {
             return None;
         };
         let range = leaf.text.start as usize..leaf.text.end as usize;
+        let is_cut = range.len() > most;
         let mut text = flow.reading.letters().text(range, most);
         if text.contains('\n') {
             text = text.replace('\n', " ");
+        }
+        if is_cut {
+            text.push('…');
         }
         Some((level, text))
     }
@@ -1162,5 +1166,48 @@ mod tests {
             assert_eq!(is_markdown(&new), is, "{name}");
         }
         assert_eq!(Encoding::of_label(b""), None, "that asks to guess");
+    }
+
+    #[test]
+    fn what_is_copied_is_what_is_seen_with_the_lines_ending_as_in_the_file() {
+        let text = "# a *b*\r\n\r\n1. c [d](https://e.example/f)\r\n2. - [x] g\r\n\r\n\
+            |h|i|\r\n|-|-|\r\n|j|![k](l.png)|\r\n\r\n```\r\nm\r\n\tn\r\n```\r\n";
+        let mut test = Test::set(text);
+        assert_eq!(
+            test.body.typed('C', true),
+            Did::Say("没有选取文字，剪贴板没有改变".into())
+        );
+        test.body.typed('A', true);
+        let is = "a b\r\n1. c d\r\n2. ☑ g\r\nh\ti\r\nj\t[图片：k]\r\nm\r\n\tn";
+        let copied = Did::Copy(is.into(), "已复制".into());
+        assert_eq!(test.body.typed('C', true), copied);
+        assert_eq!(test.body.press(COPY), copied);
+        // And only what is picked, across what it is in.
+        let script = test.body.script().unwrap();
+        let end = script.letters.end();
+        let find = |what: &str| {
+            let found = script.letters.find(what, 0..end, false, true);
+            found.unwrap()
+        };
+        let part = find("d").start..find("i").end;
+        test.body.go(part, Go::Select);
+        let copied = Did::Copy("d\r\n2. ☑ g\r\nh\ti".into(), "已复制".into());
+        assert_eq!(test.body.typed('C', true), copied);
+    }
+
+    #[test]
+    fn a_very_long_heading_is_said_as_far_as_it_goes() {
+        let test = Test::set(&format!("# {}\n\n###### b\n", "字".repeat(9_000)));
+        let entry = test.body.entry(0);
+        assert!(
+            entry.len() <= HINT + 8 && entry.ends_with("字…"),
+            "{}",
+            entry.len()
+        );
+        assert_eq!(
+            (test.body.entry(1), test.body.level(1)),
+            ("b".into(), Some(6))
+        );
+        assert_eq!(test.body.entry(2), "");
     }
 }

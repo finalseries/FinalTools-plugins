@@ -14,6 +14,7 @@ use crate::canvas::{Painter, Style};
 use crate::card::Info;
 use crate::desk::{Likings, Subject};
 use crate::look::Color;
+use crate::outline::Outline;
 
 /// In units: a dot at 100 %.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -198,6 +199,8 @@ pub trait Letters: Send + Sync {
 #[derive(Clone)]
 pub struct Script {
     pub letters: Arc<dyn Letters>,
+    /// What it is made of, if that is more than lines.
+    pub outline: Option<Arc<dyn Outline>>,
     /// What is selected. Nothing where it begins and ends at the same place.
     pub picked: Range<usize>,
     /// From the first that is seen of it to the last.

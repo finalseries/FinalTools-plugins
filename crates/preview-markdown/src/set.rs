@@ -371,7 +371,7 @@ pub(crate) enum Beside {
     },
     Mark {
         x: f32,
-        words: Words,
+        words: Box<Words>,
     },
     /// It is a sign, and `at` that place of [`Flow::reading`].
     ToDo {
@@ -542,6 +542,7 @@ impl Press<'_> {
                     };
                     let words = words.lay(self.to, flow, false, how);
                     let x = from + (more - 0.4 * size - words.set.wide).max(0.0);
+                    let words = Box::new(words);
                     beside.push(Beside::Mark { x, words });
                 }
             }

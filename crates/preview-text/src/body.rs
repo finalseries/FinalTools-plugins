@@ -815,6 +815,7 @@ impl body::Body for Body {
         // Until there is something, it is only a message.
         (self.doc.lines() > 0).then(|| Script {
             letters: self.doc.clone(),
+            outline: None,
             picked: self.seek.here(self.first()),
             seen: self.seen.borrow().clone(),
         })

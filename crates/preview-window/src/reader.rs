@@ -15,15 +15,16 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::body::Script;
 use crate::desk::Id;
+use crate::outline::Way;
 use crate::reading::{array, News, Now, Reading, Whole};
 use crate::system::window;
 
 /// All of it is asked for on the thread of the window.
-struct Lines {
-    window: isize,
+pub(crate) struct Lines {
+    pub window: isize,
     /// Each with where it is in the window.
     all: Mutex<Vec<(String, RECT)>>,
-    text: Arc<Reading>,
+    pub text: Arc<Reading>,
     /// Of a text, whose name changes with every row it is moved by.
     name: Mutex<String>,
 }
@@ -49,7 +50,12 @@ impl Lines {
         self.all.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn inside(&self) -> RECT {
+    /// All of the content.
+    pub fn root(self: &Arc<Self>) -> IRawElementProviderFragment {
+        Content(self.clone()).into()
+    }
+
+    fn all_of(&self) -> RECT {
         let mut inside = RECT::default();
         // SAFETY: only asks.
         let _ = unsafe { GetClientRect(window(self.window), &mut inside) };
@@ -62,7 +68,7 @@ impl Lines {
 }
 
 /// There is none, which is no error.
-fn none<T>() -> Result<T> {
+pub(crate) fn none<T>() -> Result<T> {
     Err(windows::core::Error::empty())
 }
 
@@ -122,6 +128,16 @@ impl IRawElementProviderSimple_Impl for Content_Impl {
 impl IRawElementProviderFragment_Impl for Content_Impl {
     fn Navigate(&self, way: NavigateDirection) -> Result<IRawElementProviderFragment> {
         let count = self.0.all().len();
+        let to = if way == NavigateDirection_FirstChild {
+            Some(Way::First)
+        } else if way == NavigateDirection_LastChild {
+            Some(Way::Last)
+        } else {
+            None
+        };
+        if let Some(element) = to.and_then(|way| self.0.outer(way)) {
+            return Ok(element.into());
+        }
         if way == NavigateDirection_FirstChild {
             self.line(0)
         } else if way == NavigateDirection_LastChild {
@@ -138,7 +154,7 @@ impl IRawElementProviderFragment_Impl for Content_Impl {
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        Ok(self.0.on_screen(self.0.inside()))
+        Ok(self.0.on_screen(self.0.all_of()))
     }
 
     fn GetEmbeddedFragmentRoots(&self) -> Result<*mut SAFEARRAY> {
@@ -160,8 +176,12 @@ impl IRawElementProviderFragmentRoot_Impl for Content_Impl {
         let is_in = |at: &UiaRect| {
             (at.left..at.left + at.width).contains(&x) && (at.top..at.top + at.height).contains(&y)
         };
-        if !is_in(&self.0.on_screen(self.0.inside())) {
+        if !is_in(&self.0.on_screen(self.0.all_of())) {
             return none();
+        }
+        let place = self.0.text.place_at(x, y);
+        if let Some(element) = place.and_then(|at| self.0.element_at(at, (x, y))) {
+            return Ok(element.into());
         }
         let found = {
             let all = self.0.all();
@@ -208,7 +228,7 @@ impl IRawElementProviderSimple_Impl for Line_Impl {
         } else if what == UIA_IsKeyboardFocusablePropertyId {
             false.into()
         } else if what == UIA_IsOffscreenPropertyId {
-            let inside = self.0.inside();
+            let inside = self.0.all_of();
             (at.bottom <= inside.top || at.top >= inside.bottom).into()
         } else {
             VARIANT::default()
@@ -241,7 +261,7 @@ impl IRawElementProviderFragment_Impl for Line_Impl {
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
         let (_, at) = self.get()?;
-        let inside = self.0.inside();
+        let inside = self.0.all_of();
         // Only what is seen of it.
         let at = RECT {
             top: at.top.clamp(inside.top, inside.bottom),
@@ -272,10 +292,10 @@ pub(crate) struct Reader {
 
 impl Reader {
     pub fn new(id: Id, window: HWND) -> Reader {
-        let lines = Arc::new(Lines {
+        let lines = Arc::new_cyclic(|lines| Lines {
             window: window.0 as isize,
             all: Mutex::default(),
-            text: Arc::new(Reading::new(id, window.0 as isize)),
+            text: Arc::new(Reading::new(id, window.0 as isize, lines.clone())),
             name: Mutex::default(),
         });
         let content = Content(lines.clone()).into();
@@ -312,6 +332,7 @@ impl Reader {
             .unwrap_or_else(PoisonError::into_inner) = name;
         let news = self.lines.text.set(script.map(|script| Now {
             letters: Arc::downgrade(&script.letters),
+            outline: script.outline.as_ref().map(Arc::downgrade),
             picked: script.picked,
             seen: script.seen,
         }));
@@ -323,6 +344,11 @@ impl Reader {
         // SAFETY: only tells.
         unsafe {
             if UiaClientsAreListening().as_bool() {
+                if news == News::Text {
+                    let how = StructureChangeType_ChildrenInvalidated;
+                    let none = std::ptr::null_mut();
+                    let _ = UiaRaiseStructureChangedEvent(&self.content, how, none, 0);
+                }
                 let _ = UiaRaiseAutomationEvent(&self.content, event);
             }
         }
