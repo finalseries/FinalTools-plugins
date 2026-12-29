@@ -200,8 +200,10 @@ function Get-Signature([byte[]]$bytes) {
 # The newest CI runs of main that $filter (gh run list's flags) lets through.
 function Get-Runs([string]$what, [string[]]$filter) {
   $json = Invoke-Checked $what { gh run list -R $Repo --workflow $Workflow --branch main --limit 10 --json databaseId,headSha,status,createdAt @filter }
-  # Windows PowerShell's ConvertFrom-Json gives the list whole, as one object; @() of that is the list itself.
+  # Windows PowerShell's ConvertFrom-Json gives the list whole, as one object; PowerShell 7's gives its items, and
+  # nothing for an empty list, which @() would hold as one $null.
   $runs = ($json -join '') | ConvertFrom-Json
+  if ($null -eq $runs) { return @() }
   return @($runs)
 }
 
@@ -212,12 +214,13 @@ function Start-Run {
   # gh's own --jq is not used for these: an expression with quotes in it does not reach gh whole from every PowerShell.
   $going = @(Get-Runs 'asking for the release runs' @('--event', 'workflow_dispatch') | Where-Object { $_.status -ne 'completed' } | ForEach-Object { "$($_.databaseId) ($($_.headSha.Substring(0, 8)), $($_.status))" })
   if ($going.Count) { throw "a release run is going already: $($going -join ', '). Starting another would cancel it: wait for it, and publish with -Run" }
-  $since = (Get-Date).ToUniversalTime().AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  # Compared as points in time: PowerShell 7 reads createdAt as a DateTime, Windows PowerShell leaves it a string.
+  $since = [DateTimeOffset]::UtcNow.AddSeconds(-5)
   Invoke-Checked 'starting the run' { gh workflow run $Workflow -R $Repo --ref main } | Out-Null
   $mine = @()
   for ($i = 0; $i -lt 30 -and $mine.Count -eq 0; $i++) {
     Start-Sleep -Seconds 3
-    $mine = @(Get-Runs 'looking for the run' @('--event', 'workflow_dispatch', '--user', $me) | Where-Object { $_.createdAt -ge $since })
+    $mine = @(Get-Runs 'looking for the run' @('--event', 'workflow_dispatch', '--user', $me) | Where-Object { [DateTimeOffset]$_.createdAt -ge $since })
   }
   if ($mine.Count -eq 0) { throw "the run did not appear in 90 s: look at https://github.com/$Repo/actions/workflows/$Workflow" }
   if ($mine.Count -gt 1) { throw "$($mine.Count) release runs were started at once ($(($mine | ForEach-Object { $_.databaseId }) -join ', ')); all but the newest will be cancelled. Take the newest once it has finished, with -Run" }
