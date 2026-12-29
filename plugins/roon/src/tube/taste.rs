@@ -775,8 +775,16 @@ mod tests {
         let account = super::super::Account(vec![("SAPISID".into(), "x".into())]);
         let client = Client::new(Arc::new(site), Some(account));
         let list = guess.list(0, &client).unwrap();
-        assert!(list.iter().any(|p| p.why == "你在 YouTube 赞过"));
         assert!(list.iter().any(|p| p.why.starts_with("和《liked")));
+        // Whether one that is liked is in a list is chance, unless there is nothing else left.
+        let rest = {
+            let taste = lock(&guess.taste);
+            let others = taste.pool.alike.iter().flat_map(|a| &a.3);
+            let others = others.chain(&taste.pool.home).map(name).collect();
+            taste.list(&others, seconds(), &mut dice())
+        };
+        assert_eq!(rest.len(), 5);
+        assert!(rest.iter().all(|p| p.why == "你在 YouTube 赞过"));
         client.sign(None);
         guess.other_person();
         let list = guess.list(0, &client).unwrap();
