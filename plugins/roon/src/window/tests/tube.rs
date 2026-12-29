@@ -728,22 +728,128 @@ fn a_song_that_is_not_wanted_is_gone_at_once(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     zoned("stopped", false, &mut t, &board, cx);
     until(&board, cx, guessed);
-    let titles = |b: &mut Board| match &b.rows {
-        Rows::Entries(entries) => entries.iter().map(|e| e.title.clone()).collect::<Vec<_>>(),
-        _ => panic!(),
-    };
-    let before = board.update(cx, |b, _| titles(b));
+    let before = titles(&board, cx);
     click_in("row-0", "entry-more", cx);
     assert!(!there("after", cx) && !there("last", cx));
     click("never", cx);
     until(&board, cx, |b| !b.guess.acting());
     assert_eq!(t.done(), [format!("Never Offer: {}", before[0])]);
-    assert_eq!(board.update(cx, |b, _| titles(b)), before[1..]);
+    assert_eq!(titles(&board, cx), before[1..]);
     click("more", cx);
     click("forget", cx);
     assert_eq!(t.ordered(), [Order::Forget]);
     until(&board, cx, guessed);
-    assert_eq!(board.update(cx, |b, _| titles(b)), before);
+    assert_eq!(titles(&board, cx), before);
+}
+
+/// The titles that are in the list on the right.
+fn titles(board: &Entity<Board>, cx: &mut VisualTestContext) -> Vec<String> {
+    board.update(cx, |b, _| match &b.rows {
+        Rows::Entries(entries) => entries.iter().map(|e| e.title.clone()).collect(),
+        _ => panic!(),
+    })
+}
+
+#[gpui::test]
+fn what_plays_is_liked_by_the_heart_beside_its_name(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("heart", cx));
+    zoned("playing", true, &mut t, &board, cx);
+    let (heart, title) = (at("heart", cx), at("title", cx));
+    assert!(heart.left() >= title.right(), "{heart:?} {title:?}");
+    assert!(heart.right() <= at("cover", cx).right() + px(1.));
+    click("heart", cx);
+    assert_eq!(t.ordered(), [Order::Love(true)]);
+    let loved = Standing {
+        loved: true,
+        ..Standing::default()
+    };
+    stands(loved, &t, &board, cx);
+    click("heart", cx);
+    assert_eq!(t.ordered(), [Order::Love(false)]);
+    // A server has nowhere to keep it.
+    from(Source::Roon, &t, &board, cx);
+    zoned("playing", true, &mut t, &board, cx);
+    assert!(!there("heart", cx));
+}
+
+#[gpui::test]
+fn songs_that_may_be_liked_are_under_the_headings_of_their_sorts(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    let heads = ["head-合口味", "head-跨出一步", "head-开新坑"];
+    let tops: Vec<_> = heads.map(|id| at(id, cx).top()).into();
+    assert!(tops.is_sorted() && at("row-0", cx).top() >= at(heads[0], cx).bottom());
+    // The keys go over them, and the first one is seen again with the first song.
+    let count = titles(&board, cx).len();
+    for _ in 0..count {
+        press("down", &board, cx);
+    }
+    assert_eq!(board.update(cx, |b, _| b.chosen), Some(count - 1));
+    for _ in 1..count {
+        press("up", &board, cx);
+    }
+    assert!(there(heads[0], cx) && there("row-0", cx));
+    // Liked, it stays where it is.
+    click_in("row-0", "entry-more", cx);
+    click("love", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    let first = titles(&board, cx)[0].clone();
+    assert_eq!(t.done(), [format!("Love: {first}")]);
+    assert_eq!(titles(&board, cx).len(), count);
+}
+
+#[gpui::test]
+fn what_is_known_of_the_person_is_seen_and_put_right(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    click("to-taste", cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched.last().unwrap(), "\u{0}taste");
+    assert!(there("tastes", cx) && !there("guessed", cx));
+    assert!(there("head-喜欢的歌", cx));
+    let all = titles(&board, cx);
+    // Not liked any more, it is gone from there.
+    click_in("row-0", "entry-more", cx);
+    assert!(there("unlove", cx) && !there("love", cx));
+    click("unlove", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Unlove: {}", all[0])]);
+    assert_eq!(titles(&board, cx), all[1..]);
+    // And one that was not to be offered may be again.
+    for _ in 1..all.len() {
+        press("down", &board, cx);
+    }
+    assert!(there("head-不再推荐的歌", cx));
+    let last = format!("row-{}", all.len() - 2).leak();
+    click_in(last, "entry-more", cx);
+    assert!(there("allow", cx) && !there("never", cx));
+    click("allow", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Offer Again: {}", all.last().unwrap())]);
+    assert_eq!(titles(&board, cx), all[1..all.len() - 1]);
+    // A musician opens, and it goes back one step at a time.
+    let musician = format!("row-{}", all.len() - 3).leak();
+    click(musician, cx);
+    until(&board, cx, |b| {
+        b.guess.depth() == 2 && b.guess.opened().is_some_and(|o| !o.busy)
+    });
+    press("escape", &board, cx);
+    assert!(there("tastes", cx));
+    press("escape", &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("guessed", cx) && !there("tastes", cx));
+    // It is there for the asking while something plays too.
+    zoned("playing", true, &mut t, &board, cx);
+    click("more", cx);
+    click("taste", cx);
+    until(&board, cx, guessed);
+    assert!(there("tastes", cx));
+    click("back", cx);
+    assert!(!there("tastes", cx) && !there("guessed", cx));
 }
 
 #[gpui::test]

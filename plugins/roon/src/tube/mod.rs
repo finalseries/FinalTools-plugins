@@ -7,6 +7,7 @@
 
 pub mod api;
 pub mod deck;
+mod guess;
 mod kit;
 #[allow(unsafe_code)]
 mod media;
@@ -37,8 +38,8 @@ use crate::{lock, net, random, win};
 use api::{Account, Client, Fetch, Renew, Unrenewed, Wrong};
 pub use api::{Plan, Who};
 use deck::{Deck, Track};
+use guess::Guess;
 use shelf::Shelf;
-use taste::Guess;
 use tv::{Screen, Site, Unlinked};
 pub use web::{close_page, move_page, next_page};
 
@@ -253,6 +254,8 @@ pub struct Standing {
     pub looks: bool,
     /// What plays is a film by itself.
     pub is_film: bool,
+    /// The person gave it a heart.
+    pub loved: bool,
     /// One is to be seen.
     pub film: bool,
     /// The TVs that were linked, by number and name, and the one it is heard on, if not here.
@@ -725,6 +728,12 @@ impl<W: Way> Tube<W> {
                 self.stand();
             }
             Order::SignOut => self.sign_out(),
+            Order::Love(on) => {
+                if let Some(item) = self.deck.current() {
+                    self.guess.love(&item.track, on);
+                }
+                self.look_at_heart();
+            }
             Order::Forget => self.forget(),
             // What only a server has, and what was meant for one.
             _ => {}
@@ -785,6 +794,16 @@ impl<W: Way> Tube<W> {
             false => ("没能删除听歌记录，请再试一次".into(), true),
         };
         self.desk.way.tell(News::Said { text, wrong });
+        self.look_at_heart();
+    }
+
+    /// Whether what plays has one, which may have changed.
+    fn look_at_heart(&mut self) {
+        let current = self.deck.current();
+        let loved = current.is_some_and(|i| self.guess.is_loved(&i.track));
+        if std::mem::replace(&mut self.standing.loved, loved) != loved {
+            self.stand();
+        }
     }
 
     fn set(&mut self, name: &str, to: &Value) {
@@ -960,6 +979,7 @@ impl<W: Way> Tube<W> {
         (self.awaits, self.as_film) = (false, false);
         self.standing.looks = false;
         (self.standing.is_film, self.standing.film) = (track.film, false);
+        self.standing.loved = self.guess.is_loved(&track);
         (self.at, self.of) = (from, track.length);
         (self.ordered, self.heard, self.sought) = (now, now, None);
         (self.standing.trouble, self.standing.ad) = (None, None);
@@ -1433,8 +1453,14 @@ impl<W: Way> Tube<W> {
         let Some(first) = tracks.first().cloned() else {
             return;
         };
-        if act == Act::Never {
-            return self.guess.never(&first);
+        match act {
+            Act::Love | Act::Unlove => self.guess.love(&first, act == Act::Love),
+            Act::Never | Act::Allow => self.guess.never(&first, act == Act::Never),
+            _ => {}
+        }
+        if matches!(act, Act::Love | Act::Unlove | Act::Never | Act::Allow) {
+            // It may be the one that plays.
+            return self.look_at_heart();
         }
         // Of a whole list nobody knows which of them the person wants.
         if tracks.len() == 1 {
@@ -1464,7 +1490,7 @@ impl<W: Way> Tube<W> {
                 self.desk.kept.tube.radio = true;
                 self.desk.save_or_warn();
             }
-            Act::Never => return,
+            Act::Love | Act::Unlove | Act::Never | Act::Allow => return,
         }
         self.more = None;
         self.begin(0.0);

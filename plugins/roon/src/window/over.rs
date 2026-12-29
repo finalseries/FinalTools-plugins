@@ -5,7 +5,9 @@ use gpui::{point, AnyElement, ClickEvent, Modifiers, MouseDownEvent};
 use super::icons::{self, icon};
 use super::parts::{bar, button, button_in, plain, shadow, tip, Line};
 use super::*;
+use crate::finder::Kind;
 use crate::keys::Combo;
+use crate::tube::shelf::{HEARTS, NEVERS};
 use crate::zones::{Output, State, Zone};
 
 const MENU: f32 = 188.;
@@ -563,6 +565,8 @@ impl Board {
                 } else {
                     "登录 Google"
                 };
+                let taste =
+                    cx.listener(|board, _: &ClickEvent, _, cx| board.turn_to_taste(true, cx));
                 let forget = cx.listener(|board, _: &ClickEvent, _, cx| {
                     board.over = None;
                     board.player().order(Order::Forget);
@@ -572,7 +576,8 @@ impl Board {
                 });
                 lines.extend([
                     item("sign", words, false).on_click(sign),
-                    item("forget", "清空「猜你喜欢」的记录", false).on_click(forget),
+                    item("taste", "我的口味", false).on_click(taste),
+                    item("forget", "清空听歌记录", false).on_click(forget),
                     rule().id("rule-compat"),
                     item("compat", "兼容播放模式", now.compat).on_click(compat),
                     told.id("told-compat"),
@@ -642,16 +647,26 @@ impl Board {
             acts.insert(1, ("mixed", "随机播放", Act::Shuffle));
         }
         acts.push(("similar", "播放类似的音乐", Act::Radio));
-        if self.is_guessing() {
+        if self.is_guessing() && !self.tastes {
             // Nothing plays that it could come after.
             acts.retain(|a| a.2 != Act::Next && a.2 != Act::Queue);
-            acts.push(("never", "不再推荐这首", Act::Never));
+        }
+        if self.tube().is_some() && !entry.opens && entry.kind == Kind::Track {
+            acts.push(match entry.under.as_deref() {
+                Some(HEARTS) => ("unlove", "从喜欢的歌里移除", Act::Unlove),
+                _ => ("love", "喜欢这首", Act::Love),
+            });
+            match entry.under.as_deref() {
+                Some(NEVERS) => acts.push(("allow", "可以再推荐这首", Act::Allow)),
+                _ if self.is_guessing() => acts.push(("never", "不再推荐这首", Act::Never)),
+                _ => {}
+            }
         }
         let high = LINE * acts.len() as f32 + 14.;
         let lines = acts.into_iter().map(|(id, words, act)| {
             let entry = entry.clone();
             let press = cx.listener(move |board, _: &ClickEvent, _, cx| match act {
-                Act::Never => board.never(&entry, cx),
+                Act::Love | Act::Unlove | Act::Never | Act::Allow => board.judge(&entry, act, cx),
                 act => board.act(&entry, act, cx),
             });
             item(id, words, false).on_click(press)

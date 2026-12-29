@@ -280,6 +280,8 @@ pub fn is_song(id: &str) -> bool {
 
 /// What it is called, and what is in it.
 type Content = (String, Vec<Found>);
+/// Names, and what to ask for each with.
+type Names = Vec<(String, String)>;
 
 struct Kept {
     of: String,
@@ -610,6 +612,51 @@ impl Client {
         Ok(tracks(read(first(&answer, "musicPlaylistShelfRenderer"))))
     }
 
+    /// The songs of a musician that are heard most, and whom others hear who hear them.
+    pub fn musician(&self, id: &str) -> Result<(Vec<Track>, Names), Wrong> {
+        let answer = self.ask("browse", json!({"browseId": id}))?;
+        let songs = tracks(read(first(&answer, "musicShelfRenderer")));
+        let other = |f| match f {
+            Found::List(l) if l.kind == Kind::Artist && l.id != id => Some((l.title, l.id)),
+            _ => None,
+        };
+        let others = read(&answer).into_iter().filter_map(other).collect();
+        Ok((songs, others))
+    }
+
+    /// The genres there are: names, and what to ask for each with.
+    pub fn genres(&self) -> Result<Names, Wrong> {
+        let answer = self.ask("browse", json!({"browseId": "FEmusic_moods_and_genres"}))?;
+        // Before them are the moods, which are no kind of music.
+        let grids = named(&answer, "gridRenderer");
+        let all = grids
+            .last()
+            .map(|g| named(g, "musicNavigationButtonRenderer"));
+        let one = |of: &Value| {
+            let name = clean(&text(&of["buttonText"]));
+            let id = of["clickCommand"]["browseEndpoint"]["params"].as_str()?;
+            Some((genre(&name)?.to_string(), id.to_string()))
+        };
+        Ok(all.into_iter().flatten().filter_map(one).collect())
+    }
+
+    /// Songs of a genre, and how often each was heard.
+    pub fn genre(&self, id: &str) -> Result<Vec<(Track, f64)>, Wrong> {
+        let body = json!({"browseId": "FEmusic_moods_and_genres_category", "params": id});
+        let answer = self.ask("browse", body)?;
+        let one = |of: &Value| match row(of)? {
+            Found::Track(track) => {
+                let line = &of["flexColumns"][1]["musicResponsiveListItemFlexColumnRenderer"];
+                let line = text(&line["text"]);
+                let times = line.split(DOT).find_map(times);
+                Some((track, times.unwrap_or(0.0)))
+            }
+            Found::List(_) => None,
+        };
+        let all = named(&answer, "musicResponsiveListItemRenderer").into_iter();
+        Ok(all.filter_map(one).collect())
+    }
+
     /// The song with this id.
     pub fn song(&self, id: &str) -> Result<Track, Wrong> {
         let ask = || {
@@ -760,6 +807,48 @@ fn first<'a>(of: &'a Value, name: &str) -> &'a Value {
     look(of, name).unwrap_or(&Value::Null)
 }
 
+/// All things of this name, in their order, and none that is in another one.
+fn named<'a>(of: &'a Value, name: &str) -> Vec<&'a Value> {
+    fn look<'a>(of: &'a Value, name: &str, all: &mut Vec<&'a Value>) {
+        match of {
+            Value::Object(own) => own.iter().for_each(|(key, value)| match key == name {
+                true => all.push(value),
+                false => look(value, name, all),
+            }),
+            Value::Array(own) => own.iter().for_each(|v| look(v, name, all)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    look(of, name, &mut all);
+    all
+}
+
+/// What to call a genre, of which the site leaves some in English. None for what is no kind of music.
+fn genre(name: &str) -> Option<&str> {
+    match name {
+        "" | "Decades" => None,
+        // What is heard there is all from the West.
+        "Pop" | "流行音乐" => Some("欧美流行音乐"),
+        "Taiwan music" => Some("台湾音乐"),
+        // All that is sung in a language is no kind of music either.
+        "Thai" => None,
+        name => Some(name).filter(|n| !n.ends_with('语')),
+    }
+}
+
+/// `1.2亿次观看` as a number.
+fn times(text: &str) -> Option<f64> {
+    let number = text.trim().strip_suffix("次观看")?.trim();
+    let (number, of) = match (number.strip_suffix('亿'), number.strip_suffix('万')) {
+        (Some(number), _) => (number, 1e8),
+        (_, Some(number)) => (number, 1e4),
+        _ => (number, 1.0),
+    };
+    let number: f64 = number.trim().replace(',', "").parse().ok()?;
+    Some(number * of)
+}
+
 /// What to ask for the rest of a list with.
 fn on(of: &Value) -> Option<String> {
     let token = &first(first(of, "continuationItemRenderer"), "continuationCommand")["token"];
@@ -822,6 +911,15 @@ fn album(runs: &Value) -> Option<String> {
     Some(clean(album["text"].as_str()?))
 }
 
+/// The first musician among these, and the id of their page.
+fn by(runs: &Value) -> Option<(String, String)> {
+    let runs = runs["runs"].as_array()?;
+    let by = runs.iter().find(|r| page_type(r).ends_with("_ARTIST"))?;
+    let id = by["navigationEndpoint"]["browseEndpoint"]["browseId"].as_str()?;
+    let name = clean(by["text"].as_str()?);
+    (is_id(id) && !name.is_empty()).then(|| (name, id.into()))
+}
+
 /// A line of a list.
 fn row(of: &Value) -> Option<Found> {
     let column =
@@ -838,6 +936,7 @@ fn row(of: &Value) -> Option<Found> {
             id: id.into(),
             title,
             artist: clean(second.split(DOT).next().unwrap_or_default()),
+            by: by(column(1)),
             album: album.unwrap_or_default(),
             length: length(&text(fixed)).or(second.split(DOT).find_map(length)),
             image: image(&of["thumbnail"]),
@@ -862,7 +961,7 @@ fn tile(of: &Value) -> Option<Found> {
 
 /// One of the songs that come next.
 fn next(of: &Value) -> Option<Found> {
-    let by = &of["longBylineText"];
+    let line = &of["longBylineText"];
     let id = of["videoId"].as_str().filter(|i| is_song(i))?;
     if of["unplayableText"].is_object() {
         return None;
@@ -870,8 +969,9 @@ fn next(of: &Value) -> Option<Found> {
     Some(Found::Track(Track {
         id: id.into(),
         title: clean(&text(&of["title"])),
-        artist: clean(text(by).split(DOT).next().unwrap_or_default()),
-        album: album(by).unwrap_or_default(),
+        artist: clean(text(line).split(DOT).next().unwrap_or_default()),
+        by: by(line),
+        album: album(line).unwrap_or_default(),
         length: length(&text(&of["lengthText"])),
         image: image(&of["thumbnail"]),
         film: is_film(of),
@@ -1383,6 +1483,7 @@ pub mod tests {
             id: "abcdefghijk".into(),
             title: "月光 码头".into(),
             artist: "陈默和林夜".into(),
+            by: Some(("陈默".into(), "x".into())),
             album: "潮汐".into(),
             length: Some(3831.0),
             image: Some(format!("{GOOGLE}/abcdefghijk")),
@@ -1395,6 +1496,51 @@ pub mod tests {
         none["musicResponsiveListItemRenderer"] = json!({"flexColumns": 7});
         assert_eq!(read(&none), []);
         assert_eq!(read(&Value::Null), []);
+    }
+
+    #[test]
+    fn a_musician_leads_to_others_and_a_genre_to_what_is_heard_most() {
+        let two = |id: &str, title: &str| {
+            json!({"musicTwoRowItemRenderer": {"title": runs(&[(title, "")]),
+                "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+        };
+        let shelf = json!([line("aaaaaaaaaaa", "月光", &[("林夜", "P_ARTIST")], "")]);
+        let page = json!([
+            {"musicShelfRenderer": shelf},
+            two("MPREb_1", "潮汐"), two("UC2", "陈默"), two("UC1", "林夜"),
+        ]);
+        let by = |times| {
+            line(
+                "bbbbbbbbbbb",
+                "潮汐",
+                &[("陈默", "P_ARTIST"), (DOT, ""), (times, "")],
+                "",
+            )
+        };
+        let button = |name: &str| {
+            json!({"musicNavigationButtonRenderer": {"buttonText": runs(&[(name, "")]),
+                "clickCommand": {"browseEndpoint": {"params": format!("of {name}")}}}})
+        };
+        let genres = json!([
+            {"gridRenderer": {"items": [button("放松")]}},
+            {"gridRenderer": {"items": [button("爵士乐"), button("Decades"), button("Pop")]}},
+        ]);
+        let songs = json!([by("1.2亿次观看"), by("502万次观看"), by("3:00")]);
+        let (client, _) = client(vec![(200, page), (200, genres), (200, songs)]);
+        let (songs, others) = client.musician("UC1").unwrap();
+        assert_eq!((songs.len(), songs[0].title.as_str()), (1, "月光"));
+        assert_eq!(others, [("陈默".to_string(), "UC2".to_string())]);
+        let named = |a: &str, b: &str| (a.to_string(), format!("of {b}"));
+        let expected = [named("爵士乐", "爵士乐"), named("欧美流行音乐", "Pop")];
+        assert_eq!(client.genres().unwrap(), expected);
+        let songs = client.genre("of Pop").unwrap();
+        let heard: Vec<f64> = songs.iter().map(|s| s.1.round()).collect();
+        assert_eq!(heard, [1.2e8, 5.02e6, 0.0]);
+        assert_eq!(songs[0].0.artist, "陈默");
+        assert_eq!(
+            (times("1,234次观看"), times("很多次观看")),
+            (Some(1234.0), None)
+        );
     }
 
     #[test]

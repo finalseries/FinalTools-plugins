@@ -99,6 +99,7 @@ impl Board {
         }
         // It may be another list by now.
         self.guess.forget();
+        self.tastes = false;
         self.begin_tab();
         self.follow_guess();
         self.stand();
@@ -125,6 +126,7 @@ impl Board {
     pub fn stand(&mut self) {
         let back = self.over.is_some() || self.keys || self.is_searching();
         let back = back || self.signs || self.in_lists() && self.lists.depth() > 1;
+        let back = back || self.tastes && self.is_guessing();
         let keys = self.setting.is_some() || matches!(self.over, Some(Over::Code));
         let Some(panel) = self.panel.as_mut().filter(|p| p.open) else {
             return;
@@ -325,7 +327,7 @@ impl Board {
         }
     }
 
-    fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    pub(super) fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             panel.tab = tab;
             panel.begins = false;
@@ -567,12 +569,17 @@ impl Board {
             .child(button("next", icons::next, (40., 24.), "下一首", next))
             .child(again.unwrap_or_else(empty));
         let few = |narrow: usize, wide: usize| if film { wide } else { narrow };
-        let words = div()
+        let title = div()
+            .w_full()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .child(
                 div()
                     .id("title")
                     .debug_selector(|| "title".into())
-                    .w_full()
+                    .min_w_0()
                     .h(px(26.))
                     .truncate()
                     .text_size(px(19.))
@@ -583,20 +590,21 @@ impl Board {
                     })
                     .child(title),
             )
-            .child(
-                div()
-                    .id("by")
-                    .debug_selector(|| "by".into())
-                    .w_full()
-                    .h(px(20.))
-                    .truncate()
-                    .line_height(px(20.))
-                    .text_color(theme::soft())
-                    .when(by.chars().count() > few(18, 42), |d| {
-                        d.tooltip(tip(by.clone()))
-                    })
-                    .child(by),
-            );
+            .children(self.heart(cx));
+        let words = div().child(title).child(
+            div()
+                .id("by")
+                .debug_selector(|| "by".into())
+                .w_full()
+                .h(px(20.))
+                .truncate()
+                .line_height(px(20.))
+                .text_color(theme::soft())
+                .when(by.chars().count() > few(18, 42), |d| {
+                    d.tooltip(tip(by.clone()))
+                })
+                .child(by),
+        );
         let loudness = self.loudness(zone, live, cx);
         let place = self.place_button(zone, cx);
         let trouble = self.tube().is_some_and(|t| t.trouble.is_some());

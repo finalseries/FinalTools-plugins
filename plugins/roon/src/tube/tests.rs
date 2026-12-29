@@ -314,6 +314,30 @@ impl Run {
 }
 
 #[test]
+fn what_plays_is_liked_until_the_person_says_otherwise() {
+    let mut run = Run::plain();
+    // Nothing plays, which nobody can like.
+    run.order(Order::Love(true));
+    run.does(Act::Now, &["a", "b"]);
+    assert_eq!(run.started().1, "a");
+    run.order(Order::Love(true));
+    run.stands(|s| s.loved);
+    // It is said of a song, and the next one has nothing of it.
+    run.control("next");
+    run.stands(|s| !s.loved);
+    // In a list it is the same as beside its name.
+    run.does(Act::Love, &["b"]);
+    run.stands(|s| s.loved);
+    run.does(Act::Never, &["b"]);
+    run.stands(|s| !s.loved);
+    run.control("previous");
+    run.stands(|s| s.loved);
+    run.order(Order::Forget);
+    run.stands(|s| !s.loved);
+    run.end();
+}
+
+#[test]
 fn songs_are_played_one_after_the_other() {
     let mut run = Run::plain();
     let empty = run.zone(|_| true);

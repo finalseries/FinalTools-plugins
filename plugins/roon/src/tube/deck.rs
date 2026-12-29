@@ -19,6 +19,8 @@ pub struct Track {
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// Whoever sings it first and the id of their page, where it was told.
+    pub by: Option<(String, String)>,
     pub album: String,
     /// In seconds, where it was told.
     pub length: Option<f64>,

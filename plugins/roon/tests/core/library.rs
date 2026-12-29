@@ -17,6 +17,10 @@ struct Item {
     /// None for what does something, which is this.
     list: Option<Vec<Item>>,
     does: String,
+    /// The heading it is under. Only YouTube's lists have some.
+    under: Option<&'static str>,
+    /// Why it is offered.
+    why: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -52,6 +56,8 @@ pub struct Library {
 const OWN: &str = "\u{0}library";
 /// And with this before a number, songs that may be liked, each time from another one on. See `roon::tube::shelf::GUESS`.
 const GUESS: &str = "\u{0}guess ";
+/// What is known of the person. See `roon::tube::shelf::TASTE`.
+const TASTE: &str = "\u{0}taste";
 
 fn list(
     title: &str,
@@ -67,6 +73,8 @@ fn list(
         hint,
         list: Some(items),
         does: String::new(),
+        under: None,
+        why: None,
     }
 }
 
@@ -78,6 +86,8 @@ fn act(title: &str, of: &str) -> Item {
         hint: "action",
         list: None,
         does: format!("{title}: {of}"),
+        under: None,
+        why: None,
     }
 }
 
@@ -88,7 +98,10 @@ fn acts(of: &str) -> Vec<Item> {
         "Queue",
         "Shuffle",
         "Start Radio",
+        "Love",
+        "Unlove",
         "Never Offer",
+        "Offer Again",
     ]
     .map(|title| act(title, of))
     .into()
@@ -171,12 +184,29 @@ impl Library {
             let count = songs.len().max(1);
             songs.rotate_left((number.parse::<u64>().unwrap_or(0) % count as u64) as usize);
             let why = ["和《晴天》相似", "大家在听", "你听过 3 次"];
-            let one = |(song, why): (&Song, &&str)| Item {
-                subtitle: format!("{} · {why}", song.1),
+            let sorts = ["合口味", "跨出一步", "开新坑"];
+            let one = |(n, (song, why)): (usize, (&Song, &&'static str))| Item {
+                under: Some(sorts[n * sorts.len() / count]),
+                why: Some(why),
                 ..self.song(song)
             };
-            let songs = songs.iter().zip(why.iter().cycle()).map(one);
+            let songs = songs.iter().zip(why.iter().cycle()).enumerate().map(one);
             return std::iter::once(whole).chain(songs).collect();
+        }
+        if text == TASTE {
+            let under = |under, item: Item| Item {
+                under: Some(under),
+                ..item
+            };
+            let last = self.songs.len().saturating_sub(1);
+            let loved = self.songs[..last]
+                .iter()
+                .map(|s| under("喜欢的歌", self.song(s)));
+            let musician = |s: &Song| under("常听的歌手", self.artist(s.1));
+            let never = |s: &Song| under("不再推荐的歌", self.song(s));
+            let musicians = self.songs.first().map(musician);
+            let nevers = self.songs[last..].iter().map(never);
+            return loved.chain(musicians).chain(nevers).collect();
         }
         let text = text.to_lowercase();
         let has = |t: &str| t.to_lowercase().contains(&text);
@@ -293,7 +323,7 @@ fn load(session: &Session, body: &Value, most: usize) -> Option<Value> {
     let item = |(n, i): (usize, &Item)| {
         json!({
             "title": i.title, "subtitle": i.subtitle, "image_key": i.image, "hint": i.hint,
-            "item_key": format!("{number}:{n}"),
+            "item_key": format!("{number}:{n}"), "under": i.under, "why": i.why,
         })
     };
     let items: Vec<Value> = items

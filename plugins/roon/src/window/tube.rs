@@ -53,6 +53,7 @@ impl Board {
         self.finder.forget();
         self.lists.forget();
         self.guess.forget();
+        self.tastes = false;
         if let Some(panel) = &mut self.panel {
             panel.only = None;
             if source != Source::YouTube && panel.tab == super::panel::Tab::Lists {

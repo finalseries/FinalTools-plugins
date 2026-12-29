@@ -1,13 +1,17 @@
-//! Songs that the person may like, where what plays next would be while nothing does. Only YouTube has them.
+//! Songs that the person may like, where what plays next would be while nothing does, and what is known of their taste. Only
+//! YouTube has them.
 
 use std::ops::Range;
 
 use gpui::{uniform_list, AnyElement, ClickEvent, FontWeight};
 
-use super::list::{note, waiting};
+use super::icons::{self, icon};
+use super::list::{faint, note, strong, waiting, ROW};
 use super::panel::Tab;
+use super::parts::{button, tip_of};
 use super::tube::pill;
 use super::*;
+use crate::tube::shelf::{HEARTS, NEVERS};
 
 impl Board {
     /// They are what is on the right.
@@ -22,6 +26,10 @@ impl Board {
         let Some(zone) = player.live().filter(|_| player.tube().is_some()) else {
             return false;
         };
+        if self.tastes {
+            // The person asked for it, whatever plays.
+            return true;
+        }
         // More of what plays is on its way, but for who does not want that.
         let ends = zone.settings.is_some_and(|s| !s.radio);
         let left = zone.queue.unwrap_or(0).saturating_sub(1);
@@ -39,10 +47,46 @@ impl Board {
         let seen = self.panel.as_ref().is_none_or(|p| p.open);
         if seen && self.guess.depth() == 0 && self.is_guessing() {
             let output = self.player().output().map(String::from);
-            if let Some(output) = output {
-                self.guess.guess(self.guess_at, &output);
+            match output {
+                Some(output) if self.tastes => self.guess.taste(&output),
+                Some(output) => self.guess.guess(self.guess_at, &output),
+                None => {}
             }
         }
+    }
+
+    /// What is known of their taste is in that place, or is not any more.
+    pub(super) fn turn_to_taste(&mut self, on: bool, cx: &mut Context<Self>) {
+        (self.tastes, self.over) = (on, None);
+        self.guess_new();
+        if on {
+            self.leave_search(cx);
+            // Follows by itself.
+            self.turn_to(Tab::Next, cx);
+        }
+        self.follow_guess();
+        self.stand();
+        cx.notify();
+    }
+
+    /// One step back in it. False when there is none.
+    pub(super) fn back_from_taste(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.tastes || !self.is_guessing() {
+            return false;
+        }
+        match self.guess.depth() > 1 {
+            true => drop(self.guess.back()),
+            false => self.turn_to_taste(false, cx),
+        }
+        true
+    }
+
+    /// It is asked for anew.
+    fn guess_new(&mut self) {
+        self.guess.forget();
+        self.guess_list = UniformListScrollHandle::new();
+        self.unwanted.clear();
+        self.chosen = None;
     }
 
     /// Others, or the same once more when they did not come.
@@ -51,9 +95,7 @@ impl Board {
             // No two of them are the same list.
             self.guess_at = crate::random() as u64 | 1;
         }
-        self.guess.forget();
-        self.guess_list = UniformListScrollHandle::new();
-        self.chosen = None;
+        self.guess_new();
         self.follow_guess();
         cx.notify();
     }
@@ -67,15 +109,71 @@ impl Board {
         cx.notify();
     }
 
-    /// It is not offered any more, and gone at once.
-    pub(super) fn never(&mut self, entry: &Entry, cx: &mut Context<Self>) {
-        self.unwanted.push(entry.clone());
-        self.act(entry, Act::Never, cx);
+    /// What the person says of a song. Where that is no longer true of it, it is gone at once.
+    pub(super) fn judge(&mut self, entry: &Entry, act: Act, cx: &mut Context<Self>) {
+        let gone = match entry.under.as_deref() {
+            Some(HEARTS) => act != Act::Love,
+            Some(NEVERS) => act != Act::Never,
+            _ => act == Act::Never,
+        };
+        if gone && self.is_guessing() {
+            self.unwanted.push(entry.clone());
+        }
+        self.act(entry, act, cx);
+    }
+
+    /// How many headings are over this row, itself included.
+    pub(super) fn heads_over(&self, n: usize) -> usize {
+        match &self.rows {
+            Rows::Entries(entries) if self.guess.depth() == 1 => {
+                let lines = lines(entries, self.tastes);
+                let at = lines
+                    .iter()
+                    .position(|l| matches!(l, Line::Row(row) if *row == n));
+                at.map_or(0, |at| at - n)
+            }
+            _ => 0,
+        }
+    }
+
+    /// Beside the name of what plays: whether the person likes it.
+    pub(super) fn heart(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let loved = self.tube()?.loved;
+        let player = self.player();
+        player.live()?.playing.as_ref()?;
+        let tint = self.tint();
+        let press = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+            board.player().order(Order::Love(!loved));
+            cx.notify();
+        });
+        let (of, color, words) = match loved {
+            true => (icons::heart_full, tint.color, "不再喜欢"),
+            false => (icons::heart, theme::soft(), "喜欢。以后多推荐这样的歌"),
+        };
+        let heart = div()
+            .id("heart")
+            .debug_selector(|| "heart".into())
+            .flex_none()
+            .size(px(30.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.))
+            .hover(|s| s.bg(theme::fill()))
+            .active(|s| s.opacity(0.6))
+            .tooltip(tip_of("heart", words))
+            .on_click(press)
+            .child(icon(of, 19., color));
+        Some(heart)
     }
 
     /// `edge` is how far from the sides the words are.
     pub(super) fn guessed(&mut self, edge: f32, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let opened = self.guess.opened();
+        if let Some(opened) = opened.clone().filter(|_| self.guess.depth() > 1) {
+            return self.opened(opened, live, cx);
+        }
+        let tastes = self.tastes;
         let (busy, all) = match opened {
             Some(opened) => (opened.busy, opened.entries),
             None => (true, Arc::default()),
@@ -89,11 +187,15 @@ impl Board {
         let some = !entries.is_empty() && live;
         let play = cx.listener(|board, _: &ClickEvent, _, cx| board.play_guess(cx));
         let others = cx.listener(|board, _: &ClickEvent, _, cx| board.guess_anew(true, cx));
-        let title = div()
-            .debug_selector(|| "guessed".into())
-            .text_size(px(15.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child("猜你喜欢");
+        let title = |id: &'static str, words: &'static str| {
+            let title = div().debug_selector(move || id.into()).text_size(px(15.));
+            title.font_weight(FontWeight::SEMIBOLD).child(words)
+        };
+        let taste = |on: bool| {
+            cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.turn_to_taste(on, cx);
+            })
+        };
         let head = div()
             .flex_none()
             .h(px(36.))
@@ -102,14 +204,26 @@ impl Board {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(title)
-            .child(div().flex_1())
-            .when(some, |d| {
-                d.child(pill("guess-play", "全部播放").on_click(play))
-                    .child(pill("guess-others", "换一批").on_click(others))
+            .map(|d| match tastes {
+                true => {
+                    let back = button("back", icons::back, (30., 18.), "返回", Some(taste(false)));
+                    d.child(back.ml(px(-8.))).child(title("tastes", "我的口味"))
+                }
+                false => d
+                    .child(title("guessed", "猜你喜欢"))
+                    .child(div().flex_1())
+                    .when(some, |d| {
+                        d.child(pill("guess-play", "全部播放").on_click(play))
+                            .child(pill("guess-others", "换一批").on_click(others))
+                    })
+                    .child(pill("to-taste", "我的口味").on_click(taste(true))),
             });
         let body = match entries.is_empty() {
             true if busy => waiting().into_any_element(),
+            true if tastes => {
+                let how = "听过的歌，和按过 ♥ 的歌，会记在这里";
+                note("还不知道你喜欢什么", how).into_any_element()
+            }
             true => {
                 let again = cx.listener(|board, _: &ClickEvent, _, cx| {
                     board.guess_anew(false, cx);
@@ -119,9 +233,13 @@ impl Board {
                     .into_any_element()
             }
             false => {
-                let count = entries.len();
+                let lines = lines(&entries, tastes);
+                let count = lines.len();
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
-                    let one = |n: usize| board.entry(n, &entries, live, cx);
+                    let one = |n: usize| match &lines[n] {
+                        Line::Row(n) => board.entry(*n, &entries, live, cx),
+                        Line::Head(words, count) => head_of(words, *count).into_any_element(),
+                    };
                     range.map(one).collect::<Vec<_>>()
                 });
                 uniform_list("guess", count, rows)
@@ -135,4 +253,43 @@ impl Board {
         let all = div().flex_1().min_h_0().w_full().flex().flex_col();
         all.child(head).child(body).into_any_element()
     }
+}
+
+/// What is under the other in the list.
+enum Line {
+    /// With how many are under it.
+    Head(String, usize),
+    Row(usize),
+}
+
+/// The rows, with a heading where another sort begins. One alone needs none, unless it says what the list is.
+fn lines(entries: &[Entry], always: bool) -> Vec<Line> {
+    let under = |n: usize| entries[n].under.as_deref();
+    let several = (1..entries.len()).any(|n| under(n) != under(0));
+    let mut lines = Vec::new();
+    for n in 0..entries.len() {
+        let begins = n == 0 || under(n) != under(n - 1);
+        if let Some(words) = under(n).filter(|_| begins && (several || always)) {
+            let count = entries.iter().filter(|e| e.under.as_deref() == Some(words));
+            lines.push(Line::Head(words.into(), count.count()));
+        }
+        lines.push(Line::Row(n));
+    }
+    lines
+}
+
+/// As high as a row, which all lines of such a list are.
+fn head_of(words: &str, count: usize) -> gpui::Div {
+    let id = format!("head-{words}");
+    div()
+        .debug_selector(move || id)
+        .w_full()
+        .h(px(ROW))
+        .px(px(8.))
+        .pb(px(8.))
+        .flex()
+        .items_end()
+        .gap(px(8.))
+        .child(strong(words))
+        .child(faint(format!("{count}")))
 }

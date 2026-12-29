@@ -218,6 +218,8 @@ pub struct Board {
     guess: Finder,
     guess_at: u64,
     guess_signed: bool,
+    /// What is known of their taste is there instead.
+    tastes: bool,
     guess_list: UniformListScrollHandle,
     unwanted: Vec<Entry>,
     /// What plays next is one line under them.
@@ -317,6 +319,7 @@ impl Board {
             lists_grid: ScrollHandle::new(),
             guess_at: 0,
             guess_signed: false,
+            tastes: false,
             guess_list: UniformListScrollHandle::new(),
             unwanted: Vec::new(),
             folded: true,
@@ -703,6 +706,7 @@ impl Board {
             self.keys = false;
         } else if !self.is_aside() && self.finder.back()
             || self.in_lists() && self.lists.depth() > 1 && self.lists.back()
+            || self.back_from_taste(cx)
         {
             self.chosen = None;
         } else if self.is_searching() {
@@ -776,6 +780,8 @@ impl Board {
             self.chosen = None;
             if self.in_lists() {
                 self.lists_at = UniformListScrollHandle::new();
+            } else if self.is_guessing() {
+                self.guess_list = UniformListScrollHandle::new();
             } else {
                 self.list = UniformListScrollHandle::new();
             }

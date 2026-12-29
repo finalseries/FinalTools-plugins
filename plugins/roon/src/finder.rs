@@ -18,7 +18,7 @@ use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
-use crate::tube::shelf::{GUESS, LIBRARY};
+use crate::tube::shelf::{GUESS, LIBRARY, TASTE};
 use crate::tube::OUTPUT;
 use crate::{lock, Bell};
 
@@ -43,6 +43,10 @@ pub struct Entry {
     pub kind: Kind,
     /// It has a list of its own.
     pub opens: bool,
+    /// The heading it is under, in a list that has some.
+    pub under: Option<String>,
+    /// Why it is offered.
+    pub why: Option<String>,
     way: Way,
 }
 
@@ -422,6 +426,18 @@ impl Finder {
         self.open_ways(None, Some(Kind::Track), vec![guessed(number)], output);
     }
 
+    /// Opens what is known of what the person likes to hear, and nothing else.
+    pub fn taste(&self, output: &str) {
+        self.clear();
+        let way = Way {
+            slot: 0,
+            text: TASTE.into(),
+            steps: vec![],
+        };
+        // The songs in it are songs all the same.
+        self.open_ways(None, Some(Kind::Artist), vec![way], output);
+    }
+
     /// Plays all of them.
     pub fn play_guess(&self, number: u64, output: &str) {
         self.act_on(guessed(number), Act::Now, output);
@@ -566,7 +582,10 @@ impl Finder {
                 (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
                 (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
                 (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
+                (Ok(()), Act::Love) => ("已记住你喜欢这首".into(), false),
+                (Ok(()), Act::Unlove) => ("已从喜欢的歌里移除".into(), false),
                 (Ok(()), Act::Never) => ("以后不再推荐这首".into(), false),
+                (Ok(()), Act::Allow) => ("以后可以再推荐这首".into(), false),
                 (Err(Stop::Said(why)), _) => (why, true),
                 (Err(_), _) if output == OUTPUT => ("没有做到，请再试一次".into(), true),
                 (Err(_), _) => ("Roon 没有执行这个操作".into(), true),
@@ -807,6 +826,8 @@ fn entry(item: &Item, kind: Kind, list: &Way) -> Entry {
         // A list of an artist's albums has the songs in it that are on none.
         kind: if item.acts { Kind::Track } else { kind },
         opens: !item.acts && kind != Kind::Track,
+        under: item.under.clone(),
+        why: item.why.clone(),
         way,
     }
 }

@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
 use super::deck::Track;
-use super::taste::{Guess, Pick};
+use super::guess::{About, Guess, Pick};
+use super::taste::{Musician, Sort};
 use super::Heard;
 use crate::browse::Act;
 use crate::finder::Opening;
@@ -21,6 +22,13 @@ pub const LIBRARY: &str = "\u{0}library";
 
 /// Searched for, with a number after it, it is songs that the person may like. See [`Guess::list`].
 pub const GUESS: &str = "\u{0}guess ";
+
+/// Searched for, it is what is known of what the person likes to hear. See [`Guess::about`].
+pub const TASTE: &str = "\u{0}taste";
+
+/// Of its headings, those with songs that can be put right.
+pub const HEARTS: &str = "喜欢的歌";
+pub const NEVERS: &str = "不再推荐的歌";
 
 /// What there is to search for, as the server would call it.
 const KINDS: [(&str, Kind); 5] = [
@@ -39,6 +47,10 @@ enum Node {
     /// One that may be liked, with the reason.
     Pick(Pick),
     List(List),
+    /// Songs that are here already, with what to call them.
+    Songs(String, Vec<Track>),
+    /// One with a heading over it, which those with the same share.
+    Under(&'static str, Box<Node>),
     /// All songs of the list it is in, which is called this.
     Whole(&'static str, Arc<Vec<Track>>),
     Does(&'static str, Act, Arc<Vec<Track>>),
@@ -46,7 +58,17 @@ enum Node {
 
 impl Node {
     fn told(&self, key: String) -> Value {
-        let why;
+        let count;
+        if let Node::Under(words, node) = self {
+            let mut told = node.told(key);
+            told["under"] = json!(words);
+            return told;
+        }
+        if let Node::Pick(pick) = self {
+            let mut told = Node::Track(pick.track.clone()).told(key);
+            told["why"] = json!(pick.why);
+            return told;
+        }
         let (title, subtitle, image, hint) = match self {
             // How many there are is not known before it is opened.
             Node::Group(name, ..) => (*name, "1 Results", None, "list"),
@@ -63,18 +85,16 @@ impl Node {
                     "action_list",
                 )
             }
-            Node::Pick(Pick { track, why: of }) => {
-                why = match track.artist.as_str() {
-                    "" => of.clone(),
-                    artist => format!("{artist} · {of}"),
-                };
-                let title = track.title.as_str();
-                (title, why.as_str(), track.image.as_ref(), "action_list")
-            }
             Node::List(list) => {
                 let of = (list.title.as_str(), list.subtitle.as_str());
                 (of.0, of.1, list.image.as_ref(), "list")
             }
+            Node::Songs(name, songs) => {
+                count = format!("{} 首", songs.len());
+                let image = songs.iter().find_map(|s| s.image.as_ref());
+                (name.as_str(), count.as_str(), image, "list")
+            }
+            Node::Under(..) | Node::Pick(_) => ("", "", None, ""),
             Node::Whole(name, _) => (*name, "", None, "action_list"),
             Node::Does(name, ..) => (*name, "", None, "action"),
         };
@@ -84,6 +104,9 @@ impl Node {
     }
 }
 
+/// So many of [`acts`] can be done with a whole list, which are the first.
+const OF_ALL: usize = 5;
+
 /// What can be done with these.
 fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
     let all = [
@@ -92,7 +115,10 @@ fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
         ("Add Next", Act::Next),
         ("Queue", Act::Queue),
         ("Start Radio", Act::Radio),
+        ("Love", Act::Love),
+        ("Unlove", Act::Unlove),
         ("Never Offer", Act::Never),
+        ("Offer Again", Act::Allow),
     ];
     let one = |(name, act)| Node::Does(name, act, tracks.clone());
     all.into_iter().map(one).collect()
@@ -104,6 +130,54 @@ fn nodes(found: Vec<Found>) -> Vec<Node> {
         Found::List(list) => Node::List(list),
     };
     found.into_iter().map(node).collect()
+}
+
+/// All of them as they are played one after the other: the sorts are spread over it, or the new ones would all come last.
+fn mixed(picks: &[Pick]) -> Vec<Track> {
+    let mut all: Vec<(f64, &Pick)> = Vec::new();
+    for sort in Sort::ALL {
+        let own: Vec<&Pick> = picks.iter().filter(|p| p.sort == sort).collect();
+        let count = own.len() as f64;
+        let at = |n: usize| (n as f64 + 0.5) / count;
+        all.extend(own.into_iter().enumerate().map(|(n, p)| (at(n), p)));
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.into_iter().map(|(_, p)| p.track.clone()).collect()
+}
+
+/// What is known of the person, under its headings.
+fn known(about: About) -> Vec<Node> {
+    let under = |words, nodes: Vec<Node>| {
+        let nodes = nodes.into_iter();
+        nodes.map(move |node| Node::Under(words, Box::new(node)))
+    };
+    let musician = |m: Musician| {
+        let mut words = Vec::new();
+        if m.heard > 0 {
+            words.push(format!("听过 {} 首", m.heard));
+        }
+        if m.loved > 0 {
+            words.push(format!("喜欢 {} 首", m.loved));
+        }
+        Some(Node::List(List {
+            kind: Kind::Artist,
+            id: m.id?,
+            title: m.name,
+            subtitle: words.join(" · "),
+            image: m.image,
+        }))
+    };
+    let songs = |tracks: Vec<Track>| tracks.into_iter().map(Node::Track).collect();
+    let musicians = about.musicians.into_iter().filter_map(musician).collect();
+    let genres = about.genres.into_iter();
+    let genres = genres
+        .map(|(name, songs)| Node::Songs(name, songs))
+        .collect();
+    under(HEARTS, songs(about.hearts))
+        .chain(under("常听的歌手", musicians))
+        .chain(under("常听的曲风", genres))
+        .chain(under(NEVERS, songs(about.nevers)))
+        .collect()
 }
 
 #[derive(Default)]
@@ -142,7 +216,10 @@ impl Session {
         let (nodes, number) = self.open.last()?;
         let (of, at) = key.split_once(':')?;
         (of.parse() == Ok(*number)).then_some(())?;
-        nodes.get(at.parse::<usize>().ok()?).cloned()
+        match nodes.get(at.parse::<usize>().ok()?).cloned()? {
+            Node::Under(_, node) => Some(*node),
+            node => Some(node),
+        }
     }
 }
 
@@ -223,9 +300,16 @@ impl Shelf {
                 }
                 Node::Whole(_, tracks) => {
                     let mut acts = acts(tracks);
-                    acts.retain(|a| !matches!(a, Node::Does(_, Act::Never, _)));
+                    // The others are of one song.
+                    acts.truncate(OF_ALL);
                     Ok(acts)
                 }
+                Node::Songs(_, songs) => {
+                    let whole = Node::Whole("Play Playlist", Arc::new(songs.clone()));
+                    let songs = songs.into_iter().map(Node::Track);
+                    Ok(std::iter::once(whole).chain(songs).collect())
+                }
+                Node::Under(..) => return None,
             }
         };
         match found {
@@ -251,10 +335,13 @@ impl Shelf {
         }
         if let Some(number) = text.strip_prefix(GUESS) {
             let picks = self.guess.list(number.parse().unwrap_or(0), &self.client)?;
-            let songs = picks.iter().map(|p| p.track.clone()).collect();
-            let whole = Node::Whole("Play Playlist", Arc::new(songs));
-            let picks = picks.into_iter().map(Node::Pick);
+            let whole = Node::Whole("Play Playlist", Arc::new(mixed(&picks)));
+            let pick = |p: Pick| Node::Under(p.sort.name(), Box::new(Node::Pick(p)));
+            let picks = picks.into_iter().map(pick);
             return Ok(std::iter::once(whole).chain(picks).collect());
+        }
+        if text == TASTE {
+            return Ok(known(self.guess.about()));
         }
         let Some(link) = Link::read(text) else {
             let group = |(name, kind)| Node::Group(name, kind, text.into());
