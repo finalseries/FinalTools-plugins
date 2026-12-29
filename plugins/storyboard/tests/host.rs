@@ -246,11 +246,14 @@ fn what_is_drawn_outlives_the_end() {
         post(WM_MOUSEMOVE, 1, step);
         std::thread::sleep(Duration::from_millis(4));
     }
+    let lifted = Instant::now();
     post(WM_LBUTTONUP, 0, 29);
     std::thread::sleep(Duration::from_millis(100));
     keeps_up(window);
     println!("{:.1} MB with a stroke", run.memory() as f64 / 1e6);
-    // Before the two seconds after which it is saved by itself.
+    // Before the two seconds after which it is saved by itself, or this says nothing about the end.
+    let after = lifted.elapsed();
+    assert!(after < Duration::from_millis(1800), "too slow: {after:?}");
     run.quit_and(|_| {
         let marks = marks(&boards);
         assert_eq!(marks.len(), 1);
