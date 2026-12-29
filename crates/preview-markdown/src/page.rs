@@ -111,6 +111,20 @@ impl<T> Page<T> {
         (self.top.item, part.unwrap_or(0.0).clamp(0.0, 1.0))
     }
 
+    /// The item that is the first to be seen, and with what the first row of it begins that is.
+    pub fn first(&self) -> (usize, u32) {
+        match self.to {
+            Some(To::Item(item, _)) => (item, 0),
+            _ => (self.top.item, self.top.row),
+        }
+    }
+
+    /// That one, which is laid out if it is not yet.
+    pub fn get(&mut self, on: &On<T>, item: usize) -> &(High, T) {
+        self.high(on, item);
+        &self.laid[&item]
+    }
+
     pub fn laid(&self, item: usize) -> Option<&(High, T)> {
         self.laid.get(&item)
     }

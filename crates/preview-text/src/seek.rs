@@ -213,13 +213,18 @@ impl Seek {
         self.aside = None;
     }
 
-    /// The word there, or the spaces.
     pub fn pick_word(&mut self, at: usize) {
+        let word = self.word(at);
+        self.pick(word.start, word.end);
+    }
+
+    /// The word there, or the spaces.
+    pub fn word(&self, at: usize) -> Range<usize> {
         let (line, _) = self.doc.line(self.doc.line_of(at));
         let at = at.min(line.end);
         let line = around(self.doc.text(0..line.end), line.start, at);
         let word = word(self.doc.text(line.clone()), at - line.start);
-        self.pick(line.start + word.start, line.start + word.end);
+        line.start + word.start..line.start + word.end
     }
 
     pub fn select(&mut self, part: Range<usize>, middle: bool) {

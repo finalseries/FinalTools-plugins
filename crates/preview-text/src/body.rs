@@ -151,6 +151,13 @@ impl Body {
         self.doc.lines()
     }
 
+    /// What ends the lines of the file, if that is not `\n` alone: what the first of them ends with.
+    pub fn end(&self) -> Option<&'static str> {
+        let (first, _) = self.doc.line(0);
+        let rest = self.doc.text(first.start..self.doc.next(0));
+        ["\r\n", "\r"].into_iter().find(|end| rest.ends_with(end))
+    }
+
     /// How large the letters are, in percent.
     pub fn percent(&self) -> f32 {
         (self.zoom / STEP).round() * STEP

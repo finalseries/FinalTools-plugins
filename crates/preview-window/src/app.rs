@@ -934,6 +934,7 @@ impl App {
             Event::Pick(id, n) => {
                 if let Some(open) = self.open.get(&id) {
                     open.pane.focus_content();
+                    open.pane.end_call();
                 }
                 self.body(id, |body| body.pick(n));
             }
@@ -1104,6 +1105,10 @@ impl App {
         match pane.turn_side() {
             None => return false,
             Some(Turn::Not(why)) => self.say(id, &why),
+            Some(Turn::Called { name, open }) => {
+                let is = if open { "已打开" } else { "已关闭" };
+                self.say(id, &format!("{is}{name}"));
+            }
             Some(Turn::Can { liking, name, open }) => {
                 let how = i64::from(!open);
                 self.desk.like(id, liking, how);
@@ -1267,7 +1272,7 @@ impl App {
             self.enter = Some(place);
         }
         let layers = Layers {
-            own: pane.with_body(|b| b.layer()).unwrap_or(false),
+            own: pane.is_called() || pane.with_body(|b| b.layer()).unwrap_or(false),
             full: pane.is_full(),
         };
         let does = keys::down(key, focus, layers, again, held(VK_SHIFT));
@@ -1288,6 +1293,7 @@ impl App {
                     self.event(Event::Pick(id, n));
                 }
             }
+            Does::CloseLayer if pane.end_call() => {}
             Does::CloseLayer => {
                 pane.with_body(|b| b.close_layer());
                 pane.name_content();

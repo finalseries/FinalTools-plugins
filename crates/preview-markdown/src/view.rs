@@ -2,16 +2,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use preview_text::body::{HIGH, NOTCH};
 use preview_text::listing::{self, Lines};
-use preview_window::body::{Area, Hand, Motion};
+use preview_text::seek::{Over, Picked, Seek};
+use preview_window::body::{Area, Did, Go, Hand, Motion, Script, Unit};
 use preview_window::Painter;
 
-use crate::flow::{Flow, What, NARROWEST, WIDEST};
+use crate::document::Block;
+use crate::flow::{Flow, Item, What, NARROWEST, WIDEST};
+use crate::link::Goes;
 use crate::page::{On, Page};
-use crate::set::{Beside, Inks, Laid, Placed, Press, Room, BAR, PAD};
+use crate::set::{Beside, Inks, Laid, Placed, Press, Room, Words, BAR, PAD};
 
 /// Around the document, in units.
 const EDGE: f32 = 16.0;
@@ -25,6 +30,12 @@ const ASIDE: f32 = 4.0;
 /// The bar that moves something aside is so high, and what is held of it at least so long.
 const THIN: f32 = 6.0;
 const SHORT: f32 = 24.0;
+/// What is to be seen of a row that is moved aside is so far from its edges, in letters.
+const BESIDE: f32 = 1.5;
+/// Above a row that is put at the upper edge, in units.
+const OVER: f32 = 8.0;
+/// While the mouse is held outside, it moves on this often.
+const PULL: Duration = Duration::from_millis(30);
 /// So often it is looked at again whether what is seen is as high as was thought.
 const TIMES: usize = 16;
 
@@ -62,8 +73,41 @@ impl Broad {
     }
 }
 
+/// What can only be done where letters can be measured.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Wish {
+    /// Select from there on, or up to there.
+    From((f32, f32)),
+    To((f32, f32)),
+    Word((f32, f32)),
+    Stretch(Motion),
+    /// Have that place seen, in the middle if it is not yet.
+    See(usize, bool),
+    /// Have that at the upper edge, or at the lower one.
+    Put(usize, bool),
+}
+
+/// Where a place of the text is in its item.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Spot {
+    item: usize,
+    /// Of those that are above each other there, and how many they are.
+    row: usize,
+    rows: usize,
+    /// How far to the right of where the document begins, as if nothing was moved aside.
+    x: f32,
+    /// How far down in the item its row begins, and how high that is.
+    y: f32,
+    high: f32,
+}
+
 pub(crate) struct View {
     pub flow: Flow,
+    pub seek: Seek,
+    wishes: Vec<Wish>,
+    /// Where the mouse is while it selects, and when it moves on because that is outside.
+    drag: Option<(f32, f32)>,
+    pub pull: Option<Instant>,
     page: RefCell<Page<Laid>>,
     lines: RefCell<Lines>,
     /// How far each is moved to the left, in letters.
@@ -76,6 +120,19 @@ pub(crate) struct View {
     held: Option<(Of, f32)>,
     /// How large the letters were, how far a row is, and how much was seen.
     drawn: Cell<(f32, f32, f32)>,
+    /// Where it was drawn, and how far to the right the document begins there.
+    area: Cell<(Area, f32)>,
+}
+
+/// Where the sign of something to do is.
+fn to_do((x, y): (f32, f32), size: f32) -> Area {
+    let side = size * 1.1;
+    Area {
+        x,
+        y: y + size * 0.3,
+        w: side,
+        h: side,
+    }
 }
 
 fn is_in(area: &Area, (x, y): (f32, f32)) -> bool {
@@ -85,6 +142,10 @@ fn is_in(area: &Area, (x, y): (f32, f32)) -> bool {
 impl View {
     pub fn new(flow: Flow) -> View {
         View {
+            seek: Seek::of(&flow.reading),
+            wishes: Vec::new(),
+            drag: None,
+            pull: None,
             flow,
             page: RefCell::default(),
             lines: RefCell::default(),
@@ -94,6 +155,7 @@ impl View {
             last: None,
             held: None,
             drawn: Cell::new((14.0, 20.0, 1.0)),
+            area: Cell::default(),
         }
     }
 
@@ -142,14 +204,18 @@ impl View {
             Hand::Down(x, y) | Hand::Twice(x, y) => {
                 let mut all = self.broad.get_mut().iter();
                 let under = all.find(|broad| is_in(&broad.area, (x, y))).copied();
-                let Some(broad) = under else {
-                    return false;
+                self.last = under.map_or(self.last, |broad| Some(broad.of));
+                let bar = under.map(|broad| (broad, broad.bar(self.aside_of(broad.of) * size)));
+                let is_on = |bar: &Area| y >= bar.y - (BAR - THIN) / 2.0;
+                let Some((broad, (_, held))) = bar.filter(|(_, (bar, _))| is_on(bar)) else {
+                    if matches!(hand, Hand::Twice(..)) {
+                        self.wishes.push(Wish::Word((x, y)));
+                    } else {
+                        self.drag = Some((x, y));
+                        self.wishes.push(Wish::From((x, y)));
+                    }
+                    return true;
                 };
-                self.last = Some(broad.of);
-                let (bar, held) = broad.bar(self.aside_of(broad.of) * size);
-                if y < bar.y - (BAR - THIN) / 2.0 {
-                    return false;
-                }
                 let from = if is_in(&Area { y, h: 1.0, ..held }, (x, y)) {
                     x - held.x
                 } else {
@@ -159,9 +225,33 @@ impl View {
                 self.hold(x);
             }
             Hand::Move(x, _) if self.held.is_some() => self.hold(x),
-            Hand::Up => self.held = None,
+            Hand::Move(x, y) if self.drag.is_some() => {
+                self.drag = Some((x, y));
+                let (area, _) = self.area.get();
+                self.pull = match self.pull {
+                    _ if (0.0..area.h).contains(&y) => None,
+                    None => Some(Instant::now() + PULL),
+                    pull => pull,
+                };
+                self.wishes.push(Wish::To((x, y)));
+            }
+            Hand::Up => (self.held, self.drag, self.pull) = (None, None, None),
             Hand::Move(..) | Hand::Pinch { .. } => return false,
         }
+        true
+    }
+
+    /// The mouse is held outside of what is seen: it goes on there. Whether it did.
+    pub fn pulled(&mut self, now: Instant) -> bool {
+        let (Some(_), Some((x, y))) = (self.pull.filter(|at| *at <= now), self.drag) else {
+            return false;
+        };
+        self.pull = Some(now + PULL);
+        let (_, row, high) = self.drawn.get();
+        // The further it is, the faster.
+        let out = if y < 0.0 { y } else { (y - high).max(0.0) };
+        self.by((out / 2.0).clamp(-5.0 * row, 5.0 * row));
+        self.wishes.push(Wish::To((x, y)));
         true
     }
 
@@ -209,6 +299,7 @@ impl View {
                 to,
                 flow: &self.flow,
                 room,
+                seek: &self.seek,
                 seen: 0.0..0.0,
                 columns: &|_| Rc::default(),
             };
@@ -225,15 +316,23 @@ impl View {
         columns
     }
 
-    /// Draws it with letters of that size, and has what is to be seen of it found first.
-    pub fn draw(&self, to: &Painter, area: Area, size: f32) {
+    /// Finds what is to be seen of it where there is so much room, with letters of that size, and does something with it.
+    fn settled<T>(
+        &self,
+        to: &Painter,
+        area: Area,
+        size: f32,
+        what: impl FnOnce(&Press, &On<Laid>, &mut Page<Laid>) -> T,
+    ) -> T {
         let dots = |n: f32| (n * to.scale()).round() / to.scale();
         let wide = (area.w - 2.0 * EDGE).min(BROAD * size).max(1.0);
         let left = area.x + dots((area.w - wide) / 2.0);
+        self.area.set((area, left));
         let room = Room { size, wide };
         let press = Press {
             to,
             flow: &self.flow,
+            seek: &self.seek,
             room,
             seen: area.y..area.y + area.h,
             columns: &|table| self.columns(to, room, table),
@@ -283,15 +382,28 @@ impl View {
             page.settle(&on);
         }
         self.drawn.set((size, dots(size * HIGH), area.h));
+        what(&press, &on, &mut page)
+    }
+
+    /// Draws it with letters of that size, and has what is to be seen of it found first.
+    pub fn draw(&self, to: &Painter, area: Area, size: f32) {
+        self.settled(to, area, size, |press, _, page| {
+            self.draw_page(press, page, area);
+        });
+    }
+
+    fn draw_page(&self, press: &Press, page: &Page<Laid>, area: Area) {
+        let (to, size, left) = (press.to, press.room.size, self.area.get().1);
+        let last = self.flow.items.len().saturating_sub(1);
         self.lines.borrow_mut().begin();
-        self.bring_back(&press, &page);
+        self.bring_back(press, page);
         let mut all = self.broad.borrow_mut();
         all.clear();
         for (n, y) in &page.seen {
             if let Some((high, laid)) = page.laid(*n) {
                 let end = if *n == last { EDGE } else { 0.0 };
-                let y = area.y + dots(*y);
-                self.item(&press, *n, laid, (left, y), high.all - end, &mut all);
+                let y = area.y + press.dots(*y);
+                self.item(press, *n, laid, (left, y), high.all - end, &mut all);
             }
         }
         all.retain(|broad| broad.all > broad.area.w + 0.5);
@@ -407,16 +519,16 @@ impl View {
                     to.fill(line, to.look.quiet);
                 }
                 Beside::Mark { x, words } => words.draw(press, (left + x, over)),
-                Beside::ToDo { x, is_done } => {
+                Beside::ToDo { x, is_done, at } => {
                     let sign = if *is_done { "\u{E73A}" } else { "\u{E739}" };
-                    let side = size * 1.1;
-                    let at = Area {
-                        x: left + x,
-                        y: over + size * 0.3,
-                        w: side,
-                        h: side,
-                    };
-                    to.large_sign(sign, to.look.text, at);
+                    let area = to_do((left + x, over), size);
+                    let marks = press.seek.marks(at, to.look);
+                    let mark = marks.last();
+                    if let Some(mark) = mark {
+                        mark.draw(to, area);
+                    }
+                    let with = mark.map_or(to.look.text, |mark| mark.text);
+                    to.large_sign(sign, with, area);
                 }
             }
         }
@@ -428,14 +540,30 @@ impl View {
         };
         let item = &self.flow.items[n];
         match &laid.what {
-            Placed::Text(words) => words.draw(press, (x, over)),
+            Placed::Text(words) => {
+                words.draw(press, (x, over));
+                // The end of a line has no width, but it can be selected.
+                let end = words.at.end;
+                let picked = press.seek.picked().map(Picked::range);
+                let is_end = self.flow.leaf(item).is_some_and(|l| l.text.end == item.to);
+                if is_end && picked.is_some_and(|picked| picked.contains(&end)) {
+                    let (row, from) = words.spot(end);
+                    let area = Area {
+                        x: x + from,
+                        y: over + row as f32 * words.high,
+                        w: size * 0.4,
+                        h: words.high,
+                    };
+                    to.fill(area, to.look.on);
+                }
+            }
             Placed::Rule => {
                 let (y, h) = (over + press.dots(high / 2.0), press.thin());
                 to.fill(Area { y, h, ..area }, inks.edge);
             }
             Placed::Code { above, high: row } => {
                 self.code(
-                    to,
+                    press,
                     item.block,
                     (item.from, item.to),
                     area,
@@ -463,13 +591,14 @@ impl View {
 
     fn code(
         &self,
-        to: &Painter,
+        press: &Press,
         block: u32,
         (from, end): (u32, u32),
         area: Area,
         (above, high, size): (f32, f32, f32),
         all: &mut Vec<Broad>,
     ) {
+        let to = press.to;
         let inks = Inks::of(to.look);
         to.fill(area, inks.code);
         let lines = self.flow.codes.get(&block).cloned().unwrap_or_default();
@@ -498,8 +627,613 @@ impl View {
             let at = (inside.x, area.y + above);
             let lines = from as usize..end as usize;
             let mut kept = self.lines.borrow_mut();
-            wide = kept.draw(to, &self.flow.code, lines, at, look, None);
+            let over = Over {
+                seek: press.seek,
+                from: self.shift(block),
+            };
+            wide = kept.draw(to, &self.flow.code, lines, at, look, Some(over));
         });
         Self::wide(all, of, area, wide + 2.0 * pad);
+    }
+}
+
+/// Where what is read of it is seen, and the other way round.
+impl View {
+    fn shift(&self, block: u32) -> usize {
+        self.flow.shifts.get(&block).copied().unwrap_or_default()
+    }
+
+    /// The last place that is in that item.
+    fn end(&self, n: usize) -> usize {
+        let next = self.flow.items.get(n + 1);
+        next.map_or(self.flow.reading.text().len(), |next| next.at as usize - 1)
+    }
+
+    /// The first character that is seen.
+    pub fn first(&self) -> usize {
+        self.first_of(&self.page.borrow())
+    }
+
+    fn first_of(&self, page: &Page<Laid>) -> usize {
+        let (n, row) = page.first();
+        let Some(item) = self.flow.items.get(n) else {
+            return 0;
+        };
+        match (page.laid(n).map(|(_, laid)| &laid.what), item.what) {
+            (Some(Placed::Text(words)), _) if row > 0 => words.first(row),
+            (_, What::Code) if row > item.from => {
+                let line = row as usize;
+                self.flow.code.range(line..line).start + self.shift(item.block)
+            }
+            _ => item.at as usize,
+        }
+    }
+
+    /// The place that is nearest to that point, or where what is `under` it begins. It is of what was drawn last, unless
+    /// `press` can lay out more.
+    fn hit(
+        &self,
+        page: &Page<Laid>,
+        (x, y): (f32, f32),
+        under: bool,
+        press: Option<&Press>,
+    ) -> usize {
+        let (area, left) = self.area.get();
+        let y = y - area.y;
+        let mut seen = page.seen.iter().rev();
+        let Some((n, top)) = seen.find(|(_, top)| *top <= y).or(page.seen.first()) else {
+            return 0;
+        };
+        let Some((_, laid)) = page.laid(*n) else {
+            return 0;
+        };
+        self.within(*n, laid, (x - left, y - top), under, press)
+    }
+
+    /// The same in an item, from where that begins.
+    fn within(
+        &self,
+        n: usize,
+        laid: &Laid,
+        (x, y): (f32, f32),
+        under: bool,
+        press: Option<&Press>,
+    ) -> usize {
+        let (item, size) = (&self.flow.items[n], self.drawn.get().0);
+        let down = y - laid.above;
+        if x < laid.x && down >= 0.0 && down < size * HIGH {
+            // Beside it are its marks.
+            for beside in &laid.beside {
+                match beside {
+                    Beside::Mark { x: from, words } if x < from + words.set.wide => {
+                        return words.at(0, x - from, under);
+                    }
+                    Beside::ToDo { x: from, at, .. } if x < from + size => return at.start,
+                    _ => {}
+                }
+            }
+        }
+        let x = x - laid.x;
+        let row = |high: f32| (down / high).max(0.0) as usize;
+        match &laid.what {
+            Placed::Text(words) => words.at(row(words.high), x, under),
+            Placed::Code { above, high } => {
+                let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
+                let line = self.line_at(item, down - above, *high);
+                let mut lines = self.lines.borrow_mut();
+                if let Some(press) = press {
+                    lines.wide(press.to, &self.flow.code, line..line + 1, look);
+                }
+                let x = x - PAD * size + look.left;
+                let at = lines.at(line, x, size, under);
+                let start = self.flow.code.range(line..line).start;
+                at.unwrap_or(start) + self.shift(item.block)
+            }
+            Placed::Row(cells) => {
+                let What::Row { table, .. } = item.what else {
+                    return item.at as usize;
+                };
+                let x = x + self.moved_by(Of::Table(table), size, None);
+                let column = cells.column(x);
+                if let Some(press) = press {
+                    press.column(n, cells, column);
+                }
+                let at = cells.of(column, size, |words, (from, over)| {
+                    let row = ((down - over) / words.high).max(0.0) as usize;
+                    words.at(row, x - from, under)
+                });
+                at.unwrap_or_else(|| {
+                    // That cell ended before this part of the row did.
+                    let cell = self.flow.cells(item).nth(column);
+                    cell.map_or(item.at, |(_, leaf)| leaf.text.end) as usize
+                })
+            }
+            Placed::Rule => item.at as usize,
+            Placed::Empty => self.end(n),
+        }
+    }
+
+    /// The line of a code that is so far down in it.
+    fn line_at(&self, item: &Item, down: f32, high: f32) -> usize {
+        let mut y = 0.0;
+        let mut lines = item.from as usize..item.to as usize;
+        let last = lines.end.saturating_sub(1).max(lines.start);
+        lines
+            .find(|line| {
+                y += self.flow.code.rows(*line) as f32 * high;
+                down < y
+            })
+            .unwrap_or(last)
+    }
+
+    /// Where that place is, for which more may be laid out.
+    fn spot(&self, press: &Press, on: &On<Laid>, page: &mut Page<Laid>, at: usize) -> Spot {
+        let n = self.flow.item_at(at);
+        let size = press.room.size;
+        let mut spot = Spot {
+            item: n,
+            row: 0,
+            rows: 1,
+            x: 0.0,
+            y: 0.0,
+            high: self.drawn.get().1,
+        };
+        let Some(item) = self.flow.items.get(n) else {
+            return spot;
+        };
+        let (_, laid) = page.get(on, n);
+        spot.y = laid.above;
+        match &laid.what {
+            Placed::Text(words) => {
+                (spot.rows, spot.high) = (words.rows(), words.high);
+                let (row, x) = words.spot(at);
+                (spot.row, spot.x) = (row, laid.x + x);
+                spot.y += row as f32 * words.high;
+            }
+            Placed::Code { above, high } if item.to > item.from => {
+                let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
+                let at = at.saturating_sub(self.shift(item.block));
+                let lines = item.from as usize..item.to as usize;
+                let line = self.flow.code.line_of(at).clamp(lines.start, lines.end - 1);
+                let mut kept = self.lines.borrow_mut();
+                kept.reach(press.to, &self.flow.code, at, look);
+                let rows = |to: usize| {
+                    (lines.start..to)
+                        .map(|n| self.flow.code.rows(n))
+                        .sum::<usize>()
+                };
+                (spot.row, spot.rows, spot.high) = (line - lines.start, lines.len(), *high);
+                let x = kept.x_of(line, at, size).unwrap_or_default();
+                spot.x = laid.x + PAD * size + x;
+                spot.y += above + rows(line) as f32 * high;
+            }
+            Placed::Row(cells) => {
+                let first = item.from;
+                let cell = self.flow.cell_at(item, at);
+                let column = cell.map_or(0, |(block, _)| (block - first) as usize);
+                press.column(n, cells, column);
+                cells.of(column, size, |words, (x, over)| {
+                    let (row, more) = words.spot(at);
+                    (spot.row, spot.rows, spot.high) = (row, words.rows(), words.high);
+                    spot.x = laid.x + x + more;
+                    spot.y += over + row as f32 * words.high;
+                });
+            }
+            _ => {}
+        }
+        spot
+    }
+
+    /// The place that is a row further down or up, and as far to the right as `x`. The same if there is none.
+    fn step(
+        &self,
+        press: &Press,
+        on: &On<Laid>,
+        page: &mut Page<Laid>,
+        from: usize,
+        down: bool,
+        x: f32,
+    ) -> usize {
+        let is_further = |to: usize| if down { to > from } else { to < from };
+        let spot = self.spot(press, on, page, from);
+        let (mut n, mut row) = (spot.item, Some(spot.row));
+        loop {
+            // The next one in the same item, or the first or last one in another.
+            let rows = self.rows(press, on, page, n, x);
+            row = match row {
+                Some(row) if down => Some(row + 1).filter(|row| *row < rows),
+                Some(row) => row.checked_sub(1),
+                None if down => Some(0),
+                None => Some(rows - 1),
+            };
+            let Some(row) = row else {
+                n = if down { n + 1 } else { n.wrapping_sub(1) };
+                match self.flow.items.get(n) {
+                    Some(_) => continue,
+                    None => return from,
+                }
+            };
+            let to = self.in_row(press, on, page, (n, row), x);
+            if is_further(to) {
+                return to;
+            }
+        }
+    }
+
+    /// How many rows there are above each other in an item, `x` far to the right.
+    fn rows(&self, press: &Press, on: &On<Laid>, page: &mut Page<Laid>, n: usize, x: f32) -> usize {
+        let item = &self.flow.items[n];
+        let (_, laid) = page.get(on, n);
+        let rows = match &laid.what {
+            Placed::Text(words) => words.rows(),
+            Placed::Code { .. } => (item.to - item.from) as usize,
+            Placed::Row(cells) => {
+                let column = cells.column(x - laid.x);
+                press.column(n, cells, column);
+                let rows = cells.of(column, press.room.size, |words, _| words.rows());
+                rows.unwrap_or(1)
+            }
+            Placed::Rule | Placed::Empty => 1,
+        };
+        rows.max(1)
+    }
+
+    /// The place in that row of an item, which is not where the next row begins.
+    fn in_row(
+        &self,
+        press: &Press,
+        on: &On<Laid>,
+        page: &mut Page<Laid>,
+        (n, row): (usize, usize),
+        x: f32,
+    ) -> usize {
+        let (item, size) = (&self.flow.items[n], press.room.size);
+        let (_, laid) = page.get(on, n);
+        let of = |words: &Words, x: f32| {
+            let at = words.at(row, x, false);
+            let is_next = row + 1 < words.rows() && words.spot(at).0 > row;
+            if is_next && at > words.at.start {
+                self.flow
+                    .reading
+                    .letters()
+                    .unit(Unit::Character, at - 1)
+                    .start
+            } else {
+                at
+            }
+        };
+        match &laid.what {
+            Placed::Text(words) => of(words, x - laid.x),
+            Placed::Code { high, .. } if item.to > item.from => {
+                let line = item.from as usize + row;
+                let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
+                let x = x - laid.x - PAD * size;
+                // As far as it is to be measured for that.
+                let look = listing::Look {
+                    left: look.left.max(x),
+                    ..look
+                };
+                let mut lines = self.lines.borrow_mut();
+                lines.wide(press.to, &self.flow.code, line..line + 1, look);
+                let start = self.flow.code.range(line..line).start;
+                lines.at(line, x, size, false).unwrap_or(start) + self.shift(item.block)
+            }
+            Placed::Row(cells) => {
+                let column = cells.column(x - laid.x);
+                let at = cells.of(column, size, |words, (from, _)| {
+                    of(words, x - laid.x - from)
+                });
+                at.unwrap_or(item.at as usize)
+            }
+            _ => self.end(n),
+        }
+    }
+
+    /// Where that part of what is read is seen: of each row what is in it.
+    pub fn areas(&self, part: &Range<usize>) -> Vec<Area> {
+        let page = self.page.borrow();
+        let ((area, left), size) = (self.area.get(), self.drawn.get().0);
+        let lines = self.lines.borrow();
+        let mut all = Vec::new();
+        for (n, y) in &page.seen {
+            let (Some((_, laid)), item) = (page.laid(*n), &self.flow.items[*n]) else {
+                continue;
+            };
+            let (x, y) = (left + laid.x, area.y + y + laid.above);
+            let mut put = |words: &Words, (x, y): (f32, f32), within: Range<f32>| {
+                if words.at.start >= part.end || words.at.end <= part.start {
+                    return;
+                }
+                all.extend(words.areas(part).into_iter().filter_map(|at| {
+                    // What is moved out of the table is not seen.
+                    let from = (x + at.x).max(within.start);
+                    let to = (x + at.x + at.w).min(within.end);
+                    (to > from).then_some(Area {
+                        x: from,
+                        y: y + at.y,
+                        w: to - from,
+                        h: at.h,
+                    })
+                }));
+            };
+            let anywhere = f32::MIN..f32::MAX;
+            let mut signs = Vec::new();
+            for beside in &laid.beside {
+                match beside {
+                    Beside::Mark { x, words } => put(words, (left + x, y), anywhere.clone()),
+                    Beside::ToDo { x, at, .. } if at.start < part.end && part.start < at.end => {
+                        signs.push(to_do((left + x, y), size));
+                    }
+                    _ => {}
+                }
+            }
+            match &laid.what {
+                Placed::Text(words) => put(words, (x, y), anywhere),
+                Placed::Row(cells) => {
+                    let What::Row { table, .. } = item.what else {
+                        continue;
+                    };
+                    let aside = self.moved_by(Of::Table(table), size, None);
+                    cells.each(size, |_, words, (from, over)| {
+                        put(words, (x + from - aside, y + over), x..x + laid.wide);
+                    });
+                }
+                Placed::Code { above, high } => {
+                    let shift = self.shift(item.block);
+                    let part = part.start.saturating_sub(shift)..part.end.saturating_sub(shift);
+                    let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
+                    let (from, end) = (x + PAD * size, x + PAD * size + look.room);
+                    let mut y = y + above;
+                    for line in item.from as usize..item.to as usize {
+                        for (more, w) in lines.areas(line, &part, size) {
+                            let start = (from + more - look.left).max(from);
+                            let w = (from + more - look.left + w).min(end) - start;
+                            if w > 0.0 {
+                                all.push(Area {
+                                    x: start,
+                                    y,
+                                    w,
+                                    h: *high,
+                                });
+                            }
+                        }
+                        y += self.flow.code.rows(line) as f32 * high;
+                    }
+                }
+                Placed::Rule | Placed::Empty => {}
+            }
+            all.extend(signs);
+        }
+        all.retain(|at| at.y + at.h > area.y && at.y < area.y + area.h);
+        all
+    }
+
+    /// Where the link leads that is there.
+    pub fn link_at(&self, (x, y): (f32, f32)) -> Option<&Goes> {
+        let at = self.hit(&self.page.borrow(), (x, y), true, None);
+        let document = &self.flow.document;
+        let item = self.flow.items.get(self.flow.item_at(at))?;
+        let leaf = match item.what {
+            What::Text => self.flow.leaf(item)?,
+            What::Row { .. } => self.flow.cell_at(item, at)?.1,
+            _ => return None,
+        };
+        let spans = leaf.spans.start as usize..leaf.spans.end as usize;
+        let n = document.spans[spans.clone()].partition_point(|span| span.end as usize <= at);
+        let span = document.spans[spans.clone()].get(n)?;
+        let before = n
+            .checked_sub(1)
+            .map(|n| document.spans[spans.start + n].end);
+        let part = before.unwrap_or(leaf.text.start) as usize..span.end as usize;
+        // The nearest one is not always under it.
+        let is_there = self.areas(&part).iter().any(|area| is_in(area, (x, y)));
+        let link = document
+            .links
+            .get(span.link.filter(|_| is_there)? as usize)?;
+        Some(&link.goes)
+    }
+
+    pub fn at(&self, point: (f32, f32)) -> usize {
+        self.hit(&self.page.borrow(), point, false, None)
+    }
+
+    /// What is read of it, as it is now.
+    pub fn script(&self) -> Script {
+        let first = self.first();
+        let (area, _) = self.area.get();
+        let last = self.at((area.x + area.w, area.y + area.h - 1.0));
+        Script {
+            letters: self.flow.reading.letters(),
+            picked: self.seek.here(first),
+            seen: first..last.max(first),
+        }
+    }
+}
+
+/// What is selected, and what is to be seen for that.
+impl View {
+    /// Does something with what is selected or looked for, and has seen what comes of it.
+    pub fn seek(&mut self, what: impl FnOnce(&mut Seek, usize) -> Did) -> Did {
+        let first = self.first();
+        let did = what(&mut self.seek, first);
+        let sees = self.seek.sees().into_iter();
+        self.wishes
+            .extend(sees.map(|(at, middle)| Wish::See(at, middle)));
+        did
+    }
+
+    pub fn stretch(&mut self, motion: Motion) {
+        self.wishes.push(Wish::Stretch(motion));
+    }
+
+    /// The person goes to that place, which is to be at the upper edge, and goes on from there.
+    fn jump(&mut self, to: usize) {
+        self.seek.pick(to, to);
+        self.wishes.push(Wish::Put(to, true));
+    }
+
+    /// The same for the heading that is that block.
+    pub fn jump_to(&mut self, block: usize) {
+        if let Some(Block::Leaf(leaf)) = self.flow.document.blocks.get(block) {
+            self.jump(leaf.text.start as usize);
+        }
+    }
+
+    pub fn go(&mut self, part: Range<usize>, how: Go) {
+        let part = self.seek.whole(part);
+        match how {
+            Go::Select => {
+                self.seek(|seek, _| {
+                    seek.select(part, false);
+                    Did::Redraw
+                });
+            }
+            Go::Top => self.wishes.push(Wish::Put(part.start, true)),
+            Go::Bottom => {
+                // Where it ends the next line may begin.
+                let last = part.end.saturating_sub(1).max(part.start);
+                self.wishes.push(Wish::Put(self.seek.snap(last), false));
+            }
+        }
+        self.seek.count();
+    }
+
+    /// Does what can only be done where letters are measured.
+    pub fn measure(&mut self, to: &Painter, size: f32) {
+        let (area, _) = self.area.get();
+        // It was not seen yet.
+        if self.wishes.is_empty() || area.w <= 0.0 {
+            return;
+        }
+        for wish in std::mem::take(&mut self.wishes) {
+            let picked = self.settled(to, area, size, |press, on, page| {
+                self.answer(wish, press, on, page)
+            });
+            if let Some((picked, x)) = picked {
+                self.seek.pick(picked.anchor, picked.caret);
+                self.seek.aside = x;
+            }
+        }
+        self.seek.count();
+    }
+
+    /// What is selected after that, and how far to the right the person wants to be.
+    fn answer(
+        &self,
+        wish: Wish,
+        press: &Press,
+        on: &On<Laid>,
+        page: &mut Page<Laid>,
+    ) -> Option<(Picked, Option<f32>)> {
+        let picked = |anchor, caret| Some((Picked { anchor, caret }, None));
+        let end = self.flow.reading.text().len();
+        match wish {
+            Wish::From(point) => {
+                let at = self.seek.snap(self.hit(page, point, false, Some(press)));
+                picked(at, at)
+            }
+            Wish::To(point) => {
+                let at = self.seek.snap(self.hit(page, point, false, Some(press)));
+                picked(self.seek.picked()?.anchor, at)
+            }
+            Wish::Word(point) => {
+                let at = self.hit(page, point, true, Some(press));
+                let word = self.seek.word(at);
+                picked(word.start, word.end)
+            }
+            Wish::See(at, middle) => {
+                self.reveal(press, on, page, at.min(end), middle);
+                None
+            }
+            Wish::Put(at, top) => {
+                let spot = self.spot(press, on, page, at.min(end));
+                page.go(spot.item, 0.0);
+                page.by(if top {
+                    spot.y - OVER
+                } else {
+                    spot.y + spot.high - on.high
+                });
+                None
+            }
+            Wish::Stretch(motion) => {
+                let first = self.first_of(page);
+                let now = self.seek.picked().unwrap_or(Picked {
+                    anchor: first,
+                    caret: first,
+                });
+                let letters = self.flow.reading.letters();
+                let (at, mut aside) = (now.caret, None);
+                let to = match motion {
+                    Motion::Left if at > 0 => letters.unit(Unit::Character, at - 1).start,
+                    Motion::Right if at < end => letters.unit(Unit::Character, at).end,
+                    Motion::Left | Motion::Right => at,
+                    Motion::Home => 0,
+                    Motion::End => end,
+                    Motion::Up | Motion::Down | Motion::PageUp | Motion::PageDown => {
+                        let is_down = matches!(motion, Motion::Down | Motion::PageDown);
+                        let is_page = matches!(motion, Motion::PageUp | Motion::PageDown);
+                        let rows = (on.high / self.drawn.get().1) as usize;
+                        let count = if is_page {
+                            rows.saturating_sub(1).max(1)
+                        } else {
+                            1
+                        };
+                        let own = self.seek.aside;
+                        let x = own.unwrap_or_else(|| self.spot(press, on, page, at).x);
+                        aside = Some(x);
+                        let step = |at, _| self.step(press, on, page, at, is_down, x);
+                        (0..count).fold(at, step)
+                    }
+                };
+                let to = self.seek.snap(to);
+                self.reveal(press, on, page, to, false);
+                let anchor = now.anchor;
+                Some((Picked { anchor, caret: to }, aside))
+            }
+        }
+    }
+
+    /// Has the row with that place in it be seen, in the middle if it is not yet, or else as near as it is.
+    fn reveal(&self, press: &Press, on: &On<Laid>, page: &mut Page<Laid>, at: usize, middle: bool) {
+        let spot = self.spot(press, on, page, at);
+        let top = page.seen.iter().find(|(n, _)| *n == spot.item);
+        let y = top.map(|(_, top)| top + spot.y);
+        let is_seen = y.is_some_and(|y| y >= -0.5 && y + spot.high <= on.high + 0.5);
+        if !is_seen {
+            let is_above = y.map_or(page.first().0 >= spot.item, |y| y < 0.0);
+            let above = if middle {
+                (on.high - spot.high) / 2.0
+            } else if is_above {
+                0.0
+            } else {
+                on.high - spot.high
+            };
+            page.go(spot.item, 0.0);
+            page.by(spot.y - above.max(0.0));
+        }
+        self.reveal_aside(press, on, page, spot);
+    }
+
+    /// The same for what is wider than there is room for.
+    fn reveal_aside(&self, press: &Press, on: &On<Laid>, page: &mut Page<Laid>, spot: Spot) {
+        let Some(item) = self.flow.items.get(spot.item) else {
+            return;
+        };
+        let size = press.room.size;
+        let (_, laid) = page.get(on, spot.item);
+        let (of, from, room) = match (&laid.what, item.what) {
+            (Placed::Code { .. }, _) => {
+                let pad = PAD * size;
+                (Of::Code(item.block), laid.x + pad, laid.wide - 2.0 * pad)
+            }
+            (Placed::Row(_), What::Row { table, .. }) => (Of::Table(table), laid.x, laid.wide),
+            _ => return,
+        };
+        let (x, beside) = ((spot.x - from) / size, BESIDE.min(room / size / 2.0));
+        let mut asides = self.asides.borrow_mut();
+        let aside = asides.entry(of).or_default();
+        let most = (x - beside).max(0.0);
+        let least = (x + beside - room / size).max(0.0);
+        *aside = aside.clamp(least.min(most), most);
     }
 }

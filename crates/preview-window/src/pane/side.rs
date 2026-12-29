@@ -36,6 +36,11 @@ pub(super) struct Aside {
     /// How far below its beginning the mouse holds the bar.
     bar: Cell<Option<f32>>,
     finger: Cell<i32>,
+    /// It was called though there is no room for it ([`Side::calls`]).
+    called: Cell<bool>,
+    /// The entry the mouse is at, and the one of which all is written beside it.
+    hot: Cell<Option<usize>>,
+    hint: Cell<Option<usize>>,
 }
 
 /// What can be done about the list.
@@ -48,6 +53,8 @@ pub(crate) enum Turn {
         name: &'static str,
         open: bool,
     },
+    /// It was called for a moment, or that is over.
+    Called { name: &'static str, open: bool },
 }
 
 impl Pane {
@@ -68,6 +75,38 @@ impl Pane {
         is_liked.then_some(side.width)
     }
 
+    /// The same if it was called where there is no room for it.
+    pub(super) fn called_width(&self) -> Option<i32> {
+        let side = self.side.now.borrow();
+        let side = side.as_ref().filter(|side| side.not.is_none())?;
+        self.side.called.get().then_some(side.width)
+    }
+
+    pub fn is_called(&self) -> bool {
+        self.side.called.get()
+    }
+
+    /// It is not needed any more. Whether it was there.
+    pub fn end_call(&self) -> bool {
+        let was = self.side.called.take();
+        if was {
+            self.rearrange();
+        }
+        was
+    }
+
+    /// As soon as there is room for it, or nothing in it, it is there or not as the person likes it.
+    pub(super) fn recall_side(&self) {
+        if !self.side.called.get() {
+            return;
+        }
+        let width = self.called_width();
+        let has_room = |width| self.layout_without().beside(width, self.dpi.get());
+        if width.is_none_or(has_room) {
+            self.side.called.set(false);
+        }
+    }
+
     pub(super) fn is_side_open(&self) -> bool {
         // SAFETY: only asks.
         let style = unsafe { GetWindowLongPtrW(self.side.window.get(), GWL_STYLE) };
@@ -83,14 +122,26 @@ impl Pane {
 
     /// None if the content has no such thing.
     pub fn turn_side(&self) -> Option<Turn> {
-        let side = self.side.now.borrow();
-        let side = side.as_ref()?;
+        let borrowed = self.side.now.borrow();
+        let side = borrowed.as_ref()?;
         if let Some(not) = &side.not {
             return Some(Turn::Not(not.clone()));
         }
         let mut inside = self.layout_without();
         if !inside.beside(side.width, self.dpi.get()) {
             let name = side.name;
+            if side.calls {
+                let open = !self.side.called.get();
+                drop(borrowed);
+                self.side.called.set(open);
+                self.rearrange();
+                if open {
+                    // It is only there for that.
+                    // SAFETY: the window is this thread's.
+                    let _ = unsafe { SetFocus(Some(self.side.window.get())) };
+                }
+                return Some(Turn::Called { name, open });
+            }
             return Some(Turn::Not(format!("窗口太窄，放不下{name}，请先加宽窗口")));
         }
         Some(Turn::Can {
@@ -110,6 +161,8 @@ impl Pane {
     pub(super) fn reset_side(&self) {
         self.side.at.set(None);
         self.side.bar.set(None);
+        self.side.called.set(false);
+        self.hint_side(None);
     }
 
     /// The list its content has now. Whether something else around it has to be drawn for that.
@@ -204,6 +257,7 @@ impl Pane {
 
     /// Nothing of it is seen: neither it nor the content needs what it was drawn of.
     fn close_side(&self) {
+        self.hint_side(None);
         self.side.canvas.take();
         self.side.seen.set((0, 0));
         self.side.at.set(None);
@@ -304,9 +358,52 @@ impl Pane {
         if drawn.is_err() {
             told(Event::Lost);
         }
+        let of = at.or(self.side.hint.get());
+        self.hint_side(of);
         // It may want something for those that are seen now.
         if is_news || body.due().is_some() {
             told(Event::Drawn(self.id));
+        }
+    }
+
+    /// Has all of that entry be read below it, if there was no room for that in it, or of none.
+    fn hint_side(&self, n: Option<usize>) {
+        let text = n.and_then(|n| self.body.try_borrow().ok()?.as_ref()?.hint(n));
+        let n =
+            n.filter(|n| text.is_some() && self.is_side_open() && self.list().seen().contains(n));
+        if self.side.hint.replace(n) == n {
+            return;
+        }
+        let window = self.side.window.get();
+        let at = n.map(|n| {
+            let place = self.place_of(n);
+            let mut at = POINT {
+                x: place.left + units(16, self.dpi.get()),
+                y: place.bottom,
+            };
+            // SAFETY: the window is this thread's.
+            let _ = unsafe { ClientToScreen(window, &mut at) };
+            at
+        });
+        self.follow_tip(at.zip(text));
+    }
+
+    /// The mouse is there. What there is no room for is written beside it once it stays.
+    fn hover_side(&self, at: Option<(f32, f32)>) {
+        let hot = at.and_then(|at| self.entry_at(at));
+        if self.side.hot.replace(hot) == hot && at.is_some() {
+            return;
+        }
+        self.hint_side(None);
+        if at.is_some() {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_HOVER | TME_LEAVE,
+                hwndTrack: self.side.window.get(),
+                dwHoverTime: HOVER_DEFAULT,
+            };
+            // SAFETY: the structure outlives the call.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
         }
     }
 
@@ -317,6 +414,7 @@ impl Pane {
         let moved = how(&mut list);
         self.side.list.set(list);
         if moved {
+            self.hint_side(None);
             self.redraw_side();
         }
     }
@@ -480,6 +578,18 @@ pub(super) extern "system" fn side_procedure(
                 }
                 DONE
             }
+            WM_MOUSEMOVE => {
+                pane.hover_side(Some(pane.in_units(point(l))));
+                DONE
+            }
+            WM_MOUSEHOVER => {
+                pane.hint_side(pane.side.hot.get());
+                DONE
+            }
+            WM_MOUSELEAVE => {
+                pane.hover_side(None);
+                DONE
+            }
             WM_LBUTTONUP if GetCapture() == window => {
                 let _ = ReleaseCapture();
                 DONE
@@ -521,6 +631,8 @@ pub(super) extern "system" fn side_procedure(
                         pane.move_side(|list| list.show(n));
                     }
                     pane.tell_focus();
+                } else {
+                    pane.hint_side(None);
                 }
                 pane.redraw_side();
                 pane.redraw_status();
@@ -752,6 +864,12 @@ impl IRawElementProviderSimple_Impl for Entry_Impl {
             let is_it =
                 |pane: &Pane, _: &Side| Some(pane.side_at() == Some(n) && pane.has_side_focus());
             self.ask(is_it)?.into()
+        } else if what == UIA_LevelPropertyId {
+            let level = |pane: &Pane, _: &Side| pane.body.try_borrow().ok()?.as_ref()?.level(n);
+            match self.ask(|pane, side| Some(level(pane, side)))? {
+                Some(level) => (level as i32).into(),
+                None => VARIANT::default(),
+            }
         } else if what == UIA_PositionInSetPropertyId {
             (n as i32 + 1).into()
         } else if what == UIA_SizeOfSetPropertyId {

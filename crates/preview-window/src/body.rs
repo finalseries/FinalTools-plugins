@@ -116,6 +116,9 @@ pub struct Side {
     pub news: u64,
     /// Why there is nothing to be seen in it, if so. Then it is not there, whatever is liked.
     pub not: Option<String>,
+    /// Where there is no room for it beside the content, the button and the key have it come for a moment all the same: until an
+    /// entry is picked, or Esc. The content is moved out of its way and stays as wide as it is. Nothing of that is kept.
+    pub calls: bool,
 }
 
 /// A secret that has to be written before the content is seen. It has a field in the middle of the content for as long as
@@ -363,6 +366,16 @@ pub trait Body {
         String::new()
     }
 
+    /// All of what is written there, if there was no room for that when it was drawn last.
+    fn hint(&self, _n: usize) -> Option<String> {
+        None
+    }
+
+    /// How deep it is in the others, from 1 on, if they are in each other.
+    fn level(&self, _n: usize) -> Option<u32> {
+        None
+    }
+
     /// Draws it there. What is written is to have that colour.
     fn draw_entry(&self, _to: &Painter, _n: usize, _area: Area, _with: Color) {}
 
@@ -407,6 +420,11 @@ pub trait Body {
     /// The place in the text that is nearest to that point, as it was drawn last.
     fn at(&self, _to: &Painter, _point: (f32, f32)) -> Option<usize> {
         None
+    }
+
+    /// Whether something is there that leads somewhere when it is clicked.
+    fn leads(&self, _point: (f32, f32)) -> bool {
+        false
     }
 
     /// Where that part of the text was seen then: of each row what is in it.

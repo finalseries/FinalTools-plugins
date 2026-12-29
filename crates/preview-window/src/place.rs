@@ -281,6 +281,17 @@ impl Layout {
         true
     }
 
+    /// Has such a list for a moment where there is no room for both. The content is moved out of its way, and what does not fit
+    /// into the window any more is not seen.
+    pub fn call(&mut self, width: i32, dpi: u32) {
+        let width = units(width, dpi).min(self.content.w);
+        self.side = Rect {
+            w: width,
+            ..self.content
+        };
+        self.content.x += width;
+    }
+
     /// Has a place for a secret below the content, both in the middle of where that was.
     pub fn lock(&mut self, dpi: u32) {
         let all = self.content;
@@ -487,6 +498,13 @@ mod tests {
             let mut all = width(539);
             let was = all;
             assert!(!all.beside(180, dpi) && all == was);
+            // For a moment it is there all the same, and the content as wide as it was.
+            all.call(180, dpi);
+            assert_eq!((all.side.x, all.side.w), (0, units(180, dpi)));
+            assert_eq!((all.content.x, all.content.w), (all.side.w, was.content.w));
+            all = was;
+            all.call(10_000, dpi);
+            assert_eq!(all.side, was.content);
         }
     }
 

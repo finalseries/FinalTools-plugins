@@ -285,6 +285,49 @@ impl Painter<'_> {
         self.one(text, &self.canvas.tools.plain, with, area, aligned);
     }
 
+    /// The same from the left edge on, where what there is no room for has `…` in its place. Whether there is any such.
+    pub fn short(&self, text: &str, with: Color, area: Area) -> bool {
+        // No letter is that narrow, and a text may be long.
+        let most = (area.w.max(0.0) * 2.0) as usize + 1;
+        let end = text.char_indices().nth(most).map(|(at, _)| at);
+        let units: Vec<u16> = text[..end.unwrap_or(text.len())].encode_utf16().collect();
+        let tools = &self.canvas.tools;
+        let Some(brush) = self.brush(with).filter(|_| area.w > 0.0) else {
+            return !text.is_empty();
+        };
+        let how = || -> Result<bool> {
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..DWRITE_TRIMMING::default()
+            };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            // SAFETY: as in `write`; the text outlives the call that copies it, and what is written to outlives its call.
+            unsafe {
+                let layout =
+                    tools
+                        .writing
+                        .CreateTextLayout(&units, &tools.plain, area.w, area.h)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                layout.GetMetrics(&mut metrics)?;
+                let is_short = metrics.width > area.w || end.is_some();
+                if is_short {
+                    let sign = tools.writing.CreateEllipsisTrimmingSign(&tools.plain)?;
+                    layout.SetTrimming(&trimming, &sign)?;
+                }
+                let at = windows_numerics::Vector2 {
+                    x: area.x,
+                    y: area.y,
+                };
+                let how = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT | D2D1_DRAW_TEXT_OPTIONS_CLIP;
+                self.context().DrawTextLayout(at, &layout, &brush, how);
+                Ok(is_short)
+            }
+        };
+        how().unwrap_or(true)
+    }
+
     /// One of the signs Windows has, in the middle.
     pub fn sign(&self, sign: &str, with: Color, area: Area) {
         let format = &self.canvas.tools.signs;
