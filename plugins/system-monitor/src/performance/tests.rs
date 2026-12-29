@@ -334,14 +334,19 @@ fn whoever_answers_first_the_order_and_the_numbers_are_the_same() {
     computer.is_first_silent = true;
     computer.read(0, Now::Is(0.5));
     let list = computer.list(true);
-    assert!(!list.iter().any(|n| n.contains("Card")));
-    let at = list.iter().position(|n| n == "[显卡]").unwrap();
-    assert_eq!(list[at + 1], "(读取中)");
+    assert!(!list
+        .iter()
+        .any(|n| n.contains("Card") || n.contains("Same")));
+    for class in ["[磁盘]", "[显卡]"] {
+        let at = list.iter().position(|n| n == class).unwrap();
+        assert_eq!(list[at + 1], "(读取中)");
+    }
     computer.is_first_silent = false;
     computer.read(1, Now::Is(0.5));
     // What the second said while it had to wait is in its curve.
-    let second = computer.find("Card（2）");
-    assert_eq!(told(&computer, second, 0).len(), 2);
+    for name in ["Same（2）", "Card（2）"] {
+        assert_eq!(told(&computer, computer.find(name), 0).len(), 2);
+    }
     let list = computer.list(false);
     for name in ["Same", "Card"] {
         let of: Vec<_> = list.iter().filter(|n| n.contains(name)).collect();
@@ -741,7 +746,11 @@ fn another_interval_leaves_no_gap_and_no_more_than_ten_minutes_are_kept() {
     let mut computer = Computer::usual();
     (0..=60).for_each(|n| computer.read(n, Now::Is(0.5)));
     // Nobody looked, and it was read every five seconds (SM-REQ-618).
-    for n in (65..=1000).step_by(5) {
+    computer.read_with(65, |_| Now::Is(0.5), SECOND * 5 + LIMIT);
+    let all = told(&computer, computer.find("处理器"), 0);
+    assert!(all.iter().all(|s| s.2.is_some()));
+    assert_eq!((all.len(), all[61]), (62, (60, 65, Some(0.5))));
+    for n in (70..=1000).step_by(5) {
         computer.read_with(n, |_| Now::Is(0.5), SECOND * 5 + LIMIT);
     }
     let item = computer.find("处理器");

@@ -209,6 +209,25 @@ fn the_pointer_shows_what_was_read_and_never_what_is_beside_a_gap(cx: &mut TestA
     assert!(desk.of(|s| s.performance.probe.is_none()));
 }
 
+/// It takes a moment, and the person may have left the page meanwhile.
+#[gpui::test]
+fn that_it_was_copied_is_said_where_it_was_asked_for(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let mut desk = Desk::new(&stage, cx);
+    desk.shell.update(desk.cx, |s, _| {
+        s.processes.clipboard = Arc::new(|_, _| {
+            std::thread::sleep(Duration::from_millis(200));
+            true
+        });
+        s.copy_item();
+        s.page = Page::Processes;
+    });
+    until(&desk.shell, desk.cx, |s| !s.performance.word.is_empty());
+    assert!(desk.word().starts_with("已复制"));
+    assert_eq!(desk.of(|s| s.processes.word.to_string()), "");
+    assert_eq!(desk.said(), "");
+}
+
 /// Windows' own count of time does not go back as far as the curve does.
 #[gpui::test]
 fn soon_after_the_start_of_the_computer_the_pointer_can_be_anywhere(cx: &mut TestAppContext) {

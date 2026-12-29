@@ -344,7 +344,7 @@ impl Model {
             let name = row.shown.value().and_then(|d| d.name.as_ref().value());
             // Of several with one name the first in the list has the first number.
             is_waited_for |= row.last.is_none() && matches!(row.shown, Shown::Reading);
-            if !is_waited_for && (name.is_some() || row.last.is_some()) {
+            if !is_waited_for {
                 self.name(id, name);
             }
         }
@@ -418,8 +418,7 @@ impl Model {
         self.at = now;
         self.lists[0] = hub.list_of_disks(now);
         self.lists[2] = hub.list_of_cards(now);
-        let volumes = self.volumes(hub, now);
-        let list_of_volumes = hub.volumes(now).map(|_| ());
+        let (list_of_volumes, volumes) = self.volumes(hub, now);
         let disks = hub.disks_there(now);
         let cards = hub.cards_there(now);
         if cards.iter().any(|r| r.last.is_none()) && self.lists[2] == Shown::Value(()) {
@@ -497,10 +496,12 @@ impl Model {
     }
 
     /// Each volume with a letter and the disks it is on. Those of which that is not known are in `lost`, with the reason.
-    fn volumes(&mut self, hub: &Hub, now: Instant) -> Vec<(Vec<Plugged>, Fact)> {
+    fn volumes(&mut self, hub: &Hub, now: Instant) -> (Shown<()>, Vec<(Vec<Plugged>, Fact)>) {
         self.lost.clear();
         let mut all = Vec::new();
-        for row in hub.volumes(now).value().unwrap_or_default() {
+        let rows = hub.volumes(now);
+        let list = rows.as_ref().map(|_| ());
+        for row in rows.value().unwrap_or_default() {
             let space = of_space(row.shown);
             match hub.disks_of(row.of) {
                 Some(on) => all.push((on, Fact::new(letter(row.of), space))),
@@ -518,7 +519,7 @@ impl Model {
                 }
             }
         }
-        all
+        (list, all)
     }
 
     fn title_of_disk(&self, of: &Plugged) -> Cell {
@@ -591,7 +592,12 @@ impl Model {
                 rows.push(Entry::Class(class));
             }
             if all.peek().is_none() {
-                if let Some(note) = self.none_of(class) {
+                let is_waiting = |i: &Item| i.class() == class && i.is_unsure();
+                let note = match self.items.iter().any(is_waiting) {
+                    true => Some(words::READING.text()),
+                    false => self.none_of(class),
+                };
+                if let Some(note) = note {
                     rows.push(Entry::Note(class, note));
                 }
                 continue;

@@ -146,6 +146,7 @@ impl Shell {
     /// Windows is asked for the names each time, which may take a moment: they may be others by now.
     pub(in super::super) fn copy(&self, made: impl FnOnce(&copy::Names) -> Done + Send + 'static) {
         let (mail, clipboard) = (self.mail.clone(), self.processes.clipboard.clone());
+        let page = self.page;
         self.processes.copying.add(move || {
             let names = names::read();
             #[cfg(feature = "trial")]
@@ -162,12 +163,13 @@ impl Shell {
                     copied.ok_or(NotCopied::Busy)
                 }
             };
-            mail.send(Letter::Copied(copied));
+            mail.send(Letter::Copied(page, copied));
         });
     }
 
     pub(in super::super) fn copied(
         &mut self,
+        page: Page,
         result: Result<Copied, NotCopied>,
         cx: &mut Context<Self>,
     ) {
@@ -187,7 +189,7 @@ impl Shell {
             Err(NotCopied::Busy) => words::NOT_COPIED.text(),
             Err(NotCopied::NoNames) => words::NOT_COPIED_NAMES.text(),
         };
-        self.say(word, cx);
+        self.say_on(page, word, cx);
     }
 
     /// At once if it is all there and can be seen as it is, and or else after a question (SM-REQ-432, 434).
@@ -223,6 +225,6 @@ impl Shell {
             true => words::COMMAND_COPIED,
             false => words::NOT_COPIED,
         };
-        self.say(word.text(), cx);
+        self.say_on(Page::Processes, word.text(), cx);
     }
 }

@@ -60,7 +60,8 @@ pub enum Letter {
     Info(String),
     /// Something may have come of what is read.
     Read,
-    Copied(Result<Copied, NotCopied>),
+    /// From the page it was asked for on.
+    Copied(Page, Result<Copied, NotCopied>),
     CommandCopied(bool),
     /// Whether the place of a file was shown.
     Place(Result<(), system::NoPlace>),
@@ -448,7 +449,7 @@ impl Shell {
             }
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
-            Letter::Copied(result) => self.copied(result, cx),
+            Letter::Copied(page, result) => self.copied(page, result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),
             Letter::Place(result) => self.place_shown(result, cx),
             Letter::Ends(number, news) => self.ends_news(number, news, window, cx),

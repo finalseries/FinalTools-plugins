@@ -32,7 +32,8 @@
 //!
 //!   battery-unknown    Windows does not know of the battery
 //!
-//!   names          lines of `computer` or `account` and a name that is one of those not to be copied, too
+//!   names          lines of `computer` or `account` and a name that is one of those not to be copied, too; with a line `only`
+//!                  the real ones are not
 //!   parents        lines of a number and the number of its parent, which is taken for certain
 //!   private-hidden the memory of the process of that number is not known
 //!
@@ -370,7 +371,12 @@ pub(crate) fn copies(text: &[u16], is_private: bool) -> Option<bool> {
 }
 
 pub(crate) fn names(mut all: Names) -> Names {
-    for line in text("names").unwrap_or_default().lines() {
+    let lines = text("names").unwrap_or_default();
+    if lines.lines().any(|line| line == "only") {
+        all.computers.clear();
+        all.accounts.clear();
+    }
+    for line in lines.lines() {
         match line.split_once(' ') {
             Some(("computer", name)) => all.computers.push(name.into()),
             Some(("account", name)) => all.accounts.push(name.into()),

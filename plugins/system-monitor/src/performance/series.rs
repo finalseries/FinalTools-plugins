@@ -33,6 +33,8 @@ struct Reading {
     slept: u64,
     /// What lies between it and the one before, if they do not belong together.
     broken: Option<Why>,
+    /// It is no reading: up to then it was not there, because of this.
+    is_back: Option<Why>,
     /// Of each line.
     points: Box<[Point]>,
     /// So many parts are not in the sums.
@@ -101,8 +103,20 @@ impl Series {
     }
 
     pub fn push(&mut self, read: Read, mut points: Vec<Point>, missing: u32) {
+        if self.all.is_empty() {
+            // It was asked in the background, and answered before anybody here knew of it.
+            self.since = self.since.min(read.at);
+        }
+        // The same if it was back before that was noticed: it was away up to this reading, and not up to a moment after it.
+        let is_after = |r: &&Reading| r.is_back.is_some() && read.at <= r.at;
+        let back = self.all.back().filter(is_after).and_then(|r| r.is_back);
+        if back.is_some() {
+            self.all.pop_back();
+        }
         let broken = self.all.back().and_then(|before| {
-            if read.slept.saturating_sub(before.slept) > SLEPT {
+            if back.is_some() {
+                back
+            } else if read.slept.saturating_sub(before.slept) > SLEPT {
                 Some(Why::Slept)
             } else if read.at.saturating_duration_since(before.at) > read.gap {
                 Some(Why::Apart)
@@ -119,6 +133,7 @@ impl Series {
             at: self.last().map_or(read.at, |last| last.max(read.at)),
             slept: read.slept,
             broken,
+            is_back: None,
             points: points.into(),
             missing,
         });
@@ -160,6 +175,9 @@ impl Series {
                 gap: KEPT,
             };
             self.push(read, points, 0);
+            if let Some(last) = self.all.back_mut() {
+                last.is_back = Some(why);
+            }
         }
     }
 
@@ -421,6 +439,39 @@ pub mod tests {
         let all = series.stretches(0, SECOND * 5, at, Some(Why::Lack(Lack::Unknown)));
         let summary = series.summary(&all, SECOND * 5, at);
         assert_eq!((summary.range, summary.gaps), (None, SECOND * 5));
+    }
+
+    /// It is asked in the background, so that the answer is from before what is done with it here.
+    #[test]
+    fn the_first_answer_may_be_from_before_the_curve() {
+        let began = Instant::now();
+        let mut series = Series::new(began + SECOND * 2);
+        series.push(read(began + SECOND), vec![NONE], 0);
+        series.push(read(began + SECOND * 3), vec![Ok(1.)], 0);
+        let all = [(1, 1, NONE), (1, 3, Ok(1.))];
+        assert_eq!(told(&series, began, 0, 4, None), all);
+        let shown = series.stretches(0, SECOND * 4, began + SECOND * 4, None);
+        let first = find(&shown, began + SECOND).unwrap();
+        assert!(first.what.is_err(), "{first:?}");
+    }
+
+    #[test]
+    fn the_keyboard_comes_to_the_gap_of_one_that_was_gone() {
+        let (mut series, began) = series(&[(0, Ok(1.)), (1, Ok(1.))]);
+        // It answered at 9, which was noticed at 10.
+        series.was_gone(began + SECOND * 10, Why::Gone);
+        series.push(read(began + SECOND * 9), vec![Ok(2.)], 0);
+        series.push(read(began + SECOND * 11), vec![Ok(3.)], 0);
+        let all = told(&series, began, 0, 11, None);
+        let gone = (1, 9, Err(Why::Gone));
+        assert_eq!(all[2..], [gone, (9, 9, Ok(2.)), (9, 11, Ok(3.))]);
+        let at = began + SECOND * 11;
+        let steps = series.steps(SECOND * 11, at, false);
+        assert!(steps.windows(2).all(|two| two[0] < two[1]), "{steps:?}");
+        let shown = series.stretches(0, SECOND * 11, at, None);
+        let what = steps.iter().map(|s| find(&shown, *s).unwrap().what);
+        let what: Vec<_> = what.map(|w| w.map(|v| v.value)).collect();
+        assert_eq!(what, [Ok(1.), Ok(1.), gone.2, Ok(2.), Ok(3.)]);
     }
 
     /// The first moment there is in Windows' own count, which is when the computer was started.

@@ -518,12 +518,12 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
         ),
     ];
     let place = Place::new("names");
-    let computer = std::env::var("COMPUTERNAME").unwrap();
-    let account = std::env::var("USERNAME").unwrap();
-    // As the example of the specification has them.
+    // As the example of the specification has them, and not those of whoever runs this, which may be in any text here. With
+    // the real ones it is done in `tests/processes.rs`.
+    let (computer, account) = ("LAB-PC", "PC-USER");
     place.wish_with(
         "names",
-        "computer LAB-PC\naccount PC-USER\naccount QA-AB\naccount AB-CD\naccount other-account",
+        "only\ncomputer LAB-PC\naccount PC-USER\naccount QA-AB\naccount AB-CD\naccount other-account",
     );
     let hidden = [
         (format!("x {computer} y"), "x <电脑名称> y", 1),
@@ -616,7 +616,7 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
                 assert_eq!(first, shown.trim_start_matches("原文："));
             }
         }
-        for never in [&computer, &account] {
+        for never in [computer, account] {
             assert!(!has_word(&text, never), "{text}");
         }
         for missing in ["\u{202e}", "192.0.2.7", "2001:db8::7", "other-account"] {
@@ -643,7 +643,7 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
         for name in names.iter().filter(|n| n.len() > 9) {
             assert!(!text.contains(&**name), "{name}");
         }
-        assert!(!has_word(&text, &computer), "{text}");
+        assert!(!has_word(&text, computer), "{text}");
         for never in ["192.0.2.7", "2001:db8::7", "other-account"] {
             assert!(!text.contains(never), "{never}");
         }
@@ -1299,15 +1299,15 @@ fn a_very_large_computer_can_be_looked_at() {
     pause(600_000);
 
     let mut worst = Duration::ZERO;
+    let mut most: f64 = 0.;
     let mut does = |what: &str, act: &dyn Fn(), is_done: &dyn Fn() -> bool| {
         let began = Instant::now();
         act();
         until(what, LONG, || is_done().then_some(()));
         let took = began.elapsed();
-        println!(
-            "{what}: {took:?}, {:.0} MB",
-            private_working_set(person.pid)
-        );
+        let used = private_working_set(person.pid);
+        println!("{what}: {took:?}, {used:.0} MB");
+        most = most.max(used);
         assert!(took < Duration::from_millis(500), "{what}: {took:?}");
         worst = worst.max(took);
     };
@@ -1376,7 +1376,7 @@ fn a_very_large_computer_can_be_looked_at() {
             false => does(&name, &press, &is_chosen),
         }
     }
-    let most = private_working_set(person.pid);
+    let most = most.max(private_working_set(person.pid));
     println!("the longest: {worst:?}; memory: {most:.0} MB");
     assert!(most <= 200., "{most}");
     person.quits();

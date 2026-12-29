@@ -153,9 +153,9 @@ impl Item {
         }
     }
 
-    /// It is not known yet whether it is a card at all, or what number it has.
+    /// It waits for those before it, and has neither name nor number yet. Of a card it is not even known whether it is one.
     pub(super) fn is_unsure(&self) -> bool {
-        self.class() == Class::Card && self.number == 0
+        matches!(self.class(), Class::Disk | Class::Card) && self.number == 0
     }
 
     pub fn is_virtual(&self) -> bool {

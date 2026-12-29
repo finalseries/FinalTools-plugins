@@ -88,7 +88,7 @@ pub struct Processes {
     /// The keyboard has gone to another row or field, which is to be in sight in a page that is longer than the window.
     moved: Cell<bool>,
     /// The last word on what was done here.
-    word: SharedString,
+    pub(super) word: SharedString,
     /// Takes a text, and whether it is to be kept from the history and other devices. Tests have one of their own: the
     /// computer's is the person's.
     pub(super) clipboard: Clipboard,
@@ -322,8 +322,16 @@ impl Shell {
 
     /// Shows it on the page, and has a screen reader read it out.
     pub(super) fn say(&mut self, word: SharedString, cx: &mut Context<Self>) {
-        self.read_aloud(&word);
-        match self.page {
+        self.say_on(self.page, word, cx);
+    }
+
+    /// The same of what was asked for on that page. Whoever has left it finds the word there, and does not take it for one
+    /// about what is here.
+    fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
+        if page == self.page {
+            self.read_aloud(&word);
+        }
+        match page {
             Page::Performance => self.performance.word = word,
             _ => self.processes.word = word,
         }
