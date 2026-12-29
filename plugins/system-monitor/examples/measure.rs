@@ -2,7 +2,8 @@
 //!
 //!   measure open <exe> <seconds>     opens it and says its number
 //!   measure start <exe> <times>      from the host's start of it to its second frame. Only for a build for tests
-//!   measure cost <exe> <seconds>     processor time and memory, open, then minimized, then how long it takes to close
+//!   measure cost <exe> <seconds> [open|minimized|restored]...  processor time and memory of each of these, or of all, then
+//!                                    how long it takes to close
 //!
 //! One for tests takes its folders from the environment (src/trial.rs).
 #![cfg(windows)]
@@ -116,7 +117,7 @@ fn start(exe: &Path, times: usize) {
     );
 }
 
-fn measure(exe: &Path, seconds: u64) {
+fn measure(exe: &Path, seconds: u64, only: &[String]) {
     let cores = std::thread::available_parallelism().unwrap().get() as f64;
     let (run, _) = Run::open(exe, Record::Empty);
     let until = Instant::now() + Duration::from_secs(20);
@@ -130,7 +131,9 @@ fn measure(exe: &Path, seconds: u64) {
         let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
         OpenProcess(rights, false, run.pid()).unwrap()
     };
-    for what in ["open", "minimized", "restored"] {
+    let all = ["open", "minimized", "restored"];
+    let is_asked = |what: &&str| only.is_empty() || only.iter().any(|o| o == what);
+    for what in all.into_iter().filter(is_asked) {
         // SAFETY: calls by value.
         match what {
             "minimized" => unsafe { ShowWindowAsync(own, SW_MINIMIZE).ok().unwrap() },
@@ -167,7 +170,7 @@ fn main() {
     match args[0].as_str() {
         "open" => open(&exe, n),
         "start" => start(&exe, n as usize),
-        "cost" => measure(&exe, n),
+        "cost" => measure(&exe, n, &args[3..]),
         other => panic!("{other}?"),
     }
 }

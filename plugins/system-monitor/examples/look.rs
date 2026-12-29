@@ -6,6 +6,8 @@
 //!   look gpuwhy <exe>     when the window wakes it, against as long without the window
 //!   look gpurest <exe> <s> <n> [page]...  each page in n windows left alone and minimized for that long, without the moments in
 //!                         between: what one does now and then, many do often
+//!   look gpusleep <exe> <s>  how soon a card sleeps after a use, without the window and with it, and whether it does for
+//!                         that long then
 //!   look gpuwatch <exe> <n>  the same in n turns of 30 s each
 //!   look disk             the control codes each way of asking about disks sends
 //!   look metrics <s>      what the reading of all values asks of devices and of other processes in that long, and the
@@ -65,6 +67,7 @@ fn main() {
             args[3].parse().unwrap(),
             &args[4..],
         ),
+        "gpusleep" => gpusleep(Path::new(&args[1]), args[2].parse().unwrap()),
         "gpuwatch" => gpuwatch(Path::new(&args[1]), args[2].parse().unwrap()),
         "disk" => disk(),
         "metrics" => metrics(args[1].parse().unwrap()),
@@ -484,42 +487,44 @@ fn gpu(exe: &Path) {
     // To see that a waking is seen at all.
     step(
         "CONTROL: a Direct3D device on the sleeping card",
-        &mut || {
-            // SAFETY: as above.
-            unsafe {
-                let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
-                let it = (0..)
-                    .map_while(|n| factory.EnumAdapters1(n).ok())
-                    .find(|a| {
-                        a.GetDesc1().is_ok_and(|d| {
-                            String::from_utf16_lossy(&d.Description).trim_end_matches('\0')
-                                == asleep.name
-                        })
-                    });
-                let Some(it) = it else {
-                    return "DXGI does not list it".into();
-                };
-                let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
-                let made = D3D11CreateDevice(
-                    &it.cast::<IDXGIAdapter>().unwrap(),
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    HMODULE::default(),
-                    D3D11_CREATE_DEVICE_FLAG(0),
-                    None,
-                    D3D11_SDK_VERSION,
-                    Some(&mut device),
-                    None,
-                    Some(&mut context),
-                );
-                if let Some(context) = &context {
-                    context.Flush();
-                }
-                format!("{made:?}")
-            }
-        },
+        &mut || wakes(&asleep.name),
     );
     over.store(true, Ordering::Relaxed);
     watcher.join().unwrap();
+}
+
+/// Uses the card of that name as shortly as can be; what Windows said.
+fn wakes(name: &str) -> String {
+    // SAFETY: calls into COM with arguments that outlive them.
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().unwrap();
+        let it = (0..)
+            .map_while(|n| factory.EnumAdapters1(n).ok())
+            .find(|a| {
+                a.GetDesc1().is_ok_and(|d| {
+                    String::from_utf16_lossy(&d.Description).trim_end_matches('\0') == name
+                })
+            });
+        let Some(it) = it else {
+            return "DXGI does not list it".into();
+        };
+        let (mut device, mut context) = (None::<ID3D11Device>, None::<ID3D11DeviceContext>);
+        let made = D3D11CreateDevice(
+            &it.cast::<IDXGIAdapter>().unwrap(),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_FLAG(0),
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        );
+        if let Some(context) = &context {
+            context.Flush();
+        }
+        format!("{made:?}")
+    }
 }
 
 /// When, in ms from the start of `act`, the sleeping card was seen awake: from, to.
@@ -679,6 +684,42 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize, pages: &[String]) {
         sums[1],
         sums[2]
     );
+}
+
+/// SM-REQ-331, and 01's proof that a waking is seen: how long after a use the card sleeps again, without the window and with
+/// it at the page of performance, and whether it goes on sleeping then.
+fn gpusleep(exe: &Path, seconds: u64) {
+    let cards = cards();
+    let card = cards.iter().find(|c| power(c.node) == 4);
+    let card = card.expect("one that sleeps");
+    let asleep_again = || {
+        let seen = wakings(card.node, Duration::from_secs(90), || {
+            wakes(&card.name);
+        });
+        println!("  a use, awake at {seen:?}");
+        // One use may be seen as two times awake. What comes much later is somebody else's.
+        let own = seen.iter().take_while(|(from, _)| *from < 5000);
+        own.last().map(|(_, to)| *to)
+    };
+    println!("without the window:");
+    let without: Vec<_> = (0..5).map(|_| asleep_again()).collect();
+    let folder = std::env::temp_dir().join(format!("system-monitor-sleep-{}", std::process::id()));
+    std::fs::create_dir_all(folder.join("data")).unwrap();
+    let frame = r#"{"area":{"x":60,"y":60,"width":1040,"height":720},"maximized":false,"page":"page-performance"}"#;
+    std::fs::write(folder.join("data/window.json"), frame).unwrap();
+    std::fs::write(folder.join("behind"), "").unwrap();
+    std::env::set_var("SYSTEM_MONITOR_TRIAL", &folder);
+    std::env::set_var("SYSTEM_MONITOR_DATA", folder.join("data"));
+    let (run, _) = Run::open(exe, Record::Empty);
+    std::thread::sleep(Duration::from_secs(20));
+    println!("with it:");
+    let with: Vec<_> = (0..5).map(|_| asleep_again()).collect();
+    let after = wakings(card.node, Duration::from_secs(seconds), || ());
+    println!("asleep after (ms): without {without:?}, with {with:?}");
+    println!("then in {seconds} s awake at {after:?}");
+    drop(run);
+    std::thread::sleep(Duration::from_secs(1));
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 fn gpuwatch(exe: &Path, turns: usize) {

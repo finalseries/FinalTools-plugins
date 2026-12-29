@@ -14,7 +14,10 @@ use person::{pause, until, windows, Place, LONG};
 use serde_json::{json, Value};
 use system_monitor::metrics::outside::Outside;
 use system_monitor::words;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn exe() -> &'static Path {
@@ -790,7 +793,7 @@ fn in_the_language_for_tests_every_word_is_marked() {
 fn the_window_is_where_it_was() {
     let place = Place::new("frame");
     let rect = |window| {
-        let mut rect = windows::Win32::Foundation::RECT::default();
+        let mut rect = RECT::default();
         // SAFETY: the rectangle outlives the call.
         unsafe { GetWindowRect(window, &mut rect).unwrap() };
         (rect.left, rect.top, rect.right, rect.bottom)
@@ -805,8 +808,8 @@ fn the_window_is_where_it_was() {
             None,
             137,
             91,
-            1301,
-            977,
+            901,
+            577,
             SWP_NOZORDER | SWP_NOACTIVATE,
         )
         .unwrap()
@@ -847,6 +850,46 @@ fn the_window_is_where_it_was() {
     );
     assert!(!person.finds(&words::NOTICES.text()));
     person.closes();
+}
+
+/// SM-EDGE-113: with its title bar, also when it was larger than the screen is now, and the first time.
+#[test]
+fn all_of_the_window_is_on_the_screen() {
+    let old = |x: i32, y: i32, side: i32| {
+        let area = json!({"x": x, "y": y, "width": side, "height": side});
+        json!({"area": area, "maximized": false, "page": "about"})
+    };
+    for from in [
+        None,
+        Some(old(-1000, 60, 3000)),
+        Some(old(60, 2, 700)),
+        Some(old(60, 600, 700)),
+    ] {
+        let place = Place::new("on-the-screen");
+        if let Some(from) = &from {
+            place.put("window.json", from.to_string().as_bytes());
+        }
+        let person = place.open(exe());
+        let mut rect = RECT::default();
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: what is written to outlives the calls.
+        let unseen = unsafe {
+            GetWindowRect(person.window, &mut rect).unwrap();
+            let monitor = MonitorFromWindow(person.window, MONITOR_DEFAULTTONEAREST);
+            assert!(GetMonitorInfoW(monitor, &mut info).as_bool());
+            let dpi = GetDpiForWindow(person.window);
+            GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+        };
+        let work = info.rcWork;
+        println!("{from:?}: {rect:?} in {work:?}");
+        assert!(rect.top >= work.top && rect.bottom - unseen < work.bottom);
+        assert!(rect.left + unseen >= work.left && rect.right - unseen <= work.right);
+        person.closes();
+    }
 }
 
 /// SM-REQ-104, SM-EDGE-103: from as many FinalTools as there are starts.

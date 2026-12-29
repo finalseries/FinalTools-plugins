@@ -20,11 +20,12 @@ use std::time::{Duration, Instant, SystemTime};
 use asks::*;
 use person::{pause, until, Person, Place, LONG};
 use sample::Made;
+use serde_json::{json, Value};
 use system_monitor::metrics::identity::{Identity, Sequence};
 use system_monitor::stop::guard::{Kept, Ours};
 use system_monitor::stop::plan::{plan, Listing, NoPlan, Why};
 use system_monitor::stop::Op;
-use system_monitor::words;
+use system_monitor::words::{self, Word};
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{
@@ -35,6 +36,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
+use windows::Win32::UI::Accessibility::UIA_ImageControlTypeId;
 
 const ENTER: u16 = 0x0d;
 
@@ -254,7 +256,8 @@ fn asked_for(place: &Place) -> Vec<u32> {
 fn a_person_ends_none_of_the_protected() {
     only_where_it_can_be_set_back();
     let place = Place::new("protected");
-    let person = open(&place, "list");
+    // The oldest first: with "4" in their number there are more than can be drawn, and System is the oldest.
+    let person = open_by(&place, "list", "rising");
     let (own, host) = (person.pid, std::process::id());
     let named = names();
     let mut said = BTreeMap::<Told, u32>::new();
@@ -755,6 +758,316 @@ fn a_question_is_no_yes_when_the_person_signs_out() {
     powershell("logoff");
     pause(60_000);
     panic!("nobody signed out");
+}
+
+// --- the whole of it, with the clock, the sleep, the power and the person who signs out ---
+
+/// The page of performance over ten minutes, of the computer as it is.
+fn performance(place: &Place) -> Person {
+    let items = json!({"performance_range": 10, "interval": 2, "appearance": "dark"});
+    let all = json!({"format": 1, "saved": 1, "items": items});
+    place.put("settings.json", all.to_string().as_bytes());
+    let person = place.open(exe());
+    person.stays_back();
+    person.presses(&t(words::PERFORMANCE));
+    person.waits_for(&words::RANGE_IS.with(&["10 分钟"]), LONG);
+    person
+}
+
+/// What is told of the first curve.
+fn curve(person: &Person) -> String {
+    let all = person.things().into_iter();
+    let mut all = all.filter(|t| t.kind == UIA_ImageControlTypeId);
+    all.next().expect("a curve").name
+}
+
+/// How much is missing of it, as it is told. Before its first value there may already be less than a second.
+fn gaps(curve: &str) -> &str {
+    let mut all = curve.split('，');
+    all.find(|part| part.contains("缺口"))
+        .expect("what is missing")
+}
+
+/// The settings are read as they are: nothing is told of them, and nothing is locked.
+fn has_its_settings(person: &Person, appearance: Word) {
+    person.presses(&t(words::SETTINGS));
+    until("the settings", LONG, || {
+        let mut all = person.things().into_iter();
+        all.find(|x| x.name == t(appearance) && x.chosen == Some(true))
+    });
+    for never in [words::LOCKED, words::USE_DEFAULTS] {
+        assert!(!person.finds(&never.text()), "{:#?}", person.things());
+    }
+}
+
+/// SM-EDGE-207, 302, 605: needs an administrator. The curve has no gap and goes on, the process is the same, and the settings
+/// are, also for one that starts then.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn ten_years_leave_the_curves_and_the_settings() {
+    only_where_it_can_be_set_back();
+    let place = Place::new("years");
+    let line = sample::of_windows("where.exe");
+    let made = Made::of(&line);
+    let person = performance(&place);
+    let settings = place.read("settings.json");
+    person.presses(&t(words::PROCESSES));
+    chooses(&person, made.id());
+    person.presses(&t(words::PERFORMANCE));
+    pause(20_000);
+    let first = curve(&person);
+    for years in [10, -10] {
+        let before = curve(&person);
+        let _clock = Clock::by(years, "Years");
+        let end = Instant::now() + Duration::from_secs(60);
+        while Instant::now() < end {
+            let now = curve(&person);
+            assert_eq!(gaps(&now), gaps(&before), "{now}");
+            assert!(!now.contains(&*words::UNAVAILABLE.text()), "{now}");
+            pause(500);
+        }
+        println!("{years} years: {before} -> {}", curve(&person));
+        person.presses(&t(words::PROCESSES));
+        let row = until("its row", LONG, || person.row(&number(made.id())));
+        assert_eq!(row.chosen, Some(true));
+        person.key(ENTER);
+        pause(3000);
+        let said = person.things();
+        for never in ["已结束（", &t(words::IS_UNSURE)[..15]] {
+            assert!(!said.iter().any(|x| x.name.contains(never)), "{said:#?}");
+        }
+        person.key(ESCAPE);
+        person.presses(&t(words::PERFORMANCE));
+        // Another one, that knows of no other time.
+        let other = Place::new(&format!("years{years}"));
+        other.put("settings.json", settings.as_ref().unwrap());
+        let second = other.open(exe());
+        second.stays_back();
+        has_its_settings(&second, words::APPEARANCE_DARK);
+        second.quits();
+    }
+    pause(3000);
+    let last = curve(&person);
+    assert_eq!(gaps(&last), gaps(&first), "{last}");
+    has_its_settings(&person, words::APPEARANCE_DARK);
+    assert_eq!(place.read("settings.json"), settings);
+    person.quits();
+}
+
+/// SM-EDGE-110, 303, 604: `SM_SLEEP` is what has the computer sleep. Somebody wakes it.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn a_sleep_is_a_gap_and_no_peak() {
+    only_where_it_can_be_set_back();
+    let place = Place::new("slept");
+    let person = performance(&place);
+    person.presses_row(&t(words::NETWORK_TOTAL));
+    pause(60_000);
+    let before = curve(&person);
+    let mut last = SystemTime::now();
+    powershell(&std::env::var("SM_SLEEP").unwrap());
+    let slept = until("the sleep", Duration::from_secs(3000), || {
+        pause(100);
+        let gone = last.elapsed().unwrap_or_default();
+        last = SystemTime::now();
+        (gone > Duration::from_secs(60)).then_some(gone)
+    });
+    let woke = Instant::now();
+    person.presses(&t(words::PROCESSES));
+    until("rows", LONG, || (!person.rows().is_empty()).then_some(()));
+    println!("slept {slept:?}, at work after {:?}", woke.elapsed());
+    assert!(woke.elapsed() < Duration::from_secs(5));
+    person.presses(&t(words::PERFORMANCE));
+    pause(20_000);
+    let after = curve(&person);
+    println!("before: {before}");
+    println!("after: {after}");
+    let gap = after.split("缺口共 ").nth(1).expect("a gap");
+    let gap = gap.split('，').next().unwrap();
+    let number = |of: &str, unit: &str| -> f64 {
+        let before = of.split(unit).next().unwrap();
+        let number = before.rsplit(|c: char| c != ' ' && !c.is_ascii_digit());
+        number
+            .into_iter()
+            .next()
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap_or(0.)
+    };
+    let minutes = if gap.contains('分') {
+        number(gap, "分")
+    } else {
+        0.
+    };
+    let gap = minutes * 60. + number(gap, "秒");
+    assert!((gap - slept.as_secs_f64()).abs() < 15., "{gap} {slept:?}");
+    for name in [words::PROCESSOR, words::NETWORK_TOTAL] {
+        person.presses_row(&t(name));
+        pause(500);
+        println!("{}: {}", name.text(), curve(&person));
+    }
+    person.quits();
+}
+
+/// Where the test after the next start finds what this one left: `SM_NOTE` has the folder.
+fn left(place: &Place) {
+    let note = PathBuf::from(std::env::var_os("SM_NOTE").unwrap());
+    let mut file = std::fs::File::create(note).unwrap();
+    let folder = place.data("");
+    std::io::Write::write_all(&mut file, folder.to_str().unwrap().as_bytes()).unwrap();
+    file.sync_all().unwrap();
+}
+
+/// That, as the data of a new place.
+fn found(name: &str) -> Place {
+    let note = PathBuf::from(std::env::var_os("SM_NOTE").unwrap());
+    let folder = std::fs::read_to_string(note).unwrap();
+    let place = Place::new(name);
+    for file in std::fs::read_dir(folder).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_file() {
+            let name = file.file_name().into_string().unwrap();
+            let bytes = std::fs::read(file.path()).unwrap();
+            println!("{name}: {} bytes", bytes.len());
+            place.put(&name, &bytes);
+        }
+    }
+    place
+}
+
+/// SM-REQ-207 where it is the power that goes: it is cut from outside while this changes one setting after the other.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn settings_are_changed_until_the_power_goes() {
+    only_where_it_can_be_set_back();
+    let place = Place::new(&format!("cut{}", std::process::id()));
+    let all = json!({"format": 1, "saved": 1, "items": {"appearance": "dark", "interval": 2}});
+    place.put("settings.json", all.to_string().as_bytes());
+    let person = place.open(exe());
+    person.stays_back();
+    person.presses(&t(words::SETTINGS));
+    left(&place);
+    let end = Instant::now() + Duration::from_secs(300);
+    while Instant::now() < end {
+        for choice in [words::APPEARANCE_LIGHT, words::APPEARANCE_DARK] {
+            person.presses(&t(choice));
+        }
+    }
+    panic!("the power is still there");
+}
+
+#[test]
+#[ignore = "only in a virtual machine"]
+fn settings_are_whole_after_the_power_went() {
+    only_where_it_can_be_set_back();
+    let place = found("after-cut");
+    let bytes = place.read("settings.json").expect("settings");
+    let all: Value = serde_json::from_slice(&bytes).expect("JSON");
+    println!("{}", all["items"]);
+    let appearance = match all["items"]["appearance"].as_str().unwrap() {
+        "light" => words::APPEARANCE_LIGHT,
+        "dark" => words::APPEARANCE_DARK,
+        other => panic!("{other}"),
+    };
+    assert_eq!(all["items"]["interval"], 2);
+    let person = place.open(exe());
+    person.stays_back();
+    has_its_settings(&person, appearance);
+    // It is said that it ended so, and nothing has to be answered.
+    assert!(person.finds(&words::ENDED_BADLY_HOST.text()));
+    person.quits();
+}
+
+/// SM-REQ-208, SM-EDGE-112: a change, and at once the person signs out. That ends all of this.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn a_change_is_made_and_the_person_signs_out() {
+    only_where_it_can_be_set_back();
+    let place = Place::new("signed-out");
+    let all = json!({"format": 1, "saved": 1, "items": {"appearance": "dark", "interval": 2}});
+    place.put("settings.json", all.to_string().as_bytes());
+    let person = place.open(exe());
+    person.stays_back();
+    person.presses(&t(words::SETTINGS));
+    left(&place);
+    person.presses(&t(words::APPEARANCE_LIGHT));
+    powershell("logoff");
+    pause(60_000);
+    panic!("nobody signed out");
+}
+
+#[test]
+#[ignore = "only in a virtual machine"]
+fn the_change_is_there_and_the_end_was_a_good_one() {
+    only_where_it_can_be_set_back();
+    let place = found("signed-in");
+    let person = place.open(exe());
+    person.stays_back();
+    has_its_settings(&person, words::APPEARANCE_LIGHT);
+    let all = person.things();
+    for never in [words::ENDED_BADLY, words::ENDED_BADLY_HOST] {
+        assert!(
+            !all.iter().any(|x| x.name.contains(&*never.text())),
+            "{all:#?}"
+        );
+    }
+    person.quits();
+}
+
+/// `SM_EXE` is the program as it is shipped, which has its data where the person's are.
+fn shipped() -> Person {
+    let mut run =
+        ft_plugin_run::Run::start(&PathBuf::from(std::env::var_os("SM_EXE").unwrap()), |_| ());
+    run.tell(|h| h.open(Some(ft_plugin_run::host::Record::Empty)));
+    let person = Person::at(run);
+    person.stays_back();
+    person
+}
+
+/// SM-REQ-212, SM-EDGE-107: whoever this is started as sees `SM_BEFORE`, if it is set, and chooses `SM_CHOOSES`.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn the_shipped_one_has_the_settings_of_the_account() {
+    only_where_it_can_be_set_back();
+    let choice = |name: &str| match std::env::var(name).as_deref() {
+        Ok("light") => Some(words::APPEARANCE_LIGHT),
+        Ok("dark") => Some(words::APPEARANCE_DARK),
+        Ok("system") => Some(words::APPEARANCE_SYSTEM),
+        _ => None,
+    };
+    let person = shipped();
+    println!("{:?}", std::env::var("USERNAME"));
+    if let Some(before) = choice("SM_BEFORE") {
+        has_its_settings(&person, before);
+    }
+    if let Some(next) = choice("SM_CHOOSES") {
+        person.presses(&t(words::SETTINGS));
+        person.presses(&t(next));
+        has_its_settings(&person, next);
+        pause(2500);
+        assert!(!person.finds(&words::UNSAVED.text()));
+    }
+    // How long it stays, for another beside it.
+    let stays = std::env::var("SM_STAYS").ok().and_then(|s| s.parse().ok());
+    pause(stays.unwrap_or(0));
+    assert_eq!(person::windows(person.pid).len(), 1);
+    person.quits();
+}
+
+/// SM-EDGE-104: one of the same account runs, as an administrator's or not. A second start opens no other window.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn a_second_start_has_no_window_of_its_own() {
+    only_where_it_can_be_set_back();
+    let exe = PathBuf::from(std::env::var_os("SM_EXE").unwrap());
+    let mut run = ft_plugin_run::Run::start(&exe, |_| ());
+    run.tell(|h| h.open(Some(ft_plugin_run::host::Record::Empty)));
+    let end = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < end {
+        assert!(person::windows(run.pid()).is_empty());
+        pause(50);
+    }
 }
 
 // --- what 04 left ---

@@ -57,7 +57,8 @@ impl Drop for Data {
 #[test]
 fn the_program_that_is_shipped() {
     let data = Data::new();
-    let exe = build("system-monitor");
+    // Where nothing can be built, as in a virtual machine, `SM_EXE` is the one that was.
+    let exe = std::env::var_os("SM_EXE").map_or_else(|| build("system-monitor"), PathBuf::from);
     has_nothing_it_should_not(&exe);
     let names = is_one_window(&exe, &data);
     loads_nothing_from_beside_it(&exe, &names);
