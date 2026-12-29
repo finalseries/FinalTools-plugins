@@ -21,10 +21,11 @@ const IN: f32 = 0.006;
 
 struct Track {
     wave: Arc<Wave>,
+    /// What is heard after the first time, for one that begins again.
+    ring: Option<Arc<Wave>>,
     from: f32,
     to: f32,
     skip: f32,
-    rings: bool,
     loud: f32,
     /// How long it takes to be gone at the end. One that is over by itself needs none.
     out: f32,
@@ -56,11 +57,11 @@ impl Mix {
                 _ => 0.,
             };
             Track {
-                wave: if s.rings { sound.ring() } else { sound.wave() },
+                wave: sound.wave(),
+                ring: s.rings.then(|| sound.ring()),
                 from: s.from,
                 to: s.to,
                 skip: s.cue.skip,
-                rings: s.rings,
                 loud: if s.cue.off { 0. } else { s.cue.loud },
                 out: out.min(s.to - s.from),
                 ducks: s.cue.ducks,
@@ -84,7 +85,9 @@ impl Mix {
         for track in &self.tracks {
             let (from, end) = (frame(track.from), frame(track.to));
             let skip = frame(track.skip);
-            let frames = track.wave.frames();
+            // The end of the first time is in the seam already.
+            let ring = track.ring.as_ref();
+            let frames = ring.unwrap_or(&track.wave).frames();
             let (out, soft) = (frame(track.out), frame(IN));
             let here = from.max(first)..end.min(first + to.len());
             if frames == 0 {
@@ -93,9 +96,11 @@ impl Mix {
             for at in here {
                 let into = at - from;
                 let of = into + skip;
-                if of >= frames && !track.rings {
-                    break;
-                }
+                let sample = match ring {
+                    _ if of < frames => track.wave.at(of),
+                    Some(ring) => ring.at(of % frames),
+                    None => break,
+                };
                 let mut loud = track.loud;
                 if end - at < out {
                     loud *= (end - at) as f32 / out as f32;
@@ -106,7 +111,6 @@ impl Mix {
                 if track.ducks {
                     loud *= ducked(&self.said, at as f32 / RATE as f32);
                 }
-                let sample = track.wave.at(of % frames);
                 let to = &mut to[at - first];
                 *to = [to[0] + sample[0] * loud, to[1] + sample[1] * loud];
             }
@@ -130,7 +134,7 @@ fn gentle(sample: f32) -> f32 {
 pub fn said(spans: &[Span]) -> Vec<(f32, f32)> {
     let lines = spans.iter().filter(|s| matches!(s.place, Place::Line(_)));
     let mut lines: Vec<_> = lines
-        .filter(|s| !s.cue.off && s.cue.loud > 0.)
+        .filter(|s| !s.cue.off && s.cue.loud > 0. && !s.cue.sound.is_broken())
         .map(|s| (s.from, s.to))
         .collect();
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -206,6 +210,47 @@ mod tests {
         board.music.as_mut().unwrap().off = true;
         board.shot_mut(1).line = None;
         assert!(mix(&board).is_quiet());
+    }
+
+    #[test]
+    fn one_that_cannot_be_read_does_not_quieten_the_music() {
+        use crate::sound::{Sound, Source};
+        let mut board = board();
+        board.music = Some(Cue::music(sound("曲", 3.)));
+        let from = Source::File {
+            end: "wav".into(),
+            bytes: b"broken".to_vec(),
+        };
+        let broken = Arc::new(Sound::unread("a".into(), from, 2.));
+        broken.read();
+        board.shot_mut(1).line = Some(Cue::line(broken));
+        near(&mix(&board), 2.5, 0.3);
+    }
+
+    #[test]
+    fn one_that_begins_again_is_as_it_was_the_first_time() {
+        let mut board = board();
+        // A knock, and then nothing but a low tone at the end.
+        let knock = |n: usize| match n {
+            0..2000 => 0.8,
+            35000.. => 0.2,
+            _ => 0.,
+        };
+        let samples: Vec<_> = (0..RATE as usize).map(knock).collect();
+        let knock = crate::sound::Sound::heard("a".into(), &samples);
+        let mut noise = Cue::noise(Arc::new(knock), 0.);
+        (noise.long, noise.loud) = (2., 1.);
+        board.shot_mut(0).noises = vec![noise];
+        let mix = mix(&board);
+        let mut all = vec![[0.; 2]; frame(1.9)];
+        mix.render(0, &mut all);
+        for (n, want) in [(0, 0.8), (1000, 0.8), (3000, 0.), (30000, 0.)] {
+            assert!((all[n][0] - want).abs() < 0.01, "{n}: {}", all[n][0]);
+        }
+        // The second time the end of the first one is still heard, and goes away.
+        let again = frame(1.) - (RATE as usize / 4);
+        assert!(all[again + 3000][0] > 0.1);
+        assert!(all[frame(1.)..frame(1.45)].iter().all(|s| s[0] < 0.3));
     }
 
     #[test]

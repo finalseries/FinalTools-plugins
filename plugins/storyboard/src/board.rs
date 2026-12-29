@@ -454,7 +454,14 @@ impl Board {
         if has != 0 {
             return has;
         }
-        let new = self.shots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        // One that is gone may still be known to a sound, and nobody else is called like it.
+        let noises = self.shots.iter().flat_map(|s| &s.noises);
+        let known = noises.chain(&self.music).filter_map(|c| match c.till {
+            Till::Shot(id) => Some(id),
+            _ => None,
+        });
+        let all = self.shots.iter().map(|s| s.id).chain(known);
+        let new = all.max().unwrap_or(0) + 1;
         self.shot_mut(shot).id = new;
         new
     }

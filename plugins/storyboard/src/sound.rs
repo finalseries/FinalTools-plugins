@@ -142,6 +142,11 @@ impl Sound {
         self.wave.get().is_some()
     }
 
+    /// It was read, and there is nothing in it.
+    pub fn is_broken(&self) -> bool {
+        self.wave.get().is_some_and(|w| w.frames() == 0)
+    }
+
     /// Reads it, if nobody has. One that cannot be read is quiet.
     pub fn read(&self) {
         self.wave.get_or_init(|| {
@@ -270,10 +275,17 @@ pub fn trimmed(samples: &[f32]) -> Option<(&[f32], f32)> {
     Some((&samples[from..to], from as f32 / RATE as f32))
 }
 
+pub fn too_long() -> String {
+    format!("这个声音太长了，最长 {} 分钟", LONGEST / 60)
+}
+
 /// The samples of a file. What this program wrote it reads itself, and Windows the rest.
 pub fn decode(bytes: &[u8]) -> Result<Wave, String> {
     if let Some(wave) = from_wav(bytes) {
-        return Ok(wave);
+        return match wave.frames() > LONGEST * RATE as usize {
+            true => Err(too_long()),
+            false => Ok(wave),
+        };
     }
     #[cfg(windows)]
     return crate::audio::decode(bytes);

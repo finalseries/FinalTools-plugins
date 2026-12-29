@@ -20,7 +20,7 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::mix::Mix;
-use crate::sound::{at_our_rate, Wave, LONGEST, RATE};
+use crate::sound::{at_our_rate, too_long, Wave, LONGEST, RATE};
 
 /// What the output has in hand, in units of 100 nanoseconds. What changes is heard after this long at most.
 const AHEAD: i64 = 600_000;
@@ -68,7 +68,7 @@ pub fn decode(bytes: &[u8]) -> std::result::Result<Wave, String> {
     });
     match read {
         Ok(Some(wave)) => Ok(wave),
-        Ok(None) => Err(format!("这个声音太长了，最长 {} 分钟", LONGEST / 60)),
+        Ok(None) => Err(too_long()),
         Err(_) => Err("这个声音文件打不开，可以换成 MP3、WAV 或 M4A".into()),
     }
 }
@@ -87,6 +87,12 @@ unsafe fn found<F: Copy>(library: windows::core::PCWSTR, name: windows::core::PC
             GetProcAddress(library, name).ok_or_else(windows::core::Error::from_thread)?;
         Ok(std::mem::transmute_copy(&function))
     }
+}
+
+/// How many frames there are too few before one that is heard so long after the first, in ten millionths of a second.
+fn missing(time: i64, rate: u32, there: usize) -> usize {
+    let frames = i128::from(time.max(0)) * i128::from(rate) / 10_000_000;
+    usize::try_from(frames).map_or(usize::MAX / 4, |all| all.saturating_sub(there))
 }
 
 /// None when it is too long.
@@ -139,18 +145,44 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
         set(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
         set(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
         reader.SetCurrentMediaType(sound, None, &float)?;
-        let is = reader.GetCurrentMediaType(sound)?;
-        let channels = is.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
-        let rate = is.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
-        if channels == 0 || !(4000..=400_000).contains(&rate) {
-            return Err(gone());
-        }
-        let ears = channels.min(2);
+        let form = || {
+            let is = reader.GetCurrentMediaType(sound)?;
+            let channels = is.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
+            let rate = is.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+            match channels > 0 && (4000..=400_000).contains(&rate) {
+                true => Ok((channels, rate)),
+                false => Err(gone()),
+            }
+        };
+        let (mut channels, mut rate) = form()?;
+        let mut ears = channels.min(2);
         let mut samples: Vec<i16> = Vec::new();
+        let (mut first, mut gap) = (None, false);
         loop {
-            let (mut flags, mut sample) = (0, None);
-            reader.ReadSample(sound, 0, None, Some(&mut flags), None, Some(&mut sample))?;
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            let (says, then) = (Some(&raw mut flags), Some(&raw mut time));
+            reader.ReadSample(sound, 0, None, says, then, Some(&mut sample))?;
+            let has = |flag: MF_SOURCE_READER_FLAG| flags & flag.0 as u32 != 0;
+            if has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
+                // Some only say so with the first samples what they are. Nobody hears one that becomes another later.
+                let now = form()?;
+                if !samples.is_empty() && now != (channels, rate) {
+                    return Err(gone());
+                }
+                (channels, rate) = now;
+                ears = channels.min(2);
+            }
+            gap |= has(MF_SOURCE_READERF_STREAMTICK);
             if let Some(sample) = sample {
+                let first = *first.get_or_insert(if gap { 0 } else { time });
+                if std::mem::take(&mut gap) {
+                    // Nothing is there for a while, and what comes then keeps its place.
+                    let quiet = missing(time - first, rate, samples.len() / ears);
+                    if samples.len() / ears + quiet > LONGEST * rate as usize {
+                        return Ok(None);
+                    }
+                    samples.resize(samples.len() + quiet * ears, 0);
+                }
                 let buffer = sample.ConvertToContiguousBuffer()?;
                 let (mut at, mut size) = (std::ptr::null_mut(), 0);
                 buffer.Lock(&mut at, None, Some(&mut size))?;
@@ -173,10 +205,10 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
             if samples.len() / ears > LONGEST * rate as usize {
                 return Ok(None);
             }
-            if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
+            if has(MF_SOURCE_READERF_ENDOFSTREAM) {
                 break;
             }
-            if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            if has(MF_SOURCE_READERF_ERROR) {
                 return Err(gone());
             }
         }
@@ -553,6 +585,13 @@ mod tests {
         for bad in [&b""[..], b"no sound", &crate::file::tests::png(9, 9)] {
             assert!(decode(bad).err().unwrap().contains("打不开"));
         }
+    }
+
+    #[test]
+    fn what_comes_after_a_gap_keeps_its_place() {
+        assert_eq!(missing(20_000_000, 1000, 500), 1500);
+        assert_eq!(missing(5_000_000, 1000, 500), 0);
+        assert_eq!(missing(-5, 1000, 500), 0);
     }
 
     #[test]

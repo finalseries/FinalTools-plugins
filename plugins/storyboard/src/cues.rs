@@ -46,7 +46,7 @@ fn until(board: &Board, takes: &[Take], cue: &Cue, from: f32, whole: f32) -> f32
             let of = takes.iter().find(|t| board.shot(t.shot).id == id);
             // A shot that is gone, or that is over before.
             let to = of.map(|t| (t.from + t.long) as f32 / 10.);
-            let to = to.filter(|to| *to > from + LEAST);
+            let to = to.filter(|to| *to > from + LEAST - 0.01);
             to.unwrap_or(from + cue.long)
         }
     };
@@ -184,6 +184,23 @@ pub(crate) mod tests {
             ..Default::default()
         };
         assert!(all(&none).is_empty());
+    }
+
+    #[test]
+    fn a_noise_in_a_shot_that_became_short_still_ends_with_it() {
+        let mut board = board();
+        let id = board.id(0);
+        let mut rain = Cue::noise(sound("雨", 1.), 1.);
+        rain.till = Till::Shot(id);
+        board.shot_mut(0).noises = vec![rain];
+        board.shot_mut(0).time = 5;
+        assert_eq!(all(&board)[0], (Place::Noise(0, 0), 0.4, 0.5, false, 0));
+        // The one it ended with is gone, and no other is taken for it.
+        board.remove(0);
+        let mut rain = Cue::noise(sound("雨", 1.), 1.);
+        rain.till = Till::Shot(id);
+        board.shot_mut(0).noises = vec![rain];
+        assert_ne!(board.id(1), id);
     }
 
     #[test]

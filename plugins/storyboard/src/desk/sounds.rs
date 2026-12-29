@@ -325,12 +325,21 @@ impl Desk {
 
     // What comes to the board.
 
-    fn has_room(&mut self, sound: &Sound, cx: &mut Context<Self>) -> bool {
+    /// Whether there is room for one more, which comes where another one may have been.
+    fn has_room(&mut self, sound: &Arc<Sound>, at: Option<Place>, cx: &mut Context<Self>) -> bool {
+        // What is being recorded comes to the board first.
+        self.end_take(true, cx);
+        let mut then = self.board.clone();
+        if let Some(place) = at {
+            then.remove_cue(place);
+        }
         let size = match &sound.from {
             Source::Made => 0,
+            // It is saved once, however often it is heard.
+            Source::File { .. } if then.sounds().iter().any(|s| Arc::ptr_eq(s, sound)) => 0,
             Source::File { bytes, .. } => bytes.len(),
         };
-        let has = file::has_room(&self.board, size);
+        let has = file::has_room(&then, size);
         if !has {
             self.say(
                 "分镜里放的东西太多了，再放就存不下来。先拿掉几张图或几个声音",
@@ -341,7 +350,7 @@ impl Desk {
     }
 
     pub(super) fn set_line(&mut self, shot: usize, sound: Arc<Sound>, cx: &mut Context<Self>) {
-        if !self.has_room(&sound, cx) {
+        if !self.has_room(&sound, Some(Place::Line(shot)), cx) {
             return;
         }
         self.keep(cx);
@@ -355,7 +364,7 @@ impl Desk {
     }
 
     fn set_music(&mut self, sound: Arc<Sound>, cx: &mut Context<Self>) {
-        if self.has_room(&sound, cx) {
+        if self.has_room(&sound, Some(Place::Music), cx) {
             self.keep(cx);
             self.board.music = Some(Cue::music(sound));
             self.changed(cx);
@@ -374,6 +383,8 @@ impl Desk {
             let at = self.clock().0;
             (at - if runs { BEHIND } else { 0. }).max(0.)
         });
+        // What is being recorded may land in the same shot.
+        self.end_take(true, cx);
         let (shot, into) = cues::shot_at(&self.takes(), second.max(0.))?;
         let at = (into * 20.).round() / 20.;
         let noises = &self.board.shot(shot).noises;
@@ -386,7 +397,7 @@ impl Desk {
             self.say(format!("一格里最多 {} 个音效", file::NOISES), cx);
             return None;
         }
-        if !self.has_room(sound, cx) {
+        if !self.has_room(sound, None, cx) {
             return None;
         }
         self.keep(cx);
@@ -420,6 +431,7 @@ impl Desk {
 
     /// The shot is as long as what is said in it.
     pub(super) fn fit_line(&mut self, shot: usize, cx: &mut Context<Self>) {
+        self.end_take(true, cx);
         let is = self.board.shot(shot);
         let Some(over) = cues::over(&self.board, shot) else {
             return;
@@ -427,7 +439,13 @@ impl Desk {
         let time = cues::need(film::long(is) as f32 / 10. + over);
         self.settle(cx);
         self.keep(cx);
-        self.board.shot_mut(shot).time = time;
+        let begins = film::long(self.board.shot(shot)) as f32 / 10. - cues::LEAST;
+        let shot_ = self.board.shot_mut(shot);
+        shot_.time = time;
+        if let Some(line) = &mut shot_.line {
+            // It began earlier in a shot that was too short, and stays there.
+            line.at = line.at.clamp(0., begins);
+        }
         self.changed(cx);
         let said = crate::board::seconds(time);
         self.say(
@@ -559,7 +577,9 @@ impl Desk {
             }
             For::Swap(place, old) => {
                 let there = self.board.cue(place).map(|c| c.sound.clone());
-                if !there.is_some_and(|s| Arc::ptr_eq(&s, &old)) || !self.has_room(&sound, cx) {
+                if !there.is_some_and(|s| Arc::ptr_eq(&s, &old))
+                    || !self.has_room(&sound, Some(place), cx)
+                {
                     return;
                 }
                 if matches!(place, Place::Noise(..)) {

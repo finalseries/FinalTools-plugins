@@ -453,6 +453,21 @@ fn a_file_that_is_dropped_becomes_what_is_said_a_noise_or_music(cx: &mut TestApp
     });
     cx.run_until_parked();
     desk.update(cx, |d, _| assert!(d.board.music.is_some()));
+    // And where what is said is, it is said.
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        d.set_line(1, tone(0.5), cx);
+    });
+    let said = block(&desk, Place::Line(1), cx).center().y;
+    let count = count(&desk, cx);
+    desk.update(cx, |d, cx| d.dropped(&paths, point(at.x, said), cx));
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let line = d.board.shot(3).line.as_ref().unwrap();
+        assert_eq!(&*line.sound.name, "开门");
+        let noises: usize = d.board.shots.iter().map(|s| s.noises.len()).sum();
+        assert_eq!(noises, count);
+    });
     // One that is broken is said, and nothing else.
     fs::write(&file, "no sound").unwrap();
     desk.update(cx, |d, cx| {
@@ -463,6 +478,66 @@ fn a_file_that_is_dropped_becomes_what_is_said_a_noise_or_music(cx: &mut TestApp
     desk.update(cx, |d, _| {
         assert!(d.said.contains("打不开"), "{}", d.said);
         assert!(d.board.shot(0).line.is_none());
+    });
+}
+
+#[gpui::test]
+fn nothing_is_lost_when_a_sound_is_moved(cx: &mut TestAppContext) {
+    let folder = Folder::new("moved");
+    let (desk, cx) = mixes(&folder, cx);
+    // The end of the film hides half of it.
+    desk.update(cx, |d, cx| d.add_noise(&tone(2.), Some(5.), cx));
+    let at = block(&desk, Place::Noise(3, 0), cx);
+    near(desk.update(cx, |d, _| d.spans()[0].to), 6.);
+    pull(&desk, at.origin + point(px(12.), px(9.)), -4.5, "", cx);
+    let all = desk.update(cx, |d, _| d.spans());
+    assert!(
+        all[0].from < 3. && all[0].place != Place::Noise(3, 0),
+        "{:?}",
+        all[0]
+    );
+    near(all[0].cue.long, 2.);
+    // Of a short piece of music the beginning is still left out.
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        d.got_sound(tone(2.), For::Music, cx);
+        d.edit_cue(Place::Music, cx, |cue| (cue.at, cue.skip) = (1., 1.));
+    });
+    let at = block(&desk, Place::Music, cx).center();
+    pull(&desk, at, 1.3, "", cx);
+    let music = desk.update(cx, |d, _| d.board.music.clone().unwrap());
+    assert!(music.at > 2.);
+    near(music.skip, 1.);
+}
+
+#[gpui::test]
+fn a_shot_has_no_more_noises_than_are_saved(cx: &mut TestAppContext) {
+    let folder = Folder::new("many");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        let cue = Cue::noise(tone(0.1), 0.);
+        d.board.shot_mut(0).noises = vec![cue; crate::file::NOISES - 1];
+        d.changed(cx);
+        d.record_noise(cx);
+        d.ear().hears(&samples(0.5));
+        d.add_noise(&tone(0.3), Some(0.5), cx);
+        assert_eq!(d.board.shot(0).noises.len(), crate::file::NOISES);
+    });
+}
+
+#[gpui::test]
+fn a_shot_that_is_made_to_fit_does(cx: &mut TestAppContext) {
+    let folder = Folder::new("fit");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.set_line(0, tone(2.), cx);
+        // It began later when the shot was longer.
+        d.edit_cue(Place::Line(0), cx, |cue| cue.at = 1.5);
+        d.board.shot_mut(0).time = 10;
+        assert!(crate::cues::over(&d.board, 0).is_some());
+        d.fit_line(0, cx);
+        assert_eq!(crate::cues::over(&d.board, 0), None);
+        assert_eq!(d.board.shot(0).time, 30);
     });
 }
 

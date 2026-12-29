@@ -15,7 +15,7 @@ use crate::cues::{self, Span};
 use crate::film;
 use crate::mix;
 use crate::noise;
-use crate::sound::{Till, BARS};
+use crate::sound::{Till, Wave, BARS};
 use crate::theme;
 
 /// Where they begin, below the names of the shots.
@@ -80,16 +80,26 @@ fn color(place: Place) -> Hsla {
     }
 }
 
+/// A sound as it is the first time, and when it begins again.
+type Waves = (Arc<Wave>, Arc<Wave>);
+
+fn waves(span: &Span) -> Waves {
+    let sound = &span.cue.sound;
+    let ring = span.rings.then(|| sound.ring());
+    (sound.wave(), ring.unwrap_or_default())
+}
+
 /// How loud a sound is between two seconds of the film, from 0 to 1.
-fn loud(span: &Span, bars: &[f32], from: f32, to: f32) -> f32 {
-    if bars.is_empty() {
+fn loud(span: &Span, (wave, ring): &Waves, from: f32, to: f32) -> f32 {
+    let (bars, again) = (wave.bars(), ring.bars());
+    if bars.is_empty() || span.rings && again.is_empty() {
         return 0.;
     }
     let first = (span.within(from).max(0.) * BARS) as usize;
     let last = (span.within(to).max(0.) * BARS) as usize;
     let one = |n: usize| match span.rings {
-        true => bars[n % bars.len()],
-        false => bars.get(n).copied().unwrap_or(0.),
+        true if n >= again.len() => again[n % again.len()],
+        _ => bars.get(n).copied().unwrap_or(0.),
     };
     (first..=last).map(one).fold(0., f32::max)
 }
@@ -202,11 +212,7 @@ impl Desk {
         let mut pieces = Vec::new();
         let mut signs = Vec::new();
         for span in &spans {
-            let wave = if span.rings {
-                span.cue.sound.ring()
-            } else {
-                span.cue.sound.wave()
-            };
+            let waves = waves(span);
             let lane = match span.place {
                 Place::Line(_) => 0,
                 Place::Noise(..) => 1,
@@ -228,7 +234,7 @@ impl Desk {
                     if to <= span.from || from >= span.to || at < -BAR || at > room {
                         continue;
                     }
-                    let mut part = loud(span, wave.bars(), from, to);
+                    let mut part = loud(span, &waves, from, to);
                     if span.cue.ducks {
                         part *= mix::ducked(&said, from);
                     }
@@ -397,11 +403,7 @@ impl Desk {
         let (left, wide) = (f32::from(at.origin.x), f32::from(at.size.width));
         let high = f32::from(at.size.height);
         let (scroll, room) = (self.player.scroll, f32::from(self.bounds.size.width));
-        let wave = if span.rings {
-            span.cue.sound.ring()
-        } else {
-            span.cue.sound.wave()
-        };
+        let waves = waves(span);
         let mut pieces = Vec::new();
         let mut x = 4.;
         while x < wide - 4. {
@@ -411,7 +413,7 @@ impl Desk {
                     super::row::second(segs, in_row),
                     super::row::second(segs, in_row + BAR),
                 );
-                let mut part = loud(span, wave.bars(), from, to);
+                let mut part = loud(span, &waves, from, to);
                 if span.cue.ducks {
                     part *= mix::ducked(said, from);
                 }
@@ -674,7 +676,8 @@ impl Desk {
                     None if from.abs() * self.second_wide() < NEAR => from = 0.,
                     None => {}
                 }
-                let most = (was.cue.sound.seconds() - 2.).max(0.);
+                // As much as is left out already may stay so.
+                let most = (was.cue.sound.seconds() - 2.).max(was.cue.skip);
                 let from = from.clamp(-most, whole - 1.0f32.min(whole / 2.));
                 let mut cue = was.cue.clone();
                 cue.at = from.max(0.);
@@ -716,7 +719,10 @@ impl Desk {
                 let ends = self
                     .pulls(&segs, to, to)
                     .and_then(|(near, of)| of.map(|of| (near, of)));
-                cue.long = long;
+                if was.cue.till != Till::Long {
+                    // The end of the film may hide some of one that is as long as it says.
+                    cue.long = long;
+                }
                 cue.till = match was.cue.till {
                     Till::Long => Till::Long,
                     Till::End if (to - whole).abs() < 0.03 => Till::End,
@@ -861,10 +867,12 @@ impl Desk {
         let within = y >= TOP && y < TOP + lanes.sum() && x >= 0.;
         let what = if self.sounds.mixes && within {
             // On the lane it is clear what it is.
-            if y >= lanes.top(2) {
-                For::Music
-            } else {
-                For::Noise(Some(self.second_at(at.x)))
+            let second = self.second_at(at.x);
+            let said = cues::shot_at(&self.takes(), second).filter(|_| y < lanes.top(1));
+            match said {
+                Some((shot, _)) => For::Line(shot),
+                None if y >= lanes.top(2) => For::Music,
+                None => For::Noise(Some(second)),
             }
         } else {
             let used = self.board.used();

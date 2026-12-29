@@ -75,7 +75,10 @@ impl Desk {
 
     pub(super) fn pens(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let top = self.frame().pens();
-        let pens = ALL.into_iter().enumerate().map(|(n, (kind, says))| {
+        // While the sounds are put where they belong nobody draws.
+        let mixes = self.sounds.mixes;
+        let there = if mixes { &[][..] } else { &ALL[..] };
+        let pens = there.iter().enumerate().map(|(n, &(kind, says))| {
             let on = self.has(kind);
             let left = if on { OUT - HIDDEN } else { -HIDDEN };
             let says = match (on, kind) {
@@ -104,9 +107,7 @@ impl Desk {
                 })
                 .into_any_element()
         });
-        // While the sounds are put where they belong nobody draws.
-        let mixes = self.sounds.mixes;
-        let mut all: Vec<_> = pens.filter(|_| !mixes).collect();
+        let mut all: Vec<_> = pens.collect();
         let under = if mixes {
             80.
         } else {
