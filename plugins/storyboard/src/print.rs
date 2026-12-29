@@ -8,13 +8,13 @@ use windows::Win32::Foundation::{GetLastError, GlobalFree, ERROR_CANCELLED, HGLO
 use windows::Win32::Graphics::Gdi::{
     DeleteDC, GetDeviceCaps, SetStretchBltMode, StretchDIBits, BITMAPINFO, DEVMODEW,
     DIB_RGB_COLORS, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DM_ORIENTATION, HALFTONE, HDC, HORZRES,
-    SRCCOPY, VERTRES,
+    LOGPIXELSX, LOGPIXELSY, SRCCOPY, VERTRES,
 };
 use windows::Win32::Storage::Xps::{AbortDoc, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::Dialogs::{
-    CommDlgExtendedError, PrintDlgW, PD_NOSELECTION, PD_PAGENUMS, PD_RETURNDC, PD_RETURNDEFAULT,
-    PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW,
+    CommDlgExtendedError, PrintDlgW, PD_HIDEPRINTTOFILE, PD_NOSELECTION, PD_PAGENUMS, PD_RETURNDC,
+    PD_RETURNDEFAULT, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGW,
 };
 
 use crate::export::Made;
@@ -46,7 +46,9 @@ pub fn ask(owner: isize, job: &Job) -> Result<Option<usize>, String> {
             lay(asked.hDevMode, job.wide);
         }
         asked.hwndOwner = HWND(owner as *mut c_void);
-        asked.Flags = PD_RETURNDC | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE;
+        // There is a PDF for who wants a file.
+        asked.Flags =
+            PD_RETURNDC | PD_NOSELECTION | PD_HIDEPRINTTOFILE | PD_USEDEVMODECOPIESANDCOLLATE;
         (asked.nMinPage, asked.nMaxPage) = (1, job.pages.min(u16::MAX.into()) as u16);
         (asked.nFromPage, asked.nToPage) = (1, asked.nMaxPage);
         if PrintDlgW(&mut asked).as_bool() {
@@ -135,6 +137,14 @@ fn print(
     }
 }
 
+/// How many dots of the printer a page has, where there is room for so many. An inch may have others across than down.
+fn fit((w, h): (u32, u32), room: (i32, i32), inch: (i32, i32)) -> (i32, i32) {
+    let (across, down) = (inch.0.max(1) as f32, inch.1.max(1) as f32);
+    let (w, h) = (w as f32 * across, h as f32 * down);
+    let k = (room.0 as f32 / w).min(room.1 as f32 / h);
+    ((w * k).round() as i32, (h * k).round() as i32)
+}
+
 /// Puts a page in the middle of the paper.
 fn draw(to: HDC, page: &Made) -> bool {
     let (w, h) = page.size();
@@ -145,12 +155,9 @@ fn draw(to: HDC, page: &Made) -> bool {
     unsafe {
         let header = (&raw mut about.bmiHeader).cast::<u8>();
         std::ptr::copy_nonoverlapping(dib.as_ptr(), header, HEADER);
-        let (wide, high) = (
-            GetDeviceCaps(Some(to), HORZRES),
-            GetDeviceCaps(Some(to), VERTRES),
-        );
-        let k = (wide as f32 / w as f32).min(high as f32 / h as f32);
-        let (rw, rh) = ((w as f32 * k) as i32, (h as f32 * k) as i32);
+        let [wide, high, across, down] =
+            [HORZRES, VERTRES, LOGPIXELSX, LOGPIXELSY].map(|what| GetDeviceCaps(Some(to), what));
+        let (rw, rh) = fit((w, h), (wide, high), (across, down));
         SetStretchBltMode(to, HALFTONE);
         StretchDIBits(
             to,
@@ -176,6 +183,15 @@ mod tests {
     use crate::export::{self, tests::sample, Show};
     use windows::core::w;
     use windows::Win32::Graphics::Gdi::CreateDCW;
+
+    #[test]
+    fn a_page_keeps_its_shape_on_any_printer() {
+        let page = (1000, 1400);
+        assert_eq!(fit(page, (5000, 7000), (600, 600)), (5000, 7000));
+        assert_eq!(fit(page, (4000, 7000), (600, 600)), (4000, 5600));
+        // Twice as many dots down as across: as wide and as high on the paper as before.
+        assert_eq!(fit(page, (4000, 14000), (600, 1200)), (4000, 11200));
+    }
 
     /// With the printer that comes with Windows and writes a PDF, to look at:
     /// `FT_SHEETS=<folder> cargo test -p storyboard --lib a_page_is_printed -- --ignored`.

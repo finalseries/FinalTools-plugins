@@ -1249,7 +1249,7 @@ impl Desk {
                 }
             }
             // They are not drawn.
-            Mark::Words(_) | Mark::Cut(..) => {}
+            Mark::Words(_) => {}
         }
     }
 

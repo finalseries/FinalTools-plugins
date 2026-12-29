@@ -142,6 +142,17 @@ impl Desk {
     }
 
     fn catch(&mut self, things: Vec<Thing>, rest: Vec<Thing>, cx: &mut Context<Self>) {
+        self.catch_in(None, things, rest, cx);
+    }
+
+    /// With a loop only what is in it is caught.
+    fn catch_in(
+        &mut self,
+        round: Option<Vec<Dot>>,
+        things: Vec<Thing>,
+        rest: Vec<Thing>,
+        cx: &mut Context<Self>,
+    ) {
         self.uncatch();
         self.picked = None;
         self.caught = Some(Caught {
@@ -151,7 +162,7 @@ impl Desk {
             things,
             rest,
             own: None,
-            round: None,
+            round,
             whole: false,
             turn: Turn::NONE,
             base: Turn::NONE,
@@ -460,13 +471,7 @@ impl Desk {
         }
         match catch::gather(things, &dots, self.layer) {
             Catch::Things(things, rest) => self.catch(things, rest, cx),
-            Catch::Bits(things) => {
-                self.catch(things, Vec::new(), cx);
-                if let Some(caught) = &mut self.caught {
-                    caught.round = Some(dots);
-                }
-                self.raise(cx);
-            }
+            Catch::Bits(things) => self.catch_in(Some(dots), things, Vec::new(), cx),
             // It was only to let go of what was caught.
             Catch::Nothing if was => {}
             Catch::Nothing => self.say("圈里没有画", cx),
@@ -496,6 +501,10 @@ impl Desk {
         caught.things = catch::settled(&caught.things, turn, count);
         (caught.rest, caught.own, caught.round) = (Vec::new(), None, None);
         caught.base = caught.turn;
+        if step {
+            // Keys that move it a little begin another row.
+            caught.nudged = None;
+        }
         caught.picture = self.board.picture(caught.slot).clone();
         // What was seen while it was held does until the strokes are made anew.
         if let Some(Raised { moving, tiles }) = caught.raised.take() {

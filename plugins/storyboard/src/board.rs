@@ -117,8 +117,6 @@ pub struct Light {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Mark {
     Stroke(Stroke),
-    /// An area of a layer that was cut out and is somewhere else now.
-    Cut(Layer, Vec<Dot>),
     /// The way of the camera, a hollow arrow.
     Camera(Dot, Dot),
     /// The way of somebody in the picture.
@@ -134,17 +132,14 @@ impl Mark {
     /// The layer it is on. Those that are said about a picture are on none.
     pub fn layer(&self) -> Option<Layer> {
         match self {
-            Mark::Stroke(Stroke { layer, .. }) | Mark::Cut(layer, _) => Some(*layer),
+            Mark::Stroke(Stroke { layer, .. }) => Some(*layer),
             _ => None,
         }
     }
 
     /// Whether it only takes away.
     pub fn takes(&self) -> bool {
-        matches!(
-            self,
-            Mark::Stroke(Stroke { erase: true, .. }) | Mark::Cut(..)
-        )
+        matches!(self, Mark::Stroke(Stroke { erase: true, .. }))
     }
 }
 
@@ -358,11 +353,11 @@ impl Board {
 
     /// The n-th shot gets this number, and those before and after it theirs.
     pub fn renumber(&mut self, n: usize, number: usize) {
-        self.before = number.clamp(n + 1, FIRST.max(n + 1)) - n - 1;
+        self.before = number.clamp(n + 1, FIRST + n) - n - 1;
     }
 
     /// The light that a shot begins with, and in which picture it is drawn. One that is drawn for a shot only covers that
-    /// shot, and those after it go on with what was before. What a shot ends with is what it hands on.
+    /// shot, and those after it go on with what was before. Of two that go on the one at the end of the shot does.
     pub fn lit(&self, shot: usize) -> Option<(Slot, &Light)> {
         let at = |shot, last| {
             let slot = Slot { shot, last };
@@ -376,16 +371,9 @@ impl Board {
                 return None;
             }
             let (first, last) = (at(n, false), at(n, true));
-            let on = |l: Option<(Slot, &Light)>| l.is_some_and(|l| l.1.on);
-            if last.is_some() && (on(last) || on(first)) {
-                return last;
-            }
-            if last.is_some() && first.is_none() {
-                // It ends what the shot has from before, and that goes on.
-                return self.lit(n).and(last);
-            }
-            if on(first) {
-                return first;
+            let on = |l: &(Slot, &Light)| l.1.on;
+            if let Some(light) = last.filter(on).or(first.filter(on)) {
+                return Some(light);
             }
         }
         None
@@ -537,6 +525,19 @@ mod tests {
         history.keep(board);
         let line = Mark::Camera(Dot::default(), Dot::default());
         board.picture_mut(slot).marks.push(Arc::new(line));
+    }
+
+    #[test]
+    fn a_number_of_a_later_shot_goes_as_far_as_the_first_can() {
+        let mut board = Board::default();
+        board.renumber(0, FIRST);
+        assert_eq!((board.number(0), board.number(9)), (999, 1008));
+        board.renumber(9, 1007);
+        assert_eq!((board.number(0), board.number(9)), (998, 1007));
+        board.renumber(9, 5000);
+        assert_eq!(board.number(0), 999);
+        board.renumber(9, 1);
+        assert_eq!(board.number(9), 10);
     }
 
     #[test]

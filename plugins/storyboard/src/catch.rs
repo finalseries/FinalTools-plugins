@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::board::{Dot, Layer, Light, Mark, Note, Picture, Rub, Stroke};
 use crate::export::Show;
+use crate::ink::curve;
 use crate::marks::gap;
 use crate::sheet::Area;
 
@@ -101,7 +102,6 @@ pub fn bent(mark: &Mark, turn: Turn) -> Mark {
                 .collect(),
             ..s.clone()
         }),
-        Mark::Cut(layer, dots) => Mark::Cut(*layer, turn.dots(dots)),
         Mark::Camera(a, b) => Mark::Camera(turn.dot(*a), turn.dot(*b)),
         Mark::Subject(dots) => Mark::Subject(turn.dots(dots)),
         Mark::Frame(a, b) => {
@@ -159,8 +159,21 @@ pub fn within(area: &[Dot], (x, y): (f32, f32)) -> bool {
     inside
 }
 
-/// Whether a line that reaches so far to the sides is taken away at a place, and whether some of it is.
-fn taken(rub: &Rub, (x, y, reach): (f32, f32, f32)) -> (bool, bool) {
+/// How far a line reaches to the sides.
+fn half(width: f32, p: f32) -> f32 {
+    width / 2. * (0.25 + 1.5 * p)
+}
+
+/// What takes something away as it is seen: the line of an eraser is bent as it is drawn.
+fn bends(rub: &Rub) -> Rub {
+    match rub {
+        Rub::Line(width, dots) => Rub::Line(*width, curve(dots, 0, true, STEP)),
+        area => area.clone(),
+    }
+}
+
+/// Whether something so large at a place loses some of itself.
+fn near(rub: &Rub, (x, y, reach): (f32, f32, f32)) -> bool {
     let at = Dot { x, y, p: 0. };
     let edge = |area: &[Dot]| {
         let ends = area.iter().zip(area.iter().cycle().skip(1));
@@ -170,26 +183,28 @@ fn taken(rub: &Rub, (x, y, reach): (f32, f32, f32)) -> (bool, bool) {
         Rub::Line(width, dots) => {
             let one = [dots[0], dots[0]];
             let pairs = if dots.len() > 1 { &dots[..] } else { &one };
-            let mut near = false;
-            for pair in pairs.windows(2) {
-                let wide = width / 2. * (0.25 + 1.5 * pair[1].p);
-                let far = gap(at, pair[0], pair[1]);
-                near |= far < wide + reach;
-                if far < wide {
-                    return (true, true);
-                }
-            }
-            (false, near)
+            pairs.windows(2).any(|two| {
+                let (a, b) = (two[0], two[1]);
+                let (along, long) = ((b.x - a.x, b.y - a.y), b.far(a));
+                let t = (x - a.x) * along.0 + (y - a.y) * along.1;
+                let t = (t / (long * long).max(1e-6)).clamp(0., 1.);
+                let wide = half(*width, a.p + (b.p - a.p) * t);
+                (x - a.x - along.0 * t).hypot(y - a.y - along.1 * t) < wide + reach
+            })
         }
-        Rub::Inside(area) => {
-            let gone = within(area, (x, y));
-            (gone, gone || edge(area))
-        }
-        Rub::Outside(area) => {
-            let gone = !within(area, (x, y));
-            (gone, gone || edge(area))
-        }
+        Rub::Inside(area) => within(area, (x, y)) || edge(area),
+        Rub::Outside(area) => !within(area, (x, y)) || edge(area),
     }
+}
+
+/// Whether nothing is left of a line at a place. What is left of its edges alone is still seen.
+fn gone(rubs: &[&Rub], (x, y, reach): (f32, f32, f32)) -> bool {
+    let round = (0..8).map(|n| {
+        let (sin, cos) = (n as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+        (x + cos * reach * 0.85, y + sin * reach * 0.85, 0.)
+    });
+    let mut all = std::iter::once((x, y, 0.)).chain(round);
+    !rubs.is_empty() && all.all(|at| rubs.iter().any(|rub| near(rub, at)))
 }
 
 /// The area around what an eraser takes, to see at once that it is far away.
@@ -222,8 +237,10 @@ fn along(mark: &Mark, wide: &impl Fn(&Note) -> f32) -> Vec<(f32, f32, f32)> {
         all
     };
     match mark {
-        Mark::Stroke(s) => line(&s.dots, &|n| s.width / 2. * (0.25 + 1.5 * s.dots[n].p)),
-        Mark::Cut(..) => Vec::new(),
+        Mark::Stroke(s) => {
+            let dots = curve(&s.dots, 0, true, STEP);
+            line(&dots, &|n| half(s.width, dots[n].p))
+        }
         Mark::Camera(a, b) => line(&[*a, *b], &|_| 3.),
         Mark::Subject(dots) => line(dots, &|_| 3.),
         Mark::Frame(a, b) => {
@@ -251,11 +268,10 @@ pub fn things(picture: &Picture, show: Show, wide: impl Fn(&Note) -> f32) -> Vec
     let takes = picture.marks.iter().enumerate().filter_map(|(n, mark)| {
         let (layer, rub) = match &**mark {
             Mark::Stroke(s) if s.erase => (s.layer, Rub::Line(s.width, s.dots.clone())),
-            Mark::Cut(layer, dots) => (*layer, Rub::Inside(dots.clone())),
             _ => return None,
         };
         let at = around(&rub);
-        Some((n, layer, rub, at))
+        Some((n, layer, bends(&rub), at, rub))
     });
     let takes: Vec<_> = takes.collect();
     let mut all = Vec::new();
@@ -266,35 +282,35 @@ pub fn things(picture: &Picture, show: Show, wide: impl Fn(&Note) -> f32) -> Vec
         let layer = mark.layer();
         let later = takes.iter().filter(|t| t.0 > n && Some(t.1) == layer);
         let later: Vec<_> = later.collect();
-        let mut near = vec![false; later.len()];
-        let own: &[Rub] = match &**mark {
-            Mark::Stroke(s) => &s.rubs,
-            _ => &[],
+        let mut takes = vec![false; later.len()];
+        let own: Vec<_> = match &**mark {
+            Mark::Stroke(s) => s.rubs.iter().map(bends).collect(),
+            _ => Vec::new(),
         };
         let mut left = along(mark, &wide);
         left.retain(|&(x, y, reach)| {
-            let mut gone = own.iter().any(|rub| taken(rub, (x, y, reach)).0);
-            for (rub, near) in later.iter().zip(&mut near) {
+            let at = (x, y, reach);
+            let mut rubs: Vec<_> = own.iter().filter(|rub| near(rub, at)).collect();
+            for (rub, takes) in later.iter().zip(&mut takes) {
                 let far = rub.3.is_some_and(|(l, t, r, b)| {
                     x + reach < l || x - reach > r || y + reach < t || y - reach > b
                 });
-                if !far {
-                    let (all, some) = taken(&rub.2, (x, y, reach));
-                    gone |= all;
-                    *near |= some;
+                if !far && near(&rub.2, at) {
+                    rubs.push(&rub.2);
+                    *takes = true;
                 }
             }
-            !gone
+            !gone(&rubs, at)
         });
         if left.is_empty() {
             continue;
         }
-        let rubs = later.iter().zip(near).filter(|(_, near)| *near);
+        let rubs = later.iter().zip(takes).filter(|(_, takes)| *takes);
         all.push(Thing {
             n,
             layer,
             seen: left,
-            rubs: rubs.map(|(rub, _)| rub.2.clone()).collect(),
+            rubs: rubs.map(|(rub, _)| rub.4.clone()).collect(),
         });
     }
     all
@@ -425,12 +441,17 @@ pub fn part(
     round: Option<&[Dot]>,
 ) -> (Vec<Arc<Mark>>, Vec<Arc<Mark>>) {
     let mut rest = picture.clone();
-    match (round, caught.first().and_then(|t| t.layer)) {
-        (Some(round), Some(layer)) => {
-            let cut = Mark::Cut(layer, round.to_vec());
-            rest.marks.push(Arc::new(cut));
+    match round {
+        // Others may reach into the loop, and lose nothing.
+        Some(round) => {
+            for thing in caught {
+                let mark = rest.marks.get_mut(thing.n).map(Arc::make_mut);
+                if let Some(Mark::Stroke(stroke)) = mark {
+                    stroke.rubs.push(Rub::Inside(round.to_vec()));
+                }
+            }
         }
-        _ => {
+        None => {
             let mut n = 0;
             rest.marks.retain(|_| {
                 n += 1;
@@ -601,18 +622,57 @@ mod tests {
             panic!("no bits");
         };
         let (mut rest, mine) = part(&picture, &bits, Some(&area));
-        assert_eq!((rest.len(), mine.len()), (2, 1));
+        assert_eq!((rest.len(), mine.len()), (1, 1));
         rest.extend(mine.iter().map(|m| Arc::new(bent(m, Turn::by(0., 100.)))));
         let (_, now) = all(&rest);
         assert_eq!(now.len(), 2);
-        let inside = |s: &(f32, f32, f32)| s.0 > 400. && s.0 < 500.;
-        assert!(!now[0].seen.iter().any(inside));
-        assert!(now[1].seen.iter().all(|s| inside(s) && s.1 == 100.));
+        let inside = |s: &(f32, f32, f32), off: f32| s.0 > 400. - off && s.0 < 500. + off;
+        assert!(!now[0].seen.iter().any(|s| inside(s, -3.)));
+        assert!(now[1].seen.iter().all(|s| inside(s, 3.) && s.1 == 100.));
         let settled = settled(&bits, Turn::by(0., 100.), rest.len());
-        assert_eq!(
-            (settled[0].n, settled[0].seen.len()),
-            (2, now[1].seen.len())
-        );
+        assert_eq!(settled[0].n, 1);
+        assert!(settled[0].seen.len().abs_diff(now[1].seen.len()) <= 2);
+    }
+
+    #[test]
+    fn a_line_whose_edge_is_in_the_loop_loses_nothing() {
+        let marks = [
+            stroke(Layer::Ink, false, 6., &[(100., 0.), (900., 0.)]),
+            stroke(Layer::Ink, false, 80., &[(100., 60.), (900., 60.)]),
+        ];
+        let (picture, things) = all(&marks);
+        let area = round(400., -30., 100., 60.);
+        let Catch::Bits(bits) = gather(things, &area, Layer::Ink) else {
+            panic!("no bits");
+        };
+        assert_eq!((bits.len(), bits[0].n), (1, 0));
+        let (rest, _) = part(&picture, &bits, Some(&area));
+        assert!(rest[0] != marks[0] && rest[1] == marks[1]);
+    }
+
+    #[test]
+    fn what_is_left_beside_a_thin_eraser_is_caught() {
+        let line = [(100., 0.), (500., 0.)];
+        let thick = stroke(Layer::Ink, false, 60., &line);
+        let thin = stroke(Layer::Ink, true, 20., &[(50., 0.), (550., 0.)]);
+        let (_, things) = all(&[thick.clone(), thin]);
+        assert_eq!((things.len(), things[0].rubs.len()), (1, 1));
+        // Three of them side by side leave nothing.
+        let row = |y| stroke(Layer::Ink, true, 24., &[(50., y), (550., y)]);
+        assert!(all(&[thick, row(-20.), row(0.), row(20.)]).1.is_empty());
+    }
+
+    #[test]
+    fn a_line_is_caught_where_it_is_drawn_and_not_where_its_dots_are() {
+        // It turns sharply at the second dot, and the drawn line cuts that corner.
+        let bend = [(100., 0.), (300., 200.), (500., 0.)];
+        let marks = [
+            stroke(Layer::Ink, false, 6., &bend),
+            stroke(Layer::Ink, true, 20., &[(322., 133.)]),
+        ];
+        let (_, things) = all(&marks);
+        assert_eq!(things[0].rubs.len(), 1);
+        assert!(things[0].seen.iter().all(|s| s.1 < 135.));
     }
 
     #[test]

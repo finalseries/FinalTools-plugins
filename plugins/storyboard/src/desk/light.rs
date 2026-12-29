@@ -60,13 +60,15 @@ impl Desk {
         }
         self.keep(cx);
         let high = self.sheet().h;
+        // Where the light of an earlier shot is, or one that goes on, another at the end goes on in its place.
+        let goes = |l: (Slot, &Light)| slot.last && l.1.on;
+        let was = self.board.picture(slot).light().map(|l| l.1.on);
+        let on = was.unwrap_or_else(|| self.board.lit(slot.shot).is_some_and(goes));
         let picture = self.board.picture_mut(slot);
-        let on = picture.light().is_some_and(|l| l.1.on);
         let light = aimed(Light { on, ..light }, high);
         picture.marks.push(Arc::new(Mark::Light(light)));
         picture.one_light();
         let n = picture.marks.len() - 1;
-        self.board.shot_mut(slot.shot).plain = false;
         self.changed(cx);
         self.picked = Some((slot, n));
         Did::Mark
@@ -84,6 +86,14 @@ impl Desk {
         }
         self.keep(cx);
         self.board.picture_mut(slot).marks[n] = Arc::new(Mark::Light(light));
+        if light.on && !was.on && !slot.last {
+            // The shot ends with another one, and that is what goes on.
+            let last = self.board.shot(slot.shot).last.light();
+            if let Some((n, light)) = last.map(|(n, l)| (n, Light { on: true, ..*l })) {
+                let slot = Slot { last: true, ..slot };
+                self.board.picture_mut(slot).marks[n] = Arc::new(Mark::Light(light));
+            }
+        }
         if light.on && !was.on {
             // Also those that had none on purpose, up to the next that has its own.
             for shot in slot.shot + 1..self.board.shots.len() {

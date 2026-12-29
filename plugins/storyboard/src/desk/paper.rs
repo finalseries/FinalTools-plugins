@@ -236,7 +236,7 @@ impl Desk {
                     };
                 let number = self.board.number(shot);
                 let less = step(icons::LESS, "小一号", false, number > shot + 1, cx);
-                let more = step(icons::ADD, "大一号", true, number < FIRST, cx);
+                let more = step(icons::ADD, "大一号", true, number < FIRST + shot, cx);
                 let says = div().pt(px(6.)).text_size(px(12.)).text_center();
                 let says = says.text_color(theme::faint()).child("前后的镜号跟着排");
                 let row = row.child(less).child(field(72.).text_center()).child(more);

@@ -18,7 +18,6 @@ pub const SHORT: f32 = 20.;
 pub fn stays(mark: &Mark) -> bool {
     match mark {
         Mark::Stroke(stroke) => !stroke.dots.is_empty(),
-        Mark::Cut(_, area) => area.len() > 2,
         // A tap is enough for one ([`aimed`]).
         Mark::Light(_) => true,
         Mark::Camera(a, b) => b.far(*a) >= SHORT,
@@ -54,7 +53,7 @@ pub fn pieces(mark: &Mark) -> Vec<Piece> {
         return Vec::new();
     }
     match mark {
-        Mark::Stroke(_) | Mark::Cut(..) | Mark::Words(_) => Vec::new(),
+        Mark::Stroke(_) | Mark::Words(_) => Vec::new(),
         Mark::Light(light) => sun(light, 1.),
         Mark::Camera(a, b) => camera(*a, *b),
         Mark::Subject(dots) => subject(dots),
@@ -89,7 +88,6 @@ pub fn area(mark: &Mark, wide: impl Fn(&Note) -> f32) -> Area {
     };
     match mark {
         Mark::Stroke(s) => around(&s.dots, s.width),
-        Mark::Cut(_, area) => around(area, 0.),
         Mark::Light(l) => around(&[l.sun, l.to], 34.),
         Mark::Camera(a, b) => around(&[*a, *b], (b.far(*a) / 3.).min(34.)),
         Mark::Subject(dots) => around(dots, 17.),
@@ -108,7 +106,7 @@ pub fn area(mark: &Mark, wide: impl Fn(&Note) -> f32) -> Area {
 pub fn meant(mark: &Mark, at: Dot, off: f32, wide: impl Fn(&Note) -> f32) -> bool {
     let near = |dots: &[Dot], half: f32| dots.windows(2).any(|d| gap(at, d[0], d[1]) <= half + off);
     match mark {
-        Mark::Stroke(_) | Mark::Cut(..) => false,
+        Mark::Stroke(_) => false,
         Mark::Light(light) => grip(light, at, off / 8.).is_some(),
         Mark::Camera(a, b) => near(&[*a, *b], (b.far(*a) / 6.).min(17.)),
         Mark::Subject(dots) => near(dots, 4.),
@@ -150,7 +148,6 @@ pub fn moved(mark: &Mark, (x, y): (f32, f32)) -> Mark {
     };
     match &mut mark {
         Mark::Stroke(s) => s.dots.iter_mut().for_each(to),
-        Mark::Cut(_, area) => area.iter_mut().for_each(to),
         Mark::Light(l) => [&mut l.sun, &mut l.to].into_iter().for_each(to),
         Mark::Subject(dots) => dots.iter_mut().for_each(to),
         Mark::Camera(a, b) | Mark::Frame(a, b) => [a, b].into_iter().for_each(to),

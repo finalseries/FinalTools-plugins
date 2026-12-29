@@ -149,14 +149,19 @@ fn about(text: &str) -> f32 {
 
 /// What there is room for of a text that is written so large.
 fn short(text: &str, size: f32, room: f32) -> String {
-    let mut text = text.trim().to_string();
-    if about(&text) * size <= room {
-        return text;
+    let text = text.trim();
+    // Where it ends when 「…」 has to stand after it.
+    let (mut wide, mut end) = (0., 0);
+    for (n, c) in text.char_indices() {
+        wide += about(c.encode_utf8(&mut [0; 4]));
+        if wide * size > room {
+            return format!("{}…", &text[..end]);
+        }
+        if (wide + 1.) * size <= room {
+            end = n + c.len_utf8();
+        }
     }
-    while !text.is_empty() && (about(&text) + 1.) * size > room {
-        text.pop();
-    }
-    text + "…"
+    text.into()
 }
 
 /// A text in lines that are so many times as wide as a letter is high. What finds no room ends with 「…」.
@@ -511,7 +516,9 @@ fn grid(
         if thumbs {
             continue;
         }
-        let act = (shot.act.clone(), INK, if lines { most } else { 2 });
+        // It leaves room for what is said, if there is something.
+        let alone = lines || layout == Layout::Pairs || shot.say.trim().is_empty();
+        let act = (shot.act.clone(), INK, if alone { most } else { 2 });
         let say = |color| (shot.say.clone(), color, most);
         let parts = match layout {
             Layout::Pairs if slot.last => vec![say(INK)],
@@ -613,6 +620,31 @@ mod tests {
                 assert!(block.x + block.wide <= sheet.w && last + 4. < sheet.h);
             }
         }
+    }
+
+    #[test]
+    fn what_is_done_has_all_the_room_when_nothing_is_said() {
+        let mut board = Board {
+            layout: Layout::Grid,
+            ..Default::default()
+        };
+        board.shot_mut(0).act = "她推门".into();
+        let most = |board: &Board| {
+            let block = &Sheet::new(board, 0, false).blocks[0];
+            (block.parts[0].2, block.lines)
+        };
+        let (act, lines) = most(&board);
+        assert!(act == lines && lines > 2);
+        board.shot_mut(0).say = "谁？".into();
+        assert_eq!(most(&board).0, 2);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_where_there_is_no_room() {
+        assert_eq!(short(" 雨夜 ", 10., 20.), "雨夜");
+        assert_eq!(short("雨夜里", 10., 30.), "雨夜里");
+        assert_eq!(short("雨夜里", 10., 29.), "雨…");
+        assert_eq!(short("雨夜", 10., 5.), "…");
     }
 
     #[test]

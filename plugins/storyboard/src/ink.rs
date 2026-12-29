@@ -83,6 +83,9 @@ pub fn curve(dots: &[Dot], from: usize, end: bool, fine: f32) -> Vec<Dot> {
 pub struct Layers {
     draft: Pixmap,
     ink: Pixmap,
+    /// How many pixels a unit has, and where the middle of the left edge of the picture is.
+    k: f32,
+    from: (f32, f32),
 }
 
 /// The size a picture of this width has, in pixels.
@@ -97,6 +100,8 @@ impl Layers {
         Layers {
             draft: empty(),
             ink: empty(),
+            k: w as f32 / WIDE,
+            from: (0., h as f32 / 2.),
         }
     }
 
@@ -107,20 +112,41 @@ impl Layers {
 
     pub fn with(marks: &[Arc<Mark>], size: (u32, u32)) -> Layers {
         let mut layers = Layers::new(size);
+        layers.draw_all(marks);
+        layers
+    }
+
+    fn draw_all(&mut self, marks: &[Arc<Mark>]) {
         for mark in marks {
-            match &**mark {
-                Mark::Stroke(stroke) => {
-                    layers.draw(stroke);
-                }
-                Mark::Cut(layer, area) => {
-                    if let Some(path) = layers.area(area, None) {
-                        take(layers.layer_mut(*layer), &path, Transform::identity());
-                    }
-                }
-                _ => {}
+            if let Mark::Stroke(stroke) = &**mark {
+                self.draw(stroke);
             }
         }
-        layers
+    }
+
+    /// The same with what lies beside a picture of this size, as far as the picture is large. Says where in the picture the
+    /// first pixel is.
+    fn beyond(marks: &[Arc<Mark>], size: (u32, u32)) -> (Layers, (i32, i32)) {
+        let picture = Layers::new(size);
+        let bounds = marks.iter().filter_map(|mark| match &**mark {
+            Mark::Stroke(s) => Some(picture.line(&s.dots, s.width, 0, true)?.bounds()),
+            _ => None,
+        });
+        let none = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let (l, t, r, b) = bounds.fold(none, |a, b| {
+            let (l, t) = (a.0.min(b.left()), a.1.min(b.top()));
+            (l, t, a.2.max(b.right()), a.3.max(b.bottom()))
+        });
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let (l, r) = ((l - 1.).clamp(-w, 2. * w), (r + 1.).clamp(-w, 2. * w));
+        let (t, b) = ((t - 1.).clamp(-h, 2. * h), (b + 1.).clamp(-h, 2. * h));
+        let (l, t) = (l.floor(), t.floor());
+        let room = |from: f32, to: f32| (to.ceil() - from).max(1.) as u32;
+        let mut layers = Layers::new((room(l, r), room(t, b)));
+        layers.k = picture.k;
+        layers.from = (picture.from.0 - l, picture.from.1 - t);
+        layers.draw_all(marks);
+        (layers, (l as i32, t as i32))
     }
 
     pub fn size(&self) -> (u32, u32) {
@@ -157,14 +183,13 @@ impl Layers {
 
     /// The outline of a line of dots, in pixels.
     fn line(&self, dots: &[Dot], width: f32, from: usize, end: bool) -> Option<Path> {
-        let (w, h) = self.size();
-        let k = w as f32 / WIDE;
+        let (k, place) = (self.k, self.from);
         let line = curve(dots, from, end, FINE / k);
         let line: Vec<Dot> = line
             .into_iter()
             .map(|d| Dot {
-                x: d.x * k,
-                y: d.y * k + h as f32 / 2.,
+                x: d.x * k + place.0,
+                y: d.y * k + place.1,
                 p: (width * k / 2. * (0.25 + 1.5 * d.p)).max(0.4),
             })
             .collect();
@@ -173,11 +198,9 @@ impl Layers {
 
     /// An area with these corners, or all of a rectangle that is not in it.
     fn area(&self, corners: &[Dot], but: Option<Rect>) -> Option<Path> {
-        let (w, h) = self.size();
-        let k = w as f32 / WIDE;
         let mut path = PathBuilder::new();
         for (n, d) in corners.iter().enumerate() {
-            let (x, y) = (d.x * k, d.y * k + h as f32 / 2.);
+            let (x, y) = (d.x * self.k + self.from.0, d.y * self.k + self.from.1);
             match n {
                 0 => path.move_to(x, y),
                 _ => path.line_to(x, y),
@@ -235,7 +258,10 @@ impl Layers {
             }
         }
         let (x, y) = (at.x as i32, at.y as i32);
-        let how = PixmapPaint::default();
+        let mut how = PixmapPaint::default();
+        if stroke.erase {
+            how.blend_mode = BlendMode::DestinationOut;
+        }
         let to = self.layer_mut(stroke.layer);
         to.draw_pixmap(x, y, aside.as_ref(), &how, Transform::identity(), None);
         Some(at)
@@ -305,7 +331,7 @@ pub struct Moving {
     rest: Layers,
     /// The two layers of what is held, no larger than they have to be, and where in the picture they are.
     held: [Pixmap; 2],
-    from: (u32, u32),
+    from: (i32, i32),
     /// The picture as it is seen now.
     pub seen: Layers,
     at: Option<Pixels>,
@@ -314,7 +340,8 @@ pub struct Moving {
 impl Moving {
     pub fn new(rest: &[Arc<Mark>], held: &[Arc<Mark>], size: (u32, u32)) -> Moving {
         let rest = Layers::with(rest, size);
-        let all = Layers::with(held, size);
+        // Also what is beside the picture, for it may come into it.
+        let (all, beside) = Layers::beyond(held, size);
         let (w, h) = all.size();
         let mut at: Option<Pixels> = None;
         for layer in [Layer::Draft, Layer::Ink] {
@@ -350,7 +377,7 @@ impl Moving {
         };
         let mut moving = Moving {
             held: [part(Layer::Draft), part(Layer::Ink)],
-            from: (at.x, at.y),
+            from: (beside.0 + at.x as i32, beside.1 + at.y as i32),
             seen: rest.clone(),
             rest,
             at: None,
@@ -670,11 +697,11 @@ mod tests {
         let mut layers = Layers::new(SIZE);
         layers.draw(&line(0., vec![Rub::Outside(area(200.))]));
         assert_eq!([250., 150., 350.].map(|x| at(&layers, x, 0.)), [255, 0, 0]);
-        // And an area that is cut out of the layer.
-        let cut = [
-            Arc::new(Mark::Stroke(line(0., Vec::new()))),
-            Arc::new(Mark::Cut(Layer::Ink, area(200.))),
-        ];
+        // And one with a hole in it.
+        let cut = [Arc::new(Mark::Stroke(line(
+            0.,
+            vec![Rub::Inside(area(200.))],
+        )))];
         let layers = Layers::with(&cut, SIZE);
         assert_eq!(
             [250., 150., 350.].map(|x| at(&layers, x, 0.)),
@@ -704,6 +731,45 @@ mod tests {
             [seen(300., 10.), seen(270., 40.), seen(500., 60.)],
             [0, 255, 0]
         );
+    }
+
+    #[test]
+    fn what_is_held_comes_into_the_picture_whole() {
+        // Its middle is on the edge, so that half of it is outside.
+        let line = |x| {
+            let dot = |y| Dot { x, y, p: 0.5 };
+            let line = Stroke {
+                width: 60.,
+                ..stroke(vec![dot(-100.), dot(100.)])
+            };
+            [Arc::new(Mark::Stroke(line))]
+        };
+        let mut moving = Moving::new(&[], &line(0.), SIZE);
+        moving.turn(Turn::by(100., 0.));
+        let there = Layers::with(&line(100.), SIZE);
+        for x in [60., 76., 90., 110., 124., 140.] {
+            assert_eq!(at(&moving.seen, x, 0.), at(&there, x, 0.), "{x}");
+        }
+        // Even one of which nothing is seen.
+        let mut moving = Moving::new(&[], &line(-200.), SIZE);
+        moving.turn(Turn::by(300., 0.));
+        assert_eq!(at(&moving.seen, 80., 0.), 255);
+    }
+
+    #[test]
+    fn an_eraser_with_a_hole_takes_away_beside_it() {
+        let dot = |x, y| Dot { x, y, p: 0.5 };
+        let line = |erase, rubs| Stroke {
+            width: 40.,
+            erase,
+            rubs,
+            ..stroke(vec![dot(100., 0.), dot(900., 0.)])
+        };
+        let mut layers = Layers::new(SIZE);
+        layers.draw(&line(false, Vec::new()));
+        let hole = Rub::Line(60., vec![dot(500., -50.), dot(500., 50.)]);
+        layers.draw(&line(true, vec![hole]));
+        assert_eq!([300., 500.].map(|x| at(&layers, x, 0.)), [0, 255]);
     }
 
     #[test]

@@ -157,9 +157,6 @@ fn mark(mark: &Mark) -> Value {
             }
             value
         }
-        Mark::Cut(layer, dots) => {
-            json!({ "kind": "cut", "layer": called(*layer), "dots": numbers(dots) })
-        }
         Mark::Light(light) => json!({
             "kind": "light",
             "depth": DEPTHS.iter().find(|d| d.0 == light.depth).map(|d| d.1),
@@ -195,7 +192,10 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
     let layout = all["layout"].as_str();
     let layout = Layout::ALL.iter().find(|l| Some(l.1) == layout);
     let ratio = all["ratio"].as_str();
-    let named = |what: &str| all[what].as_str().unwrap_or_default().to_string();
+    let named = |what: &str| {
+        let name = all[what].as_str().unwrap_or_default();
+        name.chars().take(200).collect::<String>()
+    };
     let before = all["before"].as_u64().unwrap_or_default();
     let mut board = Board {
         shots: Vec::new(),
@@ -322,7 +322,6 @@ fn unmark(value: &Value) -> Option<Mark> {
                 None => Vec::new(),
             },
         }),
-        "cut" => Mark::Cut(layer()?, dots),
         "light" => {
             let (sun, to) = two()?;
             let depth = value["depth"].as_str()?;
@@ -649,7 +648,6 @@ pub(crate) mod tests {
             ],
         };
         marks.push(Arc::new(Mark::Stroke(line)));
-        marks.push(Arc::new(Mark::Cut(Layer::Ink, dots(6))));
         marks.extend([note, Arc::new(Mark::Light(light))]);
         (board.film, board.scene, board.before) = ("雨夜".into(), "3A".into(), 11);
         board.shot_mut(1).plain = true;

@@ -6,7 +6,7 @@ use gpui::{Entity, Image, ImageFormat, Modifiers, MouseButton, TestAppContext, V
 use serde_json::json;
 
 use super::*;
-use crate::board::Layout;
+use crate::board::{Depth, Layout, Light};
 use crate::file::tests::{png, Folder};
 use crate::ink::Layers;
 use crate::pen::Touch;
@@ -1854,6 +1854,69 @@ fn what_is_caught_is_turned_scaled_and_copied(cx: &mut TestAppContext) {
     assert!(marks(&desk, 0, cx).is_empty());
     cx.simulate_keystrokes("ctrl-v");
     near(&strokes(&desk, 0, cx), &was);
+}
+
+#[gpui::test]
+fn keys_that_move_it_begin_a_step_after_anything_else(cx: &mut TestAppContext) {
+    let folder = Folder::new("lasso4");
+    let (desk, cx) = open(&folder, cx);
+    three(&desk, cx);
+    cx.simulate_keystrokes("escape l ctrl-a right right");
+    let moved = strokes(&desk, 0, cx);
+    desk.update(cx, |d, cx| d.flip_caught(cx));
+    let flipped = strokes(&desk, 0, cx);
+    cx.simulate_keystrokes("right right");
+    assert!(strokes(&desk, 0, cx) != flipped);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(strokes(&desk, 0, cx), flipped);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(strokes(&desk, 0, cx), moved);
+}
+
+#[gpui::test]
+fn the_light_at_the_end_of_a_shot_goes_on_when_it_says_so(cx: &mut TestAppContext) {
+    let folder = Folder::new("light2");
+    let (desk, cx) = open(&folder, cx);
+    for n in 0..4 {
+        draw(&desk, n, &WAVE, NONE, cx);
+    }
+    let whose = |n: usize, cx: Cx| {
+        let whose = desk.update(cx, |d, _| d.board.lit(n).map(|l| l.0));
+        whose.map(|s| (s.shot, s.last))
+    };
+    let at = |shot, last, cx: Cx| {
+        desk.update(cx, |d, cx| d.go(Slot { shot, last }, cx));
+        cx.run_until_parked();
+    };
+    let put = |shot, last, cx: Cx| {
+        let dot = |x, y| Dot { x, y, p: 0.5 };
+        let light = Light {
+            sun: dot(200., -150.),
+            to: dot(500., 0.),
+            depth: Depth::Side,
+            on: false,
+        };
+        desk.update(cx, |d, cx| {
+            d.drop_light(Slot { shot, last }, light, false, cx)
+        });
+    };
+    put(0, false, cx);
+    desk.update(cx, |d, cx| d.light_goes_on(cx));
+    assert_eq!(whose(2, cx), Some((0, false)));
+    // Seen from the other side at the end of a shot, for this shot only.
+    at(1, true, cx);
+    desk.update(cx, |d, cx| d.light_from_behind(cx));
+    assert_eq!(whose(2, cx), Some((0, false)));
+    cx.simulate_keystrokes("ctrl-z");
+    // One that is drawn there is how it goes on.
+    put(1, true, cx);
+    assert_eq!(whose(2, cx), Some((1, true)));
+    cx.simulate_keystrokes("ctrl-z");
+    // It ended before the second shot, and one for that shot alone does not bring it back.
+    at(1, false, cx);
+    desk.update(cx, |d, cx| d.edit_shot(cx, |shot| shot.plain = true));
+    put(1, false, cx);
+    assert_eq!((whose(1, cx), whose(2, cx)), (Some((1, false)), None));
 }
 
 #[gpui::test]

@@ -187,7 +187,7 @@ mod tests {
         };
         put(&mut board, 0, false, sun(-100., -100., Depth::Side, true));
         put(&mut board, 1, false, sun(100., 0., Depth::Back, false));
-        put(&mut board, 2, true, sun(-100., 0., Depth::Front, false));
+        put(&mut board, 2, true, sun(-100., 0., Depth::Front, true));
         board.shot_mut(4).plain = true;
         let told = |board: &Board, n| told(board, n).replacen("她站着。", "", 1);
         assert_eq!(told(&board, 0), "光从画面左上方照过来。");
@@ -195,9 +195,12 @@ mod tests {
         let end = "光从镜头这边的左侧照过来，正面受光";
         let want = format!("光从画面左上方照过来，到结尾变成{end}。");
         assert_eq!(told(&board, 2), want);
-        // What it ends with goes on, for the light it began with does.
+        // What it ends with goes on.
         assert_eq!(told(&board, 3), format!("{end}。"));
         assert_eq!(told(&board, 4), "");
+        // And when that is for its end only, the one from before does.
+        put(&mut board, 2, true, sun(-100., 0., Depth::Front, false));
+        assert_eq!(told(&board, 3), "光从画面左上方照过来。");
         board.shot_mut(2).plain = true;
         assert_eq!(told(&board, 2), format!("到结尾，{end}。"));
         assert_eq!(told(&board, 3), "");
