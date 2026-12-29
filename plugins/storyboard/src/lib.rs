@@ -38,5 +38,8 @@ mod prompt;
 mod sheet;
 mod sound;
 mod store;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod tablet;
 #[allow(dead_code)]
 mod theme;

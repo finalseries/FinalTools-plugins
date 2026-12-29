@@ -22,6 +22,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PT_PEN, WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
 };
 
+use crate::tablet::{Ear, News};
+
 /// `WM_TABLET_QUERYSYSTEMGESTURESTATUS`, and the answer: a pen that rests draws a dot and is no right click, and a quick
 /// line is no flick.
 const ASKS_FOR_GESTURES: u32 = 0x02cc;
@@ -37,6 +39,8 @@ pub enum Pen {
     Grab(Touch),
     Move(Touch),
     Up,
+    /// Whether it is one at all.
+    Is(News),
 }
 
 /// Where the pen is in the window, in its own pixels and parts of them, and how hard it is pressed, from 0 to 1.
@@ -57,6 +61,7 @@ struct Listener {
     tell: Rc<Tell>,
     /// The pen that draws.
     drawing: Cell<Option<u32>>,
+    ear: Ear,
     /// What came while the program was in the middle of something.
     waiting: Rc<RefCell<Vec<Pen>>>,
 }
@@ -71,10 +76,11 @@ pub fn handle(window: &Window) -> Option<HWND> {
 const ID: usize = 1;
 
 /// Tells what the pen does in a window. The answer to [`Pen::Down`] and [`Pen::Grab`] is whether it does something there:
-/// if not, it is a mouse until it is lifted.
+/// if not, it is a mouse until it is lifted. `minds`: whether a pen that comes as a mouse is told, too.
 pub fn listen(
     window: &Window,
     cx: &App,
+    minds: bool,
     tell: impl Fn(Vec<Pen>, &mut Window, &mut App) -> bool + 'static,
 ) {
     let Some(hwnd) = handle(window) else {
@@ -85,6 +91,7 @@ pub fn listen(
         cx: cx.to_async(),
         tell: Rc::new(tell),
         drawing: Cell::new(None),
+        ear: Ear::new(hwnd, minds),
         waiting: Rc::default(),
     }));
     // SAFETY: the window is this thread's and lives. The listener is given back when the window goes, or here when it was
@@ -127,6 +134,9 @@ unsafe extern "system" fn messages(
     }
     // SAFETY: it lives until the window's last message, which is not handled inside of another.
     let own = unsafe { &*listener };
+    if let Some(news) = own.ear.hears(message, w, l) {
+        own.tell(vec![Pen::Is(news)]);
+    }
     let drawing = own.drawing.get() == Some(id);
     match message {
         ASKS_FOR_GESTURES => return LRESULT(NO_GESTURES),
@@ -268,12 +278,6 @@ fn touch(hwnd: HWND, info: &POINTER_PEN_INFO) -> Touch {
     }
 }
 
-/// Whether a tablet's own driver is there. Its pen is a mouse to us unless 「使用 Windows Ink」 is on.
-pub fn driver() -> bool {
-    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-    let root = std::path::Path::new(&root);
-    root.join("System32").join("Wintab32.dll").exists()
-}
 /// Whether the person has Windows' animations on.
 pub fn moves() -> bool {
     use windows::core::BOOL;

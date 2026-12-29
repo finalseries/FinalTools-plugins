@@ -200,7 +200,7 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
                 let rest: Vec<_> = rest.map(|(at, p)| Pen::Move(touch(*at, p))).collect();
                 d.pen(&rest, window, cx);
                 d.pen(&[Pen::Up], window, cx);
-                assert!(d.heard && d.live.is_none());
+                assert!(d.live.is_none());
             });
         });
         cx.run_until_parked();
@@ -215,6 +215,73 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
         assert!((p - want).abs() < 0.01, "{pressures:?}");
     }
     assert!(!ink.erase && erased.erase);
+}
+
+/// What the window hears of the pen, and where the card that says it has no pressure lies then.
+fn hear(desk: &Entity<Desk>, news: News, cx: Cx) -> Option<Bounds<Pixels>> {
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.pen(&[Pen::Is(news)], window, cx)));
+    cx.run_until_parked();
+    warning(desk, cx)
+}
+
+fn warning(desk: &Entity<Desk>, cx: Cx) -> Option<Bounds<Pixels>> {
+    desk.update(cx, |d, _| {
+        let solid = d.solid.borrow();
+        // Within its line, which is a pixel wide.
+        let near = |a: Pixels, b: f32| (f32::from(a) - b).abs() < 3.;
+        let card = |b: &&Bounds<Pixels>| near(b.size.width, 470.) && near(b.origin.y, 60.);
+        solid.iter().find(card).copied()
+    })
+}
+
+#[gpui::test]
+fn a_pen_without_pressure_is_said_until_it_has_some(cx: &mut TestAppContext) {
+    let folder = Folder::new("mute");
+    let (desk, cx) = open(&folder, cx);
+    // A mouse alone says nothing, and neither does a pen that is one from the start.
+    draw(&desk, 0, &WAVE, NONE, cx);
+    assert_eq!(warning(&desk, cx), None);
+    assert_eq!(hear(&desk, News::Ink, cx), None);
+    assert!(desk.update(cx, |d, _| d.said.is_empty()));
+
+    // It waits until the hand rests.
+    draw(&desk, 0, &WAVE, NONE, cx);
+    assert_eq!(hear(&desk, News::Mute(Maker::Wacom), cx), None);
+    cx.executor().advance_clock(CALM * 2);
+    cx.run_until_parked();
+    assert!(warning(&desk, cx).is_some());
+
+    for maker in [Maker::Wacom, Maker::Huion, Maker::XpPen, Maker::Other] {
+        let card = hear(&desk, News::Mute(maker), cx).expect("a card");
+        // Nothing is drawn below it.
+        let before = marks(&desk, 0, cx).len();
+        click(card.center(), cx);
+        assert_eq!(marks(&desk, 0, cx).len(), before);
+    }
+    // The setting was turned on: it goes by itself and says so, once.
+    assert_eq!(hear(&desk, News::Ink, cx), None);
+    let said = desk.update(cx, |d, _| std::mem::take(&mut d.said));
+    assert!(said.contains("收到笔的压力"), "{said}");
+    hear(&desk, News::Ink, cx);
+    assert!(desk.update(cx, |d, _| d.said.is_empty() && !d.store.knows));
+}
+
+#[gpui::test]
+fn the_card_about_the_pen_goes_for_now_or_for_good(cx: &mut TestAppContext) {
+    let folder = Folder::new("later");
+    let (desk, cx) = open(&folder, cx);
+    for (from_right, for_good) in [(45., false), (120., true)] {
+        let card = hear(&desk, News::Mute(Maker::Wacom), cx).expect("a card");
+        click(card.bottom_right() - point(px(from_right), px(30.)), cx);
+        assert_eq!(warning(&desk, cx), None);
+        assert_eq!(desk.update(cx, |d, _| d.store.knows), for_good);
+        assert_eq!(Store::new(&folder.0.join("data")).knows, for_good);
+        // It is told all the same when the pressure comes.
+        hear(&desk, News::Ink, cx);
+        assert!(!desk
+            .update(cx, |d, _| std::mem::take(&mut d.said))
+            .is_empty());
+    }
 }
 
 #[gpui::test]

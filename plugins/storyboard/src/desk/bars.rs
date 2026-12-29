@@ -721,29 +721,69 @@ impl Desk {
         Some(line.into_any_element())
     }
 
+    /// Says that the pen comes without its pressure, and where that is turned on. Not while a line is drawn.
     fn warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let says = "没有收到笔的压力。到数位板的驱动里打开 Windows Ink：Wacom 在笔的「映射」页，绘王（Huion）找写着 Windows Ink 的那一项";
-        let away = self
-            .button("knows", cx, |desk, _, _, _| {
-                (desk.warns, desk.store.knows) = (false, true);
-                desk.store.keep();
+        let maker = self.warns.filter(|_| !self.draws)?;
+        let (whose, how) = match maker {
+            Maker::Wacom => (
+                "检测到 Wacom 数位板",
+                "打开「Wacom 数位板属性」，选中你的笔，在「映射」页勾上「使用 Windows Ink」。",
+            ),
+            Maker::Huion => (
+                "检测到绘王或高漫的数位板",
+                "打开数位板的驱动，在笔的设置里打开「Windows Ink」那一项，再重开驱动。",
+            ),
+            Maker::XpPen => (
+                "检测到 XPPen 数位板",
+                "打开 XPPen 的驱动，在笔的设置里打开「Windows Ink」那一项。",
+            ),
+            Maker::Other => (
+                "检测到数位板",
+                "打开数位板的驱动，在笔的设置里找到写着「Windows Ink」的那一项，打开它。",
+            ),
+        };
+        let mut button = |id, says, act: fn(&mut Desk)| {
+            self.button(id, cx, move |desk, _, _, _| {
+                desk.warns = None;
+                act(desk);
             })
             .h(px(32.))
             .px(px(12.))
             .rounded(px(9.))
             .bg(theme::well())
             .hover(|d| d.bg(theme::line()))
-            .child("不再提醒");
+            .child(says)
+        };
+        let never = button("knows", "不再提醒", |desk| {
+            desk.store.knows = true;
+            desk.store.keep();
+        });
+        let title = div()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(format!("{whose}，但笔没有压感"));
+        let then = div()
+            .text_color(theme::faint())
+            .text_size(px(13.))
+            .child("改好后把笔移回这里就会告诉你。没反应就重新打开分镜速写板。");
+        let buttons = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.))
+            .mt(px(6.))
+            .child(never)
+            .child(button("later", "知道了", |_| {}));
         let card = card_body()
             .w(px(470.))
-            .p(px(14.))
+            .p(px(16.))
             .flex()
-            .items_center()
-            .gap(px(14.))
+            .flex_col()
+            .gap(px(6.))
             .line_height(px(20.))
             .child(over(&self.solid))
-            .child(div().flex_1().min_w_0().child(says))
-            .child(away);
+            .child(title)
+            .child(how)
+            .child(then)
+            .child(buttons);
         let card = div()
             .absolute()
             .left_0()
@@ -752,7 +792,7 @@ impl Desk {
             .flex()
             .justify_center()
             .child(card);
-        self.warns.then(|| card.into_any_element())
+        Some(card.into_any_element())
     }
 
     /// The box in which a note is written.
