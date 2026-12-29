@@ -1,7 +1,7 @@
 //! The rings in the input row, and the panel.
 
 use ft_plugin_guest::core::protocol::{
-    Gauge, GaugeCard, GaugeLine, Glow, GlowLook, Level, PictureId, Ring, MAX_GAUGES,
+    Gauge, GaugeCard, GaugeLine, Glow, GlowLook, Level, PictureId, Ring, MAX_BADGE, MAX_GAUGES,
     MAX_GAUGE_LINES, MAX_GAUGE_TEXT,
 };
 use ft_plugin_guest::core::ui::{
@@ -137,19 +137,44 @@ fn glow(card: &Card, remind: Remind, now: u64, clock: Clock) -> (Option<Glow>, S
     (glow, words)
 }
 
-/// The first character of the address, for an account of a service that has another, or its number if that says nothing.
+/// Which account it is, where its service has another: the first two characters of its address. Where others begin with the
+/// same two, the first and the one from which on they differ. Its number, if that does not tell them apart either.
 fn badge(state: &State, account: Account, shown: &[Account]) -> String {
-    let same = || shown.iter().filter(|a| a.service == account.service);
-    if same().count() < 2 {
+    let same = shown.iter().filter(|a| a.service == account.service);
+    let name = |a: &Account| -> Vec<char> {
+        let mail = state.kept.said.get(a).and_then(|r| r.mail.as_deref());
+        let name = mail.unwrap_or_default().split('@').next();
+        name.unwrap_or_default()
+            .to_ascii_lowercase()
+            .chars()
+            .collect()
+    };
+    let names: Vec<_> = same.map(|a| (*a, name(a))).collect();
+    if names.len() < 2 {
         return String::new();
     }
-    let first = |a: &Account| {
-        let mail = state.kept.said.get(a)?.mail.as_ref()?;
-        mail.chars().next().map(|c| c.to_ascii_uppercase())
+    let short = |name: &[char]| -> String {
+        let begins = &name[..name.len().min(MAX_BADGE)];
+        let alike = || names.iter().map(|n| &n.1).filter(|n| n.starts_with(begins));
+        if alike().count() < 2 {
+            return begins.iter().collect();
+        }
+        let differs = (0..name.len()).find(|k| alike().any(|n| n.get(*k) != name.get(*k)));
+        name.iter()
+            .take(1)
+            .chain(differs.map(|k| &name[k]))
+            .collect()
     };
-    match first(&account) {
-        Some(c) if same().filter(|a| first(a) == Some(c)).count() == 1 => c.into(),
-        _ => (account.number % 100).to_string(),
+    let mut mine = short(&name(&account));
+    let once = names.iter().filter(|n| short(&n.1) == mine).count() == 1;
+    if once && !mine.is_empty() {
+        // As a name is written.
+        if let Some(first) = mine.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        mine
+    } else {
+        (account.number % 100).to_string()
     }
 }
 
@@ -656,9 +681,12 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     }
     let there = |s: &Service| s.takes_more() && !state.now(Account::first(*s)).missing;
     let there: Vec<_> = ALL.into_iter().filter(there).collect();
-    let signing = state.signing.as_ref().map(|s| s.account.service);
+    let signing = state.signing.as_ref();
     let words = match signing {
-        Some(Service::Gemini) => "请在打开的窗口和浏览器里登录，关掉窗口就是取消".into(),
+        Some(signing) if signing.stopping() => "正在取消……".into(),
+        Some(signing) if signing.account.service == Service::Gemini => {
+            "请在打开的窗口和浏览器里登录……".into()
+        }
         Some(_) => "请在浏览器里登录要添加的账号……".into(),
         None if more => "添加哪一家的账号？".into(),
         None if !state.note.is_empty() => state.note.clone(),
@@ -666,8 +694,7 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     };
     let mut children = vec![text("note", words, TextStyle::Hint)];
     match signing {
-        Some(Service::Gemini) => {}
-        Some(_) => children.push(button("stop", "取消登录", true)),
+        Some(signing) => children.push(button("stop", "取消登录", !signing.stopping())),
         None if more => {
             let one = |s: &Service| button(format!("new.{}", s.command()), s.name(), true);
             children.extend(there.iter().map(one));
