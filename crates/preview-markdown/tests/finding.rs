@@ -34,12 +34,29 @@ fn press(shown: Shown, held: &[VIRTUAL_KEY], key: VIRTUAL_KEY) {
         let _ = AttachThreadInput(own, theirs, true);
         let _ = SetKeyboardState(&keys);
         PostMessageW(Some(to), WM_KEYDOWN, WPARAM(key.0.into()), LPARAM(1)).unwrap();
-        nap(60);
         // It may be gone, for this.
         let _ = PostMessageW(Some(to), WM_KEYUP, WPARAM(key.0.into()), LPARAM(1));
-        nap(20);
+        heard(shown);
         let _ = SetKeyboardState(&[0; 256]);
         let _ = AttachThreadInput(own, theirs, false);
+    }
+}
+
+/// Waits until whatever was posted before was done, however busy the computer is: the content gets a sign that nobody sees, after
+/// that.
+#[track_caller]
+fn heard(shown: Shown) {
+    let content = Some(shown.content);
+    // SAFETY: only asks, and the signs are those of Windows.
+    unsafe {
+        let now = SendMessageW(shown.content, WM_GETICON, None, None).0;
+        let [one, other] = [IDI_WARNING, IDI_QUESTION].map(|n| LoadIconW(None, n).unwrap());
+        let next = if now == one.0 as isize { other } else { one }.0 as isize;
+        let _ = PostMessageW(content, WM_SETICON, WPARAM(0), LPARAM(next));
+        until("the key", || {
+            !IsWindow(content).as_bool()
+                || SendMessageW(shown.content, WM_GETICON, None, None).0 == next
+        });
     }
 }
 
