@@ -326,6 +326,10 @@ fn a_note_is_seen_as_it_is_written() {
             &["[^1]: a", "[^1]: 2026", "text"],
         ),
         ("[^1]: a\n\n[^1]:\n[a]\n[b]: c\n", &["[^1]: a", "[^1]: [a]"]),
+        (
+            "[^1]: a\n\n[^1]: b\n[foo\nbar]: /url\n\n[foo bar]",
+            &["[^1]: a", "[^1]: b", "foo bar"],
+        ),
         ("[^a\\]b]: a\n[^a\\]b]: c", &["[^a\\]b]: a", "[^a\\]b]: c"]),
         ("- [^1]: note\n- b\n", &["[^1]: note", "b"]),
         ("> [^1]: note\n\ntext", &["[^1]: note", "text"]),
@@ -346,7 +350,7 @@ fn a_note_is_seen_as_it_is_written() {
         check(text, &read);
         assert_eq!(seen(text), is, "{text:?}");
         let links: Vec<_> = read.links.iter().map(|link| &*link.to).collect();
-        let is_foo = text.contains("[foo]");
+        let is_foo = text.contains("[foo");
         assert_eq!(
             links,
             if is_foo { vec!["/url"] } else { vec![] },

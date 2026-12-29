@@ -715,7 +715,11 @@ fn first_note(text: &str) -> (String, usize) {
     for line in text.split_inclusive('\n') {
         let bare = going_on(line);
         // What is right after the name is the note's in any case.
-        let is_next = || end > name && bare.starts_with('[') && end_of_name(bare).is_some();
+        let is_next = || {
+            // Its name may go on in the next line.
+            let rest = text[end..].trim_start_matches([' ', '\t', '>']);
+            end > name && rest.starts_with('[') && end_of_name(rest).is_some()
+        };
         if end > 0 && (bare.is_empty() || !all.ends_with("]:") && is_next()) {
             break;
         }
