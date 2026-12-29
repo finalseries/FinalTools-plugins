@@ -514,6 +514,10 @@ impl Person {
                     UIA_SelectionItemPatternId,
                 )
                 .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                .is_ok()
         }
     }
 
@@ -539,6 +543,19 @@ impl Person {
     fn press(button: &IUIAutomationElement) -> windows_core::Result<()> {
         // SAFETY: as above.
         unsafe {
+            let opens: Result<IUIAutomationExpandCollapsePattern, _> =
+                button.GetCurrentPatternAs(UIA_ExpandCollapsePatternId);
+            if let (Ok(opens), true) = (
+                opens,
+                button.CurrentControlType()? == UIA_ButtonControlTypeId,
+            ) {
+                let is_open = opens.CurrentExpandCollapseState()? == ExpandCollapseState_Expanded;
+                return if is_open {
+                    opens.Collapse()
+                } else {
+                    opens.Expand()
+                };
+            }
             match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
@@ -643,6 +660,14 @@ impl Person {
         self.post(WM_KEYDOWN, key.into(), 1);
         self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
         pause(60);
+    }
+
+    /// Tells the window that it is in front, as Windows does. While somebody is at this computer no other window comes there by
+    /// itself, and one that is not has nothing in it that the keyboard is at.
+    pub fn has_the_keyboard(&self) {
+        self.post(WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        self.post(WM_SETFOCUS, 0, 0);
+        pause(100);
     }
 
     pub fn waits_at(&self, name: &str) {

@@ -1,5 +1,5 @@
 //! Has everything read once an interval, each source by itself (SM-REQ-327): what does not answer holds up nothing but
-//! what depends on it. It belongs to whoever shows the values, and never waits.
+//! what depends on it. There is one for all pages, which never waits: no device is asked twice because two of them show it.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +16,7 @@ use super::processes::{self, List, Process};
 use super::sys::computer::Memory;
 use super::sys::plug::{self, Card, Plugged, Volume};
 use crate::diagnostics::{note, Event};
-use crate::source::{Lack, Shown, Source};
+use crate::source::{Lack, Read, Shown, Source};
 
 /// What is plugged in. One list that cannot be read takes nothing from the others.
 #[derive(Clone, Debug)]
@@ -27,6 +27,14 @@ struct Devices {
 }
 
 fn devices() -> Result<Devices, Lack> {
+    #[cfg(feature = "trial")]
+    if let Some((disks, volumes, cards)) = crate::trial::fake::devices() {
+        return Ok(Devices {
+            disks: Ok(disks),
+            volumes: Ok(volumes),
+            cards: Ok(cards),
+        });
+    }
     super::read("devices", "", || {
         Ok(Devices {
             disks: plug::disks(),
@@ -100,12 +108,55 @@ impl Latest {
     }
 }
 
-/// What is read. Whatever nobody looks at is left alone.
+/// How often what is read. What nobody looks at is left alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wants {
-    All,
+pub struct Pace {
+    /// The computer as a whole, and its devices.
+    pub computer: Option<Duration>,
     /// The processes, and what the cards do for them.
+    pub processes: Option<Duration>,
+}
+
+impl Pace {
+    pub fn all(interval: Duration) -> Pace {
+        Pace {
+            computer: Some(interval),
+            processes: Some(interval),
+        }
+    }
+
+    /// Of what both have to do with: the more often of the two.
+    fn of(self, whose: Whose) -> Option<Duration> {
+        match whose {
+            Whose::Computer => self.computer,
+            Whose::Processes => self.processes,
+            Whose::Both => match (self.computer, self.processes) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+    Computer,
     Processes,
+    Both,
+}
+
+/// For whom there may be something else to show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct News {
+    pub computer: bool,
+    pub processes: bool,
+}
+
+impl News {
+    fn add(&mut self, whose: Whose) {
+        self.computer |= whose != Whose::Processes;
+        self.processes |= whose != Whose::Computer;
+    }
 }
 
 /// A device, what is known of it, and when that was read.
@@ -114,6 +165,7 @@ pub struct Row<'a, K, T> {
     pub of: &'a K,
     pub shown: Shown<&'a T>,
     pub read_at: Instant,
+    pub last: Option<Read>,
 }
 
 pub struct Hub {
@@ -134,10 +186,10 @@ pub struct Hub {
     places: Places,
     latest: Latest,
     wake: Arc<dyn Fn() + Send + Sync>,
-    interval: Duration,
-    wants: Wants,
-    /// When the next update is due.
-    next: Option<Instant>,
+    pace: Pace,
+    /// When the next update is due: of the computer, and of the processes.
+    next: [Option<Instant>; 2],
+    news: News,
     updates: u64,
 }
 
@@ -180,105 +232,151 @@ impl Hub {
             places,
             latest: Latest::default(),
             wake,
-            interval,
-            wants: Wants::All,
-            next: None,
+            pace: Pace::all(interval),
+            next: [None; 2],
+            news: News::default(),
             updates: 0,
         }
     }
 
-    /// From now on it is all read that often. A shorter one counts at once.
-    pub fn set_interval(&mut self, interval: Duration, now: Instant) {
-        if self.interval == interval {
+    /// From now on it is read that often. A shorter interval counts at once; and what is wanted again after nobody looked
+    /// at it is asked at once, and none of what was known of it is shown if that is too old.
+    pub fn set_pace(&mut self, pace: Pace, now: Instant) {
+        let was = std::mem::replace(&mut self.pace, pace);
+        if was == pace {
             return;
         }
-        self.interval = interval;
-        self.next = self.next.map(|next| next.min(now + interval));
-        self.each(|_, source| source.every(interval, now));
-    }
-
-    pub fn only(mut self, wants: Wants) -> Hub {
-        self.wants = wants;
-        self
-    }
-
-    /// Somebody looks again after nobody did, who had not called [`Hub::tick`] either: all is asked at once.
-    pub fn begin_again(&mut self, now: Instant) {
-        self.each(|_, source| source.begin_again(now));
-        self.next = None;
+        let sides = [
+            (was.computer, pace.computer),
+            (was.processes, pace.processes),
+        ];
+        for (next, side) in self.next.iter_mut().zip(sides) {
+            *next = match side {
+                (Some(_), Some(interval)) => next.map(|next| next.min(now + interval)),
+                _ => None,
+            };
+        }
+        self.each(|_, whose, source| match (was.of(whose), pace.of(whose)) {
+            (None, Some(_)) => source.begin_again(now),
+            (Some(_), Some(interval)) => source.every(interval, now),
+            (_, None) => {}
+        });
+        if pace.processes.is_none() {
+            // The cards are not asked about processes nobody looks at.
+            self.latest.set(&Arc::default());
+        }
     }
 
     /// An answer is still to come to what was asked.
     pub fn is_waiting(&mut self) -> bool {
         let mut is_waiting = self.details.is_waiting() || self.files.is_waiting();
-        self.each(|_, source| is_waiting |= source.is_asked());
+        self.each(|_, _, source| is_waiting |= source.is_asked());
         is_waiting
     }
 
-    /// All that is wanted, by a number of its own for the log.
-    fn each(&mut self, mut to: impl FnMut(u32, &mut dyn Any)) {
-        let all = self.wants == Wants::All;
-        if all {
-            to(1, &mut self.processors);
-            to(2, &mut self.memory);
-            to(3, &mut self.battery);
-            to(4, &mut self.network);
-        }
-        to(5, &mut self.processes);
-        to(6, &mut self.devices);
-        // The file of a program is read only where it is certain that its disk is awake, and for that it has to be known
-        // once which one that is.
-        let all = all || !self.places.are_known();
-        // What was asked before that is still taken in.
-        let disks = self.disks.values_mut();
-        disks.filter(|s| all || s.is_asked()).for_each(|s| to(7, s));
-        let volumes = self.volumes.values_mut();
-        volumes
-            .filter(|s| all || s.is_asked())
-            .for_each(|s| to(8, s));
-        self.cards.values_mut().for_each(|(_, s)| to(9, s));
+    /// All that is wanted, by a number of its own for the log. What was asked before nobody wanted it any more is still
+    /// taken in.
+    fn each(&mut self, mut to: impl FnMut(u32, Whose, &mut dyn Any)) {
+        use Whose::*;
+        let pace = self.pace;
+        let mut to = |number, whose, source: &mut dyn Any| {
+            if pace.of(whose).is_some() || source.is_asked() {
+                to(number, whose, source);
+            }
+        };
+        to(1, Computer, &mut self.processors);
+        to(2, Computer, &mut self.memory);
+        to(3, Computer, &mut self.battery);
+        to(4, Computer, &mut self.network);
+        to(5, Processes, &mut self.processes);
+        to(6, Both, &mut self.devices);
+        self.disks.values_mut().for_each(|s| to(7, Computer, s));
+        self.volumes.values_mut().for_each(|s| to(8, Computer, s));
+        self.cards.values_mut().for_each(|(_, s)| to(9, Both, s));
+    }
+
+    /// For whom there may be something else to show since the last time this was asked.
+    pub fn take_news(&mut self) -> News {
+        std::mem::take(&mut self.news)
     }
 
     /// Takes in what has come, and asks anew when that is due. Whether anything else is to be shown now.
     pub fn tick(&mut self, now: Instant) -> bool {
+        let mut news = self.news;
         let mut changed = false;
         let was = (self.processes.read_at(), self.devices.read_at());
-        self.each(|number, source| {
+        self.each(|number, whose, source| {
             let new = source.look(now);
             if new && source.is_silent(now) {
                 note(Event::SourceSilent(number));
             }
+            if new {
+                news.add(whose);
+            }
             changed |= new;
         });
         let has_details = self.details.look(now);
-        changed |= has_details;
-        changed |= self.files.look(now);
+        if has_details | self.files.look(now) {
+            news.add(Whose::Processes);
+            changed = true;
+        }
         if self.devices.read_at() != was.1 {
             self.plugged(now);
         }
-        if self.processes.read_at() != was.0 {
+        if self.pace.processes.is_none() {
+            // What is still taken in is of no use to anybody.
+        } else if self.processes.read_at() != was.0 {
             self.listed(now);
             self.want_files(now, true);
         } else if has_details {
             self.want_files(now, false);
         }
-        if self.next.is_none_or(|next| now >= next) {
+        let pace = self.pace;
+        let mut is_due = [false; 2];
+        for (n, interval) in [pace.computer, pace.processes].into_iter().enumerate() {
+            let next = &mut self.next[n];
+            let Some(interval) = interval.filter(|_| next.is_none_or(|next| now >= next)) else {
+                continue;
+            };
             // By the plan and not by when it was looked, so that the intervals do not grow; but nothing is made up for.
-            self.next = Some(match self.next {
-                Some(next) if now < next + self.interval => next + self.interval,
-                _ => now + self.interval,
+            *next = Some(match *next {
+                Some(next) if now < next + interval => next + interval,
+                _ => now + interval,
             });
-            self.updates += 1;
-            let interval = self.interval;
-            self.each(|_, source| source.ask(now, interval));
+            is_due[n] = true;
         }
+        let [computer, processes] = is_due;
+        if computer || processes {
+            self.updates += 1;
+            // Time goes on there, whatever comes.
+            news.computer |= computer;
+            let by_processes = pace.computer.is_none() || pace.processes < pace.computer;
+            let is_by_processes = pace.processes.is_some() && by_processes;
+            self.each(|_, whose, source| {
+                let is_due = match whose {
+                    Whose::Computer => computer,
+                    Whose::Processes => processes,
+                    Whose::Both if is_by_processes => processes,
+                    Whose::Both => computer,
+                };
+                if let Some(interval) = pace.of(whose).filter(|_| is_due) {
+                    source.ask(now, interval);
+                }
+            });
+        }
+        self.news = news;
         changed
     }
 
     /// When [`Hub::tick`] has something to do although nothing wakes it.
     pub fn due(&mut self, now: Instant) -> Instant {
-        let mut first = self.next.unwrap_or(now);
-        self.each(|_, source| {
+        let pace = self.pace;
+        let next = |n: usize, side: Option<Duration>| side.map(|_| self.next[n].unwrap_or(now));
+        let next = [next(0, pace.computer), next(1, pace.processes)];
+        // With nothing to read there is nothing to wait for but what was asked before.
+        let mut first = now + Duration::from_secs(60);
+        first = next.into_iter().flatten().fold(first, Instant::min);
+        self.each(|_, _, source| {
             first = source.changes_at().map_or(first, |at| first.min(at));
         });
         let late = [self.details.changes_at(now), self.files.changes_at(now)];
@@ -321,8 +419,12 @@ impl Hub {
             return;
         };
         let devices = devices.clone();
-        let interval = self.interval;
-        let begin = |source: &mut dyn Any| source.ask(now, interval);
+        let pace = self.pace;
+        let begin = |whose: Whose, source: &mut dyn Any| {
+            if let Some(interval) = pace.of(whose) {
+                source.ask(now, interval);
+            }
+        };
         let to = || {
             let wake = self.wake.clone();
             move || wake()
@@ -337,7 +439,7 @@ impl Hub {
                     let mut reader = DiskReader::default();
                     let read = move |gap| reader.read(&of, &numbers, gap);
                     let mut source = Source::new(read, to());
-                    begin(&mut source);
+                    begin(Whose::Computer, &mut source);
                     source
                 });
             }
@@ -356,7 +458,7 @@ impl Hub {
                     let mut reader =
                         VolumeReader::new(volume.device.clone(), on.clone(), numbers, places);
                     let mut source = Source::new(move |_| reader.read(), to());
-                    begin(&mut source);
+                    begin(Whose::Computer, &mut source);
                     source
                 });
             }
@@ -369,11 +471,16 @@ impl Hub {
                     let mut reader = CardReader::default();
                     let read = move |gap| reader.read(&of, &latest.known(), gap);
                     let mut source = Source::new(read, to());
-                    begin(&mut source);
+                    begin(Whose::Both, &mut source);
                     (card.clone(), source)
                 });
             }
         }
+    }
+
+    /// The disks a volume is on, once that is known.
+    pub fn disks_of(&self, volume: &Volume) -> Option<Vec<Plugged>> {
+        self.places.on(&volume.device)
     }
 
     /// The list of a kind of device, or why there is none.
@@ -391,6 +498,16 @@ impl Hub {
         all.map(|()| self.disks.iter().map(|(of, s)| row(of, s, now)).collect())
     }
 
+    /// Those that were there when the list was last known, whether it can be had now or not.
+    pub fn disks_there(&self, now: Instant) -> Vec<Row<'_, Plugged, Disk>> {
+        self.disks.iter().map(|(of, s)| row(of, s, now)).collect()
+    }
+
+    /// Whether there is a list of the disks at all.
+    pub fn list_of_disks(&self, now: Instant) -> Shown<()> {
+        self.devices(now, |d| &d.disks)
+    }
+
     pub fn volumes(&self, now: Instant) -> Shown<Vec<Row<'_, Volume, Space>>> {
         // Which there are is known only together with the disks they are on.
         let disks = self.devices(now, |d| &d.disks);
@@ -403,12 +520,18 @@ impl Hub {
 
     /// Without those that are only the processor in another guise (SM-REQ-318).
     pub fn cards(&self, now: Instant) -> Shown<Vec<Row<'_, Card, Load>>> {
-        let all = self.devices(now, |d| &d.cards);
-        all.map(|()| {
-            let all = self.cards.values().map(|(of, s)| row(of, s, now));
-            all.filter(|r| !matches!(r.shown, Shown::Value(load) if load.is_software))
-                .collect()
-        })
+        self.list_of_cards(now).map(|()| self.cards_there(now))
+    }
+
+    /// The same whether the list of them can be had now or not.
+    pub fn cards_there(&self, now: Instant) -> Vec<Row<'_, Card, Load>> {
+        let all = self.cards.values().map(|(of, s)| row(of, s, now));
+        all.filter(|r| !matches!(r.shown, Shown::Value(load) if load.is_software))
+            .collect()
+    }
+
+    pub fn list_of_cards(&self, now: Instant) -> Shown<()> {
+        self.devices(now, |d| &d.cards)
     }
 
     /// What the process has used of all cards, by their places in [`Hub::cards`].
@@ -456,6 +579,53 @@ fn row<'a, K, T: Send + 'static>(of: &'a K, source: &'a Source<T>, now: Instant)
         of,
         shown: source.shown(now),
         read_at: source.read_at(),
+        last: source.last(),
+    }
+}
+
+/// What tests have it say, instead of this computer.
+#[cfg(test)]
+impl Hub {
+    pub fn give_devices(
+        &mut self,
+        disks: Vec<plug::Disk>,
+        volumes: Vec<Volume>,
+        cards: Vec<Card>,
+        at: Instant,
+        gap: Duration,
+    ) {
+        let devices = Devices {
+            disks: Ok(disks),
+            volumes: Ok(volumes),
+            cards: Ok(cards),
+        };
+        self.devices.give(Ok(devices), at, gap);
+        self.plugged(at);
+    }
+
+    pub fn disk(&mut self, of: &Plugged) -> &mut Source<Disk> {
+        self.disks.get_mut(of).unwrap()
+    }
+
+    pub fn card(&mut self, of: &Plugged) -> &mut Source<Load> {
+        &mut self.cards.get_mut(of).unwrap().1
+    }
+
+    /// Where the volume is, unless nobody knows.
+    pub fn give_volume(
+        &mut self,
+        letter: char,
+        space: Space,
+        on: Option<Vec<Plugged>>,
+        at: Instant,
+        gap: Duration,
+    ) {
+        let mut all = self.volumes.iter_mut();
+        let ((volume, _), source) = all.find(|((v, _), _)| v.letter == letter).unwrap();
+        source.give(Ok(space), at, gap);
+        if let Some(on) = on {
+            self.places.give(&volume.device, on);
+        }
     }
 }
 
@@ -519,34 +689,57 @@ mod tests {
     }
 
     #[test]
-    fn only_what_is_wanted_is_read_and_the_disks_until_their_volumes_are_known() {
+    fn each_side_is_read_as_often_as_it_is_wanted() {
         let (woken, wake) = channel();
         let woken = Mutex::new(woken);
         let mut hub = Hub::new(EVERY, move || {
             let _ = woken.lock().unwrap().send(());
-        })
-        .only(Wants::Processes);
-        until(&mut hub, &wake, |hub, now| {
-            let list = hub.processes.shown(now).value();
-            let own = list.and_then(|l| l.all.iter().find(|p| p.id.pid == std::process::id()));
-            let file = own.and_then(|own| hub.file(&own.id, now).value());
-            file.is_some_and(|about| matches!(**about, About::Said(_)))
-                && hub.places.are_known()
-                && !hub.disks.values().any(Source::is_asked)
-                && !hub.volumes.values().any(Source::is_asked)
         });
-        let read = |hub: &Hub| hub.disks.values().map(Source::read_at).collect::<Vec<_>>();
-        let (disks, before) = (read(&hub), hub.updates());
+        let pace = |computer, processes| Pace {
+            computer,
+            processes,
+        };
+        hub.set_pace(pace(Some(EVERY), None), Instant::now());
+        until(&mut hub, &wake, |hub, _| hub.updates() >= 3);
+        assert!(hub.memory.last().is_some() && hub.processes.last().is_none());
+        assert!(hub.latest.known().is_empty());
+
+        hub.set_pace(pace(Some(EVERY * 100), Some(EVERY)), Instant::now());
+        until(&mut hub, &wake, |hub, now| {
+            hub.processes.shown(now).value().is_some() && !hub.latest.known().is_empty()
+        });
+        // What was due by the old time is still asked.
+        let before = hub.updates();
         until(&mut hub, &wake, |hub, _| hub.updates() >= before + 2);
-        assert_eq!(read(&hub), disks);
-        let now = Instant::now();
-        assert_eq!(hub.processors.shown(now), Shown::Reading);
-        assert!(!hub.processors.is_asked() && !hub.network.is_asked());
-        // Nobody looks for a while.
-        let later = now + Duration::from_secs(60);
-        hub.begin_again(later);
+        let (memory, before) = (hub.memory.read_at(), hub.updates());
+        until(&mut hub, &wake, |hub, _| hub.updates() >= before + 2);
+        assert_eq!(hub.memory.read_at(), memory, "it waits for its own time");
+
+        // Nobody looks at the processes for a while, and what was known of them is not shown again.
+        hub.set_pace(pace(Some(EVERY * 100), None), Instant::now());
+        until(&mut hub, &wake, |hub, _| !hub.processes.is_asked());
+        assert!(hub.latest.known().is_empty());
+        let later = Instant::now() + Duration::from_secs(60);
+        hub.set_pace(pace(Some(EVERY * 100), Some(EVERY)), later);
         assert!(hub.processes.shown(later).value().is_none());
-        assert_eq!(hub.due(later), later);
+        assert!(hub.due(later) <= later, "it is asked at once");
+        hub.set_pace(pace(None, None), later);
+        assert!(hub.due(later) > later);
+    }
+
+    /// What is asked of a device is asked for both, and no more often than the one that wants it most (SPEC 03).
+    #[test]
+    fn what_both_sides_need_is_read_once() {
+        let mut hub = Hub::new(EVERY, || {});
+        let from = Instant::now();
+        let end = from + EVERY * 8;
+        let mut reads = std::collections::HashSet::new();
+        while Instant::now() < end {
+            hub.tick(Instant::now());
+            reads.extend(hub.devices.last().map(|r| r.at));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!((2..=9).contains(&reads.len()), "{}", reads.len());
     }
 
     #[test]
@@ -581,7 +774,7 @@ mod tests {
         let start = Instant::now();
         hub.tick(start);
         assert_eq!(hub.updates(), 1);
-        hub.set_interval(EVERY, start);
+        hub.set_pace(Pace::all(EVERY), start);
         assert!(hub.due(start) <= start + EVERY);
         hub.tick(start + EVERY);
         assert_eq!(hub.updates(), 2);

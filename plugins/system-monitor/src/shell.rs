@@ -4,7 +4,9 @@
 
 mod controls;
 mod pages;
+mod performance;
 mod processes;
+mod reading;
 #[cfg(feature = "trial")]
 mod trial;
 mod values;
@@ -32,7 +34,9 @@ use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
 use controls::{Controls, Region};
+use performance::Performance;
 use processes::{CommandLine, Copied, NotCopied, Processes};
+use reading::Reader;
 
 actions!(
     system_monitor,
@@ -54,8 +58,8 @@ pub enum Letter {
     LogCleared(Result<(), NotCleared>),
     /// The text for [`Question::CopyInfo`].
     Info(String),
-    /// Something may have come for the page of processes.
-    Processes,
+    /// Something may have come of what is read.
+    Read,
     Copied(Result<Copied, NotCopied>),
     CommandCopied(bool),
     /// Whether the place of a file was shown.
@@ -94,6 +98,7 @@ pub enum Page {
     #[cfg(feature = "trial")]
     All,
     Processes,
+    Performance,
     Settings,
     Privacy,
     About,
@@ -106,6 +111,7 @@ pub const PAGES: &[Page] = &[
     #[cfg(feature = "trial")]
     Page::All,
     Page::Processes,
+    Page::Performance,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -119,6 +125,7 @@ impl Page {
             #[cfg(feature = "trial")]
             Page::All => words::trial::ALL_VALUES,
             Page::Processes => words::PROCESSES,
+            Page::Performance => words::PERFORMANCE,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -133,6 +140,7 @@ impl Page {
             #[cfg(feature = "trial")]
             Page::All => "page-all",
             Page::Processes => "page-processes",
+            Page::Performance => "page-performance",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -204,7 +212,9 @@ pub struct Shell {
     page: Page,
     /// The window is only in the task bar.
     minimized: bool,
+    reader: Reader,
     processes: Processes,
+    performance: Performance,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -327,7 +337,9 @@ impl Shell {
             private: start.private,
             page: *page.unwrap_or(&PAGES[0]),
             minimized: false,
+            reader: Reader::default(),
             processes,
+            performance: Performance::default(),
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -398,6 +410,7 @@ impl Shell {
             self.page = page;
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
+            self.performance.word = SharedString::default();
             self.placed(window);
             if page == Page::Settings {
                 self.read_log();
@@ -434,7 +447,7 @@ impl Shell {
                 }
             }
             // Many a second, and most of them show nothing new.
-            Letter::Processes => return self.look_at_processes(window, cx),
+            Letter::Read => return self.read(window, cx),
             Letter::Copied(result) => self.copied(result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),
             Letter::Place(result) => self.place_shown(result, cx),
@@ -477,7 +490,8 @@ impl Shell {
             }
             Letter::Kept(result) => self.kept(result, window, cx),
             #[cfg(feature = "trial")]
-            Letter::Trial => trial::look(self, cx),
+            // Twenty a second: without them the window is to be drawn as seldom as in what is shipped.
+            Letter::Trial => return trial::look(self, cx),
         }
         self.read_out(cx);
         cx.notify();
@@ -920,6 +934,7 @@ impl Shell {
         match region {
             Region::Notices => Some(&self.notices_scroll),
             Region::Page => Some(&self.page_scroll),
+            Region::Items => Some(self.items_scroll()),
             Region::Popup => Some(&self.processes.popup_scroll),
             // Only the text is; the answers stay below it.
             Region::Question => None,

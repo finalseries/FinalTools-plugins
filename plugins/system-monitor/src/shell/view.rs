@@ -152,7 +152,7 @@ impl Shell {
         // One without a button could not be scrolled to otherwise.
         let own = self.notices_are_long.then(|| {
             let mut controls = self.controls.borrow_mut();
-            let handle = controls.part(NOTICES, Region::Notices, cx);
+            let handle = controls.part(NOTICES, Region::Notices, None, cx);
             handle.tab_stop(self.is_reached(Some(Region::Notices)))
         });
         let cards = notices.into_iter().map(|notice| {
@@ -245,15 +245,19 @@ impl Shell {
             made.ok()
         };
         let made = made.unwrap_or_else(|| self.failed_view(page, cx));
+        let is_split = self.is_split(window);
         div()
             .id("page")
             .role(Role::TabPanel)
             .aria_label(page.name().text())
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.page_scroll)
+            // Its parts are scrolled each by itself.
+            .when(!is_split, |d| {
+                d.overflow_y_scroll().track_scroll(&self.page_scroll)
+            })
             .map(|d| match page {
+                Page::Performance if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
                 Page::Processes => d
                     .p_2()
@@ -271,6 +275,7 @@ impl Shell {
             #[cfg(feature = "trial")]
             Page::All => self.all_page(cx),
             Page::Processes => self.processes_page(window, cx),
+            Page::Performance => self.performance_page(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),

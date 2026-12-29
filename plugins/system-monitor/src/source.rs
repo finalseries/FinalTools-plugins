@@ -5,6 +5,9 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 
+use crate::metrics::rate::Moment;
+use crate::metrics::sys;
+
 pub const LIMIT: Duration = Duration::from_secs(5);
 
 /// Why something cannot be had (SM-REQ-323). There is no other reason, and none is a guess.
@@ -66,9 +69,21 @@ impl<T> From<Result<T, Lack>> for Shown<T> {
 }
 
 struct Answer<T> {
-    began: Instant,
+    began: Moment,
     took: Duration,
+    gap: Duration,
     read: Result<T, Lack>,
+}
+
+/// When a reading was made, for whoever puts them one after the other.
+#[derive(Clone, Copy, Debug)]
+pub struct Read {
+    /// When it began; of one that came too late, when it came: until then there was nothing.
+    pub at: Instant,
+    /// How long the computer had been asleep when it began, in 100 ns.
+    pub slept: u64,
+    /// How far from the one before it may be for the two to belong together (SM-EDGE-303).
+    pub gap: Duration,
 }
 
 pub struct Source<T> {
@@ -79,6 +94,7 @@ pub struct Source<T> {
     shown: Shown<T>,
     /// When the reading of what is shown began.
     read: Instant,
+    last: Option<Read>,
     /// The longest time between two readings that was set since the last question.
     longest: Duration,
     /// It was too late when it was last looked at.
@@ -98,12 +114,18 @@ impl<T: Send + 'static> Source<T> {
         let (tell, answers) = channel();
         std::thread::spawn(move || {
             for gap in asked {
-                let began = Instant::now();
+                let began = sys::now();
                 // One that breaks down is asked again like any other (SM-REQ-327).
                 let read =
                     catch_unwind(AssertUnwindSafe(|| read(gap))).unwrap_or(Err(Lack::Unknown));
-                let took = began.elapsed();
-                if tell.send(Answer { began, took, read }).is_err() {
+                let took = began.at.elapsed();
+                let answer = Answer {
+                    began,
+                    took,
+                    gap,
+                    read,
+                };
+                if tell.send(answer).is_err() {
                     return;
                 }
                 wake();
@@ -115,6 +137,7 @@ impl<T: Send + 'static> Source<T> {
             asked: None,
             shown: Shown::Reading,
             read: Instant::now(),
+            last: None,
             longest: Duration::ZERO,
             was_late: false,
             is_untold: false,
@@ -168,6 +191,11 @@ impl<T: Send + 'static> Source<T> {
         self.read
     }
 
+    /// The last one that came, whatever it was.
+    pub fn last(&self) -> Option<Read> {
+        self.last
+    }
+
     /// When something else is to be shown although no answer comes.
     pub fn changes_at(&self) -> Option<Instant> {
         match self.is_untold {
@@ -191,8 +219,17 @@ impl<T: Send + 'static> Source<T> {
         let new = match self.answers.try_recv() {
             Ok(answer) => {
                 self.asked = None;
-                self.read = answer.began;
-                self.shown = if answer.took >= LIMIT {
+                let is_late = answer.took >= LIMIT;
+                self.read = answer.began.at;
+                self.last = Some(Read {
+                    at: match is_late {
+                        true => answer.began.at + answer.took,
+                        false => answer.began.at,
+                    },
+                    slept: answer.began.slept,
+                    gap: answer.gap,
+                });
+                self.shown = if is_late {
                     // It was shown as missing, and what it says is from then.
                     Shown::Unavailable(Lack::NoAnswer)
                 } else {
@@ -206,6 +243,23 @@ impl<T: Send + 'static> Source<T> {
         let changed = std::mem::take(&mut self.is_untold) | new | (is_late != self.was_late);
         self.was_late = is_late;
         changed
+    }
+}
+
+#[cfg(test)]
+impl<T> Source<T> {
+    /// It was asked at that moment and answers at once.
+    pub fn give(&mut self, read: Result<T, Lack>, at: Instant, gap: Duration) {
+        self.asked = None;
+        self.shown = read.into();
+        self.read = at;
+        self.longest = gap - LIMIT;
+        self.last = Some(Read { at, slept: 0, gap });
+    }
+
+    /// It was asked at that moment, and does not answer.
+    pub fn hang(&mut self, at: Instant) {
+        self.asked.get_or_insert(at);
     }
 }
 

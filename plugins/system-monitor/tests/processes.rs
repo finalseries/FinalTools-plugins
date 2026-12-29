@@ -702,30 +702,35 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
 
 // --- 5. nobody looks ---
 
-/// SM-REQ-108, 325: while the page cannot be seen nothing is read at all, and what is old by then is not shown again.
+/// SM-REQ-108, 325, 618: while the page cannot be seen nothing of any process is read, and what is old by then is not shown
+/// again. What the curves are of is read every five seconds.
 #[test]
 fn nothing_is_read_while_nobody_can_see_it() {
     let place = Place::new("unseen");
     place.wish("reads");
     let person = open(&place, "list", "created", false);
-    let of_page = || {
+    let of = |names: &[&str]| {
         let all = place.said("reads.txt").into_iter();
-        // The page for tests has a source of its own, which is none of these.
-        all.filter(|l| l.contains(" processes begins")).count()
+        let is = |line: &String| {
+            let mut words = line.split(' ').skip(1);
+            words.next().is_some_and(|w| names.contains(&w)) && words.next() == Some("begins")
+        };
+        all.filter(is).count()
     };
+    let of_page = || of(&["processes", "titles", "details", "files"]);
+    let of_curves = || of(&["processors"]);
     until("some", LONG, || (of_page() > 2).then_some(()));
     let rests = |what: &str| {
         // What was asked already comes to its end.
         pause(1500);
-        let before = place.said("reads.txt").len();
-        pause(4000);
-        assert_eq!(place.said("reads.txt").len(), before, "{what}");
+        let (before, others) = (of_page(), of_curves());
+        pause(6000);
+        assert_eq!(of_page(), before, "{what}");
+        assert!((1..=2).contains(&(of_curves() - others)), "{what}");
         before
     };
     let goes_on = |before: usize| {
-        until("again", seconds(3), || {
-            (place.said("reads.txt").len() > before).then_some(())
-        });
+        until("again", seconds(3), || (of_page() > before).then_some(()));
     };
     // SAFETY: calls by value.
     let show = |how| unsafe { ShowWindow(person.window, how).ok().unwrap_or(()) };

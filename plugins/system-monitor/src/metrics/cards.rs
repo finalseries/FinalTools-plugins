@@ -49,6 +49,10 @@ impl CardReader {
         processes: &[Identity],
         gap: Duration,
     ) -> Result<Load, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(made) = crate::trial::fake::card(&card.plugged) {
+            return made;
+        }
         if self.is_software == Some(true) {
             return Ok(Load::of_software());
         }

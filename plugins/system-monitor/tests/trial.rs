@@ -85,13 +85,15 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         words::VIEW_GROUPS,
         words::OF_PROCESSOR,
         words::FALLING,
+        words::RANGE_1,
+        words::EACH_ALL,
     ];
     assert_eq!(chosen, defaults.map(t));
     let groups: Vec<_> = things
         .iter()
         .filter(|t| t.about.contains(&*words::DEFAULT_IS.with(&[""])))
         .collect();
-    assert_eq!(groups.len(), 6, "{things:#?}");
+    assert_eq!(groups.len(), 8, "{things:#?}");
     assert_eq!(marks(&place), 1);
     assert!(person.closes() < seconds(5));
     assert_eq!(marks(&place), 0);
@@ -366,6 +368,7 @@ fn a_full_disk_is_told_and_asked_about_and_tried_again() {
 
     person.post(WM_CLOSE, 0, 0);
     person.waits_for(&words::LEAVE_ASK.text(), seconds(5));
+    person.has_the_keyboard();
     person.waits_at(&words::BACK.text());
     person.key(0x0d);
     person.waits_without(&words::LEAVE_ASK.text(), seconds(5));

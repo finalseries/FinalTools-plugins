@@ -2,13 +2,13 @@
 //! (SPEC 03). The process whose number is in the file `chosen` is the one looked at.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{div, rems, uniform_list, AnyElement, Context, SharedString};
 
 use super::super::view::words_of;
-use super::super::{Letter, Page, Shell};
+use super::super::Shell;
 use crate::metrics::details::{About, Details};
 use crate::metrics::hub::Hub;
 use crate::metrics::identity::{Identity, Sequence};
@@ -16,43 +16,22 @@ use crate::metrics::outside::Outside;
 use crate::metrics::processes::{find, parent, Found, Process};
 use crate::metrics::rate::Sum;
 use crate::processes::field::State;
-use crate::settings::{INTERVAL, SECONDS};
 use crate::source::{Lack, Shown};
 use crate::theme::color;
-use crate::trial::{number, wants};
+use crate::trial::number;
 use crate::words::{self, trial as own};
 
 #[derive(Default)]
 pub struct All {
-    hub: Option<Hub>,
     /// The process looked at, as it was known when it was chosen. It stays chosen as long as it is that one.
     chosen: Option<Identity>,
     has_ended: bool,
 }
 
-fn interval(shell: &Shell) -> Duration {
-    Duration::from_secs(SECONDS[shell.settings.value(INTERVAL)])
-}
-
-/// Every 50 ms, and when something has come. Nothing is asked while another page is shown; but the hub stays, since a
-/// source that hangs would do so for good and a new one beside it.
-pub fn look(shell: &mut Shell, now: Instant, cx: &mut Context<Shell>) {
-    let interval = interval(shell);
-    if shell.page != Page::All {
-        return;
-    }
-    let mail = shell.mail.clone();
+/// Looks for the one that is wished for, and whether it is still there.
+pub fn chosen(shell: &mut Shell, now: Instant) {
+    let Some(hub) = &shell.reader.hub else { return };
     let all = &mut shell.trial.all;
-    let hub = all
-        .hub
-        .get_or_insert_with(|| Hub::new(interval, move || mail.send(Letter::Trial)));
-    if wants("paused") {
-        return;
-    }
-    hub.set_interval(interval, now);
-    if !hub.tick(now) {
-        return;
-    }
     if let Shown::Value(list) = hub.processes.shown(now) {
         let wish = number("chosen").filter(|n| all.chosen.is_none_or(|c| c.pid != *n));
         if let Some(wish) = wish {
@@ -67,7 +46,6 @@ pub fn look(shell: &mut Shell, now: Instant, cx: &mut Context<Shell>) {
             all.has_ended |= matches!(find(chosen, &list.all), Found::Gone);
         }
     }
-    cx.notify();
 }
 
 type Line = (SharedString, AnyElement);
@@ -139,7 +117,7 @@ impl Shell {
     }
 
     pub(in super::super) fn all_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(hub) = &self.trial.all.hub else {
+        let Some(hub) = &self.reader.hub else {
             return words_of("all-none", words::LOADING.text()).into_any_element();
         };
         let now = Instant::now();
@@ -514,7 +492,7 @@ impl Shell {
             move |this: &mut Shell, range: std::ops::Range<usize>, _, cx| {
                 let now = Instant::now();
                 let rows = all[range].iter().filter_map(|process| {
-                    let hub = this.trial.all.hub.as_ref()?;
+                    let hub = this.reader.hub.as_ref()?;
                     Some(this.process_row(hub, process, now, cx))
                 });
                 rows.collect::<Vec<_>>()

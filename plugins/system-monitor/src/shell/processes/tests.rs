@@ -27,7 +27,7 @@ pub fn open<'a>(
     let taken = Taken::default();
     let to = taken.clone();
     shell.update(cx, |s, _| {
-        s.processes.is_given = true;
+        s.reader.is_given = true;
         s.processes.ends.given = Some(Vec::new());
         s.processes.clipboard = Arc::new(move |text, is_private| {
             let text = String::from_utf16_lossy(text);

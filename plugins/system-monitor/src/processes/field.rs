@@ -186,6 +186,10 @@ pub enum State {
     NoParent,
     /// Of groups, which have no such thing.
     None,
+    /// A device that was unplugged, or is not connected any more.
+    Gone,
+    /// Of the sum of the network: there is nothing to add.
+    NoHardware,
 }
 
 impl State {
@@ -198,6 +202,8 @@ impl State {
             State::Ended => words::ENDED.text(),
             State::NoParent => words::NO_PARENT.text(),
             State::None => words::NOT_OF_GROUPS.text(),
+            State::Gone => words::DEVICE_GONE.text(),
+            State::NoHardware => words::NO_HARDWARE.text(),
         }
     }
 
@@ -466,7 +472,10 @@ impl Group {
 /// What is between a part and the one before it, where all of a cell is one text: a state after an answer says why.
 pub fn before(cell: &Cell, n: usize) -> SharedString {
     match (n.checked_sub(1).map(|n| &cell[n]), &cell[n]) {
-        (Some(Part::Own(_)), Part::State(_)) => words::AND.text(),
+        // Not after the name of what it is the state of.
+        (Some(Part::Own(text)), Part::State(_)) if !text.ends_with([' ', '\u{ff1a}']) => {
+            words::AND.text()
+        }
         _ => SharedString::default(),
     }
 }

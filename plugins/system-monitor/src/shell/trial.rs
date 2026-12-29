@@ -1,7 +1,7 @@
 //! The page for tests: a source that can be made not to answer, a page that can be made to break down, and data that is
 //! refused. It is where the pages of the modules to come will be.
 
-mod all;
+pub mod all;
 
 use std::time::{Duration, Instant};
 
@@ -64,7 +64,6 @@ pub fn opened(shell: &mut Shell, window: &mut Window, cx: &mut Context<Shell>) {
 /// Every 50 ms.
 pub fn look(shell: &mut Shell, cx: &mut Context<Shell>) {
     let at = Instant::now();
-    all::look(shell, at, cx);
     let interval = Duration::from_secs(SECONDS[shell.settings.value(INTERVAL)]);
     let trial = &mut shell.trial;
     let fails = wants("page-fails");

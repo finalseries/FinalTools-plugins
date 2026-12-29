@@ -171,6 +171,10 @@ impl Default for DiskReader {
 
 impl DiskReader {
     pub fn read(&mut self, disk: &Plugged, numbers: &Numbers, gap: Duration) -> Result<Disk, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(made) = crate::trial::fake::disk(disk) {
+            return made;
+        }
         let device = Device::open(&disk.path).inspect_err(|_| self.before = None)?;
         let read = self.look(&device, &disk.path, gap);
         if let Fixed::Known(number) = self.number {
@@ -302,13 +306,13 @@ impl Places {
         });
     }
 
-    fn on(&self, volume: &str) -> Option<Vec<Plugged>> {
-        self.with(|known| known.all.get(volume)?.on.clone())
+    #[cfg(any(test, feature = "trial"))]
+    pub fn give(&self, volume: &str, on: Vec<Plugged>) {
+        self.set(volume, self.number(volume), on);
     }
 
-    /// Nothing is left to be found out of the volumes there are.
-    pub fn are_known(&self) -> bool {
-        self.with(|known| known.all.values().all(|place| place.on.is_some()))
+    pub fn on(&self, volume: &str) -> Option<Vec<Plugged>> {
+        self.with(|known| known.all.get(volume)?.on.clone())
     }
 
     /// Whether a file on the volume may be read now.
@@ -374,6 +378,13 @@ impl VolumeReader {
     }
 
     pub fn read(&mut self) -> Result<Space, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some((space, on)) = crate::trial::fake::volume(&self.volume) {
+            if let Some(on) = on {
+                self.places.give(&self.volume, on);
+            }
+            return Ok(space);
+        }
         let free = super::read("volumes", &self.volume.clone(), || self.free());
         if let Err(Lack::Asleep) = free {
             self.slept = true;
