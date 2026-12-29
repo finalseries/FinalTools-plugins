@@ -30,6 +30,8 @@ pub(super) enum Card {
     Last,
     /// And with the mark that is picked.
     Mark,
+    /// And with the light that it has from an earlier one.
+    Lent,
     /// Around the pen, here.
     Ring(Point<Pixels>),
 }
@@ -64,7 +66,7 @@ impl Card {
             Card::Eye => "eye",
             Card::Shot => "shot",
             // They have places of their own.
-            Card::Last | Card::Pen | Card::Mark | Card::Ring(_) => "",
+            Card::Last | Card::Pen | Card::Mark | Card::Lent | Card::Ring(_) => "",
         }
     }
 }
@@ -292,20 +294,12 @@ impl Desk {
                 let (slot, n) = self.picked?;
                 let mark = self.board.picture(slot).marks.get(n)?.clone();
                 let a = marks::area(&mark, |note| Self::wide(note, cx));
-                let at = self.place(Area {
-                    y: a.y + self.sheet().h / 2.,
-                    ..a
-                });
-                // Below it, or above when there is no room.
-                let room = px(self.frame().strip().y - 60.);
-                let to = if at.bottom() < room {
-                    let at = point(at.center().x, at.bottom() + px(12.));
-                    (at, Anchor::TopCenter)
-                } else {
-                    let at = point(at.center().x, at.top().max(px(60.)) - px(12.));
-                    (at, Anchor::BottomCenter)
-                };
-                (bubble(body()).children(self.mark_card(slot, &mark, cx)), to)
+                let inside = self.mark_card(slot, &mark, cx);
+                (bubble(body()).children(inside), self.next_to(a))
+            }
+            Card::Lent => {
+                let (inside, at) = self.lent_card(cx)?;
+                (bubble(body()).children(inside), self.next_to(at))
             }
             Card::Ring(_) => return None,
         };
@@ -316,6 +310,22 @@ impl Desk {
         let card = anchored().position(at).anchor(anchor);
         let card = card.snap_to_window_with_margin(px(12.)).child(inside);
         Some(card.into_any_element())
+    }
+
+    /// Where a card for something in the picture belongs: below it, or above when there is no room.
+    fn next_to(&self, a: Area) -> (Point<Pixels>, Anchor) {
+        let at = self.place(Area {
+            y: a.y + self.sheet().h / 2.,
+            ..a
+        });
+        let room = px(self.frame().strip().y - 60.);
+        if at.bottom() < room {
+            let at = point(at.center().x, at.bottom() + px(12.));
+            (at, Anchor::TopCenter)
+        } else {
+            let at = point(at.center().x, at.top().max(px(60.)) - px(12.));
+            (at, Anchor::BottomCenter)
+        }
     }
 
     // The board.
@@ -598,14 +608,17 @@ impl Desk {
     }
 
     /// One of the things that a bubble offers.
-    fn offer(
+    pub(super) fn offer(
         &self,
-        says: &'static str,
+        says: impl Into<SharedString>,
         on: bool,
         cx: &mut Context<Self>,
         act: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
-    ) -> AnyElement {
-        self.button(says, cx, move |desk, _, window, cx| act(desk, window, cx))
+    ) -> Stateful<Div> {
+        let says = says.into();
+        let id = gpui::ElementId::Name(says.clone());
+        self.button(id, cx, move |desk, _, window, cx| act(desk, window, cx))
+            .flex_none()
             .h(px(36.))
             .px(px(13.))
             .rounded(px(10.))
@@ -615,10 +628,9 @@ impl Desk {
                 d.font_weight(FontWeight::SEMIBOLD)
             })
             .child(says)
-            .into_any_element()
     }
 
-    fn last_card(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+    fn last_card(&self, cx: &mut Context<Self>) -> [Stateful<Div>; 2] {
         let copy = if self.board.shot(self.slot.shot).last.blank() {
             "把首帧复制过来改"
         } else {
@@ -637,6 +649,9 @@ impl Desk {
     }
 
     fn mark_card(&self, slot: Slot, mark: &Mark, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        if let Mark::Light(light) = mark {
+            return self.light_card(*light, cx);
+        }
         let mut all = Vec::new();
         for name in marks::ways(mark)
             .filter(|_| !slot.last)
@@ -656,7 +671,7 @@ impl Desk {
             }));
         }
         all.push(self.offer("删掉", false, cx, |desk, _, cx| desk.remove_picked(cx)));
-        all
+        all.into_iter().map(|o| o.into_any_element()).collect()
     }
 
     // The pen, and what is seen.
@@ -669,6 +684,7 @@ impl Desk {
                 (Tool::Camera, "镜头怎么动", "A"),
                 (Tool::Frame, "推到哪里", "R"),
                 (Tool::Subject, "人怎么走", "S"),
+                (Tool::Light, "光从哪来", "G"),
                 (Tool::Words, "写字", "T"),
             ];
             let kinds = kinds.map(|(tool, name, key)| {

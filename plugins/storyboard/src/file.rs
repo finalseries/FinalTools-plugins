@@ -15,15 +15,16 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::board::{
-    Board, Dot, Layer, Layout, Mark, Note, Picture, Reference, Shot, Stroke,
-    LONGEST as LONGEST_SHOT, RATIOS, SHOTS, SIZES, WAYS,
+    Board, Depth, Dot, Layer, Layout, Light, Mark, Note, Picture, Reference, Rub, Shot, Stroke,
+    FIRST, LONGEST as LONGEST_SHOT, RATIOS, SHOTS, SIZES, WAYS,
 };
 
 /// How the files end.
 pub const END: &str = "ftboard";
 /// Files of a later version say a higher number, and are not opened, for what is new in them would be lost.
-/// Those of the first one have no time and no text, and are read as if there were none.
-const VERSION: u64 = 2;
+/// Those of the first one have no time and no text, and those of the second no light, nothing that was moved with what was
+/// erased, and no names. They are read as if there were none.
+const VERSION: u64 = 3;
 /// The most that is read of a file, of `board.json` in it, and of one picture.
 const LARGEST: u64 = 1 << 30;
 const LARGEST_JSON: u64 = 256 << 20;
@@ -76,7 +77,7 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
         let last = both.pop();
         shots.push(json!({
             "size": shot.size, "move": shot.way, "time": shot.time, "act": shot.act, "say": shot.say,
-            "first": both.pop(), "last": last,
+            "plain": shot.plain, "first": both.pop(), "last": last,
         }));
     }
     let layout = Layout::ALL.iter().find(|l| l.0 == board.layout);
@@ -84,6 +85,9 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
         "version": VERSION,
         "layout": layout.map(|l| l.1),
         "ratio": RATIOS[board.ratio].0,
+        "film": board.film,
+        "scene": board.scene,
+        "before": board.before,
         "shots": shots,
     });
     zip.start_file("board.json", small).map_err(|e| no(&e))?;
@@ -115,14 +119,52 @@ fn numbers(dots: &[Dot]) -> Vec<i64> {
     dots.iter().flat_map(three).collect()
 }
 
+fn called(layer: Layer) -> &'static str {
+    match layer {
+        Layer::Draft => "draft",
+        Layer::Ink => "ink",
+    }
+}
+
+const DEPTHS: [(Depth, &str); 3] = [
+    (Depth::Front, "front"),
+    (Depth::Side, "side"),
+    (Depth::Back, "back"),
+];
+
+fn rub(rub: &Rub) -> Value {
+    match rub {
+        Rub::Line(width, dots) => {
+            json!({ "kind": "line", "width": tenth(*width), "dots": numbers(dots) })
+        }
+        Rub::Inside(dots) => json!({ "kind": "inside", "dots": numbers(dots) }),
+        Rub::Outside(dots) => json!({ "kind": "outside", "dots": numbers(dots) }),
+    }
+}
+
 fn mark(mark: &Mark) -> Value {
     match mark {
-        Mark::Stroke(s) => json!({
-            "kind": if s.erase { "erase" } else { "pen" },
-            "layer": if s.layer == Layer::Draft { "draft" } else { "ink" },
-            "color": format!("{:06x}", s.color),
-            "width": tenth(s.width),
-            "dots": numbers(&s.dots),
+        Mark::Stroke(s) => {
+            let mut value = json!({
+                "kind": if s.erase { "erase" } else { "pen" },
+                "layer": called(s.layer),
+                "color": format!("{:06x}", s.color),
+                "width": tenth(s.width),
+                "dots": numbers(&s.dots),
+            });
+            if !s.rubs.is_empty() {
+                value["rubs"] = s.rubs.iter().map(rub).collect();
+            }
+            value
+        }
+        Mark::Cut(layer, dots) => {
+            json!({ "kind": "cut", "layer": called(*layer), "dots": numbers(dots) })
+        }
+        Mark::Light(light) => json!({
+            "kind": "light",
+            "depth": DEPTHS.iter().find(|d| d.0 == light.depth).map(|d| d.1),
+            "on": light.on,
+            "dots": numbers(&[light.sun, light.to]),
         }),
         Mark::Camera(a, b) => json!({ "kind": "camera", "dots": numbers(&[*a, *b]) }),
         Mark::Subject(dots) => json!({ "kind": "subject", "dots": numbers(dots) }),
@@ -153,8 +195,13 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
     let layout = all["layout"].as_str();
     let layout = Layout::ALL.iter().find(|l| Some(l.1) == layout);
     let ratio = all["ratio"].as_str();
+    let named = |what: &str| all[what].as_str().unwrap_or_default().to_string();
+    let before = all["before"].as_u64().unwrap_or_default();
     let mut board = Board {
         shots: Vec::new(),
+        film: named("film"),
+        scene: named("scene"),
+        before: before.min(FIRST as u64 - 1) as usize,
         layout: layout.ok_or_else(broken)?.0,
         ratio: RATIOS
             .iter()
@@ -207,6 +254,7 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             time: time.min(LONGEST_SHOT.into()) as u32,
             act: text(&shot["act"]),
             say: text(&shot["say"]),
+            plain: shot["plain"].as_bool().unwrap_or_default(),
             first: picture(&shot["first"]).ok_or_else(broken)?,
             last: picture(&shot["last"]).ok_or_else(broken)?,
         }));
@@ -221,9 +269,13 @@ fn entry(zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str, most: u64) -> Option<V
     (bytes.len() as u64 <= most).then_some(bytes)
 }
 
-fn unmark(value: &Value) -> Option<Mark> {
-    // Far outside of any picture nothing is seen, and numbers without end would break the drawing.
-    let place = |v: &Value| Some((v.as_f64()? / 10.).clamp(-9999., 9999.) as f32);
+/// Far outside of any picture nothing is seen, and numbers without end would break the drawing.
+fn place(v: &Value) -> Option<f32> {
+    Some((v.as_f64()? / 10.).clamp(-9999., 9999.) as f32)
+}
+
+/// The dots of a mark, of which there is one at least.
+fn dots(value: &Value) -> Option<Vec<Dot>> {
     let numbers = value["dots"].as_array()?;
     let (three, []) = numbers.as_chunks::<3>() else {
         return None;
@@ -235,29 +287,59 @@ fn unmark(value: &Value) -> Option<Mark> {
             p: (p.as_f64()? / 1000.).clamp(0., 1.) as f32,
         })
     });
-    let dots: Vec<Dot> = dots.collect::<Option<_>>()?;
+    dots.collect::<Option<Vec<_>>>().filter(|d| !d.is_empty())
+}
+
+fn unrub(value: &Value) -> Option<Rub> {
+    let dots = dots(value)?;
+    Some(match value["kind"].as_str()? {
+        "line" => Rub::Line(place(&value["width"])?.clamp(0.1, 5000.), dots),
+        "inside" => Rub::Inside(dots),
+        "outside" => Rub::Outside(dots),
+        _ => return None,
+    })
+}
+
+fn unmark(value: &Value) -> Option<Mark> {
+    let dots = dots(value)?;
     let first = *dots.first()?;
+    let layer = || match value["layer"].as_str()? {
+        "draft" => Some(Layer::Draft),
+        "ink" => Some(Layer::Ink),
+        _ => None,
+    };
     let color = |v: &Value| Some(u32::from_str_radix(v.as_str()?, 16).ok()? & 0xffffff);
     let two = || (dots.len() == 2).then(|| (first, dots[1]));
     Some(match value["kind"].as_str()? {
         kind @ ("pen" | "erase") => Mark::Stroke(Stroke {
-            layer: match value["layer"].as_str()? {
-                "draft" => Layer::Draft,
-                "ink" => Layer::Ink,
-                _ => return None,
-            },
+            layer: layer()?,
             erase: kind == "erase",
             color: color(&value["color"])?,
-            width: place(&value["width"])?.clamp(0.1, 500.),
+            width: place(&value["width"])?.clamp(0.1, 5000.),
             dots,
+            rubs: match value["rubs"].as_array() {
+                Some(rubs) => rubs.iter().map(unrub).collect::<Option<_>>()?,
+                None => Vec::new(),
+            },
         }),
+        "cut" => Mark::Cut(layer()?, dots),
+        "light" => {
+            let (sun, to) = two()?;
+            let depth = value["depth"].as_str()?;
+            Mark::Light(Light {
+                sun,
+                to,
+                depth: DEPTHS.iter().find(|d| d.1 == depth)?.0,
+                on: value["on"].as_bool()?,
+            })
+        }
         "camera" => two().map(|(a, b)| Mark::Camera(a, b))?,
         "subject" => Mark::Subject(dots),
         "frame" => two().map(|(a, b)| Mark::Frame(a, b))?,
         "text" => Mark::Words(Note {
             at: first,
             text: value["text"].as_str()?.into(),
-            size: place(&value["size"])?.clamp(4., 500.),
+            size: place(&value["size"])?.clamp(1., 5000.),
             color: color(&value["color"])?,
         }),
         _ => return None,
@@ -530,7 +612,47 @@ pub(crate) mod tests {
             color: 0xd9372c,
         };
         let note = Arc::new(Mark::Words(note));
-        board.picture_mut(Slot::default()).marks.push(note);
+        let dots = |n: i32| {
+            (0..n)
+                .map(|x| Dot {
+                    x: x as f32 * 9.,
+                    y: 0.5,
+                    p: 0.5,
+                })
+                .collect()
+        };
+        let light = Light {
+            sun: Dot {
+                x: 120.,
+                y: -80.,
+                p: 0.5,
+            },
+            to: Dot {
+                x: 500.,
+                y: 4.,
+                p: 0.5,
+            },
+            depth: Depth::Back,
+            on: true,
+        };
+        let marks = &mut board.picture_mut(Slot::default()).marks;
+        let line = Stroke {
+            layer: Layer::Draft,
+            erase: false,
+            color: 0x1c1c1e,
+            width: 6.,
+            dots: dots(9),
+            rubs: vec![
+                Rub::Line(24., dots(3)),
+                Rub::Inside(dots(4)),
+                Rub::Outside(dots(5)),
+            ],
+        };
+        marks.push(Arc::new(Mark::Stroke(line)));
+        marks.push(Arc::new(Mark::Cut(Layer::Ink, dots(6))));
+        marks.extend([note, Arc::new(Mark::Light(light))]);
+        (board.film, board.scene, board.before) = ("雨夜".into(), "3A".into(), 11);
+        board.shot_mut(1).plain = true;
         board.shot_mut(9);
         board
     }
@@ -543,6 +665,9 @@ pub(crate) mod tests {
         // The blank ones at the end are gone, and a tenth of a unit is as fine as it gets.
         assert_eq!(back.shots.len(), 4);
         assert_eq!((back.layout, back.ratio), (board.layout, board.ratio));
+        let about = |b: &Board| (b.film.clone(), b.scene.clone(), b.before);
+        assert_eq!(about(&back), about(&board));
+        assert!(back.shots[1].plain && !back.shots[2].plain);
         for (a, b) in board.shots.iter().zip(&back.shots) {
             assert_eq!((a.size, a.way), (b.size, b.way));
             assert_eq!((a.time, &a.act, &a.say), (b.time, &b.act, &b.say));

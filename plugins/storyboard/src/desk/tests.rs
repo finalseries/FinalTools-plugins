@@ -339,7 +339,7 @@ fn copies_are_pictures_of_the_shot_and_of_the_page(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-c");
     assert!(image(cx) == one);
     cx.simulate_keystrokes("ctrl-e ctrl-c");
-    let sheet = Sheet::new(&Board::default(), 0);
+    let sheet = Sheet::new(&Board::default(), 0, true);
     let page = ((sheet.w * 2.).round() as u32, (sheet.h * 2.).round() as u32);
     assert_eq!(image(cx).dimensions(), page);
 }
@@ -1313,11 +1313,16 @@ fn all_pages_go_into_one_file(cx: &mut TestAppContext) {
     let folder = Folder::new("pdf");
     let (desk, cx) = open(&folder, cx);
     cx.simulate_keystrokes("ctrl-e ctrl-p");
+    desk.update(cx, |d, cx| {
+        assert!(!d.prints_now, "there is nothing to print");
+        d.ask_save_pdf(cx);
+    });
     assert!(!cx.did_prompt_for_new_path());
     cx.simulate_keystrokes("escape");
     draw(&desk, 0, &WAVE, NONE, cx);
     desk.update(cx, |d, _| d.board.shot_mut(6).act = "x".into());
-    cx.simulate_keystrokes("ctrl-e ctrl-p");
+    cx.simulate_keystrokes("ctrl-e");
+    desk.update(cx, |d, cx| d.ask_save_pdf(cx));
     cx.run_until_parked();
     let to = folder.0.join("all.pdf");
     cx.simulate_new_path_selection(|_| Some(to.clone()));
@@ -1666,4 +1671,390 @@ fn pictures_go_into_files_of_their_own(cx: &mut TestAppContext) {
     cx.simulate_new_path_selection(|_| Some(to.clone()));
     cx.run_until_parked();
     assert_eq!(image::open(&to).unwrap().width(), 1920);
+}
+
+/// The layer of a stroke, and where it begins and ends.
+type Line = (Layer, [i32; 4]);
+
+fn strokes(desk: &Entity<Desk>, shot: usize, cx: Cx) -> Vec<Line> {
+    let all = marks(desk, shot, cx);
+    let one = |m: &Arc<Mark>| match &**m {
+        Mark::Stroke(s) => {
+            let (a, b) = (s.dots[0], s.dots[s.dots.len() - 1]);
+            Some((s.layer, [a.x, a.y, b.x, b.y].map(|v| v.round() as i32)))
+        }
+        _ => None,
+    };
+    all.iter().filter_map(one).collect()
+}
+
+/// A line of ink, one of the draft below it, and another one far away. The lasso is in the hand then.
+fn three(desk: &Entity<Desk>, cx: Cx) {
+    draw(desk, 0, &[(0.2, 0.3), (0.25, 0.3), (0.3, 0.3)], NONE, cx);
+    draw(desk, 0, &[(0.7, 0.8), (0.75, 0.8), (0.8, 0.8)], NONE, cx);
+    cx.simulate_keystrokes("1");
+    draw(desk, 0, &[(0.2, 0.4), (0.25, 0.4), (0.3, 0.4)], NONE, cx);
+    cx.simulate_keystrokes("2 l");
+}
+
+const LOOP: [(f32, f32); 5] = [
+    (0.15, 0.2),
+    (0.35, 0.2),
+    (0.35, 0.5),
+    (0.15, 0.5),
+    (0.15, 0.22),
+];
+
+fn near(a: &[Line], b: &[Line]) {
+    let close =
+        |(a, b): (&Line, &Line)| a.0 == b.0 && a.1.iter().zip(b.1).all(|(a, b)| (a - b).abs() <= 3);
+    assert!(
+        a.len() == b.len() && a.iter().zip(b).all(close),
+        "{a:?} {b:?}"
+    );
+}
+
+#[gpui::test]
+fn lines_in_a_loop_are_moved_together(cx: &mut TestAppContext) {
+    let folder = Folder::new("lasso");
+    let (desk, cx) = open(&folder, cx);
+    three(&desk, cx);
+    let ink = |x: i32, y: i32| (Layer::Ink, [x, y, x + 100, y]);
+    let draft = |x: i32, y: i32| (Layer::Draft, [x, y, x + 100, y]);
+    let far = ink(700, 169);
+    near(
+        &strokes(&desk, 0, cx),
+        &[ink(200, -112), far, draft(200, -56)],
+    );
+    draw(&desk, 0, &LOOP, NONE, cx);
+    let has = |cx: Cx| desk.update(cx, |d, _| d.has_caught());
+    // The layer of the pen comes first, and nothing has changed yet.
+    assert_eq!(has(cx), Some((1, 1)));
+    assert_eq!(desk.update(cx, |d, _| d.changes), 3);
+    desk.update(cx, |d, cx| d.catch_rest(cx));
+    assert_eq!(has(cx), Some((2, 0)));
+    cx.run_until_parked();
+    // It is seen where it is held, before it is let go.
+    let (from, to) = (
+        spot(&desk, 0, (0.25, 0.35), cx),
+        spot(&desk, 0, (0.35, 0.45), cx),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    assert!(desk.update(cx, |d, _| d.held_tiles(Slot::default()).is_some()));
+    near(
+        &strokes(&desk, 0, cx),
+        &[ink(200, -112), far, draft(200, -56)],
+    );
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    cx.run_until_parked();
+    let moved = [far, ink(300, -56), draft(300, 0)];
+    near(&strokes(&desk, 0, cx), &moved);
+    assert_shown(&desk, Slot::default(), cx);
+    assert_eq!(has(cx), Some((2, 0)));
+    // Escape while it is held puts it back.
+    cx.simulate_mouse_down(to, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(from, MouseButton::Left, NONE);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(from, MouseButton::Left, NONE);
+    near(&strokes(&desk, 0, cx), &moved);
+    // The keys: a row of them is one step.
+    cx.simulate_keystrokes("right right shift-down");
+    near(
+        &strokes(&desk, 0, cx),
+        &[far, ink(302, -46), draft(302, 10)],
+    );
+    cx.simulate_keystrokes("ctrl-z");
+    near(&strokes(&desk, 0, cx), &moved);
+    cx.simulate_keystrokes("ctrl-z");
+    near(
+        &strokes(&desk, 0, cx),
+        &[ink(200, -112), far, draft(200, -56)],
+    );
+    assert_eq!(has(cx), None);
+}
+
+#[gpui::test]
+fn what_is_caught_is_turned_scaled_and_copied(cx: &mut TestAppContext) {
+    let folder = Folder::new("lasso2");
+    let (desk, cx) = open(&folder, cx);
+    three(&desk, cx);
+    let has = |cx: Cx| desk.update(cx, |d, _| d.has_caught());
+    // A tap picks one line, and beside all of them it lets go.
+    click(spot(&desk, 0, (0.75, 0.8), cx), cx);
+    assert_eq!(has(cx), Some((1, 0)));
+    click(spot(&desk, 0, (0.5, 0.5), cx), cx);
+    assert_eq!(has(cx), None);
+    click(spot(&desk, 0, (0.75, 0.8), cx), cx);
+    cx.run_until_parked();
+    let hold = |from: (f32, f32), to: Point<Pixels>, how: Modifiers, cx: Cx| {
+        let from = point(px(from.0), px(from.1));
+        cx.simulate_mouse_down(from, MouseButton::Left, how);
+        cx.simulate_mouse_move(from + (to - from) * 0.5, MouseButton::Left, how);
+        cx.simulate_mouse_move(to, MouseButton::Left, how);
+        cx.simulate_mouse_up(to, MouseButton::Left, how);
+        cx.run_until_parked();
+    };
+    // The knob is above it. Beside it, it stands upright, and Shift makes that exact.
+    let (q, knob) = desk.update(cx, |d, _| d.corners_now()).unwrap();
+    let middle = spot(&desk, 0, (0.75, 0.8), cx);
+    let shift = Modifiers::shift();
+    let far = f32::from(middle.y) - knob.1;
+    assert!(far > 20. && q[0].1 < f32::from(middle.y));
+    hold(knob, middle + point(px(far), px(3.)), shift, cx);
+    let k = desk.update(cx, |d, _| d.view.k);
+    near(
+        &strokes(&desk, 0, cx)[2..],
+        &[(Layer::Ink, [750, 119, 750, 219])],
+    );
+    // A corner makes it twice as large, and the one across stays.
+    let (q, _) = desk.update(cx, |d, _| d.corners_now()).unwrap();
+    let to = point(px(2. * q[1].0 - q[3].0), px(2. * q[1].1 - q[3].1));
+    hold(q[1], to, NONE, cx);
+    let now = strokes(&desk, 0, cx)[2].1;
+    assert!((now[3] - now[1] - 200).abs() <= 3, "{now:?} {k}");
+    let (after, _) = desk.update(cx, |d, _| d.corners_now()).unwrap();
+    assert!((after[3].0 - q[3].0).abs() < 0.5 && (after[3].1 - q[3].1).abs() < 0.5);
+    // Everything of the shot, and the pen from before is there again.
+    cx.simulate_keystrokes("escape ctrl-z ctrl-z e ctrl-a");
+    assert_eq!(has(cx), Some((3, 0)));
+    cx.simulate_keystrokes("ctrl-c escape");
+    assert!(desk.update(cx, |d, _| d.tool == Tool::Eraser));
+    // In another shot it is at the same place, here beside what it is a copy of.
+    let was = strokes(&desk, 0, cx);
+    cx.simulate_keystrokes("tab ctrl-v");
+    assert_eq!(
+        (strokes(&desk, 1, cx), has(cx)),
+        (was.clone(), Some((3, 0)))
+    );
+    cx.run_until_parked();
+    assert_shown(
+        &desk,
+        Slot {
+            shot: 1,
+            last: false,
+        },
+        cx,
+    );
+    cx.simulate_keystrokes("shift-tab ctrl-v");
+    let aside = was
+        .iter()
+        .map(|(l, [a, b, c, d])| (*l, [a + 36, b + 28, c + 36, d + 28]));
+    near(&strokes(&desk, 0, cx)[3..], &aside.collect::<Vec<_>>());
+    cx.simulate_keystrokes("delete");
+    assert_eq!(strokes(&desk, 0, cx), was);
+    // The other way around, and twice is as it was.
+    cx.simulate_keystrokes("l ctrl-a");
+    desk.update(cx, |d, cx| d.flip_caught(cx));
+    let flipped = strokes(&desk, 0, cx);
+    near(&flipped[1..2], &[(Layer::Ink, [300, 169, 200, 169])]);
+    desk.update(cx, |d, cx| d.flip_caught(cx));
+    near(&strokes(&desk, 0, cx), &was);
+    cx.simulate_keystrokes("ctrl-x");
+    assert!(marks(&desk, 0, cx).is_empty());
+    cx.simulate_keystrokes("ctrl-v");
+    near(&strokes(&desk, 0, cx), &was);
+}
+
+#[gpui::test]
+fn a_loop_in_a_long_line_cuts_a_part_out(cx: &mut TestAppContext) {
+    let folder = Folder::new("lasso3");
+    let (desk, cx) = open(&folder, cx);
+    let line: Vec<_> = (0..=40).map(|n| (0.05 + n as f32 * 0.0225, 0.5)).collect();
+    draw(&desk, 0, &line, NONE, cx);
+    cx.simulate_keystrokes("l");
+    let small = [
+        (0.45, 0.44),
+        (0.55, 0.44),
+        (0.55, 0.56),
+        (0.45, 0.56),
+        (0.45, 0.45),
+    ];
+    draw(&desk, 0, &small, NONE, cx);
+    assert_eq!(desk.update(cx, |d, _| d.has_caught()), Some((1, 0)));
+    assert_eq!(marks(&desk, 0, cx).len(), 1);
+    let (from, to) = (
+        spot(&desk, 0, (0.5, 0.52), cx),
+        spot(&desk, 0, (0.5, 0.82), cx),
+    );
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    cx.run_until_parked();
+    assert_shown(&desk, Slot::default(), cx);
+    // There is a hole in it, and the part is below.
+    let dark = |x: f32, y: f32, cx: Cx| {
+        cx.simulate_keystrokes("escape ctrl-c");
+        let all = image(cx);
+        let (w, h) = all.dimensions();
+        let (x, y) = ((x * w as f32) as u32, (y * h as f32) as u32);
+        (y - 8..y + 8).any(|y| all.get_pixel(x, y).0[0] < 128)
+    };
+    assert!(dark(0.3, 0.5, cx) && dark(0.7, 0.5, cx) && !dark(0.5, 0.5, cx));
+    assert!(dark(0.5, 0.8, cx) && !dark(0.3, 0.8, cx));
+}
+
+fn light(desk: &Entity<Desk>, shot: usize, cx: Cx) -> Option<Light> {
+    let slot = Slot { shot, last: false };
+    desk.update(cx, |d, _| d.board.picture(slot).light().map(|l| *l.1))
+}
+
+#[gpui::test]
+fn the_light_is_put_with_a_tap_and_goes_on_to_later_shots(cx: &mut TestAppContext) {
+    let folder = Folder::new("light");
+    let (desk, cx) = open(&folder, cx);
+    for n in 0..3 {
+        draw(&desk, n, &WAVE, NONE, cx);
+    }
+    spot(&desk, 0, (0.5, 0.5), cx);
+    cx.simulate_keystrokes("g");
+    // A tap puts the sun there, and it shines at the middle.
+    click(spot(&desk, 0, (0.2, 0.2), cx), cx);
+    let has = light(&desk, 0, cx).unwrap();
+    assert!((has.sun.x - 200.).abs() < 40. && has.sun.y < -100. && has.to.x > has.sun.x);
+    assert!(desk.update(cx, |d, _| d.picked_light().is_some()
+        && d.card == Some(Card::Mark)));
+    // Another one takes its place, and its end is dragged by itself.
+    draw(&desk, 0, &[(0.8, 0.2), (0.7, 0.3), (0.6, 0.5)], NONE, cx);
+    assert_eq!(marks(&desk, 0, cx).len(), 2);
+    let has = light(&desk, 0, cx).unwrap();
+    assert!((has.sun.x - 800.).abs() < 3. && (has.to.x - 600.).abs() < 3.);
+    draw(&desk, 0, &[(0.6, 0.5), (0.5, 0.6), (0.4, 0.6)], NONE, cx);
+    let turned = light(&desk, 0, cx).unwrap();
+    assert!((turned.sun.x - has.sun.x).abs() < 1. && (turned.to.x - 400.).abs() < 3.);
+    // The shots after it have it only when that is wanted.
+    let lit = |n: usize, cx: Cx| desk.update(cx, |d, _| d.board.lit(n).map(|l| l.0.shot));
+    assert_eq!((lit(0, cx), lit(1, cx)), (Some(0), None));
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| d.light_goes_on(cx));
+    assert_eq!((lit(1, cx), lit(2, cx)), (Some(0), Some(0)));
+    // The sign in a later one says whose it is.
+    let sign = desk.update(cx, |d, cx| {
+        d.go(
+            Slot {
+                shot: 1,
+                last: false,
+            },
+            cx,
+        );
+        d.sign_spot().unwrap()
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("g");
+    click(sign, cx);
+    assert!(desk.update(cx, |d, _| d.card == Some(Card::Lent)));
+    assert!(light(&desk, 1, cx).is_none());
+    // Seen from the other side left is right, for this shot only.
+    desk.update(cx, |d, cx| d.light_from_behind(cx));
+    let behind = light(&desk, 1, cx).unwrap();
+    assert!(behind.sun.x < behind.to.x && !behind.on);
+    assert_eq!(lit(2, cx), Some(0));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(lit(1, cx), Some(0));
+    // It is one step to take it back from there on.
+    desk.update(cx, |d, cx| d.edit_shot(cx, |shot| shot.plain = true));
+    assert_eq!((lit(1, cx), lit(2, cx)), (None, None));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(lit(2, cx), Some(0));
+}
+
+#[gpui::test]
+fn names_and_numbers_are_written_on_the_paper(cx: &mut TestAppContext) {
+    use crate::sheet::Entry;
+    let folder = Folder::new("paper");
+    let (desk, cx) = told(&folder, cx);
+    cx.simulate_keystrokes("ctrl-e");
+    let write = |what: Entry, cx: Cx| {
+        cx.update(|window, cx| desk.update(cx, |d, cx| d.write_on_paper(what, window, cx)));
+        cx.run_until_parked();
+    };
+    let has = |cx: Cx| {
+        desk.update(cx, |d, _| {
+            let b = &d.board;
+            (
+                b.film.clone(),
+                b.scene.clone(),
+                b.number(0),
+                d.give.as_ref().unwrap().writes.is_some(),
+            )
+        })
+    };
+    write(Entry::Film, cx);
+    cx.simulate_input("雨夜");
+    assert_eq!(has(cx), ("雨夜".into(), "".into(), 1, true));
+    // Keys that do something else on this page are only letters here.
+    cx.simulate_input("p");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(has(cx), ("雨夜p".into(), "".into(), 1, false));
+    write(Entry::Scene, cx);
+    cx.simulate_input(&"3".repeat(30));
+    assert_eq!(has(cx).1.len(), 20);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(has(cx), ("雨夜p".into(), "".into(), 1, false));
+    // The numbers of the others follow.
+    write(Entry::Number(1), cx);
+    cx.simulate_input("12");
+    assert_eq!(has(cx).2, 11);
+    cx.simulate_keystrokes("up up down");
+    assert_eq!(desk.update(cx, |d, _| d.board.number(1)), 13);
+    cx.simulate_input("0");
+    assert_eq!(
+        desk.update(cx, |d, _| (d.board.number(0), d.board.number(1))),
+        (1, 2)
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(has(cx).2, 1);
+    // A tap on the paper does the same.
+    cx.run_until_parked();
+    let paper = desk.update(cx, |d, _| d.spots.borrow()["paper"]);
+    let sheet = desk.update(cx, |d, _| Sheet::new(&d.board, 0, d.store.lines));
+    let to = sheet
+        .spots
+        .iter()
+        .find(|s| s.what == Entry::Number(2))
+        .unwrap()
+        .at;
+    let (from, k) = (paper.origin, f32::from(paper.size.width) / sheet.w);
+    click(from + point(px((to.x + 9.) * k), px((to.y + 9.) * k)), cx);
+    assert!(has(cx).3, "{paper:?}");
+    cx.simulate_input("7");
+    assert_eq!(has(cx).2, 5);
+    // A press beside it ends it.
+    click(from + point(px(-20.), px(-5.)), cx);
+    assert_eq!((has(cx).2, has(cx).3), (5, false));
+}
+
+#[gpui::test]
+fn pages_are_printed(cx: &mut TestAppContext) {
+    let folder = Folder::new("print");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    desk.update(cx, |d, _| {
+        d.board.layout = Layout::Grid;
+        d.printer = |_, job| {
+            assert!(job.wide && job.pages == 1);
+            let (w, h) = (job.page)(0).size();
+            assert!(w > h);
+            Ok(Some(job.pages))
+        }
+    });
+    cx.simulate_keystrokes("ctrl-e ctrl-p");
+    let wait = |cx: Cx| {
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            assert!(!d.prints_now);
+            d.said.to_string()
+        })
+    };
+    assert_eq!(wait(cx), "已交给打印机，共 1 页");
+    // Who does not want to any more is not told that nothing was done.
+    desk.update(cx, |d, cx| {
+        d.printer = |_, _| Ok(None);
+        d.say("之前", cx);
+    });
+    cx.simulate_keystrokes("ctrl-p");
+    assert_eq!(wait(cx), "之前");
+    desk.update(cx, |d, _| d.printer = |_, _| Err("打印机没有收下".into()));
+    cx.simulate_keystrokes("ctrl-p");
+    assert_eq!(wait(cx), "打印机没有收下");
 }

@@ -347,7 +347,7 @@ impl Desk {
             .text_center()
             .text_size(px(20.))
             .font_weight(FontWeight::BOLD)
-            .child(format!("{}", shot + 1));
+            .child(self.board.number(shot).to_string());
         let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
         let texts = [one(&is.act), one(&is.say)];
         let texts: Vec<_> = texts.into_iter().filter(|t| !t.is_empty()).collect();
@@ -549,7 +549,7 @@ impl Desk {
                     .rounded(px(6.))
                     .overflow_hidden()
                     .bg(gpui::white())
-                    .child(self.small(n, WIDE)),
+                    .child(self.small(n, WIDE, cx)),
             )
             .children(self.two(n))
             .when(on, |d| d.child(self.more(cx).right(px(6.)).bottom(px(6.))));
@@ -560,7 +560,7 @@ impl Desk {
             .text_size(px(12.))
             .text_color(color)
             .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .child(format!("{}", n + 1))
+            .child(self.board.number(n).to_string())
             .when(!is.blank(), |d| {
                 d.child(format!("{} 秒", seconds(film::long(is))))
             });
@@ -736,6 +736,7 @@ impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.solid.borrow_mut().clear();
         self.settle_view(window);
+        self.check_caught();
         self.lay_film(window, cx);
         self.lay(window, cx);
         let root = div()
@@ -775,7 +776,8 @@ impl Render for Desk {
             .children(self.subtitle())
             .children(self.note_box())
             .children(self.warning(cx))
-            .children(self.ghost())
+            .children(self.ghost(cx))
+            .children(self.caught_bar(cx))
             .children(self.card(window, cx))
             .children(self.toast())
     }

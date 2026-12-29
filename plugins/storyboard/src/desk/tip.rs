@@ -58,7 +58,7 @@ impl Desk {
         if over != self.over {
             self.over = over;
             // The circle goes along, and the cursor says what is there.
-            if self.wall || matches!(self.tool, Tool::Pen | Tool::Eraser) {
+            if self.wall || matches!(self.tool, Tool::Pen | Tool::Eraser | Tool::Lasso) {
                 cx.notify();
             }
         }

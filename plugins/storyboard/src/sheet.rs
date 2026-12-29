@@ -8,8 +8,14 @@ pub const BLUE: u32 = 0x1f6fd6;
 const GRAY: u32 = 0x55555b;
 const RULE: u32 = 0xb9b9bf;
 const EDGE: u32 = 0x2c2c30;
+/// What stands before a name, the frame of a cell that has no shot, and lines to write on.
+const FAINT: u32 = 0x77777e;
+const BLANK: u32 = 0x9a9aa0;
+const HAND: u32 = 0xc9c9cf;
 
 const MARGIN: f32 = 30.;
+/// How high the line is that says of which work a page is.
+const NAMES: f32 = 38.;
 /// How high the names of the columns are.
 const HEAD: f32 = 34.;
 /// The columns of 日式直式 beside the picture.
@@ -68,7 +74,8 @@ pub struct Words {
 /// Text in lines of this width, as many as there is room for ([`Block::wrapped`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Block {
-    pub text: String,
+    /// One below the other: a text, its colour, and how many lines it may have.
+    pub parts: Vec<(String, u32, usize)>,
     pub x: f32,
     /// Where the letters of the first line stand, and how far below them the next ones.
     pub base: f32,
@@ -81,18 +88,44 @@ pub struct Block {
 impl Block {
     /// The lines as they are written. `measure` says how wide a letter is that is 1 high.
     pub fn wrapped(&self, measure: impl Fn(char) -> f32) -> Vec<Words> {
-        let lines = wrap(&self.text, self.wide / self.size, self.lines, measure);
-        let line = |(n, text)| Words {
-            text,
-            x: self.x,
-            base: self.base + self.step * n as f32,
-            size: self.size,
-            bold: false,
-            color: INK,
-            after: None,
-        };
-        lines.into_iter().enumerate().map(line).collect()
+        let mut all: Vec<Words> = Vec::new();
+        for (text, color, most) in &self.parts {
+            let room = self.lines.saturating_sub(all.len()).min(*most);
+            if text.trim().is_empty() || room == 0 {
+                continue;
+            }
+            for line in wrap(text, self.wide / self.size, room, &measure) {
+                all.push(Words {
+                    text: line,
+                    x: self.x,
+                    base: self.base + self.step * all.len() as f32,
+                    size: self.size,
+                    bold: false,
+                    color: *color,
+                    after: None,
+                });
+            }
+        }
+        all
     }
+}
+
+/// What can be written on the paper itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Film,
+    Scene,
+    /// The number of this shot.
+    Number(usize),
+}
+
+/// Where it is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub what: Entry,
+    pub at: Area,
+    /// Nothing is there, and nothing is printed that would say so.
+    pub empty: bool,
 }
 
 /// One page.
@@ -105,6 +138,25 @@ pub struct Sheet {
     pub rules: Vec<Rule>,
     pub words: Vec<Words>,
     pub blocks: Vec<Block>,
+    pub spots: Vec<Spot>,
+}
+
+/// How wide a text is about, when a letter is 1 high.
+fn about(text: &str) -> f32 {
+    let wide = |c: char| if c.is_ascii() { 0.57 } else { 1. };
+    text.chars().map(wide).sum()
+}
+
+/// What there is room for of a text that is written so large.
+fn short(text: &str, size: f32, room: f32) -> String {
+    let mut text = text.trim().to_string();
+    if about(&text) * size <= room {
+        return text;
+    }
+    while !text.is_empty() && (about(&text) + 1.) * size > room {
+        text.pop();
+    }
+    text + "…"
 }
 
 /// A text in lines that are so many times as wide as a letter is high. What finds no room ends with 「…」.
@@ -167,13 +219,61 @@ pub fn per(layout: Layout) -> usize {
 }
 
 impl Sheet {
-    /// A page of the board, counted from 0.
-    pub fn new(board: &Board, page: usize) -> Sheet {
-        match board.layout {
-            Layout::Japanese => rows(board, page),
-            Layout::Grid => grid(board, page, 3, 420., 26., 84.),
-            Layout::Thumbs => grid(board, page, 5, 250., 18., 24.),
-            Layout::Pairs => grid(board, page, 2, 560., 60., 66.),
+    /// A page of the board, counted from 0. With `lines` there is something to write on by hand, also where no shot is yet.
+    pub fn new(board: &Board, page: usize, lines: bool) -> Sheet {
+        // Thumbnails have no room for them.
+        let lines = lines && board.layout != Layout::Thumbs;
+        let mut sheet = match board.layout {
+            Layout::Japanese => rows(board, page, lines),
+            Layout::Grid => grid(board, page, lines, (3, 420., 26., 86.)),
+            Layout::Thumbs => grid(board, page, lines, (5, 250., 18., 24.)),
+            Layout::Pairs => grid(board, page, lines, (2, 560., 60., 66.)),
+        };
+        sheet.head(board, page, lines);
+        sheet
+    }
+
+    /// Of which work and scene it is, and which page.
+    fn head(&mut self, board: &Board, page: usize, lines: bool) {
+        const SIZE: f32 = 14.;
+        let base = MARGIN + 15.;
+        let right = format!("第 {} 页，共 {} 页", page + 1, pages(board));
+        let wide = about(&right) * SIZE;
+        let room = self.w - MARGIN * 2. - wide - 24.;
+        self.say(right, self.w - MARGIN - wide, base, SIZE, false, GRAY);
+        let mut x = MARGIN;
+        for (what, name, text, least, most) in [
+            (Entry::Film, "作品", &board.film, 190., room - 200.),
+            (Entry::Scene, "场次", &board.scene, 90., 120.),
+        ] {
+            let text = short(text, SIZE, most.max(60.));
+            let seen = lines || !text.is_empty();
+            let least = match (lines, text.is_empty()) {
+                (true, _) => least,
+                (_, true) => 60.,
+                _ => 0.,
+            };
+            let long = (about(&text) * SIZE).max(least);
+            if seen {
+                self.say(name.into(), x, base, SIZE, false, FAINT);
+                self.say(text, x + 36., base, SIZE, false, INK);
+            }
+            if lines {
+                let y = MARGIN + 21.;
+                self.rule((x + 34., y), (x + 36. + long, y), 1., HAND);
+            }
+            let at = Area {
+                x: x - 4.,
+                y: MARGIN - 5.,
+                w: if seen { long + 46. } else { 64. },
+                h: 28.,
+            };
+            self.spots.push(Spot {
+                what,
+                at,
+                empty: !seen,
+            });
+            x += 36. + long + 28.;
         }
     }
 
@@ -206,21 +306,6 @@ impl Sheet {
         });
     }
 
-    /// What there is room for of a text.
-    fn tell(&mut self, text: &str, x: f32, base: f32, wide: f32, lines: usize, size: f32) {
-        if !text.is_empty() {
-            self.blocks.push(Block {
-                text: text.into(),
-                x,
-                base,
-                step: (size * 1.5).round(),
-                wide,
-                lines,
-                size,
-            });
-        }
-    }
-
     fn tag(&mut self, shot: &Shot, x: f32, base: f32, after: Option<f32>) {
         let tag = shot.tag();
         if !tag.is_empty() {
@@ -232,32 +317,47 @@ impl Sheet {
     }
 }
 
-fn rows(board: &Board, page: usize) -> Sheet {
+/// How many cells of the board have something in them, or could: there is always one.
+fn filled(board: &Board) -> usize {
+    let shots = board.used().max(1);
+    match board.layout {
+        Layout::Pairs => shots * 2,
+        _ => shots,
+    }
+}
+
+pub fn pages(board: &Board) -> usize {
+    filled(board).div_ceil(per(board.layout))
+}
+
+fn rows(board: &Board, page: usize, lines: bool) -> Sheet {
     let per = per(Layout::Japanese);
     let w = (260. * board.ratio()).min(400.);
     let h = w / board.ratio();
     let beside: f32 = COLUMNS.iter().map(|c| c.1).sum();
     let mut sheet = Sheet {
         w: MARGIN * 2. + NUMBER + w + beside,
-        h: MARGIN * 2. + HEAD + h * per as f32,
+        h: MARGIN * 2. + NAMES + HEAD + h * per as f32,
         ..Default::default()
     };
+    let top = MARGIN + NAMES;
     let (right, bottom) = (sheet.w - MARGIN, sheet.h - MARGIN);
     let mut x = MARGIN;
     for (name, wide) in [("镜号", NUMBER), ("画面", w)].into_iter().chain(COLUMNS) {
-        sheet.say(name.into(), x + 8., MARGIN + 22., 13., true, GRAY);
-        sheet.rule((x, MARGIN), (x, bottom), 1., RULE);
+        sheet.say(name.into(), x + 8., top + 22., 13., true, GRAY);
+        sheet.rule((x, top), (x, bottom), 1., RULE);
         x += wide;
     }
-    sheet.rule((right, MARGIN), (right, bottom), 1., RULE);
-    sheet.rule((MARGIN, MARGIN), (right, MARGIN), 1., RULE);
+    sheet.rule((right, top), (right, bottom), 1., RULE);
+    sheet.rule((MARGIN, top), (right, top), 1., RULE);
     for row in 0..=per {
-        let y = MARGIN + HEAD + h * row as f32;
+        let y = top + HEAD + h * row as f32;
         sheet.rule((MARGIN, y), (right, y), 1., RULE);
     }
     for row in 0..per {
         let n = page * per + row;
-        let y = MARGIN + HEAD + h * row as f32;
+        let there = n < filled(board);
+        let y = top + HEAD + h * row as f32;
         let cell = Area {
             x: MARGIN + NUMBER,
             y,
@@ -265,86 +365,169 @@ fn rows(board: &Board, page: usize) -> Sheet {
             h,
         };
         sheet.cells.push(cell);
-        sheet.frame(cell, 1.5, EDGE);
-        let number = (n + 1).to_string();
-        sheet.say(number, MARGIN + 10., y + 27., 19., true, INK);
-        let shot = board.shot(n);
-        let mut x = cell.x + w;
-        sheet.tag(shot, x + 10., y + 23., None);
-        let below = if shot.tag().is_empty() { 23. } else { 45. };
-        for (text, down, wide) in [
-            (&shot.act, below, COLUMNS[0].1),
-            (&shot.say, 23., COLUMNS[1].1),
-        ] {
-            let base = y + down;
-            let lines = ((y + h - 8. - base) / 20.).max(0.) as usize + 1;
-            sheet.tell(text, x + 10., base, wide - 20., lines, 13.);
-            x += wide;
+        if !there && !lines {
+            continue;
         }
+        sheet.frame(cell, 1.5, if there { EDGE } else { BLANK });
+        let x = cell.x + w + 10.;
+        let columns = [
+            (&board.shot(n).act, 48., x, COLUMNS[0].1 - 24.),
+            (
+                &board.shot(n).say,
+                28.,
+                x + COLUMNS[0].1,
+                COLUMNS[1].1 - 24.,
+            ),
+        ];
+        for (text, down, x, wide) in columns {
+            let room = ((h - 14. - down + 20.) / 20.).max(0.) as usize;
+            if lines {
+                for line in 0..room {
+                    let y = y + down + 5. + 20. * line as f32;
+                    sheet.rule((x, y), (x + wide + 2., y), 1., HAND);
+                }
+            }
+            if !text.is_empty() {
+                sheet.blocks.push(Block {
+                    parts: vec![(text.clone(), INK, usize::MAX)],
+                    x,
+                    base: y + down,
+                    step: 20.,
+                    wide,
+                    lines: room,
+                    size: 13.,
+                });
+            }
+        }
+        if !there {
+            continue;
+        }
+        let number = board.number(n).to_string();
+        sheet.say(number, MARGIN + 10., y + 27., 19., true, INK);
+        sheet.spots.push(Spot {
+            what: Entry::Number(n),
+            at: Area {
+                x: MARGIN + 4.,
+                y: y + 4.,
+                w: 44.,
+                h: 30.,
+            },
+            empty: false,
+        });
+        let shot = board.shot(n);
+        sheet.tag(shot, x, y + 23., None);
         if shot.time > 0 {
-            sheet.say(seconds(shot.time), x + 10., y + 27., 17., true, INK);
+            let x = right - COLUMNS[2].1 + 10.;
+            sheet.say(seconds(shot.time), x, y + 27., 17., true, INK);
         }
     }
     sheet
 }
 
-fn grid(board: &Board, page: usize, across: usize, wide: f32, gap: f32, foot: f32) -> Sheet {
+/// Cells next to each other: how many, how wide, how far apart, and how much is below them.
+fn grid(
+    board: &Board,
+    page: usize,
+    lines: bool,
+    (across, wide, gap, foot): (usize, f32, f32, f32),
+) -> Sheet {
     let (layout, per) = (board.layout, per(board.layout));
     let down = per / across;
     let w = (wide * 0.75 * board.ratio()).min(wide);
     let h = w / board.ratio();
     let (n_across, n_down) = (across as f32, down as f32);
+    let page_wide = MARGIN * 2. + w * n_across + gap * (n_across - 1.);
+    let between = 14. * (n_down - 1.);
+    // To write on by hand there is as much room as a sheet of A4 on its side has.
+    let foot = if lines {
+        let high = page_wide / 1.414 - MARGIN * 2. - NAMES - between;
+        // And for two lines at least.
+        (high / n_down - h).floor().max(foot).max(76.)
+    } else {
+        foot
+    };
     let mut sheet = Sheet {
-        w: MARGIN * 2. + w * n_across + gap * (n_across - 1.),
-        h: MARGIN * 2. + (h + foot) * n_down + 14. * (n_down - 1.),
+        w: page_wide,
+        h: MARGIN * 2. + NAMES + (h + foot) * n_down + between,
         ..Default::default()
     };
     for i in 0..per {
-        let slot = layout.slot(page * per + i);
+        let n = page * per + i;
+        let (slot, there) = (layout.slot(n), n < filled(board));
         let cell = Area {
             x: MARGIN + (i % across) as f32 * (w + gap),
-            y: MARGIN + (i / across) as f32 * (h + foot + 14.),
+            y: MARGIN + NAMES + (i / across) as f32 * (h + foot + 14.),
             w,
             h,
         };
         sheet.cells.push(cell);
-        sheet.frame(cell, 1.5, EDGE);
-        let shot = board.shot(slot.shot);
-        let mut name = (slot.shot + 1).to_string();
-        if layout == Layout::Pairs {
-            name += if slot.last { "  尾帧" } else { "  首帧" };
+        if !there && !lines {
+            continue;
         }
-        let base = cell.y + h + 20.;
-        sheet.say(name, cell.x, base, 14., true, INK);
-        // The two frames of a shot have one tag, and what is done and said stands under one each.
+        sheet.frame(cell, 1.5, if there { EDGE } else { BLANK });
+        let (x, below) = (cell.x, cell.y + h);
+        let step = if lines { 23. } else { 18. };
+        let from = below + if lines { 32. } else { 28. };
+        let most = ((foot - if lines { 30. } else { 28. }) / step).max(0.) as usize;
+        if lines {
+            for line in 0..most {
+                let y = from + 18. + step * line as f32;
+                sheet.rule((x, y), (x + w, y), 1., HAND);
+            }
+        }
+        if !there {
+            sheet.say("秒".into(), x + w - 13., below + 19., 13., false, GRAY);
+            continue;
+        }
+        let shot = board.shot(slot.shot);
+        let mut name = board.number(slot.shot).to_string();
+        if layout == Layout::Pairs {
+            name += if slot.last { " 尾帧" } else { " 首帧" };
+        }
+        sheet.spots.push(Spot {
+            what: Entry::Number(slot.shot),
+            at: Area {
+                x: x - 4.,
+                y: below + 2.,
+                w: (about(&name) * 14. + 8.).max(30.),
+                h: 22.,
+            },
+            empty: false,
+        });
+        let base = below + 19.;
+        sheet.say(name, x, base, 14., true, INK);
+        // The two frames of a shot have one tag and one time, and what is done and said stands under one each.
+        let thumbs = layout == Layout::Thumbs;
         if !slot.last {
-            // A thumbnail has room for its number and its time only.
-            if layout != Layout::Thumbs {
-                sheet.tag(shot, cell.x, base, Some(10.));
+            if !thumbs {
+                sheet.tag(shot, x, base, Some(10.));
             }
             if shot.time > 0 {
                 let time = format!("{} 秒", seconds(shot.time));
-                sheet.say(time, cell.x, base, 13., false, GRAY);
-                if let Some(words) = sheet.words.last_mut() {
-                    words.after = Some(10.);
-                }
+                let x = x + w - about(&time) * 13.;
+                sheet.say(time, x, base, 13., false, GRAY);
             }
         }
-        let (text, lines) = match layout {
-            Layout::Pairs if slot.last => (shot.say.clone(), 2),
-            Layout::Pairs => (shot.act.clone(), 2),
-            Layout::Grid if shot.say.is_empty() => (shot.act.clone(), 3),
-            Layout::Grid => {
-                let say = format!("台词：{}", shot.say);
-                let both = [&shot.act, &say].map(|t| t.trim());
-                (both.join("\n").trim().into(), 3)
-            }
-            _ => continue,
+        if thumbs {
+            continue;
+        }
+        let act = (shot.act.clone(), INK, if lines { most } else { 2 });
+        let say = |color| (shot.say.clone(), color, most);
+        let parts = match layout {
+            Layout::Pairs if slot.last => vec![say(INK)],
+            Layout::Pairs => vec![act],
+            _ => vec![act, say(GRAY)],
         };
-        sheet.tell(&text, cell.x, base + 20., w, lines, 12.);
-        if layout == Layout::Pairs && !slot.last {
-            let (x, y) = (cell.x + w + 18., cell.y + h / 2.);
-            sheet.say("→".into(), x, y + 9., 26., false, 0x8a8a90);
+        if parts.iter().any(|p| !p.0.is_empty()) {
+            sheet.blocks.push(Block {
+                parts,
+                x,
+                base: from + 12.,
+                step,
+                wide: w,
+                lines: most,
+                size: 13.,
+            });
         }
     }
     sheet
@@ -362,9 +545,10 @@ mod tests {
                 let board = Board {
                     layout,
                     ratio,
+                    before: 7,
                     ..Default::default()
                 };
-                let sheet = Sheet::new(&board, 3);
+                let sheet = Sheet::new(&board, 0, ratio % 2 == 0);
                 assert_eq!(sheet.cells.len(), per(layout));
                 for (n, a) in sheet.cells.iter().enumerate() {
                     assert!((a.w / a.h - board.ratio()).abs() < 0.001);
@@ -378,9 +562,7 @@ mod tests {
                 for words in &sheet.words {
                     assert!(words.base < sheet.h && words.x < sheet.w, "{words:?}");
                 }
-                let first = 3 * per(layout) / if layout == Layout::Pairs { 2 } else { 1 } + 1;
-                let first = first.to_string();
-                assert!(sheet.words.iter().any(|w| w.text.starts_with(&first)));
+                assert!(sheet.words.iter().any(|w| w.text.starts_with('8')));
             }
         }
     }
@@ -416,9 +598,14 @@ mod tests {
         (shot.time, shot.act, shot.say) = (25, "她推门".into(), "谁？".into());
         for (layout, ..) in Layout::ALL {
             board.layout = layout;
-            let sheet = Sheet::new(&board, 0);
+            let sheet = Sheet::new(&board, 0, false);
             let thumbs = layout == Layout::Thumbs;
-            let told: String = sheet.blocks.iter().map(|b| b.text.as_str()).collect();
+            let told: String = sheet
+                .blocks
+                .iter()
+                .flat_map(|b| &b.parts)
+                .map(|p| p.0.as_str())
+                .collect();
             assert_eq!(told.contains("她推门") && told.contains("谁？"), !thumbs);
             assert!(sheet.words.iter().any(|w| w.text.starts_with("2.5")));
             for block in &sheet.blocks {
@@ -435,9 +622,93 @@ mod tests {
         board.shot_mut(1).way = "推";
         for (layout, ..) in Layout::ALL {
             board.layout = layout;
-            let tags = Sheet::new(&board, 0).words;
+            let tags = Sheet::new(&board, 0, false).words;
             let tags = tags.iter().filter(|w| w.text == "近景 · 推").count();
             assert_eq!(tags, usize::from(layout != Layout::Thumbs), "{layout:?}");
         }
+    }
+
+    #[test]
+    fn a_page_says_of_what_it_is_and_can_be_written_on() {
+        let mut board = Board {
+            film: "很长的名字".repeat(40),
+            scene: "3".into(),
+            ..Default::default()
+        };
+        board.shot_mut(6).act = "她推门".into();
+        for (layout, ..) in Layout::ALL {
+            board.layout = layout;
+            let last = pages(&board) - 1;
+            let [plain, lines] = [false, true].map(|lines| Sheet::new(&board, last, lines));
+            let says = |sheet: &Sheet, what: &str| sheet.words.iter().any(|w| w.text == what);
+            assert!(says(&plain, "场次") && says(&plain, "3"));
+            let page = format!("第 {0} 页，共 {0} 页", last + 1);
+            assert!(says(&plain, &page), "{layout:?}");
+            // The name is as long as there is room for it.
+            let film = plain.words.iter().find(|w| w.text.ends_with('…')).unwrap();
+            assert!(film.x + about(&film.text) * film.size < plain.w - 200.);
+            if layout == Layout::Thumbs {
+                assert_eq!(plain, lines);
+                continue;
+            }
+            assert!(lines.rules.len() > plain.rules.len());
+            assert!(lines.blocks.iter().all(|b| b.lines >= 2), "{layout:?}");
+            // The places without a shot have a frame only when there are lines, and no number.
+            let numbers = |s: &Sheet| {
+                let all = s
+                    .spots
+                    .iter()
+                    .filter(|s| matches!(s.what, Entry::Number(_)));
+                all.count()
+            };
+            assert_eq!(numbers(&plain), numbers(&lines));
+            assert!(numbers(&plain) < per(layout));
+            for sheet in [&plain, &lines] {
+                for spot in &sheet.spots {
+                    assert!(spot.at.x >= 0. && spot.at.x + spot.at.w <= sheet.w);
+                }
+                assert!(sheet
+                    .rules
+                    .iter()
+                    .all(|r| r.to.0 <= sheet.w && r.to.1 <= sheet.h));
+            }
+            if layout != Layout::Japanese {
+                assert!((lines.w / lines.h - 1.414).abs() < 0.05, "{layout:?}");
+            }
+        }
+        // Without a name there is nothing to read, but a place to write it.
+        let sheet = Sheet::new(&Board::default(), 0, false);
+        assert!(!sheet.words.iter().any(|w| w.text == "作品"));
+        let empty = |what| sheet.spots.iter().any(|s| s.what == what && s.empty);
+        assert!(empty(Entry::Film) && empty(Entry::Scene));
+    }
+
+    #[test]
+    fn two_texts_below_each_other_share_the_lines() {
+        let block = Block {
+            parts: vec![
+                ("一二三四五六".into(), INK, 2),
+                ("七八九十".into(), GRAY, 9),
+            ],
+            x: 0.,
+            base: 10.,
+            step: 20.,
+            wide: 40.,
+            lines: 3,
+            size: 13.,
+        };
+        let all = block.wrapped(|_| 1.);
+        let all: Vec<_> = all
+            .iter()
+            .map(|w| (w.text.as_str(), w.base, w.color))
+            .collect();
+        assert_eq!(
+            all,
+            [
+                ("一二三", 10., INK),
+                ("四五六", 30., INK),
+                ("七八…", 50., GRAY)
+            ]
+        );
     }
 }

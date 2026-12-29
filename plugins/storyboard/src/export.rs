@@ -13,10 +13,10 @@ use tiny_skia::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use crate::board::{Board, Layer, Mark, Note, Picture, Slot, WIDE};
+use crate::board::{Board, Layer, Note, Picture, Slot, WIDE};
 use crate::ink::{self, Layers};
-use crate::marks::{base, pieces, Piece};
-use crate::sheet::{per, Area, Sheet, Words};
+use crate::marks::{self, base, pieces, Piece};
+use crate::sheet::{self, per, Area, Sheet, Words};
 
 /// How many pixels one unit of a page becomes.
 const SHARP: f32 = 2.;
@@ -177,18 +177,13 @@ pub fn files(board: &Board, folder: &Path) -> Result<usize, String> {
 }
 
 /// All pages with something on them, as PNGs.
-pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
-    let pages = (board.layout.cell(Slot {
-        shot: board.used().saturating_sub(1),
-        last: false,
-    })) / per(board.layout)
-        + 1;
-    many(pages, |n| page(board, n, show).png())
+pub fn pages(board: &Board, show: Show, lines: bool) -> Result<Vec<Vec<u8>>, String> {
+    many(sheet::pages(board), |n| page(board, n, show, lines).png())
 }
 
-/// A page, counted from 0.
-pub fn page(board: &Board, page: usize, show: Show) -> Made {
-    let sheet = Sheet::new(board, page);
+/// A page, counted from 0. With `lines` there is something to write on by hand.
+pub fn page(board: &Board, page: usize, show: Show, lines: bool) -> Made {
+    let sheet = Sheet::new(board, page, lines);
     let fonts = Fonts::default();
     let side = |v: f32| (v * SHARP).round() as u32;
     let mut out = Pixmap::new(side(sheet.w), side(sheet.h)).expect("a page is not empty");
@@ -289,8 +284,9 @@ fn drawn(picture: &Picture, size: (u32, u32), show: Show, fonts: &Fonts) -> Pixm
             for piece in pieces(mark) {
                 draw_piece(&mut out, piece, place);
             }
-            if let Mark::Words(note) = &**mark {
-                let words = words(note);
+            let high = size.1 as f32 / k;
+            if let Some(note) = marks::note(mark, high) {
+                let words = words(&note);
                 fonts.write(&mut out, &words, words.x, k, (0., size.1 as f32 / 2.));
             }
         }
@@ -471,7 +467,7 @@ impl OutlinePen for Letters {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::board::{Dot, Layer, Layout, Mark, RATIOS};
+    use crate::board::{Depth, Dot, Layer, Layout, Light, Mark, RATIOS};
     use std::sync::Arc;
 
     /// Two shots with some of everything.
@@ -489,6 +485,7 @@ pub(crate) mod tests {
                 color,
                 width: 6.,
                 dots: dots.collect(),
+                rubs: Vec::new(),
             })
         };
         let dot = |x, y| Dot { x, y, p: 0.5 };
@@ -527,8 +524,8 @@ pub(crate) mod tests {
     #[test]
     fn a_page_has_the_picture_the_number_and_the_tag() {
         let board = sample();
-        let made = page(&board, 0, Show::default());
-        let sheet = Sheet::new(&board, 0);
+        let made = page(&board, 0, Show::default(), false);
+        let sheet = Sheet::new(&board, 0, false);
         assert_eq!(
             made.size(),
             ((sheet.w * 2.) as u32, (sheet.h * 2.).round() as u32)
@@ -585,11 +582,11 @@ pub(crate) mod tests {
     #[test]
     fn words_are_written_on_a_page_and_in_a_picture() {
         let mut board = sample();
-        let empty = page(&board, 0, Show::default());
+        let empty = page(&board, 0, Show::default(), false);
         let shot = board.shot_mut(1);
         (shot.act, shot.say) = ("她推开门，走进来。".into(), "谁？".into());
-        let made = page(&board, 0, Show::default());
-        let sheet = Sheet::new(&board, 0);
+        let made = page(&board, 0, Show::default(), false);
+        let sheet = Sheet::new(&board, 0, false);
         assert_eq!(sheet.blocks.len(), 2);
         for block in &sheet.blocks {
             let line = Area {
@@ -692,16 +689,35 @@ pub(crate) mod tests {
             (shot.time, shot.act, shot.say) =
                 (25 + n as u32 * 5, act.repeat(n + 1), "「谁？」".into());
         }
+        (board.film, board.scene, board.before) = ("雨夜的厨房".into(), "3".into(), 11);
+        let sun = Light {
+            sun: Dot {
+                x: 150.,
+                y: -180.,
+                p: 0.5,
+            },
+            to: Dot {
+                x: 520.,
+                y: 20.,
+                p: 0.5,
+            },
+            depth: Depth::Back,
+            on: true,
+        };
+        let marks = &mut board.picture_mut(Slot::default()).marks;
+        marks.push(Arc::new(Mark::Light(sun)));
         for (layout, name, _) in Layout::ALL {
             board.layout = layout;
-            let png = page(&board, 0, Show::default()).png().unwrap();
-            std::fs::write(folder.join(format!("{name}.png")), png).unwrap();
+            for (lines, end) in [(false, ""), (true, " lines")] {
+                let png = page(&board, 0, Show::default(), lines).png().unwrap();
+                std::fs::write(folder.join(format!("{name}{end}.png")), png).unwrap();
+            }
             for n in 3..60 {
                 board.shots.resize_with(n + 1, Arc::default);
                 board.shots[n] = board.shots[n % 3].clone();
             }
             let began = std::time::Instant::now();
-            let all = pages(&board, Show::default()).unwrap();
+            let all = pages(&board, Show::default(), true).unwrap();
             let made = crate::pdf::file(&all).unwrap();
             println!(
                 "{name}: {} pages, {:?}, {} KB",

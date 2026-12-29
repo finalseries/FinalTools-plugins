@@ -15,6 +15,7 @@ const OUT: f32 = 26.;
 
 const RED: u32 = 0xd9372c;
 const BLUE: u32 = 0x1f6fd6;
+const SUN: u32 = 0xe0a100;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -22,13 +23,15 @@ enum Kind {
     Draft,
     Eraser,
     Marker,
+    Lasso,
 }
 
-const ALL: [(Kind, &str); 4] = [
+const ALL: [(Kind, &str); 5] = [
     (Kind::Ink, "线稿笔（2）"),
     (Kind::Draft, "草稿笔（1）"),
     (Kind::Eraser, "橡皮（E）"),
     (Kind::Marker, "标记"),
+    (Kind::Lasso, "套索（L）"),
 ];
 
 impl Desk {
@@ -38,18 +41,26 @@ impl Desk {
             Kind::Draft => self.tool == Tool::Pen && self.layer == Layer::Draft,
             Kind::Eraser => self.tool == Tool::Eraser,
             Kind::Marker => self.tool.marks(),
+            Kind::Lasso => self.tool == Tool::Lasso,
         }
     }
 
     /// The pen that is tapped is in the hand, and tapped again it shows what it can be.
     fn tap_pen(&mut self, kind: Kind, cx: &mut Context<Self>) {
         let had = self.has(kind);
+        if kind == Kind::Lasso {
+            return match had {
+                true => self.catch_all(cx),
+                false => self.take(Tool::Lasso, cx),
+            };
+        }
         let shut = self.shut == Some(Card::Pen);
         match kind {
             Kind::Ink => self.draw_on(Layer::Ink, cx),
             Kind::Draft => self.draw_on(Layer::Draft, cx),
             Kind::Eraser => self.take(Tool::Eraser, cx),
             Kind::Marker => self.take(self.marker, cx),
+            Kind::Lasso => {}
         }
         if (had || kind == Kind::Marker) && !(had && shut) {
             self.card = Some(Card::Pen);
@@ -67,10 +78,10 @@ impl Desk {
         let pens = ALL.into_iter().enumerate().map(|(n, (kind, says))| {
             let on = self.has(kind);
             let left = if on { OUT - HIDDEN } else { -HIDDEN };
-            let says = if on {
-                format!("{says}，再点一下选粗细和颜色")
-            } else {
-                says.into()
+            let says = match (on, kind) {
+                (true, Kind::Lasso) => format!("{says}，再点一下选中整格"),
+                (true, _) => format!("{says}，再点一下选粗细和颜色"),
+                (false, _) => says.into(),
             };
             let look = self.look(kind);
             let paint = canvas(
@@ -122,9 +133,12 @@ impl Desk {
             Kind::Ink => INKS[self.color],
             Kind::Draft => DRAFT,
             Kind::Eraser => 0xf1a7a0,
+            Kind::Lasso if theme::dark() => 0xf0f0f3,
+            Kind::Lasso => 0x1c1c1e,
             Kind::Marker => match self.marker {
                 Tool::Camera | Tool::Frame => RED,
                 Tool::Subject => BLUE,
+                Tool::Light => SUN,
                 Tool::Words => 0x1c1c1e,
                 _ => 0x6c6c73,
             },
@@ -239,6 +253,26 @@ impl Look {
                 );
                 let felt = [(66., 16.), (76., 19.), (76., 27.), (66., 28.)];
                 shape(&felt, self.tip, window);
+            }
+            Kind::Lasso => {
+                let barrel = [
+                    (0., 14.),
+                    (44., 14.),
+                    (49., 17.),
+                    (49., 27.),
+                    (44., 30.),
+                    (0., 30.),
+                ];
+                let gray = gray(if theme::dark() { 0xb9b9c0 } else { 0x6c6c73 });
+                shape(&barrel, gray, window);
+                let at = |x: f32, y: f32| from + point(px(x), px(y));
+                let mut rope = PathBuilder::stroke(px(2.4)).dash_array(&[px(4.5), px(3.)]);
+                rope.move_to(at(49., 22.));
+                rope.cubic_bezier_to(at(76., 20.), at(52., 11.), at(73., 9.));
+                rope.cubic_bezier_to(at(54., 28.), at(78., 29.), at(63., 34.));
+                if let Ok(rope) = rope.build() {
+                    window.paint_path(rope, self.tip);
+                }
             }
         }
     }

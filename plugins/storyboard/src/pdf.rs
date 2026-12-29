@@ -110,10 +110,10 @@ mod tests {
     #[test]
     fn a_file_has_every_page_and_says_where_everything_is() {
         let mut board = sample();
-        let wide = export::page(&board, 0, Show::default());
+        let wide = export::page(&board, 0, Show::default(), false);
         board.ratio = 1;
         board.layout = crate::board::Layout::Pairs;
-        let other = export::page(&board, 0, Show::default());
+        let other = export::page(&board, 0, Show::default(), false);
         let pages = [&wide, &other].map(|m| m.png().unwrap());
         let made = file(&pages).unwrap();
         // The end says where the list is, and the list where each object is.
@@ -150,7 +150,9 @@ mod tests {
         };
         assert!(file(&[png(image::ExtendedColorType::Rgba8)]).is_err());
         assert!(file(&[b"GIF89a".to_vec()]).is_err());
-        let mut short = export::page(&sample(), 0, Show::default()).png().unwrap();
+        let mut short = export::page(&sample(), 0, Show::default(), false)
+            .png()
+            .unwrap();
         short.truncate(short.len() / 2);
         assert!(file(&[short]).is_err());
     }

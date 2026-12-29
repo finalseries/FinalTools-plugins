@@ -3,6 +3,7 @@
 use super::*;
 use crate::board::Note;
 use crate::film;
+use crate::marks::Grip;
 
 /// A mark that is held.
 pub(super) struct Held {
@@ -12,7 +13,25 @@ pub(super) struct Held {
     middle: (f32, f32),
     pub by: (f32, f32),
     /// It has moved. A hand that only pressed is not quite still.
-    goes: bool,
+    pub goes: bool,
+    /// Only one end of a light is held, and the other one stays.
+    end: Option<Grip>,
+}
+
+impl Held {
+    /// The mark as it is held.
+    pub fn mark(&self, mark: &Mark) -> Mark {
+        let (Mark::Light(light), Some(end)) = (mark, self.end) else {
+            return marks::moved(mark, self.by);
+        };
+        let mut light = *light;
+        let dot = match end {
+            Grip::Tip => &mut light.to,
+            _ => &mut light.sun,
+        };
+        (dot.x, dot.y) = (dot.x + self.by.0, dot.y + self.by.1);
+        Mark::Light(light)
+    }
 }
 
 /// A shot that is held.
@@ -64,6 +83,10 @@ impl Desk {
         if !self.show.marks {
             return None;
         }
+        // Its own pen takes hold of nothing else, for a light may be anywhere.
+        if self.tool == Tool::Light {
+            return self.light_at(at).map(|l| l.0);
+        }
         let off = (8. / self.view.k).clamp(4., 60.);
         let marks = &self.board.picture(self.slot).marks;
         marks
@@ -76,11 +99,20 @@ impl Desk {
         self.picked = Some((self.slot, n));
         let mark = &self.board.picture(self.slot).marks[n];
         let a = marks::area(mark, |note| Self::wide(note, cx));
+        let end = match &**mark {
+            Mark::Light(light) => marks::grip(light, at, 1. / self.view.k),
+            _ => None,
+        };
         self.held = Some(Held {
             from: at,
-            middle: (a.x + a.w / 2., a.y + a.h / 2.),
+            middle: match (&**mark, end) {
+                (Mark::Light(light), Some(Grip::Sun)) => (light.sun.x, light.sun.y),
+                (Mark::Light(light), Some(Grip::Tip)) => (light.to.x, light.to.y),
+                _ => (a.x + a.w / 2., a.y + a.h / 2.),
+            },
             by: (0., 0.),
             goes: false,
+            end: end.filter(|end| *end != Grip::Shaft),
         });
         cx.notify();
     }
@@ -112,7 +144,11 @@ impl Desk {
         };
         if held.goes {
             self.keep(cx);
-            self.board.picture_mut(slot).marks[n] = Arc::new(marks::moved(&mark, held.by));
+            let mark = match held.mark(&mark) {
+                Mark::Light(light) => Mark::Light(marks::aimed(light, self.sheet().h)),
+                mark => mark,
+            };
+            self.board.picture_mut(slot).marks[n] = Arc::new(mark);
             self.changed(cx);
         }
         true
@@ -133,8 +169,13 @@ impl Desk {
         };
         if n < self.board.picture(slot).marks.len() {
             self.keep(cx);
+            let light = matches!(*self.board.picture(slot).marks[n], Mark::Light(_));
+            let others = light && self.lights_others(slot);
             self.board.picture_mut(slot).marks.remove(n);
             self.changed(cx);
+            if others {
+                self.say("后面跟着它的格也没有这个光了，按 Ctrl+Z 拿回来", cx);
+            }
         }
     }
 
@@ -278,7 +319,8 @@ impl Desk {
         // Two that are alike have changed places.
         self.history.drop_empty(&self.board);
         self.reordered(to, cx);
-        self.say(format!("镜头 {} 现在是镜头 {}", shot + 1, to + 1), cx);
+        let (was, is) = (self.board.number(shot), self.board.number(to));
+        self.say(format!("镜头 {was} 现在是镜头 {is}"), cx);
     }
 
     /// The shots have another order, and this one is worked on.
@@ -385,7 +427,7 @@ impl Desk {
         // After the last one is gone the one before is there, and not an empty one.
         let next = shot.min(self.board.used().saturating_sub(1));
         self.reordered(next, cx);
-        let said = format!("删掉了镜头 {}，按 Ctrl+Z 拿回来", shot + 1);
+        let said = format!("删掉了镜头 {}，按 Ctrl+Z 拿回来", self.board.number(shot));
         self.say(said, cx);
     }
 }
