@@ -1019,6 +1019,17 @@ fn curves_move_with_each_update_and_begin_anew_with_the_window() {
     person.quits();
 }
 
+/// The accounts of others who run these tests may be called anything.
+#[test]
+fn what_stands_for_a_name_is_not_the_name() {
+    let text = "x <IP 地址> y %USERPROFILE%\\a.exe <电脑名称>";
+    for name in ["ip", "IP", "userprofile"] {
+        assert!(!has_word(text, name), "{name}");
+        assert!(has_word(&format!("{text} {name}-1"), name), "{name}");
+        assert!(!has_word(&format!("{text} {name}1"), name), "{name}");
+    }
+}
+
 /// Every word of the page is in the language for tests.
 #[test]
 fn in_the_language_for_tests_every_word_of_the_page_is_marked() {

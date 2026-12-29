@@ -430,7 +430,8 @@ impl Shell {
         processes.moved.set(true);
     }
 
-    /// Where the row or field is that the keyboard has just gone to.
+    /// Where the row or field is that the keyboard has just gone to. When it comes back to a list or the curves from somewhere
+    /// else, that place is known from their entry among the controls (`Controls::arrived`).
     pub(super) fn line_to_show(&self, window: &Window) -> Option<(Region, Bounds<Pixels>)> {
         let moved = [self.processes.moved.take(), self.has_moved()];
         let at = || self.controls.borrow().focused(window);

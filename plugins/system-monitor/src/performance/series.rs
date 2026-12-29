@@ -223,7 +223,13 @@ impl Series {
         let mut before = self.since;
         for reading in self.all.iter().take_while(|r| r.at <= at) {
             let from = std::mem::replace(&mut before, reading.at);
-            if is_out(from, reading.at, start) {
+            // A value after what is broken stands for no time before it, and is there also at the very left.
+            let is_value = reading.points.iter().any(Result::is_ok);
+            let stands_from = match reading.broken.is_some() && is_value {
+                true => reading.at,
+                false => from,
+            };
+            if is_out(stands_from, reading.at, start) {
                 continue;
             }
             let from = from.max(start);
@@ -458,17 +464,22 @@ pub mod tests {
         ];
         let (mut series, began) = series(&of);
         series.push(read(began + SECOND * 20), vec![Ok(5.)], 0);
-        for second in 0..20 {
-            let (range, at) = (SECOND * (20 - second), began + SECOND * 20);
+        series.push(read(began + SECOND * 21), vec![Ok(6.)], 0);
+        for second in 0..=20 {
+            let (range, at) = (SECOND * (21 - second), began + SECOND * 21);
             let all = series.stretches(0, range, at, None);
             let steps = series.steps(range, at, false);
             assert!(!steps.is_empty());
             for step in &steps {
                 assert!(find(&all, *step).is_some(), "{second}");
             }
-            // What was read at the very left stands for the time before that.
-            let is_first = second == 0;
-            assert_eq!(steps.contains(&(at - range)), is_first, "{second}");
+            // And to every value that is.
+            for value in all.iter().filter(|s| s.what.is_ok()) {
+                assert!(steps.contains(&value.to), "{second}");
+            }
+            // What was read at the very left stands for the time before that, but not if it is the first after a break.
+            let is_alone = second == 0 || second == 20;
+            assert_eq!(steps.contains(&(at - range)), is_alone, "{second}");
         }
     }
 

@@ -22,8 +22,20 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
 
-/// Whether the name is in the text as a word by itself: a short one may be a part of something else.
+/// Whether the name is in the text as a word by itself: a short one may be a part of something else. What stands for a name
+/// may have the letters of one.
 pub fn has_word(text: &str, name: &str) -> bool {
+    use system_monitor::words;
+    let instead = [
+        words::INSTEAD_COMPUTER.text(),
+        words::INSTEAD_ACCOUNT.text(),
+        words::INSTEAD_ADDRESS.text(),
+        "%USERPROFILE%".into(),
+    ];
+    let mut text = text.to_owned();
+    for of in &instead {
+        text = text.replace(&**of, "<>");
+    }
     let (text, name) = (text.to_lowercase(), name.to_lowercase());
     let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
     text.match_indices(&name).any(|(at, name)| {

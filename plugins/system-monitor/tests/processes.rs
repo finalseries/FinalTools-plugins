@@ -256,7 +256,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
             assert!(!low.contains(&never.to_lowercase()), "{never} in {text}");
         }
         for name in [&computer, &account] {
-            assert!(!has_word(&low, name), "{name} in {text}");
+            assert!(!has_word(text, name), "{name} in {text}");
         }
     };
     search_for(&person, &pid.to_string());
