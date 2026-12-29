@@ -71,6 +71,8 @@ const CALM: Duration = Duration::from_millis(650);
 const TAP: Duration = Duration::from_millis(260);
 /// How far beside a picture a line may begin, in pixels.
 const BESIDE: f32 = 70.;
+/// How far from its last known place a pen is lifted when something of its way was missed, in pixels.
+const MISSED: f32 = 8.;
 
 const DRAFT: u32 = 0x6aa6ea;
 const INKS: [u32; 5] = [0x1c1c1e, 0xd9372c, 0x1f6fd6, 0x2a8049, 0x8a8a90];
@@ -306,6 +308,8 @@ pub struct Desk {
     hush: Option<Task<()>>,
     /// A pen touches. The mouse that Windows moves along with it does not count.
     touched: bool,
+    /// Where it was last, and how hard it was pressed.
+    nib: Option<(Point<Pixels>, f32)>,
     /// It says that no pressure comes, and of whose tablet.
     warns: Option<Maker>,
     /// It said so since it was opened.
@@ -424,6 +428,7 @@ impl Desk {
             said: SharedString::default(),
             hush: None,
             touched: false,
+            nib: None,
             warns: None,
             warned_pen: false,
         };
@@ -1034,12 +1039,21 @@ impl Desk {
                         self.press(at(touch), touch.p, touch.eraser, window, cx)
                     };
                     self.touched |= draws;
+                    self.nib = Some((at(touch), touch.p));
                 }
                 Pen::Move(touch) => {
                     self.hover(at(touch), cx);
                     self.drag(at(touch), touch.p, how, cx);
+                    self.nib = Some((at(touch), touch.p));
                 }
-                Pen::Up => {
+                Pen::Up(last) => {
+                    // What is not known of the way is straight, for that is better than no line.
+                    if let (Some((from, p)), Some(last)) = (self.nib.take(), last) {
+                        let (to, by) = (at(last), at(last) - from);
+                        if f32::from(by.x).hypot(f32::from(by.y)) > MISSED {
+                            self.drag(to, p, how, cx);
+                        }
+                    }
                     self.touched = false;
                     self.let_go(window, cx);
                     // Not when it goes down: the pen would be taken from the window in the middle of the stroke.
