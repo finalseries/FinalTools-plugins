@@ -95,9 +95,12 @@ impl Store {
         }
     }
 
-    /// Nobody has drawn anything here yet.
+    /// Nobody has made anything here yet. A stroke that was taken back leaves a file with nothing in it, which does not count.
     pub fn is_new(&self) -> bool {
-        self.last.is_none() && file::list(&self.folder).is_empty()
+        // A file with something in it is mostly far larger, and is not read twice to find that out.
+        let small = |p: &Path| fs::metadata(p).is_ok_and(|m| m.len() < 1024);
+        let nothing = |p: &PathBuf| small(p) && file::open(p).is_ok_and(|b| b.untouched());
+        self.last.iter().all(nothing) && file::list(&self.folder).iter().all(nothing)
     }
 
     /// The name of a new board, that nobody has.
@@ -142,6 +145,7 @@ fn today() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::Board;
     use crate::file::tests::Folder;
 
     #[test]
@@ -196,7 +200,21 @@ mod tests {
         fs::create_dir_all(&boards).unwrap();
         fs::write(boards.join("a.txt"), "").unwrap();
         assert!(store.is_new());
-        fs::write(boards.join("a.ftboard"), "").unwrap();
+        // What cannot be read may be somebody's.
+        let path = boards.join("a.ftboard");
+        fs::write(&path, "").unwrap();
+        assert!(!store.is_new());
+        fs::remove_file(&path).unwrap();
+
+        // One with nothing in it is nobody's work, also when it was open last.
+        let mut board = Board::default();
+        board.shot_mut(0);
+        let (path, seen) = file::save(&board, &path, None).unwrap();
+        assert!(store.is_new());
+        store.last = Some(path.clone());
+        assert!(store.is_new());
+        board.film = "信".into();
+        file::save(&board, &path, seen).unwrap();
         assert!(!store.is_new());
     }
 }

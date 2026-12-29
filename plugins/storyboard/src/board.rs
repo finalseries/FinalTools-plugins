@@ -566,6 +566,15 @@ impl Board {
             .rposition(|s| !s.blank())
             .map_or(0, |n| n + 1)
     }
+
+    /// Whether it is as a new one: nothing is drawn, written or chosen.
+    pub fn untouched(&self) -> bool {
+        let told = Board {
+            shots: Vec::new(),
+            ..self.clone()
+        };
+        self.used() == 0 && told == Board::default()
+    }
 }
 
 /// How many steps back there are.
@@ -703,6 +712,12 @@ mod tests {
         board.shot_mut(4).size = SIZES[0];
         assert_eq!(board.used(), 5);
         assert!(board.shot(100).blank());
+        assert!(!board.untouched());
+        let mut board = Board::default();
+        board.shot_mut(8);
+        assert!(board.untouched());
+        board.ratio = 1;
+        assert!(!board.untouched());
     }
 
     #[test]
