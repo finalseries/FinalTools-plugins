@@ -52,8 +52,8 @@ enum Say {
     Seek(f64),
     Volume(f64, bool),
     Watch(bool),
-    /// From the fetching with this number.
-    Came(u64, Result<Song, Why>),
+    /// From the fetching with this number. With the song, what it is to be made quieter by.
+    Came(u64, Result<(Song, f64), Why>),
     /// The same of the film, which comes after its sound or not at all.
     Film(u64, Option<Song>),
     /// There comes no more of one that was still coming.
@@ -180,6 +180,8 @@ struct Load {
     of: Wanted,
     number: u64,
     song: Option<Song>,
+    /// What the song is made quieter by, as a part. One where nobody knows.
+    evens: f64,
     film: Reel,
     /// Only its beginning was asked for, and only the short way.
     light: bool,
@@ -307,7 +309,7 @@ impl Work {
                 Ok(Say::Volume(part, muted)) => {
                     self.volume = (part, muted);
                     if let Some(sound) = &self.sound {
-                        sound.volume(part, muted);
+                        self.loud(sound);
                     }
                 }
                 Ok(Say::Watch(on)) => {
@@ -411,25 +413,27 @@ impl Work {
         };
         // What there is of it stays.
         let own = self.loads.iter().position(|l| l.of == of);
-        let song = own.and_then(|n| self.loads.remove(n).song);
+        let own = own.map(|n| self.loads.remove(n));
+        let (song, evens) = own.map_or((None, 1.0), |l| (l.song, l.evens));
         self.loads.push(Load {
             of,
             number,
             song,
+            evens,
             film,
             light,
             _by: by,
         });
     }
 
-    fn came(&mut self, number: u64, song: Result<Song, Why>) {
+    fn came(&mut self, number: u64, song: Result<(Song, f64), Why>) {
         let Some(own) = self.loads.iter_mut().find(|l| l.number == number) else {
             return;
         };
         let (of, light) = (own.of.clone(), own.light);
         match song {
-            Ok(song) => {
-                own.song = Some(song);
+            Ok((song, evens)) => {
+                (own.song, own.evens) = (Some(song), evens);
                 if self.of == of && self.sound.is_none() {
                     self.begin();
                 }
@@ -480,6 +484,13 @@ impl Work {
         self.fetch();
     }
 
+    /// Makes what plays as loud as the person wants it, whatever song it is.
+    fn loud(&self, sound: &Machine) {
+        let own = self.loads.iter().find(|l| l.of == self.of);
+        let evens = own.map_or(1.0, |l| l.evens);
+        sound.volume(self.volume.0 * evens, self.volume.1);
+    }
+
     /// Plays the song, if it is here.
     fn begin(&mut self) {
         let own = self.loads.iter().find(|l| l.of == self.of);
@@ -491,7 +502,7 @@ impl Work {
         let media = self.media.as_ref();
         match media.and_then(|m| Machine::new(m, song, hears).ok()) {
             Some(machine) => {
-                machine.volume(self.volume.0, self.volume.1);
+                self.loud(&machine);
                 if self.plays {
                     machine.pause(false);
                 }
@@ -706,7 +717,11 @@ fn quickly(
         Ok(None)
     };
     if what != What::Film {
-        let song = match begin(&|p| Some(p.song.clone())) {
+        let evens = Cell::new(1.0);
+        let song = match begin(&|p| {
+            evens.set(p.evens);
+            Some(p.song.clone())
+        }) {
             Ok(Some(song)) => song,
             Ok(None) => return Some(what),
             Err(why) => {
@@ -715,7 +730,7 @@ fn quickly(
             }
         };
         let own = Arc::downgrade(&song);
-        let _ = say.send(Say::Came(number, Ok(song)));
+        let _ = say.send(Say::Came(number, Ok((song, evens.get()))));
         if light {
             return None;
         }
@@ -799,7 +814,7 @@ fn fetch(
                 },
                 &mut |song| {
                     sounds.set(true);
-                    let _ = say.send(Say::Came(number, Ok(Tape::whole(song))));
+                    let _ = say.send(Say::Came(number, Ok((Tape::whole(song), 1.0))));
                 },
             )
         };
@@ -838,7 +853,9 @@ fn fetch(
             // Without it the sound goes on by itself.
             true => drop(say.send(Say::Film(number, file.ok().map(Tape::whole)))),
             false => {
-                let _ = say.send(Say::Came(number, file.map(Tape::whole)));
+                // yt-dlp does not tell how loud it is.
+                let song = file.map(|f| (Tape::whole(f), 1.0));
+                let _ = say.send(Say::Came(number, song));
                 if what == What::Both {
                     let _ = say.send(Say::Film(number, None));
                 }
@@ -1221,6 +1238,7 @@ mod tests {
             of: of.clone(),
             number,
             song: None,
+            evens: 1.0,
             film: if of.film { Reel::Comes } else { Reel::None },
             light: false,
             _by: Arc::default(),
@@ -1255,7 +1273,7 @@ mod tests {
     }
 
     /// The next song that came, as it is told.
-    fn next(said: &Receiver<Say>) -> (u64, Result<Song, Why>) {
+    fn next(said: &Receiver<Say>) -> (u64, Result<(Song, f64), Why>) {
         loop {
             if let Say::Came(number, song) = said.recv_timeout(Duration::from_secs(10)).unwrap() {
                 return (number, song);
@@ -1272,8 +1290,9 @@ mod tests {
         work.fetch();
         assert_eq!(work.loads.len(), 1, "it is asked for once");
         let (number, song) = next(&said);
-        let song = song.ok().unwrap();
-        work.came(number, Ok(song.clone()));
+        let (song, evens) = song.ok().unwrap();
+        assert_eq!(evens, 0.5, "it is louder than others");
+        work.came(number, Ok((song.clone(), evens)));
         assert!(!song.runs() && !song.is_over());
         // Played, all of it comes, and it is not asked for again.
         (work.of, work.soon) = (wanted("a", false), None);
@@ -1282,6 +1301,9 @@ mod tests {
         assert!(song.is_over() && !song.is_broken());
         work.over();
         assert!(work.loads.len() == 1 && work.loads[0].number == number);
+        // Its film is fetched after it, and it is no louder for that.
+        work.ask_for(work.of.clone(), What::Film, false);
+        assert!(work.loads[0].evens == 0.5 && work.loads[0].song.is_some());
         // Another is looked at, and then none of them is wanted.
         work.soon = Some(wanted("b", false));
         work.fetch();

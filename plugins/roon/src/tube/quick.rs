@@ -50,6 +50,8 @@ pub struct Place {
 pub struct Places {
     pub song: Place,
     pub film: Option<Place>,
+    /// What to make the song quieter by, as a part, so that it is no louder than others.
+    pub evens: f64,
 }
 
 /// Gets a part of what is at an address.
@@ -246,6 +248,13 @@ fn asking(url: &str, id: &str, visitor: Option<&str>) -> Ask {
     }
 }
 
+/// What brings a song that is so many decibels over what YouTube plays all of them at down to that. One under it stays as it
+/// is: made louder, its peaks would be cut off. More than any song is over it is a mistake.
+fn evens(over: Option<f64>) -> f64 {
+    let over = over.unwrap_or_default().clamp(0.0, 20.0);
+    10f64.powf(-over / 20.0)
+}
+
 /// What Windows can play of all there is: the song as its musicians made it, and the largest film that has room.
 fn places(answer: &Value, id: &str, most: usize, by: &str) -> Option<Places> {
     let about = &answer["videoDetails"];
@@ -282,7 +291,7 @@ fn places(answer: &Value, id: &str, most: usize, by: &str) -> Option<Places> {
             f["isDrc"] != true,
             f["bitrate"].as_u64(),
         );
-        Some((worth, place(f)?))
+        Some((worth, (place(f)?, evens(f["loudnessDb"].as_f64()))))
     });
     let films = all.iter().filter(|f| is(f, "video/mp4", "avc1"));
     let films = films.filter_map(|f| {
@@ -290,9 +299,9 @@ fn places(answer: &Value, id: &str, most: usize, by: &str) -> Option<Places> {
         let place = place(f).filter(|p| p.size <= most)?;
         Some(((high, f["fps"].as_u64(), f["bitrate"].as_u64()), place))
     });
-    let song = songs.max_by_key(|s| s.0)?.1;
+    let (song, evens) = songs.max_by_key(|s| s.0)?.1;
     let film = films.max_by_key(|f| f.0).map(|f| f.1);
-    (right && !live).then_some(Places { song, film })
+    (right && !live).then_some(Places { song, film, evens })
 }
 
 #[cfg(test)]
@@ -310,11 +319,12 @@ pub mod tests {
         ))
     }
 
-    /// One that leads to a song of this size, whatever its id is.
+    /// One that leads to a song of this size, whatever its id is, and twice as loud as others are.
     pub fn some(size: usize) -> Arc<Quick> {
         let ask: Fetch = Arc::new(move |a| {
             let body: Value = serde_json::from_slice(a.body.as_ref()?).ok()?;
-            let mut song = answer(&[format("song", M4A, size, json!({}))]);
+            let loud = json!({"loudnessDb": 20.0 * 2f64.log10()});
+            let mut song = answer(&[format("song", M4A, size, loud)]);
             song["videoDetails"]["videoId"] = body["videoId"].clone();
             song["responseContext"]["visitorData"] = "me".into();
             Some((200, song.to_string().into_bytes()))
@@ -395,6 +405,19 @@ pub mod tests {
         );
         let first = names(&answer(&[dubbed, own])).unwrap().0;
         assert!(first.contains("original"));
+    }
+
+    #[test]
+    fn a_song_that_is_louder_than_others_is_made_quieter() {
+        let evens = |more: Value| {
+            let quieter = format("low", M4A, 50, json!({"loudnessDb": 1.0}));
+            let all = answer(&[quieter, format("song", M4A, 130, more)]);
+            places(&all, ID, 1000, "me").unwrap().evens
+        };
+        assert!((evens(json!({"loudnessDb": 6.0206})) - 0.5).abs() < 1e-4);
+        assert_eq!(evens(json!({"loudnessDb": -7.0})), 1.0, "never louder");
+        assert_eq!(evens(json!({})), 1.0, "as it is where nobody knows");
+        assert!(evens(json!({"loudnessDb": 900})) >= 0.09, "it is heard");
     }
 
     #[test]

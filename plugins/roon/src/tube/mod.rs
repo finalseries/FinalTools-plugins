@@ -58,6 +58,12 @@ const FEW: usize = 3;
 const PASSED: usize = 3;
 /// What the voice tells for this long after an order may be from before it.
 const OBEYS: Duration = Duration::from_secs(2);
+/// How loud it is made on this computer for a volume of a hundred, as a part of all there is. As the ear has it and not as the
+/// numbers go: a tenth of those is still a quarter as loud, so that all that is of use would be at the very left of the bar.
+fn as_heard(volume: f64) -> f64 {
+    (volume / 100.0).clamp(0.0, 1.0).powi(3)
+}
+
 /// The volume is moved in many small steps, and only the last is worth a file.
 const SETTLED: Duration = Duration::from_secs(2);
 /// Without a word from the voice for so long, there comes none. yt-dlp first waits as long as YouTube wants it to.
@@ -1015,7 +1021,7 @@ impl<W: Way> Tube<W> {
         own.volume = to.unwrap_or(own.volume);
         own.muted = muted.unwrap_or(own.muted);
         if let Some(voice) = &mut self.voice {
-            voice.volume(own.volume / 100.0, own.muted);
+            voice.volume(as_heard(own.volume), own.muted);
         }
         self.moved = Some(Instant::now());
         self.tell();
@@ -1153,7 +1159,7 @@ impl<W: Way> Tube<W> {
         let (run, watched) = (self.runs, self.watched);
         let voice = self.voice();
         if here {
-            voice.volume(loud.volume / 100.0, loud.muted);
+            voice.volume(as_heard(loud.volume), loud.muted);
         }
         voice.watch(watched);
         voice.start(run, &own, from);

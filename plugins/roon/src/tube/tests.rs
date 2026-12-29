@@ -707,7 +707,8 @@ fn the_volume_is_remembered_once_it_rests() {
     );
     assert!(lock(&run.saved).is_empty());
     run.does(Act::Now, &["a"]);
-    run.told(Told::Volume(0.2, true));
+    // A fifth as the ear has it.
+    run.told(Told::Volume(0.2f64.powi(3), true));
     run.end();
     let saved = lock(&run.saved);
     assert_eq!(saved.len(), 1);
@@ -1165,7 +1166,7 @@ fn how_loud_the_tv_is_has_nothing_to_do_with_this_computer() {
     let before = Kept::default().tube;
     run.order(Order::Place(None));
     run.told(Told::Gone);
-    run.told(Told::Volume(before.volume / 100.0, false));
+    run.told(Told::Volume((before.volume / 100.0).powi(3), false));
     assert!(run.started().0, "it is for this computer");
     run.end();
     let saved = lock(&run.saved).last().unwrap().tube;
