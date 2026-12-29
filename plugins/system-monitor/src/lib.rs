@@ -11,6 +11,7 @@ pub mod ending;
 pub mod frame;
 pub mod metrics;
 pub mod originals;
+pub mod own_data;
 pub mod performance;
 pub mod processes;
 pub mod running;

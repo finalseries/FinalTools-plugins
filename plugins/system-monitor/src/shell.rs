@@ -3,6 +3,7 @@
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
 mod controls;
+pub mod farewell;
 mod pages;
 mod performance;
 mod processes;

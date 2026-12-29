@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::ToPlugin;
-use ft_plugin_guest::{Host, Plugin};
+use ft_plugin_guest::{Host, Plugin, Remote};
 use gpui::{
     point, px, size, App, AppContext as _, Application, Bounds, DisplayId, KeyBinding, QuitMode,
     TitlebarOptions, WindowBounds, WindowOptions,
@@ -22,16 +22,18 @@ use crate::running::{self, Before};
 use crate::settings::keeper::{Answer, Keeper};
 use crate::settings::store::{self, State, Store};
 use crate::settings::{Settings, ITEMS};
-use crate::shell::{self, Letter, Shell, Start};
+use crate::shell::{self, farewell, Letter, Shell, Start};
+use crate::startup::{left, records};
 use crate::stop::guard::{self, Ours};
 use crate::system::{self, Instance, Look};
 use crate::words;
 
 /// What this folder has when it is this program's: `make_private` sets no rights on one it did not make.
-const OWN: [&str; 4] = [
+const OWN: [&str; 5] = [
     "settings.json",
     "settings.previous.json",
     "window.json",
+    "startup.json",
     "log",
 ];
 
@@ -42,8 +44,15 @@ const BUILD: u32 = 26100;
 const USUAL: (f32, f32) = (1040., 720.);
 pub const LEAST: (f32, f32) = (640., 480.);
 
+/// What the process was started for.
+enum For {
+    Window,
+    /// The person is about to remove the plug-in, and this is the way to answer.
+    Removal(Remote),
+}
+
 /// Said once by the SDK's thread.
-static STARTED: OnceLock<Mutex<Sender<()>>> = OnceLock::new();
+static STARTED: OnceLock<Mutex<Sender<For>>> = OnceLock::new();
 /// FinalTools has the plug-in opened again.
 static SHOWN: OnceLock<Mail<Letter>> = OnceLock::new();
 static ENDING: OnceLock<Arc<Ending>> = OnceLock::new();
@@ -55,10 +64,16 @@ struct Guest {
 
 impl Plugin for Guest {
     fn handle(&mut self, message: ToPlugin, _: &[u8], _: &mut Host) {
-        // The window comes with the process. Opened again it is to come forward (SM-REQ-104).
-        if matches!(message, ToPlugin::Open { .. }) && std::mem::replace(&mut self.opened, true) {
-            if let Some(mail) = SHOWN.get() {
-                mail.send(Letter::Show);
+        if !matches!(message, ToPlugin::Open { .. }) {
+            return;
+        }
+        // Opened again it is to come forward (SM-REQ-104).
+        match std::mem::replace(&mut self.opened, true) {
+            false => begin(For::Window),
+            true => {
+                if let Some(mail) = SHOWN.get() {
+                    mail.send(Letter::Show);
+                }
             }
         }
     }
@@ -73,15 +88,22 @@ impl Plugin for Guest {
             let (file, line) = at.unwrap_or(("", 0));
             note(Event::Panic(file, line));
         }));
-        if let Some(started) = STARTED.get() {
-            let _ = started.lock().map(|s| s.send(()));
-        }
+    }
+
+    fn removing(&mut self, host: &mut Host) {
+        begin(For::Removal(host.remote()));
     }
 
     fn quit(&mut self, _: &mut Host) {
         if let Some(ending) = ENDING.get() {
             ending.finish(End::Host);
         }
+    }
+}
+
+fn begin(what: For) {
+    if let Some(started) = STARTED.get() {
+        let _ = started.lock().map(|s| s.send(what));
     }
 }
 
@@ -92,8 +114,10 @@ pub fn run() {
     // Before the SDK takes it.
     let host = guard::hear_host();
     std::thread::spawn(|| ft_plugin_guest::run::<Guest>());
-    if rx.recv().is_err() {
-        return;
+    match rx.recv() {
+        Ok(For::Window) => {}
+        Ok(For::Removal(way)) => return say_farewell(way),
+        Err(_) => return,
     }
 
     let build = system::build();
@@ -127,6 +151,7 @@ pub fn run() {
     let _ = system::make_private(folder.path(), &OWN);
     let private = system::is_private(folder.path());
     store::sweep(&folder);
+    records::originals(&folder).sweep();
     diagnostics::start(folder.inner(diagnostics::FOLDER));
     note(Event::Started);
     let before = running::look(&folder, system::runs);
@@ -188,6 +213,51 @@ pub fn run() {
     if let Some(ending) = ENDING.get() {
         ending.finish(End::Window);
     }
+}
+
+/// Says what stays behind, and asks what is to become of the data. Nothing of what a start does otherwise is done here:
+/// whoever thinks better of it finds all as it was. When there is no window, there is no answer either, and FinalTools
+/// asks in its own words.
+fn say_farewell(way: Remote) {
+    let Some((folder, shown_as)) = folder() else {
+        return;
+    };
+    let shown = match system::claim(&instance()) {
+        Instance::First(shown) => shown,
+        // FinalTools has it closed first; this is one of another FinalTools, or was opened a moment ago.
+        Instance::Told | Instance::NotTold => {
+            system::explain(&words::REMOVE_TITLE.text(), &words::REMOVE_OPEN.text());
+            return way.removal(false);
+        }
+    };
+    let mail: Mail<farewell::Letter> = Mail::default();
+    let to = mail.clone();
+    std::thread::spawn(move || shown.iter().for_each(|()| to.send(farewell::Letter::Show)));
+    let (to, of) = (mail.clone(), folder.clone());
+    std::thread::spawn(move || {
+        #[cfg(not(feature = "trial"))]
+        let roots = crate::startup::sys::Roots::of_windows();
+        #[cfg(feature = "trial")]
+        let roots = crate::trial::startup::roots(of.path());
+        let all = left::read(&roots, &of, &left::awake_beside(&of));
+        to.send(farewell::Letter::Found(all));
+    });
+    let Ok(platform) = gpui_platform_windows::WindowsPlatform::new(false) else {
+        return;
+    };
+    let start = farewell::Start {
+        folder,
+        shown_as,
+        look: Look::now(),
+        mail,
+        answer: Box::new(move |go| way.removal(go)),
+    };
+    Application::with_platform(Rc::new(platform))
+        .with_quit_mode(QuitMode::LastWindowClosed)
+        .run(move |cx| {
+            bind(cx);
+            farewell::open(start, cx);
+        });
 }
 
 /// The way for the answers of another thread, and one to wait for the first of them. If that takes too long it goes to

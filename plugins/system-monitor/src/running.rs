@@ -36,6 +36,11 @@ fn parse(name: &str) -> Option<Process> {
     })
 }
 
+/// Whether a file is such a mark, by its name.
+pub fn is_mark(name: &str) -> bool {
+    parse(name).is_some()
+}
+
 /// Reads what is left of others, and takes it away. The mark of one that runs, of the same person's in another session,
 /// stays.
 pub fn look(folder: &Folder, runs: impl Fn(Process) -> bool) -> Before {

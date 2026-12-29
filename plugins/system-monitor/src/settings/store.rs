@@ -362,7 +362,7 @@ impl Store {
     }
 }
 
-fn originals(folder: &Folder) -> Originals<'_> {
+pub fn originals(folder: &Folder) -> Originals<'_> {
     Originals::new(folder, FILE, "settings-")
 }
 

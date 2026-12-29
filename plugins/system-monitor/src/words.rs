@@ -671,9 +671,32 @@ words! {
     PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
     PRIVACY_DELETE = "怎么全部删除";
-    PRIVACY_DELETE_WHAT = "关闭系统监控，再删除上面的文件夹。目前从 FinalTools 移除插件时，不会删除这个文件夹。";
+    PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
     PRIVACY_CLIPBOARD = "复制与记录";
     PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”，它不进入 Windows 的剪贴板历史记录，也不同步到其他设备。";
+
+    // As the plug-in is removed.
+    REMOVE_TITLE = "移除系统监控";
+    REMOVE_READING = "正在读取停用记录";
+    REMOVE_STAY_OFF = "下面 {} 个启动项由系统监控停用，移除之后会维持停用。目前还在的，可以在 Windows 设置里“应用”的“启动”页面重新启用；也可以先取消移除，在系统监控里启用。";
+    REMOVE_LIST = "会维持停用的启动项";
+    REMOVE_GONE = "目前不存在，重新建立后可能仍是停用";
+    REMOVE_UNKNOWN = "暂时无法确认它是否还在";
+    REMOVE_UNSURE = "读不到它目前的启用状态";
+    REMOVE_HAS_MORE = "停用记录读不到、无法辨认，或有不认得的部分，所以可能还有由系统监控停用但这里列不出来的启动项。可以在 Windows 设置里“应用”的“启动”页面查看。";
+    REMOVE_DATA = "你的数据";
+    REMOVE_KEEP = "保留数据";
+    REMOVE_KEEP_WHAT = "留在 {}，重新安装后可以继续使用";
+    REMOVE_DELETE = "删除数据";
+    REMOVE_DELETE_WHAT = "删除目前 Windows 账号的设置、窗口状态、停用记录、诊断记录和保留的原件，无法复原";
+    REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
+    REMOVE = "移除";
+    REMOVE_DELETING = "正在删除数据";
+    REMOVE_LEFT = "有数据没能删除";
+    REMOVE_LEFT_WHAT = "系统监控会照常移除，但还有 {} 项留在 {}。其中可能有不是系统监控建立的文件，请看过之后自己删除：";
+    REMOVE_LEFT_MORE = "还有 {} 项";
+    DONE = "完成";
+    REMOVE_OPEN = "系统监控还开着，所以没有移除。请先关闭它的窗口，再移除一次。";
 
     // Before there is a window.
     TOO_OLD = "系统监控需要 Windows 11 24H2（组建 26100）或更新的版本。这台电脑是组建 {}，所以没有打开，也没有留下任何数据。";

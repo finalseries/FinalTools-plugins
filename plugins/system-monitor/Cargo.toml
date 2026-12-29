@@ -43,6 +43,10 @@ required-features = ["trial"]
 name = "ending"
 required-features = ["trial"]
 
+[[test]]
+name = "startup"
+required-features = ["trial"]
+
 # With what is recorded outside meanwhile.
 [[test]]
 name = "whole"

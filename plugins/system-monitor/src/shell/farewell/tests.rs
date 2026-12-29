@@ -1,0 +1,211 @@
+//! A person at the window that comes up before the plug-in is removed.
+
+use std::time::Duration;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::disk::tests::Temp;
+use crate::disk::Step as Doing;
+use crate::startup::Origin;
+
+type Said = Rc<Cell<Option<bool>>>;
+
+fn open(
+    folder: Folder,
+    found: Option<All>,
+    cx: &mut TestAppContext,
+) -> (Entity<Farewell>, &mut VisualTestContext, Said) {
+    cx.executor().allow_parking();
+    cx.update(crate::app::bind);
+    std::fs::create_dir_all(folder.path()).unwrap();
+    std::fs::write(folder.path().join("settings.json"), "x").unwrap();
+    std::fs::write(folder.path().join("window.json"), "x").unwrap();
+    let said = Said::default();
+    let to = said.clone();
+    let start = Start {
+        folder,
+        shown_as: "data".into(),
+        look: Look {
+            dark: false,
+            contrast: None,
+            text: 1.,
+        },
+        mail: Mail::default(),
+        answer: Box::new(move |go| to.set(Some(go))),
+    };
+    let (this, cx) = cx.add_window_view(|window, cx| Farewell::new(start, window, cx));
+    cx.update(|window, _| window.activate_window());
+    if let Some(found) = found {
+        this.update(cx, |t, _| t.mail.send(Letter::Found(found)));
+    }
+    cx.run_until_parked();
+    (this, cx, said)
+}
+
+fn wait(this: &Entity<Farewell>, cx: &mut VisualTestContext) {
+    this.update(cx, |t, _| t.is_drawn());
+    std::thread::sleep(READY + Duration::from_millis(20));
+}
+
+fn at(this: &Entity<Farewell>, cx: &mut VisualTestContext) -> &'static str {
+    let at = cx.update(|window, cx| this.read(cx).focused(window));
+    at.unwrap_or_default()
+}
+
+fn key(cx: &mut VisualTestContext, name: &'static str) {
+    cx.simulate_keystrokes(name);
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(name).unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+fn go_to(this: &Entity<Farewell>, cx: &mut VisualTestContext, name: &str) {
+    for _ in 0..8 {
+        if at(this, cx) == name {
+            return;
+        }
+        key(cx, "tab");
+    }
+    panic!("the keyboard does not come to {name}");
+}
+
+fn until(cx: &mut VisualTestContext, is: impl Fn(&mut VisualTestContext) -> bool) {
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if is(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("it did not come");
+}
+
+fn left(name: &str) -> Left {
+    Left {
+        origin: Origin::UserRun,
+        name: Outside::of(name, LONG),
+        is_there: Some(true),
+        is_unsure: false,
+    }
+}
+
+/// Enter at once keeps the data, and does not count before it could be read (SM-REQ-133).
+#[gpui::test]
+fn enter_keeps_the_data_and_removes(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::new(temp.0.join("data"));
+    let (this, cx, said) = open(folder.clone(), Some(All::default()), cx);
+    assert_eq!(at(&this, cx), REMOVE);
+    this.update(cx, |t, _| t.is_drawn());
+    key(cx, "enter");
+    assert_eq!(said.get(), None, "too early");
+    wait(&this, cx);
+    key(cx, "enter");
+    assert_eq!(said.get(), Some(true));
+    assert!(cx.cx.windows().is_empty());
+    assert!(folder.path().join("settings.json").exists());
+}
+
+#[gpui::test]
+fn whoever_thinks_better_of_it_finds_all_as_it_was(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::new(temp.0.join("data"));
+    let (this, cx, said) = open(folder.clone(), Some(All::default()), cx);
+    go_to(&this, cx, DELETE);
+    key(cx, "enter");
+    assert!(this.update(cx, |t, _| t.deletes));
+    cx.simulate_keystrokes("escape");
+    assert_eq!(said.get(), Some(false));
+    assert!(folder.path().join("settings.json").exists());
+}
+
+#[gpui::test]
+fn the_button_to_cancel_and_the_cross_are_the_same(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::new(temp.0.join("data"));
+    let (this, cx, said) = open(folder, None, cx);
+    let may = this.update_in(cx, |t, window, cx| t.leaves(window, cx));
+    assert!(may);
+    assert_eq!(said.get(), Some(false));
+}
+
+#[gpui::test]
+fn the_data_goes_only_when_that_was_chosen(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::new(temp.0.join("data"));
+    let (this, cx, said) = open(folder.clone(), Some(All::default()), cx);
+    go_to(&this, cx, DELETE);
+    key(cx, "space");
+    assert!(folder.path().exists(), "nothing goes before the last word");
+    go_to(&this, cx, REMOVE);
+    wait(&this, cx);
+    key(cx, "enter");
+    until(cx, |_| said.get().is_some());
+    assert_eq!(said.get(), Some(true));
+    assert!(!folder.path().exists());
+}
+
+#[gpui::test]
+fn what_is_left_is_told_before_it_goes(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::with_fault(temp.0.join("data"), |step, name| {
+        let is_it = step == Doing::Write && name == "window.json";
+        is_it.then(|| std::io::Error::from_raw_os_error(5))
+    });
+    let (this, cx, said) = open(folder, Some(All::default()), cx);
+    this.update(cx, |t, _| t.deletes = true);
+    wait(&this, cx);
+    key(cx, "enter");
+    until(cx, |cx| {
+        this.update(cx, |t, _| matches!(t.step, Step::Left(_)))
+    });
+    let step = this.update(cx, |t, _| t.step.clone());
+    assert_eq!(step, Step::Left(vec!["window.json".into()]));
+    assert_eq!((said.get(), at(&this, cx)), (None, DONE));
+    key(cx, "enter");
+    assert_eq!(said.get(), Some(true));
+}
+
+/// Nobody can agree to what was not said yet.
+#[gpui::test]
+fn it_waits_for_what_stays_off(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let (this, cx, said) = open(Folder::new(temp.0.join("data")), None, cx);
+    assert_eq!(at(&this, cx), REMOVE);
+    wait(&this, cx);
+    key(cx, "enter");
+    assert_eq!(said.get(), None);
+    let many = (0..1000).map(|n| left(&format!("tool {n}"))).collect();
+    let all = All {
+        items: many,
+        has_more: true,
+    };
+    this.update(cx, |t, _| t.mail.send(Letter::Found(all)));
+    cx.run_until_parked();
+    key(cx, "enter");
+    assert_eq!(said.get(), None, "it has just come up");
+    // All of it can be read with the keyboard, from the first to the last.
+    let scroll = this.update(cx, |t, _| t.scroll.clone());
+    assert!(scroll.max_offset().y > px(1000.));
+    key(cx, "end");
+    assert_eq!(scroll.offset().y, -scroll.max_offset().y);
+    go_to(&this, cx, KEEP);
+    assert_ne!(scroll.offset().y, px(0.));
+    wait(&this, cx);
+    go_to(&this, cx, REMOVE);
+    key(cx, "enter");
+    assert_eq!(said.get(), Some(true));
+}
+
+#[test]
+fn what_is_said_of_one_is_what_is_known() {
+    let words = |of: &Left| note(of).collect::<Vec<_>>();
+    let mut one = left("a");
+    assert_eq!(words(&one), []);
+    one.is_there = Some(false);
+    assert_eq!(words(&one), [words::REMOVE_GONE]);
+    (one.is_there, one.is_unsure) = (None, true);
+    assert_eq!(words(&one), [words::REMOVE_UNKNOWN, words::REMOVE_UNSURE]);
+}

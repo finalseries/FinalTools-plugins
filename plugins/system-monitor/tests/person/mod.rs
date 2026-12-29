@@ -169,6 +169,11 @@ impl Place {
         self.0.join("data").join(name)
     }
 
+    /// What stands for the places Windows starts programs from.
+    pub fn startup(&self) -> PathBuf {
+        self.0.join("startup")
+    }
+
     pub fn put(&self, name: &str, bytes: &[u8]) {
         std::fs::create_dir_all(self.0.join("data")).unwrap();
         std::fs::write(self.data(name), bytes).unwrap();
@@ -223,6 +228,10 @@ impl Place {
         let _ = system_monitor::words::NAME.text();
         let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.0.join("data"));
         let _trial = Variable::set("SYSTEM_MONITOR_TRIAL", &self.0.join("wishes"));
+        // Never what this computer starts at sign-in.
+        let startup = self.startup();
+        std::fs::create_dir_all(&startup).unwrap();
+        let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
         Run::start(exe, |_| ())
     }
 
@@ -635,13 +644,19 @@ impl Person {
 
     /// Chooses that row, as a screen reader does. Its name may be another by the next moment.
     pub fn presses_row(&self, words: &str) {
+        self.presses_row_with(words, "");
+    }
+
+    /// The one of these that has the other words in it as well.
+    pub fn presses_row_with(&self, words: &str, and: &str) {
         let words = format!("{words}，");
         until(&format!("row “{words}”"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     // SAFETY: as above.
                     let (kind, name) = unsafe { (e.CachedControlType()?, e.CachedName()?) };
-                    if Self::is_row(kind) && text(Some(name)).contains(&words) {
+                    let name = text(Some(name));
+                    if Self::is_row(kind) && name.contains(&words) && name.contains(and) {
                         return Ok(Some(e.clone()));
                     }
                 }
@@ -812,11 +827,23 @@ impl Person {
     }
 
     /// Ended from outside, from one moment to the next.
-    pub fn killed(mut self) {
+    pub fn killed(self) {
+        self.killed_during(Duration::ZERO, |_| ());
+    }
+
+    /// Ended by force after that time, whatever it is at because of what the person does meanwhile.
+    pub fn killed_during(mut self, after: Duration, does: impl FnOnce(&Person)) {
         hurry(self.pid);
+        let process = self.process.0 as usize;
+        let ends = std::thread::spawn(move || {
+            std::thread::sleep(after);
+            // SAFETY: the handle has the right for it, and lives until this thread is done.
+            unsafe { TerminateProcess(HANDLE(process as *mut _), 9).unwrap() };
+        });
+        does(&self);
+        ends.join().unwrap();
         // SAFETY: the handle lives and has the right for it.
         unsafe {
-            TerminateProcess(self.process, 9).unwrap();
             // Nothing is asked of how long that takes.
             assert_eq!(WaitForSingleObject(self.process, 60_000), WAIT_OBJECT_0);
         }
