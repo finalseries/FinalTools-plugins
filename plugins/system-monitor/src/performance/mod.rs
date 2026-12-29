@@ -87,8 +87,8 @@ pub struct Model {
     next: u32,
     /// How many had each name. None is for those whose name is not known.
     names: HashMap<(Class, Option<Outside>), u32>,
-    /// Why there is no list of the disks, the interfaces or the cards.
-    lists: [Shown<()>; 3],
+    /// Why it is not known which disks, interfaces, cards or battery there are.
+    lists: [Shown<()>; 4],
     /// Volumes of which it is not known where they are.
     lost: Vec<Fact>,
     /// The place of each logical processor among the lines, by its group and its number there.
@@ -106,7 +106,7 @@ impl Default for Model {
             chosen: 0,
             next: 0,
             names: HashMap::new(),
-            lists: [Shown::Reading; 3],
+            lists: [Shown::Reading; 4],
             lost: Vec::new(),
             seats: Vec::new(),
             at: Instant::now(),
@@ -192,7 +192,9 @@ impl Model {
         self.note_networks(hub.network.shown(now), hub.network.last(), now);
         self.note_disks(&hub.disks_there(now), now);
         self.note_cards(&hub.cards_there(now), now);
-        if let Shown::Value(battery) = hub.battery.shown(now) {
+        let battery = hub.battery.shown(now);
+        self.lists[3] = battery.map(|_| ());
+        if let Shown::Value(battery) = battery {
             match battery {
                 Some(_) => _ = self.item(Key::Battery, now),
                 None => self.are_there(Class::Battery, |_| false, now),
@@ -202,8 +204,10 @@ impl Model {
         let chosen = self.chosen;
         self.items.retain(|i| {
             let is_old = |gone: Instant| now.saturating_duration_since(gone) > KEPT;
-            i.id == chosen || !i.gone.is_some_and(is_old)
+            i.id == chosen || !i.gone.is_some_and(|gone| is_old(gone) || i.is_unsure())
         });
+        // Also of one that is gone, or whose source is silent: nothing new comes there that would push it out.
+        self.items.iter_mut().for_each(|i| i.series.forget(now));
     }
 
     /// The item, which comes to the end of its class if it is new or was out of sight.
@@ -352,10 +356,12 @@ impl Model {
         let mut is_waited_for = false;
         for row in all {
             let key = Key::Card(row.of.plugged.clone());
-            // Before the first answer it is not known whether it is one at all. Those after it wait too, so that they are
-            // in the same order at every start.
-            is_waited_for |= row.last.is_none() && matches!(row.shown, Shown::Reading);
-            if is_waited_for && !self.items.iter().any(|i| i.key == key && i.gone.is_none()) {
+            // Before the first answer it is not known whether it is one at all. Those after it are not shown before that is
+            // known, so that they have the same order and numbers at every start. What they say is kept meanwhile.
+            let is_silent = row.last.is_none() && matches!(row.shown, Shown::Reading);
+            is_waited_for |= is_silent;
+            let is_gone = |i: &Item| i.key == key && i.gone.is_some();
+            if is_silent && self.items.iter().any(is_gone) {
                 continue;
             }
             let item = self.item(key, now);
@@ -366,7 +372,9 @@ impl Model {
                 item.series.push(read, points, 0);
             }
             let id = item.id;
-            self.name(id, Some(&row.of.name));
+            if !is_waited_for {
+                self.name(id, Some(&row.of.name));
+            }
         }
         let is_there =
             |key: &Key| matches!(key, Key::Card(of) if all.iter().any(|r| r.of.plugged == *of));
@@ -411,6 +419,7 @@ impl Model {
         self.lists[0] = hub.list_of_disks(now);
         self.lists[2] = hub.list_of_cards(now);
         let volumes = self.volumes(hub, now);
+        let list_of_volumes = hub.volumes(now).map(|_| ());
         let disks = hub.disks_there(now);
         let cards = hub.cards_there(now);
         if cards.iter().any(|r| r.last.is_none()) && self.lists[2] == Shown::Value(()) {
@@ -448,11 +457,10 @@ impl Model {
                         }
                         fact
                     }));
-                    let list = hub.volumes(now);
                     let has_none = !volumes.iter().any(|v| v.0.contains(key));
                     // Only when it is known where all of them are (SM-REQ-607).
                     if has_none {
-                        let none = match list {
+                        let none = match list_of_volumes {
                             Shown::Value(_) if self.lost.is_empty() => {
                                 vec![Part::Own(words::NO_LETTER.text())]
                             }
@@ -572,7 +580,7 @@ impl Model {
     pub fn rows(&self, with_virtual: bool) -> Vec<Entry> {
         let mut rows = Vec::new();
         for class in Class::ALL {
-            let is_seen = |i: &&Item| i.gone.is_none() || i.id == self.chosen;
+            let is_seen = |i: &&Item| !i.is_unsure() && (i.gone.is_none() || i.id == self.chosen);
             let mut all = self
                 .items
                 .iter()
@@ -609,6 +617,8 @@ impl Model {
     /// Why the list of a class may be out of date.
     fn list_lack(&self, class: Class) -> Option<SharedString> {
         match class.list().map(|n| self.lists[n])? {
+            // There is only one, which says it itself.
+            _ if class == Class::Battery => None,
             Shown::Unavailable(lack) => Some(State::Unavailable(lack).whole()),
             _ => None,
         }
@@ -681,17 +691,14 @@ impl Model {
 
     /// What a line shows of the last `range`.
     pub fn stretches(&self, of: &Item, line: usize, range: Duration) -> Vec<series::Stretch> {
-        // Windows' own count begins with the start of the computer.
-        let start = self.at.checked_sub(range).unwrap_or(self.at);
         of.series
-            .stretches(line, start, self.at, of.now.get(line).copied().flatten())
+            .stretches(line, range, self.at, of.now.get(line).copied().flatten())
     }
 
     /// The moments of the readings, and of what lies between two that do not belong together.
     pub fn steps(&self, of: &Item, range: Duration) -> Vec<Instant> {
-        let start = self.at.checked_sub(range).unwrap_or(self.at);
         let is_gap = of.now.iter().any(Option::is_some);
-        of.series.steps(start, self.at, is_gap)
+        of.series.steps(range, self.at, is_gap)
     }
 
     /// What a line is at now, by the reading the curve ends with.
@@ -710,8 +717,7 @@ impl Model {
     }
 
     pub fn summary(&self, of: &Item, stretches: &[series::Stretch], range: Duration) -> Summary {
-        let start = self.at.checked_sub(range).unwrap_or(self.at);
-        of.series.summary(stretches, start, self.at)
+        of.series.summary(stretches, range, self.at)
     }
 
     /// All that is copied of an item, line by line (SM-REQ-635).

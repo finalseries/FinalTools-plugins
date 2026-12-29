@@ -22,6 +22,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
 
+/// Whether the name is in the text as a word by itself: a short one may be a part of something else.
+pub fn has_word(text: &str, name: &str) -> bool {
+    let (text, name) = (text.to_lowercase(), name.to_lowercase());
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    text.match_indices(&name).any(|(at, name)| {
+        let (before, behind) = (&text[..at], &text[at + name.len()..]);
+        !letter(before.chars().next_back()) && !letter(behind.chars().next())
+    })
+}
+
 pub fn until<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + limit;
     loop {

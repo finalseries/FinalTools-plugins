@@ -72,7 +72,13 @@ impl Shell {
             return;
         }
         #[cfg(feature = "trial")]
-        if crate::trial::wants("quiet") || crate::trial::wants("paused") {
+        if crate::trial::wants("quiet") {
+            return;
+        }
+        #[cfg(feature = "trial")]
+        if crate::trial::wants("paused") {
+            // It goes on when that is taken back.
+            self.read_after(Duration::from_millis(500), window, cx);
             return;
         }
         let now = Instant::now();
@@ -101,14 +107,18 @@ impl Shell {
         // Never without a rest, whatever is due.
         let rest = due.saturating_duration_since(now);
         let rest = rest.max(Duration::from_millis(20));
-        reader.timer = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(rest).await;
-            let _ = this.update_in(cx, |this, window, cx| this.read(window, cx));
-        }));
+        self.read_after(rest, window, cx);
         if is_time {
             let news = std::mem::take(&mut self.reader.news);
             self.show(news, now, cx);
         }
+    }
+
+    fn read_after(&mut self, rest: Duration, window: &mut Window, cx: &mut Context<Self>) {
+        self.reader.timer = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(rest).await;
+            let _ = this.update_in(cx, |this, window, cx| this.read(window, cx));
+        }));
     }
 
     /// Only what somebody looks at is drawn anew.

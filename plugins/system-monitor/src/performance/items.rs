@@ -104,6 +104,7 @@ impl Class {
             Class::Disk => Some(0),
             Class::Network => Some(1),
             Class::Card => Some(2),
+            Class::Battery => Some(3),
             _ => None,
         }
     }
@@ -150,6 +151,11 @@ impl Item {
             Key::Card(_) => Class::Card,
             Key::Battery => Class::Battery,
         }
+    }
+
+    /// It is not known yet whether it is a card at all, or what number it has.
+    pub(super) fn is_unsure(&self) -> bool {
+        self.class() == Class::Card && self.number == 0
     }
 
     pub fn is_virtual(&self) -> bool {

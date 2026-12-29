@@ -7,6 +7,7 @@ use gpui::{px, size, Entity, Modifiers, TestAppContext, VisualTestContext};
 use super::super::tests::{at, key, next_frame, press, tab_to, until, Stage};
 use super::*;
 use crate::performance::items::Key;
+use crate::performance::series::tests::earliest;
 use crate::performance::tests::{disk, Computer, Now};
 use crate::source::Lack;
 
@@ -208,6 +209,37 @@ fn the_pointer_shows_what_was_read_and_never_what_is_beside_a_gap(cx: &mut TestA
     assert!(desk.of(|s| s.performance.probe.is_none()));
 }
 
+/// Windows' own count of time does not go back as far as the curve does.
+#[gpui::test]
+fn soon_after_the_start_of_the_computer_the_pointer_can_be_anywhere(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let mut desk = Desk::new(&stage, cx);
+    desk.press("here-performance_range-1");
+    desk.with(|c| {
+        *c = Computer::usual();
+        c.began = earliest();
+        (0..=60).for_each(|n| c.read(n, Now::Is(0.5)));
+    });
+    let place = desk.of(|s| s.controls.borrow().place_of("curve-0"));
+    for (share, said) in [
+        (0.1, "还没有开始记录"),
+        (0.5, "还没有开始记录"),
+        (0.95, "50%"),
+    ] {
+        let x = place.left() + place.size.width * share;
+        let at = gpui::point(x, place.top() + px(90.));
+        desk.cx.simulate_mouse_move(at, None, Modifiers::default());
+        desk.cx.run_until_parked();
+        let read = desk.of(|s| {
+            let item = s.chosen_item().unwrap();
+            let curves = s.performance.model.charts(item, false);
+            let curve = s.curve(item, 0, curves.into_iter().next().unwrap());
+            curve.probe.map(|(_, read)| read.to_string())
+        });
+        assert!(read.as_ref().unwrap().contains(said), "{share} {read:?}");
+    }
+}
+
 #[gpui::test]
 fn what_is_chosen_stays_and_its_end_is_told_once(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -287,6 +319,28 @@ fn in_a_small_window_and_in_a_wide_one_the_keyboard_is_where_it_can_be_seen(
             assert!(
                 page.contains(&curve.center()),
                 "{wide} {name}: {curve:?} {page:?}"
+            );
+        }
+        // Somewhere else and back: the one it is at is there again, and not only the first.
+        desk.key("end");
+        let at = |desk: &mut Desk| desk.of(|s| (s.performance.curve.get(), s.page_scroll.bounds()));
+        for (away, back) in [("shift-tab", "tab"), ("tab", "shift-tab")] {
+            desk.key(away);
+            assert_ne!(desk.at(), curves::CURVES);
+            desk.shell.update(desk.cx, |s, cx| {
+                s.page_scroll.set_offset(gpui::Point::default());
+                cx.notify();
+            });
+            desk.cx.run_until_parked();
+            let (curve, page) = at(&mut desk);
+            assert!(!page.contains(&curve.center()), "{wide}: {curve:?}");
+            desk.key(back);
+            assert_eq!(desk.at(), curves::CURVES);
+            next_frame(&desk.shell, desk.cx);
+            let (curve, page) = at(&mut desk);
+            assert!(
+                page.contains(&curve.center()),
+                "{wide} {back}: {curve:?} {page:?}"
             );
         }
     }

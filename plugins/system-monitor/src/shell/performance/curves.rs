@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action;
 use gpui::prelude::*;
@@ -16,7 +16,7 @@ use super::super::values::named_quietly;
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Region, Shell, Up};
 use crate::performance::items::{Item, Key};
-use crate::performance::plot::plot;
+use crate::performance::plot::{plot, share};
 use crate::performance::series::{find, Stretch};
 use crate::performance::units::long;
 use crate::performance::{summary_text, why_text, Chart};
@@ -62,17 +62,17 @@ pub struct Curve {
     lines: Vec<Vec<Stretch>>,
     summaries: Vec<SharedString>,
     top: f64,
-    /// What is looked at, and what there is.
-    pub probe: Option<(Instant, SharedString)>,
+    /// How far from the left it is looked at, from 0 to 1, and what there is.
+    pub probe: Option<(f32, SharedString)>,
 }
 
 /// What is drawn of one.
 struct Picture {
     lines: Vec<Vec<Stretch>>,
-    start: Instant,
+    range: Duration,
     at: Instant,
     top: f64,
-    probe: Option<Instant>,
+    probe: Option<f32>,
     colors: Palette,
     #[cfg(feature = "trial")]
     name: String,
@@ -97,11 +97,11 @@ impl Picture {
         }
         let plots = self.lines.iter();
         let plots: Vec<_> = plots
-            .map(|line| plot(line, self.start, self.at, wide, self.top))
+            .map(|line| plot(line, self.range, self.at, wide, self.top))
             .collect();
         #[cfg(feature = "trial")]
         {
-            crate::trial::fake::drew(&self.name, (self.start, self.at), wide, self.top, &plots);
+            crate::trial::fake::drew(&self.name, (self.range, self.at), wide, self.top, &plots);
         }
         for (n, plot) in plots.iter().enumerate() {
             let below = view.bottom() + ROOM + MARK * n as f32;
@@ -147,9 +147,7 @@ impl Picture {
                 }
             }
         }
-        if let Some(probe) = self.probe {
-            let all = self.at.saturating_duration_since(self.start).as_secs_f32();
-            let x = probe.saturating_duration_since(self.start).as_secs_f32() / all.max(1e-3);
+        if let Some(x) = self.probe {
             let at = point(view.left() + px(x * wide) - px(0.5), view.top());
             let line = Bounds::new(at, size(px(1.), whole));
             window.paint_quad(fill(line, color(colors.text)));
@@ -175,8 +173,11 @@ fn when(of: &Stretch, at: Instant) -> SharedString {
 }
 
 impl Curve {
-    /// What there is at `of`, and when that was (SM-REQ-625). Never what is beside it.
-    fn read(&self, of: Instant, at: Instant) -> SharedString {
+    /// What there is at `of`, and when that was (SM-REQ-625). Never what is beside it. None is before Windows was started.
+    fn read(&self, of: Option<Instant>, at: Instant) -> SharedString {
+        let Some(of) = of else {
+            return words::NOT_RECORDED.text();
+        };
         let found: Vec<_> = self.lines.iter().map(|line| find(line, of)).collect();
         let Some(first) = found.iter().flatten().next() else {
             let is_late = self.lines.iter().flatten().any(|s| s.to < of);
@@ -252,11 +253,11 @@ impl Shell {
         let probe = self.performance.probe.filter(|p| p.chart == place);
         curve.probe = probe.map(|probe| {
             let at = model.at();
-            let of = match probe.at {
-                At::Time(of) => of,
-                At::Under(share) => at - range.mul_f32((1. - share).clamp(0., 1.)),
+            let (x, of) = match probe.at {
+                At::Time(of) => (share(of, range, at), Some(of)),
+                At::Under(x) => (x, at.checked_sub(range.mul_f32((1. - x).clamp(0., 1.)))),
             };
-            (of, curve.read(of, at))
+            (x, curve.read(of, at))
         });
         curve
     }
@@ -412,10 +413,10 @@ impl Shell {
         let at = self.performance.model.at();
         let picture = Picture {
             lines: curve.lines.clone(),
-            start: at.checked_sub(self.range()).unwrap_or(at),
+            range: self.range(),
             at,
             top: curve.top,
-            probe: curve.probe.as_ref().map(|(at, _)| *at),
+            probe: curve.probe.as_ref().map(|(x, _)| *x),
             colors: self.colors(),
             #[cfg(feature = "trial")]
             name: format!("{} {}", self.chosen_item().map_or(0, |i| i.id), curve.place),
@@ -469,7 +470,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors();
-        let (handle, mark) = self.controls.borrow_mut().part_in_page(CURVES, cx);
+        // What is brought into sight is the one it is at, also when it comes back to them.
+        let one = Some(self.performance.curve.clone());
+        let handle = self
+            .controls
+            .borrow_mut()
+            .part(CURVES, Region::Page, one, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Page)));
         let is_focused = handle.is_focused(window);
         let count = curves.len();
@@ -554,7 +560,6 @@ impl Shell {
             .aria_size_of_set(count)
             .track_focus(&handle)
             .relative()
-            .child(mark)
             .flex()
             .flex_wrap()
             .gap_2()

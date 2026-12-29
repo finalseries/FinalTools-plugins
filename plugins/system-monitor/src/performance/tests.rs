@@ -333,9 +333,15 @@ fn whoever_answers_first_the_order_and_the_numbers_are_the_same() {
     computer.cards = vec![card(1, "Card"), card(2, "Card")];
     computer.is_first_silent = true;
     computer.read(0, Now::Is(0.5));
-    assert!(!computer.list(false).iter().any(|n| n.contains("Card")));
+    let list = computer.list(true);
+    assert!(!list.iter().any(|n| n.contains("Card")));
+    let at = list.iter().position(|n| n == "[显卡]").unwrap();
+    assert_eq!(list[at + 1], "(读取中)");
     computer.is_first_silent = false;
     computer.read(1, Now::Is(0.5));
+    // What the second said while it had to wait is in its curve.
+    let second = computer.find("Card（2）");
+    assert_eq!(told(&computer, second, 0).len(), 2);
     let list = computer.list(false);
     for name in ["Same", "Card"] {
         let of: Vec<_> = list.iter().filter(|n| n.contains(name)).collect();
@@ -350,6 +356,84 @@ fn whoever_answers_first_the_order_and_the_numbers_are_the_same() {
     computer.read(5, Now::Is(0.5));
     let list = computer.list(false);
     assert!(list.contains(&"Card One".into()) && list.contains(&"Card Two".into()));
+}
+
+/// Only its first answer says that it is not a card but a part of Windows. Nobody has seen it before that.
+#[test]
+fn what_turns_out_to_be_no_card_is_never_shown_or_told_of() {
+    let mut computer = Computer::usual();
+    computer.cards = vec![card(1, "Card"), card(2, "Card")];
+    computer.is_first_silent = true;
+    computer.read(0, Now::Is(0.5));
+    computer.cards.remove(0);
+    computer.is_first_silent = false;
+    computer.read(1, Now::Is(0.5));
+    let list = computer.list(true);
+    let cards = list.iter().filter(|n| n.contains("Card"));
+    assert_eq!(cards.collect::<Vec<_>>(), ["Card"]);
+    assert_eq!(computer.model.take_told(), None);
+    let is_card = |i: &&Item| i.class() == Class::Card;
+    assert_eq!(computer.model.items.iter().filter(is_card).count(), 1);
+}
+
+/// SM-REQ-613: that there is none is said only when Windows says so.
+#[test]
+fn that_there_is_no_battery_is_said_only_when_that_is_known() {
+    let mut computer = Computer::usual();
+    let last = |computer: &Computer| computer.list(false).pop().unwrap();
+    let but = |now| {
+        move |class| match class {
+            Class::Battery => now,
+            _ => Now::Is(0.5),
+        }
+    };
+    computer.read_with(0, but(Now::Hangs), GAP);
+    assert_eq!(last(&computer), "(读取中)");
+    computer.read_with(5, but(Now::Hangs), GAP);
+    let silent = last(&computer);
+    assert!(silent.contains("无法取得"), "{silent}");
+    computer
+        .hub
+        .battery
+        .give(Err(Lack::Denied), computer.at(6), GAP);
+    computer.look(computer.at(6));
+    assert!(last(&computer).contains("无法取得"));
+    computer.hub.battery.give(Ok(None), computer.at(7), GAP);
+    computer.look(computer.at(7));
+    assert_eq!(last(&computer), format!("({})", words::NO_BATTERY.text()));
+    // Once there is one, it says itself what is the matter.
+    computer.read(8, Now::Is(0.5));
+    computer
+        .hub
+        .battery
+        .give(Err(Lack::Denied), computer.at(9), GAP);
+    computer.look(computer.at(9));
+    let list = computer.list(false);
+    assert_eq!(list[list.len() - 2..], ["[电池]", "电池"]);
+}
+
+/// It stays as long as it is chosen, and what was read of it does not (SM-EDGE-601, SM-REQ-630).
+#[test]
+fn of_one_that_is_gone_no_more_than_ten_minutes_are_kept_either() {
+    let mut computer = Computer::usual();
+    computer.read(0, Now::Is(0.5));
+    let alpha = computer.find("Alpha").id;
+    computer.model.choose(alpha);
+    (1..=10).for_each(|n| computer.read(n, Now::Is(0.5)));
+    computer.disks.remove(0);
+    let values = |computer: &Computer| {
+        let all = told(computer, computer.find("Alpha"), 0);
+        all.iter().filter(|s| s.2.is_some()).count()
+    };
+    (11..=606)
+        .step_by(5)
+        .for_each(|n| computer.read(n, Now::Is(0.5)));
+    assert_eq!(values(&computer), 4);
+    (611..=700)
+        .step_by(5)
+        .for_each(|n| computer.read(n, Now::Is(0.5)));
+    assert_eq!(values(&computer), 0);
+    assert_eq!(computer.find("Alpha").main, [Part::State(State::Gone)]);
 }
 
 #[test]
@@ -402,9 +486,8 @@ fn a_gap_is_a_gap_in_every_curve_and_nothing_is_nothing() {
                 assert!((84..=90).all(|n| at(n) == high), "{what}");
 
                 let stretches = computer.model.stretches(item, *line, KEPT);
-                let start = computer.model.at() - KEPT;
                 let top = chart.axis.top(high);
-                let plot = plot::plot(&stretches, start, computer.model.at(), 600., top);
+                let plot = plot::plot(&stretches, KEPT, computer.model.at(), 600., top);
                 assert_eq!(plot.runs.len(), 3, "{what}");
                 assert_eq!(plot.runs[1].len(), 1, "one value is a point: {what}");
                 assert_eq!(plot.gaps.len(), 2, "{what}");
@@ -431,13 +514,18 @@ fn a_curve_that_is_all_gap_says_so_and_never_0() {
     let summary = computer.model.summary(item, &stretches, SECOND * 60);
     assert_eq!(summary_text(&summary, Axis::Share), "没有数值");
     assert_eq!(text(&item.main), "无法取得");
-    let said: String = computer
-        .model
-        .copied(item, SECOND * 60, false)
-        .iter()
-        .map(text)
-        .collect();
-    assert!(!said.contains('0') || said.contains("Card One"), "{said}");
+    let copied = computer.model.copied(item, SECOND * 60, false);
+    let copied: Vec<_> = copied.iter().map(text).collect();
+    assert_eq!(copied[0], "Card One");
+    let range = "曲线范围：最近 1 分钟";
+    let at = copied.iter().position(|line| line == range).unwrap();
+    // What there is now, and each of the three lines.
+    let without = |line: &String| line.contains("无法取得") && !line.contains('0');
+    assert!(at > 1 && copied[1..at].iter().all(without), "{copied:?}");
+    assert_eq!(copied.len() - at, 1 + 3);
+    for line in &copied[at + 1..] {
+        assert!(line.ends_with("：没有数值"), "{copied:?}");
+    }
 }
 
 #[test]

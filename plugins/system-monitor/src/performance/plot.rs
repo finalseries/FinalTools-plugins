@@ -1,6 +1,6 @@
 //! Where the lines, the points and the gaps of a curve are when it is so many pixels wide (SM-REQ-619, 620, 622, 624).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::series::Stretch;
 
@@ -17,10 +17,16 @@ pub struct Plot {
     pub gaps: Vec<(f32, f32)>,
 }
 
+/// Where a moment is in the last `range` before `at`, from 0 at the left to 1. By how long ago it was: when the range begins
+/// may be before Windows' own count of time does.
+pub fn share(of: Instant, range: Duration, at: Instant) -> f32 {
+    let ago = at.saturating_duration_since(of).as_secs_f64();
+    (1. - ago / range.as_secs_f64().max(1e-3)).max(0.) as f32
+}
+
 /// `top` is the value at the top.
-pub fn plot(stretches: &[Stretch], start: Instant, at: Instant, wide: f32, top: f64) -> Plot {
-    let all = at.saturating_duration_since(start).as_secs_f32().max(1e-3);
-    let x = |t: Instant| t.saturating_duration_since(start).as_secs_f32() / all * wide;
+pub fn plot(stretches: &[Stretch], range: Duration, at: Instant, wide: f32, top: f64) -> Plot {
+    let x = |t: Instant| share(t, range, at) * wide;
     let mut plot = Plot::default();
     let mut is_on = false;
     for (n, stretch) in stretches.iter().enumerate() {
@@ -40,7 +46,8 @@ pub fn plot(stretches: &[Stretch], start: Instant, at: Instant, wide: f32, top: 
         if !is_on {
             let mut run = Vec::new();
             // It was read before what is shown begins and goes on into it: the reading stands for that, too.
-            if n == 0 && stretch.from == start && stretch.to > start {
+            let is_from_before = at.saturating_duration_since(stretch.from) >= range;
+            if n == 0 && is_from_before && stretch.to > stretch.from {
                 run.push((0., here.1));
             }
             plot.runs.push(run);
@@ -76,8 +83,7 @@ mod tests {
             series.push(read(began + every * n as u32), vec![*point], 0);
         }
         let at = began + every * (points.len() - 1) as u32;
-        let start = at - long;
-        plot(&series.stretches(0, start, at, None), start, at, wide, top)
+        plot(&series.stretches(0, long, at, None), long, at, wide, top)
     }
 
     const NONE: Point = Err(Why::Reading);

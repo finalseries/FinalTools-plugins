@@ -124,6 +124,10 @@ impl Made {
                 break what;
             }
             std::thread::sleep(Duration::from_millis(20));
+            // Another computer is made up: what this one would have said is of no use any more.
+            if !made().is_some_and(|made| std::ptr::eq(&*made, self)) {
+                return [Shown::Reading; 3];
+            }
         };
         match what {
             What::Is(all) | What::Once { once: all, .. } => {
@@ -320,11 +324,11 @@ pub fn card(of: &Plugged) -> Option<Result<Load, Lack>> {
 
 /// What was painted of a chart, if a file `draws` is there: when it was, how long before that its right end is, how much of
 /// the time and how much is at the top, and for each line its runs and its gaps, all from 0 to 1.
-pub fn drew(name: &str, time: (Instant, Instant), wide: f32, top: f64, plots: &[Plot]) {
+pub fn drew(name: &str, time: (Duration, Instant), wide: f32, top: f64, plots: &[Plot]) {
     if !super::wants("draws") {
         return;
     }
-    let (from, at) = time;
+    let (range, at) = time;
     let point = |(x, y): &(f32, f32)| format!("{:.5},{:.5}", x / wide, y);
     let run = |run: &Vec<(f32, f32)>| run.iter().map(point).collect::<Vec<_>>().join(" ");
     let line = |plot: &Plot| {
@@ -339,7 +343,7 @@ pub fn drew(name: &str, time: (Instant, Instant), wide: f32, top: f64, plots: &[
         now(),
         // The same may be painted again later.
         at.elapsed().as_micros(),
-        at.saturating_duration_since(from).as_secs_f64(),
+        range.as_secs_f64(),
         lines.join("/")
     );
     say("drawn.txt", &line);

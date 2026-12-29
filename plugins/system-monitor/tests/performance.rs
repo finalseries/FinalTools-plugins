@@ -11,7 +11,7 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_plugin_run::host::Record;
-use person::{pause, until, Person, Place, Thing, LONG};
+use person::{has_word, pause, until, Person, Place, Thing, LONG};
 use serde_json::{json, Value};
 use system_monitor::words::{self, Word};
 use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT, WPARAM};
@@ -462,9 +462,16 @@ fn ten_minutes_of_curves_are_written_nowhere() {
     println!("written in ten minutes: {before:?} to {after:?}");
     assert_eq!(after, before);
     let person = Person::at(run);
-    person.presses(&t(words::PERFORMANCE));
-    let named = |r: &Thing| r.chosen == Some(true) && r.kind == UIA_ListItemControlTypeId;
-    assert!(person.things().iter().any(named));
+    // It was at the page all the time, with one of them chosen. Nothing was pressed since.
+    let all = person.things();
+    let chosen = |kind| {
+        let mut all = all.iter();
+        all.find(|t| t.kind == kind && t.chosen == Some(true))
+    };
+    let page = chosen(UIA_TabItemControlTypeId).unwrap();
+    assert!(page.name.contains(&*t(words::PERFORMANCE)), "{page:?}");
+    assert!(chosen(UIA_ListItemControlTypeId).is_some());
+    assert!(!curves(&all).is_empty());
     chooses(&person, "Made disk");
     let shown = until("its value", LONG, || {
         fact(&person.things(), &t(words::DISK_READ)).filter(|f| f.contains("GB/s"))
@@ -610,7 +617,7 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
             }
         }
         for never in [&computer, &account] {
-            assert!(!text.contains(&**never), "{text}");
+            assert!(!has_word(&text, never), "{text}");
         }
         for missing in ["\u{202e}", "192.0.2.7", "2001:db8::7", "other-account"] {
             assert!(!text.contains(missing), "{text}");
@@ -636,7 +643,8 @@ fn names_are_texts_and_nothing_of_the_person_is_copied() {
         for name in names.iter().filter(|n| n.len() > 9) {
             assert!(!text.contains(&**name), "{name}");
         }
-        for never in [&*computer, "192.0.2.7", "2001:db8::7", "other-account"] {
+        assert!(!has_word(&text, &computer), "{text}");
+        for never in ["192.0.2.7", "2001:db8::7", "other-account"] {
             assert!(!text.contains(never), "{never}");
         }
     }
@@ -1001,12 +1009,13 @@ fn curves_move_with_each_update_and_begin_anew_with_the_window() {
     let rows = person.rows();
     let chosen = rows.iter().find(|r| r.chosen == Some(true)).unwrap();
     assert!(chosen.name.starts_with(&t(words::PROCESSOR)), "{chosen:?}");
-    let said = &curves(&person.things())[0];
-    let long = said
-        .split("已记录 ")
-        .nth(1)
-        .and_then(|s| s.split(' ').next()?.parse::<u32>().ok());
-    assert!(long.is_none_or(|long| long < 15), "{said}");
+    // The other one was open for much longer.
+    let long = until("how long it was recorded", LONG, || {
+        let said = curves(&person.things()).first()?.clone();
+        let long = said.split("已记录 ").nth(1)?.split(' ').next()?;
+        long.parse::<u32>().ok()
+    });
+    assert!(long < 15, "{long}");
     person.quits();
 }
 

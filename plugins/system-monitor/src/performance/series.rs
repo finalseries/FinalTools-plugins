@@ -60,6 +60,11 @@ pub struct Value {
     pub missing: u32,
 }
 
+/// Whether nothing of that time is shown when that begins at `start`.
+fn is_out(from: Instant, to: Instant, start: Instant) -> bool {
+    to < start || (to == start && from < to)
+}
+
 /// What there is at that moment: what was read at it, or what goes on over it.
 pub fn find(stretches: &[Stretch], of: Instant) -> Option<&Stretch> {
     let read = stretches
@@ -125,6 +130,26 @@ impl Series {
         }
     }
 
+    /// Nothing older than ten minutes is kept, also when nothing new comes (SM-REQ-630).
+    pub fn forget(&mut self, now: Instant) {
+        let is_old = |r: &Reading| now.saturating_duration_since(r.at) > KEPT;
+        while self.all.len() > 1 && self.all.front().is_some_and(is_old) {
+            let gone = self.all.pop_front();
+            self.since = gone.map_or(self.since, |r| r.at);
+        }
+        // When the last one was is still needed, for what comes after it, but not what it said.
+        if let Some(last) = self.all.front_mut().filter(|r| is_old(r)) {
+            last.points.fill(Err(Why::Reading));
+            last.missing = 0;
+        }
+    }
+
+    /// Where the last `range` before `at` begins. Windows' own count of time begins with the start of the computer, and nothing
+    /// was read before that.
+    fn start(&self, range: Duration, at: Instant) -> Instant {
+        at.checked_sub(range).unwrap_or(self.since)
+    }
+
     /// It was not there up to `at`, and there are to be values of it again.
     pub fn was_gone(&mut self, at: Instant, why: Why) {
         if let Some(last) = self.all.back() {
@@ -138,18 +163,19 @@ impl Series {
         }
     }
 
-    /// The time from `start` to `at`, of one line. `now` is what there is of it at `at`: if that is nothing, there is a gap up
+    /// The time of the last `range` before `at`, of one line. `now` is what there is of it at `at`: if that is nothing, there is a gap up
     /// to then.
     pub fn stretches(
         &self,
         line: usize,
-        start: Instant,
+        range: Duration,
         at: Instant,
         now: Option<Why>,
     ) -> Vec<Stretch> {
+        let start = self.start(range, at);
         let mut out: Vec<Stretch> = Vec::new();
         let mut add = |from: Instant, to: Instant, what: Result<Value, Why>| {
-            if to < start || (to == start && from < to) {
+            if is_out(from, to, start) {
                 return;
             }
             let from = from.max(start);
@@ -191,18 +217,20 @@ impl Series {
     }
 
     /// When each reading of that time was, a moment in each gap between two of them, and `at` if there is a gap up to then.
-    pub fn steps(&self, start: Instant, at: Instant, is_gap: bool) -> Vec<Instant> {
+    pub fn steps(&self, range: Duration, at: Instant, is_gap: bool) -> Vec<Instant> {
+        let start = self.start(range, at);
         let mut steps = Vec::new();
-        let mut before = self.since.max(start);
+        let mut before = self.since;
         for reading in self.all.iter().take_while(|r| r.at <= at) {
-            if reading.at < start {
+            let from = std::mem::replace(&mut before, reading.at);
+            if is_out(from, reading.at, start) {
                 continue;
             }
-            if reading.broken.is_some() && reading.at > before {
-                steps.push(before + (reading.at - before) / 2);
+            let from = from.max(start);
+            if reading.broken.is_some() && reading.at > from {
+                steps.push(from + (reading.at - from) / 2);
             }
             steps.push(reading.at);
-            before = reading.at;
         }
         if is_gap && before < at {
             steps.push(at);
@@ -211,11 +239,12 @@ impl Series {
     }
 
     /// Of the same time.
-    pub fn summary(&self, stretches: &[Stretch], start: Instant, at: Instant) -> Summary {
+    pub fn summary(&self, stretches: &[Stretch], range: Duration, at: Instant) -> Summary {
+        let recorded = at.saturating_duration_since(self.since);
         let mut summary = Summary {
             range: None,
             gaps: Duration::ZERO,
-            recorded: (self.since > start).then(|| at.saturating_duration_since(self.since)),
+            recorded: (recorded < range).then_some(recorded),
             is_partial: false,
         };
         for stretch in stretches {
@@ -266,7 +295,9 @@ pub mod tests {
         now: Option<Why>,
     ) -> Vec<(u32, u32, Point)> {
         let at = |n: u32| began + SECOND * n;
-        let all = series.stretches(0, at(from), at(to), now).into_iter();
+        let all = series
+            .stretches(0, SECOND * (to - from), at(to), now)
+            .into_iter();
         let seconds = |at: Instant| at.duration_since(began).as_secs() as u32;
         all.map(|s| (seconds(s.from), seconds(s.to), s.what.map(|v| v.value)))
             .collect()
@@ -304,9 +335,8 @@ pub mod tests {
             told(&series, began, 0, 9, Some(why)),
             [all[0], all[1], all[2], last]
         );
-        let start = began;
-        let at = began + SECOND * 9;
-        let summary = series.summary(&series.stretches(0, start, at, Some(why)), start, at);
+        let (range, at) = (SECOND * 9, began + SECOND * 9);
+        let summary = series.summary(&series.stretches(0, range, at, Some(why)), range, at);
         assert_eq!(summary.range, Some((1., 5.)));
         assert_eq!((summary.gaps, summary.recorded), (SECOND * 8, None));
     }
@@ -360,18 +390,18 @@ pub mod tests {
         }
         assert_eq!(series.all.len(), 601);
         let at = began + SECOND * 699;
-        let all = series.stretches(0, at - KEPT, at, None);
+        let all = series.stretches(0, KEPT, at, None);
         // What the first of them stands for is before all that is shown.
         assert_eq!(all.len(), 600);
-        let summary = series.summary(&all, at - KEPT, at);
+        let summary = series.summary(&all, KEPT, at);
         assert_eq!(
             (summary.range, summary.recorded),
             (Some((100., 699.)), None)
         );
 
         let (series, began) = self::series(&[(3, Ok(1.)), (4, Ok(1.))]);
-        let (start, at) = (began - SECOND * 50, began + SECOND * 10);
-        let summary = series.summary(&series.stretches(0, start, at, None), start, at);
+        let (range, at) = (SECOND * 60, began + SECOND * 10);
+        let summary = series.summary(&series.stretches(0, range, at, None), range, at);
         assert_eq!(
             (summary.gaps, summary.recorded),
             (Duration::ZERO, Some(SECOND * 10))
@@ -382,8 +412,84 @@ pub mod tests {
     fn with_nothing_but_gaps_there_is_no_least_or_most() {
         let (series, began) = series(&[(0, NONE), (1, NONE)]);
         let at = began + SECOND * 5;
-        let all = series.stretches(0, began, at, Some(Why::Lack(Lack::Unknown)));
-        let summary = series.summary(&all, began, at);
+        let all = series.stretches(0, SECOND * 5, at, Some(Why::Lack(Lack::Unknown)));
+        let summary = series.summary(&all, SECOND * 5, at);
         assert_eq!((summary.range, summary.gaps), (None, SECOND * 5));
+    }
+
+    /// The first moment there is in Windows' own count, which is when the computer was started.
+    pub fn earliest() -> Instant {
+        let mut of = Instant::now();
+        let mut step = SECOND * (1 << 30);
+        while step > Duration::from_millis(1) {
+            match of.checked_sub(step) {
+                Some(before) => of = before,
+                None => step /= 2,
+            }
+        }
+        of
+    }
+
+    /// SM-REQ-619: a computer that was started a minute ago has a curve as long as any other.
+    #[test]
+    fn soon_after_the_start_of_the_computer_the_curve_is_as_long_as_ever() {
+        let began = earliest();
+        assert_eq!(began.checked_sub(SECOND), None);
+        let mut series = Series::new(began);
+        (0..=60).for_each(|n| series.push(read(began + SECOND * n), vec![Ok(1.)], 0));
+        let at = began + SECOND * 60;
+        let all = series.stretches(0, KEPT, at, None);
+        assert_eq!(all.len(), 61);
+        assert_eq!(series.steps(KEPT, at, false).len(), 61);
+        let summary = series.summary(&all, KEPT, at);
+        assert_eq!(summary.recorded, Some(SECOND * 60));
+        let share = |of| super::super::plot::share(of, KEPT, at);
+        assert_eq!((share(began), share(at)), (0.9, 1.));
+    }
+
+    #[test]
+    fn the_keyboard_goes_only_to_what_is_shown() {
+        let of = [
+            (0, Ok(1.)),
+            (1, Ok(2.)),
+            (2, NONE),
+            (3, Ok(3.)),
+            (4, Ok(4.)),
+        ];
+        let (mut series, began) = series(&of);
+        series.push(read(began + SECOND * 20), vec![Ok(5.)], 0);
+        for second in 0..20 {
+            let (range, at) = (SECOND * (20 - second), began + SECOND * 20);
+            let all = series.stretches(0, range, at, None);
+            let steps = series.steps(range, at, false);
+            assert!(!steps.is_empty());
+            for step in &steps {
+                assert!(find(&all, *step).is_some(), "{second}");
+            }
+            // What was read at the very left stands for the time before that.
+            let is_first = second == 0;
+            assert_eq!(steps.contains(&(at - range)), is_first, "{second}");
+        }
+    }
+
+    /// SM-REQ-630: also of what is gone, and of a source that says nothing any more.
+    #[test]
+    fn what_is_older_than_ten_minutes_goes_also_when_nothing_new_comes() {
+        let (mut series, began) = series(&[(0, Ok(1.)), (1, Ok(2.)), (2, Ok(3.))]);
+        let values = |series: &Series| {
+            let all = series.all.iter();
+            all.filter_map(|r| r.points[0].ok()).collect::<Vec<_>>()
+        };
+        series.forget(began + KEPT + SECOND);
+        assert_eq!(values(&series), [2., 3.]);
+        series.forget(began + KEPT + SECOND * 3);
+        assert!(values(&series).is_empty());
+        // The very same comes back: there was nothing up to then.
+        let back = began + KEPT + SECOND * 9;
+        series.was_gone(back, Why::Gone);
+        series.push(read(back + SECOND), vec![Ok(4.)], 0);
+        let all = series.stretches(0, SECOND * 5, back + SECOND, None);
+        let what: Vec<_> = all.iter().map(|s| s.what.map(|v| v.value)).collect();
+        assert_eq!(what, [Err(Why::Gone), Ok(4.)]);
     }
 }

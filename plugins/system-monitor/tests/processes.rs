@@ -13,7 +13,7 @@ mod sample;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use person::{pause, until, Person, Place, LONG};
+use person::{has_word, pause, until, Person, Place, LONG};
 use sample::{again, Made, Sample};
 use serde_json::json;
 use system_monitor::clipboard;
@@ -256,12 +256,7 @@ fn nothing_of_the_person_is_copied_but_the_command_line_that_was_asked_for() {
             assert!(!low.contains(&never.to_lowercase()), "{never} in {text}");
         }
         for name in [&computer, &account] {
-            let is_in = low.match_indices(&name.to_lowercase()).any(|(at, name)| {
-                let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
-                let (before, behind) = (&low[..at], &low[at + name.len()..]);
-                !letter(before.chars().next_back()) && !letter(behind.chars().next())
-            });
-            assert!(!is_in, "{name} in {text}");
+            assert!(!has_word(&low, name), "{name} in {text}");
         }
     };
     search_for(&person, &pid.to_string());
