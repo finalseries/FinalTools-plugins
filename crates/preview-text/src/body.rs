@@ -762,7 +762,10 @@ impl body::Body for Body {
             let is_first = last.replace(row.line) != Some(row.line);
             match &row.row {
                 Row::Of(_) if !is_first => {}
-                Row::Cells(_) | Row::Of(_) => {
+                Row::Cells(_) => {
+                    paint.letters(ink, line, &row.row, (x, y), area.w, &over[n..=n]);
+                }
+                Row::Of(_) => {
                     let same = seen[n..].iter().take_while(|next| next.line == row.line);
                     let behind = &over[n..n + same.count()];
                     paint.letters(ink, line, &row.row, (x, y), area.w, behind);

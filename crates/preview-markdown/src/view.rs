@@ -87,15 +87,16 @@ enum Wish {
     See(usize, bool),
     /// Have that at the upper edge, or at the lower one.
     Put(usize, bool),
+    /// Have it seen as far as it only has to be moved to the side.
+    Aside(usize),
 }
 
 /// Where a place of the text is in its item.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spot {
     item: usize,
-    /// Of those that are above each other there, and how many they are.
+    /// Of those that are above each other there.
     row: usize,
-    rows: usize,
     /// How far to the right of where the document begins, as if nothing was moved aside.
     x: f32,
     /// How far down in the item its row begins, and how high that is.
@@ -722,6 +723,8 @@ impl View {
         let row = |high: f32| (down / high).max(0.0) as usize;
         match &laid.what {
             Placed::Text(words) => words.at(row(words.high), x, under),
+            // It has no line of the listing.
+            Placed::Code { .. } if item.from == item.to => self.end(n),
             Placed::Code { above, high } => {
                 let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
                 let line = self.line_at(item, down - above, *high);
@@ -778,7 +781,6 @@ impl View {
         let mut spot = Spot {
             item: n,
             row: 0,
-            rows: 1,
             x: 0.0,
             y: 0.0,
             high: self.drawn.get().1,
@@ -790,7 +792,7 @@ impl View {
         spot.y = laid.above;
         match &laid.what {
             Placed::Text(words) => {
-                (spot.rows, spot.high) = (words.rows(), words.high);
+                spot.high = words.high;
                 let (row, x) = words.spot(at);
                 (spot.row, spot.x) = (row, laid.x + x);
                 spot.y += row as f32 * words.high;
@@ -807,7 +809,7 @@ impl View {
                         .map(|n| self.flow.code.rows(n))
                         .sum::<usize>()
                 };
-                (spot.row, spot.rows, spot.high) = (line - lines.start, lines.len(), *high);
+                (spot.row, spot.high) = (line - lines.start, *high);
                 let x = kept.x_of(line, at, size).unwrap_or_default();
                 spot.x = laid.x + PAD * size + x;
                 spot.y += above + rows(line) as f32 * high;
@@ -819,7 +821,7 @@ impl View {
                 press.column(n, cells, column);
                 cells.of(column, size, |words, (x, over)| {
                     let (row, more) = words.spot(at);
-                    (spot.row, spot.rows, spot.high) = (row, words.rows(), words.high);
+                    (spot.row, spot.high) = (row, words.high);
                     spot.x = laid.x + x + more;
                     spot.y += over + row as f32 * words.high;
                 });
@@ -839,6 +841,9 @@ impl View {
         down: bool,
         x: f32,
     ) -> usize {
+        if self.flow.items.is_empty() {
+            return from;
+        }
         let is_further = |to: usize| if down { to > from } else { to < from };
         let spot = self.spot(press, on, page, from);
         let (mut n, mut row) = (spot.item, Some(spot.row));
@@ -859,7 +864,7 @@ impl View {
                 }
             };
             let to = self.in_row(press, on, page, (n, row), x);
-            if is_further(to) {
+            if let Some(to) = to.filter(|to| is_further(*to)) {
                 return to;
             }
         }
@@ -883,7 +888,8 @@ impl View {
         rows.max(1)
     }
 
-    /// The place in that row of an item, which is not where the next row begins.
+    /// The place in that row of an item, which is not where the next row begins. None in the part of a row of a table where the
+    /// cell there has ended already.
     fn in_row(
         &self,
         press: &Press,
@@ -891,7 +897,7 @@ impl View {
         page: &mut Page<Laid>,
         (n, row): (usize, usize),
         x: f32,
-    ) -> usize {
+    ) -> Option<usize> {
         let (item, size) = (&self.flow.items[n], press.room.size);
         let (_, laid) = page.get(on, n);
         let of = |words: &Words, x: f32| {
@@ -908,7 +914,7 @@ impl View {
             }
         };
         match &laid.what {
-            Placed::Text(words) => of(words, x - laid.x),
+            Placed::Text(words) => Some(of(words, x - laid.x)),
             Placed::Code { high, .. } if item.to > item.from => {
                 let line = item.from as usize + row;
                 let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
@@ -921,16 +927,15 @@ impl View {
                 let mut lines = self.lines.borrow_mut();
                 lines.wide(press.to, &self.flow.code, line..line + 1, look);
                 let start = self.flow.code.range(line..line).start;
-                lines.at(line, x, size, false).unwrap_or(start) + self.shift(item.block)
+                Some(lines.at(line, x, size, false).unwrap_or(start) + self.shift(item.block))
             }
             Placed::Row(cells) => {
                 let column = cells.column(x - laid.x);
-                let at = cells.of(column, size, |words, (from, _)| {
+                cells.of(column, size, |words, (from, _)| {
                     of(words, x - laid.x - from)
-                });
-                at.unwrap_or(item.at as usize)
+                })
             }
-            _ => self.end(n),
+            _ => Some(self.end(n)),
         }
     }
 
@@ -1026,32 +1031,57 @@ impl View {
         let spans = leaf.spans.start as usize..leaf.spans.end as usize;
         let n = document.spans[spans.clone()].partition_point(|span| span.end as usize <= at);
         let span = document.spans[spans.clone()].get(n)?;
+        let link = document.links.get(span.link? as usize)?;
         let before = n
             .checked_sub(1)
             .map(|n| document.spans[spans.start + n].end);
         let part = before.unwrap_or(leaf.text.start) as usize..span.end as usize;
         // The nearest one is not always under it.
         let is_there = self.areas(&part).iter().any(|area| is_in(area, (x, y)));
-        let link = document
-            .links
-            .get(span.link.filter(|_| is_there)? as usize)?;
-        Some(&link.goes)
+        is_there.then_some(&link.goes)
     }
 
     pub fn at(&self, point: (f32, f32)) -> usize {
         self.hit(&self.page.borrow(), point, false, None)
     }
 
+    /// Where what is seen begins and ends. What is moved out to the left or the right in its first and its last row is not.
+    fn ends(&self) -> Option<(usize, usize)> {
+        let page = self.page.borrow();
+        let ((area, left), size) = (self.area.get(), self.drawn.get().0);
+        let edges = |n: usize| {
+            let (item, (_, laid)) = (&self.flow.items[n], page.laid(n)?);
+            let (more, aside) = match (&laid.what, item.what) {
+                (Placed::Code { high, .. }, _) => {
+                    let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
+                    (PAD * size, look.left)
+                }
+                (_, What::Row { table, .. }) => (0.0, self.moved_by(Of::Table(table), size, None)),
+                _ => (0.0, 0.0),
+            };
+            let from = left + laid.x + more;
+            Some((from, from + laid.wide - 2.0 * more, aside))
+        };
+        let (from, _, aside) = edges(page.seen.first()?.0)?;
+        let first = if aside > 0.0 {
+            self.hit(&page, (from, area.y), true, None)
+        } else {
+            self.first_of(&page)
+        };
+        let (_, end, _) = edges(page.seen.last()?.0)?;
+        let last = self.hit(&page, (end, area.y + area.h - 1.0), false, None);
+        Some((first, last))
+    }
+
     /// What is read of it, as it is now.
     pub fn script(&self) -> Script {
         let first = self.first();
-        let (area, _) = self.area.get();
-        let last = self.at((area.x + area.w, area.y + area.h - 1.0));
+        let (from, last) = self.ends().unwrap_or((first, first));
         Script {
             letters: self.flow.reading.letters(),
             outline: Some(self.outline.clone()),
             picked: self.seek.here(first),
-            seen: first..last.max(first),
+            seen: from..last.max(from),
         }
     }
 }
@@ -1094,11 +1124,16 @@ impl View {
                     Did::Redraw
                 });
             }
-            Go::Top => self.wishes.push(Wish::Put(part.start, true)),
-            Go::Bottom => {
+            Go::Top | Go::Bottom => {
                 // Where it ends the next line may begin.
                 let last = part.end.saturating_sub(1).max(part.start);
-                self.wishes.push(Wish::Put(self.seek.snap(last), false));
+                let last = self.seek.snap(last);
+                let is_top = how == Go::Top;
+                let to = if is_top { part.start } else { last };
+                // All of it if there is room for that, or else its beginning.
+                let all = [Wish::Aside(last), Wish::Aside(part.start)];
+                self.wishes.push(Wish::Put(to, is_top));
+                self.wishes.extend(all);
             }
         }
         self.seek.count();
@@ -1159,6 +1194,12 @@ impl View {
                 } else {
                     spot.y + spot.high - on.high
                 });
+                self.reveal_aside(press, on, page, spot);
+                None
+            }
+            Wish::Aside(at) => {
+                let spot = self.spot(press, on, page, at.min(end));
+                self.reveal_aside(press, on, page, spot);
                 None
             }
             Wish::Stretch(motion) => {

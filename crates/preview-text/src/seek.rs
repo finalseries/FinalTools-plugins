@@ -643,7 +643,8 @@ impl Over<'_> {
         let from = self.from;
         let part = from + part.start..from + part.end;
         let mut marks = self.seek.marks(&part, look);
-        // One may begin before that part, or end after it.
+        // One may begin before that part, or end after it, and what is selected may leave some that is all before it.
+        marks.retain(|mark| mark.at.end > from);
         for mark in &mut marks {
             mark.at = mark.at.start.max(from) - from..mark.at.end - from;
         }
@@ -654,5 +655,43 @@ impl Over<'_> {
     pub fn has(&self, at: usize) -> bool {
         let picked = self.seek.picked.map(Picked::range);
         picked.is_some_and(|picked| picked.contains(&(self.from + at)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use preview_window::look::LIGHT;
+
+    use super::*;
+
+    #[test]
+    fn what_is_found_before_a_part_is_not_in_it() {
+        let reading = Reading::new("abcdefghij".into(), &[], &Default::default());
+        let mut seek = Seek::of(&reading);
+        seek.open(0);
+        seek.written("abcdef");
+        // What is short is looked through at once.
+        let since = Instant::now();
+        while seek.due().is_some() {
+            assert!(since.elapsed() < Duration::from_secs(9));
+            seek.tick(Instant::now());
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // It leaves some of what is found on both of its sides.
+        seek.pick(1, 2);
+        let over = |from| Over { seek: &seek, from };
+        let marks = |from| {
+            let marks = over(from).marks(&(0..4), &LIGHT);
+            marks
+                .into_iter()
+                .map(|mark| (mark.at.start, mark.at.end))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marks(3), [(0, 3)]);
+        assert_eq!(marks(0), [(0, 1), (1, 2), (2, 6)]);
+        assert_eq!(marks(2), [(0, 4)]);
+        assert!(marks(6).is_empty());
     }
 }

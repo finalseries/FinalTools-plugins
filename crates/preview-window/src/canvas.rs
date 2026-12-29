@@ -287,10 +287,6 @@ impl Painter<'_> {
 
     /// The same from the left edge on, where what there is no room for has `…` in its place. Whether there is any such.
     pub fn short(&self, text: &str, with: Color, area: Area) -> bool {
-        // No letter is that narrow, and a text may be long.
-        let most = (area.w.max(0.0) * 2.0) as usize + 1;
-        let end = text.char_indices().nth(most).map(|(at, _)| at);
-        let units: Vec<u16> = text[..end.unwrap_or(text.len())].encode_utf16().collect();
         let tools = &self.canvas.tools;
         let Some(brush) = self.brush(with).filter(|_| area.w > 0.0) else {
             return !text.is_empty();
@@ -303,15 +299,26 @@ impl Painter<'_> {
             let mut metrics = DWRITE_TEXT_METRICS::default();
             // SAFETY: as in `write`; the text outlives the call that copies it, and what is written to outlives its call.
             unsafe {
-                let layout =
-                    tools
-                        .writing
-                        .CreateTextLayout(&units, &tools.plain, area.w, area.h)?;
-                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-                layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
-                layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-                layout.GetMetrics(&mut metrics)?;
-                let is_short = metrics.width > area.w || end.is_some();
+                // A text may be long, and few letters are that narrow. Of those that are, more is needed.
+                let mut most = (area.w * 2.0) as usize + 1;
+                let layout = loop {
+                    let end = text.char_indices().nth(most).map(|(at, _)| at);
+                    let some = &text[..end.unwrap_or(text.len())];
+                    let units: Vec<u16> = some.encode_utf16().collect();
+                    let layout =
+                        tools
+                            .writing
+                            .CreateTextLayout(&units, &tools.plain, area.w, area.h)?;
+                    layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+                    layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)?;
+                    layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+                    layout.GetMetrics(&mut metrics)?;
+                    if metrics.width > area.w || end.is_none() {
+                        break layout;
+                    }
+                    most = most.saturating_mul(4);
+                };
+                let is_short = metrics.width > area.w;
                 if is_short {
                     let sign = tools.writing.CreateEllipsisTrimmingSign(&tools.plain)?;
                     layout.SetTrimming(&trimming, &sign)?;

@@ -12,8 +12,9 @@ use windows::core::{w, BSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Ole::SafeArrayDestroy;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Controls::WM_MOUSEHOVER;
@@ -213,27 +214,38 @@ impl Reader {
         }
     }
 
-    /// Where that is seen in the content: its left end and its right end, in the middle of the line.
+    /// Where that is seen in the content, in dots of the screen.
     #[track_caller]
-    fn place(&self, shown: Shown, what: &str) -> ((i32, i32), (i32, i32)) {
+    fn areas(&self, shown: Shown, what: &str) -> Vec<RECT> {
         shown.drawn();
-        // SAFETY: only asks, and the numbers are there until they are let go of.
+        // SAFETY: only asks, and what is there is copied before it is let go of.
         unsafe {
             let all = self.found(shown, what).GetBoundingRectangles().unwrap();
             let mut places = std::ptr::null_mut();
             let count = self.0.SafeArrayToRectNativeArray(all, &mut places).unwrap();
-            assert!(count > 0, "{what} is not seen");
-            let at = *places;
-            let mut from = POINT {
-                x: at.left,
-                y: (at.top + at.bottom) / 2,
+            let copied = match count {
+                0 => Vec::new(),
+                count => std::slice::from_raw_parts(places, count as usize).to_vec(),
             };
-            let _ = ScreenToClient(shown.content, &mut from);
-            (
-                (from.x + 1, from.y),
-                (from.x + at.right - at.left - 1, from.y),
-            )
+            CoTaskMemFree(Some(places.cast()));
+            SafeArrayDestroy(all).unwrap();
+            copied
         }
+    }
+
+    /// The left end and the right end of the first of those, in the middle of the line, from the corner of the content.
+    #[track_caller]
+    fn place(&self, shown: Shown, what: &str) -> ((i32, i32), (i32, i32)) {
+        let all = self.areas(shown, what);
+        let at = all.first().unwrap_or_else(|| panic!("{what} is not seen"));
+        let mut from = POINT {
+            x: at.left,
+            y: (at.top + at.bottom) / 2,
+        };
+        // SAFETY: only asks.
+        let _ = unsafe { ScreenToClient(shown.content, &mut from) };
+        let to = from.x + at.right - at.left;
+        ((from.x + 1, from.y), (to - 1, from.y))
     }
 
     fn picked(&self, shown: Shown) -> String {
@@ -381,6 +393,129 @@ fn letters_are_picked_across_everything() {
         "{all}"
     );
     assert!(!all.contains("#没有") && !all.contains("a.png"), "{all}");
+}
+
+#[test]
+fn what_has_nothing_in_it_can_be_gone_through() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    // Nothing of that is seen.
+    let shown = stage.show(&stage.file("nothing.md", "[a]: /b\n"));
+    assert!(shown.says().contains("。排版。"), "{}", shown.says());
+    for key in [
+        VK_DOWN, VK_UP, VK_NEXT, VK_PRIOR, VK_LEFT, VK_RIGHT, VK_HOME, VK_END,
+    ] {
+        press(shown, &[VK_SHIFT], key);
+        press(shown, &[], key);
+    }
+    click(shown.content, (50, 50));
+    assert_eq!(reader.picked(shown), "");
+    // The code has no line, and what is clicked on is not the one after it.
+    let text = "前\n\n```\n```\n\n中\n\n```\nsome code\n```\n";
+    let shown = stage.show(&stage.file("code.md", text));
+    let (x, above) = reader.place(shown, "前").1;
+    let (_, below) = reader.place(shown, "中").0;
+    click(shown.content, (x + 30, (above + below) / 2));
+    press(shown, &[VK_SHIFT], VK_RIGHT);
+    assert_eq!(reader.picked(shown), "\n");
+    press(shown, &[VK_SHIFT], VK_RIGHT);
+    assert_eq!(reader.picked(shown), "\n中");
+}
+
+#[test]
+fn a_cell_is_gone_to_past_the_long_one_beside_it() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let long = "字".repeat(5_000);
+    let text = format!("|a|b|\n|-|-|\n|{long}|短|\n|下|后|\n");
+    let shown = stage.show(&stage.file("long.md", text));
+    // SAFETY: only what is asked for is done, by the window.
+    unsafe { reader.found(shown, "后").ScrollIntoView(false) }.unwrap();
+    until("the last row", || !reader.areas(shown, "后").is_empty());
+    click(shown.content, reader.place(shown, "后").1);
+    press(shown, &[VK_SHIFT], VK_UP);
+    let picked = reader.picked(shown);
+    assert!(
+        picked.ends_with("\n下\t后") && !picked.contains('字'),
+        "{} long",
+        picked.len()
+    );
+}
+
+#[test]
+fn what_is_out_to_the_side_is_not_seen_until_it_is_asked_for() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let code = format!("start {}finish", "word ".repeat(80));
+    let row = |cell: &str| format!("{}\n", format!("|{cell}").repeat(40));
+    let table = format!("|头{}\n", "|左".repeat(39))
+        + &row("-")
+        + &row("a")
+        + &format!("{}|右\n", "|b".repeat(39));
+    let seen = |shown: Shown| {
+        shown.drawn();
+        // SAFETY: only asks.
+        unsafe {
+            let all = reader.text(shown).GetVisibleRanges().unwrap();
+            said(&all.GetElement(0).unwrap())
+        }
+    };
+    for (name, text, first, last) in [
+        ("code.md", format!("```\n{code}\n```\n"), "start", "finish"),
+        ("table.md", table, "头", "右"),
+    ] {
+        let shown = stage.show(&stage.file(name, text));
+        assert!(seen(shown).starts_with(first), "{name}");
+        assert!(reader.areas(shown, last).is_empty(), "{name}");
+        // SAFETY: only what is asked for is done, by the window.
+        unsafe { reader.found(shown, last).ScrollIntoView(true) }.unwrap();
+        until(name, || !reader.areas(shown, last).is_empty());
+        let now = seen(shown);
+        assert!(
+            !now.starts_with(first) && now.contains(last),
+            "{name}: {now}"
+        );
+        if name == "table.md" {
+            // The same for the cell itself.
+            shown.wheel(WM_MOUSEHWHEEL, -90, false);
+            let cell = reader.find(shown, UIA_DataItemControlTypeId, last);
+            // SAFETY: only asks, and what is asked for is done by the window.
+            unsafe {
+                assert!(cell.CurrentIsOffscreen().unwrap().as_bool());
+                let scroll: IUIAutomationScrollItemPattern =
+                    cell.GetCurrentPatternAs(UIA_ScrollItemPatternId).unwrap();
+                scroll.ScrollIntoView().unwrap();
+                until("the cell", || {
+                    shown.drawn();
+                    !cell.CurrentIsOffscreen().unwrap().as_bool()
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn letters_that_are_not_all_of_a_link_are_not_in_it() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let shown = stage.show(&stage.file("link.md", "[甲](/x)乙 ![丙](y)丁\n"));
+    // SAFETY: only asks.
+    unsafe {
+        for (what, kind, count) in [
+            ("甲", UIA_HyperlinkControlTypeId, 0),
+            ("甲乙", UIA_TextControlTypeId, 1),
+            ("丙]丁", UIA_TextControlTypeId, 1),
+        ] {
+            let range = reader.found(shown, what);
+            assert_eq!(
+                kind_of(&range.GetEnclosingElement().unwrap()),
+                kind,
+                "{what}"
+            );
+            let inside = range.GetChildren().unwrap().Length().unwrap();
+            assert_eq!(inside, count, "{what}");
+        }
+    }
 }
 
 #[test]

@@ -158,14 +158,13 @@ impl Doc {
             let within = of.long[first..].iter();
             let mut within = within.take_while(|long| long.line < lines.end).peekable();
             if within.peek().is_some() {
-                let (line, more) = (
-                    doc.line_of(*at),
-                    (*at - of.line(lines.start).0.start) as u32,
-                );
+                let line = doc.line_of(*at);
+                // It may be further on than there, or not as far.
+                let (from, at) = (of.line(lines.start).0.start as u32, *at as u32);
                 long.extend(within.map(|long| Long {
                     line: line + long.line - lines.start,
-                    end: long.end + more,
-                    stop: long.stop + more,
+                    end: long.end - from + at,
+                    stop: long.stop - from + at,
                     left: long.left,
                 }));
             }
@@ -510,5 +509,19 @@ mod tests {
         let doc = source.clone().read(&go).unwrap();
         assert_eq!((doc.text(0..8), doc.guessed), ("¤¤¤å", false));
         assert!(source.read(&AtomicBool::new(true)).is_none());
+    }
+
+    #[test]
+    fn a_piece_may_be_further_on_than_it_was_or_not_as_far() {
+        let long = "a".repeat(LONGEST + 5);
+        let of = Doc::new(format!("first\nsecond\n{long}\nlast"));
+        let piece = format!("{long}\nlast");
+        for before in ["", "x\n", "this is more than there was before\n"] {
+            let doc = Doc::with(format!("{before}{piece}"), &[(before.len(), 2..4)], &of);
+            let line = before.lines().count();
+            let start = before.len();
+            assert_eq!(doc.line(line), (start..start + LONGEST, 5));
+            assert_eq!(doc.text(doc.line(line + 1).0), "last");
+        }
     }
 }

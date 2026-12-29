@@ -79,13 +79,14 @@ impl Lines {
         }
     }
 
-    /// The innermost one that all of that part of the text is in, with what ends its line.
+    /// The innermost one that all of that part of the text is in. What ends the line of a block, or a cell, is of it as well.
     pub fn around(self: &Arc<Self>, part: &std::ops::Range<usize>) -> Option<Element> {
         let (outline, _) = self.text.outline()?;
         let mut node = outline.at(part.start)?;
         loop {
-            let at = outline.get(node)?.at;
-            if at.start <= part.start && part.end <= at.end + 1 {
+            let Node { is, at, .. } = outline.get(node)?;
+            let more = usize::from(!matches!(is, Is::Link | Is::Picture));
+            if at.start <= part.start && part.end <= at.end + more {
                 return self.element(node);
             }
             node = outline.step(Some(node), Way::Up)?;
@@ -167,6 +168,16 @@ impl Element {
             bottom: a.bottom.max(b.bottom),
         });
         Ok(around.map_or_else(UiaRect::default, |at| on_screen(self.of.window, at)))
+    }
+
+    /// Whether something of it is seen, up and down as well as to the side.
+    fn is_seen(&self, at: &std::ops::Range<usize>) -> bool {
+        if at.is_empty() {
+            // A line has no letters, and is seen all the same.
+            let seen = self.of.text.seen().unwrap_or_default();
+            return seen.start <= at.start && at.end <= seen.end;
+        }
+        !self.of.text.places(at.clone()).is_empty()
     }
 
     /// The cell of the table it is, or that it is a cell of, and that with its row and column.
@@ -292,9 +303,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         } else if what == UIA_IsKeyboardFocusablePropertyId {
             false.into()
         } else if what == UIA_IsOffscreenPropertyId {
-            // By the text: a line has none, and is seen all the same.
-            let seen = self.of.text.seen().unwrap_or_default();
-            (at.end < seen.start || at.start > seen.end).into()
+            (!self.is_seen(&at)).into()
         } else {
             VARIANT::default()
         })
@@ -354,7 +363,7 @@ impl IScrollItemProvider_Impl for Element_Impl {
         let at = self.get()?.node.at;
         let seen = self.of.text.seen().unwrap_or_default();
         // What is seen stays where it is.
-        if at.start < seen.start || at.end > seen.end {
+        if at.start < seen.start || at.end > seen.end || !self.is_seen(&at) {
             told(Event::Go(self.of.text.id, at, Go::Top));
         }
         Ok(())

@@ -311,11 +311,11 @@ fn styles(
             (node, now) = (up, of);
         }
         let mut at = now.at.clone();
-        // A mark is told of by itself.
-        let first = outline.step(Some(node), Way::First);
-        let first = first.and_then(|first| outline.get(first));
-        if let Some(first) = first.filter(|_| matches!(now.is, Is::Item { .. })) {
-            if first.at.start > place {
+        if matches!(now.is, Is::Item { .. }) {
+            // A mark is told of by itself.
+            let first = outline.step(Some(node), Way::First);
+            let first = first.and_then(|first| outline.get(first));
+            if let Some(first) = first.filter(|first| first.at.start > place) {
                 at.end = at.end.min(first.at.start - 1);
             }
         }
