@@ -269,6 +269,7 @@ mod tests {
             blocks: true,
             hosted: true,
             stacks: true,
+            six: true,
             host: 4321,
         };
         let framed = |message: &ToProcess| {

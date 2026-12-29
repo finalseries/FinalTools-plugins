@@ -1,11 +1,11 @@
 [package]
 name = "aiquota"
-version = "0.4.0"
+version = "0.5.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "AI 额度, the FinalTools plug-in: how much is left of the person's Claude, ChatGPT, Grok and Gemini plans, as rings in the input row."
+description = "AI 额度, the FinalTools plug-in: how much is left of the person's Claude, ChatGPT, Grok, Antigravity and OpenCode plans, as rings in the input row."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `aiquota.exe`.
 [[bin]]
@@ -25,7 +25,9 @@ time = { version = "0.3", features = ["parsing"] }
 version = "0.101"
 features = [
     "Win32_Foundation",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_JobObjects",
     "Win32_System_Threading",
     "Win32_System_Time",

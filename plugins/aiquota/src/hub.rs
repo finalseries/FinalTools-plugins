@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE};
+use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE, MAX_RINGS};
 use ft_plugin_guest::core::ui::{Event, MAX_SMALL_DIALS};
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
@@ -15,6 +15,7 @@ use shown_pictures::Pictures;
 use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
 use crate::kept::{Kept, Pending, Store, DAYS};
+use crate::net;
 use crate::service::{Account, Card, Failure, Reading, Service, ALL};
 use crate::urge;
 
@@ -30,6 +31,13 @@ const READS: usize = 3;
 /// Accounts that can be added: each takes a line of the panel, which has room for so much.
 pub const MOST: usize = 20;
 const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 2_000 });
+/// Gauges, and rings around one, that every FinalTools takes. One from before it took more ends a plug-in that sends them.
+const GAUGES: usize = 5;
+const RINGS: usize = 2;
+/// Characters of a key: more than any has.
+const LONGEST_KEY: usize = 512;
+/// Where the person finds OpenCode's.
+const KEYS: &str = "https://opencode.ai/auth";
 /// Where Claude's cards are used.
 const CLAUDE: &str = "https://claude.ai/settings/usage";
 
@@ -52,6 +60,12 @@ pub enum View {
     Dials,
     /// `more`: which service to add an account of.
     Edit { more: bool },
+    /// Typing the key of an account, or of one to add. `away`: the person was sent to the page that has it, which closes the
+    /// panel, and will be back.
+    Key {
+        account: Option<Account>,
+        away: bool,
+    },
     /// Using a reset card, and what came of it.
     Card(Using),
     /// When a card that is over soon asks to be seen, and how.
@@ -99,6 +113,10 @@ pub struct State {
     pub note: String,
     /// This FinalTools shows one ring for each service with the others over it, and small cards.
     stacks: bool,
+    /// It takes [`MAX_GAUGES`] and [`MAX_RINGS`].
+    six: bool,
+    /// The key as far as it is typed.
+    typed: String,
     pictures: Pictures,
     open: bool,
 }
@@ -106,7 +124,8 @@ pub struct State {
 impl State {
     /// All of them, in the order of their rings.
     pub fn accounts(&self) -> Vec<Account> {
-        let first = ALL.into_iter().map(Account::first);
+        let programs = ALL.into_iter().filter(|s| !s.by_key());
+        let first = programs.map(Account::first);
         let mut all: Vec<_> = first.chain(self.kept.added.iter().copied()).collect();
         all.sort();
         all
@@ -117,8 +136,23 @@ impl State {
         if self.stacks {
             MAX_SMALL_DIALS
         } else {
-            MAX_GAUGES
+            GAUGES
         }
+    }
+
+    /// How many rings fit around one logo.
+    pub fn rings(&self) -> usize {
+        if self.six {
+            MAX_RINGS
+        } else {
+            RINGS
+        }
+    }
+
+    /// Whether what is typed may be a key.
+    pub fn has_key(&self) -> bool {
+        let key = self.typed.trim();
+        !key.is_empty() && key.len() <= LONGEST_KEY && net::plain(key)
     }
 
     pub fn now(&self, account: Account) -> Now {
@@ -197,6 +231,7 @@ impl Hub {
             unread: kept.is_none(),
             kept: kept.unwrap_or_default(),
             stacks,
+            six: stacks && remote.takes_six(),
             ..State::default()
         };
         let hub = Hub {
@@ -238,9 +273,18 @@ impl Hub {
         }
     }
 
+    /// What is run to ask a service. Nothing is where the plug-in asks it.
+    fn program(&self, service: Service) -> Option<PathBuf> {
+        if service.by_key() {
+            Some(PathBuf::new())
+        } else {
+            self.world.find(service)
+        }
+    }
+
     /// The programs that are there now, in the order of [`ALL`].
     fn find(&self, state: &mut State) -> [Option<PathBuf>; ALL.len()] {
-        let programs = ALL.map(|service| self.world.find(service));
+        let programs = ALL.map(|service| self.program(service));
         let before = state.shown();
         for account in state.accounts() {
             let of = state.now.entry(account).or_default();
@@ -277,7 +321,8 @@ impl Hub {
                 (front.service.logo(dark), gauge)
             };
             let stacks = urge::stacks(state, &shown, now);
-            stacks.into_iter().map(stack).collect()
+            let most = if state.six { MAX_GAUGES } else { GAUGES };
+            stacks.into_iter().take(most).map(stack).collect()
         } else {
             let gauge = |a: Account| (a.service.logo(dark), draw::gauge(state, a, now, &clock));
             shown.into_iter().map(gauge).collect()
@@ -393,7 +438,7 @@ impl Hub {
                 let mail = match mail {
                     Some(mail) => (Some(mail), at),
                     // Only Antigravity can skip looking up the address.
-                    None if account.service == Service::Gemini => kept
+                    None if account.service == Service::Antigravity => kept
                         .said
                         .remove(&account)
                         .map_or((None, 0), |old| (old.mail, old.mail_at)),
@@ -443,6 +488,9 @@ impl Hub {
             let mut state = self.state();
             state.open = true;
             state.removing = None;
+            if let View::Key { away, .. } = &mut state.view {
+                *away = false;
+            }
             state.pictures = self.pictures();
         }
         self.look(false);
@@ -453,9 +501,11 @@ impl Hub {
         let mut state = self.state();
         state.open = false;
         state.picked = None;
-        if state.spending.is_none() && state.signing.is_none() {
+        let away = matches!(state.view, View::Key { away: true, .. });
+        if state.spending.is_none() && state.signing.is_none() && !away {
             state.view = View::Dials;
         }
+        state.typed.clear();
     }
 
     pub fn event(self: &Arc<Self>, event: &Event) {
@@ -479,7 +529,17 @@ impl Hub {
                     state.note.clear();
                 }
                 "add" => state.view = View::Edit { more: true },
-                "less" => state.view = View::Edit { more: false },
+                "less" => {
+                    state.typed.clear();
+                    state.view = View::Edit { more: false };
+                }
+                "keys" => {
+                    if let View::Key { away, .. } = &mut state.view {
+                        *away = true;
+                    }
+                    self.world.browse(KEYS);
+                }
+                "enter" => self.enter(&mut state),
                 "remind" => state.view = View::Remind,
                 "done" => state.view = View::Dials,
                 "stop" => {
@@ -493,7 +553,14 @@ impl Hub {
                         "new" => {
                             let service = ALL.into_iter().find(|s| s.command() == id);
                             if let Some(service) = service.filter(|s| s.takes_more()) {
-                                self.add(&mut state, service);
+                                if service.by_key() {
+                                    state.view = View::Key {
+                                        account: None,
+                                        away: false,
+                                    };
+                                } else {
+                                    self.add(&mut state, service, None);
+                                }
                             }
                         }
                         "remove" => match found(&state, id).filter(|a| a.added()) {
@@ -506,6 +573,16 @@ impl Hub {
                     }
                 }
             },
+            Event::Changed { id, value } if id == "key" => state.typed = value.clone(),
+            Event::Submitted { id, value } if id == "key" => {
+                state.typed = value.clone();
+                self.enter(&mut state);
+            }
+            // The keyboard is with the input box until the field is pressed, so a key may end up there.
+            Event::Entered { text } if matches!(state.view, View::Key { .. }) => {
+                state.typed = text.clone();
+                self.enter(&mut state);
+            }
             Event::Switched { id, on } => {
                 let Some(account) = found(&state, id) else {
                     return;
@@ -552,7 +629,13 @@ impl Hub {
                     "card" if account.service == Service::Claude => self.world.browse(CLAUDE),
                     "card" => self.offer(&mut state, account),
                     "use" => self.redeem(&mut state, account),
-                    "sign" => self.sign_in(&mut state, account),
+                    "sign" if account.service.by_key() => {
+                        state.view = View::Key {
+                            account: Some(account),
+                            away: false,
+                        };
+                    }
+                    "sign" => self.sign_in(&mut state, account, None),
                     // Not while it is being used: what came of it is to be read.
                     "back" if state.spending.is_none() => state.view = View::Dials,
                     _ => {}
@@ -603,7 +686,7 @@ impl Hub {
             return;
         }
         let (pending, asked) = (using.pending.clone(), using.asked);
-        let program = self.world.find(account.service);
+        let program = self.program(account.service);
         let program = match self.ready(state, account, &pending, asked) {
             Ok(()) => program.ok_or(Outcome::Unsent),
             Err(outcome) => Err(outcome),
@@ -720,7 +803,22 @@ impl Hub {
         self.show(&mut state);
     }
 
-    fn add(self: &Arc<Self>, state: &mut State, service: Service) {
+    /// The key is typed: it is tried.
+    fn enter(self: &Arc<Self>, state: &mut State) {
+        let View::Key { account, .. } = state.view else {
+            return;
+        };
+        if !state.has_key() {
+            return;
+        }
+        let key = std::mem::take(&mut state.typed).trim().to_string();
+        match account {
+            Some(account) => self.sign_in(state, account, Some(key)),
+            None => self.add(state, Service::OpenCode, Some(key)),
+        }
+    }
+
+    fn add(self: &Arc<Self>, state: &mut State, service: Service, key: Option<String>) {
         if state.signing.is_some() || state.kept.added.len() >= MOST {
             return;
         }
@@ -743,12 +841,12 @@ impl Hub {
             state.note = "设置保存不了，暂时不能添加账号".into();
             return;
         }
-        self.sign_in(state, account);
+        self.sign_in(state, account, key);
     }
 
-    /// The person signs in in the browser, which closes the panel: this goes on without it.
-    fn sign_in(self: &Arc<Self>, state: &mut State, account: Account) {
-        let Some(program) = self.world.find(account.service) else {
+    /// The person signs in in the browser, which closes the panel: this goes on without it. Or they typed the `key`.
+    fn sign_in(self: &Arc<Self>, state: &mut State, account: Account, key: Option<String>) {
+        let Some(program) = self.program(account.service) else {
             return;
         };
         if state.signing.is_some() || !account.added() {
@@ -763,7 +861,10 @@ impl Hub {
         state.view = View::Edit { more: false };
         let hub = self.clone();
         std::thread::spawn(move || {
-            let signed = hub.world.sign_in(account, &program, &stop);
+            let signed = match key {
+                Some(key) => hub.world.enter(account, &key),
+                None => hub.world.sign_in(account, &program, &stop),
+            };
             let said = signed.and_then(|()| hub.world.ask(account, &program, true));
             hub.signed_in(account, said, &stop);
         });
@@ -814,6 +915,9 @@ impl Hub {
                 }
             }
             Err(_) if stopped => ("已取消登录".into(), Level::Info),
+            Err(failure) if account.service.by_key() => {
+                (failure.words(account.service), Level::Warning)
+            }
             Err(_) => (format!("{name} 没有登录成功"), Level::Warning),
         };
         if !state.kept.added.contains(&account) {
@@ -917,12 +1021,12 @@ mod tests {
         service: Service::Grok,
         number: 1,
     };
-    const GEMINI: Account = Account {
-        service: Service::Gemini,
+    const ANTIGRAVITY: Account = Account {
+        service: Service::Antigravity,
         number: 1,
     };
     const SECOND: Account = Account {
-        service: Service::Gemini,
+        service: Service::Antigravity,
         number: 2,
     };
 
@@ -1092,7 +1196,7 @@ mod tests {
             (CODEX, Ok(with_card(24.0, &[("a", DAY)]))),
             (CLAUDE, Ok(said("c@example.com", vec![week(50.0)]))),
             (GROK, Ok(said("", vec![week(76.0)]))),
-            (GEMINI, Ok(said("g@example.com", vec![week(87.0)]))),
+            (ANTIGRAVITY, Ok(said("g@example.com", vec![week(87.0)]))),
         ]);
         let hub = hub(&folder, &world);
         let wait = || {
@@ -1155,7 +1259,7 @@ mod tests {
             (CLAUDE, Ok(said("a@example.com", vec![five, long]))),
             (CODEX, Ok(with_card(24.0, &[("x", DAY)]))),
             (GROK, Err(Failure::Silent)),
-            (GEMINI, Ok(said(&mail, vec![week(87.0)]))),
+            (ANTIGRAVITY, Ok(said(&mail, vec![week(87.0)]))),
         ]);
         let hub = hub(&folder, &world);
         let first = settled(&hub);
@@ -1193,7 +1297,7 @@ mod tests {
 
         world.now.store(NOW + 3_000, Ordering::Relaxed);
         lock(&world.says).insert(CODEX, Err(Failure::Unknown));
-        lock(&world.says).insert(GEMINI, Err(Failure::Unknown));
+        lock(&world.says).insert(ANTIGRAVITY, Err(Failure::Unknown));
         let old = click(&hub, "again");
         let foot = "重置卡还剩 23 小时 · 今天 12:00 查到";
         assert_eq!(card(&old, 1).foot, foot);
@@ -1264,7 +1368,7 @@ mod tests {
         let world = world(&[
             (CLAUDE, Ok(said("", vec![five_days]))),
             (GROK, Err(Failure::Silent)),
-            (GEMINI, Ok(said("a@example.com", both))),
+            (ANTIGRAVITY, Ok(said("a@example.com", both))),
         ]);
         let hub = hub(&folder, &world);
         // Each that is there has its place, though nothing is known: without one, the plug-in is not told of a look.
@@ -1275,11 +1379,11 @@ mod tests {
 
         hub.look(false);
         let now = settled(&hub);
-        assert_eq!(asked(&world), [CLAUDE, GROK, GEMINI]);
+        assert_eq!(asked(&world), [CLAUDE, GROK, ANTIGRAVITY]);
         let words = [
             "Claude 本周剩 76% · 距重置5天",
             "Grok CLI 没有回应",
-            "Gemini 本周剩 30%，5 小时剩 8% · a@example.com",
+            "Antigravity 本周剩 30%，5 小时剩 8% · a@example.com",
         ];
         assert_eq!(now.words(), words);
         let rings = |g: &Gauge| {
@@ -1301,13 +1405,13 @@ mod tests {
         };
         assert_eq!(at(59), []);
         assert_eq!(at(60), [GROK]);
-        assert_eq!(at(300), [CLAUDE, GROK, GEMINI]);
+        assert_eq!(at(300), [CLAUDE, GROK, ANTIGRAVITY]);
         // One of its limits starts anew: what is shown of it is over.
         lock(&world.says).remove(&GROK);
         let soon = Limit::new(300, 50.0, Some(NOW + 400));
-        lock(&world.says).insert(GEMINI, Ok(said("a@example.com", vec![soon])));
-        assert_eq!(at(600), [CLAUDE, GEMINI]);
-        assert_eq!(at(660), [GEMINI]);
+        lock(&world.says).insert(ANTIGRAVITY, Ok(said("a@example.com", vec![soon])));
+        assert_eq!(at(600), [CLAUDE, ANTIGRAVITY]);
+        assert_eq!(at(660), [ANTIGRAVITY]);
     }
 
     #[test]
@@ -1346,7 +1450,7 @@ mod tests {
     #[test]
     fn an_address_that_takes_long_is_asked_for_now_and_then() {
         let folder = Folder::new();
-        let world = world(&[(GEMINI, Ok(said("a@example.com", vec![week(50.0)])))]);
+        let world = world(&[(ANTIGRAVITY, Ok(said("a@example.com", vec![week(50.0)])))]);
         let hub = hub(&folder, &world);
         let look = |after: u64, all: bool| {
             world.now.store(NOW + after, Ordering::Relaxed);
@@ -1354,15 +1458,15 @@ mod tests {
             settled(&hub);
             std::mem::take(&mut *lock(&world.asked))
         };
-        assert_eq!(look(0, false), [(GEMINI, true)]);
+        assert_eq!(look(0, false), [(ANTIGRAVITY, true)]);
         // It says none where it was not asked: the one before stays.
-        lock(&world.says).insert(GEMINI, Ok(said("", vec![week(50.0)])));
-        assert_eq!(look(300, false), [(GEMINI, false)]);
+        lock(&world.says).insert(ANTIGRAVITY, Ok(said("", vec![week(50.0)])));
+        assert_eq!(look(300, false), [(ANTIGRAVITY, false)]);
         let kept = Store::new(folder.0.clone()).read().unwrap();
-        let mail = kept.said[&GEMINI].mail.as_deref();
+        let mail = kept.said[&ANTIGRAVITY].mail.as_deref();
         assert_eq!(mail, Some("a@example.com"));
-        assert_eq!(look(400, true), [(GEMINI, true)]);
-        assert_eq!(look(ADDRESS, false), [(GEMINI, true)]);
+        assert_eq!(look(400, true), [(ANTIGRAVITY, true)]);
+        assert_eq!(look(ADDRESS, false), [(ANTIGRAVITY, true)]);
     }
 
     #[test]
@@ -1394,7 +1498,10 @@ mod tests {
         assert_eq!(edit.text("whose.grok"), "账号由 Grok CLI 登录");
         let missing = "没有找到 Codex，装好并登录后就会出现";
         assert_eq!(edit.text("whose.codex"), missing);
-        assert!(!edit.has("add"), "neither can be added");
+        let more = click(&hub, "add");
+        let new = ["claude", "codex", "grok", "opencode"].map(|s| more.has(&format!("new.{s}")));
+        assert_eq!(new, [false, false, false, true], "it needs no program");
+        click(&hub, "less");
         asked(&world);
         assert_eq!(switch(&hub, "claude", false).gauges.len(), 1);
         click(&hub, "again");
@@ -1416,7 +1523,7 @@ mod tests {
             (CLAUDE, Ok(said("c@example.com", vec![week(64.0)]))),
             (CODEX, Ok(with_card(24.0, &[("x", DAY), ("y", 9 * DAY)]))),
             (GROK, Ok(said("", vec![week(76.0)]))),
-            (GEMINI, Ok(said("one@example.com", vec![week(87.0)]))),
+            (ANTIGRAVITY, Ok(said("one@example.com", vec![week(87.0)]))),
             (
                 SECOND,
                 Ok(said("two.of.them@example.com", vec![week(42.0)])),
@@ -1459,7 +1566,7 @@ mod tests {
             ("demo", "demo", ["1", "2"]),
         ] {
             let mails = [
-                (GEMINI, format!("{one}@example.com")),
+                (ANTIGRAVITY, format!("{one}@example.com")),
                 (SECOND, format!("{two}@example.org")),
             ];
             for (account, mail) in mails {
@@ -1892,7 +1999,7 @@ mod tests {
         let folder = Folder::new();
         let one = said("one@example.com", vec![week(87.0)]);
         let two = said("two@example.com", vec![week(42.0)]);
-        let world = world(&[(GEMINI, Ok(one)), (SECOND, Ok(two))]);
+        let world = world(&[(ANTIGRAVITY, Ok(one)), (SECOND, Ok(two))]);
         let store = Store::new(folder.0.clone());
         std::fs::create_dir_all(store.of(SECOND)).unwrap();
         let file = folder.0.join("kept.json");
@@ -1930,8 +2037,8 @@ mod tests {
     #[test]
     fn a_service_has_one_ring_and_the_panel_small_cards() {
         let folder = Folder::new();
-        let gemini = |number| Account {
-            service: Service::Gemini,
+        let agy = |number| Account {
+            service: Service::Antigravity,
             number,
         };
         let of = |name: &str, left, after| {
@@ -1941,10 +2048,10 @@ mod tests {
         let world = world(&[
             (CLAUDE, of("claude", 40.0, 5 * DAY)),
             (CODEX, Ok(with_card(24.0, &[("x", DAY)]))),
-            (GEMINI, of("yohane", 80.0, 5 * DAY)),
+            (ANTIGRAVITY, of("yohane", 80.0, 5 * DAY)),
             (SECOND, of("namewong", 64.0, 9 * 3_600)),
-            (gemini(3), of("studio", 12.0, 2 * DAY)),
-            (gemini(4), of("home", 91.0, 6 * DAY)),
+            (agy(3), of("studio", 12.0, 2 * DAY)),
+            (agy(4), of("home", 91.0, 6 * DAY)),
         ]);
         let kept = r#"{"off":["grok"],"added":["agy-2","agy-3","agy-4"]}"#;
         std::fs::write(folder.0.join("kept.json"), kept).unwrap();
@@ -2014,34 +2121,34 @@ mod tests {
 
         // With none that asks for anything the program's own has the ring, and no name before half is gone.
         lock(&world.says).insert(SECOND, of("namewong", 64.0, 3 * DAY));
-        lock(&world.says).insert(gemini(3), of("studio", 55.0, 2 * DAY));
+        lock(&world.says).insert(agy(3), of("studio", 55.0, 2 * DAY));
         let calm = click(&hub, "again");
         let front = &calm.gauges[2];
         assert_eq!((front.badge.as_str(), front.halo), ("", None));
         assert_eq!(front.card.as_ref().unwrap().subtitle, "yohane@example.com");
-        lock(&world.says).insert(GEMINI, of("yohane", 50.0, 5 * DAY));
+        lock(&world.says).insert(ANTIGRAVITY, of("yohane", 50.0, 5 * DAY));
         assert_eq!(click(&hub, "again").gauges[2].badge, "Yo");
     }
 
     #[test]
     fn no_more_accounts_are_asked_than_there_are_rings() {
         let folder = Folder::new();
-        let gemini = |number| Account {
-            service: Service::Gemini,
+        let agy = |number| Account {
+            service: Service::Antigravity,
             number,
         };
         let any = || Ok(said("", vec![week(50.0)]));
-        let world = world(&[(CLAUDE, any()), (GEMINI, any())]);
-        lock(&world.says).extend((2..=5).map(|n| (gemini(n), any())));
+        let world = world(&[(CLAUDE, any()), (ANTIGRAVITY, any())]);
+        lock(&world.says).extend((2..=5).map(|n| (agy(n), any())));
         let kept = r#"{"off":["grok"],"added":["agy-2","agy-3","agy-4","agy-5"]}"#;
         std::fs::write(folder.0.join("kept.json"), kept).unwrap();
         let hub = hub(&folder, &world);
         hub.open();
         assert_eq!(settled(&hub).gauges.len(), 5);
-        let five = [CLAUDE, GEMINI, SECOND, gemini(3), gemini(4)];
+        let five = [CLAUDE, ANTIGRAVITY, SECOND, agy(3), agy(4)];
         assert_eq!(asked(&world), five);
         let store = Store::new(folder.0.clone());
-        assert_eq!(store.read().unwrap().off, [GROK, gemini(5)].into());
+        assert_eq!(store.read().unwrap().off, [GROK, agy(5)].into());
         switch(&hub, "agy-5", true);
         assert_eq!(asked(&world), [], "there is no room");
 
@@ -2061,9 +2168,9 @@ mod tests {
         lock(&world.says).insert(CLAUDE, gone);
         asked(&world);
         click(&hub, "again");
-        let five = [GROK, GEMINI, SECOND, gemini(3), gemini(5)];
+        let five = [GROK, ANTIGRAVITY, SECOND, agy(3), agy(5)];
         assert_eq!(asked(&world), five);
-        let off = [CLAUDE, CODEX, gemini(4)];
+        let off = [CLAUDE, CODEX, agy(4)];
         assert_eq!(store.read().unwrap().off, off.into());
     }
 
@@ -2072,7 +2179,7 @@ mod tests {
         let folder = Folder::new();
         let one = said("one@example.com", vec![week(87.0)]);
         let two = said("two@example.com", vec![week(42.0)]);
-        let world = world(&[(GEMINI, Ok(one)), (SECOND, Ok(two))]);
+        let world = world(&[(ANTIGRAVITY, Ok(one)), (SECOND, Ok(two))]);
         let hub = hub(&folder, &world);
         let store = Store::new(folder.0.clone());
         let blocked = folder.0.join("kept.json.new");
@@ -2148,12 +2255,12 @@ mod tests {
     #[test]
     fn there_is_an_end_to_adding_accounts() {
         let folder = Folder::new();
-        let world = world(&[(GEMINI, Ok(said("", vec![week(50.0)])))]);
+        let world = world(&[(ANTIGRAVITY, Ok(said("", vec![week(50.0)])))]);
         let kept = |added: u8| Kept {
             added: (2..=u8::MAX)
                 .take(added.into())
                 .map(|number| Account {
-                    service: Service::Gemini,
+                    service: Service::Antigravity,
                     number,
                 })
                 .collect(),
@@ -2187,7 +2294,7 @@ mod tests {
     fn an_account_is_added_and_taken_away() {
         let folder = Folder::new();
         let one = said("one@example.com", vec![week(87.0)]);
-        let world = world(&[(GEMINI, Ok(one.clone())), (SECOND, Ok(one))]);
+        let world = world(&[(ANTIGRAVITY, Ok(one.clone())), (SECOND, Ok(one))]);
         let hub = hub(&folder, &world);
         let store = Store::new(folder.0.clone());
         hub.open();
@@ -2216,7 +2323,7 @@ mod tests {
         assert!(!store.of(SECOND).exists() && !twice.has("words.agy-2"));
         add();
         sign(Some(Err(Failure::Unknown)));
-        assert_eq!(settled(&hub).text("note"), "Gemini 没有登录成功");
+        assert_eq!(settled(&hub).text("note"), "Antigravity 没有登录成功");
         add();
         let signing = seen();
         assert!(signing.has("stop") && !signing.has("add"));
@@ -2259,7 +2366,7 @@ mod tests {
         click(&hub, "remove.agy");
         assert!(!store.of(SECOND).exists());
         let kept = store.read().unwrap();
-        assert!(kept.added.is_empty() && kept.said.contains_key(&GEMINI));
+        assert!(kept.added.is_empty() && kept.said.contains_key(&ANTIGRAVITY));
 
         // A sign-in that nobody finished is gone with the next process, and a folder of nobody knows what stays.
         sign(None);
@@ -2271,6 +2378,158 @@ mod tests {
         });
         self::hub(&folder, &world);
         assert!(!store.of(SECOND).exists());
+    }
+
+    /// OpenCode's, which no program is asked about: with a key, and with three limits.
+    #[test]
+    fn an_account_with_a_key_is_added_and_has_three_rings() {
+        const OPENCODE: Account = Account {
+            service: Service::OpenCode,
+            number: 2,
+        };
+        let all = |month| {
+            vec![
+                Limit::new(300, 88.0, Some(NOW + 3 * 3_600)),
+                Limit::new(WEEK, 60.0, Some(NOW + 5 * DAY)),
+                Limit::new(43_200, month, Some(NOW + 9 * DAY)),
+            ]
+        };
+        let folder = Folder::new();
+        let world = world(&[
+            (CLAUDE, Ok(said("a@example.com", vec![week(64.0)]))),
+            (OPENCODE, Err(Failure::SignedOut)),
+        ]);
+        let hub = stacked(&folder, &world);
+        let store = Store::new(folder.0.clone());
+        hub.open();
+        assert_eq!(settled(&hub).gauges.len(), 1, "it is not there by itself");
+        let typed = |value: &str| {
+            hub.event(&Event::Changed {
+                id: "key".into(),
+                value: value.into(),
+            });
+            let seen = seen();
+            let enter = seen.tree.as_ref().unwrap().find("enter").unwrap();
+            matches!(enter.kind, Kind::Button { enabled: true, .. })
+        };
+        click(&hub, "edit");
+        click(&hub, "add");
+        let page = click(&hub, "new.opencode");
+        let field = page.tree.as_ref().unwrap().find("key").unwrap();
+        assert!(matches!(field.kind, Kind::TextField { masked: true, .. }));
+        assert_eq!(
+            [typed(" "), typed("a b"), typed("sk-1")],
+            [false, false, true]
+        );
+        // It is still there after the page that has the key took the panel away, and not after a look at something else.
+        click(&hub, "keys");
+        assert_eq!(*lock(&world.browsed), [KEYS]);
+        hub.close();
+        hub.open();
+        assert!(settled(&hub).has("key") && !hub.state().has_key());
+        hub.close();
+        hub.open();
+        assert!(!settled(&hub).has("key"));
+
+        // One that is refused leaves nothing.
+        let add = |key: &str| {
+            click(&hub, "new.opencode");
+            hub.event(&Event::Submitted {
+                id: "key".into(),
+                value: key.into(),
+            });
+            settled(&hub)
+        };
+        let refused = add("sk-1 ");
+        let note = "OpenCode 的密钥不能用，或没有 Go 订阅";
+        assert_eq!(refused.text("note"), note);
+        assert!(hub.state().kept.added.is_empty());
+        lock(&world.says).insert(OPENCODE, Ok(said("", all(29.0))));
+        let added = add("sk-2");
+        assert_eq!(added.text("note"), "已添加 OpenCode");
+        assert_eq!(added.text("whose.opencode-2"), "用你贴上的密钥查询");
+        let keys = [(OPENCODE, "sk-1".into()), (OPENCODE, "sk-2".into())];
+        assert_eq!(*lock(&world.keys), keys);
+        assert!(hub.state().typed.is_empty());
+        let gauge = &added.gauges[1];
+        let rings: Vec<_> = gauge.rings.iter().map(|r| r.value).collect();
+        assert_eq!(rings, [29, 60, 88], "the month outside");
+        let words = "OpenCode 本月剩 29%，本周剩 60%，5 小时剩 88% · 距重置5天";
+        assert_eq!(gauge.text, words);
+        assert!(gauge.card.as_ref().unwrap().fits());
+
+        // The week is the number.
+        let page = click(&hub, "done");
+        let dial = &page.dials()[1];
+        let number = [&*dial.value, &*dial.label];
+        assert_eq!(number, ["60", "本周剩余"]);
+        assert_eq!(lines(dial), ["本月 29%", "5 小时 88%"]);
+        assert_eq!((dial.rings.len(), dial.foot.as_str()), (3, ""));
+        assert_eq!(dial.note, "距重置5天\n比匀速多用11%");
+        // Beside a long address there is less room.
+        let long = said("somebody.with.a.name@example.com", vec![week(64.0)]);
+        lock(&world.says).insert(CLAUDE, Ok(long));
+        assert_eq!(click(&hub, "again").dials()[1].note, "距重置5天");
+        lock(&world.says).insert(OPENCODE, Ok(said("", all(9.0))));
+        let low = click(&hub, "again");
+        assert_eq!(low.dials()[1].foot, "本月快用完");
+        assert_eq!(low.gauges[1].halo, Some(Level::Error));
+
+        // A FinalTools with room for two shows the two that end first.
+        let kept = store.read().unwrap();
+        assert!(kept.added.contains(&OPENCODE));
+        let old = self::hub(&folder, &world);
+        let rings: Vec<_> = settled(&old).gauges[1]
+            .rings
+            .iter()
+            .map(|r| r.value)
+            .collect();
+        assert_eq!(rings, [60, 88]);
+
+        // The key is taken back some day.
+        lock(&world.says).insert(OPENCODE, Err(Failure::SignedOut));
+        let out = click(&hub, "again");
+        let dial = &out.dials()[1];
+        let words = [&*dial.label, &*dial.buttons[0].label];
+        assert_eq!(words, ["密钥不能用", "换一个密钥"]);
+        press(&hub, OPENCODE, "sign");
+        lock(&world.says).insert(OPENCODE, Ok(said("", all(29.0))));
+        assert!(typed("sk-3"));
+        assert_eq!(click(&hub, "enter").text("note"), "已重新登录 OpenCode");
+        // In the input box it is one only where a key is asked for.
+        let text = String::from("sk-4");
+        hub.event(&Event::Entered { text: text.clone() });
+        assert_eq!(lock(&world.keys).len(), 3);
+        let third = Account {
+            number: 3,
+            ..OPENCODE
+        };
+        lock(&world.says).insert(third, Err(Failure::Silent));
+        click(&hub, "new.opencode");
+        hub.event(&Event::Entered { text });
+        settled(&hub);
+        assert_eq!(lock(&world.keys)[3], (third, "sk-4".into()));
+        assert_eq!(lock(&world.keys)[2], (OPENCODE, "sk-3".into()));
+    }
+
+    /// Six services with a ring each: one from before six ends the plug-in that sends as many.
+    #[test]
+    fn a_ring_for_each_service_where_there_is_room() {
+        let folder = Folder::new();
+        let any = || Ok(said("", vec![week(50.0)]));
+        let opencode = Account {
+            service: Service::OpenCode,
+            number: 2,
+        };
+        let all = [CLAUDE, CODEX, GROK, ANTIGRAVITY, opencode];
+        let world = world(&all.map(|a| (a, any())));
+        let kept = r#"{"added":["opencode-2"]}"#;
+        std::fs::write(folder.0.join("kept.json"), kept).unwrap();
+        let hub = stacked(&folder, &world);
+        assert_eq!(settled(&hub).gauges.len(), all.len());
+        hub.state().six = false;
+        hub.open();
+        assert_eq!(settled(&hub).gauges.len(), GAUGES);
     }
 
     #[test]
@@ -2318,7 +2577,7 @@ mod tests {
             (CLAUDE, Ok(claude)),
             (CODEX, Ok(codex)),
             (GROK, Ok(said("", vec![limit(long, 76.0, 74)]))),
-            (GEMINI, Ok(first)),
+            (ANTIGRAVITY, Ok(first)),
             (SECOND, Ok(second)),
         ]);
         let kept = r#"{"added":["agy-2"]}"#;

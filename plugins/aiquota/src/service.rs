@@ -11,14 +11,16 @@ pub enum Service {
     Claude,
     ChatGpt,
     Grok,
-    Gemini,
+    Antigravity,
+    OpenCode,
 }
 
-pub const ALL: [Service; 4] = [
+pub const ALL: [Service; 5] = [
     Service::Claude,
     Service::ChatGpt,
     Service::Grok,
-    Service::Gemini,
+    Service::Antigravity,
+    Service::OpenCode,
 ];
 
 impl Service {
@@ -27,17 +29,19 @@ impl Service {
             Service::Claude => "Claude",
             Service::ChatGpt => "ChatGPT",
             Service::Grok => "Grok",
-            Service::Gemini => "Gemini",
+            Service::Antigravity => "Antigravity",
+            Service::OpenCode => "OpenCode",
         }
     }
 
-    /// The program that is asked, as the person knows it.
+    /// What is asked, as the person knows it: a program, or the service itself.
     pub fn program(self) -> &'static str {
         match self {
             Service::Claude => "Claude Code",
             Service::ChatGpt => "Codex",
             Service::Grok => "Grok CLI",
-            Service::Gemini => "Antigravity CLI",
+            Service::Antigravity => "Antigravity CLI",
+            Service::OpenCode => "OpenCode",
         }
     }
 
@@ -46,13 +50,19 @@ impl Service {
             Service::Claude => "claude",
             Service::ChatGpt => "codex",
             Service::Grok => "grok",
-            Service::Gemini => "agy",
+            Service::Antigravity => "agy",
+            Service::OpenCode => "opencode",
         }
     }
 
-    /// Whether its program can be signed in once more in another folder.
+    /// Whether the person can add accounts here: its program can be signed in once more in another folder, or there is none.
     pub fn takes_more(self) -> bool {
-        matches!(self, Service::ChatGpt | Service::Gemini)
+        matches!(self, Service::ChatGpt | Service::Antigravity) || self.by_key()
+    }
+
+    /// Whether it is asked with a key the person typed here, and no program: each of its accounts was added.
+    pub fn by_key(self) -> bool {
+        self == Service::OpenCode
     }
 
     pub fn logo(self, dark: bool) -> &'static [u8] {
@@ -62,7 +72,9 @@ impl Service {
             (Service::ChatGpt, false) => include_bytes!("../logos/openai-light.png"),
             (Service::Grok, true) => include_bytes!("../logos/grok-dark.png"),
             (Service::Grok, false) => include_bytes!("../logos/grok-light.png"),
-            (Service::Gemini, _) => include_bytes!("../logos/gemini.png"),
+            (Service::Antigravity, _) => include_bytes!("../logos/antigravity.png"),
+            (Service::OpenCode, true) => include_bytes!("../logos/opencode-dark.png"),
+            (Service::OpenCode, false) => include_bytes!("../logos/opencode-light.png"),
         }
     }
 }
@@ -84,6 +96,11 @@ impl Account {
     /// Whether the person added it here.
     pub fn added(self) -> bool {
         self.number > 1
+    }
+
+    /// Which of its service's accounts it is, as the person counts: where there is no program the first is one that was added.
+    pub fn nth(self) -> u8 {
+        self.number - u8::from(self.service.by_key())
     }
 }
 
@@ -117,11 +134,21 @@ impl TryFrom<String> for Account {
             },
         };
         ALL.into_iter()
-            .find(|service| service.command() == command && (number == 1 || service.takes_more()))
+            .find(|service| {
+                service.command() == command
+                    && if number == 1 {
+                        !service.by_key()
+                    } else {
+                        service.takes_more()
+                    }
+            })
             .map(|service| Account { service, number })
             .ok_or(text)
     }
 }
+
+/// Minutes.
+pub const WEEK: u32 = 7 * 24 * 60;
 
 /// One of a plan's limits: so much in so long.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -157,10 +184,10 @@ impl Limit {
     pub fn name(&self) -> String {
         match self.minutes {
             0 => "目前".into(),
-            m if m % 10_080 == 0 && m > 10_080 => format!("{} 周", m / 10_080),
-            10_080 => "本周".into(),
+            WEEK => "本周".into(),
             // A calendar month, whichever.
             40_320..=44_640 => "本月".into(),
+            m if m % WEEK == 0 => format!("{} 周", m / WEEK),
             m if m % 1_440 == 0 => format!("{} 天", m / 1_440),
             m if m % 60 == 0 => format!("{} 小时", m / 60),
             m => format!("{m} 分钟"),
@@ -203,6 +230,13 @@ impl Reading {
         limits
     }
 
+    /// The one an account is told by: the week's, or the longest where there is none.
+    pub fn first(&self, now: u64) -> Option<&Limit> {
+        let limits = self.limits(now);
+        let week = limits.iter().find(|l| l.minutes == WEEK);
+        week.or(limits.first()).copied()
+    }
+
     /// Those that can be used yet, the one that is over first at the beginning.
     pub fn cards(&self, now: u64) -> Vec<&Card> {
         let mut cards: Vec<_> = self.cards.iter().filter(|c| c.holds(now)).collect();
@@ -233,6 +267,10 @@ impl Failure {
     pub fn words(self, service: Service) -> String {
         let program = service.program();
         match self {
+            // Which of the two it is, the service does not always say.
+            Failure::SignedOut if service.by_key() => {
+                format!("{program} 的密钥不能用，或没有 Go 订阅")
+            }
             Failure::Missing => format!("没有找到 {program}"),
             Failure::SignedOut => format!("{program} 没有用订阅账号登录"),
             Failure::Silent => format!("{program} 没有回应"),
@@ -298,6 +336,22 @@ mod tests {
     }
 
     #[test]
+    fn an_account_is_told_by_its_week() {
+        let first = |minutes: &[u32]| {
+            let limits = minutes.iter().map(|m| Limit::new(*m, 50.0, None));
+            let limits = limits.collect();
+            let reading = Reading {
+                limits,
+                ..Reading::default()
+            };
+            reading.first(0).map(|l| l.minutes)
+        };
+        assert_eq!(first(&[300, WEEK, 43_200]), Some(WEEK));
+        assert_eq!(first(&[300, 43_200]), Some(43_200));
+        assert_eq!((first(&[300]), first(&[])), (Some(300), None));
+    }
+
+    #[test]
     fn a_card_that_is_over_is_none() {
         let card = |expires| Card { id: None, expires };
         let reading = Reading {
@@ -318,7 +372,7 @@ mod tests {
         let read = |text: &str| Account::try_from(text.to_string()).ok();
         assert_eq!(read("claude"), Some(Account::first(Service::Claude)));
         let second = read("agy-2").unwrap();
-        assert_eq!((second.service, second.number), (Service::Gemini, 2));
+        assert_eq!((second.service, second.number), (Service::Antigravity, 2));
         assert_eq!(
             (second.to_string().as_str(), second.added()),
             ("agy-2", true)
@@ -343,6 +397,7 @@ mod tests {
             "claude-2",
             "grok-2",
             "..",
+            "opencode",
             "agy-2/..",
             r"accounts\codex-2",
         ] {
@@ -354,7 +409,7 @@ mod tests {
     fn every_account_name_round_trips() {
         for service in ALL {
             let most = if service.takes_more() { u8::MAX } else { 1 };
-            for number in 1..=most {
+            for number in 1 + u8::from(service.by_key())..=most {
                 let account = Account { service, number };
                 assert_eq!(Account::try_from(account.to_string()), Ok(account));
             }

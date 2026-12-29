@@ -24,6 +24,9 @@ pub const MAX_THEME: usize = 64 * 1024;
 pub const MAX_CREDIT: usize = 128;
 /// The kinds of picture a theme has.
 pub const PICTURES: [&str; 2] = ["png", "jpg"];
+/// The most bytes a picture has, and the most pixels it is wide and high.
+pub const MAX_PICTURE: usize = 4 * 1024 * 1024;
+pub const PICTURE_SIZE: (u32, u32) = (1_920, 1_200);
 /// How high a character is, in parts of a hundred of the results' height.
 pub const CHARACTER_HEIGHT: std::ops::RangeInclusive<u8> = 30..=100;
 

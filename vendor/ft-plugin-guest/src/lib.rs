@@ -153,6 +153,15 @@ impl Remote {
         true
     }
 
+    /// Whether this FinalTools takes six gauges ([`Remote::gauges`]) and three rings around an icon, in the input row and in dials.
+    /// One from before takes five and two, and ends the plug-in for more.
+    pub fn takes_six(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_six());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Image indices refer to this slice, in order.
     pub fn blocks(&self, mut layout: ft_plugin_core::blocks::Layout, images: &[&[u8]]) {
         if !self.takes_blocks() {
