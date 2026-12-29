@@ -32,6 +32,8 @@
 //!
 //!   battery-unknown    Windows does not know of the battery
 //!
+//!   names          lines of `computer` or `account` and a name that is one of those not to be copied, too; with a line `only`
+//!                  the real ones are not
 //!   parents        lines of a number and the number of its parent, which is taken for certain
 //!   private-hidden the memory of the process of that number is not known
 //!
@@ -54,7 +56,12 @@
 //!   rights         each right to a process that is asked for is noted in rights.txt
 //!   reads          each reading and each question to a disk is noted in reads.txt
 //!
+//!   made-up.json   a computer that is made up (see [`fake`])
+//!   draws          what is painted of each curve is noted in drawn.txt
+//!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
+
+pub(crate) mod fake;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -71,6 +78,7 @@ use crate::metrics::sys::end::Asked;
 use crate::metrics::sys::list::Raw;
 use crate::metrics::sys::refused;
 use crate::metrics::Counters;
+use crate::processes::copy::Names;
 use crate::settings::store::FILE;
 use crate::source::Lack;
 use crate::system::{Contrast, Look};
@@ -360,6 +368,22 @@ pub(crate) fn copies(text: &[u16], is_private: bool) -> Option<bool> {
         say("copied.txt", &format!("{is_private} {}", units.join(" ")));
     }
     Some(is_free)
+}
+
+pub(crate) fn names(mut all: Names) -> Names {
+    let lines = text("names").unwrap_or_default();
+    if lines.lines().any(|line| line == "only") {
+        all.computers.clear();
+        all.accounts.clear();
+    }
+    for line in lines.lines() {
+        match line.split_once(' ') {
+            Some(("computer", name)) => all.computers.push(name.into()),
+            Some(("account", name)) => all.accounts.push(name.into()),
+            _ => {}
+        }
+    }
+    all
 }
 
 /// Who is to have started whom.

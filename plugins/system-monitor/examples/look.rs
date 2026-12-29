@@ -4,7 +4,7 @@
 //!   look modules <pid>    the libraries it holds, by where they are from
 //!   look gpu <exe>        whether looking at a sleeping graphics card, or drawing the window, wakes it
 //!   look gpuwhy <exe>     when the window wakes it, against as long without the window
-//!   look gpurest <exe> <s> <n>  each page in n windows left alone and minimized for that long, without the moments in
+//!   look gpurest <exe> <s> <n> [page]...  each page in n windows left alone and minimized for that long, without the moments in
 //!                         between: what one does now and then, many do often
 //!   look gpuwatch <exe> <n>  the same in n turns of 30 s each
 //!   look disk             the control codes each way of asking about disks sends
@@ -63,6 +63,7 @@ fn main() {
             Path::new(&args[1]),
             args[2].parse().unwrap(),
             args[3].parse().unwrap(),
+            &args[4..],
         ),
         "gpuwatch" => gpuwatch(Path::new(&args[1]), args[2].parse().unwrap()),
         "disk" => disk(),
@@ -623,7 +624,9 @@ fn shown(exe: &Path, long: Duration, wish: Option<&str>) -> bool {
 }
 
 /// SM-SAFE-13: whether what goes on all the time wakes a card, apart from a window's coming and going.
-fn gpurest(exe: &Path, seconds: u64, copies: usize) {
+fn gpurest(exe: &Path, seconds: u64, copies: usize, pages: &[String]) {
+    let usual = ["settings", "privacy", "about", "trial"].map(str::to_owned);
+    let pages = if pages.is_empty() { &usual } else { pages };
     let cards = cards();
     let card = cards.iter().find(|c| power(c.node) == 4);
     let node = card.expect("one that sleeps").node;
@@ -632,8 +635,7 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize) {
     let without = wakings(node, 4 * long, || ());
     println!("no window, {} s in a row: {without:?}", 4 * seconds);
     if !without.is_empty() {
-        println!("not valid: something else wakes the card");
-        return;
+        println!("not valid: something else wakes the card. What follows can only be compared");
     }
     let mut sums = [0; 3];
     let mut say = |at: usize, what: &str, page: &str| {
@@ -642,7 +644,7 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize) {
         sums[at] += all.len();
         println!("{page:<9} {what:<10} {all:?}");
     };
-    for page in ["settings", "privacy", "about", "trial"] {
+    for page in pages {
         say(0, "no window", page);
         let top = std::env::temp_dir().join(format!("system-monitor-rest-{}", std::process::id()));
         let frame = format!(
@@ -672,7 +674,7 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize) {
     }
     println!(
         "wakings in {} s each: no window {}, open {}, minimized {}",
-        4 * seconds,
+        pages.len() as u64 * seconds,
         sums[0],
         sums[1],
         sums[2]

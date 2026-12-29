@@ -46,6 +46,17 @@ pub fn row(cells: Vec<(Field, Cell)>, names: &Names) -> Copied {
     copied
 }
 
+/// One below the other.
+pub fn lines(cells: &[Cell], names: &Names) -> Copied {
+    let lines: Vec<Copied> = cells.iter().map(|of| cell(of, names)).collect();
+    let text: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    Copied {
+        text: text.join("\r\n"),
+        replaced: lines.iter().map(|l| l.replaced).sum(),
+        left_out: Vec::new(),
+    }
+}
+
 /// `field` is one that may be copied.
 pub fn cell(cell: &Cell, names: &Names) -> Copied {
     let mut copied = Copied::default();
@@ -379,6 +390,28 @@ mod tests {
         is(r"\\Server-1\share\pc", r"\\<电脑名称>\share\<电脑名称>", 2);
         is(r"\\?\UNC\10.0.0.1\s", r"\\?\UNC\<电脑名称>\s", 1);
         is(r"\\?\Volume{1}\x", r"\\?\Volume{1}\x", 0);
+    }
+
+    /// SM-REQ-636: of names that have letters in common the longest counts, and then the first.
+    #[test]
+    fn letters_of_two_names_are_replaced_once() {
+        let names = |computer: &str, accounts: &[&str]| Names {
+            computers: vec![computer.into()],
+            accounts: accounts.iter().map(ToString::to_string).collect(),
+            ..Names::default()
+        };
+        let of = |text, names| redacted(&outside(text), &names);
+        assert_eq!(
+            of("LAB-PC-USER", names("LAB-PC", &["PC-USER"])),
+            ("LAB-<账号名称>".into(), 1)
+        );
+        for accounts in [["QA-AB", "AB-CD"], ["AB-CD", "QA-AB"]] {
+            assert_eq!(
+                of("QA-AB-CD", names("X", &accounts)),
+                ("<账号名称>-CD".into(), 1)
+            );
+        }
+        assert_eq!(of("del /q Guest", names("X", &[])).1, 0);
     }
 
     #[test]

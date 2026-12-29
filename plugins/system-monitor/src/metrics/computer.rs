@@ -25,6 +25,10 @@ pub struct ProcessorReader {
 
 impl ProcessorReader {
     pub fn read(&mut self, gap: Duration) -> Result<Processors, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(made) = crate::trial::fake::processors() {
+            return made;
+        }
         let read = super::read("processors", "", || Ok(list::processors()));
         let (groups, taken) = read.inspect_err(|_| self.before = None)?;
         Ok(self.take(groups, taken, gap))
@@ -91,6 +95,10 @@ fn busy(before: &Processor, now: &Processor) -> Shown<f64> {
 }
 
 pub fn memory() -> Result<Memory, Lack> {
+    #[cfg(feature = "trial")]
+    if let Some(made) = crate::trial::fake::memory() {
+        return made;
+    }
     let memory = super::read("memory", "", computer::memory)?;
     match memory {
         // Nor is there a computer with 256 TB.
@@ -121,6 +129,10 @@ pub struct Battery {
 
 /// None on a computer without one (SM-EDGE-311).
 pub fn battery() -> Result<Option<Battery>, Lack> {
+    #[cfg(feature = "trial")]
+    if let Some(made) = crate::trial::fake::battery() {
+        return made;
+    }
     super::read("battery", "", computer::battery).map(of_battery)
 }
 
@@ -173,6 +185,10 @@ pub struct NetworkReader {
 
 impl NetworkReader {
     pub fn read(&mut self, gap: Duration) -> Result<Networks, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(made) = crate::trial::fake::network() {
+            return made;
+        }
         let read = super::read("network", "", network::interfaces);
         let (all, taken) = read.inspect_err(|_| self.taken = None)?;
         Ok(self.take(all, taken, gap))

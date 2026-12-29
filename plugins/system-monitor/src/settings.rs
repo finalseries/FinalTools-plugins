@@ -38,12 +38,15 @@ pub const INTERVAL: usize = 1;
 pub const VIEW: usize = 2;
 pub const SORT: usize = 3;
 pub const ORDER: usize = 4;
+/// How long the curves are, and whether there is one for each logical processor.
+pub const RANGE: usize = 5;
+pub const EACH: usize = 6;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 5;
+pub const COLUMN: usize = 7;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 19] = [
+pub static ITEMS: [Item; 21] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -139,6 +142,38 @@ pub static ITEMS: [Item; 19] = [
             Choice {
                 raw: "\"rising\"",
                 name: words::RISING,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "performance_range",
+        name: words::RANGE,
+        what: words::RANGE_WHAT,
+        choices: &[
+            Choice {
+                raw: "1",
+                name: words::RANGE_1,
+            },
+            Choice {
+                raw: "10",
+                name: words::RANGE_10,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "performance_processors",
+        name: words::EACH,
+        what: words::EACH_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"all\"",
+                name: words::EACH_ALL,
+            },
+            Choice {
+                raw: "\"each\"",
+                name: words::EACH_ONE,
             },
         ],
         default: 0,

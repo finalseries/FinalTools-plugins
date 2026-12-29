@@ -54,31 +54,6 @@ struct Across {
     aside: Pixels,
 }
 
-/// All of a cell, for the pointer.
-struct Tip {
-    view: Box<dyn Fn() -> AnyElement>,
-    colors: Palette,
-}
-
-impl Render for Tip {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().pl_2().pt_3().child(
-            div()
-                .max_w(rems(36.))
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(color(self.colors.edge))
-                .bg(color(self.colors.card))
-                .text_color(color(self.colors.text))
-                .font_family("Microsoft YaHei UI")
-                .text_sm()
-                .child((self.view)()),
-        )
-    }
-}
-
 /// What is said beside the name of a row. It is there to be seen and heard, and takes no part in the order, the groups, the
 /// search or what is copied: those only know [`Field`]s. (08 names the services of a process here.)
 fn beside_name(row: &Row) -> Vec<SharedString> {
@@ -506,21 +481,6 @@ impl Shell {
             )
             .on_drag(Dragged::Edge(field), |_, _, _, cx| cx.new(|_| Empty));
         div().w(wide).h_full().relative().child(button).child(edge)
-    }
-
-    fn tip(
-        &self,
-        view: impl Fn() -> AnyElement + Clone + 'static,
-    ) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
-        let colors = self.colors();
-        move |_, cx| {
-            let view = view.clone();
-            let tip = Tip {
-                view: Box::new(view),
-                colors,
-            };
-            cx.new(|_| tip).into()
-        }
     }
 
     fn rows_view(

@@ -4,7 +4,7 @@
 
 use gpui::accesskit::Node;
 use gpui::prelude::*;
-use gpui::{div, AnyElement, Div, Role, SharedString, Stateful};
+use gpui::{div, rems, AnyElement, Context, Div, Role, SharedString, Stateful, Window};
 
 #[cfg(feature = "trial")]
 use super::view::words_of;
@@ -58,7 +58,66 @@ fn pieces(of: &Outside, is_line: bool, colors: Palette) -> Vec<AnyElement> {
         .collect()
 }
 
+/// All of a cell, for the pointer.
+struct Tip {
+    view: Box<dyn Fn() -> AnyElement>,
+    colors: Palette,
+}
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().pl_2().pt_3().child(
+            div()
+                .max_w(rems(36.))
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(color(self.colors.edge))
+                .bg(color(self.colors.card))
+                .text_color(color(self.colors.text))
+                .font_family("Microsoft YaHei UI")
+                .text_sm()
+                .child((self.view)()),
+        )
+    }
+}
+
+/// All of a cell, in as many lines as it needs, and the reasons of its states.
+pub fn full(cell: &Cell, colors: Palette) -> gpui::Div {
+    let part = |part: &Part| match part {
+        Part::Own(text) => vec![div().min_w_0().child(text.clone()).into_any_element()],
+        Part::Outside(of) => pieces(of, false, colors),
+        Part::Missing(count) => {
+            vec![div().child(missing(*count)).into_any_element()]
+        }
+        Part::State(state) => vec![boxed(state.whole(), colors).min_w_0().into_any_element()],
+    };
+    let parts: Vec<_> = cell.iter().flat_map(part).collect();
+    div()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .children(parts)
+}
+
 impl Shell {
+    pub(super) fn tip(
+        &self,
+        view: impl Fn() -> AnyElement + Clone + 'static,
+    ) -> impl Fn(&mut Window, &mut gpui::App) -> gpui::AnyView + 'static {
+        let colors = self.colors();
+        move |_, cx| {
+            let view = view.clone();
+            let tip = Tip {
+                view: Box::new(view),
+                colors,
+            };
+            cx.new(|_| tip).into()
+        }
+    }
+
     /// Something this program says in the place of a value.
     #[cfg(feature = "trial")]
     pub(super) fn state(&self, id: SharedString, words: SharedString) -> AnyElement {
@@ -131,24 +190,8 @@ impl Shell {
         }
     }
 
-    /// All of a cell, in as many lines as it needs, and the reasons of its states.
     pub(super) fn in_full(&self, cell: &Cell) -> gpui::Div {
-        let colors = self.colors();
-        let part = |part: &Part| match part {
-            Part::Own(text) => vec![div().min_w_0().child(text.clone()).into_any_element()],
-            Part::Outside(of) => pieces(of, false, colors),
-            Part::Missing(count) => {
-                vec![div().child(missing(*count)).into_any_element()]
-            }
-            Part::State(state) => vec![boxed(state.whole(), colors).min_w_0().into_any_element()],
-        };
-        let parts: Vec<_> = cell.iter().flat_map(part).collect();
-        div()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .children(parts)
+        full(cell, self.colors())
     }
 
     #[cfg(feature = "trial")]

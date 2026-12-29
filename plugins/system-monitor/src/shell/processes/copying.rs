@@ -6,7 +6,7 @@ use std::sync::mpsc::{channel, Sender};
 
 use gpui::{Context, SharedString, Window};
 
-use super::super::{Letter, Question, Shell};
+use super::super::{Letter, Page, Question, Shell};
 use super::name_of;
 use crate::metrics::outside::Outside;
 use crate::processes::copy::{self, Copied as Done};
@@ -99,8 +99,13 @@ impl Shell {
 
     /// The usual key for it: of a field that is looked at that one, and or else the row that is chosen (SM-REQ-438).
     pub(in super::super) fn copy_usual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != super::Page::Processes || self.asking.is_some() || self.has_popup() {
+        if self.asking.is_some() || self.has_popup() {
             return;
+        }
+        match self.page {
+            Page::Processes => {}
+            Page::Performance => return self.copy_item(),
+            _ => return,
         }
         let at = self.controls.get_mut().focused(window);
         match at.is_some_and(|at| at == super::closer::FIELDS) {
@@ -139,10 +144,14 @@ impl Shell {
     }
 
     /// Windows is asked for the names each time, which may take a moment: they may be others by now.
-    fn copy(&self, made: impl FnOnce(&copy::Names) -> Done + Send + 'static) {
+    pub(in super::super) fn copy(&self, made: impl FnOnce(&copy::Names) -> Done + Send + 'static) {
         let (mail, clipboard) = (self.mail.clone(), self.processes.clipboard.clone());
+        let page = self.page;
         self.processes.copying.add(move || {
-            let copied = match names::read() {
+            let names = names::read();
+            #[cfg(feature = "trial")]
+            let names = names.map(crate::trial::names);
+            let copied = match names {
                 None => Err(NotCopied::NoNames),
                 Some(names) => {
                     let done = made(&names);
@@ -154,12 +163,13 @@ impl Shell {
                     copied.ok_or(NotCopied::Busy)
                 }
             };
-            mail.send(Letter::Copied(copied));
+            mail.send(Letter::Copied(page, copied));
         });
     }
 
     pub(in super::super) fn copied(
         &mut self,
+        page: Page,
         result: Result<Copied, NotCopied>,
         cx: &mut Context<Self>,
     ) {
@@ -179,7 +189,7 @@ impl Shell {
             Err(NotCopied::Busy) => words::NOT_COPIED.text(),
             Err(NotCopied::NoNames) => words::NOT_COPIED_NAMES.text(),
         };
-        self.say(word, cx);
+        self.say_on(page, word, cx);
     }
 
     /// At once if it is all there and can be seen as it is, and or else after a question (SM-REQ-432, 434).
@@ -215,6 +225,6 @@ impl Shell {
             true => words::COMMAND_COPIED,
             false => words::NOT_COPIED,
         };
-        self.say(word.text(), cx);
+        self.say_on(Page::Processes, word.text(), cx);
     }
 }

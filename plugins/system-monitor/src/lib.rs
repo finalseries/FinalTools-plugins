@@ -10,6 +10,7 @@ pub mod disk;
 pub mod ending;
 pub mod frame;
 pub mod metrics;
+pub mod performance;
 pub mod processes;
 pub mod running;
 pub mod settings;

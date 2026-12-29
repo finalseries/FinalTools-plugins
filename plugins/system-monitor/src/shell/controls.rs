@@ -28,6 +28,8 @@ pub const NOTICES: &str = "notices";
 pub enum Region {
     Notices,
     Page,
+    /// The list of the page of performance, which is scrolled by itself.
+    Items,
     /// What is over the page until something in it is chosen, or something beside it pressed.
     Popup,
     Question,
@@ -77,12 +79,19 @@ impl Controls {
         self.now.iter().find(|s| s.name == at)?.region
     }
 
-    /// The handle of a part that the keyboard comes to so that it can be scrolled.
-    pub fn part(&mut self, name: &'static str, region: Region, cx: &mut App) -> FocusHandle {
+    /// The handle of a part that the keyboard comes to so that it can be scrolled. `place` is that of what is to be brought
+    /// into sight then, if anything is.
+    pub fn part(
+        &mut self,
+        name: &'static str,
+        region: Region,
+        place: Option<Rc<Cell<Bounds<Pixels>>>>,
+        cx: &mut App,
+    ) -> FocusHandle {
         self.now.push(Seen {
             name: name.into(),
             region: Some(region),
-            place: None,
+            place,
         });
         self.handle(name, cx)
     }
@@ -381,9 +390,7 @@ impl Shell {
         }
         let line = self.line_to_show(window);
         let Some((region, at)) = self.controls.get_mut().arrived(window) else {
-            if let Some(at) = line {
-                self.bring_into_sight(&self.page_scroll, at, window, cx);
-            }
+            self.show_line(line, window, cx);
             return;
         };
         let read = std::mem::take(&mut self.controls.get_mut().read);
@@ -393,25 +400,38 @@ impl Shell {
         if let Some(name) = self.controls.get_mut().focused(window) {
             self.show_title(&name, window, cx);
         }
-        let Some(handle) = self.scrolled(region) else {
-            return;
-        };
-        self.bring_into_sight(handle, at, window, cx);
-        if let Some(at) = line {
+        // Where they are is known from before it is scrolled: only once, and by the smaller of the two.
+        self.show_line(line.or(Some((region, at))), window, cx);
+    }
+
+    fn show_line(
+        &self,
+        line: Option<(Region, Bounds<Pixels>)>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((region, mut at)) = line else { return };
+        if let Some(handle) = self.scrolled(region) {
+            at.origin.y += self.bring_into_sight(handle, at, window, cx);
+        }
+        // In a small window that list is in the page, which is scrolled too.
+        if region == Region::Items && !self.is_split(window) {
             self.bring_into_sight(&self.page_scroll, at, window, cx);
         }
     }
 
+    /// By how much it moves.
     fn bring_into_sight(
         &self,
         handle: &ScrollHandle,
         at: Bounds<Pixels>,
         window: &Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Pixels {
         let view = handle.bounds();
         let room = window.rem_size() / 2.;
         let mut offset = handle.offset();
+        let before = offset.y;
         if at.top() < view.top() + room {
             offset.y += view.top() + room - at.top();
         } else if at.bottom() > view.bottom() - room {
@@ -419,11 +439,12 @@ impl Shell {
             let most = at.top() - view.top() - room;
             offset.y -= (at.bottom() - view.bottom() + room).min(most);
         } else {
-            return;
+            return Pixels::ZERO;
         }
         offset.y = offset.y.clamp(-handle.max_offset().y, gpui::px(0.));
         handle.set_offset(offset);
         cx.notify();
+        offset.y - before
     }
 }
 

@@ -2,6 +2,7 @@
 //! what is in the files meanwhile.
 #![allow(dead_code)]
 
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,6 +21,28 @@ use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
+
+/// Whether the name is in the text as a word by itself: a short one may be a part of something else. What stands for a name
+/// may have the letters of one.
+pub fn has_word(text: &str, name: &str) -> bool {
+    use system_monitor::words;
+    let instead = [
+        words::INSTEAD_COMPUTER.text(),
+        words::INSTEAD_ACCOUNT.text(),
+        words::INSTEAD_ADDRESS.text(),
+        "%USERPROFILE%".into(),
+    ];
+    let mut text = text.to_owned();
+    for of in &instead {
+        text = text.replace(&**of, "<>");
+    }
+    let (text, name) = (text.to_lowercase(), name.to_lowercase());
+    let letter = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+    text.match_indices(&name).any(|(at, name)| {
+        let (before, behind) = (&text[..at], &text[at + name.len()..]);
+        !letter(before.chars().next_back()) && !letter(behind.chars().next())
+    })
+}
 
 pub fn until<T>(what: &str, limit: Duration, mut found: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + limit;
@@ -177,6 +200,18 @@ impl Place {
     pub fn said(&self, name: &str) -> Vec<String> {
         let all = std::fs::read_to_string(self.0.join("wishes").join(name)).unwrap_or_default();
         all.lines().map(str::to_owned).collect()
+    }
+
+    /// What it said under that name from there on, and where that ends. The whole can be long.
+    pub fn said_from(&self, name: &str, from: u64) -> (Vec<String>, u64) {
+        let mut all = Vec::new();
+        if let Ok(mut file) = std::fs::File::open(self.0.join("wishes").join(name)) {
+            file.seek(SeekFrom::Start(from)).unwrap();
+            file.read_to_end(&mut all).unwrap();
+        }
+        let lines = String::from_utf8_lossy(&all);
+        let lines = lines.lines().map(str::to_owned).collect();
+        (lines, from + all.len() as u64)
     }
 
     /// One start, without waiting for its window.
@@ -514,6 +549,10 @@ impl Person {
                     UIA_SelectionItemPatternId,
                 )
                 .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                    UIA_ExpandCollapsePatternId,
+                )
+                .is_ok()
         }
     }
 
@@ -539,6 +578,19 @@ impl Person {
     fn press(button: &IUIAutomationElement) -> windows_core::Result<()> {
         // SAFETY: as above.
         unsafe {
+            let opens: Result<IUIAutomationExpandCollapsePattern, _> =
+                button.GetCurrentPatternAs(UIA_ExpandCollapsePatternId);
+            if let (Ok(opens), true) = (
+                opens,
+                button.CurrentControlType()? == UIA_ButtonControlTypeId,
+            ) {
+                let is_open = opens.CurrentExpandCollapseState()? == ExpandCollapseState_Expanded;
+                return if is_open {
+                    opens.Collapse()
+                } else {
+                    opens.Expand()
+                };
+            }
             match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
@@ -643,6 +695,14 @@ impl Person {
         self.post(WM_KEYDOWN, key.into(), 1);
         self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
         pause(60);
+    }
+
+    /// Tells the window that it is in front, as Windows does. While somebody is at this computer no other window comes there by
+    /// itself, and one that is not has nothing in it that the keyboard is at.
+    pub fn has_the_keyboard(&self) {
+        self.post(WM_ACTIVATE, WA_ACTIVE as usize, 0);
+        self.post(WM_SETFOCUS, 0, 0);
+        pause(100);
     }
 
     pub fn waits_at(&self, name: &str) {

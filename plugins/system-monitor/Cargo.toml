@@ -36,6 +36,10 @@ name = "processes"
 required-features = ["trial"]
 
 [[test]]
+name = "performance"
+required-features = ["trial"]
+
+[[test]]
 name = "ending"
 required-features = ["trial"]
 

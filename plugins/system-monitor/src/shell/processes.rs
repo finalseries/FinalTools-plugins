@@ -1,4 +1,4 @@
-//! The page of processes (04): when it reads, what the person does there, and what is said of that. Which rows there are is
+//! The page of processes (04): when it shows what, what the person does there, and what is said of that. Which rows there are is
 //! decided in [`crate::processes::table`]; [`list`], [`closer`] and [`popup`] draw it, and [`copying`] has the clipboard.
 
 mod closer;
@@ -22,15 +22,15 @@ use gpui::{
 };
 use line_field::{Colors, Field as Line, Left, Said};
 
+use super::controls::Region;
 use super::{Letter, Page, Shell};
 use crate::clipboard;
-use crate::metrics::hub::{Hub, Wants};
 use crate::metrics::identity::Identity;
 use crate::processes::field::{Field, State};
 use crate::processes::search::{self, Query};
 use crate::processes::table::{Go, How, Key, Lost, Of, Table};
 use crate::processes::{Entry, Found, Snapshot};
-use crate::settings::{Settings, INTERVAL, ORDER, SECONDS, SORT, VIEW};
+use crate::settings::{Settings, ORDER, SORT, VIEW};
 use crate::source::{Shown, LIMIT};
 use crate::stop::Stopper;
 use crate::system::NoPlace;
@@ -48,15 +48,13 @@ pub const SEARCH: &str = "processes-search";
 
 /// So long after the pointer moved over the rows, or pressed one, they stay where they are (SM-REQ-413).
 const STILL: Duration = Duration::from_secs(3);
-/// What comes within this time is shown together.
-const GATHER: Duration = Duration::from_millis(300);
 /// Nobody types any more: how much was found is said (SM-REQ-440).
 const TYPED: Duration = Duration::from_millis(500);
 /// How wide a column may be, in lengths of the text.
 const WIDTHS: (f32, f32) = (4., 60.);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pause {
+pub enum Pause {
     No,
     Yes,
     /// The person has it go on, and nothing new has come yet: what is shown is still of the past.
@@ -64,12 +62,7 @@ enum Pause {
 }
 
 pub struct Processes {
-    /// It stays when the page goes: a source that hangs would do so for good, and a new one beside it.
-    hub: Option<Hub>,
-    timer: Option<Task<()>>,
-    /// Since when there is something that is not shown yet.
-    new: Option<Instant>,
-    pause: Pause,
+    pub pause: Pause,
     /// Of the list as a whole.
     state: Shown<()>,
     pub table: Table,
@@ -95,17 +88,14 @@ pub struct Processes {
     /// The keyboard has gone to another row or field, which is to be in sight in a page that is longer than the window.
     moved: Cell<bool>,
     /// The last word on what was done here.
-    word: SharedString,
+    pub(super) word: SharedString,
     /// Takes a text, and whether it is to be kept from the history and other devices. Tests have one of their own: the
     /// computer's is the person's.
-    clipboard: Clipboard,
-    copying: Copying,
+    pub(super) clipboard: Clipboard,
+    pub(super) copying: Copying,
     pub(super) ends: Ends,
     /// What was chosen when there was a list the last time, to say what it was if it is gone in the next.
     last_chosen: Option<Of>,
-    /// Tests give it what it shows.
-    #[cfg(test)]
-    is_given: bool,
 }
 
 /// Which row it was, what was said of it, how far down and how high it was, and which one of how many when the keyboard
@@ -177,9 +167,6 @@ impl Processes {
         let mut widths = widths.unwrap_or_default();
         widths.retain(|_, width| (WIDTHS.0..=WIDTHS.1).contains(width));
         Processes {
-            hub: None,
-            timer: None,
-            new: None,
             pause: Pause::No,
             state: Shown::Reading,
             table: Table::new(settings.how()),
@@ -213,8 +200,6 @@ impl Processes {
             copying: Copying::default(),
             ends: Ends::new(stopper),
             last_chosen: None,
-            #[cfg(test)]
-            is_given: false,
         }
     }
 
@@ -257,75 +242,33 @@ impl Shell {
         self.begin_or_end_looking(window, cx);
     }
 
-    /// Whether anybody can see the page, and it is to go on.
-    fn is_looking(&self) -> bool {
-        self.page == Page::Processes && !self.minimized && self.processes.pause != Pause::Yes
-    }
-
-    /// The page has come or gone, or the window, or it was to rest or go on. While nobody looks nothing is read at all; and
-    /// what is old by then is not shown again (SM-REQ-325).
+    /// The page has come or gone, or the window, or it was to rest or go on. While nobody looks no process is read at all;
+    /// and what is old by then is not shown again (SM-REQ-325).
     pub(super) fn begin_or_end_looking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let is_shown = self.page == Page::Processes && !self.minimized;
-        if !is_shown {
-            self.processes.timer = None;
-            self.close_popup(window, cx);
-            return;
-        }
         let now = Instant::now();
-        let longest = self.interval() + LIMIT;
-        let processes = &mut self.processes;
-        let read = processes.table.snapshot().map(|s| s.at);
-        if processes.pause == Pause::No && read.is_some_and(|at| now >= at + longest) {
-            self.show_processes(Shown::Reading, cx);
-        }
-        if self.is_looking() {
-            if let Some(hub) = &mut self.processes.hub {
-                hub.begin_again(now);
+        if self.page != Page::Processes || self.minimized {
+            self.close_popup(window, cx);
+        } else {
+            let longest = self.interval() + LIMIT;
+            let processes = &mut self.processes;
+            let read = processes.table.snapshot().map(|s| s.at);
+            if processes.pause == Pause::No && read.is_some_and(|at| now >= at + longest) {
+                self.show_processes(Shown::Reading, cx);
             }
-            self.look_at_processes(window, cx);
-        }
-    }
-
-    fn interval(&self) -> Duration {
-        Duration::from_secs(SECONDS[self.settings.value(INTERVAL)])
-    }
-
-    /// Takes in what has come and asks for more when that is due.
-    pub(super) fn look_at_processes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.processes.timer = None;
-        #[cfg(test)]
-        if self.processes.is_given {
-            return;
         }
         if !self.is_looking() {
-            return;
+            self.reader.forget_processes();
         }
-        let now = Instant::now();
-        let interval = self.interval();
-        let mail = self.mail.clone();
-        let processes = &mut self.processes;
-        let hub = processes.hub.get_or_insert_with(|| {
-            Hub::new(interval, move || mail.send(Letter::Processes)).only(Wants::Processes)
-        });
-        hub.set_interval(interval, now);
-        if hub.tick(now) {
-            processes.new.get_or_insert(now);
+        self.read(window, cx);
+        if self.is_looking_at_computer() {
+            // What was noted meanwhile is there at once.
+            self.show_computer(now, cx);
         }
-        let is_all = !hub.is_waiting();
-        let shown = processes
-            .new
-            .take_if(|new| is_all || now >= *new + GATHER)
-            .map(|_| Snapshot::read(hub, now).map(Arc::new));
-        let due = hub.due(now);
-        let due = processes.new.map_or(due, |new| due.min(new + GATHER));
-        // Never without a rest, whatever is due.
-        let rest = due.saturating_duration_since(now);
-        let rest = rest.max(Duration::from_millis(20));
-        processes.timer = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(rest).await;
-            let _ = this.update_in(cx, |this, window, cx| this.look_at_processes(window, cx));
-        }));
-        if let Some(shown) = shown {
+    }
+
+    pub(super) fn show_new_processes(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if let Some(hub) = &self.reader.hub {
+            let shown = Snapshot::read(hub, now).map(Arc::new);
             self.show_processes(shown, cx);
         }
     }
@@ -377,10 +320,21 @@ impl Shell {
         self.say(word.with(&[&name_of(&was)]), cx);
     }
 
-    /// Shows it below the list, and has a screen reader read it out.
+    /// Shows it on the page, and has a screen reader read it out.
     pub(super) fn say(&mut self, word: SharedString, cx: &mut Context<Self>) {
-        self.read_aloud(&word);
-        self.processes.word = word;
+        self.say_on(self.page, word, cx);
+    }
+
+    /// The same of what was asked for on that page. Whoever has left it finds the word there, and does not take it for one
+    /// about what is here.
+    fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
+        if page == self.page {
+            self.read_aloud(&word);
+        }
+        match page {
+            Page::Performance => self.performance.word = word,
+            _ => self.processes.word = word,
+        }
         cx.notify();
     }
 
@@ -402,7 +356,11 @@ impl Shell {
     }
 
     /// Changes how the page is shown, which is kept like all settings (SM-REQ-407).
-    fn show_by<const N: usize>(&mut self, choices: [(usize, usize); N], cx: &mut Context<Self>) {
+    pub(super) fn show_by<const N: usize>(
+        &mut self,
+        choices: [(usize, usize); N],
+        cx: &mut Context<Self>,
+    ) {
         if self.closing {
             return;
         }
@@ -448,8 +406,8 @@ impl Shell {
             self.begin_or_end_looking(window, cx);
         } else {
             processes.pause = Pause::Yes;
-            processes.timer = None;
-            processes.new = None;
+            self.reader.forget_processes();
+            self.read(window, cx);
             if let Some(paused) = self.paused() {
                 self.read_aloud(&paused);
             }
@@ -480,20 +438,29 @@ impl Shell {
         processes.moved.set(true);
     }
 
-    /// Where the row or field is that the keyboard has just gone to.
-    pub(super) fn line_to_show(&self, window: &Window) -> Option<Bounds<Pixels>> {
-        if !self.processes.moved.take() || self.page != Page::Processes {
-            return None;
-        }
-        let at = self.controls.borrow().focused(window)?;
-        match &*at {
-            LIST => Some(self.row_place(self.processes.table.at(), window)),
-            closer::FIELDS => self.processes.closer.as_ref()?.place(),
-            _ => None,
-        }
+    /// Where the row or field is that the keyboard has just gone to. When it comes back to a list or the curves from somewhere
+    /// else, that place is known from their entry among the controls (`Controls::arrived`).
+    pub(super) fn line_to_show(&self, window: &Window) -> Option<(Region, Bounds<Pixels>)> {
+        let moved = [self.processes.moved.take(), self.has_moved()];
+        let at = || self.controls.borrow().focused(window);
+        let place = match (self.page, moved) {
+            (Page::Performance, [_, true]) => return self.place_to_show(&at()?),
+            (Page::Processes, [true, _]) => match &*at()? {
+                LIST => self.row_place(self.processes.table.at(), window),
+                closer::FIELDS => self.processes.closer.as_ref()?.place()?,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some((Region::Page, place))
     }
 
-    fn focus_on(&mut self, name: &'static str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn focus_on(
+        &mut self,
+        name: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let handle = self.controls.get_mut().handle(name, cx);
         window.focus(&handle, cx);
         cx.notify();
@@ -519,7 +486,7 @@ impl Shell {
     }
 
     fn look_closer(&mut self, of: Arc<Entry>) {
-        if let Some(hub) = &mut self.processes.hub {
+        if let Some(hub) = &mut self.reader.hub {
             hub.read_again(of.id(), Instant::now());
         }
         self.processes.closer = Some(Closer::new(of));
@@ -654,8 +621,10 @@ impl Shell {
 
     /// Escape, when nothing is over the page.
     pub(super) fn dismiss_in_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != Page::Processes {
-            return;
+        match self.page {
+            Page::Processes => {}
+            Page::Performance => return self.leave_curve(cx),
+            _ => return,
         }
         let at = self.controls.get_mut().focused(window);
         let is_at_search = at.as_ref().is_some_and(|at| at == SEARCH);

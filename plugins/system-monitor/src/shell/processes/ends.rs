@@ -903,7 +903,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors();
-        let handle = self.controls.borrow_mut().part(name, region, cx);
+        let handle = self.controls.borrow_mut().part(name, region, None, cx);
         let handle = handle.tab_stop(self.is_reached(Some(region)));
         let is_focused = handle.is_focused(window);
         let go = |to: fn(&Lines)| {

@@ -24,6 +24,8 @@ pub struct Palette {
     pub focus: u32,
     pub danger: u32,
     pub notice: u32,
+    /// The lines of a curve. The second is dashed, too (SM-REQ-638).
+    pub lines: [u32; 2],
     pub dark: bool,
 }
 
@@ -56,6 +58,7 @@ const LIGHT: Palette = Palette {
     focus: 0x1d4ed8,
     danger: 0xa61b10,
     notice: 0xfff4d6,
+    lines: [0x1d4ed8, 0xc2410c],
     dark: false,
 };
 
@@ -73,6 +76,7 @@ const DARK: Palette = Palette {
     focus: 0x8ab4ff,
     danger: 0xffa79b,
     notice: 0x3d3420,
+    lines: [0x5b9bf5, 0xe0692f],
     dark: true,
 };
 
@@ -105,6 +109,7 @@ fn of_contrast(c: Contrast) -> Palette {
         focus: c.highlight,
         danger: c.text,
         notice: c.window,
+        lines: [c.text; 2],
         dark: luminance(c.window) < 0.5,
     }
 }
@@ -151,6 +156,10 @@ mod tests {
             assert!(ratio(p.on_chosen, p.chosen) >= 4.5);
             for behind in [p.paper, p.side, p.card, p.notice, p.chosen] {
                 assert!(ratio(p.focus, behind) >= 3., "focus on {behind:06x}");
+            }
+            // The lines, and with the edge what is drawn where there is none (SM-REQ-639).
+            for of in p.lines {
+                assert!(ratio(of, p.card) >= 3., "{of:06x}: {}", ratio(of, p.card));
             }
             for behind in [p.paper, p.card, p.notice] {
                 assert!(
