@@ -22,12 +22,12 @@ use safe_read::{Answer, Ask, Book, Content, Failed, Reason};
 
 use crate::decoder::{ask, EXTENSIONS, TIME};
 use crate::document::{Block, Kind};
-use crate::flow::Flow;
 use crate::link::Goes;
 use crate::pack::unpack;
 use crate::parse::LONGEST;
 use crate::plain::Plain;
-use crate::view::View;
+use crate::shot::Why;
+use crate::view::{Ready, View};
 
 /// So long nothing is seen but an empty page, and then the text as it is written.
 const PATIENCE: Duration = Duration::from_millis(400);
@@ -64,7 +64,7 @@ const HINT: usize = 2_000;
 struct Work {
     since: Instant,
     ask: Ask,
-    job: Option<Job<Result<Flow, Plain>>>,
+    job: Option<Job<Result<Ready, Plain>>>,
 }
 
 pub struct Body {
@@ -196,8 +196,8 @@ impl Body {
         Did::Aloud(plain.text().into())
     }
 
-    fn set(&mut self, flow: Flow) -> Did {
-        let mut view = View::new(flow);
+    fn set(&mut self, ready: Ready) -> Did {
+        let mut view = View::new(ready);
         let line = self.place();
         if let Some(line) = line {
             view.go_to(line);
@@ -219,8 +219,45 @@ impl Body {
         Did::Redraw
     }
 
+    /// The same for the pictures of what is seen, and asks for those that are wanted next.
+    fn pictures(&mut self, now: Instant) -> Did {
+        // While the document itself is made nothing else is.
+        let (Some(view), Some(book), None) = (&mut self.view, &self.book, &self.work) else {
+            return Did::Nothing;
+        };
+        if view.is_over() && view.due().is_none() {
+            return Did::Nothing;
+        }
+        let mut is_other = false;
+        while let Some(answer) = book.next() {
+            is_other |= view.hear(answer, now);
+        }
+        match book.is_over() {
+            Some(None) => view.no_more(Why::Changed, now),
+            Some(Some(Reason::TooLarge { .. })) => view.no_more(Why::Memory, now),
+            Some(Some(_)) => view.no_more(Why::Broke, now),
+            None => {}
+        }
+        if let Some(asks) = view.wants(now) {
+            book.want(asks);
+            self.look = now + SOON;
+        }
+        is_other |= view.tick(now);
+        if self.look <= now {
+            self.look = now + SOON;
+        }
+        if is_other {
+            Did::Redraw
+        } else {
+            Did::Nothing
+        }
+    }
+
     /// Looks for what was asked for.
     fn listen(&mut self, now: Instant) -> Did {
+        if self.work.is_none() {
+            return self.pictures(now);
+        }
         let (Some(work), Some(book)) = (&mut self.work, &self.book) else {
             return Did::Nothing;
         };
@@ -238,7 +275,7 @@ impl Body {
                         let read = unpack(&parts.concat());
                         drop(parts);
                         match read {
-                            Ok(document) => Flow::new(document, stop).map(Ok),
+                            Ok(document) => Ready::new(document, stop).map(Ok),
                             Err(plain) => Some(Err(plain)),
                         }
                     }));
@@ -250,7 +287,7 @@ impl Body {
         }
         if let Some(done) = work.job.as_mut().and_then(|job| job.get(now)) {
             return match done {
-                Some(Ok(flow)) => self.set(flow),
+                Some(Ok(ready)) => self.set(ready),
                 Some(Err(plain)) => self.end(plain),
                 None => self.end(Plain::Broken),
             };
@@ -346,7 +383,22 @@ impl Body {
         };
         let range = leaf.text.start as usize..leaf.text.end as usize;
         let is_cut = range.len() > most;
-        let mut text = flow.reading.letters().text(range, most);
+        let read = |range| flow.reading.letters().text(range, most);
+        // Of a picture only what it is called.
+        let mut text = String::new();
+        let mut from = range.start;
+        let after = flow
+            .pictures
+            .partition_point(|p| (p.at.start as usize) < from);
+        for said in &flow.pictures[after..] {
+            if said.at.start as usize >= range.end || text.len() > most {
+                break;
+            }
+            text += &read(from..said.at.start as usize);
+            text += &read(said.called.start as usize..said.called.end as usize);
+            from = said.at.end as usize;
+        }
+        text += &read(from..range.end);
         if text.contains('\n') {
             text = text.replace('\n', " ");
         }
@@ -760,7 +812,8 @@ impl body::Body for Body {
             self.raw.due(),
             view.and_then(|view| view.seek.due()),
             view.and_then(|view| view.pull),
-            self.work.as_ref().map(|_| self.look),
+            (self.work.is_some() || view.is_some_and(View::waits)).then_some(self.look),
+            view.filter(|_| self.work.is_none()).and_then(View::due),
             is_waiting.then(|| self.made + PATIENCE),
         ];
         all.into_iter().flatten().min()

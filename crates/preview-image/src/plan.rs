@@ -3,14 +3,15 @@
 use safe_read::reason::Limit;
 
 use crate::part::{FULL, SIDE, WIDEST};
+use crate::turn::Turn;
 
 /// What the process that reads and the strips it hands over may take together. A little less than what it is ended for, and
 /// with that no more than what showing one file may take in all.
-const ROOM: u64 = 248 << 20;
+pub const ROOM: u64 = 248 << 20;
 /// Of the file itself.
 pub const BYTES: u64 = 400 << 20;
 /// Of any picture.
-const DOTS: u64 = 256_000_000;
+pub const DOTS: u64 = 256_000_000;
 /// What is handed over of one that is too large to be shown as it is: more than a copy may have.
 const LESS: u64 = 32_000_000;
 /// With fewer than so many it is not worth showing.
@@ -24,13 +25,69 @@ pub struct Costs {
     pub each: f64,
 }
 
+/// What a picture is decoded for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fit {
+    /// No wider than this, the right way up, and with no more dots.
+    pub wide: u32,
+    pub dots: u64,
+    /// So much of the memory is taken by something else.
+    pub spare: u64,
+    /// If it moves, it is to be seen moving.
+    pub plays: bool,
+}
+
+impl Fit {
+    /// As large as there is room for.
+    pub const ALL: Fit = Fit {
+        wide: u32::MAX,
+        dots: u64::MAX,
+        spare: 0,
+        plays: true,
+    };
+
+    /// The size one is wanted in that is stored like that.
+    pub fn of(&self, size: (u32, u32), turn: Turn) -> (u32, u32) {
+        if self.wide == u32::MAX && self.dots == u64::MAX {
+            return size;
+        }
+        turn.size(fit(turn.size(size), self.wide, self.dots))
+    }
+}
+
+/// The size of a picture that is no wider than this and has no more dots. It is never larger than it is.
+pub fn fit((width, height): (u32, u32), wide: u32, dots: u64) -> (u32, u32) {
+    let (w, h) = (f64::from(width.max(1)), f64::from(height.max(1)));
+    let by = (f64::from(wide.clamp(1, SIDE)) / w).min(f64::from(SIDE) / h);
+    let least = (dots as f64 / (w * h)).sqrt();
+    if by.min(least) >= 1.0 {
+        return (width, height);
+    }
+    let side = |n: f64| {
+        // As wide as there is room for, but not one dot more than there may be.
+        let side = if least < by {
+            n * least
+        } else {
+            (n * by).round()
+        };
+        (side as u32).max(1)
+    };
+    (side(w), side(h))
+}
+
 /// The size it is handed over in, with so many bytes a dot.
 pub fn held(
     (width, height): (u32, u32),
     bytes: u64,
     costs: Costs,
     each: usize,
+    fit: &Fit,
+    turn: Turn,
 ) -> Result<(u32, u32), Limit> {
+    let costs = Costs {
+        base: costs.base + fit.spare,
+        ..costs
+    };
     let dots = u64::from(width) * u64::from(height);
     let over = |most: u64| Limit::Picture {
         width,
@@ -43,6 +100,9 @@ pub fn held(
     }
     let free = ROOM as f64 - costs.base as f64 - costs.each * dots as f64;
     let room = (free / each as f64).max(0.0) as u64;
+    // Of what is wanted of it.
+    let (width, height) = fit.of((width, height), turn);
+    let dots = u64::from(width) * u64::from(height);
     if room < dots.min(LEAST) {
         let left = (ROOM - costs.base.min(ROOM)) as f64 - (LEAST * each as u64) as f64;
         return Err(over((left / costs.each.max(1.0)).max(0.0) as u64));
@@ -89,9 +149,11 @@ pub fn halved(
     bytes: u64,
     costs: Costs,
     each: usize,
+    spare: u64,
 ) -> Result<(u32, u32), Limit> {
+    let fit = Fit { spare, ..Fit::ALL };
     // What is over any limit.
-    let most = held(size, bytes, costs, each)?;
+    let most = held(size, bytes, costs, each, &fit, Turn::NONE)?;
     let by = [2, 4, 8]
         .into_iter()
         .find(|by| size.0.div_ceil(*by) <= most.0);
@@ -102,6 +164,10 @@ pub fn halved(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn held(size: (u32, u32), bytes: u64, costs: Costs, each: usize) -> Result<(u32, u32), Limit> {
+        super::held(size, bytes, costs, each, &Fit::ALL, Turn::NONE)
+    }
 
     const NONE: Costs = Costs {
         base: 12 << 20,
@@ -154,5 +220,67 @@ mod tests {
             }
         }
         assert!(before < FULL);
+    }
+
+    #[test]
+    fn one_for_a_page_is_made_no_wider_and_never_larger() {
+        for (size, wide, dots, is) in [
+            ((4_000, 3_000), 800, u64::MAX, (800, 600)),
+            ((800, 600), 800, u64::MAX, (800, 600)),
+            ((16, 16), 800, u64::MAX, (16, 16)),
+            ((4_000, 1), 800, u64::MAX, (800, 1)),
+            ((1, 200_000_000), 800, u64::MAX, (1, SIDE)),
+            ((1_000, 4_000), 1_000, 1_000_000, (500, 2_000)),
+            ((1_000, 4_000), 0, 1_000_000, (1, 4)),
+            ((3, 3), 3, 0, (1, 1)),
+        ] {
+            assert_eq!(fit(size, wide, dots), is, "{size:?} {wide} {dots}");
+        }
+        let page = Fit {
+            wide: 800,
+            dots: 8_000_000,
+            spare: 0,
+            plays: false,
+        };
+        // One that is stored on its side is as wide as it is stored high.
+        assert_eq!(page.of((4_000, 3_000), Turn::of(6)), (1_067, 800));
+        assert_eq!(page.of((4_000, 3_000), Turn::of(3)), (800, 600));
+    }
+
+    #[test]
+    fn what_is_decoded_for_a_page_takes_no_more_room_than_that() {
+        let page = Fit {
+            wide: 800,
+            dots: 8_000_000,
+            spare: 100 << 20,
+            plays: false,
+        };
+        let held = |costs, fit| super::held((16_000, 16_000), 1, costs, 3, &fit, Turn::NONE);
+        assert_eq!(held(NONE, page), Ok((800, 800)));
+        // Without the memory for decoding it there is no such size.
+        let kept = Costs {
+            base: 12 << 20,
+            each: 0.5,
+        };
+        assert_eq!(held(kept, page), Ok((800, 800)));
+        let kept = Costs { each: 0.6, ..kept };
+        assert!(held(kept, page).is_err());
+        assert_eq!(held(kept, Fit { spare: 0, ..page }), Ok((800, 800)));
+        // And with only a little left it is smaller than it is wanted.
+        let wants = Fit {
+            wide: 8_000,
+            dots: 40_000_000,
+            ..page
+        };
+        let less = held(
+            NONE,
+            Fit {
+                spare: 200 << 20,
+                ..wants
+            },
+        )
+        .unwrap();
+        let takes = u64::from(less.0) * u64::from(less.1) * 3;
+        assert!(takes <= 36 << 20 && takes > 34 << 20, "{less:?}");
     }
 }

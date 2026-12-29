@@ -10,7 +10,7 @@ use crate::file::File;
 use crate::film::{self, Of};
 use crate::marks::{self, Marks};
 use crate::part::{bytes_of, Sheet};
-use crate::plan::{self, Costs};
+use crate::plan::{self, Costs, Fit};
 use crate::send::Send;
 use crate::turn::{noted, Turn};
 use crate::wic;
@@ -39,30 +39,35 @@ impl Decoder for Pictures {
     }
 
     fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
-        let head = input.head();
-        let is_icon = head.starts_with(&[0, 0, 1, 0]);
         // Whatever else the extension says, this is not.
-        let format = by_head(head, None).or(is_icon.then_some(Format::Ico));
-        match format.ok_or(Problem::Damaged)? {
-            Format::Gif => gif(input, out)?,
-            Format::WebP => webp(input, out)?,
-            Format::Png => {
-                let marks = marks::png(input)?;
-                png(input, marks, out)?
-            }
-            format => {
-                let marks = match format {
-                    Format::Jpeg => marks::jpeg(input)?,
-                    Format::Tiff => marks::tiff(input)?,
-                    Format::Heic => marks::heif(input, HEIC)?,
-                    Format::Avif => marks::heif(input, AVIF)?,
-                    _ => Marks::none(),
-                };
-                wic::show(input, format, marks, out)?;
-            }
-        }
+        let format = format_of(input.head()).ok_or(Problem::Damaged)?;
+        decode(input, format, out, &Fit::ALL)?;
         Ok(Extent::Whole)
     }
+}
+
+/// By what is in it alone.
+pub fn format_of(head: &[u8]) -> Option<Format> {
+    let is_icon = head.starts_with(&[0, 0, 1, 0]);
+    by_head(head, None).or(is_icon.then_some(Format::Ico))
+}
+
+/// Hands over the picture of a file of that format.
+pub fn decode(input: &mut Input, format: Format, out: &mut Out, fit: &Fit) -> Result<(), Problem> {
+    let marks = match format {
+        Format::Gif => return gif(input, out, fit),
+        Format::WebP => return webp(input, out, fit),
+        Format::Png => {
+            let marks = marks::png(input)?;
+            return png(input, marks, out, fit);
+        }
+        Format::Jpeg => marks::jpeg(input)?,
+        Format::Tiff => marks::tiff(input)?,
+        Format::Heic => marks::heif(input, HEIC)?,
+        Format::Avif => marks::heif(input, AVIF)?,
+        _ => Marks::none(),
+    };
+    wic::show(input, format, marks, out, fit)
 }
 
 /// How large the pictures of one that moves are, if they are not too large to do so. The first one is as large as the others.
@@ -90,7 +95,7 @@ const AVIF: Costs = Costs {
 };
 
 /// <https://www.w3.org/Graphics/GIF/spec-gif89a.txt>
-fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
+fn gif(input: &mut Input, out: &mut Out, fit: &Fit) -> Result<(), Problem> {
     let bytes = input.size();
     let (file, failed) = File::new(input);
     let mut options = gif::DecodeOptions::new();
@@ -114,7 +119,7 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         // A byte for each dot of what may be smaller than the whole.
         each: (w * h) as f64 / (f64::from(size.0) * f64::from(size.1)),
     };
-    let mut held = plan::held(size, bytes, costs, 4).map_err(Problem::Over)?;
+    let mut held = plan::held(size, bytes, costs, 4, fit, Turn::NONE).map_err(Problem::Over)?;
     let list = decoder.palette().map_err(|_| Problem::Damaged)?;
     let mut colours = [[0, 0, 0, 255_u8]; 256];
     for (to, [r, g, b]) in colours.iter_mut().zip(list.as_chunks::<3>().0) {
@@ -158,7 +163,7 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         None => (false, true),
     };
     let mut plays = false;
-    if moves {
+    if moves && fit.plays {
         // Each of them may be as large as the whole.
         if let Some(other) = moving(held, size, bytes, 1.0)? {
             (held, plays) = (other, true);
@@ -183,7 +188,7 @@ fn gif(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         moves,
     };
     let paint = Paint::new(Dots::Bgra, &Described::Nothing);
-    let mut send = Send::new(out, sheet, paint, false);
+    let mut send = Send::new(out, sheet, paint, size);
     let width = size.0 as usize;
     let last = there.iter().rposition(|t| *t).unwrap_or(0);
     let mut row = vec![0_u8; width * 4];
@@ -288,10 +293,10 @@ impl Rows {
 }
 
 /// <https://www.w3.org/TR/png-3/>
-pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem> {
+pub fn png(input: &mut Input, marks: Marks, out: &mut Out, fit: &Fit) -> Result<(), Problem> {
     let bytes = input.size();
     let mut plays = None;
-    if marks.moves {
+    if marks.moves && fit.plays {
         plays = moving(marks.size, marks.size, bytes, marks.dot as f64)?;
     }
     let sheet = |held: (u32, u32)| Sheet {
@@ -313,7 +318,7 @@ pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem
             }
         }
         // It takes Windows a part of the memory.
-        return wic::show(input, Format::Png, marks, out);
+        return wic::show(input, Format::Png, marks, out, fit);
     }
     let (file, failed) = File::new(input);
     let limits = png::Limits { bytes: 64 << 20 };
@@ -324,10 +329,11 @@ pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem
     let mut reader = decoder.read_info().map_err(|_| failed.why())?;
     let size = marks.size;
     let mut rows = Rows::new(&reader, &marks.described);
-    let held = plan::held(size, bytes, marks.costs, bytes_of(rows.is_clear()));
+    let each = bytes_of(rows.is_clear());
+    let held = plan::held(size, bytes, marks.costs, each, fit, marks.turn);
     let sheet = sheet(held.map_err(Problem::Over)?);
     let paint = Paint::new(rows.dots, &marks.described);
-    let mut send = Send::new(out, sheet, paint, false);
+    let mut send = Send::new(out, sheet, paint, size);
     let mut count = 0;
     while let Ok(Some(next)) = reader.next_row() {
         send.row(rows.plain(next.data()));
@@ -339,7 +345,8 @@ pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem
     }
     drop(reader);
     // One that moves may be whole up to where it is not.
-    if !(any && count == size.1 && (plays.is_some() || !marks.is_cut)) {
+    if !(any && count == size.1 && (plays.is_some() || marks.moves && !fit.plays || !marks.is_cut))
+    {
         return Err(Problem::Damaged);
     }
     match plays {
@@ -349,7 +356,7 @@ pub fn png(input: &mut Input, marks: Marks, out: &mut Out) -> Result<(), Problem
 }
 
 /// <https://www.rfc-editor.org/rfc/rfc9649>
-fn webp(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
+fn webp(input: &mut Input, out: &mut Out, fit: &Fit) -> Result<(), Problem> {
     let bytes = input.size();
     let (file, failed) = File::new(input);
     let wrong = |error: image_webp::DecodingError| match (error, failed.why()) {
@@ -375,24 +382,24 @@ fn webp(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         base: 14 << 20,
         each,
     };
-    let held = plan::held(size, bytes, most(part), dots.bytes()).map_err(Problem::Over)?;
-    let least = plan::held(size, bytes, most(decoding), dots.bytes());
+    let turn = match decoder.exif_metadata() {
+        Ok(Some(notes)) => noted(&notes),
+        _ => Turn::NONE,
+    };
+    let held = |each| plan::held(size, bytes, most(each), dots.bytes(), fit, turn);
+    let (held, least) = (held(part).map_err(Problem::Over)?, held(decoding));
     if let Err(limit) = least {
         return Err(Problem::Over(limit));
     }
     let mut held = held;
     let mut plays = false;
-    if moves {
+    if moves && fit.plays {
         let each = decoding * film::at_once(size) as f64;
         // Nothing comes back in these.
         if let Some(other) = moving(held, size, bytes, each - 4.0)? {
             (held, plays) = (other, true);
         }
     }
-    let turn = match decoder.exif_metadata() {
-        Ok(Some(notes)) => noted(&notes),
-        _ => Turn::NONE,
-    };
     let described = match decoder.icc_profile() {
         Ok(Some(profile)) => Described::Icc(profile),
         _ => Described::Nothing,
@@ -414,7 +421,7 @@ fn webp(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
         which: 1,
         moves,
     };
-    let mut send = Send::new(out, sheet, Paint::new(dots, &described), false);
+    let mut send = Send::new(out, sheet, Paint::new(dots, &described), size);
     let row = size.0 as usize * bytes_of(dots.is_clear());
     all.chunks_exact(row).for_each(|row| send.row(row));
     send.end();

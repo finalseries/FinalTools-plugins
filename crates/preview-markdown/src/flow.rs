@@ -6,13 +6,15 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use preview_text::character::whole;
 use preview_text::listing::Listing;
 use preview_text::reading::Reading;
 use preview_window::Script;
 
-use crate::document::{Align, Block, Document, Kind, Leaf, Open, Span};
+use crate::document::{Align, Block, Document, Kind, Leaf, Open, Picture, Span};
+use crate::shots::Says;
 
 /// So many bytes of a text are laid out at once: 2,000 Chinese characters.
 const LONG: usize = 6_000;
@@ -27,6 +29,8 @@ pub(crate) const WIDEST: f32 = 22.0;
 pub(crate) const NARROWEST: f32 = 1.5;
 /// So many characters tell what a document is written in.
 const TOLD: usize = 20_000;
+/// So much is seen of where a picture is that is not shown, in characters. A picture may be written there itself.
+const PLACE: usize = 300;
 
 /// Of what is around nothing.
 pub(crate) const NOTHING: u32 = u32::MAX;
@@ -95,6 +99,50 @@ pub(crate) struct Table {
     pub items: Range<u32>,
     /// How long all that is written in it is.
     pub long: usize,
+    pub has_pictures: bool,
+}
+
+/// What is read where a picture is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Said {
+    pub at: Range<u32>,
+    /// What the document says in its place.
+    pub called: Range<u32>,
+    /// What a screen reader calls it by.
+    pub name: Range<u32>,
+    /// It is seen, and with it no more of what is read there than this.
+    pub shown: Option<Range<u32>>,
+}
+
+/// What a [`Flow`] is made of, as often as one is made: each time something else is known of the pictures.
+#[derive(Debug)]
+pub(crate) struct Source {
+    document: Document,
+    code: Arc<Listing>,
+    /// Which lines of that each code has, in order.
+    lines: Vec<Range<u32>>,
+    script: Script,
+}
+
+impl Source {
+    /// None if it is not wanted any more.
+    pub fn new(document: Document, stop: &AtomicBool) -> Option<Source> {
+        let codes = document.blocks.iter().filter_map(|block| match block {
+            Block::Leaf(leaf) => match &leaf.kind {
+                Kind::Code(language) => Some((document.text(leaf), &**language)),
+                Kind::Front => Some((document.text(leaf), "")),
+                _ => None,
+            },
+            _ => None,
+        });
+        let (code, lines) = Listing::new(codes, stop)?;
+        Some(Source {
+            code: Arc::new(code),
+            lines,
+            script: script(&document.text),
+            document,
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -109,7 +157,7 @@ pub(crate) struct Flow {
     /// Of each list with numbers, how many digits the longest has.
     pub digits: Vec<u8>,
     pub tables: Vec<Table>,
-    pub code: Listing,
+    pub code: Arc<Listing>,
     /// How much further on each code is there than in the listing, by its block.
     pub shifts: HashMap<u32, usize>,
     /// Which lines of that each code has, by its block.
@@ -117,6 +165,8 @@ pub(crate) struct Flow {
     /// Where the parts end of those cells that have several.
     pub cuts: HashMap<u32, Vec<u32>>,
     pub script: Script,
+    /// Each time there is one, in order.
+    pub pictures: Vec<Said>,
 }
 
 /// Where a text is cut into parts that are laid out alone. Whoever sees it sees a row there that is not full, so that is where
@@ -242,18 +292,74 @@ impl Mark {
     }
 }
 
+/// Where a picture is, in one line and as far as anybody reads.
+fn place(at: &str) -> String {
+    let one = |c: char| if c.is_ascii_whitespace() { ' ' } else { c };
+    let mut place: String = at.chars().take(PLACE).map(one).collect();
+    let count = at.chars().count();
+    if count > PLACE {
+        place.push_str(&format!("…（共 {count} 个字符）"));
+    }
+    place
+}
+
+/// Writes what is read of a picture that is called `text`.
+fn picture(text: &str, picture: &Picture, says: &Says, to: &mut String) -> Said {
+    let start = to.len() as u32;
+    to.push_str("[图片");
+    if !text.is_empty() {
+        to.push('：');
+    }
+    let name = to.len() as u32;
+    to.push_str(text);
+    let called = name..to.len() as u32;
+    let mut shown = None;
+    let more = match says {
+        Says::Waits => String::new(),
+        Says::Shown(None) => {
+            shown = Some(0..0);
+            String::new()
+        }
+        Says::Shown(Some(note)) => {
+            let from = (to.len() + '｜'.len_utf8()) as u32;
+            shown = Some(from..from + note.len() as u32);
+            format!("｜{note}")
+        }
+        Says::Not(why) => format!("｜{}｜{}", why.text(), place(&picture.at)),
+    };
+    // Without a text of its own it is called by what comes after that.
+    let skip = if text.is_empty() && !more.is_empty() {
+        '｜'.len_utf8() as u32
+    } else {
+        0
+    };
+    to.push_str(&more);
+    let name = name + skip..to.len() as u32;
+    to.push(']');
+    Said {
+        at: start..to.len() as u32,
+        called,
+        name,
+        shown,
+    }
+}
+
 /// Puts the text of a leaf after `to`, and has the leaf and its runs be there.
-fn write(leaf: &mut Leaf, runs: &mut [Span], from: &str, to: &mut String) {
+fn write(
+    leaf: &mut Leaf,
+    runs: &mut [Span],
+    from: &str,
+    to: &mut String,
+    mut written: impl FnMut(u32, &str, &mut String),
+) {
     let start = to.len() as u32;
     let mut at = leaf.text.start as usize;
     for run in runs {
         let text = &from[at..run.end as usize];
         at = run.end as usize;
-        if run.picture.is_some() {
-            let says = if text.is_empty() { "" } else { "：" };
-            to.extend(["[图片", says, text, "]"]);
-        } else {
-            to.push_str(text);
+        match run.picture {
+            Some(picture) => written(picture, text, to),
+            None => to.push_str(text),
         }
         run.end = to.len() as u32;
     }
@@ -261,30 +367,38 @@ fn write(leaf: &mut Leaf, runs: &mut [Span], from: &str, to: &mut String) {
 }
 
 impl Flow {
-    /// None if it is not wanted any more.
-    pub fn new(mut document: Document, stop: &AtomicBool) -> Option<Flow> {
+    /// `says` is what is known of each picture. None if it is not wanted any more.
+    pub fn new(source: &Source, says: &[Says], stop: &AtomicBool) -> Option<Flow> {
         let goes_on = || (!stop.load(Ordering::Relaxed)).then_some(());
-        let codes = document.blocks.iter().filter_map(|block| match block {
-            Block::Leaf(leaf) => match &leaf.kind {
-                Kind::Code(language) => Some((document.text(leaf), &**language)),
-                Kind::Front => Some((document.text(leaf), "")),
-                _ => None,
-            },
-            _ => None,
-        });
-        let (code, lines) = Listing::new(codes, stop)?;
+        let (from, text) = (&source.document, &source.document.text);
+        let mut document = Document {
+            text: String::new(),
+            blocks: from.blocks.clone(),
+            spans: from.spans.clone(),
+            links: from.links.clone(),
+            // Where they are is in what is read, for those that are not seen.
+            pictures: Vec::new(),
+            headings: from.headings.clone(),
+            lines: from.lines,
+        };
         let mut builder = Builder {
             nest: NOTHING,
             flow: Flow {
-                script: script(&document.text),
-                code,
+                script: source.script,
+                code: source.code.clone(),
+                pictures: vec![Said::default(); from.pictures.len()],
                 ..Flow::default()
             },
             ..Builder::default()
         };
-        let mut lines = lines.into_iter();
-        let text = std::mem::take(&mut document.text);
+        let mut lines = source.lines.iter().cloned();
         builder.text.reserve(text.len());
+        let pictures = &from.pictures;
+        let mut said = |n: u32, called: &str, to: &mut String| -> Option<Said> {
+            let n = n as usize;
+            let says = says.get(n).unwrap_or(&Says::Waits);
+            Some(picture(called, pictures.get(n)?, says, to))
+        };
         for (n, block) in document.blocks.iter_mut().enumerate() {
             if n % STEP == 0 {
                 goes_on()?;
@@ -296,11 +410,10 @@ impl Flow {
                 Block::Leaf(leaf) => {
                     let runs = leaf.spans.start as usize..leaf.spans.end as usize;
                     let runs = &mut document.spans[runs];
-                    builder.leaf(n, leaf, runs, &text, &mut lines);
+                    builder.leaf(n, leaf, runs, (text, &mut said), &mut lines);
                 }
             }
         }
-        drop(text);
         goes_on()?;
         let mut flow = builder.flow;
         // Nothing comes after the last one.
@@ -320,6 +433,54 @@ impl Flow {
 
     pub fn text(&self, range: &Range<u32>) -> &str {
         &self.reading.text()[range.start as usize..range.end as usize]
+    }
+
+    /// The picture that place is in what is read of, though not where that begins.
+    pub fn picture_at(&self, at: usize) -> Option<&Said> {
+        let after = self
+            .pictures
+            .partition_point(|said| (said.at.start as usize) < at);
+        let said = &self.pictures[after.checked_sub(1)?];
+        (at < said.at.end as usize).then_some(said)
+    }
+
+    /// What is read and not seen, for a picture is seen there.
+    pub fn hidden(&self) -> Vec<Range<usize>> {
+        let shown = self.pictures.iter().filter_map(|said| {
+            let note = said.shown.clone()?;
+            Some(if note.is_empty() {
+                [said.at.clone(), 0..0]
+            } else {
+                [said.at.start..note.start, note.end..said.at.end]
+            })
+        });
+        let all = shown.flatten().filter(|range| !range.is_empty());
+        all.map(|range| range.start as usize..range.end as usize)
+            .collect()
+    }
+
+    /// Where that place is in `to`, which is of the same document with something else known of its pictures.
+    pub fn there(&self, to: &Flow, at: usize) -> usize {
+        let after = self
+            .pictures
+            .partition_point(|said| said.at.start as usize <= at);
+        let Some(n) = after.checked_sub(1) else {
+            return at;
+        };
+        let range = |said: &Said| said.at.start as usize..said.at.end as usize;
+        let (from, into) = (range(&self.pictures[n]), range(&to.pictures[n]));
+        if at >= from.end {
+            return at - from.end + into.end;
+        }
+        // As far as both say the same.
+        let (old, new) = (self.reading.text(), to.reading.text());
+        let is_same = new[into.clone()].as_bytes();
+        let is_same = is_same.starts_with(&old.as_bytes()[from.start..at]);
+        if is_same {
+            into.start + at - from.start
+        } else {
+            into.end
+        }
     }
 
     /// The heading a link in the document means by that name ([`Document::heading`]).
@@ -523,6 +684,7 @@ impl Builder {
                     columns: columns.clone(),
                     items: first..first,
                     long: 0,
+                    has_pictures: false,
                 });
             }
             Open::Row { .. } => {
@@ -596,11 +758,22 @@ impl Builder {
         n: u32,
         leaf: &mut Leaf,
         runs: &mut [Span],
-        from: &str,
+        (from, said): (
+            &str,
+            &mut impl FnMut(u32, &str, &mut String) -> Option<Said>,
+        ),
         lines: &mut impl Iterator<Item = Range<u32>>,
     ) {
         let at = self.at();
-        write(leaf, runs, from, &mut self.text);
+        let mut shown = false;
+        let mut has_pictures = false;
+        write(leaf, runs, from, &mut self.text, |n, called, to| {
+            if let Some(said) = said(n, called, to) {
+                has_pictures = true;
+                shown |= said.shown.is_some();
+                self.flow.pictures[n as usize] = said;
+            }
+        });
         let end = if leaf.kind == Kind::Cell { '\t' } else { '\n' };
         self.text.push(end);
         let text = &self.text[leaf.text.start as usize..leaf.text.end as usize];
@@ -619,8 +792,10 @@ impl Builder {
                     return;
                 };
                 table.long += text.len();
+                table.has_pictures |= has_pictures;
                 if let Some(all) = table.wide.get_mut(column) {
-                    *all = all.max(wide(text));
+                    // How wide a picture is nobody knows here.
+                    *all = all.max(if shown { WIDEST } else { wide(text) });
                 }
                 if text.len() > LONG || runs.len() > RUNS {
                     self.flow.cuts.insert(n, cuts(text, runs, leaf.text.start));
@@ -680,11 +855,20 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::read;
+    use crate::shot::Why;
 
-    pub fn flow(text: &str) -> Flow {
+    pub fn source(text: &str) -> Source {
         let by = Instant::now() + Duration::from_secs(10);
         let document = read(text, text.len() as u64, by).unwrap();
-        Flow::new(document, &AtomicBool::new(false)).unwrap()
+        Source::new(document, &AtomicBool::new(false)).unwrap()
+    }
+
+    pub fn flow_as(text: &str, says: &[Says]) -> Flow {
+        Flow::new(&source(text), says, &AtomicBool::new(false)).unwrap()
+    }
+
+    pub fn flow(text: &str) -> Flow {
+        flow_as(text, &[])
     }
 
     fn whats(flow: &Flow) -> Vec<What> {
@@ -930,8 +1114,87 @@ pub(crate) mod tests {
 
     #[test]
     fn who_does_not_want_it_does_not_wait() {
-        let by = Instant::now() + Duration::from_secs(10);
-        let document = read("a", 1, by).unwrap();
-        assert!(Flow::new(document, &AtomicBool::new(true)).is_none());
+        let not = AtomicBool::new(true);
+        assert!(Flow::new(&source("a"), &[], &not).is_none());
+    }
+
+    const PICTURES: &str =
+        "a ![b *c*](d.png) e\n\n![](//f/g.png)\n\n|h|\n|-|\n|![i](j&#9;k.png)|\n";
+
+    fn note(text: &str) -> Says {
+        Says::Shown(Some(text.into()))
+    }
+
+    #[test]
+    fn what_is_known_of_a_picture_is_read_where_it_is() {
+        let says = [Says::Waits, Says::Not(Why::Web), Says::Shown(None)];
+        let flow = flow_as(PICTURES, &says);
+        let web = Why::Web.text();
+        let is = format!("a [图片：b c] e\n[图片｜{web}｜//f/g.png]\nh\n[图片：i]");
+        assert_eq!(flow.reading.text(), is);
+        let names = |flow: &Flow| -> Vec<String> {
+            let names = flow
+                .pictures
+                .iter()
+                .map(|said| flow.text(&said.name).into());
+            names.collect()
+        };
+        assert_eq!(names(&flow), ["b c", &format!("{web}｜//f/g.png"), "i"]);
+        let shown: Vec<_> = flow.pictures.iter().map(|p| p.shown.is_some()).collect();
+        assert_eq!(shown, [false, false, true]);
+        assert!(flow.tables[0].has_pictures);
+
+        let says = [Says::Not(Why::NotFound), note("x"), Says::Not(Why::Damaged)];
+        let flow = flow_as(PICTURES, &says);
+        let (not, bad) = (Why::NotFound.text(), Why::Damaged.text());
+        // A tab in a cell would begin another one.
+        let is = format!("a [图片：b c｜{not}｜d.png] e\n[图片｜x]\nh\n[图片：i｜{bad}｜j k.png]");
+        assert_eq!(flow.reading.text(), is);
+        assert_eq!(names(&flow)[1], "x");
+        assert_eq!(flow.text(&flow.pictures[1].shown.clone().unwrap()), "x");
+        let hidden = flow.hidden().into_iter();
+        let hidden: Vec<_> = hidden.map(|at| &flow.reading.text()[at]).collect();
+        assert_eq!(hidden, ["[图片｜", "]"]);
+    }
+
+    #[test]
+    fn a_place_is_the_same_whatever_is_known_of_the_pictures() {
+        let source = source(PICTURES);
+        let new = |says: &[Says]| Flow::new(&source, says, &AtomicBool::new(false)).unwrap();
+        let all = [
+            new(&[]),
+            new(&[Says::Not(Why::NotFound), Says::Not(Why::Web), note("動 x")]),
+            new(&[note("y"), Says::Shown(None), Says::Not(Why::Late)]),
+        ];
+        for from in &all {
+            for to in &all {
+                let (text, other) = (from.reading.text(), to.reading.text());
+                for (at, c) in text.char_indices() {
+                    let there = from.there(to, at);
+                    let is_in = |flow: &Flow, at| flow.picture_at(at).is_some();
+                    if is_in(from, at) {
+                        assert!(is_in(to, there) || is_in(to, there - 1));
+                    } else {
+                        assert!(other[there..].starts_with(c), "{at} {c:?}");
+                    }
+                }
+                assert_eq!(from.there(to, text.len()), other.len());
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_that_is_written_there_itself_is_not_all_read() {
+        let place = "x".repeat(PLACE);
+        for (more, end) in [("", String::new()), ("字", "…（共 306 个字符）".into())] {
+            let text = format!("![a](data:{place}{more})");
+            let flow = flow_as(&text, &[Says::Not(Why::NotAllowed)]);
+            let read = flow.reading.text();
+            if more.is_empty() {
+                assert!(read.len() < PLACE + 200, "{read}");
+            } else {
+                assert!(read.ends_with(&format!("{end}]")), "{read}");
+            }
+        }
     }
 }

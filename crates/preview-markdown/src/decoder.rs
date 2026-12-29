@@ -14,6 +14,7 @@ use safe_read::{Ask, Unit};
 
 use crate::pack::pack;
 use crate::parse::{read, LONGEST};
+use crate::shot;
 
 /// How long a document may take from when it is read until it is seen.
 pub(crate) const TIME: Duration = Duration::from_secs(3);
@@ -22,7 +23,7 @@ const MORE: Duration = Duration::from_millis(200);
 
 pub(crate) const EXTENSIONS: &[&str] = &["md", "markdown", "mkd"];
 
-/// Hands over the bytes of a document, and what it says once that is asked for ([`ask`]).
+/// Hands over the bytes of a document, what it says once that is asked for ([`ask`]), and then its pictures ([`shot::ask`]).
 pub struct Markdown;
 
 /// To have the document taken apart, in this encoding or in the one it is most likely in.
@@ -59,6 +60,10 @@ impl Decoder for Markdown {
             let Some(ask) = out.next(input, true) else {
                 continue;
             };
+            if shot::answer(&ask, input, out) {
+                out.answer(false);
+                continue;
+            }
             let said = in_time(|| {
                 let by = Instant::now() + TIME;
                 let encoding = Encoding::of_label(ask.bytes()).unwrap_or_else(|| {

@@ -20,12 +20,18 @@ test = false
 memchr = "2"
 # Without its writer of HTML, which nothing here needs, and with nothing unsafe in it.
 pulldown-cmark = { version = "0.13", default-features = false }
+preview-image = { path = "../preview-image", version = "0.1.0" }
 preview-text = { path = "../preview-text", version = "0.1.0" }
 preview-window = { path = "../preview-window", version = "0.1.0" }
 safe-read = { path = "../safe-read", version = "0.1.0" }
 url = "2"
 
 [dev-dependencies]
+# To make the pictures of the tests.
+gif = "0.14"
+image-webp = "0.2"
+jpeg-encoder = "0.7"
+png = "0.18"
 serde_json = "1"
 
 [target.'cfg(windows)'.dev-dependencies.windows]

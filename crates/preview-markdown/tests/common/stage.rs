@@ -109,7 +109,7 @@ impl Stage {
     }
 
     pub fn file(&self, name: &str, content: impl AsRef<[u8]>) -> PathBuf {
-        let path = self.folder.join(name);
+        let path = self.folder.join(name.replace('/', "\\"));
         std::fs::write(&path, content).unwrap();
         path
     }

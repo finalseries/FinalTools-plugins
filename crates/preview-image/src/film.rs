@@ -69,7 +69,7 @@ impl Screen {
             return send::all(out, &sheet, &self.dots, between);
         }
         let paint = Paint::new(Dots::Bgra, &Described::Nothing);
-        let mut send = Send::new(out, sheet, paint, false);
+        let mut send = Send::new(out, sheet, paint, sheet.size);
         let rows = self.dots.chunks_exact(self.size.0 * 4);
         rows.for_each(|row| send.row(row));
         send.end();

@@ -11,7 +11,7 @@ use preview_window::look::{Color, Look};
 use preview_window::Painter;
 
 use crate::character::Characters;
-use crate::doc::Doc;
+use crate::doc::{Copied, Doc};
 use crate::find::{find, Found};
 use crate::job::Job;
 use crate::letters::{around, word};
@@ -132,6 +132,8 @@ pub struct Seek {
     pub is_cut: bool,
     pub coming: bool,
     pub(crate) picked: Option<Picked>,
+    /// What is read and not seen, in order: it is neither found nor copied.
+    hidden: Arc<[Range<usize>]>,
     /// How far to the right the person wants to be, whatever row they are in.
     pub aside: Option<f32>,
     search: Option<Search>,
@@ -171,6 +173,32 @@ impl Seek {
         let from = self.search.as_ref().map(|search| self.snap(search.from));
         if let (Some(search), Some(from)) = (&mut self.search, from) {
             search.from = from;
+            self.look_for(false);
+        }
+    }
+
+    /// There is another text of the same thing now: `to` says where a place of the one is in the other. Of that one, what is
+    /// `hidden` is not seen.
+    pub fn renew(
+        &mut self,
+        reading: &Reading,
+        hidden: Vec<Range<usize>>,
+        to: impl Fn(usize) -> usize,
+    ) {
+        if Arc::ptr_eq(&self.doc, &reading.doc) && *self.hidden == *hidden {
+            return;
+        }
+        self.doc = reading.doc.clone();
+        self.hidden = hidden.into();
+        self.picked = self.picked.map(|Picked { anchor, caret }| Picked {
+            anchor: to(anchor),
+            caret: to(caret),
+        });
+        for (at, _) in &mut self.sees {
+            *at = to(*at);
+        }
+        if let Some(search) = &mut self.search {
+            search.from = to(search.from);
             self.look_for(false);
         }
     }
@@ -260,9 +288,14 @@ impl Seek {
             return Did::Say("没有选取文字，剪贴板没有改变".into());
         }
         let is_all = part.end == self.doc.end();
-        let mut copied = self.doc.copy(part);
+        let mut copied = self.seen(part);
         if copied.text.is_empty() {
-            return Did::Say("选取的部分没有显示，剪贴板没有改变".into());
+            let says = if self.hidden.is_empty() {
+                "选取的部分没有显示，剪贴板没有改变"
+            } else {
+                "选取的部分没有文字，剪贴板没有改变"
+            };
+            return Did::Say(says.into());
         }
         if let Some(end) = self.end {
             copied.text = copied.text.replace('\n', end);
@@ -278,6 +311,30 @@ impl Seek {
             says.push_str("，空字符（NUL）换成了 \u{FFFD}");
         }
         Did::Copy(copied.text, says)
+    }
+
+    /// What is seen of that part.
+    fn seen(&self, part: Range<usize>) -> Copied {
+        let mut all = Copied {
+            text: String::new(),
+            cut: false,
+            nul: false,
+        };
+        let mut from = part.start;
+        let first = self.hidden.partition_point(|at| at.end <= part.start);
+        let hidden = self.hidden[first..]
+            .iter()
+            .take_while(|at| at.start < part.end);
+        for at in hidden.chain([&(part.end..part.end)]) {
+            if from < at.start {
+                let more = self.doc.copy(from..at.start);
+                all.text += &more.text;
+                all.cut |= more.cut;
+                all.nul |= more.nul;
+            }
+            from = from.max(at.end);
+        }
+        all
     }
 
     /// What is selected, for who does not see it.
@@ -355,9 +412,12 @@ impl Seek {
         let (doc, text, exact) = (self.doc.clone(), search.text.clone(), search.exact);
         if text.is_empty() || doc.end() <= AT_ONCE {
             let found = find(&doc, &text, exact, &AtomicBool::new(false));
-            return self.found(found.unwrap_or_default());
+            return self.found(found.unwrap_or_default().beside(&self.hidden));
         }
-        search.job = Some(Job::new(move |stop| find(&doc, &text, exact, stop)));
+        let hidden = self.hidden.clone();
+        search.job = Some(Job::new(move |stop| {
+            Some(find(&doc, &text, exact, stop)?.beside(&hidden))
+        }));
         // What was found is not of this.
         (search.found, search.says) = (Found::default(), SEARCHING.into());
         Did::Redraw
@@ -693,5 +753,38 @@ mod tests {
         assert_eq!(marks(0), [(0, 1), (1, 2), (2, 6)]);
         assert_eq!(marks(2), [(0, 4)]);
         assert!(marks(6).is_empty());
+    }
+
+    #[test]
+    fn what_is_not_seen_is_neither_found_nor_copied() {
+        let reading = |text: &str| Reading::new(text.into(), &[], &Default::default());
+        let mut seek = Seek::of(&reading("a [cat] b cat [cat] cat"));
+        seek.open(0);
+        seek.written("cat");
+        assert_eq!(seek.search.as_ref().unwrap().found.len(), 4);
+        seek.all();
+        // The first of the two is a picture by now, and the other one is told more of.
+        let now = reading("a [cat] b cat [cat: gone] cat");
+        let to = |at: usize| if at >= 19 { at + 6 } else { at };
+        let hidden: Vec<_> = std::iter::once(2..7).collect();
+        seek.renew(&now, hidden.clone(), to);
+        let found = &seek.search.as_ref().unwrap().found;
+        let all: Vec<_> = (0..found.len()).filter_map(|n| found.get(n)).collect();
+        assert_eq!(all, [10..13, 15..18, 26..29]);
+        assert_eq!(seek.picked().unwrap().range(), 0..29);
+        let Did::Copy(text, _) = seek.copy() else {
+            panic!("nothing is copied");
+        };
+        assert_eq!(text, "a  b cat [cat: gone] cat");
+        for (part, is) in [(3..6, None), (0..4, Some("a ")), (5..9, Some(" b"))] {
+            seek.pick(part.start, part.end);
+            let copied = match seek.copy() {
+                Did::Copy(text, _) => Some(text),
+                _ => None,
+            };
+            assert_eq!(copied.as_deref(), is, "{part:?}");
+        }
+        // The same once more changes nothing.
+        seek.renew(&now, hidden, |_| panic!("it is the same"));
     }
 }
