@@ -6,7 +6,7 @@
 mod tests;
 mod view;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use line_field::{Field as Line, Said};
 
 use super::processes::popup::What;
 use super::processes::{closer, search_box};
-use super::{Letter, Page, Question, Shell};
+use super::{Letter, Page, Question, Shell, READY};
 use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::sys::device::Power;
 use crate::metrics::sys::file::{NotRead, Unread};
@@ -74,6 +74,9 @@ pub struct Startup {
     fields: ScrollHandle,
     /// The keyboard has gone to another row or field, which is to be in sight.
     pub moved: Cell<bool>,
+    /// Which one the button that switches was drawn for, whether it switches off, and since when that is another word than
+    /// it was for the same one.
+    offered: RefCell<Option<(Key, bool, Option<Instant>)>>,
     /// The last word on what was done here.
     pub word: SharedString,
     /// The originals of records, for the page of settings.
@@ -103,6 +106,7 @@ impl Startup {
             closer: None,
             fields: ScrollHandle::new(),
             moved: Cell::new(false),
+            offered: RefCell::default(),
             word: SharedString::default(),
             kept: Shown::Reading,
             #[cfg(test)]
@@ -495,8 +499,33 @@ impl Shell {
         Some(word.text())
     }
 
+    /// The button has the word for that one now.
+    fn offers(&self, row: &Row) {
+        let (key, to_off) = (&row.item.key, row.item.state != State::Off);
+        let mut offered = self.startup.offered.borrow_mut();
+        let since = match &*offered {
+            Some((of, was, since)) if of == key => match *was == to_off {
+                true => *since,
+                false => Some(Instant::now()),
+            },
+            _ => None,
+        };
+        *offered = Some((key.clone(), to_off, since));
+    }
+
+    /// The other word was there until just now. Whoever presses twice in haste meant that one, and would undo what they did.
+    fn is_offered_too_new(&self, row: &Row) -> bool {
+        match &*self.startup.offered.borrow() {
+            Some((of, _, Some(since))) => *of == row.item.key && since.elapsed() < READY,
+            _ => false,
+        }
+    }
+
     /// Switches it to what it is not. `row` is the one that was drawn when the person chose.
     fn switch_startup(&mut self, row: &Row, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_offered_too_new(row) {
+            return;
+        }
         let to_off = row.item.state != State::Off;
         if let Some(why) = self.why_not_switched(row) {
             let word = match to_off {

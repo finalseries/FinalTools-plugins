@@ -186,7 +186,10 @@ impl Shell {
         let row = self.startup.table.chosen_row().cloned();
         let label = switch_word(row.as_ref());
         let why = match &row {
-            Some(row) => self.why_not_switched(row),
+            Some(row) => {
+                self.offers(row);
+                self.why_not_switched(row)
+            }
             None => Some(words::STARTUP_NOTHING_CHOSEN.text()),
         };
         let does = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| match &row

@@ -227,6 +227,11 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     assert_eq!(chosen(&shell, cx).as_deref(), Some("a"), "it stays chosen");
     assert_eq!(records(&with.folder), 1);
 
+    // Pressed twice in haste.
+    press(&shell, cx, "startup-switch");
+    assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
+    assert!(word(&shell, cx).starts_with(&said("已停用")));
+    std::thread::sleep(READY);
     press(&shell, cx, "startup-switch");
     until_state(&shell, cx, State::On, false);
     assert_eq!(asks(&shell, cx), None, "it is as it was then");
@@ -250,6 +255,7 @@ fn one_that_is_another_by_now_is_asked_about(cx: &mut TestAppContext) {
     let other = text("other.exe");
     with.roots.plant(&a(), Some((TEXT, &other)));
     // Of the one that was seen before nothing is done.
+    std::thread::sleep(READY);
     press(&shell, cx, "startup-switch");
     until(&shell, cx, |s| !s.startup.is_busy());
     assert!(

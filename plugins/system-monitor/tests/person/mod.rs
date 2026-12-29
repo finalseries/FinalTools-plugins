@@ -749,6 +749,15 @@ impl Person {
         }
     }
 
+    /// The same button twice, whatever is written on it by then: as somebody does who presses twice in haste.
+    pub fn presses_twice(&self, name: &str, between: Duration) {
+        let all = self.elements().unwrap();
+        let button = Self::to_press(&all, name, false).unwrap().unwrap();
+        Self::press(&button).unwrap();
+        std::thread::sleep(between);
+        let _ = Self::press(&button);
+    }
+
     /// A key down and up again, given to this window alone.
     pub fn key(&self, key: u16) {
         self.post(WM_KEYDOWN, key.into(), 1);

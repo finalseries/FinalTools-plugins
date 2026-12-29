@@ -50,6 +50,9 @@ struct Case {
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const SWITCHES: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 
+/// So long after the button has another word a press on it counts.
+const HASTE: u64 = 600;
+
 /// Windows' own program for the registry, which knows nothing of this one.
 fn reg(arguments: &[&str]) -> bool {
     let done = Command::new("reg.exe").args(arguments).output().unwrap();
@@ -136,12 +139,12 @@ impl Case {
         let name = String::from_utf16(&key.name).unwrap();
         if let Some(all) = &self.in_windows {
             // Whatever has that name already is not this test's to write over, and to take away afterwards.
-            let is_free = match key.origin.is_folder() {
-                true => !self.file(&name).try_exists().unwrap(),
-                false => self.roots.value(key).unwrap().is_none(),
-            };
-            assert!(is_free, "there is a {name:?} already");
             assert_eq!(self.roots.saved(key), Ok(Saved::None), "{name}");
+            match key.origin.is_folder() {
+                // A link that leads nowhere is there too.
+                true => drop(std::fs::File::create_new(self.file(&name)).unwrap()),
+                false => assert!(self.roots.value(key).unwrap().is_none(), "{name}"),
+            }
             all.borrow_mut().insert(key.clone());
         }
         if key.origin.is_folder() {
@@ -234,11 +237,13 @@ fn one_is_switched_off_and_on_again() {
         assert_eq!(case.record(), Some(true));
         person.waits_for(&words::BY_US.text(), LONG);
         person.waits_for(&words::SWITCH_ON.text(), LONG);
+        pause(HASTE);
         person.presses(&t(words::SWITCH_ON));
         person.waits_to_hear("已启用", LONG);
         assert_eq!(case.roots.saved(&case.key()), Ok(Saved::None));
         assert_eq!(case.record(), None);
         person.waits_without(&words::BY_US.text(), LONG);
+        pause(HASTE);
     }
     // The one of all accounts is not switched, with whatever rights (C9).
     person.presses_row("Computer");
@@ -247,6 +252,24 @@ fn one_is_switched_off_and_on_again() {
     pause(500);
     let of_all = Key::new(Origin::MachineRun, &units("Computer"));
     assert_eq!(case.roots.saved(&of_all), Ok(Saved::None));
+    person.closes();
+}
+
+/// SM-REQ-714: whoever presses twice in haste did not choose what the button says by then.
+#[test]
+fn pressed_twice_in_haste_it_is_switched_once() {
+    let case = Case::new("twice");
+    let person = case.page();
+    for between in [0, 60, 90, 120, 160, 200, 250, 300, 350, 400] {
+        let goes_off = !case.is_off();
+        let word = t([words::SWITCH_ON, words::SWITCH_OFF][usize::from(goes_off)]);
+        person.waits_for(&word, LONG);
+        pause(HASTE);
+        person.presses_twice(&word, Duration::from_millis(between));
+        pause(1500);
+        assert_eq!(case.is_off(), goes_off, "after {between} ms");
+        assert_eq!(case.record(), goes_off.then_some(true));
+    }
     person.closes();
 }
 
@@ -295,6 +318,7 @@ fn ended_at_any_moment_it_is_known_what_is_so() {
             person.presses(&t(off));
             person.waits_to_hear("已停用", LONG);
             person.waits_for(&t(on), LONG);
+            pause(HASTE);
         }
         case.place.wish(moment);
         person.presses(&t(does));
@@ -522,12 +546,21 @@ fn a_hundred(case: &Case) {
             (case.roots.saved(key).unwrap() != before[n]).then_some(())
         });
         is_off[n] = !is_off[n];
+        let began = Instant::now();
         until("the end of it", LONG, || {
             let Records::Known(book) = Records::read(&case.folder) else {
                 return None;
             };
             let count = is_off.iter().filter(|o| **o).count();
-            (book.entries().count() == count).then_some(())
+            let is_done = book.entries().count() == count;
+            assert!(
+                is_done || began.elapsed() < LONG - Duration::from_secs(5),
+                "{name} at {n}, {word:?}: {count} are to be off. It was {:?} and is {:?}, with {:?}",
+                before[n],
+                case.roots.saved(key),
+                book.find(key),
+            );
+            is_done.then_some(())
         });
         person.waits_for(told, LONG);
         for (at, (now, before)) in switches(case, &keys).iter().zip(&before).enumerate() {
@@ -590,6 +623,7 @@ fn ended_whenever(case: &Case) {
         });
         let word = word(goes_off);
         person.waits_for(&word, LONG);
+        pause(HASTE);
         let after = Duration::from_micros(chance.below(60_000) as u64);
         person.killed_during(after, |person| person.tries_to_press(&word));
         let (is_off, record) = (case.is_off(), case.record());

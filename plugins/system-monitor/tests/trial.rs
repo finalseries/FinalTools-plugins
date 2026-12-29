@@ -923,9 +923,10 @@ fn there_is_one_window_however_often_it_is_started() {
         let (began, begun) = std::sync::mpsc::channel();
         // Its windows go with it, so it is looked for them as long as it runs.
         let looks = std::thread::spawn(move || {
+            assert!(windows(pid).is_empty());
+            began.send(()).unwrap();
             while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
                 assert!(windows(pid).is_empty());
-                let _ = began.send(());
                 pause(5);
             }
         });
