@@ -282,8 +282,11 @@ fn bytes(value: &VARIANT) -> Vec<u8> {
     // place is filled.
     unsafe {
         let inner = &value.Anonymous.Anonymous;
+        if inner.vt.0 != VT_ARRAY.0 | VT_UI1.0 {
+            return all;
+        }
         let list = inner.Anonymous.parray;
-        if inner.vt.0 != VT_ARRAY.0 | VT_UI1.0 || list.is_null() || SafeArrayGetDim(list) != 1 {
+        if list.is_null() || SafeArrayGetDim(list) != 1 {
             return all;
         }
         let (Ok(from), Ok(to)) = (SafeArrayGetLBound(list, 1), SafeArrayGetUBound(list, 1)) else {
@@ -292,7 +295,9 @@ fn bytes(value: &VARIANT) -> Vec<u8> {
         let count = usize::try_from(i64::from(to) - i64::from(from) + 1).unwrap_or(0);
         let mut at = std::ptr::null_mut();
         if count > 0 && SafeArrayAccessData(list, &mut at).is_ok() {
-            all.extend_from_slice(std::slice::from_raw_parts(at.cast::<u8>(), count));
+            if !at.is_null() {
+                all.extend_from_slice(std::slice::from_raw_parts(at.cast::<u8>(), count));
+            }
             let _ = SafeArrayUnaccessData(list);
         }
     }
@@ -341,6 +346,14 @@ mod tests {
         assert_eq!(nearest(&[], 50, 33), 33);
         let all: Vec<u8> = (0..=100).collect();
         assert!(all.iter().all(|l| nearest(&all, 50, *l) == *l));
+    }
+
+    #[test]
+    fn what_is_of_another_kind_is_not_read() {
+        let (none, number) = (VARIANT::default(), VARIANT::from(50u8));
+        assert!(bytes(&none).is_empty() && bytes(&number).is_empty());
+        assert_eq!((byte(&none), byte(&number)), (None, Some(50)));
+        assert!(words(&number).is_none() && flag(&number).is_none());
     }
 
     /// WMI's way itself, on what every monitor has: its description, which is read by a method of the same kind as the
