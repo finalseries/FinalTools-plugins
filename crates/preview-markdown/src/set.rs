@@ -13,8 +13,9 @@ use preview_window::look::{Color, Look};
 use preview_window::{Aligned, Face, Painter, Prose, Set};
 
 use crate::document::{Align, Kind, Leaf};
-use crate::flow::{Flow, Item, Mark as In, What, NOTHING};
+use crate::flow::{Flow, Item, Mark as In, What, NOTHING, WIDEST};
 use crate::page::High;
+use crate::shots::{self, Shots};
 
 /// From one row to the next, in letters.
 const HIGH: f32 = 1.65;
@@ -35,6 +36,10 @@ const COLUMNS: usize = 64;
 const DEEP: f32 = 0.55;
 /// So little tells which way a text goes.
 const TOLD: usize = 4_000;
+/// Around a picture, above and below it and to the next one beside it, in letters.
+const GAP: f32 = 0.45;
+/// Around one that is selected, in units.
+const FRAME: f32 = 3.0;
 
 /// What the document's colours are besides those of the window.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -92,7 +97,7 @@ pub(crate) struct Words {
     /// Where these are, once somebody asked: Windows looks for each of them anew.
     behind: OnceCell<Vec<Area>>,
     pub set: Set,
-    pub high: f32,
+    high: f32,
 }
 
 /// How letters are to be laid out.
@@ -245,17 +250,12 @@ impl Words {
         last.map_or((self.at.start, 0), |sign| (sign.at.end, sign.shown.end))
     }
 
-    pub fn rows(&self) -> usize {
+    fn rows(&self) -> usize {
         self.set.rows.len()
     }
 
-    /// Where a row begins that begins with that letter of what is seen.
-    pub fn first(&self, shown: u32) -> usize {
-        self.place(shown as usize, true)
-    }
-
     /// In which row that place of the reading is, and how far to the right.
-    pub fn spot(&self, at: usize) -> (usize, f32) {
+    fn spot(&self, at: usize) -> (usize, f32) {
         let shown = self.shown(at);
         let row = self.set.rows.partition_point(|start| *start <= shown);
         let place = |laid: &preview_window::Laid| laid.place(&self.text, shown).0;
@@ -353,6 +353,250 @@ impl Words {
     }
 }
 
+/// The text of a leaf or a cell, or a part of that, with the pictures that are in it: one thing under another.
+#[derive(Debug, Default)]
+pub(crate) struct Stack {
+    pub at: Range<usize>,
+    pieces: Vec<Piece>,
+    /// Pictures that are not seen yet: where they are in what is read, and how much room there is for them in dots.
+    waits: Vec<(u32, usize, u32)>,
+    /// How much room it takes.
+    pub high: f32,
+    pub wide: f32,
+}
+
+#[derive(Debug)]
+struct Piece {
+    x: f32,
+    /// Where its first row begins, which may have several pictures beside each other, and how many rows are before that.
+    y: f32,
+    row: usize,
+    what: Thing,
+}
+
+#[derive(Debug)]
+enum Thing {
+    Words(Words),
+    Picture(Frame),
+}
+
+/// A picture that is seen.
+#[derive(Clone, Debug)]
+struct Frame {
+    at: Range<usize>,
+    picture: u32,
+    /// How much room there is for it, and how large it is, in dots.
+    room: u32,
+    size: (u32, u32),
+    /// The same in units, and how much of its row is above it.
+    wide: f32,
+    high: f32,
+    over: f32,
+    /// Of its row.
+    all: f32,
+}
+
+/// Where a place of the reading is in a [`Stack`]: in which row, where that begins and how high it is.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Within {
+    pub row: usize,
+    pub x: f32,
+    pub y: f32,
+    pub high: f32,
+}
+
+impl Piece {
+    fn at(&self) -> &Range<usize> {
+        match &self.what {
+            Thing::Words(words) => &words.at,
+            Thing::Picture(frame) => &frame.at,
+        }
+    }
+
+    fn rows(&self) -> usize {
+        match &self.what {
+            Thing::Words(words) => words.rows(),
+            Thing::Picture(_) => 1,
+        }
+    }
+
+    fn high(&self) -> f32 {
+        match &self.what {
+            Thing::Words(words) => words.all(),
+            Thing::Picture(frame) => frame.all,
+        }
+    }
+
+    fn area(&self, frame: &Frame) -> Area {
+        Area {
+            x: self.x,
+            y: self.y + frame.over,
+            w: frame.wide,
+            h: frame.high,
+        }
+    }
+}
+
+impl Stack {
+    /// How many rows there are above each other.
+    pub fn rows(&self) -> usize {
+        self.pieces.last().map_or(0, |last| last.row + last.rows())
+    }
+
+    /// Whether a picture is to come where that is in what is read.
+    pub fn waits_at(&self, flow: &Flow, at: usize) -> bool {
+        self.waits.iter().any(|(n, _, _)| {
+            let said = flow.pictures.get(*n as usize);
+            said.is_some_and(|said| (said.at.start as usize..said.at.end as usize).contains(&at))
+        })
+    }
+
+    /// What each row begins with in what is read, and how far down that is.
+    fn starts(&self) -> Vec<(u32, f32)> {
+        let mut all: Vec<(u32, f32)> = Vec::new();
+        let mut add = |at: usize, y: f32| {
+            // What is written out may take several rows, and is one letter.
+            if all.last().is_none_or(|(last, _)| (*last as usize) < at) {
+                all.push((at as u32, y));
+            }
+        };
+        let mut row = None;
+        for piece in &self.pieces {
+            let begins = row.replace(piece.row) != Some(piece.row);
+            match &piece.what {
+                Thing::Words(words) => {
+                    for (n, shown) in words.set.rows.iter().enumerate() {
+                        add(words.place(*shown, true), piece.y + n as f32 * words.high);
+                    }
+                }
+                Thing::Picture(frame) if begins => add(frame.at.start, piece.y),
+                Thing::Picture(_) => {}
+            }
+        }
+        all
+    }
+
+    /// The row that is so far down, or the nearest one.
+    pub fn row_at(&self, y: f32) -> usize {
+        let after = self.pieces.partition_point(|piece| piece.y <= y);
+        let Some(piece) = self.pieces.get(after.saturating_sub(1)) else {
+            return 0;
+        };
+        let more = match &piece.what {
+            Thing::Words(words) => ((y - piece.y) / words.high).max(0.0) as usize,
+            Thing::Picture(_) => 0,
+        };
+        piece.row + more.min(piece.rows().saturating_sub(1))
+    }
+
+    /// The place in that row that is nearest to `x`, or where what is `under` it begins ([`Words::at`]).
+    pub fn at(&self, row: usize, x: f32, under: bool) -> usize {
+        let row = row.min(self.rows().saturating_sub(1));
+        let after = self.pieces.partition_point(|piece| piece.row <= row);
+        let Some(last) = self.pieces.get(after.saturating_sub(1)) else {
+            return self.at.start;
+        };
+        let piece = match &last.what {
+            Thing::Words(words) => return words.at(row - last.row, x - last.x, under),
+            Thing::Picture(_) => {
+                let beside = self.pieces[..after].iter().rev();
+                let mut beside = beside.take_while(|piece| piece.row == last.row);
+                beside.find(|piece| piece.x <= x)
+            }
+        };
+        let first = self.pieces.partition_point(|piece| piece.row < last.row);
+        let piece = piece.unwrap_or(&self.pieces[first]);
+        let (at, w) = match &piece.what {
+            Thing::Picture(frame) => (&frame.at, frame.wide),
+            Thing::Words(words) => (&words.at, 0.0),
+        };
+        if under || x < piece.x + w / 2.0 {
+            at.start
+        } else {
+            at.end
+        }
+    }
+
+    pub fn spot(&self, at: usize) -> Within {
+        let after = self.pieces.partition_point(|piece| piece.at().start <= at);
+        let Some(piece) = self.pieces.get(after.saturating_sub(1)) else {
+            return Within::default();
+        };
+        match &piece.what {
+            Thing::Words(words) => {
+                let (row, x) = words.spot(at);
+                Within {
+                    row: piece.row + row,
+                    x: piece.x + x,
+                    y: piece.y + row as f32 * words.high,
+                    high: words.high,
+                }
+            }
+            Thing::Picture(frame) => Within {
+                row: piece.row,
+                x: piece.x + if at >= frame.at.end { frame.wide } else { 0.0 },
+                y: piece.y,
+                high: frame.all,
+            },
+        }
+    }
+
+    /// Where that part of the reading is seen, from where this begins.
+    pub fn areas(&self, part: &Range<usize>) -> Vec<Area> {
+        let mut all = Vec::new();
+        for piece in &self.pieces {
+            let at = piece.at();
+            if at.start >= part.end || at.end <= part.start {
+                continue;
+            }
+            match &piece.what {
+                Thing::Words(words) => {
+                    all.extend(words.areas(part).into_iter().map(|area| Area {
+                        x: piece.x + area.x,
+                        y: piece.y + area.y,
+                        ..area
+                    }));
+                }
+                Thing::Picture(frame) => all.push(piece.area(frame)),
+            }
+        }
+        all
+    }
+
+    /// The pictures there are to be: how much room there is for each, from where to where it is, and the same down.
+    pub fn needs(&self, scale: f32, mut each: impl FnMut(u32, u32, Range<f32>, Range<f32>)) {
+        for piece in &self.pieces {
+            if let Thing::Picture(frame) = &piece.what {
+                let y = piece.y + frame.over;
+                let x = piece.x..piece.x + frame.wide;
+                each(frame.picture, frame.room, x, y..y + frame.high);
+            }
+        }
+        for (picture, at, room) in &self.waits {
+            let spot = self.spot(*at);
+            // It may be as wide as there is room for.
+            let x = 0.0..*room as f32 / scale;
+            each(*picture, *room, x, spot.y..spot.y + spot.high);
+        }
+    }
+
+    pub fn draw(&self, press: &Press, (x, y): (f32, f32)) {
+        for piece in &self.pieces {
+            let top = y + piece.y;
+            if top + piece.high() <= press.seen.start || top >= press.seen.end {
+                continue;
+            }
+            match &piece.what {
+                Thing::Words(words) => words.draw(press, (x + piece.x, top)),
+                Thing::Picture(frame) => {
+                    let area = piece.area(frame);
+                    press.picture(frame, (x + area.x, y + area.y));
+                }
+            }
+        }
+    }
+}
+
 /// The room there is for the document, in units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Room {
@@ -395,7 +639,7 @@ pub(crate) struct Laid {
 
 #[derive(Debug)]
 pub(crate) enum Placed {
-    Text(Words),
+    Text(Stack),
     /// Where its first line is from the upper edge of what is behind it.
     Code {
         above: f32,
@@ -411,7 +655,7 @@ pub(crate) struct Cells {
     /// Where each column begins, and where the last one ends.
     pub edges: Vec<f32>,
     /// Those that were laid out, by column.
-    laid: RefCell<BTreeMap<usize, Words>>,
+    laid: RefCell<BTreeMap<usize, Stack>>,
     /// Where the letters begin, and how high there is room for them.
     over: f32,
     high: Cell<f32>,
@@ -429,6 +673,14 @@ impl Cells {
         (first.saturating_sub(1), last)
     }
 
+    /// Whether a picture is to come in one that is laid out.
+    pub fn waits(&self) -> bool {
+        self.laid
+            .borrow()
+            .values()
+            .any(|stack| !stack.waits.is_empty())
+    }
+
     /// The one that is so far from where the first begins.
     pub fn column(&self, x: f32) -> usize {
         let after = self.edges.partition_point(|edge| *edge <= x);
@@ -438,7 +690,7 @@ impl Cells {
     }
 
     /// Those that are laid out, each with how far its letters are from there, and down.
-    pub fn each(&self, size: f32, mut what: impl FnMut(usize, &Words, (f32, f32))) {
+    pub fn each(&self, size: f32, mut what: impl FnMut(usize, &Stack, (f32, f32))) {
         for (column, words) in &*self.laid.borrow() {
             let x = self.edges[*column] + BESIDE * size;
             what(*column, words, (x, self.over));
@@ -450,7 +702,7 @@ impl Cells {
         &self,
         column: usize,
         size: f32,
-        what: impl FnOnce(&Words, (f32, f32)) -> T,
+        what: impl FnOnce(&Stack, (f32, f32)) -> T,
     ) -> Option<T> {
         let laid = self.laid.borrow();
         let x = self.edges.get(column)? + BESIDE * size;
@@ -470,6 +722,8 @@ pub(crate) struct Press<'a> {
     pub flow: &'a Flow,
     /// What is selected and looked for in it.
     pub seek: &'a Seek,
+    /// Its pictures.
+    pub shots: &'a Shots,
     pub room: Room,
     /// From where to where down something is seen.
     pub seen: Range<f32>,
@@ -562,11 +816,11 @@ impl Press<'_> {
                 let Some(leaf) = flow.leaf(item) else {
                     return Default::default();
                 };
-                let words = self.text(leaf, item.from..item.to, wide);
-                let starts = words.set.rows.iter().enumerate();
-                rows.extend(starts.map(|(n, at)| (*at as u32, above + n as f32 * words.high)));
-                let high = words.all();
-                (Placed::Text(words), high)
+                let stack = self.text(leaf, item.from..item.to, wide);
+                let starts = stack.starts().into_iter();
+                rows.extend(starts.map(|(at, y)| (at, above + y)));
+                let high = stack.high;
+                (Placed::Text(stack), high)
             }
             What::Code => {
                 let all = flow.codes.get(&item.block).cloned().unwrap_or_default();
@@ -610,7 +864,7 @@ impl Press<'_> {
         (High { all, rows }, laid)
     }
 
-    fn text(&self, leaf: &Leaf, part: Range<u32>, wide: f32) -> Words {
+    fn text(&self, leaf: &Leaf, part: Range<u32>, wide: f32) -> Stack {
         let size = self.room.size;
         let head = match leaf.kind {
             Kind::Heading(level) => Some(HEADS[usize::from(level - 1)]),
@@ -628,7 +882,168 @@ impl Press<'_> {
             is_markup,
         };
         let from_right = !is_markup && begins_right(self.first(leaf));
-        Words::of(self.flow, leaf, &part, how).lay(self.to, self.flow, from_right, how)
+        self.stack(leaf, &part, from_right, how)
+    }
+
+    /// That part of a leaf, with the pictures that are seen in it between what is written.
+    fn stack(&self, leaf: &Leaf, part: &Range<u32>, from_right: bool, how: How) -> Stack {
+        let flow = self.flow;
+        let mut stack = Stack {
+            at: part.start as usize..part.end as usize,
+            ..Stack::default()
+        };
+        let lay = |part: &Range<u32>| {
+            Words::of(flow, leaf, part, how).lay(self.to, flow, from_right, how)
+        };
+        // Each that is there, and what is written before it.
+        let mut from = part.start;
+        let mut is_first = true;
+        let mut row: Vec<(f32, Frame)> = Vec::new();
+        let scale = self.to.scale();
+        let room = how.room.unwrap_or(WIDEST * self.room.size);
+        let dots = ((room * scale + 0.01) as u32).max(1);
+        let gap = self.dots(GAP * self.room.size);
+        let spans = &flow.document.spans[leaf.spans.start as usize..leaf.spans.end as usize];
+        let first = spans.partition_point(|span| span.end <= part.start);
+        // With the one that goes on after this part.
+        let last = spans.partition_point(|span| span.end < part.end) + 1;
+        let spans = &spans[first..last.clamp(first, spans.len())];
+        for n in spans.iter().filter_map(|span| span.picture) {
+            let Some(said) = flow.pictures.get(n as usize) else {
+                continue;
+            };
+            if said.at.start >= part.end {
+                break;
+            }
+            // One that began before this part was seen there.
+            let begins = said.at.start >= part.start;
+            let size = said.shown.as_ref().and(self.shots.size(n, dots));
+            let Some(size) = size else {
+                if begins && self.shots.may_come(n) {
+                    stack.waits.push((n, said.at.start as usize, dots));
+                }
+                continue;
+            };
+            let is_written = self.written(from..said.at.start.max(from), !is_first, true);
+            from = said.at.end.min(part.end).max(from);
+            is_first = false;
+            if let Some(before) = is_written {
+                stack.pictures(&mut row, (room, gap), from_right, how.aligned);
+                stack.words(lay(&before), gap);
+            }
+            if !begins {
+                continue;
+            }
+            let (wide, high) = (size.0 as f32 / scale, size.1 as f32 / scale);
+            let taken = row.last().map_or(0.0, |(x, last)| x + last.wide + gap);
+            let x = if taken + wide > room + 0.01 {
+                stack.pictures(&mut row, (room, gap), from_right, how.aligned);
+                0.0
+            } else {
+                taken
+            };
+            row.push((
+                x,
+                Frame {
+                    at: said.at.start as usize..said.at.end as usize,
+                    picture: n,
+                    room: dots,
+                    size,
+                    wide,
+                    high,
+                    over: 0.0,
+                    all: high,
+                },
+            ));
+            if let Some(note) = said.shown.clone().filter(|note| !note.is_empty()) {
+                stack.pictures(&mut row, (room, gap), from_right, how.aligned);
+                stack.words(lay(&note), 0.0);
+            }
+        }
+        if is_first {
+            stack.words(lay(part), 0.0);
+            return stack;
+        }
+        stack.pictures(&mut row, (room, gap), from_right, how.aligned);
+        if let Some(rest) = self.written(from..part.end, true, false) {
+            stack.words(lay(&rest), gap);
+        }
+        stack
+    }
+
+    /// What is to be laid out of that part of the reading, beside a picture that is before it or after it. None if there is
+    /// nothing to be seen of it.
+    fn written(&self, part: Range<u32>, after: bool, before: bool) -> Option<Range<u32>> {
+        let text = self.flow.text(&part);
+        let mut start = part.start;
+        let mut end = part.end;
+        if after {
+            start += (text.len() - text.trim_start().len()) as u32;
+        }
+        if before {
+            end -= (text.len() - text.trim_end().len()) as u32;
+        }
+        (start < end).then_some(start..end)
+    }
+
+    /// Draws a picture, or where it is going to be.
+    fn picture(&self, frame: &Frame, (x, y): (f32, f32)) {
+        let (to, scale) = (self.to, self.to.scale());
+        let (left, top) = ((x * scale).round() as i32, (y * scale).round() as i32);
+        let area = Area {
+            x: left as f32 / scale,
+            y: top as f32 / scale,
+            w: frame.wide,
+            h: frame.high,
+        };
+        let inks = Inks::of(to.look);
+        let around = |thick: f32, with: Color| {
+            let thick = self.dots(thick).max(self.thin());
+            let (w, h) = (thick.min(area.w), thick.min(area.h));
+            let (right, under) = (area.x + area.w - w, area.y + area.h - h);
+            to.fill(Area { h, ..area }, with);
+            to.fill(
+                Area {
+                    y: under,
+                    h,
+                    ..area
+                },
+                with,
+            );
+            to.fill(Area { w, ..area }, with);
+            to.fill(
+                Area {
+                    x: right,
+                    w,
+                    ..area
+                },
+                with,
+            );
+        };
+        match self.shots.get(frame.picture, frame.room) {
+            Some(shot) => {
+                // It was made for another width if that is not there yet.
+                let by = f64::from(frame.size.1) / f64::from(shot.size.1);
+                let down = |row: u32| (f64::from(row) * by).round() as i32;
+                for (from, rows, dots) in shots::rows(shot) {
+                    let (from, end) = (down(from), down(from + rows));
+                    let on = |n: i32| (top + n) as f32 / scale;
+                    if end <= from || on(end) <= self.seen.start || on(from) >= self.seen.end {
+                        continue;
+                    }
+                    let size = (frame.size.0, (end - from) as u32);
+                    let all = (0..shot.size.0, 0..rows);
+                    to.part((left, top + from), size, shot.size.0, all, dots);
+                }
+            }
+            None => {
+                to.fill(area, inks.code);
+                around(0.0, inks.edge);
+            }
+        }
+        if !self.seek.marks(&frame.at, to.look).is_empty() {
+            around(FRAME, to.look.on);
+        }
     }
 
     /// As much of it as tells which way it goes.
@@ -666,10 +1081,10 @@ impl Press<'_> {
         room: Option<f32>,
         align: Align,
         is_head: bool,
-    ) -> Words {
+    ) -> Stack {
         let how = self.how(room, align, is_head);
         let from_right = begins_right(self.first(leaf));
-        Words::of(self.flow, leaf, part, how).lay(self.to, self.flow, from_right, how)
+        self.stack(leaf, part, from_right, how)
     }
 
     /// How wide each column has to be, in letters, for a table that is not too large to look at all of it.
@@ -683,7 +1098,7 @@ impl Press<'_> {
             }
             for ((_, leaf), wide) in self.flow.cells(item).zip(&mut all) {
                 let words = self.cell(leaf, &leaf.text, None, Align::Left, n == table.items.start);
-                *wide = wide.max(words.set.wide / self.room.size);
+                *wide = wide.max(words.wide / self.room.size);
             }
         }
         all
@@ -716,7 +1131,7 @@ impl Press<'_> {
             let room = columns[column] * size;
             if of.columns.len() <= COLUMNS {
                 let words = self.cell(leaf, &range, Some(room), of.columns[column], is_head);
-                high = high.max(words.all());
+                high = high.max(words.high);
                 laid.insert(column, words);
             } else {
                 // About so many. Those that are seen are laid out before they are, see `see`.
@@ -781,7 +1196,7 @@ impl Press<'_> {
                 free.insert(self.cell(leaf, &range, Some(room), align, cells.is_head));
             }
         }
-        let high = laid.values().map(Words::all).fold(0.0, f32::max);
+        let high = laid.values().map(|stack| stack.high).fold(0.0, f32::max);
         let more = (high - cells.high.get()).max(0.0);
         cells.high.set(cells.high.get() + more);
         more
@@ -863,6 +1278,64 @@ impl Press<'_> {
         if !self.flow.goes_on(n) {
             self.to.fill(across(y + high - thin), inks.edge);
         }
+    }
+}
+
+impl Stack {
+    fn words(&mut self, words: Words, gap: f32) {
+        let y = match self.pieces.last() {
+            Some(_) => self.high + gap,
+            None => 0.0,
+        };
+        self.high = y + words.all();
+        self.wide = self.wide.max(words.set.wide);
+        self.pieces.push(Piece {
+            x: 0.0,
+            y,
+            row: self.rows(),
+            what: Thing::Words(words),
+        });
+    }
+
+    /// Puts these pictures beside each other below what there is.
+    fn pictures(
+        &mut self,
+        row: &mut Vec<(f32, Frame)>,
+        (room, gap): (f32, f32),
+        from_right: bool,
+        aligned: Aligned,
+    ) {
+        let Some((x, last)) = row.last() else {
+            return;
+        };
+        let (wide, high) = (x + last.wide, row.iter().map(|(_, f)| f.high));
+        let high = high.fold(0.0, f32::max);
+        let more = (room - wide).max(0.0);
+        let left = match aligned {
+            Aligned::Middle => more / 2.0,
+            Aligned::Right => more,
+            Aligned::Start if from_right => more,
+            Aligned::Start | Aligned::Left => 0.0,
+        };
+        let y = match self.pieces.last() {
+            Some(_) => self.high + gap,
+            None => 0.0,
+        };
+        let number = self.rows();
+        for (x, frame) in row.drain(..) {
+            self.pieces.push(Piece {
+                x: left + x,
+                y,
+                row: number,
+                what: Thing::Picture(Frame {
+                    over: high - frame.high,
+                    all: high,
+                    ..frame
+                }),
+            });
+        }
+        self.high = y + high;
+        self.wide = self.wide.max(wide);
     }
 }
 

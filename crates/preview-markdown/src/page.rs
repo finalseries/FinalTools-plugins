@@ -47,6 +47,8 @@ pub(crate) struct Page<T> {
     top: Top,
     to: Option<To>,
     by: f32,
+    /// How much was seen.
+    high: f32,
     /// Which are seen, and how far down each begins.
     pub seen: Vec<(usize, f32)>,
 }
@@ -60,6 +62,7 @@ impl<T> Default for Page<T> {
             // A row may begin further down than its item.
             to: Some(To::Item(0, 0.0)),
             by: 0.0,
+            high: 0.0,
             seen: Vec::new(),
         }
     }
@@ -129,6 +132,68 @@ impl<T> Page<T> {
         self.laid.get(&item)
     }
 
+    /// The first row that is seen may get another height, as one with a picture that is not there yet: then the first one
+    /// after it that `stays` is the one that keeps its place, by what it begins with, and what is before that goes up. Not at
+    /// the start of a document, which is still seen from its start then.
+    pub fn hold(&mut self, stays: impl Fn(&T, u32) -> bool) {
+        let Some((_, size)) = self.of.filter(|_| self.to.is_none()) else {
+            return;
+        };
+        let is_start = (self.top.item, self.top.row) == (0, 0) && self.top.by <= LITTLE;
+        let first = self.laid.get(&self.top.item);
+        if is_start || first.is_none_or(|(_, what)| stays(what, self.top.row)) {
+            return;
+        }
+        for (item, y) in &self.seen {
+            let Some((high, what)) = self.laid.get(item) else {
+                continue;
+            };
+            for (row, at) in &high.rows {
+                let down = y + at;
+                if down >= self.high - LITTLE {
+                    return;
+                }
+                if down >= -LITTLE && stays(what, *row) {
+                    (self.top.item, self.top.row) = (*item, *row);
+                    self.top.by = -down / size;
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Something is as high as it was not, or is another one now: `to` says where that is which was the first in an item, by
+    /// that and by what the row begins with. That row stays where it is.
+    pub fn renew(&mut self, to: impl FnOnce(usize, u32) -> (usize, u32)) {
+        if let Some(To::Item(item, _)) = &mut self.to {
+            *item = to(*item, 0).0;
+        } else {
+            (self.top.item, self.top.row) = to(self.top.item, self.top.row);
+        }
+        self.laid.clear();
+        self.seen.clear();
+    }
+
+    /// All that are laid out, and how far down each begins. First those that are seen.
+    pub fn all(&self) -> Vec<(usize, f32)> {
+        let mut all = self.seen.clone();
+        let (Some(first), Some(last)) = (all.first().copied(), all.last().copied()) else {
+            return all;
+        };
+        let high = |item: usize| self.laid.get(&item).map(|(high, _)| high.all);
+        let (mut item, mut y) = last;
+        while let (Some(own), Some(_)) = (high(item), high(item + 1)) {
+            (item, y) = (item + 1, y + own);
+            all.push((item, y));
+        }
+        let (mut item, mut y) = first;
+        while let Some(own) = item.checked_sub(1).and_then(high) {
+            (item, y) = (item - 1, y - own);
+            all.push((item, y));
+        }
+        all
+    }
+
     /// How many are laid out.
     #[cfg(test)]
     fn count(&self) -> usize {
@@ -146,6 +211,7 @@ impl<T> Page<T> {
     /// Goes where it is to go, and finds what is seen there.
     pub fn settle(&mut self, on: &On<T>) {
         self.seen.clear();
+        self.high = on.high;
         let Some(last) = on.count.checked_sub(1) else {
             return;
         };
@@ -278,7 +344,7 @@ mod tests {
         size: f32,
         wide: f32,
         laid: Cell<usize>,
-        page: Page<()>,
+        page: Page<usize>,
     }
 
     impl Test {
@@ -302,7 +368,7 @@ mod tests {
                 let rows = (0..letters).step_by(self.wide as usize).enumerate();
                 let rows: Vec<_> = rows.map(|(n, at)| (at as u32, n as f32 * high)).collect();
                 let all = rows.len() as f32 * high;
-                (High { all, rows }, ())
+                (High { all, rows }, n)
             };
             let on = On {
                 count: self.rows.len(),
@@ -455,5 +521,53 @@ mod tests {
         test.page.of = None;
         test.settle();
         assert_eq!(test.page.top(), (0, 0.5));
+    }
+
+    #[test]
+    fn a_picture_that_comes_late_moves_nothing_that_is_read() {
+        let mut test = Test::new([3; 40]);
+        test.page.go(20, 0.4);
+        test.settle();
+        let before = test.page.seen.clone();
+        let all = test.page.all();
+        assert!(all.starts_with(&before) && all.len() > before.len());
+        for (item, y) in &all {
+            assert_eq!(*y, before[0].1 + (*item as f32 - before[0].0 as f32) * 30.0);
+        }
+        // Above what is seen something is ten times as high, and one that was one is two.
+        test.rows[18] = 30;
+        test.rows.insert(3, 3);
+        test.page.renew(|item, row| (item + 1, row));
+        test.settle();
+        let after: Vec<_> = before.iter().map(|(item, y)| (item + 1, *y)).collect();
+        assert_eq!(test.page.seen, after);
+        // Where it is to go before it was seen is somewhere else as well.
+        test.page.go(5, 0.0);
+        test.page.renew(|item, _| (item + 2, 0));
+        test.settle();
+        assert_eq!(test.page.seen[0], (7, 0.0));
+    }
+
+    #[test]
+    fn what_is_read_stays_though_a_picture_is_the_first_that_is_seen() {
+        let grown = |first: usize, part: f32, stays: &dyn Fn(usize) -> bool| {
+            let mut test = Test::new([1; 40]);
+            test.page.go(first, part);
+            test.settle();
+            test.page.hold(|item, _| stays(*item));
+            test.rows[first] = 21;
+            test.page.renew(|item, row| (item, row));
+            test.settle();
+            test.page.seen[0]
+        };
+        // The one after it is still 10 below the upper edge, or 5 if only half of it was seen.
+        assert_eq!(grown(4, 0.0, &|item| item != 4), (4, -200.0));
+        assert_eq!(grown(4, 0.5, &|item| item != 4), (4, -205.0));
+        // It is the first of several.
+        assert_eq!(grown(4, 0.0, &|item| item > 6), (4, -200.0));
+        // At the start it is seen from the start, and where nothing else is seen, from where it was.
+        assert_eq!(grown(0, 0.0, &|item| item != 0), (0, 0.0));
+        assert_eq!(grown(4, 0.0, &|item| item > 20), (4, 0.0));
+        assert_eq!(grown(4, 0.0, &|_| true), (4, 0.0));
     }
 }

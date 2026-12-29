@@ -9,6 +9,7 @@ use safe_read::worker::{Input, Out, Problem};
 use crate::held::Held;
 use crate::marks;
 use crate::part::{self, bytes_of, Sheet, FULL, HEAD};
+use crate::plan::Fit;
 use crate::show::png;
 use crate::turn::Turn;
 use crate::wic;
@@ -37,7 +38,7 @@ pub fn cover(input: &mut Input, out: &mut Out, bytes: Vec<u8>, side: u32) -> Opt
 /// It does not move, whatever it says, and is shown whole or not at all.
 fn decode(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     let format = by_head(input.head(), None);
-    let mut marks = match format {
+    let marks = match format {
         Some(Format::Jpeg) => marks::jpeg(input)?,
         Some(Format::Png) => marks::png(input)?,
         _ => return Err(Problem::Unsupported),
@@ -46,11 +47,14 @@ fn decode(input: &mut Input, out: &mut Out) -> Result<(), Problem> {
     if u64::from(width) * u64::from(height) > FULL {
         return Err(Problem::TooMuchMemory(FULL));
     }
-    marks.moves = false;
-    marks.costs.base += SPARED;
+    let fit = Fit {
+        spare: SPARED,
+        plays: false,
+        ..Fit::ALL
+    };
     match format {
-        Some(Format::Png) => png(input, marks, out),
-        _ => wic::show(input, Format::Jpeg, marks, out),
+        Some(Format::Png) => png(input, marks, out, &fit),
+        _ => wic::show(input, Format::Jpeg, marks, out, &fit),
     }
 }
 

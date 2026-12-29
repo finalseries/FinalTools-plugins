@@ -40,6 +40,17 @@ impl Found {
         self.starts.partition_point(|start| (*start as usize) < at)
     }
 
+    /// All but those of which something is in one of these parts, which are in order.
+    pub fn beside(mut self, parts: &[Range<usize>]) -> Found {
+        let long = self.long;
+        self.starts.retain(|start| {
+            let start = *start as usize;
+            let n = parts.partition_point(|part| part.end <= start);
+            parts.get(n).is_none_or(|part| part.start >= start + long)
+        });
+        self
+    }
+
     /// The numbers of those of which something is in that part.
     pub fn within(&self, part: &Range<usize>) -> Range<usize> {
         let from = self.from((part.start + 1).saturating_sub(self.long));

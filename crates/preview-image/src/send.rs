@@ -26,16 +26,16 @@ pub struct Send<'a, 'b> {
 }
 
 impl<'a, 'b> Send<'a, 'b> {
-    /// The rows that come are `sheet.size.0` long; or as long as what is held, if it was made smaller already.
-    pub fn new(out: &'a mut Out<'b>, sheet: Sheet, paint: Paint, is_small: bool) -> Send<'a, 'b> {
+    /// The rows that come are of a picture that is `from` large: as in the file, or less if it was made smaller already.
+    pub fn new(out: &'a mut Out<'b>, sheet: Sheet, paint: Paint, from: (u32, u32)) -> Send<'a, 'b> {
         let clear = paint.is_clear();
         let row = sheet.held.0 as usize * bytes_of(clear);
         let most = ((MAX_PART - HEAD) / row).clamp(1, ROWS);
-        let smaller = !is_small && sheet.held != sheet.size;
+        let smaller = sheet.held != from;
         Send {
             out,
             sheet,
-            smaller: smaller.then(|| Smaller::new(sheet.size, sheet.held, clear)),
+            smaller: smaller.then(|| Smaller::new(from, sheet.held, clear)),
             paint,
             row: Vec::new(),
             strip: vec![0; HEAD],

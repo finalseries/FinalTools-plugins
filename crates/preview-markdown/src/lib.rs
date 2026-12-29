@@ -11,6 +11,10 @@
 //! thing under another of it and lays out what is seen, and has the text for whenever there is nothing better: until it is
 //! there, if the person wants it, and if that process fails, takes too long or too much.
 //!
+//! Its pictures come after that, each when it is seen or nearly so. The process that reads looks at where one is once more,
+//! opens it only if it is beside the document, and hands it over as large as it is shown. The window keeps no more than a
+//! fixed amount of them, and where there is none it says why.
+//!
 //! All that is seen is one text as well, with a place for each letter: that is what is looked through, picked and copied, and
 //! what a screen reader has, with the headings, lists and tables it is made of.
 
@@ -32,6 +36,8 @@ mod plain;
 mod punctuation;
 mod room;
 mod set;
+mod shot;
+mod shots;
 mod view;
 
 pub use decoder::Markdown;

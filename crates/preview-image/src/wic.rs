@@ -18,7 +18,7 @@ use windows::Win32::System::Com::*;
 use crate::color::{Described, Dots, Paint, Profile, Space};
 use crate::marks::{self, Marks};
 use crate::part::{bytes_of, Sheet};
-use crate::plan::{self, Costs};
+use crate::plan::{self, Costs, Fit};
 use crate::send::Send;
 use crate::turn::Turn;
 
@@ -187,21 +187,22 @@ pub fn show(
     format: Format,
     marks: Marks,
     out: &mut Out,
+    fit: &Fit,
 ) -> std::result::Result<(), Problem> {
     if format == Format::Ico {
-        return icon(input, out);
+        return icon(input, out, fit);
     }
     let bytes = input.size();
     let shared = Arc::new(Shared::new(From::lent(input), bytes, format));
     // From here on `input` is not used: whatever Windows still has of the stream after this finds nothing there.
     let _lent = Lent(&shared);
-    let shown = decode(&shared, format, &marks, format, None, out);
+    let shown = decode(&shared, format, &marks, (format, None), out, fit);
     said(&shared, shown)
 }
 
 /// The largest of an icon's pictures, and of those the one with the most colours. Windows is given that alone: one that it
 /// does not know among the others, and it would show none.
-fn icon(input: &mut Input, out: &mut Out) -> std::result::Result<(), Problem> {
+fn icon(input: &mut Input, out: &mut Out, fit: &Fit) -> std::result::Result<(), Problem> {
     let mut all = marks::icons(input)?;
     let count = all.len() as u32;
     all.sort_by_key(|one| std::cmp::Reverse((one.dots, one.bits)));
@@ -213,7 +214,14 @@ fn icon(input: &mut Input, out: &mut Out) -> std::result::Result<(), Problem> {
         let shared = Arc::new(Shared::new(From::Bytes(bytes), length, format));
         shared.starved.store(one.is_cut(input), Ordering::Relaxed);
         let place = Some((count, one.which));
-        let shown = decode(&shared, format, &Marks::none(), Format::Ico, place, out);
+        let shown = decode(
+            &shared,
+            format,
+            &Marks::none(),
+            (Format::Ico, place),
+            out,
+            fit,
+        );
         let is_nothing = shown.is_err();
         result = said(&shared, shown);
         if !is_nothing {
@@ -244,9 +252,9 @@ fn decode(
     file: &Arc<Shared>,
     format: Format,
     marks: &Marks,
-    says: Format,
-    place: Option<(u32, u32)>,
+    (says, place): (Format, Option<(u32, u32)>),
     out: &mut Out,
+    fit: &Fit,
 ) -> Result<ControlFlow<Problem, bool>> {
     if marks.is_cut {
         file.starved.store(true, Ordering::Relaxed);
@@ -265,7 +273,7 @@ fn decode(
             None => (decoder.GetFrameCount()?.max(1), 1),
         };
         let frame = decoder.GetFrame(0)?;
-        picture(&factory, &frame, says, place, marks, file, out)
+        picture(&factory, &frame, (says, place), marks, file, out, fit)
     }
 }
 
@@ -276,11 +284,11 @@ fn decode(
 unsafe fn picture(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
-    format: Format,
-    (count, which): (u32, u32),
+    (format, (count, which)): (Format, (u32, u32)),
     marks: &Marks,
     file: &Shared,
     out: &mut Out,
+    fit: &Fit,
 ) -> Result<ControlFlow<Problem, bool>> {
     // SAFETY: the rows that are asked for are of the picture, and there is room for them.
     unsafe {
@@ -295,40 +303,42 @@ unsafe fn picture(
         let (asked, dots) = asked(&stored, described, profile.as_ref());
         let part = bytes_of(dots.is_clear());
         let mut source: IWICBitmapSource = frame.cast()?;
-        let mut held = plan::held(size, file.size, marks.costs, part);
+        let turn = if format == Format::Heic || format == Format::Avif {
+            Turn::NONE
+        } else {
+            marks.turn
+        };
+        let mut held = plan::held(size, file.size, marks.costs, part, fit, turn);
+        let mut from = size;
         // Asked to make it smaller, Windows does not decode all of such a one.
-        let is_small = format == Format::Heic && held != Ok(size);
-        if is_small {
-            held = plan::halved(size, file.size, SMALLER, part);
+        if format == Format::Heic && held != Ok(fit.of(size, turn)) {
+            held = plan::halved(size, file.size, SMALLER, part, fit.spare);
+            if let Ok(half) = held {
+                let made = factory.CreateBitmapScaler()?;
+                made.Initialize(&source, half.0, half.1, WICBitmapInterpolationModeFant)?;
+                source = made.cast()?;
+                (from, held) = (half, Ok(fit.of(half, turn)));
+            }
         }
         let held = match held {
             Ok(held) => held,
             Err(limit) => return Ok(ControlFlow::Break(Problem::Over(limit))),
         };
-        if is_small {
-            let made = factory.CreateBitmapScaler()?;
-            made.Initialize(&source, held.0, held.1, WICBitmapInterpolationModeFant)?;
-            source = made.cast()?;
-        }
         let source = converted(factory, &source, &asked)?;
         let sheet = Sheet {
             size,
             held,
-            turn: if format == Format::Heic || format == Format::Avif {
-                Turn::NONE
-            } else {
-                marks.turn
-            },
+            turn,
             format,
             count,
             which,
             moves: marks.moves,
         };
-        let (width, height) = if is_small { held } else { size };
+        let (width, height) = from;
         let row = width as usize * dots.bytes();
         let most = ((PIECE / row) as u32).clamp(1, ROWS);
         let mut piece = vec![0_u8; row * most as usize];
-        let mut send = Send::new(out, sheet, Paint::new(dots, described), is_small);
+        let mut send = Send::new(out, sheet, Paint::new(dots, described), from);
         let mut ends = Ends::default();
         let mut y = 0;
         let mut most_now = most;

@@ -284,14 +284,10 @@ impl Outline for Structure {
                 name,
             });
         }
-        span.picture?;
         let at = self.runs(n, run..run + 1)?;
-        let text = &self.flow.reading.text()[at.clone()];
         // It is known to be a picture without its text saying so.
-        let name = match text.find('：') {
-            Some(before) => at.start + before + '：'.len_utf8()..at.end - 1,
-            None => at.start..at.start,
-        };
+        let said = self.flow.pictures.get(span.picture? as usize)?;
+        let name = said.name.start as usize..said.name.end as usize;
         Some(Node {
             is: Is::Picture,
             at,

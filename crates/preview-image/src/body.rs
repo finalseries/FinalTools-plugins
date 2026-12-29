@@ -25,7 +25,7 @@ const PIECE: usize = 4 << 20;
 /// Behind what can be seen through: both can be told from black and from white, three times as light or as dark at least.
 pub const BACK: [u8; 2] = [0x5C, 0x94];
 /// How large a square of that is, in units.
-const SQUARE: f32 = 8.0;
+pub const SQUARE: f32 = 8.0;
 
 /// So many pictures are made before they are seen.
 const AHEAD: u32 = 2;
@@ -667,7 +667,7 @@ fn on(corner: i32, n: u32) -> i32 {
 }
 
 /// Puts what is behind it behind what can be seen through. That is the window's and does not move.
-fn back(dots: &mut [u8], width: usize, at: (u32, u32), square: u32) {
+pub(crate) fn back(dots: &mut [u8], width: usize, at: (u32, u32), square: u32) {
     let rows = dots.as_chunks_mut::<4>().0.chunks_exact_mut(width);
     for (y, row) in (at.1..).zip(rows) {
         for (x, dot) in (at.0..).zip(row) {

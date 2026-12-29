@@ -4,21 +4,28 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use preview_image::body::SQUARE;
 use preview_text::body::{HIGH, NOTCH};
+use preview_text::job::Job;
 use preview_text::listing::{self, Lines};
 use preview_text::seek::{Over, Picked, Seek};
 use preview_window::body::{Area, Did, Go, Hand, Motion, Script, Unit};
 use preview_window::Painter;
+use safe_read::{Answer, Ask};
 
 use crate::document::Block;
-use crate::flow::{Flow, Item, What, NARROWEST, WIDEST};
+use crate::document::Document;
+use crate::flow::{Flow, Item, Source, What, NARROWEST, WIDEST};
 use crate::link::Goes;
 use crate::outline::Structure;
 use crate::page::{On, Page};
-use crate::set::{Beside, Inks, Laid, Placed, Press, Room, Words, BAR, PAD};
+use crate::set::{Beside, Inks, Laid, Placed, Press, Room, Stack, BAR, PAD};
+use crate::shot::Why;
+use crate::shots::{Need, Shots};
 
 /// Around the document, in units.
 const EDGE: f32 = 16.0;
@@ -40,6 +47,8 @@ const OVER: f32 = 8.0;
 const PULL: Duration = Duration::from_millis(30);
 /// So often it is looked at again whether what is seen is as high as was thought.
 const TIMES: usize = 16;
+/// What is known of the pictures is put into the text no more often: several come one after another.
+const OFTEN: Duration = Duration::from_millis(60);
 
 /// Something that may be wider than there is room for: a code by its block, or a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,8 +113,39 @@ struct Spot {
     high: f32,
 }
 
+/// A document that is ready to be seen.
+pub(crate) struct Ready {
+    /// None if nothing of it is ever going to be otherwise.
+    source: Option<Arc<Source>>,
+    shots: Shots,
+    flow: Flow,
+}
+
+impl Ready {
+    /// None if it is not wanted any more.
+    pub fn new(document: Document, stop: &AtomicBool) -> Option<Ready> {
+        let mut shots = Shots::new(&document);
+        let source = Source::new(document, stop)?;
+        let flow = Flow::new(&source, &shots.says(), stop)?;
+        shots.is_news();
+        let source = (!shots.is_empty()).then(|| Arc::new(source));
+        Some(Ready {
+            source,
+            shots,
+            flow,
+        })
+    }
+}
+
 pub(crate) struct View {
     pub flow: Arc<Flow>,
+    source: Option<Arc<Source>>,
+    shots: Shots,
+    /// It is made anew for what is known of its pictures by now, or is to be from then on.
+    job: Option<Job<Flow>>,
+    renews: Option<Instant>,
+    /// Not before then once more.
+    next_renewal: Instant,
     outline: Arc<Structure>,
     pub seek: Seek,
     wishes: Vec<Wish>,
@@ -143,12 +183,28 @@ fn is_in(area: &Area, (x, y): (f32, f32)) -> bool {
     (area.x..area.x + area.w).contains(&x) && (area.y..area.y + area.h).contains(&y)
 }
 
+/// Whether something is seen that is there in an area of that size. If it is, how far down, and if not, how far away.
+fn far(across: Range<f32>, down: Range<f32>, (wide, high): (f32, f32)) -> (bool, f32) {
+    let away = |at: &Range<f32>, room: f32| (-at.end).max(at.start - room);
+    let (aside, off) = (away(&across, wide), away(&down, high));
+    if aside < 0.0 && off < 0.0 {
+        (true, down.start)
+    } else {
+        (false, aside.max(off))
+    }
+}
+
 impl View {
-    pub fn new(flow: Flow) -> View {
-        let flow = Arc::new(flow);
+    pub fn new(ready: Ready) -> View {
+        let flow = Arc::new(ready.flow);
         View {
             outline: Arc::new(Structure::new(flow.clone())),
             seek: Seek::of(&flow.reading),
+            source: ready.source,
+            shots: ready.shots,
+            job: None,
+            renews: None,
+            next_renewal: Instant::now(),
             wishes: Vec::new(),
             drag: None,
             pull: None,
@@ -306,6 +362,7 @@ impl View {
                 flow: &self.flow,
                 room,
                 seek: &self.seek,
+                shots: &self.shots,
                 seen: 0.0..0.0,
                 columns: &|_| Rc::default(),
             };
@@ -339,6 +396,7 @@ impl View {
             to,
             flow: &self.flow,
             seek: &self.seek,
+            shots: &self.shots,
             room,
             seen: area.y..area.y + area.h,
             columns: &|table| self.columns(to, room, table),
@@ -424,6 +482,57 @@ impl View {
             to.fill(bar, Inks::of(to.look).edge);
             to.fill(held, to.look.quiet);
         }
+        drop(asides);
+        self.saw(press, page, area.h);
+    }
+
+    /// Says which pictures are seen, from the top on, and which are near that, the nearest first.
+    fn saw(&self, press: &Press, page: &Page<Laid>, high: f32) {
+        if self.shots.is_empty() {
+            return;
+        }
+        let mut all = Vec::new();
+        for (n, y) in page.all() {
+            let Some((_, laid)) = page.laid(n) else {
+                continue;
+            };
+            let scale = press.to.scale();
+            let mut add = |stack: &Stack, x: f32, y: f32| {
+                stack.needs(scale, |picture, wide, across, down| {
+                    let across = x + across.start..x + across.end;
+                    let down = y + down.start..y + down.end;
+                    let (is_seen, far) = far(across, down, (laid.wide, high));
+                    let need = Need {
+                        picture,
+                        wide,
+                        is_seen,
+                    };
+                    all.push((!is_seen, far, need));
+                });
+            };
+            let y = y + laid.above;
+            match &laid.what {
+                Placed::Text(stack) => add(stack, 0.0, y),
+                Placed::Row(cells) => {
+                    let aside = match self.flow.items[n].what {
+                        What::Row { table, .. } => {
+                            self.moved_by(Of::Table(table), press.room.size, None)
+                        }
+                        _ => 0.0,
+                    };
+                    cells.each(press.room.size, |_, stack, (x, over)| {
+                        add(stack, x - aside, y + over);
+                    });
+                }
+                _ => {}
+            }
+        }
+        // What is far away, though it is laid out, may be so for being in one paragraph with what is seen.
+        all.retain(|(_, far, need)| need.is_seen || *far <= high);
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        let needs = all.into_iter().map(|(_, _, need)| need).collect();
+        let square = (SQUARE * press.to.scale()).round() as u32;
+        self.shots.saw(needs, square, Instant::now());
     }
 
     /// How much higher that one has to be than was thought.
@@ -546,19 +655,19 @@ impl View {
         };
         let item = &self.flow.items[n];
         match &laid.what {
-            Placed::Text(words) => {
-                words.draw(press, (x, over));
+            Placed::Text(stack) => {
+                stack.draw(press, (x, over));
                 // The end of a line has no width, but it can be selected.
-                let end = words.at.end;
+                let end = stack.at.end;
                 let picked = press.seek.picked().map(Picked::range);
                 let is_end = self.flow.leaf(item).is_some_and(|l| l.text.end == item.to);
                 if is_end && picked.is_some_and(|picked| picked.contains(&end)) {
-                    let (row, from) = words.spot(end);
+                    let spot = stack.spot(end);
                     let area = Area {
-                        x: x + from,
-                        y: over + row as f32 * words.high,
+                        x: x + spot.x,
+                        y: over + spot.y,
                         w: size * 0.4,
-                        h: words.high,
+                        h: spot.high,
                     };
                     to.fill(area, to.look.on);
                 }
@@ -666,7 +775,7 @@ impl View {
             return 0;
         };
         match (page.laid(n).map(|(_, laid)| &laid.what), item.what) {
-            (Some(Placed::Text(words)), _) if row > 0 => words.first(row),
+            (_, What::Text) if row > item.from => row as usize,
             (_, What::Code) if row > item.from => {
                 let line = row as usize;
                 self.flow.code.range(line..line).start + self.shift(item.block)
@@ -720,9 +829,8 @@ impl View {
             }
         }
         let x = x - laid.x;
-        let row = |high: f32| (down / high).max(0.0) as usize;
         match &laid.what {
-            Placed::Text(words) => words.at(row(words.high), x, under),
+            Placed::Text(stack) => stack.at(stack.row_at(down), x, under),
             // It has no line of the listing.
             Placed::Code { .. } if item.from == item.to => self.end(n),
             Placed::Code { above, high } => {
@@ -746,9 +854,8 @@ impl View {
                 if let Some(press) = press {
                     press.column(n, cells, column);
                 }
-                let at = cells.of(column, size, |words, (from, over)| {
-                    let row = ((down - over) / words.high).max(0.0) as usize;
-                    words.at(row, x - from, under)
+                let at = cells.of(column, size, |stack, (from, over)| {
+                    stack.at(stack.row_at(down - over), x - from, under)
                 });
                 at.unwrap_or_else(|| {
                     // That cell ended before this part of the row did.
@@ -791,11 +898,11 @@ impl View {
         let (_, laid) = page.get(on, n);
         spot.y = laid.above;
         match &laid.what {
-            Placed::Text(words) => {
-                spot.high = words.high;
-                let (row, x) = words.spot(at);
-                (spot.row, spot.x) = (row, laid.x + x);
-                spot.y += row as f32 * words.high;
+            Placed::Text(stack) => {
+                let within = stack.spot(at);
+                (spot.row, spot.high) = (within.row, within.high);
+                spot.x = laid.x + within.x;
+                spot.y += within.y;
             }
             Placed::Code { above, high } if item.to > item.from => {
                 let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
@@ -819,11 +926,11 @@ impl View {
                 let cell = self.flow.cell_at(item, at);
                 let column = cell.map_or(0, |(block, _)| (block - first) as usize);
                 press.column(n, cells, column);
-                cells.of(column, size, |words, (x, over)| {
-                    let (row, more) = words.spot(at);
-                    (spot.row, spot.high) = (row, words.high);
-                    spot.x = laid.x + x + more;
-                    spot.y += over + row as f32 * words.high;
+                cells.of(column, size, |stack, (x, over)| {
+                    let within = stack.spot(at);
+                    (spot.row, spot.high) = (within.row, within.high);
+                    spot.x = laid.x + x + within.x;
+                    spot.y += over + within.y;
                 });
             }
             _ => {}
@@ -875,12 +982,12 @@ impl View {
         let item = &self.flow.items[n];
         let (_, laid) = page.get(on, n);
         let rows = match &laid.what {
-            Placed::Text(words) => words.rows(),
+            Placed::Text(stack) => stack.rows(),
             Placed::Code { .. } => (item.to - item.from) as usize,
             Placed::Row(cells) => {
                 let column = cells.column(x - laid.x);
                 press.column(n, cells, column);
-                let rows = cells.of(column, press.room.size, |words, _| words.rows());
+                let rows = cells.of(column, press.room.size, |stack, _| stack.rows());
                 rows.unwrap_or(1)
             }
             Placed::Rule | Placed::Empty => 1,
@@ -900,10 +1007,10 @@ impl View {
     ) -> Option<usize> {
         let (item, size) = (&self.flow.items[n], press.room.size);
         let (_, laid) = page.get(on, n);
-        let of = |words: &Words, x: f32| {
-            let at = words.at(row, x, false);
-            let is_next = row + 1 < words.rows() && words.spot(at).0 > row;
-            if is_next && at > words.at.start {
+        let of = |stack: &Stack, x: f32| {
+            let at = stack.at(row, x, false);
+            let is_next = row + 1 < stack.rows() && stack.spot(at).row > row;
+            if is_next && at > stack.at.start {
                 self.flow
                     .reading
                     .letters()
@@ -914,7 +1021,7 @@ impl View {
             }
         };
         match &laid.what {
-            Placed::Text(words) => Some(of(words, x - laid.x)),
+            Placed::Text(stack) => Some(of(stack, x - laid.x)),
             Placed::Code { high, .. } if item.to > item.from => {
                 let line = item.from as usize + row;
                 let look = self.look_of(Of::Code(item.block), size, *high, laid.wide);
@@ -931,8 +1038,8 @@ impl View {
             }
             Placed::Row(cells) => {
                 let column = cells.column(x - laid.x);
-                cells.of(column, size, |words, (from, _)| {
-                    of(words, x - laid.x - from)
+                cells.of(column, size, |stack, (from, _)| {
+                    of(stack, x - laid.x - from)
                 })
             }
             _ => Some(self.end(n)),
@@ -950,11 +1057,8 @@ impl View {
                 continue;
             };
             let (x, y) = (left + laid.x, area.y + y + laid.above);
-            let mut put = |words: &Words, (x, y): (f32, f32), within: Range<f32>| {
-                if words.at.start >= part.end || words.at.end <= part.start {
-                    return;
-                }
-                all.extend(words.areas(part).into_iter().filter_map(|at| {
+            let mut put = |areas: Vec<Area>, (x, y): (f32, f32), within: Range<f32>| {
+                all.extend(areas.into_iter().filter_map(|at| {
                     // What is moved out of the table is not seen.
                     let from = (x + at.x).max(within.start);
                     let to = (x + at.x + at.w).min(within.end);
@@ -967,10 +1071,13 @@ impl View {
                 }));
             };
             let anywhere = f32::MIN..f32::MAX;
+            let is_in_part = |at: &Range<usize>| at.start < part.end && at.end > part.start;
             let mut signs = Vec::new();
             for beside in &laid.beside {
                 match beside {
-                    Beside::Mark { x, words } => put(words, (left + x, y), anywhere.clone()),
+                    Beside::Mark { x, words } if is_in_part(&words.at) => {
+                        put(words.areas(part), (left + x, y), anywhere.clone());
+                    }
                     Beside::ToDo { x, at, .. } if at.start < part.end && part.start < at.end => {
                         signs.push(to_do((left + x, y), size));
                     }
@@ -978,14 +1085,15 @@ impl View {
                 }
             }
             match &laid.what {
-                Placed::Text(words) => put(words, (x, y), anywhere),
+                Placed::Text(stack) => put(stack.areas(part), (x, y), anywhere),
                 Placed::Row(cells) => {
                     let What::Row { table, .. } = item.what else {
                         continue;
                     };
                     let aside = self.moved_by(Of::Table(table), size, None);
-                    cells.each(size, |_, words, (from, over)| {
-                        put(words, (x + from - aside, y + over), x..x + laid.wide);
+                    cells.each(size, |_, stack, (from, over)| {
+                        let at = (x + from - aside, y + over);
+                        put(stack.areas(part), at, x..x + laid.wide);
                     });
                 }
                 Placed::Code { above, high } => {
@@ -1179,7 +1287,12 @@ impl View {
             }
             Wish::Word(point) => {
                 let at = self.hit(page, point, true, Some(press));
-                let word = self.seek.word(at);
+                let word = match self.flow.picture_at(at + 1) {
+                    Some(said) if said.shown.is_some() => {
+                        said.at.start as usize..said.at.end as usize
+                    }
+                    _ => self.seek.word(at),
+                };
                 picked(word.start, word.end)
             }
             Wish::See(at, middle) => {
@@ -1232,7 +1345,12 @@ impl View {
                         (0..count).fold(at, step)
                     }
                 };
-                let to = self.seek.snap(to);
+                let mut to = self.seek.snap(to);
+                // There is no place in the middle of a picture.
+                let hidden = self.flow.hidden();
+                if let Some(over) = hidden.iter().find(|at| at.start < to && to < at.end) {
+                    to = if to > at { over.end } else { over.start };
+                }
                 self.reveal(press, on, page, to, false);
                 let anchor = now.anchor;
                 Some((Picked { anchor, caret: to }, aside))
@@ -1282,5 +1400,159 @@ impl View {
         let most = (x - beside).max(0.0);
         let least = (x + beside - room / size).max(0.0);
         *aside = aside.clamp(least.min(most), most);
+    }
+}
+
+/// What becomes of its pictures.
+impl View {
+    /// What is wanted of them now, if that is something else than before.
+    pub fn wants(&mut self, now: Instant) -> Option<Vec<Ask>> {
+        self.shots.wants(now)
+    }
+
+    /// Something came. Whether anything is seen otherwise for it.
+    pub fn hear(&mut self, answer: Answer, now: Instant) -> bool {
+        let is_other = self.shots.hear(answer, now);
+        if is_other {
+            // It may be as large as nobody thought.
+            self.page.get_mut().renew(|item, row| (item, row));
+            self.columns_anew();
+        }
+        self.look_anew(now);
+        is_other
+    }
+
+    /// Nothing of them comes any more.
+    pub fn no_more(&mut self, why: Why, now: Instant) {
+        self.shots.end(why, now);
+        self.look_anew(now);
+    }
+
+    pub fn is_over(&self) -> bool {
+        self.shots.is_empty() || self.shots.is_over()
+    }
+
+    /// Whether something of them is still to come.
+    pub fn waits(&self) -> bool {
+        self.shots.waits()
+    }
+
+    /// The columns with pictures in them may be wider by now.
+    fn columns_anew(&mut self) {
+        let tables = &self.flow.tables;
+        let has = |table: u32| tables.get(table as usize).is_some_and(|t| t.has_pictures);
+        self.columns.get_mut().retain(|table, _| !has(*table));
+    }
+
+    fn look_anew(&mut self, now: Instant) {
+        if self.shots.is_news() {
+            self.renews.get_or_insert(now.max(self.next_renewal));
+        }
+    }
+
+    /// When the next thing is to be done for them.
+    pub fn due(&self) -> Option<Instant> {
+        let job = self.job.as_ref().map(|job| job.due);
+        let all = [
+            job,
+            self.renews.filter(|_| self.job.is_none()),
+            self.shots.due(),
+        ];
+        all.into_iter().flatten().min()
+    }
+
+    /// Has what is known of the pictures be read where they are. Whether anything is seen otherwise.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        self.look_anew(now);
+        let is_time = self.renews.is_some_and(|at| at <= now);
+        if let Some(source) = self
+            .source
+            .clone()
+            .filter(|_| is_time && self.job.is_none())
+        {
+            let says = self.shots.says();
+            self.renews = None;
+            self.job = Some(Job::new(move |stop| Flow::new(&source, &says, stop)));
+        }
+        let Some(done) = self.job.as_mut().and_then(|job| job.get(now)) else {
+            return false;
+        };
+        self.job = None;
+        if let Some(flow) = done {
+            self.renew(flow);
+        }
+        // What is known since then is put there together with what comes until then.
+        self.next_renewal = now + OFTEN;
+        self.renews = self.renews.map(|_| self.next_renewal);
+        true
+    }
+
+    /// The same document, of whose pictures something else is known. What is seen, selected and looked for stays.
+    fn renew(&mut self, mut flow: Flow) {
+        let old = self.flow.clone();
+        let is_same = old.reading.text() == flow.reading.text();
+        if is_same {
+            // Whoever is somewhere in it, such as a screen reader, still is.
+            flow.reading = old.reading.clone();
+        }
+        let there = |at: usize| old.there(&flow, at);
+        self.seek.renew(&flow.reading, flow.hidden(), there);
+        for wish in &mut self.wishes {
+            if let Wish::See(at, _) | Wish::Put(at, _) | Wish::Aside(at) = wish {
+                *at = there(*at);
+            }
+        }
+        let page = self.page.get_mut();
+        page.hold(|laid, row| match &laid.what {
+            Placed::Text(stack) => !stack.waits_at(&old, row as usize),
+            Placed::Row(cells) => !cells.waits(),
+            _ => true,
+        });
+        page.renew(|n, row| {
+            let Some(item) = old.items.get(n) else {
+                return (n, row);
+            };
+            if item.what == What::Text {
+                let at = if row > item.from { row } else { item.from };
+                let at = there(at as usize);
+                let row = if row > item.from { at as u32 } else { 0 };
+                return (flow.item_at(at), row);
+            }
+            // It may have other parts, but it is the same block.
+            let first = |items: &[Item]| items.partition_point(|i| i.block < item.block);
+            let (from, to) = (first(&old.items), first(&flow.items));
+            let end = flow.items.partition_point(|i| i.block <= item.block);
+            ((to + n - from).min(end.saturating_sub(1)), row)
+        });
+        self.flow = Arc::new(flow);
+        self.outline = Arc::new(Structure::new(self.flow.clone()));
+        self.columns_anew();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_out_to_the_side_is_not_seen() {
+        for (across, down, is) in [
+            (0.0..100.0, 20.0..50.0, (true, 20.0)),
+            (0.0..100.0, -20.0..5.0, (true, -20.0)),
+            (0.0..100.0, -20.0..0.0, (false, 0.0)),
+            (0.0..100.0, 330.0..400.0, (false, 30.0)),
+            // In a wide table: before what is seen of it, and after that.
+            (-150.0..-50.0, 20.0..50.0, (false, 50.0)),
+            (-150.0..1.0, 20.0..50.0, (true, 20.0)),
+            (199.0..300.0, 20.0..50.0, (true, 20.0)),
+            (240.0..300.0, 20.0..50.0, (false, 40.0)),
+            (240.0..300.0, 390.0..400.0, (false, 90.0)),
+        ] {
+            assert_eq!(
+                far(across.clone(), down.clone(), (200.0, 300.0)),
+                is,
+                "{across:?} {down:?}"
+            );
+        }
     }
 }
