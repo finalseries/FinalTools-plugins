@@ -1,6 +1,6 @@
 # AI 额度
 
-在 FinalTools 的输入栏右边，用圆环显示 Claude、ChatGPT、Grok、Antigravity、OpenCode 的订阅还剩多少额度。打开输入栏就看得到，不用点。
+在 FinalTools 的输入栏右边，用圆环显示 Claude、ChatGPT、Grok、Gemini、Antigravity、OpenCode 的订阅还剩多少额度。打开输入栏就看得到，不用点。
 
 需要 FinalTools 0.10.0 或更新的版本。更早的版本可以打开面板看，但输入栏里不会有圆环。
 
@@ -17,9 +17,12 @@
 | Grok | Grok CLI | `grok` |
 | Antigravity | Antigravity CLI | `agy` |
 
-OpenCode 不用装程序，要一个 API 密钥：「编辑」→「添加账号」→「OpenCode」，在 [opencode.ai](https://opencode.ai/auth) 登录、复制密钥，贴进来。只有 OpenCode Go 订阅有额度可查。
+另外两家不用装程序：
 
-Antigravity 的额度和 Gemini 网页、手机应用的额度是分开的，这里显示的是 Antigravity 的。0.5.0 以前这个圆环叫 Gemini。
+- **Gemini**：「编辑」→「添加账号」→「Gemini」，面板里会出现 Google 的登录页，登录一次就好。需要 Microsoft Edge WebView2，Windows 11 自带。登录时如果 Google 要你用手机或 Windows Hello 确认，面板会先收起来，确认完再打开插件就能继续；不想登录了，按「取消登录」或 Esc。
+- **OpenCode**：要一个 API 密钥。「编辑」→「添加账号」→「OpenCode」，在 [opencode.ai](https://opencode.ai/auth) 登录、复制密钥，贴进来。只有 OpenCode Go 订阅有额度可查。
+
+Gemini 网页和手机应用的额度，和 Antigravity 的是分开的，所以各有一个圆环。0.5.0 以前叫 Gemini 的那个圆环一直是 Antigravity 的额度，现在改回它的名字。
 
 用 API 密钥付费的没有「剩余额度」，所以不显示。
 
@@ -82,7 +85,7 @@ ChatGPT 和 Claude 有时会送「重置卡」，用一张，额度就恢复到 
 
 ## 同一家的多个账号
 
-Antigravity 和 ChatGPT 可以再添加账号：「编辑」→「添加账号」，在浏览器里登录另一个账号。登录由 Antigravity CLI 或 Codex 自己做，Antigravity 的会多开一个窗口，要是它叫你贴代码，就贴在那里。不想登录了，按「取消登录」，那个窗口也会跟着关掉。你原来登录的账号不受影响。OpenCode 可以贴几个不同的密钥。最多添加 20 个。
+Antigravity 和 ChatGPT 可以再添加账号：「编辑」→「添加账号」，在浏览器里登录另一个账号。登录由 Antigravity CLI 或 Codex 自己做，Antigravity 的会多开一个窗口，要是它叫你贴代码，就贴在那里。不想登录了，按「取消登录」，那个窗口也会跟着关掉。你原来登录的账号不受影响。Gemini 可以登录几个 Google 账号，OpenCode 可以贴几个不同的密钥。最多添加 20 个。
 
 「移除」会删掉这台电脑上为它保存的登录或密钥；要让那家公司也注销，请到你的 Google、OpenAI 或 OpenCode 账号设置里做。
 
@@ -96,14 +99,18 @@ Claude 和 Grok 只显示命令行程序现在登录的那一个。
 
 - 插件请上面那些程序自己去查，**不读取它们保存的登录信息**，也看不到你的密码。
 - 查询只问额度、重置卡和账号的邮箱，不发送提问。运行 Claude Code 时关掉了工具、MCP 服务器和你设置的 hooks。
-- 查询、登录和使用重置卡都由那些程序连接各自的公司。只有 OpenCode 由插件自己查：用你贴的密钥问 `opencode.ai` 还剩多少，密钥不会送到别的地方。没有添加 OpenCode 的话，插件自己不联网。
+- 查询、登录和使用重置卡都由那些程序连接各自的公司。只有这两家由插件自己查，没有添加的话插件自己不联网：
+  - OpenCode：用你贴的密钥问 `opencode.ai` 还剩多少，密钥不会送到别的地方。
+  - Gemini：你在面板里登录的是 Google 自己的网页，插件看不到你输入的密码。登录之后它会记下 `gemini.google.com` 的登录状态（cookie），只用来问这个网站还剩多少额度。登录状态太旧时，会在后台打开一次那个网页更新，十分钟内最多一次。
 - 为了知道 Claude 重置卡的张数，会看 T3 Code 的 `%USERPROFILE%\.t3\caches\claudeAgent.json`（有的话）。里面没有登录信息；邮箱和 Claude Code 说的不一样就不用。
 - 插件自己的文件夹里有这些，都只留在你的电脑上：
   - `kept.json`：关掉和添加了哪些账号、上次查到的额度、重置卡和**邮箱**；到期提醒的设置；使用重置卡还没收到确认时，还有那一次的编号。这个文件读不出来时，插件不会动它，也不保存改动；按面板上的「重新设置」才会把它改名留在旁边，从头开始。
-  - `accounts` 文件夹：你在这里**添加的账号**，由 Codex 或 Antigravity CLI 把登录信息存在里面。插件不读取，但能读你文件的程序都读得到，和这些程序平常保存的一样。OpenCode 的密钥也在这里（`key.bin`），用你的 Windows 账号加密过，拷到别的电脑读不出来。
+  - `accounts` 文件夹：你在这里**添加的账号**，由 Codex 或 Antigravity CLI 把登录信息存在里面。插件不读取，但能读你文件的程序都读得到，和这些程序平常保存的一样。OpenCode 的密钥也在这里（`key.bin`），用你的 Windows 账号加密过，拷到别的电脑读不出来；Gemini 的登录状态也用同样的方法加密，旁边的 `web` 文件夹是登录页那个浏览器自己的资料。
   - `claude-settings.json`：只有一行，关掉 hooks。
 
 ## 可能会失效
+
+**Gemini 的最容易失效**：Google 没有给别人查这个额度的办法，插件问的是它自己的用量页，Google 改了网页就可能查不到，也可能要你重新登录。
 
 Codex、Antigravity 和 OpenCode 的查询方式写在它们的说明里。Claude Code 的标明是实验性的，Grok 的没有写在说明文件里，T3 Code 的缓存也不是给别人看的，它们更新之后都可能变。变了的话那一家会显示「没有查到」，其他几家不受影响。
 
@@ -112,6 +119,7 @@ Codex、Antigravity 和 OpenCode 的查询方式写在它们的说明里。Claud
 ```sh
 cargo test -p aiquota --lib            # 逻辑测试
 cargo test -p aiquota --test host      # 编译发行版程序，用 FinalTools 自己的宿主运行，问的是假的程序
+cargo test -p aiquota --lib -- --ignored the_page_is_heard   # 用真的 WebView2 打开一个假网站，走一遍登录
 AIQUOTA_SKIP=grok cargo test -p aiquota --test host -- --ignored --nocapture   # 问你自己的程序，跳过 Grok
 ```
 
@@ -121,11 +129,12 @@ AIQUOTA_SKIP=grok cargo test -p aiquota --test host -- --ignored --nocapture   #
 | `src/hub.rs` | 知道什么，什么时候再问，按了什么会怎样 |
 | `src/draw.rs` | 圆环、指着时的卡片、面板和到期提醒 |
 | `src/urge.rs` | 哪个账号要提醒，谁先谁后，谁放在输入栏、谁放大 |
-| `src/net.rs` | 用密钥问 OpenCode |
-| `src/service.rs` | 五家服务、账号、额度和重置卡 |
+| `src/net.rs` | 问 OpenCode 和 Gemini |
+| `src/google.rs` | 面板里的 Google 登录页，和不显示出来的 Gemini 用量页 |
+| `src/service.rs` | 六家服务、账号、额度和重置卡 |
 | `src/kept.rs` | 保存的内容 |
-| `src/win.rs` | 向 Windows 要的：让启动的程序一起结束、当地时间、打开浏览器、加密。只有它和 `src/net.rs` 有 `unsafe` |
+| `src/win.rs` | 向 Windows 要的：让启动的程序一起结束、当地时间、打开浏览器、加密。只有它、`src/net.rs` 和 `src/google.rs` 有 `unsafe` |
 
-查询方式参考了 [T3 Code](https://github.com/pingdotgg/t3code)（MIT）怎么问这些程序，没有搬用它的代码。测试只用假的程序，不会用掉真的重置卡。
+查询方式参考了 [T3 Code](https://github.com/pingdotgg/t3code)（MIT）怎么问这些程序，没有搬用它的代码；Gemini 的查询地址参考了 [CodexBar](https://github.com/steipete/CodexBar)（MIT）。测试只用假的程序，不会用掉真的重置卡。
 
 `logos/` 里的图标取自 [Simple Icons](https://simpleicons.org/) 和 [Lobe Icons](https://github.com/lobehub/lobe-icons)，见 `LICENSE-simple-icons` 和 `LICENSE-lobe-icons`；商标属于各自的公司。

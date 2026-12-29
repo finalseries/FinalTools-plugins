@@ -34,19 +34,23 @@ pub fn plain(pass: &str) -> bool {
     pass.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// The status and the body of the answer, or None without one. `pass` goes with it as the bearer, so an answer that leads
-/// elsewhere is not followed.
-pub fn get(url: &str, pass: &str) -> Option<(u32, Vec<u8>)> {
+/// The status and the body of the answer, or None without one. The `headers` say who asks, so an answer that leads elsewhere
+/// is not followed, and no cookie is sent or kept but one that is among them.
+pub fn get(url: &str, headers: &[(&str, &str)]) -> Option<(u32, Vec<u8>)> {
     let Address {
         secure,
         host,
         port,
         path,
     } = address(url)?;
-    if !plain(pass) {
+    let whole = |value: &str| value.bytes().all(|b| b == b' ' || b.is_ascii_graphic());
+    if !headers.iter().all(|h| whole(h.1)) {
         return None;
     }
-    let lines = format!("Authorization: Bearer {pass}\r\n");
+    let lines = headers
+        .iter()
+        .map(|(name, value)| format!("{name}: {value}\r\n"));
+    let lines = lines.collect::<String>();
     let lines: Vec<u16> = lines.encode_utf16().collect();
     let (agent, host) = (HSTRING::from(AGENT), HSTRING::from(host));
     let (path, verb) = (HSTRING::from(path), HSTRING::from("GET"));
@@ -135,6 +139,6 @@ mod tests {
         let read = (a.secure, a.host, a.port, a.path.as_str());
         let wanted = (true, "opencode.ai", 443, "/inference/go/v1/usage");
         assert_eq!(read, wanted);
-        assert_eq!(get("https://127.0.0.1/", "a\r\nb: c"), None);
+        assert_eq!(get("https://127.0.0.1/", &[("a", "a\r\nb: c")]), None);
     }
 }

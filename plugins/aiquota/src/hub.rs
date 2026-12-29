@@ -14,6 +14,7 @@ use shown_pictures::Pictures;
 
 use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
+use crate::google::{Page, Show};
 use crate::kept::{Kept, Pending, Store, DAYS};
 use crate::net;
 use crate::service::{Account, Card, Failure, Reading, Service, ALL};
@@ -85,6 +86,10 @@ pub struct Using {
 /// A sign-in that goes on.
 pub struct Signing {
     pub account: Account,
+    /// The window of the page the person signs in with, which is the panel as long as there is one.
+    pub page: Option<Page>,
+    /// That was there, and what comes of it is being looked at.
+    pub passed: bool,
     stop: Arc<AtomicBool>,
 }
 
@@ -113,6 +118,8 @@ pub struct State {
     pub note: String,
     /// This FinalTools shows one ring for each service with the others over it, and small cards.
     stacks: bool,
+    /// Its panel has a place for a window of the plug-in's own.
+    hosted: bool,
     /// It takes [`MAX_GAUGES`] and [`MAX_RINGS`].
     six: bool,
     /// The key as far as it is typed.
@@ -124,7 +131,7 @@ pub struct State {
 impl State {
     /// All of them, in the order of their rings.
     pub fn accounts(&self) -> Vec<Account> {
-        let programs = ALL.into_iter().filter(|s| !s.by_key());
+        let programs = ALL.into_iter().filter(|s| !s.asked_here());
         let first = programs.map(Account::first);
         let mut all: Vec<_> = first.chain(self.kept.added.iter().copied()).collect();
         all.sort();
@@ -138,6 +145,13 @@ impl State {
         } else {
             GAUGES
         }
+    }
+
+    /// Whether an account with `service` can be added here.
+    pub fn takes_more(&self, service: Service) -> bool {
+        service.takes_more()
+            && !self.now(Account::first(service)).missing
+            && (self.hosted || service != Service::Gemini)
     }
 
     /// How many rings fit around one logo.
@@ -231,6 +245,7 @@ impl Hub {
             unread: kept.is_none(),
             kept: kept.unwrap_or_default(),
             stacks,
+            hosted: remote.is_hosted(),
             six: stacks && remote.takes_six(),
             ..State::default()
         };
@@ -275,7 +290,7 @@ impl Hub {
 
     /// What is run to ask a service. Nothing is where the plug-in asks it.
     fn program(&self, service: Service) -> Option<PathBuf> {
-        if service.by_key() {
+        if service.asked_here() {
             Some(PathBuf::new())
         } else {
             self.world.find(service)
@@ -552,7 +567,7 @@ impl Hub {
                     match what {
                         "new" => {
                             let service = ALL.into_iter().find(|s| s.command() == id);
-                            if let Some(service) = service.filter(|s| s.takes_more()) {
+                            if let Some(service) = service.filter(|s| state.takes_more(*s)) {
                                 if service.by_key() {
                                     state.view = View::Key {
                                         account: None,
@@ -573,6 +588,12 @@ impl Hub {
                     }
                 }
             },
+            // Over the page to sign in with. In the page itself it is heard there.
+            Event::Key { key, .. } if key == "escape" => {
+                if let Some(signing) = state.signing.as_ref().filter(|s| s.page.is_some()) {
+                    signing.stop.store(true, Ordering::Relaxed);
+                }
+            }
             Event::Changed { id, value } if id == "key" => state.typed = value.clone(),
             Event::Submitted { id, value } if id == "key" => {
                 state.typed = value.clone();
@@ -855,6 +876,8 @@ impl Hub {
         let stop = Arc::new(AtomicBool::new(false));
         state.signing = Some(Signing {
             account,
+            page: None,
+            passed: false,
             stop: stop.clone(),
         });
         state.note.clear();
@@ -863,11 +886,32 @@ impl Hub {
         std::thread::spawn(move || {
             let signed = match key {
                 Some(key) => hub.world.enter(account, &key),
-                None => hub.world.sign_in(account, &program, &stop),
+                None => {
+                    let page = |page| hub.page(page);
+                    let dark = hub.remote.dark();
+                    let show = Show { dark, page: &page };
+                    hub.world.sign_in(account, &program, &stop, show)
+                }
             };
             let said = signed.and_then(|()| hub.world.ask(account, &program, true));
             hub.signed_in(account, said, &stop);
         });
+    }
+
+    /// The page to sign in with has a window, or is about to go.
+    fn page(&self, page: Option<Page>) {
+        let mut state = self.state();
+        let open = state.open;
+        let Some(signing) = &mut state.signing else {
+            return;
+        };
+        signing.passed |= signing.page.is_some() && page.is_none();
+        signing.page = page;
+        if page.is_none() && open {
+            // It has the keyboard, and can hand it on only as long as it is there.
+            self.remote.front();
+        }
+        self.show(&mut state);
     }
 
     fn signed_in(&self, account: Account, said: Result<Said, Failure>, stop: &AtomicBool) {
@@ -915,7 +959,7 @@ impl Hub {
                 }
             }
             Err(_) if stopped => ("已取消登录".into(), Level::Info),
-            Err(failure) if account.service.by_key() => {
+            Err(failure) if account.service.asked_here() => {
                 (failure.words(account.service), Level::Warning)
             }
             Err(_) => (format!("{name} 没有登录成功"), Level::Warning),
@@ -1126,7 +1170,7 @@ mod tests {
                 FromPlugin::Gauges { gauges } => seen.gauges = gauges,
                 FromPlugin::Ui { tree } => seen.tree = Some(tree),
                 FromPlugin::Notify { text, .. } => seen.notes.push(text),
-                FromPlugin::Picture { .. } => {}
+                FromPlugin::Picture { .. } | FromPlugin::Front => {}
                 other => panic!("{other:?}"),
             }
         }
@@ -2512,6 +2556,92 @@ mod tests {
         assert_eq!(lock(&world.keys)[2], (OPENCODE, "sk-3".into()));
     }
 
+    /// Gemini's, with Google's own page in the panel.
+    #[test]
+    fn an_account_is_signed_in_to_in_the_panel() {
+        const GEMINI: Account = Account {
+            service: Service::Gemini,
+            number: 2,
+        };
+        let folder = Folder::new();
+        let world = world(&[
+            (CLAUDE, Ok(said("a@example.com", vec![week(64.0)]))),
+            (ANTIGRAVITY, Ok(said("a@example.com", vec![week(50.0)]))),
+            (GEMINI, Ok(said("a@example.com", vec![week(72.0)]))),
+        ]);
+        let hub = stacked(&folder, &world);
+        hub.open();
+        assert_eq!(settled(&hub).gauges.len(), 2, "it is not there by itself");
+        *lock(&world.page) = Some(Page {
+            window: 7,
+            height: 560,
+        });
+        let page = || {
+            let by = Instant::now() + Duration::from_secs(20);
+            while hub.state().signing.as_ref().unwrap().page.is_none() {
+                assert!(Instant::now() < by);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            hub.draw();
+            let kind = seen().tree.unwrap().root.kind;
+            let window = matches!(
+                kind,
+                Kind::Window {
+                    window: 7,
+                    height: 560,
+                    back: true,
+                    ..
+                }
+            );
+            assert!(window, "{kind:?}");
+        };
+        let add = || {
+            hub.event(&Event::Clicked {
+                id: "new.gemini".into(),
+            });
+            page();
+        };
+        assert!(click(&hub, "add").has("new.gemini"));
+        add();
+        let key = "escape".into();
+        hub.event(&Event::Key {
+            key,
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            held: false,
+        });
+        assert_eq!(settled(&hub).text("note"), "已取消登录");
+        // It is there again after something else took the panel away.
+        add();
+        hub.close();
+        hub.open();
+        page();
+        *lock(&world.signs) = Some(Ok(()));
+        let added = settled(&hub);
+        // The same address with another service is another account.
+        assert_eq!(added.text("note"), "已添加 a@example.com");
+        let words = "Gemini 本周剩 72% · a@example.com";
+        assert_eq!(added.words()[1], words, "before Antigravity's");
+
+        // It is over some day, and there is no such browser any more.
+        lock(&world.says).insert(GEMINI, Err(Failure::SignedOut));
+        click(&hub, "done");
+        let out = click(&hub, "again");
+        let dial = &out.dials()[1];
+        let words = [&*dial.label, &*dial.buttons[0].label];
+        assert_eq!(words, ["登录过期了", "重新登录"]);
+        *lock(&world.page) = None;
+        press(&hub, GEMINI, "sign");
+        *lock(&world.signs) = Some(Err(Failure::Missing));
+        let note = settled(&hub).text("note").to_string();
+        assert!(note.contains("WebView2"), "{note}");
+        // A FinalTools whose panel has no place for a window.
+        hub.state().hosted = false;
+        assert!(!click(&hub, "add").has("new.gemini"));
+    }
+
     /// Six services with a ring each: one from before six ends the plug-in that sends as many.
     #[test]
     fn a_ring_for_each_service_where_there_is_room() {
@@ -2521,9 +2651,13 @@ mod tests {
             service: Service::OpenCode,
             number: 2,
         };
-        let all = [CLAUDE, CODEX, GROK, ANTIGRAVITY, opencode];
+        let gemini = Account {
+            service: Service::Gemini,
+            number: 2,
+        };
+        let all = [CLAUDE, CODEX, GROK, gemini, ANTIGRAVITY, opencode];
         let world = world(&all.map(|a| (a, any())));
-        let kept = r#"{"added":["opencode-2"]}"#;
+        let kept = r#"{"added":["opencode-2","gemini-2"]}"#;
         std::fs::write(folder.0.join("kept.json"), kept).unwrap();
         let hub = stacked(&folder, &world);
         assert_eq!(settled(&hub).gauges.len(), all.len());

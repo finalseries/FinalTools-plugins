@@ -27,7 +27,7 @@ testdata/            生成的测试图片与生成脚本
 
 | 插件 | 说明 |
 | --- | --- |
-| [AI 额度](plugins/aiquota/) | 在输入栏直接看到 Claude、ChatGPT、Grok、Antigravity、OpenCode 订阅还剩多少额度；由你电脑上已登录的命令行程序查询，不读取登录信息；OpenCode 用你贴上的密钥查询 |
+| [AI 额度](plugins/aiquota/) | 在输入栏直接看到 Claude、ChatGPT、Grok、Gemini、Antigravity、OpenCode 订阅还剩多少额度；由你电脑上已登录的命令行程序查询，不读取登录信息；Gemini 在面板里登录一次 Google，OpenCode 贴上密钥 |
 | [AI 生图](plugins/imagegen/) | 用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图，按一次画一张，可以连按；可以拖入参考图，也可以拿生成的图继续改 |
 | [音乐](plugins/roon/) | 不打开 Roon 也能看正在播放的歌曲，搜索并播放，暂停、切歌、随机、循环，切换区域，调音量；正在播放的音乐就在 FinalTools 输入框上方，可以显示歌词；可以设全局快捷键，不打开窗口就暂停和切歌；需要局域网里有 Roon Server。没有 Roon 时可以把来源换成 YouTube，有 MV 就放 MV |
 | [TinyImg](plugins/tinyimg/) | 本机压缩 PNG、JPG、WebP；可选用你自己的密钥使用 Tinify 压缩服务 |

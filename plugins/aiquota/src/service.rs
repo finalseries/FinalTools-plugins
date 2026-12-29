@@ -11,14 +11,16 @@ pub enum Service {
     Claude,
     ChatGpt,
     Grok,
+    Gemini,
     Antigravity,
     OpenCode,
 }
 
-pub const ALL: [Service; 5] = [
+pub const ALL: [Service; 6] = [
     Service::Claude,
     Service::ChatGpt,
     Service::Grok,
+    Service::Gemini,
     Service::Antigravity,
     Service::OpenCode,
 ];
@@ -29,6 +31,7 @@ impl Service {
             Service::Claude => "Claude",
             Service::ChatGpt => "ChatGPT",
             Service::Grok => "Grok",
+            Service::Gemini => "Gemini",
             Service::Antigravity => "Antigravity",
             Service::OpenCode => "OpenCode",
         }
@@ -40,6 +43,7 @@ impl Service {
             Service::Claude => "Claude Code",
             Service::ChatGpt => "Codex",
             Service::Grok => "Grok CLI",
+            Service::Gemini => "Gemini",
             Service::Antigravity => "Antigravity CLI",
             Service::OpenCode => "OpenCode",
         }
@@ -50,6 +54,7 @@ impl Service {
             Service::Claude => "claude",
             Service::ChatGpt => "codex",
             Service::Grok => "grok",
+            Service::Gemini => "gemini",
             Service::Antigravity => "agy",
             Service::OpenCode => "opencode",
         }
@@ -57,10 +62,15 @@ impl Service {
 
     /// Whether the person can add accounts here: its program can be signed in once more in another folder, or there is none.
     pub fn takes_more(self) -> bool {
-        matches!(self, Service::ChatGpt | Service::Antigravity) || self.by_key()
+        matches!(self, Service::ChatGpt | Service::Antigravity) || self.asked_here()
     }
 
-    /// Whether it is asked with a key the person typed here, and no program: each of its accounts was added.
+    /// Whether the plug-in asks it, and no program: each of its accounts was added.
+    pub fn asked_here(self) -> bool {
+        self.by_key() || self == Service::Gemini
+    }
+
+    /// Whether it is asked with a key the person typed here.
     pub fn by_key(self) -> bool {
         self == Service::OpenCode
     }
@@ -72,6 +82,7 @@ impl Service {
             (Service::ChatGpt, false) => include_bytes!("../logos/openai-light.png"),
             (Service::Grok, true) => include_bytes!("../logos/grok-dark.png"),
             (Service::Grok, false) => include_bytes!("../logos/grok-light.png"),
+            (Service::Gemini, _) => include_bytes!("../logos/gemini.png"),
             (Service::Antigravity, _) => include_bytes!("../logos/antigravity.png"),
             (Service::OpenCode, true) => include_bytes!("../logos/opencode-dark.png"),
             (Service::OpenCode, false) => include_bytes!("../logos/opencode-light.png"),
@@ -100,7 +111,7 @@ impl Account {
 
     /// Which of its service's accounts it is, as the person counts: where there is no program the first is one that was added.
     pub fn nth(self) -> u8 {
-        self.number - u8::from(self.service.by_key())
+        self.number - u8::from(self.service.asked_here())
     }
 }
 
@@ -137,7 +148,7 @@ impl TryFrom<String> for Account {
             .find(|service| {
                 service.command() == command
                     && if number == 1 {
-                        !service.by_key()
+                        !service.asked_here()
                     } else {
                         service.takes_more()
                     }
@@ -271,6 +282,13 @@ impl Failure {
             Failure::SignedOut if service.by_key() => {
                 format!("{program} 的密钥不能用，或没有 Go 订阅")
             }
+            Failure::SignedOut if service == Service::Gemini => {
+                "没有登录 Gemini，或登录过期了".into()
+            }
+            // Only signing in says so: it is what shows Google's page.
+            Failure::Missing if service == Service::Gemini => {
+                "这台电脑打不开 Google 的登录页，要先装好 Microsoft Edge WebView2".into()
+            }
             Failure::Missing => format!("没有找到 {program}"),
             Failure::SignedOut => format!("{program} 没有用订阅账号登录"),
             Failure::Silent => format!("{program} 没有回应"),
@@ -398,6 +416,7 @@ mod tests {
             "grok-2",
             "..",
             "opencode",
+            "gemini",
             "agy-2/..",
             r"accounts\codex-2",
         ] {
@@ -409,7 +428,7 @@ mod tests {
     fn every_account_name_round_trips() {
         for service in ALL {
             let most = if service.takes_more() { u8::MAX } else { 1 };
-            for number in 1 + u8::from(service.by_key())..=most {
+            for number in 1 + u8::from(service.asked_here())..=most {
                 let account = Account { service, number };
                 assert_eq!(Account::try_from(account.to_string()), Ok(account));
             }

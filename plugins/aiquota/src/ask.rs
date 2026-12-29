@@ -9,20 +9,25 @@
 //! | Grok CLI | `_x.ai/billing` of `grok agent stdio`, written down nowhere |
 //! | Antigravity CLI | `agy usage --json`, `agy login --status` for the address, `agy login` in a window of its own |
 //!
-//! OpenCode's program does not tell. Its service does, at the address it gives for that, for the key of the plan.
+//! OpenCode's program does not tell. Its service does, at the address it gives for that, for the key of the plan. Gemini's app
+//! is another plan than Antigravity's and has no program: its own page is asked as that page asks, as who signed in to it in
+//! this plug-in's browser ([`google`]). Nothing says that it may be asked so, and Google may change it any day.
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::google::{self, Found, Missed, Show, Site};
 use crate::kept::{Pending, Store};
 use crate::net;
 use crate::service::{Account, Card, Failure, Limit, Service, WEEK};
@@ -43,6 +48,14 @@ const LOOK: Duration = Duration::from_millis(200);
 const OLD: u64 = 24 * 60 * 60;
 /// Where OpenCode tells what is left of its Go plan.
 const OPENCODE: &str = "https://opencode.ai/inference/go/v1/usage";
+
+/// Where Gemini's page asks what is left, where it did not show how it asks itself. The first is the number it has for the
+/// question.
+const GEMINI: &str = "_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature=2%2F5lDNmBrHIZkSoin7wYb4bP%2FSTTnKMgWgTsrorauoKeg%3D&variables=%7B%22g1Request%22%3A%7B%22entrypoints%22%3A%5B%22GEMINI_USAGE_SETTINGS_UPGRADE_BANNER%22%5D%7D%2C%22workspaceRequest%22%3A%7B%22recommendationsForSurfaceRequests%22%3A%5B%5D%7D%2C%22includeUsageLimits%22%3Atrue%7D";
+/// Where its browser keeps who signed in, in the folder of the account.
+const WEB: &str = "web";
+/// How long after its page was opened where nobody sees it that is not done again: it is a whole browser.
+const RESTS: Duration = Duration::from_secs(10 * 60);
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -84,8 +97,14 @@ pub trait Ask: Send + Sync {
     fn ask(&self, account: Account, program: &Path, mail: bool) -> Result<Said, Failure>;
     /// Uses a reset card. The same `card.key` never uses a second one.
     fn redeem(&self, account: Account, program: &Path, card: &Pending) -> Outcome;
-    /// Lets the person sign in to an account of their own once more, until `stop`.
-    fn sign_in(&self, account: Account, program: &Path, stop: &AtomicBool) -> Result<(), Failure>;
+    /// Lets the person sign in to an account of their own once more, until `stop`, which is set if they give it up there.
+    fn sign_in(
+        &self,
+        account: Account,
+        program: &Path,
+        stop: &AtomicBool,
+        show: Show,
+    ) -> Result<(), Failure>;
     /// Keeps the key the person typed for an account, which it is asked with from now on.
     fn enter(&self, account: Account, key: &str) -> Result<(), Failure>;
     /// Opens an address in the person's browser.
@@ -101,6 +120,9 @@ pub struct Programs {
     /// The plug-in's own. They are run in its folder, so that none takes a project's settings for its own.
     store: Store,
     opencode: String,
+    gemini: Site,
+    /// When Gemini's page was opened where nobody sees it.
+    looked: Mutex<BTreeMap<Account, Instant>>,
 }
 
 impl Programs {
@@ -108,6 +130,8 @@ impl Programs {
         Programs {
             store,
             opencode: OPENCODE.into(),
+            gemini: Site::default(),
+            looked: Mutex::default(),
         }
     }
 
@@ -244,7 +268,11 @@ impl Programs {
 
     fn opencode(&self, account: Account) -> Result<Said, Failure> {
         let key = self.store.key(account).ok_or(Failure::SignedOut)?;
-        let (status, answer) = net::get(&self.opencode, &key).ok_or(Failure::Silent)?;
+        let (status, answer) = net::get(
+            &self.opencode,
+            &[("Authorization", &format!("Bearer {key}"))],
+        )
+        .ok_or(Failure::Silent)?;
         let limits = match status {
             200 => opencode(&serde_json::from_slice(&answer).map_err(|_| Failure::Unknown)?)?,
             // No such key, or one without the plan.
@@ -255,6 +283,96 @@ impl Programs {
             limits,
             ..Said::default()
         })
+    }
+
+    fn gemini(&self, account: Account) -> Result<Said, Failure> {
+        let kept = self.store.key(account).ok_or(Failure::SignedOut)?;
+        let kept: Found = serde_json::from_str(&kept).map_err(|_| Failure::SignedOut)?;
+        let (limits, mail) = match self.ask_gemini(&kept) {
+            Ok(limits) => (limits, kept.mail),
+            // Its browser would have no answer either.
+            Err(Failure::Silent) => return Err(Failure::Silent),
+            Err(failure) => {
+                if !self.may_look(account) {
+                    return Err(failure);
+                }
+                let folder = self.store.of(account).join(WEB);
+                let found = google::look(&self.gemini, &folder).map_err(|missed| match missed {
+                    Missed::Nobody => Failure::SignedOut,
+                    Missed::Late | Missed::Stopped => Failure::Silent,
+                    Missed::NoWeb => Failure::Unknown,
+                })?;
+                let mail = found.mail.clone().or(kept.mail);
+                let found = Found { mail, ..found };
+                self.keep_gemini(account, &found)?;
+                let limits = match &found.answer {
+                    Some(answer) => gemini(answer)?,
+                    None => self.ask_gemini(&found)?,
+                };
+                (limits, found.mail)
+            }
+        };
+        Ok(Said {
+            limits,
+            mail: mail.and_then(|mail| address(&json!(mail))),
+            ..Said::default()
+        })
+    }
+
+    /// Asks as the page does, without it.
+    fn ask_gemini(&self, kept: &Found) -> Result<Vec<Limit>, Failure> {
+        let own = &self.gemini.own;
+        // Who signed in is told to nobody else.
+        let shown = kept.url.clone().filter(|url| url.starts_with(own));
+        let url = shown.unwrap_or_else(|| format!("{own}{GEMINI}"));
+        let cookies = kept
+            .cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"));
+        let cookies = cookies.collect::<Vec<_>>().join("; ");
+        let referer = format!("{own}usage");
+        let headers = [("Cookie", cookies.as_str()), ("Referer", &referer)];
+        match net::get(&url, &headers).ok_or(Failure::Silent)? {
+            (200, answer) => gemini(&answer),
+            (429 | 500.., _) => Err(Failure::Silent),
+            // The sign-in is too old for it, or it asks in another way by now.
+            _ => Err(Failure::Unknown),
+        }
+    }
+
+    /// Whether the page may be opened again, which it is then.
+    fn may_look(&self, account: Account) -> bool {
+        let mut looked = self.looked.lock().unwrap_or_else(PoisonError::into_inner);
+        let may = looked.get(&account).is_none_or(|at| at.elapsed() > RESTS);
+        if may {
+            looked.insert(account, Instant::now());
+        }
+        may
+    }
+
+    fn keep_gemini(&self, account: Account, found: &Found) -> Result<(), Failure> {
+        let found = serde_json::to_string(found).map_err(|_| Failure::Unknown)?;
+        self.enter(account, &found)
+    }
+
+    fn sign_in_gemini(
+        &self,
+        account: Account,
+        stop: &AtomicBool,
+        show: Show,
+    ) -> Result<(), Failure> {
+        let folder = self.store.of(account).join(WEB);
+        let found = google::sign_in(&self.gemini, &folder, stop, show);
+        let found = found.map_err(|missed| match missed {
+            Missed::Stopped => Failure::Silent,
+            Missed::NoWeb => Failure::Missing,
+            Missed::Nobody | Missed::Late => Failure::SignedOut,
+        })?;
+        self.looked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&account);
+        self.keep_gemini(account, &found)
     }
 
     /// Its program asks and answers in a window of its own, since it may want a code typed.
@@ -328,7 +446,7 @@ impl Ask for Programs {
             Service::ChatGpt => under("LOCALAPPDATA", r"Programs\OpenAI\Codex\bin"),
             Service::Grok => under("USERPROFILE", r".grok\bin"),
             Service::Antigravity => under("LOCALAPPDATA", r"agy\bin"),
-            Service::OpenCode => return None,
+            Service::Gemini | Service::OpenCode => return None,
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let folders = std::env::split_paths(&path)
@@ -347,6 +465,7 @@ impl Ask for Programs {
             Service::Claude => self.claude(account, program),
             Service::ChatGpt => self.codex(account, program),
             Service::Grok => self.grok(account, program),
+            Service::Gemini => self.gemini(account),
             Service::Antigravity => self.antigravity(account, program, mail),
             Service::OpenCode => self.opencode(account),
         }
@@ -382,10 +501,17 @@ impl Ask for Programs {
         }
     }
 
-    fn sign_in(&self, account: Account, program: &Path, stop: &AtomicBool) -> Result<(), Failure> {
+    fn sign_in(
+        &self,
+        account: Account,
+        program: &Path,
+        stop: &AtomicBool,
+        show: Show,
+    ) -> Result<(), Failure> {
         std::fs::create_dir_all(self.store.of(account)).map_err(|_| Failure::Unknown)?;
         match account.service {
             Service::ChatGpt => self.sign_in_codex(account, program, stop),
+            Service::Gemini => self.sign_in_gemini(account, stop, show),
             Service::Antigravity => self.sign_in_antigravity(account, program, stop),
             Service::Claude | Service::Grok | Service::OpenCode => Err(Failure::Unknown),
         }
@@ -621,6 +747,37 @@ fn opencode(answer: &Value) -> Result<Vec<Limit>, Failure> {
     };
     let limits = [("rolling", 300), ("weekly", WEEK), ("monthly", 43_200)];
     some(limits.into_iter().filter_map(limit).collect())
+}
+
+/// Answers in a list, after a line that keeps other pages from reading it. One is about who looks.
+fn gemini(answer: &[u8]) -> Result<Vec<Limit>, Failure> {
+    let from = answer.iter().position(|b| *b == b'[');
+    let answers = &answer[from.ok_or(Failure::Unknown)?..];
+    let answers: Vec<Value> = serde_json::from_slice(answers).map_err(|_| Failure::Unknown)?;
+    let viewers = answers.iter().filter_map(|a| a["data"].get("viewer"));
+    let mut failure = Failure::Unknown;
+    for viewer in viewers {
+        let nobody = viewer["status"]["rejectionReason"] == "UNAUTHENTICATED";
+        if viewer.is_null() || nobody {
+            failure = Failure::SignedOut;
+            continue;
+        }
+        let new = &viewer["if_can_see_usage_limits"]["rpcs"]["getUsageInfo"]["pools"];
+        let old = &viewer["rpcs"]["getUsageInfo"]["pools"];
+        let pools = new.as_array().or(old.as_array());
+        let limit = |(name, minutes)| {
+            let pool = pools?.iter().find(|p| p["poolType"] == name)?;
+            let used = pool["percentageUsed"].as_f64()?;
+            let resets = unix(&pool["gxu"]["windowRefreshesAt"]);
+            Some(Limit::new(minutes, 100.0 - used * 100.0, resets))
+        };
+        let limits = [("GXU_FIVE_HOURLY", 300), ("GXU_WEEKLY", WEEK)];
+        let limits: Vec<_> = limits.into_iter().filter_map(limit).collect();
+        if !limits.is_empty() {
+            return Ok(limits);
+        }
+    }
+    Err(failure)
 }
 
 /// More than anybody has.
@@ -894,7 +1051,7 @@ set /p x="#;
         // One that ends, one that is not there, and one that says something else.
         let ends = write(&folder, "ends.cmd", "exit 1");
         let absent = folder.0.join("absent.exe");
-        let services = crate::service::ALL.into_iter().filter(|s| !s.by_key());
+        let services = crate::service::ALL.into_iter().filter(|s| !s.asked_here());
         for account in services.map(Account::first) {
             for program in [&ends, &absent] {
                 let said = programs.ask(account, program, true);
@@ -1096,6 +1253,100 @@ set /p x="#;
         assert!(store.forget(account) && store.key(account).is_none());
     }
 
+    /// Neither of these has a page.
+    fn show() -> Show<'static> {
+        Show {
+            dark: false,
+            page: &|_| panic!("there is a page"),
+        }
+    }
+
+    /// Gemini's page as it answers: the 5 hours and the week, or who is not signed in.
+    #[test]
+    fn gemini_says_what_is_left_of_two_limits() {
+        let read = |answer: &str| gemini(answer.as_bytes());
+        let pools = r#"{"pools":[
+            {"poolType":"GXU_WEEKLY","percentageUsed":0.405,"gxu":{"windowRefreshesAt":"2026-12-28T00:00:00Z"}},
+            {"poolType":"OTHER","percentageUsed":1},
+            {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0,"gxu":{}}]}"#;
+        let wanted = [Limit::new(300, 100.0, None), limit(WEEK, 60, 1_798_416_000)];
+        let new = format!(
+            r#")]}}'
+[{{"data":{{}}}},{{"data":{{"viewer":{{"if_can_see_usage_limits":{{"rpcs":{{"getUsageInfo":{pools}}}}}}}}}}}]"#
+        );
+        let old = format!(r#"[{{"data":{{"viewer":{{"rpcs":{{"getUsageInfo":{pools}}}}}}}}}]"#);
+        for answer in [new, old] {
+            assert_eq!(read(&answer).as_deref(), Ok(&wanted[..]), "{answer}");
+        }
+        for nobody in [
+            r#"[{"data":{"viewer":null}}]"#,
+            r#"[{"data":{"viewer":{"status":{"rejectionReason":"UNAUTHENTICATED"}}}}]"#,
+        ] {
+            assert_eq!(read(nobody), Err(Failure::SignedOut));
+        }
+        for other in [
+            "",
+            "<!doctype html>",
+            "[]",
+            r#"[{"data":{"viewer":{"if_can_see_usage_limits":null}}}]"#,
+            r#"[{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[{"poolType":"GXU_WEEKLY"}]}}}}}]"#,
+        ] {
+            assert_eq!(read(other), Err(Failure::Unknown), "{other}");
+        }
+    }
+
+    #[test]
+    fn gemini_is_asked_as_its_page_asks_and_by_nobody_else() {
+        let folder = Folder::new();
+        let store = Store::new(folder.0.clone());
+        let mut programs = Programs::new(store.clone());
+        let account = Account {
+            service: Service::Gemini,
+            number: 2,
+        };
+        let ask = |programs: &Programs| programs.ask(account, Path::new(""), true);
+        assert_eq!(ask(&programs), Err(Failure::SignedOut), "nobody signed in");
+        let body = r#"[{"data":{"viewer":{"rpcs":{"getUsageInfo":{"pools":[{"poolType":"GXU_WEEKLY","percentageUsed":0.25}]}}}}}]"#;
+        let reply = |status: &str| {
+            let length = body.len();
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        let busy = reply("503 Busy");
+        let answers = vec![reply("200 OK"), reply("200 OK"), busy, reply("404 No")];
+        let (url, asked) = service(answers);
+        programs.gemini.own = url.replace("usage", "");
+        let keep = |url: Option<String>| {
+            let found = Found {
+                cookies: vec![("a".into(), "1".into()), ("b".into(), "2=".into())],
+                mail: Some("a@example.com".into()),
+                url,
+                answer: None,
+            };
+            programs.keep_gemini(account, &found).unwrap();
+        };
+        // The way the page showed, and the one that is known where it showed none or it is not the page's.
+        keep(Some(format!("{}executeQuery?q=1", programs.gemini.own)));
+        let said = ask(&programs).unwrap();
+        assert_eq!(said.limits, [Limit::new(WEEK, 75.0, None)]);
+        assert_eq!(said.mail.as_deref(), Some("a@example.com"));
+        keep(Some("https://example.com/executeQuery?q=1".into()));
+        assert!(ask(&programs).is_ok());
+        assert_eq!(ask(&programs), Err(Failure::Silent));
+        // Its browser was opened a moment ago, so it is not again.
+        assert!(programs.may_look(account) && !programs.may_look(account));
+        assert_eq!(ask(&programs), Err(Failure::Unknown));
+        let asked = asked.join().unwrap();
+        assert!(asked[0].starts_with("GET /executeQuery?q=1 HTTP/1.1\r\n"));
+        assert!(asked[1].starts_with(&format!("GET /{GEMINI} HTTP/1.1\r\n")));
+        for asked in asked {
+            assert!(asked.contains("Cookie: a=1; b=2=\r\n"), "{asked}");
+        }
+        let kept = std::fs::read(store.of(account).join("key.bin")).unwrap();
+        assert!(!kept.windows(7).any(|w| w == b"example"));
+    }
+
     /// Each in a folder of its own, and the first where the person has it.
     #[test]
     fn an_account_more_is_signed_in_by_its_program() {
@@ -1117,7 +1368,7 @@ set /p x="#;
         let line = r#"echo %1 %USERPROFILE% %AGY_CLI_FORCE_FILE_TOKEN_STORAGE%.>"%~dp0heard.txt""#;
         let agy = write(&folder, "agy.cmd", line);
         let (account, stop) = (second(Service::Antigravity), AtomicBool::new(false));
-        assert_eq!(programs.sign_in(account, &agy, &stop), Ok(()));
+        assert_eq!(programs.sign_in(account, &agy, &stop, show()), Ok(()));
         let heard = std::fs::read_to_string(folder.0.join("heard.txt")).unwrap();
         let own = store.of(account);
         assert_eq!(heard.trim(), format!("login {} 1.", own.display()));
@@ -1129,7 +1380,7 @@ set /p x="#;
         let agy = write(&folder, "agy.cmd", line);
         let began = Instant::now();
         std::thread::scope(|scope| {
-            let signs = scope.spawn(|| programs.sign_in(account, &agy, &stop));
+            let signs = scope.spawn(|| programs.sign_in(account, &agy, &stop, show()));
             while std::fs::read(&held).is_ok_and(|said| said.is_empty()) || !held.exists() {
                 assert!(began.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(20));
@@ -1150,7 +1401,7 @@ echo {"id":2,"result":{"authUrl":""}}
         let done = r#"echo {"method":"account/login/completed","params":{"success":true}}"#;
         let codex = write(&folder, "codex.cmd", &format!("{lines}{done}\nset /p x="));
         let chatgpt = second(Service::ChatGpt);
-        assert_eq!(programs.sign_in(chatgpt, &codex, &stop), Ok(()));
+        assert_eq!(programs.sign_in(chatgpt, &codex, &stop, show()), Ok(()));
         // It is given up.
         let codex = write(
             &folder,
@@ -1160,7 +1411,7 @@ echo {"id":2,"result":{"authUrl":""}}
         stop.store(true, Ordering::Relaxed);
         let began = Instant::now();
         assert_eq!(
-            programs.sign_in(chatgpt, &codex, &stop),
+            programs.sign_in(chatgpt, &codex, &stop, show()),
             Err(Failure::Silent)
         );
         assert!(began.elapsed() < Duration::from_secs(20));

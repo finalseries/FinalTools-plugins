@@ -214,7 +214,7 @@ fn whose(state: &State, account: Account) -> Option<String> {
     let mail = state.kept.said.get(&account).and_then(|r| r.mail.clone());
     let same = |a: &Account| a.service == account.service;
     let many = || state.accounts().iter().filter(|a| same(a)).count() > 1;
-    mail.or_else(|| (account.service.by_key() && many()).then(|| nth(account)))
+    mail.or_else(|| (account.service.asked_here() && many()).then(|| nth(account)))
 }
 
 fn nth(account: Account) -> String {
@@ -432,6 +432,19 @@ fn press(id: &str, label: impl Into<String>, enabled: bool) -> DialButton {
 }
 
 pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
+    // Google's page has the whole panel. Esc in FinalTools' box gives it up, as it does in the page.
+    let page = state.signing.as_ref().filter(|s| !s.stopping());
+    if let Some(page) = page.and_then(|s| s.page) {
+        let kind = Kind::Window {
+            window: page.window,
+            height: page.height,
+            back: true,
+            keys: false,
+        };
+        return Tree {
+            root: node("window", kind),
+        };
+    }
     let children = match &state.view {
         View::Dials => dials(state, now, dark, clock),
         View::Edit { more } => edit(state, *more, dark),
@@ -460,7 +473,7 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
     if shown.is_empty() {
         let none = "没有可以显示的账号";
         let advice =
-            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。OpenCode 在「编辑」里添加。";
+            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。Gemini 和 OpenCode 在「编辑」里添加。";
         all.push(text("none", none, TextStyle::Body));
         all.push(text("advice", advice, TextStyle::Hint));
     } else if shown.len() > MAX_DIALS {
@@ -568,7 +581,9 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
                 ("没有登录".into(), how)
             }
             Some(Failure::Silent) => ("没有回应".into(), "请稍后再试".into()),
-            Some(Failure::Unknown) if service.by_key() => ("没有查到".into(), "请稍后再试".into()),
+            Some(Failure::Unknown) if service.asked_here() => {
+                ("没有查到".into(), "请稍后再试".into())
+            }
             Some(Failure::Unknown) => {
                 let how = format!("在终端运行 {}\n看是不是最新版", service.command());
                 ("没有查到".into(), how)
@@ -857,6 +872,7 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
             _ if missing => format!("没有找到 {}，装好并登录后就会出现", service.program()),
             Some(mail) => mail,
             None if service.by_key() => "用你贴上的密钥查询".into(),
+            None if service == Service::Gemini => "用你在这里登录的 Google 账号查询".into(),
             None => format!("账号由 {} 登录", service.program()),
         };
         let id = |what: &str| format!("{what}.{account}");
@@ -889,8 +905,7 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
         all.push(node(id("row"), Kind::Row { children }));
         all.push(node(id("line"), Kind::Divider));
     }
-    let there = |s: &Service| s.takes_more() && !state.now(Account::first(*s)).missing;
-    let there: Vec<_> = ALL.into_iter().filter(there).collect();
+    let there: Vec<_> = ALL.into_iter().filter(|s| state.takes_more(*s)).collect();
     let signing = state.signing.as_ref();
     let words = match signing {
         Some(signing) if signing.stopping() => "正在取消……".into(),
@@ -898,6 +913,10 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
             "请在打开的窗口和浏览器里登录……".into()
         }
         Some(signing) if signing.account.service.by_key() => "正在确认密钥……".into(),
+        Some(signing) if signing.passed => "登录好了，正在查 Gemini 的额度……".into(),
+        Some(signing) if signing.account.service == Service::Gemini => {
+            "正在打开 Google 的登录页……".into()
+        }
         Some(_) => "请在浏览器里登录要添加的账号……".into(),
         None if more => "添加哪一家的账号？".into(),
         None if !state.note.is_empty() => state.note.clone(),
