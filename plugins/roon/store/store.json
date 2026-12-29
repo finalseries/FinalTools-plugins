@@ -1,5 +1,5 @@
 {
-  "version": "0.12.1",
+  "version": "0.12.2",
   "released": "2026-12-29",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
@@ -13,6 +13,8 @@
     "可以设全局快捷键，不打开面板就暂停和切歌"
   ],
   "changes": [
+    "修复：登录 Google 时，打的字跑到上面的输入框，登录页也关不掉",
+    "登录页按 ← 或 Esc 马上取消；登录成功后也更快回到播放器",
     "登录的 YouTube 账号是 Premium Lite 时，会写 Premium Lite；以前错写成 Premium"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
