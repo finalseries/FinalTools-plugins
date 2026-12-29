@@ -227,9 +227,15 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     assert_eq!(chosen(&shell, cx).as_deref(), Some("a"), "it stays chosen");
     assert_eq!(records(&with.folder), 1);
 
-    // Pressed twice in haste.
+    // Pressed twice in haste, and whatever else was chosen between.
     press(&shell, cx, "startup-switch");
     assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
+    shell.update(cx, |s, _| {
+        let own = s.startup.table.chosen_row().unwrap().clone();
+        s.offers(&row(Origin::UserRun, "another", State::On));
+        s.offers(&own);
+        assert!(s.is_offered_too_new(&own));
+    });
     assert!(word(&shell, cx).starts_with(&said("已停用")));
     std::thread::sleep(READY);
     press(&shell, cx, "startup-switch");

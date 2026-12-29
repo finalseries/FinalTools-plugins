@@ -755,7 +755,8 @@ impl Person {
         let button = Self::to_press(&all, name, false).unwrap().unwrap();
         Self::press(&button).unwrap();
         std::thread::sleep(between);
-        let _ = Self::press(&button);
+        // The button is the same one: only what is written on it is another.
+        Self::press(&button).unwrap();
     }
 
     /// A key down and up again, given to this window alone.

@@ -74,9 +74,10 @@ pub struct Startup {
     fields: ScrollHandle,
     /// The keyboard has gone to another row or field, which is to be in sight.
     pub moved: Cell<bool>,
-    /// Which one the button that switches was drawn for, whether it switches off, and since when that is another word than
-    /// it was for the same one.
-    offered: RefCell<Option<(Key, bool, Option<Instant>)>>,
+    /// Which one the button that switches was drawn for, and whether it switches off.
+    offered: RefCell<Option<(Key, bool)>>,
+    /// For which ones it got another word just now, and when.
+    changed: RefCell<Vec<(Key, Instant)>>,
     /// The last word on what was done here.
     pub word: SharedString,
     /// The originals of records, for the page of settings.
@@ -107,6 +108,7 @@ impl Startup {
             fields: ScrollHandle::new(),
             moved: Cell::new(false),
             offered: RefCell::default(),
+            changed: RefCell::default(),
             word: SharedString::default(),
             kept: Shown::Reading,
             #[cfg(test)]
@@ -501,24 +503,20 @@ impl Shell {
 
     /// The button has the word for that one now.
     fn offers(&self, row: &Row) {
-        let (key, to_off) = (&row.item.key, row.item.state != State::Off);
-        let mut offered = self.startup.offered.borrow_mut();
-        let since = match &*offered {
-            Some((of, was, since)) if of == key => match *was == to_off {
-                true => *since,
-                false => Some(Instant::now()),
-            },
-            _ => None,
-        };
-        *offered = Some((key.clone(), to_off, since));
+        let now = (row.item.key.clone(), row.item.state != State::Off);
+        let before = self.startup.offered.replace(Some(now.clone()));
+        let mut changed = self.startup.changed.borrow_mut();
+        changed.retain(|(_, at)| at.elapsed() < READY);
+        if before.is_some_and(|(key, to_off)| key == now.0 && to_off != now.1) {
+            changed.push((now.0, Instant::now()));
+        }
     }
 
     /// The other word was there until just now. Whoever presses twice in haste meant that one, and would undo what they did.
     fn is_offered_too_new(&self, row: &Row) -> bool {
-        match &*self.startup.offered.borrow() {
-            Some((of, _, Some(since))) => *of == row.item.key && since.elapsed() < READY,
-            _ => false,
-        }
+        let changed = self.startup.changed.borrow();
+        let mut of_it = changed.iter().filter(|(key, _)| *key == row.item.key);
+        of_it.any(|(_, at)| at.elapsed() < READY)
     }
 
     /// Switches it to what it is not. `row` is the one that was drawn when the person chose.
