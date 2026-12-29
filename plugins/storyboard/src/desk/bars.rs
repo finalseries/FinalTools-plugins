@@ -764,7 +764,7 @@ impl Desk {
         let then = div()
             .text_color(theme::faint())
             .text_size(px(13.))
-            .child("改好后把笔移回这里就会告诉你。没反应就重新打开分镜速写板。");
+            .child("改好后用笔画一下，收到压感会告诉你。没反应就重新打开分镜速写板。");
         let buttons = div()
             .flex()
             .justify_end()

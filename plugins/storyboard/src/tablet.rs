@@ -4,16 +4,17 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::Input::Pointer::GetPointerType;
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::Input::Pointer::{GetPointerPenInfo, GetPointerType, POINTER_PEN_INFO};
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, GetRawInputDeviceList, RegisterRawInputDevices,
     HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTDEVICELIST, RAWINPUTHEADER,
     RIDEV_REMOVE, RIDI_DEVICENAME, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, POINTER_INPUT_TYPE, PT_PEN, SM_REMOTESESSION,
-    WM_DEVICECHANGE, WM_INPUT, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERUPDATE,
+    GetForegroundWindow, GetSystemMetrics, PEN_MASK_PRESSURE, POINTER_INPUT_TYPE, PT_PEN,
+    SM_REMOTESESSION, WM_DEVICECHANGE, WM_INPUT, WM_MOUSEMOVE, WM_POINTERDOWN, WM_POINTERENTER,
+    WM_POINTERUPDATE,
 };
 
 /// `DBT_DEVNODES_CHANGED`: something was plugged in or out. Every window is told.
@@ -33,7 +34,7 @@ pub enum Maker {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum News {
-    /// A pen comes as a pen.
+    /// A pen comes as a pen, with its pressure.
     Ink,
     /// It comes as a mouse.
     Mute(Maker),
@@ -49,14 +50,19 @@ enum State {
     Done,
 }
 
+/// Whose tablet there is, if any. Given is the device that moved the cursor, or none.
+type Finds = fn(HANDLE) -> Option<Maker>;
+
 /// Looks at the messages of a window until it knows.
 pub struct Ear {
     window: HWND,
-    finds: fn() -> Option<Maker>,
+    finds: Finds,
     state: Cell<State>,
     /// The moves since the last one that a mouse or a finger made, and where the cursor was.
     strange: Cell<u32>,
     at: Cell<isize>,
+    /// The device that told last where it is.
+    from: Cell<HANDLE>,
 }
 
 impl Ear {
@@ -65,21 +71,24 @@ impl Ear {
         Ear::with(window, minds, tablet)
     }
 
-    fn with(window: HWND, minds: bool, finds: fn() -> Option<Maker>) -> Ear {
+    fn with(window: HWND, minds: bool, finds: Finds) -> Ear {
         let ear = Ear {
             window,
             finds,
             state: Cell::new(if minds { State::Alone } else { State::Done }),
             strange: Cell::new(0),
             at: Cell::new(0),
+            from: Cell::default(),
         };
-        ear.look();
+        if minds {
+            ear.look();
+        }
         ear
     }
 
     /// Mice are only listened to while there is a tablet: some tell of themselves thousands of times in a second.
     fn look(&self) {
-        let now = match (self.state.get(), (self.finds)().is_some()) {
+        let now = match (self.state.get(), (self.finds)(HANDLE::default()).is_some()) {
             (State::Alone, true) if listen(Some(self.window)) => State::Listens,
             (State::Listens, false) => {
                 listen(None);
@@ -103,14 +112,18 @@ impl Ear {
         match message {
             _ if state == State::Done => {}
             WM_POINTERENTER | WM_POINTERUPDATE | WM_POINTERDOWN => {
-                if is_pen((w.0 & 0xffff) as u32) {
+                if has_pressure((w.0 & 0xffff) as u32) {
                     self.becomes(State::Done);
                     return Some(News::Ink);
                 }
                 self.strange.set(0);
             }
             WM_DEVICECHANGE if w.0 == DEVICES_CHANGED => self.look(),
-            WM_INPUT if state == State::Listens && by_mouse(l) => self.strange.set(0),
+            WM_INPUT if state == State::Listens => match moved(l) {
+                Some(Moved::By) => self.strange.set(0),
+                Some(Moved::To(from)) => self.from.set(from),
+                None => {}
+            },
             WM_MOUSEMOVE if state == State::Listens && self.at.replace(l.0) != l.0 => {
                 // SAFETY: only asks.
                 let front = unsafe { GetForegroundWindow() } == self.window;
@@ -120,7 +133,7 @@ impl Ear {
                 if strange >= ENOUGH {
                     self.strange.set(0);
                     // It may have been pulled out meanwhile.
-                    let maker = (self.finds)();
+                    let maker = (self.finds)(self.from.get());
                     self.becomes(maker.map_or(State::Alone, |_| State::Told));
                     return maker.map(News::Mute);
                 }
@@ -149,8 +162,14 @@ fn listen(window: Option<HWND>) -> bool {
     unsafe { RegisterRawInputDevices(&[mice], size_of::<RAWINPUTDEVICE>() as u32).is_ok() }
 }
 
-/// Whether it tells how far something went, as a mouse does, and not where it is.
-fn by_mouse(input: LPARAM) -> bool {
+enum Moved {
+    /// So far, as a mouse tells it.
+    By,
+    /// There, as a tablet does. Which one is not known of what a program sends.
+    To(HANDLE),
+}
+
+fn moved(input: LPARAM) -> Option<Moved> {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     // SAFETY: no more is written than there is room for, and the type says that it is a mouse's.
@@ -163,29 +182,49 @@ fn by_mouse(input: LPARAM) -> bool {
             size_of::<RAWINPUTHEADER>() as u32,
         );
         if read == 0 || read == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
-            return false;
+            return None;
         }
         let mouse = raw.data.mouse;
-        let moved = mouse.lLastX != 0 || mouse.lLastY != 0;
-        moved && mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 == 0
+        if mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
+            return Some(Moved::To(raw.header.hDevice));
+        }
+        (mouse.lLastX != 0 || mouse.lLastY != 0).then_some(Moved::By)
     }
 }
 
-fn is_pen(id: u32) -> bool {
+/// Whether it is a pen that tells how hard it is pressed. Some do not.
+fn has_pressure(id: u32) -> bool {
     let mut kind = POINTER_INPUT_TYPE::default();
-    // SAFETY: it outlives the call that writes it.
-    unsafe { GetPointerType(id, &mut kind).is_ok() && kind == PT_PEN }
+    let mut info = POINTER_PEN_INFO::default();
+    // SAFETY: both outlive the calls that write them.
+    let pen = unsafe {
+        GetPointerType(id, &mut kind).is_ok()
+            && kind == PT_PEN
+            && GetPointerPenInfo(id, &mut info).is_ok()
+    };
+    pen && info.penMask & PEN_MASK_PRESSURE != 0
 }
 
-/// The tablet that is there, or one of which only the driver is seen.
-fn tablet() -> Option<Maker> {
+/// The tablet that moved the cursor, or that is there, or one of which only the driver is seen.
+fn tablet(from: HANDLE) -> Option<Maker> {
     // The mouse of a computer far away tells where it is, too.
     // SAFETY: only asks.
     if unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
         return None;
     }
-    let made = devices().iter().find_map(|name| maker(name));
-    made.or_else(|| driver().then_some(Maker::Other))
+    let made = name(from).and_then(|name| maker(&name));
+    made.or_else(|| only(devices().iter().filter_map(|name| maker(name))))
+        .or_else(|| driver().then_some(Maker::Other))
+}
+
+/// The one that made all of them. When there are more, nobody knows whose pen it is.
+fn only(mut makers: impl Iterator<Item = Maker>) -> Option<Maker> {
+    let first = makers.next()?;
+    Some(if makers.all(|m| m == first) {
+        first
+    } else {
+        Maker::Other
+    })
 }
 
 /// The names of what one types, points and draws with.
@@ -201,17 +240,16 @@ fn devices() -> Vec<String> {
         all.truncate(if got == u32::MAX { 0 } else { got as usize });
         all
     };
-    let name = |device: &RAWINPUTDEVICELIST| {
-        let mut name = [0u16; 512];
-        let mut len = name.len() as u32;
-        let to = Some(name.as_mut_ptr().cast());
-        // SAFETY: there is room for as many letters as `len` says.
-        let got =
-            unsafe { GetRawInputDeviceInfoW(Some(device.hDevice), RIDI_DEVICENAME, to, &mut len) };
-        let name = name.get(..got as usize)?;
-        Some(String::from_utf16_lossy(name))
-    };
-    all.iter().filter_map(name).collect()
+    all.iter().filter_map(|d| name(d.hDevice)).collect()
+}
+
+fn name(device: HANDLE) -> Option<String> {
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    let to = Some(name.as_mut_ptr().cast());
+    // SAFETY: there is room for as many letters as `len` says. A device that is gone, or none, is an error.
+    let got = unsafe { GetRawInputDeviceInfoW(Some(device), RIDI_DEVICENAME, to, &mut len) };
+    Some(String::from_utf16_lossy(name.get(..got as usize)?))
 }
 
 /// By the number that is in the name of a device: `HID#VID_056A&PID_0027…`, or `…_VID&0002056A_PID&…` by Bluetooth.
@@ -285,6 +323,19 @@ mod tests {
         }
     }
 
+    #[test]
+    fn with_tablets_of_two_makers_nobody_knows_whose_pen_it_is() {
+        use Maker::*;
+        for (all, want) in [
+            (&[][..], None),
+            (&[Wacom, Wacom], Some(Wacom)),
+            (&[Wacom, XpPen, Wacom], Some(Other)),
+        ] {
+            assert_eq!(only(all.iter().copied()), want, "{all:?}");
+        }
+        assert_eq!(name(HANDLE::default()), None);
+    }
+
     /// What came to the window until nothing did for a moment.
     fn news(ear: &Ear) -> Vec<News> {
         let mut all = Vec::new();
@@ -311,7 +362,8 @@ mod tests {
     /// or with `FT_PEN=1`.
     #[test]
     fn a_tablet_a_mouse_and_a_pen_are_told_apart() {
-        if std::env::var_os("CI").is_none() && std::env::var_os("FT_PEN").is_none() {
+        let is = |name, value| std::env::var_os(name).is_some_and(|v| v == value);
+        if !is("CI", "true") && !is("FT_PEN", "1") {
             println!("skipped: it takes the pointer. FT_PEN=1 runs it");
             return;
         }
@@ -361,7 +413,7 @@ mod tests {
             send(0, 0, MOUSEEVENTF_LEFTDOWN);
             send(0, 0, MOUSEEVENTF_LEFTUP);
             let _ = SetForegroundWindow(window);
-            let none = Ear::with(window, true, || None);
+            let none = Ear::with(window, true, |_| None);
             news(&none);
             assert_eq!(GetForegroundWindow(), window, "the window is not in front");
 
@@ -376,11 +428,11 @@ mod tests {
             // Nobody has a tablet, or nobody wants to know.
             assert_eq!(tablet(&none), []);
             drop(none);
-            let quiet = Ear::with(window, false, || Some(Maker::Wacom));
+            let quiet = Ear::with(window, false, |_| Some(Maker::Wacom));
             assert_eq!(tablet(&quiet), []);
             drop(quiet);
 
-            let ear = Ear::with(window, true, || Some(Maker::Wacom));
+            let ear = Ear::with(window, true, |_| Some(Maker::Wacom));
             for n in 0..40 {
                 send(if n % 8 < 4 { 3 } else { -3 }, 0, MOUSEEVENTF_MOVE);
                 assert_eq!(news(&ear), [], "a mouse is no tablet");
@@ -389,29 +441,33 @@ mod tests {
             assert_eq!(tablet(&ear), [], "once is enough");
 
             let pen = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE).unwrap();
-            let mut all = Vec::new();
-            for n in 0..5 {
-                let pointer = POINTER_INFO {
-                    pointerType: PT_PEN,
-                    pointerFlags: POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
-                    ptPixelLocation: POINT {
-                        x: 200 + n * 5,
-                        y: 220,
-                    },
-                    ..Default::default()
-                };
-                let pen_info = POINTER_PEN_INFO {
-                    pointerInfo: pointer,
-                    ..Default::default()
-                };
-                let info = POINTER_TYPE_INFO {
-                    r#type: PT_PEN,
-                    Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
-                };
-                InjectSyntheticPointerInput(pen, &[info]).unwrap();
-                all.extend(news(&ear));
+            // One that does not tell how hard it is pressed is not what was missing.
+            for (mask, want) in [(0, &[][..]), (PEN_MASK_PRESSURE, &[News::Ink])] {
+                let mut all = Vec::new();
+                for n in 0..5 {
+                    let pointer = POINTER_INFO {
+                        pointerType: PT_PEN,
+                        pointerFlags: POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+                        ptPixelLocation: POINT {
+                            x: 200 + n * 5,
+                            y: 220,
+                        },
+                        ..Default::default()
+                    };
+                    let pen_info = POINTER_PEN_INFO {
+                        pointerInfo: pointer,
+                        penMask: mask,
+                        ..Default::default()
+                    };
+                    let info = POINTER_TYPE_INFO {
+                        r#type: PT_PEN,
+                        Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
+                    };
+                    InjectSyntheticPointerInput(pen, &[info]).unwrap();
+                    all.extend(news(&ear));
+                }
+                assert_eq!(all, want);
             }
-            assert_eq!(all, [News::Ink]);
             DestroySyntheticPointerDevice(pen);
             let _ = DestroyWindow(window);
         }
