@@ -343,6 +343,8 @@ impl Hub {
                 state.era += 1;
                 (state.pass, state.asked, state.listed) = (None, None, None);
                 (state.making, state.all, state.deleting) = (false, false, None);
+                // The oldest of another account are others.
+                state.room = false;
                 state.wants.clear();
                 if state.done.is_some() {
                     self.another(state);
@@ -487,6 +489,17 @@ impl Hub {
                 return Ok(());
             };
             items.push(now);
+        }
+        // What they pressed for is what goes.
+        let other = items.iter().zip(&order.items).find(|(now, was)| now != was);
+        if let Some((other, _)) = other {
+            let name = panel::called(&other.name);
+            let said = format!("「{name}」刚被改过，再按一次就发现在的内容");
+            self.still(era, |state| {
+                (state.files, state.room) = (items, false);
+                self.anew(state, said);
+            });
+            return Ok(());
         }
         let listed = self.site.list(pass)?;
         let goes = self.still(era, |state| {
@@ -651,10 +664,24 @@ impl Hub {
                     &mut state,
                     format!("「{name}」在传的时候被改了，要重新生成链接"),
                 );
+                // Said, so the ticket is for what they are by now.
+                self.aside(|hub| hub.look_again());
             }
             Some(After::GoesOn) | None => {}
         }
         self.turn.notify_all();
+    }
+
+    fn look_again(self: &Arc<Hub>) {
+        let files = self.lock().files.clone();
+        let now: Vec<_> = files.iter().filter_map(Item::again).collect();
+        self.change(|state| {
+            for item in &mut state.files {
+                if let Some(now) = now.iter().find(|n| n.path == item.path) {
+                    *item = now.clone();
+                }
+            }
+        });
     }
 
     /// The files are on the ticket again, and this is why.

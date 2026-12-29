@@ -364,6 +364,17 @@ impl Drop for Folder {
     }
 }
 
+/// Does it to a file that is being sent: nobody else may while a part of it is read.
+fn between_parts(change: impl Fn() -> std::io::Result<()>) {
+    const SHARING_VIOLATION: i32 = 32;
+    let end = Instant::now() + LONG;
+    while let Err(e) = change() {
+        let busy = e.raw_os_error() == Some(SHARING_VIOLATION);
+        assert!(busy && Instant::now() < end, "{e}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// No part is like another.
 fn content(bytes: usize) -> Vec<u8> {
     let word = |i: usize| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15).to_le_bytes();
@@ -790,17 +801,46 @@ fn a_file_that_changed_is_not_sent_as_if_it_had_not() {
     let file = dir.file("a.bin", 60 * PART);
     p.send(&[&file]);
     p.until("on its way", |_| fake.puts() > 2);
-    // Not while a part is being read.
-    let end = Instant::now() + LONG;
-    while std::fs::write(&file, b"another").is_err() {
-        assert!(Instant::now() < end);
-    }
+    between_parts(|| std::fs::write(&file, b"another"));
     p.until("it is said", |p| p.says("「a.bin」在传的时候被改了"));
     p.until("nobody gets a mixture", |_| fake.books().sends.is_empty());
     assert!(kept::load(&dir.data()).is_none());
+    p.until("the file as it is now", |p| p.says("1 个文件 | 7 B"));
     p.press("main");
     p.until("the link", |p| p.says("链接已复制"));
     assert_eq!(fake.books().sends[0].1.whole(0), b"another");
+}
+
+#[test]
+fn a_file_that_changed_since_it_was_handed_over_is_asked_about() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let mut p = Panel::open(&fake, &dir, AccountState::Ask);
+    let file = dir.file("a.txt", 5);
+    p.send(&[&file]);
+    assert_eq!(p.asked.len(), 1);
+    std::fs::write(&file, b"another").unwrap();
+    p.until("it is said", |p| {
+        p.says("「a.txt」刚被改过") && p.says("1 个文件 | 7 B")
+    });
+    assert!(fake.books().sends.is_empty());
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+    assert_eq!(fake.books().sends[0].1.whole(0), b"another");
+}
+
+#[test]
+fn what_one_account_agreed_to_is_not_for_the_next() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    fake.books().used = 2_000_000_000;
+    let mut p = Panel::open(&fake, &dir, AccountState::Ask);
+    p.send(&[&dir.file("a.txt", 5)]);
+    p.until("it is said", |p| p.says("再按一次就先删掉你最早发的"));
+    p.sign(AccountState::Out);
+    p.sign(AccountState::Ask);
+    p.press("main");
+    p.until("said anew", |p| p.says("再按一次就先删掉你最早发的"));
+    p.wait(50);
+    assert!(fake.books().sends.is_empty());
 }
 
 #[test]
@@ -822,7 +862,7 @@ fn a_file_somebody_writes_to_is_waited_for() {
     let (file, aside) = (dir.file("b.bin", 60 * PART), dir.0.join("c.bin"));
     p.send(&[&file]);
     p.until("on its way", |_| fake.puts() > 3);
-    while std::fs::rename(&file, &aside).is_err() {}
+    between_parts(|| std::fs::rename(&file, &aside));
     p.until("it is said", |p| p.says("找不到「b.bin」"));
     std::fs::rename(&aside, &file).unwrap();
     fake.books().slow = Duration::ZERO;
