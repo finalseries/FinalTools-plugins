@@ -371,7 +371,10 @@ mod tests {
             return;
         };
         for one in all {
-            assert_eq!(flag(&value(&one, w!("Active")).unwrap()), Some(true));
+            // One that is known but not on does not answer.
+            if flag(&value(&one, w!("Active")).unwrap()) == Some(false) {
+                continue;
+            }
             let instance = words(&value(&one, w!("InstanceName")).unwrap()).unwrap();
             let with = [(w!("BlockId"), VARIANT::from(0u8))];
             let method = w!("WmiGetMonitorRawEEdidV1Block");
