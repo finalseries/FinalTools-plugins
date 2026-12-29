@@ -1,6 +1,6 @@
 {
-  "version": "0.3.5",
-  "released": "2026-12-28",
+  "version": "0.3.6",
+  "released": "2026-12-29",
   "summary": "打一句话就画一张，自动存进「下载」",
   "features": [
     "用你自己的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）",
@@ -10,7 +10,7 @@
     "记住最近 50 张的提示词和设置，随时拿回来用"
   ],
   "changes": [
-    "图标和其他插件一样大了，固定在输入框旁边时更整齐"
+    "换了新图标，和其他插件是同一套样子"
   ],
   "needs": "ChatGPT 订阅、OpenAI 密钥或已开通付费的 Gemini 密钥",
   "network": "提示词和参考图会发给你选的那一家",
