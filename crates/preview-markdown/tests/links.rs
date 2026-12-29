@@ -16,6 +16,9 @@ use reader::*;
 use stage::*;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::System::Ole::CF_UNICODETEXT;
@@ -134,7 +137,8 @@ static OWN: AtomicIsize = AtomicIsize::new(0);
 /// the window does not hear that. What it did so far, for [`let_it_go`].
 fn stays(window: HWND) -> isize {
     unsafe extern "system" fn hears(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-        if message == WM_MOUSELEAVE {
+        // Windows itself has nothing in there, unlike [`mouse`].
+        if message == WM_MOUSELEAVE && w.0 == 0 {
             return LRESULT(0);
         }
         // SAFETY: what is there is a procedure of a window's, kept by who put this one in its place.
@@ -577,6 +581,13 @@ fn it_is_seen_where_a_link_leads_before_anything_is_asked() {
     mouse(shown.content, WM_MOUSEMOVE, (at.0 + 1, at.1));
     until("where the mouse is", || status() == first);
     shown.keep("hovers");
+    // It comes back from elsewhere to where it was.
+    press(shown, &[VK_SHIFT], VK_TAB);
+    press(shown, &[], VK_TAB);
+    until("where the keys are", || status() == second);
+    mouse(shown.content, WM_MOUSELEAVE, at);
+    mouse(shown.content, WM_MOUSEMOVE, (at.0 + 1, at.1));
+    until("where the mouse is", || status() == first);
     // The keys leave it.
     press(shown, &[VK_SHIFT], VK_TAB);
     press(shown, &[VK_SHIFT], VK_TAB);
@@ -729,9 +740,9 @@ fn a_long_address_is_beside_the_window_wherever_that_goes() {
     let at = |window: HWND| {
         let mut at = RECT::default();
         // SAFETY: only asks.
-        unsafe { GetWindowRect(window, &mut at) }.unwrap();
-        at
+        unsafe { GetWindowRect(window, &mut at) }.ok().map(|_| at)
     };
+    // Others have theirs, which come and go.
     let tip = || {
         let mut last = None;
         // SAFETY: only asks.
@@ -739,22 +750,38 @@ fn a_long_address_is_beside_the_window_wherever_that_goes() {
             while let Ok(one) = FindWindowExW(None, last, w!("tooltips_class32"), PCWSTR::null()) {
                 let mut process = 0;
                 GetWindowThreadProcessId(one, Some(&mut process));
-                let place = at(one);
-                if process == std::process::id()
-                    && IsWindowVisible(one).as_bool()
-                    && place.bottom - place.top > 40
-                {
-                    return Some(place);
+                if process == std::process::id() && IsWindowVisible(one).as_bool() {
+                    let place = at(one).filter(|at| at.bottom - at.top > 40);
+                    if place.is_some() {
+                        return place;
+                    }
                 }
                 last = Some(one);
             }
         }
         None
     };
+    let work = || {
+        let mut how = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..MONITORINFO::default()
+        };
+        // SAFETY: only asks, and the structure says how long it is.
+        unsafe {
+            let screen = MonitorFromWindow(shown.window, MONITOR_DEFAULTTONEAREST);
+            assert!(GetMonitorInfoW(screen, &mut how).as_bool());
+        }
+        how.rcWork
+    };
     press(shown, &[], VK_TAB);
     let mut places = Vec::new();
     // None of these is by the edge of the window, as somebody would do it.
-    for (x, y, w, h) in [(60, 40, 900, 500), (200, 90, 900, 500), (200, 90, 640, 460)] {
+    for (x, y, w, h) in [
+        (60, 40, 900, 500),
+        (200, 90, 900, 500),
+        (200, 90, 640, 460),
+        (60, work().bottom - 510, 900, 500),
+    ] {
         // SAFETY: the window is this process's.
         unsafe {
             SetWindowPos(
@@ -769,10 +796,17 @@ fn a_long_address_is_beside_the_window_wherever_that_goes() {
         }
         .unwrap();
         until("it is beside the window", || {
-            let window = at(shown.window);
+            let window = at(shown.window).unwrap();
             tip().is_some_and(|tip| {
+                // Above the last line of the window where the screen ends below that.
+                let is_above = window.bottom + tip.bottom - tip.top > work().bottom;
+                let is_beside = if is_above {
+                    (window.bottom - 90..window.bottom).contains(&tip.bottom)
+                } else {
+                    (tip.top - window.bottom).abs() < 30
+                };
                 let is_there = (tip.left - window.left).abs() < 60;
-                is_there && (tip.top - window.bottom).abs() < 30 && tip.right < window.right + 30
+                is_there && is_beside && tip.right < window.right + 30
             })
         });
         places.push(tip().unwrap());

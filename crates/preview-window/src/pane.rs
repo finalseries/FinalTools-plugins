@@ -2611,7 +2611,10 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                pane.point_at(None);
+                // Only something else is above it now if it is still there.
+                let mut at = POINT::default();
+                let is = GetCursorPos(&mut at).is_ok() && ScreenToClient(window, &mut at).as_bool();
+                pane.left_by_mouse(is.then(|| pane.in_units(at)));
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {

@@ -61,6 +61,15 @@ impl Pane {
         self.look_under();
     }
 
+    /// The mouse is not on the content any more, but there. If that is somewhere else than before it is moved when it comes back,
+    /// wherever that is.
+    pub(super) fn left_by_mouse(&self, to: Option<(f32, f32)>) {
+        if to != self.leads.last.get() {
+            self.leads.last.set(None);
+        }
+        self.point_at(None);
+    }
+
     /// The person goes on with the keys: it is said where these are, and not the mouse, until that moves. Whether it was not so
     /// before.
     pub fn with_keys(&self) -> bool {
