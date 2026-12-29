@@ -454,6 +454,14 @@ fn the_wall_shows_all_and_takes_the_shot_that_is_meant(cx: &mut TestAppContext) 
     let at = on_wall(&desk, 4, cx).center();
     click(at, cx);
     assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.count())), (4, 5));
+    // A pad moves a little at a time, and that is enough to come nearer.
+    desk.update(cx, |d, cx| {
+        d.go(Slot::default(), cx);
+        let was = d.view.k;
+        d.zoom(middle, 1.02, cx);
+        d.zoom(middle, 1.02, cx);
+        assert!((d.view.k / was - 1.0404).abs() < 0.001);
+    });
     // Near to one on the wall is that one.
     desk.update(cx, |d, cx| d.show_all(true, cx));
     let at = on_wall(&desk, 1, cx).center();
@@ -477,6 +485,20 @@ fn what_is_beside_the_picture_is_kept(cx: &mut TestAppContext) {
     let at = next.unwrap().1.origin + point(px(20.), px(80.));
     click(at, cx);
     assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (2, 1));
+    // A picture that is let go on one beside goes there, and that one is in the middle then.
+    cx.run_until_parked();
+    let next = desk.update(cx, |d, _| d.others().into_iter().find(|o| o.0 == 1));
+    let at = next.unwrap().1.origin + point(px(60.), px(80.));
+    let file = folder.0.join("a.png");
+    fs::write(&file, png(20, 20)).unwrap();
+    let paths = ExternalPaths([file].into_iter().collect());
+    desk.update(cx, |d, cx| d.dropped(&paths, at, cx));
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        assert!(d.board.shot(1).first.reference.is_some());
+        assert_eq!((d.slot.shot, d.fits), (1, true));
+        d.go_by(1, cx);
+    });
     desk.update(cx, |d, cx| d.set_beside(Beside::List, cx));
     assert!(Store::new(&folder.0.join("data")).beside == Beside::List);
     types(&desk, What::Act, cx);
@@ -1217,6 +1239,41 @@ fn the_end_of_a_shot_is_dragged_and_taken_back_in_one_step(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn a_shot_that_is_dragged_in_the_film_is_the_one_that_is_seen(cx: &mut TestAppContext) {
+    let folder = Folder::new("film order");
+    let (desk, cx) = told(&folder, cx);
+    film(&desk, cx);
+    still(&desk, cx);
+    let (from, to) = (in_row(&desk, 0, cx), in_row(&desk, 1, cx));
+    let to = to.top_right() + point(px(-2.), px(9.));
+    desk.update(cx, |d, cx| d.seek(0.2, cx));
+    cx.simulate_keystrokes("space");
+    assert!(desk.update(cx, |d, _| d.player.runs()));
+    cx.simulate_mouse_down(from.center(), MouseButton::Left, NONE);
+    cx.simulate_mouse_move(
+        from.center() + point(px(12.), px(0.)),
+        MouseButton::Left,
+        NONE,
+    );
+    let seen = |cx: Cx| {
+        desk.update(cx, |d, _| {
+            assert!(!d.player.runs());
+            (d.slot.shot, d.film_seen().unwrap().slot.shot)
+        })
+    };
+    assert_eq!(seen(cx), (0, 0));
+    for _ in 0..3 {
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+        assert_eq!(seen(cx), (1, 1));
+        assert_eq!(acts(&desk, cx), ["b", "a", "c", "d"]);
+    }
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    assert_eq!(seen(cx), (0, 0));
+    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+}
+
+#[gpui::test]
 fn a_pen_stops_the_film_and_then_draws(cx: &mut TestAppContext) {
     let folder = Folder::new("film-gone");
     let (desk, cx) = open(&folder, cx);
@@ -1417,7 +1474,21 @@ fn the_button_of_a_pen_and_the_other_one_of_a_mouse_hold_the_picture(cx: &mut Te
     // Where it is not moved there is a ring with all that the pen can be.
     pen_goes(&desk, &[from, from], true, cx);
     assert!(desk.update(cx, |d, _| matches!(d.card, Some(Card::Ring(_)))));
+    // Between its buttons is nothing: a press there closes it. One on a button is for that.
+    cx.run_until_parked();
+    let middle = desk.update(cx, |d, _| d.spots.borrow()["card"].center());
+    cx.simulate_mouse_down(middle, MouseButton::Left, NONE);
+    assert!(desk.update(cx, |d, _| d.card.is_none()));
+    // What is around the picture hides while a line is drawn, and is there again when it is given up.
+    assert!(desk.update(cx, |d, _| d.draws));
     cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(middle, MouseButton::Left, NONE);
+    assert!(desk.update(cx, |d, _| !d.draws && d.changes == 0));
+    pen_goes(&desk, &[from, from], true, cx);
+    cx.run_until_parked();
+    click(middle + point(px(74.), px(-74.)), cx);
+    assert!(desk.update(cx, |d, _| d.card.is_none() && d.tool == Tool::Eraser));
+    cx.simulate_keystrokes("2");
     // It does not end a line that is drawn with the first one.
     let line: Vec<_> = WAVE.iter().map(|p| spot(&desk, 0, *p, cx)).collect();
     cx.simulate_mouse_down(line[0], MouseButton::Left, NONE);

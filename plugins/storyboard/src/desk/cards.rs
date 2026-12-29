@@ -38,6 +38,16 @@ pub(super) enum Card {
 const CARD: &str = "card";
 /// How far around the pen the ring is.
 const RING: f32 = 104.;
+/// How large one of its buttons is.
+const ROUND: f32 = 60.;
+
+/// Where they are from its middle, the first at the top.
+fn around() -> impl Iterator<Item = (f32, f32)> {
+    (0..8).map(|n| {
+        let angle = (n as f32 - 2.) * std::f32::consts::FRAC_PI_4;
+        (angle.cos() * RING, angle.sin() * RING)
+    })
+}
 
 type Act = fn(&mut Desk, &mut Context<Desk>);
 
@@ -53,8 +63,8 @@ impl Card {
             Card::Words => "words",
             Card::Eye => "eye",
             Card::Shot => "shot",
-            Card::Last => "last",
-            Card::Pen | Card::Mark | Card::Ring(_) => "",
+            // They have places of their own.
+            Card::Last | Card::Pen | Card::Mark | Card::Ring(_) => "",
         }
     }
 }
@@ -92,11 +102,19 @@ impl Desk {
     /// A press closes the card unless it is on it.
     pub(super) fn pressed(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.shut = None;
-        let on = self
-            .spots
-            .borrow()
-            .get(CARD)
-            .is_some_and(|b| b.contains(&at));
+        let ring = matches!(self.card, Some(Card::Ring(_)));
+        let on = self.spots.borrow().get(CARD).is_some_and(|b| {
+            let off = at - b.center();
+            // Between the buttons of the ring is nothing.
+            let near = |(x, y): (f32, f32)| {
+                (f32::from(off.x) - x).hypot(f32::from(off.y) - y) <= ROUND / 2.
+            };
+            if ring {
+                around().any(near)
+            } else {
+                b.contains(&at)
+            }
+        });
         if self.card.is_some() && !on {
             self.shut = self.card.take();
             cx.notify();
@@ -325,14 +343,15 @@ impl Desk {
             all.push(line().into_any_element());
             all.push(heading("最近的分镜").px(px(12.)).into_any_element());
         }
-        for path in recent.into_iter().take(6) {
+        for (n, path) in recent.into_iter().take(6).enumerate() {
             let on = path == self.path;
             let act = {
                 let path = path.clone();
                 move |desk: &mut Desk, cx: &mut Context<Desk>| desk.open(&path, cx)
             };
             let item = self.item(name(&path), "", on, cx, act);
-            all.push(item.into_any_element());
+            // Its name may be that of one above.
+            all.push(div().id(("recent", n)).child(item).into_any_element());
         }
         let kept = match () {
             () if self.alarm => "没有存下来",
@@ -851,9 +870,8 @@ impl Desk {
             ("撤销", |desk, cx| desk.step(true, cx)),
             ("草稿", |desk, cx| desk.draw_on(Layer::Draft, cx)),
         ];
-        let items = items.into_iter().enumerate().map(|(n, (name, act))| {
-            let angle = (n as f32 - 2.) * std::f32::consts::FRAC_PI_4;
-            let (x, y) = (angle.cos() * RING, angle.sin() * RING);
+        let items = items.into_iter().zip(around()).enumerate();
+        let items = items.map(|(n, ((name, act), (x, y)))| {
             self.button(("ring", n), cx, move |desk, _, _, cx| {
                 desk.card = None;
                 act(desk, cx);
@@ -861,7 +879,7 @@ impl Desk {
             .absolute()
             .left(px(116. + x))
             .top(px(116. + y))
-            .size(px(60.))
+            .size(px(ROUND))
             .rounded_full()
             .bg(theme::bar())
             .shadow_lg()

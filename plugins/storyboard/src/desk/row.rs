@@ -82,6 +82,23 @@ fn place(segs: &[Seg], second: f32) -> f32 {
     seg.x + seg.w * ((tenth - seg.from as f32) / seg.long as f32).min(1.)
 }
 
+/// Where one that is dragged belongs: its middle would be nearest there. Where it is now does not count, or it would go
+/// to and fro between two that are not as wide as each other.
+fn lands(segs: &[Seg], shot: usize, x: f32) -> usize {
+    let wide = segs[shot].w;
+    let mut from = FROM;
+    let mut best = (0, f32::MAX);
+    let others = segs.iter().filter(|s| s.shot != shot).map(|s| s.w);
+    for (n, other) in others.chain([0.]).enumerate() {
+        let far = (from + wide / 2. - x).abs();
+        if far < best.1 {
+            best = (n, far);
+        }
+        from += other + GAP;
+    }
+    best.0
+}
+
 impl Desk {
     /// How wide the pictures of the row are.
     fn thumb(&self) -> f32 {
@@ -116,7 +133,8 @@ impl Desk {
         second(&self.segs(), self.in_row(x))
     }
 
-    pub(super) fn nearest_in_row(&self, at: Point<Pixels>) -> Option<usize> {
+    /// Where in the row, or in the list, a shot that is dragged belongs.
+    pub(super) fn lands_in_row(&self, shot: usize, at: Point<Pixels>) -> Option<usize> {
         if self.skin() == Skin::List {
             let far = |n: &usize| {
                 let at_ = self.list.bounds_for_item(*n);
@@ -124,11 +142,8 @@ impl Desk {
             };
             return (0..self.count()).min_by(|a, b| far(a).total_cmp(&far(b)));
         }
-        let x = self.in_row(at.x);
-        let far = |s: &Seg| (s.x + s.w / 2. - x).abs();
-        let segs = self.segs();
-        let near = segs.iter().min_by(|a, b| far(a).total_cmp(&far(b)));
-        near.map(|s| s.shot)
+        let segs = &self.segs()[..self.board.used()];
+        (shot < segs.len()).then(|| lands(segs, shot, self.in_row(at.x)))
     }
 
     pub(super) fn tap_in_row(&mut self, shot: usize, cx: &mut Context<Self>) {
@@ -445,7 +460,10 @@ impl Desk {
         let shot = seg.shot;
         let (on, timed) = (shot == self.slot.shot, self.player.timed());
         let is = self.board.shot(shot);
-        let carried = self.carried.as_ref().is_some_and(|c| c.goes && on && c.row);
+        let carried = self
+            .carried
+            .as_ref()
+            .is_some_and(|c| c.goes && c.shot == shot && c.row);
         let long = match self.player.held() {
             Some((held, long, _)) if held == shot => long,
             _ => film::long(is),
@@ -595,6 +613,15 @@ mod tests {
         assert_eq!((second(&all, 0.), second(&all, 999.)), (0., 6.5));
         // Between two shots it is where the first one ends.
         assert_eq!(second(&all, 115.), 2.);
+        // One that is dragged stays where it has gone, however wide the others are.
+        let two = |a, b| segs(2, &self::takes(&[(0, a), (1, b)]), Err(50.));
+        for x in 0..400 {
+            let to = lands(&two(10, 60), 0, x as f32);
+            let there = if to == 0 { two(10, 60) } else { two(60, 10) };
+            assert_eq!(lands(&there, to, x as f32), to, "{x}");
+        }
+        assert_eq!(lands(&all, 3, 0.), 0);
+        assert_eq!((lands(&all, 0, 190.), lands(&all, 0, 999.)), (2, 3));
         let even = segs(3, &takes, Ok(80.));
         assert!(even.iter().all(|s| s.w == 80.));
         assert_eq!(even[2].x, 12. + 88. * 2.);

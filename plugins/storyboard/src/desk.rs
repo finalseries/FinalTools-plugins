@@ -653,11 +653,13 @@ impl Desk {
         {
             return self.open(&path.clone(), cx);
         }
-        // On the wall it goes to the shot it is let go on.
+        // It goes to the shot it is let go on.
         let other = self.shot_at(at).filter(|n| *n < self.count());
         let slot = other.map_or(self.slot, |shot| Slot { shot, last: false });
-        if other.is_some() {
-            self.choose(slot.shot, cx);
+        match other {
+            Some(shot) if self.wall => self.choose(shot, cx),
+            Some(_) => self.go(slot, cx),
+            None => {}
         }
         self.refer_to(path.clone(), slot, cx);
     }
@@ -1291,6 +1293,8 @@ impl Desk {
         self.player.let_go();
         cx.notify();
         if let Some(live) = self.live.take() {
+            // What is around the picture is seen again.
+            (self.draws, self.calm) = (false, None);
             self.take_back(live);
         }
     }
@@ -1323,7 +1327,7 @@ impl Desk {
             self.quiet = Some(Instant::now());
             return self.show_all(false, cx);
         }
-        if k <= least * 1.03 {
+        if by < 1. && k <= least * 1.03 {
             self.fits = true;
             return self.land();
         }

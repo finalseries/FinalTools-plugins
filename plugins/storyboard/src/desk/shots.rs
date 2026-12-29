@@ -166,10 +166,11 @@ impl Desk {
                 return;
             }
             carried.goes = true;
+            self.pause(cx);
             self.keep(cx);
         }
         let to = if row {
-            self.nearest_in_row(at)
+            self.lands_in_row(shot, at)
         } else {
             self.nearest_on_wall(at)
         };
@@ -190,6 +191,7 @@ impl Desk {
                 self.shift_view(shot);
             }
             self.work_on(Slot { shot, last: false }, cx);
+            self.film_to(shot, cx);
         }
     }
 

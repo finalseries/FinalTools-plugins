@@ -229,11 +229,19 @@ impl Desk {
     }
 
     pub(super) fn skip_to(&mut self, shot: usize, cx: &mut Context<Self>) {
-        let begins = self.takes().iter().find(|t| t.shot == shot).map(|t| t.from);
-        match begins {
-            Some(from) if self.player.timed => self.seek(from as f32 / 10., cx),
-            _ => self.go(Slot { shot, last: false }, cx),
+        if !self.film_to(shot, cx) {
+            self.go(Slot { shot, last: false }, cx);
         }
+    }
+
+    /// The film goes to where the shot begins, if it is seen and the shot is in it.
+    pub(super) fn film_to(&mut self, shot: usize, cx: &mut Context<Self>) -> bool {
+        let begins = self.takes().iter().find(|t| t.shot == shot).map(|t| t.from);
+        let begins = begins.filter(|_| self.player.timed);
+        if let Some(from) = begins {
+            self.seek(from as f32 / 10., cx);
+        }
+        begins.is_some()
     }
 
     /// So many seconds have gone by.
