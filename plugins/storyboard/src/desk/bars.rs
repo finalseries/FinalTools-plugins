@@ -178,7 +178,7 @@ impl Desk {
     }
 
     /// How large it is seen, how the camera moves, and how long it is.
-    fn tokens(&self, shot: usize, cx: &mut Context<Self>) -> [AnyElement; 3] {
+    fn tokens(&self, shot: usize, cx: &mut Context<Self>) -> [AnyElement; 4] {
         let is = self.board.shot(shot);
         let size = self.token(Card::Size, "景别", is.size, "景别", cx);
         let way = self.token(Card::Way, "运镜", is.way, "运镜", cx);
@@ -219,6 +219,7 @@ impl Desk {
             size.into_any_element(),
             way.into_any_element(),
             time.into_any_element(),
+            self.mic(shot, cx).into_any_element(),
         ]
     }
 
@@ -305,6 +306,7 @@ impl Desk {
             .items_center()
             .gap(px(4.))
             .when(!self.wall, |d| d.child(ends))
+            .child(self.tune(cx))
             .child(eye)
             .child(all)
     }
@@ -623,11 +625,17 @@ impl Desk {
             .bg(theme::text().opacity(0.94))
             .text_color(theme::bar())
             .child(says);
+        // Above the line below the picture, wherever that is.
+        let above = self.bounds.size.height - px(self.frame().strip().y - 10.);
+        let above = match self.skin() {
+            Skin::List => 124.,
+            _ => f32::from(above).max(124.),
+        };
         let toast = div()
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(124.))
+            .bottom(px(above))
             .flex()
             .justify_center()
             .child(bubble);
@@ -737,6 +745,7 @@ impl Render for Desk {
         self.solid.borrow_mut().clear();
         self.settle_view(window);
         self.check_caught();
+        self.lay_sound(window, cx);
         self.lay_film(window, cx);
         self.lay(window, cx);
         let root = div()
@@ -764,8 +773,10 @@ impl Render for Desk {
         let strip = if listed { Vec::new() } else { self.strip(cx) };
         let row = (!listed).then(|| self.row(window, cx));
         let panel = listed.then(|| self.panel(cx));
-        let top = if runs { Vec::new() } else { self.top(cx) };
-        let pens = if runs { Vec::new() } else { self.pens(cx) };
+        // For a sound that is only tried nothing goes away.
+        let film = runs && !self.hears_part();
+        let top = if film { Vec::new() } else { self.top(cx) };
+        let pens = if film { Vec::new() } else { self.pens(cx) };
         root.child(self.drawing(cx))
             .children(strip)
             .child(quiet(self.draws, row.into_iter().collect()))

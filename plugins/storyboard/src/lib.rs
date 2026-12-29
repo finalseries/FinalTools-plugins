@@ -3,11 +3,15 @@
 
 #[cfg(windows)]
 pub mod app;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod audio;
 pub mod board;
 mod catch;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod clip;
+mod cues;
 #[cfg(windows)]
 mod desk;
 mod export;
@@ -19,6 +23,8 @@ mod ink;
 #[path = "../../../shared/mail.rs"]
 mod mail;
 mod marks;
+mod mix;
+mod noise;
 mod pdf;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -28,6 +34,7 @@ mod pen;
 mod print;
 mod prompt;
 mod sheet;
+mod sound;
 mod store;
 #[allow(dead_code)]
 mod theme;

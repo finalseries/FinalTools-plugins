@@ -7,7 +7,6 @@ use gpui::{
 };
 
 use super::bars::{icon, over, tip};
-use super::frame::ROW;
 use super::*;
 use crate::board::seconds;
 use crate::film::{self, Take};
@@ -63,7 +62,7 @@ pub(super) fn segs(shots: usize, takes: &[Take], wide: Result<f32, f32>) -> Vec<
 }
 
 /// Which second is there.
-fn second(segs: &[Seg], x: f32) -> f32 {
+pub(super) fn second(segs: &[Seg], x: f32) -> f32 {
     let after = segs.partition_point(|s| s.x <= x);
     let Some(seg) = segs[..after].last() else {
         return 0.;
@@ -73,7 +72,7 @@ fn second(segs: &[Seg], x: f32) -> f32 {
 }
 
 /// Where a second is.
-fn place(segs: &[Seg], second: f32) -> f32 {
+pub(super) fn place(segs: &[Seg], second: f32) -> f32 {
     let tenth = second * 10.;
     let is = |s: &&Seg| s.long > 0 && s.from as f32 <= tenth;
     let Some(seg) = segs.iter().rfind(is) else {
@@ -153,7 +152,7 @@ impl Desk {
     }
 
     /// As far as there is something to see.
-    fn scroll_row(&mut self, to: f32) {
+    pub(super) fn scroll_row(&mut self, to: f32) {
         let segs = self.segs();
         let whole = segs.last().map_or(0., |s| s.x + s.w) + GAP + NEW + FROM;
         let most = whole - (self.frame().row().w - END);
@@ -219,7 +218,8 @@ impl Desk {
             .hover(|d| d.border_color(theme::faint()))
             .tooltip(tip("加一格（Ctrl+Enter）"))
             .child(icon(icons::ADD, theme::faint()).size(px(16.)));
-        let fold = (self.player.runs() || self.wall).then(|| {
+        let fold = (self.player.runs() || self.wall) && !self.sounds.mixes;
+        let fold = fold.then(|| {
             let (data, says) = if self.store.open {
                 (icons::DOWN, "收起进度条，画面变大")
             } else {
@@ -228,7 +228,7 @@ impl Desk {
             self.button("fold", cx, |desk, _, _, cx| desk.fold(cx))
                 .absolute()
                 .right(px(12.))
-                .top(px((ROW - 40.) / 2.))
+                .top(px((at.h - 40.) / 2.))
                 .size(px(40.))
                 .rounded(px(12.))
                 .hover(|d| d.bg(theme::hover()))
@@ -245,6 +245,8 @@ impl Desk {
                 .rounded(px(3.))
                 .bg(theme::pale())
         });
+        let sounds = self.sound_lanes(&segs, cx);
+        let pads = self.sounds.mixes.then(|| self.pads_bar(cx));
         let lane = div()
             .absolute()
             .left_0()
@@ -254,6 +256,7 @@ impl Desk {
             .overflow_hidden()
             .children(clips)
             .child(new)
+            .children(sounds)
             .when(timed, |d| d.children(self.times(&segs, &seen, cx)));
         div()
             .id("row")
@@ -293,6 +296,10 @@ impl Desk {
             .child(lane)
             .children(grabber)
             .children(fold)
+            .children(pads)
+            .on_drop(cx.listener(|desk, paths: &ExternalPaths, window, cx| {
+                desk.dropped(paths, window.mouse_position(), cx);
+            }))
             .into_any_element()
     }
 
@@ -397,7 +404,10 @@ impl Desk {
             .left(px(x - 1.))
             .top(px(TOP))
             .w(px(2.))
-            .h(px(HIGH + 10.))
+            .h(px(match self.sounds.mixes {
+                true => self.lanes_end() - TOP,
+                false => HIGH + 10.,
+            }))
             .rounded(px(1.))
             .bg(theme::accent());
         all.extend([line.into_any_element(), head.into_any_element()]);

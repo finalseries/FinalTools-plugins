@@ -742,7 +742,8 @@ impl Desk {
         self.hover(event.position, cx);
         let holds = self.held.is_some() || self.carried.is_some() || self.pull.is_some();
         let draws = self.live.is_some() || self.pan.is_some() || self.holds_caught();
-        if self.touched || !draws && !holds && !self.player.holds() {
+        let holds = holds || self.player.holds() || self.sounds.holds();
+        if self.touched || !draws && !holds {
             return;
         }
         // It was let go where nobody told of it.
