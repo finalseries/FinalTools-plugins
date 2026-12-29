@@ -65,6 +65,8 @@ const LOOKING: Duration = Duration::from_secs(25);
 /// Once the page is there: how long it has to ask what is left, and to say who is signed in.
 const ANSWERS: Duration = Duration::from_secs(12);
 const NAMES: Duration = Duration::from_secs(4);
+/// How long after the page was asked that it is asked again.
+const OFTEN: Duration = Duration::from_millis(300);
 /// Bytes of an answer.
 const MOST: usize = 1 << 20;
 const ESCAPE: u32 = 0x1b;
@@ -182,6 +184,8 @@ struct Came {
     /// When the site's page was there, with somebody signed in.
     there: Cell<Option<Instant>>,
     answered: Cell<Option<Instant>>,
+    /// When the page was asked who it is about.
+    asked: Cell<Option<Instant>>,
 }
 
 fn visits(
@@ -212,14 +216,14 @@ fn visits(
     } else {
         browser.quiet()?;
     }
-    // SAFETY: no function and no window: it is a message for this thread, which looks whether to go on then. It goes with the
-    // thread or the call below.
-    let timer = unsafe { SetTimer(None, 0, 200, None) };
+    let _ticks = Ticks::start();
     // Its place in the panel is given up however this ends.
     let _place = show.map(Place);
     browser.go(&site.begins)?;
     let done = loop {
         if !pump() || stop.load(Ordering::Relaxed) || STATE.with(|s| s.borrow().over) {
+            // Before the panel hears that the page goes, which it would take for a sign-in that is done.
+            stop.store(true, Ordering::Relaxed);
             break Err(Missed::Stopped);
         }
         if show.is_none() && came.asks.get() {
@@ -235,10 +239,24 @@ fn visits(
             browser.asks_who(&came);
         }
     };
-    // SAFETY: the timer of above.
-    let _ = unsafe { KillTimer(None, timer) };
-    STATE.with(|s| s.replace(Shown::default()));
     Ok(done)
+}
+
+/// Wakes the thread every now and then, to look whether to go on.
+struct Ticks(usize);
+
+impl Ticks {
+    fn start() -> Ticks {
+        // SAFETY: no function and no window: it is a message for this thread.
+        Ticks(unsafe { SetTimer(None, 0, 200, None) })
+    }
+}
+
+impl Drop for Ticks {
+    fn drop(&mut self) {
+        // SAFETY: the timer is this thread's, and goes once.
+        let _ = unsafe { KillTimer(None, self.0) };
+    }
 }
 
 /// The window's place in the panel, which goes before the window does.
@@ -287,6 +305,8 @@ struct Browser {
 
 impl Drop for Browser {
     fn drop(&mut self) {
+        // The window knows the controller too, which has to go before COM does.
+        STATE.with(|s| s.replace(Shown::default()));
         // SAFETY: both are of this thread, and nothing uses them after this.
         unsafe {
             let _ = self.controller.Close();
@@ -468,9 +488,12 @@ impl Browser {
     }
 
     fn asks_who(&self, came: &Rc<Came>) {
-        if came.found.borrow().mail.is_some() {
+        // An answer is a message, after which this would be asked at once again.
+        let just = came.asked.get().is_some_and(|at| at.elapsed() < OFTEN);
+        if just || came.found.borrow().mail.is_some() {
             return;
         }
+        came.asked.set(Some(Instant::now()));
         let own = came.clone();
         let done = ExecuteScriptCompletedHandler::create(Box::new(move |_, said: String| {
             if let Ok(Some(mail)) = serde_json::from_str::<Option<String>>(&said) {

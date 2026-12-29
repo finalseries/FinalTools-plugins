@@ -364,10 +364,7 @@ impl Programs {
         let folder = self.store.of(account).join(WEB);
         let found = google::sign_in(&self.gemini, &folder, stop, show);
         let found = found.map_err(|missed| match missed {
-            Missed::Stopped => {
-                stop.store(true, Ordering::Relaxed);
-                Failure::Silent
-            }
+            Missed::Stopped => Failure::Silent,
             Missed::NoWeb => Failure::Missing,
             Missed::Nobody | Missed::Late => Failure::SignedOut,
         })?;
