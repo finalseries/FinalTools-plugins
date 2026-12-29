@@ -14,6 +14,7 @@ use ft_plugin_core::process::read_frame;
 use ft_plugin_core::wire;
 use serde::{Deserialize, Serialize};
 
+use crate::beside::{self, Refused};
 use crate::book::{Ask, Wants};
 use crate::count::{self, count};
 use crate::facts::{Aim, Bin, Count, Drive, DriveKind, Fact, Halt};
@@ -122,6 +123,8 @@ pub struct Input<'a> {
     all: Option<Vec<u8>>,
     /// Nothing is read of it once it is another version than before.
     strict: bool,
+    /// The file as it was chosen. None for one that was not, but is beside it.
+    chosen: Option<Surveyed>,
 }
 
 impl Input<'_> {
@@ -159,6 +162,44 @@ impl Input<'_> {
         let done = with(self);
         (self.head, self.all, self.extension) = before;
         done
+    }
+
+    /// `with` sees the file that is to be found by these names from the folder of this one on ([`beside`]), and no other
+    /// beside that. Never is anything fetched for it. Nothing is read of it any more once it is another version than it was
+    /// at first: that is [`Fault::Replaced`]. It is let go of when this returns.
+    pub fn beside<T>(
+        &mut self,
+        names: &[&str],
+        with: impl FnOnce(&mut Input) -> T,
+    ) -> Result<T, Refused> {
+        let chosen = self.chosen.as_ref().ok_or(Refused::NotAllowed)?;
+        for _ in 0..TRIES {
+            self.pipe.say(&Said::Waiting);
+            let found = beside::find(chosen, names);
+            self.pipe.say(&Said::Working);
+            let file = found?;
+            let extension = file.at.extension();
+            let name = file.at.name().unwrap_or_default().to_string_lossy();
+            let name = name.into_owned();
+            let (source, head) = match begin(file, self.pipe) {
+                Ok(begun) => begun,
+                // It is another one by now, or somewhere else.
+                Err(Fault::Replaced) => continue,
+                Err(Fault::Online) => return Err(Refused::Online),
+                Err(Fault::Failed(reason)) => return Err(Refused::Failed(reason)),
+            };
+            return Ok(with(&mut Input {
+                source,
+                head,
+                name: &name,
+                extension: extension.as_deref(),
+                pipe: self.pipe,
+                all: None,
+                strict: true,
+                chosen: None,
+            }));
+        }
+        Err(Refused::Failed(Reason::InUse))
     }
 
     /// Reads from `offset` on until `into` is full or the file ends: how much that was.
@@ -289,6 +330,32 @@ fn read(source: &mut Source, pipe: &Pipe, offset: u64, into: &mut [u8]) -> Resul
     // Whoever has enough without it goes on, and that is no waiting.
     pipe.say(&Said::Working);
     read
+}
+
+/// What a file begins with, as far as it can be read.
+fn head(source: &mut Source, pipe: &Pipe) -> (Vec<u8>, Result<(), Fault>) {
+    let mut head = vec![0; HEAD];
+    let mut got = 0;
+    let done = loop {
+        match read(source, pipe, got as u64, &mut head[got..]) {
+            Ok(0) => break Ok(()),
+            Ok(n) => got += n,
+            Err(fault) => break Err(fault),
+        }
+    };
+    head.truncate(got);
+    (head, done)
+}
+
+/// Opens a file that is read only as it was found, and what it begins with.
+fn begin(file: Surveyed, pipe: &Pipe) -> Result<(Source, Vec<u8>), Fault> {
+    let mut source = Source::new(file, false)?;
+    let (head, read) = head(&mut source, pipe);
+    read?;
+    if source.changed() {
+        return Err(Fault::Replaced);
+    }
+    Ok((source, head))
 }
 
 /// What a decoder shows, in the order it comes.
@@ -1059,11 +1126,12 @@ fn preview(
             makes: None,
             opened: false,
         };
-        let source = match Source::new(file, false) {
+        let source = match Source::new(file.clone(), false) {
             Ok(source) => source,
             Err(_) => return End::Failed(Reason::Unreadable),
         };
-        let (end, changed) = match show(source, (&name, extension.as_deref()), decoders, &mut out) {
+        let named = (&*name, extension.as_deref());
+        let (end, changed) = match show(source, file, named, decoders, &mut out) {
             Ok(end) => return end,
             Err(failed) => failed,
         };
@@ -1118,21 +1186,13 @@ struct Left {
 
 fn show(
     mut source: Source,
+    chosen: Surveyed,
     (name, extension): (&str, Option<&str>),
     decoders: &[&dyn Decoder],
     out: &mut Out,
 ) -> Result<End, (Problem, Left)> {
     let pipe = out.pipe;
-    let mut head = vec![0; HEAD];
-    let mut got = 0;
-    let read = loop {
-        match read(&mut source, pipe, got as u64, &mut head[got..]) {
-            Ok(0) => break Ok(()),
-            Ok(n) => got += n,
-            Err(fault) => break Err(fault),
-        }
-    };
-    head.truncate(got);
+    let (head, read) = head(&mut source, pipe);
     let mut input = Input {
         source,
         head,
@@ -1141,6 +1201,7 @@ fn show(
         pipe,
         all: None,
         strict: false,
+        chosen: Some(chosen),
     };
     let shown = read
         .map_err(Problem::from)
@@ -1347,6 +1408,7 @@ mod tests {
                 pipe: &pipe,
                 all: None,
                 strict: false,
+                chosen: None,
             };
             input.remember(64 * P);
             // Nobody else gets at what comes after the first six pieces.
@@ -1382,6 +1444,19 @@ mod tests {
                 assert!(matches!(pair, [Said::Waiting, Said::Working]), "{pair:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_found_is_not_begun() {
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a.png");
+        std::fs::write(&path, "one").unwrap();
+        let said = std::fs::File::create_new(folder.0.join("said")).unwrap();
+        let pipe = Pipe(Mutex::new(said));
+        let found = survey(path.as_os_str(), false).unwrap();
+        assert_eq!(begin(found.clone(), &pipe).ok().unwrap().1, b"one");
+        std::fs::write(&path, "another").unwrap();
+        assert_eq!(begin(found, &pipe).err(), Some(Fault::Replaced));
     }
 
     #[test]

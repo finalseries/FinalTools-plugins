@@ -436,3 +436,64 @@ fn a_folder_with_files_that_are_online_is_counted_and_nothing_comes() {
         assert_eq!(*online.cloud.lists.lock().unwrap(), before);
     }
 }
+
+#[test]
+fn what_is_beside_a_file_is_not_fetched_for_it() {
+    let names = [(r"a.png", Way::Comes), (r"box\b.png", Way::Comes)];
+    let online = match Online::with(&names, CF_POPULATION_POLICY_PARTIAL) {
+        Ok(online) => online,
+        Err(e) => return cannot(&format!("no files can be kept online here: {e}")),
+    };
+    let unlisted = r"box\unlisted";
+    online.put(unlisted, FILE_ATTRIBUTE_DIRECTORY, 0).unwrap();
+    online.folder.file(r"box\here.png", "here");
+    let path = online.folder.file("a.txt", "text");
+    // File Explorer has listed them. Of its own process Windows asks nothing, so the worker looks.
+    for folder in [online.folder.0.clone(), online.folder.path("box")] {
+        let mut other = std::process::Command::new("cmd");
+        other.env_remove("DIRCMD").args(["/d", "/c", "dir"]);
+        assert!(other.arg(folder).output().unwrap().status.success());
+    }
+    let lists = *online.cloud.lists.lock().unwrap();
+    let lines = "a.png\nbox/b.png\nbox/unlisted/c.png\nbox/here.png\n";
+    let naming = online.folder.file("a.names", lines);
+    let preview = Preview::new();
+    let shown = |path: &Path| String::from_utf8(content(&preview.show(path))).unwrap();
+    let here = b"here".iter().map(|b| u64::from(*b)).sum::<u64>();
+    assert_eq!(
+        shown(&naming),
+        format!(
+            "a.png: Err(Online)\nbox/b.png: Err(Online)\nbox/unlisted/c.png: Err(Online)\n\
+             box/here.png: png 4 {here}\n"
+        )
+    );
+    for (name, _) in names {
+        assert!(online.is_online(name));
+        assert_eq!(online.asked(name), 0);
+    }
+    assert_eq!(*online.cloud.lists.lock().unwrap(), lists);
+
+    // Once the person has it here, it is a file like any other, though it still has a reparse point.
+    drop(preview);
+    assert_eq!(shown_after_fetch(&online, &naming), SIZE);
+    let chosen = safe_read::survey::survey(path.as_os_str(), false).unwrap();
+    assert!(
+        safe_read::beside::find(&chosen, &["a.png"])
+            .unwrap()
+            .reparse
+    );
+}
+
+/// How long `a.png` is to the one that names it, after it was brought here.
+fn shown_after_fetch(online: &Online, naming: &Path) -> usize {
+    let preview = Preview::new();
+    preview.show(online.folder.path("a.png"));
+    preview.fetch();
+    preview.until(
+        Duration::from_secs(15),
+        |v| matches!(v.state, safe_read::State::Content(ref c) if !c.coming),
+    );
+    let shown = String::from_utf8(content(&preview.show(naming))).unwrap();
+    let line = shown.lines().next().unwrap();
+    line.split(' ').nth(2).unwrap().parse().unwrap()
+}
