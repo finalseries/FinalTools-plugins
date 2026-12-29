@@ -5,7 +5,8 @@
 //! What is in there came from the sites. So a picture is taken only if it is small and whole as a PNG file, which is what
 //! both kinds of browser keep. Firefox also keeps SVG files as they are: those are passed over.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::fmt::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -175,11 +176,124 @@ impl Near {
     }
 }
 
+/// Encode only the origins as hex literals. With an ASCII origin, lossy UTF-8
+/// conversion cannot introduce a match that the byte range missed.
+fn origins(urls: &[&str]) -> Option<String> {
+    let mut sites = BTreeSet::new();
+    let mut values = String::new();
+    for url in urls {
+        let origin = site(url)?;
+        if !origin.is_ascii() || origin.len() > MAX_URL {
+            return None;
+        }
+        if sites.insert(origin) {
+            if !values.is_empty() {
+                values.push(',');
+            }
+            values.push_str("(CAST(X'");
+            for byte in origin.bytes() {
+                write!(values, "{byte:02x}").ok()?;
+            }
+            values.push_str("' AS TEXT))");
+            if values.len() > 16 * 1024 {
+                return None;
+            }
+        }
+    }
+
+    Some(values)
+}
+
+/// Find just the mapping rows that could contribute to this look. If we cannot
+/// reproduce the table scan cheaply and in its original order, keep the scan.
+fn chromium_rows(db: &Database, urls: &[&str]) -> Option<String> {
+    const LIMIT: usize = 2048;
+    if urls.is_empty() || urls.len() > 200 {
+        return None;
+    }
+    // For tiny databases the extra queries can cost more than the scan.
+    let mut pages = 0;
+    db.each("PRAGMA page_count", |row| pages = row.number(0))
+        .ok()?;
+    if pages < 64 {
+        return None;
+    }
+
+    // Chromium's single-column indexes cannot cover the old scan. A covering
+    // index could change which eight IDs survive ties in Near.
+    let mut indexed = false;
+    db.each(
+        "SELECT 1 FROM pragma_index_list('icon_mapping') i JOIN pragma_index_xinfo(i.name) c
+         WHERE i.name = 'icon_mapping_page_url_idx' AND i.partial = 0
+           AND c.seqno = 0 AND c.name = 'page_url' AND c.coll = 'BINARY'
+           AND NOT EXISTS (SELECT 1 FROM pragma_index_list('icon_mapping') j
+                           JOIN pragma_index_info(j.name) k WHERE k.seqno > 0)
+           AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('icon_mapping')
+                           WHERE name = 'rowid' COLLATE NOCASE OR (pk AND name <> 'id'))
+           AND (SELECT encoding FROM pragma_encoding) = 'UTF-8'",
+        |_| indexed = true,
+    )
+    .ok()?;
+    if !indexed {
+        return None;
+    }
+
+    // A small span proves that the scan's limit never cuts off a row, even
+    // with gaps. BLOBs sort after all text but Row::text would read them too.
+    let mut span = None;
+    db.each(
+        "SELECT (SELECT min(rowid) FROM icon_mapping), (SELECT max(rowid) FROM icon_mapping),
+                EXISTS (SELECT 1 FROM icon_mapping INDEXED BY icon_mapping_page_url_idx
+                        WHERE page_url COLLATE BINARY >= X'')",
+        |row| {
+            let (first, last) = (row.number(0), row.number(1));
+            if first.abs_diff(last) < u64::from(MAX_ROWS) && row.number(2) == 0 {
+                span = Some(first..=last);
+            }
+        },
+    )
+    .ok()?;
+    let span = span?;
+
+    // In UTF-8 the bare origin and every suffix starting with '/', '?' or '#'
+    // precede origin + '@'. The usual Rust checks discard other prefix matches.
+    let values = origins(urls)?;
+    let sql = format!(
+        "WITH sites(origin) AS (VALUES {values})
+         SELECT rowid FROM sites CROSS JOIN icon_mapping INDEXED BY icon_mapping_page_url_idx
+         WHERE page_url COLLATE BINARY >= origin AND page_url COLLATE BINARY < origin || '@'
+         LIMIT {}",
+        LIMIT + 1
+    );
+    let mut ids = String::new();
+    let mut count = 0;
+    db.try_each(&sql, |row| {
+        let id = row.number(0);
+        // The browser may have appended mappings since the bounds check.
+        if count == LIMIT || !span.contains(&id) {
+            return Err(Failed(-1));
+        }
+        if count > 0 {
+            ids.push(',');
+        }
+        write!(ids, "{id}").unwrap();
+        count += 1;
+        Ok(())
+    })
+    .ok()?;
+    // IN also removes duplicates from overlapping ranges. Keep only rowids
+    // until now, so even very long addresses are read one at a time.
+    Some(format!(
+        "SELECT page_url, icon_id FROM icon_mapping WHERE rowid IN ({ids}) ORDER BY rowid"
+    ))
+}
+
 fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon>>, Failed> {
     let names = urls.iter().flat_map(|url| [Some(*url), site(url)]);
     let mut near: HashMap<&str, Near> = names.flatten().map(|n| (n, Near::default())).collect();
     let sql = match engine {
-        Engine::Chromium => "SELECT page_url, icon_id FROM icon_mapping".to_owned(),
+        Engine::Chromium => chromium_rows(db, urls)
+            .unwrap_or_else(|| "SELECT page_url, icon_id FROM icon_mapping".to_owned()),
         // The picture at the root of a site stands for all of its pages, and Firefox does not say so for each.
         Engine::Firefox => format!(
             "SELECT p.page_url, i.id FROM moz_pages_w_icons p
@@ -321,8 +435,8 @@ pub mod tests {
     }
 
     const CHROMIUM: [&str; 2] = [
-        "CREATE TABLE icon_mapping (id INTEGER PRIMARY KEY, page_url LONGVARCHAR NOT NULL, icon_id INTEGER)",
-        "CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL, image_data BLOB, width INTEGER DEFAULT 0, height INTEGER DEFAULT 0)",
+        "CREATE TABLE icon_mapping (id INTEGER PRIMARY KEY, page_url LONGVARCHAR NOT NULL, icon_id INTEGER, page_url_type INTEGER DEFAULT 0)",
+        "CREATE TABLE favicon_bitmaps (id INTEGER PRIMARY KEY, icon_id INTEGER NOT NULL, last_updated INTEGER DEFAULT 0, image_data BLOB, width INTEGER DEFAULT 0, height INTEGER DEFAULT 0, last_requested INTEGER DEFAULT 0)",
     ];
     const FIREFOX: [&str; 3] = [
         "CREATE TABLE moz_icons (id INTEGER PRIMARY KEY, icon_url TEXT NOT NULL, fixed_icon_url_hash INTEGER NOT NULL DEFAULT 0, width INTEGER NOT NULL DEFAULT 0, root INTEGER NOT NULL DEFAULT 0, data BLOB)",
@@ -366,6 +480,94 @@ pub mod tests {
         };
         let mark = |icon: &Option<Icon>| icon.as_ref().map(mark).unwrap_or_default();
         found.iter().map(mark).collect()
+    }
+
+    fn indexed(db: &Database) {
+        run(
+            db,
+            "CREATE INDEX icon_mapping_page_url_idx ON icon_mapping(page_url)",
+        );
+        run(
+            db,
+            "CREATE INDEX icon_mapping_icon_id_idx ON icon_mapping(icon_id)",
+        );
+        run(
+            db,
+            "CREATE INDEX favicon_bitmaps_icon_id ON favicon_bitmaps(icon_id)",
+        );
+        // Enough unrelated data to exercise the index even in a small fixture.
+        run(
+            db,
+            "INSERT INTO favicon_bitmaps(icon_id,image_data) VALUES (-1,zeroblob(300000))",
+        );
+    }
+
+    #[test]
+    fn indexed_mappings_keep_the_first_eight_ties_and_the_same_page_and_site_matches() {
+        let folder = Folder::new();
+        let db = make(&folder.path().join("Favicons"), &CHROMIUM);
+        // The only usable picture is first in table order and ninth in index order.
+        for (id, suffix) in "zyxwvutsr".chars().enumerate() {
+            map(&db, &format!("https://a/{suffix}"), id as i64 + 1);
+        }
+        bitmap(&db, 1, 32, &png(32, "first"));
+        bitmap(&db, 0, 16, &png(16, "zero"));
+        run(
+            &db,
+            "INSERT INTO icon_mapping(page_url,icon_id) VALUES
+            ('https://a.b#x', 1), ('https://a.b?q', NULL), ('http://o''neil', 1),
+            (CAST('https://bad/' || X'FF' AS TEXT), NULL)",
+        );
+        let urls = [
+            "https://a/other",
+            "https://a.b?q",
+            "https://a.b",
+            "http://o'neil/",
+            "https://bad/\u{fffd}",
+        ];
+        let read = || marks(&icons(Engine::Chromium, &db, &urls).unwrap());
+        let scan = read();
+        assert_eq!(scan, ["first", "zero", "first", "first", "zero"]);
+        indexed(&db);
+        assert!(chromium_rows(&db, &urls).is_some());
+        assert_eq!(read(), scan);
+        run(&db, "INSERT INTO icon_mapping(page_url,icon_id) VALUES (CAST('https://a/other' AS BLOB), NULL)");
+        assert!(chromium_rows(&db, &urls).is_none());
+        assert_eq!(read()[0], "zero");
+    }
+
+    #[test]
+    fn unusual_or_large_lookups_keep_the_scan() {
+        let folder = Folder::new();
+        let db = make(&folder.path().join("Favicons"), &CHROMIUM);
+        indexed(&db);
+        let urls = ["https://a/"];
+        for url in ["", " https://a/", "file:///a", "https://例/"] {
+            assert!(chromium_rows(&db, &[url]).is_none());
+        }
+        run(
+            &db,
+            "INSERT INTO icon_mapping(id,page_url) VALUES (-7,'https://a/'), (499992,'https://b/')",
+        );
+        assert!(chromium_rows(&db, &urls).is_some());
+        run(&db, "UPDATE icon_mapping SET id = 499993 WHERE id > 0");
+        assert!(chromium_rows(&db, &urls).is_none());
+        run(&db, "DELETE FROM icon_mapping");
+        run(
+            &db,
+            "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 2049)
+                  INSERT INTO icon_mapping(page_url) SELECT 'https://a/' || x FROM n",
+        );
+        assert!(chromium_rows(&db, &urls).is_none());
+        run(&db, "DELETE FROM icon_mapping");
+        run(
+            &db,
+            "CREATE INDEX covering ON icon_mapping(page_url,icon_id)",
+        );
+        assert!(chromium_rows(&db, &urls).is_none());
+        run(&db, "DROP INDEX covering");
+        run(&db, "DROP INDEX icon_mapping_page_url_idx");
+        assert!(chromium_rows(&db, &urls).is_none());
     }
 
     #[test]
@@ -518,6 +720,7 @@ pub mod tests {
         let (firefox, _db) = firefox(&folder);
         let chromium = folder.path().join("Favicons");
         let db = make(&chromium, &CHROMIUM);
+        indexed(&db);
         map(&db, "https://a.b/one", 1);
         bitmap(&db, 1, 32, &png(32, "chromium"));
         let broken = folder.path().join("broken");
