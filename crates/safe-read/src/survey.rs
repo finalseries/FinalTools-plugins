@@ -10,7 +10,7 @@ use crate::reason::Reason;
 use crate::win::{self, Entry, Facts};
 
 /// Links Windows follows one after another before it takes them for a circle.
-const MAX_LINKS: usize = 63;
+pub(crate) const MAX_LINKS: usize = 63;
 /// What Explorer calls a shortcut: a file that names another, and stays one here.
 const SHORTCUTS: [&str; 3] = ["lnk", "url", "website"];
 
@@ -24,6 +24,10 @@ pub struct Surveyed {
     pub network: bool,
     /// It has a reparse point that is no link: a file of the cloud, or one Windows keeps in another form.
     pub reparse: bool,
+    /// Where it is with every link on the way there followed. None on another computer, and where nobody could tell.
+    pub real: Option<Location>,
+    /// There is no link on the way to it, and it is read only while that is so.
+    pub straight: bool,
 }
 
 /// Why a file is not read.
@@ -107,6 +111,8 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
             facts,
             network,
             reparse: entry.is_reparse(),
+            real: None,
+            straight: false,
         })));
     }
     let file = win::open_facts(&at.path()).map_err(|e| Stop::Failed(why(&at, e)))?;
@@ -126,6 +132,8 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
         facts,
         network,
         reparse: entry.is_reparse(),
+        real: if network { None } else { real_location(&file) },
+        straight: false,
     };
     if !fetch && (entry.is_online() || win::is_online(facts.attributes)) {
         return Err(Stop::Online(Box::new(here)));
@@ -162,7 +170,7 @@ fn place(at: Location, entry: Entry) -> Place {
     }
 }
 
-fn is_network(at: &Location) -> bool {
+pub(crate) fn is_network(at: &Location) -> bool {
     match at.root {
         Root::Share { .. } => true,
         Root::Drive(letter) => win::is_network_drive(letter),
@@ -172,6 +180,13 @@ fn is_network(at: &Location) -> bool {
 
 fn true_location(file: &std::os::windows::io::OwnedHandle) -> Option<Location> {
     Location::parse(&win::true_path(file)?)
+}
+
+/// Where a file of this computer is, from the root of its volume. By a drive's letter where the volume has no other name.
+fn real_location(file: &std::os::windows::io::OwnedHandle) -> Option<Location> {
+    let path = win::volume_path(file);
+    let real = path.and_then(|path| Location::parse(&path));
+    real.or_else(|| true_location(file).filter(|at| !is_network(at)))
 }
 
 /// The file behind the link at `link`.
@@ -272,7 +287,7 @@ fn first_link(disk: &impl Disk, to: &Location) -> Result<Result<Entry, usize>, S
     Ok(Ok(entry))
 }
 
-fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
+pub(crate) fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
     let text = |t: &[u16]| std::ffi::OsString::from_wide(t);
     match target {
         Target::Whole(t) => Location::parse(&text(t)),
@@ -284,7 +299,7 @@ fn lead(link: &Location, target: &Target) -> Result<Location, Stop> {
 
 /// Reads a reparse point's data as a symbolic link's or a mount point's.
 /// <https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_reparse_data_buffer>
-fn read_link(data: &[u8]) -> Option<Target> {
+pub(crate) fn read_link(data: &[u8]) -> Option<Target> {
     const MOUNT_POINT: u32 = 0xA000_0003;
     const SYMLINK: u32 = 0xA000_000C;
     const RELATIVE: u32 = 1;

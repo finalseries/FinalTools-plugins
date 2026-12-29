@@ -14,11 +14,14 @@
 //!   takes a worker with it, and not the rest.
 //! - [`facts`]: what is said of what has no content to show, or not yet: a folder and what is in it ([`count`]), a drive, a
 //!   shortcut ([`shortcut`]). The worker finds that out as well, and goes on with it once the card is seen.
+//! - [`beside`]: a file next to the chosen one that it names, such as a picture in a text. It is read only where it is in
+//!   the same folder or below, whatever links there are.
 //! - [`problems`]: what went wrong, without a word on which file.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+pub mod beside;
 mod book;
 pub mod count;
 pub mod facts;

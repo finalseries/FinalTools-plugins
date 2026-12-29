@@ -116,6 +116,11 @@ impl Location {
         OsString::from_wide(&self.wide())
     }
 
+    /// The names alone, as a path from the root.
+    pub fn from_root(&self) -> OsString {
+        self.names.join(OsStr::new("\\"))
+    }
+
     fn wide(&self) -> Vec<u16> {
         let root = match &self.root {
             Root::Drive(letter) => format!(r"\\?\{letter}:"),
@@ -211,6 +216,30 @@ fn plain(name: &[u16]) -> Option<OsString> {
         |&c: &u16| c < 0x20 || u8::try_from(c).is_ok_and(|c| br#"/:*?"<>|"#.contains(&c));
     let whole = !name.is_empty() && name != [DOT] && name != [DOT, DOT];
     (whole && !name.iter().any(forbidden)).then(|| OsString::from_wide(name))
+}
+
+/// `name` where it is a file's own, as whoever wrote it meant it: Windows takes others for a device, such as `CON` and
+/// `nul.txt`, or for the file whose name is the same without what is at the end.
+pub(crate) fn own_name(name: &str) -> Option<OsString> {
+    const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
+    let stem = name.split('.').next()?.trim_end_matches(' ');
+    let is = |device: &str| stem.eq_ignore_ascii_case(device);
+    let is_port = |port: &str| {
+        let number = stem.get(..3).filter(|s| s.eq_ignore_ascii_case(port));
+        let number = number.and_then(|_| stem.get(3..));
+        number.is_some_and(|n| {
+            let mut n = n.chars();
+            matches!(
+                (n.next(), n.next()),
+                (Some('0'..='9' | '¹' | '²' | '³'), None)
+            )
+        })
+    };
+    let is_device = DEVICES.into_iter().any(is) || is_port("COM") || is_port("LPT");
+    if is_device || name.ends_with(['.', ' ']) || name.contains('\\') {
+        return None;
+    }
+    plain(&name.encode_utf16().collect::<Vec<_>>())
 }
 
 /// What is after the last dot of a name, in lower case. None for `name`, `name.` and `.name`.
@@ -316,6 +345,53 @@ mod tests {
         assert_eq!(to(r"..\..\..\c.txt").as_deref(), Some(r"C:\c.txt"));
         assert_eq!(to(r"\c.txt").as_deref(), Some(r"C:\c.txt"));
         assert_eq!(to("c:hidden"), None);
+    }
+
+    #[test]
+    fn a_name_that_windows_takes_for_something_else_is_nobodys_own() {
+        for name in [
+            "a.png",
+            "CONsole",
+            "com10.png",
+            "COM.png",
+            "a.con",
+            ".png",
+            " a",
+            "a b.png",
+            "圖.png",
+            "comé",
+            "%2e%2e",
+        ] {
+            assert_eq!(own_name(name).as_deref(), Some(OsStr::new(name)));
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "...",
+            "a.png.",
+            "a.png ",
+            "CON",
+            "con.png",
+            "Nul.tar.gz",
+            "aux .png",
+            "PRN",
+            "com1",
+            "COM0.png",
+            "LPT9.png",
+            "lpt¹.png",
+            "conin$",
+            "CONOUT$.png",
+            "a.png:x",
+            "a:",
+            "a/b",
+            r"a\b",
+            "a?.png",
+            "*",
+            "a\0b",
+        ] {
+            assert_eq!(own_name(name), None, "{name:?}");
+        }
     }
 
     #[test]
