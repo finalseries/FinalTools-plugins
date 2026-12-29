@@ -216,8 +216,9 @@ pub enum Heard {
     Linked(u64, Result<Screen, Unlinked>),
     /// The lists that a song can go to, for the request with this number.
     Lists(u64, Result<Vec<Own>, Wrong>),
-    /// What became of the song that was to go into a list, for the request with this number, and which list that was.
-    Saved(u64, Target, Result<Added, Wrong>),
+    /// What became of the song that was to go into a list: whose, by the number they are counted with, for the request with
+    /// this number, and which list that was.
+    Saved(u64, u64, Target, Result<Added, Wrong>),
     /// What became of the list that Claude was to make, for the request with this number.
     Picked(u64, Result<u64, Unpicked>),
     /// The person signed in, or closed the window for it.
@@ -923,13 +924,14 @@ impl<W: Way> Tube<W> {
             return;
         };
         self.goes(ask, Went::Goes(list.name().into()));
+        let person = self.persons;
         let (client, back) = (self.client.clone(), self.back.clone());
         std::thread::spawn(move || {
             let how = match &list {
                 Target::List(id, _) => client.add(id, &track.id),
                 Target::New(name) => client.create(name, &track.id).map(|()| Added::Yes),
             };
-            let _ = back.send(Input::Tube(Heard::Saved(ask, list, how)));
+            let _ = back.send(Input::Tube(Heard::Saved(person, ask, list, how)));
         });
     }
 
@@ -1515,7 +1517,7 @@ impl<W: Way> Tube<W> {
                 };
                 self.stand();
             }
-            Heard::Saved(ask, list, how) => {
+            Heard::Saved(person, ask, list, how) => {
                 let name = list.name();
                 let went = match how {
                     Ok(added) => Went::In(name.into(), added),
@@ -1527,7 +1529,10 @@ impl<W: Way> Tube<W> {
                 self.goes(ask, went);
                 let (text, wrong) = match how {
                     Ok(Added::Yes) => {
-                        self.took(&list);
+                        // Whoever is signed in by now has other lists.
+                        if person == self.persons {
+                            self.took(&list);
+                        }
                         self.standing.saved += 1;
                         self.stand();
                         (format!("已加到歌单「{name}」"), false)

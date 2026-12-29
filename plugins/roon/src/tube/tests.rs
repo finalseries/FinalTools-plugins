@@ -1408,6 +1408,13 @@ fn a_song_goes_into_a_list_of_the_persons_own() {
     // It is of whoever signed in.
     run.order(Order::SignOut);
     assert_eq!(run.stands(|s| !s.signed).saving, None);
+    // What was on its way for them is not remembered for the next.
+    let list = Target::List("PL2".into(), "迟到".into());
+    run.hears(Heard::Saved(0, ask, list, Ok(Added::Yes)));
+    assert_eq!(said(&run).0, "已加到歌单「迟到」");
+    let saved = lock(&run.saved).clone();
+    assert!(saved.iter().any(|k| k.lists == ["PL1"]));
+    assert!(saved.last().unwrap().lists.is_empty());
     run.end();
 }
 

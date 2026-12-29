@@ -15,6 +15,7 @@ use ft_plugin_guest::core::strip::{
 };
 use ft_plugin_guest::Remote;
 
+use crate::finder::Told;
 use crate::link::{Order, Target};
 use crate::lock;
 use crate::lyrics::sheet::Verse;
@@ -493,6 +494,14 @@ fn chooses(player: &mut Player, now: Instant) -> Option<Duration> {
     player.strip_saves.map(|s| s.1 - now)
 }
 
+/// Whether the strip of blocks says this itself, where the list was chosen.
+fn says(player: &Player, told: &Told) -> bool {
+    match saving(player).map(|s| s.went) {
+        Some(Went::In(name, _)) => !told.wrong && told.text.contains(&format!("歌单「{name}」")),
+        _ => false,
+    }
+}
+
 /// Shows what `player` has, each time it `rings`, until it is closed. Without a window it says what went wrong as well.
 pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
     std::thread::spawn(move || {
@@ -509,10 +518,6 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     true => vec![],
                     false => player.take_told(),
                 };
-                // It is said in the strip, where it was chosen.
-                if let Some(Went::In(name, _)) = saving(&player).map(|s| s.went) {
-                    told.retain(|t| t.wrong || !t.text.contains(&format!("歌单「{name}」")));
-                }
                 let cover = player.cover();
                 let left = rest.left(Now::of(&player), Instant::now());
                 let chooses = chooses(&mut player, Instant::now());
@@ -521,6 +526,9 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     false => of(&player),
                 };
                 let strip = strip.filter(|_| left != Some(Duration::ZERO));
+                if strip.as_ref().is_some_and(|s| s.layout.is_some()) {
+                    told.retain(|t| !says(&player, t));
+                }
                 let wait = wait(player.waits(), left, chooses);
                 (strip, cover, player.song(), told, wait)
             };
@@ -749,7 +757,17 @@ mod tests {
         // It is not put off by looking again.
         let later = now + DONE / 2;
         assert_eq!(chooses(&mut player, later), Some(DONE / 2));
+        // Told there, it is not told a second time. Once the lists are gone it is.
+        let told = |text: &str, wrong| Told {
+            text: text.into(),
+            wrong,
+        };
+        let done = told("已加到歌单「睡前」", false);
+        assert!(says(&player, &done));
+        assert!(!says(&player, &told("已加到歌单「开车」", false)));
+        assert!(!says(&player, &told("没能加到歌单「睡前」", true)));
         assert_eq!(chooses(&mut player, now + DONE), None);
+        assert!(!says(&player, &done));
         player.strip_saves = Some((0, now + CHOOSES));
         went(&mut player, Went::Not);
         assert_eq!(chooses(&mut player, now), None);
