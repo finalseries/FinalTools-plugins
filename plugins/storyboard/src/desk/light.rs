@@ -86,14 +86,6 @@ impl Desk {
         }
         self.keep(cx);
         self.board.picture_mut(slot).marks[n] = Arc::new(Mark::Light(light));
-        if light.on && !was.on && !slot.last {
-            // The shot ends with another one, and that is what goes on.
-            let last = self.board.shot(slot.shot).last.light();
-            if let Some((n, light)) = last.map(|(n, l)| (n, Light { on: true, ..*l })) {
-                let slot = Slot { last: true, ..slot };
-                self.board.picture_mut(slot).marks[n] = Arc::new(Mark::Light(light));
-            }
-        }
         if light.on && !was.on {
             // Also those that had none on purpose, up to the next that has its own.
             for shot in slot.shot + 1..self.board.shots.len() {

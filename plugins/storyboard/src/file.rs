@@ -192,10 +192,7 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
     let layout = all["layout"].as_str();
     let layout = Layout::ALL.iter().find(|l| Some(l.1) == layout);
     let ratio = all["ratio"].as_str();
-    let named = |what: &str| {
-        let name = all[what].as_str().unwrap_or_default();
-        name.chars().take(200).collect::<String>()
-    };
+    let named = |what: &str| all[what].as_str().unwrap_or_default().to_string();
     let before = all["before"].as_u64().unwrap_or_default();
     let mut board = Board {
         shots: Vec::new(),

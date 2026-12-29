@@ -1912,6 +1912,12 @@ fn the_light_at_the_end_of_a_shot_goes_on_when_it_says_so(cx: &mut TestAppContex
     put(1, true, cx);
     assert_eq!(whose(2, cx), Some((1, true)));
     cx.simulate_keystrokes("ctrl-z");
+    // Each of the two in a shot says for itself whether it goes on.
+    at(0, true, cx);
+    put(0, true, cx);
+    desk.update(cx, |d, cx| d.light_goes_on(cx));
+    assert_eq!(whose(2, cx), Some((0, true)));
+    cx.simulate_keystrokes("ctrl-z");
     // It ended before the second shot, and one for that shot alone does not bring it back.
     at(1, false, cx);
     desk.update(cx, |d, cx| d.edit_shot(cx, |shot| shot.plain = true));
