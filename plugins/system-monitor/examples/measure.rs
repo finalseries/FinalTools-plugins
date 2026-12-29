@@ -78,7 +78,7 @@ fn start(exe: &Path, times: usize) {
         // Of its own: Windows may not have got rid of the one before when the graphics driver is busy.
         let name = format!("system-monitor-start-{}-{n}", std::process::id());
         let folder = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
         std::env::set_var("SYSTEM_MONITOR_TRIAL", &folder);
         std::env::set_var("SYSTEM_MONITOR_DATA", folder.join("data"));
         let began = SystemTime::now()

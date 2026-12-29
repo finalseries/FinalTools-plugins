@@ -268,12 +268,8 @@ fn writes(path: &str) {
         open.custom_flags(NO_BUFFERING);
         open
     };
-    let mut file = open()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
-        .unwrap();
+    // Never one that was there: the test removes it.
+    let mut file = open().write(true).create_new(true).open(path).unwrap();
     (0..megabytes()).for_each(|_| file.write_all(part).unwrap());
     drop(file);
     let mut file = open().read(true).open(path).unwrap();

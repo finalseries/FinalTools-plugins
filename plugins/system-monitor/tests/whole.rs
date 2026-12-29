@@ -16,7 +16,7 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use asks::{chooses, exe, number, open, t, ESCAPE};
+use asks::{chooses, exe, open, t, ESCAPE};
 use person::{pause, until, Person, Place, Thing, LONG};
 use sample::Made;
 use serde_json::json;
@@ -165,12 +165,21 @@ fn every_page_is_walked() {
         person.presses(&t(page));
         std::thread::sleep(rest);
     }
+    let shows = |how: SHOW_WINDOW_CMD, is_minimized: bool| {
+        // SAFETY: calls by value.
+        unsafe { ShowWindowAsync(person.window, how).ok().unwrap() };
+        until("the window as asked for", LONG, || {
+            // SAFETY: as above.
+            (unsafe { IsIconic(person.window) }.as_bool() == is_minimized).then_some(())
+        });
+    };
+    shows(SW_MINIMIZE, true);
     mark("minimized");
-    // SAFETY: calls by value.
-    let _ = unsafe { ShowWindowAsync(person.window, SW_MINIMIZE) };
     std::thread::sleep(rest * 2);
     // SAFETY: as above.
-    let _ = unsafe { ShowWindowAsync(person.window, SW_SHOWNOACTIVATE) };
+    assert!(unsafe { IsIconic(person.window) }.as_bool());
+    shows(SW_SHOWNOACTIVATE, false);
+    mark("restored");
     person.presses(&t(words::PERFORMANCE));
     mark("left alone");
     std::thread::sleep(seconds_of("SM_AFTER", 0));
@@ -188,6 +197,15 @@ fn every_page_is_walked() {
             let text = place.said(name).join("\n");
             std::fs::write(PathBuf::from(&folder).join(name), text).unwrap();
         }
+    }
+}
+
+/// What was read out since the last time, whether or not anything in the list is another.
+fn tells_heard(person: &Person) {
+    let said = person.hears();
+    if !said.is_empty() {
+        mark("read out");
+        println!("{said:?}");
     }
 }
 
@@ -237,7 +255,6 @@ fn devices_are_told_as_they_come_and_go() {
             mark("changed");
             println!("{rows:#?}");
             println!("beside: {:#?}", beside(&person));
-            println!("read out: {:?}", person.hears());
             let is_settled = !now.iter().any(|n| n.contains(&*words::READING.text()));
             if stay.is_none() && is_settled {
                 for name in rows.iter().map(|n| n.split('，').next().unwrap()) {
@@ -250,9 +267,11 @@ fn devices_are_told_as_they_come_and_go() {
             }
             last = now;
         }
+        tells_heard(&person);
         pause(200);
     }
     println!("at the end: {:#?}", beside(&person));
+    tells_heard(&person);
     person.quits();
 }
 
@@ -392,6 +411,5 @@ fn an_administrator_is_told_so_and_opens_no_folder() {
             .map(|t| t.name)
             .collect::<Vec<_>>()
     );
-    let _ = number(made.id());
     person.quits();
 }

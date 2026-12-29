@@ -21,7 +21,7 @@
 mod trace;
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -527,17 +527,31 @@ fn wakes(name: &str) -> String {
     }
 }
 
-/// When, in ms from the start of `act`, the sleeping card was seen awake: from, to.
-fn wakings(node: u32, long: Duration, act: impl FnOnce() + Send) -> Vec<(u128, u128)> {
-    let slept = Instant::now();
-    while power(node) != 4 && slept.elapsed() < Duration::from_secs(10) {
+/// Whether the card sleeps within ten seconds.
+fn sleeps(node: u32) -> bool {
+    let began = Instant::now();
+    while power(node) != 4 {
+        if began.elapsed() > Duration::from_secs(10) {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
+    true
+}
+
+/// When, in ms from the start of `act`, the sleeping card was seen awake: from, to.
+fn wakings(node: u32, long: Duration, act: impl FnOnce() + Send) -> Vec<(u128, u128)> {
+    sleeps(node);
+    watched(node, long, act).0
+}
+
+/// The same from now on, and whether it was still awake at the end: then the last time has no end that was seen.
+fn watched(node: u32, long: Duration, act: impl FnOnce() + Send) -> (Vec<(u128, u128)>, bool) {
     let mut seen: Vec<(u128, u128)> = Vec::new();
+    let mut was = false;
     std::thread::scope(|s| {
         let began = Instant::now();
         s.spawn(act);
-        let mut was = false;
         while began.elapsed() < long {
             let at = began.elapsed().as_millis();
             let is = power(node) != 4;
@@ -550,7 +564,16 @@ fn wakings(node: u32, long: Duration, act: impl FnOnce() + Send) -> Vec<(u128, u
             std::thread::sleep(Duration::from_millis(5));
         }
     });
-    seen
+    (seen, was)
+}
+
+/// A folder that was not there before: what is removed at the end is this program's own.
+fn own_folder(name: &str) -> PathBuf {
+    static MADE: AtomicU32 = AtomicU32::new(0);
+    let (own, n) = (std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
+    let folder = std::env::temp_dir().join(format!("system-monitor-{name}-{own}-{n}"));
+    std::fs::create_dir(&folder).unwrap();
+    folder
 }
 
 fn gpuwhy(exe: &Path) {
@@ -612,8 +635,7 @@ fn gpuwhy(exe: &Path) {
 
 /// The program's window for that long, in a folder of its own if it is one for tests; whether there was one.
 fn shown(exe: &Path, long: Duration, wish: Option<&str>) -> bool {
-    let folder = std::env::temp_dir().join(format!("system-monitor-look-{}", std::process::id()));
-    std::fs::create_dir_all(&folder).unwrap();
+    let folder = own_folder("look");
     if let Some(wish) = wish {
         std::fs::write(folder.join(wish), "").unwrap();
     }
@@ -651,7 +673,7 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize, pages: &[String]) {
     };
     for page in pages {
         say(0, "no window", page);
-        let top = std::env::temp_dir().join(format!("system-monitor-rest-{}", std::process::id()));
+        let top = own_folder("rest");
         let frame = format!(
             r#"{{"area":{{"x":60,"y":60,"width":1040,"height":720}},"maximized":false,"page":"page-{page}"}}"#
         );
@@ -673,6 +695,11 @@ fn gpurest(exe: &Path, seconds: u64, copies: usize, pages: &[String]) {
             unsafe { ShowWindowAsync(own, SW_SHOWMINNOACTIVE).ok().unwrap() };
         }
         say(2, "minimized", page);
+        for run in &runs {
+            let own = window(run.pid());
+            // SAFETY: a call by value.
+            assert!(unsafe { IsIconic(own) }.as_bool(), "not minimized");
+        }
         drop(runs);
         std::thread::sleep(Duration::from_secs(1));
         let _ = std::fs::remove_dir_all(&top);
@@ -693,28 +720,41 @@ fn gpusleep(exe: &Path, seconds: u64) {
     let card = cards.iter().find(|c| power(c.node) == 4);
     let card = card.expect("one that sleeps");
     let asleep_again = || {
-        let seen = wakings(card.node, Duration::from_secs(90), || {
+        if !sleeps(card.node) {
+            println!("  not valid: it was awake before the use");
+            return None;
+        }
+        let (seen, is_awake) = watched(card.node, Duration::from_secs(90), || {
             wakes(&card.name);
         });
         println!("  a use, awake at {seen:?}");
+        if is_awake && seen.last().is_some_and(|(from, _)| *from < 5000) {
+            println!("  it did not sleep again in 90 s");
+            return None;
+        }
         // One use may be seen as two times awake. What comes much later is somebody else's.
         let own = seen.iter().take_while(|(from, _)| *from < 5000);
         own.last().map(|(_, to)| *to)
     };
     println!("without the window:");
     let without: Vec<_> = (0..5).map(|_| asleep_again()).collect();
-    let folder = std::env::temp_dir().join(format!("system-monitor-sleep-{}", std::process::id()));
-    std::fs::create_dir_all(folder.join("data")).unwrap();
+    let folder = own_folder("sleep");
+    std::fs::create_dir(folder.join("data")).unwrap();
     let frame = r#"{"area":{"x":60,"y":60,"width":1040,"height":720},"maximized":false,"page":"page-performance"}"#;
     std::fs::write(folder.join("data/window.json"), frame).unwrap();
     std::fs::write(folder.join("behind"), "").unwrap();
     std::env::set_var("SYSTEM_MONITOR_TRIAL", &folder);
     std::env::set_var("SYSTEM_MONITOR_DATA", folder.join("data"));
     let (run, _) = Run::open(exe, Record::Empty);
+    // Without a window all that follows would say nothing.
+    let is_there = || assert!(!window(run.pid()).is_invalid(), "not valid: no window");
     std::thread::sleep(Duration::from_secs(20));
+    is_there();
     println!("with it:");
     let with: Vec<_> = (0..5).map(|_| asleep_again()).collect();
+    is_there();
     let after = wakings(card.node, Duration::from_secs(seconds), || ());
+    is_there();
     println!("asleep after (ms): without {without:?}, with {with:?}");
     println!("then in {seconds} s awake at {after:?}");
     drop(run);
