@@ -101,11 +101,17 @@ pub fn spans(board: &Board, takes: &[Take]) -> Vec<Span> {
             None => ends.push(noise.to),
         }
     }
+    // Only in the last row there may be more than one at a time.
     for n in 0..noises.len() {
-        let (row, to) = (noises[n].row, noises[n].to - 0.02);
-        let later = (n + 1..noises.len()).take_while(|o| noises[*o].from < to);
-        for other in later.filter(|_| row == ROWS - 1).collect::<Vec<_>>() {
-            if noises[other].row == row {
+        if noises[n].row < ROWS - 1 {
+            continue;
+        }
+        let to = noises[n].to - 0.02;
+        for other in n + 1..noises.len() {
+            if noises[other].from >= to {
+                break;
+            }
+            if noises[other].row == ROWS - 1 {
                 noises[n].more += 1;
                 noises[other].more += 1;
             }
