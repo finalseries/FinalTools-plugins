@@ -24,7 +24,7 @@
   "cost": "免费；查询额度不会发送提问",
   "note": "不是这些公司的官方产品；它们改了查询方式，对应的圆环就要等插件更新，Gemini 的最容易遇到",
   "shots": [
-    { "file": "row.png", "title": "每家一个圆环，其他账号叠在上面" },
+    { "file": "row.png", "title": "六家各一个圆环，快用完会变红" },
     { "file": "panel.png", "title": "很多账号时，最要紧的放大" },
     { "file": "card.png", "title": "用重置卡前会先问你" },
     { "file": "edit.png", "title": "选择显示哪些，添加账号" },
