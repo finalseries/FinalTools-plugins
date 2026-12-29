@@ -2129,3 +2129,16 @@ fn pages_are_printed(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-p");
     assert_eq!(wait(cx), "打印机没有收下");
 }
+
+#[gpui::test]
+fn what_is_seen_no_more_is_let_go(cx: &mut TestAppContext) {
+    let folder = Folder::new("let-go");
+    let (desk, cx) = open(&folder, cx);
+    for _ in 0..3 {
+        draw(&desk, 0, &WAVE, NONE, cx);
+        // One more frame, and all that the stroke has replaced is gone.
+        desk.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        desk.update(cx, |d, _| assert_eq!(d.old.len(), 0));
+    }
+}

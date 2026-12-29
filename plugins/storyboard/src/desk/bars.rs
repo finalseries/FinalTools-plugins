@@ -747,6 +747,7 @@ impl Render for Desk {
         self.check_caught();
         self.lay_sound(window, cx);
         self.lay_film(window, cx);
+        self.drop_old(window);
         self.lay(window, cx);
         let root = div()
             .track_focus(&self.focus)

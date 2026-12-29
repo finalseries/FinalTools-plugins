@@ -359,7 +359,6 @@ impl Desk {
             return div().into_any_element();
         };
         let page = page.min(self.pages() - 1);
-        self.drop_old(window);
         let to = [("给人看", false), ("给 AI", true)].map(|(name, to)| {
             self.choice(name, "to", to == ai, cx, move |desk, cx| {
                 desk.hand_over(to, cx)
