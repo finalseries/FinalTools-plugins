@@ -330,16 +330,20 @@ impl Hub {
         let clock = |unix| self.world.local(unix);
         let dark = self.remote.dark();
         let shown = state.shown();
+        let badges = draw::badges(state, &shown);
         let gauges: Vec<_> = if state.stacks {
             let stack = |(front, others): (Account, Vec<Account>)| {
-                let gauge = draw::stack(state, front, &others, now, &clock);
+                let gauge = draw::stack(state, front, &others, &badges, now, &clock);
                 (front.service.logo(dark), gauge)
             };
             let stacks = urge::stacks(state, &shown, now);
             let most = if state.six { MAX_GAUGES } else { GAUGES };
             stacks.into_iter().take(most).map(stack).collect()
         } else {
-            let gauge = |a: Account| (a.service.logo(dark), draw::gauge(state, a, now, &clock));
+            let gauge = |a: Account| {
+                let gauge = draw::gauge(state, a, &badges, now, &clock);
+                (a.service.logo(dark), gauge)
+            };
             shown.into_iter().map(gauge).collect()
         };
         self.remote.gauges(&gauges);

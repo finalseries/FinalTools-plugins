@@ -1,5 +1,7 @@
 //! The rings in the input row, and the panel.
 
+use std::collections::BTreeMap;
+
 use ft_plugin_guest::core::protocol::{
     Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, GlowLook, Level, PictureId, Ring, MAX_BADGE,
     MAX_GAUGE_LINES, MAX_GAUGE_TEXT,
@@ -138,10 +140,22 @@ fn glow(card: &Card, remind: Remind, now: u64, clock: Clock) -> (Option<Glow>, S
     (glow, words)
 }
 
+pub type Badges = BTreeMap<Account, String>;
+
+/// Shown accounts are in service order. A stack can put a different account first, so keep each badge with its account.
+pub fn badges(state: &State, shown: &[Account]) -> Badges {
+    let mut badges = Badges::new();
+    for same in shown.chunk_by(|a, b| a.service == b.service) {
+        if same.len() > 1 {
+            service_badges(state, same, &mut badges);
+        }
+    }
+    badges
+}
+
 /// Which account it is, where its service has another: the first two characters of its address. Where others begin with the
 /// same two, the first and the one from which on they differ. Its number, if that does not tell them apart either.
-fn badge(state: &State, account: Account, shown: &[Account]) -> String {
-    let same = shown.iter().filter(|a| a.service == account.service);
+fn service_badges(state: &State, same: &[Account], badges: &mut Badges) {
     let name = |a: &Account| -> Vec<char> {
         let mail = state.kept.said.get(a).and_then(|r| r.mail.as_deref());
         let name = mail.unwrap_or_default().split('@').next();
@@ -150,13 +164,10 @@ fn badge(state: &State, account: Account, shown: &[Account]) -> String {
             .chars()
             .collect()
     };
-    let names: Vec<_> = same.map(|a| (*a, name(a))).collect();
-    if names.len() < 2 {
-        return String::new();
-    }
+    let names: Vec<_> = same.iter().map(name).collect();
     let short = |name: &[char]| -> String {
         let begins = &name[..name.len().min(MAX_BADGE)];
-        let alike = || names.iter().map(|n| &n.1).filter(|n| n.starts_with(begins));
+        let alike = || names.iter().filter(|n| n.starts_with(begins));
         if alike().count() < 2 {
             return begins.iter().collect();
         }
@@ -166,16 +177,19 @@ fn badge(state: &State, account: Account, shown: &[Account]) -> String {
             .chain(differs.map(|k| &name[k]))
             .collect()
     };
-    let mut mine = short(&name(&account));
-    let once = names.iter().filter(|n| short(&n.1) == mine).count() == 1;
-    if once && !mine.is_empty() {
-        // As a name is written.
-        if let Some(first) = mine.get_mut(..1) {
+    // Compare the original abbreviations, before capitalizing them or substituting numbers.
+    let shorts: Vec<_> = names.iter().map(|name| short(name)).collect();
+    for (&account, mine) in same.iter().zip(&shorts) {
+        let once = shorts.iter().filter(|s| *s == mine).count() == 1;
+        let mut badge = if once && !mine.is_empty() {
+            mine.clone()
+        } else {
+            (account.nth() % 100).to_string()
+        };
+        if let Some(first) = badge.get_mut(..1) {
             first.make_ascii_uppercase();
         }
-        mine
-    } else {
-        (account.nth() % 100).to_string()
+        badges.insert(account, badge);
     }
 }
 
@@ -239,21 +253,28 @@ fn short(state: &State, account: Account) -> String {
 }
 
 /// The ring in the input row that is there for a service: `front`, with `others` over it.
-pub fn stack(state: &State, front: Account, others: &[Account], now: u64, clock: Clock) -> Gauge {
-    let mut gauge = gauge(state, front, now, clock);
+pub fn stack(
+    state: &State,
+    front: Account,
+    others: &[Account],
+    badges: &Badges,
+    now: u64,
+    clock: Clock,
+) -> Gauge {
+    let mut gauge = gauge(state, front, badges, now, clock);
     if !urge::named(state, front, others, now) {
         gauge.badge.clear();
     }
     gauge.others = others
         .iter()
-        .map(|a| other(state, *a, now, clock))
+        .map(|a| other(state, *a, badges, now, clock))
         .collect();
     gauge
 }
 
 /// One that stands over that ring.
-fn other(state: &State, account: Account, now: u64, clock: Clock) -> GaugeOther {
-    let of = gauge(state, account, now, clock);
+fn other(state: &State, account: Account, badges: &Badges, now: u64, clock: Clock) -> GaugeOther {
+    let of = gauge(state, account, badges, now, clock);
     let (name, urge) = (short(state, account), urge::urge(state, account, now));
     let limit = urge::first(state, account, now);
     let resets = limit.and_then(|l| l.resets).map(|r| until(r, now));
@@ -294,7 +315,7 @@ fn first_card(state: &State, account: Account, now: u64, clock: Clock) -> Option
 }
 
 /// The rings of an account in the input row and what they say.
-pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
+pub fn gauge(state: &State, account: Account, badges: &Badges, now: u64, clock: Clock) -> Gauge {
     let of = state.now(account);
     let reading = state.kept.said.get(&account);
     let limits = reading.map_or(Vec::new(), |r| r.limits(now));
@@ -330,7 +351,7 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
     Gauge {
         rings: rings(state, &limits, now),
         text: cut(&words),
-        badge: badge(state, account, &state.shown()),
+        badge: badges.get(&account).cloned().unwrap_or_default(),
         glow: glows,
         halo: halo(urge::urge(state, account, now)),
         card: Some(gauge_card(state, account, now, clock)),
@@ -1082,6 +1103,45 @@ mod tests {
     use crate::ask::Ask;
     use crate::testing::World;
     use std::sync::Arc;
+
+    #[test]
+    fn badges_match_the_individual_gauges_for_the_accounts_shown_together() {
+        use Service::{ChatGpt, Claude, Gemini};
+
+        // Expected badges from drawing each account separately. A number substituted for a duplicate
+        // does not compete with a name, and only ASCII letters change case.
+        let cases = [
+            (Claude, 1, Some("demo.a"), ""),
+            (ChatGpt, 1, Some("demo.A@one"), "1"),
+            (ChatGpt, 2, Some("DEMO.a@two"), "2"),
+            (ChatGpt, 3, Some("demo.β"), "Dβ"),
+            (ChatGpt, 4, Some("1"), "1"),
+            (ChatGpt, 5, Some("Écho"), "Éc"),
+            (ChatGpt, 6, Some("écho"), "éc"),
+            (ChatGpt, 7, Some("𠮷田"), "𠮷"),
+            (ChatGpt, 8, Some("𠮷田二"), "𠮷二"),
+            (ChatGpt, 9, Some("@empty"), "9"),
+            (ChatGpt, 10, Some(""), "10"),
+            (Gemini, 2, Some("demo.a"), "De"),
+            (Gemini, 101, None, "0"),
+            (Gemini, 255, None, "54"),
+        ];
+        let mut state = State::default();
+        let shown = cases.map(|(service, number, _, _)| Account { service, number });
+        for (account, (_, _, mail, _)) in shown.into_iter().zip(cases) {
+            if account.number != 255 {
+                state.kept.said.entry(account).or_default().mail = mail.map(String::from);
+            }
+        }
+        let all = badges(&state, &shown);
+        for (account, (_, _, _, expected)) in shown.into_iter().zip(cases).rev() {
+            let drawn = gauge(&state, account, &all, 0, &|_| None);
+            assert_eq!(drawn.badge, expected, "{account}");
+        }
+
+        // On the next draw the two duplicates are off.
+        assert_eq!(badges(&state, &shown[3..])[&shown[3]], "De");
+    }
 
     #[test]
     fn a_time_is_said_as_a_person_does() {
