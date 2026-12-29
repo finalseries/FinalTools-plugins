@@ -342,8 +342,11 @@ impl Plugin for ImageGen {
                 host.close();
                 return;
             }
-            // For a plug-in whose manifest has `app`.
-            ToPlugin::App { .. } | ToPlugin::Tool { .. } => return,
+            // For a plug-in whose manifest has `app` or `account`.
+            ToPlugin::App { .. }
+            | ToPlugin::Tool { .. }
+            | ToPlugin::Account { .. }
+            | ToPlugin::Pass { .. } => return,
         }
         self.save(host);
         let tree = self.tree();
