@@ -34,9 +34,9 @@ use windows::Win32::UI::Input::Pointer::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-    PostMessageW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST, PEN_FLAG_BARREL,
-    PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN, SWP_NOMOVE,
-    SWP_NOSIZE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    PostMessageW, SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, HWND_TOPMOST,
+    PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_FLAG_NONE, PEN_MASK_PRESSURE, PT_PEN,
+    SMTO_NORMAL, SWP_NOMOVE, SWP_NOSIZE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NULL,
 };
 
 /// One window at a time, for the pen goes to the one in front.
@@ -97,7 +97,32 @@ fn start() -> (Run, HWND, PathBuf) {
     let window = until("window", || windows(run.pid()).first().copied());
     println!("window after {} ms", began.elapsed().as_millis());
     std::thread::sleep(Duration::from_millis(500));
+    keeps_up(window);
     (run, window, boards)
+}
+
+/// Waits until the program answers at once, five times one after the other. The first pictures and the first stroke take
+/// it long on a slow computer, and Windows keeps only the ends of a stroke when the next one begins before it was read.
+fn keeps_up(window: HWND) {
+    let mut quick = 0;
+    until("quick answer", || {
+        let asked = Instant::now();
+        // SAFETY: a message without pointers, which asks for nothing.
+        let answer = unsafe {
+            SendMessageTimeoutW(
+                window,
+                WM_NULL,
+                WPARAM(0),
+                LPARAM(0),
+                SMTO_NORMAL,
+                5000,
+                None,
+            )
+        };
+        let soon = answer.0 != 0 && asked.elapsed() < Duration::from_millis(20);
+        quick = if soon { quick + 1 } else { 0 };
+        (quick == 5).then_some(())
+    });
 }
 
 /// About the middle of the picture, in the window's pixels, and how many of them are one of a usual screen.
@@ -223,6 +248,7 @@ fn what_is_drawn_outlives_the_end() {
     }
     post(WM_LBUTTONUP, 0, 29);
     std::thread::sleep(Duration::from_millis(100));
+    keeps_up(window);
     println!("{:.1} MB with a stroke", run.memory() as f64 / 1e6);
     // Before the two seconds after which it is saved by itself.
     run.quit_and(|_| {
@@ -311,6 +337,7 @@ fn a_pen_draws_with_its_pressure() {
         );
         touch(POINTER_FLAG_UPDATE, steps, 0, PEN_FLAG_NONE);
         std::thread::sleep(Duration::from_millis(100));
+        keeps_up(window);
     }
     // SAFETY: nobody uses it any more.
     unsafe { DestroySyntheticPointerDevice(pen) };

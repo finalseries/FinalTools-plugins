@@ -199,7 +199,7 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
                 let rest = rest.zip([0.3, 0.6, 0.9, 0.2]);
                 let rest: Vec<_> = rest.map(|(at, p)| Pen::Move(touch(*at, p))).collect();
                 d.pen(&rest, window, cx);
-                d.pen(&[Pen::Up], window, cx);
+                d.pen(&[Pen::Up(None)], window, cx);
                 assert!(d.live.is_none());
             });
         });
@@ -266,6 +266,45 @@ fn a_pen_without_pressure_is_said_until_it_has_some(cx: &mut TestAppContext) {
     assert!(desk.update(cx, |d, _| d.said.is_empty() && !d.store.knows));
 }
 
+/// The program was too slow, and Windows tells only where the stroke began and where it ended.
+#[gpui::test]
+fn a_stroke_of_which_the_middle_is_lost_goes_to_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new("lost");
+    let (desk, cx) = open(&folder, cx);
+    let from = spot(&desk, 0, (0.3, 0.4), cx);
+    // The last is no more than the pen moves while it is lifted.
+    for far in [200., 3.] {
+        cx.update(|window, cx| {
+            let scale = window.scale_factor();
+            let touch = |x: f32, p| Touch {
+                x: (f32::from(from.x) + x) * scale,
+                y: f32::from(from.y) * scale,
+                p,
+                eraser: false,
+            };
+            desk.update(cx, |d, cx| {
+                d.pen(&[Pen::Down(touch(0., 0.4))], window, cx);
+                d.pen(&[Pen::Up(Some(touch(far, 0.)))], window, cx);
+            });
+        });
+        cx.run_until_parked();
+        assert_shown(&desk, Slot::default(), cx);
+    }
+    let all = marks(&desk, 0, cx);
+    let k = desk.update(cx, |d, _| d.view.k);
+    let long = all.iter().map(|mark| {
+        let Mark::Stroke(stroke) = &**mark else {
+            panic!("another mark");
+        };
+        let (first, last) = (stroke.dots[0], stroke.dots[stroke.dots.len() - 1]);
+        // It is not pressed when it is lifted, and the line does not end in nothing for that.
+        assert!((last.p - 0.4).abs() < 0.01, "{:?}", stroke.dots);
+        (last.x - first.x) * k
+    });
+    let long: Vec<_> = long.collect();
+    assert!((long[0] - 200.).abs() < 1. && long[1] == 0., "{long:?}");
+}
+
 #[gpui::test]
 fn the_card_about_the_pen_goes_for_now_or_for_good(cx: &mut TestAppContext) {
     let folder = Folder::new("later");
@@ -309,7 +348,7 @@ fn the_mouse_that_moves_along_with_a_pen_does_not_lift_it(cx: &mut TestAppContex
         cx.simulate_mouse_up(*at, MouseButton::Left, NONE);
     }
     assert!(marks(&desk, 0, cx).is_empty(), "it still touches");
-    cx.update(|window, cx| desk.update(cx, |d, cx| d.pen(&[Pen::Up], window, cx)));
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.pen(&[Pen::Up(None)], window, cx)));
     let all = marks(&desk, 0, cx);
     let Mark::Stroke(stroke) = &*all[0] else {
         panic!("another mark");
@@ -1458,7 +1497,7 @@ fn pen_goes(desk: &Entity<Desk>, line: &[Point<Pixels>], grabs: bool, cx: Cx) {
             assert!(d.pen(&[down], window, cx));
             let rest: Vec<_> = line[1..].iter().map(|at| Pen::Move(touch(at))).collect();
             d.pen(&rest, window, cx);
-            d.pen(&[Pen::Up], window, cx);
+            d.pen(&[Pen::Up(None)], window, cx);
         });
     });
     cx.run_until_parked();
