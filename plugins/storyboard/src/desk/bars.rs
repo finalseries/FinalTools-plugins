@@ -1,29 +1,20 @@
-//! What is around the drawing: the bar above it, the tools, what is known of the shot, and the line below.
-
-use std::rc::Rc;
+//! What is around the picture: the names above it, the line below it, and what the program says.
 
 use gpui::{
-    svg, AnyElement, AnyView, ClickEvent, Div, ElementId, Entity, Focusable, FontWeight, Hsla,
-    Stateful,
+    list, svg, AnyElement, AnyView, BoxShadow, ClickEvent, Div, ElementId, FontWeight, Hsla,
+    MouseButton, MouseDownEvent, Stateful,
 };
 
-use super::words::Field;
+use super::cards::card_body;
+use super::frame::LEFT;
+use super::row::told;
 use super::*;
-use crate::board::{seconds, LONGEST, RATIOS, SIZES, WAYS};
-use crate::hand::REACH;
-use crate::{icons, theme};
+use crate::board::{seconds, RATIOS};
+use crate::{film, theme};
 
 const FONT: &str = "Microsoft YaHei UI";
-const TOP: f32 = 48.;
-const LEFT: f32 = 60.;
-const RIGHT: f32 = 272.;
-pub(super) const BELOW: f32 = 28.;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Menu {
-    Boards,
-    Ratios,
-}
+/// How high what lies behind the line below the picture is.
+const BAND: f32 = 44.;
 
 /// What a button says when the mouse rests on it.
 struct Tip(SharedString);
@@ -36,7 +27,7 @@ impl Render for Tip {
             .line_height(px(18.))
             .px(px(8.))
             .py(px(3.))
-            .rounded(px(5.))
+            .rounded(px(6.))
             .border_1()
             .border_color(theme::line())
             .bg(theme::bar())
@@ -58,23 +49,16 @@ pub(super) fn icon(data: &'static str, color: Hsla) -> gpui::Svg {
         .text_color(color)
 }
 
-/// A part of the panel, and what it is called.
-fn part(name: &'static str, inside: impl IntoElement) -> Div {
-    let name = div()
-        .text_size(px(12.))
-        .text_color(theme::faint())
-        .child(name);
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .gap(px(8.))
-        .child(name)
-        .child(inside)
+/// Where it lies nothing is drawn.
+pub(super) fn over(solid: &Rc<RefCell<Vec<Bounds<Pixels>>>>) -> impl IntoElement {
+    let solid = solid.clone();
+    told(move |at| solid.borrow_mut().push(at))
 }
 
-fn chips(all: impl IntoIterator<Item = AnyElement>) -> Div {
-    div().flex().flex_wrap().gap(px(6.)).children(all)
+/// A soft shadow under what lies on the desk.
+fn lies(d: Stateful<Div>) -> Stateful<Div> {
+    let shadow = BoxShadow::new(px(0.), px(3.), gpui::black().opacity(0.13));
+    d.bg(theme::bar()).shadow(vec![shadow.blur_radius(px(14.))])
 }
 
 type Act = dyn Fn(&mut Desk, &ClickEvent, &mut Window, &mut Context<Desk>);
@@ -96,876 +80,703 @@ impl Desk {
             .cursor_pointer()
             .on_click(cx.listener(move |desk, event, window, cx| {
                 desk.settle(cx);
-                act(desk, event, window, cx);
                 window.focus(&desk.focus, cx);
+                act(desk, event, window, cx);
                 cx.notify();
             }))
     }
 
-    pub(super) fn icon_button(
+    /// The names at the top.
+    fn top(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let boards = self
+            .opener(Card::Boards, "分镜文件", cx)
+            .absolute()
+            .left(px(16.))
+            .top(px(12.))
+            .h(px(36.))
+            .max_w(px(260.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .gap(px(6.))
+            .rounded(px(10.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(div().min_w_0().truncate().child(name(&self.path)))
+            .child(icon(icons::DOWN, theme::faint()).size(px(14.)))
+            .child(over(&self.solid));
+        // It begins where the name ends, however long that is.
+        let after = self.spots.borrow().get("boards").map(|b| b.right());
+        let ratios = self
+            .opener(Card::Ratios, "画面比例", cx)
+            .absolute()
+            .left(after.unwrap_or(px(100.)) + px(10.))
+            .top(px(12.))
+            .h(px(36.))
+            .px(px(12.))
+            .rounded(px(10.))
+            .text_color(theme::faint())
+            .child(RATIOS[self.board.ratio].0)
+            .child(over(&self.solid));
+        let give = self
+            .button("give", cx, |desk, _, _, cx| desk.hand_over(false, cx))
+            .absolute()
+            .right(px(20.))
+            .top(px(12.))
+            .h(px(36.))
+            .px(px(18.))
+            .rounded_full()
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|d| d.text_color(theme::accent()))
+            .tooltip(tip("打印、存 PDF，或者把线稿交给 AI（Ctrl+E）"))
+            .child("交付")
+            .child(over(&self.solid));
+        let mut all = vec![
+            lies(boards).into_any_element(),
+            lies(ratios).into_any_element(),
+            lies(give).into_any_element(),
+        ];
+        if !self.fits && !self.wall {
+            let whole = self.frame().stage().w / WIDE;
+            let near = (self.view.k / whole * 100.).round();
+            let zoom = self
+                .button("zoom", cx, |desk, _, _, cx| desk.whole(cx))
+                .absolute()
+                .right(px(114.))
+                .top(px(12.))
+                .h(px(36.))
+                .px(px(14.))
+                .rounded_full()
+                .tooltip(tip("回到整格（Esc）"))
+                .child(format!("{near}%　看整格"))
+                .child(over(&self.solid));
+            all.push(lies(zoom).into_any_element());
+        }
+        all
+    }
+
+    /// The button that opens one of the things that are known of a shot.
+    fn token(
         &self,
-        data: &'static str,
+        card: Card,
         says: &'static str,
-        can: bool,
+        what: &str,
+        none: &'static str,
         cx: &mut Context<Self>,
-        act: impl Fn(&mut Desk, &mut Context<Desk>) + 'static,
     ) -> Stateful<Div> {
-        let color = if can {
-            theme::text()
+        let has = !what.is_empty();
+        let what: SharedString = if has {
+            what.to_string().into()
         } else {
-            theme::faint().opacity(0.45)
+            none.into()
         };
-        self.button(says, cx, move |desk, _, _, cx| act(desk, cx))
-            .size(px(30.))
-            .rounded(px(7.))
+        self.opener(card, says, cx)
+            .h(px(34.))
+            .px(px(9.))
+            .rounded(px(10.))
+            .when(has, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(!has, |d| d.text_color(theme::pale()))
+            .child(what)
+    }
+
+    /// How large it is seen, how the camera moves, and how long it is.
+    fn tokens(&self, shot: usize, cx: &mut Context<Self>) -> [AnyElement; 3] {
+        let is = self.board.shot(shot);
+        let size = self.token(Card::Size, "景别", is.size, "景别", cx);
+        let way = self.token(Card::Way, "运镜", is.way, "运镜", cx);
+        let (long, said) = self.long(shot);
+        let spots = self.spots.clone();
+        // It is dragged, too, so the press is what counts.
+        let time = div()
+            .id("time")
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(34.))
+            .px(px(9.))
+            .rounded(px(10.))
+            .cursor(gpui::CursorStyle::ResizeLeftRight)
+            .when(self.card == Some(Card::Time), |d| d.bg(theme::well()))
+            .hover(|d| d.bg(theme::hover()))
+            .when(said, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .when(!said, |d| d.text_color(theme::pale()))
+            .when(self.card != Some(Card::Time), |d| {
+                d.tooltip(tip("左右拖动改时长，点一下打字"))
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|desk, event: &MouseDownEvent, window, cx| {
+                    desk.settle(cx);
+                    desk.pause(cx);
+                    window.prevent_default();
+                    window.focus(&desk.focus, cx);
+                    desk.begin_pull(event.position);
+                }),
+            )
+            .child(told(move |at| {
+                spots.borrow_mut().insert("time", at);
+            }))
+            .child(long);
+        [
+            size.into_any_element(),
+            way.into_any_element(),
+            time.into_any_element(),
+        ]
+    }
+
+    /// The first picture and the last one, what is seen, and all shots.
+    fn sides(&self, cx: &mut Context<Self>) -> Div {
+        let last = &self.board.shot(self.slot.shot).last;
+        let has = self.slot.last || !last.blank();
+        let chosen = |on: bool, d: Stateful<Div>| {
+            let d = d.h(px(32.)).px(px(11.)).rounded(px(9.));
+            d.when(on, |d| {
+                let d = d.bg(theme::chosen()).shadow_sm();
+                d.font_weight(FontWeight::SEMIBOLD)
+            })
+            .when(!on, |d| d.text_color(theme::faint()))
+        };
+        let ends = div()
+            .flex()
+            .flex_none()
+            .p(px(2.))
+            .mr(px(4.))
+            .rounded(px(11.))
+            .bg(theme::well());
+        let ends = if has {
+            let first = self.button("first", cx, |desk, _, _, cx| {
+                let shot = desk.slot.shot;
+                desk.go(Slot { shot, last: false }, cx);
+            });
+            // `Card::Last` is not beside these buttons: it is always in the middle of the picture's lower edge.
+            let last = self.button("end", cx, |desk, _, _, cx| {
+                let shot = desk.slot.shot;
+                let again = desk.slot.last && !desk.player.timed();
+                let shut = desk.shut == Some(Card::Last);
+                desk.go(Slot { shot, last: true }, cx);
+                let blank = desk.board.shot(shot).last.blank();
+                desk.card = ((again || blank) && !shut).then_some(Card::Last);
+            });
+            let says = if self.slot.last {
+                "尾帧　⋯"
+            } else {
+                "尾帧"
+            };
+            ends.child(chosen(!self.slot.last, first).child("首帧"))
+                .child(chosen(self.slot.last, last).child(says))
+        } else {
+            let add = self
+                .button("end", cx, |desk, _, _, cx| {
+                    let shot = desk.slot.shot;
+                    desk.go(Slot { shot, last: true }, cx);
+                    desk.card = Some(Card::Last);
+                })
+                .tooltip(tip("这一格结束时的画面"));
+            ends.child(chosen(false, add).child("＋ 尾帧"))
+        };
+        let guides = self.store.thirds || self.store.safe;
+        let eye = self
+            .opener(Card::Eye, "看什么：旁边的格、镜头表、草稿、参考线", cx)
+            .size(px(36.))
+            .rounded(px(12.))
+            .child(icon(icons::EYE, theme::text()).size(px(20.)))
+            .when(guides, |d| {
+                let dot = div().absolute().right(px(6.)).top(px(6.)).size(px(6.));
+                d.child(dot.rounded_full().bg(theme::accent()))
+            });
+        let (data, says) = if self.wall {
+            (icons::ONE, "放大")
+        } else {
+            (icons::ALL, "全部")
+        };
+        let all = self
+            .button("all", cx, |desk, _, _, cx| desk.show_all(!desk.wall, cx))
+            .h(px(36.))
+            .pl(px(9.))
+            .pr(px(12.))
+            .gap(px(6.))
+            .rounded(px(12.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|d| d.bg(theme::hover()))
+            .tooltip(tip("看全部，或者回到这一格（0）"))
+            .child(icon(data, theme::text()))
+            .child(says);
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(4.))
+            .when(!self.wall, |d| d.child(ends))
+            .child(eye)
+            .child(all)
+    }
+
+    /// The line below the picture.
+    fn strip(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let at = self.frame().strip();
+        let shot = self.player.skims().unwrap_or(self.slot.shot);
+        let is = self.board.shot(shot);
+        let (can, more) = (shot > 0, shot + 1 < self.count());
+        let step = |id: &'static str, data, says, can: bool, by, cx: &mut Context<Self>| {
+            let color = if can { theme::faint() } else { theme::line() };
+            self.button(id, cx, move |desk, _, _, cx| {
+                // From one to the next also in the film, which goes on.
+                if desk.player.timed() {
+                    let to = desk.slot.shot.checked_add_signed(by);
+                    if let Some(to) = to.filter(|n| *n < desk.board.used()) {
+                        desk.skip_to(to, cx);
+                    }
+                } else {
+                    desk.go_by(by, cx);
+                }
+            })
+            .w(px(30.))
+            .h(px(34.))
+            .rounded(px(9.))
             .hover(|d| d.bg(theme::hover()))
             .tooltip(tip(says))
             .child(icon(data, color))
-    }
-
-    /// One of some that lie next to each other.
-    fn chip(
-        &self,
-        name: &'static str,
-        group: &'static str,
-        on: bool,
-        cx: &mut Context<Self>,
-        act: impl Fn(&mut Desk, &mut Context<Desk>) + 'static,
-    ) -> AnyElement {
-        let id = SharedString::from(format!("{group} {name}"));
-        self.button(ElementId::Name(id), cx, move |desk, _, _, cx| act(desk, cx))
-            .h(px(28.))
-            .px(px(10.))
-            .rounded(px(7.))
-            .bg(if on { theme::text() } else { theme::well() })
-            .text_color(if on { theme::bar() } else { theme::text() })
-            .when(!on, |d| d.hover(|d| d.bg(theme::hover())))
-            .child(name)
-            .into_any_element()
-    }
-
-    fn top(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (undo, redo) = self.history.can();
-        let layouts = Layout::ALL.map(|(layout, _, name)| {
-            let on = layout == self.board.layout;
-            self.button(name, cx, move |desk, _, _, cx| desk.set_layout(layout, cx))
-                .h(px(28.))
-                .px(px(11.))
-                .rounded(px(7.))
-                .text_color(if on { theme::text() } else { theme::faint() })
-                .when(on, |d| d.bg(theme::chosen()).shadow_sm())
-                .child(name)
-        });
-        let kinds = [
-            ("给人看", false, "整页都有：字、箭头、画框、草稿"),
-            ("给 AI", true, "只有线稿，给会做视频的 AI。字写在提示词里"),
-        ];
-        let kinds = kinds.map(|(name, plain, says)| {
-            let on = plain == self.plain;
-            self.button(name, cx, move |desk, _, _, cx| desk.set_plain(plain, cx))
-                .h(px(28.))
-                .px(px(11.))
-                .rounded(px(7.))
-                .text_color(if on { theme::text() } else { theme::faint() })
-                .when(on, |d| d.bg(theme::chosen()).shadow_sm())
-                .tooltip(tip(says))
-                .child(name)
-        });
-        let well = || {
-            let well = div().flex().flex_none().p(px(2.)).rounded(px(9.));
-            well.bg(theme::well())
         };
-        // The two frames of a shot are given to a program one by one.
-        let one = self.plain && self.board.layout == Layout::Pairs;
-        let (copy, says) = match (one, self.slot.last) {
-            (true, false) => ("复制首帧", "把这一格复制成图片（Ctrl+Shift+C）"),
-            (true, true) => ("复制尾帧", "把这一格复制成图片（Ctrl+Shift+C）"),
-            _ => ("复制整页", "把这一页复制成图片（Ctrl+C）"),
-        };
-        let (page, pages) = (self.page, self.pages());
-        div()
-            .h(px(TOP))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .bg(theme::bar())
-            .border_b_1()
-            .border_color(theme::line())
-            .child(
-                self.opener(Menu::Boards, name(&self.path).into(), cx)
-                    .flex_shrink(1.)
-                    .min_w(px(70.))
-                    .max_w(px(220.)),
-            )
-            .child(well().children(layouts))
-            .child(self.opener(Menu::Ratios, RATIOS[self.board.ratio].0.into(), cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .child(self.icon_button(
-                        icons::LEFT,
-                        "上一页（PageUp）",
-                        page > 0,
-                        cx,
-                        move |desk, cx| desk.go_page(page.saturating_sub(1), cx),
-                    ))
-                    .child(
-                        div()
-                            .min_w(px(44.))
-                            .text_center()
-                            .child(format!("{} / {pages}", page + 1)),
-                    )
-                    .child(self.icon_button(
-                        icons::RIGHT,
-                        "下一页（PageDown）",
-                        page + 1 < pages,
-                        cx,
-                        move |desk, cx| desk.go_page(page + 1, cx),
-                    )),
-            )
-            .child(div().flex_1())
-            .child(
-                self.button("play", cx, |desk, _, window, cx| desk.play(window, cx))
-                    .h(px(30.))
-                    .pl(px(9.))
-                    .pr(px(12.))
-                    .gap(px(5.))
-                    .rounded(px(8.))
-                    .bg(theme::well())
-                    .hover(|d| d.bg(theme::hover()))
-                    .tooltip(tip("从这个镜头开始按秒数播放，还能拖动改时长（P）"))
-                    .child(icon(icons::PLAY, theme::text()).size(px(13.)))
-                    .child("播放"),
-            )
-            .child(
-                self.icon_button(icons::UNDO, "撤销（Ctrl+Z）", undo, cx, |desk, cx| {
-                    desk.step(true, cx)
-                }),
-            )
-            .child(
-                self.icon_button(icons::REDO, "重做（Ctrl+Y）", redo, cx, |desk, cx| {
-                    desk.step(false, cx)
-                }),
-            )
-            .child(well().children(kinds))
-            .when(self.plain, |d| {
-                let button = self.button("prompt", cx, |desk, _, _, cx| desk.copy_prompt(cx));
-                d.child(
-                    button
-                        .h(px(30.))
-                        .px(px(12.))
-                        .rounded(px(8.))
-                        .bg(theme::well())
-                        .hover(|d| d.bg(theme::hover()))
-                        .tooltip(tip(
-                            "把景别、运镜、秒数、内容、台词写成一段话，和图片一起交给 AI",
-                        ))
-                        .child("复制提示词"),
-                )
-            })
-            .child(
-                self.button("copy", cx, move |desk, _, window, cx| {
-                    desk.copy(one, window, cx)
-                })
-                .h(px(30.))
-                .px(px(14.))
-                .rounded(px(8.))
-                .bg(theme::accent())
-                .text_color(gpui::white())
-                .hover(|d| d.bg(theme::accent().opacity(0.88)))
-                .tooltip(tip(says))
-                .child(copy),
-            )
-    }
-
-    /// The bar above the film.
-    fn film_top(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (undo, redo) = self.history.can();
-        div()
-            .h(px(TOP))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .bg(theme::bar())
-            .border_b_1()
-            .border_color(theme::line())
-            .child(
-                self.button("leave", cx, |desk, _, _, cx| desk.leave(cx))
-                    .h(px(30.))
-                    .pl(px(6.))
-                    .pr(px(12.))
-                    .gap(px(3.))
-                    .rounded(px(8.))
-                    .bg(theme::well())
-                    .hover(|d| d.bg(theme::hover()))
-                    .tooltip(tip("回到画面（Esc）"))
-                    .child(icon(icons::LEFT, theme::text()))
-                    .child("继续画"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_center()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(name(&self.path)),
-            )
-            .child(
-                self.icon_button(icons::UNDO, "撤销（Ctrl+Z）", undo, cx, |desk, cx| {
-                    desk.play_step(true, cx)
-                }),
-            )
-            .child(
-                self.icon_button(icons::REDO, "重做（Ctrl+Y）", redo, cx, |desk, cx| {
-                    desk.play_step(false, cx)
-                }),
-            )
-    }
-
-    fn opener(&self, menu: Menu, says: SharedString, cx: &mut Context<Self>) -> Stateful<Div> {
-        let open = self.menu == Some(menu);
-        let id = format!("{menu:?}");
-        self.button(ElementId::Name(id.into()), cx, move |desk, _, _, _| {
-            // The press on what lies under an open menu has closed it.
-            desk.menu = if open { None } else { Some(menu) };
-        })
-        .h(px(30.))
-        .px(px(10.))
-        .gap(px(4.))
-        .rounded(px(8.))
-        .when(open, |d| d.bg(theme::hover()))
-        .hover(|d| d.bg(theme::hover()))
-        .child(div().min_w_0().truncate().child(says))
-        .child(icon(icons::DOWN, theme::faint()).size(px(14.)))
-        .when(menu == Menu::Ratios, |d| {
-            let at = self.ratios.clone();
-            let see =
-                move |bounds: Bounds<Pixels>, _: &mut Window, _: &mut App| at.set(bounds.left());
-            d.child(
-                gpui::canvas(see, |_, _, _, _| ())
-                    .absolute()
-                    .left_0()
-                    .size_full(),
-            )
-        })
-    }
-
-    fn item(
-        &self,
-        says: impl Into<SharedString>,
-        keys: &'static str,
-        on: bool,
-        cx: &mut Context<Self>,
-        act: impl Fn(&mut Desk, &mut Context<Desk>) + 'static,
-    ) -> AnyElement {
-        let says = says.into();
-        self.button(ElementId::Name(says.clone()), cx, move |desk, _, _, cx| {
-            desk.menu = None;
-            act(desk, cx);
-        })
-        .justify_start()
-        .h(px(30.))
-        .px(px(10.))
-        .gap(px(8.))
-        .rounded(px(6.))
-        .hover(|d| d.bg(theme::hover()))
-        .child(div().flex_1().min_w_0().truncate().child(says))
-        .when(on, |d| {
-            d.child(icon(icons::CHECK, theme::accent()).size(px(15.)))
-        })
-        .when(!keys.is_empty(), |d| {
-            d.child(div().text_color(theme::faint()).child(keys))
-        })
-        .into_any_element()
-    }
-
-    fn menu(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = || {
-            let line = div().h(px(1.)).my(px(4.)).mx(px(6.)).flex_none();
-            line.bg(theme::line()).into_any_element()
-        };
-        let (left, width, items) = match menu {
-            Menu::Boards => {
-                let mut items = vec![
-                    self.item("新建分镜", "Ctrl+N", false, cx, |desk, cx| {
-                        desk.begin_new(cx)
-                    }),
-                    self.item("打开…", "Ctrl+O", false, cx, |desk, cx| {
-                        desk.ask_open(cx)
-                    }),
-                    self.item("另存为…", "Ctrl+Shift+S", false, cx, |desk, cx| {
-                        desk.ask_save_as(cx)
-                    }),
-                    self.item(
-                        "把这一页存成图片…",
-                        "Ctrl+S",
-                        false,
-                        cx,
-                        |desk, cx| desk.ask_save_picture(false, cx),
-                    ),
-                    self.item("把这一格存成图片…", "", false, cx, |desk, cx| {
-                        desk.ask_save_picture(true, cx)
-                    }),
-                    self.item(
-                        "把全部页存成 PDF…",
-                        "Ctrl+E",
-                        false,
-                        cx,
-                        |desk, cx| desk.ask_save_pdf(cx),
-                    ),
-                    self.item(
-                        "导出给 AI 的图和提示词…",
-                        "Ctrl+Shift+E",
-                        false,
-                        cx,
-                        |desk, cx| desk.ask_files(cx),
-                    ),
-                    self.item(
-                        "打开分镜所在的文件夹",
-                        "",
-                        false,
-                        cx,
-                        |desk, cx| {
-                            let folder = desk.path.parent().unwrap_or(&desk.store.folder);
-                            if folder.is_dir() {
-                                cx.open_with_system(folder);
-                            } else {
-                                desk.say("还没有存过分镜，画一笔就会有", cx);
-                            }
-                        },
-                    ),
-                ];
-                let recent = file::list(&self.store.folder);
-                if !recent.is_empty() {
-                    items.push(line());
-                }
-                for path in recent.into_iter().take(8) {
-                    let on = path == self.path;
-                    items.push(self.item(name(&path), "", on, cx, move |desk, cx| {
-                        desk.open(&path, cx)
-                    }));
-                }
-                (10., 300., items)
-            }
-            Menu::Ratios => {
-                let items = (0..RATIOS.len()).map(|n| {
-                    let on = n == self.board.ratio;
-                    self.item(RATIOS[n].0, "", on, cx, move |desk, cx| {
-                        desk.set_ratio(n, cx)
-                    })
-                });
-                (f32::from(self.ratios.get()), 130., items.collect())
-            }
-        };
-        let list = div()
-            .absolute()
-            .left(px(left))
-            .top(px(TOP - 4.))
-            .w(px(width))
-            .p(px(5.))
-            .flex()
-            .flex_col()
-            .rounded(px(10.))
-            .border_1()
-            .border_color(theme::line())
-            .bg(theme::bar())
-            .shadow_lg()
-            .occlude()
-            .children(items);
-        // A press anywhere else closes it.
-        div()
-            .id("under the menu")
-            .absolute()
-            .size_full()
-            .occlude()
-            .on_mouse_down(
-                gpui::MouseButton::Left,
-                cx.listener(|desk, _, _, cx| {
-                    desk.menu = None;
-                    cx.notify();
-                }),
-            )
-            .child(list.on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-    }
-
-    fn tools(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tools = [
-            (Tool::Hand, icons::HAND, "选中和移动标记（V）"),
-            (Tool::Pen, icons::PEN, "笔（B）"),
-            (Tool::Eraser, icons::ERASER, "橡皮（E）"),
-            (Tool::Camera, icons::CAMERA, "运镜箭头（A）"),
-            (Tool::Subject, icons::SUBJECT, "主体箭头（S）"),
-            (Tool::Frame, icons::FRAME, "画框（R）"),
-            (Tool::Words, icons::WORDS, "文字（T）"),
-        ];
-        let tools = tools.map(|(tool, data, says)| {
-            let on = self.tool == tool;
-            let color = if on { theme::accent() } else { theme::text() };
-            self.button(says, cx, move |desk, _, _, cx| desk.take(tool, cx))
-                .size(px(36.))
-                .rounded(px(9.))
-                .when(on, |d| d.bg(theme::tinted()))
-                .when(!on, |d| d.hover(|d| d.bg(theme::hover())))
-                .tooltip(tip(says))
-                .child(icon(data, color).size(px(20.)))
-        });
-        let layers = [
-            (Layer::Draft, "草稿", "画在草稿层（1）"),
-            (Layer::Ink, "线稿", "画在线稿层（2）"),
-        ];
-        let layers = layers.map(|(layer, name, says)| {
-            let on = self.layer == layer;
-            self.button(name, cx, move |desk, _, _, cx| desk.draw_on(layer, cx))
-                .w(px(44.))
-                .h(px(30.))
-                .rounded(px(8.))
-                .text_size(px(12.))
-                .when(on, |d| d.bg(theme::tinted()).text_color(theme::accent()))
-                .when(!on, |d| d.hover(|d| d.bg(theme::hover())))
-                .tooltip(tip(says))
-                .child(name)
-        });
-        let line = || {
-            div()
-                .w(px(32.))
-                .h(px(1.))
-                .my(px(4.))
-                .flex_none()
-                .bg(theme::line())
-        };
-        let steady = REACH[self.store.steady].0;
-        let steadies = matches!(self.tool, Tool::Pen | Tool::Subject).then(|| {
-            let color = match self.store.steady {
-                0 => theme::faint(),
-                _ => theme::accent(),
-            };
-            self.button("steady", cx, |desk, _, _, cx| desk.steady(cx))
-                .flex_col()
-                .w(px(44.))
-                .h(px(40.))
-                .mt(px(2.))
-                .rounded(px(8.))
-                .text_size(px(12.))
-                .line_height(px(16.))
-                .hover(|d| d.bg(theme::hover()))
-                .tooltip(tip("手抖时让线更顺，越强线跟得越慢。点一下换一级"))
-                .child("防抖")
-                .child(div().text_color(color).child(steady))
-        });
-        // Which widths and which colours the tool has.
-        let has = match self.tool {
-            Tool::Pen => Some((0, Some(self.layer))),
-            Tool::Eraser => Some((1, None)),
-            Tool::Words => Some((2, Some(Layer::Ink))),
-            _ => None,
-        };
-        div()
-            .id("tools")
-            .overflow_y_scroll()
-            .w(px(LEFT))
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.))
-            .pt(px(8.))
-            .bg(theme::bar())
-            .border_r_1()
-            .border_color(theme::line())
-            .children(tools)
-            .child(line())
-            .children(layers)
-            .when_some(has, |d, (which, layer)| {
-                let d = d.child(line()).child(self.widths(which, cx));
-                d.when_some(layer, |d, layer| d.child(self.colours(layer, cx)))
-            })
-            .children(steadies)
-    }
-
-    fn widths(&self, which: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let all = match which {
-            2 => [("小", 5.), ("中", 9.), ("大", 14.)],
-            _ => [("细", 5.), ("中", 9.), ("粗", 14.)],
-        };
-        let all = USUAL.into_iter().zip(all).map(|(n, (says, dot))| {
-            let on = self.widths[which] == n;
-            let color = if on { theme::accent() } else { theme::faint() };
-            self.button(says, cx, move |desk, _, _, _| desk.widths[which] = n)
-                .size(px(26.))
-                .rounded(px(7.))
-                .when(on, |d| d.bg(theme::tinted()))
-                .when(!on, |d| d.hover(|d| d.bg(theme::hover())))
-                .tooltip(tip(format!("{says}（[ 和 ] 调小调大）")))
-                .child(div().size(px(dot)).rounded_full().bg(color))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap(px(2.))
-            .children(all)
-    }
-
-    fn colours(&self, layer: Layer, cx: &mut Context<Self>) -> impl IntoElement {
-        let draft = layer == Layer::Draft;
-        let which = usize::from(!draft);
-        let all = if draft { DRAFTS } else { INKS };
-        let all = all.into_iter().enumerate().map(|(n, color)| {
-            let on = self.colors[which] == n;
-            self.button(("colour", n), cx, move |desk, _, _, _| {
-                desk.colors[which] = n
-            })
-            .size(px(22.))
-            .rounded_full()
-            .border_2()
-            .border_color(if on {
-                theme::accent()
-            } else {
-                gpui::transparent_black()
-            })
-            .child(
-                div()
-                    .size(px(14.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme::line())
-                    .bg(gpui::rgb(color)),
-            )
-        });
-        div()
-            .pt(px(6.))
-            .flex()
-            .flex_wrap()
-            .justify_center()
-            .w(px(50.))
-            .gap(px(2.))
-            .children(all)
-    }
-
-    /// What can be done with the shot as a whole.
-    fn shot_buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let shot = self.slot.shot;
-        let used = self.board.used();
-        let there = shot < used;
-        type Act = fn(&mut Desk, &mut Context<Desk>);
-        let all: [(&str, &str, bool, Act); 5] = [
-            (
-                icons::BACK,
-                "往前移（Ctrl+←）",
-                there && shot > 0,
-                |d, cx| d.shift_shot(true, cx),
-            ),
-            (
-                icons::ON,
-                "往后移（Ctrl+→）",
-                shot + 1 < used,
-                |d, cx| d.shift_shot(false, cx),
-            ),
-            (
-                icons::ADD,
-                "后面加一个空镜头（Ctrl+Enter）",
-                there,
-                |d, cx| d.insert_shot(cx),
-            ),
-            (
-                icons::DOUBLE,
-                "复制这个镜头（Ctrl+D）",
-                there,
-                |d, cx| d.double_shot(cx),
-            ),
-            (
-                icons::REMOVE,
-                "删掉这个镜头（Ctrl+Delete）",
-                there,
-                |d, cx| d.remove_shot(cx),
-            ),
-        ];
-        let all = all.map(|(data, says, can, act)| {
-            let button = self.icon_button(data, says, can, cx, act);
-            button.size(px(26.))
-        });
-        div().flex().flex_none().children(all)
-    }
-
-    /// A box for text.
-    fn field(&self, field: &Entity<Field>, tall: f32, window: &Window, cx: &App) -> Div {
-        let on = field.focus_handle(cx).is_focused(window);
-        div()
-            .h(px(tall))
-            .px(px(9.))
-            .rounded(px(8.))
-            .border_1()
-            .border_color(if on {
-                theme::accent()
-            } else {
-                gpui::transparent_black()
-            })
-            .bg(theme::well())
-            .child(field.clone())
-    }
-
-    fn time(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let time = self.board.shot(self.slot.shot).time;
-        let by = |time: u32| move |shot: &mut Shot| shot.time = time;
-        // The next half of a second.
-        let (less, more) = (time.div_ceil(5).saturating_sub(1) * 5, (time / 5 + 1) * 5);
-        let more = if time == 0 { 10 } else { more.min(LONGEST) };
-        let step = |data, says, can, to: u32, cx: &mut Context<Self>| {
-            self.icon_button(data, says, can, cx, move |desk, cx| {
-                desk.edit_shot(cx, by(to))
-            })
-            .bg(theme::well())
-        };
-        let less = step(icons::LESS, "少半秒", time > 0, less, cx);
-        let more = step(icons::ADD, "多半秒", time < LONGEST, more, cx);
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .child(less)
-            .child(self.field(&self.fields.time, 30., window, cx).w(px(64.)))
-            .child(more)
-            .child(div().text_color(theme::faint()).child("秒"))
-    }
-
-    fn panel(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shot = self.board.shot(self.slot.shot);
-        let picture = self.board.picture(self.slot);
-        let sizes = SIZES.map(|name| {
-            let on = shot.size == name;
-            self.chip(name, "size", on, cx, move |desk, cx| {
-                desk.edit_shot(cx, |shot| shot.size = if on { "" } else { name });
-            })
-        });
-        let ways = WAYS.map(|name| {
-            let on = shot.way == name;
-            self.chip(name, "way", on, cx, move |desk, cx| {
-                desk.edit_shot(cx, |shot| shot.way = if on { "" } else { name });
-            })
-        });
-        let show = self.show;
-        type Which = fn(&mut Show) -> &mut bool;
-        let shows: [(&str, bool, Which); 4] = [
-            ("草稿", show.draft, |s| &mut s.draft),
-            ("线稿", show.ink, |s| &mut s.ink),
-            ("标记", show.marks, |s| &mut s.marks),
-            ("参考图", show.reference, |s| &mut s.reference),
-        ];
-        let shows = shows.map(|(name, on, which)| {
-            self.chip(name, "show", on, cx, move |desk, _| {
-                desk.show_part(which, !on);
-            })
-        });
-        let small = |says: &'static str| {
-            let says = div().text_size(px(12.)).line_height(px(18.)).child(says);
-            says.text_color(theme::faint())
-        };
-        let shows = if self.plain {
-            let says = "现在是给 AI 的画面：只有线稿，没有字、箭头、画框、草稿和参考图。按 Ctrl+Shift+E 一次导出全部单格图和提示词";
-            part("显示", small(says))
+        let back = step("back", icons::LEFT, "上一格（←）", can, -1, cx);
+        let on = if more {
+            step("on", icons::RIGHT, "下一格（→）", true, 1, cx)
         } else {
-            part("显示（复制出来的也一样）", chips(shows))
+            step("on", icons::ADD, "加一格（→）", true, 1, cx)
         };
-        let reference = match picture.reference {
-            None => {
-                let says = "按 Ctrl+V 粘贴，或把图片拖到格子里";
-                part("参考图", small(says))
-            }
-            Some(_) => {
-                let steps = [("25%", 25), ("50%", 50), ("75%", 75), ("100%", 100)];
-                let steps = steps.map(|(name, opacity)| {
-                    let on = picture.opacity == opacity;
-                    self.chip(name, "opacity", on, cx, move |desk, cx| {
-                        desk.edit(desk.slot, cx, |p| p.opacity = opacity);
-                    })
-                });
-                let away = self.chip("拿掉", "reference", false, cx, |desk, cx| {
-                    desk.edit(desk.slot, cx, |p| p.reference = None);
-                });
-                part("参考图", chips(steps.into_iter().chain([away])))
-            }
-        };
-        let pair = (self.board.layout == Layout::Pairs).then(|| {
-            let copy = self.chip("把首帧复制到尾帧", "pair", false, cx, |desk, cx| {
-                desk.last_from_first(cx)
-            });
-            part("首尾帧", chips([copy]))
-        });
-        div()
-            .id("panel")
-            .w(px(RIGHT))
-            .h_full()
+        let number = div()
+            .min_w(px(22.))
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .p(px(14.))
-            .overflow_y_scroll()
-            .bg(theme::bar())
-            .border_l_1()
-            .border_color(theme::line())
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::BOLD)
-                            .child(self.title()),
-                    )
-                    .child(self.shot_buttons(cx)),
-            )
-            .children(pair)
-            .child(part("景别", chips(sizes)))
-            .child(part("运镜", chips(ways)))
-            .child(part("时长", self.time(window, cx)))
-            .child(part(
-                "画面内容",
-                self.field(&self.fields.act, 78., window, cx).py(px(8.)),
-            ))
-            .child(part(
-                "台词 / 音效",
-                self.field(&self.fields.say, 58., window, cx).py(px(8.)),
-            ))
-            .child(reference)
-            .child(shows)
-    }
-
-    /// The line at the bottom: what was said last, or how it is with the file.
-    fn below(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let line = div()
-            .h(px(BELOW))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(px(12.))
-            .px(px(14.))
-            .text_size(px(12.))
-            .text_color(theme::faint())
-            .bg(theme::bar())
-            .border_t_1()
-            .border_color(theme::line());
-        if self.warns && self.said.is_empty() {
-            let says =
-                "没有收到笔的压力。到数位板的驱动里打开 Windows Ink：Wacom 在笔的「映射」页，绘王（Huion）找写着 Windows Ink 的那一项";
-            return line
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(theme::text())
-                        .child(says),
-                )
-                .child(
-                    self.button("knows", cx, |desk, _, _, _| {
-                        (desk.warns, desk.store.knows) = (false, true);
-                        desk.store.keep();
-                    })
-                    .text_color(theme::accent())
-                    .child("不再提醒"),
-                );
-        }
-        let kept = match () {
-            () if self.alarm => "没有存下来",
-            () if self.changes != self.saved => "正在保存…",
-            () if self.store.last.as_ref() == Some(&self.path) => "已自动保存",
-            () => "画了就会自动保存",
+            .text_center()
+            .text_size(px(20.))
+            .font_weight(FontWeight::BOLD)
+            .child(format!("{}", shot + 1));
+        let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let texts = [one(&is.act), one(&is.say)];
+        let texts: Vec<_> = texts.into_iter().filter(|t| !t.is_empty()).collect();
+        let says = match texts.is_empty() {
+            true => "写画面和声音".to_string(),
+            false => texts.join("　"),
         };
-        let color = if self.alarm {
-            theme::danger()
+        let color = if texts.is_empty() {
+            theme::pale()
         } else {
             theme::faint()
         };
-        let film = self.player.is_some();
-        let hint = match self.tool {
-            _ if film => {
-                "空格播放和暂停 · ← → 换镜头 · 滚轮左右移动时间轴，按住 Ctrl 缩放 · Esc 继续画"
-            }
-            _ if self.picked.is_some() => "拖动它来移动 · Delete 删掉 · 文字再点一下可以改",
-            Tool::Hand => "点一下箭头、画框或文字来选中它 · 拖动镜号可以换镜头的顺序",
-            Tool::Words => "点一下画面就可以写字 · 回车写完",
-            _ => {
-                "滚轮缩放 · 按住空格拖动 · F 放大这一格 · Tab 下一格 · [ ] 调粗细 · 按住 Alt 画直线"
-            }
-        };
-        let used = self.board.used();
-        let all: u32 = self.board.shots.iter().map(|s| s.time).sum();
-        let sum = match (used, all) {
-            (0, _) => String::new(),
-            // The film has a length of its own, for it guesses those that nobody has said.
-            (_, 0) => format!("{used} 个镜头"),
-            _ if film => format!("{used} 个镜头"),
-            _ => format!("{used} 个镜头 · {} 秒", seconds(all)),
-        };
-        let says = if self.said.is_empty() {
-            hint.into()
+        let spots = self.spots.clone();
+        let brief = self
+            .button("brief", cx, |desk, _, window, cx| {
+                desk.pause(cx);
+                if desk.shut != Some(Card::Words) {
+                    desk.focus_field(What::Act, window, cx);
+                }
+            })
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .h(px(34.))
+            .px(px(10.))
+            .rounded(px(10.))
+            .text_color(color)
+            .when(self.card == Some(Card::Words), |d| d.bg(theme::well()))
+            .hover(|d| d.bg(theme::hover()))
+            .child(told(move |at| {
+                spots.borrow_mut().insert("words", at);
+            }))
+            .child(div().min_w_0().truncate().child(says));
+        let band = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(at.y + at.h + 2. - BAND))
+            .bottom_0()
+            .bg(theme::desk())
+            .occlude()
+            .child(over(&self.solid));
+        let strip = div()
+            .absolute()
+            .left(px(at.x))
+            .top(px(at.y))
+            .w(px(at.w))
+            .h(px(at.h))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(back)
+            .child(number)
+            .child(on)
+            .child(div().w(px(6.)))
+            .children(self.tokens(shot, cx))
+            .child(brief)
+            .child(self.sides(cx));
+        vec![band.into_any_element(), strip.into_any_element()]
+    }
+
+    /// The button that plays, always in the same place, and how long all is.
+    fn play_area(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let runs = self.player.runs();
+        let (data, says) = if runs {
+            (icons::PAUSE, "暂停（空格）")
         } else {
-            self.said.clone()
+            (icons::PLAY, "播放（空格）")
         };
-        line.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .when(!self.said.is_empty(), |d| d.text_color(theme::text()))
-                .child(says),
-        )
-        .child(div().flex_none().child(sum))
-        .child(div().flex_none().text_color(color).child(kept))
-        .when(!film, |d| {
-            let zoom = self
-                .button("zoom", cx, |desk, _, _, cx| desk.look(false, cx))
-                .tooltip(tip("回到整页（0）"))
-                .child(format!("{}%", (self.view.k * 100.).round()));
-            d.child(zoom)
-        })
+        let play = self
+            .button("play", cx, |desk, _, _, cx| desk.play_or_pause(cx))
+            .size(px(52.))
+            .rounded_full()
+            .bg(theme::text())
+            .shadow_md()
+            .hover(|d| d.opacity(0.86))
+            .tooltip(tip(says))
+            .child(icon(data, theme::bar()).size(px(22.)));
+        let (at, whole) = self.clock();
+        let whole = seconds((whole * 10.).round() as u32);
+        let clock = div().flex().text_size(px(12.)).line_height(px(16.));
+        let clock = clock.text_color(theme::faint()).whitespace_nowrap();
+        let clock = if self.player.timed() {
+            let now = div().text_color(theme::text());
+            let now = now.font_weight(FontWeight::SEMIBOLD);
+            // With the tenths also when there are none, for the numbers run.
+            let now = now.child(format!("{:.1}", (at * 10.).floor() / 10.));
+            clock.child(now).child(format!(" / {whole}"))
+        } else {
+            clock.child(format!("{whole} 秒"))
+        };
+        div()
+            .absolute()
+            .left_0()
+            .bottom_0()
+            .w(px(LEFT))
+            .h(px(108.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .occlude()
+            .child(over(&self.solid))
+            .child(play)
+            .child(clock)
+    }
+
+    // The list of all shots.
+
+    fn panel(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let shots = self.count();
+        if self.list.item_count() != shots + 1 {
+            self.list.reset(shots + 1);
+        }
+        let now = (self.changes, self.slot.shot, shots);
+        if self.listed != now {
+            self.list.remeasure();
+            if self.listed.1 != self.slot.shot {
+                self.list.scroll_to_reveal_item(self.slot.shot);
+            }
+            self.listed = now;
+        }
+        let me = cx.entity();
+        let items = list(self.list.clone(), move |n, window, cx| {
+            me.update(cx, |desk, cx| desk.listed_shot(n, window, cx))
+        });
+        div()
+            .id("panel")
+            .absolute()
+            .right_0()
+            .top_0()
+            .bottom_0()
+            .w(px(self.frame().panel()))
+            .bg(theme::bar())
+            .border_l_1()
+            .border_color(theme::line())
+            .occlude()
+            .child(over(&self.solid))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .right(px(10.))
+                    .top(px(60.))
+                    .bottom(px(64.))
+                    .child(items.size_full()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(12.))
+                    .bottom(px(14.))
+                    .child(self.sides(cx)),
+            )
+            .into_any_element()
+    }
+
+    fn listed_shot(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if n >= self.count() {
+            let new = self
+                .button("new", cx, |desk, _, _, cx| desk.go_new(cx))
+                .h(px(48.))
+                .mx(px(9.))
+                .my(px(8.))
+                .rounded(px(8.))
+                .border_1()
+                .border_dashed()
+                .border_color(theme::pale())
+                .hover(|d| d.border_color(theme::faint()))
+                .child(icon(icons::ADD, theme::faint()));
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(new)
+                .into_any_element();
+        }
+        const WIDE: f32 = 104.;
+        let slot = film::picture(&self.board, n, 0.);
+        let wide = (WIDE * window.scale_factor()).round() as u32;
+        self.print(slot, Print::Small, wide, cx);
+        let on = n == self.slot.shot;
+        let is = self.board.shot(n);
+        let edge = if on {
+            theme::accent()
+        } else {
+            gpui::transparent_black()
+        };
+        let picture = div()
+            .relative()
+            .flex_none()
+            .p(px(2.))
+            .rounded(px(8.))
+            .border_2()
+            .border_color(edge)
+            .child(
+                div()
+                    .rounded(px(6.))
+                    .overflow_hidden()
+                    .bg(gpui::white())
+                    .child(self.small(n, WIDE)),
+            )
+            .children(self.two(n))
+            .when(on, |d| d.child(self.more(cx).right(px(6.)).bottom(px(6.))));
+        let color = if on { theme::text() } else { theme::faint() };
+        let head = div()
+            .flex()
+            .justify_between()
+            .text_size(px(12.))
+            .text_color(color)
+            .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+            .child(format!("{}", n + 1))
+            .when(!is.blank(), |d| {
+                d.child(format!("{} 秒", seconds(film::long(is))))
+            });
+        let text = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(3.))
+            .child(head)
+            .when(!on, |d| {
+                let d = d.child(div().line_height(px(19.)).child(is.act.clone()));
+                let say = div().line_height(px(19.)).text_color(theme::faint());
+                d.when(!is.say.is_empty(), |d| d.child(say.child(is.say.clone())))
+            });
+        div()
+            .id(("listed", n))
+            .w_full()
+            .p(px(9.))
+            .mb(px(2.))
+            .rounded(px(14.))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .when(on, |d| d.bg(theme::well()))
+            .when(!on, |d| d.cursor_pointer().hover(|d| d.bg(theme::hover())))
+            .child(
+                div()
+                    .id(("held", n))
+                    .w_full()
+                    .flex()
+                    .gap(px(12.))
+                    .child(picture)
+                    .child(text)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |desk, event: &MouseDownEvent, window, cx| {
+                            desk.settle(cx);
+                            window.focus(&desk.focus, cx);
+                            desk.carry(n, event.position, true);
+                        }),
+                    ),
+            )
+            .when(on, |d| {
+                let tokens = div().flex().gap(px(2.)).children(self.tokens(n, cx));
+                d.child(tokens).child(self.boxes(window, cx))
+            })
+            .into_any_element()
+    }
+
+    // What the program says.
+
+    fn toast(&self) -> Option<AnyElement> {
+        let says = (!self.said.is_empty()).then(|| self.said.clone())?;
+        let bubble = div()
+            .max_w(px(620.))
+            .px(px(16.))
+            .py(px(8.))
+            .rounded(px(18.))
+            .bg(theme::text().opacity(0.94))
+            .text_color(theme::bar())
+            .child(says);
+        let toast = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom(px(124.))
+            .flex()
+            .justify_center()
+            .child(bubble);
+        Some(toast.into_any_element())
+    }
+
+    /// What is said in the film.
+    fn subtitle(&self) -> Option<AnyElement> {
+        let seen = self.film_seen()?;
+        let shot = self.board.shot(seen.slot.shot);
+        let says = if shot.say.is_empty() && self.player.skims().is_some() {
+            &shot.act
+        } else {
+            &shot.say
+        };
+        if says.trim().is_empty() || self.card == Some(Card::Way) {
+            return None;
+        }
+        let (stage, strip) = (self.frame().stage(), self.frame().strip());
+        // The row may be up, and the line below the picture with it.
+        let high = match self.skin() {
+            Skin::List => stage.h,
+            _ => stage.h.min(strip.y - 6. - stage.y),
+        };
+        let line = div()
+            .max_w(px(stage.w * 0.86))
+            .px(px(14.))
+            .py(px(4.))
+            .rounded(px(9.))
+            .bg(gpui::rgba(0x1c1c1ed0))
+            .text_color(gpui::white())
+            .text_size(px(17.))
+            .line_height(px(26.))
+            .child(SharedString::from(says.clone()));
+        let line = div()
+            .absolute()
+            .left(px(stage.x))
+            .w(px(stage.w))
+            .top(px(stage.y))
+            .h(px(high - 18.))
+            .flex()
+            .items_end()
+            .justify_center()
+            .child(line);
+        Some(line.into_any_element())
+    }
+
+    fn warning(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let says = "没有收到笔的压力。到数位板的驱动里打开 Windows Ink：Wacom 在笔的「映射」页，绘王（Huion）找写着 Windows Ink 的那一项";
+        let away = self
+            .button("knows", cx, |desk, _, _, _| {
+                (desk.warns, desk.store.knows) = (false, true);
+                desk.store.keep();
+            })
+            .h(px(32.))
+            .px(px(12.))
+            .rounded(px(9.))
+            .bg(theme::well())
+            .hover(|d| d.bg(theme::line()))
+            .child("不再提醒");
+        let card = card_body()
+            .w(px(470.))
+            .p(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .line_height(px(20.))
+            .child(over(&self.solid))
+            .child(div().flex_1().min_w_0().child(says))
+            .child(away);
+        let card = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(60.))
+            .flex()
+            .justify_center()
+            .child(card);
+        self.warns.then(|| card.into_any_element())
+    }
+
+    /// The box in which a note is written.
+    fn note_box(&self) -> Option<AnyElement> {
+        let (note, at) = (self.note.as_ref()?, self.note_place()?);
+        let note = div()
+            .absolute()
+            .left(at.origin.x)
+            .top(at.origin.y)
+            .w(at.size.width)
+            .h(at.size.height)
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_2()
+            .border_color(theme::accent())
+            .bg(theme::bar())
+            .occlude()
+            .child(over(&self.solid))
+            .child(note.field.clone());
+        Some(note.into_any_element())
     }
 }
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let inside = match self.player {
-            Some(_) => [self.film_top(cx).into_any_element(), self.film(window, cx)],
-            None => [
-                self.top(cx).into_any_element(),
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.tools(cx))
-                    .child(self.drawing(cx))
-                    .child(self.panel(window, cx))
-                    .into_any_element(),
-            ],
-        };
-        div()
+        self.solid.borrow_mut().clear();
+        self.settle_view(window);
+        self.lay_film(window, cx);
+        self.lay(window, cx);
+        let root = div()
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key))
             .on_key_up(cx.listener(Self::key_up))
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
+            .overflow_hidden()
             .font_family(FONT)
-            .text_size(px(13.))
-            .line_height(px(18.))
+            .text_size(px(14.))
+            .line_height(px(20.))
             .text_color(theme::text())
-            .bg(theme::bar())
-            .children(inside)
-            .child(self.below(cx))
-            .when_some(self.menu, |d, menu| d.child(self.menu(menu, cx)))
+            .bg(theme::desk());
+        if self.give.is_some() {
+            let page = self.give_page(window, cx);
+            return root.child(page).children(self.toast());
+        }
+        let listed = self.skin() == Skin::List;
+        let runs = self.player.runs();
+        let quiet = |on: bool, all: Vec<AnyElement>| {
+            let layer = div().absolute().size_full().children(all);
+            layer.when(on, |d| d.opacity(0.))
+        };
+        let strip = if listed { Vec::new() } else { self.strip(cx) };
+        let row = (!listed).then(|| self.row(window, cx));
+        let panel = listed.then(|| self.panel(cx));
+        let top = if runs { Vec::new() } else { self.top(cx) };
+        let pens = if runs { Vec::new() } else { self.pens(cx) };
+        root.child(self.drawing(cx))
+            .children(strip)
+            .child(quiet(self.draws, row.into_iter().collect()))
+            .children(panel)
+            .child(self.play_area(cx))
+            .children(pens)
+            .child(quiet(self.draws, top))
+            .children(self.subtitle())
+            .children(self.note_box())
+            .children(self.warning(cx))
+            .children(self.ghost())
+            .children(self.card(window, cx))
+            .children(self.toast())
     }
 }

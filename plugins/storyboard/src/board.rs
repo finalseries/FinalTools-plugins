@@ -350,6 +350,13 @@ impl History {
         }
     }
 
+    /// What was begun after the last [`History::keep`] is as if it had not been.
+    pub fn drop_last(&mut self, board: &mut Board) {
+        if let Some(shots) = self.past.pop() {
+            board.shots = shots;
+        }
+    }
+
     pub fn can(&self) -> (bool, bool) {
         (!self.past.is_empty(), !self.next.is_empty())
     }

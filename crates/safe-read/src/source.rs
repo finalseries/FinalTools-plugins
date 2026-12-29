@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use crate::beside;
 use crate::near::Near;
 use crate::reason::Reason;
 use crate::survey::{self, Surveyed};
@@ -319,9 +320,16 @@ impl Holder {
 
     fn try_open(&mut self, guarded: bool) -> Result<Opened, Fault> {
         let network = self.file.network;
-        let failed = |error| Fault::Failed(survey::why(&self.file.at, error));
-        let file = win::open_to_read(&self.path, !self.file.reparse, guarded && !network, network)
-            .map_err(failed)?;
+        let file = if self.file.straight {
+            beside::open(&self.file.at, guarded)
+        } else {
+            win::open_to_read(&self.path, !self.file.reparse, guarded && !network, network)
+        };
+        let file = file.map_err(|error| match error {
+            // There was none when it was found.
+            win::LINK_ON_THE_WAY => Fault::Replaced,
+            error => Fault::Failed(survey::why(&self.file.at, error)),
+        })?;
         self.look(&file)?;
         if !self.known {
             self.known = true;

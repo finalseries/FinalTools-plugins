@@ -38,6 +38,7 @@ fn main() {
         &play::Either,
         &play::Player,
         &book::Asked,
+        &beside::Naming,
     ])
 }
 
@@ -308,6 +309,46 @@ mod book {
                 out.part(format!("{ask} [{key}] {}", byte[0]).as_bytes(), 1, Some(1));
                 out.answer(word == "key");
             }
+        }
+    }
+}
+
+/// Each line has the names of a file beside this one, with `/` between them. Shown is what is in that, or why it is not.
+#[cfg(windows)]
+mod beside {
+    use safe_read::worker::{Decoder, Extent, Input, Out, Problem};
+
+    pub struct Naming;
+
+    impl Decoder for Naming {
+        fn extensions(&self) -> &'static [&'static str] {
+            &["names"]
+        }
+
+        fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+            let lines = String::from_utf8_lossy(input.head()).into_owned();
+            for line in lines.lines() {
+                let names: Vec<&str> = line.split('/').collect();
+                let shown = input.beside(&names, |file| {
+                    let mut all = vec![0; file.size() as usize];
+                    let read = file.read_at(0, &mut all)?;
+                    all.truncate(read);
+                    // Nothing further is to be had from there.
+                    let more = file.beside(&["in.png"], |_| ());
+                    assert_eq!(more, Err(safe_read::beside::Refused::NotAllowed));
+                    let is_begun = all.starts_with(file.head());
+                    Ok::<_, Problem>((file.extension().map(str::to_owned), is_begun, all))
+                });
+                let shown = match shown {
+                    Ok(Ok((extension, true, all))) => {
+                        let sum: u64 = all.iter().map(|b| u64::from(*b)).sum();
+                        format!("{} {} {sum}", extension.unwrap_or_default(), all.len())
+                    }
+                    other => format!("{other:?}"),
+                };
+                out.part(format!("{line}: {shown}\n").as_bytes(), 1, None);
+            }
+            Ok(Extent::Whole)
         }
     }
 }

@@ -1116,7 +1116,7 @@ impl<W: Way> Tube<W> {
         let (client, back, person) = (self.client.clone(), self.back.clone(), self.persons);
         std::thread::spawn(move || {
             // That it is nobody any more is told once something is wanted that needs them.
-            let Ok(who) = client.who() else {
+            let Ok((who, music)) = client.who() else {
                 return;
             };
             let tell = |plan| {
@@ -1128,7 +1128,7 @@ impl<W: Way> Tube<W> {
             };
             // Their name does not wait for what they pay for.
             tell(None);
-            if let Some(plan) = client.plan().or(who.plan) {
+            if let Some(plan) = client.plan(music) {
                 tell(Some(plan));
             }
         });

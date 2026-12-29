@@ -19,6 +19,8 @@ icons! {
     UNDO r#"<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5 5.5 5.5 0 0 1-5.5 5.5H11"/>"#
     REDO r#"<path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5 5.5 5.5 0 0 0 9.5 20H13"/>"#
     DOWN r#"<path d="m6 9 6 6 6-6"/>"#
+    CHEVRON_UP r#"<path d="m18 15-6-6-6 6"/>"#
+    MORE r#"<path d="M5 12h.01M12 12h.01M19 12h.01" stroke-width="3"/>"#
     LEFT r#"<path d="m15 18-6-6 6-6"/>"#
     RIGHT r#"<path d="m9 18 6-6-6-6"/>"#
     HAND r#"<path d="M4.037 4.688a.495.495 0 0 1 .651-.651l16 6.5a.5.5 0 0 1-.063.947l-6.124 1.58a2 2 0 0 0-1.438 1.435l-1.579 6.126a.5.5 0 0 1-.947.063z"/>"#
@@ -27,11 +29,33 @@ icons! {
     ON r#"<path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>"#
     ADD r#"<path d="M5 12h14"/><path d="M12 5v14"/>"#
     LESS r#"<path d="M5 12h14"/>"#
-    DOUBLE r#"<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>"#
-    REMOVE r#"<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>"#
     PLAY r#"<path d="M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z" fill="black"/>"#
     PAUSE r#"<rect x="14" y="3" width="5" height="18" rx="1" fill="black"/><rect x="5" y="3" width="5" height="18" rx="1" fill="black"/>"#
-    FIRST r#"<path d="M17.971 4.285A2 2 0 0 1 21 6v12a2 2 0 0 1-3.029 1.715l-9.997-5.998a2 2 0 0 1-.003-3.432z"/><path d="M3 20V4"/>"#
-    NEXT r#"<path d="M21 4v16"/><path d="M6.029 4.285A2 2 0 0 0 3 6v12a2 2 0 0 0 3.029 1.715l9.997-5.998a2 2 0 0 0 .003-3.432z"/>"#
     CHECK r#"<path d="M20 6 9 17l-5-5"/>"#
+    EYE r#"<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>"#
+    ALL r#"<path d="M4 5h7v6H4zM13 5h7v6h-7zM4 13h7v6H4zM13 13h7v6h-7z"/>"#
+    ONE r#"<path d="M3.500 6h17v12h-17z"/>"#
+    UP r#"<path d="M12 20V5M6 11l6-6 6 6"/>"#
+    FALL r#"<path d="M12 4v15M6 13l6 6 6-6"/>"#
 }
+
+/// How large somebody is seen, for [`crate::board::SIZES`].
+macro_rules! people {
+    ($($place:literal)+) => {
+        [$(concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="36" viewBox="0 0 64 36"><g transform=""#,
+            $place,
+            r#"" fill="black" fill-rule="evenodd"><path d="M4.600-19a4.600 4.600 0 1 0-9.200 0 4.600 4.600 0 1 0 9.200 0zM-1.150-19.500a.55.55 0 1 1-1.100 0 .55.55 0 1 1 1.100 0zM2.250-19.500a.55.55 0 1 1-1.100 0 .55.55 0 1 1 1.100 0z"/><path d="M-2-14h4c4 0 6 3 6 7l1 11-2.500.5L5-4l-.5 24H.8L0 5l-.8 15h-3.700L-5-4l-1.500 8.500L-9 4l1-11c0-4 2-7 6-7z"/></g></svg>"#
+        ),)+]
+    };
+}
+
+pub const PEOPLE: [&str; 7] = people! {
+    "translate(32 28) scale(.3)"
+    "translate(32 24) scale(.5)"
+    "translate(32 18.4) scale(.78)"
+    "translate(32 37.4) scale(1.35)"
+    "translate(32 53) scale(2)"
+    "translate(32 77) scale(3)"
+    "translate(32 178) scale(8)"
+};

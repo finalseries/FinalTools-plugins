@@ -98,7 +98,7 @@ fn start() -> (Run, HWND, PathBuf) {
     (run, window, boards)
 }
 
-/// The middle of the drawing, which is a picture's, in the window's pixels, and how many of them are one of a usual screen.
+/// About the middle of the picture, in the window's pixels, and how many of them are one of a usual screen.
 fn middle(window: HWND) -> (i32, i32, f32) {
     let mut client = RECT::default();
     // SAFETY: the window is there, and the rectangle outlives the call.
@@ -106,9 +106,9 @@ fn middle(window: HWND) -> (i32, i32, f32) {
         GetClientRect(window, &mut client).unwrap();
         GetDpiForWindow(window) as f32 / 96.
     };
-    // The tools and what is known of the shot are beside it; the picture is left of the middle of its page.
-    let x = (client.right as f32 - 212. * scale) / 2. - 60. * scale;
-    (x as i32, client.bottom / 2, scale)
+    // The picture is nearly all of the window, a little above its middle.
+    let y = client.bottom as f32 / 2. - 40. * scale;
+    ((client.right as f32 / 2.) as i32, y as i32, scale)
 }
 
 /// The marks of all shots of the only board in a folder.
@@ -231,7 +231,7 @@ fn what_is_drawn_outlives_the_end() {
     });
 }
 
-/// A pen made by Windows draws, with its pressure, erases with its other end, and holds the page with its button. It is
+/// A pen made by Windows draws, with its pressure, erases with its other end, and holds the picture with its button. It is
 /// as if somebody held one to the screen, so it runs where nobody sits: in CI, or with `FT_PEN=1`.
 #[test]
 fn a_pen_draws_with_its_pressure() {

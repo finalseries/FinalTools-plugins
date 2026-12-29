@@ -2,13 +2,20 @@
 
 use std::ffi::{c_void, OsStr, OsString};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use windows::core::{Error, HSTRING, PCWSTR};
+use windows::core::{Error, HSTRING, PCWSTR, PWSTR};
+use windows::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows::Wdk::Storage::FileSystem::{
+    FileFullDirectoryInformation, NtCreateFile, NtQueryDirectoryFile, FILE_DIRECTORY_FILE,
+    FILE_NON_DIRECTORY_FILE, FILE_OPEN, FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT,
+    FILE_OPEN_REQUIRING_OPLOCK, FILE_SEQUENTIAL_ONLY, FILE_SYNCHRONOUS_IO_NONALERT,
+    NTCREATEFILE_CREATE_OPTIONS,
+};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Foundation::*;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
@@ -35,7 +42,9 @@ use windows::Win32::System::Threading::{
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     THREAD_PRIORITY_HIGHEST,
 };
-use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::System::IO::{
+    CancelIoEx, DeviceIoControl, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
+};
 
 use crate::facts::{DriveKind, Space};
 use crate::shortcut::Words;
@@ -237,11 +246,141 @@ fn open(path: &OsStr, access: u32, flags: FILE_FLAGS_AND_ATTRIBUTES) -> Result<O
     }
 }
 
+/// The error for a name with a link in it, where none is gone through.
+pub const LINK_ON_THE_WAY: u32 = ERROR_REPARSE_POINT_ENCOUNTERED.0;
+const LISTED: u32 = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
+
+/// Opens what is called `name` in an open folder, or further down in it where that is several names. No link is gone
+/// through, of whatever kind: a name with one on the way is [`LINK_ON_THE_WAY`], and so is a link itself unless the options
+/// say that it is opened as one. Windows sees to that while it opens, so nobody can put a link there in between.
+/// <https://learn.microsoft.com/en-us/windows/win32/api/ntdef/nf-ntdef-initializeobjectattributes>
+fn open_under(
+    folder: &OwnedHandle,
+    name: &OsStr,
+    access: u32,
+    options: NTCREATEFILE_CREATE_OPTIONS,
+) -> Result<OwnedHandle, u32> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let name = counted(&mut name)?;
+    let what = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: raw(folder),
+        ObjectName: &name,
+        Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE,
+        ..OBJECT_ATTRIBUTES::default()
+    };
+    let (mut opened, mut status) = (HANDLE::default(), IO_STATUS_BLOCK::default());
+    // SAFETY: the folder is open, and the name and all structures outlive the call. The handle has one owner from here on.
+    unsafe {
+        let done = NtCreateFile(
+            &mut opened,
+            FILE_ACCESS_RIGHTS(access),
+            &what,
+            &mut status,
+            None,
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            EVERYTHING,
+            FILE_OPEN,
+            options,
+            None,
+            0,
+        );
+        nt(done)?;
+        Ok(OwnedHandle::from_raw_handle(opened.0))
+    }
+}
+
+/// `name` as the calls want it that go by its length. It is good as long as `name` stays.
+fn counted(name: &mut [u16]) -> Result<UNICODE_STRING, u32> {
+    let length = u16::try_from(size_of_val(name)).map_err(|_| ERROR_FILENAME_EXCED_RANGE.0)?;
+    Ok(UNICODE_STRING {
+        Length: length,
+        MaximumLength: length,
+        Buffer: PWSTR(name.as_mut_ptr()),
+    })
+}
+
+/// The error that [`open`] would give.
+fn nt(status: NTSTATUS) -> Result<(), u32> {
+    match status {
+        status if status.is_ok() => Ok(()),
+        STATUS_DELETE_PENDING => Err(ERROR_FILE_NOT_FOUND.0),
+        STATUS_REPARSE_POINT_ENCOUNTERED => Err(LINK_ON_THE_WAY),
+        // SAFETY: only looks the number up.
+        status => Err(unsafe { RtlNtStatusToDosError(status) }),
+    }
+}
+
+/// Opens the root of a disk for [`entry_in`] and the like.
+pub fn open_root(path: &OsStr) -> Result<OwnedHandle, u32> {
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+    listed(|access| open(path, access, flags))
+}
+
+/// Opens the folder `name` in an open one for the same, a link as a link.
+pub fn open_folder_in(folder: &OwnedHandle, name: &OsStr) -> Result<OwnedHandle, u32> {
+    let options = ITSELF | FILE_DIRECTORY_FILE;
+    listed(|access| open_under(folder, name, access, options))
+}
+
+/// Opens `name` in an open folder for its attributes only, a link as a link.
+pub fn open_facts_in(folder: &OwnedHandle, name: &OsStr) -> Result<OwnedHandle, u32> {
+    let access = FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
+    open_under(folder, name, access, ITSELF)
+}
+
+const ITSELF: NTCREATEFILE_CREATE_OPTIONS = NTCREATEFILE_CREATE_OPTIONS(
+    FILE_OPEN_REPARSE_POINT.0 | FILE_OPEN_FOR_BACKUP_INTENT.0 | FILE_SYNCHRONOUS_IO_NONALERT.0,
+);
+
+/// One may go through a folder that may not be listed.
+fn listed(open: impl Fn(u32) -> Result<OwnedHandle, u32>) -> Result<OwnedHandle, u32> {
+    match open(LISTED) {
+        Err(5) => open(FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0),
+        opened => opened,
+    }
+}
+
+/// As [`entry`], of a folder that is open. A handle answers for the first name it is asked for, and for no other.
+pub fn entry_in(folder: &OwnedHandle, name: &OsStr) -> Result<Entry, u32> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    let name = counted(&mut name)?;
+    // Aligned as the structure is, and with room for the longest name.
+    let mut found = [0_u64; 128];
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle was opened to wait for each answer, all that is written to outlives the call, and no more is
+    // written than there is room for. The name has no wildcard (`Location` lets none in). Any bytes are such a structure.
+    unsafe {
+        let done = NtQueryDirectoryFile(
+            raw(folder),
+            None,
+            None,
+            None,
+            &mut status,
+            found.as_mut_ptr().cast(),
+            size_of_val(&found) as u32,
+            FileFullDirectoryInformation,
+            1,
+            Some(&name),
+            1,
+        );
+        nt(done)?;
+        let found = &*found.as_ptr().cast::<FILE_FULL_DIR_INFO>();
+        let has_tag = found.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0;
+        Ok(Entry {
+            attributes: found.FileAttributes,
+            tag: if has_tag { found.EaSize } else { 0 },
+            size: found.EndOfFile as u64,
+            created: found.CreationTime as u64,
+            modified: found.LastWriteTime as u64,
+        })
+    }
+}
+
 /// Opens the folder at `path` to be listed, a link as a link: nobody goes through one that took its place.
 pub fn open_list(path: &[u16]) -> Result<OwnedHandle, u32> {
     let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
-    let access = FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0;
-    open(&OsString::from_wide(path), access, flags)
+    open(&OsString::from_wide(path), LISTED, flags)
 }
 
 /// The next piece of an open folder's list, as `FILE_FULL_DIR_INFO`, up to the end of `into`. None at the end of the list.
@@ -465,11 +604,19 @@ pub fn reparse_data(link: &OwnedHandle) -> Result<Vec<u8>, u32> {
 
 /// Where an open file is, with every link on the way to it followed.
 pub fn true_path(file: &OwnedHandle) -> Option<OsString> {
+    final_path(file, VOLUME_NAME_DOS)
+}
+
+/// The same from the root of its volume, by the volume's own name: that way there is no mount point on it either. None on
+/// another computer.
+pub fn volume_path(file: &OwnedHandle) -> Option<OsString> {
+    final_path(file, VOLUME_NAME_GUID)
+}
+
+fn final_path(file: &OwnedHandle, from: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<OsString> {
     let mut path = vec![0; 1 << 15];
     // SAFETY: the function writes no more than the buffer holds, and says how much.
-    let n = unsafe {
-        GetFinalPathNameByHandleW(raw(file), &mut path, GETFINALPATHNAMEBYHANDLE_FLAGS(0))
-    };
+    let n = unsafe { GetFinalPathNameByHandleW(raw(file), &mut path, from) };
     let n = n as usize;
     (1..path.len())
         .contains(&n)
@@ -500,7 +647,8 @@ pub fn is_network_drive(letter: char) -> bool {
     })
 }
 
-fn stands_for(letter: char) -> Option<String> {
+/// What Windows has on record for drive `letter`: a device, or for one made with `subst` a folder, after `\??\`.
+pub fn stands_for(letter: char) -> Option<String> {
     let mut to = vec![0; 1 << 12];
     // SAFETY: the name is NUL terminated, and the function writes no more than the buffer holds.
     let n = unsafe { QueryDosDeviceW(&HSTRING::from(format!("{letter}:")), Some(&mut to)) };
@@ -641,11 +789,34 @@ pub fn open_to_read(
         FILE_FLAG_SEQUENTIAL_SCAN
     };
     let read = GENERIC_READ.0;
+    guard(guarded, |told| {
+        let more = if told {
+            FILE_FLAG_OPEN_REQUIRING_OPLOCK
+        } else {
+            FILE_FLAGS_AND_ATTRIBUTES(0)
+        };
+        open(path, read, flags | more)
+    })
+}
+
+/// The same for the file called `name` in an open folder or further down in it, with no link gone through ([`open_under`]).
+pub fn open_to_read_in(folder: &OwnedHandle, name: &OsStr, guarded: bool) -> Result<Opened, u32> {
+    guard(guarded, |told| {
+        let mut options = FILE_NON_DIRECTORY_FILE | FILE_SEQUENTIAL_ONLY;
+        if told {
+            options |= FILE_OPEN_REQUIRING_OPLOCK;
+        }
+        open_under(folder, name, FILE_GENERIC_READ.0, options)
+    })
+}
+
+/// Opens a file with `open`, which is told whether an oplock will be asked for.
+fn guard(guarded: bool, open: impl Fn(bool) -> Result<OwnedHandle, u32>) -> Result<Opened, u32> {
     if guarded {
         // Between the two calls the file is open and nobody waits for it: who would replace it just then is refused. There
         // is no way to have both at once, so nothing else is done in between, which leaves some millionths of a second.
         let oplock = Oplock::prepare()?;
-        match open(path, read, flags | FILE_FLAG_OPEN_REQUIRING_OPLOCK) {
+        match open(true) {
             Ok(file) => {
                 let oplock = oplock.ask(&file);
                 return Ok(Opened {
@@ -659,7 +830,7 @@ pub fn open_to_read(
             Err(e) => return Err(e),
         }
     }
-    let file = open(path, read, flags)?;
+    let file = open(false)?;
     Ok(Opened {
         file: Some(file),
         oplock: None,

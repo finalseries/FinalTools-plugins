@@ -274,3 +274,16 @@ pub fn driver() -> bool {
     let root = std::path::Path::new(&root);
     root.join("System32").join("Wintab32.dll").exists()
 }
+/// Whether the person has Windows' animations on.
+pub fn moves() -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut on = BOOL(1);
+    let to = Some((&raw mut on).cast());
+    let how = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
+    // SAFETY: the setting is a BOOL, which outlives the call.
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, how) };
+    on.as_bool()
+}

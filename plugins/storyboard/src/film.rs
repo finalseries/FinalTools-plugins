@@ -1,11 +1,20 @@
 //! The board as a film: how long each shot is there, and what the camera sees of its picture meanwhile.
 
-use crate::board::{Board, Dot, Layout, Mark, Picture, Slot, WIDE};
+use crate::board::{Board, Dot, Mark, Picture, Shot, Slot, WIDE};
 use crate::marks;
 use crate::sheet::Area;
 
 /// How long a shot is there of which nobody has said how long it is, in tenths of a second.
-pub const GUESS: u32 = 20;
+const GUESS: u32 = 20;
+
+/// How long a shot is, in tenths of a second.
+pub fn long(shot: &Shot) -> u32 {
+    if shot.time == 0 {
+        GUESS
+    } else {
+        shot.time
+    }
+}
 
 /// A shot, when it begins and how long it is, in tenths of a second.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -13,8 +22,6 @@ pub struct Take {
     pub shot: usize,
     pub from: u32,
     pub long: u32,
-    /// Nobody has said how long.
-    pub guess: bool,
 }
 
 /// All shots with something in them, one after the other. `held` is one that has another length for now.
@@ -22,14 +29,8 @@ pub fn takes(board: &Board, held: Option<(usize, u32)>) -> Vec<Take> {
     let mut from = 0;
     let shots = board.shots.iter().enumerate().filter(|(_, s)| !s.blank());
     let take = |(shot, s): (usize, &std::sync::Arc<crate::board::Shot>)| {
-        let time = held.filter(|h| h.0 == shot).map_or(s.time, |h| h.1);
-        let long = if time == 0 { GUESS } else { time };
-        let take = Take {
-            shot,
-            from,
-            long,
-            guess: time == 0,
-        };
+        let long = held.filter(|h| h.0 == shot).map_or(long(s), |h| h.1);
+        let take = Take { shot, from, long };
         from += long;
         take
     };
@@ -50,9 +51,8 @@ pub fn whole(takes: &[Take]) -> f32 {
     takes.last().map_or(0., |t| (t.from + t.long) as f32 / 10.)
 }
 
-/// The two pictures of a shot are both seen only where the page has them.
 fn two(board: &Board, shot: usize) -> bool {
-    board.layout == Layout::Pairs && !board.shot(shot).last.blank()
+    !board.shot(shot).last.blank()
 }
 
 /// The picture that is there when so much of a shot is over.
@@ -63,21 +63,24 @@ pub fn picture(board: &Board, shot: usize, over: f32) -> Slot {
 
 /// What the camera sees of the picture, in its units. It is never more than all of it.
 pub fn seen(board: &Board, shot: usize, over: f32, long: f32) -> Area {
-    let ratio = board.ratio();
+    // Where it goes is in the two pictures.
+    let still = two(board, shot);
+    let shot = board.shot(shot);
+    let how = if still { "固定" } else { shot.way };
+    moves(how, &shot.first, board.ratio(), over, long)
+}
+
+/// What a camera sees of a picture that moves like this.
+pub fn moves(how: &str, picture: &Picture, ratio: f32, over: f32, long: f32) -> Area {
     let all = Eye {
         x: WIDE / 2.,
         y: 0.,
         w: WIDE,
     };
-    // Where it goes is in the two pictures.
-    if two(board, shot) {
-        return all.area(ratio);
-    }
-    let shot = board.shot(shot);
     // It rests for a moment at both ends.
     let t = ((over - 0.08) / 0.84).clamp(0., 1.);
     let t = t * t * (3. - 2. * t);
-    if shot.way == "手持" {
+    if how == "手持" {
         let second = over * long;
         let wave = |a: f32, b: f32| (second * a).sin() * 0.6 + (second * b).sin() * 0.4;
         let eye = Eye {
@@ -87,7 +90,7 @@ pub fn seen(board: &Board, shot: usize, over: f32, long: f32) -> Area {
         };
         return eye.area(ratio);
     }
-    let (from, to) = way(shot.way, &shot.first, all, ratio);
+    let (from, to) = way(how, picture, all, ratio);
     from.to(to, t).area(ratio)
 }
 
@@ -215,14 +218,8 @@ mod tests {
         board.shot_mut(3).time = 5;
         board.shot_mut(6);
         let all = takes(&board, None);
-        let short: Vec<_> = all
-            .iter()
-            .map(|t| (t.shot, t.from, t.long, t.guess))
-            .collect();
-        assert_eq!(
-            short,
-            [(0, 0, 15, false), (2, 15, 20, true), (3, 35, 5, false)]
-        );
+        let short: Vec<_> = all.iter().map(|t| (t.shot, t.from, t.long)).collect();
+        assert_eq!(short, [(0, 0, 15), (2, 15, 20), (3, 35, 5)]);
         assert_eq!(whole(&all), 4.);
         for (second, shot, over) in [
             (0., 0, 0.),
@@ -240,7 +237,7 @@ mod tests {
         assert_eq!(whole(&[]), 0.);
         // One that is held has its length for now, and the next ones move.
         let held = takes(&board, Some((2, 40)));
-        assert_eq!((held[1].long, held[1].guess, held[2].from), (40, false, 55));
+        assert_eq!((held[1].long, held[2].from), (40, 55));
     }
 
     #[test]
@@ -327,14 +324,13 @@ mod tests {
     }
 
     #[test]
-    fn the_last_picture_comes_after_the_first_where_a_page_has_both() {
+    fn the_last_picture_comes_after_the_first() {
         let mut board = with("推", Vec::new());
         let slot = |last| Slot { shot: 0, last };
         let line = Arc::new(Mark::Camera(dot(0., 0.), dot(300., 0.)));
         board.picture_mut(slot(false)).marks.push(line.clone());
-        board.picture_mut(slot(true)).marks.push(line);
         assert_eq!(picture(&board, 0, 0.9), slot(false));
-        board.layout = Layout::Pairs;
+        board.picture_mut(slot(true)).marks.push(line);
         assert_eq!(picture(&board, 0, 0.2), slot(false));
         assert_eq!(picture(&board, 0, 0.9), slot(true));
         assert_eq!(seen(&board, 0, 1., 3.).w, WIDE);

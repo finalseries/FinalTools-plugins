@@ -1,4 +1,4 @@
-//! What is typed: what is known of a shot, in boxes beside the page, and notes in a picture, in a box on it.
+//! What is typed: what is known of a shot, in boxes that open where it stands, and notes in a picture, in a box on it.
 
 mod theme {
     pub use crate::theme::{accent as blue, faint as ink3, selection, text as ink};
@@ -10,13 +10,19 @@ use gpui::{Entity, Focusable, Subscription};
 
 use super::*;
 use crate::board::{seconds, tenths, Note};
-use crate::sheet::What;
 pub(super) use field::{Field, Said};
 
 /// How large the box of a note is.
-pub(super) const NOTE: (f32, f32) = (260., 34.);
+const NOTE: (f32, f32) = (260., 34.);
 
-/// In the order they are gone through.
+/// What of a shot is typed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum What {
+    Time,
+    Act,
+    Say,
+}
+
 const ALL: [What; 3] = [What::Time, What::Act, What::Say];
 
 pub(super) struct Fields {
@@ -43,7 +49,7 @@ impl Fields {
             field
         };
         Fields {
-            time: make(What::Time, "–", None),
+            time: make(What::Time, "2", None),
             act: make(What::Act, "这一格里发生什么", Some(20.)),
             say: make(What::Say, "谁说了什么，有什么声音", Some(20.)),
         }
@@ -99,7 +105,10 @@ impl Desk {
     fn typed(&mut self, what: What, said: &Said, window: &mut Window, cx: &mut Context<Self>) {
         match said {
             Said::Changed => {}
-            Said::Enter => return self.next_field(false, window, cx),
+            Said::Enter => {
+                self.card = None;
+                return window.focus(&self.focus, cx);
+            }
             Said::Files(paths) => {
                 if let Some(path) = paths.first() {
                     self.refer_to(path.clone(), self.slot, cx);
@@ -149,9 +158,19 @@ impl Desk {
         self.history.keep(&self.board);
     }
 
+    /// Opens the box where something of the shot is typed.
     pub(super) fn focus_field(&mut self, what: What, window: &mut Window, cx: &mut Context<Self>) {
-        let focus = self.fields.of(what).focus_handle(cx);
-        window.focus(&focus, cx);
+        self.card = match what {
+            What::Time => Some(Card::Time),
+            _ if self.skin() == Skin::List => None,
+            _ => Some(Card::Words),
+        };
+        let field = self.fields.of(what).clone();
+        if what == What::Time {
+            field.update(cx, |f, cx| f.select_all(cx));
+        }
+        window.focus(&field.focus_handle(cx), cx);
+        cx.notify();
     }
 
     /// Whether something that is typed goes into a box.
@@ -164,31 +183,22 @@ impl Desk {
     /// From one box to the next, and from the last one to the next shot.
     pub(super) fn next_field(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
         let focused = |w: &What| self.fields.of(*w).focus_handle(cx).is_focused(window);
-        let Some(n) = ALL.iter().position(focused) else {
-            self.settle(cx);
-            return window.focus(&self.focus, cx);
-        };
-        let what = match n.checked_add_signed(if back { -1 } else { 1 }) {
-            Some(n) if n < ALL.len() => ALL[n],
-            next => {
-                let forward = next.is_some();
-                let shot = self.slot.shot;
-                let slot = Slot {
-                    shot: if forward {
-                        shot + 1
-                    } else {
-                        shot.saturating_sub(1)
-                    },
-                    last: false,
-                };
-                if slot.shot == shot || self.board.layout.cell(slot) >= self.count() {
+        let what = match (ALL.into_iter().find(focused), back) {
+            (None, _) => {
+                self.settle(cx);
+                return window.focus(&self.focus, cx);
+            }
+            (Some(What::Time), _) | (Some(What::Say), true) => What::Act,
+            (Some(What::Act), false) => What::Say,
+            (Some(what), _) => {
+                let to = self.slot.shot.checked_add_signed(if back { -1 } else { 1 });
+                let Some(shot) = to.filter(|n| *n < self.count()) else {
                     return;
-                }
-                self.go(slot, cx);
-                if forward {
-                    ALL[0]
-                } else {
-                    ALL[ALL.len() - 1]
+                };
+                self.go(Slot { shot, last: false }, cx);
+                match what {
+                    What::Act => What::Say,
+                    _ => What::Act,
                 }
             }
         };
@@ -241,7 +251,7 @@ impl Desk {
             field,
             _told: [told, left],
         });
-        self.picked = None;
+        (self.picked, self.card) = (None, None);
         cx.notify();
     }
 
@@ -264,8 +274,8 @@ impl Desk {
             _ => Note {
                 at: note.at,
                 text,
-                size: LETTERS[self.widths[2]],
-                color: INKS[self.colors[1]],
+                size: LETTERS[self.widths[3]],
+                color: INKS[self.color],
             },
         };
         self.keep(cx);
@@ -283,17 +293,19 @@ impl Desk {
     /// Where the box is in the window.
     pub(super) fn note_place(&self) -> Option<Bounds<Pixels>> {
         let note = self.note.as_ref()?;
-        let area = self.area(note.slot)?;
-        let k = area.w / WIDE;
-        let (x, y) = (area.x + note.at.x * k, area.y + area.h / 2. + note.at.y * k);
         let (w, h) = NOTE;
-        let v = self.view;
+        let at = self.place(Area {
+            x: note.at.x,
+            y: note.at.y + self.sheet().h / 2.,
+            w: 0.,
+            h: 0.,
+        });
         let room = self.bounds.size;
-        let within = |v: f32, room: Pixels, own: f32| v.min(f32::from(room) - own).max(0.);
-        let left = within(v.x + x * v.k - 9., room.width, w);
-        let top = within(v.y + y * v.k - h / 2., room.height, h);
+        let within = |v: Pixels, room: Pixels, own: f32| v.min(room - px(own)).max(px(0.));
+        let left = within(at.origin.x - px(9.), room.width, w);
+        let top = within(at.origin.y - px(h / 2.), room.height, h);
         Some(Bounds {
-            origin: self.bounds.origin + point(px(left), px(top)),
+            origin: point(left, top),
             size: gpui::size(px(w), px(h)),
         })
     }
