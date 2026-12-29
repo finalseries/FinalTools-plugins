@@ -318,9 +318,9 @@ impl Desk {
                     let blue = gpui::Hsla::from(gpui::rgb(0x7b8fd6)).opacity(0.28);
                     all.push(ducks.when(on, |d| d.bg(blue)).into_any_element());
                 }
-                let old = cue.sound.clone();
+                let (tag, old) = (cue.tag, cue.sound.clone());
                 let swap = self.act("换一个", false, cx, move |desk, cx| {
-                    desk.ask_sound(For::Swap(place, old.clone()), cx)
+                    desk.ask_sound(For::Swap(tag, old.clone()), cx)
                 });
                 all.push(swap.into_any_element());
             }

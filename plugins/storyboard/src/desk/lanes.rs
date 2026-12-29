@@ -607,7 +607,13 @@ impl Desk {
         let far = f32::from(at.x - grab.from.x) + self.player.scroll - grab.scroll;
         let (segs, takes) = (self.segs(), self.takes());
         let whole = film::whole(&takes);
-        let (was, red, mine) = (grab.was.clone(), Some(grab.second), grab.place);
+        let (mut was, red, mine) = (grab.was.clone(), Some(grab.second), grab.place);
+        if let Till::Shot(id) = was.cue.till {
+            // Without its shot it is as long as it says, and stays so where that shot would end it again.
+            if cues::shot_ends(&self.board, &takes, id, was.from).is_none() {
+                was.cue.till = Till::Long;
+            }
+        }
         let second = |x: f32| super::row::second(&segs, x);
         // Which shot it is in, and how far.
         let where_ = |at: f32| cues::shot_at(&takes, at).unwrap_or_default();
@@ -654,10 +660,11 @@ impl Desk {
                 let mut cue = was.cue.clone();
                 cue.at = from;
                 cue.skip = was.cue.skip + from - was.from;
-                if cue.till == Till::Long {
+                cue.long = match cue.till {
                     // The end of the film may hide some of it.
-                    cue.long = was.cue.long + was.from - from;
-                }
+                    Till::Long => was.cue.long + was.from - from,
+                    _ => was.to - from,
+                };
                 let says = match from < 0.01 {
                     true => "从头开始".to_string(),
                     false => format!("{}进来", shot_says(from)),
@@ -684,6 +691,10 @@ impl Desk {
                 cue.at = from.max(0.);
                 cue.skip = (-from).max(0.) + if was.from > 0. { was.cue.skip } else { 0. };
                 cue.skip = cue.skip.min(most);
+                if cue.till != Till::Long {
+                    // Behind its shot it is as long as it was.
+                    cue.long = was.to - was.from;
+                }
                 let says = match (cue.at > 0., cue.skip > 0.05) {
                     (true, _) => format!("{}进来", shot_says(cue.at)),
                     (_, true) => format!("跳过前面 {}", minutes(cue.skip)),

@@ -37,18 +37,24 @@ pub fn shot_at(takes: &[Take], second: f32) -> Option<(usize, f32)> {
     Some((take.shot, into.clamp(0., long)))
 }
 
+/// When something begins that is in a shot of so many seconds: while the shot is there, however short that has become.
+pub fn begins(at: f32, long: f32) -> f32 {
+    at.clamp(0., long - LEAST)
+}
+
+/// When the shot is over with which something ends that begins then. None if that shot is gone, or over before.
+pub fn shot_ends(board: &Board, takes: &[Take], id: u32, from: f32) -> Option<f32> {
+    let of = takes.iter().find(|t| board.shot(t.shot).id == id)?;
+    let to = (of.from + of.long) as f32 / 10.;
+    (to > from + LEAST - 0.01).then_some(to)
+}
+
 /// When it is over.
 fn until(board: &Board, takes: &[Take], cue: &Cue, from: f32, whole: f32) -> f32 {
     let to = match cue.till {
         Till::End => whole,
         Till::Long => from + cue.long,
-        Till::Shot(id) => {
-            let of = takes.iter().find(|t| board.shot(t.shot).id == id);
-            // A shot that is gone, or that is over before.
-            let to = of.map(|t| (t.from + t.long) as f32 / 10.);
-            let to = to.filter(|to| *to > from + LEAST - 0.01);
-            to.unwrap_or(from + cue.long)
-        }
+        Till::Shot(id) => shot_ends(board, takes, id, from).unwrap_or(from + cue.long),
     };
     to.min(whole)
 }
@@ -70,15 +76,14 @@ pub fn spans(board: &Board, takes: &[Take]) -> Vec<Span> {
     for take in takes {
         let shot = board.shot(take.shot);
         let long = take.long as f32 / 10.;
-        // It begins while the shot is there, however short that has become.
-        let begins = |cue: &Cue| take.from as f32 / 10. + cue.at.clamp(0., long - LEAST);
+        let first = take.from as f32 / 10.;
         if let Some(cue) = &shot.line {
-            let from = begins(cue);
+            let from = first + begins(cue.at, long);
             let to = (from + cue.sound.seconds()).min(whole);
             lines.push(span(Place::Line(take.shot), cue, from, to));
         }
         for (n, cue) in shot.noises.iter().enumerate() {
-            let from = begins(cue);
+            let from = first + begins(cue.at, long);
             let to = until(board, takes, cue, from, whole);
             noises.push(span(Place::Noise(take.shot, n), cue, from, to));
         }
@@ -113,7 +118,7 @@ pub fn over(board: &Board, shot: usize) -> Option<f32> {
     let s = board.shot(shot);
     let cue = s.line.as_ref()?;
     let long = film::long(s) as f32 / 10.;
-    let more = cue.at.clamp(0., long - LEAST) + cue.sound.seconds() - long;
+    let more = begins(cue.at, long) + cue.sound.seconds() - long;
     (more > 0.06).then_some(more)
 }
 
@@ -201,13 +206,17 @@ pub(crate) mod tests {
         rain.till = Till::Shot(id);
         board.shot_mut(0).noises = vec![rain];
         assert_ne!(board.id(1), id);
+        // Nor when only somebody who waits for a file knows it.
+        let last = board.id(2);
+        board.remove(2);
+        assert_ne!(board.id(2), last);
     }
 
     #[test]
     fn a_noise_ends_with_a_shot() {
         let mut board = board();
         let id = board.id(1);
-        assert_eq!((id, board.id(1), board.id(2)), (1, 1, 2));
+        assert!(id != 0 && board.id(1) == id && board.id(2) != id);
         let mut rain = Cue::noise(sound("雨", 1.), 0.5);
         rain.till = Till::Shot(id);
         board.shot_mut(0).noises = vec![rain.clone()];

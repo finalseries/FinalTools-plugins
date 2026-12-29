@@ -9,7 +9,7 @@ use crate::cues::{self, Span};
 use crate::film;
 use crate::mix::Mix;
 use crate::noise;
-use crate::sound::{self, Cue, Sound, Source, Till, RATE};
+use crate::sound::{self, Cue, Sound, Source, Tag, Till, RATE};
 
 /// While the film runs the hand is so much behind the ear.
 const BEHIND: f32 = 0.12;
@@ -40,7 +40,7 @@ pub(super) enum For {
     Noise(Option<f32>),
     Music,
     /// It comes in place of another one, if that is still there.
-    Swap(Place, Arc<Sound>),
+    Swap(Tag, Arc<Sound>),
     /// Nobody has said it yet: it was let go here, on this shot.
     Ask(Point<Pixels>, usize),
 }
@@ -269,6 +269,10 @@ impl Desk {
         match take.ear.is() {
             Ears::Opens => {}
             Ears::Deaf(why) => {
+                // What it heard before is kept.
+                if take.ear.so_far().0 > 0. {
+                    self.end_take(true, cx);
+                }
                 self.sounds.take = None;
                 self.say(why, cx);
             }
@@ -390,8 +394,10 @@ impl Desk {
         self.end_take(true, cx);
         let (shot, into) = cues::shot_at(&self.takes(), second.max(0.))?;
         let at = (into * 20.).round() / 20.;
-        let noises = &self.board.shot(shot).noises;
-        let same = |c: &Cue| Arc::ptr_eq(&c.sound, sound) && (c.at - at).abs() < 0.05;
+        let is = self.board.shot(shot);
+        let begins = |at: f32| cues::begins(at, film::long(is) as f32 / 10.);
+        let same = |c: &Cue| c.sound == *sound && (begins(c.at) - begins(at)).abs() < 0.05;
+        let noises = &is.noises;
         // Tapped twice where the film stands still, it is only heard again.
         if !runs && noises.iter().any(same) {
             return None;
@@ -442,12 +448,12 @@ impl Desk {
         let time = cues::need(film::long(is) as f32 / 10. + over);
         self.settle(cx);
         self.keep(cx);
-        let begins = film::long(self.board.shot(shot)) as f32 / 10. - cues::LEAST;
+        let long = film::long(self.board.shot(shot)) as f32 / 10.;
         let shot_ = self.board.shot_mut(shot);
         shot_.time = time;
         if let Some(line) = &mut shot_.line {
             // It began earlier in a shot that was too short, and stays there.
-            line.at = line.at.clamp(0., begins);
+            line.at = cues::begins(line.at, long);
         }
         self.changed(cx);
         let said = crate::board::seconds(time);
@@ -490,8 +496,10 @@ impl Desk {
                 let made = made.or_insert_with(|| {
                     // The board may have it already.
                     let all = self.board.sounds().into_iter();
-                    let mut all = all.filter(|s| s.from == Source::Made && s.is_read());
+                    let mut all = all.filter(|s| s.from == Source::Made);
                     let there = all.find(|s| s.name == *name);
+                    // One of a board that was just opened may not be read yet.
+                    there.iter().for_each(|s| s.read());
                     there.unwrap_or_else(|| Arc::new(Sound::made(name).expect("one of ALL")))
                 });
                 made.clone()
@@ -515,6 +523,7 @@ impl Desk {
     pub(super) fn ask_sound(&mut self, what: For, cx: &mut Context<Self>) {
         self.pause(cx);
         let whose = self.whose(&what);
+        let place = self.place.clone();
         let asked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -524,6 +533,10 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = asked.await {
                 let _ = this.update(cx, |desk, cx| {
+                    // Another board may be open by now.
+                    if !Arc::ptr_eq(&place.0, &desk.place.0) {
+                        return;
+                    }
                     if let (Some(path), Some(what)) = (paths.first(), desk.still(what, whose)) {
                         desk.load_sound(path, what, cx);
                     }
@@ -588,8 +601,16 @@ impl Desk {
         .detach();
     }
 
+    /// The same one that is there already, if it is: it is saved once.
+    fn known(&self, sound: Arc<Sound>) -> Arc<Sound> {
+        let own = self.sounds.own.iter().cloned();
+        let mut all = self.board.sounds().into_iter().chain(own);
+        all.find(|s| *s == sound).unwrap_or(sound)
+    }
+
     pub(super) fn got_sound(&mut self, sound: Arc<Sound>, what: For, cx: &mut Context<Self>) {
         self.settle(cx);
+        let sound = self.known(sound);
         match what {
             For::Line(shot) => {
                 self.set_line(shot, sound, cx);
@@ -607,11 +628,14 @@ impl Desk {
                 self.set_music(sound, cx);
                 self.begin_mix(cx);
             }
-            For::Swap(place, old) => {
-                let there = self.board.cue(place).map(|c| c.sound.clone());
-                if !there.is_some_and(|s| Arc::ptr_eq(&s, &old))
-                    || !self.has_room(&sound, Some(place), cx)
-                {
+            For::Swap(tag, old) => {
+                // It may have been moved since, or others were removed before it.
+                let place = self.board.place(tag);
+                let same = |p: &Place| self.board.cue(*p).is_some_and(|c| c.sound == old);
+                let Some(place) = place.filter(same) else {
+                    return self.say("那个声音已经不在了，没有换", cx);
+                };
+                if !self.has_room(&sound, Some(place), cx) {
                     return;
                 }
                 let sound = match place {

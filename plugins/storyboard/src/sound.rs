@@ -1,5 +1,6 @@
 //! Sounds: what is said, noises and music, as samples, and what is known of where they came from.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::noise;
@@ -203,6 +204,28 @@ pub enum Till {
     End,
 }
 
+/// Tells a sound in the film from all others, wherever it is moved to. It is not saved, and two that are the same but for it
+/// are equal.
+#[derive(Clone, Copy, Debug)]
+pub struct Tag(u64);
+
+impl Tag {
+    pub fn fresh() -> Tag {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        Tag(NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    pub fn is(self, other: Tag) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl PartialEq for Tag {
+    fn eq(&self, _: &Tag) -> bool {
+        true
+    }
+}
+
 /// A sound in the film.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
@@ -218,6 +241,7 @@ pub struct Cue {
     pub off: bool,
     /// It becomes quiet while somebody speaks.
     pub ducks: bool,
+    pub tag: Tag,
 }
 
 impl Cue {
@@ -230,6 +254,7 @@ impl Cue {
             loud,
             off: false,
             ducks: false,
+            tag: Tag::fresh(),
             sound,
         }
     }

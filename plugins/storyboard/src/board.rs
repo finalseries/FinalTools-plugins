@@ -1,9 +1,10 @@
 //! What is drawn: shots, their pictures, and the marks in a picture. A picture is 1000 units wide, and its height is
 //! counted from the middle, so what is drawn stays in the middle when the ratio changes.
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use crate::sound::{Cue, Sound, Till};
+use crate::sound::{Cue, Sound, Tag, Till};
 
 pub const WIDE: f32 = 1000.;
 
@@ -433,6 +434,17 @@ impl Board {
         }
     }
 
+    /// Where the sound is now. None when it is gone.
+    pub fn place(&self, tag: Tag) -> Option<Place> {
+        let is = |cue: &Cue| cue.tag.is(tag);
+        let mut shots = self.shots.iter().enumerate();
+        let of = shots.find_map(|(shot, s)| match s.noises.iter().position(is) {
+            Some(n) => Some(Place::Noise(shot, n)),
+            None => s.line.as_ref().is_some_and(is).then_some(Place::Line(shot)),
+        });
+        of.or(self.music.as_ref().is_some_and(is).then_some(Place::Music))
+    }
+
     /// All sounds, each once.
     pub fn sounds(&self) -> Vec<Arc<Sound>> {
         let cues = self
@@ -448,10 +460,13 @@ impl Board {
         all
     }
 
-    /// What a sound that is to end with this shot knows it by.
+    /// What a sound that is to end with this shot knows it by, or one that is still read for it.
     pub fn id(&mut self, shot: usize) -> u32 {
+        // Who asks may still know it when the shot is gone, so no other shot gets the same one later.
+        static NEXT: AtomicU32 = AtomicU32::new(1);
         let has = self.shot(shot).id;
         if has != 0 {
+            NEXT.fetch_max(has.saturating_add(1), Ordering::Relaxed);
             return has;
         }
         // One that is gone may still be known to a sound, and nobody else is called like it.
@@ -460,8 +475,14 @@ impl Board {
             Till::Shot(id) => Some(id),
             _ => None,
         });
-        let all = self.shots.iter().map(|s| s.id).chain(known);
-        let new = all.max().unwrap_or(0) + 1;
+        let all: Vec<_> = self.shots.iter().map(|s| s.id).chain(known).collect();
+        let new = loop {
+            let new = NEXT.fetch_add(1, Ordering::Relaxed);
+            // A shot without one has 0.
+            if new != 0 && !all.contains(&new) {
+                break new;
+            }
+        };
         self.shot_mut(shot).id = new;
         new
     }
@@ -508,6 +529,9 @@ impl Board {
     pub fn double(&mut self, n: usize) {
         let mut copy = self.shot(n).clone();
         let old = std::mem::take(&mut copy.id);
+        for cue in copy.line.iter_mut().chain(&mut copy.noises) {
+            cue.tag = Tag::fresh();
+        }
         self.insert(n + 1, Arc::new(copy));
         let own = |cue: &Cue| old != 0 && cue.till == Till::Shot(old);
         if self.shot(n + 1).noises.iter().any(own) {

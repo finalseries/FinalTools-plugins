@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -475,26 +475,34 @@ struct Heard {
 pub struct Ear {
     heard: Arc<Mutex<Heard>>,
     stops: Arc<AtomicBool>,
+    /// Closed when nothing more is written down.
+    over: mpsc::Receiver<()>,
 }
 
 impl Ear {
     pub fn new() -> Ear {
+        let (goes, over) = mpsc::channel::<()>();
         let ear = Ear {
             heard: Arc::default(),
             stops: Arc::default(),
+            over,
         };
         // The tests do not listen.
         if !cfg!(test) {
             let (heard, stops) = (ear.heard.clone(), ear.stops.clone());
             thread::spawn(move || {
+                let _goes = goes;
                 let _com = Com::start();
                 if let Err(e) = listen(&heard, &stops) {
-                    let deaf = if e.code() == E_ACCESSDENIED {
+                    let mut heard = lock(&heard);
+                    let deaf = if heard.is == Ears::Hears {
+                        "麦克风断开了"
+                    } else if e.code() == E_ACCESSDENIED {
                         "麦克风没有打开，到 Windows 设置里允许桌面应用使用麦克风"
                     } else {
                         "没有找到麦克风，可以选声音文件"
                     };
-                    lock(&heard).is = Ears::Deaf(deaf);
+                    heard.is = Ears::Deaf(deaf);
                 }
             });
         }
@@ -511,8 +519,13 @@ impl Ear {
         (heard.samples.len() as f32 / RATE as f32, heard.loud)
     }
 
-    /// All that was heard.
+    /// All that was heard, to the moment this is called.
     pub fn take(self) -> Vec<f32> {
+        self.stops.store(true, Ordering::Relaxed);
+        if self.is() == Ears::Hears {
+            // The last of it is still written down. A microphone that hangs is not waited for.
+            let _ = self.over.recv_timeout(Duration::from_millis(500));
+        }
         std::mem::take(&mut lock(&self.heard).samples)
     }
 
@@ -563,7 +576,9 @@ fn listen(heard: &Mutex<Heard>, stops: &AtomicBool) -> Result<()> {
         capture
     };
     let mut next = None;
-    while !stops.load(Ordering::Relaxed) {
+    loop {
+        // What is there when it is to stop is written down before it does.
+        let last = stops.load(Ordering::Relaxed);
         // SAFETY: Windows gives so many frames, one float each, until it gets them back. What is called silent need not be
         // written, so that is not read.
         unsafe {
@@ -591,10 +606,12 @@ fn listen(heard: &Mutex<Heard>, stops: &AtomicBool) -> Result<()> {
                 }
                 capture.ReleaseBuffer(count)?;
             }
+            if last {
+                return Ok(());
+            }
             WaitForSingleObject(ready.0, 100);
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -286,6 +286,15 @@ fn a_line_is_spoken_and_its_shot_becomes_as_long(cx: &mut TestAppContext) {
         d.listen(cx);
         assert!(d.sounds.take.is_none() && d.said.contains("麦克风"));
     });
+    // It is pulled out while somebody speaks: what was said before is kept.
+    cx.simulate_keystrokes("m");
+    desk.update(cx, |d, cx| {
+        d.ear().hears(&samples(1.2));
+        d.ear().goes_deaf("麦克风断开了");
+        d.listen(cx);
+        assert!(d.sounds.take.is_none() && d.said.contains("断开"));
+    });
+    near(line(0, cx).0.unwrap(), 1.2);
     // What is spoken belongs to its shot, wherever somebody goes meanwhile, and to none that comes in its place.
     cx.simulate_keystrokes("m");
     desk.update(cx, |d, _| d.ear().hears(&samples(3.)));
@@ -575,6 +584,73 @@ fn the_same_file_twice_is_one_pad_and_one_sound(cx: &mut TestAppContext) {
         d.got_sound(tone(0.3), For::Noise(Some(1.4)), cx);
         assert_eq!(d.board.sounds().len(), 1);
         assert_eq!(d.pads().len(), noise::ALL.len() + 1);
+    });
+}
+
+#[gpui::test]
+fn a_noise_that_is_changed_is_found_or_left(cx: &mut TestAppContext) {
+    let folder = Folder::new("swap");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        let old = tone(0.3);
+        d.add_noise(&old, Some(0.2), cx);
+        d.add_noise(&old, Some(0.6), cx);
+        d.add_noise(&tone(0.5), Some(1.5), cx);
+        let swap = |d: &Desk, n: usize| {
+            let cue = &d.board.shot(0).noises[n];
+            For::Swap(cue.tag, cue.sound.clone())
+        };
+        // The one before it is gone when the other sound is there. That is known already, and there once.
+        let what = swap(d, 1);
+        d.remove_cue(Place::Noise(0, 0), cx);
+        d.got_sound(tone(0.5), what, cx);
+        near(d.board.shot(0).noises[0].sound.seconds(), 0.5);
+        assert_eq!(d.board.sounds().len(), 1);
+        // The one itself is gone, and what is in its place stays.
+        let what = swap(d, 0);
+        d.remove_cue(Place::Noise(0, 0), cx);
+        d.got_sound(tone(0.8), what, cx);
+        assert!(d.said.contains("不在"), "{}", d.said);
+        assert_eq!(d.board.sounds().len(), 1);
+        near(d.board.sounds()[0].seconds(), 0.5);
+    });
+}
+
+#[gpui::test]
+fn tapped_twice_where_the_film_stands_a_noise_is_there_once(cx: &mut TestAppContext) {
+    let folder = Folder::new("once");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        // The shot is too short for where it was, and it is not read yet.
+        let sound = Arc::new(Sound::unread(noise::ALL[0].into(), Source::Made, 1.));
+        let cue = Cue::noise(sound.clone(), 9.);
+        d.board.shot_mut(0).noises = vec![cue];
+        d.changed(cx);
+        let from = d.spans()[0].from;
+        d.seek(from, cx);
+        d.press_pad(0, cx);
+        assert!(sound.is_read());
+    });
+    assert_eq!(count(&desk, cx), 1);
+}
+
+#[gpui::test]
+fn music_whose_shot_is_gone_keeps_its_end(cx: &mut TestAppContext) {
+    let folder = Folder::new("gone");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.got_sound(tone(20.), For::Music, cx);
+        d.edit_cue(Place::Music, cx, |cue| {
+            (cue.till, cue.long) = (Till::Shot(u32::MAX), 4.);
+        });
+    });
+    let at = block(&desk, Place::Music, cx);
+    let from = point(at.left() + px(1.), at.center().y);
+    pull(&desk, from, 1.4, "", cx);
+    desk.update(cx, |d, _| {
+        let span = &d.spans()[0];
+        assert!(span.from > 1.);
+        near(span.to, 4.);
     });
 }
 

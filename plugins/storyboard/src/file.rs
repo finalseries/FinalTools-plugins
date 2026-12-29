@@ -20,7 +20,7 @@ use crate::board::{
 };
 use crate::marks;
 use crate::noise;
-use crate::sound::{self, Cue, Sound, Source, Till};
+use crate::sound::{self, Cue, Sound, Source, Tag, Till};
 
 /// How the files end.
 pub const END: &str = "ftboard";
@@ -307,8 +307,11 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
         };
         let text = |what: &Value| what.as_str().unwrap_or_default().to_string();
         let time = shot["time"].as_u64().unwrap_or_default();
-        let noises = shot["noises"].as_array().into_iter().flatten().take(NOISES);
-        let noises: Result<Vec<_>, _> = noises.map(cue).collect();
+        let noises = shot["noises"].as_array().map_or(&[][..], |all| all);
+        if noises.len() > NOISES {
+            return Err(broken());
+        }
+        let noises: Result<Vec<_>, _> = noises.iter().map(cue).collect();
         board.shots.push(Arc::new(Shot {
             size: one(&SIZES, &shot["size"]),
             way: one(&WAYS, &shot["move"]),
@@ -320,7 +323,9 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             last: picture(&shot["last"]).ok_or_else(broken)?,
             line: cue(&shot["line"])?,
             noises: noises?.into_iter().flatten().collect(),
-            id: shot["id"].as_u64().map_or(0, |id| id.min(1 << 30) as u32),
+            id: shot["id"]
+                .as_u64()
+                .map_or(0, |id| id.try_into().unwrap_or(0)),
         }));
     }
     Ok(board)
@@ -368,6 +373,7 @@ fn uncue(sounds: &[Arc<Sound>], value: &Value) -> Option<Cue> {
         loud: number(&value["loud"], 1.)?,
         off: value["off"].as_bool()?,
         ducks: value["ducks"].as_bool()?,
+        tag: Tag::fresh(),
     })
 }
 
@@ -811,7 +817,8 @@ pub(crate) mod tests {
         assert!(back.shots[1].plain && !back.shots[2].plain);
         // Each sound is there once, and is read when it is wanted.
         assert_eq!(back.music, board.music);
-        assert_eq!((back.shots[3].id, back.sounds().len()), (1, 2));
+        assert_eq!(back.sounds().len(), 2);
+        assert!(back.shots[3].id != 0);
         for sound in back.sounds() {
             assert!(!sound.is_read());
             sound.read();
@@ -905,6 +912,13 @@ pub(crate) mod tests {
         sound["shots"][0]["noises"] = json!([cue]);
         let rain = with(sound.clone()).unwrap().shot(0).noises[0].clone();
         assert_eq!((rain.loud, rain.till), (1., Till::End));
+        // More than there can be would be lost when it is saved again.
+        let mut many = sound.clone();
+        let cue = many["shots"][0]["noises"][0].clone();
+        many["shots"][0]["noises"] = vec![cue.clone(); NOISES].into();
+        assert!(with(many.clone()).is_ok());
+        many["shots"][0]["noises"] = vec![cue; NOISES + 1].into();
+        assert!(with(many).is_err());
         for (what, value) in [
             ("sound", json!(1)),
             ("till", json!("x")),
