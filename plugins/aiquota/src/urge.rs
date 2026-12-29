@@ -1,7 +1,7 @@
 //! What about an account asks to be seen, and which comes first: what is lost if nobody looks, before what is used up.
 
 use crate::hub::State;
-use crate::service::{Account, Limit};
+use crate::service::{Account, Limit, WEEK};
 
 const HOUR: u64 = 60 * 60;
 const DAY: u64 = 24 * HOUR;
@@ -9,7 +9,7 @@ const DAY: u64 = 24 * HOUR;
 const SOON: u64 = DAY;
 const MUCH: u8 = 30;
 /// Of a limit that starts anew every few hours nothing worth telling is lost.
-const LONG: u32 = 7 * 24 * 60;
+const LONG: u32 = WEEK;
 /// Less than this is left of what there was, in percent.
 const LITTLE: u8 = 20;
 
@@ -26,9 +26,24 @@ pub enum Urge {
     Card(u64),
 }
 
-/// The limit an account is told by: the longest.
+/// The limit an account is told by.
 pub fn first(state: &State, account: Account, now: u64) -> Option<&Limit> {
-    state.kept.said.get(&account)?.limits(now).first().copied()
+    state.kept.said.get(&account)?.first(now)
+}
+
+/// The one that ends it first: of those that do not start anew within hours, and the one it is told by, the one with the
+/// least left. A month that is used up leaves nothing of a week.
+pub fn scarce(state: &State, account: Account, now: u64) -> Option<&Limit> {
+    let reading = state.kept.said.get(&account)?;
+    let long = reading
+        .limits(now)
+        .into_iter()
+        .filter(|l| l.minutes >= LONG);
+    reading
+        .first(now)
+        .into_iter()
+        .chain(long)
+        .min_by_key(|l| l.left)
 }
 
 pub fn urge(state: &State, account: Account, now: u64) -> Option<Urge> {
@@ -36,8 +51,10 @@ pub fn urge(state: &State, account: Account, now: u64) -> Option<Urge> {
     let days = u64::from(state.kept.remind.days);
     let card = reading.cards(now).first().and_then(|c| c.expires);
     let card = card.map(|e| e - now).filter(|left| *left <= days * DAY);
-    let limit = first(state, account, now);
-    let unused = limit
+    let low = scarce(state, account, now).map(|l| l.left);
+    let low = low.filter(|l| *l < LITTLE);
+    let unused = first(state, account, now)
+        .filter(|_| low.is_none())
         .filter(|l| l.minutes >= LONG && l.left >= MUCH)
         .and_then(|l| l.resets)
         .map(|r| r.saturating_sub(now))
@@ -45,7 +62,7 @@ pub fn urge(state: &State, account: Account, now: u64) -> Option<Urge> {
     let all = [
         card.filter(|left| *left <= DAY).map(Urge::LastDay),
         unused.map(Urge::Unused),
-        limit.map(|l| l.left).filter(|l| *l < LITTLE).map(Urge::Low),
+        low.map(Urge::Low),
         card.map(Urge::Card),
     ];
     all.into_iter().flatten().min()
@@ -86,7 +103,7 @@ pub fn large(
     picked: Option<Account>,
     now: u64,
 ) -> (Vec<Account>, Vec<Account>) {
-    let left = |a: &Account| first(state, *a, now).map(|l| l.left);
+    let left = |a: &Account| scarce(state, *a, now).map(|l| l.left);
     let mut all = shown.to_vec();
     // Those nothing is known of are the last.
     all.sort_by_key(|a| {
@@ -119,7 +136,7 @@ pub fn large(
 /// Whether the ring of `front` in the input row says whose it is: before another takes its place, and as long as one does.
 pub fn named(state: &State, front: Account, others: &[Account], now: u64) -> bool {
     let usual = others.iter().all(|a| front < *a);
-    let half = first(state, front, now).is_some_and(|l| l.left <= 50);
+    let half = scarce(state, front, now).is_some_and(|l| l.left <= 50);
     !others.is_empty() && (!usual || half || urge(state, front, now).is_some())
 }
 
@@ -182,6 +199,26 @@ mod tests {
     }
 
     #[test]
+    fn a_month_that_is_used_up_leaves_nothing_of_a_week() {
+        let a = of(Service::OpenCode, 2);
+        let mut state = state(&[(a, 64, 9, None)]);
+        let mut month = |left| {
+            let limits = &mut state.kept.said.get_mut(&a).unwrap().limits;
+            limits.truncate(1);
+            limits.push(Limit::new(43_200, left, Some(NOW + 90 * HOUR)));
+            limits.push(Limit::new(300, 1.0, None));
+            let told = first(&state, a, NOW).unwrap().minutes;
+            (
+                told,
+                scarce(&state, a, NOW).unwrap().left,
+                urge(&state, a, NOW),
+            )
+        };
+        assert_eq!(month(80.0), (WEEK, 64, Some(Urge::Unused(9 * HOUR))));
+        assert_eq!(month(12.0), (WEEK, 12, Some(Urge::Low(12))));
+    }
+
+    #[test]
     fn each_service_has_one_ring_and_the_one_that_asks_most_has_it() {
         let [claude, one, two, three, four] = [
             of(Service::Claude, 1),
@@ -213,7 +250,7 @@ mod tests {
 
     #[test]
     fn the_large_cards_are_for_those_that_ask_and_one_is_for_the_lowest() {
-        let all: Vec<_> = (1..=7).map(|n| of(Service::Gemini, n)).collect();
+        let all: Vec<_> = (1..=7).map(|n| of(Service::Antigravity, n)).collect();
         let numbers = |(large, rest): (Vec<Account>, Vec<Account>)| {
             [large, rest].map(|l| l.iter().map(|a| a.number).collect::<Vec<_>>())
         };

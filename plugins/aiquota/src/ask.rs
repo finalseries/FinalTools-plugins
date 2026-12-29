@@ -8,6 +8,8 @@
 //! | Codex | `account/rateLimits/read` and `account/read` of `codex app-server`; `account/rateLimitResetCredit/consume` uses a card, `account/login/start` signs in |
 //! | Grok CLI | `_x.ai/billing` of `grok agent stdio`, written down nowhere |
 //! | Antigravity CLI | `agy usage --json`, `agy login --status` for the address, `agy login` in a window of its own |
+//!
+//! OpenCode's program does not tell. Its service does, at the address it gives for that, for the key of the plan.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -22,7 +24,8 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::kept::{Pending, Store};
-use crate::service::{Account, Card, Failure, Limit, Service};
+use crate::net;
+use crate::service::{Account, Card, Failure, Limit, Service, WEEK};
 use crate::win::{self, Console, Job};
 
 /// How long a program has for all of its answer. Antigravity's unpacks itself each time.
@@ -38,6 +41,8 @@ const SIGNING: Duration = Duration::from_secs(15 * 60);
 const LOOK: Duration = Duration::from_millis(200);
 /// Seconds after which T3 Code's count of cards is too old.
 const OLD: u64 = 24 * 60 * 60;
+/// Where OpenCode tells what is left of its Go plan.
+const OPENCODE: &str = "https://opencode.ai/inference/go/v1/usage";
 
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -81,6 +86,8 @@ pub trait Ask: Send + Sync {
     fn redeem(&self, account: Account, program: &Path, card: &Pending) -> Outcome;
     /// Lets the person sign in to an account of their own once more, until `stop`.
     fn sign_in(&self, account: Account, program: &Path, stop: &AtomicBool) -> Result<(), Failure>;
+    /// Keeps the key the person typed for an account, which it is asked with from now on.
+    fn enter(&self, account: Account, key: &str) -> Result<(), Failure>;
     /// Opens an address in the person's browser.
     fn browse(&self, url: &str);
     /// In Unix seconds.
@@ -93,11 +100,15 @@ pub trait Ask: Send + Sync {
 pub struct Programs {
     /// The plug-in's own. They are run in its folder, so that none takes a project's settings for its own.
     store: Store,
+    opencode: String,
 }
 
 impl Programs {
     pub fn new(store: Store) -> Programs {
-        Programs { store }
+        Programs {
+            store,
+            opencode: OPENCODE.into(),
+        }
     }
 
     fn command(&self, account: Account, program: &Path) -> Command {
@@ -213,10 +224,10 @@ impl Programs {
         })
     }
 
-    fn gemini(&self, account: Account, program: &Path, mail: bool) -> Result<Said, Failure> {
+    fn antigravity(&self, account: Account, program: &Path, mail: bool) -> Result<Said, Failure> {
         let mut command = self.command(account, program);
         command.args(["usage", "--json"]);
-        let limits = gemini(&whole(command)?)?;
+        let limits = antigravity(&whole(command)?)?;
         // Each start of it takes seconds, so not every time.
         let mail = mail.then(|| {
             let mut command = self.command(account, program);
@@ -231,8 +242,23 @@ impl Programs {
         })
     }
 
+    fn opencode(&self, account: Account) -> Result<Said, Failure> {
+        let key = self.store.key(account).ok_or(Failure::SignedOut)?;
+        let (status, answer) = net::get(&self.opencode, &key).ok_or(Failure::Silent)?;
+        let limits = match status {
+            200 => opencode(&serde_json::from_slice(&answer).map_err(|_| Failure::Unknown)?)?,
+            // No such key, or one without the plan.
+            401 | 403 => return Err(Failure::SignedOut),
+            _ => return Err(Failure::Unknown),
+        };
+        Ok(Said {
+            limits,
+            ..Said::default()
+        })
+    }
+
     /// Its program asks and answers in a window of its own, since it may want a code typed.
-    fn sign_in_gemini(
+    fn sign_in_antigravity(
         &self,
         account: Account,
         program: &Path,
@@ -247,7 +273,7 @@ impl Programs {
         // `start` gives it a window; the program is found by its name, so that no path has to be quoted for either `cmd`.
         // It outlives this plug-in, as would the browser it may have started.
         command
-            .raw_arg(r#"/d /c start "Gemini" /wait cmd /d /c agy login"#)
+            .raw_arg(r#"/d /c start "Antigravity" /wait cmd /d /c agy login"#)
             .env("PATH", path)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
@@ -301,7 +327,8 @@ impl Ask for Programs {
             Service::Claude => under("USERPROFILE", r".local\bin"),
             Service::ChatGpt => under("LOCALAPPDATA", r"Programs\OpenAI\Codex\bin"),
             Service::Grok => under("USERPROFILE", r".grok\bin"),
-            Service::Gemini => under("LOCALAPPDATA", r"agy\bin"),
+            Service::Antigravity => under("LOCALAPPDATA", r"agy\bin"),
+            Service::OpenCode => return None,
         };
         let path = std::env::var_os("PATH").unwrap_or_default();
         let folders = std::env::split_paths(&path)
@@ -320,7 +347,8 @@ impl Ask for Programs {
             Service::Claude => self.claude(account, program),
             Service::ChatGpt => self.codex(account, program),
             Service::Grok => self.grok(account, program),
-            Service::Gemini => self.gemini(account, program, mail),
+            Service::Antigravity => self.antigravity(account, program, mail),
+            Service::OpenCode => self.opencode(account),
         }
     }
 
@@ -358,9 +386,14 @@ impl Ask for Programs {
         std::fs::create_dir_all(self.store.of(account)).map_err(|_| Failure::Unknown)?;
         match account.service {
             Service::ChatGpt => self.sign_in_codex(account, program, stop),
-            Service::Gemini => self.sign_in_gemini(account, program, stop),
-            Service::Claude | Service::Grok => Err(Failure::Unknown),
+            Service::Antigravity => self.sign_in_antigravity(account, program, stop),
+            Service::Claude | Service::Grok | Service::OpenCode => Err(Failure::Unknown),
         }
+    }
+
+    fn enter(&self, account: Account, key: &str) -> Result<(), Failure> {
+        let kept = self.store.put_key(account, key);
+        kept.then_some(()).ok_or(Failure::Unknown)
     }
 
     fn browse(&self, url: &str) {
@@ -580,6 +613,16 @@ fn claude(answer: &Value) -> Result<Vec<Limit>, Failure> {
     some(limits.into_iter().filter_map(limit).collect())
 }
 
+fn opencode(answer: &Value) -> Result<Vec<Limit>, Failure> {
+    let limit = |(name, minutes)| {
+        let limit = &answer["usage"][name];
+        let used = limit["percent"].as_f64()?;
+        Some(Limit::new(minutes, 100.0 - used, unix(&limit["resetsAt"])))
+    };
+    let limits = [("rolling", 300), ("weekly", WEEK), ("monthly", 43_200)];
+    some(limits.into_iter().filter_map(limit).collect())
+}
+
 /// More than anybody has.
 const MOST_CARDS: u64 = 99;
 
@@ -672,7 +715,7 @@ fn grok(answer: &Value) -> Result<Vec<Limit>, Failure> {
     Ok(vec![Limit::new(minutes, 100.0 - used, end)])
 }
 
-fn gemini(answer: &Value) -> Result<Vec<Limit>, Failure> {
+fn antigravity(answer: &Value) -> Result<Vec<Limit>, Failure> {
     let list = |of: &Value, name: &str| of[name].as_array().cloned().unwrap_or_default();
     let groups = list(&answer["command"]["data"], "groups");
     let buckets = groups.iter().flat_map(|group| list(group, "buckets"));
@@ -736,7 +779,7 @@ mod tests {
             limit(10_080, 89, 1_798_329_600),
             limit(300, 100, 1_798_329_600),
         ];
-        assert_eq!(gemini(&said), Ok(both));
+        assert_eq!(antigravity(&said), Ok(both));
     }
 
     #[test]
@@ -806,7 +849,7 @@ mod tests {
         let out =
             json!({"subscription_type": null, "rate_limits_available": false, "rate_limits": null});
         assert_eq!(claude(&out), Err(Failure::SignedOut));
-        for read in [claude, codex, grok, gemini] {
+        for read in [claude, codex, grok, antigravity] {
             for said in [
                 json!({}),
                 json!(null),
@@ -851,18 +894,19 @@ set /p x="#;
         // One that ends, one that is not there, and one that says something else.
         let ends = write(&folder, "ends.cmd", "exit 1");
         let absent = folder.0.join("absent.exe");
-        for account in crate::service::ALL.map(Account::first) {
+        let services = crate::service::ALL.into_iter().filter(|s| !s.by_key());
+        for account in services.map(Account::first) {
             for program in [&ends, &absent] {
                 let said = programs.ask(account, program, true);
                 assert_eq!(said, Err(Failure::Unknown));
             }
         }
         let out = write(&folder, "out.cmd", "echo Error: not signed in 1>&2\nexit 1");
-        let gemini = Account::first(Service::Gemini);
-        assert_eq!(programs.ask(gemini, &out, true), Err(Failure::SignedOut));
+        let first = Account::first(Service::Antigravity);
+        assert_eq!(programs.ask(first, &out, true), Err(Failure::SignedOut));
         // What it started goes with it.
         let mut command =
-            programs.command(gemini, &write(&folder, "stays.cmd", "ping -n 60 127.0.0.1"));
+            programs.command(first, &write(&folder, "stays.cmd", "ping -n 60 127.0.0.1"));
         command.stdout(Stdio::piped());
         let (mut process, job) = start(&mut command).unwrap();
         let mut output = process.stdout.take().unwrap();
@@ -970,6 +1014,88 @@ set /p x="#;
         assert_eq!(programs.redeem(account, &codex, &card), Outcome::Unsent);
     }
 
+    /// A service that gives each question the next of these answers, and what it was asked.
+    fn service(answers: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let door = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/usage", door.local_addr().unwrap());
+        let serve = move |answer: String| {
+            let (mut line, _) = door.accept().unwrap();
+            let mut asked = String::new();
+            let mut lines = BufReader::new(line.try_clone().unwrap());
+            while !asked.ends_with("\r\n\r\n") {
+                assert_ne!(lines.read_line(&mut asked).unwrap(), 0);
+            }
+            line.write_all(answer.as_bytes()).unwrap();
+            asked
+        };
+        let asked = std::thread::spawn(move || answers.into_iter().map(serve).collect());
+        (url, asked)
+    }
+
+    #[test]
+    fn opencode_is_asked_itself_with_the_key_that_was_typed() {
+        let folder = Folder::new();
+        let store = Store::new(folder.0.clone());
+        let mut programs = Programs::new(store.clone());
+        let account = Account {
+            service: Service::OpenCode,
+            number: 2,
+        };
+        let ask = |programs: &Programs| programs.ask(account, Path::new(""), true);
+        assert_eq!(ask(&programs), Err(Failure::SignedOut), "there is no key");
+
+        let of = |percent: f64, resets: &str| json!({"status": "ok", "percent": percent, "resetsAt": resets});
+        let usage = json!({"usage": {
+            "rolling": of(12.0, "2026-12-25T15:00:00.000Z"),
+            "weekly": of(40.5, "2026-12-28T00:00:00.000Z"),
+            "monthly": of(71.0, "2027-01-09T00:00:00.000Z"),
+        }});
+        let reply = |status: &str, body: String| {
+            let length = body.len();
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )
+        };
+        let (url, asked) = service(vec![
+            reply("200 OK", usage.to_string()),
+            reply("401 Unauthorized", "{}".into()),
+            reply("403 Forbidden", "{}".into()),
+            reply("500 Oh", usage.to_string()),
+            reply("200 OK", "<html>".into()),
+            reply("200 OK", r#"{"usage":{}}"#.into()),
+            // It leads elsewhere, where the key is not to go.
+            reply("302 Found\r\nLocation: https://example.com/", String::new()),
+        ]);
+        programs.opencode = url;
+        assert_eq!(programs.enter(account, "sk-the-key"), Ok(()));
+        let said = ask(&programs).unwrap();
+        let wanted = [
+            limit(300, 88, 1_798_210_800),
+            limit(WEEK, 60, 1_798_416_000),
+            limit(43_200, 29, 1_799_452_800),
+        ];
+        assert_eq!((said.limits.as_slice(), said.mail), (&wanted[..], None));
+        assert_eq!(ask(&programs), Err(Failure::SignedOut));
+        assert_eq!(ask(&programs), Err(Failure::SignedOut));
+        for _ in 0..4 {
+            assert_eq!(ask(&programs), Err(Failure::Unknown));
+        }
+        for asked in asked.join().unwrap() {
+            assert!(asked.starts_with("GET /usage HTTP/1.1\r\n"), "{asked}");
+            assert!(asked.contains("Authorization: Bearer sk-the-key\r\n"));
+        }
+        // Nobody is there any more.
+        assert_eq!(ask(&programs), Err(Failure::Silent));
+
+        // It is not there to be read, and goes with the account.
+        let own = store.of(account);
+        for file in std::fs::read_dir(&own).unwrap() {
+            let kept = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!kept.windows(7).any(|w| w == b"the-key"));
+        }
+        assert!(store.forget(account) && store.key(account).is_none());
+    }
+
     /// Each in a folder of its own, and the first where the person has it.
     #[test]
     fn an_account_more_is_signed_in_by_its_program() {
@@ -985,15 +1111,15 @@ set /p x="#;
             env.map(|(k, _)| k.into_string().unwrap())
                 .collect::<Vec<_>>()
         };
-        assert!(env(Account::first(Service::Gemini)).is_empty());
+        assert!(env(Account::first(Service::Antigravity)).is_empty());
         assert_eq!(env(second(Service::ChatGpt)), ["CODEX_HOME"]);
 
         let line = r#"echo %1 %USERPROFILE% %AGY_CLI_FORCE_FILE_TOKEN_STORAGE%.>"%~dp0heard.txt""#;
         let agy = write(&folder, "agy.cmd", line);
-        let (gemini, stop) = (second(Service::Gemini), AtomicBool::new(false));
-        assert_eq!(programs.sign_in(gemini, &agy, &stop), Ok(()));
+        let (account, stop) = (second(Service::Antigravity), AtomicBool::new(false));
+        assert_eq!(programs.sign_in(account, &agy, &stop), Ok(()));
         let heard = std::fs::read_to_string(folder.0.join("heard.txt")).unwrap();
-        let own = store.of(gemini);
+        let own = store.of(account);
         assert_eq!(heard.trim(), format!("login {} 1.", own.display()));
         assert!(own.is_dir());
 
@@ -1003,7 +1129,7 @@ set /p x="#;
         let agy = write(&folder, "agy.cmd", line);
         let began = Instant::now();
         std::thread::scope(|scope| {
-            let signs = scope.spawn(|| programs.sign_in(gemini, &agy, &stop));
+            let signs = scope.spawn(|| programs.sign_in(account, &agy, &stop));
             while std::fs::read(&held).is_ok_and(|said| said.is_empty()) || !held.exists() {
                 assert!(began.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(20));

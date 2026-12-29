@@ -1,6 +1,7 @@
 //! What is kept, in the plug-in's own folder: which accounts are off or were added, and what was said last about each, so
 //! that the rings are there with FinalTools. No key is in it. An account that was added has a folder beside it, where its
-//! program keeps its sign-in, which the plug-in does not read.
+//! program keeps its sign-in, which the plug-in does not read, or the plug-in the key the person typed, encrypted for their
+//! Windows account.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -10,9 +11,11 @@ use ft_plugin_guest::core::protocol::GlowLook;
 use serde::{Deserialize, Serialize};
 
 use crate::service::{Account, Reading, Service};
+use crate::win;
 
 const NAME: &str = "kept.json";
 const ACCOUNTS: &str = "accounts";
+const KEY: &str = "key.bin";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -76,6 +79,24 @@ impl Store {
     /// The folder of an account that was added.
     pub fn of(&self, account: Account) -> PathBuf {
         self.0.join(ACCOUNTS).join(account.to_string())
+    }
+
+    /// The key an account is asked with. None if there is none this Windows account can read.
+    pub fn key(&self, account: Account) -> Option<String> {
+        let kept = std::fs::read(self.of(account).join(KEY)).ok()?;
+        String::from_utf8(win::unprotect(&kept)?).ok()
+    }
+
+    /// Whole or not at all. Whether it is kept.
+    pub fn put_key(&self, account: Account, key: &str) -> bool {
+        let folder = self.of(account);
+        let new = folder.join("key.new");
+        let put = |kept| {
+            std::fs::create_dir_all(&folder).ok()?;
+            std::fs::write(&new, kept).ok()?;
+            std::fs::rename(&new, folder.join(KEY)).ok()
+        };
+        win::protect(key.as_bytes()).and_then(put).is_some()
     }
 
     /// None where there is something that cannot be read: it is not to be written over, nor is any folder to go.

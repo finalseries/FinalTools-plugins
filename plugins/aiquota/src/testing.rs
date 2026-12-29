@@ -47,6 +47,8 @@ pub struct World {
     /// A sign-in goes on until this has what comes of it, or it is given up.
     pub signs: Mutex<Option<Result<(), Failure>>>,
     pub browsed: Mutex<Vec<String>>,
+    /// The keys that were typed.
+    pub keys: Mutex<Vec<(Account, String)>>,
 }
 
 impl Ask for std::sync::Arc<World> {
@@ -75,6 +77,11 @@ impl Ask for std::sync::Arc<World> {
             }
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
+    }
+
+    fn enter(&self, account: Account, key: &str) -> Result<(), Failure> {
+        lock(&self.keys).push((account, key.into()));
+        Ok(())
     }
 
     fn browse(&self, url: &str) {

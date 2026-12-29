@@ -79,11 +79,10 @@ fn ring(limit: &Limit, now: u64) -> Ring {
     }
 }
 
-/// The longest limit outside, the shortest inside.
-fn rings(limits: &[&Limit], now: u64) -> Vec<Ring> {
-    let inner = limits.last().filter(|_| limits.len() > 1);
-    let both = limits.first().into_iter().chain(inner);
-    both.map(|l| ring(l, now)).collect()
+/// The longest limit outside, the shortest inside. Without the longest, where there are more than one logo has room for.
+fn rings(state: &State, limits: &[&Limit], now: u64) -> Vec<Ring> {
+    let from = limits.len().saturating_sub(state.rings());
+    limits[from..].iter().map(|l| ring(l, now)).collect()
 }
 
 /// How what is left stands to the time that is, without spaces as [`until`]: 比匀速多用12%, 比匀速少用5%, 用得很平均.
@@ -176,7 +175,7 @@ fn badge(state: &State, account: Account, shown: &[Account]) -> String {
         }
         mine
     } else {
-        (account.number % 100).to_string()
+        (account.nth() % 100).to_string()
     }
 }
 
@@ -190,12 +189,36 @@ fn halo(urge: Option<Urge>) -> Option<Level> {
 }
 
 /// The same in words.
-fn asks(urge: Option<Urge>) -> Option<&'static str> {
-    match urge? {
-        Urge::Unused(_) => Some("快重置，还剩很多"),
-        Urge::Low(_) => Some("快用完"),
+fn asks(state: &State, account: Account, now: u64) -> Option<String> {
+    match urge::urge(state, account, now)? {
+        Urge::Unused(_) => Some("快重置，还剩很多".into()),
+        Urge::Low(_) => Some(low(state, account, now)),
         Urge::LastDay(_) | Urge::Card(_) => None,
     }
+}
+
+/// That next to nothing is left, and of what, where that is not the limit the account is told by.
+fn low(state: &State, account: Account, now: u64) -> String {
+    let (first, scarce) = (
+        urge::first(state, account, now),
+        urge::scarce(state, account, now),
+    );
+    match scarce.filter(|l| Some(*l) != first) {
+        Some(limit) => format!("{}快用完", limit.name()),
+        None => "快用完".into(),
+    }
+}
+
+/// Whose an account is: its address, or which it is of several that have none.
+fn whose(state: &State, account: Account) -> Option<String> {
+    let mail = state.kept.said.get(&account).and_then(|r| r.mail.clone());
+    let same = |a: &Account| a.service == account.service;
+    let many = || state.accounts().iter().filter(|a| same(a)).count() > 1;
+    mail.or_else(|| (account.service.by_key() && many()).then(|| nth(account)))
+}
+
+fn nth(account: Account) -> String {
+    format!("账号 {}", account.nth())
 }
 
 /// Whose an account is, as short as it can be said.
@@ -210,7 +233,7 @@ fn short(state: &State, account: Account) -> String {
         .filter(|n| !n.is_empty())
     {
         Some(name) => cut(name),
-        None if account.added() => format!("账号 {}", account.number),
+        None if account.nth() > 1 => nth(account),
         None => account.service.program().into(),
     }
 }
@@ -239,7 +262,12 @@ fn other(state: &State, account: Account, now: u64, clock: Clock) -> GaugeOther 
         (Some(Urge::LastDay(_) | Urge::Card(_)), _) => first_card(state, account, now, clock),
         (Some(Urge::Unused(_)), _) => resets.map(|r| format!("{r}，还剩很多")),
         (Some(Urge::Low(_)), _) => {
-            Some(resets.map_or("快用完".into(), |r| format!("快用完 · {r}")))
+            let resets = urge::scarce(state, account, now).and_then(|l| l.resets);
+            let words = low(state, account, now);
+            Some(match resets {
+                Some(r) => format!("{words} · {}", until(r, now)),
+                None => words,
+            })
         }
         (None, _) => resets,
     };
@@ -289,9 +317,8 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
     let old = old.and_then(|r| when(r.at, now, clock));
     let more = more.or_else(|| match &old {
         Some(at) => Some(format!("{at} 查到")),
-        None => limits
-            .first()
-            .and_then(|l| l.resets)
+        None => reading
+            .and_then(|r| r.first(now)?.resets)
             .map(|at| until(at, now)),
     });
     // The address last: it is what may have no room.
@@ -301,7 +328,7 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
         words.push_str(&more);
     }
     Gauge {
-        rings: rings(&limits, now),
+        rings: rings(state, &limits, now),
         text: cut(&words),
         badge: badge(state, account, &state.shown()),
         glow: glows,
@@ -348,9 +375,7 @@ fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeC
             (None, Some(failed), Some(at)) => format!("{failed}，这是{at} 的"),
             (None, Some(failed), None) => failed,
             (None, None, Some(at)) => format!("{at} 查到"),
-            (None, None, None) => asks(urge::urge(state, account, now))
-                .unwrap_or_default()
-                .into(),
+            (None, None, None) => asks(state, account, now).unwrap_or_default(),
         }
     };
     GaugeCard {
@@ -410,6 +435,7 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
     let children = match &state.view {
         View::Dials => dials(state, now, dark, clock),
         View::Edit { more } => edit(state, *more, dark),
+        View::Key { account, .. } => key(state, *account),
         View::Remind => remind(state.kept.remind, now, dark, clock),
         View::Card(using) => {
             let dial = card(state, using, now, dark, clock);
@@ -434,7 +460,7 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
     if shown.is_empty() {
         let none = "没有可以显示的账号";
         let advice =
-            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。";
+            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。OpenCode 在「编辑」里添加。";
         all.push(text("none", none, TextStyle::Body));
         all.push(text("advice", advice, TextStyle::Hint));
     } else if shown.len() > MAX_DIALS {
@@ -461,6 +487,10 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             let mut dial = dial(state, *a, now, dark, clock);
             if narrow {
                 dial.subtitle = dial.subtitle.replacen('@', "\n@", 1);
+                if dial.lines.len() > 1 {
+                    // A line for each limit has the place of the pace, or the card would be higher than the panel has room for.
+                    dial.note = resets(&dial).into();
+                }
             }
             // So that the numbers stand on one line.
             if mails && dial.subtitle.is_empty() {
@@ -514,25 +544,31 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     let mut dial = Dial {
         id: account.to_string(),
         icon: Some(icon(service, dark)),
-        rings: rings(&limits, now),
+        rings: rings(state, &limits, now),
         title: service.name().into(),
-        subtitle: reading.and_then(|r| r.mail.clone()).unwrap_or_default(),
+        subtitle: whose(state, account).unwrap_or_default(),
         ..Dial::default()
     };
-    let Some((first, rest)) = limits.split_first() else {
+    let Some(first) = reading.and_then(|r| r.first(now)) else {
         (dial.label, dial.note) = match of.failure.filter(|_| !of.busy) {
             None if !of.busy && reading.is_some() => ("待更新".into(), "请按「更新」".into()),
             None | Some(Failure::Missing) => ("正在查询……".into(), String::new()),
             Some(Failure::SignedOut) if account.added() => {
                 let signing = state.signing.is_some();
-                dial.buttons = vec![press("sign", "重新登录", !signing)];
-                ("登录过期了".into(), String::new())
+                let (words, again) = if service.by_key() {
+                    ("密钥不能用", "换一个密钥")
+                } else {
+                    ("登录过期了", "重新登录")
+                };
+                dial.buttons = vec![press("sign", again, !signing)];
+                (words.into(), String::new())
             }
             Some(Failure::SignedOut) => {
                 let how = format!("在终端运行 {}\n登录后按「更新」", service.command());
                 ("没有登录".into(), how)
             }
             Some(Failure::Silent) => ("没有回应".into(), "请稍后再试".into()),
+            Some(Failure::Unknown) if service.by_key() => ("没有查到".into(), "请稍后再试".into()),
             Some(Failure::Unknown) => {
                 let how = format!("在终端运行 {}\n看是不是最新版", service.command());
                 ("没有查到".into(), how)
@@ -540,7 +576,7 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
         };
         return dial;
     };
-    // The long limit is the number, always; the rest is under it.
+    // The week is the number, always; the rest is under it.
     dial.value = first.left.to_string();
     dial.unit = "%".into();
     dial.level = level(first.left);
@@ -558,6 +594,7 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
             both.collect::<Vec<_>>().join("\n")
         }
     };
+    let rest = limits.iter().filter(|l| ***l != *first);
     let line = |l: &&Limit| DialLine {
         left: l.name(),
         right: format!("{}%", l.left),
@@ -567,7 +604,7 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
             Level::Info
         },
     };
-    dial.lines = rest.iter().take(MAX_DIAL_LINES).map(line).collect();
+    dial.lines = rest.take(MAX_DIAL_LINES).map(line).collect();
     let cards = reading.map_or(Vec::new(), |r| r.cards(now));
     if let Some(card) = cards.first() {
         let (glow, left) = glow(card, state.kept.remind, now, clock);
@@ -588,11 +625,11 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
     }
     let urge = urge::urge(state, account, now);
     dial.halo = halo(urge);
-    if let Some(words) = asks(urge) {
+    if let Some(words) = asks(state, account, now) {
         // In place of the pace, which says the same less plainly and would make the card higher than the panel has room for.
         dial.note = resets(&dial).into();
         if dial.foot.is_empty() {
-            dial.foot = words.into();
+            dial.foot = words;
         } else {
             dial.note = format!("{}\n{words}", dial.note).trim_start().into();
         }
@@ -611,13 +648,15 @@ fn tight(state: &State, account: Account, now: u64, dark: bool, clock: Clock) ->
     if dial.value.is_empty() {
         return dial;
     }
-    let line = dial.lines.first();
+    // Of several the one with the least left.
+    let reading = state.kept.said.get(&account);
+    let first = reading.and_then(|r| r.first(now));
+    let limits = reading.map_or(Vec::new(), |r| r.limits(now));
+    let rest = limits.into_iter().filter(|l| Some(*l) != first);
+    let line = rest.min_by_key(|l| l.left);
     // The foot of one with a button goes into the button, so what it asks for is said here.
-    let words = asks(urge::urge(state, account, now)).filter(|_| !dial.buttons.is_empty());
-    let more = match words {
-        Some(words) => Some(words.to_string()),
-        None => line.map(|l| format!("{} {}", l.left, l.right)),
-    };
+    let words = asks(state, account, now).filter(|_| !dial.buttons.is_empty());
+    let more = words.or_else(|| line.map(|l| format!("{} {}%", l.name(), l.left)));
     let each = [resets(&dial).to_string()].into_iter().chain(more);
     let mut each: Vec<_> = each.filter(|t| !t.is_empty()).collect();
     // With no time to say, the note is already what it asks for.
@@ -677,7 +716,7 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
     let (limits, cards) = (reading.limits(now), reading.cards(now));
     let (name, program) = (account.service.name(), account.service.program());
     let whose = format!("{name} · {}", using.pending.mail);
-    let first = limits.first();
+    let first = reading.first(now);
     let busy = state.spending == Some(account);
     let again = using.asked && !busy;
     let line = |left: &str, right: String| DialLine {
@@ -793,7 +832,7 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
     Dial {
         id: account.to_string(),
         icon: Some(icon(account.service, dark)),
-        rings: rings(&limits, now),
+        rings: rings(state, &limits, now),
         title: title.into(),
         subtitle: whose,
         note,
@@ -814,10 +853,10 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
         let service = account.service;
         let missing = state.now(account).missing;
         let on = !missing && !state.kept.off.contains(&account);
-        let mail = state.kept.said.get(&account).and_then(|r| r.mail.clone());
-        let hint = match mail {
+        let hint = match whose(state, account) {
             _ if missing => format!("没有找到 {}，装好并登录后就会出现", service.program()),
             Some(mail) => mail,
+            None if service.by_key() => "用你贴上的密钥查询".into(),
             None => format!("账号由 {} 登录", service.program()),
         };
         let id = |what: &str| format!("{what}.{account}");
@@ -855,9 +894,10 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     let signing = state.signing.as_ref();
     let words = match signing {
         Some(signing) if signing.stopping() => "正在取消……".into(),
-        Some(signing) if signing.account.service == Service::Gemini => {
+        Some(signing) if signing.account.service == Service::Antigravity => {
             "请在打开的窗口和浏览器里登录……".into()
         }
+        Some(signing) if signing.account.service.by_key() => "正在确认密钥……".into(),
         Some(_) => "请在浏览器里登录要添加的账号……".into(),
         None if more => "添加哪一家的账号？".into(),
         None if !state.note.is_empty() => state.note.clone(),
@@ -865,7 +905,11 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     };
     let mut children = vec![text("note", words, TextStyle::Hint)];
     match signing {
-        Some(signing) => children.push(button("stop", "取消登录", !signing.stopping())),
+        Some(signing) => {
+            let by_key = signing.account.service.by_key();
+            let label = if by_key { "取消" } else { "取消登录" };
+            children.push(button("stop", label, !signing.stopping()));
+        }
         None if more => {
             let one = |s: &Service| button(format!("new.{}", s.command()), s.name(), true);
             children.extend(there.iter().map(one));
@@ -884,6 +928,32 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     }
     all.push(node("foot", Kind::Row { children }));
     all
+}
+
+/// Where the key of an account is typed, or of a new one.
+fn key(state: &State, account: Option<Account>) -> Vec<Node> {
+    let title = match account {
+        Some(_) => "换一个 OpenCode 密钥",
+        None => "添加 OpenCode Go",
+    };
+    let hint = "在 opencode.ai 复制 API 密钥，贴在下面。它会加密保存在这台电脑上，只用来查额度。";
+    // What is typed is not told to FinalTools again, which keeps it.
+    let field = Kind::TextField {
+        value: String::new(),
+        placeholder: "点这里，再按 Ctrl+V 贴上，不会显示出来".into(),
+        masked: true,
+    };
+    let children = vec![
+        button("keys", "打开 opencode.ai", true),
+        button("less", "取消", true),
+        button("enter", "确定", state.has_key()),
+    ];
+    vec![
+        text("title", title, TextStyle::Title),
+        text("hint", hint, TextStyle::Hint),
+        node("key", field),
+        node("foot", Kind::Row { children }),
+    ]
 }
 
 /// The looks there are to choose from, as each is sent and called.

@@ -1,4 +1,4 @@
-//! What Windows is asked for. All of the plug-in's `unsafe` is here.
+//! What Windows is asked for.
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
@@ -11,6 +11,9 @@ use std::time::Duration;
 use ft_plugin_guest::outlive;
 use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{FILETIME, HANDLE, SYSTEMTIME};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob, JobObjectBasicProcessIdList,
     JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
@@ -21,6 +24,24 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+
+/// Encrypted for the person's Windows account.
+pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+    dpapi::crypt(plain, |from, to| {
+        // SAFETY: `from` is valid through the call, and `to` is let go by `crypt`.
+        unsafe { CryptProtectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to) }
+    })
+}
+
+pub fn unprotect(kept: &[u8]) -> Option<Vec<u8>> {
+    dpapi::crypt(kept, |from, to| {
+        // SAFETY: as above.
+        unsafe { CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to) }
+    })
+}
 
 /// A program and all it starts: they end with this.
 pub struct Job(#[allow(dead_code)] OwnedHandle);
