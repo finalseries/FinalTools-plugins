@@ -52,7 +52,7 @@ const LAST_READ: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(365 * 24 * 60 * 60);
 
 /// What the person is told when something they typed or dropped is longer than a frame holds.
-pub const TOO_LONG: Text = Text::new("内容过长，插件没有收到，请减少后再试", "The text is too long and did not reach the plug-in. Shorten it and try again");
+pub const TOO_LONG: Text = Text::new("内容过长，插件没有收到，请减少后再试", "This text is too long for the plug-in. Shorten it and try again");
 
 /// What to start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,7 +199,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, host: std::process::id() }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, host: std::process::id() }, &[]));
         Ok(host)
     }
 

@@ -65,7 +65,13 @@ pub fn shown(tree: &Tree) -> BTreeSet<u32> {
             }
             Kind::Picture { picture, .. } | Kind::Icon { picture } => add(picture),
             Kind::List { rows } => rows.iter().filter_map(|r| r.icon.as_ref()).for_each(add),
-            Kind::Dials { dials, .. } => dials.iter().filter_map(|d| d.icon.as_ref()).for_each(add),
+            Kind::Dials { dials, rest, .. } => {
+                dials
+                    .iter()
+                    .chain(rest)
+                    .filter_map(|d| d.icon.as_ref())
+                    .for_each(add);
+            }
             Kind::Gallery { tiles, .. } => {
                 tiles
                     .iter()
@@ -120,7 +126,7 @@ impl Screen {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_plugin_guest::core::ui::{ListRow, Tile, TileState};
+    use ft_plugin_guest::core::ui::{Dial, ListRow, Tile, TileState};
     use ft_plugin_guest::{sent, Host};
 
     fn node(id: &str, kind: Kind) -> Node {
@@ -175,6 +181,22 @@ mod tests {
         assert_eq!(told(), (vec![], true));
         pictures.show(&remote, tree(&[2, 1]));
         assert_eq!(told(), (vec![1, 2], true));
+    }
+
+    #[test]
+    fn the_small_cards_of_dials_have_theirs() {
+        let dial = |id| Dial {
+            id: format!("{id}"),
+            icon: icon(id),
+            ..Dial::default()
+        };
+        let kind = Kind::Dials {
+            dials: vec![dial(1)],
+            rest: vec![dial(2), dial(1), dial(3)],
+            stays: false,
+        };
+        let root = node("dials", kind);
+        assert_eq!(shown(&Tree { root }), [1, 2, 3].into());
     }
 
     #[test]
