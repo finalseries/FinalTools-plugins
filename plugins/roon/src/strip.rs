@@ -21,7 +21,7 @@ use crate::lyrics::sheet::Verse;
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::rest::{Now, Rest};
-use crate::tube::{Lists, Saving};
+use crate::tube::{Lists, Saving, Went};
 use crate::zones::{Output, Playing, State, Zone};
 
 /// While a volume is held or on its way it is followed this often.
@@ -31,6 +31,8 @@ const OFF: u32 = 400;
 
 /// The lists that a song can go to are there for so long when none is chosen. FinalTools does not tell that the pointer left.
 const CHOOSES: Duration = Duration::from_secs(20);
+/// And for so long once the song is in one, which is said there.
+const DONE: Duration = Duration::from_millis(1500);
 
 /// At most `most` characters of it.
 pub(crate) fn cut(text: &str, most: usize) -> String {
@@ -243,15 +245,16 @@ fn save(player: &mut Player) {
 
 /// The song goes into the list with this button, if that is there. Whether it was one of them.
 fn save_in(player: &mut Player, button: &str) -> bool {
-    let Some(Saving { ask, lists, .. }) = saving(player) else {
-        return false;
-    };
-    let Lists::There(lists) = lists else {
+    let Some(Saving {
+        ask,
+        lists: Lists::There(lists),
+        ..
+    }) = saving(player)
+    else {
         return false;
     };
     let list = lists.iter().find(|l| item_id("into", &l.id) == button);
     if let Some(list) = list {
-        player.save_in_strip(None);
         let list = Target::List(list.id.clone(), list.title.clone());
         player.order(Order::SaveIn { ask, list });
     }
@@ -478,9 +481,14 @@ fn wait(moves: bool, left: Option<Duration>, chooses: Option<Duration>) -> Optio
     left.into_iter().chain(follows).chain(chooses).min()
 }
 
-/// How long the lists are still to be there. They go when it is time, and when there is a window, which has its own.
+/// How long the lists are still to be there. They go when it is time, soon after the song is in one, and when there is a
+/// window, which has its own.
 fn chooses(player: &mut Player, now: Instant) -> Option<Duration> {
-    let watched = player.watched;
+    let went = saving(player).map(|s| s.went);
+    let watched = player.watched || went == Some(Went::Not);
+    if let (Some(Went::In(..)), Some((_, until))) = (went, &mut player.strip_saves) {
+        *until = (*until).min(now + DONE);
+    }
     player.strip_saves.take_if(|s| watched || s.1 <= now);
     player.strip_saves.map(|s| s.1 - now)
 }
@@ -497,10 +505,14 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     break;
                 }
                 player.follow();
-                let told = match player.watched {
+                let mut told = match player.watched {
                     true => vec![],
                     false => player.take_told(),
                 };
+                // It is said in the strip, where it was chosen.
+                if let Some(Went::In(name, _)) = saving(&player).map(|s| s.went) {
+                    told.retain(|t| t.wrong || !t.text.contains(&format!("歌单「{name}」")));
+                }
                 let cover = player.cover();
                 let left = rest.left(Now::of(&player), Instant::now());
                 let chooses = chooses(&mut player, Instant::now());
@@ -704,6 +716,43 @@ mod tests {
         player.watched = true;
         assert_eq!(chooses(&mut player, now), None);
         assert!(player.strip_saves.is_none());
+    }
+
+    #[test]
+    fn the_lists_go_soon_after_the_song_is_in_one_and_at_once_when_it_is_not() {
+        let (tx, _orders) = channel();
+        let mut player = Player::new(tx, Arc::new(|| ()));
+        let output = None;
+        let source = crate::kept::Source::YouTube;
+        player.news(News::Source { source, output });
+        let went = |player: &mut Player, went| {
+            let saving = Some(Box::new(Saving {
+                ask: 1,
+                title: "歌".into(),
+                lists: Lists::Asked,
+                went,
+            }));
+            player.news(News::Tube(crate::tube::Standing {
+                saving,
+                ..Default::default()
+            }));
+        };
+        let now = Instant::now();
+        player.strip_saves = Some((0, now + CHOOSES));
+        went(&mut player, Went::Goes("睡前".into()));
+        assert_eq!(chooses(&mut player, now), Some(CHOOSES));
+        went(
+            &mut player,
+            Went::In("睡前".into(), crate::tube::Added::Yes),
+        );
+        assert_eq!(chooses(&mut player, now), Some(DONE));
+        // It is not put off by looking again.
+        let later = now + DONE / 2;
+        assert_eq!(chooses(&mut player, later), Some(DONE / 2));
+        assert_eq!(chooses(&mut player, now + DONE), None);
+        player.strip_saves = Some((0, now + CHOOSES));
+        went(&mut player, Went::Not);
+        assert_eq!(chooses(&mut player, now), None);
     }
 
     #[test]

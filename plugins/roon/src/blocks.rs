@@ -11,7 +11,7 @@ use ft_plugin_guest::core::strip::{Strip, MAX_ITEMS};
 
 use crate::player::Player;
 use crate::strip::{cut, item_id, named, progress, title};
-use crate::tube::{Lists, Saving};
+use crate::tube::{Added, Lists, Saving, Went};
 use crate::zones::{Output, State, Volume, Zone};
 
 const HEIGHT: u16 = 96;
@@ -22,20 +22,20 @@ const LEFT: u16 = 316;
 const WHEEL: u16 = 20;
 /// Characters of the place beside the title, which is not cut by itself.
 const PLACE: usize = 12;
-/// The same where the heart and the button for the lists are beside it.
-const PLACE_BESIDE: usize = 6;
+/// The side of the heart and of the button for the lists.
+const KEEP: u16 = 28;
 /// So many lists of the person's are offered. A strip has room for a thousand parts.
 const LISTS: usize = 150;
 
 /// Shown instead of a cover that is not there.
 pub const ICON: &[u8] = include_bytes!("../icon.png");
 
-/// The panel's own icons, which FinalTools has none of: it takes their shape, and the colour is its own. They come after the
+/// The heart as in the panel, and a list that takes one more. FinalTools has none of them: it takes their shape, and the colour is its own. They come after the
 /// cover, in this order.
 const MASKS: [&[u8]; 3] = [
     include_bytes!("strip/heart.png"),
     include_bytes!("strip/heart_full.png"),
-    include_bytes!("strip/save.png"),
+    include_bytes!("strip/lists.png"),
 ];
 const HEART: usize = 1;
 const HEART_FULL: usize = 2;
@@ -81,7 +81,7 @@ fn key(id: &str, icon: Icon, side: u16, strong: bool, enabled: bool) -> Node {
     .click(Click::Press(id.into()))
 }
 
-/// One of [`MASKS`]. A FinalTools that cannot draw it shows a dot.
+/// One of [`MASKS`], with [`KEEP`] around it. A FinalTools that cannot draw it shows a dot.
 fn drawn(id: &str, mask: usize) -> Node {
     let (mask, strong, disabled) = (Some(mask), false, false);
     Node::new(Kind::Icon {
@@ -90,7 +90,8 @@ fn drawn(id: &str, mask: usize) -> Node {
         strong,
         disabled,
     })
-    .fixed(20)
+    .fixed(KEEP)
+    .high(KEEP)
     .click(Click::Press(id.into()))
 }
 
@@ -199,28 +200,20 @@ fn rooms_key(saves: bool) -> &'static str {
     }
 }
 
-/// `loved` is whether what plays has a heart. None from a server, which knows of neither that nor of the person's lists.
-fn left(zone: &Zone, progress: Option<Progress>, loved: Option<bool>, saves: bool) -> Option<Node> {
+fn left(zone: &Zone, progress: Option<Progress>, saves: bool) -> Option<Node> {
     let playing = zone.playing.as_ref()?;
-    let place = named(&zone.name, "未命名区域");
-    let beside = short(&place, if loved.is_some() { PLACE_BESIDE } else { PLACE });
-    let place = short(&place, PLACE);
+    let place = short(&named(&zone.name, "未命名区域"), PLACE);
     let toggle = || Click::Toggle(rooms_key(saves).into());
     let rooms = Node::row(
         3,
         vec![
-            text(beside, Style::Secondary),
+            text(place.clone(), Style::Secondary),
             icon(Icon::Down, 11).click(toggle()),
         ],
     )
     .click(toggle());
-    let keeps = loved.map(|loved| {
-        let heart = drawn("heart", if loved { HEART_FULL } else { HEART });
-        Node::row(0, vec![heart, drawn("save", SAVE)])
-    });
-    let over = Node::row(6, keeps.into_iter().chain([rooms]).collect());
     let name = text(title(playing), Style::Title).fill().click(Click::Open);
-    let head = Node::row(4, vec![name, Node::hover(Node::default(), over)]).high(22);
+    let head = Node::row(4, vec![name, Node::hover(Node::default(), rooms)]).high(22);
 
     let by = playing.lines.line2.as_deref().unwrap_or_default();
     let mut idle = vec![];
@@ -361,11 +354,15 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
 /// The person's lists, in the place of the words: what plays goes into one. A new one is made in the panel, since what is
 /// typed here is for FinalTools.
 fn lists(saving: &Saving) -> Node {
-    let title = text(
-        cut(&format!("把「{}」加到", saving.title), 200),
-        Style::Secondary,
-    );
-    let close = key("save", Icon::Close, 20, false, true);
+    let title = match &saving.went {
+        Went::Goes(name) => text(cut(&format!("正在加到「{name}」…"), 200), Style::Secondary),
+        Went::In(name, Added::Yes) => text(cut(&format!("✓ 已加入「{name}」"), 200), Style::Strong),
+        Went::In(name, Added::There) => {
+            text(cut(&format!("✓ 已经在「{name}」里"), 200), Style::Strong)
+        }
+        Went::No | Went::Not => text("加到歌单", Style::Secondary),
+    };
+    let close = key("save", Icon::Close, 24, false, true);
     let head = Node::row(6, vec![title.fill(), close]).high(24);
     let says = |says: &str| row([text(says, Style::Body)]);
     let rows = match &saving.lists {
@@ -379,13 +376,13 @@ fn lists(saving: &Saving) -> Node {
             let own = all.iter().filter(|l| ids.insert(&l.id)).take(LISTS);
             let own = own.map(|l| {
                 let name = text(cut(&l.title, 200), Style::Body).fill();
-                row([
-                    name,
-                    match l.has {
-                        true => text("已在里面", Style::Small),
-                        false => capsule("加入", press("into", &l.id)),
-                    },
-                ])
+                let state = |state: &str| text(state, Style::Small);
+                // One at a time: after that it is asked anew which of them have the song.
+                match (l.has, &saving.went) {
+                    (true, _) => row([name, state("✓ 已在里面")]),
+                    (false, Went::No) => row([name, state("+ 加入")]).click(press("into", &l.id)),
+                    (false, _) => row([name]),
+                }
             });
             let more = (all.len() > LISTS).then(|| says("其他的歌单在面板里"));
             own.chain(more).collect()
@@ -394,6 +391,27 @@ fn lists(saving: &Saving) -> Node {
     let id = "save-lists".into();
     let rows = Node::new(Kind::Scroll { id, children: rows }).high(60);
     Node::column(0, vec![head, rows]).high(84)
+}
+
+/// Beside the words: what can be done with the song. At rest a heart that it has stays where it is.
+fn keeps(loved: bool) -> Node {
+    let heart = || drawn("heart", if loved { HEART_FULL } else { HEART });
+    let rail = |children| {
+        let rail = Kind::Column(Stack {
+            children,
+            gap: 8,
+            pad: [0, 0, 0, 8],
+            justify: Align::Center,
+            ..Stack::default()
+        });
+        Node::new(rail).fixed(KEEP + 8).high(84)
+    };
+    let room = Node::row(0, vec![]).fixed(KEEP).high(KEEP);
+    let idle = match loved {
+        true => rail(vec![heart(), room]),
+        false => Node::default(),
+    };
+    Node::hover(idle, rail(vec![heart(), drawn("save", SAVE)]))
 }
 
 /// A pause in the words is told too, so the lines before and after it stay in sight.
@@ -444,9 +462,14 @@ pub fn of(player: &Player) -> Option<Strip> {
         fallback: Box::new(wordless(player, zone)),
     };
     let saving = crate::strip::saving(player);
+    // A server knows of no hearts, nor of the person's lists.
+    let keeps = player.tube().map(|t| keeps(t.loved));
     let closed = match &saving {
         Some(saving) => lists(saving),
-        None => Node::new(lines).high(84),
+        None => {
+            let words = Node::new(lines).fill().high(84);
+            Node::row(0, [words].into_iter().chain(keeps).collect())
+        }
     };
     let key = rooms_key(saving.is_some());
     let right = Node::view(key, 500, closed, rooms(player, zone));
@@ -457,8 +480,7 @@ pub fn of(player: &Player) -> Option<Strip> {
         ..Stack::default()
     }));
     let line = Node::new(Kind::Divider { horizontal: false });
-    let loved = player.tube().map(|t| t.loved);
-    let left = left(zone, progress, loved, saving.is_some())?;
+    let left = left(zone, progress, saving.is_some())?;
     let halves = vec![left, line, right.fill().high(HEIGHT)];
     let mut layout = Layout::new(HEIGHT.into(), Node::row(0, halves).fill());
     layout.progress = progress;
@@ -583,7 +605,13 @@ mod tests {
     fn stands(player: &mut Player, signed: bool, loved: bool, lists: Option<(u64, Lists)>) {
         let saving = lists.map(|(ask, lists)| {
             let title = "歌".into();
-            Box::new(Saving { ask, title, lists })
+            let went = Went::No;
+            Box::new(Saving {
+                ask,
+                title,
+                lists,
+                went,
+            })
         });
         player.news(News::Tube(Standing {
             signed,
@@ -602,6 +630,13 @@ mod tests {
         }
     }
 
+    /// The song that is asked about is so far.
+    fn goes(player: &mut Player, went: Went) {
+        let mut now = player.tube().unwrap();
+        now.saving.as_mut().unwrap().went = went;
+        player.news(News::Tube(now));
+    }
+
     fn masks(layout: &Layout) -> Vec<usize> {
         let mut all = vec![];
         layout.root.visit(&mut |n| {
@@ -616,12 +651,13 @@ mod tests {
     fn what_plays_from_youtube_is_given_a_heart() {
         let (mut p, orders) = tube(false);
         let all = layout(&p);
-        assert_eq!(masks(&all), [HEART, SAVE]);
+        assert_eq!(masks(&all), [HEART, SAVE], "none of them at rest");
         assert_eq!(all.images.len(), 4);
         let done = does(&mut p, &orders, pressed("heart"));
         assert!(matches!(done[..], [Order::Love(true)]), "{done:?}");
         stands(&mut p, false, true, None);
-        assert_eq!(masks(&layout(&p)), [HEART_FULL, SAVE]);
+        // It stays at rest.
+        assert_eq!(masks(&layout(&p)), [HEART_FULL, HEART_FULL, SAVE]);
         let done = does(&mut p, &orders, pressed("heart"));
         assert!(matches!(done[..], [Order::Love(false)]), "{done:?}");
         // Without an account the lists stay away. That there is none is said by who is asked.
@@ -649,7 +685,8 @@ mod tests {
         let all = vec![own("PL-1", "开车", true), own("PL_2", "睡前", false)];
         stands(&mut p, true, false, Some((4, Lists::There(all.into()))));
         let all = layout(&p);
-        assert!(texts(&all).contains(&"已在里面".into()));
+        assert!(texts(&all).contains(&"✓ 已在里面".into()));
+        assert!(masks(&all).is_empty(), "the heart makes room for them");
         assert!(!all.offers_press("into-PL-1"), "once is enough");
         let done = does(&mut p, &orders, pressed("into-PL_2"));
         assert!(
@@ -657,7 +694,17 @@ mod tests {
                 if id == "PL_2" && name == "睡前"),
             "{done:?}"
         );
-        assert!(!layout(&p).offers_press("into-PL_2"), "the words are back");
+        // It is said how far that is, and no other is chosen meanwhile.
+        goes(&mut p, Went::Goes("睡前".into()));
+        let all = layout(&p);
+        assert!(texts(&all).contains(&"正在加到「睡前」…".into()));
+        assert!(!all.offers_press("into-PL_2"));
+        goes(&mut p, Went::In("睡前".into(), Added::Yes));
+        assert!(texts(&layout(&p)).contains(&"✓ 已加入「睡前」".into()));
+        goes(&mut p, Went::In("睡前".into(), Added::There));
+        assert!(texts(&layout(&p)).contains(&"✓ 已经在「睡前」里".into()));
+        p.save_in_strip(None);
+        assert!(!texts(&layout(&p)).contains(&"加到歌单".into()));
         // Pressed once more, they go without a choice, and nothing is asked for that.
         does(&mut p, &orders, pressed("save"));
         let many = (0..400).map(|n| own(&format!("PL{n}"), "很多", false));
@@ -669,22 +716,20 @@ mod tests {
     }
 
     #[test]
-    fn the_lists_go_as_soon_as_one_is_chosen_or_none_is_wanted() {
+    fn the_lists_go_as_soon_as_none_is_wanted() {
         let (ring, rung) = channel();
         let ring = std::sync::Mutex::new(ring);
         let bell = move || {
             let _ = ring.lock().unwrap().send(());
         };
         let (mut p, orders) = rings(true, Arc::new(bell));
-        for (ask, button) in [(1, "into-PL"), (2, "save")] {
-            does(&mut p, &orders, pressed("save"));
-            let lists = Lists::There(vec![own("PL", "睡前", false)].into());
-            stands(&mut p, true, false, Some((ask, lists)));
-            let _ = rung.try_iter().count();
-            does(&mut p, &orders, pressed(button));
-            assert_eq!(rung.try_iter().count(), 1, "it is drawn anew");
-            assert!(!layout(&p).offers_press("into-PL"));
-        }
+        does(&mut p, &orders, pressed("save"));
+        let lists = Lists::There(vec![own("PL", "睡前", false)].into());
+        stands(&mut p, true, false, Some((1, lists)));
+        let _ = rung.try_iter().count();
+        does(&mut p, &orders, pressed("save"));
+        assert_eq!(rung.try_iter().count(), 1, "it is drawn anew");
+        assert!(!layout(&p).offers_press("into-PL"));
     }
 
     #[test]

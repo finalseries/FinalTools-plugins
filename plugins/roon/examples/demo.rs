@@ -24,7 +24,7 @@ use roon::link::News;
 use roon::lyrics::sheet::{Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
-use roon::tube::{Ad, Lists, Own, Plan, Saving, Standing, Who, OUTPUT};
+use roon::tube::{Ad, Added, Lists, Own, Plan, Saving, Standing, Went, Who, OUTPUT};
 use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
@@ -379,7 +379,13 @@ fn saving(ask: u64) -> Box<Saving> {
     };
     let lists = Lists::There(Arc::new(OWN.iter().enumerate().map(one).collect()));
     let title = SONGS[0].0.into();
-    Box::new(Saving { ask, title, lists })
+    let went = Went::No;
+    Box::new(Saving {
+        ask,
+        title,
+        lists,
+        went,
+    })
 }
 
 /// The strip alone, in FinalTools.
@@ -447,7 +453,20 @@ impl ft_plugin_guest::Plugin for OnStrip {
         match button.as_str() {
             "heart" => now.loved = !now.loved,
             "save" => now.saving = Some(saving(now.saving.map_or(1, |s| s.ask + 1))),
-            _ => return,
+            into => {
+                let Some(saving) = &mut now.saving else {
+                    return;
+                };
+                let Lists::There(lists) = &mut saving.lists else {
+                    return;
+                };
+                let mut lists = Arc::make_mut(lists).iter_mut();
+                let Some(list) = lists.find(|l| into == format!("into-{}", l.id)) else {
+                    return;
+                };
+                list.has = true;
+                saving.went = Went::In(list.title.clone(), Added::Yes);
+            }
         }
         player.news(News::Tube(now));
     }

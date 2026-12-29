@@ -115,6 +115,8 @@ pub struct Kept {
     pub look: Look,
     pub source: Source,
     pub tube: Tube,
+    /// The lists on YouTube that songs were put in last, the last one first. They are offered before the others.
+    pub lists: Vec<String>,
     pub here: Speaker,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
@@ -263,6 +265,7 @@ mod tests {
                 volume: 30.0,
                 ..Tube::default()
             },
+            lists: vec!["PL1".into()],
             here: Speaker {
                 on: true,
                 id: Some([2, 1, 0, 9, 8, 7]),
