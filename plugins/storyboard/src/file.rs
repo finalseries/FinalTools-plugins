@@ -216,12 +216,14 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             found.copied().unwrap_or_default()
         };
         let mut picture = |value: &Value| -> Option<Arc<Picture>> {
-            let marks = value["marks"].as_array()?.iter();
-            let marks: Option<Vec<_>> = marks.map(|m| unmark(m).map(Arc::new)).collect();
-            let mut picture = Picture {
-                marks: marks?,
-                ..Default::default()
-            };
+            let mut picture = Picture::default();
+            for mark in value["marks"].as_array()? {
+                if mark["kind"] == "cut" {
+                    cut(&mut picture, mark)?;
+                } else {
+                    picture.marks.push(Arc::new(unmark(mark)?));
+                }
+            }
             if let Some(name) = value["reference"].as_str() {
                 let known = pictures.iter().find(|p| p.0 == name).map(|p| p.1.clone());
                 let reference = match known {
@@ -297,19 +299,35 @@ fn unrub(value: &Value) -> Option<Rub> {
     })
 }
 
-fn unmark(value: &Value) -> Option<Mark> {
-    let dots = dots(value)?;
-    let first = *dots.first()?;
-    let layer = || match value["layer"].as_str()? {
+/// An early version cut an area out of a whole layer. Now each stroke knows by itself what it has lost.
+fn cut(picture: &mut Picture, value: &Value) -> Option<()> {
+    let (layer, area) = (layer(value)?, dots(value)?);
+    for mark in &mut picture.marks {
+        if mark.layer() == Some(layer) && !mark.takes() {
+            if let Mark::Stroke(stroke) = Arc::make_mut(mark) {
+                stroke.rubs.push(Rub::Inside(area.clone()));
+            }
+        }
+    }
+    Some(())
+}
+
+fn layer(value: &Value) -> Option<Layer> {
+    match value["layer"].as_str()? {
         "draft" => Some(Layer::Draft),
         "ink" => Some(Layer::Ink),
         _ => None,
-    };
+    }
+}
+
+fn unmark(value: &Value) -> Option<Mark> {
+    let dots = dots(value)?;
+    let first = *dots.first()?;
     let color = |v: &Value| Some(u32::from_str_radix(v.as_str()?, 16).ok()? & 0xffffff);
     let two = || (dots.len() == 2).then(|| (first, dots[1]));
     Some(match value["kind"].as_str()? {
         kind @ ("pen" | "erase") => Mark::Stroke(Stroke {
-            layer: layer()?,
+            layer: layer(value)?,
             erase: kind == "erase",
             color: color(&value["color"])?,
             width: place(&value["width"])?.clamp(0.1, 5000.),
@@ -723,6 +741,25 @@ pub(crate) mod tests {
         let mut lost = good.clone();
         lost["shots"][0]["first"] = json!({ "marks": [], "reference": "x", "opacity": 5 });
         assert!(with(lost).is_err());
+        let line = |layer: &str, kind: &str| {
+            json!({
+                "kind": kind, "layer": layer, "color": "000000", "width": 60,
+                "dots": [0, 0, 500, 900, 0, 500],
+            })
+        };
+        let mut cut = good.clone();
+        cut["shots"][0]["first"]["marks"] = json!([
+            line("ink", "pen"), line("ink", "erase"), line("draft", "pen"),
+            { "kind": "cut", "layer": "ink", "dots": [0, 0, 0, 9, 0, 0, 9, 9, 0] },
+            line("ink", "pen"),
+        ]);
+        let cut = with(cut).unwrap();
+        let marks = cut.shot(0).first.marks.iter();
+        let rubs = marks.map(|m| match &**m {
+            Mark::Stroke(s) => s.rubs.len(),
+            _ => panic!("another mark"),
+        });
+        assert_eq!(rubs.collect::<Vec<_>>(), [1, 0, 0, 0]);
         let mut far = good.clone();
         far["shots"][0]["first"]["marks"] = json!([{ "kind": "subject", "dots": [1e300, 0, 1] }]);
         let far = with(far).unwrap();
