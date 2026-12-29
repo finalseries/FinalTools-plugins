@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use ft_common::lang::Text;
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
-use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, HttpOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
@@ -259,6 +259,11 @@ impl Host {
         self.tell(|s| s.app(app));
     }
 
+    /// How the person's account stands for the plug-in, as [`Host::app`]: never for one that does not use it.
+    pub fn account(&mut self, account: AccountState) {
+        self.tell(|s| s.account(account));
+    }
+
     /// The panel closes, and the process goes on; [`Host::quit`] ends it.
     pub fn close(&mut self) {
         self.tell(Session::close);
@@ -294,7 +299,7 @@ impl Host {
     }
 
     /// The answer to an [`Action::Read`]: `bytes` with `Data`. One to a request that is not open any more is passed over,
-    /// here and in the four below.
+    /// here and in the five below.
     pub fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) {
         self.tell(|s| s.file_read(request, outcome, bytes));
     }
@@ -317,6 +322,11 @@ impl Host {
     /// The answer to an [`Action::Tool`]: `result` with `Done`.
     pub fn tool_done(&mut self, request: RequestId, outcome: ToolOutcome, result: Vec<u8>) {
         self.tell(|s| s.tool_done(request, outcome, result));
+    }
+
+    /// The answer to an [`Action::Pass`]: the pass with `Granted`.
+    pub fn passed(&mut self, request: RequestId, outcome: PassOutcome, pass: Vec<u8>) {
+        self.tell(|s| s.passed(request, outcome, pass));
     }
 
     /// Tells the plug-in to end, and ends it when it has not after [`QUIT_GRACE`]. Nothing it sends from now on counts;

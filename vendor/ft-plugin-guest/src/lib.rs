@@ -24,7 +24,7 @@ pub use process::{outlive, run};
 /// its panel.
 pub trait Plugin: Default {
     /// `payload` is the frame's payload: the record with an `Open` that has one, a file's bytes after a `Read`, an HTTP
-    /// body after an `Http`, what a tool gave after a `Tool`, empty otherwise.
+    /// body after an `Http`, what a tool gave after a `Tool`, the pass after a `Pass`, empty otherwise.
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host);
 
     /// The process runs, and nothing was asked of it yet: for a background plug-in FinalTools may just have started. The time
@@ -215,6 +215,18 @@ impl Remote {
     /// handling an event, once for each: the host passes over any other.
     pub fn connect(&self) {
         self.send(&FromPlugin::Connect, &[]);
+    }
+
+    /// Asks for a pass for what the manifest's `account` says. The answer's payload is the pass. Only when `Open` carried
+    /// `account`. The first time FinalTools asks the person, if this is sent while handling an event.
+    pub fn pass(&self, request: RequestId) {
+        self.send(&FromPlugin::Pass { request }, &[]);
+    }
+
+    /// Opens the sign-in to the person's FinalTools account in their browser. Only when `Open` carried `account`, and while
+    /// handling an event, once for each: the host passes over any other.
+    pub fn sign_in(&self) {
+        self.send(&FromPlugin::SignIn, &[]);
     }
 
     pub fn close(&self) {
