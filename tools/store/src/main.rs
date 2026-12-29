@@ -441,16 +441,16 @@ impl<'a> Layout<'a> {
         })
     }
 
-    /// The file from what is at `rva` in memory on.
+    /// What is at `rva` in memory, up to the end of what the file has of its section.
     fn at(&self, rva: usize) -> Option<&'a [u8]> {
         const SECTION: usize = 40;
-        let place = (0..self.sections).find_map(|n| {
+        (0..self.sections).find_map(|n| {
             let section = self.table + n * SECTION;
             let within = rva.checked_sub(long(self.program, section + 12)?)?;
-            (within < long(self.program, section + 16)?)
-                .then_some(long(self.program, section + 20)? + within)
-        });
-        self.program.get(place?..)
+            let size = long(self.program, section + 16)?;
+            let from = long(self.program, section + 20)?;
+            (within < size).then(|| self.program.get(from + within..from + size))?
+        })
     }
 
     /// Where one of its directories is in memory. 0 when it has none.
@@ -474,8 +474,8 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
     usize::try_from(u32::from_le_bytes(four.try_into().ok()?)).ok()
 }
 
-/// The `FileDescription` in a program's version information, in the first language that says it has one: what the volume
-/// plug-in, Windows' own mixer and the task manager show for it.
+/// The `FileDescription` in a program's version information: what the volume plug-in, Windows' own mixer and the task
+/// manager show for it. None when it has that in several languages, of which Windows would choose.
 /// <https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo>
 fn described(program: &[u8]) -> Option<String> {
     let layout = Layout::of(program)?;
@@ -486,6 +486,9 @@ fn described(program: &[u8]) -> Option<String> {
     let mut at = 0;
     for (level, wanted) in VERSION.into_iter().enumerate() {
         let entries = word(resources, at + 12)? + word(resources, at + 14)?;
+        if wanted.is_none() && entries != 1 {
+            return None;
+        }
         let entry = (0..entries)
             .map(|n| at + 16 + n * 8)
             .find(|e| wanted.is_none() || long(resources, *e) == wanted)?;
@@ -504,16 +507,17 @@ fn described(program: &[u8]) -> Option<String> {
         .into_iter()
         .find(|b| b.key == "Translation")?;
     let tables = blocks(part("StringFileInfo")?.within);
-    languages.value.as_chunks::<4>().0.iter().find_map(|l| {
-        let language = format!("{:04x}{:04x}", word(l, 0)?, word(l, 2)?);
-        let table = tables
-            .iter()
-            .find(|t| t.key.eq_ignore_ascii_case(&language))?;
-        let told = blocks(table.within)
-            .into_iter()
-            .find(|b| b.key == "FileDescription")?;
-        Some(text(told.value))
-    })
+    let [language] = languages.value.as_chunks::<4>().0 else {
+        return None;
+    };
+    let language = format!("{:04x}{:04x}", word(language, 0)?, word(language, 2)?);
+    let table = tables
+        .iter()
+        .find(|t| t.key.eq_ignore_ascii_case(&language))?;
+    let told = blocks(table.within)
+        .into_iter()
+        .find(|b| b.key == "FileDescription")?;
+    Some(text(told.value))
 }
 
 /// One part of a program's version information.
@@ -962,7 +966,7 @@ mod tests {
     }
 
     /// A program that says it speaks `language` and is `name` in 080404b0, as Windows' resource compiler writes it.
-    fn program_named(name: &str, language: [u8; 4]) -> Vec<u8> {
+    fn program_named(name: &str, language: &[u8]) -> Vec<u8> {
         let utf16 = |t: &str| -> Vec<u8> {
             t.encode_utf16()
                 .chain([0])
@@ -974,7 +978,7 @@ mod tests {
             part("FileDescription", 1, &utf16(name), &[]),
         ];
         let table = part("080404b0", 1, &[], &strings);
-        let translation = part("Translation", 0, &language, &[]);
+        let translation = part("Translation", 0, language, &[]);
         let parts = [
             part("StringFileInfo", 1, &[], &[table]),
             part("VarFileInfo", 1, &[], &[translation]),
@@ -1011,7 +1015,7 @@ mod tests {
         b
     }
 
-    const CHINESE: [u8; 4] = [0x04, 0x08, 0xb0, 0x04];
+    const CHINESE: &[u8] = &[0x04, 0x08, 0xb0, 0x04];
 
     #[test]
     fn a_program_is_called_what_its_version_information_says() {
@@ -1020,7 +1024,18 @@ mod tests {
         assert_eq!(described(&program).as_deref(), Some("音乐"));
         assert_eq!(dlls(&program).unwrap(), ["kernel32.dll"]);
         // Windows looks in the language it says it has.
-        assert_eq!(described(&program_named("音乐", [9, 4, 0xb0, 4])), None);
+        assert_eq!(described(&program_named("音乐", &[9, 4, 0xb0, 4])), None);
+        // In several it may say several things.
+        let both = [CHINESE, &[9, 4, 0xb0, 4]].concat();
+        assert_eq!(described(&program_named("音乐", &both)), None);
+        let mut two = program.clone();
+        two[0xe00 + 0x50 + 14] = 2;
+        assert_eq!(described(&two), None);
+        // Its section ends in the middle of it, and the file goes on.
+        let mut short = program.clone();
+        short[0x58 + 240 + 16..][..4].copy_from_slice(&0xd80u32.to_le_bytes());
+        assert!(is_program(&short));
+        assert_eq!(described(&short), None);
         assert_eq!(described(PROGRAM), None);
         assert_eq!(described(&program_with(&[], &[])), None);
         // Cut anywhere, or with any byte of it another, it is read without a panic.
