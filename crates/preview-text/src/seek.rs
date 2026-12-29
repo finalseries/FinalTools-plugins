@@ -14,7 +14,8 @@ use crate::character::Characters;
 use crate::doc::Doc;
 use crate::find::{find, Found};
 use crate::job::Job;
-use crate::letters::word;
+use crate::letters::{around, word};
+use crate::reading::Reading;
 
 /// Beside what is looked for.
 pub(crate) const EXACT: usize = OWN;
@@ -138,6 +139,15 @@ pub struct Seek {
 }
 
 impl Seek {
+    /// For a text that stays as it is.
+    pub fn of(reading: &Reading) -> Seek {
+        Seek {
+            doc: reading.doc.clone(),
+            is_set: true,
+            ..Seek::default()
+        }
+    }
+
     /// There is another text now, or the same one with more of it.
     pub(crate) fn set(&mut self, doc: Arc<Doc>) {
         let before = std::mem::replace(&mut self.doc, doc);
@@ -206,7 +216,9 @@ impl Seek {
     /// The word there, or the spaces.
     pub fn pick_word(&mut self, at: usize) {
         let (line, _) = self.doc.line(self.doc.line_of(at));
-        let word = word(self.doc.text(line.clone()), at.min(line.end) - line.start);
+        let at = at.min(line.end);
+        let line = around(self.doc.text(0..line.end), line.start, at);
+        let word = word(self.doc.text(line.clone()), at - line.start);
         self.pick(line.start + word.start, line.start + word.end);
     }
 
@@ -610,5 +622,32 @@ impl Seek {
             marks.insert(n, mark);
         }
         marks
+    }
+}
+
+/// What is selected and found in a part of the text that is drawn by itself.
+#[derive(Clone, Copy)]
+pub struct Over<'a> {
+    pub seek: &'a Seek,
+    /// Where that part begins. Whoever draws it counts from there.
+    pub from: usize,
+}
+
+impl Over<'_> {
+    pub fn marks(&self, part: &Range<usize>, look: &Look) -> Vec<Mark> {
+        let from = self.from;
+        let part = from + part.start..from + part.end;
+        let mut marks = self.seek.marks(&part, look);
+        // One may begin before that part, or end after it.
+        for mark in &mut marks {
+            mark.at = mark.at.start.max(from) - from..mark.at.end - from;
+        }
+        marks
+    }
+
+    /// Whether what is at that place is selected, which may have no width.
+    pub fn has(&self, at: usize) -> bool {
+        let picked = self.seek.picked.map(Picked::range);
+        picked.is_some_and(|picked| picked.contains(&(self.from + at)))
     }
 }

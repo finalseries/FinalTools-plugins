@@ -498,7 +498,7 @@ impl View {
             let at = (inside.x, area.y + above);
             let lines = from as usize..end as usize;
             let mut kept = self.lines.borrow_mut();
-            wide = kept.draw(to, &self.flow.code, lines, at, look);
+            wide = kept.draw(to, &self.flow.code, lines, at, look, None);
         });
         Self::wide(all, of, area, wide + 2.0 * pad);
     }

@@ -11,12 +11,13 @@ use preview_window::Painter;
 use crate::body::{colour, Ink, Paint};
 use crate::doc::{Doc, COLOURED};
 use crate::lex::{self, Class, Lang, Span};
-use crate::line::{Line, Room, Row};
+use crate::line::{Line, Near, Room, Row};
+use crate::seek::Over;
 
 /// All pieces, one after another. It is made beside the thread that draws.
 #[derive(Debug, Default)]
 pub struct Listing {
-    doc: Doc,
+    pub(crate) doc: Doc,
 }
 
 /// Lines that were measured. They are kept as long as they are seen.
@@ -98,6 +99,23 @@ impl Listing {
     pub fn text(&self, line: usize) -> &str {
         self.doc.text(self.doc.line(line).0)
     }
+
+    /// Where these lines are in all of the text, with what ends each of them.
+    pub fn range(&self, lines: Range<usize>) -> Range<usize> {
+        let start = self.doc.line(lines.start).0.start;
+        let last = lines.end.checked_sub(1).filter(|_| !lines.is_empty());
+        start..last.map_or(start, |last| self.doc.next(last))
+    }
+
+    /// All of the text.
+    pub fn all(&self) -> &str {
+        self.doc.text(0..self.doc.end())
+    }
+
+    /// The line with that byte in it, or in what ends it.
+    pub fn line_of(&self, at: usize) -> usize {
+        self.doc.line_of(at)
+    }
 }
 
 impl Lines {
@@ -147,20 +165,68 @@ impl Lines {
         wide
     }
 
-    /// Draws these lines from there on, and says how wide they are.
+    /// Has a line measured up to that byte of the text.
+    pub fn reach(&mut self, to: &Painter, listing: &Listing, at: usize, look: Look) {
+        let line = listing.line_of(at);
+        self.wide(to, listing, line..line + 1, look);
+        let (size, high) = (look.size, look.high);
+        if let Some(line) = self.lines.get_mut(&line) {
+            let text = listing.doc.text(line.range.clone());
+            let at = at.saturating_sub(line.range.start);
+            line.reach_at(at, text, &Ink { to, size, high });
+        }
+    }
+
+    /// The place in the text that is nearest to `x` in that line, or where the character `under` it begins. That is from
+    /// where the line begins, in units. None if it was not measured.
+    pub fn at(&self, line: usize, x: f32, size: f32, under: bool) -> Option<usize> {
+        let line = self.lines.get(&line)?;
+        let near = if under { Near::Under } else { Near::Edge };
+        let at = line.at_x(&line.first()?, x / size, near);
+        Some(line.range.start + at)
+    }
+
+    /// How far from where its line begins that place is.
+    pub fn x_of(&self, line: usize, at: usize, size: f32) -> Option<f32> {
+        let line = self.lines.get(&line)?;
+        let at = at.clamp(line.range.start, line.range.end) - line.range.start;
+        Some(line.x_of(&line.first()?, at) * size)
+    }
+
+    /// Where that part of the text is in a line: how far from its beginning, and how wide.
+    pub fn areas(&self, line: usize, part: &Range<usize>, size: f32) -> Vec<(f32, f32)> {
+        let Some((line, row)) = self.lines.get(&line).and_then(|l| Some((l, l.first()?))) else {
+            return Vec::new();
+        };
+        let within = |at: usize| at.clamp(line.range.start, line.range.end) - line.range.start;
+        let part = within(part.start)..within(part.end);
+        let areas = line.areas(&row, &[part]).into_iter();
+        areas.map(|(_, x, w)| (x * size, w * size)).collect()
+    }
+
+    /// Draws these lines from there on, with what is `over` them, and says how wide they are.
     pub fn draw(
         &mut self,
         to: &Painter,
         listing: &Listing,
         lines: Range<usize>,
-        (x, mut y): (f32, f32),
+        (x, y): (f32, f32),
         look: Look,
+        over: Option<Over>,
     ) -> f32 {
         let (size, high) = (look.size, look.high);
         let ink = Ink { to, size, high };
         let doc = &listing.doc;
-        let paint = Paint { doc, look: to.look };
+        let paint = Paint {
+            doc,
+            look: to.look,
+            over,
+        };
         let wide = self.wide(to, listing, lines.clone(), look);
+        let end = x + look.room;
+        let x = x - look.left;
+        let mut all = Vec::with_capacity(lines.len());
+        let mut below = y;
         for n in lines {
             self.seen.push(n);
             let Some(line) = self.lines.get_mut(&n) else {
@@ -169,23 +235,20 @@ impl Lines {
             let text = doc.text(line.range.clone());
             let mut rows = 0;
             while let Some(row) = line.row(rows, text, &ink) {
-                let at = (x - look.left, y);
-                match &row {
-                    Row::Cells(cells) => ink.cells(line, cells, at, x + look.room, &paint, &[]),
-                    Row::Of(_) => {
-                        if let Some(laid) = &line.laid {
-                            let colours = paint.colours(line, 0..line.cells.len(), &[]);
-                            to.laid(laid, &line.shown, at, &colours, &[], |_| {});
-                        }
-                    }
-                    Row::Left(_) => {
-                        let says = line.says(&row);
-                        let all = [(0..says.len(), to.look.quiet)];
-                        to.code(&ink.code(&says), (x, y), &all);
-                    }
-                }
+                let behind = paint.behind(&ink, line, &row, (x, below), end);
+                all.push((n, row, below, behind));
                 rows += 1;
-                y += high;
+                below += high;
+            }
+        }
+        for (n, row, y, behind) in &all {
+            let line = &self.lines[n];
+            if let Row::Left(_) = row {
+                let says = line.says(row);
+                let quiet = [(0..says.len(), to.look.quiet)];
+                to.code(&ink.code(&says), (x + look.left, *y), &quiet);
+            } else {
+                paint.letters(&ink, line, row, (x, *y), end, std::slice::from_ref(behind));
             }
         }
         wide
@@ -214,6 +277,12 @@ mod tests {
         assert_eq!((word.start, word.end, word.class), (0, 3, Class::Word));
         assert_eq!(spans(3)[0].class, Class::Note);
         assert_eq!((spans(2), spans(5)), (vec![], vec![]));
+        assert_eq!(&listing.all()[listing.range(0..3)], "let a = 1;\n\nb\n");
+        assert_eq!(&listing.all()[listing.range(5..6)], "# x\n");
+        assert_eq!(
+            listing.range(3..3),
+            listing.range(3..4).start..listing.range(3..4).start
+        );
         stop.store(true, Ordering::Relaxed);
         assert!(Listing::new(all.into_iter(), &stop).is_none());
     }

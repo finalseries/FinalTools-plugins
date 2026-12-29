@@ -104,6 +104,11 @@ impl Doc {
 
     /// Every CR, LF, and CR with LF ends a line, and what follows the last of them is one if there is anything.
     pub fn new(text: String) -> Doc {
+        Doc::of(text, LONGEST)
+    }
+
+    /// The same where a line is shown up to `longest` characters.
+    fn of(text: String, longest: usize) -> Doc {
         let bytes = text.as_bytes();
         let mut doc = Doc::default();
         let mut start = 0;
@@ -117,14 +122,14 @@ impl Doc {
             if doc.lines.is_multiple_of(EVERY) {
                 doc.starts.push(start as u32);
             }
-            if end - start > LONGEST {
+            if end - start > longest {
                 let line = &text[start..end];
                 let (shown, left) = if line.is_ascii() {
                     // CRLF is the only multi-byte ASCII grapheme, and line endings are already excluded.
-                    (start + LONGEST, line.len() - LONGEST)
+                    (start + longest, line.len() - longest)
                 } else {
                     let mut rest = Characters(line);
-                    rest.nth(LONGEST - 1);
+                    rest.nth(longest - 1);
                     (end - rest.0.len(), rest.count())
                 };
                 if left > 0 {
@@ -140,6 +145,32 @@ impl Doc {
             start = after(bytes, end);
         }
         doc.text = text;
+        doc
+    }
+
+    /// A text with pieces of others in it: each from there on is `lines` of that one, of which no more is shown here than there.
+    /// Of the lines that are in none all is.
+    pub fn with(text: String, pieces: &[(usize, Range<usize>)], of: &Doc) -> Doc {
+        let mut doc = Doc::of(text, usize::MAX);
+        let mut long = Vec::new();
+        for (at, lines) in pieces {
+            let first = of.long.partition_point(|long| long.line < lines.start);
+            let within = of.long[first..].iter();
+            let mut within = within.take_while(|long| long.line < lines.end).peekable();
+            if within.peek().is_some() {
+                let (line, more) = (
+                    doc.line_of(*at),
+                    (*at - of.line(lines.start).0.start) as u32,
+                );
+                long.extend(within.map(|long| Long {
+                    line: line + long.line - lines.start,
+                    end: long.end + more,
+                    stop: long.stop + more,
+                    left: long.left,
+                }));
+            }
+        }
+        doc.long = long;
         doc
     }
 
@@ -344,6 +375,20 @@ mod tests {
                 assert!(is == left && doc.text(range) == shown, "{one} {n}");
             }
         }
+    }
+
+    #[test]
+    fn a_piece_of_another_text_is_as_long_as_it_is_there() {
+        let long = "a".repeat(LONGEST + 5);
+        let code = Doc::new(format!("b\n{long}\nc\n{long}\n"));
+        let before = format!("{long}\n");
+        let text = format!("{before}b\n{long}\nd\nc\n{long}\n{long}");
+        let second = text.find("c\n").unwrap();
+        let doc = Doc::with(text, &[(before.len(), 0..2), (second, 2..4)], &code);
+        let left: Vec<_> = (0..doc.lines()).map(|n| doc.line(n).1).collect();
+        assert_eq!(left, [0, 0, 5, 0, 0, 5, 0]);
+        assert_eq!(doc.line(5).0.len(), LONGEST);
+        assert!(doc.has_long() && doc.copy(0..doc.end()).cut);
     }
 
     #[test]

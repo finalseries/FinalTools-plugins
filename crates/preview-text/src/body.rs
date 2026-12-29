@@ -20,7 +20,7 @@ use crate::job::Job;
 use crate::lex::{Class, Lang, Span};
 use crate::line::{Line, Near, Pen, Room, Row};
 use crate::page::{On, Page};
-use crate::seek::{Mark, Picked, Seek};
+use crate::seek::{Mark, Over, Picked, Seek};
 
 /// Of the letters at 100 %, in units.
 pub const SIZE: f32 = 14.0;
@@ -592,9 +592,106 @@ impl Pen for Ink<'_> {
 pub(crate) struct Paint<'a> {
     pub doc: &'a Doc,
     pub look: &'a Look,
+    /// What is selected and found in it.
+    pub over: Option<Over<'a>>,
+}
+
+/// What is behind the letters of a row, and where each of that is.
+#[derive(Default)]
+pub(crate) struct Behind {
+    marks: Vec<Mark>,
+    places: Vec<(usize, Area)>,
 }
 
 impl Paint<'_> {
+    /// Draws what is behind the letters of a row that begins there, as far as it is seen: up to `end`. That is there before all
+    /// letters are, of whatever row.
+    pub fn behind(
+        &self,
+        ink: &Ink,
+        line: &Line,
+        row: &Row,
+        (x, y): (f32, f32),
+        end: f32,
+    ) -> Behind {
+        let (Some(over), to) = (&self.over, ink.to) else {
+            return Behind::default();
+        };
+        let dots = |n: f32| (n * to.scale()).round() / to.scale();
+        let part = line.of_row(row);
+        let start = line.range.start;
+        let part = start + part.start..start + part.end;
+        let marks = over.marks(&part, self.look);
+        // In whole dots, or there is a line between two of them.
+        let whole = |from: f32, wide: f32| Area {
+            x: dots(from),
+            y,
+            w: dots(from + wide) - dots(from),
+            h: ink.high,
+        };
+        let within: Vec<_> = marks
+            .iter()
+            .map(|mark| mark.at.start.max(start) - start..mark.at.end - start)
+            .collect();
+        let mut places = Vec::new();
+        for (n, from, wide) in line.areas(row, &within) {
+            let at = whole(x + from * ink.size, wide * ink.size);
+            if at.x < end && at.x + at.w > 0.0 {
+                marks[n].draw(to, at);
+                places.push((n, at));
+            }
+        }
+        // The end of a line has no width, but it can be selected.
+        if let Row::Cells(cells) = row {
+            let is_last = cells.end == line.cells.len() && part.end == line.range.end;
+            if is_last && over.has(part.end) {
+                let from = x + line.x_of(row, line.range.len()) * ink.size;
+                to.fill(whole(from, ink.digit() * ink.size), self.look.on);
+            }
+        }
+        Behind { marks, places }
+    }
+
+    /// Draws the letters of a row, but for one that says that there are more. All that Windows laid out is drawn at once, with
+    /// the first of its rows that is seen: `behind` is of that and those after it.
+    pub fn letters(
+        &self,
+        ink: &Ink,
+        line: &Line,
+        row: &Row,
+        (x, y): (f32, f32),
+        end: f32,
+        behind: &[Behind],
+    ) {
+        match row {
+            Row::Cells(cells) => {
+                let over = behind.first().map_or(&[][..], |behind| &behind.marks);
+                let over: Vec<_> = over.iter().map(|m| (m.at.clone(), m.text)).collect();
+                ink.cells(line, cells, (x, y), end, self, &over);
+            }
+            Row::Of(of) => {
+                let Some(laid) = &line.laid else {
+                    return;
+                };
+                let colours = self.colours(line, 0..line.cells.len(), &[]);
+                // Letters that are in that colour anyway are there.
+                let differs = |mark: &Mark| !colours.is_empty() || mark.text != self.look.text;
+                let (marks, areas): (Vec<_>, Vec<_>) = behind
+                    .iter()
+                    .flat_map(|of| of.places.iter().map(|(n, at)| (&of.marks[*n], *at)))
+                    .filter(|(mark, _)| differs(mark))
+                    .map(|(mark, at)| ((mark, at), (at, mark.text)))
+                    .unzip();
+                let at = (x, y - *of as f32 * ink.high);
+                ink.to.laid(laid, &line.shown, at, &colours, &areas, |n| {
+                    let (mark, at) = marks[n];
+                    mark.draw(ink.to, at);
+                });
+            }
+            Row::Left(_) => {}
+        }
+    }
+
     /// From the first of the cells on.
     pub fn colours(
         &self,
@@ -634,6 +731,10 @@ impl body::Body for Body {
         let paint = Paint {
             doc: &self.doc,
             look,
+            over: Some(Over {
+                seek: &self.seek,
+                from: 0,
+            }),
         };
         let mut shown: Option<Range<usize>> = None;
         let mut over = Vec::with_capacity(seen.len());
@@ -644,38 +745,7 @@ impl body::Body for Body {
             let part = line.of_row(&row.row);
             let start = line.range.start;
             let part = start + part.start..start + part.end;
-            let marks = self.seek.marks(&part, look);
-            // In whole dots, or there is a line between two of them.
-            let whole = |from: f32, wide: f32| Area {
-                x: dots(from),
-                y,
-                w: dots(from + wide) - dots(from),
-                h: high,
-            };
-            let within: Vec<_> = marks
-                .iter()
-                .map(|mark| mark.at.start.max(start) - start..mark.at.end - start)
-                .collect();
-            let mut places = Vec::new();
-            for (n, from, wide) in line.areas(&row.row, &within) {
-                let at = whole(x + from * size, wide * size);
-                if at.x < area.w && at.x + at.w > 0.0 {
-                    marks[n].draw(to, at);
-                    places.push((n, at));
-                }
-            }
-            // The end of a line has no width, but it can be selected.
-            if let (Row::Cells(cells), Some(picked)) = (&row.row, self.seek.picked()) {
-                let (picked, end) = (picked.range(), line.range.end);
-                if part.end == end && picked.start <= end && end < picked.end {
-                    let is_last = cells.end == line.cells.len();
-                    let from = x + line.x_of(&row.row, line.range.len()) * size;
-                    if is_last {
-                        to.fill(whole(from, digit * size), look.on);
-                    }
-                }
-            }
-            over.push((marks, places));
+            over.push(paint.behind(ink, line, &row.row, (x, y), area.w));
             shown = Some(shown.map_or(part.start, |all| all.start)..part.end);
         }
         let mut last = None;
@@ -684,30 +754,11 @@ impl body::Body for Body {
             let line = page.line(&on, row.line);
             let is_first = last.replace(row.line) != Some(row.line);
             match &row.row {
-                Row::Cells(cells) => {
-                    let over = over[n].0.iter();
-                    let over: Vec<_> = over.map(|mark| (mark.at.clone(), mark.text)).collect();
-                    ink.cells(line, cells, (x, y), area.w, &paint, &over);
-                }
-                Row::Of(of) => {
-                    // All of it is drawn with the first of its rows that is seen.
-                    if let Some(laid) = line.laid.as_ref().filter(|_| is_first) {
-                        let same = seen[n..].iter().take_while(|next| next.line == row.line);
-                        let colours = paint.colours(line, 0..line.cells.len(), &[]);
-                        // Letters that are in that colour anyway are there.
-                        let differs = |mark: &Mark| !colours.is_empty() || mark.text != look.text;
-                        let (marks, areas): (Vec<_>, Vec<_>) = over[n..n + same.count()]
-                            .iter()
-                            .flat_map(|(marks, at)| at.iter().map(|(n, at)| (&marks[*n], *at)))
-                            .filter(|(mark, _)| differs(mark))
-                            .map(|(mark, at)| ((mark, at), (at, mark.text)))
-                            .unzip();
-                        let at = (x, y - *of as f32 * high);
-                        to.laid(laid, &line.shown, at, &colours, &areas, |n| {
-                            let (mark, at) = marks[n];
-                            mark.draw(to, at);
-                        });
-                    }
+                Row::Of(_) if !is_first => {}
+                Row::Cells(_) | Row::Of(_) => {
+                    let same = seen[n..].iter().take_while(|next| next.line == row.line);
+                    let behind = &over[n..n + same.count()];
+                    paint.letters(ink, line, &row.row, (x, y), area.w, behind);
                 }
                 Row::Left(_) => {
                     let says = line.says(&row.row);
