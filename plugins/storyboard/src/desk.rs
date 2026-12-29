@@ -26,6 +26,7 @@ use crate::pen::{self, Pen};
 use crate::print;
 use crate::sheet::Area;
 use crate::store::{Beside, Store};
+use crate::tablet::{Maker, News};
 use canvas::{Cell, Growth};
 use cards::Card;
 use frame::{Frame, Skin, View};
@@ -304,10 +305,10 @@ pub struct Desk {
     hush: Option<Task<()>>,
     /// A pen touches. The mouse that Windows moves along with it does not count.
     touched: bool,
-    /// A pen was here, so its pressure comes.
-    heard: bool,
-    /// It says that no pressure comes.
-    warns: bool,
+    /// It says that no pressure comes, and of whose tablet.
+    warns: Option<Maker>,
+    /// It said so since it was opened.
+    warned_pen: bool,
 }
 
 impl Desk {
@@ -318,7 +319,7 @@ impl Desk {
         // Those of the tests are no real windows.
         if !cfg!(test) {
             let me = me.clone();
-            pen::listen(window, cx, move |what, window, cx| {
+            pen::listen(window, cx, !store.knows, move |what, window, cx| {
                 let told = me.update(cx, |desk, cx| desk.pen(&what, window, cx));
                 told.unwrap_or(false)
             });
@@ -422,8 +423,8 @@ impl Desk {
             said: SharedString::default(),
             hush: None,
             touched: false,
-            heard: false,
-            warns: false,
+            warns: None,
+            warned_pen: false,
         };
         desk.refill(cx);
         desk.read_sounds(cx);
@@ -1001,6 +1002,19 @@ impl Desk {
     // The hand.
 
     fn pen(&mut self, what: &[Pen], window: &mut Window, cx: &mut Context<Self>) -> bool {
+        for what in what {
+            match what {
+                Pen::Is(News::Mute(maker)) => {
+                    (self.warns, self.warned_pen) = (Some(*maker), true);
+                    cx.notify();
+                }
+                Pen::Is(News::Ink) if std::mem::take(&mut self.warned_pen) => {
+                    self.warns = None;
+                    self.say("收到笔的压力了，线会随轻重变粗细", cx);
+                }
+                _ => {}
+            }
+        }
         // There is nothing to draw on: it presses the buttons, as a mouse.
         if self.give.is_some() {
             return false;
@@ -1018,9 +1032,7 @@ impl Desk {
                     } else {
                         self.press(at(touch), touch.p, touch.eraser, window, cx)
                     };
-                    if draws {
-                        (self.touched, self.heard, self.warns) = (true, true, false);
-                    }
+                    self.touched |= draws;
                 }
                 Pen::Move(touch) => {
                     self.hover(at(touch), cx);
@@ -1034,6 +1046,7 @@ impl Desk {
                         window.activate_window();
                     }
                 }
+                Pen::Is(_) => {}
             }
         }
         self.grow(cx);
@@ -1476,19 +1489,7 @@ impl Desk {
         if self.touched {
             return;
         }
-        let drew = matches!(
-            self.live,
-            Some(Live {
-                growth: Some(_),
-                ..
-            })
-        );
         self.let_go(window, cx);
-        // Once is enough, and only where a tablet's driver is there.
-        if drew && !self.heard && !self.warns && !self.store.knows && pen::driver() {
-            self.warns = true;
-            cx.notify();
-        }
     }
 
     // The keys.
