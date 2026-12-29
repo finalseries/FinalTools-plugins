@@ -191,6 +191,10 @@ impl Case {
         let person = self.place.open(exe());
         person.stays_back();
         person.presses(&t(words::STARTUP));
+        if self.in_windows.is_some() {
+            // Among all that Windows starts it may be out of sight, and only what is in sight is there.
+            person.searches(&t(words::STARTUP_SEARCH), "Tool");
+        }
         person.presses_row("Tool");
         person.waits_for(&words::IS_CHOSEN.with(&["\u{2068}Tool"]), LONG);
         person
@@ -531,10 +535,8 @@ fn a_hundred(case: &Case) {
         let key = &keys[n];
         let before = switches(case, &keys);
         let every = all_switches(case);
-        person.goes_to(&t(words::STARTUP_SEARCH));
-        person.key(0x1b);
         let name = String::from_utf16(&key.name).unwrap();
-        person.types(name.trim_end_matches(".cmd"));
+        person.searches(&t(words::STARTUP_SEARCH), name.trim_end_matches(".cmd"));
         let place = match key.origin {
             Origin::UserRun => words::SOURCE_RUN,
             _ => words::SOURCE_FOLDER,
@@ -829,19 +831,17 @@ fn a_switch_of_windows_nobody_knows_stays_as_it_is() {
         bytes[0] = b;
         bytes
     }));
+    // One that is known is chosen first, so that what is said of the next is not from before.
+    let person = case.page();
     let key = |n: usize| Key::new(Origin::UserRun, &units(&format!("Odd{n:03}")));
     for (n, bytes) in odd.iter().enumerate() {
         case.plant(&key(n), r"C:\Windows\System32\where.exe");
         case.turn(&key(n), bytes);
     }
     let every = all_switches(&case);
-    // One that is known is chosen first, so that what is said of the next is not from before.
-    let person = case.page();
     for (n, bytes) in odd.into_iter().enumerate() {
         let name = format!("Odd{n:03}");
-        person.goes_to(&t(words::STARTUP_SEARCH));
-        person.key(0x1b);
-        person.types(&name);
+        person.searches(&t(words::STARTUP_SEARCH), &name);
         person.presses_row(&name);
         person.waits_for(&words::IS_CHOSEN.with(&[&format!("\u{2068}{name}")]), LONG);
         person.waits_for(&words::LOCKED_UNSURE.text(), LONG);

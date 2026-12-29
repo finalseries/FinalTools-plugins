@@ -745,6 +745,19 @@ impl Person {
         }
     }
 
+    /// Puts that into the field and nothing else. What comes before the keyboard has got there is lost, and then it is done
+    /// once more.
+    pub fn searches(&self, field: &str, text: &str) {
+        until(&format!("“{text}” in “{field}”"), LONG, || {
+            self.goes_to(field);
+            self.key(0x1b);
+            self.types(text);
+            let all = self.things();
+            let is = all.iter().find(|t| t.name == field)?;
+            is.value.eq_ignore_ascii_case(text).then_some(())
+        });
+    }
+
     /// Any text, as it comes from the keyboard of another language.
     pub fn writes(&self, text: &str) {
         for unit in text.encode_utf16() {

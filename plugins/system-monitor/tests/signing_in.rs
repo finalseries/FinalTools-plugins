@@ -45,10 +45,9 @@ fn place() -> Place {
 
 /// Finds it first, as only the rows in sight are there.
 fn chooses(person: &Person, name: &str) {
-    person.goes_to(&t(words::STARTUP_SEARCH));
-    person.key(0x1b);
     let parts = name.split(|c: char| !c.is_ascii_alphanumeric());
-    person.types(parts.max_by_key(|w| w.len()).unwrap());
+    let longest = parts.max_by_key(|w| w.len()).unwrap();
+    person.searches(&t(words::STARTUP_SEARCH), longest);
     person.presses_row(name);
     person.waits_for(&words::IS_CHOSEN.with(&[&format!("\u{2068}{name}")]), LONG);
 }
