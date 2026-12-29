@@ -245,3 +245,5 @@ JPEG、PNG、GIF、WebP、BMP、TIFF 和 ICO 都能看。HEIC（`.heic`、`.heif
 | 复制（`--copy`）：把一张图片放到剪贴板。复制要用很多内存，所以做完就结束 | 不到一秒 |
 
 触发与跟随在 [`crates/explorer-trigger`](../../crates/explorer-trigger/)，窗口在 [`crates/preview-window`](../../crates/preview-window/)，图片在 [`crates/preview-image`](../../crates/preview-image/)，文本在 [`crates/preview-text`](../../crates/preview-text/)，PDF 在 [`crates/preview-pdf`](../../crates/preview-pdf/)，影片与声音在 [`crates/preview-media`](../../crates/preview-media/)，压缩文件在 [`crates/preview-archive`](../../crates/preview-archive/)，读取、限时与隔离在 [`crates/safe-read`](../../crates/safe-read/)。
+
+Markdown 的解析在 [`crates/preview-markdown`](../../crates/preview-markdown/)，还没有接上，`.md` 现在按文本显示。表格紧接在段落下面、中间没有空行时，第一行以 `|` 开头才是表格，不以 `|` 开头就是那个段落的文字；中间有空行时两种写法都是表格。

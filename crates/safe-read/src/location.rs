@@ -220,7 +220,7 @@ fn plain(name: &[u16]) -> Option<OsString> {
 
 /// `name` where it is a file's own, as whoever wrote it meant it: Windows takes others for a device, such as `CON` and
 /// `nul.txt`, or for the file whose name is the same without what is at the end.
-pub(crate) fn own_name(name: &str) -> Option<OsString> {
+pub fn own_name(name: &str) -> Option<OsString> {
     const DEVICES: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let stem = name.split('.').next()?.trim_end_matches(' ');
     let is = |device: &str| stem.eq_ignore_ascii_case(device);
@@ -264,7 +264,7 @@ pub fn visible(name: &str) -> String {
 }
 
 /// Control characters, marks of direction, and characters without a width or a look of their own.
-fn is_hidden(c: char) -> bool {
+pub fn is_hidden(c: char) -> bool {
     c.is_control()
         || matches!(c, '\u{AD}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
             | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'

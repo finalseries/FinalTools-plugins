@@ -1,0 +1,67 @@
+//! Markdown in a preview.
+//!
+//! [`read`] takes a document apart into what is seen of it and how that is put together ([`Document`]). It never does so for
+//! a part of one: whatever is too much for it is shown as it is written, and [`Plain`] says why.
+//!
+//! Nothing in a document does anything. What is written as HTML is text like the rest and marked as such. Where links and
+//! pictures lead is told by what is written alone ([`link`], [`picture`]): no name is looked up, no file is looked for, and
+//! nobody is connected to.
+
+#![cfg(windows)]
+#![forbid(unsafe_code)]
+
+mod document;
+mod front;
+pub mod link;
+mod parse;
+pub mod picture;
+mod plain;
+mod punctuation;
+mod room;
+
+pub use document::{Align, Block, Document, Kind, Leaf, Link, Open, Picture, Span, Style};
+pub use parse::{read, LONGEST};
+pub use plain::Plain;
+
+/// What the percent-encoding in `text` stands for, taken away once.
+fn decoded(text: &str) -> Vec<u8> {
+    let bytes = text.as_bytes();
+    let digit = |at: usize| char::from(*bytes.get(at)?).to_digit(16);
+    let mut all = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let stands_for = (byte == b'%').then(|| Some(digit(at + 1)? * 16 + digit(at + 2)?));
+        match stands_for.flatten() {
+            Some(byte) => {
+                all.push(byte as u8);
+                at += 3;
+            }
+            None => {
+                all.push(byte);
+                at += 1;
+            }
+        }
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_encoding_is_taken_away_once() {
+        for (text, is) in [
+            ("a%20b", "a b"),
+            ("%2e%2E", ".."),
+            ("%252e", "%2e"),
+            ("%E4%B8%AD", "中"),
+            ("100%", "100%"),
+            ("%4", "%4"),
+            ("%zz%+1", "%zz%+1"),
+            ("%中%41", "%中A"),
+        ] {
+            assert_eq!(decoded(text), is.as_bytes(), "{text}");
+        }
+    }
+}
