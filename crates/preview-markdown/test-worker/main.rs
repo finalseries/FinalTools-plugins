@@ -1,9 +1,34 @@
 //! The process that reads, for the tests. What a file is called may say how it goes wrong once its text was handed over.
+//! And the one that opens a link: it only writes down what it was to open.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
 fn main() {
-    #[cfg(windows)]
+    let arguments: Vec<_> = std::env::args().skip(1).collect();
+    let to = arguments.first().and_then(|a| a.strip_prefix("--open="));
+    if let Some(to) = to {
+        std::process::exit(opens(to, &arguments[1..]));
+    }
     safe_read::worker::run(&[&bad::Bad, &preview_markdown::Markdown, &preview_text::Text]);
+}
+
+#[cfg(not(windows))]
+fn main() {}
+
+/// A line with what it was told, at once. Of `nobody` it says that there is no program for it.
+#[cfg(windows)]
+fn opens(to: &str, how: &[String]) -> i32 {
+    use std::io::{Read, Write};
+    let mut name = Vec::new();
+    std::io::stdin().read_to_end(&mut name).unwrap();
+    let units = name.as_chunks::<2>().0.iter();
+    let units: Vec<u16> = units.map(|unit| u16::from_le_bytes(*unit)).collect();
+    let name = String::from_utf16(&units).unwrap();
+    let line = format!("{} {name}\n", how.join(" "));
+    let mut all = std::fs::OpenOptions::new();
+    let mut file = all.create(true).append(true).open(to).unwrap();
+    file.write_all(line.as_bytes()).unwrap();
+    i32::from(name.contains("nobody"))
 }
 
 #[cfg(windows)]

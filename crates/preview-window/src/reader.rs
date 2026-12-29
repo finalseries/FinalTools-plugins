@@ -62,6 +62,12 @@ impl Lines {
         inside
     }
 
+    /// Whether the keys are in it.
+    pub fn has_focus(&self) -> bool {
+        // SAFETY: only asks.
+        (unsafe { GetFocus() }) == window(self.window)
+    }
+
     fn on_screen(&self, at: RECT) -> UiaRect {
         on_screen(self.window, at)
     }
@@ -111,8 +117,7 @@ impl IRawElementProviderSimple_Impl for Content_Impl {
         } else if what == UIA_IsKeyboardFocusablePropertyId {
             true.into()
         } else if what == UIA_HasKeyboardFocusPropertyId {
-            // SAFETY: only asks.
-            (unsafe { GetFocus() } == window(self.0.window)).into()
+            (self.0.has_focus() && self.0.text.link().is_none()).into()
         } else {
             // The rest is as Windows knows it, and the name that of the window.
             VARIANT::default()
@@ -192,7 +197,8 @@ impl IRawElementProviderFragmentRoot_Impl for Content_Impl {
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        none()
+        let link = self.0.text.link().and_then(|at| self.0.around(&at));
+        link.map_or_else(none, |link| Ok(link.into()))
     }
 }
 
@@ -334,11 +340,13 @@ impl Reader {
             letters: Arc::downgrade(&script.letters),
             outline: script.outline.as_ref().map(Arc::downgrade),
             picked: script.picked,
+            link: script.link,
             seen: script.seen,
         }));
         let event = match news {
             News::Nothing => return,
             News::Picked => UIA_Text_TextSelectionChangedEventId,
+            News::Link(at) => return self.lines.at_link(&at),
             News::Text => UIA_Text_TextChangedEventId,
         };
         // SAFETY: only tells.

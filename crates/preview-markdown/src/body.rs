@@ -14,7 +14,7 @@ use preview_text::body::{was_raw, Body as Raw, SIZE};
 use preview_text::job::Job;
 use preview_text::seek::Seek;
 use preview_window::body::{
-    self, Area, Did, Field, Go, Hand, Menu, Motion, New, Own, Script, Side, OWN,
+    self, Area, Did, Field, Go, Hand, Held, Menu, Motion, New, Own, Script, Side, OWN,
 };
 use preview_window::look::Color;
 use preview_window::Painter;
@@ -22,7 +22,6 @@ use safe_read::{Answer, Ask, Book, Content, Failed, Reason};
 
 use crate::decoder::{ask, EXTENSIONS, TIME};
 use crate::document::{Block, Kind};
-use crate::link::Goes;
 use crate::pack::unpack;
 use crate::parse::LONGEST;
 use crate::plain::Plain;
@@ -40,8 +39,6 @@ const WORKING: &str = "正在排版…";
 const MEANWHILE: &str = "正在排版，先显示原始文字";
 const RAW: &str = "原始文字";
 const SET: &str = "排版";
-
-const NOWHERE: &str = "找不到对应的标题";
 
 /// The buttons of what is typeset, after the one for the other way: smaller, larger, as it is, and the encoding. Then what is
 /// looked for, and to copy.
@@ -408,23 +405,6 @@ impl Body {
         Some((level, text))
     }
 
-    /// The person let go of the mouse where it went down: that is what a link is for. Only those into the document are
-    /// followed.
-    fn click(&mut self, point: (f32, f32)) -> Did {
-        self.in_view(|view| {
-            let Some(Goes::Here(name)) = view.link_at(point) else {
-                return Did::Nothing;
-            };
-            match view.flow.heading(name) {
-                Some(block) => {
-                    view.jump_to(block);
-                    Did::Redraw
-                }
-                None => Did::Say(NOWHERE.into()),
-            }
-        })
-    }
-
     /// The first line that is seen, whichever way.
     fn line_seen(&self) -> usize {
         match &self.view {
@@ -485,6 +465,9 @@ impl body::Body for Body {
     fn go(&mut self, part: Range<usize>, how: Go) -> Did {
         if !self.shows_raw() {
             return self.in_view(|view| {
+                if matches!(how, Go::Focus | Go::Follow) {
+                    return view.go_link(&part, how == Go::Follow);
+                }
                 view.go(part, how);
                 Did::Redraw
             });
@@ -500,9 +483,29 @@ impl body::Body for Body {
         }
     }
 
-    fn leads(&self, point: (f32, f32)) -> bool {
-        let to = self.set_seen().and_then(|view| view.link_at(point));
-        matches!(to, Some(Goes::Here(_)))
+    fn leads(&self, point: (f32, f32)) -> Option<String> {
+        self.set_seen()?.leads(point)
+    }
+
+    fn tab(&mut self, back: bool, enters: bool) -> Did {
+        if self.shows_raw() {
+            return Did::Nothing;
+        }
+        let view = self.view.as_mut();
+        if view.is_some_and(|view| view.tab(back, enters)) {
+            self.view_moved = true;
+            Did::Redraw
+        } else {
+            Did::Nothing
+        }
+    }
+
+    fn held(&self) -> Option<Held> {
+        self.set_seen()?.held()
+    }
+
+    fn enter(&mut self) -> Did {
+        self.in_view(|view| view.enter().unwrap_or(Did::Nothing))
     }
 
     fn places(&self, to: &Painter, part: Range<usize>) -> Vec<Area> {
@@ -572,7 +575,10 @@ impl body::Body for Body {
         };
         let has = view.hand(hand);
         match (hand, was) {
-            (Hand::Up, Some(point)) => return self.click(point),
+            // Let go of where it went down: that is what a link is for.
+            (Hand::Up, Some(point)) => {
+                return self.in_view(|view| view.click(point).unwrap_or(Did::Nothing));
+            }
             _ if !has => return Did::Nothing,
             _ => {}
         }

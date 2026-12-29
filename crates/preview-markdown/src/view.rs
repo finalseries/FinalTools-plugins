@@ -13,14 +13,17 @@ use preview_text::body::{HIGH, NOTCH};
 use preview_text::job::Job;
 use preview_text::listing::{self, Lines};
 use preview_text::seek::{Over, Picked, Seek};
-use preview_window::body::{Area, Did, Go, Hand, Motion, Script, Unit};
+use preview_window::body::{
+    brief_address, Address, Area, Did, Go, Hand, Held, Motion, Script, Unit,
+};
 use preview_window::Painter;
 use safe_read::{Answer, Ask};
 
 use crate::document::Block;
 use crate::document::Document;
+use crate::document::Link;
 use crate::flow::{Flow, Item, Source, What, NARROWEST, WIDEST};
-use crate::link::Goes;
+use crate::link::{says_another, Goes, Web};
 use crate::outline::Structure;
 use crate::page::{On, Page};
 use crate::set::{Beside, Inks, Laid, Placed, Press, Room, Stack, BAR, PAD};
@@ -49,6 +52,10 @@ const PULL: Duration = Duration::from_millis(30);
 const TIMES: usize = 16;
 /// What is known of the pictures is put into the text no more often: several come one after another.
 const OFTEN: Duration = Duration::from_millis(60);
+/// No more of what a link is written as is looked at for whose address that is.
+const TEXT: usize = 4_096;
+
+const NOWHERE: &str = "找不到对应的标题";
 
 /// Something that may be wider than there is room for: a code by its block, or a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -100,6 +107,40 @@ enum Wish {
     Aside(usize),
 }
 
+/// A link as it is met by who goes through the document: all of its runs that come one after another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Stop {
+    /// Of what is read.
+    at: Range<usize>,
+    /// Of [`Document::links`].
+    link: u32,
+}
+
+/// All of them, in order. What is known of the pictures changes where they are, but not which there are.
+fn stops(flow: &Flow) -> Vec<Stop> {
+    let mut all: Vec<Stop> = Vec::new();
+    for block in &flow.document.blocks {
+        let Block::Leaf(leaf) = block else {
+            continue;
+        };
+        let (mut start, mut before) = (leaf.text.start as usize, None);
+        let spans = leaf.spans.start as usize..leaf.spans.end as usize;
+        for span in &flow.document.spans[spans] {
+            let end = span.end as usize;
+            match (span.link, all.last_mut()) {
+                (Some(link), Some(last)) if before == Some(link) => last.at.end = end,
+                (Some(link), _) => all.push(Stop {
+                    at: start..end,
+                    link,
+                }),
+                (None, _) => {}
+            }
+            (start, before) = (end, span.link);
+        }
+    }
+    all
+}
+
 /// Where a place of the text is in its item.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Spot {
@@ -147,6 +188,9 @@ pub(crate) struct View {
     /// Not before then once more.
     next_renewal: Instant,
     outline: Arc<Structure>,
+    stops: Vec<Stop>,
+    /// The keys are at this one of them.
+    at_stop: Option<usize>,
     pub seek: Seek,
     wishes: Vec<Wish>,
     /// Where the mouse is while it selects, and when it moves on because that is outside.
@@ -200,6 +244,8 @@ impl View {
         View {
             outline: Arc::new(Structure::new(flow.clone())),
             seek: Seek::of(&flow.reading),
+            stops: stops(&flow),
+            at_stop: None,
             source: ready.source,
             shots: ready.shots,
             job: None,
@@ -264,6 +310,7 @@ impl View {
                 }
             }
             Hand::Down(x, y) | Hand::Twice(x, y) => {
+                self.at_stop = None;
                 let mut all = self.broad.get_mut().iter();
                 let under = all.find(|broad| is_in(&broad.area, (x, y))).copied();
                 self.last = under.map_or(self.last, |broad| Some(broad.of));
@@ -1126,29 +1173,6 @@ impl View {
         all
     }
 
-    /// Where the link leads that is there.
-    pub fn link_at(&self, (x, y): (f32, f32)) -> Option<&Goes> {
-        let at = self.hit(&self.page.borrow(), (x, y), true, None);
-        let document = &self.flow.document;
-        let item = self.flow.items.get(self.flow.item_at(at))?;
-        let leaf = match item.what {
-            What::Text => self.flow.leaf(item)?,
-            What::Row { .. } => self.flow.cell_at(item, at)?.1,
-            _ => return None,
-        };
-        let spans = leaf.spans.start as usize..leaf.spans.end as usize;
-        let n = document.spans[spans.clone()].partition_point(|span| span.end as usize <= at);
-        let span = document.spans[spans.clone()].get(n)?;
-        let link = document.links.get(span.link? as usize)?;
-        let before = n
-            .checked_sub(1)
-            .map(|n| document.spans[spans.start + n].end);
-        let part = before.unwrap_or(leaf.text.start) as usize..span.end as usize;
-        // The nearest one is not always under it.
-        let is_there = self.areas(&part).iter().any(|area| is_in(area, (x, y)));
-        is_there.then_some(&link.goes)
-    }
-
     pub fn at(&self, point: (f32, f32)) -> usize {
         self.hit(&self.page.borrow(), point, false, None)
     }
@@ -1189,9 +1213,156 @@ impl View {
             letters: self.flow.reading.letters(),
             outline: Some(self.outline.clone()),
             picked: self.seek.here(first),
+            link: self.at_stop.map(|n| self.stops[n].at.clone()),
             seen: from..last.max(from),
         }
     }
+}
+
+/// Its links, for who has the mouse there or goes through them with keys.
+impl View {
+    fn link(&self, stop: usize) -> &Link {
+        &self.flow.document.links[self.stops[stop].link as usize]
+    }
+
+    /// The one that is there. The nearest one is not always under the mouse.
+    fn stop_at(&self, (x, y): (f32, f32)) -> Option<usize> {
+        let at = self.hit(&self.page.borrow(), (x, y), true, None);
+        let n = self.stops.partition_point(|stop| stop.at.end <= at);
+        let part = &self.stops.get(n).filter(|stop| stop.at.start <= at)?.at;
+        let is_there = self.areas(part).iter().any(|area| is_in(area, (x, y)));
+        is_there.then_some(n)
+    }
+
+    /// Where it leads.
+    pub fn leads(&self, point: (f32, f32)) -> Option<String> {
+        self.stop_at(point).map(|n| brief_address(&self.link(n).to))
+    }
+
+    pub fn held(&self) -> Option<Held> {
+        let n = self.at_stop?;
+        let at = self.stops[n].at.clone();
+        Some(Held {
+            areas: self.areas(&at),
+            at,
+            to: brief_address(&self.link(n).to),
+        })
+    }
+
+    fn stand(&mut self, stop: usize) {
+        let at = &self.stops[stop].at;
+        let last = self.seek.snap(at.end.saturating_sub(1).max(at.start));
+        // All of it if there is room for that, or else its beginning.
+        let sees = [Wish::See(last, false), Wish::See(at.start, false)];
+        self.wishes.extend(sees);
+        self.at_stop = Some(stop);
+    }
+
+    /// From one to the next, or the one before. The first time that is from where the person is. False if there is none any more.
+    pub fn tab(&mut self, back: bool, enters: bool) -> bool {
+        let is_seen = |stop: &Stop| !stop.at.is_empty();
+        let from = match self.at_stop {
+            _ if enters && back => self.stops.len(),
+            _ if enters => {
+                self.at_stop = None;
+                return false;
+            }
+            Some(n) if back => n,
+            Some(n) => n + 1,
+            None => {
+                let (first, last) = self.ends().unwrap_or_default();
+                let caret = self.seek.picked().map(|picked| picked.caret);
+                let place = caret.filter(|at| (first..=last).contains(at));
+                let place = place.unwrap_or(first);
+                self.stops.partition_point(|stop| stop.at.start < place)
+            }
+        };
+        let found = if back {
+            self.stops[..from].iter().rposition(is_seen)
+        } else {
+            let next = self.stops[from..].iter().position(is_seen);
+            next.map(|n| from + n)
+        };
+        match found {
+            Some(n) => self.stand(n),
+            None => self.at_stop = None,
+        }
+        found.is_some()
+    }
+
+    /// The person wants to go where the link under the mouse leads. None if there is none.
+    pub fn click(&mut self, point: (f32, f32)) -> Option<Did> {
+        let n = self.stop_at(point)?;
+        Some(self.follow(n))
+    }
+
+    /// The same for the one the keys are at.
+    pub fn enter(&mut self) -> Option<Did> {
+        self.at_stop.map(|n| self.follow(n))
+    }
+
+    /// And for the one that a screen reader means by this part of the text. It may only have the keys be there.
+    pub fn go_link(&mut self, part: &Range<usize>, follows: bool) -> Did {
+        let n = self.stops.partition_point(|stop| stop.at.end <= part.start);
+        if self.stops.get(n).is_none_or(|stop| stop.at != *part) {
+            return Did::Nothing;
+        }
+        if follows {
+            return self.follow(n);
+        }
+        self.stand(n);
+        Did::Redraw
+    }
+
+    /// In the document that is done at once. Of all others the person is told first where they lead.
+    fn follow(&mut self, stop: usize) -> Did {
+        // To be there again once that was seen.
+        self.at_stop = Some(stop);
+        let link = self.link(stop);
+        let mut says = Vec::new();
+        let mut not = None;
+        match &link.goes {
+            Goes::Here(name) => {
+                let Some(block) = self.flow.heading(name) else {
+                    return Did::Say(NOWHERE.into());
+                };
+                self.at_stop = None;
+                self.jump_to(block);
+                return Did::Redraw;
+            }
+            Goes::Web(web) => {
+                let at = self.stops[stop].at.clone();
+                let text = self.flow.reading.letters().text(at, TEXT);
+                says = warnings(web, &text);
+            }
+            Goes::Mail => {}
+            Goes::Nowhere(why) => not = Some(why.text()),
+        }
+        Did::Ask(Address {
+            to: link.to.clone(),
+            says,
+            is_mail: link.goes == Goes::Mail,
+            not,
+        })
+    }
+}
+
+/// Whose address it is, and what may have somebody take it for another's.
+fn warnings(web: &Web, text: &str) -> Vec<String> {
+    let mut says = vec![format!("网域：{}", web.host)];
+    if web.has_login {
+        says.push(format!(
+            "注意：网址里带有用户名或密码，真正的网域是 {}。",
+            web.host
+        ));
+    }
+    if web.is_foreign {
+        says.push("注意：网域含有英文以外的文字，可能和别的网域很像。".into());
+    }
+    if says_another(text, web) {
+        says.push("注意：链接的文字是另一个网址，和这里的网域不同。请以这里的网址为准。".into());
+    }
+    says
 }
 
 /// What is selected, and what is to be seen for that.
@@ -1232,6 +1403,8 @@ impl View {
                     Did::Redraw
                 });
             }
+            // Those are for links ([`View::go_link`]).
+            Go::Focus | Go::Follow => {}
             Go::Top | Go::Bottom => {
                 // Where it ends the next line may begin.
                 let last = part.end.saturating_sub(1).max(part.start);
@@ -1526,6 +1699,7 @@ impl View {
         });
         self.flow = Arc::new(flow);
         self.outline = Arc::new(Structure::new(self.flow.clone()));
+        self.stops = stops(&self.flow);
         self.columns_anew();
     }
 }

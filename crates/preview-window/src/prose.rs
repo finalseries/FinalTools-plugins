@@ -70,6 +70,13 @@ pub struct Prose<'a> {
     pub faces: &'a [(Range<usize>, Face)],
 }
 
+impl Prose<'_> {
+    /// How far down in a row that is so high the letters stand.
+    pub fn base(high: f32) -> f32 {
+        (high * BASE).round()
+    }
+}
+
 /// How Windows laid out a [`Prose`]: rows that are all as high.
 #[derive(Clone, Debug, Default)]
 pub struct Set {
@@ -106,7 +113,7 @@ impl Painter<'_> {
             let room = prose.room.map_or(0.0, |room| room.max(1.0));
             let layout = writing.CreateTextLayout(&text, &format, room, f32::MAX)?;
             let uniform = DWRITE_LINE_SPACING_METHOD_UNIFORM;
-            layout.SetLineSpacing(uniform, prose.high, (prose.high * BASE).round())?;
+            layout.SetLineSpacing(uniform, prose.high, Prose::base(prose.high))?;
             if prose.room.is_none() {
                 layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             }

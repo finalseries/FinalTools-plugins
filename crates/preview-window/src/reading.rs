@@ -27,6 +27,7 @@ pub(crate) struct Now {
     pub letters: Weak<dyn Letters>,
     pub outline: Option<Weak<dyn Outline>>,
     pub picked: Range<usize>,
+    pub link: Option<Range<usize>>,
     pub seen: Range<usize>,
 }
 
@@ -42,10 +43,12 @@ pub(crate) struct Reading {
 }
 
 /// What is to be told of what is new.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum News {
     Nothing,
     Picked,
+    /// The keys are at this link now.
+    Link(Range<usize>),
     Text,
 }
 
@@ -79,13 +82,11 @@ impl Reading {
         let mut now = self.now();
         let news = match (&*now, &new) {
             (None, None) => News::Nothing,
-            (Some(a), Some(b)) if a.letters.ptr_eq(&b.letters) => {
-                if a.picked == b.picked {
-                    News::Nothing
-                } else {
-                    News::Picked
-                }
-            }
+            (Some(a), Some(b)) if a.letters.ptr_eq(&b.letters) => match &b.link {
+                Some(link) if a.link != b.link => News::Link(link.clone()),
+                _ if a.picked == b.picked => News::Nothing,
+                _ => News::Picked,
+            },
             _ => News::Text,
         };
         if news == News::Text {
@@ -101,6 +102,11 @@ impl Reading {
 
     pub fn seen(&self) -> Option<Range<usize>> {
         self.now().as_ref().map(|now| now.seen.clone())
+    }
+
+    /// The link the keys are at.
+    pub fn link(&self) -> Option<Range<usize>> {
+        self.now().as_ref()?.link.clone()
     }
 
     /// What the text is made of, if that is known, and the how manieth text that is.

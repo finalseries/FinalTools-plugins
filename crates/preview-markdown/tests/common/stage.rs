@@ -68,6 +68,12 @@ impl Stage {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         aside();
         let (give, given) = channel();
+        let name = format!("preview-markdown-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        let led = folder.join("led");
+        // For as long as the process: there are not many.
+        let open = format!("--open={}", led.display()).leak();
         let liked: Arc<Mutex<Vec<_>>> = Arc::default();
         let likes = liked.clone();
         let thread = std::thread::spawn(move || {
@@ -85,7 +91,7 @@ impl Stage {
                     }
                 }),
                 opener: WORKER.into(),
-                open: "--open",
+                open,
                 said: Box::new(move |said| {
                     if let Said::Like(what, how) = said {
                         likes.lock().unwrap().push((what, how));
@@ -96,9 +102,6 @@ impl Stage {
             give.send(remote).unwrap();
             windows.run().unwrap();
         });
-        let name = format!("preview-markdown-{}", std::process::id());
-        let folder = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&folder).unwrap();
         Stage {
             folder,
             remote: given.recv().unwrap(),
@@ -112,6 +115,12 @@ impl Stage {
         let path = self.folder.join(name.replace('/', "\\"));
         std::fs::write(&path, content).unwrap();
         path
+    }
+
+    /// What was opened, a line each.
+    #[allow(dead_code)]
+    pub fn led(&self) -> String {
+        std::fs::read_to_string(self.folder.join("led")).unwrap_or_default()
     }
 
     /// As when Space is pressed on it.

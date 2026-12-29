@@ -429,6 +429,50 @@ fn those_that_come_late_do_not_move_what_is_read() {
 }
 
 #[test]
+fn the_keys_stay_at_a_link_when_pictures_come() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let first = stage.file("0.png", slow(RED));
+    let mut text = format!("{}\n{}\n", "|".repeat(7), "|-".repeat(6) + "|");
+    for n in 0..36 {
+        if n > 0 {
+            std::fs::hard_link(&first, stage.folder.join(format!("{n}.png"))).unwrap();
+        }
+        text.push_str(&format!(
+            "| ![]({n}.png) {}",
+            if n % 6 == 5 { "|\n" } else { "" }
+        ));
+    }
+    let text = format!("[甲](https://a.example) [乙](https://b.example)\n\n{text}");
+    let shown = stage.show(&stage.file("before.md", "x"));
+    // Not as [`Stage::show`] does, which waits for the pictures.
+    stage.choose(&stage.file("page.md", text));
+    until("the text", || {
+        let says = shown.says();
+        says.starts_with("page.md") && says.contains('%')
+    });
+    press(shown, &[], VK_TAB);
+    press(shown, &[], VK_TAB);
+    let there = || {
+        let is_red = |dot: &&[u8; 3]| dot[0] > 150 && dot[1] < 60 && dot[2] < 60;
+        shown.look(shown.content).dots.iter().filter(is_red).count()
+    };
+    let (mut looks, mut since) = (vec![there()], Instant::now());
+    while since.elapsed() < Duration::from_millis(700) {
+        assert_eq!(at_link(&reader, shown).as_deref(), Some("乙"));
+        let now = there();
+        if looks.last() != Some(&now) {
+            looks.push(now);
+            since = Instant::now();
+        }
+    }
+    println!("{looks:?}");
+    assert!(looks.len() > 2, "all of them came before the keys did");
+    press(shown, &[VK_SHIFT], VK_TAB);
+    assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+}
+
+#[test]
 fn others_may_do_what_they_like_with_the_files() {
     let stage = Stage::new();
     let reader = Reader::new();

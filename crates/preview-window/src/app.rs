@@ -39,7 +39,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::body::{self, Did, Make, Menu, Motion, Slide, OWN};
+use crate::body::{self, Address, Did, Go, Hand, Make, Menu, Motion, Slide, OWN};
 use crate::canvas::Tools;
 use crate::card::brief;
 use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
@@ -98,6 +98,8 @@ enum Word {
     Order(Order),
     View(Load, View),
     Opened(Id, How, Came),
+    /// An address was given to a program, or not.
+    Led(Id, bool, Came),
     End,
 }
 
@@ -206,6 +208,9 @@ const ALOUD: Duration = Duration::from_millis(300);
 /// not the one that was picked.
 const COMES: Duration = Duration::from_secs(1);
 const PICKED: Duration = Duration::from_secs(5);
+
+/// Until a link was followed for so long, whatever comes to the front may be the program that opens it.
+const LEADS: Duration = Duration::from_secs(20);
 
 const NOT_COPIED: &str = "没有复制成功：剪贴板正被其他程序使用";
 
@@ -475,6 +480,16 @@ struct Open {
     was: String,
     /// The one that was read aloud, as [`Front::run`] counts.
     read: Option<u64>,
+    /// Until then a click may still belong to those that had something be asked.
+    quick: Option<Instant>,
+}
+
+/// An address was opened from this window, which stays for that.
+struct Led {
+    from: Id,
+    since: Instant,
+    /// The person is where it was opened, or went on from there.
+    went: bool,
 }
 
 /// A file is being opened, from this window.
@@ -509,6 +524,7 @@ struct App {
     watch: Option<Instant>,
     screens: Option<Instant>,
     opening: Option<Opening>,
+    led: Option<Led>,
     /// Where Enter went down.
     enter: Option<(Id, Focus, Option<Button>)>,
     /// When something could not be drawn last.
@@ -555,6 +571,7 @@ impl App {
             watch: None,
             screens: None,
             opening: None,
+            led: None,
             enter: None,
             lost: None,
             menu: None,
@@ -613,6 +630,7 @@ impl App {
                     self.act(effects);
                 }
                 Word::Opened(id, how, came) => self.opened(id, how, came),
+                Word::Led(id, is_mail, came) => self.followed(id, is_mail, came),
                 // SAFETY: only asks.
                 Word::End => unsafe {
                     if self.chooses.take().is_some() {
@@ -663,6 +681,10 @@ impl App {
         for effect in effects {
             match effect {
                 Effect::Start(load, chosen) => {
+                    // It takes the place of what is seen now.
+                    if let Some(id) = self.desk.active() {
+                        self.dismiss(id);
+                    }
                     let to = self.remote.clone();
                     let show = move |view| to.send(Word::View(load, view));
                     match Previewer::start(self.setup.config.clone(), show) {
@@ -676,6 +698,9 @@ impl App {
                     }
                 }
                 Effect::Again(load, fetch) => {
+                    let of = |open: &&Id| self.open[*open].load == load;
+                    let all: Vec<Id> = self.open.keys().filter(of).copied().collect();
+                    all.into_iter().for_each(|id| self.dismiss(id));
                     if let Some((previewer, choice)) = self.loads.get(&load) {
                         if fetch {
                             previewer.fetch(*choice);
@@ -758,6 +783,7 @@ impl App {
                 aloud: None,
                 was: String::new(),
                 read: None,
+                quick: None,
             };
             self.open.insert(id, open);
             if lost {
@@ -909,14 +935,95 @@ impl App {
         }
     }
 
+    // ---- what is asked ----
+
+    fn ask(&mut self, id: Id, address: Address) {
+        if let Some(open) = self.open.get_mut(&id).filter(|o| !o.pane.is_asking()) {
+            open.word = None;
+            open.pane.say(None);
+            open.quick = Some(Instant::now() + system::double_click());
+            let says = open.pane.ask(Some(address));
+            open.pane.announce(&says);
+        }
+    }
+
+    /// Nothing is asked any more, and nothing was opened.
+    fn dismiss(&mut self, id: Id) {
+        if let Some(open) = self.open.get(&id).filter(|o| o.pane.is_asking()) {
+            open.pane.ask(None);
+        }
+    }
+
+    /// Whether what the mouse did just now is for nobody: it was clicked several times, of which the first had something be
+    /// asked. The next one is one of them as well if it is as soon after this one.
+    fn is_quick(&mut self, id: Id) -> bool {
+        let now = Instant::now();
+        let Some(open) = self.open.get_mut(&id).filter(|o| o.pane.is_asking()) else {
+            return false;
+        };
+        if open.quick.is_none_or(|until| now >= until) {
+            return false;
+        }
+        open.quick = Some(now + system::double_click());
+        true
+    }
+
+    /// The mouse went down beside what is asked.
+    fn outside(&mut self, id: Id) {
+        if self.is_quick(id) {
+            // The content took the focus.
+            if let Some(open) = self.open.get(&id).filter(|o| o.pane.focus().is_some()) {
+                open.pane.focus_content();
+            }
+        } else {
+            self.dismiss(id);
+        }
+    }
+
+    /// Opens what was asked about, and asks no more: that is done once.
+    fn follow(&mut self, id: Id) {
+        let address = self.open.get(&id).and_then(|open| open.pane.address());
+        let Some(address) = address.filter(|address| address.not.is_none()) else {
+            return;
+        };
+        self.dismiss(id);
+        self.led = Some(Led {
+            from: id,
+            since: Instant::now(),
+            went: false,
+        });
+        system::let_others_come();
+        let (program, argument) = (self.setup.opener.clone(), self.setup.open);
+        let to = self.remote.clone();
+        let leads = move || {
+            let came = open::lead(&program, argument, &address.to);
+            to.send(Word::Led(id, address.is_mail, came));
+        };
+        if std::thread::Builder::new().spawn(leads).is_err() {
+            self.followed(id, address.is_mail, Came::Failed);
+        }
+    }
+
+    fn followed(&mut self, id: Id, is_mail: bool, came: Came) {
+        if came == Came::Done {
+            return;
+        }
+        self.led.take_if(|led| led.from == id);
+        let what = if is_mail { "邮件程序" } else { "浏览器" };
+        self.say(id, &format!("没有打开：找不到{what}，或它没有打开"));
+    }
+
     // ---- what the person does ----
 
     fn event(&mut self, event: Event) {
         match event {
             Event::Press(id, button) => {
                 self.away.clear();
-                self.press(id, button);
+                if !self.is_quick(id) {
+                    self.press(id, button);
+                }
             }
+            Event::Outside(id) => self.outside(id),
             Event::Close(id) => self.close(id),
             Event::Moving(id, moves) => {
                 if let Some(open) = self.open.get(&id).filter(|_| !moves) {
@@ -928,10 +1035,16 @@ impl App {
                     open.pane.with_body(|body| body.least(is));
                 }
             }
+            Event::Hand(id, Hand::Down(..) | Hand::Twice(..))
+                if self.open.get(&id).is_some_and(|o| o.pane.is_asking()) =>
+            {
+                self.outside(id);
+            }
             Event::Hand(id, hand) => {
                 self.body(id, |body| body.hand(hand));
             }
             Event::Pick(id, n) => {
+                self.dismiss(id);
                 if let Some(open) = self.open.get(&id) {
                     open.pane.focus_content();
                     open.pane.end_call();
@@ -957,6 +1070,10 @@ impl App {
                 }
             }
             Event::Go(id, part, how) => {
+                if let Some(open) = self.open.get(&id).filter(|_| how == Go::Focus) {
+                    open.pane.keyboard.set(true);
+                    open.pane.focus_content();
+                }
                 self.body(id, |body| body.go(part, how));
                 if let Some(open) = self.open.get(&id) {
                     open.pane.name_content();
@@ -1077,6 +1194,7 @@ impl App {
                 self.say(id, &says);
             }
             Did::Menu(menu) => self.menu = Some((id, menu)),
+            Did::Ask(address) => self.ask(id, address),
             Did::Copy(text, says) => {
                 if system::copy_text(open.pane.window(), &text) {
                     self.say(id, &says);
@@ -1140,7 +1258,23 @@ impl App {
         let Some(pane) = self.open.get(&id).map(|o| o.pane.clone()) else {
             return;
         };
+        if !button.is_asked() {
+            self.dismiss(id);
+        }
         match button {
+            Button::Follow => self.follow(id),
+            Button::Address => {
+                let Some(address) = pane.address() else {
+                    return;
+                };
+                let says = if system::copy_text(pane.window(), &address.to) {
+                    "已复制网址"
+                } else {
+                    NOT_COPIED
+                };
+                self.say(id, says);
+            }
+            Button::Cancel => self.dismiss(id),
             Button::Act => {
                 let front = self.desk.window(id).and_then(|w| w.front.as_ref());
                 let effects = match front.and_then(|f| f.view.action()) {
@@ -1220,6 +1354,13 @@ impl App {
         // Whoever does this is here, whatever Windows said.
         self.away.clear();
         let again = message.lParam.0 & (1 << 30) != 0;
+        if held(VK_CONTROL) && pane.is_asking() {
+            // What is selected of the address the field copies by itself.
+            if code == VK_A {
+                pane.select_asked();
+            }
+            return focus != Focus::Field || code == VK_A;
+        }
         if held(VK_CONTROL) {
             if focus != Focus::Field {
                 return self.typed(id, code, true, again);
@@ -1262,6 +1403,9 @@ impl App {
                     && (self.moves(id, code, held(VK_SHIFT)) || self.typed(id, code, false, again))
             }
         };
+        if pane.is_asking() && (key == Key::F3 || key == Key::Enter && focus == Focus::Field) {
+            return true;
+        }
         if focus == Focus::Field && pane.is_locked() && matches!(key, Key::Enter | Key::F3) {
             if key == Key::Enter && !again {
                 self.unlock(id, &pane);
@@ -1272,7 +1416,9 @@ impl App {
             self.enter = Some(place);
         }
         let layers = Layers {
-            own: pane.is_called() || pane.with_body(|b| b.layer()).unwrap_or(false),
+            own: pane.is_asking()
+                || pane.is_called()
+                || pane.with_body(|b| b.layer()).unwrap_or(false),
             full: pane.is_full(),
         };
         let does = keys::down(key, focus, layers, again, held(VK_SHIFT));
@@ -1282,7 +1428,11 @@ impl App {
     fn does(&mut self, id: Id, pane: &Pane, does: Does) -> bool {
         match does {
             Does::Close => self.close(id),
-            Does::Open => self.open_file(id, How::Open),
+            Does::Open => {
+                if !self.body(id, |body| body.enter()) {
+                    self.open_file(id, How::Open);
+                }
+            }
             Does::Press => {
                 if let Some(button) = pane.focused_button() {
                     self.press(id, button);
@@ -1293,6 +1443,7 @@ impl App {
                     self.event(Event::Pick(id, n));
                 }
             }
+            Does::CloseLayer if pane.is_asking() => self.dismiss(id),
             Does::CloseLayer if pane.end_call() => {}
             Does::CloseLayer => {
                 pane.with_body(|b| b.close_layer());
@@ -1304,12 +1455,24 @@ impl App {
             Does::TurnFull => pane.set_full(!pane.is_full()),
             Does::Reload => self.press(id, Button::Reload),
             Does::Next | Does::Before => {
+                let back = does == Does::Before;
                 if let Some(open) = self.open.get_mut(&id) {
                     // What the button does is said there now.
                     open.word = None;
                     pane.say(None);
                 }
-                pane.focus_next(does == Does::Before);
+                let is_in = |pane: &Pane| pane.focus() == Some(Focus::Content);
+                let was = pane.keyboard.replace(true);
+                if is_in(pane) && self.body(id, |body| body.tab(back, false)) {
+                    if !was {
+                        pane.redraw_content();
+                    }
+                    return true;
+                }
+                pane.focus_next(back);
+                if is_in(pane) {
+                    self.body(id, |body| body.tab(back, true));
+                }
             }
             Does::Find | Does::FindBefore => {
                 self.body(id, |body| body.find(does == Does::FindBefore));
@@ -1448,6 +1611,9 @@ impl App {
             self.previous = front;
         }
         let active = self.desk.active();
+        // Whoever comes back from where a link led may leave again.
+        let is_back = ours == active && ours.is_some() || front == self.source;
+        self.led.take_if(|led| led.went && is_back);
         if ours.is_some() && ours == active {
             return;
         }
@@ -1489,9 +1655,18 @@ impl App {
             || is_it
             || system::is_passage(front)
             || system::is_part_of(front, self.source);
-        if !stays {
+        if !stays && !self.is_led(id) {
             self.close(id);
         }
+    }
+
+    /// Whether the person is only where a link of this window led, or went on from there.
+    fn is_led(&mut self, id: Id) -> bool {
+        let led = self.led.as_mut().filter(|led| led.from == id);
+        led.is_some_and(|led| {
+            led.went |= led.since.elapsed() < LEADS;
+            led.went
+        })
     }
 
     // ---- the clock ----

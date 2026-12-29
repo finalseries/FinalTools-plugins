@@ -14,6 +14,7 @@ use preview_window::{Aligned, Face, Painter, Prose, Set};
 
 use crate::document::{Align, Kind, Leaf};
 use crate::flow::{Flow, Item, Mark as In, What, NOTHING, WIDEST};
+use crate::link::Goes;
 use crate::page::High;
 use crate::shots::{self, Shots};
 
@@ -79,6 +80,8 @@ impl Inks {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tint {
     Link,
+    /// A link that is not opened.
+    Blocked,
     Quiet,
 }
 
@@ -96,8 +99,15 @@ pub(crate) struct Words {
     codes: Vec<Range<usize>>,
     /// Where these are, once somebody asked: Windows looks for each of them anew.
     behind: OnceCell<Vec<Area>>,
+    /// The same for the links that are not opened: there are dashes under them.
+    blocked: OnceCell<Vec<Area>>,
     pub set: Set,
     high: f32,
+}
+
+fn is_blocked(flow: &Flow, link: u32) -> bool {
+    let link = flow.document.links.get(link as usize);
+    link.is_some_and(|link| matches!(link.goes, Goes::Nowhere(_)))
 }
 
 /// How letters are to be laid out.
@@ -139,7 +149,7 @@ impl Words {
                 is_bold: style.is_bold || how.is_bold,
                 is_slanted: style.is_slanted,
                 is_struck: style.is_struck,
-                is_under: span.link.is_some(),
+                is_under: span.link.is_some_and(|link| !is_blocked(flow, link)),
                 is_code: style.is_code || style.is_markup || how.is_markup,
             };
             if face != Face::default() {
@@ -148,8 +158,9 @@ impl Words {
             if style.is_code {
                 words.codes.push(here.clone());
             }
-            let tint = if span.link.is_some() {
-                Some(Tint::Link)
+            let tint = if let Some(link) = span.link {
+                let is_it = is_blocked(flow, link);
+                Some(if is_it { Tint::Blocked } else { Tint::Link })
             } else if span.picture.is_some() || style.is_markup {
                 Some(Tint::Quiet)
             } else {
@@ -316,7 +327,7 @@ impl Words {
         }
         let colour = |tint: &Tint| match tint {
             Tint::Link => inks.link,
-            Tint::Quiet => to.look.quiet,
+            Tint::Blocked | Tint::Quiet => to.look.quiet,
         };
         let colours: Vec<_> = self
             .tints
@@ -350,6 +361,37 @@ impl Words {
             let (mark, at) = places[n];
             mark.draw(to, at);
         });
+        self.dash(press, laid, (x, y));
+    }
+
+    /// Has a line of dashes be under the links that are not opened: they are to look different also to who sees no colours.
+    fn dash(&self, press: &Press, laid: &preview_window::Laid, (x, y): (f32, f32)) {
+        let of =
+            |(range, tint): &(Range<usize>, Tint)| (*tint == Tint::Blocked).then(|| range.clone());
+        let blocked = self.blocked.get_or_init(|| {
+            let parts: Vec<_> = self.tints.iter().filter_map(of).collect();
+            if parts.is_empty() {
+                return Vec::new();
+            }
+            let all = laid.areas(&self.text, &parts).into_iter();
+            all.map(|piece| piece.area).collect()
+        });
+        let first = blocked.partition_point(|area| area.y + area.h + y <= press.seen.start);
+        let seen = blocked[first..].iter();
+        for area in seen.take_while(|area| area.y + y < press.seen.end) {
+            let end = x + area.x + area.w;
+            let mut dash = Area {
+                x: press.dots(x + area.x),
+                y: press.dots(area.y + y + Prose::base(self.high) + 2.0),
+                w: 4.0,
+                h: 1.0,
+            };
+            while dash.x < end {
+                let w = dash.w.min(end - dash.x);
+                press.to.fill(Area { w, ..dash }, press.to.look.quiet);
+                dash.x += 7.0;
+            }
+        }
     }
 }
 

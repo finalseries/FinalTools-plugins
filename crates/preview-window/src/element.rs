@@ -25,6 +25,7 @@ const LONG: usize = 20_000;
     IRawElementProviderFragment,
     IScrollItemProvider,
     ITextChildProvider,
+    IInvokeProvider,
     IGridProvider,
     ITableProvider,
     IGridItemProvider,
@@ -129,6 +130,22 @@ impl Lines {
     }
 }
 
+impl Lines {
+    /// Tells whoever follows the keys that they are at that link now.
+    pub fn at_link(self: &Arc<Self>, at: &std::ops::Range<usize>) {
+        // SAFETY: only tells.
+        unsafe {
+            if !UiaClientsAreListening().as_bool() || !self.has_focus() {
+                return;
+            }
+            if let Some(link) = self.around(at) {
+                let link = IRawElementProviderSimple::from(link);
+                let _ = UiaRaiseAutomationEvent(&link, UIA_AutomationFocusChangedEventId);
+            }
+        }
+    }
+}
+
 impl Element {
     fn get(&self) -> Result<There> {
         let (outline, turn) = self.of.text.outline().ok_or_else(gone)?;
@@ -224,6 +241,8 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             matches!(is, Is::Table { .. })
         } else if what == UIA_GridItemPatternId || what == UIA_TableItemPatternId {
             matches!(is, Is::Cell { .. })
+        } else if what == UIA_InvokePatternId {
+            is == Is::Link
         } else {
             what == UIA_ScrollItemPatternId || what == UIA_TextChildPatternId
         };
@@ -301,7 +320,13 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         } else if what == UIA_IsControlElementPropertyId || what == UIA_IsContentElementPropertyId {
             true.into()
         } else if what == UIA_IsKeyboardFocusablePropertyId {
-            false.into()
+            (is == Is::Link).into()
+        } else if what == UIA_HasKeyboardFocusPropertyId {
+            let is_it = is == Is::Link && self.of.text.link() == Some(at);
+            (is_it && self.of.has_focus()).into()
+        } else if what == UIA_HelpTextPropertyId {
+            let leads = there.outline.leads(self.node);
+            leads.map_or_else(VARIANT::default, |to| BSTR::from(to).into())
         } else if what == UIA_IsOffscreenPropertyId {
             (!self.is_seen(&at)).into()
         } else {
@@ -350,6 +375,10 @@ impl IRawElementProviderFragment_Impl for Element_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
+        let Node { is, at, .. } = self.get()?.node;
+        if is == Is::Link {
+            told(Event::Go(self.of.text.id, at, Go::Focus));
+        }
         Ok(())
     }
 
@@ -366,6 +395,17 @@ impl IScrollItemProvider_Impl for Element_Impl {
         if at.start < seen.start || at.end > seen.end || !self.is_seen(&at) {
             told(Event::Go(self.of.text.id, at, Go::Top));
         }
+        Ok(())
+    }
+}
+
+impl IInvokeProvider_Impl for Element_Impl {
+    fn Invoke(&self) -> Result<()> {
+        let Node { is, at, .. } = self.get()?.node;
+        if is != Is::Link {
+            return none();
+        }
+        told(Event::Go(self.of.text.id, at, Go::Follow));
         Ok(())
     }
 }

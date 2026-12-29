@@ -136,6 +136,42 @@ pub struct Lock {
     pub is_busy: bool,
 }
 
+/// Where something in the content leads that is only opened once the person has seen all of it and says so. They are asked in
+/// a part of the window that is no part of the content, which can neither cover nor change it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    /// It is shown, copied and opened as this, letter by letter.
+    pub to: String,
+    /// What else there is to know of it, a line each: whose it is, and what may be mistaken about it.
+    pub says: Vec<String>,
+    /// It is a mail that is begun.
+    pub is_mail: bool,
+    /// Why it cannot be opened, if so. Then it can only be copied.
+    pub not: Option<&'static str>,
+}
+
+/// What in the content the keys are at, if that is not all of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Held {
+    /// Of the text there is.
+    pub at: Range<usize>,
+    /// Where it leads, as [`Body::leads`] has it.
+    pub to: String,
+    /// Where it is seen, as it was drawn last.
+    pub areas: Vec<Area>,
+}
+
+/// So many characters of an address are seen at once, and none that is longer is opened.
+pub const LONGEST_ADDRESS: usize = 2_048;
+
+/// The address as it is seen: the beginning of one that is longer, and how long it is.
+pub fn brief_address(to: &str) -> String {
+    match to.char_indices().nth(LONGEST_ADDRESS) {
+        Some((end, _)) => format!("{}…（共 {} 个字符）", &to[..end], to.chars().count()),
+        None => to.into(),
+    }
+}
+
 /// Something of the content's own that goes from 0 to `most`, by the mouse and by keys. The first one is above its buttons, as
 /// wide as there is room and with the first of the buttons before it; the other one is beside them.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -203,11 +239,13 @@ pub struct Script {
     pub outline: Option<Arc<dyn Outline>>,
     /// What is selected. Nothing where it begins and ends at the same place.
     pub picked: Range<usize>,
+    /// The link the keys are at.
+    pub link: Option<Range<usize>>,
     /// From the first that is seen of it to the last.
     pub seen: Range<usize>,
 }
 
-/// What a screen reader wants with a part of a text.
+/// What a screen reader wants with a part of a text, or with the link that is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Go {
     Select,
@@ -215,6 +253,10 @@ pub enum Go {
     Top,
     /// Its end at the lower edge.
     Bottom,
+    /// Has the keys be at it.
+    Focus,
+    /// As when it is clicked.
+    Follow,
 }
 
 /// Of one notch of the wheel, in units.
@@ -244,6 +286,8 @@ pub enum Did {
     Copy(String, String),
     /// The person is to write in the [`Field`], in place of what is there.
     Field,
+    /// The person is to see where that leads, and to say whether it is to be opened.
+    Ask(Address),
     /// What was written in the [`Lock`] did not open it. This is read aloud, and what is written next takes its place.
     Wrong(String),
 }
@@ -425,9 +469,25 @@ pub trait Body {
         None
     }
 
-    /// Whether something is there that leads somewhere when it is clicked.
-    fn leads(&self, _point: (f32, f32)) -> bool {
-        false
+    /// Where what is there leads when it is clicked, as [`brief_address`] has it. That is seen outside of the content.
+    fn leads(&self, _point: (f32, f32)) -> Option<String> {
+        None
+    }
+
+    /// Has the keys go on to the next link in it, or to the one before. Nothing if there is none any more: they leave it then.
+    /// They come into it if it `enters`, and are at all of it first, or at its last link if they come from behind.
+    fn tab(&mut self, _back: bool, _enters: bool) -> Did {
+        Did::Nothing
+    }
+
+    /// The link the keys are at.
+    fn held(&self) -> Option<Held> {
+        None
+    }
+
+    /// Enter on that. Nothing if there is none.
+    fn enter(&mut self) -> Did {
+        Did::Nothing
     }
 
     /// Where that part of the text was seen then: of each row what is in it.
