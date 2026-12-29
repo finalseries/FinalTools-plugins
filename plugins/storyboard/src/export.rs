@@ -68,8 +68,9 @@ impl Made {
 
     pub fn png(&self) -> Result<Vec<u8>, String> {
         let pixels: Vec<u8> = self
-            .rgb()
-            .flatten()
+            .0
+            .pixels()
+            .iter()
             .flat_map(|p| [p.red(), p.green(), p.blue()])
             .collect();
         let (w, h) = self.size();
