@@ -1,17 +1,20 @@
-//! AI 额度, a FinalTools plug-in: how much is left of the person's plans with Claude, ChatGPT, Grok, Antigravity and
-//! OpenCode, as rings at the end of the input row.
+//! AI 额度, a FinalTools plug-in: how much is left of the person's plans with Claude, ChatGPT, Grok, Gemini,
+//! Antigravity and OpenCode, as rings at the end of the input row.
 //!
 //! A person may have several accounts with one service, and a reset card, which can be used from the panel.
 //!
 //! It asks the services' own command-line programs, which the person has and is signed in to ([`ask`]), and never looks at
-//! what they keep. OpenCode has none that tells: it is asked itself, with a key the person typed ([`net`]). [`hub::Hub`] knows what they said last and when to ask again: when the input window comes up and what is
-//! known is old, so nothing runs while nobody looks. [`draw`] makes the rings and the panel of it.
+//! what they keep. OpenCode and Gemini's app have none that tells: they are asked themselves ([`net`]), with a key the
+//! person typed, and as who signed in to Google's own page in the panel ([`google`]). [`hub::Hub`] knows what they said last
+//! and when to ask again: when the input window comes up and what is known is old, so nothing runs while nobody looks. [`draw`] makes the rings and the panel of it.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
 pub mod ask;
 pub mod draw;
+#[allow(unsafe_code)]
+mod google;
 pub mod hub;
 pub mod kept;
 #[allow(unsafe_code)]

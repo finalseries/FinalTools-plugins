@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aiquota"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -88,7 +88,9 @@ dependencies = [
  "serde_json",
  "shown-pictures",
  "time",
+ "webview2-com",
  "windows 0.101.0",
+ "windows 0.62.2",
 ]
 
 [[package]]

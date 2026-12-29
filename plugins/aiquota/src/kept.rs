@@ -1,7 +1,7 @@
 //! What is kept, in the plug-in's own folder: which accounts are off or were added, and what was said last about each, so
 //! that the rings are there with FinalTools. No key is in it. An account that was added has a folder beside it, where its
-//! program keeps its sign-in, which the plug-in does not read, or the plug-in the key the person typed, encrypted for their
-//! Windows account.
+//! program keeps its sign-in, which the plug-in does not read, or the plug-in the key the person typed or who is signed in to
+//! Google's page, encrypted for their Windows account.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
