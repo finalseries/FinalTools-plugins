@@ -572,14 +572,22 @@ impl Player {
 
     /// Another one for `press`, and none when it is empty. It is shown at once, and what is set next goes on from it.
     pub fn set_key(&mut self, press: Press, combo: String) {
+        if let Some((keys, _)) = &self.keys {
+            let mut keys = keys.clone();
+            keys.set(press, combo);
+            self.set_keys(keys);
+        }
+    }
+
+    /// The same for all of them.
+    pub fn set_keys(&mut self, new: Keys) {
         let Some((keys, taken)) = &mut self.keys else {
             return;
         };
-        keys.set(press, combo);
-        taken.retain(|p| *p != press);
-        let keys = keys.clone();
+        taken.retain(|p| keys.of(*p) == new.of(*p));
+        keys.clone_from(&new);
         self.sets += 1;
-        self.order(Order::Keys(keys));
+        self.order(Order::Keys(new));
     }
 
     pub fn look(&self) -> Look {

@@ -8,10 +8,10 @@
 //! It has a window of its own ([`app`], [`window`]). One thread speaks with the server as long as that is open
 //! ([`link::Link`]) and tells the [`player::Player`] what it heard, which the window draws and hands back what the person
 //! wants. Once a server let it in, that thread goes on without the window, for the strip over FinalTools' input box
-//! ([`strip`]). Without either there are only the hotkeys the person set ([`away`]). It speaks with nothing but Roon Servers,
-//! the ones that answer on the local network ([`sood`]) or the one at the address the person typed; and with lrclib.net for
-//! the words of what plays, unless the person switched them off ([`lyrics`]). With YouTube as the source it speaks with that, and
-//! no server is looked for ([`source`]).
+//! ([`strip`]), and for the media keys ([`session`]). Without either there are only the hotkeys the person set ([`away`]). It
+//! speaks with nothing but Roon Servers, the ones that answer on the local network ([`sood`]) or the one at the address the
+//! person typed; and with lrclib.net for the words of what plays, unless the person switched them off ([`lyrics`]). With YouTube
+//! as the source it speaks with that, and no server is looked for ([`source`]).
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -41,6 +41,9 @@ mod net;
 pub mod player;
 pub mod queue;
 mod rest;
+mod session;
+#[allow(unsafe_code)]
+mod smtc;
 pub mod socket;
 pub mod sood;
 pub mod source;
@@ -309,9 +312,10 @@ impl Engine {
         let keeps = Arc::new(AtomicBool::new(keeps));
         let bell: Arc<Mutex<Option<Bell>>> = Arc::default();
         let ((ring, rings), (ring_too, rings_too)) = (channel(), channel());
+        let (ring_keys, rings_keys) = channel();
         let window = bell.clone();
         let rung: Bell = Arc::new(move || {
-            let _ = (ring.send(()), ring_too.send(()));
+            let _ = (ring.send(()), ring_too.send(()), ring_keys.send(()));
             let window = lock(&window).clone();
             if let Some(window) = window {
                 window();
@@ -325,6 +329,7 @@ impl Engine {
             player.want_covers();
         }
         let player = Arc::new(Mutex::new(player));
+        session::follow(player.clone(), rings_keys);
         if let Some(remote) = self.strips.clone() {
             strip::show(player.clone(), remote, rings);
             let folder = self.store.folder().to_path_buf();

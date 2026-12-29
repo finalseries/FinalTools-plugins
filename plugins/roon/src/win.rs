@@ -89,14 +89,19 @@ pub fn listen(
 impl Drop for Listener {
     fn drop(&mut self) {
         let Some(work) = self.work.take() else { return };
-        // SAFETY: no pointers. The thread's number is still its own, since its handle is held.
-        let told = || unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        // Its queue may be full for a moment.
-        while !work.is_finished() && told().is_err() {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        let _ = work.join();
+        end(self.thread, work);
     }
+}
+
+/// Ends a thread that takes messages, and waits for that.
+pub(crate) fn end(thread: u32, work: JoinHandle<()>) {
+    // SAFETY: no pointers. The thread's number is still its own, since its handle is held.
+    let told = || unsafe { PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    // Its queue may be full for a moment.
+    while !work.is_finished() && told().is_err() {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = work.join();
 }
 
 /// A program and all it starts. They end when this is dropped, also with this process.

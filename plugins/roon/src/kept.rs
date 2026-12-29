@@ -80,6 +80,8 @@ pub struct Look {
     pub meaning: bool,
     /// The strip over the input box as it was up to 0.7: one line of the words, and all the places in a list under it.
     pub classic: bool,
+    /// The media keys are also for what a Roon Server plays elsewhere.
+    pub afar: bool,
 }
 
 impl Default for Look {
@@ -92,6 +94,7 @@ impl Default for Look {
             lrclib: true,
             meaning: true,
             classic: false,
+            afar: false,
         }
     }
 }
@@ -225,6 +228,7 @@ mod tests {
                 lrclib: true,
                 meaning: false,
                 classic: true,
+                afar: true,
             },
             source: Source::YouTube,
             tube: Tube {
