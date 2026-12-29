@@ -2149,15 +2149,13 @@ fn the_example_is_a_file_only_when_somebody_changes_it(cx: &mut TestAppContext) 
     desk.update(cx, |d, _| assert_eq!(d.changes, d.saved));
 
     draw(&desk, 2, &WAVE, NONE, cx);
-    let name = desk.update(cx, |d, cx| {
-        assert!(d.keep_now(cx) && !d.store.is_new());
-        assert_eq!(file::list(&boards), std::slice::from_ref(&d.path));
-        d.path.clone()
-    });
-    // Another one does not take its place, and one's own begins blank.
+    // Another one does not take its place, even before it was saved, and one's own begins blank.
     desk.update(cx, |d, cx| {
+        assert_ne!(d.changes, d.saved);
+        let name = d.path.clone();
         d.show_example(cx);
-        assert!(d.example && d.path != name);
+        assert!(d.example && d.path != name && !d.store.is_new());
+        assert_eq!(file::list(&boards), std::slice::from_ref(&name));
         d.begin_new(cx);
         assert!(!d.example && !d.wall && d.board.shots.iter().all(|s| s.blank()));
         assert!(d.board.music.is_none() && d.board.film.is_empty());

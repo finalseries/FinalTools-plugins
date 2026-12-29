@@ -592,6 +592,10 @@ impl Desk {
 
     /// A finished board, all shots at once. It becomes a file only when somebody changes it.
     pub fn show_example(&mut self, cx: &mut Context<Self>) {
+        // One that was changed is saved first, so that this one gets another name.
+        if !self.keep_now(cx) {
+            return;
+        }
         let name = format!("{}.{}", example::NAME, file::END);
         let path = file::free(&self.store.folder.join(name));
         match example::board() {
