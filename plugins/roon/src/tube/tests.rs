@@ -122,6 +122,7 @@ fn made(folder: &Folder) -> Tube<Out> {
         file: folder.0.join("account.bin"),
         notes: folder.0.join("sign-in.txt"),
         taste: folder.0.join("taste.bin"),
+        claude: None,
     };
     let (orders, inputs) = channel();
     let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
@@ -180,7 +181,16 @@ impl Run {
         Run::patient(kept, fetch, (NATIVE, WEB))
     }
 
-    fn patient(mut kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+    fn patient(kept: Kept, fetch: Fetch, patience: (Duration, Duration)) -> Run {
+        Run::with(kept, fetch, patience, None)
+    }
+
+    fn with(
+        mut kept: Kept,
+        fetch: Fetch,
+        patience: (Duration, Duration),
+        claude: Option<Asker>,
+    ) -> Run {
         // Most of these are not about films. The others ask for them.
         kept.tube.film = false;
         let folder = Folder::new();
@@ -219,6 +229,7 @@ impl Run {
             file: file.clone(),
             notes: folder.0.join("sign-in.txt"),
             taste: folder.0.join("taste.bin"),
+            claude,
         };
         let desk = Desk::new(Out(tell, saved.clone()), kept);
         let tube = Tube::new(desk, tools, orders.clone(), inputs);
@@ -1306,4 +1317,133 @@ fn what_is_left_at_once_is_not_offered_and_what_is_heard_is() {
     });
     assert!(!file.exists());
     run.end();
+}
+
+/// The lists of whoever has the cookie, of which one takes nothing more.
+fn with_lists(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
+    let option = |id: &str| {
+        json!({"playlistAddToOptionRenderer": {"playlistId": id,
+            "title": {"runs": [{"text": format!("歌单 {id}")}]}}})
+    };
+    let body = String::from_utf8(ask.body.clone().unwrap_or_default()).unwrap();
+    let answer = if ask.url.contains("get_add_to_playlist") {
+        json!([option("PL1"), option("PL2")])
+    } else if ask.url.contains("edit_playlist") {
+        match body.contains("PL1") {
+            true => json!({"status": "STATUS_SUCCEEDED"}),
+            false => json!({"actions": [{"confirmDialogEndpoint": {}}]}),
+        }
+    } else if ask.url.contains("playlist/create") {
+        json!({"playlistId": "PL3"})
+    } else {
+        return site(ask);
+    };
+    Some((200, answer.to_string().into_bytes()))
+}
+
+fn said(run: &Run) -> (String, bool) {
+    run.news(|news| match news {
+        News::Said { text, wrong } => Some((text, wrong)),
+        _ => None,
+    })
+}
+
+#[test]
+fn a_song_goes_into_a_list_of_the_persons_own() {
+    let mut run = Run::at_site(Kept::default(), Arc::new(with_lists));
+    // Nobody has lists before they signed in, and nothing plays.
+    run.order(Order::Save);
+    run.does(Act::Save, &["a"]);
+    assert!(said(&run).0.contains("先登录 Google"));
+    run.hears(Heard::Account(Some(cookies("own"))));
+    run.stands(|s| s.signed);
+    let there = |s: &Standing| {
+        let lists = s.saving.as_ref().map(|s| &s.lists);
+        matches!(lists, Some(Lists::There(_)))
+    };
+    run.does(Act::Save, &["a"]);
+    let saving = run.stands(|s| s.saving.is_some()).saving.unwrap();
+    assert_eq!((&*saving.title, &saving.lists), ("a", &Lists::Asked));
+    let saving = run.stands(there).saving.unwrap();
+    let Lists::There(lists) = &saving.lists else {
+        panic!()
+    };
+    assert_eq!((lists.len(), &*lists[0].title), (2, "歌单 PL1"));
+    let ask = saving.ask;
+    let into = |ask, id: &str| Order::SaveIn {
+        ask,
+        list: Target::List(id.into(), format!("歌单 {id}")),
+    };
+    // One that was asked about before is another song.
+    run.order(into(ask - 1, "PL1"));
+    run.order(into(ask, "PL1"));
+    let saved = run.stands(|s| s.saved > 0).saved;
+    assert_eq!(said(&run), ("已加到歌单「歌单 PL1」".into(), false));
+    assert_eq!(saved, 1);
+    // What plays goes there the same way.
+    run.does(Act::Now, &["b"]);
+    run.started();
+    run.order(Order::Save);
+    let saving = run.stands(|s| there(s) && s.saving.as_ref().unwrap().ask > ask);
+    let saving = saving.saving.unwrap();
+    assert_eq!(saving.title, "b");
+    run.order(into(saving.ask, "PL2"));
+    assert_eq!(said(&run).0, "歌单「歌单 PL2」里已经有这首歌了");
+    run.order(Order::Save);
+    let next = run.stands(|s| there(s) && s.saving.as_ref().unwrap().ask > saving.ask);
+    let list = Target::New("新的".into());
+    let ask = next.saving.unwrap().ask;
+    run.order(Order::SaveIn { ask, list });
+    assert_eq!(run.stands(|s| s.saved > 1).saved, 2);
+    assert_eq!(said(&run).0, "已加到歌单「新的」");
+    // It is of whoever signed in.
+    run.order(Order::SignOut);
+    assert_eq!(run.stands(|s| !s.signed).saving, None);
+    run.end();
+}
+
+#[test]
+fn claude_is_asked_once_and_what_it_chose_is_the_persons() {
+    let (go, waits) = channel::<()>();
+    let waits = Mutex::new(waits);
+    let asker: Asker = Arc::new(move |_, _| {
+        lock(&waits).recv().ok()?;
+        Some(r#"[{"n":1,"why":"一"},{"n":2,"why":"二"},{"n":3,"why":"三"}]"#.into())
+    });
+    // Of a musician each: there are never three of one.
+    let songs = |_: &api::Ask| {
+        let one = |n: usize| {
+            let (id, by) = (format!("song{n:07}"), format!("人{n}"));
+            line(&id, &n.to_string(), &[(&by, "")], "3:00")
+        };
+        let all: Vec<Value> = (0..40).map(one).collect();
+        Some((200, json!(all).to_string().into_bytes()))
+    };
+    let patience = (NATIVE, WEB);
+    let mut run = Run::with(Kept::default(), Arc::new(songs), patience, Some(asker));
+    assert_eq!(run.stands(|_| true).picks, Picks::Ready);
+    run.order(Order::Pick);
+    run.stands(|s| s.picks == Picks::Waits);
+    run.stands(|s| s.picks == Picks::Not(Unpicked::TooFew));
+    for id in ["a", "b", "c"] {
+        run.does(Act::Love, &[id]);
+    }
+    run.order(Order::Pick);
+    run.stands(|s| s.picks == Picks::Waits);
+    // Pressed twice it is asked once.
+    run.order(Order::Pick);
+    go.send(()).unwrap();
+    let is_there = |s: &Standing| matches!(s.picks, Picks::There(_));
+    run.stands(is_there);
+    // What comes for what is forgotten meanwhile is not told.
+    run.order(Order::Pick);
+    run.stands(|s| s.picks == Picks::Waits);
+    run.order(Order::Forget);
+    run.stands(|s| s.picks == Picks::Ready);
+    go.send(()).unwrap();
+    run.end();
+    assert!(!run
+        .news
+        .try_iter()
+        .any(|n| matches!(n, News::Tube(s) if is_there(&s))));
 }

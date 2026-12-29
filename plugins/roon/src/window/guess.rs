@@ -11,7 +11,11 @@ use super::panel::Tab;
 use super::parts::{button, tip_of};
 use super::tube::pill;
 use super::*;
-use crate::tube::shelf::{HEARTS, NEVERS};
+use crate::tube::shelf::{CLAUDE, HEARTS, NEVERS};
+use crate::tube::{Picks, Unpicked};
+
+/// A row that has a reason of two lines.
+const TALL: f32 = 66.;
 
 impl Board {
     /// They are what is on the right.
@@ -43,6 +47,16 @@ impl Board {
         if standing.is_none() || std::mem::replace(&mut self.guess_signed, signed) != signed {
             // They were for somebody else.
             self.guess.forget();
+        }
+        let picks = standing.map_or(Picks::Off, |s| s.picks);
+        if std::mem::replace(&mut self.picks, picks) != picks {
+            if let Picks::There(number) = picks {
+                // They were asked for, and take the place of the others.
+                self.guess_at = number;
+                if !self.tastes {
+                    self.guess_new();
+                }
+            }
         }
         let seen = self.panel.as_ref().is_none_or(|p| p.open);
         if seen && self.guess.depth() == 0 && self.is_guessing() {
@@ -120,6 +134,79 @@ impl Board {
             self.unwanted.push(entry.clone());
         }
         self.act(entry, act, cx);
+    }
+
+    /// What is there is what Claude chose.
+    fn is_claudes(&self) -> bool {
+        let first = match &self.rows {
+            Rows::Entries(entries) => entries.first(),
+            _ => None,
+        };
+        let own = first.is_some_and(|e| e.under.as_deref() == Some(CLAUDE));
+        own && self.is_guessing()
+    }
+
+    /// How high the rows are that are there.
+    pub(super) fn row_high(&self) -> f32 {
+        if self.is_claudes() {
+            TALL
+        } else {
+            ROW
+        }
+    }
+
+    /// Over the songs: Claude can choose some of them, once the person wants that. What it is told is said before.
+    fn claudes(&self, edge: f32, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        const TOLD: &str = "听过的歌名会发给 Anthropic，用你自己的 Claude 额度";
+        let own = self.is_claudes();
+        let (title, does, press) = match self.tube()?.picks {
+            Picks::Off => return None,
+            Picks::Waits => ("Claude 正在挑…", "大约要一分钟，可以先听别的", None),
+            Picks::Not(Unpicked::TooFew) => (
+                "Claude 还不够了解你",
+                "先听几首，或者给喜欢的歌按 ♥",
+                Some("再试"),
+            ),
+            Picks::Not(Unpicked::Failed) => (
+                "这次没挑成",
+                "可能是 Claude 额度用完了，或者还没有登录 Claude Code",
+                Some("再试"),
+            ),
+            _ if own => ("想换一些？", TOLD, Some("再挑一次")),
+            _ => ("让 Claude 帮你挑", TOLD, Some("开始挑")),
+        };
+        let color = self.tint().color;
+        let order = cx.listener(|board: &mut Board, _: &ClickEvent, _, cx| {
+            board.player().order(Order::Pick);
+            cx.notify();
+        });
+        // All of it is to be read before it is pressed.
+        let does = div().debug_selector(|| "claude-does".into()).child(does);
+        let does = does.text_size(px(11.)).line_height(px(16.));
+        let does = does.text_color(theme::soft());
+        let words = div().flex_1().min_w_0();
+        let words = words.child(div().truncate().line_height(px(18.)).child(title));
+        let block = div()
+            .debug_selector(|| "claude".into())
+            .flex_none()
+            .min_h(px(50.))
+            .py(px(7.))
+            .mx(px(edge))
+            .mb(px(6.))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .rounded(px(10.))
+            .bg(theme::fill())
+            .child(words.child(does))
+            .children(press.map(|press| {
+                pill("claude-pick", press)
+                    .bg(color.opacity(0.17))
+                    .text_color(color)
+                    .on_click(order)
+            }));
+        Some(block)
     }
 
     /// How many headings are over this row, itself included.
@@ -234,11 +321,11 @@ impl Board {
             }
             false => {
                 let lines = lines(&entries, tastes);
-                let count = lines.len();
+                let (count, high) = (lines.len(), self.row_high());
                 let rows = cx.processor(move |board: &mut Board, range: Range<usize>, _, cx| {
                     let one = |n: usize| match &lines[n] {
                         Line::Row(n) => board.entry(*n, &entries, live, cx),
-                        Line::Head(words, count) => head_of(words, *count).into_any_element(),
+                        Line::Head(words, count) => head_of(words, *count, high).into_any_element(),
                     };
                     range.map(one).collect::<Vec<_>>()
                 });
@@ -251,7 +338,11 @@ impl Board {
             }
         };
         let all = div().flex_1().min_h_0().w_full().flex().flex_col();
-        all.child(head).child(body).into_any_element()
+        let claudes = (some && !tastes).then(|| self.claudes(edge, cx)).flatten();
+        all.child(head)
+            .children(claudes)
+            .child(body)
+            .into_any_element()
     }
 }
 
@@ -265,6 +356,7 @@ enum Line {
 /// The rows, with a heading where another sort begins. One alone needs none, unless it says what the list is.
 fn lines(entries: &[Entry], always: bool) -> Vec<Line> {
     let under = |n: usize| entries[n].under.as_deref();
+    let always = always || (!entries.is_empty() && under(0) == Some(CLAUDE));
     let several = (1..entries.len()).any(|n| under(n) != under(0));
     let mut lines = Vec::new();
     for n in 0..entries.len() {
@@ -279,12 +371,12 @@ fn lines(entries: &[Entry], always: bool) -> Vec<Line> {
 }
 
 /// As high as a row, which all lines of such a list are.
-fn head_of(words: &str, count: usize) -> gpui::Div {
+fn head_of(words: &str, count: usize, high: f32) -> gpui::Div {
     let id = format!("head-{words}");
     div()
         .debug_selector(move || id)
         .w_full()
-        .h(px(ROW))
+        .h(px(high))
         .px(px(8.))
         .pb(px(8.))
         .flex()

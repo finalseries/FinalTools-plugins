@@ -65,6 +65,7 @@
 - **搜索**：在输入框打字，结果分成歌曲、视频、专辑、艺术家和歌单。也可以贴上 YouTube 的网址，是歌或歌单都行。不用登录就能搜索和播放。
 - **MV**：歌曲有官方 MV 时，封面的位置就放 MV，声音也是 MV 里的；找不到就放歌曲本身。不想看时按画面右下的「MV」，以后都只放歌曲，再按一次打开。关上面板、收成小窗口或只剩输入框上方的条时，只留声音，画面不再播放；再打开面板，从现在的地方接着放。
 - **歌单**：按右边的「歌单」，里面是你在 YouTube Music 里建立和收藏的歌单；这时接下来的歌曲收成下面的一条，按一下展开。要先登录 Google。
+- **加到歌单**：正在播放时按歌名右边的 ⊕，或在清单里那一行的「更多」选「加到歌单…」，再选放进哪一个；已经在里面的打着勾。也可以「新建歌单」，在 FinalTools 的输入框里打名字，按回车就建好并放进去，新歌单设为只有你自己看得到。改的是你 YouTube Music 里真的歌单，手机上也看得到。要先登录 Google。插件只会加，不会删歌单或里面的歌。Roon 的接口不能改歌单，所以来源是 Roon 时没有。
 - **登录**：按右上角的「登录」，Google 的登录页就在面板里打开，上面写着现在是哪个网站，← 或 Esc 取消，按了马上回到播放器。登录页开着时，FinalTools 输入框里打的字不会拿去搜索。要去密码管理器复制密码，FinalTools 会先收起来，登录页还在，叫回来点一下密码框再粘贴。那是 Google 自己的网页，插件看不到密码。登录后那里是你的头像，按它可以看到是哪个账号、是哪种会员，也可以退出，登录记录会一起删掉。小窗口放不下登录页，会另开一个窗口。
 - **猜你喜欢**：没有放歌时，打开面板右边就是 30 首可能合你口味的歌，每首都写着为什么推荐；歌名旁边的 ♥ 让它更懂你。双击一首就播放，「全部播放」从头放起，「换一批」换成别的。见下面的「猜你喜欢」。
 - **在电视上放**：见下面的「投到电视」。
@@ -104,10 +105,11 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 - **不会都是同一种**：同一个歌手最多两首，像同一首歌的先只取 8 首，同一种曲风最多 3 首，听过的最多 5 首，而且三天内没听过；推荐过的三天内不再出现，除非已经没有别的。
 - **登录 Google 之后**，也参考你在 YouTube Music 按过赞的歌，和它给你的首页。
 - **不想再看到一首**：按那一行的「更多」，选「不再推荐这首」。∞ 接着放的相似音乐里也不会再有它。
+- **让 Claude 帮你挑**：装了 Claude Code 时，清单上面有这一条。按「开始挑」，它从九十首左右可能合你口味的歌里挑出最多 12 首，最好的在最前面，每首写一句为什么适合你，大约要一分钟，可以先听别的。会用你自己的 Claude 额度，并把你听过和喜欢的歌名发给 Anthropic；没有按就不会问，也不会发。它只能从那九十首里挑，不会自己编出歌来；写的理由偶尔可能不准。没挑成时会说明，再按一次就好。
 - **我的口味**：按清单上面的「我的口味」，或右上角「更多」里的那一项，可以看到它以为你喜欢什么：喜欢的歌、常听的歌手、常听的曲风和不再推荐的歌。记错的在那里取消。
 - **全部忘掉**：右上角的「更多」里，「清空听歌记录」，♥ 也会一起删掉。
 
-记录只留在这台电脑上，不上传，见「它连接什么」。从 Roon 听的不算在内。
+记录只留在这台电脑上，只有你按了「让 Claude 帮你挑」时才把其中的歌名交给 Claude，见「它连接什么」。从 Roon 听的不算在内。
 
 ### 投到电视
 
@@ -123,7 +125,7 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 
 ### 要知道的
 
-- YouTube 没有公开给这种用途的接口，这里用的是 YouTube Music 网页自己用的那一个，随时可能改变；自动取得声音也可能不符合 YouTube 的服务条款，用不用由你决定。登录的账号只用来读歌单和赞过的歌、推荐歌曲和看是哪种会员（看不出来时只写 YouTube），默认方式取得声音时不会带上账号。
+- YouTube 没有公开给这种用途的接口，这里用的是 YouTube Music 网页自己用的那一个，随时可能改变；自动取得声音也可能不符合 YouTube 的服务条款，用不用由你决定。登录的账号用来读歌单和赞过的歌、推荐歌曲和看是哪种会员（看不出来时只写 YouTube），以及在你按了「加到歌单」时改那一个歌单，默认方式取得声音时不会带上账号。
 - 短时间内搜索太多次，YouTube 会暂时不接受这个网络的请求。插件会停一分钟再问，并告诉你过几分钟再试。
 - 会员专属、私人或地区限制的内容放不了，会跳到下一首并说明。
 - 队列只在播放时存在，插件结束后不保留。没有打开「在后台运行」时，关掉面板音乐就停。
@@ -182,7 +184,9 @@ Roon 和 YouTube 都不提供歌词，插件里也没有附带任何歌词，只
 - 「显示歌词」默认打开：播放时向 lrclib.net（HTTPS）发送歌名、歌手、专辑和时长，不发送其他资料，来源是 Roon 或 YouTube 都一样。另外从 raw.githubusercontent.com（HTTPS）下载 AMLL 的歌单（约 0.5 MB，每 7 天更新，存成插件文件夹里的 `amll-list.json`）和正在播放的这首歌的歌词。在「更多」里关掉后就不再查；来源是 Roon 时，关掉后完全不连接互联网。从 0.7.0 或更早的版本更新后也会打开，以前关着的要再关一次。停留不到一秒就切走的歌不查。没有找到带时间的歌词，或不知道每个字的时间时，还会按歌名和歌手搜索 lrclib。GitHub 没有回应时，10 分钟内不再问它。查询失败会间隔 20 秒重试，连同首次最多三次。最近 60 首的查询结果只留在内存里。
 - 按了「用 Claude 翻译这首」才会运行这台电脑上的 Claude Code，把歌词交给它，由它用你的登录连接 Anthropic；它的工具、MCP 和设置都不带进去。译文存在插件文件夹的 `translations` 里。没有按就不运行。
 - 来源是 YouTube 时不找 Roon Server。搜索、歌单、相似音乐和你的头像、名字、会员问 music.youtube.com，找 MV 问 www.youtube.com（不带账号，只有歌名和歌手），默认方式取歌也问它（不带账号，只有这首歌的编号，和它发给插件的一个匿名访客编号，存在插件自己的文件夹的 `visitor.txt` 里，和账号无关），声音和 MV 来自 googlevideo.com；鼠标或方向键在一首歌上停留 0.1 秒，就会先查它的 MV、取它的开头，封面来自 Google 的图片服务器（i.ytimg.com、googleusercontent.com、ggpht.com）。取不到时由 yt-dlp 连接 YouTube，这两个组件从 github.com 下载，用默认方式播放时每天看一次新版；兼容模式和登录页是真正的网页，会连接 YouTube 和 Google 网页自己要连接的地方。没有选 YouTube 时，这些都不连接。
-- 「猜你喜欢」只在来源是 YouTube、面板开着而没有放歌时才问 music.youtube.com：首页有哪些歌，和其中最多 3 首你喜欢的相似的歌，最多 5 位歌手的页面，2 种曲风的歌单（只有它们的编号），登录后还有你赞过的歌；每出一张清单，再在后台多认识 4 种曲风，直到都问过。相似的歌一次问到的用 12 小时，歌手和曲风的用 30 天。你听了什么、听了几次、喜欢哪些、不要哪些（最多 1000 首），以及问到的，按 Windows 账户加密，存在插件自己的文件夹的 `taste.bin` 里，不发给任何人。登录另一个账号或退出时，问到的删掉，这台电脑上听过的和 ♥ 留着；要全部删掉，在「更多」里按「清空听歌记录」。
+- 「猜你喜欢」只在来源是 YouTube、面板开着而没有放歌时才问 music.youtube.com：首页有哪些歌，和其中最多 3 首你喜欢的相似的歌，最多 5 位歌手的页面，2 种曲风的歌单（只有它们的编号），登录后还有你赞过的歌；每出一张清单，再在后台多认识 4 种曲风，直到都问过。相似的歌一次问到的用 12 小时，歌手和曲风的用 30 天。你听了什么、听了几次、喜欢哪些、不要哪些（最多 1000 首），以及问到的，按 Windows 账户加密，存在插件自己的文件夹的 `taste.bin` 里，除了下一条，不发给任何人。登录另一个账号或退出时，问到的删掉，这台电脑上听过的和 ♥ 留着；要全部删掉，在「更多」里按「清空听歌记录」。
+- 按了「让 Claude 帮你挑」才会运行这台电脑上的 Claude Code，由它用你的登录连接 Anthropic。交给它的是：你最喜欢的 40 首以内的歌名、歌手、听过几次和有没有按 ♥（登录后包括你在 YouTube 赞过的），最常听的 15 位歌手和曲风，不要再推荐的 15 首，和九十首左右给它挑的歌；没有你的账号、名字和听歌的时间。它的工具、MCP 和设置都不带进去，挑出来的只留在内存里。没有按就不运行。
+- 按了「加到歌单」时，向 music.youtube.com 问你有哪些歌单，再把这首歌的编号加进你选的那一个，或用你打的名字新建一个。
 - 连接了电视时，由 www.youtube.com 转达给电视：放哪个视频、从哪里开始、暂停和音量，不带你的 Google 账号，电视上显示的名字是「FinalTools」。哪几台电视连接过，按 Windows 账户加密存在插件自己的文件夹里（`tvs.bin`）；拿到它的人可以在那台电视上放视频，移除电视时一起删掉。
 - 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。YouTube 会不断换新 cookie：用兼容模式播放时，每分钟把新的存回来；YouTube 不认得登录时，插件先在看不见的浏览器里打开 Google 的登录页取新的（最多等 10 秒），Google 也要求登录才请你重新登录。最近 20 次的结果和时间写在同一个文件夹的 `sign-in.txt`，没有账号和 cookie，只留在这台电脑上。退出登录时两边的登录记录都删掉。
 - 在「我的插件」里关掉「在后台运行」，关掉面板后插件就结束。
@@ -204,7 +208,7 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/link.rs` | 和 Roon Server 来往的那个线程：连接、注册、订阅、执行、重连 |
 | `src/source.rs` | 音乐从哪里来：在同一个线程上，从 Roon Server 换到 YouTube，或换回来 |
 | `src/here/` | 这台电脑当 Roon 的音箱。`wire.rs` 和服务器说的话，`decode.rs` 把收到的变成声音，`tape.rs` 收到了还没放的，`desk.rs` 收的、放的和听指挥的三个线程共用的，`sound.rs` 交给 Windows（WASAPI） |
-| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`taste.rs` 记住听了什么、喜欢什么；`guess.rs` 向网站要可能喜欢的，从里面挑出「猜你喜欢」；`native.rs` 默认的播放方式，`quick.rs` 直接问 YouTube 一首歌在哪里，`tape.rs` 一边下载一边给人读，`kit.rs` 下载备用的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
+| `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`taste.rs` 记住听了什么、喜欢什么；`guess.rs` 向网站要可能喜欢的，从里面挑出「猜你喜欢」，或请 Claude 挑；`native.rs` 默认的播放方式，`quick.rs` 直接问 YouTube 一首歌在哪里，`tape.rs` 一边下载一边给人读，`kit.rs` 下载备用的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
 | `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
@@ -217,7 +221,8 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/strip.rs`、`src/blocks.rs` | 输入框上方的条：按下之后做什么，以及上面有什么。画它的是 FinalTools，`blocks.rs` 用它的积木排版，`strip.rs` 给还没有积木的版本 |
 | `src/rest.rs` | 不再播放之后，小窗口和输入框上方的条还留多久 |
 | `src/lyrics.rs`、`src/lyrics/`、`src/net.rs` | 歌词：`amll.rs` 找和读 AMLL 的 TTML，`lrclib.rs` 和 `file.rs` 问和读 lrclib，`sheet.rs` 把两边合成一份，`translate.rs` 交给 Claude Code 翻译，以及用 Windows 自带的 WinHTTP 去问 |
+| `src/claude.rs` | 运行这台电脑上的 Claude Code，问一件事；翻译歌词和挑歌都用它 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给面板或小窗口。第一次打开才启动 GPUI；面板关上后窗口藏着留半分钟，再打开马上就有，之后把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
-| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`guess.rs` 猜你喜欢、我的口味和 ♥，`tube.rs` 只有 YouTube 才有的，`tvs.rs` 选电视和输入它的代码，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
+| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`guess.rs` 猜你喜欢、我的口味和 ♥，`save.rs` 加到歌单，`tube.rs` 只有 YouTube 才有的，`tvs.rs` 选电视和输入它的代码，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；当音箱的部分依据 Lyrion 的 [SlimProto 说明](https://lyrion.org/reference/slimproto-protocol/)、[slim-client-protocol-rs](https://github.com/GeoffClements/slim-client-protocol-rs)（MIT，只对照消息的格式）和同一台的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测；电视的部分依据 [ytcast](https://github.com/MarcoLucidi01/ytcast)（MIT，只看它怎么说话，没有用它的源码）和对 YouTube 官方电视版的实测。

@@ -30,6 +30,9 @@ pub const TASTE: &str = "\u{0}taste";
 pub const HEARTS: &str = "喜欢的歌";
 pub const NEVERS: &str = "不再推荐的歌";
 
+/// The heading over what Claude chose.
+pub const CLAUDE: &str = "Claude 为你挑的";
+
 /// What there is to search for, as the server would call it.
 const KINDS: [(&str, Kind); 5] = [
     ("Tracks", Kind::Song),
@@ -119,6 +122,7 @@ fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
         ("Unlove", Act::Unlove),
         ("Never Offer", Act::Never),
         ("Offer Again", Act::Allow),
+        ("Save To", Act::Save),
     ];
     let one = |(name, act)| Node::Does(name, act, tracks.clone());
     all.into_iter().map(one).collect()
@@ -132,8 +136,11 @@ fn nodes(found: Vec<Found>) -> Vec<Node> {
     found.into_iter().map(node).collect()
 }
 
-/// All of them as they are played one after the other: the sorts are spread over it, or the new ones would all come last.
+/// All of them as they are played one after the other. What Claude chose begins with the best. Else the sorts are spread over it, or the new ones would all come last.
 fn mixed(picks: &[Pick]) -> Vec<Track> {
+    if picks.iter().any(|p| p.by_claude) {
+        return picks.iter().map(|p| p.track.clone()).collect();
+    }
     let mut all: Vec<(f64, &Pick)> = Vec::new();
     for sort in Sort::ALL {
         let own: Vec<&Pick> = picks.iter().filter(|p| p.sort == sort).collect();
@@ -336,7 +343,10 @@ impl Shelf {
         if let Some(number) = text.strip_prefix(GUESS) {
             let picks = self.guess.list(number.parse().unwrap_or(0), &self.client)?;
             let whole = Node::Whole("Play Playlist", Arc::new(mixed(&picks)));
-            let pick = |p: Pick| Node::Under(p.sort.name(), Box::new(Node::Pick(p)));
+            let pick = |p: Pick| {
+                let words = if p.by_claude { CLAUDE } else { p.sort.name() };
+                Node::Under(words, Box::new(Node::Pick(p)))
+            };
             let picks = picks.into_iter().map(pick);
             return Ok(std::iter::once(whole).chain(picks).collect());
         }

@@ -29,12 +29,18 @@ const KEPT: usize = 32;
 const FRESH: Duration = Duration::from_secs(300);
 /// The browser is not asked for who signed in more often than this: what it said a moment ago is all it knows.
 const AGAIN: Duration = Duration::from_secs(60);
+/// What changes something of the person's.
+const ADD: &str = "browse/edit_playlist";
+const CREATE: &str = "playlist/create";
+const WRITES: [&str; 2] = [ADD, CREATE];
 
 pub struct Ask {
     pub url: String,
     pub headers: Vec<(&'static str, String)>,
     /// With one it is sent there, and else something is fetched.
     pub body: Option<Vec<u8>>,
+    /// It does something that is not to be done twice, whatever becomes of the connection.
+    pub once: bool,
 }
 
 /// Asks for it: the answer's status and body, or nothing.
@@ -186,6 +192,24 @@ pub struct List {
 pub enum Found {
     Track(Track),
     List(List),
+}
+
+/// A list of the person's own, which songs can be added to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Own {
+    pub id: String,
+    pub title: String,
+    pub image: Option<String>,
+    /// The song is in it already, as far as that is told.
+    pub has: bool,
+}
+
+/// What became of a song that was to be in a list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Added {
+    Yes,
+    /// It was in it before.
+    There,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -482,6 +506,7 @@ impl Client {
             url: format!("{SITE}/youtubei/v1/{what}?prettyPrint=false"),
             headers,
             body: Some(body.to_string().into_bytes()),
+            once: WRITES.contains(&what),
         };
         (ask, account)
     }
@@ -498,6 +523,8 @@ impl Client {
         match (self.fetch)(ask) {
             Some((200, answer)) => serde_json::from_slice(&answer).map_err(|_| Wrong::Silent),
             Some((401, _)) if signed => Err(Wrong::SignedOut),
+            // This one list is not theirs to change. All else can be asked.
+            Some((403, _)) if ask.once => Err(Wrong::Silent),
             // It says so to those who signed in as well, and knows them all the same.
             Some((403 | 429, _)) => {
                 lock(&self.about).rests = Some(Instant::now() + REST);
@@ -600,6 +627,79 @@ impl Client {
         Ok(found)
     }
 
+    /// The lists that this song can be added to.
+    pub fn own_lists(&self, song: &str) -> Result<Vec<Own>, Wrong> {
+        let body = json!({"videoIds": [song], "excludeWatchLater": true});
+        let answer = self.ask("playlist/get_add_to_playlist", body)?;
+        let one = |of: &Value| {
+            let id = first(of, "playlistId").as_str()?;
+            let title = clean(&text(&of["title"]));
+            let own = Own {
+                id: id.strip_prefix("VL").unwrap_or(id).into(),
+                title,
+                image: image(of),
+                has: of["containsSelectedVideos"] == "ALL",
+            };
+            (!own.title.is_empty()).then_some(own)
+        };
+        let told = named(&answer, "playlistAddToOptionRenderer").into_iter();
+        let mut own: Vec<Own> = told.filter_map(one).collect();
+        if own.is_empty() {
+            // Those on the shelf do as well. Which of them the song is in is not known then.
+            let lists = self.library(&|| true)?.into_iter();
+            own = lists
+                .filter_map(|f| match f {
+                    Found::List(l) => Some(Own {
+                        id: l.id.strip_prefix("VL").unwrap_or(&l.id).into(),
+                        title: l.title,
+                        image: l.image,
+                        has: false,
+                    }),
+                    Found::Track(_) => None,
+                })
+                .collect();
+        }
+        // Songs they like, and what they put off, which the site fills by itself.
+        own.retain(|o| !matches!(o.id.as_str(), "LM" | "SE" | "WL"));
+        Ok(own)
+    }
+
+    /// Adds a song to the end of a list.
+    pub fn add(&self, list: &str, song: &str) -> Result<Added, Wrong> {
+        let body = json!({"playlistId": list, "actions": [{
+            "action": "ACTION_ADD_VIDEO", "addedVideoId": song,
+            "dedupeOption": "DEDUPE_OPTION_CHECK",
+        }]});
+        let answer = self.ask(ADD, body)?;
+        let asks = |of: &Value| {
+            let names = of.as_object().into_iter().flat_map(|o| o.keys());
+            names.into_iter().any(|n| n.starts_with("confirmDialog"))
+        };
+        if answer["status"] == "STATUS_SUCCEEDED" {
+            self.changes();
+            Ok(Added::Yes)
+        } else if any(&answer, &asks) {
+            // The page would ask whether it is to be there twice.
+            Ok(Added::There)
+        } else {
+            Err(Wrong::Silent)
+        }
+    }
+
+    /// Makes a list with this song in it, which only the person can see.
+    pub fn create(&self, title: &str, song: &str) -> Result<(), Wrong> {
+        let body = json!({"title": title, "privacyStatus": "PRIVATE", "videoIds": [song]});
+        let answer = self.ask(CREATE, body)?;
+        first(&answer, "playlistId").as_str().ok_or(Wrong::Silent)?;
+        self.changes();
+        Ok(())
+    }
+
+    /// What is kept of a list is not what is in it any more.
+    fn changes(&self) {
+        lock(&self.about).kept.clear();
+    }
+
     /// Songs the first page offers: to who signed in, for them, and else what is heard where they are.
     pub fn home(&self) -> Result<Vec<Track>, Wrong> {
         let answer = self.ask("browse", json!({"browseId": "FEmusic_home"}))?;
@@ -694,6 +794,7 @@ impl Client {
             url: "https://www.youtube.com/youtubei/v1/search?prettyPrint=false".into(),
             headers: vec![("Content-Type", "application/json".into())],
             body: Some(body.to_string().into_bytes()),
+            once: false,
         };
         Ok(film(&self.answer(&ask, false)?, song))
     }
@@ -734,7 +835,12 @@ impl Client {
     pub fn picture(&self, key: &str, side: Side) -> Option<Vec<u8>> {
         picture(key, side).into_iter().find_map(|url| {
             let (headers, body) = (vec![], None);
-            let (status, picture) = (self.fetch)(&Ask { url, headers, body })?;
+            let (status, picture) = (self.fetch)(&Ask {
+                url,
+                headers,
+                body,
+                once: false,
+            })?;
             (status == 200).then_some(picture)
         })
     }
@@ -1460,7 +1566,12 @@ pub mod tests {
         let (own, answers) = (asked.clone(), Mutex::new(answers.into_iter()));
         let fetch: Fetch = Arc::new(move |ask| {
             let (url, headers, body) = (ask.url.clone(), ask.headers.clone(), ask.body.clone());
-            lock(&own).push(Ask { url, headers, body });
+            lock(&own).push(Ask {
+                url,
+                headers,
+                body,
+                once: ask.once,
+            });
             let (status, answer) = lock(&answers).next()?;
             Some((status, answer.to_string().into_bytes()))
         });
@@ -2079,5 +2190,75 @@ pub mod tests {
         assert_eq!(version(951_782_400), "1.20000229.01.00");
         assert_eq!(version(1_798_243_200), "1.20261226.01.00");
         assert_eq!(version(1_798_761_599), "1.20261231.01.00");
+    }
+
+    #[test]
+    fn a_song_is_added_to_a_list_of_the_persons_own() {
+        let runs = |text: &str| json!({"runs": [{"text": text}]});
+        let option = |id: &str, title: &str, has: &str| {
+            json!({"playlistAddToOptionRenderer": {
+                "playlistId": id, "title": runs(title), "containsSelectedVideos": has}})
+        };
+        let there = json!({"contents": [{"addToPlaylistRenderer": {"playlists": [
+            option("PL1", "夜里听", "NONE"), option("LM", "赞过的音乐", "NONE"),
+            option("PL2", "海边", "ALL"), option("PL3", "", "NONE"),
+        ]}}]});
+        let asks = json!({"status": "STATUS_FAILED", "actions": [
+            {"confirmDialogEndpoint": {"content": {}}}]});
+        let kept = json!({"musicPlaylistShelfRenderer": [line("bbbbbbbbbbb", "歌", &[], "3:00")]});
+        let (client, asked) = client(vec![
+            (200, there),
+            (200, kept.clone()),
+            (200, json!({"status": "STATUS_SUCCEEDED"})),
+            (200, kept),
+            (200, asks),
+            (200, json!({"status": "STATUS_FAILED"})),
+            (403, json!({})),
+            (200, json!({"playlistId": "PLnew"})),
+            (200, json!({})),
+        ]);
+        let own = client.own_lists("aaaaaaaaaaa").unwrap();
+        let own: Vec<_> = own.iter().map(|o| (&*o.id, &*o.title, o.has)).collect();
+        assert_eq!(own, [("PL1", "夜里听", false), ("PL2", "海边", true)]);
+        client.list("VLPL1").unwrap();
+        assert_eq!(client.add("PL1", "aaaaaaaaaaa"), Ok(Added::Yes));
+        // What is in it by now is asked for again.
+        client.list("VLPL1").unwrap();
+        assert_eq!(client.add("PL2", "aaaaaaaaaaa"), Ok(Added::There));
+        assert_eq!(client.add("PL2", "aaaaaaaaaaa"), Err(Wrong::Silent));
+        // That one is somebody else's, which says nothing of all the others.
+        assert_eq!(client.add("PLx", "aaaaaaaaaaa"), Err(Wrong::Silent));
+        assert_eq!(client.create("新的", "aaaaaaaaaaa"), Ok(()));
+        assert_eq!(client.create("新的", "aaaaaaaaaaa"), Err(Wrong::Silent));
+        let asked = lock(&asked);
+        let what = |ask: &Ask| {
+            let url = ask.url.strip_prefix(SITE).unwrap();
+            let url = url.trim_start_matches("/youtubei/v1/");
+            let url = url.split('?').next().unwrap().to_string();
+            let mut body: Value = serde_json::from_slice(ask.body.as_ref().unwrap()).unwrap();
+            body.as_object_mut().unwrap().remove("context");
+            (url, body, ask.once)
+        };
+        let add = json!({"playlistId": "PL1", "actions": [{"action": "ACTION_ADD_VIDEO",
+            "addedVideoId": "aaaaaaaaaaa", "dedupeOption": "DEDUPE_OPTION_CHECK"}]});
+        assert_eq!(what(&asked[2]), ("browse/edit_playlist".into(), add, true));
+        let make = json!({"title": "新的", "privacyStatus": "PRIVATE",
+            "videoIds": ["aaaaaaaaaaa"]});
+        assert_eq!(what(&asked[7]), ("playlist/create".into(), make, true));
+        // What only reads may be asked twice.
+        assert!(!what(&asked[0]).2 && !what(&asked[1]).2);
+    }
+
+    #[test]
+    fn the_lists_on_the_shelf_do_where_the_others_are_not_told() {
+        let list = |id: &str, title: &str| {
+            json!({"musicTwoRowItemRenderer": {"title": {"runs": [{"text": title}]},
+                "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+        };
+        let shelf = json!([list("VLLM", "赞过的音乐"), list("VLPL1", "夜里听")]);
+        let (client, _) = client(vec![(200, json!({})), (200, shelf)]);
+        let own = client.own_lists("aaaaaaaaaaa").unwrap();
+        assert_eq!(own.len(), 1);
+        assert_eq!((&*own[0].id, own[0].has), ("PL1", false));
     }
 }

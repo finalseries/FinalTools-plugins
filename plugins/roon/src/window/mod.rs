@@ -15,6 +15,7 @@ mod now;
 mod over;
 mod panel;
 mod parts;
+mod save;
 mod shine;
 mod source;
 pub mod theme;
@@ -46,6 +47,7 @@ use crate::player::{Picture, Player, View};
 use crate::queue::Queued;
 use crate::rest::{Now, Rest};
 use crate::stage::{Frame as Spot, Stage};
+use crate::tube::Picks;
 use crate::win::Frame;
 use crate::zones::Again;
 use crate::{lock, Bell, Running};
@@ -119,6 +121,8 @@ enum Over {
     Sites,
     /// Who signed in.
     Who,
+    /// The lists that a song can go into.
+    Save,
     /// What can be done with something that was found, at this place.
     Entry(Box<Entry>, Point<Pixels>),
 }
@@ -196,6 +200,13 @@ pub struct Board {
     over: Option<Over>,
     /// So much of a TV's code is typed.
     code: String,
+    /// A song was to go into a list, and this window asked which there are.
+    saves: bool,
+    /// The number it was asked about with that was seen last, and how many went into lists by then.
+    save_seen: u64,
+    saved_seen: u64,
+    /// So much of the name of a new list is typed.
+    naming: Option<String>,
     held: Option<Held>,
     /// The rows that are there, as they were drawn last, and the one that is chosen.
     rows: Rows,
@@ -218,6 +229,8 @@ pub struct Board {
     guess: Finder,
     guess_at: u64,
     guess_signed: bool,
+    /// How far Claude was with choosing for them when that was looked at last.
+    picks: Picks,
     /// What is known of their taste is there instead.
     tastes: bool,
     guess_list: UniformListScrollHandle,
@@ -284,10 +297,12 @@ impl Board {
                 }
             }));
         }
-        let (look, source) = {
+        let (look, source, standing) = {
             let player = lock(&running.player);
-            (player.look(), player.source())
+            (player.look(), player.source(), player.tube())
         };
+        // What was done before is nothing new to this one.
+        let standing = standing.unwrap_or_default();
         let mut board = Board {
             lists: Finder::named("finaltools-lists", running.orders.clone(), bell.clone()),
             guess: Finder::named("finaltools-guess", running.orders.clone(), bell.clone()),
@@ -306,6 +321,10 @@ impl Board {
             wrong: None,
             over: None,
             code: String::new(),
+            saves: false,
+            save_seen: standing.saving.map_or(0, |s| s.ask),
+            saved_seen: standing.saved,
+            naming: None,
             held: None,
             rows: Rows::Empty,
             chosen: None,
@@ -321,6 +340,7 @@ impl Board {
             lists_grid: ScrollHandle::new(),
             guess_at: 0,
             guess_signed: false,
+            picks: standing.picks,
             tastes: false,
             guess_list: UniformListScrollHandle::new(),
             unwanted: Vec::new(),
@@ -501,6 +521,7 @@ impl Board {
         self.begin_tab();
         self.follow_lists(cx);
         self.follow_guess();
+        self.follow_save();
         let found = self.finder.told().into_iter().chain(self.lists.told());
         let found = found.chain(self.guess.told());
         for told in told.into_iter().chain(found) {
@@ -884,6 +905,7 @@ impl Board {
             if matches!(act, Act::Now | Act::Shuffle) {
                 self.played = Some(entry.clone());
             }
+            self.saves = act == Act::Save;
             self.finds().act(entry, act, &output);
         }
         cx.notify();

@@ -76,6 +76,7 @@ impl Board {
             Over::More => self.more(window, cx),
             Over::Sites => self.sites(window, cx),
             Over::Who => self.who_sheet(window, cx),
+            Over::Save => self.save_sheet(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
         };
         let away = cx.listener(|board, _: &MouseDownEvent, _, cx| {
@@ -656,6 +657,7 @@ impl Board {
                 Some(HEARTS) => ("unlove", "从喜欢的歌里移除", Act::Unlove),
                 _ => ("love", "喜欢这首", Act::Love),
             });
+            acts.push(("save-to", "加到歌单…", Act::Save));
             match entry.under.as_deref() {
                 Some(NEVERS) => acts.push(("allow", "可以再推荐这首", Act::Allow)),
                 _ if self.is_guessing() => acts.push(("never", "不再推荐这首", Act::Never)),

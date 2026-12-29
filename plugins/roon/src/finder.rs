@@ -586,6 +586,8 @@ impl Finder {
                 (Ok(()), Act::Unlove) => ("已从喜欢的歌里移除".into(), false),
                 (Ok(()), Act::Never) => ("以后不再推荐这首".into(), false),
                 (Ok(()), Act::Allow) => ("以后可以再推荐这首".into(), false),
+                // What is asked next says it.
+                (Ok(()), Act::Save) => (String::new(), false),
                 (Err(Stop::Said(why)), _) => (why, true),
                 (Err(_), _) if output == OUTPUT => ("没有做到，请再试一次".into(), true),
                 (Err(_), _) => ("Roon 没有执行这个操作".into(), true),

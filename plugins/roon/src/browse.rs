@@ -55,6 +55,8 @@ pub enum Act {
     Unlove,
     Never,
     Allow,
+    /// To be added to a list of the person's own, which is asked for next. Only YouTube has it too.
+    Save,
 }
 
 /// A list and as much of it as came.
@@ -196,6 +198,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             "Unlove" => Some(Act::Unlove),
             "Never Offer" => Some(Act::Never),
             "Offer Again" => Some(Act::Allow),
+            "Save To" => Some(Act::Save),
             _ => None,
         };
         const WHOLE: [&str; 6] = [

@@ -157,6 +157,10 @@ impl Board {
             self.strays = true;
             return cx.notify();
         }
+        if self.is_naming() {
+            self.naming = Some(text);
+            return cx.notify();
+        }
         let lone = matches!(self.player().view(), View::Found { .. });
         if let Some(panel) = &mut self.panel {
             panel.aside = false;
@@ -259,6 +263,9 @@ impl Board {
                 _ => return,
             }
             return self.stand();
+        }
+        if self.name_key(key, cx) {
+            return;
         }
         let query = self.panel.as_ref().map(|p| p.query.clone());
         let query = query.unwrap_or_default();
@@ -604,7 +611,8 @@ impl Board {
                     })
                     .child(title),
             )
-            .children(self.heart(cx));
+            .children(self.heart(cx))
+            .children(self.save_button(cx));
         let words = div().child(title).child(
             div()
                 .id("by")

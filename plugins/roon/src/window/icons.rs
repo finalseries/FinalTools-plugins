@@ -38,6 +38,7 @@ icons! {
     find r##"<circle cx="10.500" cy="10.500" r="6" fill="none" stroke="#000" stroke-width="1.800"/><path d="m15 15 4.500 4.500" stroke="#000" stroke-width="1.800" stroke-linecap="round"/>"##
     heart r##"<path d="M12 19.600C5.600 15.200 3.700 12.200 3.700 9.200a4.500 4.500 0 0 1 8.300-2.400 4.500 4.500 0 0 1 8.300 2.400c0 3-1.900 6-8.300 10.400z" fill="none" stroke="#000" stroke-width="1.700" stroke-linejoin="round"/>"##
     heart_full r##"<path d="M12 19.600C5.600 15.200 3.700 12.200 3.700 9.200a4.500 4.500 0 0 1 8.300-2.400 4.500 4.500 0 0 1 8.300 2.400c0 3-1.900 6-8.300 10.400z" stroke="#000" stroke-width="1.700" stroke-linejoin="round"/>"##
+    save r##"<circle cx="12" cy="12" r="8.300" fill="none" stroke="#000" stroke-width="1.700"/><path d="M12 8.300v7.400M8.300 12h7.400" stroke="#000" stroke-width="1.700" stroke-linecap="round"/>"##
     more r##"<circle cx="6" cy="12" r="1.700"/><circle cx="12" cy="12" r="1.700"/><circle cx="18" cy="12" r="1.700"/>"##
     tick r##"<path d="m6 12.500 4 4 8-9" fill="none" stroke="#000" stroke-width="2.600" stroke-linecap="round" stroke-linejoin="round"/>"##
     beside r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500" fill="none" stroke="#000" stroke-width="1.600"/><path d="M12 5v14" stroke="#000" stroke-width="1.600"/>"##

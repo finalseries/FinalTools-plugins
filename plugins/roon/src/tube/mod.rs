@@ -30,15 +30,16 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::browse::Act;
-use crate::link::{Desk, Input, News, Order, Side, Way};
+use crate::link::{Desk, Input, News, Order, Side, Target, Way};
 use crate::queue::{self, Queued};
 use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
-use crate::{lock, net, random, win};
-use api::{Account, Client, Fetch, Renew, Unrenewed, Wrong};
-pub use api::{Plan, Who};
+use crate::{claude, lock, net, random, win};
+use api::{Account, Added, Client, Fetch, Renew, Unrenewed, Wrong};
+pub use api::{Own, Plan, Who};
 use deck::{Deck, Track};
-use guess::Guess;
+pub use guess::Unpicked;
+use guess::{Asker, Guess};
 use shelf::Shelf;
 use tv::{Screen, Site, Unlinked};
 pub use web::{close_page, move_page, next_page};
@@ -205,6 +206,12 @@ pub enum Heard {
     Fetches(Option<u8>),
     /// What became of a TV's code, for the request with this number.
     Linked(u64, Result<Screen, Unlinked>),
+    /// The lists that a song can go to, for the request with this number.
+    Lists(u64, Result<Vec<Own>, Wrong>),
+    /// What became of the song that was to go into a list, which is called this.
+    Saved(String, Result<Added, Wrong>),
+    /// What became of the list that Claude was to make, for the request with this number.
+    Picked(u64, Result<u64, Unpicked>),
     /// The person signed in, or closed the window for it.
     Account(Option<Account>),
     /// Whose page it is that asks them.
@@ -231,6 +238,37 @@ pub enum Linking {
     Asks,
     Wrong(Unlinked),
     Linked,
+}
+
+/// A song that is to go into one of the person's lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saving {
+    /// Another number for each time it is asked.
+    pub ask: u64,
+    pub title: String,
+    pub lists: Lists,
+}
+
+/// Those there are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Lists {
+    Asked,
+    Failed,
+    There(Arc<Vec<Own>>),
+}
+
+/// How far it is with the songs that Claude is to choose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Picks {
+    /// There is no Claude Code on this computer.
+    #[default]
+    Off,
+    /// It can be asked.
+    Ready,
+    Waits,
+    Not(Unpicked),
+    /// They are the list with this number.
+    There(u64),
 }
 
 /// How things are, besides what a zone tells.
@@ -264,6 +302,11 @@ pub struct Standing {
     pub tvs: Vec<(u64, String)>,
     pub tv: Option<u64>,
     pub linking: Linking,
+    /// The song that was last asked about.
+    pub saving: Option<Box<Saving>>,
+    /// Counts what went into the person's lists: they are others than before.
+    pub saved: u64,
+    pub picks: Picks,
 }
 
 type Make = Box<dyn Fn(Sender<Input>) -> Box<dyn Voice> + Send>;
@@ -293,6 +336,8 @@ pub struct Tools {
     pub notes: PathBuf,
     /// What the person heard here.
     pub taste: PathBuf,
+    /// The person's own Claude, if there is one.
+    pub claude: Option<Asker>,
 }
 
 impl Tools {
@@ -305,12 +350,20 @@ impl Tools {
             line.clone(),
             Some(folder.join("visitor.txt")),
         ));
-        let fetch: Fetch = Arc::new(move |a| line.ask(&a.url, &a.headers, a.body.as_deref()));
+        let fetch: Fetch = Arc::new(move |a| match a.once {
+            // A line that is kept asks again when it was cut off meanwhile.
+            true => net::ask(&a.url, &a.headers, a.body.as_deref()),
+            false => line.ask(&a.url, &a.headers, a.body.as_deref()),
+        });
         // What a TV is told is to be done once.
         let site = Site::new(Arc::new(|a| {
             net::ask(&a.url, &a.headers, a.body.as_deref())
         }));
         let links = site.clone();
+        let own_folder = folder.to_path_buf();
+        let claude = claude::program().map(|program| -> Asker {
+            Arc::new(move |manner, text| claude::say(&program, &own_folder, manner, text))
+        });
         Tools {
             fetch,
             native: Box::new(move |back| {
@@ -327,6 +380,7 @@ impl Tools {
             tvs: folder.join("tvs.bin"),
             notes: folder.join("sign-in.txt"),
             taste: folder.join("taste.bin"),
+            claude,
         }
     }
 }
@@ -484,6 +538,11 @@ pub struct Tube<W> {
     louder: Option<Instant>,
     /// Counts the codes that were asked for.
     links: u64,
+    /// The song that is to go into a list, by the number it was asked about with.
+    saves: Option<(u64, Track)>,
+    asks: u64,
+    /// Counts what Claude was asked.
+    picks: u64,
 }
 
 enum End {
@@ -540,6 +599,10 @@ impl<W: Way> Tube<W> {
                 compat: desk.kept.tube.compat,
                 films: desk.kept.tube.film,
                 signed: client.is_signed_in(),
+                picks: match tools.claude {
+                    Some(_) => Picks::Ready,
+                    None => Picks::Off,
+                },
                 ..Standing::default()
             },
             shelf: Shelf::new(client.clone(), guess.clone(), back.clone()),
@@ -584,6 +647,9 @@ impl<W: Way> Tube<W> {
             loud: None,
             louder: None,
             links: 0,
+            saves: None,
+            asks: 0,
+            picks: 0,
         }
     }
 
@@ -736,6 +802,13 @@ impl<W: Way> Tube<W> {
                 self.look_at_heart();
             }
             Order::Forget => self.forget(),
+            Order::Save => {
+                if let Some(track) = self.deck.current().map(|i| i.track.clone()) {
+                    self.save(track);
+                }
+            }
+            Order::SaveIn { ask, list } => self.save_in(ask, list),
+            Order::Pick => self.pick(),
             // What only a server has, and what was meant for one.
             _ => {}
         }
@@ -795,7 +868,84 @@ impl<W: Way> Tube<W> {
             false => ("没能删除听歌记录，请再试一次".into(), true),
         };
         self.desk.way.tell(News::Said { text, wrong });
+        self.unpick();
+        self.stand();
         self.look_at_heart();
+    }
+
+    /// Asks which lists this song can go to.
+    fn save(&mut self, track: Track) {
+        if !self.standing.signed {
+            let text = "先登录 Google，才能加进你的歌单".into();
+            self.desk.way.tell(News::Said { text, wrong: true });
+            return;
+        }
+        self.asks += 1;
+        self.standing.saving = Some(Box::new(Saving {
+            ask: self.asks,
+            title: track.title.clone(),
+            lists: Lists::Asked,
+        }));
+        let (client, back, ask) = (self.client.clone(), self.back.clone(), self.asks);
+        let id = track.id.clone();
+        self.saves = Some((ask, track));
+        std::thread::spawn(move || {
+            let _ = back.send(Input::Tube(Heard::Lists(ask, client.own_lists(&id))));
+        });
+        self.stand();
+    }
+
+    /// The song that was asked about goes there. Done once: whoever wants it in another list too asks again.
+    fn save_in(&mut self, ask: u64, list: Target) {
+        let Some((_, track)) = self.saves.take_if(|s| s.0 == ask) else {
+            return;
+        };
+        let (client, back) = (self.client.clone(), self.back.clone());
+        std::thread::spawn(move || {
+            let (name, how) = match list {
+                Target::List(id, name) => (name, client.add(&id, &track.id)),
+                Target::New(name) => {
+                    let made = client.create(&name, &track.id);
+                    (name, made.map(|()| Added::Yes))
+                }
+            };
+            let _ = back.send(Input::Tube(Heard::Saved(name, how)));
+        });
+    }
+
+    /// Somebody else is signed in, or nobody.
+    fn other_person(&mut self) {
+        self.guess.other_person();
+        self.persons += 1;
+        (self.saves, self.standing.saving) = (None, None);
+        self.unpick();
+    }
+
+    /// Has Claude choose songs from what may be liked.
+    fn pick(&mut self) {
+        let Some(asker) = self.tools.claude.clone() else {
+            return;
+        };
+        if self.standing.picks == Picks::Waits {
+            return;
+        }
+        self.picks += 1;
+        self.standing.picks = Picks::Waits;
+        let (guess, client) = (self.guess.clone(), self.client.clone());
+        let (back, ask) = (self.back.clone(), self.picks);
+        std::thread::spawn(move || {
+            let picked = guess.pick(&client, &asker);
+            let _ = back.send(Input::Tube(Heard::Picked(ask, picked)));
+        });
+        self.stand();
+    }
+
+    /// What it chose was for somebody else, or for what is not known any more.
+    fn unpick(&mut self) {
+        self.picks += 1;
+        if self.standing.picks != Picks::Off {
+            self.standing.picks = Picks::Ready;
+        }
     }
 
     /// Whether what plays has one, which may have changed.
@@ -1282,6 +1432,50 @@ impl<W: Way> Tube<W> {
             }
             Heard::Linked(ask, screen) if ask == self.links => self.linked(screen),
             Heard::Linked(..) => {}
+            Heard::Lists(ask, lists) => {
+                let saving = self.standing.saving.as_mut();
+                let Some(saving) = saving.filter(|s| s.ask == ask) else {
+                    return;
+                };
+                saving.lists = match lists {
+                    Ok(lists) => Lists::There(Arc::new(lists)),
+                    Err(wrong) => {
+                        let sorry = match wrong {
+                            Wrong::SignedOut => Some(Heard::SignedOut),
+                            Wrong::Busy => Some(Heard::Busy),
+                            Wrong::Silent => None,
+                        };
+                        saving.lists = Lists::Failed;
+                        if let Some(sorry) = sorry {
+                            self.hear(sorry);
+                        }
+                        return self.stand();
+                    }
+                };
+                self.stand();
+            }
+            Heard::Saved(name, how) => {
+                let (text, wrong) = match how {
+                    Ok(Added::Yes) => {
+                        self.standing.saved += 1;
+                        self.stand();
+                        (format!("已加到歌单「{name}」"), false)
+                    }
+                    Ok(Added::There) => (format!("歌单「{name}」里已经有这首歌了"), false),
+                    Err(Wrong::SignedOut) => return self.hear(Heard::SignedOut),
+                    Err(Wrong::Busy) => return self.hear(Heard::Busy),
+                    Err(Wrong::Silent) => (format!("没能加到歌单「{name}」，请再试一次"), true),
+                };
+                self.desk.way.tell(News::Said { text, wrong });
+            }
+            Heard::Picked(ask, picked) if ask == self.picks => {
+                self.standing.picks = match picked {
+                    Ok(number) => Picks::There(number),
+                    Err(why) => Picks::Not(why),
+                };
+                self.stand();
+            }
+            Heard::Picked(..) => {}
             Heard::Asks(host) => {
                 self.standing.asks = host;
                 self.stand();
@@ -1301,8 +1495,7 @@ impl<W: Way> Tube<W> {
                 if let Some(account) = account {
                     let kept = write(&self.tools.file, &account);
                     self.client.sign(Some(account));
-                    self.guess.other_person();
-                    self.persons += 1;
+                    self.other_person();
                     (self.standing.signed, self.standing.who) = (true, None);
                     self.ask_who();
                     let text = match kept {
@@ -1346,8 +1539,7 @@ impl<W: Way> Tube<W> {
                 remove(&self.tools.file);
                 note(&self.tools.notes, "已请用户重新登录");
                 self.client.sign(None);
-                self.guess.other_person();
-                self.persons += 1;
+                self.other_person();
                 (self.standing.signed, self.standing.who) = (false, None);
                 let text = "需要重新登录 Google 才能看到你的歌单".into();
                 self.desk.way.tell(News::Said { text, wrong: true });
@@ -1386,8 +1578,7 @@ impl<W: Way> Tube<W> {
         let gone = forgot && remove(&self.tools.file);
         if gone {
             self.client.sign(None);
-            self.guess.other_person();
-            self.persons += 1;
+            self.other_person();
             (self.standing.signed, self.standing.who) = (false, None);
         } else {
             // The person stays signed in, and can do it once more.
@@ -1476,6 +1667,7 @@ impl<W: Way> Tube<W> {
         match act {
             Act::Love | Act::Unlove => self.guess.love(&first, act == Act::Love),
             Act::Never | Act::Allow => self.guess.never(&first, act == Act::Never),
+            Act::Save => return self.save(first),
             _ => {}
         }
         if matches!(act, Act::Love | Act::Unlove | Act::Never | Act::Allow) {
@@ -1510,7 +1702,7 @@ impl<W: Way> Tube<W> {
                 self.desk.kept.tube.radio = true;
                 self.desk.save_or_warn();
             }
-            Act::Love | Act::Unlove | Act::Never | Act::Allow => return,
+            Act::Love | Act::Unlove | Act::Never | Act::Allow | Act::Save => return,
         }
         self.more = None;
         self.begin(0.0);

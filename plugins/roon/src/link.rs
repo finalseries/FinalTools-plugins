@@ -55,6 +55,15 @@ impl Side {
     }
 }
 
+/// Where a song is to go.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The list with this id, which is called this.
+    List(String, String),
+    /// One that is made for it, with this name.
+    New(String),
+}
+
 /// What the person, or the window for them, wants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
@@ -96,6 +105,15 @@ pub enum Order {
     Love(bool),
     /// What was heard from YouTube is not to be known any more.
     Forget,
+    /// What plays from YouTube is to be in one of the person's lists. Which there are is told next.
+    Save,
+    /// The song that was asked about with this number goes there.
+    SaveIn {
+        ask: u64,
+        list: Target,
+    },
+    /// Claude is to choose songs that the person may like.
+    Pick,
     /// These outputs play the same, which is what the first one's zone has.
     Group(Vec<String>),
     /// This output plays by itself.

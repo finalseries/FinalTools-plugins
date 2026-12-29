@@ -28,6 +28,7 @@ pub mod away;
 pub mod blocks;
 pub mod browse;
 mod chinese;
+mod claude;
 pub mod finder;
 pub mod here;
 pub mod kept;

@@ -73,6 +73,11 @@ impl Board {
         if !signed && self.lists.depth() > 0 {
             self.lists.clear();
         }
+        // Something went into one of them. Who is in one stays there.
+        let saved = standing.as_ref().map_or(0, |s| s.saved);
+        if self.lists.depth() <= 1 && std::mem::replace(&mut self.saved_seen, saved) != saved {
+            self.lists.forget();
+        }
         if signed && self.in_lists() && self.lists.depth() == 0 {
             let output = self.player().output().map(String::from);
             if let Some(output) = output {

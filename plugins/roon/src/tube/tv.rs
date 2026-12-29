@@ -95,6 +95,7 @@ fn form(all: &[(&str, &str)]) -> String {
 
 fn post(site: &Site, path: &str, body: &[(&str, &str)]) -> Option<(u32, Vec<u8>)> {
     (site.fetch)(&Ask {
+        once: true,
         url: format!("{SITE}{path}"),
         headers: vec![
             ("Content-Type", "application/x-www-form-urlencoded".into()),

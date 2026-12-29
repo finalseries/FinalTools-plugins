@@ -56,6 +56,8 @@ pub struct Library {
 const OWN: &str = "\u{0}library";
 /// And with this before a number, songs that may be liked, each time from another one on. See `roon::tube::shelf::GUESS`.
 const GUESS: &str = "\u{0}guess ";
+/// The one that Claude chose, with a reason for each that is long.
+pub const CLAUDES: u64 = 77;
 /// What is known of the person. See `roon::tube::shelf::TASTE`.
 const TASTE: &str = "\u{0}taste";
 
@@ -102,6 +104,7 @@ fn acts(of: &str) -> Vec<Item> {
         "Unlove",
         "Never Offer",
         "Offer Again",
+        "Save To",
     ]
     .map(|title| act(title, of))
     .into()
@@ -185,9 +188,18 @@ impl Library {
             songs.rotate_left((number.parse::<u64>().unwrap_or(0) % count as u64) as usize);
             let why = ["和《晴天》相似", "大家在听", "你听过 3 次"];
             let sorts = ["合口味", "跨出一步", "开新坑"];
+            let claudes = number.parse() == Ok(CLAUDES);
             let one = |(n, (song, why)): (usize, (&Song, &&'static str))| Item {
-                under: Some(sorts[n * sorts.len() / count]),
-                why: Some(why),
+                under: Some(match claudes {
+                    true => "Claude 为你挑的",
+                    false => sorts[n * sorts.len() / count],
+                }),
+                why: Some(match claudes {
+                    true => {
+                        "你常听《晴天》，这首也是木吉他慢慢推进，副歌才把情绪放出来，夜里听很合适"
+                    }
+                    false => why,
+                }),
                 ..self.song(song)
             };
             let songs = songs.iter().zip(why.iter().cycle()).enumerate().map(one);

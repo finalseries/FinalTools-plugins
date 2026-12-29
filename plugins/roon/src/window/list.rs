@@ -190,7 +190,7 @@ impl Board {
             // From below, the heading that is right over it is seen again too.
             let seen_from = -rows.0.borrow().base_handle.offset().y;
             let headed = line > 0 && (n == 0 || line - n > self.heads_over(n - 1));
-            if headed && px((line - 1) as f32 * ROW) < seen_from {
+            if headed && px((line - 1) as f32 * self.row_high()) < seen_from {
                 line -= 1;
             }
         }
@@ -547,10 +547,15 @@ impl Board {
     ) -> gpui::Stateful<gpui::Div> {
         let has = acts.is_some();
         let gives_way = why.is_some() && has;
-        let lines = lines(title.clone(), by.clone(), why.clone());
+        let high = self.row_high();
+        let lines = lines(title.clone(), by.clone(), why.clone(), high > ROW);
         let narrow = lines.when(gives_way && !chosen, |d| {
             d.invisible().group_hover("row", |s| s.visible())
         });
+        // Beside the buttons there may be no room for the end of a long one.
+        let whole = why.clone().filter(|_| high > ROW);
+        let narrow = narrow.id("words");
+        let narrow = narrow.when_some(whole, |d, why| d.tooltip(tip(why)));
         let wide = (gives_way && !chosen).then(|| {
             // While something plays the button that adds to the queue is at the end.
             let end = if self.is_idle() { 8. } else { 60. };
@@ -563,14 +568,14 @@ impl Board {
                 .right(px(end));
             let wide = wide.flex().items_center();
             let wide = wide.group_hover("row", |s| s.invisible());
-            wide.child(self::lines(title, by, why))
+            wide.child(self::lines(title, by, why, high > ROW))
         });
         div()
             .id(("row", n))
             .debug_selector(|| format!("row-{n}"))
             .group("row")
             .relative()
-            .h(px(ROW))
+            .h(px(high))
             .w_full()
             .flex_none()
             .flex()
@@ -1296,7 +1301,28 @@ pub(super) fn note(what: &str, how: &str) -> gpui::Div {
 }
 
 /// What a row says: a title, and under it by whom that is, which is the first to be cut where it says why it is offered too.
-fn lines(title: String, by: String, why: Option<String>) -> gpui::Div {
+/// With `tall` the reason is the most of it, and has two lines of its own.
+fn lines(title: String, by: String, why: Option<String>, tall: bool) -> gpui::Div {
+    if let Some(why) = why.clone().filter(|_| tall) {
+        let by = div()
+            .flex_none()
+            .max_w(relative(0.45))
+            .truncate()
+            .text_size(px(12.))
+            .text_color(theme::soft())
+            .child(format!("\u{a0}· {by}"));
+        let name = div().flex().items_center().line_height(px(18.));
+        let why = div().w_full().line_clamp(2).child(why);
+        let why = why.debug_selector(|| "why".into()).text_size(px(12.));
+        return div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                name.child(div().min_w_0().truncate().child(title))
+                    .child(by),
+            )
+            .child(why.line_height(px(17.)).text_color(theme::soft()));
+    }
     let dot = (!by.is_empty() && why.is_some()).then(|| div().flex_none().child("\u{a0}· "));
     let why = why.map(|why| {
         let why = div().flex_none().max_w(relative(0.8)).truncate().child(why);
