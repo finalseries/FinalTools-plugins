@@ -563,17 +563,20 @@ impl Stack {
         all
     }
 
-    /// The pictures there are to be, with how far down each begins and ends.
-    pub fn needs(&self, mut each: impl FnMut(u32, u32, Range<f32>)) {
+    /// The pictures there are to be: how much room there is for each, from where to where it is, and the same down.
+    pub fn needs(&self, scale: f32, mut each: impl FnMut(u32, u32, Range<f32>, Range<f32>)) {
         for piece in &self.pieces {
             if let Thing::Picture(frame) = &piece.what {
                 let y = piece.y + frame.over;
-                each(frame.picture, frame.room, y..y + frame.high);
+                let x = piece.x..piece.x + frame.wide;
+                each(frame.picture, frame.room, x, y..y + frame.high);
             }
         }
         for (picture, at, room) in &self.waits {
             let spot = self.spot(*at);
-            each(*picture, *room, spot.y..spot.y + spot.high);
+            // It may be as wide as there is room for.
+            let x = 0.0..*room as f32 / scale;
+            each(*picture, *room, x, spot.y..spot.y + spot.high);
         }
     }
 
@@ -902,7 +905,10 @@ impl Press<'_> {
         let gap = self.dots(GAP * self.room.size);
         let spans = &flow.document.spans[leaf.spans.start as usize..leaf.spans.end as usize];
         let first = spans.partition_point(|span| span.end <= part.start);
-        for n in spans[first..].iter().filter_map(|span| span.picture) {
+        // With the one that goes on after this part.
+        let last = spans.partition_point(|span| span.end < part.end) + 1;
+        let spans = &spans[first..last.clamp(first, spans.len())];
+        for n in spans.iter().filter_map(|span| span.picture) {
             let Some(said) = flow.pictures.get(n as usize) else {
                 continue;
             };

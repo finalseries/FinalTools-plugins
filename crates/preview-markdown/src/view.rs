@@ -183,6 +183,17 @@ fn is_in(area: &Area, (x, y): (f32, f32)) -> bool {
     (area.x..area.x + area.w).contains(&x) && (area.y..area.y + area.h).contains(&y)
 }
 
+/// Whether something is seen that is there in an area of that size. If it is, how far down, and if not, how far away.
+fn far(across: Range<f32>, down: Range<f32>, (wide, high): (f32, f32)) -> (bool, f32) {
+    let away = |at: &Range<f32>, room: f32| (-at.end).max(at.start - room);
+    let (aside, off) = (away(&across, wide), away(&down, high));
+    if aside < 0.0 && off < 0.0 {
+        (true, down.start)
+    } else {
+        (false, aside.max(off))
+    }
+}
+
 impl View {
     pub fn new(ready: Ready) -> View {
         let flow = Arc::new(ready.flow);
@@ -485,15 +496,12 @@ impl View {
             let Some((_, laid)) = page.laid(n) else {
                 continue;
             };
-            let mut add = |stack: &Stack, y: f32| {
-                stack.needs(|picture, wide, at| {
-                    let (from, to) = (y + at.start, y + at.end);
-                    let is_seen = to > 0.0 && from < high;
-                    let far = if is_seen {
-                        from
-                    } else {
-                        (-to).max(from - high)
-                    };
+            let scale = press.to.scale();
+            let mut add = |stack: &Stack, x: f32, y: f32| {
+                stack.needs(scale, |picture, wide, across, down| {
+                    let across = x + across.start..x + across.end;
+                    let down = y + down.start..y + down.end;
+                    let (is_seen, far) = far(across, down, (laid.wide, high));
                     let need = Need {
                         picture,
                         wide,
@@ -504,9 +512,17 @@ impl View {
             };
             let y = y + laid.above;
             match &laid.what {
-                Placed::Text(stack) => add(stack, y),
+                Placed::Text(stack) => add(stack, 0.0, y),
                 Placed::Row(cells) => {
-                    cells.each(press.room.size, |_, stack, (_, over)| add(stack, y + over));
+                    let aside = match self.flow.items[n].what {
+                        What::Row { table, .. } => {
+                            self.moved_by(Of::Table(table), press.room.size, None)
+                        }
+                        _ => 0.0,
+                    };
+                    cells.each(press.room.size, |_, stack, (x, over)| {
+                        add(stack, x - aside, y + over);
+                    });
                 }
                 _ => {}
             }
@@ -1511,5 +1527,32 @@ impl View {
         self.flow = Arc::new(flow);
         self.outline = Arc::new(Structure::new(self.flow.clone()));
         self.columns_anew();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_out_to_the_side_is_not_seen() {
+        for (across, down, is) in [
+            (0.0..100.0, 20.0..50.0, (true, 20.0)),
+            (0.0..100.0, -20.0..5.0, (true, -20.0)),
+            (0.0..100.0, -20.0..0.0, (false, 0.0)),
+            (0.0..100.0, 330.0..400.0, (false, 30.0)),
+            // In a wide table: before what is seen of it, and after that.
+            (-150.0..-50.0, 20.0..50.0, (false, 50.0)),
+            (-150.0..1.0, 20.0..50.0, (true, 20.0)),
+            (199.0..300.0, 20.0..50.0, (true, 20.0)),
+            (240.0..300.0, 20.0..50.0, (false, 40.0)),
+            (240.0..300.0, 390.0..400.0, (false, 90.0)),
+        ] {
+            assert_eq!(
+                far(across.clone(), down.clone(), (200.0, 300.0)),
+                is,
+                "{across:?} {down:?}"
+            );
+        }
     }
 }

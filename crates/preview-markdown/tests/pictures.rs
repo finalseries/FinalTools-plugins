@@ -14,6 +14,7 @@ mod stage;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use make::{gif_film, notes, Dots, Png, Step, BLUE, GREEN, RED, YELLOW};
@@ -77,17 +78,19 @@ fn area(shown: Shown, colour: [u8; 4]) -> Option<[usize; 4]> {
 /// Waits until that colour is seen, so large and at rest.
 #[track_caller]
 fn comes(shown: Shown, colour: [u8; 4]) -> [usize; 4] {
-    until(&format!("{colour:?} in {}", shown.says()), || {
-        area(shown, colour).is_some()
-    });
-    let mut is = area(shown, colour);
+    let (since, mut before) = (Instant::now(), None);
     loop {
-        nap(250);
-        let next = area(shown, colour);
-        if next == is {
-            return is.unwrap();
+        let is = area(shown, colour);
+        match is {
+            Some(at) if is == before => return at,
+            _ => assert!(
+                since.elapsed() < Duration::from_secs(12),
+                "{colour:?} at {is:?} in {}",
+                shown.says()
+            ),
         }
-        is = next;
+        before = is;
+        nap(if is.is_some() { 250 } else { 10 });
     }
 }
 
@@ -496,18 +499,26 @@ fn nothing_from_outside_is_seen_whenever_a_link_is_changed() {
     stage.file("out/a.png", png(&plain((60, 60), RED)));
     let path = stage.file("doc/race.md", "![](link/a.png)\n\n![](in/a.png)\n");
     let shown = stage.show(&path);
-    let is_over = std::sync::atomic::AtomicBool::new(false);
+    /// However the test ends, the other thread does too.
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Relaxed);
+        }
+    }
+    let is_over = AtomicBool::new(false);
     std::thread::scope(|scope| {
+        let _ends = Ends(&is_over);
         scope.spawn(|| {
             let link = at("doc/link");
             // What `mklink` does takes longer than all the rest.
             junction(&at("doc/one"), &at("out"));
             junction(&at("doc/two"), &at("doc/in"));
-            while !is_over.load(std::sync::atomic::Ordering::Relaxed) {
+            while !is_over.load(Relaxed) {
                 for one in ["doc/one", "doc/two"] {
                     if std::fs::rename(at(one), &link).is_ok() {
                         nap(2);
-                        while std::fs::rename(&link, at(one)).is_err() {
+                        while std::fs::rename(&link, at(one)).is_err() && !is_over.load(Relaxed) {
                             nap(1);
                         }
                     }
@@ -522,7 +533,6 @@ fn nothing_from_outside_is_seen_whenever_a_link_is_changed() {
             }
             times += 1;
         }
-        is_over.store(true, std::sync::atomic::Ordering::Relaxed);
         println!("{times} times");
         assert!(times > 30);
     });

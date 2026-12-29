@@ -315,6 +315,9 @@ impl Seek {
 
     /// What is seen of that part.
     fn seen(&self, part: Range<usize>) -> Copied {
+        if self.hidden.is_empty() {
+            return self.doc.copy(part);
+        }
         let mut all = Copied {
             text: String::new(),
             cut: false,

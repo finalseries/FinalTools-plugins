@@ -221,8 +221,8 @@ impl Shot {
             return Err(Why::Broke);
         }
         let head = parts.remove(0);
-        if let [code] = *head {
-            return Err(*Why::ALL.get(usize::from(code)).unwrap_or(&Why::Broke));
+        if let ([code], []) = (&*head, &parts[..]) {
+            return Err(*Why::ALL.get(usize::from(*code)).unwrap_or(&Why::Broke));
         }
         let (numbers, []) = head.as_chunks::<4>() else {
             return Err(Why::Broke);
@@ -323,6 +323,9 @@ pub(crate) mod tests {
     fn each_reason_is_heard_as_it_is_said() {
         for why in Why::ALL {
             assert_eq!(Shot::of(refused(why), &WANT), Err(why));
+            // With anything after it, it is none.
+            let more = [refused(why), vec![vec![1].into()]].concat();
+            assert_eq!(Shot::of(more, &WANT), Err(Why::Broke));
         }
         assert_eq!(Shot::of(vec![vec![99].into()], &WANT), Err(Why::Broke));
         let mut texts: Vec<_> = Why::ALL.iter().map(|why| why.text()).collect();

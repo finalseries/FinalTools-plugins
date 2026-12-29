@@ -72,7 +72,13 @@ pub fn fit((width, height): (u32, u32), wide: u32, dots: u64) -> (u32, u32) {
         };
         (side as u32).max(1)
     };
-    (side(w), side(h))
+    let (w, h, dots) = (side(w), side(h), dots.max(1));
+    if u64::from(w) * u64::from(h) <= dots {
+        return (w, h);
+    }
+    // A side that was rounded up made it too much.
+    let w = u64::from(w).min(dots) as u32;
+    (w, (dots / u64::from(w)) as u32)
 }
 
 /// The size it is handed over in, with so many bytes a dot.
@@ -233,6 +239,9 @@ mod tests {
             ((1_000, 4_000), 1_000, 1_000_000, (500, 2_000)),
             ((1_000, 4_000), 0, 1_000_000, (1, 4)),
             ((3, 3), 3, 0, (1, 1)),
+            // Rounded, it would have one row more.
+            ((4_096, 8_105), 2_048, 8_300_000, (2_048, 4_052)),
+            ((3, 1_000), 2, 1, (1, 1)),
         ] {
             assert_eq!(fit(size, wide, dots), is, "{size:?} {wide} {dots}");
         }

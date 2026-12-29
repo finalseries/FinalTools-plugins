@@ -45,8 +45,6 @@ enum State {
         /// As it is in the file.
         whole: (u32, u32),
         note: Option<String>,
-        /// It is smaller than there is room for in the document.
-        is_less: bool,
     },
     Not(Why),
 }
@@ -71,6 +69,8 @@ struct Held {
     file: u32,
     wide: u32,
     level: usize,
+    /// How large the squares are that are in it.
+    square: u32,
     shot: Shot,
     /// When it was drawn last.
     used: Cell<u64>,
@@ -85,6 +85,16 @@ pub(crate) struct Need {
     pub is_seen: bool,
 }
 
+/// One that is asked for, of that width at most.
+#[derive(Debug)]
+struct Asked {
+    ask: Ask,
+    want: Want,
+    file: u32,
+    level: usize,
+    square: u32,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Shots {
     files: Vec<File>,
@@ -94,14 +104,16 @@ pub(crate) struct Shots {
     held: Vec<Held>,
     /// What was drawn last wants these, the most urgent first.
     needs: RefCell<Vec<Need>>,
+    /// How much room there was for each when it was drawn last, or none if it was not yet.
+    rooms: RefCell<Vec<u32>>,
     /// Since when that is, if nothing was done about it yet.
     news: Cell<Option<Instant>>,
-    asked: Vec<(Ask, Want, u32, usize)>,
+    asked: Vec<Asked>,
     /// How large the squares are behind what can be seen through.
     square: Cell<u32>,
     clock: Cell<u64>,
-    /// What [`Shots::says`] says is something else than it was.
-    is_news: bool,
+    /// What was said of the first [`MOST`] when [`Shots::is_news`] was asked last. Of the others nothing else is ever said.
+    said: Vec<Says>,
     /// Nothing more comes, for that reason.
     over: Option<Why>,
 }
@@ -140,6 +152,7 @@ impl Shots {
             shots.of.push(file);
             shots.not.push(why);
         }
+        shots.rooms = vec![0; shots.of.len().min(MOST)].into();
         shots
     }
 
@@ -150,26 +163,46 @@ impl Shots {
 
     /// What is seen in place of each picture now.
     pub fn says(&self) -> Vec<Says> {
-        let of = |(file, not): (&Option<u32>, &Option<Why>)| {
-            let Some(file) = file else {
-                return Says::Not(not.unwrap_or(Why::NotAllowed));
-            };
-            match &self.files[*file as usize].state {
-                State::Waits => Says::Waits,
-                State::Not(why) => Says::Not(*why),
-                State::Known { note, is_less, .. } => {
-                    let less = is_less.then(|| "为节省内存，已缩小显示".to_string());
-                    let notes: Vec<_> = note.iter().cloned().chain(less).collect();
-                    Says::Shown((!notes.is_empty()).then(|| notes.join("；")))
-                }
-            }
+        (0..self.of.len()).map(|n| self.says_of(n)).collect()
+    }
+
+    fn says_of(&self, picture: usize) -> Says {
+        let Some(file) = self.of[picture] else {
+            return Says::Not(self.not[picture].unwrap_or(Why::NotAllowed));
         };
-        self.of.iter().zip(&self.not).map(of).collect()
+        match &self.files[file as usize].state {
+            State::Waits => Says::Waits,
+            State::Not(why) => Says::Not(*why),
+            State::Known { note, .. } => {
+                let less = self.is_less(picture as u32);
+                let less = less.then(|| "为节省内存，已缩小显示".to_string());
+                let notes: Vec<_> = note.iter().cloned().chain(less).collect();
+                Says::Shown((!notes.is_empty()).then(|| notes.join("；")))
+            }
+        }
+    }
+
+    /// Whether it is smaller than there is room for where it is, of which the same file may have more somewhere else.
+    fn is_less(&self, picture: u32) -> bool {
+        let room = self.rooms.borrow().get(picture as usize).copied();
+        let Some(room) = room.filter(|room| *room > 0) else {
+            return false;
+        };
+        let whole = self.file(picture).map(|n| &self.files[n as usize].state);
+        let (Some(State::Known { whole, .. }), Some(size)) = (whole, self.size(picture, room))
+        else {
+            return false;
+        };
+        size.0 < fit(*whole, room, u64::MAX).0
     }
 
     /// Whether that is something else since this was asked last.
     pub fn is_news(&mut self) -> bool {
-        std::mem::take(&mut self.is_news)
+        let count = self.of.len().min(MOST);
+        let now: Vec<_> = (0..count).map(|n| self.says_of(n)).collect();
+        let is_news = now != self.said;
+        self.said = now;
+        is_news
     }
 
     fn file(&self, picture: u32) -> Option<u32> {
@@ -206,7 +239,10 @@ impl Shots {
 
     fn find(&self, file: u32, wide: u32) -> Option<usize> {
         let level = self.files[file as usize].level;
-        let is_it = |held: &Held| (held.file, held.wide, held.level) == (file, wide, level);
+        let is_it = |held: &Held| {
+            let of = (held.file, held.wide, held.level, held.square);
+            of == (file, wide, level, self.square.get())
+        };
         self.held.iter().position(is_it)
     }
 
@@ -230,6 +266,12 @@ impl Shots {
         if *self.needs.borrow() == needs && self.square.get() == square {
             return;
         }
+        let mut rooms = self.rooms.borrow_mut();
+        for need in &needs {
+            if let Some(room) = rooms.get_mut(need.picture as usize) {
+                *room = need.wide;
+            }
+        }
         *self.needs.borrow_mut() = needs;
         self.square.set(square);
         self.news.set(Some(now));
@@ -242,13 +284,13 @@ impl Shots {
         let asked = self.plan();
         if let Some(why) = self.over {
             // They are never going to be there.
-            for (_, _, file, _) in asked {
-                self.not(file, why);
+            for asked in asked {
+                self.not(asked.file, why);
             }
             return None;
         }
         self.asked = asked;
-        Some(self.asked.iter().map(|(ask, ..)| ask.clone()).collect())
+        Some(self.asked.iter().map(|asked| asked.ask.clone()).collect())
     }
 
     /// Something is there in place of all that is seen, so that it can wait until the window stays as wide as it is.
@@ -290,11 +332,19 @@ impl Shots {
     fn not(&mut self, file: u32, why: Why) {
         self.files[file as usize].state = State::Not(why);
         self.held.retain(|held| held.file != file);
-        self.is_news = true;
+    }
+
+    /// No more dots are asked for. If the file is what it was, it comes as large as it was: what is rounded is in that. If
+    /// it is another one, it takes no more than there is room for.
+    fn most(&self, picture: u32, wide: u32) -> Option<u64> {
+        let level = self.files[self.file(picture)? as usize].level;
+        let (w, h) = self.size(picture, wide)?;
+        let around = dots((w, h)) + u64::from(w) + u64::from(h) + 1;
+        Some(around.min(DOTS[level]))
     }
 
     /// Lets go of what there is no room for, and finds what is to be asked for.
-    fn plan(&mut self) -> Vec<(Ask, Want, u32, usize)> {
+    fn plan(&mut self) -> Vec<Asked> {
         let needs = self.needs.borrow().clone();
         loop {
             if let Some(alone) = self.alone(&needs) {
@@ -312,9 +362,11 @@ impl Shots {
                     (State::Not(_), _) => continue,
                     (_, Some(at)) if keeps[at] => continue,
                     (_, Some(at)) => self.held[at].shot.bytes(),
-                    _ if file.is_alone || asks.contains(&(n, wide)) => continue,
+                    _ if file.is_alone || asks.iter().any(|(a, w, _)| (*a, *w) == (n, wide)) => {
+                        continue
+                    }
                     (State::Known { .. }, None) => {
-                        dots(self.size(need.picture, wide).unwrap_or_default()) * 4
+                        self.most(need.picture, wide).unwrap_or_default() * 4
                     }
                     (State::Waits, None) => {
                         // It may be as large as it may be, so what there is room for is all it may have.
@@ -339,38 +391,41 @@ impl Shots {
                 used += bytes;
                 match self.find(n, wide) {
                     Some(at) => keeps[at] = true,
-                    None => asks.push((n, wide)),
+                    None => asks.push((n, wide, bytes / 4)),
                 }
             }
             if is_full && asks.is_empty() && self.lessen(&needs) {
                 continue;
             }
             self.let_go(keeps, used);
-            let square = self.square.get();
             let spare = HOLD + SPARE;
             let asks = asks.into_iter();
             return asks
-                .map(|(n, wide)| self.ask_for(n, wide, spare, square))
+                .map(|(n, wide, dots)| self.ask_for(n, Want { wide, dots, spare }))
                 .collect();
         }
     }
 
-    fn ask_for(&self, n: u32, wide: u32, spare: u64, square: u32) -> (Ask, Want, u32, usize) {
-        let file = &self.files[n as usize];
-        let dots = DOTS[file.level];
-        let want = Want { wide, dots, spare };
-        (ask(&file.at, &want, square), want, n, file.level)
+    fn ask_for(&self, n: u32, want: Want) -> Asked {
+        let (file, square) = (&self.files[n as usize], self.square.get());
+        Asked {
+            ask: ask(&file.at, &want, square),
+            want,
+            file: n,
+            level: file.level,
+            square,
+        }
     }
 
     /// One that takes too much memory beside others has all there is for once, but for what is seen.
-    fn alone(&mut self, needs: &[Need]) -> Option<(Ask, Want, u32, usize)> {
+    fn alone(&mut self, needs: &[Need]) -> Option<Asked> {
         let mut seen = needs.iter().filter(|need| need.is_seen);
-        let (n, wide) = seen.find_map(|need| {
+        let (n, wide, picture) = seen.find_map(|need| {
             let n = self.file(need.picture)?;
             let file = &self.files[n as usize];
             let is_it = file.is_alone && !matches!(file.state, State::Not(_));
             let wide = self.width(n, need.wide);
-            (is_it && self.find(n, wide).is_none()).then_some((n, wide))
+            (is_it && self.find(n, wide).is_none()).then_some((n, wide, need.picture))
         })?;
         let seen: Vec<_> = needs.iter().filter(|need| need.is_seen).collect();
         let keeps = self.held.iter().map(|held| {
@@ -382,8 +437,18 @@ impl Shots {
         let keeps: Vec<_> = keeps.collect();
         let mut keeps = keeps.into_iter();
         self.held.retain(|_| keeps.next().unwrap_or(false));
-        let spare = self.bytes() + SPARE;
-        Some(self.ask_for(n, wide, spare, self.square.get()))
+        // What is seen besides it leaves so much.
+        let (taken, first) = (self.bytes(), self.files[n as usize].level);
+        for (level, most) in DOTS.into_iter().enumerate().skip(first) {
+            self.files[n as usize].level = level;
+            let dots = self.most(picture, wide).unwrap_or(most);
+            if taken + dots * 4 <= HOLD {
+                let spare = taken + SPARE;
+                return Some(self.ask_for(n, Want { wide, dots, spare }));
+            }
+        }
+        self.not(n, Why::Memory);
+        self.alone(needs)
     }
 
     /// Makes the largest that is seen smaller. False if there is nothing more to be done.
@@ -435,11 +500,12 @@ impl Shots {
     /// What came. Whether anything is seen otherwise for it.
     pub fn hear(&mut self, answer: Answer, now: Instant) -> bool {
         let Answer { ask, parts, failed } = answer;
-        let is_it = |(asked, ..): &(Ask, Want, u32, usize)| Some(asked) == ask.as_ref();
+        let is_it = |asked: &Asked| Some(&asked.ask) == ask.as_ref();
         let Some(at) = self.asked.iter().position(is_it) else {
             return false;
         };
-        let (_, want, n, level) = self.asked.remove(at);
+        let asked = self.asked.remove(at);
+        let (want, n, level) = (asked.want, asked.file, asked.level);
         // There may be room for the next one now.
         self.news.set(self.news.get().or(Some(now)));
         let shot = match failed {
@@ -472,26 +538,18 @@ impl Shots {
             self.held.retain(|held| held.file != n);
         }
         let file = &mut self.files[n as usize];
-        let wide = want.wide.min(shot.whole.0).max(1);
-        if shot.size != fit(shot.whole, wide, DOTS[level]) {
-            file.made.insert((wide, level), shot.size);
-        }
-        let note = shot.note();
-        let is_less = shot.size.0 < fit(shot.whole, wide, u64::MAX).0;
-        let is_same = match &file.state {
-            State::Known {
-                note: before,
-                is_less: was,
-                ..
-            } => (before, *was) == (&note, is_less),
-            _ => false,
-        };
-        self.is_news |= !is_same;
         file.state = State::Known {
             whole: shot.whole,
-            note,
-            is_less,
+            note: shot.note(),
         };
+        let wide = want.wide.min(shot.whole.0).max(1);
+        if shot.size != fit(shot.whole, wide, DOTS[level]) {
+            if is_other && want.dots < DOTS[level] {
+                // There was only room for the one it was. Now that it is known how large this one is, it is asked for so.
+                return true;
+            }
+            file.made.insert((wide, level), shot.size);
+        }
         self.held
             .retain(|held| (held.file, held.wide, held.level) != (n, wide, level));
         self.clock.set(self.clock.get() + 1);
@@ -499,6 +557,7 @@ impl Shots {
             file: n,
             wide,
             level,
+            square: asked.square,
             shot,
             used: self.clock.clone(),
         });
@@ -509,8 +568,8 @@ impl Shots {
     pub fn end(&mut self, why: Why, now: Instant) {
         if self.over.replace(why).is_none() {
             self.news.set(Some(now));
-            for (_, _, file, _) in std::mem::take(&mut self.asked) {
-                self.not(file, why);
+            for asked in std::mem::take(&mut self.asked) {
+                self.not(asked.file, why);
             }
         }
     }
@@ -591,7 +650,7 @@ mod tests {
 
         /// Which files are asked for.
         fn asked(&self) -> Vec<u32> {
-            self.shots.asked.iter().map(|(_, _, n, _)| *n).collect()
+            self.shots.asked.iter().map(|asked| asked.file).collect()
         }
 
         fn answer(&mut self, parts: Vec<Arc<[u8]>>, failed: Option<Failed>) -> bool {
@@ -604,7 +663,7 @@ mod tests {
 
         /// The first of them is so large in its file.
         fn came(&mut self, whole: (u32, u32)) {
-            let (_, want, ..) = self.shots.asked[0];
+            let want = self.shots.asked[0].want;
             assert!(self.answer(said(whole, fit(whole, want.wide, want.dots), false), None));
         }
 
@@ -689,10 +748,7 @@ mod tests {
         while !test.asks.is_empty() {
             test.came((8_000, 8_000));
             // With all that may come before anything else is asked for.
-            let asked = test.shots.asked.iter().map(|(_, want, n, _)| {
-                let known = test.shots.size(*n, want.wide).map(dots);
-                known.unwrap_or(want.dots) * 4
-            });
+            let asked = test.shots.asked.iter().map(|asked| asked.want.dots * 4);
             assert!(test.shots.bytes() + asked.sum::<u64>() <= HOLD);
             count += 1;
             assert!(count < 1_000, "it comes to an end");
@@ -744,7 +800,7 @@ mod tests {
             assert_eq!(test.asked(), [1, 2]);
             assert!(!test.answer(Vec::new(), Some(Failed::Memory)));
             assert_eq!(test.asked(), [1], "and nothing else meanwhile");
-            let spare = test.shots.asked[0].1.spare;
+            let spare = test.shots.asked[0].want.spare;
             assert!(spare < 16 << 20, "{spare}");
             assert_eq!(test.there(), [0], "what is seen stays");
             if fails {
@@ -784,7 +840,7 @@ mod tests {
         }
         test.now = test.shots.due().unwrap();
         test.ask();
-        assert_eq!(test.shots.asked[0].1.wide, 830);
+        assert_eq!(test.shots.asked[0].want.wide, 830);
         test.came((2_000, 1_000));
         assert_eq!(test.shots.get(0, 830).unwrap().size, (830, 415));
         // One that is not as wide as that is the same one.
@@ -792,6 +848,92 @@ mod tests {
         test.came((300, 100));
         test.saw(&[1], &[], 400);
         assert!(test.asked().is_empty());
+    }
+
+    #[test]
+    fn a_file_that_is_another_one_by_now_takes_no_more_than_there_is_room_for() {
+        let mut test = Test::of(12);
+        // One that is small, and is let go of for others, of 8 MB each.
+        test.saw(&[0], &[], 1_000);
+        test.came((1_000, 100));
+        for n in 1..12 {
+            test.saw(&[n], &[], 1_000);
+            test.came((4_000, 8_000));
+        }
+        test.shots.held.retain(|held| held.file != 0);
+        let seen: Vec<u32> = (0..12).collect();
+        test.saw(&seen, &[], 1_000);
+        assert_eq!(test.asked()[0], 0);
+        let most = test.shots.asked[0].want.dots;
+        assert!((100_000..110_000).contains(&most), "{most}");
+        // It is much higher now, and comes as large as was asked for. That is not what is seen.
+        test.came((1_000, 8_000));
+        assert!(test.shots.bytes() <= HOLD);
+        assert!(!test.there().contains(&0));
+        test.saw(&[0], &[], 1_000);
+        assert!(test.shots.asked[0].want.dots >= 8_000_000);
+        test.came((1_000, 8_000));
+        assert_eq!(test.shots.size(0, 1_000), Some((1_000, 8_000)));
+        assert_eq!(test.shots.says()[0], Says::Shown(None));
+        assert!(test.shots.bytes() <= HOLD && test.asks.is_empty());
+        // The one it was comes as large as before, however it was rounded.
+        for whole in [
+            (3_000, 1_999),
+            (1_001, 7_777),
+            (4_096, 8_105),
+            (7, 5),
+            (9_000, 1),
+        ] {
+            let mut test = Test::of(1);
+            test.saw(&[0], &[], 997);
+            test.came(whole);
+            let is = test.shots.size(0, 997);
+            test.shots.held.clear();
+            test.saw(&[], &[], 997);
+            test.saw(&[0], &[], 997);
+            test.came(whole);
+            assert_eq!(
+                (test.shots.size(0, 997), test.there()),
+                (is, vec![0]),
+                "{whole:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn one_alone_has_no_more_than_the_others_leave() {
+        let mut test = Test::of(4);
+        // 33 MB, 33 MB and 24 MB are seen, and the last one is too much for the other process.
+        test.saw(&[0, 1, 2, 3], &[], 4_000);
+        test.came((4_000, 2_000));
+        test.came((4_000, 2_000));
+        test.came((4_000, 1_500));
+        assert_eq!(test.asked(), [3]);
+        test.answer(Vec::new(), Some(Failed::Memory));
+        while !test.asks.is_empty() {
+            let more: u64 = test.shots.asked.iter().map(|a| a.want.dots * 4).sum();
+            assert!(test.shots.bytes() + more <= HOLD);
+            test.came((4_000, 4_000));
+        }
+        assert_eq!(test.there().len(), 4);
+    }
+
+    #[test]
+    fn the_squares_are_as_large_as_the_screen_wants_them() {
+        let mut test = Test::of(1);
+        test.saw(&[0], &[], 800);
+        test.came((300, 200));
+        assert!(test.asks.is_empty());
+        let needs = test.shots.needs.borrow().clone();
+        test.now += STILL;
+        test.shots.saw(needs, 16, test.now);
+        assert!(test.shots.get(0, 800).is_some(), "the other one until then");
+        test.now += STILL;
+        test.ask();
+        assert_eq!(test.asked(), [0]);
+        test.came((300, 200));
+        assert_eq!(test.there(), [0]);
+        assert!(test.asks.is_empty());
     }
 
     #[test]
@@ -831,6 +973,29 @@ mod tests {
         assert!(note.contains("缩小"), "{note}");
         let (w, h) = test.shots.size(0, 2_000).unwrap();
         assert!(w < 2_000 && dots((w, h)) <= DOTS[0]);
+        // Where the same one is small it is not smaller than there is room for, whichever came last.
+        let mut two = Test::new("![](a.png)![](a.png)");
+        for wide in [[2_000, 300], [300, 2_000], [2_000, 300]] {
+            let need = |n: usize| Need {
+                picture: n as u32,
+                wide: wide[n],
+                is_seen: true,
+            };
+            two.now += STILL;
+            two.shots.saw(vec![need(0), need(1)], 8, two.now);
+            two.now += STILL;
+            two.ask();
+            while !two.asks.is_empty() {
+                two.came((2_000, 12_000));
+            }
+            let is = two
+                .shots
+                .says()
+                .into_iter()
+                .map(|says| says != Says::Shown(None));
+            assert_eq!(is.collect::<Vec<_>>(), wide.map(|wide| wide == 2_000));
+            assert!(two.shots.is_news() && !two.shots.is_news());
+        }
         test.saw(&[1], &[], 2_000);
         test.answer(said((30, 20), (30, 20), true), None);
         let Says::Shown(Some(note)) = test.shots.says()[1].clone() else {
