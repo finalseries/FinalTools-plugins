@@ -25,6 +25,8 @@ use crate::worker::{path_to_bytes, End, Order, Said, MAX_PART};
 
 /// Between two looks at the worker's memory.
 const MEASURE: Duration = Duration::from_millis(100);
+/// And if it may grow fast.
+const OFTEN: Duration = Duration::from_millis(10);
 /// What a worker may reserve. Decoders reserve much that they never use, so this is far above the budget: it only stops
 /// one gone wild before the next look.
 const RESERVED: usize = 2 << 30;
@@ -277,7 +279,7 @@ impl<S: FnMut(View)> Driver<S> {
                 }
             }
             let now = Instant::now();
-            if now >= measured + MEASURE {
+            if now >= measured + self.between() {
                 measured = now;
                 self.measure(now);
             }
@@ -299,11 +301,19 @@ impl<S: FnMut(View)> Driver<S> {
         // One that rests makes nothing, and nor does whoever looks after it.
         let works = self.worker.is_some() && self.session.is_busy();
         let wait = match (works, due) {
-            (true, due) => due.map_or(MEASURE, |due| due.min(MEASURE)),
+            (true, due) => due.map_or(self.between(), |due| due.min(self.between())),
             (false, Some(due)) => due,
             (false, None) => return told.recv().map(Some).map_err(Into::into),
         };
         told.recv_timeout(wait).map(Some)
+    }
+
+    fn between(&self) -> Duration {
+        if self.session.grows() {
+            OFTEN
+        } else {
+            MEASURE
+        }
     }
 
     /// False at the end.

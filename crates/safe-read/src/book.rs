@@ -89,6 +89,8 @@ struct Now {
     parts: Vec<Weak<[u8]>>,
     over: Option<Option<Reason>>,
     hear: Option<Hear>,
+    /// See [`Book::may_grow`].
+    grows: bool,
 }
 
 impl Book {
@@ -142,6 +144,16 @@ impl Book {
     /// `hear` is told whenever something came, or nothing more does. It is not to take long.
     pub fn listen(&self, hear: impl Fn() + Send + Sync + 'static) {
         self.now().hear = Some(Arc::new(hear));
+    }
+
+    /// What is asked for may take more memory within a moment than there is in all. It is looked at much more often then, so
+    /// that the process is ended before it took much more than it may.
+    pub fn may_grow(&self) {
+        self.now().grows = true;
+    }
+
+    pub(crate) fn grows(&self) -> bool {
+        self.now().grows
     }
 
     fn tell(&self) {
