@@ -93,6 +93,7 @@ const ALL: [Button; 14 + OWN + BESIDE] = [
     Button::Own(5),
     Button::Own(6),
     Button::Own(7),
+    Button::Own(8),
     Button::Pin,
     Button::Top,
     Button::Full,

@@ -423,14 +423,14 @@ impl Painter<'_> {
 }
 
 /// Goes through a text once, to say of places in bytes where they are in units of UTF-16, and the other way round.
-struct Units<'a> {
+pub(crate) struct Units<'a> {
     left: std::str::Chars<'a>,
     bytes: usize,
     units: usize,
 }
 
 impl Units<'_> {
-    fn new(text: &str) -> Units<'_> {
+    pub fn new(text: &str) -> Units<'_> {
         Units {
             left: text.chars(),
             bytes: 0,
@@ -448,14 +448,14 @@ impl Units<'_> {
     }
 
     /// How many bytes the next so many units are.
-    fn take(&mut self, units: usize) -> usize {
+    pub fn take(&mut self, units: usize) -> usize {
         let (before, end) = (self.bytes, self.units + units);
         while self.units < end && self.step() {}
         self.bytes - before
     }
 
     /// How many units there are up to that byte.
-    fn upto(&mut self, byte: usize) -> usize {
+    pub fn upto(&mut self, byte: usize) -> usize {
         while self.bytes < byte && self.step() {}
         self.units
     }
