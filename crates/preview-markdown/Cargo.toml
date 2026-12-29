@@ -10,12 +10,37 @@ description = "Markdown in a preview: what a document says and how it is put tog
 [lib]
 doctest = false
 
+# The process that reads, for the tests. Nothing that ships has it in it.
+[[bin]]
+name = "preview-markdown-test-worker"
+path = "test-worker/main.rs"
+test = false
+
 [dependencies]
 memchr = "2"
 # Without its writer of HTML, which nothing here needs, and with nothing unsafe in it.
 pulldown-cmark = { version = "0.13", default-features = false }
+preview-text = { path = "../preview-text", version = "0.1.0" }
+preview-window = { path = "../preview-window", version = "0.1.0" }
 safe-read = { path = "../safe-read", version = "0.1.0" }
 url = "2"
 
 [dev-dependencies]
 serde_json = "1"
+
+[target.'cfg(windows)'.dev-dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Storage_Xps",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_ProcessStatus",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+]

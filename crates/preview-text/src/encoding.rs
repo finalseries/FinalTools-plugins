@@ -84,6 +84,15 @@ impl Encoding {
         }
     }
 
+    /// What it is called where computers speak of it.
+    pub fn label(self) -> &'static str {
+        self.0.name()
+    }
+
+    pub fn of_label(label: &[u8]) -> Option<Encoding> {
+        rs::Encoding::for_label_no_replacement(label).map(Encoding)
+    }
+
     pub(crate) fn mark(self) -> &'static [u8] {
         match self.0.name() {
             "UTF-8" => b"\xEF\xBB\xBF",

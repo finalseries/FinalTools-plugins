@@ -6,19 +6,31 @@
 //! Nothing in a document does anything. What is written as HTML is text like the rest and marked as such. Where links and
 //! pictures lead is told by what is written alone ([`link`], [`picture`]): no name is looked up, no file is looked for, and
 //! nobody is connected to.
+//!
+//! The process that reads does that ([`Markdown`]), after it handed over the text as it is. The window ([`body`]) makes one
+//! thing under another of it and lays out what is seen, and has the text for whenever there is nothing better: until it is
+//! there, if the person wants it, and if that process fails, takes too long or too much.
 
 #![cfg(windows)]
 #![forbid(unsafe_code)]
 
+pub mod body;
+mod decoder;
 mod document;
+mod flow;
 mod front;
 pub mod link;
+mod pack;
+mod page;
 mod parse;
 pub mod picture;
 mod plain;
 mod punctuation;
 mod room;
+mod set;
+mod view;
 
+pub use decoder::Markdown;
 pub use document::{Align, Block, Document, Kind, Leaf, Link, Open, Picture, Span, Style};
 pub use parse::{read, LONGEST};
 pub use plain::Plain;

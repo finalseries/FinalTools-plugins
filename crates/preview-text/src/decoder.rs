@@ -39,6 +39,18 @@ impl Decoder for Text {
     }
 
     fn show(&self, input: &mut Input, out: &mut Out) -> Result<Extent, Problem> {
+        self.hand_over(input, out, |_| {})
+    }
+}
+
+impl Text {
+    /// All that [`Text::show`] does, and has `also` see the bytes.
+    pub fn hand_over(
+        &self,
+        input: &mut Input,
+        out: &mut Out,
+        mut also: impl FnMut(&[u8]),
+    ) -> Result<Extent, Problem> {
         match Kind::of(input.head()) {
             // It may be a film as well.
             Kind::Other if input.extension() == Some("ts") => return Err(Problem::Unsupported),
@@ -53,7 +65,10 @@ impl Decoder for Text {
         hand_over(
             size,
             |at, into| Ok(input.read_at(at, into)?),
-            |bytes, shown| out.part(bytes, shown, Some(size)),
+            |bytes, shown| {
+                also(bytes);
+                out.part(bytes, shown, Some(size));
+            },
         )
     }
 }

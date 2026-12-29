@@ -161,7 +161,7 @@ pub enum Slide {
 }
 
 /// No content has more buttons.
-pub const OWN: usize = 8;
+pub const OWN: usize = 9;
 /// Nor more of these.
 pub const SLIDERS: usize = 2;
 /// And no more beside a [`Field`].

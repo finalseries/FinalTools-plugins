@@ -62,8 +62,12 @@ impl Page {
         self.wide = 0.0;
     }
 
+    /// The first that is seen, or will be once it is drawn.
     pub fn top(&self) -> Place {
-        self.top
+        match self.to {
+            Some(To::Place(place)) => place,
+            _ => self.top,
+        }
     }
 
     pub fn start(&mut self) {
@@ -489,6 +493,9 @@ mod tests {
         test.at(3, 0, 0.0);
         test.wide = Some(4.5);
         test.at(3, 0, 0.0);
+        let place = Place { line: 1, at: 0 };
+        test.page.go(place);
+        assert_eq!(test.page.top(), place, "before it is drawn there");
     }
 
     #[test]

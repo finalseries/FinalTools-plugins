@@ -20,6 +20,7 @@ use safe_read::facts::Picture;
 
 use crate::body::Area;
 use crate::look::{Color, Look};
+use crate::prose::Script;
 
 /// What all windows share.
 pub(crate) struct Tools {
@@ -32,6 +33,8 @@ pub(crate) struct Tools {
     pub writing: IDWriteFactory,
     /// For [`crate::code`], in the size it was asked for last.
     pub code: RefCell<Option<(f32, IDWriteTextFormat)>>,
+    /// For [`crate::prose`], in the sizes it was asked for last.
+    pub prose: RefCell<Vec<((Script, f32), IDWriteTextFormat)>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,6 +90,7 @@ impl Tools {
                 signs: format(signs(&writing)?, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
                 writing,
                 code: RefCell::default(),
+                prose: RefCell::default(),
                 device,
             }))
         }

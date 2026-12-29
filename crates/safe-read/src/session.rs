@@ -25,7 +25,7 @@ const SILENCE: Duration = Duration::from_secs(8);
 const WORK: Duration = Duration::from_secs(10);
 /// The same for one thing that is asked for of a file that is read as it is looked at.
 const MAKE: Duration = Duration::from_secs(8);
-/// And if nobody wants it any more, while there is something else to do.
+/// And if nobody wants it any more: what else there is to do does not wait for that, nor does the computer work for nobody.
 const UNWANTED: Duration = Duration::from_secs(1);
 /// How long a folder may be counted in all. That is no work of a decoder's, nor does it end with its first ten seconds.
 const COUNT: Duration = Duration::from_secs(60);
@@ -170,7 +170,7 @@ impl Reads {
         let is_wanted = |n: u64| n == 0 || self.book.asked(n).is_some();
         match &self.at {
             _ if self.is_new => WORK,
-            Some((n, _)) if !is_wanted(*n) && self.book.waits() => UNWANTED,
+            Some((n, _)) if !is_wanted(*n) => UNWANTED,
             _ => MAKE,
         }
     }
@@ -354,6 +354,11 @@ impl Session {
     }
 
     /// Whether the worker has anything to do.
+    /// Whether the worker's memory is to be looked at often, as [`Book::may_grow`] has it.
+    pub fn grows(&self) -> bool {
+        self.reads.as_ref().is_some_and(|reads| reads.book.grows())
+    }
+
     pub fn is_busy(&self) -> bool {
         if let Some(Plays { play, work }) = &self.plays {
             let going = play.now().going;
@@ -1550,6 +1555,31 @@ mod tests {
         assert_eq!(effects.len(), 2, "nothing is wrong with it");
         assert_eq!(book.next(), None);
         assert_eq!(book.wanted(), [wish("b")]);
+    }
+
+    #[test]
+    fn nobody_goes_on_with_what_nobody_wants_any_more() {
+        let (mut test, book) = reading();
+        test.want(&book, &["a"]);
+        test.say(Said::Begun(1));
+        assert_eq!(test.pass(3.0), []);
+        test.want(&book, &[]);
+        let effects = test.pass(0.0);
+        assert!(is_another(&effects, &test));
+        assert_eq!(effects.len(), 2, "nothing is wrong with it");
+        // The one that takes its place has nothing to do.
+        assert_eq!(test.found_again(), [Effect::Want(true)]);
+        test.say(Said::Rests);
+        assert_eq!(test.pass(1_000.0), []);
+        // What is nearly done by then is not given up.
+        test.want(&book, &["b"]);
+        test.say(Said::Begun(2));
+        test.want(&book, &[]);
+        assert_eq!(test.pass(0.9), []);
+        test.say(answer(2));
+        assert_eq!(book.next(), None);
+        test.say(Said::Rests);
+        assert_eq!(test.pass(1_000.0), []);
     }
 
     #[test]

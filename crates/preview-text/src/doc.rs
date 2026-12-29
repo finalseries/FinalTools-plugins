@@ -98,6 +98,10 @@ impl Source {
 }
 
 impl Doc {
+    pub fn set_spans(&mut self, spans: Vec<Span>) {
+        self.spans = spans;
+    }
+
     /// Every CR, LF, and CR with LF ends a line, and what follows the last of them is one if there is anything.
     pub fn new(text: String) -> Doc {
         let bytes = text.as_bytes();

@@ -20,6 +20,8 @@ pub struct Document {
     pub pictures: Vec<Picture>,
     /// Which of the blocks are headings, in order.
     pub headings: Vec<u32>,
+    /// How many lines the file has up to the end of the last leaf.
+    pub lines: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

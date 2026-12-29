@@ -199,6 +199,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         &zip("folder/private-needle.txt", "needle"),
     );
     let pages = file("private-pages.pdf", &pdf());
+    let document = file("private-document.md", b"# One\n\n- [x] two\n");
     // Two kinds of files that have the same extension.
     let code = file("private-code.ts", b"export const a: number = 1;\n");
     let film = file(
@@ -278,6 +279,16 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
         preview,
         &["private-pages.pdf", "PDF 文档。第 1 页，共 2 页", "%"],
     );
+
+    // It is typeset first, and as it is written if that is wanted.
+    drop_file(&mut run, &document);
+    let typeset = [
+        "private-document.md",
+        "。排版。第 1 行起，共 3 行。编码 UTF-8",
+    ];
+    assert_eq!(shows(preview, &typeset), window);
+    press(window, "原始文字");
+    shows(preview, &["private-document.md", "。原始文字。第 1 行起"]);
 
     drop_file(&mut run, &code);
     shows(preview, &["private-code.ts", "共 1 行。编码 UTF-8"]);

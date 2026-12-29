@@ -17,6 +17,8 @@ pub enum Plain {
     Memory,
     /// Whoever takes it apart failed.
     Broken,
+    /// Not all of the file is there.
+    Part,
 }
 
 impl Plain {
@@ -30,6 +32,7 @@ impl Plain {
             Plain::Time => "排版超过 3 秒，已停止",
             Plain::Memory => "排版需要的内存超过上限，没有排版",
             Plain::Broken => "排版时出错，没有排版",
+            Plain::Part => "文件没有读完整，没有排版",
         }
     }
 }

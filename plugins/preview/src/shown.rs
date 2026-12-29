@@ -212,6 +212,8 @@ fn serve(problems: Option<PathBuf>) -> io::Result<()> {
                 preview_pdf::body::make(new)
             } else if new.content.format.is_some() {
                 picture(new.content)
+            } else if preview_markdown::body::is_markdown(new) {
+                preview_markdown::body::make(new)
             } else {
                 preview_text::body::make(new)
             }

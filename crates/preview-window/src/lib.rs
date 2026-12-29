@@ -26,6 +26,8 @@ pub mod open;
 mod pane;
 pub mod place;
 #[allow(unsafe_code)]
+mod prose;
+#[allow(unsafe_code)]
 mod reader;
 #[allow(unsafe_code)]
 mod reading;
@@ -36,5 +38,6 @@ mod system;
 pub use app::{Order, Remote, Said, Setup, Windows};
 pub use canvas::{Painter, Style};
 pub use code::{Cluster, Code, Laid, Piece, Rows};
+pub use prose::{Aligned, Face, Prose, Script, Set};
 pub use region::Region;
 pub use system::{animates, clock, region, tick, time};

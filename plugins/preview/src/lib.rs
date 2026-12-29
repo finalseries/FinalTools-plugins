@@ -38,6 +38,8 @@ pub const DECODERS: &[&dyn Decoder] = &[
     &preview_image::Pictures,
     &preview_archive::Archives,
     &preview_pdf::Pdf,
+    // Before the text, which has some of the same names.
+    &preview_markdown::Markdown,
     // Before the films: only it knows whether a `.ts` is code.
     &preview_text::Text,
     &preview_media::Films,
