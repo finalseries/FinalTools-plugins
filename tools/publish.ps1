@@ -2,12 +2,21 @@
 # releases and, for -Index, a 1Password sign-in that may read the signing key.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1            what main's build holds; changes nothing
+#   powershell ... tools\publish.ps1 -Start                                          a CI run of main's own for this release
+#   powershell ... tools\publish.ps1 -Run <id> [-Packages | -Index ...]              take that run's packages, not main's newest
 #   powershell ... tools\publish.ps1 -Packages                                       a Release for each package without one
 #   powershell ... tools\publish.ps1 -Index [-SkipSign]                              the store's index of those Releases
 #   powershell ... tools\publish.ps1 -Index -Op <program> -KeyRef <op://...>         the key read by another 1Password sign-in
 #
 # No package from this machine is taken. Each comes from CI's run for main's newest commit or, when its version was
 # released before, from that Release; and GitHub must have signed that this repository's workflow built it from main.
+#
+# A merge into main cancels the CI run of the commit before it (ci.yml's concurrency group), so a release that waits for
+# main's newest run starts over with every merge. -Start starts a run of the release's own instead: a workflow_dispatch
+# run of main is in a concurrency group of its own, which no merge cancels. -Run <id> then publishes from that run after
+# looking that it is this repository's ci.yml, of main, finished well, and that its commit is main or one main holds; the
+# store's pages, screenshots, and the Releases' target are that commit's, and GitHub's signature must name that commit.
+# A run older than the store would take a plug-in's version back, or a plug-in out: -Run stops before that.
 #
 # What the store's pages say and their screenshots (plugins/<id>/store) come from that same commit, not from the files here.
 #
@@ -18,6 +27,11 @@ param(
   [switch]$Packages,
   [switch]$Index,
   [switch]$SkipSign,
+  # The CI run whose packages are published, in place of the run for main's newest commit.
+  [long]$Run = 0,
+  # Starts that run on main and prints its id. The push run of the same commit, if it is still going, is cancelled: the
+  # new run builds the same thing, and the two together would take more machines than the organization has at once.
+  [switch]$Start,
   # What runs `op`, and the reference to the private half of the key FinalTools' releases are signed with.
   [string]$Op = 'op',
   [string]$KeyRef = 'op://Private/FinalTools release signing key/private_key_pkcs8'
@@ -38,11 +52,50 @@ function Invoke-Checked([string]$what, [scriptblock]$command) {
   return $out
 }
 
-# Stops unless GitHub signed that the workflow built exactly this file from main, on a machine of GitHub's.
-function Assert-Built([string]$zip) {
+# Stops unless GitHub signed that the workflow built exactly this file from main, on a machine of GitHub's; and, when
+# $commit is given, from that commit.
+function Assert-Built([string]$zip, [string]$commit = '') {
+  $from = @()
+  if ($commit) { $from = @('--source-digest', $commit) }
   Invoke-Checked "checking that CI built $(Split-Path -Leaf $zip)" {
-    gh attestation verify $zip --repo $Repo --signer-workflow "$Repo/.github/workflows/$Workflow" --source-ref refs/heads/main --deny-self-hosted-runners
+    gh attestation verify $zip --repo $Repo --signer-workflow "$Repo/.github/workflows/$Workflow" --source-ref refs/heads/main --deny-self-hosted-runners @from
   } | Out-Null
+}
+
+# A CI run, as GitHub describes it.
+function Get-Run([long]$id) {
+  $json = Invoke-Checked "asking for run $id" { gh api "repos/$Repo/actions/runs/$id" --jq '{repo: .repository.full_name, head_repo: .head_repository.full_name, path: .path, branch: .head_branch, event: .event, status: .status, conclusion: .conclusion, sha: .head_sha}' }
+  return ($json -join '') | ConvertFrom-Json
+}
+
+# Stops unless the run is one whose packages may be published: this repository's ci.yml, of main, triggered by a push or
+# by hand, finished well, and of a commit that is main or that main holds. $main is main's newest commit.
+function Assert-Run([long]$id, [object]$run, [string]$main) {
+  $wrong = @()
+  if ($run.repo -ne $Repo -or $run.head_repo -ne $Repo) { $wrong += "it is of $($run.head_repo), not $Repo" }
+  if ($run.path -ne ".github/workflows/$Workflow") { $wrong += "it is of $($run.path), not .github/workflows/$Workflow" }
+  if ($run.branch -ne 'main') { $wrong += "it is of $($run.branch), not main" }
+  if ($run.event -notin @('push', 'workflow_dispatch')) { $wrong += "it was triggered by $($run.event), not by a push or by hand" }
+  if ($run.status -ne 'completed' -or $run.conclusion -ne 'success') { $wrong += "it is $($run.status), $($run.conclusion); not completed, success" }
+  if ($wrong.Count -eq 0 -and $run.sha -ne $main) {
+    $where = (Invoke-Checked "asking whether main holds $($run.sha)" { gh api "repos/$Repo/compare/$($run.sha)...main" --jq .status }).Trim()
+    if ($where -ne 'ahead') { $wrong += "main ($main) does not hold its commit $($run.sha) ($where)" }
+  }
+  if ($wrong.Count) { throw "run $id is not one to publish from: $($wrong -join '; ')" }
+}
+
+# Stops when publishing these packages would take any plug-in in the store's index back to an older version, or out of it.
+function Assert-NoStepBack([object[]]$packages, [string]$work) {
+  Invoke-Checked "fetching the store's index" { gh release download $IndexTag -R $Repo -p index.json -D "$work\store" } | Out-Null
+  $store = [IO.File]::ReadAllText("$work\store\index.json") | ConvertFrom-Json
+  $built = @{}
+  foreach ($package in $packages) { $built[$package.Id] = $package.Version }
+  $back = @()
+  foreach ($listed in $store.plugins) {
+    if (-not $built.ContainsKey($listed.id)) { $back += "$($listed.id) $($listed.version) is in the store, and the run has no package of it" }
+    elseif ([version]$built[$listed.id] -lt [version]$listed.version) { $back += "$($listed.id) would go from $($listed.version) back to $($built[$listed.id])" }
+  }
+  if ($back.Count) { throw "run $Run is older than the store: $($back -join '; '). Take a newer run" }
 }
 
 # plugin.json as the package has it. The icon it names, if any, is written into $folder under its name: the index points at
@@ -144,20 +197,80 @@ function Get-Signature([byte[]]$bytes) {
   }
 }
 
+# The newest CI runs of main that $filter (gh run list's flags) lets through.
+function Get-Runs([string]$what, [string[]]$filter) {
+  $json = Invoke-Checked $what { gh run list -R $Repo --workflow $Workflow --branch main --limit 10 --json databaseId,headSha,status,createdAt @filter }
+  # Windows PowerShell's ConvertFrom-Json gives the list whole, as one object; @() of that is the list itself.
+  $runs = ($json -join '') | ConvertFrom-Json
+  return @($runs)
+}
+
+# Starts the release's own CI run of main and prints its id, found by who started it and when: there is no guessing that
+# "the newest run" is it. Two of these at once cancel each other (one concurrency group), so one going already stops this.
+function Start-Run {
+  $me = (Invoke-Checked 'asking who is logged in' { gh api user --jq .login }).Trim()
+  # gh's own --jq is not used for these: an expression with quotes in it does not reach gh whole from every PowerShell.
+  $going = @(Get-Runs 'asking for the release runs' @('--event', 'workflow_dispatch') | Where-Object { $_.status -ne 'completed' } | ForEach-Object { "$($_.databaseId) ($($_.headSha.Substring(0, 8)), $($_.status))" })
+  if ($going.Count) { throw "a release run is going already: $($going -join ', '). Starting another would cancel it: wait for it, and publish with -Run" }
+  $since = (Get-Date).ToUniversalTime().AddSeconds(-5).ToString('yyyy-MM-ddTHH:mm:ssZ')
+  Invoke-Checked 'starting the run' { gh workflow run $Workflow -R $Repo --ref main } | Out-Null
+  $mine = @()
+  for ($i = 0; $i -lt 30 -and $mine.Count -eq 0; $i++) {
+    Start-Sleep -Seconds 3
+    $mine = @(Get-Runs 'looking for the run' @('--event', 'workflow_dispatch', '--user', $me) | Where-Object { $_.createdAt -ge $since })
+  }
+  if ($mine.Count -eq 0) { throw "the run did not appear in 90 s: look at https://github.com/$Repo/actions/workflows/$Workflow" }
+  if ($mine.Count -gt 1) { throw "$($mine.Count) release runs were started at once ($(($mine | ForEach-Object { $_.databaseId }) -join ', ')); all but the newest will be cancelled. Take the newest once it has finished, with -Run" }
+  $id = $mine[0].databaseId
+  $sha = $mine[0].headSha
+  $subject = @(Invoke-Checked "asking for commit $sha" { gh api "repos/$Repo/commits/$sha" --jq .commit.message })[0]
+  Write-Host "release run $id builds $sha ($subject)"
+  $main = (Invoke-Checked 'asking for main' { gh api "repos/$Repo/commits/main" --jq .sha }).Trim()
+  if ($sha -ne $main) { Write-Host "main is $main already; the run builds the commit before that merge" }
+  foreach ($push in @(Get-Runs 'asking for the push runs of that commit' @('--event', 'push', '--commit', $sha) | Where-Object { $_.status -ne 'completed' } | ForEach-Object { $_.databaseId })) {
+    Invoke-Checked "cancelling push run $push" { gh run cancel $push -R $Repo } | Out-Null
+    Write-Host "cancelled push run $push of the same commit; the release run builds it"
+  }
+  Write-Host 'when it has finished well:'
+  Write-Host "  gh run watch $id -R $Repo --exit-status"
+  Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File tools\publish.ps1 -Run $id [-Packages | -Index ...]"
+}
+
+if ($Start) {
+  if ($Run -or $Packages -or $Index) { throw '-Start only starts the run; publish from it with -Run <id> once it has finished' }
+  Start-Run
+  return
+}
+
 # A folder of its own for each run, so that nothing from before is taken for new.
 $work = Join-Path $root "dist\publish-$([guid]::NewGuid().ToString('N').Substring(0, 8))"
 New-Item -ItemType Directory -Force "$work\built", "$work\released" | Out-Null
 
 $main = (Invoke-Checked 'asking for main' { gh api "repos/$Repo/commits/main" --jq .sha }).Trim()
-$build = Invoke-Checked "asking for CI's runs" { gh run list -R $Repo --workflow $Workflow --branch main --commit $main --status success --limit 1 --json databaseId --jq '.[0].databaseId' }
-if (-not $build) { throw "CI has not finished well for main ($main) yet" }
+if ($Run) {
+  $build = $Run
+} else {
+  $build = Invoke-Checked "asking for CI's runs" { gh run list -R $Repo --workflow $Workflow --branch main --commit $main --status success --limit 1 --json databaseId --jq '.[0].databaseId' }
+  if (-not $build) { throw "CI has not finished well for main ($main) yet" }
+}
+$chosen = Get-Run $build
+Assert-Run $build $chosen $main
+# The commit everything comes from: the packages, the Releases' target, the store's pages and screenshots.
+$commit = $chosen.sha
 Invoke-Checked "fetching the packages of run $build" { gh run download $build -R $Repo -n packages -D "$work\built" }
-Write-Host "main is $main, built by run $build"
+if ($commit -eq $main) { Write-Host "main is $main, built by run $build" } else { Write-Host "run $build built $commit, which main ($main) holds" }
 $released = Get-Releases
 
+$taken = @()
 foreach ($zip in Get-ChildItem "$work\built" -Filter *.zip) {
-  Assert-Built $zip.FullName
+  Assert-Built $zip.FullName $commit
   $plugin = Read-Package $zip.FullName "$work\icons\$($zip.BaseName)"
+  $taken += [pscustomobject]@{ Zip = $zip; Id = $plugin.Id; Name = $plugin.Name; Version = $plugin.Version; Description = $plugin.Description; Icon = $plugin.Icon }
+}
+if ($Run) { Assert-NoStepBack $taken $work }
+
+foreach ($plugin in $taken) {
+  $zip = $plugin.Zip
   $tag = "$($plugin.Id)-v$($plugin.Version)"
   if ($released.ContainsKey($tag) -and $released[$tag].draft) { throw "there is a draft Release $tag, left by an upload that failed or made by hand; delete it and run again" }
   if ($released.ContainsKey($tag)) {
@@ -166,7 +279,7 @@ foreach ($zip in Get-ChildItem "$work\built" -Filter *.zip) {
     $notes = "$work\$tag.md"
     [IO.File]::WriteAllText($notes, "$($plugin.Description)`n")
     $files = @($zip.FullName, $plugin.Icon | Where-Object { $_ })
-    Invoke-Checked "releasing $tag" { gh release create $tag $files -R $Repo --target $main --title "$($plugin.Name) $($plugin.Version)" --notes-file $notes --latest=false } | Write-Host
+    Invoke-Checked "releasing $tag" { gh release create $tag $files -R $Repo --target $commit --title "$($plugin.Name) $($plugin.Version)" --notes-file $notes --latest=false } | Write-Host
   } else {
     if ($Index) { throw "$tag is not released yet; run with -Packages first" }
     Write-Host "$tag would be released"
@@ -190,8 +303,8 @@ if ($Index) {
   $zips = @(Get-ChildItem "$work\released" -Filter *.zip | ForEach-Object { $_.FullName })
   Push-Location $root
   try {
-    Invoke-Checked 'fetching main' { git fetch -q "https://github.com/$Repo.git" $main } | Out-Null
-    Invoke-Checked "reading the store's pages of main" { git archive --format=zip -o "$work\pages.zip" $main plugins } | Out-Null
+    Invoke-Checked "fetching $commit" { git fetch -q "https://github.com/$Repo.git" $commit } | Out-Null
+    Invoke-Checked "reading the store's pages of $commit" { git archive --format=zip -o "$work\pages.zip" $commit plugins } | Out-Null
     Expand-Archive "$work\pages.zip" "$work\pages"
     Invoke-Checked 'making the index' { cargo run --locked -q -p ft-store -- index --out $json --store "$work\pages\plugins" --images "$work\images" $zips } | Write-Host
   } finally { Pop-Location }
