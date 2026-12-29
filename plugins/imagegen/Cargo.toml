@@ -24,6 +24,9 @@ png = "0.18"
 # Reads a JPEG made, and writes the small copy as one.
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
 [dev-dependencies]
 # FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }

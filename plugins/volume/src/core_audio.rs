@@ -21,7 +21,7 @@ use windows::Win32::Devices::FunctionDiscovery::{
 use windows::Win32::Foundation::{
     CloseHandle, CO_E_OBJNOTCONNECTED, ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
-    ERROR_SUCCESS, E_FAIL, HANDLE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
+    ERROR_SUCCESS, E_FAIL, HANDLE, HMODULE, PROPERTYKEY, RPC_E_DISCONNECTED, S_OK,
 };
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
@@ -46,8 +46,12 @@ use windows::Win32::Storage::Packaging::Appx::{
 use windows::Win32::System::Com::{
     CoCreateInstance, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ,
 };
+use windows::Win32::System::ProcessStatus::{
+    EnumProcessModulesEx, K32GetModuleBaseNameW, LIST_MODULES_ALL,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows_core::{
     implement, Interface, Ref, Result, BOOL, GUID, HRESULT, HSTRING, PCWSTR, PWSTR,
@@ -912,7 +916,8 @@ impl Whose {
                 return nameless(Owner::System, Icon::system());
             }
             system.ok().ok()?;
-            let Some(Running { path, app }) = maker(session).and_then(program_of).ok()? else {
+            let program = maker(session).and_then(|(process, sure)| program_of(process, sure));
+            let Some(Running { path, app }) = program.ok()? else {
                 let id = text(session.GetSessionIdentifier().ok()?);
                 let id = if id.is_empty() { instance.into() } else { id };
                 return nameless(Owner::Unknown(id), Icon::none());
@@ -956,9 +961,9 @@ impl Whose {
     }
 }
 
-/// The process that a session is of. 0 when it is of several: Windows gives the number of the one that made it then, which
-/// may have ended long ago and its number may be another's.
-fn maker(session: &IAudioSessionControl2) -> Result<u32> {
+/// The process that made a session, and whether it is that for sure. It is not when the session may be of several, as every
+/// one of Media Foundation's is: the one that made it may have ended long ago and its number may be another's.
+fn maker(session: &IAudioSessionControl2) -> Result<(u32, bool)> {
     let mut process = 0;
     // The method by its table: the wrapper does not tell one success from the other.
     // SAFETY: a call on a live object of this thread, with room for what it writes.
@@ -967,11 +972,7 @@ fn maker(session: &IAudioSessionControl2) -> Result<u32> {
         get(session.as_raw(), &mut process)
     };
     told.ok()?;
-    Ok(if told == NO_SINGLE_PROCESS {
-        0
-    } else {
-        process
-    })
+    Ok((process, told != NO_SINGLE_PROCESS))
 }
 
 /// What tells a file from any other. Not its path: that is spelled as the program was started, and folders may tell capital
@@ -1030,16 +1031,24 @@ struct Running {
     app: Option<String>,
 }
 
-/// A running program. None for one that this may not ask, and for one that is no more.
-fn program_of(process: u32) -> Result<Option<Running>> {
+/// A running program. None for one that this may not ask, and for one that is no more. When it is not `sure` that the number
+/// is still that of who made a session, none either for one that cannot have made any. One that can and was given the number
+/// after the maker ended is taken for it: Windows tells nothing more of the maker, and keeps neither it nor its number. That
+/// takes a session that a third program still plays in; Media Foundation's have a name of their own each, and end with it.
+fn program_of(process: u32, sure: bool) -> Result<Option<Running>> {
     if process == 0 {
         return Ok(None);
     }
     let mut path = vec![0u16; 32_768];
     let mut length = path.len() as u32;
+    let rights = if sure {
+        PROCESS_QUERY_LIMITED_INFORMATION
+    } else {
+        PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    };
     // SAFETY: the buffer is as long as said and lives through the call; the handle is closed here, once.
-    let app = unsafe {
-        let handle = match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) {
+    let (app, plays) = unsafe {
+        let handle = match OpenProcess(rights, false, process) {
             Ok(handle) => handle,
             Err(e) => {
                 let never = [ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER];
@@ -1054,17 +1063,58 @@ fn program_of(process: u32) -> Result<Option<Running>> {
             &mut length,
         );
         let app = app_of(handle);
+        let plays = if sure { Ok(true) } else { has_audio(handle) };
         let _ = CloseHandle(handle);
         match named {
             // It is over, or it is the system's own.
             Err(e) if e.code() == ERROR_GEN_FAILURE.to_hresult() => return Ok(None),
             named => named?,
         }
-        app
+        (app, plays?)
     };
+    if !plays {
+        return Ok(None);
+    }
     let path = path.get(..length as usize).unwrap_or_default();
     let path = String::from_utf16_lossy(path);
     Ok(Some(Running { path, app }))
+}
+
+/// Whether the library that every program makes its sessions with is in a process. An error while its list of libraries
+/// changes, and when it ends.
+///
+/// # Safety
+///
+/// `process` is the handle of a process that may be asked for its information and read.
+unsafe fn has_audio(process: HANDLE) -> Result<bool> {
+    let mut modules = vec![HMODULE::default(); 256];
+    loop {
+        let room = size_of_val(&modules[..]) as u32;
+        let mut needed = 0;
+        // SAFETY: by the condition above; the buffer is as long as said and lives through the call.
+        unsafe {
+            EnumProcessModulesEx(
+                process,
+                modules.as_mut_ptr(),
+                room,
+                &mut needed,
+                LIST_MODULES_ALL,
+            )?;
+        }
+        let count = needed as usize / size_of::<HMODULE>();
+        if count <= modules.len() {
+            modules.truncate(count);
+            break;
+        }
+        modules.resize(count + 32, HMODULE::default());
+    }
+    Ok(modules.into_iter().any(|module| {
+        let mut name = [0u16; 32];
+        // SAFETY: as above. A module that is gone by now has no name.
+        let length = unsafe { K32GetModuleBaseNameW(process, Some(module), &mut name) };
+        let name = name.get(..length as usize).unwrap_or_default();
+        String::from_utf16_lossy(name).eq_ignore_ascii_case("audioses.dll")
+    }))
 }
 
 /// None for a program that came in no package.
@@ -1214,6 +1264,7 @@ mod tests {
     use std::time::Duration;
     use windows::Win32::Media::Audio::{
         IAudioClient, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_CROSSPROCESS,
     };
 
     /// A file of Windows' own: these are on a drive of this computer wherever the tests are run from.
@@ -1353,17 +1404,17 @@ mod tests {
 
     #[test]
     fn a_program_has_a_path_and_a_name() {
-        let path = program_of(std::process::id()).unwrap().unwrap().path;
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
         assert!(path.ends_with(".exe"), "{path}");
         // The test program came in no package.
-        assert!(program_of(std::process::id())
+        assert!(program_of(std::process::id(), true)
             .unwrap()
             .unwrap()
             .app
             .is_none());
         // None, the system's own, and one that is not: numbers are multiples of four.
         for process in [0, 4, 7] {
-            let told = program_of(process).unwrap();
+            let told = program_of(process, true).unwrap();
             assert!(told.is_none_or(|p| process == 4 && !p.path.is_empty()));
         }
         // One that is over and still known to Windows, for as long as someone holds it.
@@ -1373,7 +1424,7 @@ mod tests {
             .spawn()
             .unwrap();
         over.wait().unwrap();
-        assert!(program_of(over.id()).unwrap().is_none());
+        assert!(program_of(over.id(), true).unwrap().is_none());
         assert!(description(&system("explorer.exe")).is_some_and(|n| !n.is_empty()));
         // A test program has no version information.
         assert_eq!(
@@ -1408,6 +1459,10 @@ mod tests {
 
     /// A session of this program's own that plays silence for as long as this lives.
     fn play() -> (IAudioClient, IAudioRenderClient) {
+        play_as(0, None)
+    }
+
+    fn play_as(how: u32, session: Option<*const GUID>) -> (IAudioClient, IAudioRenderClient) {
         // SAFETY: as Windows documents them; the format is freed with the process.
         unsafe {
             let all: IMMDeviceEnumerator =
@@ -1416,7 +1471,14 @@ mod tests {
             let client: IAudioClient = device.Activate(CLSCTX_ALL, None).unwrap();
             let format = client.GetMixFormat().unwrap();
             client
-                .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 20_000_000, 0, format, None)
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    how,
+                    20_000_000,
+                    0,
+                    format,
+                    session,
+                )
                 .unwrap();
             let render: IAudioRenderClient = client.GetService().unwrap();
             let frames = client.GetBufferSize().unwrap();
@@ -1427,6 +1489,39 @@ mod tests {
             client.Start().unwrap();
             (client, render)
         }
+    }
+
+    /// What another program may play in too, as every session of Media Foundation's is. Plays silence. For the end of the
+    /// test below, which counts the sessions of this program.
+    fn a_session_that_may_be_of_several_is_of_who_made_it() {
+        let own = GUID::from_u128(0x2d0c_57b1_6f0e_4c39_9c1b_58d3_1f7a_e642);
+        let (client, _render) = play_as(AUDCLNT_STREAMFLAGS_CROSSPROCESS, Some(&own));
+        // SAFETY: a call on a live object of this thread.
+        let session: IAudioSessionControl = unsafe { client.GetService() }.unwrap();
+        let session: IAudioSessionControl2 = session.cast().unwrap();
+        assert_eq!(maker(&session).unwrap(), (std::process::id(), false));
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
+        let whose = Whose::of(&session, "").unwrap();
+        assert_eq!(whose.owner, Owner::Program(file_of(&path).unwrap()));
+        assert!(!whose.name(&session).0.is_empty());
+    }
+
+    /// Its number may have been given to it after the one that made the session ended.
+    #[test]
+    fn a_program_without_sound_made_no_session() {
+        let mut other = std::process::Command::new(system(r"System32\cmd.exe"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Once it says something its libraries are there.
+        let mut one = [0];
+        let out = other.stdout.as_mut().unwrap();
+        std::io::Read::read_exact(out, &mut one).unwrap();
+        assert!(program_of(other.id(), true).unwrap().is_some());
+        assert!(program_of(other.id(), false).unwrap().is_none());
+        drop(other.stdin.take());
+        let _ = other.wait_with_output();
     }
 
     /// Plays a tone of its own, soft and at a volume that makes it far too soft to be heard, for a second.
@@ -1505,7 +1600,7 @@ mod tests {
     fn what_is_set_is_heard_and_read_back() {
         let _com = Com::enter(COINIT_MULTITHREADED);
         let playing = play();
-        let path = program_of(std::process::id()).unwrap().unwrap().path;
+        let path = program_of(std::process::id(), true).unwrap().unwrap().path;
         let me = Owner::Program(file_of(&path).unwrap());
         let (to, orders) = channel();
         let marks = Arc::new(Marks::new(to));
@@ -1658,5 +1753,6 @@ mod tests {
         orders.try_iter().for_each(drop);
         std::thread::sleep(Duration::from_secs(2));
         println!("told of in two idle seconds: {}", orders.try_iter().count());
+        a_session_that_may_be_of_several_is_of_who_made_it();
     }
 }

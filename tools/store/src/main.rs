@@ -271,6 +271,13 @@ pub fn pack(
     if let Some(dll) = dlls.iter().find(|d| d.starts_with(RUNTIME)) {
         return Err(format!("{} needs {dll}, which is not on every computer; build it in this repository, whose .cargo/config.toml links the C runtime in", exe.display()));
     }
+    if described(&program).as_deref() != Some(plugin.name.as_str()) {
+        return Err(format!(
+            "{} does not tell Windows that it is {}: call program_about::embed in the plug-in's build.rs",
+            exe.display(),
+            plugin.name
+        ));
+    }
     let mut files: Vec<(String, Vec<u8>)> = vec![
         (manifest::FILE.to_string(), text.into_bytes()),
         (plugin.entry.clone(), program),
@@ -412,47 +419,174 @@ pub fn is_program(bytes: &[u8]) -> bool {
     bytes.starts_with(b"MZ") && whole().is_some()
 }
 
+/// Where things are in the file of a program ([`is_program`]).
+/// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
+struct Layout<'a> {
+    program: &'a [u8],
+    optional: usize,
+    /// Its table of sections, and how many there are.
+    table: usize,
+    sections: usize,
+}
+
+impl<'a> Layout<'a> {
+    fn of(program: &'a [u8]) -> Option<Layout<'a>> {
+        let pe = long(program, 0x3c)?;
+        let optional = pe + 24;
+        Some(Layout {
+            program,
+            optional,
+            table: optional + word(program, pe + 20)?,
+            sections: word(program, pe + 6)?,
+        })
+    }
+
+    /// What is at `rva` in memory, up to the end of what the file has of its section.
+    fn at(&self, rva: usize) -> Option<&'a [u8]> {
+        const SECTION: usize = 40;
+        (0..self.sections).find_map(|n| {
+            let section = self.table + n * SECTION;
+            let within = rva.checked_sub(long(self.program, section + 12)?)?;
+            let size = long(self.program, section + 16)?;
+            let from = long(self.program, section + 20)?;
+            (within < size).then(|| self.program.get(from + within..from + size))?
+        })
+    }
+
+    /// Where one of its directories is in memory. 0 when it has none.
+    fn directory(&self, number: usize) -> Option<usize> {
+        /// Up to its directories, of 8 bytes each.
+        const OPTIONAL: usize = 112;
+        if number >= long(self.program, self.optional + OPTIONAL - 4)? {
+            return Some(0);
+        }
+        long(self.program, self.optional + OPTIONAL + number * 8)
+    }
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<usize> {
+    let two = bytes.get(at..at.checked_add(2)?)?;
+    Some(usize::from(u16::from_le_bytes(two.try_into().ok()?)))
+}
+
+fn long(bytes: &[u8], at: usize) -> Option<usize> {
+    let four = bytes.get(at..at.checked_add(4)?)?;
+    usize::try_from(u32::from_le_bytes(four.try_into().ok()?)).ok()
+}
+
+/// The `FileDescription` in a program's version information: what the volume plug-in, Windows' own mixer and the task
+/// manager show for it. None when it has that in several languages, of which Windows would choose.
+/// <https://learn.microsoft.com/en-us/windows/win32/menurc/vs-versioninfo>
+fn described(program: &[u8]) -> Option<String> {
+    let layout = Layout::of(program)?;
+    let resources = layout.at(Some(layout.directory(2)?).filter(|rva| *rva != 0)?)?;
+    /// `RT_VERSION`, and `VS_VERSION_INFO`.
+    const VERSION: [Option<usize>; 3] = [Some(16), Some(1), None];
+    const DEEPER: usize = 1 << 31;
+    let mut at = 0;
+    for (level, wanted) in VERSION.into_iter().enumerate() {
+        let entries = word(resources, at + 12)? + word(resources, at + 14)?;
+        if wanted.is_none() && entries != 1 {
+            return None;
+        }
+        let entry = (0..entries)
+            .map(|n| at + 16 + n * 8)
+            .find(|e| wanted.is_none() || long(resources, *e) == wanted)?;
+        let next = long(resources, entry + 4)?;
+        if (next & DEEPER != 0) != (level < 2) {
+            return None;
+        }
+        at = next & !DEEPER;
+    }
+    let version = layout.at(long(resources, at)?)?;
+    let version = version.get(..long(resources, at + 4)?)?;
+    let parts = &blocks(version).into_iter().next()?.within;
+    let part = |name: &str| blocks(parts).into_iter().find(|b| b.key == name);
+    let languages = part("VarFileInfo")?;
+    let languages = blocks(languages.within)
+        .into_iter()
+        .find(|b| b.key == "Translation")?;
+    let tables = blocks(part("StringFileInfo")?.within);
+    let [language] = languages.value.as_chunks::<4>().0 else {
+        return None;
+    };
+    let language = format!("{:04x}{:04x}", word(language, 0)?, word(language, 2)?);
+    let table = tables
+        .iter()
+        .find(|t| t.key.eq_ignore_ascii_case(&language))?;
+    let told = blocks(table.within)
+        .into_iter()
+        .find(|b| b.key == "FileDescription")?;
+    Some(text(told.value))
+}
+
+/// One part of a program's version information.
+struct Block<'a> {
+    key: String,
+    value: &'a [u8],
+    within: &'a [u8],
+}
+
+/// Those that follow one another in `bytes`, up to one that is not whole. Each begins at a multiple of four bytes, as do its
+/// value and what is within.
+fn blocks(bytes: &[u8]) -> Vec<Block<'_>> {
+    let mut all = Vec::new();
+    let mut at = 0;
+    while let Some((block, length)) = block(bytes.get(at..).unwrap_or_default()) {
+        all.push(block);
+        at += length.next_multiple_of(4);
+    }
+    all
+}
+
+/// The first, and its length.
+fn block(bytes: &[u8]) -> Option<(Block<'_>, usize)> {
+    const HEAD: usize = 6;
+    let length = word(bytes, 0)?;
+    let whole = bytes.get(..length)?;
+    let named = whole.get(HEAD..)?.as_chunks::<2>().0;
+    let end = named.iter().position(|unit| *unit == [0, 0])?;
+    // Counted in characters for a text.
+    let unit = if word(whole, 4)? == 1 { 2 } else { 1 };
+    let value = (HEAD + end * 2 + 2).next_multiple_of(4);
+    let after = value + word(whole, 2)? * unit;
+    let block = Block {
+        key: text(&whole[HEAD..]),
+        value: whole.get(value..after).unwrap_or_default(),
+        within: whole.get(after.next_multiple_of(4)..).unwrap_or_default(),
+    };
+    Some((block, length))
+}
+
+/// A text in UTF-16, up to its zero.
+fn text(bytes: &[u8]) -> String {
+    let units = bytes.as_chunks::<2>().0.iter();
+    let units = units
+        .map(|u| u16::from_le_bytes(*u))
+        .take_while(|u| *u != 0);
+    char::decode_utf16(units)
+        .map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
+
 /// The DLLs a program ([`is_program`]) names in its import table and its delay-load import table, in lower case. None when
 /// a table is not where the program says it is.
 /// <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format#the-idata-section>
 fn dlls(program: &[u8]) -> Option<Vec<String>> {
-    /// Up to its directories, of 8 bytes each.
-    const OPTIONAL: usize = 112;
-    const SECTION: usize = 40;
     /// The number of each directory, the size of one of its records, and where in that the DLL's name is told.
     const TABLES: [(usize, usize, usize); 2] = [(1, 20, 12), (13, 32, 4)];
-    let part = |offset: usize, len: usize| program.get(offset..offset.checked_add(len)?);
-    let word = |offset: usize| {
-        Some(usize::from(u16::from_le_bytes(
-            part(offset, 2)?.try_into().ok()?,
-        )))
-    };
-    let long =
-        |offset: usize| usize::try_from(u32::from_le_bytes(part(offset, 4)?.try_into().ok()?)).ok();
-    let pe = long(0x3c)?;
-    let (sections, optional) = (word(pe + 6)?, pe + 24);
-    let table = optional + word(pe + 20)?;
-    // Where in the file something is that is at `rva` in memory.
-    let place = |rva: usize| {
-        (0..sections).find_map(|n| {
-            let section = table + n * SECTION;
-            let within = rva.checked_sub(long(section + 12)?)?;
-            (within < long(section + 16)?).then_some(long(section + 20)? + within)
-        })
-    };
+    let layout = Layout::of(program)?;
     let mut names = Vec::new();
     for (directory, record, name) in TABLES {
-        if directory >= long(optional + OPTIONAL - 4)? {
-            continue;
-        }
-        let rva = long(optional + OPTIONAL + directory * 8)?;
+        let rva = layout.directory(directory)?;
         if rva == 0 {
             continue;
         }
-        let mut at = place(rva)?;
+        let table = layout.at(rva)?;
+        let mut at = 0;
         // A record without a name ends the table.
-        while let Some(name) = Some(long(at + name)?).filter(|name| *name != 0) {
-            let text = program.get(place(name)?..)?;
+        while let Some(name) = Some(long(table, at + name)?).filter(|name| *name != 0) {
+            let text = layout.at(name)?;
             let text = &text[..text.iter().position(|b| *b == 0)?];
             names.push(String::from_utf8_lossy(text).to_ascii_lowercase());
             at += record;
@@ -813,6 +947,112 @@ mod tests {
         b
     }
 
+    /// One part of version information. A value of `kind` 1 is a text.
+    fn part(key: &str, kind: u16, value: &[u8], within: &[Vec<u8>]) -> Vec<u8> {
+        let line_up = |b: &mut Vec<u8>| b.resize(b.len().next_multiple_of(4), 0);
+        let mut b = vec![0; 6];
+        b.extend(key.encode_utf16().chain([0]).flat_map(u16::to_le_bytes));
+        line_up(&mut b);
+        b.extend(value);
+        for part in within {
+            line_up(&mut b);
+            b.extend(part);
+        }
+        let units = value.len() / if kind == 1 { 2 } else { 1 };
+        for (at, n) in [(0, b.len()), (2, units), (4, usize::from(kind))] {
+            b[at..at + 2].copy_from_slice(&u16::try_from(n).unwrap().to_le_bytes());
+        }
+        b
+    }
+
+    /// A program that says it speaks `language` and is `name` in 080404b0, as Windows' resource compiler writes it.
+    fn program_named(name: &str, language: &[u8]) -> Vec<u8> {
+        let utf16 = |t: &str| -> Vec<u8> {
+            t.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let strings = [
+            part("CompanyName", 1, &utf16("x"), &[]),
+            part("FileDescription", 1, &utf16(name), &[]),
+        ];
+        let table = part("080404b0", 1, &[], &strings);
+        let translation = part("Translation", 0, language, &[]);
+        let parts = [
+            part("StringFileInfo", 1, &[], &[table]),
+            part("VarFileInfo", 1, &[], &[translation]),
+        ];
+        let version = part("VS_VERSION_INFO", 0, &[7; 52], &parts);
+        let mut b = program_with(&["KERNEL32.dll"], &[]);
+        let rva = 0x1c00u32;
+        b[0x58 + 112 + 16..][..4].copy_from_slice(&rva.to_le_bytes());
+        // An icon first, and then the version: each level is a directory of 16 bytes, and entries of 8.
+        let mut tree = vec![0u8; 0x100];
+        let mut put = |at: usize, value: u32| {
+            tree[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        let deeper = 1 << 31;
+        for (at, value) in [
+            (12, 2 << 16),
+            (16, 3),
+            (20, deeper | 0x90),
+            (24, 16),
+            (28, deeper | 0x30),
+            (0x30 + 12, 1 << 16),
+            (0x30 + 16, 1),
+            (0x30 + 20, deeper | 0x50),
+            (0x50 + 12, 1 << 16),
+            (0x50 + 16, 0x409),
+            (0x50 + 20, 0x70),
+            (0x70, rva + 0x100),
+            (0x74, version.len() as u32),
+        ] {
+            put(at, value);
+        }
+        b[0xe00..0xf00].copy_from_slice(&tree);
+        b[0xf00..][..version.len()].copy_from_slice(&version);
+        b
+    }
+
+    const CHINESE: &[u8] = &[0x04, 0x08, 0xb0, 0x04];
+
+    #[test]
+    fn a_program_is_called_what_its_version_information_says() {
+        let program = program_named("音乐", CHINESE);
+        assert!(is_program(&program));
+        assert_eq!(described(&program).as_deref(), Some("音乐"));
+        assert_eq!(dlls(&program).unwrap(), ["kernel32.dll"]);
+        // Windows looks in the language it says it has.
+        assert_eq!(described(&program_named("音乐", &[9, 4, 0xb0, 4])), None);
+        // In several it may say several things.
+        let both = [CHINESE, &[9, 4, 0xb0, 4]].concat();
+        assert_eq!(described(&program_named("音乐", &both)), None);
+        let mut two = program.clone();
+        two[0xe00 + 0x50 + 14] = 2;
+        assert_eq!(described(&two), None);
+        // Its section ends in the middle of it, and the file goes on.
+        let mut short = program.clone();
+        short[0x58 + 240 + 16..][..4].copy_from_slice(&0xd80u32.to_le_bytes());
+        assert!(is_program(&short));
+        assert_eq!(described(&short), None);
+        assert_eq!(described(PROGRAM), None);
+        assert_eq!(described(&program_with(&[], &[])), None);
+        // Cut anywhere, or with any byte of it another, it is read without a panic.
+        for at in 0xe00..0x1100 {
+            let _ = described(&program[..at]);
+            for value in [0, 1, 0x7f, 0xff] {
+                let mut broken = program.clone();
+                broken[at] = value;
+                let _ = described(&broken);
+            }
+        }
+        // A real one, of Windows' own.
+        let system = std::env::var("SystemRoot").unwrap();
+        let real = std::fs::read(format!(r"{system}\explorer.exe")).unwrap();
+        assert!(described(&real).is_some_and(|name| !name.is_empty()));
+    }
+
     #[test]
     fn the_dlls_of_a_program_are_the_ones_in_its_tables() {
         let program = program_with(&["KERNEL32.dll", "ntdll.dll"], &["Shell32.dll"]);
@@ -851,7 +1091,11 @@ mod tests {
         let dir = s.path("echo");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.json"), MANIFEST).unwrap();
-        std::fs::write(s.path("echo.exe"), [PROGRAM, &noise(4000)].concat()).unwrap();
+        std::fs::write(
+            s.path("echo.exe"),
+            [program_named("Echo", CHINESE), noise(4000)].concat(),
+        )
+        .unwrap();
         std::fs::write(
             s.path("icon.png"),
             [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
@@ -1021,13 +1265,15 @@ mod tests {
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let s = Scratch::new("pages");
-        std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
         let mut zips = Vec::new();
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join("UNRELEASED").exists() {
                 continue;
             }
+            let text = std::fs::read_to_string(folder.join(manifest::FILE)).unwrap();
+            let name = manifest::decode(&text).unwrap().name;
+            std::fs::write(s.path("p.exe"), program_named(&name, CHINESE)).unwrap();
             let zip = pack(
                 &folder,
                 &s.path("p.exe"),
@@ -1196,7 +1442,12 @@ mod tests {
         // One that only speaks of it.
         std::fs::write(
             s.path("speaks.exe"),
-            [PROGRAM, b"\0VCRUNTIME140.dll\0", &noise(4000)].concat(),
+            [
+                &program_named("Echo", CHINESE)[..],
+                b"\0VCRUNTIME140.dll\0",
+                &noise(4000),
+            ]
+            .concat(),
         )
         .unwrap();
         pack(
@@ -1207,6 +1458,25 @@ mod tests {
             &s.path("dist"),
         )
         .unwrap();
+        // One that Windows would show by its file's name, or by another's. That the name is somewhere in it is not enough.
+        let utf16 = "FileDescription\0\0Echo\0".encode_utf16();
+        let somewhere: Vec<u8> = utf16.flat_map(u16::to_le_bytes).collect();
+        for program in [
+            PROGRAM.to_vec(),
+            [PROGRAM, &somewhere].concat(),
+            program_named("Echo 2", CHINESE),
+        ] {
+            std::fs::write(s.path("nameless.exe"), program).unwrap();
+            let err = pack(
+                &folder,
+                &s.path("nameless.exe"),
+                Some(&s.path("icon.png")),
+                &[],
+                &s.path("dist"),
+            )
+            .unwrap_err();
+            assert!(err.contains("does not tell Windows"), "{err}");
+        }
         std::fs::write(s.path("bad name!.txt"), b"x").unwrap();
         let err = pack(
             &folder,

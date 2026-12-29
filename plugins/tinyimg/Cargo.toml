@@ -38,6 +38,9 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
 [dev-dependencies]
 # Writes the test pictures the native tests drop on the plug-in.
 png = "0.18"
