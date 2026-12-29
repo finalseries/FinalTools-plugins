@@ -9,6 +9,8 @@ use serde_json::{json, Value};
 
 use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
 use super::deck::Track;
+use super::guess::{About, Guess, Pick};
+use super::taste::{Musician, Sort};
 use super::Heard;
 use crate::browse::Act;
 use crate::finder::Opening;
@@ -17,6 +19,19 @@ use crate::lock;
 
 /// Searched for, it is the person's own lists. Nobody can type it.
 pub const LIBRARY: &str = "\u{0}library";
+
+/// Searched for, with a number after it, it is songs that the person may like. See [`Guess::list`].
+pub const GUESS: &str = "\u{0}guess ";
+
+/// Searched for, it is what is known of what the person likes to hear. See [`Guess::about`].
+pub const TASTE: &str = "\u{0}taste";
+
+/// Of its headings, those with songs that can be put right.
+pub const HEARTS: &str = "喜欢的歌";
+pub const NEVERS: &str = "不再推荐的歌";
+
+/// The heading over what Claude chose.
+pub const CLAUDE: &str = "Claude 为你挑的";
 
 /// What there is to search for, as the server would call it.
 const KINDS: [(&str, Kind); 5] = [
@@ -32,7 +47,13 @@ enum Node {
     /// All of a kind that is found with these words.
     Group(&'static str, Kind, String),
     Track(Track),
+    /// One that may be liked, with the reason.
+    Pick(Pick),
     List(List),
+    /// Songs that are here already, with what to call them.
+    Songs(String, Vec<Track>),
+    /// One with a heading over it, which those with the same share.
+    Under(&'static str, Box<Node>),
     /// All songs of the list it is in, which is called this.
     Whole(&'static str, Arc<Vec<Track>>),
     Does(&'static str, Act, Arc<Vec<Track>>),
@@ -40,6 +61,17 @@ enum Node {
 
 impl Node {
     fn told(&self, key: String) -> Value {
+        let count;
+        if let Node::Under(words, node) = self {
+            let mut told = node.told(key);
+            told["under"] = json!(words);
+            return told;
+        }
+        if let Node::Pick(pick) = self {
+            let mut told = Node::Track(pick.track.clone()).told(key);
+            told["why"] = json!(pick.why);
+            return told;
+        }
         let (title, subtitle, image, hint) = match self {
             // How many there are is not known before it is opened.
             Node::Group(name, ..) => (*name, "1 Results", None, "list"),
@@ -60,6 +92,12 @@ impl Node {
                 let of = (list.title.as_str(), list.subtitle.as_str());
                 (of.0, of.1, list.image.as_ref(), "list")
             }
+            Node::Songs(name, songs) => {
+                count = format!("{} 首", songs.len());
+                let image = songs.iter().find_map(|s| s.image.as_ref());
+                (name.as_str(), count.as_str(), image, "list")
+            }
+            Node::Under(..) | Node::Pick(_) => ("", "", None, ""),
             Node::Whole(name, _) => (*name, "", None, "action_list"),
             Node::Does(name, ..) => (*name, "", None, "action"),
         };
@@ -69,6 +107,9 @@ impl Node {
     }
 }
 
+/// So many of [`acts`] can be done with a whole list, which are the first.
+const OF_ALL: usize = 5;
+
 /// What can be done with these.
 fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
     let all = [
@@ -77,6 +118,11 @@ fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
         ("Add Next", Act::Next),
         ("Queue", Act::Queue),
         ("Start Radio", Act::Radio),
+        ("Love", Act::Love),
+        ("Unlove", Act::Unlove),
+        ("Never Offer", Act::Never),
+        ("Offer Again", Act::Allow),
+        ("Save To", Act::Save),
     ];
     let one = |(name, act)| Node::Does(name, act, tracks.clone());
     all.into_iter().map(one).collect()
@@ -88,6 +134,57 @@ fn nodes(found: Vec<Found>) -> Vec<Node> {
         Found::List(list) => Node::List(list),
     };
     found.into_iter().map(node).collect()
+}
+
+/// All of them as they are played one after the other. What Claude chose begins with the best. Else the sorts are spread over it, or the new ones would all come last.
+fn mixed(picks: &[Pick]) -> Vec<Track> {
+    if picks.iter().any(|p| p.by_claude) {
+        return picks.iter().map(|p| p.track.clone()).collect();
+    }
+    let mut all: Vec<(f64, &Pick)> = Vec::new();
+    for sort in Sort::ALL {
+        let own: Vec<&Pick> = picks.iter().filter(|p| p.sort == sort).collect();
+        let count = own.len() as f64;
+        let at = |n: usize| (n as f64 + 0.5) / count;
+        all.extend(own.into_iter().enumerate().map(|(n, p)| (at(n), p)));
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    all.into_iter().map(|(_, p)| p.track.clone()).collect()
+}
+
+/// What is known of the person, under its headings.
+fn known(about: About) -> Vec<Node> {
+    let under = |words, nodes: Vec<Node>| {
+        let nodes = nodes.into_iter();
+        nodes.map(move |node| Node::Under(words, Box::new(node)))
+    };
+    let musician = |m: Musician| {
+        let mut words = Vec::new();
+        if m.heard > 0 {
+            words.push(format!("听过 {} 首", m.heard));
+        }
+        if m.loved > 0 {
+            words.push(format!("喜欢 {} 首", m.loved));
+        }
+        Some(Node::List(List {
+            kind: Kind::Artist,
+            id: m.id?,
+            title: m.name,
+            subtitle: words.join(" · "),
+            image: m.image,
+        }))
+    };
+    let songs = |tracks: Vec<Track>| tracks.into_iter().map(Node::Track).collect();
+    let musicians = about.musicians.into_iter().filter_map(musician).collect();
+    let genres = about.genres.into_iter();
+    let genres = genres
+        .map(|(name, songs)| Node::Songs(name, songs))
+        .collect();
+    under(HEARTS, songs(about.hearts))
+        .chain(under("常听的歌手", musicians))
+        .chain(under("常听的曲风", genres))
+        .chain(under(NEVERS, songs(about.nevers)))
+        .collect()
 }
 
 #[derive(Default)]
@@ -126,22 +223,27 @@ impl Session {
         let (nodes, number) = self.open.last()?;
         let (of, at) = key.split_once(':')?;
         (of.parse() == Ok(*number)).then_some(())?;
-        nodes.get(at.parse::<usize>().ok()?).cloned()
+        match nodes.get(at.parse::<usize>().ok()?).cloned()? {
+            Node::Under(_, node) => Some(*node),
+            node => Some(node),
+        }
     }
 }
 
 #[derive(Clone)]
 pub struct Shelf {
     client: Client,
+    guess: Arc<Guess>,
     /// To the thread that plays.
     back: Sender<Input>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
 }
 
 impl Shelf {
-    pub fn new(client: Client, back: Sender<Input>) -> Shelf {
+    pub fn new(client: Client, guess: Arc<Guess>, back: Sender<Input>) -> Shelf {
         Shelf {
             client,
+            guess,
             back,
             sessions: Arc::default(),
         }
@@ -197,13 +299,24 @@ impl Shelf {
                 }
                 Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
                 Node::List(list) => self.list(&list),
-                Node::Track(track) => {
+                Node::Track(track) | Node::Pick(Pick { track, .. }) => {
                     let _ = self.back.send(Input::Tube(Heard::Soon(track.clone())));
                     let mut acts = acts(Arc::new(vec![track]));
                     acts.retain(|a| !matches!(a, Node::Does(_, Act::Shuffle, _)));
                     Ok(acts)
                 }
-                Node::Whole(_, tracks) => Ok(acts(tracks)),
+                Node::Whole(_, tracks) => {
+                    let mut acts = acts(tracks);
+                    // The others are of one song.
+                    acts.truncate(OF_ALL);
+                    Ok(acts)
+                }
+                Node::Songs(_, songs) => {
+                    let whole = Node::Whole("Play Playlist", Arc::new(songs.clone()));
+                    let songs = songs.into_iter().map(Node::Track);
+                    Ok(std::iter::once(whole).chain(songs).collect())
+                }
+                Node::Under(..) => return None,
             }
         };
         match found {
@@ -226,6 +339,19 @@ impl Shelf {
     fn search(&self, text: &str, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
         if text == LIBRARY {
             return self.client.library(wanted).map(nodes);
+        }
+        if let Some(number) = text.strip_prefix(GUESS) {
+            let picks = self.guess.list(number.parse().unwrap_or(0), &self.client)?;
+            let whole = Node::Whole("Play Playlist", Arc::new(mixed(&picks)));
+            let pick = |p: Pick| {
+                let words = if p.by_claude { CLAUDE } else { p.sort.name() };
+                Node::Under(words, Box::new(Node::Pick(p)))
+            };
+            let picks = picks.into_iter().map(pick);
+            return Ok(std::iter::once(whole).chain(picks).collect());
+        }
+        if text == TASTE {
+            return Ok(known(self.guess.about()));
         }
         let Some(link) = Link::read(text) else {
             let group = |(name, kind)| Node::Group(name, kind, text.into());
@@ -294,11 +420,16 @@ mod tests {
         Some((200, answer.to_string().into_bytes()))
     }
 
+    /// It has no file to read, and none that could be written.
+    fn guess() -> Arc<Guess> {
+        Arc::new(Guess::new("no folder/taste.bin".into()))
+    }
+
     fn test() -> (Finder, Receiver<(Act, usize)>) {
         let (orders, inputs) = channel();
         let (say, done) = channel();
         let fetch: Fetch = Arc::new(site);
-        let shelf = Shelf::new(Client::new(fetch, None), orders.clone());
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders.clone());
         std::thread::spawn(move || {
             for input in inputs {
                 match input {
@@ -354,7 +485,7 @@ mod tests {
             }
             site(ask)
         });
-        let shelf = Shelf::new(Client::new(fetch, None), orders);
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders);
         let dispatch = |expected| {
             let Input::Call {
                 method,
@@ -380,7 +511,7 @@ mod tests {
     fn a_queued_library_browse_cannot_replace_a_newer_list() {
         let (orders, inputs) = channel();
         let finder = Finder::new(orders.clone(), Arc::new(|| ()));
-        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders);
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), guess(), orders);
         finder.library(super::super::OUTPUT);
         let Input::Call {
             method,
@@ -412,7 +543,7 @@ mod tests {
     #[test]
     fn a_song_that_is_looked_at_is_told_and_nothing_is_done_with_it() {
         let (orders, inputs) = channel();
-        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders.clone());
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), guess(), orders.clone());
         let (say, told) = channel();
         std::thread::spawn(move || {
             for input in inputs {
@@ -494,7 +625,7 @@ mod tests {
     fn a_key_is_good_for_its_own_list_only() {
         let (back, _) = channel();
         let fetch: Fetch = Arc::new(site);
-        let shelf = Shelf::new(Client::new(fetch, None), back);
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), back);
         let ask = |method: &str, mut body: Value| {
             body["multi_session_key"] = json!("a");
             shelf.answer(method, &body, &|| true)

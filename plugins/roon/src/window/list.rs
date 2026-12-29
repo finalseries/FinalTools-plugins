@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use gpui::{uniform_list, AnyElement, ClickEvent, ScrollStrategy, WindowControlArea};
+use gpui::{relative, uniform_list, AnyElement, ClickEvent, ScrollStrategy, WindowControlArea};
 
 use super::icons::{self, icon};
 use super::parts::{button, cover, time, tip, tip_of};
@@ -183,9 +183,23 @@ impl Board {
                 return;
             }
         }
-        self.rows_at().scroll_to_item(n, ScrollStrategy::Nearest);
+        let mut line = n;
+        let rows = self.rows_at();
+        if self.is_guessing() {
+            line += self.heads_over(n);
+            // From below, the heading that is right over it is seen again too.
+            let seen_from = -rows.0.borrow().base_handle.offset().y;
+            let headed = line > 0 && (n == 0 || line - n > self.heads_over(n - 1));
+            if headed && px((line - 1) as f32 * self.row_high()) < seen_from {
+                line -= 1;
+            }
+        }
+        rows.scroll_to_item(line, ScrollStrategy::Nearest);
         if self.in_lists() {
             return self.lists_grid.scroll_to_item(n);
+        }
+        if self.is_guessing() {
+            return;
         }
         // Of what was found there are the headings too, which are the children in between.
         let (mut child, mut heads) = (n, 0);
@@ -210,7 +224,10 @@ impl Board {
     /// What plays next.
     fn queue(&mut self, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.player().shown().and_then(|z| z.settings);
-        let (body, count) = self.next_up(live, cx);
+        let (body, count) = match self.is_guessing() {
+            true => (self.guessed(20., live, cx), 0),
+            false => self.next_up(live, cx),
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -276,10 +293,16 @@ impl Board {
                     return board.after_all(live, cx).into_any_element();
                 };
                 let id = item.id;
-                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                let play = move |board: &mut Board| {
                     board.played = None;
                     board.player().play_from(ask, id);
+                };
+                let twice = cx.listener(move |board: &mut Board, e: &ClickEvent, _, _| {
+                    if live && e.click_count() == 2 {
+                        play(board);
+                    }
                 });
+                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| play(board));
                 let by = item.lines.line2.clone().unwrap_or_default();
                 let title = item.lines.line1.clone();
                 let right = item.length.filter(|l| *l > 0.).map(time);
@@ -289,7 +312,16 @@ impl Board {
                 // Under the lists they are not what the keys are for.
                 let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
-                    .row(n, chosen, (picture, None, false), title, by, right, acts)
+                    .row(
+                        n,
+                        chosen,
+                        (picture, None, false),
+                        title,
+                        (by, None),
+                        right,
+                        acts,
+                    )
+                    .on_click(twice)
                     .into_any_element()
             };
             range.map(one).collect::<Vec<_>>()
@@ -508,17 +540,42 @@ impl Board {
         // With what is over it while the pointer is on the row, or always.
         (picture, over, stays): (Option<Arc<gpui::RenderImage>>, Option<AnyElement>, bool),
         title: String,
-        by: String,
+        // With why it is offered. All the room there is goes to that, until something else is to be there.
+        (by, why): (String, Option<String>),
         right: Option<String>,
         acts: Option<Vec<AnyElement>>,
     ) -> gpui::Stateful<gpui::Div> {
         let has = acts.is_some();
+        let gives_way = why.is_some() && has;
+        let high = self.row_high();
+        let lines = lines(title.clone(), by.clone(), why.clone(), high > ROW);
+        let narrow = lines.when(gives_way && !chosen, |d| {
+            d.invisible().group_hover("row", |s| s.visible())
+        });
+        // Beside the buttons there may be no room for the end of a long one.
+        let whole = why.clone().filter(|_| high > ROW);
+        let narrow = narrow.id("words");
+        let narrow = narrow.when_some(whole, |d, why| d.tooltip(tip(why)));
+        let wide = (gives_way && !chosen).then(|| {
+            // While something plays the button that adds to the queue is at the end.
+            let end = if self.is_idle() { 8. } else { 60. };
+            // Over the place of the buttons, which are not seen as long as this is.
+            let wide = div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(60.))
+                .right(px(end));
+            let wide = wide.flex().items_center();
+            let wide = wide.group_hover("row", |s| s.invisible());
+            wide.child(self::lines(title, by, why, high > ROW))
+        });
         div()
             .id(("row", n))
             .debug_selector(|| format!("row-{n}"))
             .group("row")
             .relative()
-            .h(px(ROW))
+            .h(px(high))
             .w_full()
             .flex_none()
             .flex()
@@ -540,22 +597,8 @@ impl Board {
                         })
                     })),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().line_height(px(18.)).child(title))
-                    .when(!by.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
-                                .text_color(theme::soft())
-                                .child(by),
-                        )
-                    }),
-            )
+            .child(narrow)
+            .children(wide)
             .child(
                 // Both keep their place: what comes and goes with the pointer is not to move anything.
                 div()
@@ -585,7 +628,7 @@ impl Board {
             )
     }
 
-    fn entry(
+    pub(super) fn entry(
         &mut self,
         n: usize,
         entries: &Arc<Vec<Entry>>,
@@ -609,8 +652,9 @@ impl Board {
             })
         };
         let mut acts = Vec::new();
-        // In the panel's column there is no room for it, and it is in the menu.
-        if !entry.opens && !self.in_lists() {
+        // In the panel's column there is no room for it, and it is in the menu. While nothing plays there is no next.
+        let idle = self.is_guessing() && self.is_idle();
+        if !entry.opens && !self.in_lists() && !self.is_guessing() {
             let id = "play-next";
             let next = button(
                 id,
@@ -633,21 +677,42 @@ impl Board {
             self.play_over(n, self.main_of(entry), play)
                 .into_any_element()
         });
+        if idle && !entry.opens && live {
+            let entries = entries.clone();
+            let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.play(&entries[n], cx);
+            });
+            acts.push(self.go("guess-go", n, play).into_any_element());
+        }
         // It is seen which one plays, without looking for it with the pointer.
         let on = self.is_on(entry);
-        let (title, by) = (entry.title.clone(), entry.subtitle.clone());
+        let title = entry.title.clone();
+        let by = (entry.subtitle.clone(), entry.why.clone());
         let chosen = self.chosen == Some(n);
         let picture = (picture, play, on);
-        let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
+        // With nothing in the queue it would do no more than play it.
+        let add = (live && !entry.opens && !idle).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);
         let entries = entries.clone();
         if !entry.opens {
+            let own = entries.clone();
             let looks = cx.listener(move |board: &mut Board, over: &bool, _, cx| match over {
                 true => board.look_at(&entries[n], cx),
                 false => board.look_away(&entries[n]),
             });
-            return row.when(live, |d| d.on_hover(looks)).into_any_element();
+            let twice = {
+                let entries = own.clone();
+                cx.listener(move |board: &mut Board, e: &ClickEvent, _, cx| {
+                    // What plays goes on.
+                    let plays = board.main_of(&entries[n]) == Some(icons::pause);
+                    if e.click_count() == 2 && !plays {
+                        board.play(&entries[n], cx);
+                    }
+                })
+            };
+            let row = row.when(live, |d| d.on_hover(looks).on_click(twice));
+            return row.into_any_element();
         }
         let open = cx.listener(move |board, _: &ClickEvent, _, cx| board.open(&entries[n], cx));
         row.child(icon(icons::forth, 16., theme::faint()))
@@ -758,6 +823,7 @@ impl Board {
     ) -> AnyElement {
         let back = cx.listener(|board, _: &ClickEvent, _, cx| {
             board.finds().back();
+            board.stand();
             board.chosen = None;
             cx.notify();
         });
@@ -1112,7 +1178,7 @@ fn heading(words: &str) -> gpui::Div {
     line().pl(px(20.)).child(strong(words))
 }
 
-fn strong(words: &str) -> gpui::Div {
+pub(super) fn strong(words: &str) -> gpui::Div {
     div()
         .text_size(px(14.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1232,4 +1298,47 @@ pub(super) fn note(what: &str, how: &str) -> gpui::Div {
                 .text_color(theme::soft())
                 .child(how.to_string()),
         )
+}
+
+/// What a row says: a title, and under it by whom that is, which is the first to be cut where it says why it is offered too.
+/// With `tall` the reason is the most of it, and has two lines of its own.
+fn lines(title: String, by: String, why: Option<String>, tall: bool) -> gpui::Div {
+    if let Some(why) = why.clone().filter(|_| tall) {
+        let by = div()
+            .flex_none()
+            .max_w(relative(0.45))
+            .truncate()
+            .text_size(px(12.))
+            .text_color(theme::soft())
+            .child(format!("\u{a0}· {by}"));
+        let name = div().flex().items_center().line_height(px(18.));
+        let why = div().w_full().line_clamp(2).child(why);
+        let why = why.debug_selector(|| "why".into()).text_size(px(12.));
+        return div()
+            .flex_1()
+            .min_w_0()
+            .child(
+                name.child(div().min_w_0().truncate().child(title))
+                    .child(by),
+            )
+            .child(why.line_height(px(17.)).text_color(theme::soft()));
+    }
+    let dot = (!by.is_empty() && why.is_some()).then(|| div().flex_none().child("\u{a0}· "));
+    let why = why.map(|why| {
+        let why = div().flex_none().max_w(relative(0.8)).truncate().child(why);
+        why.debug_selector(|| "why".into())
+    });
+    let under = div()
+        .flex()
+        .text_size(px(12.))
+        .line_height(px(17.))
+        .text_color(theme::soft())
+        .child(div().min_w_0().truncate().child(by.clone()));
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().line_height(px(18.)).child(title))
+        .when(!by.is_empty() || why.is_some(), |d| {
+            d.child(under.children(dot).children(why))
+        })
 }

@@ -34,7 +34,7 @@ pub struct Place {
     pub stand: Option<Stand>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tab {
     Words,
     Next,
@@ -51,6 +51,8 @@ pub(super) struct Panel {
     pub tab: Tab,
     /// What is typed in FinalTools' box to search for.
     pub query: String,
+    /// All that is in FinalTools' box, whatever it is for. Nothing here can take it out.
+    pub(super) boxed: String,
     /// What is typed there while the server is asked for: its address, and nothing to search for once it is there.
     address: String,
     /// Of what was found, only these.
@@ -59,6 +61,8 @@ pub(super) struct Panel {
     aside: bool,
     pub sung: Sung,
     pub turn: Turn,
+    /// Nobody has chosen what is on the right since it was opened, nor is it known whether something plays.
+    pub begins: bool,
 }
 
 impl Panel {
@@ -69,11 +73,13 @@ impl Panel {
             told: None,
             tab: if lyrics { Tab::Words } else { Tab::Next },
             query: String::new(),
+            boxed: String::new(),
             address: String::new(),
             only: None,
             aside: false,
             sung: Sung::default(),
             turn: Turn::new(source),
+            begins: true,
         }
     }
 }
@@ -91,8 +97,15 @@ impl Board {
             panel.place.remote = remote;
             (panel.open, panel.told) = (true, None);
             (panel.query, panel.address) = Default::default();
+            panel.boxed.clear();
             (panel.only, panel.aside) = (None, false);
+            panel.begins = true;
         }
+        // It may be another list by now.
+        self.guess.forget();
+        self.tastes = false;
+        self.begin_tab();
+        self.follow_guess();
         self.stand();
         cx.notify();
     }
@@ -117,6 +130,7 @@ impl Board {
     pub fn stand(&mut self) {
         let back = self.over.is_some() || self.keys || self.is_searching();
         let back = back || self.signs || self.in_lists() && self.lists.depth() > 1;
+        let back = back || self.tastes && self.is_guessing();
         let keys = self.setting.is_some() || matches!(self.over, Some(Over::Code));
         let Some(panel) = self.panel.as_mut().filter(|p| p.open) else {
             return;
@@ -142,9 +156,17 @@ impl Board {
     /// `text` is in FinalTools' box now.
     pub fn typed(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = crate::zones::clean(text);
-        // It may be a password that was meant for the page: it is not searched for.
-        if self.signs && !text.is_empty() {
+        // It may be a password that was meant for the page: it is not searched for, nor kept.
+        let secret = self.signs && !text.is_empty();
+        if let Some(panel) = &mut self.panel {
+            panel.boxed = if secret { String::new() } else { text.clone() };
+        }
+        if secret {
             self.strays = true;
+            return cx.notify();
+        }
+        if self.is_naming() {
+            self.naming = Some(text);
             return cx.notify();
         }
         let lone = matches!(self.player().view(), View::Found { .. });
@@ -250,6 +272,9 @@ impl Board {
             }
             return self.stand();
         }
+        if self.name_key(key, cx) {
+            return;
+        }
         let query = self.panel.as_ref().map(|p| p.query.clone());
         let query = query.unwrap_or_default();
         let panel = self.panel.as_ref();
@@ -316,12 +341,29 @@ impl Board {
         cx.notify();
     }
 
-    fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    /// While YouTube plays nothing there are no words, and what to play is on the right.
+    pub(super) fn begin_tab(&mut self) {
+        let tube = self.tube().is_some();
+        let plays = self.player().live().map(|z| z.playing.is_some());
+        let Some(panel) = self.panel.as_mut().filter(|p| p.open && p.begins) else {
+            return;
+        };
+        if let (true, Some(plays)) = (tube, plays) {
+            panel.begins = false;
+            if !plays {
+                panel.tab = Tab::Next;
+            }
+        }
+    }
+
+    pub(super) fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             panel.tab = tab;
+            panel.begins = false;
         }
         self.chosen = None;
         self.follow_lists(cx);
+        self.follow_guess();
         cx.notify();
     }
 
@@ -556,12 +598,17 @@ impl Board {
             .child(button("next", icons::next, (40., 24.), "下一首", next))
             .child(again.unwrap_or_else(empty));
         let few = |narrow: usize, wide: usize| if film { wide } else { narrow };
-        let words = div()
+        let title = div()
+            .w_full()
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
             .child(
                 div()
                     .id("title")
                     .debug_selector(|| "title".into())
-                    .w_full()
+                    .min_w_0()
                     .h(px(26.))
                     .truncate()
                     .text_size(px(19.))
@@ -572,20 +619,22 @@ impl Board {
                     })
                     .child(title),
             )
-            .child(
-                div()
-                    .id("by")
-                    .debug_selector(|| "by".into())
-                    .w_full()
-                    .h(px(20.))
-                    .truncate()
-                    .line_height(px(20.))
-                    .text_color(theme::soft())
-                    .when(by.chars().count() > few(18, 42), |d| {
-                        d.tooltip(tip(by.clone()))
-                    })
-                    .child(by),
-            );
+            .children(self.heart(cx))
+            .children(self.save_button(cx));
+        let words = div().child(title).child(
+            div()
+                .id("by")
+                .debug_selector(|| "by".into())
+                .w_full()
+                .h(px(20.))
+                .truncate()
+                .line_height(px(20.))
+                .text_color(theme::soft())
+                .when(by.chars().count() > few(18, 42), |d| {
+                    d.tooltip(tip(by.clone()))
+                })
+                .child(by),
+        );
         let loudness = self.loudness(zone, live, cx);
         let place = self.place_button(zone, cx);
         let trouble = self.tube().is_some_and(|t| t.trouble.is_some());
@@ -931,6 +980,7 @@ impl Board {
             (Some(view), _) => self.before(view, cx),
             (None, Tab::Words) => self.words(live, window, cx),
             (None, Tab::Lists) => self.my_lists(wide, live, cx),
+            (None, Tab::Next) if self.is_guessing() => self.guessed(36., live, cx),
             (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
                 let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));

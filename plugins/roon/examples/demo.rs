@@ -1,7 +1,7 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
 //! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `plain`, `youtube` (a wide picture),
-//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `youtube-ad-waits` (which cannot be skipped yet), `youtube-wrong` (it could not be played), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
+//! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-lists` (the lists a song can go to, once the button for that was pressed in the first eight seconds), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `youtube-ad-waits` (which cannot be skipped yet), `youtube-wrong` (it could not be played), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 //!
@@ -22,7 +22,7 @@ use roon::link::News;
 use roon::lyrics::sheet::{Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
-use roon::tube::{Ad, Plan, Standing, Who, OUTPUT};
+use roon::tube::{Ad, Lists, Own, Plan, Saving, Standing, Who, OUTPUT};
 use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
@@ -493,8 +493,26 @@ fn main() {
         }
         "youtube-song" => Some(tube(false, true, false)),
         "youtube-nobody" => Some(tube(false, false, false)),
+        "youtube-lists" => Some(tube(true, true, false)),
         _ => None,
     };
+    let lists = (state == "youtube-lists").then(|| {
+        let [_, News::Tube(mut now), _] = crate::tube(true, true, false) else {
+            unreachable!()
+        };
+        let one = |(n, (name, _, cover)): (usize, &(&str, &str, &str))| Own {
+            id: n.to_string(),
+            title: name.to_string(),
+            image: Some(cover.to_string()),
+            has: n == 1,
+        };
+        now.saving = Some(Box::new(Saving {
+            ask: 1,
+            title: SONGS[0].0.into(),
+            lists: Lists::There(Arc::new(OWN.iter().enumerate().map(one).collect())),
+        }));
+        now
+    });
     serve(core, state);
     // Not one from before: what is kept there is of a server that is gone, and then the network is asked for others.
     let folder = match arg(3).filter(|_| real) {
@@ -522,6 +540,12 @@ fn main() {
             };
             for news in tube.take().into_iter().flatten() {
                 player.lock().unwrap().news(news);
+            }
+        }
+        if let Some(lists) = lists {
+            std::thread::sleep(Duration::from_secs(4));
+            if let Some(player) = own.lock().unwrap().player() {
+                player.lock().unwrap().news(News::Tube(lists));
             }
         }
         if here.is_some() {

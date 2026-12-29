@@ -53,6 +53,7 @@ impl Board {
     pub(super) fn finds(&self) -> &Finder {
         match self.in_lists() {
             true => &self.lists,
+            false if self.is_guessing() => &self.guess,
             false => &self.finder,
         }
     }
@@ -60,6 +61,7 @@ impl Board {
     pub(super) fn rows_at(&self) -> &UniformListScrollHandle {
         match self.in_lists() {
             true => &self.lists_at,
+            false if self.is_guessing() => &self.guess_list,
             false => &self.list,
         }
     }
@@ -70,6 +72,11 @@ impl Board {
         let signed = standing.as_ref().is_some_and(|s| s.signed);
         if !signed && self.lists.depth() > 0 {
             self.lists.clear();
+        }
+        // Something went into one of them. Who is in one stays there.
+        let saved = standing.as_ref().map_or(0, |s| s.saved);
+        if self.lists.depth() <= 1 && std::mem::replace(&mut self.saved_seen, saved) != saved {
+            self.lists.forget();
         }
         if signed && self.in_lists() && self.lists.depth() == 0 {
             let output = self.player().output().map(String::from);

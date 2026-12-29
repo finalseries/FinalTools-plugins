@@ -239,6 +239,7 @@ fn asking(url: &str, id: &str, visitor: Option<&str>) -> Ask {
         "playbackContext": {"contentPlaybackContext": {"html5Preference": "HTML5_PREF_WANTS"}},
     });
     Ask {
+        once: false,
         url: url.into(),
         headers,
         body: Some(body.to_string().into_bytes()),

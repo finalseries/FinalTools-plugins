@@ -49,6 +49,14 @@ pub enum Act {
     Queue,
     Shuffle,
     Radio,
+    /// To have a heart, or none any more, and not to be offered any more, or again. Only YouTube has these, which a server
+    /// cannot do.
+    Love,
+    Unlove,
+    Never,
+    Allow,
+    /// To be added to a list of the person's own, which is asked for next. Only YouTube has it too.
+    Save,
 }
 
 /// A list and as much of it as came.
@@ -92,6 +100,10 @@ pub struct Item {
     /// It does something at once, which may be nothing that is known here.
     pub does: bool,
     pub act: Option<Act>,
+    /// The heading it is under, where YouTube's list has some. A server has none.
+    pub under: Option<String>,
+    /// Why it is offered, where it is one that may be liked.
+    pub why: Option<String>,
 }
 
 /// What became of a request that is a step.
@@ -155,6 +167,8 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
         image_key: Option<String>,
         hint: Option<String>,
         input_prompt: Option<Value>,
+        under: Option<String>,
+        why: Option<String>,
     }
     let all = body["items"].as_array()?;
     let count = body["list"]["count"].as_u64();
@@ -180,6 +194,11 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             "Queue" => Some(Act::Queue),
             "Shuffle" => Some(Act::Shuffle),
             "Start Radio" => Some(Act::Radio),
+            "Love" => Some(Act::Love),
+            "Unlove" => Some(Act::Unlove),
+            "Never Offer" => Some(Act::Never),
+            "Offer Again" => Some(Act::Allow),
+            "Save To" => Some(Act::Save),
             _ => None,
         };
         const WHOLE: [&str; 6] = [
@@ -204,6 +223,8 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             whole: acts && whole && subtitle.is_empty(),
             does: hint == Some("action"),
             act: act.filter(|_| hint == Some("action")),
+            under: told.under,
+            why: told.why,
             title,
             subtitle,
         })

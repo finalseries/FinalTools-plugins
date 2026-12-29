@@ -5,9 +5,14 @@ use own_window::hosted::LARGE;
 
 use super::panel::{place, press};
 use super::*;
+use crate::core::library::CLAUDES;
+use crate::link::Target;
 use crate::stage::Nest;
 use crate::tube::tv::Unlinked;
-use crate::tube::{shelf::LIBRARY, Ad, Linking, Plan, Standing, Who, Why, OUTPUT};
+use crate::tube::{
+    shelf::LIBRARY, Ad, Linking, Lists, Own, Picks, Plan, Saving, Standing, Unpicked, Who, Why,
+    OUTPUT,
+};
 
 /// The panel with YouTube as the source, and nothing to play yet.
 fn tube(cx: &mut TestAppContext) -> (Test, Entity<Board>, &mut VisualTestContext) {
@@ -535,7 +540,7 @@ fn a_film_is_for_who_has_the_panel_open(cx: &mut TestAppContext) {
 fn the_small_window_has_the_lists_in_place_of_the_queue(cx: &mut TestAppContext) {
     let (mut t, board, cx) = open(cx);
     from(Source::YouTube, &t, &board, cx);
-    zoned("stopped", false, &mut t, &board, cx);
+    zoned("paused", true, &mut t, &board, cx);
     click("library", cx);
     assert_eq!(t.ordered(), [Order::SignIn(None)]);
     // The window for it is on its way.
@@ -625,7 +630,7 @@ fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
 #[gpui::test]
 fn what_was_searched_for_elsewhere_is_searched_for_anew(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
-    zoned("stopped", false, &mut t, &board, cx);
+    zoned("paused", true, &mut t, &board, cx);
     board.update(cx, |b, cx| b.typed("周杰伦", cx));
     cx.executor().advance_clock(PAUSE);
     cx.run_until_parked();
@@ -736,4 +741,471 @@ fn the_code_of_a_tv_is_typed_or_pasted(cx: &mut TestAppContext) {
     press("1", &board, cx);
     stands(turn(Linking::Linked), &t, &board, cx);
     assert!(!there("code", cx) && !there("place-0", cx));
+}
+
+fn guessed(b: &mut Board) -> bool {
+    b.guess.opened().is_some_and(|o| !o.busy)
+}
+
+#[gpui::test]
+fn while_nothing_plays_there_are_songs_that_may_be_liked(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    // The words are first otherwise.
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched, ["\u{0}guess 0"]);
+    assert!(there("guessed", cx) && there("row-0", cx));
+    let title = |n: usize, cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| match &b.rows {
+            Rows::Entries(entries) => entries[n].title.clone(),
+            _ => panic!(),
+        })
+    };
+    // By two presses, by the keys, and all of them.
+    click_twice("row-1", cx);
+    let acts = |b: &mut Board| b.guess.acting();
+    until(&board, cx, |b| !acts(b));
+    let second = title(1, cx);
+    assert_eq!(t.done(), [format!("Play Now: {second}")]);
+    press("down enter", &board, cx);
+    until(&board, cx, |b| !acts(b));
+    assert_eq!(t.done(), [format!("Play Now: {}", title(0, cx))]);
+    click("guess-play", cx);
+    until(&board, cx, |b| !acts(b));
+    assert_eq!(t.done(), ["Play Now: guess"]);
+    // Others have a number of their own, which is asked for again when the panel is opened once more.
+    click("guess-others", cx);
+    until(&board, cx, guessed);
+    let number = board.update(cx, |b, _| b.guess_at);
+    assert!(number != 0);
+    let last = lock(&t.library).searched.last().cloned();
+    assert_eq!(last, Some(format!("\u{0}guess {number}")));
+    // Something plays, and what comes next is there again.
+    zoned("playing", true, &mut t, &board, cx);
+    assert!(!there("guessed", cx));
+}
+
+#[gpui::test]
+fn a_song_that_is_not_wanted_is_gone_at_once(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    let before = titles(&board, cx);
+    click_in("row-0", "entry-more", cx);
+    assert!(!there("after", cx) && !there("last", cx));
+    click("never", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Never Offer: {}", before[0])]);
+    assert_eq!(titles(&board, cx), before[1..]);
+    click("more", cx);
+    click("forget", cx);
+    assert_eq!(t.ordered(), [Order::Forget]);
+    until(&board, cx, guessed);
+    assert_eq!(titles(&board, cx), before);
+}
+
+/// The titles that are in the list on the right.
+fn titles(board: &Entity<Board>, cx: &mut VisualTestContext) -> Vec<String> {
+    board.update(cx, |b, _| match &b.rows {
+        Rows::Entries(entries) => entries.iter().map(|e| e.title.clone()).collect(),
+        _ => panic!(),
+    })
+}
+
+#[gpui::test]
+fn what_plays_is_liked_by_the_heart_beside_its_name(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("heart", cx));
+    zoned("playing", true, &mut t, &board, cx);
+    let (heart, title) = (at("heart", cx), at("title", cx));
+    assert!(heart.left() >= title.right(), "{heart:?} {title:?}");
+    assert!(heart.right() <= at("cover", cx).right() + px(1.));
+    click("heart", cx);
+    assert_eq!(t.ordered(), [Order::Love(true)]);
+    let loved = Standing {
+        loved: true,
+        ..Standing::default()
+    };
+    stands(loved, &t, &board, cx);
+    click("heart", cx);
+    assert_eq!(t.ordered(), [Order::Love(false)]);
+    // A server has nowhere to keep it.
+    from(Source::Roon, &t, &board, cx);
+    zoned("playing", true, &mut t, &board, cx);
+    assert!(!there("heart", cx));
+}
+
+#[gpui::test]
+fn songs_that_may_be_liked_are_under_the_headings_of_their_sorts(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    let heads = ["head-合口味", "head-跨出一步", "head-开新坑"];
+    let tops: Vec<_> = heads.map(|id| at(id, cx).top()).into();
+    assert!(tops.is_sorted() && at("row-0", cx).top() >= at(heads[0], cx).bottom());
+    // The keys go over them, and the first one is seen again with the first song.
+    let count = titles(&board, cx).len();
+    for _ in 0..count {
+        press("down", &board, cx);
+    }
+    assert_eq!(board.update(cx, |b, _| b.chosen), Some(count - 1));
+    for _ in 1..count {
+        press("up", &board, cx);
+    }
+    assert!(there(heads[0], cx) && there("row-0", cx));
+    // Liked, it stays where it is.
+    click_in("row-0", "entry-more", cx);
+    click("love", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    let first = titles(&board, cx)[0].clone();
+    assert_eq!(t.done(), [format!("Love: {first}")]);
+    assert_eq!(titles(&board, cx).len(), count);
+}
+
+#[gpui::test]
+fn after_the_last_song_one_that_may_be_liked_can_come(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("row-0", cx) && !there("add-0", cx));
+    // The last one plays, and nothing like it is to follow.
+    let mut one = zone(1, "playing", "歌", 30);
+    one["zone_id"] = json!(OUTPUT);
+    one["outputs"][0]["output_id"] = json!(OUTPUT);
+    one["queue_items_remaining"] = json!(1);
+    one["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": false});
+    t.zones(json!([one]), &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("guessed", cx));
+    let first = titles(&board, cx)[0].clone();
+    click("add-0", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Queue: {first}")]);
+    click_in("row-0", "entry-more", cx);
+    assert!(there("last", cx));
+    click("after", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Add Next: {first}")]);
+}
+
+#[gpui::test]
+fn what_is_known_of_the_person_is_seen_and_put_right(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    click("to-taste", cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched.last().unwrap(), "\u{0}taste");
+    assert!(there("tastes", cx) && !there("guessed", cx));
+    assert!(there("head-喜欢的歌", cx));
+    let all = titles(&board, cx);
+    // Not liked any more, it is gone from there.
+    click_in("row-0", "entry-more", cx);
+    assert!(there("unlove", cx) && !there("love", cx));
+    click("unlove", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Unlove: {}", all[0])]);
+    assert_eq!(titles(&board, cx), all[1..]);
+    // And one that was not to be offered may be again.
+    for _ in 1..all.len() {
+        press("down", &board, cx);
+    }
+    assert!(there("head-不再推荐的歌", cx));
+    let last = format!("row-{}", all.len() - 2).leak();
+    click_in(last, "entry-more", cx);
+    assert!(there("allow", cx) && !there("never", cx));
+    click("allow", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Offer Again: {}", all.last().unwrap())]);
+    assert_eq!(titles(&board, cx), all[1..all.len() - 1]);
+    // A musician opens, and it goes back one step at a time.
+    let musician = format!("row-{}", all.len() - 3).leak();
+    click(musician, cx);
+    until(&board, cx, |b| {
+        b.guess.depth() == 2 && b.guess.opened().is_some_and(|o| !o.busy)
+    });
+    press("escape", &board, cx);
+    assert!(there("tastes", cx));
+    press("escape", &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("guessed", cx) && !there("tastes", cx));
+    // It is there for the asking while something plays too.
+    zoned("playing", true, &mut t, &board, cx);
+    click("more", cx);
+    click("taste", cx);
+    until(&board, cx, guessed);
+    assert!(there("tastes", cx));
+    click("back", cx);
+    assert!(!there("tastes", cx) && !there("guessed", cx));
+}
+
+#[gpui::test]
+fn only_an_empty_youtube_begins_with_what_comes_next(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    let tab = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.panel.as_ref().unwrap().tab);
+    let words = crate::window::panel::Tab::Words;
+    assert_eq!(tab(cx), words);
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(cx), words);
+    // What the person was at when it ended stays, until they come again.
+    zoned("stopped", false, &mut t, &board, cx);
+    assert_eq!(tab(cx), words);
+    board.update(cx, |b, cx| b.closed(cx));
+    board.update(cx, |b, cx| b.again_open(Host::default().remote(), cx));
+    cx.run_until_parked();
+    assert!(tab(cx) != words);
+    until(&board, cx, guessed);
+    // For another person it is another.
+    let asked = lock(&t.library).searched.len();
+    stands(signed(), &t, &board, cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched.len(), asked + 1);
+    // A server has none.
+    from(Source::Roon, &t, &board, cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("guessed", cx));
+}
+
+#[gpui::test]
+fn a_song_that_was_found_is_played_by_two_presses(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    board.update(cx, |b, cx| b.typed("月光", cx));
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+    let one = at("row-0", cx).origin + point(px(120.), px(20.));
+    cx.simulate_click(one, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!board.update(cx, |b, _| b.finder.acting()) && t.done().is_empty());
+    click_twice("row-0", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    let done = t.done();
+    assert!(
+        done.len() == 1 && done[0].starts_with("Play Now: "),
+        "{done:?}"
+    );
+}
+
+fn saves(ask: u64, lists: Lists) -> Standing {
+    let title = "晴天".into();
+    Standing {
+        saving: Some(Box::new(Saving { ask, title, lists })),
+        ..signed()
+    }
+}
+
+fn own(id: &str, title: &str, has: bool) -> Own {
+    let (id, title) = (id.into(), title.into());
+    let image = None;
+    Own {
+        id,
+        title,
+        image,
+        has,
+    }
+}
+
+#[gpui::test]
+fn a_song_is_put_into_a_list_that_is_chosen(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    // Another window asked.
+    stands(saves(1, Lists::Asked), &t, &board, cx);
+    assert!(!there("save-sheet", cx));
+    let (heart, save, title) = (at("heart", cx), at("save", cx), at("title", cx));
+    assert!(title.right() <= heart.left() && heart.right() <= save.left() + px(1.));
+    click("save", cx);
+    assert_eq!(t.ordered(), [Order::Save]);
+    stands(saves(2, Lists::Asked), &t, &board, cx);
+    assert!(there("save-sheet", cx) && there("save-says", cx));
+    let lists = vec![own("PL1", "夜里听", true), own("PL2", "海边", false)];
+    let lists = Lists::There(Arc::new(lists));
+    stands(saves(2, lists.clone()), &t, &board, cx);
+    assert!(!there("save-says", cx) && there("save-in-1", cx));
+    // It is in the first one already.
+    click("save-in-0", cx);
+    assert_eq!(t.ordered(), []);
+    click("save-in-1", cx);
+    let list = Target::List("PL2".into(), "海边".into());
+    assert_eq!(t.ordered(), [Order::SaveIn { ask: 2, list }]);
+    assert!(!there("save-sheet", cx));
+    // It does not come back by itself, and Esc leaves it.
+    stands(saves(2, lists.clone()), &t, &board, cx);
+    assert!(!there("save-sheet", cx));
+    click("save", cx);
+    stands(saves(3, lists), &t, &board, cx);
+    press("escape", &board, cx);
+    assert!(!there("save-sheet", cx));
+    click("save", cx);
+    stands(saves(4, Lists::Failed), &t, &board, cx);
+    assert!(there("save-says", cx));
+    stands(Standing::default(), &t, &board, cx);
+    assert!(!there("save-sheet", cx));
+}
+
+#[gpui::test]
+fn the_lists_come_again_after_a_while_with_roon_and_in_the_small_window(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = open(cx);
+    let there_is = || Lists::There(Arc::new(vec![own("PL1", "夜里听", false)]));
+    for _ in 0..2 {
+        from(Source::YouTube, &t, &board, cx);
+        zoned("playing", true, &mut t, &board, cx);
+        board.update(cx, |b, _| b.saves = true);
+        // Each time YouTube is come to it counts from the start.
+        stands(saves(1, there_is()), &t, &board, cx);
+        let sheet = at("save-sheet", cx);
+        assert!(sheet.left() >= px(0.) && sheet.right() <= px(WIDE) && sheet.bottom() <= px(HIGH));
+        // There is nothing to type a name in.
+        assert!(!there("save-new", cx));
+        click("save-in-0", cx);
+        assert!(t
+            .ordered()
+            .iter()
+            .any(|o| matches!(o, Order::SaveIn { ask: 1, .. })));
+        t.news(News::Tube(Standing::default()), &board, cx);
+        from(Source::Roon, &t, &board, cx);
+    }
+}
+
+#[gpui::test]
+fn a_new_list_is_named_in_the_box(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    stands(signed(), &t, &board, cx);
+    let typed = |text: &str, cx: &mut VisualTestContext| {
+        board.update(cx, |b, cx| b.typed(text, cx));
+        cx.run_until_parked();
+    };
+    let none = || Lists::There(Arc::default());
+    click("save", cx);
+    stands(saves(1, none()), &t, &board, cx);
+    click("save-new", cx);
+    t.ordered();
+    // Nothing is no name.
+    press("enter", &board, cx);
+    click("save-make", cx);
+    assert_eq!(t.ordered(), []);
+    typed("夜里 听", cx);
+    assert!(there("save-name", cx) && !there("kind-0", cx));
+    // Nothing else is for the keys meanwhile.
+    press("space left tab", &board, cx);
+    assert_eq!(t.ordered(), []);
+    press("enter", &board, cx);
+    let list = Target::New("夜里 听".into());
+    assert_eq!(t.ordered(), [Order::SaveIn { ask: 1, list }]);
+    assert!(!there("save-sheet", cx));
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    assert!(lock(&t.library)
+        .searched
+        .iter()
+        .all(|s| !s.contains("夜里")));
+    // One step back at a time.
+    typed("", cx);
+    click("save", cx);
+    stands(saves(2, none()), &t, &board, cx);
+    click("save-new", cx);
+    press("escape", &board, cx);
+    assert!(!there("save-name", cx) && there("save-new", cx));
+    click("save-new", cx);
+    press("backspace", &board, cx);
+    assert!(!there("save-name", cx) && there("save-sheet", cx));
+    // What is in the box is the name, whatever was searched for before it.
+    let naming = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.naming.clone());
+    click("save-new", cx);
+    typed("海边", cx);
+    press("escape", &board, cx);
+    click("save-new", cx);
+    assert_eq!(naming(cx), Some("海边".into()));
+    press("escape escape", &board, cx);
+    assert!(!there("save-sheet", cx));
+    typed("周杰伦", cx);
+    typed("", cx);
+    click("save", cx);
+    stands(saves(3, none()), &t, &board, cx);
+    click("save-new", cx);
+    assert_eq!(naming(cx), Some(String::new()));
+    // Nor is it what was typed for the page to sign in with.
+    typed("雨天", cx);
+    press("escape escape", &board, cx);
+    board.update(cx, |b, cx| {
+        b.signs = true;
+        b.typed("a password", cx);
+        b.signs = false;
+    });
+    board.update(cx, |b, _| assert_eq!(b.panel.as_ref().unwrap().boxed, ""));
+}
+
+#[gpui::test]
+fn a_song_in_a_list_is_saved_from_its_menu(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    stands(signed(), &t, &board, cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    let first = titles(&board, cx)[0].clone();
+    click_in("row-0", "entry-more", cx);
+    click("save-to", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Save To: {first}")]);
+    stands(saves(1, Lists::Asked), &t, &board, cx);
+    assert!(there("save-sheet", cx) && !there("toast", cx));
+    // The lists are others by then, and are asked for again.
+    press("escape", &board, cx);
+    lock(&t.library).own = vec![("夜里听", "2 首", "1")];
+    click("tab-lists", cx);
+    until(&board, cx, |b| b.lists.opened().is_some_and(|o| !o.busy));
+    lock(&t.library).searched.clear();
+    let saved = Standing {
+        saved: 1,
+        ..signed()
+    };
+    stands(saved, &t, &board, cx);
+    until(&board, cx, |b| b.lists.opened().is_some_and(|o| !o.busy));
+    assert_eq!(lock(&t.library).searched, [LIBRARY]);
+}
+
+#[gpui::test]
+fn claude_chooses_once_the_person_wants_it(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    // Not on this computer.
+    assert!(!there("claude", cx));
+    let picks = |picks| Standing {
+        picks,
+        ..Standing::default()
+    };
+    stands(picks(Picks::Ready), &t, &board, cx);
+    let (block, first) = (at("claude", cx), at("row-0", cx));
+    assert!(block.bottom() <= first.top());
+    let low = first.size.height;
+    click("claude-pick", cx);
+    assert_eq!(t.ordered(), [Order::Pick]);
+    stands(picks(Picks::Waits), &t, &board, cx);
+    assert!(there("claude", cx) && !there("claude-pick", cx) && there("row-0", cx));
+    for why in [Unpicked::TooFew, Unpicked::Failed] {
+        stands(picks(Picks::Not(why)), &t, &board, cx);
+        assert!(there("claude-pick", cx));
+    }
+    stands(picks(Picks::There(CLAUDES)), &t, &board, cx);
+    until(&board, cx, guessed);
+    let asked = lock(&t.library).searched.last().cloned();
+    assert_eq!(asked, Some(format!("\u{0}guess {CLAUDES}")));
+    // The reasons have two lines, and all of them is in the row.
+    let (row, why) = (at("row-0", cx), at("why", cx));
+    assert!(there("head-Claude 为你挑的", cx) && row.size.height > low);
+    assert!(why.size.height > px(30.), "{why:?}");
+    // The keys come to the last of them.
+    press("down pagedown pagedown pagedown", &board, cx);
+    let last = titles(&board, cx).len() - 1;
+    board.update(cx, |b, _| assert_eq!(b.chosen, Some(last)));
+    // Others are as before.
+    click("guess-others", cx);
+    until(&board, cx, guessed);
+    assert_eq!(at("row-0", cx).size.height, low);
+    // Who opens the player later is not taken to them once more.
+    stands(picks(Picks::There(CLAUDES)), &t, &board, cx);
+    assert!(board.update(cx, |b, _| b.guess_at != CLAUDES));
 }

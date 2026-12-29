@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 use crate::random;
 use crate::zones::Again;
 
@@ -10,12 +12,15 @@ const PLAYED: usize = 100;
 /// Songs in all. Who adds more than that does not listen to them.
 const MOST: usize = 1000;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
 pub struct Track {
     /// YouTube's, of eleven characters.
     pub id: String,
     pub title: String,
     pub artist: String,
+    /// Whoever sings it first and the id of their page, where it was told.
+    pub by: Option<(String, String)>,
     pub album: String,
     /// In seconds, where it was told.
     pub length: Option<f64>,
