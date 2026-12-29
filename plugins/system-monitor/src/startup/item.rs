@@ -425,12 +425,12 @@ pub fn now(roots: &Roots, awake: &Awake, key: &Key) -> Result<Option<What>, NotR
 }
 
 /// How a task of a package is, which is told by other numbers.
-pub fn of_task(key: Key, name: Outside, state: u32, program: Option<Vec<u16>>) -> Item {
+pub fn of_task(key: Key, name: Outside, state: Task, program: Option<Vec<u16>>) -> Item {
     Item {
         name,
         what: What::Unknown,
         saved: Ok(Saved::None),
-        state: match Task::of(Some(state)) {
+        state: match state {
             Task::On => State::On,
             Task::Off => State::Off,
             Task::Managed => State::Managed,

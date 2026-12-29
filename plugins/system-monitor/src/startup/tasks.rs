@@ -1,5 +1,6 @@
-//! What packaged programs have started when the person signs in (SM-REQ-727). Windows has a state for each of their tasks;
-//! what a task is called and starts is in the package's own list of what it brings along. Nothing here is written.
+//! What packaged programs have started when the person signs in (SM-REQ-727). Which tasks there are, and what each is called
+//! and starts, is in the package's own list of what it brings along. Windows has a state for each, but only once its settings
+//! or a sign-in have come across it. Nothing here is written.
 #![allow(unsafe_code)]
 
 use std::collections::HashMap;
@@ -15,6 +16,7 @@ use windows::Win32::Storage::Packaging::Appx::{
 use windows::Win32::UI::Shell::{SHCreateMemStream, SHLoadIndirectString};
 
 use super::item::{inside, may_read, of_task, Awake, Item};
+use super::switch::Task;
 use super::sys::Roots;
 use super::{Key, Origin};
 use crate::metrics::outside::{Outside, SHORT};
@@ -45,43 +47,67 @@ struct Named {
 pub struct Reader {
     /// By the full name of the package, which another version has not.
     known: HashMap<String, Vec<Named>>,
+    /// The families without a task, which most are, by what Windows has written down as their package. As long as that is the
+    /// same they are not asked about, which takes a millisecond for each.
+    without: HashMap<String, String>,
+    reads: u32,
 }
+
+/// So many times one after the other. Then all are asked about, whatever is written down.
+const TRUSTED: u32 = 20;
 
 impl Reader {
     pub fn read(&mut self, roots: &Roots, awake: &Awake) -> Result<Vec<Item>, Lack> {
         let mut out = Vec::new();
         let mut before = std::mem::take(&mut self.known);
+        let mut without = std::mem::take(&mut self.without);
+        if self.reads.is_multiple_of(TRUSTED) {
+            without.clear();
+        }
+        self.reads += 1;
         for family in roots.families()? {
-            let tasks = roots.tasks(&family)?;
-            if tasks.is_empty() {
+            let states = roots.tasks(&family)?;
+            let family = String::from_utf16_lossy(&family);
+            let written = roots.package(&family);
+            if written.is_some() && without.get(&family) == written.as_ref() && states.is_empty() {
+                self.without
+                    .extend(written.map(|package| (family, package)));
                 continue;
             }
-            let family = String::from_utf16_lossy(&family);
             // Windows may still have a state of what is not there any more.
             let Some(package) = packages(&family)?.into_iter().next() else {
                 continue;
             };
             let named = before.remove(&package).or_else(|| named(&package, awake));
-            for (id, state) in tasks {
-                let key: Vec<u16> = format!("{family}!")
-                    .encode_utf16()
-                    .chain(id.iter().copied())
-                    .collect();
-                let key = Key::new(Origin::Tasks, &key);
-                let of = named.as_ref().map(|all| {
-                    let id = String::from_utf16_lossy(&id);
-                    all.iter().find(|n| n.id.eq_ignore_ascii_case(&id))
-                });
-                out.push(match of {
-                    // It is not in the list, so there is no such task.
-                    Some(None) => continue,
-                    Some(Some(of)) => of_task(key, of.name.clone(), state, of.program.clone()),
-                    None => of_task(key, Outside::of(&family, SHORT), state, None),
-                });
+            let key = |id: &str| {
+                let key: Vec<u16> = format!("{family}!{id}").encode_utf16().collect();
+                Key::new(Origin::Tasks, &key)
+            };
+            let Some(named) = named else {
+                // Then all that is known is of which there is a state.
+                out.extend(states.into_iter().map(|(id, state)| {
+                    of_task(key(&id), Outside::of(&family, SHORT), state, None)
+                }));
+                continue;
+            };
+            if named.is_empty() {
+                self.without
+                    .extend(written.map(|package| (family.clone(), package)));
             }
-            if let Some(named) = named {
-                self.known.insert(package, named);
+            // One that is not in the list is not there, whatever state there still is.
+            for of in &named {
+                let known = states
+                    .iter()
+                    .find(|(id, _)| id.eq_ignore_ascii_case(&of.id));
+                let state = known.map_or(Task::Off, |(_, state)| *state);
+                out.push(of_task(
+                    key(&of.id),
+                    of.name.clone(),
+                    state,
+                    of.program.clone(),
+                ));
             }
+            self.known.insert(package, named);
         }
         Ok(out)
     }

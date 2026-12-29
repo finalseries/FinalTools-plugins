@@ -188,6 +188,15 @@ impl Place {
         place
     }
 
+    /// One that is there for the next test too, with what is in it already.
+    pub fn that_stays(path: PathBuf) -> Place {
+        std::fs::create_dir_all(path.join("wishes")).unwrap();
+        std::fs::write(path.join("stays"), "").unwrap();
+        let place = Place(path);
+        place.wish("behind");
+        place
+    }
+
     pub fn data(&self, name: &str) -> PathBuf {
         self.0.join("data").join(name)
     }
@@ -302,6 +311,9 @@ impl Drop for Variable {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if self.0.join("stays").exists() {
+            return;
+        }
         for _ in 0..50 {
             if std::fs::remove_dir_all(&self.0).is_ok() {
                 return;
@@ -755,8 +767,11 @@ impl Person {
         let button = Self::to_press(&all, name, false).unwrap().unwrap();
         Self::press(&button).unwrap();
         std::thread::sleep(between);
-        // The button is the same one: only what is written on it is another.
-        Self::press(&button).unwrap();
+        // The button is the same one: only what is written on it is another. While something is done it is not to be pressed,
+        // and then nothing comes of it.
+        if let Err(e) = Self::press(&button) {
+            assert_eq!(e.code().0 as u32, UIA_E_ELEMENTNOTENABLED, "{e}");
+        }
     }
 
     /// A key down and up again, given to this window alone.

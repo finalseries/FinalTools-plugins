@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use super::item::{self, Awake};
 use super::records::{self, Book, Entry, NotBegun, Records};
-use super::switch::{off, Saved, Switch, ON};
+use super::switch::{Saved, Switch};
 use super::sys::{self, Held, Roots};
 use super::{Key, What};
 use crate::disk::Folder;
@@ -174,7 +174,7 @@ pub fn switch_off(world: &mut impl World, seen: &Seen) -> Outcome {
         return Outcome::Unchanged(Why::Switched);
     }
     let at = world.now();
-    let to = Saved::of(&off(at));
+    let to = seen.saved.turned_off(at);
     let entry = Entry::new(
         seen.key.clone(),
         crate::time::since_1970(at),
@@ -214,7 +214,7 @@ pub fn switch_on(world: &mut impl World, seen: &Seen, answered: Option<Ask>) -> 
         return Outcome::Unchanged(Why::ToAsk(ask));
     }
     let own = records.book().and_then(|b| b.by_us(&seen.key, &seen.saved));
-    let to = own.map_or(Saved::of(&ON), |entry| entry.before.clone());
+    let to = own.map_or_else(|| seen.saved.turned_on(), |entry| entry.before.clone());
     if let Err(why) = is_as_shown(world, seen) {
         return Outcome::Unchanged(why);
     }
@@ -383,7 +383,7 @@ mod tests {
     use std::rc::Rc;
 
     use super::super::records::tests::{entry, key, what};
-    use super::super::switch::LONG;
+    use super::super::switch::{off, LONG, ON};
     use super::*;
     use crate::settings::file::Unreadable;
 
@@ -533,8 +533,8 @@ mod tests {
 
     #[test]
     fn off_and_on_again_leaves_nothing_behind() {
-        let six = [&[6][..], &[0; LONG - 1]].concat();
-        for before in [Saved::None, Saved::of(&ON), Saved::of(&six)] {
+        let of = |first| Saved::of(&[&[first][..], &[0; LONG - 1]].concat());
+        for before in [Saved::None, of(0), of(2), of(4), of(6)] {
             let mut fake = with(before.clone());
             let first = fake.of.clone();
             assert_eq!(turn_off(&mut fake), Outcome::Done);

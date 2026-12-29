@@ -512,8 +512,15 @@ impl Shell {
         }
     }
 
-    /// The other word was there until just now. Whoever presses twice in haste meant that one, and would undo what they did.
+    /// The other word was there until just now, or still is although that is done. Whoever presses twice in haste meant that
+    /// one, and would undo what they did, or be told that somebody else had done it.
     fn is_offered_too_new(&self, row: &Row) -> bool {
+        let hub = self.startup.hub.as_ref();
+        let read = self.startup.table.find(&row.item.key);
+        let is_drawn = read.is_none_or(|read| read.item.state == row.item.state);
+        if !is_drawn || hub.is_some_and(|hub| hub.is_behind(&row.item.key)) {
+            return true;
+        }
         let changed = self.startup.changed.borrow();
         let mut of_it = changed.iter().filter(|(key, _)| *key == row.item.key);
         of_it.any(|(_, at)| at.elapsed() < READY)

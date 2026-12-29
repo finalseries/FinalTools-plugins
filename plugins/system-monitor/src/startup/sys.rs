@@ -27,7 +27,7 @@ use windows::Win32::UI::Shell::{
     FOLDERID_CommonStartup, FOLDERID_Startup, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY,
 };
 
-use super::switch::Saved;
+use super::switch::{Saved, Task};
 use super::{Key, Origin};
 use crate::metrics::sys::{lack, refused};
 use crate::source::Lack;
@@ -515,21 +515,42 @@ impl Roots {
         keys(self.user, TASKS)
     }
 
-    /// The tasks of the family that Windows has a state of, with its number.
-    pub fn tasks(&self, family: &[u16]) -> Result<Vec<(Vec<u16>, u32)>, Lack> {
+    /// The full name of the family's package, as it is written down beside its tasks.
+    pub fn package(&self, family: &str) -> Option<String> {
+        let key = open(
+            self.user,
+            &format!(r"{TASKS}\{family}\Schemas"),
+            KEY_QUERY_VALUE,
+        )
+        .ok()??;
+        let name: Vec<u16> = "PackageFullName".encode_utf16().collect();
+        let of = value(&key, &name, 1 << 10).ok()??;
+        let bytes = of.bytes.filter(|_| of.kind == REG_SZ.0)?;
+        let units = bytes.as_chunks::<2>().0.iter();
+        let units: Vec<u16> = units.map(|b| u16::from_le_bytes(*b)).collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    /// The tasks of the family that Windows has a state of, and how each is.
+    pub fn tasks(&self, family: &[u16]) -> Result<Vec<(String, Task)>, Lack> {
         let family = String::from_utf16_lossy(family);
         let mut out = Vec::new();
         for task in keys(self.user, &format!(r"{TASKS}\{family}"))? {
-            let path = format!(r"{TASKS}\{family}\{}", String::from_utf16_lossy(&task));
+            let task = String::from_utf16_lossy(&task);
+            let path = format!(r"{TASKS}\{family}\{task}");
             let Some(key) = open(self.user, &path, KEY_QUERY_VALUE).map_err(why)? else {
                 continue;
             };
-            let name: Vec<u16> = "State".encode_utf16().collect();
-            let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
+            let number = |name: &str| {
+                let name: Vec<u16> = name.encode_utf16().collect();
+                let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
+                let of = of.filter(|v| v.kind == REG_DWORD.0).and_then(|v| v.bytes);
+                Ok(of.and_then(|bytes| bytes.first_chunk().map(|b| u32::from_le_bytes(*b))))
+            };
             // Other keys are there too, and only those of tasks have such a number.
-            let state = of.filter(|v| v.kind == REG_DWORD.0).and_then(|v| v.bytes);
-            if let Some(state) = state.as_deref().and_then(<[u8]>::first_chunk) {
-                out.push((task, u32::from_le_bytes(*state)));
+            if let Some(state) = number("State")? {
+                let is_waiting = number("ShowNotification")? == Some(1);
+                out.push((task, Task::of(state, is_waiting)));
             }
         }
         Ok(out)

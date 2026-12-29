@@ -269,6 +269,9 @@ fn pressed_twice_in_haste_it_is_switched_once() {
         pause(1500);
         assert_eq!(case.is_off(), goes_off, "after {between} ms");
         assert_eq!(case.record(), goes_off.then_some(true));
+        // Nor is anything said of the second time that takes back what was said of the first.
+        let other = words::SWITCH_WHY_SWITCHED.text();
+        assert!(!person.finds(&other), "after {between} ms");
     }
     person.closes();
 }
@@ -504,12 +507,13 @@ fn a_hundred(case: &Case) {
         let of = [Origin::UserRun, Origin::UserFolder][n % 2];
         let key = Key::new(of, &units(&own));
         case.plant(&key, &format!(r"C:\Apps\{n}.exe --number {n}"));
-        // A third has no switch yet. The last ten were off before, and nobody goes near them.
-        let mut six = [0; 12];
-        six[0] = 6;
+        // A fifth has no switch yet, and the others each of what is known to be on. The last ten were off before, and nobody
+        // goes near them.
+        let mut on = [0; 12];
+        on[0] = [0, 2, 4, 6][n / 2 % 5 % 4];
         let before = match n {
             50.. => Some(off(n as u64)),
-            _ => [None, Some(ON), Some(six)][n % 3],
+            _ => (n / 2 % 5 != 4).then_some(on),
         };
         if let Some(bytes) = before {
             case.turn(&key, &bytes);
@@ -564,7 +568,11 @@ fn a_hundred(case: &Case) {
         });
         person.waits_for(told, LONG);
         for (at, (now, before)) in switches(case, &keys).iter().zip(&before).enumerate() {
-            assert_eq!(now == before, at != n, "{at} as {n} was switched");
+            assert_eq!(
+                now == before,
+                at != n,
+                "{at} as {n} was switched: {before:?} and now {now:?}"
+            );
         }
         assert_eq!(dump(case), all, "nothing that is started is another");
         let now = all_switches(case);
@@ -816,28 +824,33 @@ fn a_thousand_are_there_and_can_be_read_to_the_last() {
 fn a_switch_of_windows_nobody_knows_stays_as_it_is() {
     let case = Case::of_windows("unknown");
     let mut odd: Vec<Vec<u8>> = vec![vec![], vec![2], ON[..11].to_vec(), [&ON[..], &[0]].concat()];
-    odd.extend((0..=255).filter(|b| ![2, 3, 6, 7].contains(b)).map(|b| {
+    odd.extend((0..=255).filter(|b| *b > 7).map(|b| {
         let mut bytes = ON.to_vec();
         bytes[0] = b;
         bytes
     }));
+    let key = |n: usize| Key::new(Origin::UserRun, &units(&format!("Odd{n:03}")));
+    for (n, bytes) in odd.iter().enumerate() {
+        case.plant(&key(n), r"C:\Windows\System32\where.exe");
+        case.turn(&key(n), bytes);
+    }
+    let every = all_switches(&case);
+    // One that is known is chosen first, so that what is said of the next is not from before.
     let person = case.page();
-    for bytes in odd {
-        case.turn(&case.key(), &bytes);
-        // The page looks every three seconds.
-        until("unknown", LONG, || {
-            person.finds(&words::LOCKED_UNSURE.text()).then_some(())
-        });
+    for (n, bytes) in odd.into_iter().enumerate() {
+        let name = format!("Odd{n:03}");
+        person.goes_to(&t(words::STARTUP_SEARCH));
+        person.key(0x1b);
+        person.types(&name);
+        person.presses_row(&name);
+        person.waits_for(&words::IS_CHOSEN.with(&[&format!("\u{2068}{name}")]), LONG);
+        person.waits_for(&words::LOCKED_UNSURE.text(), LONG);
         person.tries_to_press(&t(words::SWITCH_OFF));
         person.tries_to_press(&t(words::SWITCH_ON));
-        assert_eq!(
-            case.roots.saved(&case.key()),
-            Ok(Saved::Value(BINARY, bytes))
-        );
-        // So that the next is seen to be unknown, and not still this one.
-        case.turn(&case.key(), &ON);
-        person.waits_without(&words::LOCKED_UNSURE.text(), LONG);
+        let is = case.roots.saved(&key(n));
+        assert_eq!(is, Ok(Saved::Value(BINARY, bytes)));
     }
+    assert!(all_switches(&case) == every);
     assert_eq!(case.record(), None);
     person.closes();
 }

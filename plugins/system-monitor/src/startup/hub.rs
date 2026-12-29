@@ -9,7 +9,7 @@ use super::change::{self, Ask, Outcome, Real, Seen};
 use super::item::{self, Awake, Found, Item, Program, State};
 use super::records::{Book, NotBegun, Records};
 use super::sys::Roots;
-use super::{tasks, Origin};
+use super::{tasks, Key, Origin};
 use crate::diagnostics::{note, Event};
 use crate::disk::Folder;
 use crate::metrics::details::{about, About, Worker};
@@ -127,6 +127,8 @@ pub struct Hub {
     done: Receiver<Did>,
     /// What was asked for and is not done, and since when.
     busy: Option<Instant>,
+    /// What was switched last, and when that was over, until it has been read again.
+    switched: Option<(Key, Instant)>,
     next: Option<Instant>,
     updates: u64,
     tidied: Option<Instant>,
@@ -178,6 +180,7 @@ impl Hub {
             asks,
             done,
             busy: None,
+            switched: None,
             next: None,
             updates: 0,
             tidied: None,
@@ -216,7 +219,29 @@ impl Hub {
             self.busy = None;
             self.hurry();
         }
+        for did in &all {
+            if let Did::Switched { seen, .. } = did {
+                self.switched = Some((seen.key.clone(), Instant::now()));
+            }
+        }
         all
+    }
+
+    /// What is shown of that one is still from before it was switched.
+    pub fn is_behind(&self, key: &Key) -> bool {
+        self.switched.as_ref().is_some_and(|(of, _)| of == key)
+    }
+
+    /// Has it read once more when the reading that was under way had begun before.
+    fn catch_up(&mut self, now: Instant) {
+        let Some((key, at)) = &self.switched else {
+            return;
+        };
+        let place = self.places.iter_mut().find(|(of, _)| *of == key.origin);
+        match place {
+            Some((_, source)) if source.read_at() <= *at => source.ask(now, EVERY),
+            _ => self.switched = None,
+        }
     }
 
     /// Takes in what has come, and asks anew when that is due. Whether anything else is to be shown now.
@@ -238,6 +263,7 @@ impl Hub {
             self.updates += 1;
             self.places.iter_mut().for_each(|(_, s)| s.ask(now, EVERY));
         }
+        self.catch_up(now);
         let is_time = self.tidied.is_none_or(|at| now >= at + TIDY);
         let is_stale =
             |(_, s): &(Origin, Source<Read>)| s.shown(now).value().is_some_and(|r| r.is_stale);
@@ -444,7 +470,6 @@ fn does(with: &With, what: Do) -> Did {
 mod tests {
     use super::super::records;
     use super::super::sys::TEXT;
-    use super::super::Key;
     use super::*;
     use crate::disk::tests::Temp;
 
@@ -503,7 +528,12 @@ mod tests {
                 ..
             }
         ));
-        until(&mut hub, |h| state(h).filter(|s| *s == (State::Off, true)));
+        // What is shown until it has been read again is from before, and known to be.
+        assert!(hub.is_behind(&key("a")));
+        until(&mut hub, |h| {
+            assert_eq!(h.is_behind(&key("a")), state(h) != Some((State::Off, true)));
+            (!h.is_behind(&key("a"))).then_some(())
+        });
         let row = hub.snapshot(Instant::now()).rows[0].clone();
         assert_eq!(row.ask, None);
         assert!(hub.ask(Do::On(row.seen().unwrap(), None), Instant::now()));
