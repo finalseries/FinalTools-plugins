@@ -15,17 +15,25 @@ use ft_plugin_guest::core::strip::{
 };
 use ft_plugin_guest::Remote;
 
+use crate::finder::Told;
+use crate::link::{Order, Target};
 use crate::lock;
 use crate::lyrics::sheet::Verse;
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::rest::{Now, Rest};
+use crate::tube::{Lists, Saving, Went};
 use crate::zones::{Output, Playing, State, Zone};
 
 /// While a volume is held or on its way it is followed this often.
 const FOLLOWS: Duration = Duration::from_millis(100);
 /// The server tells whole seconds, about when they begin. This far from what FinalTools counted, it is told anew.
 const OFF: u32 = 400;
+
+/// The lists that a song can go to are there for so long when none is chosen. FinalTools does not tell that the pointer left.
+const CHOOSES: Duration = Duration::from_secs(20);
+/// And for so long once the song is in one, which is said there.
+const DONE: Duration = Duration::from_millis(1500);
 
 /// At most `most` characters of it.
 pub(crate) fn cut(text: &str, most: usize) -> String {
@@ -215,6 +223,59 @@ pub fn of(player: &Player) -> Option<Strip> {
     })
 }
 
+/// What is asked in the strip about the song that is to go into a list.
+pub(crate) fn saving(player: &Player) -> Option<Saving> {
+    let (before, _) = player.strip_saves?;
+    let saving = player.tube()?.saving?;
+    (saving.ask != before).then_some(*saving)
+}
+
+/// The person wants what plays in a list, or does not any more.
+fn save(player: &mut Player) {
+    let Some(tube) = player.tube() else { return };
+    if player.strip_saves.is_some() {
+        return player.save_in_strip(None);
+    }
+    // Without an account there are none, which is said.
+    if tube.signed {
+        let before = tube.saving.map_or(0, |s| s.ask);
+        player.save_in_strip(Some((before, Instant::now() + CHOOSES)));
+    }
+    player.order(Order::Save);
+}
+
+/// The song goes into the list with this button, if that is there. Whether it was one of them.
+fn save_in(player: &mut Player, button: &str) -> bool {
+    let Some(Saving {
+        ask,
+        lists: Lists::There(lists),
+        ..
+    }) = saving(player)
+    else {
+        return false;
+    };
+    let list = lists.iter().find(|l| item_id("into", &l.id) == button);
+    if let Some(list) = list {
+        let list = Target::List(list.id.clone(), list.title.clone());
+        player.order(Order::SaveIn { ask, list });
+    }
+    list.is_some()
+}
+
+/// What is only there while YouTube plays: the heart, and the person's lists. Whether the button was for one of them.
+fn keeps(player: &mut Player, button: &str) -> bool {
+    match button {
+        "heart" => {
+            if let Some(tube) = player.tube() {
+                player.order(Order::Love(!tube.loved));
+            }
+        }
+        "save" => save(player),
+        _ => return save_in(player, button),
+    }
+    true
+}
+
 /// The output of a zone that has only one.
 fn only(player: &Player, zone: &str) -> Option<String> {
     let zone = player.view().zones()?.all.iter().find(|z| z.id == zone)?;
@@ -240,6 +301,11 @@ fn elsewhere(player: &mut Player, what: &str, zone: &str) {
 
 /// The person did this. What is not there any more is passed over by the player.
 pub fn did(player: &mut Player, act: &Act) {
+    if let Act::Pressed { button } = act {
+        if keeps(player, button) {
+            return;
+        }
+    }
     let own = |item: &str, kind: &str| {
         if let Some(id) = item.strip_prefix(kind).and_then(|s| s.strip_prefix('-')) {
             return Some(id.to_owned());
@@ -410,10 +476,30 @@ impl Sent {
 
 /// How long to wait for the next ring: while a volume is on its way it is followed, and what does not play any more goes
 /// when it is time.
-fn wait(moves: bool, left: Option<Duration>) -> Option<Duration> {
+fn wait(moves: bool, left: Option<Duration>, chooses: Option<Duration>) -> Option<Duration> {
     let left = left.filter(|l| !l.is_zero());
     let follows = moves.then_some(FOLLOWS);
-    left.into_iter().chain(follows).min()
+    left.into_iter().chain(follows).chain(chooses).min()
+}
+
+/// How long the lists are still to be there. They go when it is time, soon after the song is in one, and when there is a
+/// window, which has its own.
+fn chooses(player: &mut Player, now: Instant) -> Option<Duration> {
+    let went = saving(player).map(|s| s.went);
+    let watched = player.watched || went == Some(Went::Not);
+    if let (Some(Went::In(..)), Some((_, until))) = (went, &mut player.strip_saves) {
+        *until = (*until).min(now + DONE);
+    }
+    player.strip_saves.take_if(|s| watched || s.1 <= now);
+    player.strip_saves.map(|s| s.1 - now)
+}
+
+/// Whether the strip of blocks says this itself, where the list was chosen.
+fn says(player: &Player, told: &Told) -> bool {
+    match saving(player).map(|s| s.went) {
+        Some(Went::In(name, _)) => !told.wrong && told.text.contains(&format!("歌单「{name}」")),
+        _ => false,
+    }
 }
 
 /// Shows what `player` has, each time it `rings`, until it is closed. Without a window it says what went wrong as well.
@@ -428,22 +514,31 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     break;
                 }
                 player.follow();
-                let told = match player.watched {
+                let mut told = match player.watched {
                     true => vec![],
                     false => player.take_told(),
                 };
                 let cover = player.cover();
                 let left = rest.left(Now::of(&player), Instant::now());
+                let chooses = chooses(&mut player, Instant::now());
                 let strip = match blocks && !player.look().classic {
                     true => crate::blocks::of(&player),
                     false => of(&player),
                 };
                 let strip = strip.filter(|_| left != Some(Duration::ZERO));
-                let wait = wait(player.waits(), left);
+                if strip.as_ref().is_some_and(|s| s.layout.is_some()) {
+                    told.retain(|t| !says(&player, t));
+                }
+                let wait = wait(player.waits(), left, chooses);
                 (strip, cover, player.song(), told, wait)
             };
             for told in told {
-                remote.notify(&told.text, Level::Warning);
+                let level = if told.wrong {
+                    Level::Warning
+                } else {
+                    Level::Info
+                };
+                remote.notify(&told.text, level);
             }
             let shown = strip
                 .as_ref()
@@ -456,7 +551,11 @@ pub fn show(player: Arc<Mutex<Player>>, remote: Remote, rings: Receiver<()>) {
                     Some(Strip {
                         layout: Some(layout),
                         ..
-                    }) => remote.blocks(*layout, &[cover.unwrap_or(crate::blocks::ICON)]),
+                    }) => {
+                        let pictures =
+                            crate::blocks::pictures(cover.unwrap_or(crate::blocks::ICON), &layout);
+                        remote.blocks(*layout, &pictures);
+                    }
                     strip => remote.strip(strip.map(|s| (cover.unwrap_or_default(), s))),
                 }
             }
@@ -609,6 +708,69 @@ mod tests {
         assert!(of(&p).is_some());
         p.news(News::Lost);
         assert_eq!(of(&p), None);
+    }
+
+    #[test]
+    fn the_lists_go_when_none_is_chosen_and_when_there_is_a_window() {
+        let (tx, _orders) = channel();
+        let mut player = Player::new(tx, Arc::new(|| ()));
+        let now = Instant::now();
+        assert_eq!(chooses(&mut player, now), None);
+        player.strip_saves = Some((0, now + CHOOSES));
+        assert_eq!(chooses(&mut player, now), Some(CHOOSES));
+        assert_eq!(chooses(&mut player, now + CHOOSES), None);
+        assert!(player.strip_saves.is_none());
+        player.strip_saves = Some((0, now + CHOOSES));
+        player.watched = true;
+        assert_eq!(chooses(&mut player, now), None);
+        assert!(player.strip_saves.is_none());
+    }
+
+    #[test]
+    fn the_lists_go_soon_after_the_song_is_in_one_and_at_once_when_it_is_not() {
+        let (tx, _orders) = channel();
+        let mut player = Player::new(tx, Arc::new(|| ()));
+        let output = None;
+        let source = crate::kept::Source::YouTube;
+        player.news(News::Source { source, output });
+        let went = |player: &mut Player, went| {
+            let saving = Some(Box::new(Saving {
+                ask: 1,
+                title: "歌".into(),
+                lists: Lists::Asked,
+                went,
+            }));
+            player.news(News::Tube(crate::tube::Standing {
+                saving,
+                ..Default::default()
+            }));
+        };
+        let now = Instant::now();
+        player.strip_saves = Some((0, now + CHOOSES));
+        went(&mut player, Went::Goes("睡前".into()));
+        assert_eq!(chooses(&mut player, now), Some(CHOOSES));
+        went(
+            &mut player,
+            Went::In("睡前".into(), crate::tube::Added::Yes),
+        );
+        assert_eq!(chooses(&mut player, now), Some(DONE));
+        // It is not put off by looking again.
+        let later = now + DONE / 2;
+        assert_eq!(chooses(&mut player, later), Some(DONE / 2));
+        // Told there, it is not told a second time. Once the lists are gone it is.
+        let told = |text: &str, wrong| Told {
+            text: text.into(),
+            wrong,
+        };
+        let done = told("已加到歌单「睡前」", false);
+        assert!(says(&player, &done));
+        assert!(!says(&player, &told("已加到歌单「开车」", false)));
+        assert!(!says(&player, &told("没能加到歌单「睡前」", true)));
+        assert_eq!(chooses(&mut player, now + DONE), None);
+        assert!(!says(&player, &done));
+        player.strip_saves = Some((0, now + CHOOSES));
+        went(&mut player, Went::Not);
+        assert_eq!(chooses(&mut player, now), None);
     }
 
     #[test]
@@ -825,12 +987,13 @@ mod tests {
     #[test]
     fn it_waits_no_longer_than_there_is_something_to_do() {
         let secs = Duration::from_secs;
-        assert_eq!(wait(false, None), None);
-        assert_eq!(wait(true, None), Some(FOLLOWS));
-        assert_eq!(wait(false, Some(secs(5))), Some(secs(5)));
-        assert_eq!(wait(true, Some(secs(5))), Some(FOLLOWS));
+        assert_eq!(wait(false, None, None), None);
+        assert_eq!(wait(false, Some(secs(5)), Some(secs(2))), Some(secs(2)));
+        assert_eq!(wait(true, None, None), Some(FOLLOWS));
+        assert_eq!(wait(false, Some(secs(5)), None), Some(secs(5)));
+        assert_eq!(wait(true, Some(secs(5)), None), Some(FOLLOWS));
         // It is gone, and only the server can bring it back.
-        assert_eq!(wait(false, Some(Duration::ZERO)), None);
+        assert_eq!(wait(false, Some(Duration::ZERO), None), None);
     }
 
     #[test]

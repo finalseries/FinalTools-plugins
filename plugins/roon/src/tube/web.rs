@@ -302,11 +302,20 @@ impl Report {
 }
 
 impl Want {
-    /// The page's volume, which may be from another time.
+    /// The page's volume, which may be from another time. It makes loud songs quieter by itself.
     fn loud(&self) -> String {
-        let (volume, muted) = self.volume;
-        let mute = if muted { "mute" } else { "unMute" };
-        format!("p.setVolume({}); p.{mute}();", (volume * 100.0).round())
+        let mute = if self.volume.1 { "mute" } else { "unMute" };
+        format!("p.setVolume({}); p.{mute}();", self.of_a_hundred())
+    }
+
+    /// The page knows only whole numbers, and is silent at none, which only the person's own none is to be.
+    fn of_a_hundred(&self) -> f64 {
+        let volume = self.volume.0 * 100.0;
+        if volume > 0.0 {
+            volume.round().max(1.0)
+        } else {
+            0.0
+        }
     }
 
     /// Whether the page tells of this song, and not of the one before. Without a number nobody knows.
@@ -316,8 +325,9 @@ impl Want {
 
     /// Whether the page is as loud as it is to be.
     fn fits(&self, now: &Report) -> bool {
-        let (volume, muted) = self.volume;
-        (now.volume - volume * 100.0).abs() <= 1.0 && now.muted == muted
+        let volume = self.of_a_hundred();
+        let silent = (now.volume <= 0.0) == (volume <= 0.0);
+        (now.volume - volume).abs() <= 1.0 && silent && now.muted == self.volume.1
     }
 
     fn hear(&mut self, now: &Report) -> Vec<Do> {

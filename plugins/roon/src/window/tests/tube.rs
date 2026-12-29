@@ -10,8 +10,8 @@ use crate::link::Target;
 use crate::stage::Nest;
 use crate::tube::tv::Unlinked;
 use crate::tube::{
-    shelf::LIBRARY, Ad, Linking, Lists, Own, Picks, Plan, Saving, Standing, Unpicked, Who, Why,
-    OUTPUT,
+    shelf::LIBRARY, Ad, Linking, Lists, Own, Picks, Plan, Saving, Standing, Unpicked, Went, Who,
+    Why, OUTPUT,
 };
 
 /// The panel with YouTube as the source, and nothing to play yet.
@@ -1036,7 +1036,12 @@ fn a_song_that_was_found_is_played_by_two_presses(cx: &mut TestAppContext) {
 fn saves(ask: u64, lists: Lists) -> Standing {
     let title = "晴天".into();
     Standing {
-        saving: Some(Box::new(Saving { ask, title, lists })),
+        saving: Some(Box::new(Saving {
+            ask,
+            title,
+            lists,
+            went: Went::No,
+        })),
         ..signed()
     }
 }

@@ -707,7 +707,8 @@ fn the_volume_is_remembered_once_it_rests() {
     );
     assert!(lock(&run.saved).is_empty());
     run.does(Act::Now, &["a"]);
-    run.told(Told::Volume(0.2, true));
+    // A fifth as the ear has it.
+    run.told(Told::Volume(0.2f64.powi(3), true));
     run.end();
     let saved = lock(&run.saved);
     assert_eq!(saved.len(), 1);
@@ -1165,7 +1166,7 @@ fn how_loud_the_tv_is_has_nothing_to_do_with_this_computer() {
     let before = Kept::default().tube;
     run.order(Order::Place(None));
     run.told(Told::Gone);
-    run.told(Told::Volume(before.volume / 100.0, false));
+    run.told(Told::Volume((before.volume / 100.0).powi(3), false));
     assert!(run.started().0, "it is for this computer");
     run.end();
     let saved = lock(&run.saved).last().unwrap().tube;
@@ -1327,7 +1328,7 @@ fn with_lists(ask: &api::Ask) -> Option<(u32, Vec<u8>)> {
     };
     let body = String::from_utf8(ask.body.clone().unwrap_or_default()).unwrap();
     let answer = if ask.url.contains("get_add_to_playlist") {
-        json!([option("PL1"), option("PL2")])
+        json!([option("PL2"), option("PL1")])
     } else if ask.url.contains("edit_playlist") {
         match body.contains("PL1") {
             true => json!({"status": "STATUS_SUCCEEDED"}),
@@ -1368,7 +1369,7 @@ fn a_song_goes_into_a_list_of_the_persons_own() {
     let Lists::There(lists) = &saving.lists else {
         panic!()
     };
-    assert_eq!((lists.len(), &*lists[0].title), (2, "歌单 PL1"));
+    assert_eq!((lists.len(), &*lists[0].title), (2, "歌单 PL2"));
     let ask = saving.ask;
     let into = |ask, id: &str| Order::SaveIn {
         ask,
@@ -1386,8 +1387,16 @@ fn a_song_goes_into_a_list_of_the_persons_own() {
     run.order(Order::Save);
     let saving = run.stands(|s| there(s) && s.saving.as_ref().unwrap().ask > ask);
     let saving = saving.saving.unwrap();
-    assert_eq!(saving.title, "b");
+    assert_eq!((&*saving.title, &saving.went), ("b", &Went::No));
     run.order(into(saving.ask, "PL2"));
+    let there_before = Went::In("歌单 PL2".into(), Added::There);
+    let now = run.stands(|s| s.saving.as_ref().unwrap().went == there_before);
+    let Lists::There(lists) = now.saving.unwrap().lists else {
+        panic!()
+    };
+    // What took a song last is the first one.
+    let has: Vec<_> = lists.iter().map(|l| (&*l.id, l.has)).collect();
+    assert_eq!(has, [("PL1", false), ("PL2", true)]);
     assert_eq!(said(&run).0, "歌单「歌单 PL2」里已经有这首歌了");
     run.order(Order::Save);
     let next = run.stands(|s| there(s) && s.saving.as_ref().unwrap().ask > saving.ask);
@@ -1399,6 +1408,13 @@ fn a_song_goes_into_a_list_of_the_persons_own() {
     // It is of whoever signed in.
     run.order(Order::SignOut);
     assert_eq!(run.stands(|s| !s.signed).saving, None);
+    // What was on its way for them is not remembered for the next.
+    let list = Target::List("PL2".into(), "迟到".into());
+    run.hears(Heard::Saved(0, ask, list, Ok(Added::Yes)));
+    assert_eq!(said(&run).0, "已加到歌单「迟到」");
+    let saved = lock(&run.saved).clone();
+    assert!(saved.iter().any(|k| k.lists == ["PL1"]));
+    assert!(saved.last().unwrap().lists.is_empty());
     run.end();
 }
 

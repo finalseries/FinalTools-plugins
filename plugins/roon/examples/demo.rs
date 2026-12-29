@@ -6,13 +6,15 @@
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
 //!
 //! Started by FinalTools as a plug-in, with a `demo.txt` in its data folder, it is only the strip over the input box, of the
-//! state in that file. `steps` is one whose volume goes by steps. `classic` is the strip as it was up to 0.7.
+//! state in that file. `steps` is one whose volume goes by steps. `classic` is the strip as it was up to 0.7. `youtube` is
+//! what plays from there four seconds later, with lists that it can go to.
 
 #[path = "../tests/core/mod.rs"]
 mod core;
 
 use core::library::{Library, Song};
 use core::{Core, Guest, ID, TOKEN};
+use ft_plugin_guest::core::strip::Act;
 use ft_plugin_run::shots::sample;
 use roon::app::{ask, run_alone, Ask};
 use roon::away::Times;
@@ -22,12 +24,12 @@ use roon::link::News;
 use roon::lyrics::sheet::{Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
-use roon::tube::{Ad, Lists, Own, Plan, Saving, Standing, Who, OUTPUT};
+use roon::tube::{Ad, Added, Lists, Own, Plan, Saving, Standing, Went, Who, OUTPUT};
 use roon::zones::Zones;
 use roon::{Begin, Engine};
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WORDS: [&str; 14] = [
     "月光落在木头的栈桥",
@@ -367,6 +369,25 @@ fn serve(core: Core, state: String) {
     });
 }
 
+/// The lists that the first song can go to.
+fn saving(ask: u64) -> Box<Saving> {
+    let one = |(n, (name, _, cover)): (usize, &(&str, &str, &str))| Own {
+        id: n.to_string(),
+        title: name.to_string(),
+        image: Some(cover.to_string()),
+        has: n == 1,
+    };
+    let lists = Lists::There(Arc::new(OWN.iter().enumerate().map(one).collect()));
+    let title = SONGS[0].0.into();
+    let went = Went::No;
+    Box::new(Saving {
+        ask,
+        title,
+        lists,
+        went,
+    })
+}
+
 /// The strip alone, in FinalTools.
 struct OnStrip(Arc<Mutex<Engine>>);
 
@@ -390,13 +411,23 @@ impl Default for OnStrip {
             "wordless" => Words::None,
             state => timed(state),
         };
+        let mut tube = (state == "youtube").then(|| tube(true, true, false));
         serve(core, state);
         let engine = Arc::new(Mutex::new(Engine::new(folder, Times::default())));
         let own = engine.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(100));
-            if let Some(player) = own.lock().unwrap().player() {
-                sing(&player, &words);
+        std::thread::spawn(move || {
+            let began = Instant::now();
+            loop {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Some(player) = own.lock().unwrap().player() {
+                    // It goes there from the server, once that is found.
+                    if began.elapsed() > Duration::from_secs(4) {
+                        for news in tube.take().into_iter().flatten() {
+                            player.lock().unwrap().news(news);
+                        }
+                    }
+                    sing(&player, &words);
+                }
             }
         });
         OnStrip(engine)
@@ -408,8 +439,36 @@ impl ft_plugin_guest::Plugin for OnStrip {
         self.0.lock().unwrap().stay(host.remote());
     }
 
-    fn strip(&mut self, act: ft_plugin_guest::core::strip::Act, _: &mut ft_plugin_guest::Host) {
-        self.0.lock().unwrap().strip(&act);
+    fn strip(&mut self, act: Act, _: &mut ft_plugin_guest::Host) {
+        let engine = self.0.lock().unwrap();
+        engine.strip(&act);
+        let Some(player) = engine.player() else {
+            return;
+        };
+        let mut player = player.lock().unwrap();
+        // Nobody else answers for YouTube here.
+        let (Some(mut now), Act::Pressed { button }) = (player.tube(), act) else {
+            return;
+        };
+        match button.as_str() {
+            "heart" => now.loved = !now.loved,
+            "save" => now.saving = Some(saving(now.saving.map_or(1, |s| s.ask + 1))),
+            into => {
+                let Some(saving) = &mut now.saving else {
+                    return;
+                };
+                let Lists::There(lists) = &mut saving.lists else {
+                    return;
+                };
+                let mut lists = Arc::make_mut(lists).iter_mut();
+                let Some(list) = lists.find(|l| into == format!("into-{}", l.id)) else {
+                    return;
+                };
+                list.has = true;
+                saving.went = Went::In(list.title.clone(), Added::Yes);
+            }
+        }
+        player.news(News::Tube(now));
     }
 
     fn handle(
@@ -500,17 +559,7 @@ fn main() {
         let [_, News::Tube(mut now), _] = crate::tube(true, true, false) else {
             unreachable!()
         };
-        let one = |(n, (name, _, cover)): (usize, &(&str, &str, &str))| Own {
-            id: n.to_string(),
-            title: name.to_string(),
-            image: Some(cover.to_string()),
-            has: n == 1,
-        };
-        now.saving = Some(Box::new(Saving {
-            ask: 1,
-            title: SONGS[0].0.into(),
-            lists: Lists::There(Arc::new(OWN.iter().enumerate().map(one).collect())),
-        }));
+        now.saving = Some(saving(1));
         now
     });
     serve(core, state);

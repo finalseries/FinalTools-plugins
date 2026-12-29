@@ -35,8 +35,8 @@ use crate::queue::{self, Queued};
 use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
 use crate::{claude, lock, net, random, win};
-use api::{Account, Added, Client, Fetch, Renew, Unrenewed, Wrong};
-pub use api::{Own, Plan, Who};
+use api::{Account, Client, Fetch, Renew, Unrenewed, Wrong};
+pub use api::{Added, Own, Plan, Who};
 use deck::{Deck, Track};
 pub use guess::Unpicked;
 use guess::{Asker, Guess};
@@ -49,6 +49,8 @@ pub const OUTPUT: &str = "youtube";
 /// What it is called while that is here.
 pub const HERE: &str = "这台电脑";
 /// Threads that fetch covers.
+/// So many of the lists that took a song last are known.
+const LAST_LISTS: usize = 8;
 const PAINTERS: usize = 4;
 /// Pressed later than this, the button for the one before starts the song anew.
 const ANEW: f64 = 5.0;
@@ -58,6 +60,12 @@ const FEW: usize = 3;
 const PASSED: usize = 3;
 /// What the voice tells for this long after an order may be from before it.
 const OBEYS: Duration = Duration::from_secs(2);
+/// How loud it is made on this computer for a volume of a hundred, as a part of all there is. As the ear has it and not as the
+/// numbers go: a tenth of those is still a quarter as loud, so that all that is of use would be at the very left of the bar.
+fn as_heard(volume: f64) -> f64 {
+    (volume / 100.0).clamp(0.0, 1.0).powi(3)
+}
+
 /// The volume is moved in many small steps, and only the last is worth a file.
 const SETTLED: Duration = Duration::from_secs(2);
 /// Without a word from the voice for so long, there comes none. yt-dlp first waits as long as YouTube wants it to.
@@ -208,8 +216,9 @@ pub enum Heard {
     Linked(u64, Result<Screen, Unlinked>),
     /// The lists that a song can go to, for the request with this number.
     Lists(u64, Result<Vec<Own>, Wrong>),
-    /// What became of the song that was to go into a list, which is called this.
-    Saved(String, Result<Added, Wrong>),
+    /// What became of the song that was to go into a list: whose, by the number they are counted with, for the request with
+    /// this number, and which list that was.
+    Saved(u64, u64, Target, Result<Added, Wrong>),
     /// What became of the list that Claude was to make, for the request with this number.
     Picked(u64, Result<u64, Unpicked>),
     /// The person signed in, or closed the window for it.
@@ -247,6 +256,19 @@ pub struct Saving {
     pub ask: u64,
     pub title: String,
     pub lists: Lists,
+    pub went: Went,
+}
+
+/// Where that song is on its way, with the name of the list.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Went {
+    /// None was chosen.
+    #[default]
+    No,
+    Goes(String),
+    In(String, Added),
+    /// It could not be put there, which is said.
+    Not,
 }
 
 /// Those there are.
@@ -885,6 +907,7 @@ impl<W: Way> Tube<W> {
             ask: self.asks,
             title: track.title.clone(),
             lists: Lists::Asked,
+            went: Went::No,
         }));
         let (client, back, ask) = (self.client.clone(), self.back.clone(), self.asks);
         let id = track.id.clone();
@@ -900,17 +923,48 @@ impl<W: Way> Tube<W> {
         let Some((_, track)) = self.saves.take_if(|s| s.0 == ask) else {
             return;
         };
+        self.goes(ask, Went::Goes(list.name().into()));
+        let person = self.persons;
         let (client, back) = (self.client.clone(), self.back.clone());
         std::thread::spawn(move || {
-            let (name, how) = match list {
-                Target::List(id, name) => (name, client.add(&id, &track.id)),
-                Target::New(name) => {
-                    let made = client.create(&name, &track.id);
-                    (name, made.map(|()| Added::Yes))
-                }
+            let how = match &list {
+                Target::List(id, _) => client.add(id, &track.id),
+                Target::New(name) => client.create(name, &track.id).map(|()| Added::Yes),
             };
-            let _ = back.send(Input::Tube(Heard::Saved(name, how)));
+            let _ = back.send(Input::Tube(Heard::Saved(person, ask, list, how)));
         });
+    }
+
+    /// So far is the song that was asked about with this number, if none was since.
+    fn goes(&mut self, ask: u64, went: Went) {
+        let saving = self.standing.saving.as_mut();
+        if let Some(saving) = saving.filter(|s| s.ask == ask) {
+            saving.went = went;
+            self.stand();
+        }
+    }
+
+    /// The song that was asked about with this number is in the list with this id now.
+    fn has(&mut self, ask: u64, id: &str) {
+        let saving = self.standing.saving.as_mut().filter(|s| s.ask == ask);
+        if let Some(Lists::There(lists)) = saving.map(|s| &mut s.lists) {
+            let lists = Arc::make_mut(lists);
+            lists
+                .iter_mut()
+                .filter(|l| l.id == id)
+                .for_each(|l| l.has = true);
+        }
+    }
+
+    /// The list that took a song last is the first one to be offered the next time.
+    fn took(&mut self, list: &Target) {
+        if let Target::List(id, _) = list {
+            let lists = &mut self.desk.kept.lists;
+            lists.retain(|l| l != id);
+            lists.insert(0, id.clone());
+            lists.truncate(LAST_LISTS);
+            self.desk.save_or_warn();
+        }
     }
 
     /// Somebody else is signed in, or nobody.
@@ -918,6 +972,9 @@ impl<W: Way> Tube<W> {
         self.guess.other_person();
         self.persons += 1;
         (self.saves, self.standing.saving) = (None, None);
+        if !std::mem::take(&mut self.desk.kept.lists).is_empty() {
+            self.desk.save_or_warn();
+        }
         self.unpick();
     }
 
@@ -1015,7 +1072,7 @@ impl<W: Way> Tube<W> {
         own.volume = to.unwrap_or(own.volume);
         own.muted = muted.unwrap_or(own.muted);
         if let Some(voice) = &mut self.voice {
-            voice.volume(own.volume / 100.0, own.muted);
+            voice.volume(as_heard(own.volume), own.muted);
         }
         self.moved = Some(Instant::now());
         self.tell();
@@ -1153,7 +1210,7 @@ impl<W: Way> Tube<W> {
         let (run, watched) = (self.runs, self.watched);
         let voice = self.voice();
         if here {
-            voice.volume(loud.volume / 100.0, loud.muted);
+            voice.volume(as_heard(loud.volume), loud.muted);
         }
         voice.watch(watched);
         voice.start(run, &own, from);
@@ -1438,7 +1495,13 @@ impl<W: Way> Tube<W> {
                     return;
                 };
                 saving.lists = match lists {
-                    Ok(lists) => Lists::There(Arc::new(lists)),
+                    Ok(mut lists) => {
+                        let last = &self.desk.kept.lists;
+                        lists.sort_by_key(|l| {
+                            last.iter().position(|id| *id == l.id).unwrap_or(last.len())
+                        });
+                        Lists::There(Arc::new(lists))
+                    }
                     Err(wrong) => {
                         let sorry = match wrong {
                             Wrong::SignedOut => Some(Heard::SignedOut),
@@ -1454,9 +1517,22 @@ impl<W: Way> Tube<W> {
                 };
                 self.stand();
             }
-            Heard::Saved(name, how) => {
+            Heard::Saved(person, ask, list, how) => {
+                let name = list.name();
+                let went = match how {
+                    Ok(added) => Went::In(name.into(), added),
+                    Err(_) => Went::Not,
+                };
+                if let (Target::List(id, _), Went::In(..)) = (&list, &went) {
+                    self.has(ask, id);
+                }
+                self.goes(ask, went);
                 let (text, wrong) = match how {
                     Ok(Added::Yes) => {
+                        // Whoever is signed in by now has other lists.
+                        if person == self.persons {
+                            self.took(&list);
+                        }
                         self.standing.saved += 1;
                         self.stand();
                         (format!("已加到歌单「{name}」"), false)

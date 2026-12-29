@@ -64,6 +64,15 @@ pub enum Target {
     New(String),
 }
 
+impl Target {
+    /// What the list is called.
+    pub fn name(&self) -> &str {
+        match self {
+            Target::List(_, name) | Target::New(name) => name,
+        }
+    }
+}
+
 /// What the person, or the window for them, wants.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Order {
