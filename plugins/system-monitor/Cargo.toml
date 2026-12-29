@@ -100,6 +100,9 @@ features = [
     "Win32_UI_WindowsAndMessaging",
 ]
 
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
 [target.'cfg(windows)'.dev-dependencies]
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
 # Windows that are not on the screen, for `src/shell/tests.rs`.

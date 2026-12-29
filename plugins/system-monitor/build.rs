@@ -2,7 +2,8 @@
 //! taken from System32 alone, never from beside it. `main` says the same for those loaded later.
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
+    // Its name and picture, for where Windows shows its program.
+    program_about::embed();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
         // LOAD_LIBRARY_SEARCH_SYSTEM32
         println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");

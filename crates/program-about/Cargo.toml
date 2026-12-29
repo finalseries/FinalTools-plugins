@@ -1,0 +1,16 @@
+[package]
+name = "program-about"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "For the build script of a plug-in: its name and picture, written into its program, where Windows looks for them."
+
+[lib]
+doctest = false
+
+[dependencies]
+# Runs the resource compiler of the Windows SDK. The one gpui uses.
+embed-resource = "3.0"
+serde_json = "1"

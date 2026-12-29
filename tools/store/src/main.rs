@@ -271,6 +271,14 @@ pub fn pack(
     if let Some(dll) = dlls.iter().find(|d| d.starts_with(RUNTIME)) {
         return Err(format!("{} needs {dll}, which is not on every computer; build it in this repository, whose .cargo/config.toml links the C runtime in", exe.display()));
     }
+    let told = described(&plugin.name);
+    if !program.windows(told.len()).any(|part| part == told) {
+        return Err(format!(
+            "{} does not tell Windows that it is {}: call program_about::embed in the plug-in's build.rs",
+            exe.display(),
+            plugin.name
+        ));
+    }
     let mut files: Vec<(String, Vec<u8>)> = vec![
         (manifest::FILE.to_string(), text.into_bytes()),
         (plugin.entry.clone(), program),
@@ -410,6 +418,13 @@ pub fn is_program(bytes: &[u8]) -> bool {
         .then_some(())
     };
     bytes.starts_with(b"MZ") && whole().is_some()
+}
+
+/// The program's name as its version information has it: what the volume plug-in, Windows' own mixer and the task manager
+/// show for it. A key and a value, each in UTF-16 with a zero at its end; the value begins at a multiple of four bytes.
+fn described(name: &str) -> Vec<u8> {
+    let text = format!("FileDescription\0\0{name}\0");
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
 /// The DLLs a program ([`is_program`]) names in its import table and its delay-load import table, in lower case. None when
@@ -851,7 +866,11 @@ mod tests {
         let dir = s.path("echo");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("plugin.json"), MANIFEST).unwrap();
-        std::fs::write(s.path("echo.exe"), [PROGRAM, &noise(4000)].concat()).unwrap();
+        std::fs::write(
+            s.path("echo.exe"),
+            [PROGRAM, &described("Echo"), &noise(4000)].concat(),
+        )
+        .unwrap();
         std::fs::write(
             s.path("icon.png"),
             [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3],
@@ -1021,13 +1040,15 @@ mod tests {
     fn every_plug_in_here_has_a_page() {
         let plugins = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
         let s = Scratch::new("pages");
-        std::fs::write(s.path("p.exe"), PROGRAM).unwrap();
         let mut zips = Vec::new();
         for folder in std::fs::read_dir(&plugins).unwrap() {
             let folder = folder.unwrap().path();
             if folder.join("UNRELEASED").exists() {
                 continue;
             }
+            let text = std::fs::read_to_string(folder.join(manifest::FILE)).unwrap();
+            let name = manifest::decode(&text).unwrap().name;
+            std::fs::write(s.path("p.exe"), [PROGRAM, &described(&name)].concat()).unwrap();
             let zip = pack(
                 &folder,
                 &s.path("p.exe"),
@@ -1196,7 +1217,13 @@ mod tests {
         // One that only speaks of it.
         std::fs::write(
             s.path("speaks.exe"),
-            [PROGRAM, b"\0VCRUNTIME140.dll\0", &noise(4000)].concat(),
+            [
+                PROGRAM,
+                b"\0VCRUNTIME140.dll\0",
+                &described("Echo"),
+                &noise(4000),
+            ]
+            .concat(),
         )
         .unwrap();
         pack(
@@ -1207,6 +1234,19 @@ mod tests {
             &s.path("dist"),
         )
         .unwrap();
+        // One that Windows would show by its file's name, or by another's.
+        for told in [Vec::new(), described("Echo 2")] {
+            std::fs::write(s.path("nameless.exe"), [PROGRAM, &told].concat()).unwrap();
+            let err = pack(
+                &folder,
+                &s.path("nameless.exe"),
+                Some(&s.path("icon.png")),
+                &[],
+                &s.path("dist"),
+            )
+            .unwrap_err();
+            assert!(err.contains("does not tell Windows"), "{err}");
+        }
         std::fs::write(s.path("bad name!.txt"), b"x").unwrap();
         let err = pack(
             &folder,

@@ -83,6 +83,7 @@ version = "0.3.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "program-about",
  "serde",
  "serde_json",
  "shown-pictures",
@@ -855,6 +856,7 @@ dependencies = [
  "gpui_platform_windows",
  "own-window",
  "png 0.18.1",
+ "program-about",
  "serde",
  "serde_json",
  "shown-pictures",
@@ -944,6 +946,7 @@ version = "0.1.8"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "program-about",
  "shown-pictures",
  "windows 0.101.0",
 ]
@@ -1011,6 +1014,7 @@ dependencies = [
  "image",
  "lopdf",
  "own-window",
+ "program-about",
  "pulldown-cmark",
  "raw-window-handle",
  "serde_json",
@@ -1506,6 +1510,7 @@ version = "0.4.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "program-about",
  "serde",
  "serde_json",
  "windows 0.101.0",
@@ -2309,6 +2314,7 @@ version = "0.3.3"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "program-about",
  "serde_json",
  "shown-pictures",
  "windows 0.101.0",
@@ -2324,6 +2330,7 @@ dependencies = [
  "gpui",
  "gpui_platform_windows",
  "own-window",
+ "program-about",
  "ring",
  "rustls",
  "serde",
@@ -2594,6 +2601,7 @@ dependencies = [
  "ft-plugin-run",
  "image",
  "png 0.18.1",
+ "program-about",
  "serde",
  "serde_json",
  "shown-pictures",
@@ -2649,6 +2657,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "own-window",
+ "program-about",
  "raw-window-handle",
  "windows 0.101.0",
 ]
@@ -2877,6 +2886,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "own-window",
+ "program-about",
  "raw-window-handle",
  "rcgen",
  "ring",
@@ -3638,6 +3648,7 @@ dependencies = [
  "preview-pdf",
  "preview-text",
  "preview-window",
+ "program-about",
  "safe-read",
  "serde",
  "serde_json",
@@ -3766,6 +3777,14 @@ checksum = "4488a4a36b9a4ba6b9334a32a39971f77c1436ec82c38707bce707699cc3bbcb"
 dependencies = [
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "program-about"
+version = "0.1.0"
+dependencies = [
+ "embed-resource",
+ "serde_json",
 ]
 
 [[package]]
@@ -4234,6 +4253,7 @@ dependencies = [
  "image",
  "line-field",
  "own-window",
+ "program-about",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -4715,6 +4735,7 @@ dependencies = [
  "gpui_platform_windows",
  "image",
  "own-window",
+ "program-about",
  "raw-window-handle",
  "serde_json",
  "skrifa 0.50.0",
@@ -4873,6 +4894,7 @@ dependencies = [
  "gpui_platform_windows",
  "line-field",
  "own-window",
+ "program-about",
  "raw-window-handle",
  "serde",
  "serde_json",
@@ -5065,6 +5087,7 @@ dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "png 0.18.1",
+ "program-about",
  "serde",
  "serde_json",
  "tinyimg-core",
@@ -5424,6 +5447,7 @@ version = "0.3.1"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "program-about",
  "shown-pictures",
  "windows 0.101.0",
  "windows-core 0.101.0",
