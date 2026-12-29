@@ -1,5 +1,5 @@
-//! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable;
-//! and which window is in front.
+//! The monitors through Windows' monitor configuration functions (`Dxva2`), which speak DDC/CI over the picture's cable,
+//! a laptop's own screen through [`Own`]; and which window is in front.
 
 use std::cell::Cell;
 use std::time::Duration;
@@ -24,6 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::config::{self, until_nul, Target};
 use crate::desk::{Desk, Screen};
 use crate::maker;
+use crate::own::Own;
 use crate::place::{self, Area};
 
 /// How often a monitor is asked before it counts as one that does not answer, and how long it is left alone in between.
@@ -52,6 +53,9 @@ pub struct Monitors {
     missed: bool,
     /// The numbers the panel knows the monitors by: a monitor's is one more than its place here.
     keys: Vec<Key>,
+    own: Own,
+    /// There is one built-in screen and no other.
+    only: bool,
 }
 
 /// What makes a monitor the same one: the part of the desktop, which of those behind it, and Windows' path of it, since
@@ -99,6 +103,8 @@ struct Open {
     handle: Handle,
     /// The monitor's own numbers for the darkest and the brightest, as it said last: they may change with its mode.
     range: Cell<Option<(u32, u32)>>,
+    /// Windows' path of it, for a built-in one, which is not asked over the cable. Empty when Windows does not say.
+    own: Option<String>,
 }
 
 /// A monitor's, let go with this.
@@ -189,6 +195,8 @@ impl Monitors {
             told: None,
             missed: false,
             keys: Vec::new(),
+            own: Own::default(),
+            only: false,
         }
     }
 
@@ -248,6 +256,7 @@ impl Desk for Monitors {
         if self.told.is_some() && !anew && same {
             return None;
         }
+        self.only = targets.iter().filter(|t| t.built_in).count() == 1;
         let mut old = std::mem::take(&mut self.open);
         let mut about = Vec::new();
         let mut areas = Vec::new();
@@ -265,7 +274,13 @@ impl Desk for Monitors {
                         let (device, path) = (place.device.clone(), path.clone());
                         let id = self.id(Key { device, nth, path });
                         let range = Cell::new(None);
-                        Open { id, handle, range }
+                        let own = None;
+                        Open {
+                            id,
+                            handle,
+                            range,
+                            own,
+                        }
                     };
                     handles.into_iter().enumerate().map(open).collect()
                 }
@@ -281,10 +296,14 @@ impl Desk for Monitors {
                 first = Some(areas.len());
             }
             let alone = behind.len() == 1;
-            for open in behind {
+            for mut open in behind {
                 // One from before it was known which monitor it is, is none of these yet.
                 let path = &self.keys[open.id as usize - 1].path;
-                about.push(there.filter(|t| alone && t.path == *path));
+                let its = there.filter(|t| alone && t.path == *path);
+                open.own = its
+                    .filter(|t| t.built_in)
+                    .map(|t| t.path.clone().unwrap_or_default());
+                about.push(its);
                 self.open.push(open);
                 areas.push(place.area);
             }
@@ -326,12 +345,19 @@ impl Desk for Monitors {
 
     fn read(&mut self, id: u32, once: bool) -> Option<i32> {
         let tries = if once { 1 } else { TRIES };
-        self.open.iter().find(|o| o.id == id)?.read(tries)
+        let one = self.open.iter().find(|o| o.id == id)?;
+        match &one.own {
+            Some(path) => self.own.read(path, self.only),
+            None => one.read(tries),
+        }
     }
 
     fn set(&mut self, id: u32, percent: i32) -> bool {
         let one = self.open.iter().find(|o| o.id == id);
-        one.is_some_and(|o| o.set(percent))
+        one.is_some_and(|one| match &one.own {
+            Some(path) => self.own.set(path, self.only, percent),
+            None => one.set(percent),
+        })
     }
 
     fn rate(&mut self, id: u32, rate: u32, keep: bool) -> bool {
@@ -452,6 +478,7 @@ mod tests {
             id: 1,
             handle: Handle(HANDLE::default()),
             range: Cell::new(None),
+            own: None,
         };
         assert_eq!(one.says(0, 50, 100), Some(50));
         assert_eq!(one.says(0, 25, 50), Some(50));

@@ -135,11 +135,7 @@ enum Level {
 impl One {
     fn new(screen: Screen) -> One {
         One {
-            level: if screen.built_in {
-                Level::Silent
-            } else {
-                Level::NotYet
-            },
+            level: Level::NotYet,
             screen,
             base: 0,
             before: None,
@@ -226,8 +222,7 @@ impl Panel {
                 let before = known(self);
                 let mut old = self.screens.take().unwrap_or_default();
                 let mut one = |screen: Screen| {
-                    let same =
-                        |o: &One| o.screen.id == screen.id && o.screen.built_in == screen.built_in;
+                    let same = |o: &One| o.screen.id == screen.id;
                     match old.iter().position(same) {
                         Some(at) => One {
                             screen,
@@ -943,7 +938,7 @@ impl Panel {
             Level::Silent => {
                 let locked = one.hdr() == Some(true);
                 let why = match screen.built_in {
-                    true => "笔记本自带的屏幕，还不能调亮度",
+                    true => "Windows 没有让它调亮度，更新显卡驱动后再试",
                     false if locked => "没有回应。HDR 开着时，有的显示器不让改亮度",
                     false => "没有回应，请在显示器自己的菜单里打开 DDC/CI",
                 };
@@ -1648,10 +1643,18 @@ mod tests {
             ..Screen::default()
         };
         panel.news(News::Screens(vec![own]));
-        assert!(panel.settled(), "it is not asked");
+        assert!(!panel.settled(), "it is asked as the others are");
+        assert_eq!(drawn().unwrap()[0], "自带的屏幕：正在读取…");
+        panel.news(News::Read {
+            id: 0,
+            percent: None,
+            through: 0,
+        });
+        assert!(panel.settled());
         let shown = drawn().unwrap();
         let no = "没有能调亮度的显示器，其他功能在「详情」里 [详情] [关闭屏幕]";
-        assert_eq!(shown, ["自带的屏幕：笔记本自带的屏幕，还不能调亮度", no]);
+        let why = "自带的屏幕：Windows 没有让它调亮度，更新显卡驱动后再试";
+        assert_eq!(shown, [why, no]);
         for (text, foot) in [
             ("144hz", "这个显示器不能改刷新率 [详情] [关闭屏幕]"),
             ("hdr", "这个显示器不支持 HDR [详情] [关闭屏幕]"),

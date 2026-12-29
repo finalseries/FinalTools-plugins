@@ -1,7 +1,7 @@
-//! 显示器亮度, a FinalTools plug-in: a slider for each external monitor's own brightness, buttons that move all of them, and a
+//! 显示器亮度, a FinalTools plug-in: a slider for each monitor's own brightness, buttons that move all of them, and a
 //! page for each with what it is, its name, its refresh rate and HDR.
 //!
-//! One thread talks with the monitors and lives as long as the panel ([`desk::work`] over [`ddc`] and [`config`]), since one word to a
+//! One thread talks with the monitors and lives as long as the panel ([`desk::work`] over [`ddc`], [`own`] and [`config`]), since one word to a
 //! monitor takes some 50 ms. It does what the person asked last and tells the [`panel::Panel`] what it read; the panel
 //! draws itself. While FinalTools' window is hidden no monitor is asked anything. The names the person gives the monitors
 //! ([`names`]) are the record the host keeps.
@@ -22,6 +22,9 @@ mod config;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod ddc;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod own;
 
 #[cfg(windows)]
 pub use plugin::Display;

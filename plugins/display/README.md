@@ -1,6 +1,6 @@
 # 显示器亮度
 
-调整显示器自己的亮度（不是在画面上盖一层黑）、刷新率和 HDR，也看得到它的品牌、型号和规格。
+调整显示器和笔记本屏幕自己的亮度（不是在画面上盖一层黑）、刷新率和 HDR，也看得到它的品牌、型号和规格。
 
 在输入框打 `ld`（或 `显示器`、`亮度`、`display`、`brightness`）打开面板。
 
@@ -36,7 +36,9 @@
 
 ## 支持的显示器
 
-调亮度要外接显示器支持 DDC/CI，大多数都支持，但有些要先在显示器自己的菜单里打开；打开以后，面板约 3 秒内会自己接上。扩展坞、转接头或 KVM 可能不转送。笔记本自带的屏幕还不能调亮度，其他功能都可以用。
+调亮度要外接显示器支持 DDC/CI，大多数都支持，但有些要先在显示器自己的菜单里打开；打开以后，面板约 3 秒内会自己接上。扩展坞、转接头或 KVM 可能不转送。
+
+笔记本自带的屏幕由 Windows 调亮度，和系统设置里的亮度是同一个，不需要管理员权限。有的笔记本只有几档，例如每 10% 一档，这时会用最接近的那一档。显卡驱动没有提供亮度时调不了，面板会说明；和外接显示器显示同样的画面（镜像）时也调不了它，其他功能都可以用。
 
 品牌由显示器自己报的三个字母认出来。没有 logo 的品牌显示一个显示器图标，不认识的只显示型号。
 
@@ -52,6 +54,6 @@ cargo test -p display --lib -- --ignored --nocapture       # 会改本机的亮�
 cargo test -p display --test host -- --nocapture           # 用 FinalTools 自己的宿主跑发行版程序，只读取
 ```
 
-`src/desk.rs` 是和显示器说话的线程，`src/panel.rs` 是面板，`src/typed.rs` 读输入的字，`src/place.rs` 说显示器在哪边，`src/names.rs` 记你设的别名，`src/edid.rs` 读显示器报的规格，`src/maker.rs` 是品牌和 logo；`src/ddc.rs`（亮度）和 `src/config.rs`（刷新率、HDR、型号）是 Windows 的接口，全部 `unsafe` 代码都在这两个文件里。
+`src/desk.rs` 是和显示器说话的线程，`src/panel.rs` 是面板，`src/typed.rs` 读输入的字，`src/place.rs` 说显示器在哪边，`src/names.rs` 记你设的别名，`src/edid.rs` 读显示器报的规格，`src/maker.rs` 是品牌和 logo；`src/ddc.rs`（外接显示器的亮度）、`src/own.rs`（笔记本屏幕的亮度，走 WMI）和 `src/config.rs`（刷新率、HDR、型号）是 Windows 的接口，全部 `unsafe` 代码都在这三个文件里。
 
 logo 取自 [Simple Icons](https://simpleicons.org/)，见 `LICENSE-simple-icons`；商标属于各自的公司。
