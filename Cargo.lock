@@ -850,7 +850,7 @@ dependencies = [
 
 [[package]]
 name = "currency"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2312,7 +2312,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "homeassistant"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "input-check"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2880,7 +2880,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.4.3"
+version = "0.4.4"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -5106,7 +5106,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.3.6"
+version = "0.3.7"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -5467,7 +5467,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "volume"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

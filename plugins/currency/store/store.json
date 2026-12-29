@@ -1,6 +1,6 @@
 {
-  "version": "0.4.1",
-  "released": "2026-12-28",
+  "version": "0.4.2",
+  "released": "2026-12-30",
   "summary": "打「100 usd」，马上看到等于多少人民币",
   "features": [
     "打了就有答案，按 Enter 复制",
@@ -13,8 +13,7 @@
     "断网时用上次的汇率，并写明是哪一天的"
   ],
   "changes": [
-    "换了新图标，和其他插件是同一套",
-    "读取和保存汇率更省资源"
+    "在任务管理器和音量合成器里显示自己的名称和图标"
   ],
   "network": "从 Frankfurter 和 CoinGecko 下载整张表，连不上时改用 currency-api 和 Coinbase；你打的金额和货币不会送出去",
   "running": "关掉面板就结束",
