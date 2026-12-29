@@ -56,6 +56,8 @@ pub const MAX_COLUMNS: u8 = 8;
 pub const MAX_SPOTS: usize = 32;
 /// Dials side by side.
 pub const MAX_DIALS: usize = 5;
+/// Small ones under them.
+pub const MAX_SMALL_DIALS: usize = 24;
 /// Lines at the foot of a dial.
 pub const MAX_DIAL_LINES: usize = 3;
 /// Buttons of one dial.
@@ -208,8 +210,13 @@ pub enum Kind {
     /// Three or more stand; one or two lie, the rings beside the words. A press on one of its buttons is
     /// [`Event::RowButton`], with the dial as the row. `stays`: this is about one of the dials of the tree before, and the
     /// panel stays as high as it was for that one, which the cards fill (the first that say so, where several do).
+    /// `rest`: small cards under them, four side by side, for those there are too many of. The ones above are then less high
+    /// and always stand. A small one shows its rings, `title`, and under it `value` with `unit` and the first line of `note`; a press on it is
+    /// [`Event::RowClicked`], and it has no buttons. Only to a host whose `Hello` said `stacks`.
     Dials {
         dials: Vec<Dial>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        rest: Vec<Dial>,
         #[serde(default, skip_serializing_if = "is_false")]
         stays: bool,
     },
@@ -265,6 +272,9 @@ pub enum Kind {
     /// the tree that are its parts, and a `large` panel is then drawn as a talk ([`Chat`]). Anywhere else, and in a tree that
     /// has no such parts, it is nothing and they are drawn as they are. At most one in a tree.
     Chat(Box<Chat>),
+    /// This panel is a ticket of paper. As a [`Kind::Chat`] it has nothing of its own to show and names the components that are
+    /// its parts, which a `large` panel then draws as a ticket ([`Ticket`]). At most one in a tree, and not beside a talk.
+    Ticket(Box<Ticket>),
     Divider,
     /// A kind of a later host: drawn as a line that says so. A plug-in does not send this one.
     #[serde(other)]
@@ -362,6 +372,10 @@ pub struct Dial {
     /// What it shows is being asked for again, or old: its rings and its number are paler.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pale: bool,
+    /// The card asks to be seen, with light in this colour around it: `info` is blue. Its foot, or the note of a small one, has
+    /// the colour too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub halo: Option<Level>,
 }
 
 /// Something and how much of it, at the two ends of a line.
@@ -465,6 +479,42 @@ pub struct ChatTurn {
     pub answer: Vec<String>,
 }
 
+/// What of a panel is what of a ticket: one thing the person makes, such as a link to some files, with a stub that comes off
+/// when it is made, and the stubs of those made before.
+///
+/// The parts stand in the tree's column itself, not deeper in it. What is in the column and named by none of these is drawn
+/// between the ticket and the stubs. A drop zone is not drawn: the ticket is where files are dropped.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ticket {
+    /// What is on the paper, from its top. The first title is large. A list is names in two columns, and the first button of a
+    /// row, a cross, is what takes that one away. A progress is bars at the paper's foot, with the hint before it over them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paper: Vec<String>,
+    /// What is on the stub, from its top; its buttons are at its foot. With neither this nor `paper` there is no ticket, and
+    /// the stubs have the panel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stub: Vec<String>,
+    /// The stub is off.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub torn: bool,
+    /// It cannot go on as it is: the hints on the paper are in the warning colour.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stopped: bool,
+    /// Texts and buttons of the ticket that waits, which looks out from under this one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub next: Vec<String>,
+    /// The [`Kind::List`] whose rows are the stubs of those before, or empty. A row's buttons take the place of its subtitle
+    /// and of what is at its right while the pointer or the keyboard is on it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kept: String,
+    /// The rows of that list whose time is over soon: what is at their right is in the warning colour.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soon: Vec<String>,
+    /// Those whose time is over: they are paler.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub over: Vec<String>,
+}
+
 /// One thing that can be done on a panel.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Action {
@@ -559,6 +609,7 @@ pub enum Event {
     Slid { id: String, value: i32, done: bool },
     /// Files dropped on a drop zone. Each gets a [`FileId`] the plug-in reads it through; the host keeps the paths.
     Dropped { id: String, files: Vec<DroppedFile> },
+    /// A row of a list, or a small card of dials.
     RowClicked { list: String, row: String },
     /// A button of a list's row, or of a dial.
     RowButton { list: String, row: String, button: String },
@@ -640,7 +691,7 @@ pub enum Fault {
     Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
-    /// No dials or more than [`MAX_DIALS`]; one with more rings, lines or buttons than it may have, a ring over 100, or a
+    /// No dials or more than [`MAX_DIALS`]; more than [`MAX_SMALL_DIALS`] small ones, or one with a button; one with more rings, lines or buttons than it may have, a ring over 100, or a
     /// button with a glow that does not fit ([`Glow::fits`]).
     Dials(String),
     /// A text area of no lines or more than [`MAX_LINES`].
@@ -648,6 +699,9 @@ pub enum Fault {
     /// A second [`Kind::Chat`], one whose `who`, `model`, rows or turns name what is not there or is of another kind, one
     /// thing named for two parts, or faces that are not one for each option.
     Chat(String),
+    /// A second [`Kind::Ticket`] or one beside a [`Kind::Chat`], one that names what is not there or is of another kind, or one
+    /// thing named for two parts.
+    Ticket(String),
     /// No actions or more than [`MAX_ACTIONS`], a second [`Kind::Actions`], a shortcut that is none, or one given twice.
     Actions(String),
 }
@@ -743,6 +797,11 @@ impl Tree {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { dials, .. }) if dials.iter().any(|d| d.id == dial && d.buttons.iter().any(|b| b.id == button && b.enabled)))
     }
 
+    /// Whether dials `id` are there with the small card `dial`.
+    pub fn small_dial(&self, id: &str, dial: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Dials { rest, .. }) if rest.iter().any(|d| d.id == dial))
+    }
+
     /// Whether picture `id` is there and has `spot`.
     pub fn has_spot(&self, id: &str, spot: &str) -> bool {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Picture { spots, .. }) if spots.iter().any(|s| s.id == spot))
@@ -761,10 +820,46 @@ impl Tree {
         let mut chats = Vec::new();
         self.root.chats(&mut chats);
         match chats[..] {
-            [] => Ok(()),
-            [(_, chat)] if self.has_parts(chat) => Ok(()),
-            [(id, _), ..] => Err(Fault::Chat(id.into())),
+            [] => {}
+            [(_, chat)] if self.has_parts(chat) => {}
+            [(id, _), ..] => return Err(Fault::Chat(id.into())),
         }
+        let mut tickets = Vec::new();
+        self.root.tickets(&mut tickets);
+        match tickets[..] {
+            [] => Ok(()),
+            [(_, ticket)] if chats.is_empty() && self.is_ticket(ticket) => Ok(()),
+            [(id, _), ..] => Err(Fault::Ticket(id.into())),
+        }
+    }
+
+    /// The ticket this panel is, if it is one.
+    pub fn ticket(&self) -> Option<&Ticket> {
+        let mut tickets = Vec::new();
+        self.root.tickets(&mut tickets);
+        tickets.first().map(|(_, ticket)| *ticket)
+    }
+
+    /// Whether all that a ticket names is there, and once.
+    fn is_ticket(&self, ticket: &Ticket) -> bool {
+        let Kind::Column { children } = &self.root.kind else { return false };
+        let kind = |id: &str| children.iter().find(|n| n.id == id).map(|n| &n.kind);
+        let part = |id: &String| kind(id).is_some_and(|k| !matches!(k, Kind::Ticket(_) | Kind::Actions { .. } | Kind::DropZone { .. }));
+        let waits = |id: &String| matches!(kind(id), Some(Kind::Text { .. } | Kind::Button { .. }));
+        let rows: &[ListRow] = match kind(&ticket.kept) {
+            Some(Kind::List { rows }) => rows,
+            _ if ticket.kept.is_empty() => &[],
+            _ => return false,
+        };
+        let row = |id: &String| rows.iter().any(|r| r.id == *id);
+        let some = |ids: &[String]| ids.len() <= rows.len() && ids.iter().all(row);
+        let mut named: Vec<&String> = [&ticket.paper, &ticket.stub, &ticket.next].into_iter().flatten().collect();
+        named.extend(Some(&ticket.kept).filter(|k| !k.is_empty()));
+        let many = named.len();
+        let there = many <= MAX_NODES && named.iter().all(|id| part(id)) && ticket.next.iter().all(waits);
+        named.sort_unstable();
+        named.dedup();
+        there && named.len() == many && some(&ticket.soon) && some(&ticket.over)
     }
 
     /// The talk this panel is, if it is one.
@@ -958,9 +1053,9 @@ impl Node {
                     return Err(Fault::Gallery(self.id.clone()));
                 }
             }
-            Kind::Dials { dials, .. } => {
-                unique(dials.iter().map(|d| d.id.as_str()))?;
-                for d in dials {
+            Kind::Dials { dials, rest, .. } => {
+                unique(dials.iter().chain(rest).map(|d| d.id.as_str()))?;
+                for d in dials.iter().chain(rest) {
                     unique(d.buttons.iter().map(|b| b.id.as_str()))?;
                     let lines = d.lines.iter().flat_map(|l| [&l.left, &l.right]);
                     let texts = [&d.title, &d.subtitle, &d.value, &d.unit, &d.label, &d.note, &d.foot].into_iter().chain(lines);
@@ -969,7 +1064,8 @@ impl Node {
                 let fits = |d: &Dial| {
                     d.rings.len() <= MAX_RINGS && d.rings.iter().all(|r| r.fits()) && d.lines.len() <= MAX_DIAL_LINES && d.buttons.len() <= MAX_DIAL_BUTTONS && d.buttons.iter().all(|b| b.glow.is_none_or(|g| g.fits()))
                 };
-                if !(1..=MAX_DIALS).contains(&dials.len()) || !dials.iter().all(fits) {
+                let small = rest.len() <= MAX_SMALL_DIALS && rest.iter().all(|d| d.buttons.is_empty());
+                if !(1..=MAX_DIALS).contains(&dials.len()) || !small || !dials.iter().chain(rest).all(fits) {
                     return Err(Fault::Dials(self.id.clone()));
                 }
             }
@@ -988,7 +1084,7 @@ impl Node {
                 }
             }
             // What it names is looked at once the whole tree has passed ([`Tree::check`]).
-            Kind::Chat(_) | Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
+            Kind::Chat(_) | Kind::Ticket(_) | Kind::Icon { .. } | Kind::Divider | Kind::Unknown => {}
         }
         Ok(())
     }
@@ -1006,6 +1102,14 @@ impl Node {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.chats(out)),
             Kind::Chat(chat) => out.push((&self.id, chat)),
+            _ => {}
+        }
+    }
+
+    fn tickets<'a>(&'a self, out: &mut Vec<(&'a str, &'a Ticket)>) {
+        match &self.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| c.tickets(out)),
+            Kind::Ticket(ticket) => out.push((&self.id, ticket)),
             _ => {}
         }
     }
@@ -1127,6 +1231,75 @@ mod tests {
         assert_eq!(two.check(), Err(Fault::Chat("chat".into())));
     }
 
+    /// A ticket with one that waits, and two stubs of others.
+    fn ticket() -> Tree {
+        let row = |id: &str| ListRow { id: id.into(), icon: None, title: id.into(), subtitle: String::new(), right: String::new(), buttons: vec![] };
+        let text = |id: &str| node(id, Kind::Text { text: id.into(), style: TextStyle::Body });
+        let button = |id: &str| node(id, Kind::Button { label: id.into(), enabled: true, strong: false });
+        let names = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect();
+        let parts = Ticket { paper: names(&["title", "bars"]), stub: names(&["go"]), next: names(&["waits", "drop-it"]), kept: "made".into(), soon: names(&["1"]), over: names(&["2"]), ..Ticket::default() };
+        let children = vec![
+            text("title"),
+            node("bars", Kind::Progress { value: Some(0.5) }),
+            button("go"),
+            text("waits"),
+            button("drop-it"),
+            text("between"),
+            node("files", Kind::DropZone { label: String::new(), accept: vec![], multiple: true, slim: true }),
+            node("made", Kind::List { rows: vec![row("1"), row("2")] }),
+            node("inside", Kind::Row { children: vec![text("deep")] }),
+            node("ticket", Kind::Ticket(Box::new(parts))),
+        ];
+        Tree { root: column("root", children) }
+    }
+
+    #[test]
+    fn a_ticket_names_parts_that_are_there() {
+        fn of(tree: &mut Tree) -> &mut Ticket {
+            let Kind::Column { children } = &mut tree.root.kind else { unreachable!() };
+            let Some(Kind::Ticket(ticket)) = children.last_mut().map(|n| &mut n.kind) else { unreachable!() };
+            ticket
+        }
+        assert_eq!(ticket().check(), Ok(()));
+        assert_eq!(ticket().ticket().map(|t| t.kept.as_str()), Some("made"));
+        let good: [fn(&mut Ticket); 2] = [|t| *t = Ticket::default(), |t| *t = Ticket { kept: "made".into(), ..Ticket::default() }];
+        for change in good {
+            let mut tree = ticket();
+            change(of(&mut tree));
+            assert_eq!(tree.check(), Ok(()));
+        }
+        let bad: [fn(&mut Ticket); 11] = [
+            |t| t.paper[0] = "gone".into(),
+            |t| t.paper[0] = "deep".into(),
+            |t| t.paper[0] = "files".into(),
+            |t| t.paper[0] = String::new(),
+            |t| t.stub[0] = "ticket".into(),
+            |t| t.stub[0] = "title".into(),
+            |t| t.next[0] = "inside".into(),
+            |t| t.kept = "title".into(),
+            |t| t.kept = "between".into(),
+            |t| t.soon[0] = "3".into(),
+            |t| t.kept.clear(),
+        ];
+        for (i, change) in bad.iter().enumerate() {
+            let mut tree = ticket();
+            change(of(&mut tree));
+            assert_eq!(tree.check(), Err(Fault::Ticket("ticket".into())), "{i}");
+        }
+        let mut two = ticket();
+        let Kind::Column { children } = &mut two.root.kind else { unreachable!() };
+        children.push(node("second", Kind::Ticket(Box::default())));
+        assert_eq!(two.check(), Err(Fault::Ticket("ticket".into())));
+        // Nor is it one deeper in the tree, or beside a talk.
+        let deep = Tree { root: column("all", vec![ticket().root]) };
+        assert_eq!(deep.check(), Err(Fault::Ticket("ticket".into())));
+        let mut beside = talk();
+        let Kind::Row { children } = &mut beside.root.kind else { unreachable!() };
+        let Kind::Column { children } = &mut children[1].kind else { unreachable!() };
+        children.push(node("ticket", Kind::Ticket(Box::default())));
+        assert_eq!(beside.check(), Err(Fault::Ticket("ticket".into())));
+    }
+
     fn panel() -> Tree {
         Tree {
             root: column(
@@ -1199,7 +1372,7 @@ mod tests {
         let glow = |step| Some(Glow { step, left: 1, of: 72, look: GlowLook::Dust });
         let ring = Ring { value: 100, ..Ring::default() };
         let dial = |id: &str| Dial { id: id.into(), rings: vec![ring; MAX_RINGS], title: "x".into(), buttons: vec![button("a", true, glow(MAX_GLOW)), button("b", false, None)], ..Dial::default() };
-        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, stays: false }) };
+        let tree = |dials: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials, rest: vec![], stays: false }) };
         let ids = ["1", "2", "3", "4", "5", "6"];
         let all = |n: usize| tree(ids[..n].iter().map(|id| dial(id)).collect());
         assert_eq!((all(1).check(), all(MAX_DIALS).check()), (Ok(()), Ok(())));
@@ -1222,6 +1395,13 @@ mod tests {
         assert_eq!(tree(vec![Dial { note: "a\tb".into(), ..dial("1") }]).check(), Err(Fault::Text("d".into())));
         let t = all(2);
         assert!(t.dial_has("d", "2", "a"));
+        let small = |id: &str| Dial { buttons: vec![], ..dial(id) };
+        let with = |rest: Vec<Dial>| Tree { root: node("d", Kind::Dials { dials: vec![dial("1")], rest, stays: false }) };
+        let many = |n: usize| with((0..n).map(|k| small(&format!("s{k}"))).collect());
+        assert_eq!((many(MAX_SMALL_DIALS).check(), many(MAX_SMALL_DIALS + 1).check()), (Ok(()), Err(Fault::Dials("d".into()))));
+        assert_eq!(with(vec![dial("2")]).check(), Err(Fault::Dials("d".into())), "a small one has no buttons");
+        assert_eq!(with(vec![small("1")]).check(), Err(Fault::Duplicate("1".into())));
+        assert!(many(1).small_dial("d", "s0") && !many(1).small_dial("d", "1") && !many(1).small_dial("e", "s0"));
         for (id, of, button) in [("d", "2", "b"), ("d", "2", "c"), ("d", "3", "a"), ("e", "2", "a")] {
             assert!(!t.dial_has(id, of, button), "{id} {of} {button}");
         }

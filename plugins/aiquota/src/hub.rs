@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE};
-use ft_plugin_guest::core::ui::Event;
+use ft_plugin_guest::core::ui::{Event, MAX_SMALL_DIALS};
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
 
@@ -16,6 +16,7 @@ use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
 use crate::kept::{Kept, Pending, Store, DAYS};
 use crate::service::{Account, Card, Failure, Reading, Service, ALL};
+use crate::urge;
 
 /// Seconds after which what a program said is asked for again when the person looks.
 const FRESH: u64 = 5 * 60;
@@ -92,8 +93,12 @@ pub struct State {
     pub spending: Option<Account>,
     /// The account whose removal was asked for once.
     pub removing: Option<Account>,
+    /// The account whose small card was pressed: it has a large one until the panel closes.
+    pub picked: Option<Account>,
     /// What came of the last sign-in.
     pub note: String,
+    /// This FinalTools shows one ring for each service with the others over it, and small cards.
+    stacks: bool,
     pictures: Pictures,
     open: bool,
 }
@@ -105,6 +110,15 @@ impl State {
         let mut all: Vec<_> = first.chain(self.kept.added.iter().copied()).collect();
         all.sort();
         all
+    }
+
+    /// How many of them can be on.
+    pub fn room(&self) -> usize {
+        if self.stacks {
+            MAX_SMALL_DIALS
+        } else {
+            MAX_GAUGES
+        }
     }
 
     pub fn now(&self, account: Account) -> Now {
@@ -132,7 +146,7 @@ impl State {
     /// heard of for the longest time.
     fn fit(&mut self, before: &[Account]) -> bool {
         let mut on = self.shown();
-        let over = on.len().saturating_sub(MAX_GAUGES);
+        let over = on.len().saturating_sub(self.room());
         let heard = |a: &Account| self.kept.said.get(a).map(|r| r.at);
         on.sort_by_key(|a| (before.contains(a), heard(a), std::cmp::Reverse(*a)));
         self.kept.off.extend(on.into_iter().take(over));
@@ -140,7 +154,30 @@ impl State {
     }
 }
 
+/// Lets so many programs run at a time: each is a whole one, and there may be many accounts.
+#[derive(Default)]
+struct Gate {
+    running: Mutex<usize>,
+    ended: Condvar,
+}
+
+impl Gate {
+    const MOST: usize = 5;
+
+    fn through<T>(&self, run: impl FnOnce() -> T) -> T {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        let full = |running: &mut usize| *running >= Self::MOST;
+        let running = self.ended.wait_while(running, full);
+        *running.unwrap_or_else(PoisonError::into_inner) += 1;
+        let of = run();
+        *self.running.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.ended.notify_one();
+        of
+    }
+}
+
 pub struct Hub {
+    gate: Gate,
     store: Store,
     world: Box<dyn Ask>,
     remote: Remote,
@@ -150,13 +187,20 @@ pub struct Hub {
 impl Hub {
     /// Shows what was kept. No program is asked before the person looks.
     pub fn new(store: Store, world: Box<dyn Ask>, remote: Remote) -> Arc<Hub> {
+        let stacks = remote.takes_stacks();
+        Hub::begin(store, world, remote, stacks)
+    }
+
+    fn begin(store: Store, world: Box<dyn Ask>, remote: Remote, stacks: bool) -> Arc<Hub> {
         let kept = store.read();
         let state = State {
             unread: kept.is_none(),
             kept: kept.unwrap_or_default(),
+            stacks,
             ..State::default()
         };
         let hub = Hub {
+            gate: Gate::default(),
             store,
             world,
             remote,
@@ -226,8 +270,18 @@ impl Hub {
         let now = self.world.now();
         let clock = |unix| self.world.local(unix);
         let dark = self.remote.dark();
-        let gauge = |a: Account| (a.service.logo(dark), draw::gauge(state, a, now, &clock));
-        let gauges: Vec<_> = state.shown().into_iter().map(gauge).collect();
+        let shown = state.shown();
+        let gauges: Vec<_> = if state.stacks {
+            let stack = |(front, others): (Account, Vec<Account>)| {
+                let gauge = draw::stack(state, front, &others, now, &clock);
+                (front.service.logo(dark), gauge)
+            };
+            let stacks = urge::stacks(state, &shown, now);
+            stacks.into_iter().map(stack).collect()
+        } else {
+            let gauge = |a: Account| (a.service.logo(dark), draw::gauge(state, a, now, &clock));
+            shown.into_iter().map(gauge).collect()
+        };
         self.remote.gauges(&gauges);
         if state.open {
             let tree = draw::panel(state, now, dark, &clock);
@@ -296,7 +350,8 @@ impl Hub {
             (of.busy, of.tried) = (true, Some(now));
             let hub = self.clone();
             std::thread::spawn(move || {
-                let said = hub.world.ask(account, &program, all || !known);
+                let ask = || hub.world.ask(account, &program, all || !known);
+                let said = hub.gate.through(ask);
                 hub.said(account, said);
             });
         }
@@ -397,6 +452,7 @@ impl Hub {
     pub fn close(&self) {
         let mut state = self.state();
         state.open = false;
+        state.picked = None;
         if state.spending.is_none() && state.signing.is_none() {
             state.view = View::Dials;
         }
@@ -457,7 +513,7 @@ impl Hub {
                 let before = state.kept.off.clone();
                 if !*on {
                     state.kept.off.insert(account);
-                } else if state.shown().len() < MAX_GAUGES {
+                } else if state.shown().len() < state.room() {
                     state.kept.off.remove(&account);
                 }
                 if state.kept.off != before && !self.save(&state) {
@@ -487,6 +543,7 @@ impl Hub {
                         .notify("设置保存不了，提醒没有改变", Level::Warning);
                 }
             }
+            Event::RowClicked { row, .. } => state.picked = found(&state, row).or(state.picked),
             Event::RowButton { row, button, .. } => {
                 let Some(account) = found(&state, row) else {
                     return;
@@ -737,7 +794,7 @@ impl Hub {
             Ok(said) => {
                 let mail = said.mail.as_deref().unwrap_or(name);
                 let before = state.kept.clone();
-                if new && state.shown().len() >= MAX_GAUGES {
+                if new && state.shown().len() >= state.room() {
                     state.kept.off.insert(account);
                 }
                 state.kept.added.insert(account);
@@ -901,6 +958,13 @@ mod tests {
     }
 
     fn hub(folder: &Folder, world: &Arc<World>) -> Arc<Hub> {
+        let store = Store::new(folder.0.clone());
+        // As a FinalTools that has a ring for each account.
+        Hub::begin(store, Box::new(world.clone()), Remote::default(), false)
+    }
+
+    /// As one that has a ring for each service.
+    fn stacked(folder: &Folder, world: &Arc<World>) -> Arc<Hub> {
         let store = Store::new(folder.0.clone());
         Hub::new(store, Box::new(world.clone()), Remote::default())
     }
@@ -1861,6 +1925,102 @@ mod tests {
         next.look(false);
         let back = settled(&next);
         assert!(!back.has("restart") && back.gauges.len() == 2);
+    }
+
+    #[test]
+    fn a_service_has_one_ring_and_the_panel_small_cards() {
+        let folder = Folder::new();
+        let gemini = |number| Account {
+            service: Service::Gemini,
+            number,
+        };
+        let of = |name: &str, left, after| {
+            let limit = Limit::new(WEEK, left, Some(NOW + after));
+            Ok(said(&format!("{name}@example.com"), vec![limit]))
+        };
+        let world = world(&[
+            (CLAUDE, of("claude", 40.0, 5 * DAY)),
+            (CODEX, Ok(with_card(24.0, &[("x", DAY)]))),
+            (GEMINI, of("yohane", 80.0, 5 * DAY)),
+            (SECOND, of("namewong", 64.0, 9 * 3_600)),
+            (gemini(3), of("studio", 12.0, 2 * DAY)),
+            (gemini(4), of("home", 91.0, 6 * DAY)),
+        ]);
+        let kept = r#"{"off":["grok"],"added":["agy-2","agy-3","agy-4"]}"#;
+        std::fs::write(folder.0.join("kept.json"), kept).unwrap();
+        let hub = stacked(&folder, &world);
+        hub.open();
+        let now = settled(&hub);
+        let [claude, codex, front] = &now.gauges[..] else {
+            panic!("{:?}", now.words());
+        };
+        assert_eq!((claude.badge.as_str(), claude.others.len()), ("", 0));
+        assert_eq!((codex.glow, codex.halo), (Some(GLOW), None));
+        assert_eq!(
+            (front.badge.as_str(), front.halo),
+            ("Na", Some(Level::Info))
+        );
+        assert_eq!(front.card.as_ref().unwrap().foot, "快重置，还剩很多");
+        let each = front.others.iter();
+        let others: Vec<_> = each
+            .map(|o| (o.title.as_str(), o.note.as_str(), o.badge.as_str(), o.halo))
+            .collect();
+        let wanted = [
+            (
+                "studio · 12%",
+                "快用完 · 距重置2天",
+                "St",
+                Some(Level::Error),
+            ),
+            ("yohane · 80%", "距重置5天", "Yo", None),
+            ("home · 91%", "距重置6天", "Ho", None),
+        ];
+        assert_eq!(others, wanted);
+
+        let cards = |seen: &Seen| {
+            let tree = seen.tree.as_ref().unwrap();
+            let Some(Kind::Dials { dials, rest, .. }) = tree.find("dials").map(|n| &n.kind) else {
+                panic!("no dials");
+            };
+            let ids = |of: &[Dial]| of.iter().map(|d| d.id.clone()).collect::<Vec<_>>();
+            (ids(dials), ids(rest), rest.clone())
+        };
+        let (large, rest, small) = cards(&now);
+        assert_eq!(large, ["codex", "agy-2", "agy-3"]);
+        assert_eq!(rest, ["claude", "agy", "agy-4"]);
+        let first = (&small[0].title, &small[0].value, &small[0].note);
+        assert_eq!(first, (&"claude".into(), &"40".into(), &"5天".into()));
+        assert_eq!(now.dials()[0].buttons[0].label, "重置卡 ×1 · 还剩 24 小时");
+        assert_eq!(now.dials()[1].foot, "快重置，还剩很多");
+
+        // One that asks for something and has a card for later says so beside the time, for the button has the foot's place.
+        lock(&world.says).insert(CODEX, Ok(with_card(12.0, &[("x", 20 * DAY)])));
+        let seen = click(&hub, "again");
+        let low = seen.dials().iter().find(|d| d.id == "codex").unwrap();
+        assert_eq!(low.foot, "");
+        assert_eq!(low.note, "快用完");
+        lock(&world.says).insert(CODEX, Ok(with_card(24.0, &[("x", DAY)])));
+        click(&hub, "again");
+
+        // A small one that is pressed is large until the panel closes.
+        hub.event(&Event::RowClicked {
+            list: "dials".into(),
+            row: "agy".into(),
+        });
+        assert_eq!(cards(&settled(&hub)).0, ["agy", "codex", "agy-2"]);
+        hub.close();
+        hub.open();
+        assert_eq!(cards(&settled(&hub)).0, large);
+
+        // With none that asks for anything the program's own has the ring, and no name before half is gone.
+        lock(&world.says).insert(SECOND, of("namewong", 64.0, 3 * DAY));
+        lock(&world.says).insert(gemini(3), of("studio", 55.0, 2 * DAY));
+        let calm = click(&hub, "again");
+        let front = &calm.gauges[2];
+        assert_eq!((front.badge.as_str(), front.halo), ("", None));
+        assert_eq!(front.card.as_ref().unwrap().subtitle, "yohane@example.com");
+        lock(&world.says).insert(GEMINI, of("yohane", 50.0, 5 * DAY));
+        assert_eq!(click(&hub, "again").gauges[2].badge, "Yo");
     }
 
     #[test]

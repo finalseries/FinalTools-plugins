@@ -144,6 +144,15 @@ impl Remote {
         true
     }
 
+    /// Whether this FinalTools shows what stands over a gauge ([`Gauge::others`]) and the small cards of dials
+    /// ([`ft_plugin_core::ui::Kind::Dials`]). One from before them shows neither, so what is in them has to be somewhere else there.
+    pub fn takes_stacks(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_stacks());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Image indices refer to this slice, in order.
     pub fn blocks(&self, mut layout: ft_plugin_core::blocks::Layout, images: &[&[u8]]) {
         if !self.takes_blocks() {

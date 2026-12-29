@@ -1,17 +1,19 @@
 //! The rings in the input row, and the panel.
 
 use ft_plugin_guest::core::protocol::{
-    Gauge, GaugeCard, GaugeLine, Glow, GlowLook, Level, PictureId, Ring, MAX_BADGE, MAX_GAUGES,
+    Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, GlowLook, Level, PictureId, Ring, MAX_BADGE,
     MAX_GAUGE_LINES, MAX_GAUGE_TEXT,
 };
 use ft_plugin_guest::core::ui::{
-    Dial, DialButton, DialLine, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_DIAL_LINES,
+    Dial, DialButton, DialLine, Kind, Node, Picture, RowButton, TextStyle, Tree, MAX_DIALS,
+    MAX_DIAL_LINES,
 };
 
 use crate::ask::Outcome;
 use crate::hub::{State, Using, View, MOST};
 use crate::kept::{Remind, DAYS};
 use crate::service::{Account, Card, Failure, Limit, Reading, Service, ALL};
+use crate::urge::{self, Urge};
 
 /// What is older than this is shown with its time.
 const OLD: u64 = 30 * 60;
@@ -178,6 +180,91 @@ fn badge(state: &State, account: Account, shown: &[Account]) -> String {
     }
 }
 
+/// Light for what has no glow: blue where something would be lost, red where next to nothing is left.
+fn halo(urge: Option<Urge>) -> Option<Level> {
+    match urge? {
+        Urge::Unused(_) => Some(Level::Info),
+        Urge::Low(_) => Some(Level::Error),
+        Urge::LastDay(_) | Urge::Card(_) => None,
+    }
+}
+
+/// The same in words.
+fn asks(urge: Option<Urge>) -> Option<&'static str> {
+    match urge? {
+        Urge::Unused(_) => Some("快重置，还剩很多"),
+        Urge::Low(_) => Some("快用完"),
+        Urge::LastDay(_) | Urge::Card(_) => None,
+    }
+}
+
+/// Whose an account is, as short as it can be said.
+fn short(state: &State, account: Account) -> String {
+    let mail = state
+        .kept
+        .said
+        .get(&account)
+        .and_then(|r| r.mail.as_deref());
+    match mail
+        .and_then(|m| m.split('@').next())
+        .filter(|n| !n.is_empty())
+    {
+        Some(name) => cut(name),
+        None if account.added() => format!("账号 {}", account.number),
+        None => account.service.program().into(),
+    }
+}
+
+/// The ring in the input row that is there for a service: `front`, with `others` over it.
+pub fn stack(state: &State, front: Account, others: &[Account], now: u64, clock: Clock) -> Gauge {
+    let mut gauge = gauge(state, front, now, clock);
+    if !urge::named(state, front, others, now) {
+        gauge.badge.clear();
+    }
+    gauge.others = others
+        .iter()
+        .map(|a| other(state, *a, now, clock))
+        .collect();
+    gauge
+}
+
+/// One that stands over that ring.
+fn other(state: &State, account: Account, now: u64, clock: Clock) -> GaugeOther {
+    let of = gauge(state, account, now, clock);
+    let (name, urge) = (short(state, account), urge::urge(state, account, now));
+    let limit = urge::first(state, account, now);
+    let resets = limit.and_then(|l| l.resets).map(|r| until(r, now));
+    let note = match (urge, limit) {
+        (_, None) => of.card.as_ref().map(|c| c.foot.clone()),
+        (Some(Urge::LastDay(_) | Urge::Card(_)), _) => first_card(state, account, now, clock),
+        (Some(Urge::Unused(_)), _) => resets.map(|r| format!("{r}，还剩很多")),
+        (Some(Urge::Low(_)), _) => {
+            Some(resets.map_or("快用完".into(), |r| format!("快用完 · {r}")))
+        }
+        (None, _) => resets,
+    };
+    GaugeOther {
+        title: cut(&match limit {
+            Some(limit) => format!("{name} · {}%", limit.left),
+            None => name,
+        }),
+        note: cut(&note.unwrap_or_default()),
+        rings: of.rings,
+        badge: of.badge,
+        glow: of.glow,
+        halo: of.halo,
+    }
+}
+
+/// How long the card of an account that is over first has: 重置卡还剩 20 小时.
+fn first_card(state: &State, account: Account, now: u64, clock: Clock) -> Option<String> {
+    let card = state.kept.said.get(&account)?.cards(now).first().copied()?;
+    Some(format!(
+        "重置卡{}",
+        glow(card, state.kept.remind, now, clock).1
+    ))
+}
+
 /// The rings of an account in the input row and what they say.
 pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
     let of = state.now(account);
@@ -218,6 +305,7 @@ pub fn gauge(state: &State, account: Account, now: u64, clock: Clock) -> Gauge {
         text: cut(&words),
         badge: badge(state, account, &state.shown()),
         glow: glows,
+        halo: halo(urge::urge(state, account, now)),
         card: Some(gauge_card(state, account, now, clock)),
         ..Gauge::default()
     }
@@ -260,7 +348,9 @@ fn gauge_card(state: &State, account: Account, now: u64, clock: Clock) -> GaugeC
             (None, Some(failed), Some(at)) => format!("{failed}，这是{at} 的"),
             (None, Some(failed), None) => failed,
             (None, None, Some(at)) => format!("{at} 查到"),
-            (None, None, None) => String::new(),
+            (None, None, None) => asks(urge::urge(state, account, now))
+                .unwrap_or_default()
+                .into(),
         }
     };
     GaugeCard {
@@ -327,6 +417,7 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
                 "dials",
                 Kind::Dials {
                     dials: vec![dial],
+                    rest: Vec::new(),
                     stays: true,
                 },
             )]
@@ -346,6 +437,16 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。";
         all.push(text("none", none, TextStyle::Body));
         all.push(text("advice", advice, TextStyle::Hint));
+    } else if shown.len() > MAX_DIALS {
+        let (large, rest) = urge::large(state, &shown, state.picked, now);
+        let large = large.iter().map(|a| tight(state, *a, now, dark, clock));
+        let rest = rest.iter().map(|a| small(state, *a, now, dark, clock));
+        let kind = Kind::Dials {
+            dials: large.collect(),
+            rest: rest.collect(),
+            stays: false,
+        };
+        all.push(node("dials", kind));
     } else {
         // Characters of an address on one line, where so many cards stand side by side.
         let room = match shown.len() {
@@ -372,6 +473,7 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             "dials",
             Kind::Dials {
                 dials,
+                rest: Vec::new(),
                 stays: false,
             },
         ));
@@ -484,7 +586,76 @@ fn dial(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> 
         }];
         dial.foot = left;
     }
+    let urge = urge::urge(state, account, now);
+    dial.halo = halo(urge);
+    if let Some(words) = asks(urge) {
+        // In place of the pace, which says the same less plainly and would make the card higher than the panel has room for.
+        dial.note = resets(&dial).into();
+        if dial.foot.is_empty() {
+            dial.foot = words.into();
+        } else {
+            dial.note = format!("{}\n{words}", dial.note).trim_start().into();
+        }
+    }
     dial
+}
+
+/// The first line of what a dial notes: when it starts anew.
+fn resets(dial: &Dial) -> &str {
+    dial.note.split('\n').next().unwrap_or_default()
+}
+
+/// One of the three that are large over small ones: with less room, so what [`dial`] says in lines is said in one.
+fn tight(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> Dial {
+    let mut dial = dial(state, account, now, dark, clock);
+    if dial.value.is_empty() {
+        return dial;
+    }
+    let line = dial.lines.first();
+    // The foot of one with a button goes into the button, so what it asks for is said here.
+    let words = asks(urge::urge(state, account, now)).filter(|_| !dial.buttons.is_empty());
+    let more = match words {
+        Some(words) => Some(words.to_string()),
+        None => line.map(|l| format!("{} {}", l.left, l.right)),
+    };
+    let each = [resets(&dial).to_string()].into_iter().chain(more);
+    let mut each: Vec<_> = each.filter(|t| !t.is_empty()).collect();
+    // With no time to say, the note is already what it asks for.
+    each.dedup();
+    dial.note = each.join(" · ");
+    dial.label.clear();
+    dial.lines.clear();
+    if let Some(button) = dial.buttons.first_mut() {
+        // The button says how long the card has, or the card would be higher than the panel has room for.
+        let left = std::mem::take(&mut dial.foot);
+        if button.glow.is_some() && !left.is_empty() {
+            button.label = format!("{} · {left}", button.label);
+        }
+    }
+    dial
+}
+
+/// A small one: a press makes it large.
+fn small(state: &State, account: Account, now: u64, dark: bool, clock: Clock) -> Dial {
+    let of = dial(state, account, now, dark, clock);
+    let urge = urge::urge(state, account, now);
+    // Beside the number there is room for a few characters. The large ones over it say what the time is until.
+    let note = match urge {
+        _ if of.value.is_empty() => of.label.clone(),
+        Some(Urge::LastDay(_) | Urge::Card(_)) => "重置卡".into(),
+        Some(Urge::Low(_)) => "快用完".into(),
+        _ => resets(&of).trim_start_matches("距重置").into(),
+    };
+    Dial {
+        title: short(state, account),
+        subtitle: String::new(),
+        label: String::new(),
+        lines: Vec::new(),
+        buttons: Vec::new(),
+        foot: String::new(),
+        note,
+        ..of
+    }
 }
 
 /// A limit as what a card fills: 本周额度, 5 小时额度.
@@ -638,7 +809,7 @@ const ROWS: usize = 100;
 /// Which accounts have rings, and more of them.
 fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     let mut all = Vec::new();
-    let full = state.shown().len() >= MAX_GAUGES;
+    let full = state.shown().len() >= state.room();
     for account in state.accounts().into_iter().take(ROWS) {
         let service = account.service;
         let missing = state.now(account).missing;
@@ -690,7 +861,7 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
         Some(_) => "请在浏览器里登录要添加的账号……".into(),
         None if more => "添加哪一家的账号？".into(),
         None if !state.note.is_empty() => state.note.clone(),
-        None => format!("最多同时显示 {MAX_GAUGES} 个"),
+        None => format!("最多同时显示 {} 个", state.room()),
     };
     let mut children = vec![text("note", words, TextStyle::Hint)];
     match signing {
@@ -803,6 +974,7 @@ fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
             "dials",
             Kind::Dials {
                 dials,
+                rest: Vec::new(),
                 stays: false,
             },
         ));
