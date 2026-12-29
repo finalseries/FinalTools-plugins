@@ -28,17 +28,18 @@ use windows::Win32::System::JobObjects::{
     SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentThreadId, SetProcessShutdownParameters};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, VkKeyScanW, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, GetAncestor, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect,
-    PeekMessageW, PostThreadMessageW, SendMessageW, SetWindowPos, WindowFromPoint, GA_ROOT,
-    HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, LR_DEFAULTCOLOR, MB_ICONWARNING, MSG,
-    PM_NOREMOVE, SIZE_RESTORED, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_HOTKEY, WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_SETICON, WM_SIZE, WM_USER,
+    CreateIconFromResourceEx, CreateWindowExW, DispatchMessageW, GetAncestor, GetClientRect,
+    GetCursorPos, GetMessageW, GetWindowRect, PeekMessageW, PostThreadMessageW, SendMessageW,
+    SetWindowPos, WindowFromPoint, GA_ROOT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL,
+    LR_DEFAULTCOLOR, MB_ICONWARNING, MSG, PM_NOREMOVE, SIZE_RESTORED, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_HOTKEY, WM_NCDESTROY, WM_PAINT,
+    WM_QUERYENDSESSION, WM_QUIT, WM_SETICON, WM_SIZE, WM_USER, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use crate::keys::{Combo, Press};
@@ -102,6 +103,57 @@ pub(crate) fn end(thread: u32, work: JoinHandle<()>) {
         std::thread::sleep(Duration::from_millis(5));
     }
     let _ = work.join();
+}
+
+/// The title of the window that hears of Windows' end. Nobody sees it.
+pub const ENDS: PCWSTR = w!("FinalTools roon: the end of Windows");
+
+type Last = Box<dyn Fn()>;
+
+/// Calls `last` when the person turns the computer off or signs out, on a thread of its own, for as long as the process lives.
+/// The process may be ended once that returns. It may also go on: another program can have it called off.
+pub fn before_the_end(last: impl Fn() + Send + 'static) {
+    std::thread::spawn(move || {
+        let last: Last = Box::new(last);
+        let mut message = MSG::default();
+        // SAFETY: a class that Windows has, and no pointers that outlive a call but the one to `last`, which is there until
+        // the thread has no more messages, and the window with it. It is one of the desktop's, which nobody sees: one that is
+        // only for messages is not asked. So it has to answer what is sent to all of them.
+        unsafe {
+            // Windows asks programs by these numbers, the highest first. FinalTools has the usual one, and this process ends at
+            // once when that one does.
+            let _ = SetProcessShutdownParameters(0x3ff, 0);
+            let (style, class) = (WS_EX_TOOLWINDOW, w!("STATIC"));
+            let window = CreateWindowExW(
+                style, class, ENDS, WS_POPUP, 0, 0, 0, 0, None, None, None, None,
+            );
+            let Ok(window) = window else { return };
+            let own = &raw const last as usize;
+            if SetWindowSubclass(window, Some(hears_the_end), 1, own).as_bool() {
+                while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+                    DispatchMessageW(&message);
+                }
+                let _ = RemoveWindowSubclass(window, Some(hears_the_end), 1);
+            }
+        }
+    });
+}
+
+unsafe extern "system" fn hears_the_end(
+    hwnd: HWND,
+    message: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    last: usize,
+) -> LRESULT {
+    if message == WM_QUERYENDSESSION {
+        // SAFETY: the one of `before_the_end`, which outlives this.
+        unsafe { (*(last as *const Last))() };
+        return LRESULT(1);
+    }
+    // SAFETY: the message as it came.
+    unsafe { DefSubclassProc(hwnd, message, w, l) }
 }
 
 /// A program and all it starts. They end when this is dropped, also with this process.
@@ -379,8 +431,34 @@ unsafe extern "system" fn keeps_size(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+
+    /// Asks the window of [`before_the_end`] in this process as Windows does, and returns once it answered.
+    pub fn windows_ends() {
+        let by = std::time::Instant::now() + Duration::from_secs(10);
+        let mut window = None;
+        loop {
+            let mut of = 0;
+            // SAFETY: the title and the number outlive the calls. The message has no pointers.
+            unsafe {
+                window = FindWindowExW(None, window, PCWSTR::null(), ENDS).ok();
+                if let Some(window) = window {
+                    GetWindowThreadProcessId(window, Some(&raw mut of));
+                    if of == std::process::id() {
+                        let may = SendMessageW(window, WM_QUERYENDSESSION, None, None);
+                        assert_eq!(may.0, 1, "it is not in the way");
+                        return;
+                    }
+                    continue;
+                }
+            }
+            // Its thread may have just begun.
+            assert!(std::time::Instant::now() < by, "nobody hears of it");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 
     #[test]
     fn a_hotkey_is_heard_and_given_back() {

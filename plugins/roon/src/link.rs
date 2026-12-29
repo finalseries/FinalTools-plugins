@@ -285,6 +285,8 @@ pub enum Input {
     Here(u64, here::Standing),
     /// For the source that is YouTube.
     Tube(tube::Heard),
+    /// What is not saved yet is to be saved now, and all goes on. The other end is dropped once that is done.
+    Save(Sender<()>),
 }
 
 /// How long to wait for what. Shorter in tests.
@@ -564,6 +566,7 @@ impl<W: Way> Link<W> {
                     }
                 }
                 Ok(Input::Here(from, standing)) => self.speaks(from, standing),
+                Ok(Input::Save(_done)) => self.desk.close(),
                 Ok(Input::Heard(..) | Input::Call { .. } | Input::Tube(_)) => {}
                 Err(RecvTimeoutError::Timeout) => return End::Again,
                 Err(RecvTimeoutError::Disconnected) => return End::Stop,
@@ -686,6 +689,10 @@ impl<W: Way> Link<W> {
                 }
                 Ok(Input::Here(from, standing)) => {
                     self.speaks(from, standing);
+                    None
+                }
+                Ok(Input::Save(_done)) => {
+                    self.desk.close();
                     None
                 }
                 Ok(Input::Tube(_)) => None,
