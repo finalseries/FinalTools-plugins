@@ -233,6 +233,8 @@ pub struct Board {
     looks: Option<(Entry, Task<()>)>,
     /// The person signs in on a page in the panel, which is there.
     signs: bool,
+    /// And something was typed into FinalTools' box meanwhile.
+    strays: bool,
     page_was: Option<Spot>,
     /// The film over the cover, and whether it was said that it is seen.
     film: Option<Stage>,
@@ -328,6 +330,7 @@ impl Board {
             looked: None,
             looks: None,
             signs: false,
+            strays: false,
             page_was: None,
             film: None,
             watched: false,

@@ -45,7 +45,7 @@ pub(super) enum Tab {
 pub(super) struct Panel {
     pub place: Place,
     /// It is to be seen: FinalTools opened it and did not close it since.
-    pub(super) open: bool,
+    pub open: bool,
     /// What FinalTools was told of the keys: see [`Board::stand`].
     told: Option<(bool, bool)>,
     pub tab: Tab,
@@ -111,13 +111,13 @@ impl Board {
         self.held = None;
         self.setting = None;
         self.player().let_go();
-        self.leave_page();
         self.show_film(None);
         self.watch(false);
         self.shine.again();
         if let Some(panel) = &mut self.panel {
             panel.open = false;
         }
+        self.leave_page(cx);
         cx.notify();
     }
 
@@ -152,6 +152,11 @@ impl Board {
     /// `text` is in FinalTools' box now.
     pub fn typed(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = crate::zones::clean(text);
+        // It may be a password that was meant for the page: it is not searched for.
+        if self.signs && !text.is_empty() {
+            self.strays = true;
+            return cx.notify();
+        }
         let lone = matches!(self.player().view(), View::Found { .. });
         if let Some(panel) = &mut self.panel {
             panel.aside = false;
@@ -245,6 +250,16 @@ impl Board {
             }
             return self.stand();
         }
+        // What else is pressed is not for what is under the page.
+        if self.signs {
+            match (ctrl, key.as_str()) {
+                _ if *alt || *win => return,
+                (true, "w") => self.leave(),
+                (_, "escape") => self.leave_page(cx),
+                _ => return,
+            }
+            return self.stand();
+        }
         let query = self.panel.as_ref().map(|p| p.query.clone());
         let query = query.unwrap_or_default();
         let panel = self.panel.as_ref();
@@ -278,7 +293,6 @@ impl Board {
             (_, "right") if plain => self.turn_to_source(Source::YouTube, cx),
             (_, "pageup") => self.choose(-ROWS, cx),
             (_, "pagedown") => self.choose(ROWS, cx),
-            (_, "escape") if self.signs => self.leave_page(),
             (_, "escape" | "backspace") => self.escape(window, cx),
             (_, "tab") if !self.is_searching() => {
                 let lists = self.tube().is_some();

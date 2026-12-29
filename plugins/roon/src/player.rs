@@ -51,6 +51,8 @@ pub struct Player {
     look: Look,
     source: Source,
     tube: Standing,
+    /// The page to sign in with that was asked for, until it is heard of.
+    page: Option<u64>,
     here: Option<here::Standing>,
     /// The song that is shown, with its zone, and how many there were: the bar of one is not the next one's.
     song: (Option<Song>, u64),
@@ -181,6 +183,7 @@ impl Player {
             look: Look::default(),
             source: Source::default(),
             tube: Standing::default(),
+            page: None,
             here: None,
             song: (None, 0),
             strip_song: None,
@@ -238,11 +241,22 @@ impl Player {
         }
     }
 
-    /// The window to sign in with is to open. That it does is known from here on: the one with this may close at once.
+    /// The window to sign in with is to open. That it does is known from here on: the one with this may close at once. A page in
+    /// the panel is asked for also while the one before is on its way out.
     pub fn sign_in(&mut self, nest: Option<Nest>) {
-        if !std::mem::replace(&mut self.tube.signing, true) {
+        if !std::mem::replace(&mut self.tube.signing, true) || nest.is_some() {
+            self.page = nest.map(|n| n.ask);
             self.order(Order::SignIn(nest));
         }
+    }
+
+    /// How things are there now. What was told before the page was asked for does not know of it yet.
+    fn stands(&mut self, mut standing: Standing) {
+        match self.page {
+            Some(ask) if standing.page < ask => standing.signing = true,
+            _ => self.page = None,
+        }
+        self.tube = standing;
     }
 
     /// A TV's code is to be asked for, or what became of the last one is forgotten. That is so from here on.
@@ -382,11 +396,11 @@ impl Player {
             News::Source { source, output } => {
                 self.view = View::Looking;
                 (self.source, self.chosen) = (source, output);
-                self.tube = Standing::default();
+                (self.tube, self.page) = (Standing::default(), None);
                 (self.words, self.here) = (None, None);
             }
             News::Here(standing) => self.here = standing,
-            News::Tube(standing) => self.tube = standing,
+            News::Tube(standing) => self.stands(standing),
             News::Said { text, wrong } => self.told.push(Told { text, wrong }),
             News::Looking => self.view = View::Looking,
             News::Found { servers, failed } => self.view = View::Found { servers, failed },

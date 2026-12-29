@@ -79,9 +79,9 @@ impl Board {
                 self.lists.library(&output);
             }
         }
-        if self.signs && standing.is_none_or(|s| !s.signing) {
-            self.signs = false;
-            self.keyboard(false, cx);
+        if standing.is_none_or(|s| !s.signing) {
+            // It is gone already, unless the music comes from elsewhere now.
+            self.leave_page(cx);
         }
     }
 
@@ -443,6 +443,9 @@ impl Board {
     /// The page for it is in the panel. The small window has no room for one, which then has a window of its own.
     pub(super) fn sign_in(&mut self, window: &Window, cx: &mut Context<Self>) {
         self.over = None;
+        if self.signs {
+            return;
+        }
         let frame = Self::page_at(window);
         let nest = self.own_window().map(|window| Nest {
             window,
@@ -451,7 +454,7 @@ impl Board {
         });
         self.player().sign_in(nest);
         if nest.is_some() {
-            self.signs = true;
+            (self.signs, self.strays) = (true, false);
             self.keyboard(true, cx);
         } else if self.panel.is_some() {
             self.leave();
@@ -459,18 +462,25 @@ impl Board {
         cx.notify();
     }
 
-    /// The person does not want to sign in after all.
-    pub(super) fn leave_page(&self) {
-        if let Some(window) = self.own_window().filter(|_| self.signs) {
+    /// The page goes, if there is one, and what was under it is there at once: the browser may take a while to end.
+    pub(super) fn leave_page(&mut self, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.signs) {
+            return;
+        }
+        if let Some(window) = self.own_window() {
             close_page(window);
         }
+        self.keyboard(false, cx);
+        cx.notify();
     }
 
-    /// Who signs in types into this window, and all else into FinalTools'.
+    /// Who signs in types into this window, and all else into FinalTools', which does not come to the front for a panel that is
+    /// closed.
     fn keyboard(&self, own: bool, cx: &mut Context<Self>) {
         let place = self.panel.as_ref().map(|p| &p.place);
         let stand = place.and_then(|p| p.stand.clone());
-        let remote = place.map(|p| p.remote.clone());
+        let open = self.panel.as_ref().is_some_and(|p| p.open);
+        let remote = place.filter(|_| open).map(|p| p.remote.clone());
         // The window is told at once, and this is in the middle of it.
         cx.spawn(async move |_, _| {
             if let Some(stand) = stand {
@@ -492,7 +502,10 @@ impl Board {
                 move_page(own, frame);
             }
         }
-        let back = cx.listener(|board, _: &ClickEvent, _, _| board.leave_page());
+        let back = cx.listener(|board, _: &ClickEvent, _, cx| {
+            board.leave_page(cx);
+            board.stand();
+        });
         let asks = Some(standing.asks).filter(|a| !a.is_empty());
         div()
             .size_full()
@@ -536,7 +549,15 @@ impl Board {
                             .child(host)
                     }))
                     .child(div().flex_1())
-                    .child(faint("登录后只在这台电脑上保存").pr(px(8.))),
+                    .child(match self.strays {
+                        false => faint("登录后只在这台电脑上保存").pr(px(8.)),
+                        // What was typed into FinalTools' box may have been meant for the page.
+                        true => div()
+                            .debug_selector(|| "page-strays".into())
+                            .pr(px(8.))
+                            .text_size(px(12.))
+                            .child("要在网页里输入，先点一下网页里的框"),
+                    }),
             )
             .child(
                 div()

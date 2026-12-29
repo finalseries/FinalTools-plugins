@@ -242,6 +242,8 @@ pub struct Standing {
     pub signing: bool,
     /// And has a page of this host.
     pub asks: String,
+    /// The last page in the panel that was asked for ([`Nest::ask`]), as far as this knows.
+    pub page: u64,
     /// Once it is known.
     pub who: Option<Who>,
     pub trouble: Option<Why>,
@@ -453,6 +455,8 @@ pub struct Tube<W> {
     unasked: HashMap<String, Instant>,
     /// Counts who signs in and out: what comes late is of somebody else.
     persons: u64,
+    /// The page to sign in with that comes after the one there is.
+    next_page: Option<Nest>,
     /// The song begins once it is known whether it has one.
     awaits: bool,
     /// It is played as in its film, and is a song by itself.
@@ -564,6 +568,7 @@ impl<W: Way> Tube<W> {
             looked: HashSet::new(),
             unasked: HashMap::new(),
             persons: 0,
+            next_page: None,
             awaits: false,
             as_film: false,
             watched: false,
@@ -721,13 +726,9 @@ impl<W: Way> Tube<W> {
                     voice.skip();
                 }
             }
-            Order::SignIn(nest) if !self.standing.signing => {
-                self.standing.signing = true;
-                self.standing.asks.clear();
-                (self.tools.sign_in)(nest, self.back.clone());
-                self.stand();
-            }
-            Order::SignOut => self.sign_out(),
+            Order::SignIn(nest) => self.sign_in(nest),
+            // Pressed twice it is done once: it takes a while, and nothing else is done meanwhile.
+            Order::SignOut if self.standing.signed => self.sign_out(),
             Order::Love(on) => {
                 if let Some(item) = self.deck.current() {
                     self.guess.love(&item.track, on);
@@ -1293,6 +1294,10 @@ impl<W: Way> Tube<W> {
             Heard::Account(account) => {
                 self.standing.signing = false;
                 self.standing.asks.clear();
+                let next = self.next_page.take().filter(|_| account.is_none());
+                if next.is_some() {
+                    return self.sign_in(next);
+                }
                 if let Some(account) = account {
                     let kept = write(&self.tools.file, &account);
                     self.client.sign(Some(account));
@@ -1356,6 +1361,21 @@ impl<W: Way> Tube<W> {
                 }
             }
         }
+    }
+
+    /// One page at a time. One in the panel that is asked for while there is another has its turn once that is closed.
+    fn sign_in(&mut self, nest: Option<Nest>) {
+        if let Some(nest) = nest {
+            self.standing.page = nest.ask;
+        }
+        if self.standing.signing {
+            self.next_page = nest.or(self.next_page);
+        } else {
+            self.standing.signing = true;
+            self.standing.asks.clear();
+            (self.tools.sign_in)(nest, self.back.clone());
+        }
+        self.stand();
     }
 
     fn sign_out(&mut self) {
