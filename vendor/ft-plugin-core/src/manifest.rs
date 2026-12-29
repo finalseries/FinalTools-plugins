@@ -88,6 +88,21 @@ pub struct Manifest {
     /// The service the plug-in reaches through FinalTools, which makes it an app of 应用 (`docs/08-plugins/apps.md`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<App>,
+    /// What the plug-in uses the person's FinalTools account for. The person is asked before the first time
+    /// ([`crate::protocol::FromPlugin::Pass`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<AccountUse>,
+}
+
+/// A use of the person's account that FinalTools gives passes for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountUse {
+    /// Sending files with the account, and seeing and deleting the ones sent.
+    Send,
+    /// One of a later FinalTools: here the plug-in is told as little as by a host that lends no account.
+    #[serde(other)]
+    Unknown,
 }
 
 /// A service the person connects on 应用, and what the plug-in does with it. What a plug-in asks for that is not in `tools`
@@ -140,6 +155,7 @@ pub struct Plugin {
     pub strip: bool,
     pub icon: Option<String>,
     pub app: Option<App>,
+    pub account: Option<AccountUse>,
 }
 
 impl Plugin {
@@ -170,6 +186,7 @@ impl Plugin {
             strip: self.strip,
             icon: self.icon.clone(),
             app: self.app.clone(),
+            account: self.account,
         }
     }
 }
@@ -404,6 +421,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         strip: m.strip,
         icon: m.icon.clone(),
         app: m.app.clone(),
+        account: m.account,
     })
 }
 
@@ -447,11 +465,21 @@ mod tests {
             strip: true,
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
+            account: Some(AccountUse::Send),
         }
     }
 
     fn app(service: &str, tools: &[&str]) -> App {
         App { service: service.into(), tools: tools.iter().map(|t| t.to_string()).collect() }
+    }
+
+    #[test]
+    fn a_use_of_the_account_is_send_or_one_of_a_later_host() {
+        let with = |value: &str| decode(&encode(&good()).replace(r#""account": "send""#, &format!(r#""account": {value}"#))).map(|p| p.account);
+        assert_eq!(with(r#""send""#), Ok(Some(AccountUse::Send)));
+        assert_eq!(with(r#""of a later host""#), Ok(Some(AccountUse::Unknown)));
+        assert_eq!(with("null"), Ok(None));
+        assert!(!encode(&Manifest { account: None, ..good() }).contains("account"), "what is not there is not written");
     }
 
     #[test]

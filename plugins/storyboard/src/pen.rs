@@ -38,7 +38,9 @@ pub enum Pen {
     /// It goes down with a button held: the hand moves the page.
     Grab(Touch),
     Move(Touch),
-    Up,
+    /// Where, if that is known. When the program was too slow for a whole stroke and the next one has begun, Windows has
+    /// kept nothing of what was between the first place and this one.
+    Up(Option<Touch>),
     /// Whether it is one at all.
     Is(News),
 }
@@ -151,7 +153,7 @@ unsafe extern "system" fn messages(
         // It was lifted where this window was not told of it.
         WM_POINTERUPDATE if drawing && !touches(id) => {
             own.drawing.set(None);
-            own.tell(vec![Pen::Up]);
+            own.tell(vec![Pen::Up(None)]);
         }
         WM_POINTERUPDATE if drawing => {
             own.tell(between(hwnd, id));
@@ -166,7 +168,8 @@ unsafe extern "system" fn messages(
         }
         WM_POINTERUP | WM_POINTERCAPTURECHANGED if drawing => {
             own.drawing.set(None);
-            own.tell(vec![Pen::Up]);
+            let last = (message == WM_POINTERUP).then(|| lifted(hwnd, id));
+            own.tell(vec![Pen::Up(last.flatten())]);
             return LRESULT(0);
         }
         _ => {}
@@ -219,6 +222,14 @@ fn down(hwnd: HWND, id: u32) -> Option<Pen> {
     } else {
         Pen::Down(touch)
     })
+}
+
+/// Where the pen was when it was lifted.
+fn lifted(hwnd: HWND, id: u32) -> Option<Touch> {
+    let mut info = POINTER_PEN_INFO::default();
+    // SAFETY: it outlives the call that writes it.
+    unsafe { GetPointerPenInfo(id, &mut info).ok()? };
+    Some(touch(hwnd, &info))
 }
 
 fn touches(id: u32) -> bool {

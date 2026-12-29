@@ -212,6 +212,7 @@ fn open(record: RecordOutcome, payload: &[u8]) -> (ImageGen, Sent) {
             api: 1,
             record: Some(record),
             app: None,
+            account: None,
         },
         payload,
     );
@@ -378,6 +379,7 @@ fn an_older_host_is_told_of_and_asked_for_nothing() {
             api: 1,
             record: None,
             app: None,
+            account: None,
         },
         &[],
     );

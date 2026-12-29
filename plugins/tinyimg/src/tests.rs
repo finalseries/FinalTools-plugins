@@ -148,6 +148,7 @@ impl Panel {
                 api: 2,
                 record,
                 app: None,
+                account: None,
             },
             bytes,
         );
@@ -1110,6 +1111,7 @@ fn a_picture_taken_out_leaves_nothing_behind() {
             api: 2,
             record,
             app: None,
+            account: None,
         },
         &[],
     );

@@ -28,7 +28,9 @@ pub enum Source {
 pub struct Tube {
     /// By a browser that is not seen, instead of by yt-dlp.
     pub compat: bool,
-    /// Of a hundred.
+    /// Of a hundred, as it is heard. By another name than up to 0.13, where it was how far the sound swings, and all of it
+    /// until it was moved: [`Kept::of`] makes one of the other.
+    #[serde(rename = "level")]
     pub volume: f64,
     pub muted: bool,
     pub shuffle: bool,
@@ -42,7 +44,7 @@ impl Default for Tube {
     fn default() -> Tube {
         Tube {
             compat: false,
-            volume: 100.0,
+            volume: 50.0,
             muted: false,
             shuffle: false,
             radio: true,
@@ -116,6 +118,8 @@ pub struct Kept {
     pub look: Look,
     pub source: Source,
     pub tube: Tube,
+    /// The lists on YouTube that songs were put in last, the last one first. They are offered before the others.
+    pub lists: Vec<String>,
     pub here: Speaker,
     /// Counts the times it was saved, which tells the newer of two.
     pub saved: u64,
@@ -124,7 +128,22 @@ pub struct Kept {
 impl Kept {
     /// Nothing for a record that does not read.
     pub fn read(record: &[u8]) -> Kept {
-        serde_json::from_slice(record).unwrap_or_default()
+        Kept::of(record).unwrap_or_default()
+    }
+
+    /// None for a record that does not read.
+    fn of(record: &[u8]) -> Option<Kept> {
+        let mut kept: Kept = serde_json::from_slice(record).ok()?;
+        let old = serde_json::from_slice::<Old>(record)
+            .unwrap_or_default()
+            .tube;
+        if let (None, Some(swing)) = (old.level, old.volume) {
+            // All of it is what everybody had who never moved it, which nobody can tell from who wanted it. It is too loud.
+            if swing < 100.0 {
+                kept.tube.volume = ((swing / 100.0).max(0.0).cbrt() * 100.0).round();
+            }
+        }
+        Some(kept)
     }
 
     /// Something works without the window: a hotkey, or what is shown over the input box, of a server that let this in or of
@@ -142,6 +161,20 @@ impl Kept {
     pub fn write(&self) -> Vec<u8> {
         serde_json::to_vec(self).unwrap_or_default()
     }
+}
+
+/// How loud YouTube was, in a record of up to 0.13.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Old {
+    tube: OldTube,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OldTube {
+    volume: Option<f64>,
+    level: Option<f64>,
 }
 
 /// The same in a file of the plug-in's folder: FinalTools hands the record over when it is chosen, and a hotkey and the strip
@@ -175,7 +208,7 @@ impl Store {
             return Some(last.clone()).filter(Kept::works_alone);
         }
         let open = win::unseal(&std::fs::read(&self.file).ok()?)?;
-        serde_json::from_slice(&open).ok()
+        Kept::of(&open)
     }
 
     /// Whether the file is now as it is to be.
@@ -236,6 +269,7 @@ mod tests {
                 volume: 30.0,
                 ..Tube::default()
             },
+            lists: vec!["PL1".into()],
             here: Speaker {
                 on: true,
                 id: Some([2, 1, 0, 9, 8, 7]),
@@ -251,9 +285,24 @@ mod tests {
             "s"
         );
         // A source from a later version is none that is known here.
-        let later = Kept::read(b"{\"source\":\"spotify\",\"tube\":{\"volume\":5}}");
+        let later = Kept::read(b"{\"source\":\"spotify\",\"tube\":{\"level\":5}}");
         assert_eq!((later.source, later.tube.volume), (Source::Roon, 5.0));
         assert!(later.tube.radio);
+    }
+
+    #[test]
+    fn it_is_as_loud_after_the_update_as_it_was_but_not_all_there_is() {
+        let was = |tube: &str| Kept::read(format!("{{\"tube\":{tube}}}").as_bytes()).tube;
+        assert_eq!(was(r#"{"volume":9.0,"radio":false}"#).volume, 45.0);
+        assert!(!was(r#"{"volume":9.0,"radio":false}"#).radio);
+        assert_eq!(was(r#"{"volume":0.0}"#).volume, 0.0);
+        assert_eq!(was(r#"{"volume":100.0,"muted":true}"#).volume, 50.0);
+        assert!(was(r#"{"volume":100.0,"muted":true}"#).muted);
+        assert_eq!(was("{}").volume, 50.0);
+        // From then on it is what it is, all of it too.
+        let mut kept = Kept::default();
+        kept.tube.volume = 100.0;
+        assert_eq!(Kept::read(&kept.write()).tube.volume, 100.0);
     }
 
     #[test]
@@ -299,6 +348,13 @@ mod tests {
         assert_eq!(files(), 1);
         let bytes = std::fs::read(&store.file).unwrap();
         assert!(serde_json::from_slice::<Kept>(&bytes).is_err());
+        // One of up to 0.13, which the strip and the hotkeys begin with, is as loud as it was.
+        let old = Store::new(folder.0.join("old"));
+        std::fs::create_dir(folder.0.join("old")).unwrap();
+        let record = br#"{"source":"youtube","tube":{"volume":9.0}}"#;
+        std::fs::write(&old.file, win::seal(record).unwrap()).unwrap();
+        assert_eq!(old.read().unwrap().tube.volume, 45.0);
+        std::fs::remove_dir_all(folder.0.join("old")).unwrap();
         // A file that somebody holds stays, which is told.
         let none = Kept::default();
         let held = {

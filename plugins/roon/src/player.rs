@@ -58,6 +58,9 @@ pub struct Player {
     song: (Option<Song>, u64),
     /// The last seek bar published to FinalTools, which sends a position without a song ID.
     pub(crate) strip_song: Option<u64>,
+    /// The lists that a song can go to are asked for in the strip: the number that was asked with before, and until when they
+    /// are shown.
+    pub(crate) strip_saves: Option<(u64, Instant)>,
     /// How many are to be played, how far this one is, and how long all take. With another number, and from the start
     /// again, it is the same song after it or before it.
     place: (u64, f64, Option<f64>),
@@ -187,6 +190,7 @@ impl Player {
             here: None,
             song: (None, 0),
             strip_song: None,
+            strip_saves: None,
             place: (0, 0.0, None),
             pictures: Vec::new(),
             losses: 0,
@@ -630,6 +634,12 @@ impl Player {
 
     pub fn order(&self, order: Order) {
         let _ = self.orders.send(Input::Order(order));
+    }
+
+    /// The strip is to show the lists that a song can go to, or not any more, and at once.
+    pub(crate) fn save_in_strip(&mut self, until: Option<(u64, Instant)>) {
+        self.strip_saves = until;
+        (self.bell)();
     }
 
     /// Another zone, by its id.
