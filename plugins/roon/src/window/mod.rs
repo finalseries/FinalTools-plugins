@@ -594,6 +594,24 @@ impl Board {
         })
     }
 
+    /// The name of a song and who it is by: pressed, both are on the clipboard. `song` is what is copied, None while
+    /// something else is said there.
+    fn copies(
+        &self,
+        name: gpui::Stateful<gpui::Div>,
+        song: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        name.when_some(song, |d, song| {
+            let copy = cx.listener(move |board: &mut Board, _: &gpui::ClickEvent, _, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(song.clone()));
+                let text = format!("已复制：{song}");
+                board.say(Told { text, wrong: false }, cx);
+            });
+            d.cursor_pointer().hover(|s| s.opacity(0.7)).on_click(copy)
+        })
+    }
+
     fn say(&mut self, told: Told, cx: &mut Context<Self>) {
         // The button that was pressed shows it.
         if told.text == QUEUED && !self.added.is_empty() {

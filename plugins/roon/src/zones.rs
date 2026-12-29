@@ -158,6 +158,15 @@ pub fn near(a: f64, b: f64) -> bool {
 }
 
 impl Lines {
+    /// The song as people write it for each other: 「林俊杰 - 江南」. None when it has no name.
+    pub fn written(&self) -> Option<String> {
+        let title = self.line1.as_ref()?;
+        Some(match &self.line2 {
+            Some(by) => format!("{by} - {title}"),
+            None => title.clone(),
+        })
+    }
+
     pub fn cleaned(self) -> Lines {
         let line = |l: Option<String>| l.map(|l| clean(&l)).filter(|l| !l.is_empty());
         Lines {

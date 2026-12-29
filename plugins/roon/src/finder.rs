@@ -58,6 +58,21 @@ struct Way {
     steps: Vec<Step>,
 }
 
+impl Way {
+    /// To the person's own lists.
+    fn library() -> Way {
+        Way {
+            slot: 0,
+            text: LIBRARY.into(),
+            steps: vec![],
+        }
+    }
+
+    fn is_library(&self) -> bool {
+        self.text == LIBRARY && self.steps.is_empty()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct Step {
     title: String,
@@ -412,12 +427,7 @@ impl Finder {
     /// Opens the person's own lists at YouTube, and nothing else.
     pub fn library(&self, output: &str) {
         self.clear();
-        let way = Way {
-            slot: 0,
-            text: LIBRARY.into(),
-            steps: vec![],
-        };
-        self.open_ways(None, Some(Kind::Playlist), vec![way], output);
+        self.open_ways(None, Some(Kind::Playlist), vec![Way::library()], output);
     }
 
     /// Opens songs that the person may like, the list of them with this number, and nothing else.
@@ -450,7 +460,7 @@ impl Finder {
             let number = state.number;
             state.opened.push(Opened {
                 kind,
-                own: ways.iter().any(|w| w.text == LIBRARY && w.steps.is_empty()),
+                own: ways.iter().any(Way::is_library),
                 entries: Arc::default(),
                 busy: true,
                 failed: false,
@@ -462,6 +472,25 @@ impl Finder {
         let (finder, output) = (self.clone(), output.to_string());
         let kind = kind.unwrap_or(Kind::Other);
         std::thread::spawn(move || finder.read(number, kind, ways, &output));
+    }
+
+    /// The person's own lists may be others by now. Those that are there stay until it is known. Nothing while one of them is
+    /// open.
+    pub fn library_again(&self, output: &str) {
+        let number = {
+            let mut state = lock(&self.state);
+            let [own] = state.opened.as_mut_slice() else {
+                return;
+            };
+            if !own.own || own.busy {
+                return;
+            }
+            (own.busy, own.failed) = (true, false);
+            own.number
+        };
+        let (finder, output) = (self.clone(), output.to_string());
+        let ways = vec![Way::library()];
+        std::thread::spawn(move || finder.read(number, Kind::Playlist, ways, &output));
     }
 
     fn read(&self, number: u64, kind: Kind, ways: Vec<Way>, output: &str) {
@@ -484,6 +513,10 @@ impl Finder {
             let slot = self.slot(way.slot);
             let mut walk = self.walk(way.slot, &slot, output, true, &wanted);
             walk.opening = Some(&opening);
+            if way.is_library() {
+                // The ones from last time may be another person's, or fewer than there are.
+                walk.place.text.clear();
+            }
             let of_one = lock(&self.state)
                 .opened
                 .iter()
@@ -689,6 +722,7 @@ impl Walk<'_> {
         match self.step(body)? {
             Answer::List(level) => Ok(level),
             // It did something instead, and is not to do it once more.
+            Answer::Done if self.output == OUTPUT => Err(Stop::Failed),
             Answer::Done => Err(Stop::Said("Roon 没有打开它".into())),
             Answer::Said { text, .. } => Err(Stop::Said(text)),
         }
@@ -794,7 +828,11 @@ impl Walk<'_> {
             let Some(on) = on else { break };
             self.enter(&on)?;
         }
-        Err(Stop::Said("Roon 不能对它这样做".into()))
+        let why = match self.output {
+            OUTPUT => "里面没有能播放的歌",
+            _ => "Roon 不能对它这样做",
+        };
+        Err(Stop::Said(why.into()))
     }
 }
 

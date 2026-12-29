@@ -362,6 +362,12 @@ impl Board {
             panel.begins = false;
         }
         self.chosen = None;
+        if tab == Tab::Lists && self.in_lists() {
+            // One may have been made since.
+            if let Some(output) = self.player().output().map(String::from) {
+                self.lists.library_again(&output);
+            }
+        }
         self.follow_lists(cx);
         self.follow_guess();
         cx.notify();
@@ -598,43 +604,45 @@ impl Board {
             .child(button("next", icons::next, (40., 24.), "下一首", next))
             .child(again.unwrap_or_else(empty));
         let few = |narrow: usize, wide: usize| if film { wide } else { narrow };
+        let song = playing.and_then(|p| p.lines.written());
+        let tells = |whole: &str, most: usize| match whole.chars().count() > most {
+            true => Some(whole.to_string()),
+            false => song.as_ref().map(|_| "复制歌手和歌名".into()),
+        };
+        let (title_tip, by_tip) = (tells(&title, few(12, 28)), tells(&by, few(18, 42)));
+        // They are no wider than they are written, so that nothing beside them is pressed.
+        let title = div()
+            .id("title")
+            .debug_selector(|| "title".into())
+            .min_w_0()
+            .h(px(26.))
+            .truncate()
+            .text_size(px(19.))
+            .line_height(px(26.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .when_some(title_tip, |d, words| d.tooltip(tip(words)))
+            .child(title);
         let title = div()
             .w_full()
             .h(px(26.))
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(
-                div()
-                    .id("title")
-                    .debug_selector(|| "title".into())
-                    .min_w_0()
-                    .h(px(26.))
-                    .truncate()
-                    .text_size(px(19.))
-                    .line_height(px(26.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .when(title.chars().count() > few(12, 28), |d| {
-                        d.tooltip(tip(title.clone()))
-                    })
-                    .child(title),
-            )
+            .child(self.copies(title, song.clone(), cx))
             .children(self.heart(cx))
             .children(self.save_button(cx));
-        let words = div().child(title).child(
-            div()
-                .id("by")
-                .debug_selector(|| "by".into())
-                .w_full()
-                .h(px(20.))
-                .truncate()
-                .line_height(px(20.))
-                .text_color(theme::soft())
-                .when(by.chars().count() > few(18, 42), |d| {
-                    d.tooltip(tip(by.clone()))
-                })
-                .child(by),
-        );
+        let by = div()
+            .id("by")
+            .debug_selector(|| "by".into())
+            .max_w_full()
+            .h(px(20.))
+            .truncate()
+            .line_height(px(20.))
+            .text_color(theme::soft())
+            .when_some(by_tip, |d, words| d.tooltip(tip(words)))
+            .child(by);
+        let words = div().flex().flex_col().items_start();
+        let words = words.child(title).child(self.copies(by, song.clone(), cx));
         let loudness = self.loudness(zone, live, cx);
         let place = self.place_button(zone, cx);
         let trouble = self.tube().is_some_and(|t| t.trouble.is_some());

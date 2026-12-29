@@ -554,7 +554,20 @@ impl Client {
     }
 
     fn read_list(&self, id: &str) -> Result<(Content, bool), Wrong> {
-        let answer = self.ask("browse", json!({"browseId": id}))?;
+        // One that is not shown to who asks is a page without anything, and no error. An empty one has its name at least.
+        let blank = |answer: &Value| {
+            let has = |name| !first(answer, name).is_null();
+            !has("musicResponsiveHeaderRenderer") && !has("musicPlaylistShelfRenderer")
+        };
+        let mut answer = self.ask("browse", json!({"browseId": id}))?;
+        if id.starts_with("VL") && blank(&answer) {
+            if self.is_signed_in() && !knows(&answer) {
+                answer = self.ask_known("browse", json!({"browseId": id}), true)?;
+            }
+            if blank(&answer) {
+                return Err(Wrong::Silent);
+            }
+        }
         let head = first(&answer, "musicResponsiveHeaderRenderer");
         let title = clean(&text(&head["title"]));
         // The page has more than what was asked for: songs and lists that the site thinks of.
@@ -571,6 +584,9 @@ impl Client {
         }
         let whole = self.read_on(on(shelf), &mut found, &|| true)?;
         found.retain(|f| matches!(f, Found::Track(_)));
+        if found.is_empty() && !whole {
+            return Err(Wrong::Silent);
+        }
         found.truncate(MOST);
         if id.starts_with("MPRE") {
             // What all songs of an album have is said once, above them.
@@ -624,6 +640,9 @@ impl Client {
         let mut found = read(&answer);
         self.read_on(on(first(&answer, "gridRenderer")), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
+        // There may be other songs in them by now, too.
+        let is_playlist = |k: &Kept| k.of.starts_with("list VL");
+        lock(&self.about).kept.retain(|k| !is_playlist(k));
         Ok(found)
     }
 
@@ -1766,6 +1785,43 @@ pub mod tests {
         assert!(
             matches!(&found[..], [Found::Track(t), Found::List(l)] if t.id == "aaaaaaaaaaa" && l.id == "MPREb_1")
         );
+    }
+
+    #[test]
+    fn a_page_without_the_list_is_not_an_empty_list() {
+        let told = |known: &str| {
+            let params = json!([{"key": "logged_in", "value": known}]);
+            json!({"serviceTrackingParams": [{"params": params}]})
+        };
+        let blank = |known| json!({"responseContext": told(known), "microformat": {"microformatDataRenderer": {}}});
+        let list = client(vec![(200, blank("1"))]).0.list("VLPL1");
+        assert_eq!(list.unwrap_err(), Wrong::Silent);
+        // It is asked for the person who signed in, whom the site does not know any more.
+        let (own, asked) = client(vec![(200, blank("0")), (200, blank("0"))]);
+        own.sign(Some(somebody("a", "b")));
+        assert_eq!(own.list("VLPL1").unwrap_err(), Wrong::SignedOut);
+        assert_eq!(lock(&asked).len(), 2);
+        // Nobody put anything into this one yet.
+        let head = json!({"musicResponsiveHeaderRenderer": {"title": runs(&[("新的", "")])}});
+        let (own, _) = client(vec![(200, json!({ "x": head }))]);
+        assert_eq!(own.list("VLPL1"), Ok(("新的".into(), vec![])));
+    }
+
+    #[test]
+    fn songs_put_into_a_list_since_are_there_once_the_lists_are_asked_for() {
+        let has =
+            |id| json!({"musicPlaylistShelfRenderer": [line(id, "歌", &[("人", "")], "3:00")]});
+        let answers = vec![
+            (200, has("aaaaaaaaaaa")),
+            (200, json!({})),
+            (200, has("bbbbbbbbbbb")),
+        ];
+        let (client, _) = client(answers);
+        let first = |client: &Client| tracks(client.list("VLPL1").unwrap().1)[0].id.clone();
+        assert_eq!(first(&client), "aaaaaaaaaaa");
+        assert_eq!(first(&client), "aaaaaaaaaaa");
+        client.library(&|| true).unwrap();
+        assert_eq!(first(&client), "bbbbbbbbbbb");
     }
 
     #[test]
