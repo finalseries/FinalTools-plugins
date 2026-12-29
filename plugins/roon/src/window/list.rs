@@ -552,13 +552,15 @@ impl Board {
             d.invisible().group_hover("row", |s| s.visible())
         });
         let wide = (gives_way && !chosen).then(|| {
+            // While something plays the button that adds to the queue is at the end.
+            let end = if self.is_idle() { 8. } else { 60. };
             // Over the place of the buttons, which are not seen as long as this is.
             let wide = div()
                 .absolute()
                 .top_0()
                 .bottom_0()
                 .left(px(60.))
-                .right(px(8.));
+                .right(px(end));
             let wide = wide.flex().items_center();
             let wide = wide.group_hover("row", |s| s.invisible());
             wide.child(self::lines(title, by, why))
@@ -646,7 +648,7 @@ impl Board {
         };
         let mut acts = Vec::new();
         // In the panel's column there is no room for it, and it is in the menu. While nothing plays there is no next.
-        let guessed = self.is_guessing() && !self.tastes;
+        let idle = self.is_guessing() && self.is_idle();
         if !entry.opens && !self.in_lists() && !self.is_guessing() {
             let id = "play-next";
             let next = button(
@@ -670,7 +672,7 @@ impl Board {
             self.play_over(n, self.main_of(entry), play)
                 .into_any_element()
         });
-        if guessed && live {
+        if idle && !entry.opens && live {
             let entries = entries.clone();
             let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                 board.play(&entries[n], cx);
@@ -684,7 +686,7 @@ impl Board {
         let chosen = self.chosen == Some(n);
         let picture = (picture, play, on);
         // With nothing in the queue it would do no more than play it.
-        let add = (live && !entry.opens && !guessed).then(|| self.add_button(n, entries, cx));
+        let add = (live && !entry.opens && !idle).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);
         let entries = entries.clone();

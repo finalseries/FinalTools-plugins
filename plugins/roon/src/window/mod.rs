@@ -803,6 +803,12 @@ impl Board {
         cx.notify();
     }
 
+    /// There is nothing that anything could come after.
+    fn is_idle(&self) -> bool {
+        let player = self.player();
+        player.live().is_none_or(|z| z.playing.is_none())
+    }
+
     /// What plays, or rests, is this one, or was chosen as part of it.
     fn is_on(&self, entry: &Entry) -> bool {
         let player = self.player();

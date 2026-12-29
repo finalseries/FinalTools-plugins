@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::api::{seconds, Client, Wrong};
 use super::deck::Track;
-use super::taste::{called, musician, name, part, short, Musician, Sort, Taste, DAY};
+use super::taste::{called, musician, name, part, short, Musician, Song, Sort, Taste, DAY};
 use crate::{lock, random, win};
 
 /// Songs in one list.
@@ -223,9 +223,15 @@ impl<'a> Drawing<'a> {
         own.max_by(|a, b| a.1.total_cmp(&b.1))
     }
 
+    /// The person knows this musician.
+    fn met(&self, by: &str) -> bool {
+        self.musicians.get(by).is_some_and(Musician::is_known)
+    }
+
     /// They are known, and are not offered as something new.
     fn is_known(&self, track: &Track) -> bool {
-        self.taste.song(track).is_some() || self.liked.contains(&name(track))
+        let song = self.taste.song(track);
+        song.is_some_and(Song::is_known) || self.liked.contains(&name(track))
     }
 
     /// What is like the songs they like, of the musicians they hear, of their genres, and what the site itself offers them.
@@ -300,6 +306,11 @@ impl<'a> Drawing<'a> {
     fn known(&self) -> Vec<One> {
         let own = self.likes.iter().filter_map(|(track, weight)| {
             let song = self.taste.song(track);
+            if !self.is_known(track) {
+                // Chosen, and not heard.
+                return None;
+            }
+            let song = song.filter(|s| s.is_known());
             let rested = song.is_none_or(|s| self.now.saturating_sub(s.last) >= RESTED);
             if !rested || (*weight < DEAR && song.is_some_and(|s| s.loved.is_none())) {
                 return None;
@@ -345,7 +356,7 @@ impl<'a> Drawing<'a> {
             let Some(own) = own else { continue };
             for (other, _) in &page.alike {
                 let other = called(other);
-                if self.musicians.contains_key(&other) {
+                if self.met(&other) {
                     continue;
                 }
                 let of = all.entry(other).or_insert((0.0, 0.0, ""));
@@ -367,7 +378,7 @@ impl<'a> Drawing<'a> {
         }
         let mut all = Vec::new();
         for genre in self.pool().genres.iter().filter(|g| g.when > 0) {
-            if genre.by.iter().any(|m| self.musicians.contains_key(m)) {
+            if genre.by.iter().any(|m| self.met(m)) {
                 continue;
             }
             let count = genre.songs.len().max(1) as f64;
@@ -405,38 +416,52 @@ impl<'a> Drawing<'a> {
                 (one, weight)
             };
             let drawn = draw(all.into_iter().map(weigh).collect(), usize::MAX, chance);
+            // Counts only what comes into the list.
+            let mut put = |one: One, picks: &mut Vec<Pick>| {
+                let (name, by) = (
+                    name(&one.track),
+                    by.entry(musician(&one.track)).or_insert(0),
+                );
+                let full = *by == OF_ONE_MUSICIAN || (one.known && known == KNOWN);
+                if full || !taken.insert(name) {
+                    return false;
+                }
+                *by += 1;
+                known += usize::from(one.known);
+                picks.push(Pick {
+                    track: one.track,
+                    why: one.why,
+                    sort,
+                });
+                true
+            };
             let mut of: HashMap<String, usize> = HashMap::new();
             // Those of what has given its share already. They are better than a short list.
             let (mut picks, mut more) = (Vec::new(), Vec::new());
             for one in drawn {
-                let by = by.entry(musician(&one.track)).or_insert(0);
                 if picks.len() == count {
                     break;
                 }
-                let full = *by == OF_ONE_MUSICIAN || (one.known && known == KNOWN);
-                if full || !taken.insert(name(&one.track)) {
-                    continue;
-                }
-                let pick = Pick {
-                    track: one.track,
-                    why: one.why,
-                    sort,
-                };
-                *by += 1;
-                known += usize::from(one.known);
-                if let Some((of_one, most)) = one.of {
-                    let of = of.entry(of_one).or_insert(0);
-                    if *of == most {
-                        more.push(pick);
+                let share = one.of.clone();
+                if let Some((of_one, most)) = &share {
+                    if of.get(of_one).is_some_and(|n| n >= most) {
+                        more.push(one);
                         continue;
                     }
-                    *of += 1;
                 }
-                picks.push(pick);
+                if put(one, &mut picks) {
+                    share.into_iter().for_each(|(of_one, _)| {
+                        *of.entry(of_one).or_insert(0) += 1;
+                    });
+                }
             }
-            let room = count - picks.len();
             if sort == Sort::Near {
-                picks.extend(more.into_iter().take(room));
+                for one in more {
+                    if picks.len() == count {
+                        break;
+                    }
+                    put(one, &mut picks);
+                }
             }
             picks
         };
@@ -986,6 +1011,47 @@ mod tests {
         let shown = list.iter().map(|p| name(&p.track)).collect();
         let next = Drawing::new(&taste, NOW).list(&shown, &mut dice());
         assert!(!next.is_empty() && next.iter().all(|p| !shown.contains(&name(&p.track))));
+    }
+
+    #[test]
+    fn what_was_only_passed_over_may_come_again() {
+        let mut taste = full();
+        let (new, other) = (track("j0", "by j0"), track("n10", "n1"));
+        taste.skipped(&new, NOW);
+        taste.skipped(&other, NOW);
+        let drawing = Drawing::new(&taste, NOW);
+        let has = |all: Vec<One>, of: &Track| all.iter().any(|one| one.track == *of);
+        // Neither they nor their genre are known by that.
+        assert!(has(drawing.new_ones(), &new) && has(drawing.bridge(), &other));
+        taste.never(&new, true, NOW);
+        let offered = |taste: &Taste| {
+            let list = Drawing::new(taste, NOW).list(&HashSet::new(), &mut dice());
+            by_sort(&list, Sort::New).len()
+        };
+        assert_eq!(offered(&taste), 6);
+        taste.heard(&new, NOW);
+        let drawing = Drawing::new(&taste, NOW);
+        assert!(!has(drawing.new_ones(), &track("j1", "by j1")));
+    }
+
+    #[test]
+    fn what_is_left_out_takes_no_room() {
+        // All of a new genre are by two musicians who are liked by others as well.
+        let mut taste = full();
+        taste.pool.genres.truncate(1);
+        taste.pool.genres[0].songs = [of("n1", 2), of("z", 2), of("n2", 9)].concat();
+        for _ in 0..50 {
+            let list = Drawing::new(&taste, NOW).list(&HashSet::new(), &mut chance);
+            let new = by_sort(&list, Sort::New);
+            assert_eq!(new.len(), OF_ONE_GENRE);
+            // Whoever is not in it twice still has room in the next sort.
+            let count = |all: &[&Pick], by: &str| {
+                let own = all.iter().filter(|p| p.track.artist == by);
+                own.count()
+            };
+            let bridge = by_sort(&list, Sort::Bridge);
+            assert_eq!(bridge.len(), 6 - count(&new, "n1") - count(&new, "n2"));
+        }
     }
 
     #[test]

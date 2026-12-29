@@ -859,6 +859,32 @@ fn songs_that_may_be_liked_are_under_the_headings_of_their_sorts(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn after_the_last_song_one_that_may_be_liked_can_come(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("row-0", cx) && !there("add-0", cx));
+    // The last one plays, and nothing like it is to follow.
+    let mut one = zone(1, "playing", "歌", 30);
+    one["zone_id"] = json!(OUTPUT);
+    one["outputs"][0]["output_id"] = json!(OUTPUT);
+    one["queue_items_remaining"] = json!(1);
+    one["settings"] = json!({"shuffle": false, "loop": "disabled", "auto_radio": false});
+    t.zones(json!([one]), &board, cx);
+    until(&board, cx, guessed);
+    assert!(there("guessed", cx));
+    let first = titles(&board, cx)[0].clone();
+    click("add-0", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Queue: {first}")]);
+    click_in("row-0", "entry-more", cx);
+    assert!(there("last", cx));
+    click("after", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Add Next: {first}")]);
+}
+
+#[gpui::test]
 fn what_is_known_of_the_person_is_seen_and_put_right(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     zoned("stopped", false, &mut t, &board, cx);

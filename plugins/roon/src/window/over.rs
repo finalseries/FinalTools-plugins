@@ -647,7 +647,7 @@ impl Board {
             acts.insert(1, ("mixed", "随机播放", Act::Shuffle));
         }
         acts.push(("similar", "播放类似的音乐", Act::Radio));
-        if self.is_guessing() && !self.tastes {
+        if self.is_guessing() && self.is_idle() {
             // Nothing plays that it could come after.
             acts.retain(|a| a.2 != Act::Next && a.2 != Act::Queue);
         }

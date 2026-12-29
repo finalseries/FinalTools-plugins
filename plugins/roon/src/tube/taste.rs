@@ -97,6 +97,11 @@ pub struct Song {
 }
 
 impl Song {
+    /// The person heard it, or likes it. One that was only passed over may come again.
+    pub fn is_known(&self) -> bool {
+        self.heard > 0 || self.loved.is_some()
+    }
+
     /// How much it says that the person likes it.
     fn says(&self, now: u64) -> f64 {
         let love = self.loved.map_or(0.0, |_| LOVE);
@@ -121,6 +126,13 @@ pub struct Musician {
     pub loved: usize,
     /// The one that is liked best, how much that is, and what to call it.
     pub best: (String, f64, &'static str),
+}
+
+impl Musician {
+    /// The person heard them, or likes something of theirs. Who was only passed over is as new as before.
+    pub fn is_known(&self) -> bool {
+        self.heard > 0 || self.loved > 0 || self.weight > 0.0
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
@@ -267,6 +279,9 @@ impl Taste {
 
     /// It has a heart from here on, or none any more.
     pub fn love(&mut self, track: &Track, on: bool, now: u64) {
+        if !on && self.song(track).is_none() {
+            return;
+        }
         let song = self.own(track, now);
         let was = song.loved.is_some();
         song.loved = on.then(|| song.loved.unwrap_or(now));
@@ -274,6 +289,13 @@ impl Taste {
         if on && !was {
             self.tell(track, true, now);
         }
+        self.tidy();
+    }
+
+    /// What was said and taken back is as if it had never been said.
+    fn tidy(&mut self) {
+        let says = |s: &Song| s.is_known() || s.never || s.weight != 0.0;
+        self.songs.retain(says);
     }
 
     pub fn is_loved(&self, track: &Track) -> bool {
@@ -282,6 +304,9 @@ impl Taste {
 
     /// It is not to be offered any more, or may be again.
     pub fn never(&mut self, track: &Track, on: bool, now: u64) {
+        if !on && self.song(track).is_none() {
+            return;
+        }
         let song = self.own(track, now);
         song.never = on;
         if on {
@@ -291,6 +316,7 @@ impl Taste {
             // Nor does it count that it was passed over.
             song.weight = song.weight.max(0.0);
         }
+        self.tidy();
     }
 
     pub fn unwanted(&self, track: &Track, now: u64) -> bool {
@@ -432,6 +458,25 @@ pub mod tests {
             artist: by.into(),
             ..Track::default()
         }
+    }
+
+    #[test]
+    fn what_was_said_and_taken_back_leaves_nothing() {
+        let mut taste = Taste::default();
+        let song = track("a", "x");
+        for on in [false, true, false] {
+            taste.love(&song, on, NOW);
+        }
+        assert!(taste.song(&song).is_none());
+        for on in [false, true, false] {
+            taste.never(&song, on, NOW);
+        }
+        assert!(taste.song(&song).is_none() && taste.musicians(NOW).is_empty());
+        // What was heard stays.
+        taste.heard(&song, NOW);
+        taste.love(&song, true, NOW);
+        taste.love(&song, false, NOW);
+        assert!(taste.song(&song).is_some_and(Song::is_known));
     }
 
     #[test]
