@@ -5,17 +5,25 @@
 //! would see that text, so it is not shown for as long as that takes.
 
 use std::any::Any;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use preview_text::body::{was_raw, Body as Raw, SIZE};
 use preview_text::job::Job;
-use preview_window::body::{self, Area, Did, Field, Go, Hand, Menu, Motion, New, Own, Script, OWN};
+use preview_text::seek::Seek;
+use preview_window::body::{
+    self, Area, Did, Field, Go, Hand, Menu, Motion, New, Own, Script, Side, OWN,
+};
+use preview_window::look::Color;
 use preview_window::Painter;
 use safe_read::{Answer, Ask, Book, Content, Failed, Reason};
 
 use crate::decoder::{ask, EXTENSIONS, TIME};
+use crate::document::{Block, Kind};
 use crate::flow::Flow;
+use crate::link::Goes;
 use crate::pack::unpack;
 use crate::parse::LONGEST;
 use crate::plain::Plain;
@@ -23,6 +31,8 @@ use crate::view::View;
 
 /// So long nothing is seen but an empty page, and then the text as it is written.
 const PATIENCE: Duration = Duration::from_millis(400);
+/// No further is the mouse moved by who only clicks, in units.
+const STILL: f32 = 4.0;
 /// Between two looks at whether something came.
 const SOON: Duration = Duration::from_millis(10);
 
@@ -31,8 +41,25 @@ const MEANWHILE: &str = "正在排版，先显示原始文字";
 const RAW: &str = "原始文字";
 const SET: &str = "排版";
 
-/// The buttons of what is typeset, after the one for the other way: smaller, larger, as it is, and the encoding.
+const NOWHERE: &str = "找不到对应的标题";
+
+/// The buttons of what is typeset, after the one for the other way: smaller, larger, as it is, and the encoding. Then what is
+/// looked for, and to copy.
 const ENCODING_OF_SET: usize = 4;
+const SEARCH: usize = 5;
+const COPY: usize = 6;
+
+/// The headings, beside the document.
+const SIDE: &str = "目录";
+const LIKING: &str = "markdown.side";
+/// In units: how wide that is, how high each of them, and how much further to the right the ones in it are.
+const WIDE: i32 = 240;
+const ENTRY: f32 = 36.0;
+const DEEPER: f32 = 14.0;
+/// No more of them are there.
+const HEADINGS: usize = 2_000;
+/// No more of one is written beside it.
+const HINT: usize = 2_000;
 
 struct Work {
     since: Instant,
@@ -46,6 +73,12 @@ pub struct Body {
     /// The person wants to see it as it is written.
     is_raw: bool,
     view: Option<View>,
+    /// How many there were, for whoever has something of the last one.
+    views: u64,
+    /// The headings there was no room for in the list.
+    short: RefCell<BTreeSet<usize>>,
+    /// The mouse went down there, and did not move since.
+    down: Option<(f32, f32)>,
     /// Why it is not typeset.
     plain: Option<Plain>,
     work: Option<Work>,
@@ -80,6 +113,9 @@ impl Body {
             book: None,
             is_raw: kept.is_some_and(|(is_raw, _)| is_raw),
             view: None,
+            views: 0,
+            short: RefCell::default(),
+            down: None,
             plain: None,
             work: None,
             made: Instant::now(),
@@ -146,6 +182,9 @@ impl Body {
 
     fn end(&mut self, plain: Plain) -> Did {
         let line = self.place();
+        if let Some(view) = self.view.as_mut().filter(|view| view.seek.is_open()) {
+            self.raw.take_over(&mut view.seek);
+        }
         (self.work, self.view, self.plain) = (None, None, Some(plain));
         if let Some(line) = line.filter(|_| !self.raw_moved) {
             self.raw.go_to(line);
@@ -163,7 +202,17 @@ impl Body {
         if let Some(line) = line {
             view.go_to(line);
         }
+        // What is looked for is looked for in this from now on.
+        let first = view.first();
+        match &mut self.view {
+            Some(before) => before.seek.hand_over(&mut view.seek, first),
+            None if !self.is_raw => self.raw.hand_over(&mut view.seek, first),
+            None => {}
+        }
+        view.seek(|_, _| Did::Nothing);
         (self.view, self.work) = (Some(view), None);
+        self.views += 1;
+        self.short.borrow_mut().clear();
         // The text need not have been where this is.
         self.view_moved = line.is_some() && !self.raw_moved;
         self.raw_moved = false;
@@ -241,7 +290,9 @@ impl Body {
             let says = if self.is_raw { RAW } else { WORKING };
             return Did::Say(says.into());
         };
+        // What is looked for in the one is not in the other.
         if self.is_raw {
+            view.seek.close();
             // Whoever only had a look at the other one is where they were.
             if self.view_moved {
                 self.raw.go_to(view.line());
@@ -257,6 +308,69 @@ impl Body {
             self.start = Some(self.line_seen());
         }
         Did::Aloud(if self.is_raw { RAW } else { SET }.into())
+    }
+
+    /// What is typeset, if that is what is seen.
+    fn set_seen(&self) -> Option<&View> {
+        self.view.as_ref().filter(|_| !self.shows_raw())
+    }
+
+    /// Does something with that, which has it be somewhere else.
+    fn in_view(&mut self, what: impl FnOnce(&mut View) -> Did) -> Did {
+        if self.shows_raw() {
+            return Did::Nothing;
+        }
+        let Some(view) = &mut self.view else {
+            return Did::Nothing;
+        };
+        self.view_moved = true;
+        what(view)
+    }
+
+    /// Those that are in the list.
+    fn headings(&self) -> &[u32] {
+        let all = self.set_seen().map(|view| &view.flow.document.headings[..]);
+        let all = all.unwrap_or_default();
+        &all[..all.len().min(HEADINGS)]
+    }
+
+    /// The level of a heading, and what is read of it, up to about so many bytes.
+    fn heading(&self, n: usize, most: usize) -> Option<(u8, String)> {
+        let block = *self.headings().get(n)?;
+        let flow = &self.set_seen()?.flow;
+        let Block::Leaf(leaf) = flow.document.blocks.get(block as usize)? else {
+            return None;
+        };
+        let Kind::Heading(level) = leaf.kind else {
+            return None;
+        };
+        let range = leaf.text.start as usize..leaf.text.end as usize;
+        let is_cut = range.len() > most;
+        let mut text = flow.reading.letters().text(range, most);
+        if text.contains('\n') {
+            text = text.replace('\n', " ");
+        }
+        if is_cut {
+            text.push('…');
+        }
+        Some((level, text))
+    }
+
+    /// The person let go of the mouse where it went down: that is what a link is for. Only those into the document are
+    /// followed.
+    fn click(&mut self, point: (f32, f32)) -> Did {
+        self.in_view(|view| {
+            let Some(Goes::Here(name)) = view.link_at(point) else {
+                return Did::Nothing;
+            };
+            match view.flow.heading(name) {
+                Some(block) => {
+                    view.jump_to(block);
+                    Did::Redraw
+                }
+                None => Did::Say(NOWHERE.into()),
+            }
+        })
     }
 
     /// The first line that is seen, whichever way.
@@ -297,39 +411,61 @@ impl body::Body for Body {
             let (line, lines) = (self.line_seen() + 1, self.raw.lines());
             let encoding = self.raw.encoding();
             let percent = self.raw.percent();
-            format!("第 {line} 行起，共 {lines} 行。编码 {encoding}。{percent}%")
+            let mut says = format!("第 {line} 行起，共 {lines} 行。");
+            let seek = self.view.as_ref().map(|view| &view.seek);
+            let more = seek.map(|seek| [seek.says_picked(), seek.says()]);
+            for more in more.into_iter().flatten().flatten() {
+                says.push_str(&format!("{more}。"));
+            }
+            format!("{says}编码 {encoding}。{percent}%")
         };
         let way = if self.shows_raw() { RAW } else { SET };
         format!("{way}。{says}")
     }
 
     fn script(&self) -> Option<Script> {
-        self.raw.script().filter(|_| self.shows_raw())
+        if self.shows_raw() {
+            return self.raw.script();
+        }
+        self.view.as_ref().map(View::script)
     }
 
     fn go(&mut self, part: Range<usize>, how: Go) -> Did {
         if !self.shows_raw() {
-            return Did::Nothing;
+            return self.in_view(|view| {
+                view.go(part, how);
+                Did::Redraw
+            });
         }
         self.raw_moved = true;
         self.raw.go(part, how)
     }
 
     fn at(&self, to: &Painter, point: (f32, f32)) -> Option<usize> {
-        self.raw.at(to, point).filter(|_| self.shows_raw())
+        match self.set_seen() {
+            Some(view) => Some(view.at(point)),
+            None => self.raw.at(to, point).filter(|_| self.shows_raw()),
+        }
+    }
+
+    fn leads(&self, point: (f32, f32)) -> bool {
+        let to = self.set_seen().and_then(|view| view.link_at(point));
+        matches!(to, Some(Goes::Here(_)))
     }
 
     fn places(&self, to: &Painter, part: Range<usize>) -> Vec<Area> {
         if self.shows_raw() {
-            self.raw.places(to, part)
-        } else {
-            Vec::new()
+            return self.raw.places(to, part);
         }
+        self.view.as_ref().map_or(Vec::new(), |v| v.areas(&part))
     }
 
     fn measure(&mut self, to: &Painter) {
+        let size = self.size();
         if self.shows_raw() {
             self.raw.measure(to);
+        } else if let Some(view) = &mut self.view {
+            view.measure(to, size);
         }
     }
 
@@ -356,7 +492,10 @@ impl body::Body for Body {
             self.raw_moved = true;
             return self.raw.stretch(motion);
         }
-        self.moved(motion)
+        self.in_view(|view| {
+            view.stretch(motion);
+            Did::Redraw
+        })
     }
 
     fn hand(&mut self, hand: Hand) -> Did {
@@ -368,11 +507,22 @@ impl body::Body for Body {
         if is_zoom {
             return self.raw.hand(hand);
         }
+        let was = match hand {
+            Hand::Down(x, y) => self.down.replace((x, y)),
+            // A hand is never quite still.
+            Hand::Move(x, y) if self.down.is_some_and(|(a, b)| (x - a).hypot(y - b) < STILL) => {
+                return Did::Nothing;
+            }
+            _ => self.down.take(),
+        };
         let Some(view) = &mut self.view else {
             return Did::Nothing;
         };
-        if !view.hand(hand) {
-            return Did::Nothing;
+        let has = view.hand(hand);
+        match (hand, was) {
+            (Hand::Up, Some(point)) => return self.click(point),
+            _ if !has => return Did::Nothing,
+            _ => {}
         }
         self.view_moved = true;
         Did::Redraw
@@ -396,6 +546,17 @@ impl body::Body for Body {
             'R' if !ctrl => self.turn(),
             '+' | '-' | '0' => self.raw.typed(key, ctrl),
             _ if self.shows_raw() => self.raw.typed(key, ctrl),
+            'F' if ctrl => self.in_view(|view| view.seek(Seek::open)),
+            'A' if ctrl => self.in_view(|view| view.seek.all()),
+            'C' if ctrl => {
+                // As the lines of the file end.
+                let end = self.raw.end();
+                let view = self.view.as_mut();
+                view.map_or(Did::Nothing, |view| {
+                    view.seek.end = end;
+                    view.seek.copy()
+                })
+            }
             _ => Did::Nothing,
         }
     }
@@ -415,7 +576,10 @@ impl body::Body for Body {
         let rest = if self.shows_raw() {
             raw
         } else {
-            raw.into_iter().skip(2).take(4).collect()
+            // Not those for its lines. Whether something is looked for is another matter in each of the two.
+            let mut rest: Vec<_> = raw.into_iter().skip(2).collect();
+            rest[SEARCH - 1].on = self.layer();
+            rest
         };
         std::iter::once(turns).chain(rest).collect()
     }
@@ -423,14 +587,16 @@ impl body::Body for Body {
     fn press(&mut self, button: usize) -> Did {
         match button {
             0 => self.turn(),
-            _ if button >= OWN => self.raw.press(button),
+            _ if self.shows_raw() && button >= OWN => self.raw.press(button),
             _ if self.shows_raw() => after(self.raw.press(button - 1)),
             // Those the text has after the ones for its lines.
             1..=ENCODING_OF_SET => match self.raw.press(button + 1) {
                 Did::Menu(menu) => Did::Menu(Menu { button, ..menu }),
                 did => did,
             },
-            _ => Did::Nothing,
+            SEARCH => self.typed('F', true),
+            COPY => self.typed('C', true),
+            _ => self.in_view(|view| view.seek(|seek, first| seek.press(button, first))),
         }
     }
 
@@ -451,28 +617,104 @@ impl body::Body for Body {
     }
 
     fn field(&self) -> Option<Field> {
-        self.raw.field().filter(|_| self.shows_raw())
+        match self.set_seen() {
+            Some(view) => view.seek.field(),
+            None => self.raw.field().filter(|_| self.shows_raw()),
+        }
     }
 
     fn written(&mut self, text: &str) -> Did {
+        if !self.shows_raw() {
+            return self.in_view(|view| view.seek(|seek, _| seek.written(text)));
+        }
         self.raw_moved = true;
         self.raw.written(text)
     }
 
     fn find(&mut self, back: bool) -> Did {
         if !self.shows_raw() {
-            return Did::Nothing;
+            return self.in_view(|view| view.seek(|seek, first| seek.find(back, first)));
         }
         self.raw_moved = true;
         self.raw.find(back)
     }
 
     fn layer(&self) -> bool {
-        self.shows_raw() && self.raw.layer()
+        match self.set_seen() {
+            Some(view) => view.seek.is_open(),
+            None => self.shows_raw() && self.raw.layer(),
+        }
     }
 
     fn close_layer(&mut self) {
-        self.raw.close_layer();
+        if self.shows_raw() {
+            self.raw.close_layer();
+        } else if let Some(view) = &mut self.view {
+            view.seek.close();
+        }
+    }
+
+    fn side(&self) -> Option<Side> {
+        let headings = self.headings().len();
+        let not = match &self.view {
+            _ if self.shows_raw() => Some("显示原始文字时没有目录"),
+            None => Some("还在排版，目录稍后才有"),
+            Some(_) if headings == 0 => Some("这份文档没有标题，没有目录可显示"),
+            Some(_) => None,
+        };
+        Some(Side {
+            name: SIDE,
+            liking: LIKING,
+            width: WIDE,
+            entry: ENTRY,
+            count: headings,
+            now: None,
+            news: self.views,
+            not: not.map(Into::into),
+            calls: true,
+        })
+    }
+
+    fn entry(&self, n: usize) -> String {
+        let heading = self.heading(n, HINT);
+        heading.map_or(String::new(), |(_, text)| text)
+    }
+
+    fn level(&self, n: usize) -> Option<u32> {
+        self.heading(n, 0).map(|(level, _)| level.into())
+    }
+
+    fn hint(&self, n: usize) -> Option<String> {
+        let is_short = self.short.borrow().contains(&n);
+        is_short.then(|| self.entry(n))
+    }
+
+    fn draw_entry(&self, to: &Painter, n: usize, area: Area, with: Color) {
+        let Some((level, text)) = self.heading(n, HINT) else {
+            return;
+        };
+        let deep = f32::from(level - 1) * DEEPER + DEEPER / 2.0;
+        let area = Area {
+            x: area.x + deep,
+            w: area.w - deep - DEEPER / 2.0,
+            ..area
+        };
+        let mut short = self.short.borrow_mut();
+        if to.short(&text, with, area) {
+            short.insert(n);
+        } else {
+            short.remove(&n);
+        }
+    }
+
+    fn pick(&mut self, n: usize) -> Did {
+        let Some(block) = self.headings().get(n).copied() else {
+            return Did::Nothing;
+        };
+        self.in_view(|view| {
+            view.jump_to(block as usize);
+            Did::Redraw
+        })
     }
 
     fn line(&self) -> String {
@@ -500,14 +742,24 @@ impl body::Body for Body {
             notes.extend(self.raw.notes());
         } else {
             notes.extend(self.raw.broken().map(String::from));
+            if let Some(view) = &self.view {
+                let all = view.flow.document.headings.len();
+                if all > HEADINGS {
+                    notes.push(format!("目录只列出前 2,000 个标题，共 {all} 个"));
+                }
+                notes.extend(view.seek.notes());
+            }
         }
         notes
     }
 
     fn due(&self) -> Option<Instant> {
         let is_waiting = self.view.is_none() && self.plain.is_none() && !self.is_late;
+        let view = self.view.as_ref();
         let all = [
             self.raw.due(),
+            view.and_then(|view| view.seek.due()),
+            view.and_then(|view| view.pull),
             self.work.as_ref().map(|_| self.look),
             is_waiting.then(|| self.made + PATIENCE),
         ];
@@ -515,7 +767,15 @@ impl body::Body for Body {
     }
 
     fn tick(&mut self, now: Instant) -> Did {
-        let raw = self.raw.tick(now);
+        let mut raw = self.raw.tick(now);
+        if let Some(view) = &mut self.view {
+            let is_pulled = view.pulled(now);
+            match view.seek(|seek, _| seek.tick(now)) {
+                Did::Nothing if is_pulled => raw = Did::Redraw,
+                Did::Nothing => {}
+                did => raw = did,
+            }
+        }
         let heard = self.listen(now);
         let mut is_late = false;
         if self.view.is_none() && !self.is_late && now >= self.made + PATIENCE {
@@ -906,5 +1166,48 @@ mod tests {
             assert_eq!(is_markdown(&new), is, "{name}");
         }
         assert_eq!(Encoding::of_label(b""), None, "that asks to guess");
+    }
+
+    #[test]
+    fn what_is_copied_is_what_is_seen_with_the_lines_ending_as_in_the_file() {
+        let text = "# a *b*\r\n\r\n1. c [d](https://e.example/f)\r\n2. - [x] g\r\n\r\n\
+            |h|i|\r\n|-|-|\r\n|j|![k](l.png)|\r\n\r\n```\r\nm\r\n\tn\r\n```\r\n";
+        let mut test = Test::set(text);
+        assert_eq!(
+            test.body.typed('C', true),
+            Did::Say("没有选取文字，剪贴板没有改变".into())
+        );
+        test.body.typed('A', true);
+        let is = "a b\r\n1. c d\r\n2. ☑ g\r\nh\ti\r\nj\t[图片：k]\r\nm\r\n\tn";
+        let copied = Did::Copy(is.into(), "已复制".into());
+        assert_eq!(test.body.typed('C', true), copied);
+        assert_eq!(test.body.press(COPY), copied);
+        // And only what is picked, across what it is in.
+        let script = test.body.script().unwrap();
+        let end = script.letters.end();
+        let find = |what: &str| {
+            let found = script.letters.find(what, 0..end, false, true);
+            found.unwrap()
+        };
+        let part = find("d").start..find("i").end;
+        test.body.go(part, Go::Select);
+        let copied = Did::Copy("d\r\n2. ☑ g\r\nh\ti".into(), "已复制".into());
+        assert_eq!(test.body.typed('C', true), copied);
+    }
+
+    #[test]
+    fn a_very_long_heading_is_said_as_far_as_it_goes() {
+        let test = Test::set(&format!("# {}\n\n###### b\n", "字".repeat(9_000)));
+        let entry = test.body.entry(0);
+        assert!(
+            entry.len() <= HINT + 8 && entry.ends_with("字…"),
+            "{}",
+            entry.len()
+        );
+        assert_eq!(
+            (test.body.entry(1), test.body.level(1)),
+            ("b".into(), Some(6))
+        );
+        assert_eq!(test.body.entry(2), "");
     }
 }

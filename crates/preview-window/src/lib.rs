@@ -15,6 +15,8 @@ mod card;
 #[allow(unsafe_code)]
 mod code;
 pub mod desk;
+#[allow(unsafe_code)]
+mod element;
 pub mod keys;
 pub mod kinds;
 mod list;
@@ -22,6 +24,7 @@ pub mod look;
 pub mod name;
 #[allow(unsafe_code)]
 pub mod open;
+pub mod outline;
 #[allow(unsafe_code)]
 mod pane;
 pub mod place;

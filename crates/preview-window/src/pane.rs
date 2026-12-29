@@ -803,8 +803,11 @@ impl Pane {
 
     fn layout(&self) -> Layout {
         let (mut layout, dpi) = (self.layout_without(), self.dpi.get());
-        if let Some(width) = self.side_width() {
-            layout.beside(width, dpi);
+        let is_beside = |width| layout.beside(width, dpi);
+        if !self.side_width().is_some_and(is_beside) {
+            if let Some(width) = self.called_width() {
+                layout.call(width, dpi);
+            }
         }
         if self.is_locked() {
             layout.lock(dpi);
@@ -835,6 +838,7 @@ impl Pane {
 
     /// Everything in its place.
     fn arrange(&self) {
+        self.recall_side();
         let (layout, dpi) = (self.layout(), self.dpi.get());
         let (size, gap) = (units(place::BUTTON, dpi), units(4, dpi));
         let most = self.before.get().is_none();
@@ -1593,9 +1597,13 @@ impl Pane {
                 return;
             };
             self.tip.set(tip);
-            for tool in self.tools() {
-                let mut text = [0];
-                let tool = info(window, tool, &mut text);
+            let mut text = [0];
+            let followed = followed(window, &mut text);
+            let tools = self.tools().into_iter();
+            for tool in tools
+                .map(|tool| info(window, tool, &mut text))
+                .chain([followed])
+            {
                 SendMessageW(
                     tip,
                     TTM_ADDTOOLW,
@@ -1603,6 +1611,25 @@ impl Pane {
                     Some(LPARAM(&raw const tool as isize)),
                 );
             }
+        }
+    }
+
+    /// Has that be written there on the screen, or nowhere any more.
+    fn follow_tip(&self, what: Option<(POINT, String)>) {
+        let (window, tip) = (self.window.get(), self.tip.get());
+        let (at, text) = what.clone().unwrap_or_default();
+        let mut text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let told = followed(window, &mut text);
+        let told = Some(LPARAM(&raw const told as isize));
+        // SAFETY: the structure and the text in it outlive the calls, which copy them.
+        unsafe {
+            if what.is_some() {
+                SendMessageW(tip, TTM_UPDATETIPTEXTW, None, told);
+                let at = (at.x as u16 as u32 | (at.y as u16 as u32) << 16) as isize;
+                SendMessageW(tip, TTM_TRACKPOSITION, None, Some(LPARAM(at)));
+            }
+            let is = WPARAM(what.is_some().into());
+            SendMessageW(tip, TTM_TRACKACTIVATE, Some(is), told);
         }
     }
 
@@ -2055,6 +2082,15 @@ fn info(window: HWND, tool: Option<HWND>, text: &mut [u16]) -> TTTOOLINFOW {
     }
 }
 
+/// What is written wherever it is wanted ([`Pane::follow_tip`]).
+fn followed(window: HWND, text: &mut [u16]) -> TTTOOLINFOW {
+    TTTOOLINFOW {
+        uFlags: TTF_TRACK | TTF_ABSOLUTE,
+        uId: 2,
+        ..info(window, None, text)
+    }
+}
+
 fn mark(to: &Painter, area: crate::body::Area, with: Color) {
     use crate::body::Area;
     let Area { x, y, w, h } = area;
@@ -2461,12 +2497,19 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
             }
             WM_GESTURE if pane.fingers(l) => LRESULT(0),
             WM_SETCURSOR if l.0 as u32 & 0xFFFF == HTCLIENT => {
+                let mut at = POINT::default();
+                let _ = GetCursorPos(&mut at);
+                let _ = ScreenToClient(window, &mut at);
+                let at = pane.in_units(at);
                 let body = pane.body.try_borrow();
-                let is_text = body.is_ok_and(|b| b.as_ref().is_some_and(|b| b.script().is_some()));
-                if !is_text {
-                    return DefWindowProcW(window, message, w, l);
-                }
-                SetCursor(LoadCursorW(None, IDC_IBEAM).ok());
+                let of = |b: &dyn Body| (b.script().is_some(), b.leads(at));
+                let body = body.ok().and_then(|b| b.as_ref().map(|b| of(&**b)));
+                let cursor = match body.unwrap_or_default() {
+                    (_, true) => IDC_HAND,
+                    (true, _) => IDC_IBEAM,
+                    _ => return DefWindowProcW(window, message, w, l),
+                };
+                SetCursor(LoadCursorW(None, cursor).ok());
                 LRESULT(1)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {

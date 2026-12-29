@@ -3,12 +3,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use preview_window::desk::{Subject, What};
-use preview_window::{tick, Order, Remote, Setup, Windows};
+use preview_window::{tick, Order, Remote, Said, Setup, Windows};
 use safe_read::Config;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -18,6 +18,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -51,8 +52,11 @@ fn aside() {
 
 pub struct Stage {
     pub folder: PathBuf,
-    remote: Remote,
+    pub remote: Remote,
     thread: Option<JoinHandle<()>>,
+    /// What the person likes so from now on, as it was told.
+    #[allow(dead_code)]
+    pub liked: Arc<Mutex<Vec<(String, i64)>>>,
     /// Let go of last: there is one desktop, and one folder.
     _alone: MutexGuard<'static, ()>,
 }
@@ -64,6 +68,8 @@ impl Stage {
         let alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         aside();
         let (give, given) = channel();
+        let liked: Arc<Mutex<Vec<_>>> = Arc::default();
+        let likes = liked.clone();
         let thread = std::thread::spawn(move || {
             aside();
             let mut config = Config::new(WORKER);
@@ -80,7 +86,11 @@ impl Stage {
                 }),
                 opener: WORKER.into(),
                 open: "--open",
-                said: Box::new(|_| {}),
+                said: Box::new(move |said| {
+                    if let Said::Like(what, how) = said {
+                        likes.lock().unwrap().push((what, how));
+                    }
+                }),
             };
             let (windows, remote) = Windows::new(setup).unwrap();
             give.send(remote).unwrap();
@@ -93,6 +103,7 @@ impl Stage {
             folder,
             remote: given.recv().unwrap(),
             thread: Some(thread),
+            liked,
             _alone: alone,
         }
     }
@@ -277,6 +288,16 @@ impl Shown {
         nap(60);
     }
 
+    /// Has whatever changed be drawn now.
+    pub fn drawn(&self) {
+        // SAFETY: the window is this process's.
+        unsafe {
+            SendMessageW(self.content, WM_NULL, None, None);
+            let _ = RedrawWindow(Some(self.content), None, None, RDW_UPDATENOW);
+            SendMessageW(self.content, WM_NULL, None, None);
+        }
+    }
+
     /// The window gets this large, in dots of the screen.
     pub fn resize(&self, w: i32, h: i32) {
         let how = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
@@ -297,6 +318,19 @@ impl Shown {
             let _ = CloseHandle(thread);
         }
         time_of(times[2]) + time_of(times[3])
+    }
+
+    /// The same as [`Shown::worked`] to the point, in millions of what the processor counts by.
+    pub fn cycles(&self) -> f64 {
+        let mut count = 0;
+        // SAFETY: only asks, and the handle is closed.
+        unsafe {
+            let id = GetWindowThreadProcessId(self.content, None);
+            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).unwrap();
+            let _ = QueryThreadCycleTime(thread, &mut count);
+            let _ = CloseHandle(thread);
+        }
+        count as f64 / 1e6
     }
 
     pub fn look(&self, of: HWND) -> Look {
@@ -338,7 +372,9 @@ impl Shown {
 
     /// For somebody to look at, in the folder that `PREVIEW_PICTURES` names, if it names one.
     pub fn keep(&self, name: &str) {
-        let Some(folder) = std::env::var_os("PREVIEW_PICTURES") else {
+        // An empty name would be the folder of the source.
+        let folder = std::env::var_os("PREVIEW_PICTURES").filter(|name| !name.is_empty());
+        let Some(folder) = folder else {
             return;
         };
         let look = self.look(self.window);

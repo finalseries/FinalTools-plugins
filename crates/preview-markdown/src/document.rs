@@ -130,25 +130,38 @@ impl Document {
 
     /// The runs of a leaf, each with its text.
     pub fn runs<'a>(&'a self, leaf: &Leaf) -> impl Iterator<Item = (&'a Span, &'a str)> {
+        self.runs_of(&self.text, leaf)
+    }
+
+    fn runs_of<'a>(
+        &'a self,
+        text: &'a str,
+        leaf: &Leaf,
+    ) -> impl Iterator<Item = (&'a Span, &'a str)> {
         let mut at = leaf.text.start as usize;
         let spans = &self.spans[leaf.spans.start as usize..leaf.spans.end as usize];
         spans.iter().map(move |span| {
-            let text = &self.text[at..span.end as usize];
+            let run = &text[at..span.end as usize];
             at = span.end as usize;
-            (span, text)
+            (span, run)
         })
     }
 
     /// The block of the heading that a link in the document means by `name` ([`Goes::Here`]). One whose name another has
     /// before it gets a number after it, the first that makes it a name of its own: `name`, `name-1`, `name-2`.
     pub fn heading(&self, name: &str) -> Option<usize> {
+        self.heading_of(&self.text, name)
+    }
+
+    /// The same where the text is not here but `text`.
+    pub(crate) fn heading_of(&self, text: &str, name: &str) -> Option<usize> {
         // Of each name that is taken, the last number that was put after it.
         let mut taken: HashMap<String, usize> = HashMap::new();
         self.headings
             .iter()
             .map(|block| *block as usize)
             .find(|block| {
-                let first = self.name(*block);
+                let first = self.name(text, *block);
                 let mut own = first.clone();
                 let mut number = taken.get(&first).copied();
                 while let Some(last) = number.filter(|_| taken.contains_key(&own)) {
@@ -165,11 +178,12 @@ impl Document {
     }
 
     /// What the heading at `block` is called without a number.
-    fn name(&self, block: usize) -> String {
+    fn name(&self, text: &str, block: usize) -> String {
         let Some(Block::Leaf(leaf)) = self.blocks.get(block) else {
             return String::new();
         };
-        let seen = self.runs(leaf).filter(|(span, _)| span.picture.is_none());
+        let runs = self.runs_of(text, leaf);
+        let seen = runs.filter(|(span, _)| span.picture.is_none());
         let letters = seen.flat_map(|(_, text)| text.chars());
         letters
             .filter_map(|c| match c {

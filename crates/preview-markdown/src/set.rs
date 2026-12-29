@@ -1,17 +1,19 @@
 //! One item of a [`Flow`] as it is seen where it has so much room: Windows lays out its letters, and what is around them is
 //! put beside them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Range;
 
 use preview_text::body::HIGH as CODE_HIGH;
-use preview_text::character::{begins_right, write};
+use preview_text::character::{begins_right, write, Sign};
+use preview_text::seek::{Mark, Seek};
+use preview_window::body::Area;
 use preview_window::look::{Color, Look};
 use preview_window::{Aligned, Face, Painter, Prose, Set};
 
 use crate::document::{Align, Kind, Leaf};
-use crate::flow::{Flow, Item, Mark, What, NOTHING};
+use crate::flow::{Flow, Item, Mark as In, What, NOTHING};
 use crate::page::High;
 
 /// From one row to the next, in letters.
@@ -78,11 +80,17 @@ enum Tint {
 /// Letters that are laid out.
 #[derive(Debug, Default)]
 pub(crate) struct Words {
-    pub text: String,
+    /// What is seen of them.
+    text: String,
+    /// Where they are in [`Flow::reading`], and which of them are seen as something else.
+    pub at: Range<usize>,
+    signs: Vec<Sign>,
     faces: Vec<(Range<usize>, Face)>,
     tints: Vec<(Range<usize>, Tint)>,
     /// Which of them are code, that has something behind it.
     codes: Vec<Range<usize>>,
+    /// Where these are, once somebody asked: Windows looks for each of them anew.
+    behind: OnceCell<Vec<Area>>,
     pub set: Set,
     pub high: f32,
 }
@@ -103,37 +111,20 @@ impl Words {
     fn of(flow: &Flow, leaf: &Leaf, part: &Range<u32>, how: How) -> Words {
         let document = &flow.document;
         let all = &document.spans[leaf.spans.start as usize..leaf.spans.end as usize];
-        // One without any text is where its picture is, and may be the first.
-        let first = if part.start == leaf.text.start {
-            0
-        } else {
-            all.partition_point(|span| span.end <= part.start)
+        let first = all.partition_point(|span| span.end <= part.start);
+        let mut words = Words {
+            at: part.start as usize..part.end as usize,
+            ..Words::default()
         };
-        let mut words = Words::default();
-        let mut signs = Vec::new();
         for (n, span) in all.iter().enumerate().skip(first) {
             let start = n.checked_sub(1).map_or(leaf.text.start, |n| all[n].end);
-            if start > part.end || start == part.end && span.end > start {
+            if start >= part.end {
                 break;
             }
             let from = words.text.len();
-            let is_same = |n: Option<usize>| {
-                let other = n.and_then(|n| all.get(n));
-                other.is_some_and(|other| other.picture == span.picture)
-            };
-            let is_picture = span.picture.is_some();
-            // Only in the part it begins in.
-            if is_picture && start >= part.start && !is_same(n.checked_sub(1)) {
-                words.text.push_str("[图片");
-                if span.end > start {
-                    words.text.push('：');
-                }
-            }
-            let text = start.max(part.start) as usize..span.end.min(part.end) as usize;
-            write(&document.text[text], &mut words.text, &mut signs);
-            if is_picture && span.end <= part.end && !is_same(Some(n + 1)) {
-                words.text.push(']');
-            }
+            let text = start.max(part.start)..span.end.min(part.end);
+            let begins = text.start as usize;
+            write(flow.text(&text), begins, &mut words.text, &mut words.signs);
             let here = from..words.text.len();
             if here.is_empty() {
                 continue;
@@ -154,21 +145,29 @@ impl Words {
             }
             let tint = if span.link.is_some() {
                 Some(Tint::Link)
-            } else if is_picture || style.is_markup {
+            } else if span.picture.is_some() || style.is_markup {
                 Some(Tint::Quiet)
             } else {
                 None
             };
             words.tints.extend(tint.map(|tint| (here, tint)));
         }
-        words.sign(signs);
+        words.sign();
         words
     }
 
     /// What was written out is quiet, whatever it is in.
-    fn sign(&mut self, signs: Vec<Range<usize>>) {
-        if signs.is_empty() {
+    fn sign(&mut self) {
+        if self.signs.is_empty() {
             return;
+        }
+        // Several after another are one.
+        let mut signs: Vec<Range<usize>> = Vec::new();
+        for sign in &self.signs {
+            match signs.last_mut().filter(|l| l.end == sign.shown.start) {
+                Some(last) => last.end = sign.shown.end,
+                None => signs.push(sign.shown.clone()),
+            }
         }
         let mut all = Vec::new();
         let mut signs = signs.into_iter().peekable();
@@ -208,14 +207,107 @@ impl Words {
         self.set.rows.len() as f32 * self.high
     }
 
-    pub fn draw(&self, to: &Painter, (x, y): (f32, f32)) {
+    /// Where that place of the reading is in what is seen, or the nearest one that is.
+    fn shown(&self, at: usize) -> usize {
+        let at = at.clamp(self.at.start, self.at.end);
+        let n = self.signs.partition_point(|sign| sign.at.end <= at);
+        match self.signs.get(n) {
+            Some(sign) if sign.at.start < at => sign.shown.start,
+            _ => {
+                let (from, shown) = self.before(n);
+                shown + at - from
+            }
+        }
+    }
+
+    /// The other way round. Within a sign it is the nearer end of that, or where it begins if it is what is `under` a point.
+    fn place(&self, shown: usize, under: bool) -> usize {
+        let n = self.signs.partition_point(|sign| sign.shown.end <= shown);
+        match self.signs.get(n) {
+            Some(sign) if sign.shown.start < shown => {
+                let is_late = shown - sign.shown.start > sign.shown.len() / 2;
+                if is_late && !under {
+                    sign.at.end
+                } else {
+                    sign.at.start
+                }
+            }
+            _ => {
+                let (from, before) = self.before(n);
+                from + shown - before
+            }
+        }
+    }
+
+    /// Where the sign before the one with that number ends, in the reading and as it is seen.
+    fn before(&self, n: usize) -> (usize, usize) {
+        let last = n.checked_sub(1).map(|n| &self.signs[n]);
+        last.map_or((self.at.start, 0), |sign| (sign.at.end, sign.shown.end))
+    }
+
+    pub fn rows(&self) -> usize {
+        self.set.rows.len()
+    }
+
+    /// Where a row begins that begins with that letter of what is seen.
+    pub fn first(&self, shown: u32) -> usize {
+        self.place(shown as usize, true)
+    }
+
+    /// In which row that place of the reading is, and how far to the right.
+    pub fn spot(&self, at: usize) -> (usize, f32) {
+        let shown = self.shown(at);
+        let row = self.set.rows.partition_point(|start| *start <= shown);
+        let place = |laid: &preview_window::Laid| laid.place(&self.text, shown).0;
+        let x = self.set.laid.as_ref().map_or(0.0, place);
+        (row.saturating_sub(1), x)
+    }
+
+    /// The place in that row that is nearest to `x`, or where what is `under` it begins. The end of the row is where the next one
+    /// begins, unless something ends it.
+    pub fn at(&self, row: usize, x: f32, under: bool) -> usize {
+        let Some(laid) = &self.set.laid else {
+            return self.at.start;
+        };
+        let row = row.min(self.rows().saturating_sub(1));
+        let y = (row as f32 + 0.5) * self.high;
+        let start = self.set.rows.get(row).copied().unwrap_or_default();
+        let next = self.set.rows.get(row + 1).copied();
+        let end = next.map_or(self.text.len(), |next| {
+            next - usize::from(self.text[..next].ends_with('\n'))
+        });
+        let shown = laid
+            .at(&self.text, (x, y), under)
+            .clamp(start, end.max(start));
+        self.place(shown, under)
+    }
+
+    /// Where that part of the reading is seen, from where these begin.
+    pub fn areas(&self, part: &Range<usize>) -> Vec<Area> {
+        let part = self.shown(part.start)..self.shown(part.end);
+        let Some(laid) = self.set.laid.as_ref().filter(|_| !part.is_empty()) else {
+            return Vec::new();
+        };
+        let areas = laid.areas(&self.text, &[part]).into_iter();
+        areas.map(|piece| piece.area).collect()
+    }
+
+    /// Draws them from there on, with what is selected and found in them. Of what is behind them only what is seen.
+    pub fn draw(&self, press: &Press, (x, y): (f32, f32)) {
+        let to = press.to;
         let Some(laid) = &self.set.laid else {
             return;
         };
         let inks = Inks::of(to.look);
         if !self.codes.is_empty() && !to.look.contrast {
-            for piece in laid.areas(&self.text, &self.codes) {
-                let mut area = piece.area;
+            let behind = self.behind.get_or_init(|| {
+                let all = laid.areas(&self.text, &self.codes).into_iter();
+                all.map(|piece| piece.area).collect()
+            });
+            // They are in the order of the text, which goes down.
+            let first = behind.partition_point(|area| area.y + area.h + y <= press.seen.start);
+            let seen = behind[first..].iter().copied();
+            for mut area in seen.take_while(|area| area.y + y < press.seen.end) {
                 let less = self.high * 0.1;
                 (area.x, area.y) = (area.x + x - 1.0, area.y + y + less);
                 (area.w, area.h) = (area.w + 2.0, (area.h - 2.0 * less).max(1.0));
@@ -231,7 +323,33 @@ impl Words {
             .iter()
             .map(|(r, t)| (r.clone(), colour(t)))
             .collect();
-        to.laid(laid, &self.text, (x, y), &colours, &[], |_| {});
+        let marks = press.seek.marks(&self.at, to.look);
+        let parts = marks
+            .iter()
+            .map(|m| self.shown(m.at.start)..self.shown(m.at.end));
+        let places = laid.areas(&self.text, &parts.collect::<Vec<_>>());
+        let places = places.into_iter().map(|piece| {
+            let (from, at) = (piece.area.x + x, piece.area.y + y);
+            // In whole dots, or there is a line between two of them.
+            let area = Area {
+                x: press.dots(from),
+                y: at,
+                w: press.dots(from + piece.area.w) - press.dots(from),
+                h: self.high,
+            };
+            (&marks[piece.part], area)
+        });
+        let is_seen = |at: &Area| at.y + at.h > press.seen.start && at.y < press.seen.end;
+        let places: Vec<_> = places.filter(|(_, at)| is_seen(at)).collect();
+        places.iter().for_each(|(mark, at)| mark.draw(to, *at));
+        // Letters that are in that colour anyway are there.
+        let differs = |mark: &Mark| !colours.is_empty() || mark.text != to.look.text;
+        let places: Vec<_> = places.into_iter().filter(|(m, _)| differs(m)).collect();
+        let over: Vec<_> = places.iter().map(|(mark, at)| (*at, mark.text)).collect();
+        to.laid(laid, &self.text, (x, y), &colours, &over, |n| {
+            let (mark, at) = places[n];
+            mark.draw(to, at);
+        });
     }
 }
 
@@ -253,11 +371,13 @@ pub(crate) enum Beside {
     },
     Mark {
         x: f32,
-        words: Words,
+        words: Box<Words>,
     },
+    /// It is a sign, and `at` that place of [`Flow::reading`].
     ToDo {
         x: f32,
         is_done: bool,
+        at: Range<usize>,
     },
 }
 
@@ -295,6 +415,8 @@ pub(crate) struct Cells {
     /// Where the letters begin, and how high there is room for them.
     over: f32,
     high: Cell<f32>,
+    /// How far it was moved, and how much there was room for, when those that are seen were laid out last.
+    seen_at: Cell<Option<(f32, f32)>>,
     is_head: bool,
     pub is_last: bool,
 }
@@ -305,6 +427,34 @@ impl Cells {
         let first = self.edges.partition_point(|edge| *edge <= aside);
         let last = self.edges.partition_point(|edge| *edge < aside + wide);
         (first.saturating_sub(1), last)
+    }
+
+    /// The one that is so far from where the first begins.
+    pub fn column(&self, x: f32) -> usize {
+        let after = self.edges.partition_point(|edge| *edge <= x);
+        after
+            .saturating_sub(1)
+            .min(self.edges.len().saturating_sub(2))
+    }
+
+    /// Those that are laid out, each with how far its letters are from there, and down.
+    pub fn each(&self, size: f32, mut what: impl FnMut(usize, &Words, (f32, f32))) {
+        for (column, words) in &*self.laid.borrow() {
+            let x = self.edges[*column] + BESIDE * size;
+            what(*column, words, (x, self.over));
+        }
+    }
+
+    /// One that is laid out.
+    pub fn of<T>(
+        &self,
+        column: usize,
+        size: f32,
+        what: impl FnOnce(&Words, (f32, f32)) -> T,
+    ) -> Option<T> {
+        let laid = self.laid.borrow();
+        let x = self.edges.get(column)? + BESIDE * size;
+        Some(what(laid.get(&column)?, (x, self.over)))
     }
 
     /// The columns that are seen.
@@ -318,7 +468,11 @@ impl Cells {
 pub(crate) struct Press<'a> {
     pub to: &'a Painter<'a>,
     pub flow: &'a Flow,
+    /// What is selected and looked for in it.
+    pub seek: &'a Seek,
     pub room: Room,
+    /// From where to where down something is seen.
+    pub seen: Range<f32>,
     /// How wide the columns of a table are, in letters.
     pub columns: &'a dyn Fn(u32) -> std::rc::Rc<[f32]>,
 }
@@ -345,9 +499,9 @@ impl Press<'_> {
         let mut at = item.nest;
         while let Some(nest) = flow.nests.get(at as usize).filter(|_| at != NOTHING) {
             let more = match nest.mark {
-                Mark::Quote => 1.2,
-                Mark::Dot(_) | Mark::ToDo(_) => 1.6,
-                Mark::Number(_, list) => {
+                In::Quote => 1.2,
+                In::Dot(_) | In::ToDo(_) => 1.6,
+                In::Number(_, list) => {
                     let digits = flow.digits.get(list as usize).copied().unwrap_or(1);
                     (f32::from(digits) * 0.62 + 1.0).max(1.6)
                 }
@@ -364,15 +518,14 @@ impl Press<'_> {
             x += more;
             let is_first = nest.first as usize == n;
             match nest.mark {
-                Mark::Quote => beside.push(Beside::Quote { x: from, is_first }),
+                In::Quote => beside.push(Beside::Quote { x: from, is_first }),
                 _ if !is_first => {}
-                Mark::ToDo(is_done) => beside.push(Beside::ToDo { x: from, is_done }),
-                Mark::Dot(_) | Mark::Number(..) => {
-                    let text = match nest.mark {
-                        Mark::Number(number, _) => format!("{number}."),
-                        Mark::Dot(deep) => ["•", "◦", "▪"][usize::from(deep) % 3].into(),
-                        _ => String::new(),
-                    };
+                In::ToDo(is_done) => beside.push(Beside::ToDo {
+                    x: from,
+                    is_done,
+                    at: nest.text.start as usize..nest.text.end as usize,
+                }),
+                In::Dot(_) | In::Number(..) => {
                     let how = How {
                         size,
                         high: self.dots(size * HIGH),
@@ -383,11 +536,13 @@ impl Press<'_> {
                         is_markup: false,
                     };
                     let words = Words {
-                        text,
+                        text: flow.text(&nest.text).into(),
+                        at: nest.text.start as usize..nest.text.end as usize,
                         ..Words::default()
                     };
                     let words = words.lay(self.to, flow, false, how);
                     let x = from + (more - 0.4 * size - words.set.wide).max(0.0);
+                    let words = Box::new(words);
                     beside.push(Beside::Mark { x, words });
                 }
             }
@@ -478,7 +633,7 @@ impl Press<'_> {
 
     /// As much of it as tells which way it goes.
     fn first(&self, leaf: &Leaf) -> &str {
-        let text = self.flow.document.text(leaf);
+        let text = self.flow.text(&leaf.text);
         let mut end = text.len().min(TOLD);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -584,6 +739,7 @@ impl Press<'_> {
             laid: laid.into(),
             over,
             high: high.into(),
+            seen_at: Cell::default(),
             is_head,
             is_last: is_last && x > wide,
         };
@@ -598,7 +754,8 @@ impl Press<'_> {
             return 0.0;
         };
         let of = &self.flow.tables[table as usize];
-        if of.columns.len() <= COLUMNS {
+        let is_done = cells.seen_at.replace(Some((aside, wide))) == Some((aside, wide));
+        if of.columns.len() <= COLUMNS || is_done {
             return 0.0;
         }
         let seen = cells.seen(aside, wide);
@@ -630,6 +787,29 @@ impl Press<'_> {
         more
     }
 
+    /// Lays out the cell in that column if it is not yet, for whoever wants to know what is where in it.
+    pub fn column(&self, n: usize, cells: &Cells, column: usize) {
+        let item = &self.flow.items[n];
+        let What::Row { table, part } = item.what else {
+            return;
+        };
+        if cells.laid.borrow().contains_key(&column) {
+            return;
+        }
+        let Some((block, leaf)) = self.flow.cells(item).nth(column) else {
+            return;
+        };
+        if let Some(range) = self.flow.part(block, leaf, part) {
+            let wide = cells.edges[column + 1] - cells.edges[column];
+            let room = wide - 2.0 * BESIDE * self.room.size;
+            let align = self.flow.tables[table as usize].columns[column];
+            let words = self.cell(leaf, &range, Some(room), align, cells.is_head);
+            cells.laid.borrow_mut().insert(column, words);
+            // It is not kept if it is not seen.
+            cells.seen_at.set(None);
+        }
+    }
+
     /// Draws the cells of a row that are seen, which is moved to the left by `aside`.
     pub fn draw_cells(
         &self,
@@ -648,7 +828,7 @@ impl Press<'_> {
         self.see(n, cells, aside, wide);
         let size = self.room.size;
         let end = cells.edges.last().copied().unwrap_or(0.0).min(aside + wide);
-        let area = |from: f32, to: f32| preview_window::body::Area {
+        let area = |from: f32, to: f32| Area {
             x: x + from - aside,
             y,
             w: to - from,
@@ -661,7 +841,7 @@ impl Press<'_> {
         for column in cells.seen(aside, wide) {
             if let Some(words) = laid.get(&column) {
                 let from = x + cells.edges[column] - aside + BESIDE * size;
-                words.draw(self.to, (from, y + cells.over));
+                words.draw(self, (from, y + cells.over));
             }
         }
         let (first, last) = cells.around(aside, wide);
@@ -672,7 +852,7 @@ impl Press<'_> {
             let from = edge.min(all - thin);
             self.to.fill(area(from, from + thin), inks.edge);
         }
-        let across = |y: f32| preview_window::body::Area {
+        let across = |y: f32| Area {
             y,
             h: thin,
             ..area(aside, end)
@@ -777,20 +957,41 @@ mod tests {
 
     #[test]
     fn a_picture_is_said_to_be_one() {
-        assert_eq!(words("a ![b *c*](d.png) e").text, "a [图片：b c] e");
-        assert_eq!(words("![](d.png)").text, "[图片]");
-        assert_eq!(words("![](d.png)![](e.png)").text, "[图片][图片]");
-        assert_eq!(words("x![](d.png)").text, "x[图片]");
-        // One that is said at length is one still.
-        let flow = flow(&format!("![{}](d.png)", "字".repeat(5_000)));
-        let leaf = flow.leaf(&flow.items[0]).unwrap();
-        assert!(flow.items.len() > 2);
-        let parts = flow.items.iter().map(|i| i.from..i.to);
-        let parts: String = parts
-            .map(|part| Words::of(&flow, leaf, &part, how()).text)
+        let words = words("a ![b *c*](d.png)![](e.png) f");
+        assert_eq!(words.text, "a [图片：b c][图片] f");
+        let quiet: Vec<_> = words
+            .tints
+            .iter()
+            .map(|(at, _)| &words.text[at.clone()])
             .collect();
-        assert_eq!(parts, Words::of(&flow, leaf, &leaf.text, how()).text);
-        assert_eq!(parts.matches(['[', ']']).count(), 2);
+        assert_eq!(quiet, ["[图片：b c]", "[图片]"]);
+    }
+
+    #[test]
+    fn what_is_seen_is_found_in_what_is_read() {
+        let text = "x\n\na\u{202E}\u{200B}b [c\u{200B}](http://e) d";
+        let flow = flow(text);
+        let leaf = flow.leaf(&flow.items[1]).unwrap();
+        let words = Words::of(&flow, leaf, &leaf.text, how());
+        let read = flow.reading.text();
+        assert_eq!(words.text, "a[U+202E][U+200B]b c[U+200B] d");
+        for (at, c) in read.char_indices().filter(|(at, _)| *at >= words.at.start) {
+            let shown = words.shown(at);
+            assert_eq!(words.place(shown, false), at);
+            let is = if c.is_ascii() { c } else { '[' };
+            assert!(words.text[shown..].starts_with(is), "{at}");
+        }
+        assert_eq!(words.shown(read.len()), words.text.len());
+        assert_eq!(words.place(words.text.len(), false), read.len());
+        assert_eq!((words.shown(0), words.shown(999)), (0, words.text.len()));
+        // Within what is written out it is the one end of it, or the other.
+        let (sign, after) = (words.at.start + 1, words.at.start + 4);
+        assert_eq!(
+            [2, 3, 7, 8].map(|n| words.place(n, false)),
+            [sign, sign, after, after]
+        );
+        assert_eq!([2, 3, 7, 8].map(|n| words.place(n, true)), [sign; 4]);
+        assert_eq!(words.shown(sign + 1), 1);
     }
 
     #[test]

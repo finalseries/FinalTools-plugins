@@ -105,17 +105,28 @@ pub fn whole(text: &str, most: usize) -> usize {
     all
 }
 
-/// Writes down a text as it is to be seen, where each `\n` ends a line. `signs` gets where in `to` something was written out.
-pub fn write(text: &str, to: &mut String, signs: &mut Vec<Range<usize>>) {
+/// A character that is seen as something else.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sign {
+    /// Where it is in the text, and where what is seen of it is in that.
+    pub at: Range<usize>,
+    pub shown: Range<usize>,
+}
+
+/// Writes down a text as it is to be seen, where each `\n` ends a line. `signs` gets each that was written out: `from` is where
+/// the text begins for whoever counts.
+pub fn write(text: &str, from: usize, to: &mut String, signs: &mut Vec<Sign>) {
+    let mut at = from;
     for one in Characters(text) {
-        let from = to.len();
+        let (start, shown) = (at, to.len());
+        at += one.len();
         if one == "\n" {
             to.push('\n');
         } else if show(one, to) {
-            match signs.last_mut().filter(|last| last.end == from) {
-                Some(last) => last.end = to.len(),
-                None => signs.push(from..to.len()),
-            }
+            signs.push(Sign {
+                at: start..at,
+                shown: shown..to.len(),
+            });
         }
     }
 }
@@ -239,10 +250,14 @@ mod tests {
     #[test]
     fn a_text_is_written_line_by_line() {
         let (mut to, mut signs) = (String::from("x"), Vec::new());
-        write("a\n\0\u{202E}b\u{200B}", &mut to, &mut signs);
+        write("a\n\0\u{202E}b\u{200B}", 5, &mut to, &mut signs);
         assert_eq!(to, "xa\n␀[U+202E]b[U+200B]");
-        let signs: Vec<_> = signs.into_iter().map(|at| &to[at]).collect();
-        assert_eq!(signs, ["␀[U+202E]", "[U+200B]"]);
+        let signs: Vec<_> = signs
+            .iter()
+            .map(|s| (s.at.clone(), &to[s.shown.clone()]))
+            .collect();
+        let is = [(7..8, "␀"), (8..11, "[U+202E]"), (12..15, "[U+200B]")];
+        assert_eq!(signs, is);
     }
 
     #[test]

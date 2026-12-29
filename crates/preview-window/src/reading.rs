@@ -2,11 +2,12 @@
 //! text does not keep that: once there is another one, whatever it still has says so.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, BSTR, HRESULT};
-use windows::Win32::Foundation::{E_INVALIDARG, POINT};
+use windows::Win32::Foundation::{E_INVALIDARG, POINT, RECT};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Com::SAFEARRAY;
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
@@ -15,12 +16,16 @@ use windows::Win32::UI::Accessibility::*;
 
 use crate::body::{Go, Letters, Unit};
 use crate::desk::Id;
+use crate::element::Element;
+use crate::outline::{Is, Outline, Way};
 use crate::pane::{told, with_content, Event};
+use crate::reader::Lines;
 use crate::system::window;
 
 /// What there is of the text of a content now.
 pub(crate) struct Now {
     pub letters: Weak<dyn Letters>,
+    pub outline: Option<Weak<dyn Outline>>,
     pub picked: Range<usize>,
     pub seen: Range<usize>,
 }
@@ -30,6 +35,10 @@ pub(crate) struct Reading {
     pub id: Id,
     pub window: isize,
     now: Mutex<Option<Now>>,
+    /// How many texts there were.
+    turn: AtomicI32,
+    /// What this is of.
+    lines: Weak<Lines>,
 }
 
 /// What is to be told of what is new.
@@ -41,18 +50,20 @@ pub(crate) enum News {
 }
 
 /// A client may ask for a move by as many as there are. The window does not wait for longer than this.
-const LONGEST: Duration = Duration::from_millis(200);
+pub(crate) const LONGEST: Duration = Duration::from_millis(200);
 
-fn gone() -> windows::core::Error {
+pub(crate) fn gone() -> windows::core::Error {
     HRESULT(UIA_E_ELEMENTNOTAVAILABLE as i32).into()
 }
 
 impl Reading {
-    pub fn new(id: Id, window: isize) -> Reading {
+    pub fn new(id: Id, window: isize, lines: Weak<Lines>) -> Reading {
         Reading {
             id,
             window,
             now: Mutex::default(),
+            turn: AtomicI32::new(0),
+            lines,
         }
     }
 
@@ -77,11 +88,51 @@ impl Reading {
             }
             _ => News::Text,
         };
+        if news == News::Text {
+            self.turn.fetch_add(1, Ordering::Relaxed);
+        }
         *now = new;
         news
     }
 
-    fn part(self: &Arc<Self>, at: impl FnOnce(&Now) -> Range<usize>) -> Result<ITextRangeProvider> {
+    pub fn letters(&self) -> Option<Arc<dyn Letters>> {
+        self.now().as_ref()?.letters.upgrade()
+    }
+
+    pub fn seen(&self) -> Option<Range<usize>> {
+        self.now().as_ref().map(|now| now.seen.clone())
+    }
+
+    /// What the text is made of, if that is known, and the how manieth text that is.
+    pub fn outline(&self) -> Option<(Arc<dyn Outline>, i32)> {
+        let outline = self.now().as_ref()?.outline.as_ref()?.upgrade()?;
+        Some((outline, self.turn.load(Ordering::Relaxed)))
+    }
+
+    /// Where in the window that part of the text is seen.
+    pub fn places(&self, part: Range<usize>) -> Vec<RECT> {
+        let letters = self.now().as_ref().map(|now| now.letters.clone());
+        let pane = with_content(window(self.window));
+        let places = letters.zip(pane).filter(|_| !part.is_empty());
+        places.map_or_else(Vec::new, |(letters, pane)| pane.text_places(&letters, part))
+    }
+
+    /// The place in the text that is nearest to that one of the screen.
+    pub fn place_at(&self, x: f64, y: f64) -> Option<usize> {
+        let mut at = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        // SAFETY: only asks.
+        let _ = unsafe { ScreenToClient(window(self.window), &mut at) };
+        let letters = self.now().as_ref().map(|now| now.letters.clone())?;
+        with_content(window(self.window))?.text_at(&letters, at)
+    }
+
+    pub fn part(
+        self: &Arc<Self>,
+        at: impl FnOnce(&Now) -> Range<usize>,
+    ) -> Result<ITextRangeProvider> {
         let now = self.now();
         let now = now.as_ref().ok_or_else(gone)?;
         Ok(Part {
@@ -106,22 +157,15 @@ impl ITextProvider_Impl for Whole_Impl {
         parts(&[self.0.part(|now| now.seen.clone())?])
     }
 
-    fn RangeFromChild(&self, _: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
-        // It has none.
-        Err(E_INVALIDARG.into())
+    fn RangeFromChild(&self, child: Ref<IRawElementProviderSimple>) -> Result<ITextRangeProvider> {
+        let child = child.ok()?.cast_object_ref::<Element>();
+        let child = child.map_err(|_| windows::core::Error::from(E_INVALIDARG))?;
+        let at = child.part(&self.0.lines)?;
+        self.0.part(|_| at)
     }
 
     fn RangeFromPoint(&self, point: &UiaPoint) -> Result<ITextRangeProvider> {
-        let mut at = POINT {
-            x: point.x as i32,
-            y: point.y as i32,
-        };
-        // SAFETY: only asks.
-        let _ = unsafe { ScreenToClient(window(self.0.window), &mut at) };
-        let letters = self.0.now().as_ref().map(|now| now.letters.clone());
-        let pane = with_content(window(self.0.window)).ok_or_else(gone)?;
-        let at = pane.text_at(&letters.ok_or_else(gone)?, at);
-        let at = at.ok_or_else(gone)?;
+        let at = self.0.place_at(point.x, point.y).ok_or_else(gone)?;
         self.0.part(|_| at..at)
     }
 
@@ -244,6 +288,62 @@ impl Part {
     }
 }
 
+/// What is in that part of a text and in nothing smaller, but for links and pictures, each with what it looks like, for as long as
+/// more of it is wanted.
+fn styles(
+    outline: &dyn Outline,
+    part: &Range<usize>,
+    mut wants: impl FnMut(Range<usize>, UIA_STYLE_ID) -> bool,
+) {
+    let mut place = part.start;
+    loop {
+        let Some(mut node) = outline.at(place) else {
+            return;
+        };
+        let Some(mut now) = outline.get(node) else {
+            return;
+        };
+        while matches!(now.is, Is::Link | Is::Picture) {
+            let up = outline.step(Some(node), Way::Up);
+            let Some((up, of)) = up.and_then(|up| Some((up, outline.get(up)?))) else {
+                return;
+            };
+            (node, now) = (up, of);
+        }
+        let mut at = now.at.clone();
+        if matches!(now.is, Is::Item { .. }) {
+            // A mark is told of by itself.
+            let first = outline.step(Some(node), Way::First);
+            let first = first.and_then(|first| outline.get(first));
+            if let Some(first) = first.filter(|first| first.at.start > place) {
+                at.end = at.end.min(first.at.start - 1);
+            }
+        }
+        if !wants(at.clone(), style(outline, node, now.is)) || at.end + 1 >= part.end {
+            return;
+        }
+        place = (at.end + 1).max(place + 1);
+    }
+}
+
+fn style(outline: &dyn Outline, node: u64, is: Is) -> UIA_STYLE_ID {
+    let mut around = Some((node, is));
+    while let Some((node, is)) = around {
+        match is {
+            Is::Heading(level) => {
+                return UIA_STYLE_ID(StyleId_Heading1.0 + i32::from(level) - 1);
+            }
+            Is::Quote => return StyleId_Quote,
+            Is::List { has_numbers: true } => return StyleId_NumberedList,
+            Is::List { .. } => return StyleId_BulletedList,
+            _ => {}
+        }
+        let up = outline.step(Some(node), Way::Up);
+        around = up.and_then(|up| Some((up, outline.get(up)?.is)));
+    }
+    StyleId_Normal
+}
+
 fn end_of(at: &Range<usize>, end: TextPatternRangeEndpoint) -> usize {
     if end == TextPatternRangeEndpoint_Start {
         at.start
@@ -278,11 +378,26 @@ impl ITextRangeProvider_Impl for Part_Impl {
 
     fn FindAttribute(
         &self,
-        _: UIA_TEXTATTRIBUTE_ID,
-        _: &VARIANT,
-        _: BOOL,
+        what: UIA_TEXTATTRIBUTE_ID,
+        is: &VARIANT,
+        last: BOOL,
     ) -> Result<ITextRangeProvider> {
-        Err(windows::core::Error::empty())
+        self.letters()?;
+        let part = self.at();
+        let wanted = i32::try_from(is).ok();
+        let outline = self.of.outline().filter(|_| what == UIA_StyleIdAttributeId);
+        let mut found = None;
+        if let Some(((outline, _), wanted)) = outline.zip(wanted) {
+            styles(&*outline, &part, |at, style| {
+                if style.0 == wanted {
+                    found = Some(at.start.max(part.start)..at.end.min(part.end));
+                }
+                found.is_none() || last.as_bool()
+            });
+        }
+        found
+            .map(|at| self.with(at))
+            .ok_or_else(windows::core::Error::empty)
     }
 
     fn FindText(&self, text: &BSTR, last: BOOL, ignore: BOOL) -> Result<ITextRangeProvider> {
@@ -300,27 +415,40 @@ impl ITextRangeProvider_Impl for Part_Impl {
         if what == UIA_IsReadOnlyAttributeId {
             return Ok(true.into());
         }
+        let outline = self.of.outline().filter(|_| what == UIA_StyleIdAttributeId);
+        if let Some((outline, _)) = outline {
+            let (mut first, mut is_mixed) = (None, false);
+            styles(&*outline, &self.at(), |_, style| {
+                is_mixed = *first.get_or_insert(style) != style;
+                !is_mixed
+            });
+            if is_mixed {
+                // SAFETY: only asks.
+                return unsafe { UiaGetReservedMixedAttributeValue() }.map(VARIANT::from);
+            }
+            return Ok(first.unwrap_or(StyleId_Normal).0.into());
+        }
         // SAFETY: only asks.
         unsafe { UiaGetReservedNotSupportedValue() }.map(VARIANT::from)
     }
 
     fn GetBoundingRectangles(&self) -> Result<*mut SAFEARRAY> {
         self.letters()?;
-        let at = self.at();
         let mut all = Vec::new();
-        // Nothing has no place.
-        if let Some(pane) = with_content(window(self.of.window)).filter(|_| !at.is_empty()) {
-            for place in pane.text_places(&self.letters, at) {
-                let on = crate::reader::on_screen(self.of.window, place);
-                all.extend([on.left, on.top, on.width, on.height]);
-            }
+        for place in self.of.places(self.at()) {
+            let on = crate::reader::on_screen(self.of.window, place);
+            all.extend([on.left, on.top, on.width, on.height]);
         }
         array(VT_R8, all.iter().map(|n| std::ptr::from_ref(n).cast()))
     }
 
     fn GetEnclosingElement(&self) -> Result<IRawElementProviderSimple> {
-        // SAFETY: only asks, of a window of this thread's.
-        unsafe { UiaHostProviderFromHwnd(window(self.of.window)) }
+        self.letters()?;
+        let lines = self.of.lines.upgrade().ok_or_else(gone)?;
+        if let Some(element) = lines.around(&self.at()) {
+            return Ok(element.into());
+        }
+        lines.root().cast()
     }
 
     fn GetText(&self, most: i32) -> Result<BSTR> {
@@ -389,7 +517,13 @@ impl ITextRangeProvider_Impl for Part_Impl {
     }
 
     fn GetChildren(&self) -> Result<*mut SAFEARRAY> {
-        parts(&[])
+        self.letters()?;
+        let lines = self.of.lines.upgrade().ok_or_else(gone)?;
+        let all = lines.inside(&self.at()).into_iter();
+        let all: Vec<IUnknown> = all
+            .map(|one| IRawElementProviderSimple::from(one).cast())
+            .collect::<Result<_>>()?;
+        array(VT_UNKNOWN, all.iter().map(|one| one.as_raw().cast_const()))
     }
 }
 

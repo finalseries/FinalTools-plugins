@@ -2,18 +2,22 @@
 //! it. A long paragraph is several of them, and so is a long piece of code; a table is one for each row. It is made beside
 //! the thread that draws, and does not change.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use preview_text::character::whole;
 use preview_text::listing::Listing;
+use preview_text::reading::Reading;
 use preview_window::Script;
 
-use crate::document::{Align, Block, Document, Kind, Leaf, Open};
+use crate::document::{Align, Block, Document, Kind, Leaf, Open, Span};
 
 /// So many bytes of a text are laid out at once: 2,000 Chinese characters.
 const LONG: usize = 6_000;
+/// Or so many runs of letters that look different: of these each takes as long as many letters.
+const RUNS: usize = 800;
 /// And so many lines of code are one.
 const LINES: u32 = 64;
 /// Between two looks at whether this is wanted still.
@@ -29,7 +33,7 @@ pub(crate) const NOTHING: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum What {
-    /// Some of the text of a leaf, in bytes of [`Document::text`].
+    /// Some of the text of a leaf, in bytes of [`Flow::reading`].
     Text,
     /// Lines of [`Flow::code`].
     Code,
@@ -50,6 +54,8 @@ pub(crate) struct Item {
     pub block: u32,
     pub from: u32,
     pub to: u32,
+    /// Where it begins in [`Flow::reading`], with the marks it has. All parts of a row begin where the row does.
+    pub at: u32,
     /// What it is in, of [`Flow::nests`], or [`NOTHING`].
     pub nest: u32,
     /// Where it is in the file.
@@ -59,13 +65,15 @@ pub(crate) struct Item {
 }
 
 /// A quote, or an item of a list.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Nest {
     /// What that is in, or [`NOTHING`].
     pub up: u32,
     /// The first of the items that are in it, which has its mark.
     pub first: u32,
     pub mark: Mark,
+    /// Where the mark is in [`Flow::reading`]. A quote has none there.
+    pub text: Range<u32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,13 +99,19 @@ pub(crate) struct Table {
 
 #[derive(Debug, Default)]
 pub(crate) struct Flow {
+    /// Its text is not here any more. The places in it are of `reading`.
     pub document: Document,
+    /// All that is seen, as it is read: each leaf with the marks before it, and each picture said to be one. Cells of a row are a
+    /// tab apart, and everything else is a line of its own.
+    pub reading: Reading,
     pub items: Vec<Item>,
     pub nests: Vec<Nest>,
     /// Of each list with numbers, how many digits the longest has.
     pub digits: Vec<u8>,
     pub tables: Vec<Table>,
     pub code: Listing,
+    /// How much further on each code is there than in the listing, by its block.
+    pub shifts: HashMap<u32, usize>,
     /// Which lines of that each code has, by its block.
     pub codes: HashMap<u32, Range<u32>>,
     /// Where the parts end of those cells that have several.
@@ -106,18 +120,26 @@ pub(crate) struct Flow {
 }
 
 /// Where a text is cut into parts that are laid out alone. Whoever sees it sees a row there that is not full, so that is where
-/// a sentence ends if there is one.
-fn cuts(text: &str) -> Vec<u32> {
+/// a sentence ends if there is one. `runs` are all of its, and it begins at `start`
+/// of what they are in.
+fn cuts(text: &str, runs: &[Span], start: u32) -> Vec<u32> {
     let mut all = Vec::new();
     let mut from = 0;
-    while text.len() - from > LONG {
-        let mut end = from + LONG;
+    loop {
+        let first = runs.partition_point(|run| (run.end - start) as usize <= from);
+        let many = runs.get(first + RUNS);
+        let many = many.map_or(text.len(), |run| (run.end - start) as usize);
+        let most = LONG.min(many - from);
+        if text.len() - from <= most {
+            break;
+        }
+        let mut end = from + most;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         let half = &text[from..end];
         // Not in the first half, or there would be many short ones.
-        let is_late = |at: &usize| *at > LONG / 2;
+        let is_late = |at: &usize| *at > most / 2;
         let after = |sign: char| half.rfind(sign).map(|at| at + sign.len_utf8());
         let sentence = ['。', '！', '？', '；'].into_iter().filter_map(after).max();
         let place = after('\n')
@@ -125,7 +147,7 @@ fn cuts(text: &str) -> Vec<u32> {
             .or(sentence.filter(is_late))
             .or(half.rfind(". ").map(|at| at + 2).filter(is_late))
             .or(after(' ').filter(is_late));
-        from += place.unwrap_or_else(|| whole(&text[from..], LONG));
+        from += place.unwrap_or_else(|| whole(&text[from..], most));
         all.push(from as u32);
     }
     all.push(text.len() as u32);
@@ -186,7 +208,8 @@ enum Around {
     /// The number of its next item, which list that is, and whether it has numbers.
     List(u64, u32, bool),
     Table(u32),
-    Row(u32),
+    /// Its first cell, and where it begins.
+    Row(u32, u32),
 }
 
 #[derive(Default)]
@@ -200,11 +223,46 @@ struct Builder {
     is_list: bool,
     /// Where the last leaf is in the file.
     line: u32,
+    text: String,
+    /// Where the marks begin that are of what comes next.
+    marks: Option<u32>,
+    pieces: Vec<(usize, Range<usize>)>,
+}
+
+impl Mark {
+    /// As it is read.
+    pub fn text(self) -> Cow<'static, str> {
+        match self {
+            Mark::Quote => "".into(),
+            Mark::Dot(deep) => ["•", "◦", "▪"][usize::from(deep) % 3].into(),
+            Mark::Number(number, _) => format!("{number}.").into(),
+            Mark::ToDo(true) => "☑".into(),
+            Mark::ToDo(false) => "☐".into(),
+        }
+    }
+}
+
+/// Puts the text of a leaf after `to`, and has the leaf and its runs be there.
+fn write(leaf: &mut Leaf, runs: &mut [Span], from: &str, to: &mut String) {
+    let start = to.len() as u32;
+    let mut at = leaf.text.start as usize;
+    for run in runs {
+        let text = &from[at..run.end as usize];
+        at = run.end as usize;
+        if run.picture.is_some() {
+            let says = if text.is_empty() { "" } else { "：" };
+            to.extend(["[图片", says, text, "]"]);
+        } else {
+            to.push_str(text);
+        }
+        run.end = to.len() as u32;
+    }
+    leaf.text = start..to.len() as u32;
 }
 
 impl Flow {
     /// None if it is not wanted any more.
-    pub fn new(document: Document, stop: &AtomicBool) -> Option<Flow> {
+    pub fn new(mut document: Document, stop: &AtomicBool) -> Option<Flow> {
         let goes_on = || (!stop.load(Ordering::Relaxed)).then_some(());
         let codes = document.blocks.iter().filter_map(|block| match block {
             Block::Leaf(leaf) => match &leaf.kind {
@@ -225,7 +283,9 @@ impl Flow {
             ..Builder::default()
         };
         let mut lines = lines.into_iter();
-        for (n, block) in document.blocks.iter().enumerate() {
+        let text = std::mem::take(&mut document.text);
+        builder.text.reserve(text.len());
+        for (n, block) in document.blocks.iter_mut().enumerate() {
             if n % STEP == 0 {
                 goes_on()?;
             }
@@ -233,10 +293,19 @@ impl Flow {
             match block {
                 Block::Open(open) => builder.open(n, open),
                 Block::Close => builder.close(n),
-                Block::Leaf(leaf) => builder.leaf(n, leaf, &document, &mut lines),
+                Block::Leaf(leaf) => {
+                    let runs = leaf.spans.start as usize..leaf.spans.end as usize;
+                    let runs = &mut document.spans[runs];
+                    builder.leaf(n, leaf, runs, &text, &mut lines);
+                }
             }
         }
+        drop(text);
+        goes_on()?;
         let mut flow = builder.flow;
+        // Nothing comes after the last one.
+        builder.text.pop();
+        flow.reading = Reading::new(builder.text, &builder.pieces, &flow.code);
         flow.document = document;
         flow.lines();
         Some(flow)
@@ -245,6 +314,48 @@ impl Flow {
     pub fn leaf(&self, item: &Item) -> Option<&Leaf> {
         match self.document.blocks.get(item.block as usize)? {
             Block::Leaf(leaf) => Some(leaf),
+            _ => None,
+        }
+    }
+
+    pub fn text(&self, range: &Range<u32>) -> &str {
+        &self.reading.text()[range.start as usize..range.end as usize]
+    }
+
+    /// The heading a link in the document means by that name ([`Document::heading`]).
+    pub fn heading(&self, name: &str) -> Option<usize> {
+        self.document.heading_of(self.reading.text(), name)
+    }
+
+    /// The item that place of the reading is in.
+    pub fn item_at(&self, at: usize) -> usize {
+        let after = self.items.partition_point(|item| item.at as usize <= at);
+        let last = after.saturating_sub(1);
+        let Some(item) = self.items.get(last) else {
+            return 0;
+        };
+        let What::Row { part: parts, .. } = item.what else {
+            return last;
+        };
+        let part = self.cell_at(item, at).map_or(0, |(block, leaf)| {
+            let at = (at as u32).saturating_sub(leaf.text.start);
+            let cuts = self.cuts.get(&block);
+            // Where one ends the next one begins, but for the last.
+            cuts.map_or(0, |c| c.partition_point(|end| *end <= at).min(c.len() - 1))
+        });
+        last - parts as usize + part
+    }
+
+    /// The cell of a row that place is in, or the last one before it.
+    pub fn cell_at(&self, item: &Item, at: usize) -> Option<(u32, &Leaf)> {
+        let blocks = &self.document.blocks[item.from as usize..item.to as usize];
+        let after = blocks.partition_point(|block| match block {
+            Block::Leaf(leaf) => leaf.text.start as usize <= at,
+            _ => true,
+        });
+        let n = after.saturating_sub(1);
+        match blocks.get(n)? {
+            Block::Leaf(leaf) => Some((item.from + n as u32, leaf)),
             _ => None,
         }
     }
@@ -334,7 +445,19 @@ impl Flow {
 }
 
 impl Builder {
-    fn push(&mut self, what: What, block: u32, (from, to): (u32, u32), line: u32, above: f32) {
+    /// Where what comes next begins, with its marks.
+    fn at(&mut self) -> u32 {
+        self.marks.take().unwrap_or(self.text.len() as u32)
+    }
+
+    fn push(
+        &mut self,
+        what: What,
+        block: u32,
+        (from, to, at): (u32, u32, u32),
+        line: u32,
+        above: f32,
+    ) {
         let is_first = self.flow.items.is_empty();
         self.is_list = false;
         self.flow.items.push(Item {
@@ -342,6 +465,7 @@ impl Builder {
             block,
             from,
             to,
+            at,
             nest: self.nest,
             line,
             above: if is_first { 0.0 } else { above },
@@ -349,10 +473,17 @@ impl Builder {
     }
 
     fn nest(&mut self, mark: Mark) {
+        let says = mark.text();
+        let start = self.text.len() as u32;
+        if !says.is_empty() {
+            self.marks.get_or_insert(start);
+            self.text.extend([&says, " "]);
+        }
         let nest = Nest {
             up: self.nest,
             first: self.flow.items.len() as u32,
             mark,
+            text: start..start + says.len() as u32,
         };
         self.nest = self.flow.nests.len() as u32;
         self.flow.nests.push(nest);
@@ -394,14 +525,18 @@ impl Builder {
                     long: 0,
                 });
             }
-            Open::Row { .. } => self.around.push(Around::Row(n + 1)),
+            Open::Row { .. } => {
+                let at = self.at();
+                self.around.push(Around::Row(n + 1, at));
+            }
         }
     }
 
     fn close(&mut self, n: u32) {
         match self.around.pop() {
             Some(Around::Nest(nest)) => {
-                let of = self.flow.nests[nest as usize];
+                let of = &self.flow.nests[nest as usize];
+                let up = of.up;
                 if of.first as usize == self.flow.items.len() {
                     let line = self
                         .flow
@@ -409,12 +544,14 @@ impl Builder {
                         .last()
                         .map_or(0, |item| item.line)
                         .max(self.line);
-                    self.push(What::Empty, n, (0, 0), line, 0.2);
+                    let at = self.at();
+                    self.push(What::Empty, n, (0, 0, at), line, 0.2);
+                    self.text.push('\n');
                 }
-                self.nest = of.up;
+                self.nest = up;
             }
             Some(Around::List(..)) => self.lists -= 1,
-            Some(Around::Row(first)) => self.row(first, n),
+            Some(Around::Row(first, at)) => self.row(first, n, at),
             Some(Around::Table(table)) => {
                 self.flow.tables[table as usize].items.end = self.flow.items.len() as u32;
             }
@@ -422,7 +559,12 @@ impl Builder {
         }
     }
 
-    fn row(&mut self, first: u32, end: u32) {
+    fn row(&mut self, first: u32, end: u32, at: u32) {
+        // After the last cell the row ends.
+        if first < end {
+            self.text.pop();
+        }
+        self.text.push('\n');
         let Some(Around::Table(table)) = self.around.last() else {
             return;
         };
@@ -442,7 +584,7 @@ impl Builder {
             self.push(
                 What::Row { table, part },
                 first - 1,
-                (first, end),
+                (first, end, at),
                 line,
                 above,
             );
@@ -452,15 +594,20 @@ impl Builder {
     fn leaf(
         &mut self,
         n: u32,
-        leaf: &Leaf,
-        document: &Document,
+        leaf: &mut Leaf,
+        runs: &mut [Span],
+        from: &str,
         lines: &mut impl Iterator<Item = Range<u32>>,
     ) {
-        let text = document.text(leaf);
+        let at = self.at();
+        write(leaf, runs, from, &mut self.text);
+        let end = if leaf.kind == Kind::Cell { '\t' } else { '\n' };
+        self.text.push(end);
+        let text = &self.text[leaf.text.start as usize..leaf.text.end as usize];
         self.line = leaf.line;
         match &leaf.kind {
             Kind::Cell => {
-                let Some(Around::Row(first)) = self.around.last() else {
+                let Some(Around::Row(first, _)) = self.around.last() else {
                     return;
                 };
                 let column = (n - first) as usize;
@@ -475,17 +622,24 @@ impl Builder {
                 if let Some(all) = table.wide.get_mut(column) {
                     *all = all.max(wide(text));
                 }
-                if text.len() > LONG {
-                    self.flow.cuts.insert(n, cuts(text));
+                if text.len() > LONG || runs.len() > RUNS {
+                    self.flow.cuts.insert(n, cuts(text, runs, leaf.text.start));
                 }
             }
-            Kind::Rule => self.push(What::Rule, n, (0, 0), leaf.line, 1.2),
+            Kind::Rule => self.push(What::Rule, n, (0, 0, at), leaf.line, 1.2),
             Kind::Code(_) | Kind::Front => {
                 let lines = lines.next().unwrap_or_default();
                 self.flow.codes.insert(n, lines.clone());
+                let all = lines.start as usize..lines.end as usize;
+                let start = self.flow.code.range(all.clone()).start;
+                let shift = leaf.text.start as usize - start;
+                self.flow.shifts.insert(n, shift);
+                if !all.is_empty() {
+                    self.pieces.push((leaf.text.start as usize, all));
+                }
                 // What says where code begins has a line of its own.
                 let before = u32::from(leaf.kind != Kind::Front);
-                let (mut from, mut above) = (lines.start, 0.9);
+                let (mut from, mut above, mut at) = (lines.start, 0.9, at);
                 loop {
                     let to = (from + LINES).min(lines.end);
                     let line = leaf.line + from - lines.start;
@@ -494,8 +648,10 @@ impl Builder {
                     } else {
                         line
                     };
-                    self.push(What::Code, n, (from, to), line, above);
+                    self.push(What::Code, n, (from, to, at), line, above);
                     (from, above) = (to, 0.0);
+                    let next = self.flow.code.range(to as usize..to as usize).start;
+                    at = (next + shift) as u32;
                     if from >= lines.end {
                         break;
                     }
@@ -507,11 +663,11 @@ impl Builder {
                     Kind::Heading(level) => [1.7, 1.5, 1.3, 1.1, 1.0, 1.0][usize::from(level - 1)],
                     _ => 0.9,
                 };
-                let mut from = leaf.text.start;
-                for cut in cuts(text) {
+                let (mut from, mut at) = (leaf.text.start, at);
+                for cut in cuts(text, runs, leaf.text.start) {
                     let to = leaf.text.start + cut;
-                    self.push(What::Text, n, (from, to), leaf.line, above);
-                    (from, above) = (to, 0.0);
+                    self.push(What::Text, n, (from, to, at), leaf.line, above);
+                    (from, at, above) = (to, to, 0.0);
                 }
             }
         }
@@ -554,7 +710,7 @@ pub(crate) mod tests {
         assert_eq!(flow.tables[0].items, 4..7);
         assert_eq!(flow.items[0].above, 0.0);
         let cells: Vec<_> = flow.cells(&flow.items[5]).collect();
-        let cells: Vec<_> = cells.iter().map(|(_, l)| flow.document.text(l)).collect();
+        let cells: Vec<_> = cells.iter().map(|(_, l)| flow.text(&l.text)).collect();
         assert_eq!(cells, ["g", "h"]);
     }
 
@@ -588,6 +744,62 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn it_is_read_as_it_is_seen() {
+        let text = "# a ![b *c*](d) ![](e)\n\n9. f\n\n   g\n10. > h\n    - [x] i\n    -\n\n---\n\n\
+            ```\nj\n\tk\n```\n\n```\n```\n\n|l|m|\n|-|-|\n|n||\n\n- - o\n";
+        let flow = flow(text);
+        let is = "a [图片：b c] [图片]\n9. f\ng\n10. h\n☑ i\n◦ \n\nj\n\tk\n\nl\tm\nn\t\n• ◦ o";
+        assert_eq!(flow.reading.text(), is);
+        // Each item begins where the line does that it is, and is found there and up to its end.
+        let mut ends = flow.items[1..].iter().map(|item| item.at as usize);
+        for (n, item) in flow.items.iter().enumerate() {
+            let at = item.at as usize;
+            assert!(at == 0 || is.as_bytes()[at - 1] == b'\n', "{n}");
+            for at in at..ends.next().unwrap_or(is.len() + 1) {
+                assert_eq!(flow.item_at(at), n, "{at}");
+            }
+        }
+        let marks: Vec<_> = flow
+            .nests
+            .iter()
+            .map(|nest| flow.text(&nest.text))
+            .collect();
+        assert_eq!(marks, ["9.", "10.", "", "☑", "◦", "•", "◦"]);
+        // What is read of the code is as far from where it is in that as is said.
+        let code = flow
+            .items
+            .iter()
+            .find(|item| item.what == What::Code)
+            .unwrap();
+        let range = flow.code.range(code.from as usize..code.to as usize);
+        assert_eq!(range.start + flow.shifts[&code.block], code.at as usize);
+        assert_eq!(flow.heading("a--"), Some(0));
+        let empty = self::flow("");
+        assert_eq!((empty.reading.text(), empty.item_at(5)), ("", 0));
+    }
+
+    #[test]
+    fn a_place_in_a_long_cell_is_in_a_part_of_its_row() {
+        let long = "字".repeat(LONG);
+        let flow = flow(&format!("|a|b|\n|-|-|\n|{long}|{long}|\n|d|e|\n"));
+        let text = flow.reading.text();
+        let first = flow.items[1].at as usize;
+        for cell in [first, first + long.len() + 1] {
+            for (more, is) in [
+                (0, 1),
+                (LONG - 3, 1),
+                (LONG, 2),
+                (3 * LONG - 3, 3),
+                (3 * LONG, 3),
+            ] {
+                assert_eq!(flow.item_at(cell + more), is, "{more}");
+            }
+        }
+        assert_eq!(flow.item_at(text.find('d').unwrap()), 4);
+        assert_eq!(flow.item_at(text.len()), 4);
+    }
+
+    #[test]
     fn what_is_long_is_in_parts() {
         let sentence = "這是一個很長的段落裡的一句話，之後還有很多。";
         let text = sentence.repeat(2_000);
@@ -598,7 +810,7 @@ pub(crate) mod tests {
         for part in &parts {
             assert_eq!(part.from, at);
             at = part.to;
-            let text = &flow.document.text[part.from as usize..part.to as usize];
+            let text = flow.text(&(part.from..part.to));
             assert!(text.len() <= LONG && text.ends_with('。'));
         }
         assert_eq!(at as usize, text.len());
@@ -615,18 +827,34 @@ pub(crate) mod tests {
         for one in ["a", "中", "👨‍👩‍👧", "e\u{301}", " "] {
             let text = one.repeat(30_000 / one.len());
             let mut from = 0;
-            for cut in cuts(&text) {
+            for cut in cuts(&text, &[], 0) {
                 assert!(cut as usize - from <= LONG && cut as usize > from);
                 from = cut as usize;
                 assert!(from.is_multiple_of(one.len()), "{one:?} {from}");
             }
             assert_eq!(from, text.len());
         }
-        assert_eq!(cuts(""), [0]);
+        assert_eq!(cuts("", &[], 0), [0]);
         assert_eq!(
-            cuts(&"\u{301}".repeat(LONG)).last(),
+            cuts(&"\u{301}".repeat(LONG), &[], 0).last(),
             Some(&(2 * LONG as u32))
         );
+    }
+
+    #[test]
+    fn what_has_many_runs_is_in_more_parts() {
+        let flow = flow(&"`a` b ".repeat(5_000));
+        let mut at = 0;
+        for item in &flow.items {
+            let runs = &flow.document.spans;
+            let runs = runs
+                .iter()
+                .filter(|run| run.end > item.from && run.end <= item.to);
+            assert!(runs.count() <= RUNS + 1 && item.from == at);
+            at = item.to;
+        }
+        assert_eq!(at as usize, flow.reading.text().len());
+        assert!(flow.items.len() > 12);
     }
 
     #[test]
@@ -651,8 +879,7 @@ pub(crate) mod tests {
             };
             for (n, cell) in flow.cells(item) {
                 let range = flow.part(n, cell, part);
-                let range = range.map(|r| r.start as usize..r.end as usize);
-                all.push_str(&flow.document.text[range.unwrap_or_default()]);
+                all.push_str(flow.text(&range.unwrap_or_default()));
             }
         }
         assert_eq!(all.matches('字').count(), LONG);
@@ -703,7 +930,8 @@ pub(crate) mod tests {
 
     #[test]
     fn who_does_not_want_it_does_not_wait() {
-        let document = flow("a").document;
+        let by = Instant::now() + Duration::from_secs(10);
+        let document = read("a", 1, by).unwrap();
         assert!(Flow::new(document, &AtomicBool::new(true)).is_none());
     }
 }

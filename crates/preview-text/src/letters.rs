@@ -14,6 +14,8 @@ use crate::character::{is_between, show, Characters};
 use crate::doc::Doc;
 use crate::find::scan;
 
+/// No word is looked for further away than this, in bytes.
+const FAR: usize = 16 << 10;
 /// So many characters around it are looked at to tell a word that is not between spaces.
 const AROUND: usize = 64;
 
@@ -59,6 +61,7 @@ impl Letters for Doc {
         if at >= line.end {
             return line.end..next;
         }
+        let line = around(self.text(0..line.end), line.start, at);
         let text = self.text(line.clone());
         let at = at - line.start;
         let one = if unit == Unit::Word {
@@ -108,6 +111,28 @@ impl Letters for Doc {
         }
         search(part)
     }
+}
+
+/// Of the line that begins at `start` and goes up to the end of `text`, as much around `at` as is looked at: all of it, unless
+/// that would take long.
+pub(crate) fn around(text: &str, start: usize, at: usize) -> Range<usize> {
+    let near = |to: usize, from: usize| {
+        let to = text.floor_char_boundary(to);
+        let codes = text[from..to].char_indices().rev().take(FAR / 16);
+        let mut places = codes.map(|(n, _)| from + n);
+        places.find(|at| is_between(text, *at)).unwrap_or(to)
+    };
+    let from = if at - start > FAR {
+        near(at - FAR, start)
+    } else {
+        start
+    };
+    let to = if text.len() - at > FAR {
+        near(at + FAR, text.ceil_char_boundary(at + 1))
+    } else {
+        text.len()
+    };
+    from..to
 }
 
 fn character(text: &str, at: usize) -> Range<usize> {
@@ -317,6 +342,30 @@ mod tests {
         for (n, _) in what.char_indices() {
             assert_eq!(&text[word(text, start + n)], what, "{n}");
         }
+    }
+
+    #[test]
+    fn a_line_as_long_as_a_file_is_gone_through_at_once() {
+        for one in ["中文 ", "e\u{301}e\u{301} ", "ab cd. "] {
+            let doc = Doc::with(one.repeat((4 << 20) / one.len()), &[], &Doc::default());
+            let short = Doc::new(one.repeat(300));
+            let far = doc.end() / 2 / one.len() * one.len();
+            let since = std::time::Instant::now();
+            for unit in [Unit::Character, Unit::Word] {
+                for n in 0..one.len() {
+                    // The same is around both.
+                    let base = 100 * one.len();
+                    let (is, there) = (short.unit(unit, base + n), doc.unit(unit, far + n));
+                    assert_eq!(is.len(), there.len(), "{one:?} {unit:?} {n}");
+                    assert_eq!(is.start + far, there.start + base);
+                }
+            }
+            let took = since.elapsed();
+            assert!(took.as_millis() < 1_500, "{one} {took:?}");
+        }
+        let text = "a".repeat(40_000) + "\u{301}" + &"b".repeat(40_000);
+        let part = around(&text, 0, 40_000);
+        assert!(part.contains(&40_000) && part.start > 0 && part.end < text.len());
     }
 
     #[test]

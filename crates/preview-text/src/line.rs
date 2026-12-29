@@ -202,6 +202,14 @@ impl Line {
         self.rows.get(n).cloned()
     }
 
+    /// The first row, if it was measured.
+    pub fn first(&self) -> Option<Row> {
+        if self.is_one() {
+            return Some(Row::Cells(0..self.cells.len()));
+        }
+        self.rows.first().cloned()
+    }
+
     pub fn count(&mut self, text: &str, pen: &dyn Pen) -> usize {
         if self.is_one() {
             return 1 + usize::from(self.left > 0);

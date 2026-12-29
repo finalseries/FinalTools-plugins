@@ -5,9 +5,9 @@
 //! - [`encoding`]: where the text is shown. Which encoding the bytes are in, and what they say in that or in another one,
 //!   without the file being read again.
 //! - [`body`]: how it is seen in a window. The text is read beside the thread that draws (`doc`), coloured by the look of it
-//!   (`lex`), and laid out only as far as it is seen (`line`, `page`). Something can be looked for in it (`find`), and a
-//!   screen reader goes through it by itself (`letters`).
-//! - [`listing`], [`character`] and [`job`]: the same for what has code or text in it and is more than that.
+//!   (`lex`), and laid out only as far as it is seen (`line`, `page`). Something can be selected and looked for in it ([`seek`],
+//!   `find`), and a screen reader goes through it by itself (`letters`).
+//! - [`listing`], [`reading`], [`character`] and [`job`]: the same for what has code or text in it and is more than that.
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
@@ -25,6 +25,8 @@ mod lex;
 mod line;
 pub mod listing;
 mod page;
+pub mod reading;
+pub mod seek;
 mod side;
 
 pub use decoder::{Text, LIMIT};
