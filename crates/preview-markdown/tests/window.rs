@@ -7,6 +7,7 @@ mod stage;
 use std::time::{Duration, Instant};
 
 use stage::*;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::Globalization::{WideCharToMultiByte, WC_NO_BEST_FIT_CHARS};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -451,5 +452,51 @@ fn both_processes_take_no_more_than_300_mb() {
         );
         assert!(most.0 + most.1 <= MOST, "{name}: {most:?} MB");
         assert!(most_work < KEY, "{name}: {most_work:?}");
+    }
+}
+
+/// What it costs to draw it anew, on the average of many.
+#[test]
+#[ignore = "measures"]
+fn what_a_key_costs() {
+    const TIMES: u32 = 60;
+    let stage = Stage::new();
+    let row = |cell: &str| format!("{}\n", cell.repeat(1_000));
+    let line = "let some_name = some_function(another_name, 12345); // and a note\n";
+    for (name, text) in [
+        ("columns", row("|a") + &row("|-") + &row("|字 b").repeat(99)),
+        ("listing", format!("```rust\n{}```\n", line.repeat(2_000))),
+        ("spans", "`a` ".repeat(100_000)),
+        (
+            "text",
+            "這是一段普通的文字，裡面有**粗體**。\n\n".repeat(5_000),
+        ),
+    ] {
+        let shown = stage.show(&stage.file(&format!("{name}.md"), text));
+        shown.resize(1_400, 1_000);
+        let mut all = Vec::new();
+        for (key, back) in [(VK_NEXT, VK_PRIOR), (VK_RIGHT, VK_LEFT), (VK_DOWN, VK_UP)] {
+            let before = shown.cycles();
+            for n in 0..TIMES {
+                let key = if n < TIMES / 2 { key } else { back };
+                // SAFETY: the window is this process's. It is answered once it is drawn.
+                unsafe {
+                    PostMessageW(
+                        Some(shown.content),
+                        WM_KEYDOWN,
+                        WPARAM(key.0.into()),
+                        LPARAM(1),
+                    )
+                }
+                .unwrap();
+                nap(2);
+                shown.drawn();
+            }
+            all.push((shown.cycles() - before) / f64::from(TIMES));
+        }
+        println!(
+            "{name}: page {:?}, aside {:?}, row {:?}",
+            all[0], all[1], all[2]
+        );
     }
 }

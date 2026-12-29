@@ -258,9 +258,8 @@ impl Painter<'_> {
     pub fn fill(&self, area: Area, with: Color) {
         // SAFETY: between `BeginDraw` and `EndDraw`, which says what went wrong.
         unsafe {
-            let context = &self.canvas.context;
-            if let Ok(brush) = context.CreateSolidColorBrush(&color(with), None) {
-                context.FillRectangle(&rect(area), &brush);
+            if let Some(brush) = self.brush(with) {
+                self.context().FillRectangle(&rect(area), &brush);
             }
         }
     }

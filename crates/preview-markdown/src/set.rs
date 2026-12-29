@@ -1,12 +1,13 @@
 //! One item of a [`Flow`] as it is seen where it has so much room: Windows lays out its letters, and what is around them is
 //! put beside them.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Range;
 
 use preview_text::body::HIGH as CODE_HIGH;
 use preview_text::character::{begins_right, write};
+use preview_window::body::Area;
 use preview_window::look::{Color, Look};
 use preview_window::{Aligned, Face, Painter, Prose, Set};
 
@@ -83,6 +84,8 @@ pub(crate) struct Words {
     tints: Vec<(Range<usize>, Tint)>,
     /// Which of them are code, that has something behind it.
     codes: Vec<Range<usize>>,
+    /// Where these are, once somebody asked: Windows looks for each of them anew.
+    behind: OnceCell<Vec<Area>>,
     pub set: Set,
     pub high: f32,
 }
@@ -208,14 +211,22 @@ impl Words {
         self.set.rows.len() as f32 * self.high
     }
 
-    pub fn draw(&self, to: &Painter, (x, y): (f32, f32)) {
+    /// Draws them from there on. Of what is behind them only what is seen.
+    pub fn draw(&self, press: &Press, (x, y): (f32, f32)) {
+        let to = press.to;
         let Some(laid) = &self.set.laid else {
             return;
         };
         let inks = Inks::of(to.look);
         if !self.codes.is_empty() && !to.look.contrast {
-            for piece in laid.areas(&self.text, &self.codes) {
-                let mut area = piece.area;
+            let behind = self.behind.get_or_init(|| {
+                let all = laid.areas(&self.text, &self.codes).into_iter();
+                all.map(|piece| piece.area).collect()
+            });
+            // They are in the order of the text, which goes down.
+            let first = behind.partition_point(|area| area.y + area.h + y <= press.seen.start);
+            let seen = behind[first..].iter().copied();
+            for mut area in seen.take_while(|area| area.y + y < press.seen.end) {
                 let less = self.high * 0.1;
                 (area.x, area.y) = (area.x + x - 1.0, area.y + y + less);
                 (area.w, area.h) = (area.w + 2.0, (area.h - 2.0 * less).max(1.0));
@@ -295,6 +306,8 @@ pub(crate) struct Cells {
     /// Where the letters begin, and how high there is room for them.
     over: f32,
     high: Cell<f32>,
+    /// How far it was moved, and how much there was room for, when those that are seen were laid out last.
+    seen_at: Cell<Option<(f32, f32)>>,
     is_head: bool,
     pub is_last: bool,
 }
@@ -319,6 +332,8 @@ pub(crate) struct Press<'a> {
     pub to: &'a Painter<'a>,
     pub flow: &'a Flow,
     pub room: Room,
+    /// From where to where down something is seen.
+    pub seen: Range<f32>,
     /// How wide the columns of a table are, in letters.
     pub columns: &'a dyn Fn(u32) -> std::rc::Rc<[f32]>,
 }
@@ -584,6 +599,7 @@ impl Press<'_> {
             laid: laid.into(),
             over,
             high: high.into(),
+            seen_at: Cell::default(),
             is_head,
             is_last: is_last && x > wide,
         };
@@ -598,7 +614,8 @@ impl Press<'_> {
             return 0.0;
         };
         let of = &self.flow.tables[table as usize];
-        if of.columns.len() <= COLUMNS {
+        let is_done = cells.seen_at.replace(Some((aside, wide))) == Some((aside, wide));
+        if of.columns.len() <= COLUMNS || is_done {
             return 0.0;
         }
         let seen = cells.seen(aside, wide);
@@ -648,7 +665,7 @@ impl Press<'_> {
         self.see(n, cells, aside, wide);
         let size = self.room.size;
         let end = cells.edges.last().copied().unwrap_or(0.0).min(aside + wide);
-        let area = |from: f32, to: f32| preview_window::body::Area {
+        let area = |from: f32, to: f32| Area {
             x: x + from - aside,
             y,
             w: to - from,
@@ -661,7 +678,7 @@ impl Press<'_> {
         for column in cells.seen(aside, wide) {
             if let Some(words) = laid.get(&column) {
                 let from = x + cells.edges[column] - aside + BESIDE * size;
-                words.draw(self.to, (from, y + cells.over));
+                words.draw(self, (from, y + cells.over));
             }
         }
         let (first, last) = cells.around(aside, wide);
@@ -672,7 +689,7 @@ impl Press<'_> {
             let from = edge.min(all - thin);
             self.to.fill(area(from, from + thin), inks.edge);
         }
-        let across = |y: f32| preview_window::body::Area {
+        let across = |y: f32| Area {
             y,
             h: thin,
             ..area(aside, end)

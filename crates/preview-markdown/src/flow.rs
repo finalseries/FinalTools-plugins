@@ -10,10 +10,12 @@ use preview_text::character::whole;
 use preview_text::listing::Listing;
 use preview_window::Script;
 
-use crate::document::{Align, Block, Document, Kind, Leaf, Open};
+use crate::document::{Align, Block, Document, Kind, Leaf, Open, Span};
 
 /// So many bytes of a text are laid out at once: 2,000 Chinese characters.
 const LONG: usize = 6_000;
+/// Or so many runs of letters that look different: of these each takes as long as many letters.
+const RUNS: usize = 800;
 /// And so many lines of code are one.
 const LINES: u32 = 64;
 /// Between two looks at whether this is wanted still.
@@ -106,18 +108,26 @@ pub(crate) struct Flow {
 }
 
 /// Where a text is cut into parts that are laid out alone. Whoever sees it sees a row there that is not full, so that is where
-/// a sentence ends if there is one.
-fn cuts(text: &str) -> Vec<u32> {
+/// a sentence ends if there is one. `runs` are all of its, and it begins at `start`
+/// of what they are in.
+fn cuts(text: &str, runs: &[Span], start: u32) -> Vec<u32> {
     let mut all = Vec::new();
     let mut from = 0;
-    while text.len() - from > LONG {
-        let mut end = from + LONG;
+    loop {
+        let first = runs.partition_point(|run| (run.end - start) as usize <= from);
+        let many = runs.get(first + RUNS);
+        let many = many.map_or(text.len(), |run| (run.end - start) as usize);
+        let most = LONG.min(many - from);
+        if text.len() - from <= most {
+            break;
+        }
+        let mut end = from + most;
         while !text.is_char_boundary(end) {
             end -= 1;
         }
         let half = &text[from..end];
         // Not in the first half, or there would be many short ones.
-        let is_late = |at: &usize| *at > LONG / 2;
+        let is_late = |at: &usize| *at > most / 2;
         let after = |sign: char| half.rfind(sign).map(|at| at + sign.len_utf8());
         let sentence = ['。', '！', '？', '；'].into_iter().filter_map(after).max();
         let place = after('\n')
@@ -125,7 +135,7 @@ fn cuts(text: &str) -> Vec<u32> {
             .or(sentence.filter(is_late))
             .or(half.rfind(". ").map(|at| at + 2).filter(is_late))
             .or(after(' ').filter(is_late));
-        from += place.unwrap_or_else(|| whole(&text[from..], LONG));
+        from += place.unwrap_or_else(|| whole(&text[from..], most));
         all.push(from as u32);
     }
     all.push(text.len() as u32);
@@ -457,6 +467,7 @@ impl Builder {
         lines: &mut impl Iterator<Item = Range<u32>>,
     ) {
         let text = document.text(leaf);
+        let runs = &document.spans[leaf.spans.start as usize..leaf.spans.end as usize];
         self.line = leaf.line;
         match &leaf.kind {
             Kind::Cell => {
@@ -475,8 +486,8 @@ impl Builder {
                 if let Some(all) = table.wide.get_mut(column) {
                     *all = all.max(wide(text));
                 }
-                if text.len() > LONG {
-                    self.flow.cuts.insert(n, cuts(text));
+                if text.len() > LONG || runs.len() > RUNS {
+                    self.flow.cuts.insert(n, cuts(text, runs, leaf.text.start));
                 }
             }
             Kind::Rule => self.push(What::Rule, n, (0, 0), leaf.line, 1.2),
@@ -508,7 +519,7 @@ impl Builder {
                     _ => 0.9,
                 };
                 let mut from = leaf.text.start;
-                for cut in cuts(text) {
+                for cut in cuts(text, runs, leaf.text.start) {
                     let to = leaf.text.start + cut;
                     self.push(What::Text, n, (from, to), leaf.line, above);
                     (from, above) = (to, 0.0);
@@ -615,18 +626,34 @@ pub(crate) mod tests {
         for one in ["a", "中", "👨‍👩‍👧", "e\u{301}", " "] {
             let text = one.repeat(30_000 / one.len());
             let mut from = 0;
-            for cut in cuts(&text) {
+            for cut in cuts(&text, &[], 0) {
                 assert!(cut as usize - from <= LONG && cut as usize > from);
                 from = cut as usize;
                 assert!(from.is_multiple_of(one.len()), "{one:?} {from}");
             }
             assert_eq!(from, text.len());
         }
-        assert_eq!(cuts(""), [0]);
+        assert_eq!(cuts("", &[], 0), [0]);
         assert_eq!(
-            cuts(&"\u{301}".repeat(LONG)).last(),
+            cuts(&"\u{301}".repeat(LONG), &[], 0).last(),
             Some(&(2 * LONG as u32))
         );
+    }
+
+    #[test]
+    fn what_has_many_runs_is_in_more_parts() {
+        let flow = flow(&"`a` b ".repeat(5_000));
+        let mut at = 0;
+        for item in &flow.items {
+            let runs = &flow.document.spans;
+            let runs = runs
+                .iter()
+                .filter(|run| run.end > item.from && run.end <= item.to);
+            assert!(runs.count() <= RUNS + 1 && item.from == at);
+            at = item.to;
+        }
+        assert_eq!(at as usize, flow.document.text.len());
+        assert!(flow.items.len() > 12);
     }
 
     #[test]

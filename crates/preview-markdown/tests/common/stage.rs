@@ -18,6 +18,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::*;
 use windows::Win32::System::StationsAndDesktops::*;
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -277,6 +278,16 @@ impl Shown {
         nap(60);
     }
 
+    /// Has whatever changed be drawn now.
+    pub fn drawn(&self) {
+        // SAFETY: the window is this process's.
+        unsafe {
+            SendMessageW(self.content, WM_NULL, None, None);
+            let _ = RedrawWindow(Some(self.content), None, None, RDW_UPDATENOW);
+            SendMessageW(self.content, WM_NULL, None, None);
+        }
+    }
+
     /// The window gets this large, in dots of the screen.
     pub fn resize(&self, w: i32, h: i32) {
         let how = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
@@ -297,6 +308,19 @@ impl Shown {
             let _ = CloseHandle(thread);
         }
         time_of(times[2]) + time_of(times[3])
+    }
+
+    /// The same as [`Shown::worked`] to the point, in millions of what the processor counts by.
+    pub fn cycles(&self) -> f64 {
+        let mut count = 0;
+        // SAFETY: only asks, and the handle is closed.
+        unsafe {
+            let id = GetWindowThreadProcessId(self.content, None);
+            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).unwrap();
+            let _ = QueryThreadCycleTime(thread, &mut count);
+            let _ = CloseHandle(thread);
+        }
+        count as f64 / 1e6
     }
 
     pub fn look(&self, of: HWND) -> Look {

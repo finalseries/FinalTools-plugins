@@ -209,6 +209,7 @@ impl View {
                 to,
                 flow: &self.flow,
                 room,
+                seen: 0.0..0.0,
                 columns: &|_| Rc::default(),
             };
             press.measure(table)
@@ -234,6 +235,7 @@ impl View {
             to,
             flow: &self.flow,
             room,
+            seen: area.y..area.y + area.h,
             columns: &|table| self.columns(to, room, table),
         };
         let last = self.flow.items.len().saturating_sub(1);
@@ -330,6 +332,10 @@ impl View {
                 continue;
             };
             let of = Of::Code(item.block);
+            // One that was not moved is not too far, and is measured when it is drawn.
+            if self.aside_of(of) <= 0.0 {
+                continue;
+            }
             let look = self.look_of(of, size, high, laid.wide);
             let lines = item.from as usize..item.to as usize;
             let mut kept = self.lines.borrow_mut();
@@ -400,7 +406,7 @@ impl View {
                     };
                     to.fill(line, to.look.quiet);
                 }
-                Beside::Mark { x, words } => words.draw(to, (left + x, over)),
+                Beside::Mark { x, words } => words.draw(press, (left + x, over)),
                 Beside::ToDo { x, is_done } => {
                     let sign = if *is_done { "\u{E73A}" } else { "\u{E739}" };
                     let side = size * 1.1;
@@ -422,7 +428,7 @@ impl View {
         };
         let item = &self.flow.items[n];
         match &laid.what {
-            Placed::Text(words) => words.draw(to, (x, over)),
+            Placed::Text(words) => words.draw(press, (x, over)),
             Placed::Rule => {
                 let (y, h) = (over + press.dots(high / 2.0), press.thin());
                 to.fill(Area { y, h, ..area }, inks.edge);
