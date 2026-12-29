@@ -32,6 +32,7 @@ use give::Give;
 use lasso::{Caught, Clip, Hold, Round};
 use play::{Player, Print};
 use shots::{Carried, Held, Pull};
+use sounds::{Sounds, Taken};
 use tip::{ERASERS, LETTERS, PENS};
 use words::{Fields, What, Writing};
 
@@ -40,6 +41,7 @@ mod canvas;
 mod cards;
 mod frame;
 mod give;
+mod lanes;
 mod lasso;
 mod light;
 mod paper;
@@ -47,9 +49,11 @@ mod pens;
 mod play;
 mod row;
 mod shots;
+mod sounds;
 #[cfg(test)]
 mod tests;
 mod tip;
+mod voice;
 mod words;
 
 /// How long after a change the board is saved. While somebody draws on, it is again and again.
@@ -264,6 +268,7 @@ pub struct Desk {
     carried: Option<Carried>,
     pull: Option<Pull>,
     player: Player,
+    sounds: Sounds,
     /// How far up the row of shots is, whether the mouse is on it, and whether it was folded there.
     up: Glide,
     near: bool,
@@ -387,6 +392,7 @@ impl Desk {
             carried: None,
             pull: None,
             player: Player::default(),
+            sounds: Sounds::default(),
             up: Glide::new(0.),
             near: false,
             folded: false,
@@ -416,6 +422,7 @@ impl Desk {
             warns: false,
         };
         desk.refill(cx);
+        desk.read_sounds(cx);
         if !said.is_empty() {
             desk.say(said, cx);
         }
@@ -442,6 +449,7 @@ impl Desk {
         self.changes += 1;
         self.warned = false;
         self.refill(cx);
+        self.remix();
         self.save_soon(SAVE, cx);
         cx.notify();
     }
@@ -506,6 +514,7 @@ impl Desk {
 
     /// Saves what is not saved yet. False when it cannot be.
     pub fn keep_now(&mut self, cx: &mut Context<Self>) -> bool {
+        self.end_take(true, cx);
         self.settle(cx);
         if self.changes == self.saved {
             return true;
@@ -537,12 +546,13 @@ impl Desk {
         self.history = History::default();
         self.end_typing(cx);
         (self.picked, self.card, self.give) = (None, None, None);
-        self.player = Player::default();
+        (self.player, self.sounds) = (Player::default(), Sounds::default());
         (self.changes, self.saved, self.alarm) = (0, 0, false);
         self.forget();
         (self.slot, self.wall, self.fits) = (Slot::default(), false, true);
         self.land();
         self.refill(cx);
+        self.read_sounds(cx);
         cx.notify();
         true
     }
@@ -670,7 +680,7 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let made: Result<Reference, String> = made.await;
             let _ = this.update(cx, |desk, cx| match made {
-                Ok(made) if !file::has_room(&desk.board, &made) => {
+                Ok(made) if !file::has_room(&desk.board, made.bytes.len()) => {
                     desk.say("参考图太多了，再放分镜就存不下来。先拿掉几张", cx);
                 }
                 Ok(made) if Arc::ptr_eq(&place.0, &desk.place.0) => {
@@ -694,6 +704,9 @@ impl Desk {
             .is_some_and(|e| e.eq_ignore_ascii_case(file::END))
         {
             return self.open(&path.clone(), cx);
+        }
+        if sounds::is_sound(path) {
+            return self.drop_file(&path.clone(), at, cx);
         }
         // It goes to the shot it is let go on.
         let other = self.shot_at(at).filter(|n| *n < self.count());
@@ -726,15 +739,16 @@ impl Desk {
     fn step(&mut self, back: bool, cx: &mut Context<Self>) {
         // A stroke that is not at its end yet is the last step.
         let holds = self.live.is_some() || self.holds_caught();
-        if holds || self.pull.is_some() || self.player.holds() {
+        if holds || self.pull.is_some() || self.player.holds() || self.sounds.holds() {
             return self.stop(cx);
         }
         self.settle(cx);
         self.end_typing(cx);
         (self.picked, self.card) = (None, None);
+        self.end_take(true, cx);
         match self.history.step(&mut self.board, back) {
             Some(slot) => {
-                self.move_to(slot, cx);
+                self.move_to(slot.unwrap_or(self.slot), cx);
                 self.changed(cx);
                 self.within_film();
             }
@@ -849,6 +863,8 @@ impl Desk {
             _ if self.wall => Skin::Wall,
             Beside::Nothing => Skin::One,
             Beside::Near => Skin::Near,
+            // There is no room for them there.
+            Beside::List if self.sounds.mixes => Skin::One,
             Beside::List => Skin::List,
         }
     }
@@ -861,7 +877,9 @@ impl Desk {
             skin: self.skin(),
             open: self.store.open,
             runs: self.player.runs(),
+            mixes: self.sounds.mixes,
             up: self.up.now(),
+            row: self.row_high(),
         }
     }
 
@@ -1217,6 +1235,7 @@ impl Desk {
         self.move_carried(at, cx);
         self.move_pull(at, cx);
         self.move_grab(at, cx);
+        self.move_sound(at, cx);
         if self.live.is_none() {
             return;
         }
@@ -1281,6 +1300,7 @@ impl Desk {
         self.pan = None;
         self.drop_carried(cx);
         self.drop_grab(cx);
+        self.drop_sound(cx);
         self.drop_caught(cx);
         if self.drop_pull(cx) {
             return Did::Seconds;
@@ -1370,6 +1390,7 @@ impl Desk {
         self.held = None;
         self.undo_hold();
         self.undrag(cx);
+        self.undo_sound(cx);
         self.player.let_go();
         cx.notify();
         if let Some(live) = self.live.take() {
@@ -1476,6 +1497,9 @@ impl Desk {
                 _ => return,
             }
         }
+        if self.sounds.mixes && !ctrl && self.mix_key(&key.key, held, cx) {
+            return cx.stop_propagation();
+        }
         let caught = self.caught().is_some();
         let far = if shift { 10. } else { 1. };
         match (ctrl, key.key.as_str()) {
@@ -1504,6 +1528,8 @@ impl Desk {
             (true, "z") => self.step(!shift, cx),
             (true, "y") => self.step(false, cx),
             (false, "p") if !held => self.play_or_pause(cx),
+            (false, "m") if !held => self.record_line(cx),
+            (false, "n") if !held => self.mix_or_not(cx),
             (false, "v") => self.take(Tool::Hand, cx),
             (false, "t") => self.take(Tool::Words, cx),
             (false, "b") => self.take(Tool::Pen, cx),
@@ -1548,8 +1574,13 @@ impl Desk {
         cx.notify();
         let holds = self.live.is_some() || self.held.is_some() || self.carried.is_some();
         let holds = holds || self.holds_caught();
-        if holds || self.pull.is_some() || self.player.holds() {
+        if holds || self.pull.is_some() || self.player.holds() || self.sounds.holds() {
             return self.stop(cx);
+        }
+        if self.sounds.take.is_some() {
+            self.card = None;
+            self.end_take(false, cx);
+            return;
         }
         if self.card.take().is_some() || self.picked.take().is_some() {
             return;

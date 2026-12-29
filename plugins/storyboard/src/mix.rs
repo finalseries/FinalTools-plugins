@@ -1,0 +1,243 @@
+//! All sounds of the film as one.
+
+use std::sync::Arc;
+
+use crate::board::Place;
+use crate::cues::Span;
+use crate::sound::{Wave, RATE};
+
+/// How loud the music is while somebody speaks.
+const LOW: f32 = 0.22;
+/// How long it takes to become so, and to be as loud as before.
+const DOWN: f32 = 0.2;
+const UP: f32 = 0.45;
+/// Between two lines that are nearer to each other it stays quiet.
+const PAUSE: f32 = 0.7;
+/// How long one that is cut off takes to be gone.
+const CUT: f32 = 0.12;
+const OUT: f32 = 1.2;
+/// One that is not heard from its beginning does not begin with a click.
+const IN: f32 = 0.006;
+
+struct Track {
+    wave: Arc<Wave>,
+    from: f32,
+    to: f32,
+    skip: f32,
+    rings: bool,
+    loud: f32,
+    /// How long it takes to be gone at the end. One that is over by itself needs none.
+    out: f32,
+    ducks: bool,
+}
+
+#[derive(Default)]
+pub struct Mix {
+    tracks: Vec<Track>,
+    /// When somebody speaks.
+    said: Vec<(f32, f32)>,
+    /// How long the film is.
+    pub whole: f32,
+}
+
+fn frame(second: f32) -> usize {
+    (second.max(0.) as f64 * RATE as f64).round() as usize
+}
+
+impl Mix {
+    pub fn new(spans: &[Span], whole: f32) -> Mix {
+        let track = |s: &Span| {
+            let sound = &s.cue.sound;
+            let cut = s.rings || s.to < s.from + sound.seconds() - s.cue.skip - 0.03;
+            let out = match s.place {
+                Place::Music => OUT,
+                _ if s.rings && s.to > whole - 0.05 => 1.,
+                _ if cut => CUT,
+                _ => 0.,
+            };
+            Track {
+                wave: if s.rings { sound.ring() } else { sound.wave() },
+                from: s.from,
+                to: s.to,
+                skip: s.cue.skip,
+                rings: s.rings,
+                loud: if s.cue.off { 0. } else { s.cue.loud },
+                out: out.min(s.to - s.from),
+                ducks: s.cue.ducks,
+            }
+        };
+        Mix {
+            tracks: spans.iter().map(track).filter(|t| t.loud > 0.).collect(),
+            said: said(spans),
+            whole,
+        }
+    }
+
+    /// Nothing is heard in it.
+    pub fn is_quiet(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    /// Writes what is heard from this frame on.
+    pub fn render(&self, first: usize, to: &mut [[f32; 2]]) {
+        to.fill([0.; 2]);
+        for track in &self.tracks {
+            let (from, end) = (frame(track.from), frame(track.to));
+            let skip = frame(track.skip);
+            let frames = track.wave.frames();
+            let (out, soft) = (frame(track.out), frame(IN));
+            let here = from.max(first)..end.min(first + to.len());
+            if frames == 0 {
+                continue;
+            }
+            for at in here {
+                let into = at - from;
+                let of = into + skip;
+                if of >= frames && !track.rings {
+                    break;
+                }
+                let mut loud = track.loud;
+                if end - at < out {
+                    loud *= (end - at) as f32 / out as f32;
+                }
+                if skip > 0 && into < soft {
+                    loud *= into as f32 / soft as f32;
+                }
+                if track.ducks {
+                    loud *= ducked(&self.said, at as f32 / RATE as f32);
+                }
+                let sample = track.wave.at(of % frames);
+                let to = &mut to[at - first];
+                *to = [to[0] + sample[0] * loud, to[1] + sample[1] * loud];
+            }
+        }
+        to.iter_mut().flatten().for_each(|s| *s = gentle(*s));
+    }
+}
+
+/// Too much at once is not cut off, but pressed together.
+fn gentle(sample: f32) -> f32 {
+    const FROM: f32 = 0.8;
+    let more = sample.abs() - FROM;
+    if more <= 0. {
+        return sample;
+    }
+    let room = 1. - FROM;
+    (FROM + room * (more / room).tanh()).copysign(sample)
+}
+
+/// When somebody speaks, with the short pauses in between.
+pub fn said(spans: &[Span]) -> Vec<(f32, f32)> {
+    let lines = spans.iter().filter(|s| matches!(s.place, Place::Line(_)));
+    let mut lines: Vec<_> = lines
+        .filter(|s| !s.cue.off && s.cue.loud > 0.)
+        .map(|s| (s.from, s.to))
+        .collect();
+    lines.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut all: Vec<(f32, f32)> = Vec::new();
+    for (from, to) in lines {
+        match all.last_mut() {
+            Some(last) if from - last.1 < PAUSE => last.1 = last.1.max(to),
+            _ => all.push((from, to)),
+        }
+    }
+    all
+}
+
+/// How much is left of the music at a second.
+pub fn ducked(said: &[(f32, f32)], second: f32) -> f32 {
+    let next = said.partition_point(|s| s.0 - DOWN <= second);
+    let Some((from, to)) = next.checked_sub(1).map(|n| said[n]) else {
+        return 1.;
+    };
+    let part = if second < from {
+        (from - second) / DOWN
+    } else {
+        ((second - to) / UP).clamp(0., 1.)
+    };
+    LOW + (1. - LOW) * part
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cues::{self, tests::board, tests::sound};
+    use crate::film;
+    use crate::sound::Cue;
+
+    fn mix(board: &crate::board::Board) -> Mix {
+        let takes = film::takes(board, None);
+        Mix::new(&cues::spans(board, &takes), film::whole(&takes))
+    }
+
+    /// How loud it is around a second.
+    fn loud(mix: &Mix, second: f32) -> f32 {
+        let mut part = vec![[0.; 2]; RATE as usize / 50];
+        mix.render(frame(second), &mut part);
+        part.iter().fold(0f32, |top, s| top.max(s[0].abs()))
+    }
+
+    fn near(mix: &Mix, second: f32, want: f32) {
+        let is = loud(mix, second);
+        assert!((is - want).abs() < 0.02, "{second}: {is}, not {want}");
+    }
+
+    #[test]
+    fn the_music_is_quiet_while_somebody_speaks() {
+        let mut board = board();
+        board.music = Some(Cue::music(sound("曲", 3.)));
+        near(&mix(&board), 3., 0.3);
+        // Half a second of quiet instead of a voice, to hear only the music.
+        let quiet = crate::sound::Sound::heard("a".into(), &vec![0.; RATE as usize]);
+        board.shot_mut(1).line = Some(Cue::line(Arc::new(quiet)));
+        let both = mix(&board);
+        near(&both, 1.7, 0.3);
+        near(&both, 2.5, 0.3 * LOW);
+        near(&both, 3.6, 0.3);
+        // It goes away with the end of the film.
+        near(&both, 6.4, 0.15);
+        near(&both, 7., 0.);
+        // Nobody asks for it, or what is said is not heard.
+        board.shot_mut(1).line.as_mut().unwrap().off = true;
+        near(&mix(&board), 2.5, 0.3);
+        board.shot_mut(1).line.as_mut().unwrap().off = false;
+        board.music.as_mut().unwrap().ducks = false;
+        near(&mix(&board), 2.5, 0.3);
+        board.music.as_mut().unwrap().off = true;
+        board.shot_mut(1).line = None;
+        assert!(mix(&board).is_quiet());
+    }
+
+    #[test]
+    fn what_is_cut_off_does_not_click() {
+        let mut board = board();
+        let mut noise = Cue::noise(sound("a", 2.), 0.5);
+        (noise.long, noise.loud, noise.skip) = (1., 1., 0.25);
+        board.shot_mut(0).noises = vec![noise];
+        let mix = mix(&board);
+        let mut all = vec![[0.; 2]; frame(2.)];
+        mix.render(0, &mut all);
+        assert!(all[..frame(0.5)].iter().all(|s| s[0] == 0.));
+        assert!(all[frame(1.5)..].iter().all(|s| s[0] == 0.));
+        // The tone itself goes up by 0.03 from one sample to the next.
+        assert!(all.windows(2).all(|s| (s[1][0] - s[0][0]).abs() < 0.035));
+        near(&mix, 1., 0.5);
+        // It is the same in pieces.
+        let mut part = vec![[0.; 2]; 500];
+        mix.render(frame(1.2), &mut part);
+        assert_eq!(part, all[frame(1.2)..frame(1.2) + 500]);
+    }
+
+    #[test]
+    fn too_much_at_once_is_pressed_together() {
+        let mut board = board();
+        let noise = |_| Cue {
+            loud: 1.,
+            ..Cue::noise(sound("a", 1.), 0.)
+        };
+        board.shot_mut(0).noises = [0; 5].map(noise).to_vec();
+        let is = loud(&mix(&board), 0.5);
+        assert!(is > 0.95 && is <= 1., "{is}");
+        assert_eq!((gentle(0.5), gentle(-0.8)), (0.5, -0.8));
+    }
+}

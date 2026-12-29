@@ -104,7 +104,14 @@ impl Desk {
                 })
                 .into_any_element()
         });
-        let mut all: Vec<_> = pens.collect();
+        // While the sounds are put where they belong nobody draws.
+        let mixes = self.sounds.mixes;
+        let mut all: Vec<_> = pens.filter(|_| !mixes).collect();
+        let under = if mixes {
+            80.
+        } else {
+            top + ALL.len() as f32 * NEXT + 14.
+        };
         let (undo, redo) = self.history.can();
         let steps = [
             (icons::UNDO, "撤销（Ctrl+Z）", undo, true),
@@ -116,7 +123,7 @@ impl Desk {
                 .button(says, cx, move |desk, _, _, cx| desk.step(back, cx))
                 .absolute()
                 .left(px(12.))
-                .top(px(top + ALL.len() as f32 * NEXT + 14. + n as f32 * 44.))
+                .top(px(under + n as f32 * 44.))
                 .size(px(40.))
                 .rounded(px(12.))
                 .hover(|d| d.bg(theme::hover()))

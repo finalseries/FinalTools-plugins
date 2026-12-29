@@ -1,0 +1,495 @@
+//! The sounds, without any that is heard: no test opens an output or a microphone.
+
+use super::*;
+use crate::board::Place;
+use crate::desk::sounds::{samples, For};
+use crate::sound::{Cue, Sound, Source, Till};
+
+/// [`film`], with the row as the place for sounds.
+fn mixes<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    let (desk, cx) = open(folder, cx);
+    film(&desk, cx);
+    cx.simulate_keystrokes("n");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!(d.sounds.mixes && d.player.timed()));
+    (desk, cx)
+}
+
+fn noise(desk: &Entity<Desk>, shot: usize, n: usize, cx: Cx) -> Cue {
+    desk.update(cx, |d, _| d.board.shot(shot).noises[n].clone())
+}
+
+fn count(desk: &Entity<Desk>, cx: Cx) -> usize {
+    desk.update(cx, |d, _| {
+        d.board.shots.iter().map(|s| s.noises.len()).sum()
+    })
+}
+
+fn tone(seconds: f32) -> Arc<Sound> {
+    Arc::new(Sound::heard("曲子".into(), &samples(seconds)))
+}
+
+fn block(desk: &Entity<Desk>, place: Place, cx: Cx) -> Bounds<Pixels> {
+    cx.run_until_parked();
+    desk.update(cx, |d, _| d.block_of(place))
+}
+
+/// Takes something and lets it go so many seconds later.
+fn pull(desk: &Entity<Desk>, from: Point<Pixels>, seconds: f32, ends: &str, cx: Cx) {
+    let wide = desk.update(cx, |d, _| d.second_wide());
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    for n in 1..=8 {
+        let at = from + point(px(seconds * wide * n as f32 / 8.), px(0.));
+        cx.simulate_mouse_move(at, MouseButton::Left, NONE);
+    }
+    if !ends.is_empty() {
+        cx.simulate_keystrokes(ends);
+    }
+    let at = from + point(px(seconds * wide), px(0.));
+    cx.simulate_mouse_up(at, MouseButton::Left, NONE);
+    cx.run_until_parked();
+}
+
+/// The film goes on until it stands still.
+fn to_the_end(desk: &Entity<Desk>, cx: Cx) {
+    desk.update(cx, |d, cx| {
+        for _ in 0..500 {
+            if !d.player.runs() {
+                return;
+            }
+            let at = d.clock().0 + 0.1;
+            if let Some(speaker) = d.speaker() {
+                speaker.tells(at);
+            }
+            d.pass(0.1, cx);
+        }
+        panic!("it runs on and on");
+    });
+    cx.run_until_parked();
+}
+
+fn near(a: f32, b: f32) {
+    assert!((a - b).abs() < 0.03, "{a}, not {b}");
+}
+
+#[gpui::test]
+fn a_pad_lets_its_noise_land_where_the_film_is(cx: &mut TestAppContext) {
+    let folder = Folder::new("pads");
+    let (desk, cx) = open(&folder, cx);
+    // There is no film yet.
+    cx.simulate_keystrokes("n");
+    desk.update(cx, |d, _| assert!(!d.sounds.mixes && !d.said.is_empty()));
+    film(&desk, cx);
+    cx.simulate_keystrokes("n right");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("5");
+    cx.run_until_parked();
+    let bell = noise(&desk, 1, 0, cx);
+    assert_eq!(
+        (&*bell.sound.name, bell.at, bell.till),
+        ("门铃", 0., Till::Long)
+    );
+    // Once more at the same place it is only heard again, and no pen is taken with a key.
+    cx.simulate_keystrokes("5 e b");
+    assert_eq!(count(&desk, cx), 1);
+    desk.update(cx, |d, cx| {
+        assert!(d.sounds.mixes);
+        d.seek(3.52, cx);
+    });
+    cx.simulate_keystrokes("1");
+    assert_eq!(noise(&desk, 3, 0, cx).at, 0.5);
+    // While the film runs the hand is a little late.
+    desk.update(cx, |d, cx| d.run_from(4.12, cx));
+    cx.simulate_keystrokes("5");
+    let again = noise(&desk, 3, 1, cx);
+    near(again.at, 1.);
+    assert!(Arc::ptr_eq(&again.sound, &bell.sound), "it is there once");
+    desk.update(cx, |d, _| assert!(d.player.runs() && d.speaker().is_some()));
+    cx.simulate_keystrokes("space ctrl-z ctrl-z ctrl-z");
+    assert_eq!(count(&desk, cx), 0);
+    // Away with the mode, and the pens are there again.
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert!(!d.sounds.mixes && !d.player.timed()));
+}
+
+#[gpui::test]
+fn a_noise_is_dragged_to_another_shot_and_ends_with_one(cx: &mut TestAppContext) {
+    let folder = Folder::new("blocks");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| d.add_noise(&tone(0.5), Some(0.2), cx));
+    let mine = |shot| Place::Noise(shot, 0);
+    let at = block(&desk, mine(0), cx).center();
+    // Not far enough from the first shot, then into the second.
+    pull(&desk, at, 0.3, "", cx);
+    near(noise(&desk, 0, 0, cx).at, 0.5);
+    let at = block(&desk, mine(0), cx).center();
+    pull(&desk, at, 1.7, "", cx);
+    assert_eq!(count(&desk, cx), 1);
+    // Between two shots there is a little room.
+    near(noise(&desk, 1, 0, cx).at, 1.12);
+    // Near to where a shot begins it is pulled there, and the film goes back to it after it was heard.
+    let at = block(&desk, mine(1), cx).center();
+    pull(&desk, at, 0.83, "", cx);
+    assert_eq!(noise(&desk, 3, 0, cx).at, 0.);
+    desk.update(cx, |d, _| assert!(d.player.runs() && d.hears_part()));
+    to_the_end(&desk, cx);
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 3.)));
+    // As it was with the key that stops, and one step back.
+    let at = block(&desk, mine(3), cx).center();
+    pull(&desk, at, -2., "escape", cx);
+    assert_eq!(noise(&desk, 3, 0, cx).at, 0.);
+    cx.simulate_keystrokes("ctrl-z");
+    near(noise(&desk, 1, 0, cx).at, 1.12);
+    // Its end goes to the end of the shot, and stays there when that is longer.
+    let end = |shot, cx: Cx| {
+        let at = block(&desk, mine(shot), cx);
+        point(at.right() - px(1.), at.center().y)
+    };
+    let at = end(1, cx);
+    pull(&desk, at, 0.35, "", cx);
+    let to = |cx: Cx| desk.update(cx, |d, _| d.spans()[0].to);
+    desk.update(cx, |d, _| {
+        let till = d.board.shot(1).noises[0].till;
+        assert_eq!(till, Till::Shot(d.board.shot(1).id));
+        assert_ne!(d.board.shot(1).id, 0);
+    });
+    assert_eq!(to(cx), 3.);
+    desk.update(cx, |d, cx| {
+        d.board.shot_mut(1).time = 40;
+        d.changed(cx);
+    });
+    assert_eq!(to(cx), 5.);
+    let at = end(1, cx);
+    pull(&desk, at, 9., "", cx);
+    assert_eq!((noise(&desk, 1, 0, cx).till, to(cx)), (Till::End, 8.));
+    let at = end(1, cx);
+    pull(&desk, at, -5., "", cx);
+    let till = noise(&desk, 1, 0, cx);
+    assert_eq!(till.till, Till::Long);
+    near(till.long, 1.32);
+}
+
+#[gpui::test]
+fn the_music_comes_in_later_or_without_its_beginning(cx: &mut TestAppContext) {
+    let folder = Folder::new("music");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    desk.update(cx, |d, cx| d.got_sound(tone(20.), For::Music, cx));
+    let music = |cx: Cx| {
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            assert!(d.sounds.mixes);
+            let music = d.board.music.clone().unwrap();
+            (music.at, music.skip, d.spans()[0].to)
+        })
+    };
+    assert_eq!(music(cx), (0., 0., 6.));
+    let at = |cx: Cx| block(&desk, Place::Music, cx).center();
+    let from = at(cx);
+    pull(&desk, from, -1.5, "", cx);
+    near(music(cx).1, 1.5);
+    let from = at(cx);
+    pull(&desk, from, 1.45, "", cx);
+    assert_eq!(music(cx).1, 0., "near to its beginning it is all there");
+    let from = at(cx);
+    pull(&desk, from, 0.95, "", cx);
+    assert_eq!(music(cx), (1., 0., 6.), "with the second shot");
+    // By its beginning it comes in later, and is where it was in itself.
+    let left = |cx: Cx| {
+        let at = block(&desk, Place::Music, cx);
+        point(at.left() + px(1.), at.center().y)
+    };
+    let from = left(cx);
+    pull(&desk, from, 1.4, "", cx);
+    let (at, skip, to) = music(cx);
+    near(at, 2.4);
+    near(skip, 1.4);
+    assert_eq!(to, 6.);
+    let from = left(cx);
+    pull(&desk, from, -3., "", cx);
+    assert_eq!(music(cx).0, 1.);
+    near(music(cx).1, 0.);
+}
+
+#[gpui::test]
+fn a_line_is_spoken_and_its_shot_becomes_as_long(cx: &mut TestAppContext) {
+    let folder = Folder::new("voice");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    let line = |shot: usize, cx: Cx| {
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            let shot = d.board.shot(shot);
+            let line = shot.line.as_ref();
+            (line.map(|l| l.sound.seconds()), shot.time)
+        })
+    };
+    // Nobody has said how long this one is.
+    desk.update(cx, |d, cx| {
+        d.go(
+            Slot {
+                shot: 1,
+                last: false,
+            },
+            cx,
+        )
+    });
+    cx.simulate_keystrokes("m");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        assert_eq!((d.card, d.taken()), (Some(Card::Voice), None));
+        d.ear().hears(&vec![0.; 44100]);
+        d.ear().hears(&samples(2.3));
+        near(d.taken().unwrap().0, 3.3);
+    });
+    cx.simulate_keystrokes("m");
+    let (seconds, time) = line(1, cx);
+    // The quiet before it is no part of it.
+    near(seconds.unwrap(), 2.38);
+    assert_eq!(time, 25);
+    // This one is a second long, which is too short, but somebody has said so.
+    desk.update(cx, |d, cx| d.go(Slot::default(), cx));
+    let mic = opener(&desk, "voice", cx);
+    click(mic, cx);
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.card, Some(Card::Voice));
+        d.record_line(cx);
+        d.ear().hears(&samples(1.8));
+    });
+    click(mic, cx);
+    assert_eq!(line(0, cx).1, 10);
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.card, Some(Card::Voice));
+        d.fit_line(0, cx);
+    });
+    assert_eq!(line(0, cx).1, 20);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(line(0, cx).1, 10);
+    // One that is stopped leaves the old one, and so does one in which nothing is heard.
+    for (key, quiet) in [("escape", false), ("m", true)] {
+        cx.simulate_keystrokes("m");
+        desk.update(cx, |d, _| {
+            let heard = if quiet { vec![0.; 44100] } else { samples(1.) };
+            d.ear().hears(&heard);
+        });
+        cx.simulate_keystrokes(key);
+        near(line(0, cx).0.unwrap(), 1.8);
+        desk.update(cx, |d, _| {
+            assert!(d.sounds.take.is_none() && !d.said.is_empty())
+        });
+    }
+    // There is no microphone.
+    cx.simulate_keystrokes("m");
+    desk.update(cx, |d, cx| {
+        d.ear().goes_deaf("没有找到麦克风");
+        d.listen(cx);
+        assert!(d.sounds.take.is_none() && d.said.contains("麦克风"));
+    });
+    // What is spoken belongs to its shot, wherever somebody goes meanwhile, and to none that comes in its place.
+    cx.simulate_keystrokes("m");
+    desk.update(cx, |d, _| d.ear().hears(&samples(3.)));
+    cx.simulate_keystrokes("right ctrl-delete");
+    near(line(0, cx).0.unwrap(), 3.);
+    desk.update(cx, |d, _| assert_eq!(d.board.used(), 3));
+}
+
+#[gpui::test]
+fn a_noise_that_is_made_to_the_film_lands_where_it_was_made(cx: &mut TestAppContext) {
+    let folder = Folder::new("foley");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.seek(1.5, cx);
+        d.record_noise(cx);
+        // The film waits for the microphone.
+        d.listen(cx);
+        assert!(!d.player.runs());
+        d.ear().hears(&vec![0.; 4410]);
+        d.listen(cx);
+        assert!(d.player.runs() && d.speaker().is_none(), "and is quiet");
+        d.ear().hears(&vec![0.; 44100 / 2]);
+        d.ear().hears(&samples(0.4));
+        assert!(d.end_take(true, cx).is_some());
+        assert!(!d.player.runs());
+    });
+    // A tenth of a second was over before the film began, and a little quiet is left before it.
+    let noise = noise(&desk, 1, 0, cx);
+    near(noise.at, 0.9);
+    assert_eq!(noise.sound.name, "录音 1");
+    // It has a pad of its own from now on.
+    desk.update(cx, |d, _| assert_eq!(d.pads()[8], "录音 1"));
+    cx.simulate_keystrokes("home 9");
+    assert_eq!(count(&desk, cx), 2);
+    // The film is over, and so is what is made to it.
+    desk.update(cx, |d, cx| {
+        d.seek(5.8, cx);
+        d.record_noise(cx);
+        d.ear().hears(&samples(0.2));
+        d.listen(cx);
+    });
+    cx.run_until_parked();
+    to_the_end(&desk, cx);
+    desk.update(cx, |d, _| assert!(d.sounds.take.is_none()));
+    assert_eq!(count(&desk, cx), 3);
+}
+
+#[gpui::test]
+fn the_picture_goes_with_the_sound(cx: &mut TestAppContext) {
+    let folder = Folder::new("step");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.add_noise(&tone(3.), Some(0.), cx);
+        d.run_from(0., cx);
+        // The output is not open yet.
+        d.pass(0.05, cx);
+        assert_eq!(d.now().1, 0.);
+        d.speaker().unwrap().tells(0.02);
+        d.pass(0.05, cx);
+        assert!(d.now().1 < 0.06);
+        // Far apart it jumps, and a little it goes there by and by, but never back.
+        d.speaker().unwrap().tells(1.5);
+        d.pass(0.05, cx);
+        near(d.now().1, 1.5);
+        d.speaker().unwrap().tells(1.45);
+        let before = d.now().1;
+        d.pass(0.01, cx);
+        assert!(d.now().1 >= before && d.now().1 < before + 0.02);
+        // Another place is heard from there, and another board at once.
+        d.seek(0.5, cx);
+        assert!(d.speaker().unwrap().second().is_none());
+        let old = d.speaker().unwrap().mix();
+        d.remove_cue(Place::Noise(0, 0), cx);
+        let new = d.speaker().unwrap().mix();
+        assert!(!old.is_quiet() && new.is_quiet());
+        d.pause(cx);
+        assert!(d.speaker().is_none());
+    });
+}
+
+#[gpui::test]
+fn a_card_says_what_can_be_done_with_a_sound(cx: &mut TestAppContext) {
+    let folder = Folder::new("knobs");
+    let (desk, cx) = mixes(&folder, cx);
+    let mine = Place::Noise(1, 0);
+    desk.update(cx, |d, cx| d.add_noise(&tone(1.), Some(1.5), cx));
+    let at = block(&desk, mine, cx).center();
+    click(at, cx);
+    desk.update(cx, |d, _| {
+        assert_eq!(d.card, Some(Card::Sound(mine)));
+        assert_eq!(d.now(), (1, 1.5));
+    });
+    // Its volume, in one step.
+    let track = desk.update(cx, |d, _| d.spots.borrow()["volume"]);
+    let from = point(track.left() + px(10.), track.center().y);
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    for x in [30., 60., track.size.width.into()] {
+        let to = point(track.left() + px(x), track.center().y);
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    }
+    cx.simulate_mouse_up(track.center(), MouseButton::Left, NONE);
+    cx.run_until_parked();
+    let loud = |cx: Cx| noise(&desk, 1, 0, cx).loud;
+    assert_eq!(loud(cx), 1.);
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.card, Some(Card::Sound(mine)));
+        d.pause(cx);
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(loud(cx), 0.7);
+    // One that is stopped is no step.
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(from, MouseButton::Left, NONE);
+    assert_eq!(loud(cx), 0.7);
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.history.can(), (true, true));
+        d.card = None;
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // The same press closes the card, and another one opens it again.
+    click(at, cx);
+    click(at, cx);
+    desk.update(cx, |d, _| assert_eq!(d.card, None));
+    click(at, cx);
+    cx.simulate_keystrokes("delete");
+    assert_eq!(count(&desk, cx), 0);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(count(&desk, cx), 1);
+}
+
+#[gpui::test]
+fn a_file_that_is_dropped_becomes_what_is_said_a_noise_or_music(cx: &mut TestAppContext) {
+    let folder = Folder::new("drop");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    let file = folder.0.join("开门.WAV");
+    let Source::File { bytes, .. } = &tone(1.2).from else {
+        panic!("no file");
+    };
+    fs::write(&file, bytes).unwrap();
+    let paths = ExternalPaths([file.clone()].into_iter().collect());
+    let at = in_row(&desk, 1, cx).center();
+    desk.update(cx, |d, cx| d.dropped(&paths, at, cx));
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        assert_eq!(d.card, Some(Card::Dropped(at)));
+        let (sound, shot) = d.sounds.dropped.clone().unwrap();
+        assert_eq!((&*sound.name, shot), ("开门", 1));
+        assert!(d.board.sounds().is_empty(), "nobody has said yet");
+    });
+    cx.simulate_keystrokes("escape n");
+    desk.update(cx, |d, cx| d.add_noise(&tone(1.), Some(5.), cx));
+    // On a lane it is clear.
+    let lane = block(&desk, Place::Noise(3, 0), cx).center().y;
+    let shot = in_row(&desk, 3, cx);
+    let at = point(shot.left() + px(3.), lane);
+    desk.update(cx, |d, cx| d.dropped(&paths, at, cx));
+    cx.run_until_parked();
+    assert_eq!(&*noise(&desk, 3, 1, cx).sound.name, "开门");
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        let below = at + point(px(0.), px(28.));
+        d.dropped(&paths, below, cx);
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!(d.board.music.is_some()));
+    // One that is broken is said, and nothing else.
+    fs::write(&file, "no sound").unwrap();
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        d.load_sound(&file, For::Line(0), cx);
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        assert!(d.said.contains("打不开"), "{}", d.said);
+        assert!(d.board.shot(0).line.is_none());
+    });
+}
+
+#[gpui::test]
+fn sounds_are_there_when_the_board_is_opened_again(cx: &mut TestAppContext) {
+    let folder = Folder::new("again");
+    let (desk, cx) = mixes(&folder, cx);
+    cx.simulate_keystrokes("1");
+    desk.update(cx, |d, cx| {
+        d.set_line(1, tone(1.5), cx);
+        assert!(d.keep_now(cx));
+    });
+    let mut other = cx.cx.clone();
+    let (again, cx) = open(&folder, &mut other);
+    cx.run_until_parked();
+    again.update(cx, |d, _| {
+        let sounds = d.board.sounds();
+        assert_eq!(sounds.len(), 2);
+        assert!(sounds
+            .iter()
+            .all(|s| s.is_read() && s.wave().frames() > 44100));
+        assert_eq!((d.changes, d.saved), (0, 0));
+    });
+    // A copy of a shot has the same ones.
+    cx.simulate_keystrokes("ctrl-d");
+    again.update(cx, |d, _| {
+        assert_eq!(d.board.shot(1).noises, d.board.shot(0).noises);
+        assert_eq!(d.board.sounds().len(), 2);
+    });
+}

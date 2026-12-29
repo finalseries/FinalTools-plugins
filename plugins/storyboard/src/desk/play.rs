@@ -149,25 +149,46 @@ impl Desk {
             return self.say("还没有画东西，先画一格再播放", cx);
         }
         self.land();
-        if !self.player.timed {
-            // Those without anything in them are not in it.
-            let from = takes.iter().find(|t| t.shot >= self.slot.shot);
-            self.player.at = from.map_or(0., |t| t.from as f32 / 10.);
-        }
-        if self.player.at >= whole - END * 2. {
-            self.player.at = 0.;
-        }
-        (self.player.runs, self.player.timed) = (Some(Instant::now()), true);
+        self.see_time(cx);
+        let at = self.player.at;
         if self.wall {
             (self.wall, self.gone) = (false, true);
         }
+        self.run_from(if at >= whole - END * 2. { 0. } else { at }, cx);
         self.fly_home();
+    }
+
+    /// The row becomes a line of time, and the film is where the shot that is worked on begins.
+    pub(super) fn see_time(&mut self, cx: &mut Context<Self>) {
+        if !self.player.timed {
+            // Those without anything in them are not in it.
+            let takes = self.takes();
+            let from = takes.iter().find(|t| t.shot >= self.slot.shot);
+            self.player.at = from.map_or(0., |t| t.from as f32 / 10.);
+            self.player.timed = true;
+            self.follow_film(cx);
+        }
+    }
+
+    pub(super) fn run_from(&mut self, second: f32, cx: &mut Context<Self>) {
+        self.end_sound();
+        self.player.at = second;
+        (self.player.runs, self.player.timed) = (Some(Instant::now()), true);
+        self.begin_sound();
         self.follow_film(cx);
     }
 
     /// The film stands still.
     pub(super) fn pause(&mut self, cx: &mut Context<Self>) {
         if self.player.runs.take().is_some() {
+            self.end_sound();
+            // A noise that is made to the film ends with it.
+            if matches!(
+                self.sounds.take.as_ref().map(|t| t.of),
+                Some(Taken::Noise(_))
+            ) {
+                self.end_take(true, cx);
+            }
             self.fly_home();
             cx.notify();
         }
@@ -178,6 +199,9 @@ impl Desk {
         self.pause(cx);
         self.unskim(cx);
         self.player.grab = None;
+        if std::mem::take(&mut self.sounds.mixes) {
+            self.fly_home();
+        }
         if std::mem::take(&mut self.player.timed) {
             cx.notify();
         }
@@ -189,10 +213,20 @@ impl Desk {
         self.player.at = self.player.at.min(whole - END).max(0.);
         if whole == 0. {
             (self.player.runs, self.player.timed) = (None, false);
+            self.sounds.mixes = false;
+            self.end_sound();
         }
     }
 
     pub(super) fn seek(&mut self, second: f32, cx: &mut Context<Self>) {
+        self.see(second, cx);
+        if self.player.runs() {
+            self.end_sound();
+            self.begin_sound();
+        }
+    }
+
+    fn see(&mut self, second: f32, cx: &mut Context<Self>) {
         self.player.at = second;
         self.within_film();
         self.follow_film(cx);
@@ -247,14 +281,18 @@ impl Desk {
     /// So many seconds have gone by.
     pub(super) fn pass(&mut self, seconds: f32, cx: &mut Context<Self>) {
         let whole = film::whole(&self.takes());
-        // It waits for a picture that is not there yet.
+        // A sound does not wait for its picture, but without one the film does.
         let there = |sight: Sight| self.printed(sight.slot, Print::Large).is_some();
-        if !self.film_seen().is_some_and(there) {
-            return;
-        }
-        let at = self.player.at + seconds.min(LATE);
-        self.seek(at, cx);
-        if at >= whole {
+        let at = match self.in_step(seconds) {
+            Some(at) => at,
+            None if !self.film_seen().is_some_and(there) => return,
+            None => self.player.at + seconds.min(LATE),
+        };
+        self.see(at, cx);
+        if let Some(back) = self.part_over() {
+            self.pause(cx);
+            self.see(back, cx);
+        } else if at >= whole {
             self.pause(cx);
         }
     }

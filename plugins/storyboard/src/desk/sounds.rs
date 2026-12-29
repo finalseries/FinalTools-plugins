@@ -1,0 +1,654 @@
+//! What is heard: the film while it runs, one sound that is tried, and what somebody says into the microphone.
+
+use std::path::Path;
+
+use super::*;
+use crate::audio::{Ear, Ears, Speaker, LONGEST_LINE};
+use crate::board::Place;
+use crate::cues::{self, Span};
+use crate::film;
+use crate::mix::Mix;
+use crate::noise;
+use crate::sound::{self, Cue, Sound, Source, Till};
+
+/// While the film runs the hand is so much behind the ear.
+const BEHIND: f32 = 0.12;
+/// How long the picture waits for the sound to begin.
+const WAITS: Duration = Duration::from_millis(500);
+/// Farther apart than this the picture jumps to where the sound is. Nearer, it goes there little by little.
+const APART: f32 = 0.12;
+const NEARER: f32 = 0.15;
+/// How long before a sound that is tried in the film it begins.
+const BEFORE: f32 = 0.6;
+/// Files with sound in them, by how their names end.
+const ENDS: [&str; 10] = [
+    "mp3", "wav", "m4a", "aac", "wma", "flac", "ogg", "oga", "opus", "weba",
+];
+
+/// Whether a file is one with sound in it.
+pub(super) fn is_sound(path: &Path) -> bool {
+    let end = path.extension().unwrap_or_default();
+    ENDS.iter().any(|e| end.eq_ignore_ascii_case(e))
+}
+
+/// What a sound is for.
+#[derive(Clone, Debug)]
+pub(super) enum For {
+    /// It is said in this shot.
+    Line(usize),
+    /// A noise in this second. Where there is none, where the film is.
+    Noise(Option<f32>),
+    Music,
+    /// It comes in place of another one, if that is still there.
+    Swap(Place, Arc<Sound>),
+    /// Nobody has said it yet: it was let go here, on this shot.
+    Ask(Point<Pixels>, usize),
+}
+
+/// What is written down now.
+pub(super) struct Taking {
+    ear: Ear,
+    pub of: Taken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Taken {
+    Line(usize),
+    /// A noise is made to the running film, which is silent meanwhile. It began here, once the microphone was open.
+    Noise(Option<f32>),
+}
+
+/// One sound alone.
+pub(super) struct Solo {
+    sound: Arc<Sound>,
+    since: Instant,
+    _speaker: Speaker,
+}
+
+#[derive(Default)]
+pub(super) struct Sounds {
+    /// The row shows all sounds, to be put where they belong.
+    pub mixes: bool,
+    speaker: Option<Speaker>,
+    /// Only a part of the film is heard: until when, and where the film goes back to.
+    part: Option<(f32, f32)>,
+    pub solo: Option<Solo>,
+    pub take: Option<Taking>,
+    made: HashMap<&'static str, Arc<Sound>>,
+    /// Noises from files and from the microphone, for the pads.
+    pub own: Vec<Arc<Sound>>,
+    /// The one of which nobody has said what it is.
+    pub dropped: Option<(Arc<Sound>, usize)>,
+    pub grab: Option<lanes::Grab>,
+    pub louder: Option<lanes::Louder>,
+    /// Where the block was tapped of which the card is open.
+    pub tapped: Pixels,
+    /// The pad that was pressed last.
+    pub hit: Option<(usize, Instant)>,
+}
+
+impl Sounds {
+    /// Something of them is dragged.
+    pub fn holds(&self) -> bool {
+        self.grab.is_some() || self.louder.is_some()
+    }
+}
+
+impl Desk {
+    // The film.
+
+    pub(super) fn spans(&self) -> Vec<Span> {
+        cues::spans(&self.board, &self.takes())
+    }
+
+    fn mix(&self) -> Arc<Mix> {
+        let whole = film::whole(&self.takes());
+        Arc::new(Mix::new(&self.spans(), whole))
+    }
+
+    /// The film is heard from where it is.
+    pub(super) fn begin_sound(&mut self) {
+        (self.sounds.speaker, self.sounds.solo) = (None, None);
+        if !self.player.runs() || self.sounds.take.is_some() {
+            return;
+        }
+        let mix = self.mix();
+        if !mix.is_quiet() {
+            self.sounds.speaker = Some(Speaker::new(mix, self.clock().0));
+        }
+    }
+
+    pub(super) fn end_sound(&mut self) {
+        (self.sounds.speaker, self.sounds.part) = (None, None);
+    }
+
+    /// The board is another now. What is heard is, too, and goes on.
+    pub(super) fn remix(&mut self) {
+        match &self.sounds.speaker {
+            Some(speaker) => speaker.change(self.mix()),
+            None => self.begin_sound(),
+        }
+    }
+
+    /// Where the film is after so many seconds, if it goes with a sound. An output begins a little late, and has a clock of
+    /// its own.
+    pub(super) fn in_step(&self, seconds: f32) -> Option<f32> {
+        let speaker = self.sounds.speaker.as_ref()?;
+        let (now, next) = (self.clock().0, self.clock().0 + seconds);
+        Some(match speaker.second() {
+            Some(heard) if (heard - next).abs() > APART => heard,
+            Some(heard) => now.max(next + (heard - next) * NEARER),
+            None if speaker.began() < WAITS => now,
+            None => next,
+        })
+    }
+
+    /// Where the film goes back to, when only a part of it was to be heard and that is over.
+    pub(super) fn part_over(&self) -> Option<f32> {
+        let (until, back) = self.sounds.part?;
+        (self.clock().0 >= until).then_some(back)
+    }
+
+    pub(super) fn hears_part(&self) -> bool {
+        self.sounds.part.is_some()
+    }
+
+    /// A part of the film is heard, with its picture.
+    pub(super) fn hear(&mut self, from: f32, to: f32, cx: &mut Context<Self>) {
+        let whole = film::whole(&self.takes());
+        if self.sounds.take.is_some() || whole == 0. {
+            return;
+        }
+        self.run_from((from - BEFORE).max(0.), cx);
+        self.sounds.part = Some((to.min(whole - 0.02), from));
+    }
+
+    /// The beginning of a sound in the film.
+    pub(super) fn hear_cue(&mut self, place: Place, cx: &mut Context<Self>) {
+        let span = self.spans().into_iter().find(|s| s.place == place);
+        if let Some(span) = span {
+            let long = if place == Place::Music { 4. } else { 3. };
+            self.hear(span.from, (span.to + 0.3).min(span.from + long), cx);
+        }
+    }
+
+    // One alone.
+
+    pub(super) fn try_sound(&mut self, sound: &Arc<Sound>, loud: f32, cx: &mut Context<Self>) {
+        let cue = Cue {
+            loud,
+            ..Cue::line(sound.clone())
+        };
+        let span = Span {
+            place: Place::Line(0),
+            cue,
+            from: 0.,
+            to: sound.seconds(),
+            rings: false,
+            row: 0,
+        };
+        self.sounds.solo = Some(Solo {
+            sound: sound.clone(),
+            since: Instant::now(),
+            _speaker: Speaker::new(Arc::new(Mix::new(&[span], sound.seconds())), 0.),
+        });
+        cx.notify();
+    }
+
+    /// How much of the sound is over, if it is tried now.
+    pub(super) fn tries(&self, sound: &Arc<Sound>) -> Option<f32> {
+        let solo = self.sounds.solo.as_ref()?;
+        let over = solo.since.elapsed().as_secs_f32() / sound.seconds().max(0.1);
+        (Arc::ptr_eq(&solo.sound, sound) && over < 1.).then_some(over)
+    }
+
+    /// Tries it, or stops that.
+    pub(super) fn try_or_stop(&mut self, sound: &Arc<Sound>, cx: &mut Context<Self>) {
+        if self.tries(sound).is_some() {
+            self.sounds.solo = None;
+        } else {
+            self.try_sound(sound, 1., cx);
+        }
+    }
+
+    // The microphone.
+
+    /// Writes down what is said in the shot that is worked on.
+    pub(super) fn record_line(&mut self, cx: &mut Context<Self>) {
+        if self.sounds.take.is_some() {
+            self.end_take(true, cx);
+            return;
+        }
+        self.settle(cx);
+        self.pause(cx);
+        self.unskim(cx);
+        self.card = Some(Card::Voice);
+        self.record(Taken::Line(self.slot.shot), cx);
+    }
+
+    pub(super) fn record_noise(&mut self, cx: &mut Context<Self>) {
+        self.pause(cx);
+        self.card = None;
+        self.record(Taken::Noise(None), cx);
+    }
+
+    fn record(&mut self, of: Taken, cx: &mut Context<Self>) {
+        self.sounds.solo = None;
+        self.sounds.take = Some(Taking {
+            ear: Ear::new(),
+            of,
+        });
+        cx.notify();
+    }
+
+    /// How many seconds were written down, and how loud it is. None as long as the microphone is not open.
+    pub(super) fn taken(&self) -> Option<(f32, f32)> {
+        let ear = &self.sounds.take.as_ref()?.ear;
+        (ear.is() == Ears::Hears).then(|| ear.so_far())
+    }
+
+    /// Before anything is drawn: what the microphone has done since.
+    pub(super) fn lay_sound(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let over = |s: &Solo| s.since.elapsed().as_secs_f32() > s.sound.seconds() + 0.3;
+        if self.sounds.solo.as_ref().is_some_and(over) {
+            self.sounds.solo = None;
+        }
+        if self.sounds.hit.is_some_and(|h| h.1.elapsed() > lanes::HIT) {
+            self.sounds.hit = None;
+        }
+        if self.sounds.solo.is_some() || self.sounds.hit.is_some() || self.sounds.take.is_some() {
+            window.request_animation_frame();
+        }
+        self.listen(cx);
+    }
+
+    pub(super) fn listen(&mut self, cx: &mut Context<Self>) {
+        let Some(take) = &self.sounds.take else {
+            return;
+        };
+        match take.ear.is() {
+            Ears::Opens => {}
+            Ears::Deaf(why) => {
+                self.sounds.take = None;
+                self.say(why, cx);
+            }
+            Ears::Hears => {
+                let (seconds, _) = take.ear.so_far();
+                if take.of == Taken::Noise(None) {
+                    let whole = film::whole(&self.takes());
+                    let at = self.clock().0;
+                    let at = if at >= whole - 0.05 { 0. } else { at };
+                    // What came before the film did is of the time before.
+                    if let Some(take) = &mut self.sounds.take {
+                        take.of = Taken::Noise(Some(at - seconds));
+                    }
+                    self.run_from(at, cx);
+                } else if seconds >= LONGEST_LINE as f32 - 0.01 {
+                    self.end_take(true, cx);
+                }
+            }
+        }
+    }
+
+    /// Nothing more is written down. It is kept, unless nothing was heard. Says where the noise is, if it is one.
+    pub(super) fn end_take(&mut self, keep: bool, cx: &mut Context<Self>) -> Option<Place> {
+        let take = self.sounds.take.take()?;
+        cx.notify();
+        let (of, samples) = (take.of, take.ear.take());
+        if matches!(of, Taken::Noise(_)) {
+            self.pause(cx);
+        }
+        if !keep {
+            self.say("这次没有留下", cx);
+            return None;
+        }
+        let Some((samples, skip)) = sound::trimmed(&samples) else {
+            self.say("没有录到声音，看看麦克风有没有选对", cx);
+            return None;
+        };
+        match of {
+            Taken::Line(shot) => {
+                let sound = Arc::new(Sound::heard("录音".into(), samples));
+                self.set_line(shot, sound, cx);
+                None
+            }
+            Taken::Noise(from) => {
+                let recorded = |s: &&Arc<Sound>| s.name.starts_with("录音");
+                let n = self.sounds.own.iter().filter(recorded).count() + 1;
+                let sound = Arc::new(Sound::heard(format!("录音 {n}"), samples));
+                self.own(&sound);
+                let at = from.unwrap_or(self.clock().0) + skip;
+                self.add_noise(&sound, Some(at), cx)
+            }
+        }
+    }
+
+    // What comes to the board.
+
+    fn has_room(&mut self, sound: &Sound, cx: &mut Context<Self>) -> bool {
+        let size = match &sound.from {
+            Source::Made => 0,
+            Source::File { bytes, .. } => bytes.len(),
+        };
+        let has = file::has_room(&self.board, size);
+        if !has {
+            self.say(
+                "分镜里放的东西太多了，再放就存不下来。先拿掉几张图或几个声音",
+                cx,
+            );
+        }
+        has
+    }
+
+    pub(super) fn set_line(&mut self, shot: usize, sound: Arc<Sound>, cx: &mut Context<Self>) {
+        if !self.has_room(&sound, cx) {
+            return;
+        }
+        self.keep(cx);
+        let shot = self.board.shot_mut(shot);
+        // Nobody has said how long it is: as long as what is said.
+        if shot.time == 0 {
+            shot.time = cues::need(sound.seconds());
+        }
+        shot.line = Some(Cue::line(sound));
+        self.changed(cx);
+    }
+
+    fn set_music(&mut self, sound: Arc<Sound>, cx: &mut Context<Self>) {
+        if self.has_room(&sound, cx) {
+            self.keep(cx);
+            self.board.music = Some(Cue::music(sound));
+            self.changed(cx);
+        }
+    }
+
+    /// A noise lands in a second of the film, or where the film is.
+    pub(super) fn add_noise(
+        &mut self,
+        sound: &Arc<Sound>,
+        second: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Option<Place> {
+        let runs = self.player.runs();
+        let second = second.unwrap_or_else(|| {
+            let at = self.clock().0;
+            (at - if runs { BEHIND } else { 0. }).max(0.)
+        });
+        let (shot, into) = cues::shot_at(&self.takes(), second.max(0.))?;
+        let at = (into * 20.).round() / 20.;
+        let noises = &self.board.shot(shot).noises;
+        let same = |c: &Cue| Arc::ptr_eq(&c.sound, sound) && (c.at - at).abs() < 0.05;
+        // Tapped twice where the film stands still, it is only heard again.
+        if !runs && noises.iter().any(same) {
+            return None;
+        }
+        if noises.len() >= file::NOISES {
+            self.say(format!("一格里最多 {} 个音效", file::NOISES), cx);
+            return None;
+        }
+        if !self.has_room(sound, cx) {
+            return None;
+        }
+        self.keep(cx);
+        let noises = &mut self.board.shot_mut(shot).noises;
+        noises.push(Cue::noise(sound.clone(), at));
+        let place = Place::Noise(shot, noises.len() - 1);
+        self.changed(cx);
+        Some(place)
+    }
+
+    pub(super) fn remove_cue(&mut self, place: Place, cx: &mut Context<Self>) {
+        self.card = None;
+        self.keep(cx);
+        self.board.remove_cue(place);
+        self.changed(cx);
+    }
+
+    /// One step that can be taken back, in a sound.
+    pub(super) fn edit_cue(
+        &mut self,
+        place: Place,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Cue),
+    ) {
+        self.keep(cx);
+        if let Some(cue) = self.board.cue_mut(place) {
+            f(cue);
+        }
+        self.changed(cx);
+    }
+
+    /// The shot is as long as what is said in it.
+    pub(super) fn fit_line(&mut self, shot: usize, cx: &mut Context<Self>) {
+        let is = self.board.shot(shot);
+        let Some(over) = cues::over(&self.board, shot) else {
+            return;
+        };
+        let time = cues::need(film::long(is) as f32 / 10. + over);
+        self.settle(cx);
+        self.keep(cx);
+        self.board.shot_mut(shot).time = time;
+        self.changed(cx);
+        let said = crate::board::seconds(time);
+        self.say(
+            format!("第 {} 格改成 {said} 秒", self.board.number(shot)),
+            cx,
+        );
+    }
+
+    // The pads.
+
+    pub(super) fn own(&mut self, sound: &Arc<Sound>) {
+        if !self.sounds.own.iter().any(|s| s == sound) {
+            self.sounds.own.push(sound.clone());
+        }
+    }
+
+    /// What is on them: the noises that are made here, and all others that the film has.
+    pub(super) fn pads(&mut self) -> Vec<String> {
+        let noises = self.board.shots.iter().flat_map(|s| &s.noises);
+        let own = noises.filter(|c| c.sound.from != Source::Made);
+        let own: Vec<_> = own.map(|c| c.sound.clone()).collect();
+        own.iter().for_each(|sound| self.own(sound));
+        let made = noise::ALL.iter().map(|n| n.to_string());
+        made.chain(self.sounds.own.iter().map(|s| s.name.clone()))
+            .collect()
+    }
+
+    /// The pad is pressed: its noise is heard, and stays where the film is.
+    pub(super) fn press_pad(&mut self, n: usize, cx: &mut Context<Self>) {
+        let sound = match noise::ALL.get(n) {
+            Some(name) => {
+                let made = self.sounds.made.entry(name);
+                let made = made.or_insert_with(|| {
+                    // The board may have it already.
+                    let all = self.board.sounds().into_iter();
+                    let mut all = all.filter(|s| s.from == Source::Made && s.is_read());
+                    let there = all.find(|s| s.name == *name);
+                    there.unwrap_or_else(|| Arc::new(Sound::made(name).expect("one of ALL")))
+                });
+                made.clone()
+            }
+            None => match self.sounds.own.get(n - noise::ALL.len()) {
+                Some(sound) => sound.clone(),
+                None => return,
+            },
+        };
+        self.card = None;
+        self.sounds.hit = Some((n, Instant::now()));
+        if !self.player.runs() {
+            self.try_sound(&sound, 0.7, cx);
+        }
+        self.add_noise(&sound, None, cx);
+        cx.notify();
+    }
+
+    // Files.
+
+    pub(super) fn ask_sound(&mut self, what: For, cx: &mut Context<Self>) {
+        self.pause(cx);
+        let asked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = asked.await {
+                let _ = this.update(cx, |desk, cx| {
+                    if let Some(path) = paths.first() {
+                        desk.load_sound(path, what, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn load_sound(&mut self, path: &Path, what: For, cx: &mut Context<Self>) {
+        self.say(format!("正在读「{}」…", name(path)), cx);
+        let from = path.to_path_buf();
+        let read = cx.background_spawn(async move {
+            let end = from.extension().unwrap_or_default().to_string_lossy();
+            // How it ends is how it is called in the board's file, too.
+            let plain = end.len() <= 5 && end.chars().all(|c| c.is_ascii_alphanumeric());
+            let end = if plain && !end.is_empty() {
+                &*end
+            } else {
+                "bin"
+            };
+            let bytes = file::read(&from, file::LARGEST_SOUND)?;
+            sound::chosen(&name(&from), end, bytes).map(Arc::new)
+        });
+        let place = self.place.clone();
+        cx.spawn(async move |this, cx| {
+            let read = read.await;
+            let _ = this.update(cx, |desk, cx| {
+                (desk.said, desk.hush) = (SharedString::default(), None);
+                match read {
+                    Ok(sound) if Arc::ptr_eq(&place.0, &desk.place.0) => {
+                        desk.got_sound(sound, what, cx);
+                    }
+                    Ok(_) => {}
+                    Err(e) => desk.say(e, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn got_sound(&mut self, sound: Arc<Sound>, what: For, cx: &mut Context<Self>) {
+        self.settle(cx);
+        match what {
+            For::Line(shot) => {
+                self.set_line(shot, sound, cx);
+                if shot == self.slot.shot && !self.sounds.mixes {
+                    self.card = Some(Card::Voice);
+                }
+            }
+            For::Noise(at) => {
+                self.own(&sound);
+                if let Some(place) = self.add_noise(&sound, at, cx) {
+                    self.hear_cue(place, cx);
+                }
+            }
+            For::Music => {
+                self.set_music(sound, cx);
+                self.begin_mix(cx);
+            }
+            For::Swap(place, old) => {
+                let there = self.board.cue(place).map(|c| c.sound.clone());
+                if !there.is_some_and(|s| Arc::ptr_eq(&s, &old)) || !self.has_room(&sound, cx) {
+                    return;
+                }
+                if matches!(place, Place::Noise(..)) {
+                    self.own(&sound);
+                }
+                self.edit_cue(place, cx, |cue| {
+                    if cue.till == Till::Long {
+                        cue.long = sound.seconds();
+                    }
+                    if cue.skip >= sound.seconds() {
+                        cue.skip = 0.;
+                    }
+                    cue.sound = sound;
+                });
+                self.hear_cue(place, cx);
+            }
+            For::Ask(at, shot) => {
+                self.sounds.dropped = Some((sound, shot));
+                self.card = Some(Card::Dropped(at));
+            }
+        }
+    }
+
+    /// The sounds of a board that was opened are read meanwhile.
+    pub(super) fn read_sounds(&mut self, cx: &mut Context<Self>) {
+        let mut all = self.board.sounds();
+        all.retain(|s| !s.is_read());
+        if all.is_empty() {
+            return;
+        }
+        let read = cx.background_spawn(async move { all.iter().for_each(|s| s.read()) });
+        cx.spawn(async move |this, cx| {
+            read.await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.remix();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // The mode in which they are put where they belong.
+
+    pub(super) fn begin_mix(&mut self, cx: &mut Context<Self>) {
+        if self.sounds.mixes {
+            return;
+        }
+        self.settle(cx);
+        if film::whole(&self.takes()) == 0. {
+            return self.say("先画一格，再放声音", cx);
+        }
+        (self.picked, self.card) = (None, None);
+        self.release(cx);
+        self.unskim(cx);
+        self.land();
+        if self.wall {
+            (self.wall, self.gone) = (false, true);
+        }
+        self.sounds.mixes = true;
+        self.see_time(cx);
+        self.fly_home();
+        cx.notify();
+    }
+
+    pub(super) fn mix_or_not(&mut self, cx: &mut Context<Self>) {
+        if self.sounds.mixes {
+            self.end_take(true, cx);
+            self.card = None;
+            self.end_film(cx);
+        } else {
+            self.begin_mix(cx);
+        }
+    }
+}
+
+#[cfg(test)]
+impl Desk {
+    pub(super) fn speaker(&self) -> Option<&Speaker> {
+        self.sounds.speaker.as_ref()
+    }
+
+    pub(super) fn ear(&self) -> &Ear {
+        &self.sounds.take.as_ref().expect("somebody listens").ear
+    }
+}
+
+/// So many samples as there are in some seconds.
+#[cfg(test)]
+pub(super) fn samples(seconds: f32) -> Vec<f32> {
+    let count = (seconds * sound::RATE as f32) as usize;
+    (0..count).map(|n| (n as f32 * 0.05).sin() * 0.5).collect()
+}

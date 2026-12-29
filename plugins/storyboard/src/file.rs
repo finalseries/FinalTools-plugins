@@ -1,4 +1,4 @@
-//! A board as a file: a zip with `board.json` and the reference pictures. Marks are lists of whole numbers there, tenths of a
+//! A board as a file: a zip with `board.json`, the reference pictures and the sounds. Marks are lists of whole numbers there, tenths of a
 //! unit and thousandths of the pressure.
 
 use std::ffi::OsString;
@@ -19,22 +19,27 @@ use crate::board::{
     FIRST, LONGEST as LONGEST_SHOT, RATIOS, SHOTS, SIZES, WAYS,
 };
 use crate::marks;
+use crate::noise;
+use crate::sound::{self, Cue, Sound, Source, Till};
 
 /// How the files end.
 pub const END: &str = "ftboard";
 /// Files of a later version say a higher number, and are not opened, for what is new in them would be lost.
 /// Those of the first one have no time and no text, and those of the second no light, nothing that was moved with what was
-/// erased, and no names. They are read as if there were none.
+/// erased, no names and no sounds. They are read as if there were none.
 const VERSION: u64 = 3;
 /// The most that is read of a file, of `board.json` in it, and of one picture.
 const LARGEST: u64 = 1 << 30;
 const LARGEST_JSON: u64 = 256 << 20;
 pub const LARGEST_PICTURE: u64 = 64 << 20;
+pub const LARGEST_SOUND: u64 = 80 << 20;
+/// No shot has more noises that begin in it.
+pub const NOISES: usize = 50;
 /// A reference with a longer side is made smaller: no picture on a page is that large.
 const LONGEST: u32 = 1920;
 
-/// The most that the references of a board have together, so that it can be saved with all else that is in it.
-const REFERENCES: usize = 768 << 20;
+/// The most that the references and sounds of a board have together, so that it can be saved with all else that is in it.
+const THINGS: usize = 768 << 20;
 /// A PNG larger than this is a photo, and is kept as a JPEG if nothing shines through.
 const PHOTO: usize = 1 << 20;
 
@@ -50,6 +55,34 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
     // They are small already.
     let plain = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let no = |e: &dyn std::fmt::Display| format!("分镜存不起来：{e}");
+    let mut about = Vec::new();
+    let sounds = board.sounds();
+    for (n, sound) in sounds.iter().enumerate() {
+        let mut value = json!({ "name": sound.name, "seconds": thousandth(sound.seconds()) });
+        if let Source::File { end, bytes } = &sound.from {
+            let name = format!("sounds/{}.{end}", n + 1);
+            zip.start_file(&name, plain).map_err(|e| no(&e))?;
+            zip.write_all(bytes).map_err(|e| no(&e))?;
+            value["file"] = name.into();
+        }
+        about.push(value);
+    }
+    let cue = |cue: &Cue| {
+        json!({
+            "sound": sounds.iter().position(|s| Arc::ptr_eq(s, &cue.sound)),
+            "at": thousandth(cue.at),
+            "long": thousandth(cue.long),
+            "till": match cue.till {
+                Till::Long => Value::Null,
+                Till::Shot(id) => id.into(),
+                Till::End => "end".into(),
+            },
+            "skip": thousandth(cue.skip),
+            "loud": thousandth(cue.loud),
+            "off": cue.off,
+            "ducks": cue.ducks,
+        })
+    };
     let mut shots = Vec::new();
     for shot in &board.shots[..board.used()] {
         let mut both = Vec::new();
@@ -78,7 +111,9 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
         let last = both.pop();
         shots.push(json!({
             "size": shot.size, "move": shot.way, "time": shot.time, "act": shot.act, "say": shot.say,
-            "plain": shot.plain, "first": both.pop(), "last": last,
+            "plain": shot.plain, "first": both.pop(), "last": last, "id": shot.id,
+            "line": shot.line.as_ref().map(&cue),
+            "noises": shot.noises.iter().map(&cue).collect::<Vec<_>>(),
         }));
     }
     let layout = Layout::ALL.iter().find(|l| l.0 == board.layout);
@@ -89,6 +124,8 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
         "film": board.film,
         "scene": board.scene,
         "before": board.before,
+        "sounds": about,
+        "music": board.music.as_ref().map(&cue),
         "shots": shots,
     });
     zip.start_file("board.json", small).map_err(|e| no(&e))?;
@@ -96,19 +133,30 @@ fn pack_within(board: &Board, most_json: u64, most: u64) -> Result<Vec<u8>, Stri
     zip.write_all(json.as_bytes()).map_err(|e| no(&e))?;
     let bytes = zip.finish().map_err(|e| no(&e))?.into_inner();
     if json.len() as u64 > most_json || bytes.len() as u64 > most {
-        return Err("这个分镜太大了，没有存下来。请拿掉几张参考图，或分成两个分镜".into());
+        return Err(
+            "这个分镜太大了，没有存下来。请拿掉几张参考图或几个声音，或分成两个分镜".into(),
+        );
     }
     Ok(bytes)
 }
 
-/// Whether there is room for one more reference.
-pub fn has_room(board: &Board, more: &Reference) -> bool {
+/// Whether there is room for one more reference or sound, which has so many bytes.
+pub fn has_room(board: &Board, more: usize) -> bool {
     let shots = board.shots.iter().flat_map(|s| [&s.first, &s.last]);
     let mut all: Vec<_> = shots.filter_map(|p| p.reference.as_ref()).collect();
     all.sort_by_key(|r| Arc::as_ptr(r));
     all.dedup_by_key(|r| Arc::as_ptr(r));
     let size: usize = all.iter().map(|r| r.bytes.len()).sum();
-    size + more.bytes.len() <= REFERENCES
+    let sounds = board.sounds();
+    let sounds = sounds.iter().map(|s| match &s.from {
+        Source::Made => 0,
+        Source::File { bytes, .. } => bytes.len(),
+    });
+    size + sounds.sum::<usize>() + more <= THINGS
+}
+
+fn thousandth(v: f32) -> f64 {
+    (f64::from(v) * 1000.).round() / 1000.
 }
 
 fn tenth(v: f32) -> i64 {
@@ -205,7 +253,18 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             .iter()
             .position(|r| Some(r.0) == ratio)
             .ok_or_else(broken)?,
+        music: None,
     };
+    let mut sounds = Vec::new();
+    for value in all["sounds"].as_array().into_iter().flatten() {
+        sounds.push(Arc::new(unsound(&mut zip, value).ok_or_else(broken)?));
+    }
+    // None is no sound, and one that cannot be read breaks the file.
+    let cue = |value: &Value| match value {
+        Value::Null => Ok(None),
+        value => uncue(&sounds, value).map(Some).ok_or_else(broken),
+    };
+    board.music = cue(&all["music"])?;
     let shots = all["shots"].as_array().ok_or_else(broken)?;
     if shots.len() > SHOTS {
         return Err(broken());
@@ -248,6 +307,8 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
         };
         let text = |what: &Value| what.as_str().unwrap_or_default().to_string();
         let time = shot["time"].as_u64().unwrap_or_default();
+        let noises = shot["noises"].as_array().into_iter().flatten().take(NOISES);
+        let noises: Result<Vec<_>, _> = noises.map(cue).collect();
         board.shots.push(Arc::new(Shot {
             size: one(&SIZES, &shot["size"]),
             way: one(&WAYS, &shot["move"]),
@@ -257,9 +318,57 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             plain: shot["plain"].as_bool().unwrap_or_default(),
             first: picture(&shot["first"]).ok_or_else(broken)?,
             last: picture(&shot["last"]).ok_or_else(broken)?,
+            line: cue(&shot["line"])?,
+            noises: noises?.into_iter().flatten().collect(),
+            id: shot["id"].as_u64().map_or(0, |id| id.min(1 << 30) as u32),
         }));
     }
     Ok(board)
+}
+
+/// It is not read yet, for that takes a while.
+fn unsound(zip: &mut ZipArchive<Cursor<&[u8]>>, value: &Value) -> Option<Sound> {
+    let name = value["name"].as_str()?;
+    let from = match value["file"].as_str() {
+        None => {
+            noise::ALL.contains(&name).then_some(())?;
+            Source::Made
+        }
+        Some(file) => {
+            let end = file.rsplit_once('.')?.1;
+            let plain = |c: char| c.is_ascii_alphanumeric();
+            (end.len() <= 5 && end.chars().all(plain)).then_some(())?;
+            Source::File {
+                end: end.into(),
+                bytes: entry(zip, file, LARGEST_SOUND)?,
+            }
+        }
+    };
+    let seconds = number(&value["seconds"], sound::LONGEST as f32)?;
+    Some(Sound::unread(name.into(), from, seconds))
+}
+
+/// From 0 to `most`.
+fn number(value: &Value, most: f32) -> Option<f32> {
+    Some((value.as_f64()? as f32).clamp(0., most))
+}
+
+fn uncue(sounds: &[Arc<Sound>], value: &Value) -> Option<Cue> {
+    const DAY: f32 = 86400.;
+    Some(Cue {
+        sound: sounds.get(value["sound"].as_u64()? as usize)?.clone(),
+        at: number(&value["at"], DAY)?,
+        long: number(&value["long"], DAY)?,
+        till: match &value["till"] {
+            Value::Null => Till::Long,
+            Value::String(end) if end == "end" => Till::End,
+            id => Till::Shot(u32::try_from(id.as_u64()?).ok()?),
+        },
+        skip: number(&value["skip"], DAY)?,
+        loud: number(&value["loud"], 1.)?,
+        off: value["off"].as_bool()?,
+        ducks: value["ducks"].as_bool()?,
+    })
 }
 
 fn entry(zip: &mut ZipArchive<Cursor<&[u8]>>, name: &str, most: u64) -> Option<Vec<u8>> {
@@ -672,6 +781,19 @@ pub(crate) mod tests {
         marks.extend([note, Arc::new(Mark::Light(light))]);
         (board.film, board.scene, board.before) = ("雨夜".into(), "3A".into(), 11);
         board.shot_mut(1).plain = true;
+        let door = Arc::new(Sound::made("关门").unwrap());
+        let said = Arc::new(Sound::heard("录音".into(), &[0.25; 4410]));
+        let mut line = Cue::line(said.clone());
+        (line.at, line.off) = (0.25, true);
+        let mut noises = [0.5, 1.].map(|at| Cue::noise(door.clone(), at));
+        (noises[0].long, noises[0].till) = (0.5, Till::Shot(board.id(3)));
+        noises[1].long = 1.5;
+        let shot = board.shot_mut(1);
+        (shot.line, shot.noises) = (Some(line), noises.to_vec());
+        board.music = Some(Cue {
+            skip: 12.5,
+            ..Cue::music(said)
+        });
         board.shot_mut(9);
         board
     }
@@ -687,9 +809,18 @@ pub(crate) mod tests {
         let about = |b: &Board| (b.film.clone(), b.scene.clone(), b.before);
         assert_eq!(about(&back), about(&board));
         assert!(back.shots[1].plain && !back.shots[2].plain);
+        // Each sound is there once, and is read when it is wanted.
+        assert_eq!(back.music, board.music);
+        assert_eq!((back.shots[3].id, back.sounds().len()), (1, 2));
+        for sound in back.sounds() {
+            assert!(!sound.is_read());
+            sound.read();
+            assert!((sound.wave().seconds() - sound.seconds()).abs() < 0.001);
+        }
         for (a, b) in board.shots.iter().zip(&back.shots) {
             assert_eq!((a.size, a.way), (b.size, b.way));
             assert_eq!((a.time, &a.act, &a.say), (b.time, &b.act, &b.say));
+            assert_eq!((&a.line, &a.noises, a.id), (&b.line, &b.noises, b.id));
             for (a, b) in [(&a.first, &b.first), (&a.last, &b.last)] {
                 assert_eq!((a.opacity, &a.reference), (b.opacity, &b.reference));
                 assert_eq!(a.marks.len(), b.marks.len());
@@ -767,6 +898,29 @@ pub(crate) mod tests {
             _ => panic!("another mark"),
         });
         assert_eq!(rubs.collect::<Vec<_>>(), [1, 0, 0, 0, 0]);
+        let mut sound = good.clone();
+        sound["sounds"] = json!([{ "name": "雨声", "seconds": 4 }]);
+        let cue = json!({ "sound": 0, "at": 1, "long": 2, "till": "end", "skip": 0, "loud": 9,
+            "off": false, "ducks": false });
+        sound["shots"][0]["noises"] = json!([cue]);
+        let rain = with(sound.clone()).unwrap().shot(0).noises[0].clone();
+        assert_eq!((rain.loud, rain.till), (1., Till::End));
+        for (what, value) in [
+            ("sound", json!(1)),
+            ("till", json!("x")),
+            ("at", json!("x")),
+        ] {
+            let mut bad = sound.clone();
+            bad["shots"][0]["noises"][0][what] = value;
+            assert!(with(bad).is_err(), "{what}");
+        }
+        for bad in [
+            json!({ "name": "no such", "seconds": 1 }),
+            json!({ "name": "a", "seconds": 1, "file": "sounds/1.wav" }),
+        ] {
+            sound["sounds"][0] = bad;
+            assert!(with(sound.clone()).is_err());
+        }
         let mut far = good.clone();
         far["shots"][0]["first"]["marks"] = json!([{ "kind": "subject", "dots": [1e300, 0, 1] }]);
         let far = with(far).unwrap();
@@ -826,13 +980,8 @@ pub(crate) mod tests {
         assert!(pack_within(&board, LARGEST_JSON, size).is_ok());
         assert!(pack_within(&board, LARGEST_JSON, size - 1).is_err());
         assert!(pack_within(&board, 100, LARGEST).is_err());
-        let large = |len| Reference {
-            bytes: vec![0; len],
-            width: 1,
-            height: 1,
-        };
-        assert!(has_room(&board, &large(1000)));
-        assert!(!has_room(&board, &large(REFERENCES)));
+        assert!(has_room(&board, 1000));
+        assert!(!has_room(&board, THINGS));
     }
 
     #[test]

@@ -3,6 +3,8 @@
 
 use std::sync::{Arc, LazyLock};
 
+use crate::sound::{Cue, Sound, Till};
+
 pub const WIDE: f32 = 1000.;
 
 /// How large a shot is seen, and how the camera moves.
@@ -255,6 +257,11 @@ pub struct Shot {
     pub say: String,
     /// The light of the shots before it ends here.
     pub plain: bool,
+    /// What is said, and the noises that begin in it.
+    pub line: Option<Cue>,
+    pub noises: Vec<Cue>,
+    /// What sounds that end with it know it by. It has one only when there are such.
+    pub id: u32,
     pub first: Arc<Picture>,
     pub last: Arc<Picture>,
 }
@@ -266,6 +273,8 @@ impl Shot {
             && told.iter().all(|t| t.is_empty())
             && self.first.blank()
             && self.last.blank()
+            && self.line.is_none()
+            && self.noises.is_empty()
     }
 
     /// What stands beside the picture in red.
@@ -334,6 +343,17 @@ pub struct Board {
     pub scene: String,
     /// How many shots there are before the first one here, on other boards.
     pub before: usize,
+    pub music: Option<Cue>,
+}
+
+/// Where a sound is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Place {
+    /// What is said in this shot.
+    Line(usize),
+    /// One of the noises that begin in this shot.
+    Noise(usize, usize),
+    Music,
 }
 
 /// The highest number of a first shot.
@@ -387,6 +407,58 @@ impl Board {
         self.lit(slot.shot)
     }
 
+    pub fn cue(&self, place: Place) -> Option<&Cue> {
+        match place {
+            Place::Line(shot) => self.shot(shot).line.as_ref(),
+            Place::Noise(shot, n) => self.shot(shot).noises.get(n),
+            Place::Music => self.music.as_ref(),
+        }
+    }
+
+    pub fn cue_mut(&mut self, place: Place) -> Option<&mut Cue> {
+        self.cue(place)?;
+        match place {
+            Place::Line(shot) => self.shot_mut(shot).line.as_mut(),
+            Place::Noise(shot, n) => self.shot_mut(shot).noises.get_mut(n),
+            Place::Music => self.music.as_mut(),
+        }
+    }
+
+    pub fn remove_cue(&mut self, place: Place) {
+        match place {
+            _ if self.cue(place).is_none() => {}
+            Place::Line(shot) => self.shot_mut(shot).line = None,
+            Place::Noise(shot, n) => drop(self.shot_mut(shot).noises.remove(n)),
+            Place::Music => self.music = None,
+        }
+    }
+
+    /// All sounds, each once.
+    pub fn sounds(&self) -> Vec<Arc<Sound>> {
+        let cues = self
+            .shots
+            .iter()
+            .flat_map(|s| s.line.iter().chain(&s.noises));
+        let mut all: Vec<Arc<Sound>> = Vec::new();
+        for cue in cues.chain(&self.music) {
+            if !all.iter().any(|s| Arc::ptr_eq(s, &cue.sound)) {
+                all.push(cue.sound.clone());
+            }
+        }
+        all
+    }
+
+    /// What a sound that is to end with this shot knows it by.
+    pub fn id(&mut self, shot: usize) -> u32 {
+        let has = self.shot(shot).id;
+        if has != 0 {
+            return has;
+        }
+        let new = self.shots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        self.shot_mut(shot).id = new;
+        new
+    }
+
     /// Those after the last one are blank.
     pub fn shot(&self, n: usize) -> &Shot {
         self.shots.get(n).map_or(&BLANK, |s| s)
@@ -425,6 +497,22 @@ impl Board {
         self.shots.insert(n, shot);
     }
 
+    /// The n-th shot once more, after itself. A noise that ends with the one does so in both, each with its own.
+    pub fn double(&mut self, n: usize) {
+        let mut copy = self.shot(n).clone();
+        let old = std::mem::take(&mut copy.id);
+        self.insert(n + 1, Arc::new(copy));
+        let own = |cue: &Cue| old != 0 && cue.till == Till::Shot(old);
+        if self.shot(n + 1).noises.iter().any(own) {
+            let new = Till::Shot(self.id(n + 1));
+            let noises = &mut self.shot_mut(n + 1).noises;
+            noises
+                .iter_mut()
+                .filter(|c| own(c))
+                .for_each(|c| c.till = new);
+        }
+    }
+
     pub fn remove(&mut self, n: usize) {
         if n < self.shots.len() {
             self.shots.remove(n);
@@ -454,18 +542,18 @@ const STEPS: usize = 200;
 
 type Shots = Vec<Arc<Shot>>;
 
-/// The shots as they were. A step holds only what differs from the next, for the rest is shared.
+/// The shots and the music as they were. A step holds only what differs from the next, for the rest is shared.
 #[derive(Default)]
 pub struct History {
-    past: Vec<Shots>,
-    next: Vec<Shots>,
+    past: Vec<(Shots, Option<Cue>)>,
+    next: Vec<(Shots, Option<Cue>)>,
 }
 
 impl History {
     /// Before something is changed.
     pub fn keep(&mut self, board: &Board) {
         self.next.clear();
-        self.past.push(board.shots.clone());
+        self.past.push((board.shots.clone(), board.music.clone()));
         if self.past.len() > STEPS {
             self.past.remove(0);
         }
@@ -473,16 +561,18 @@ impl History {
 
     /// Nothing came of the last step: it is not one.
     pub fn drop_empty(&mut self, board: &Board) {
-        let same = |old: &Shots| changed(old, &board.shots).is_none();
-        if self.past.last().is_some_and(same) {
+        let same = self.past.last().is_some_and(|(shots, music)| {
+            changed(shots, &board.shots).is_none() && *music == board.music
+        });
+        if same {
             self.past.pop();
         }
     }
 
     /// What was begun after the last [`History::keep`] is as if it had not been.
     pub fn drop_last(&mut self, board: &mut Board) {
-        if let Some(shots) = self.past.pop() {
-            board.shots = shots;
+        if let Some(was) = self.past.pop() {
+            (board.shots, board.music) = was;
         }
     }
 
@@ -490,17 +580,17 @@ impl History {
         (!self.past.is_empty(), !self.next.is_empty())
     }
 
-    /// Goes one step back, or forward again. Gives the picture or the shot that is another now.
-    pub fn step(&mut self, board: &mut Board, back: bool) -> Option<Slot> {
+    /// Goes one step back, or forward again. Gives the picture or the shot that is another now, if one is.
+    pub fn step(&mut self, board: &mut Board, back: bool) -> Option<Option<Slot>> {
         let (from, to) = if back {
             (&mut self.past, &mut self.next)
         } else {
             (&mut self.next, &mut self.past)
         };
-        let shots = from.pop()?;
+        let (shots, music) = from.pop()?;
         let old = std::mem::replace(&mut board.shots, shots);
-        let slot = changed(&old, &board.shots).unwrap_or_default();
-        to.push(old);
+        let slot = changed(&old, &board.shots);
+        to.push((old, std::mem::replace(&mut board.music, music)));
         Some(slot)
     }
 }
@@ -551,12 +641,12 @@ mod tests {
             seen.push(board.shots.clone());
         }
         for (n, slot) in slots.iter().enumerate().rev() {
-            assert_eq!(history.step(&mut board, true), Some(*slot));
+            assert_eq!(history.step(&mut board, true), Some(Some(*slot)));
             assert_eq!(board.shots, seen[n]);
         }
         assert_eq!(history.step(&mut board, true), None);
         for (n, slot) in slots.iter().enumerate() {
-            assert_eq!(history.step(&mut board, false), Some(*slot));
+            assert_eq!(history.step(&mut board, false), Some(Some(*slot)));
             assert_eq!(board.shots, seen[n + 1]);
         }
         history.step(&mut board, true);

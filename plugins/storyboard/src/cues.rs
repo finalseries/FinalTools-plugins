@@ -1,0 +1,240 @@
+//! Where the sounds of a board lie in its film.
+
+use crate::board::{Board, Place};
+use crate::film::{self, Take};
+use crate::sound::{Cue, Till};
+
+/// No more rows of noises than this are seen, one over the other.
+pub const ROWS: usize = 4;
+/// Something that is heard is at least this long.
+pub const LEAST: f32 = 0.1;
+
+/// A sound, from when to when it is heard, in seconds of the film.
+#[derive(Clone, Debug)]
+pub struct Span {
+    pub place: Place,
+    pub cue: Cue,
+    pub from: f32,
+    pub to: f32,
+    /// It is heard for longer than it is, so it begins again.
+    pub rings: bool,
+    /// Which row it is in, for one of the noises.
+    pub row: usize,
+}
+
+impl Span {
+    /// Which second of the sound is heard then.
+    pub fn within(&self, second: f32) -> f32 {
+        second - self.from + self.cue.skip
+    }
+}
+
+/// The shot in which a second is, and how much of it is over by then.
+pub fn shot_at(takes: &[Take], second: f32) -> Option<(usize, f32)> {
+    let (take, _) = film::at(takes, second + 0.001)?;
+    let long = take.long as f32 / 10.;
+    let into = second - take.from as f32 / 10.;
+    Some((take.shot, into.clamp(0., long)))
+}
+
+/// When it is over.
+fn until(board: &Board, takes: &[Take], cue: &Cue, from: f32, whole: f32) -> f32 {
+    let to = match cue.till {
+        Till::End => whole,
+        Till::Long => from + cue.long,
+        Till::Shot(id) => {
+            let of = takes.iter().find(|t| board.shot(t.shot).id == id);
+            // A shot that is gone, or that is over before.
+            let to = of.map(|t| (t.from + t.long) as f32 / 10.);
+            let to = to.filter(|to| *to > from + LEAST);
+            to.unwrap_or(from + cue.long)
+        }
+    };
+    to.min(whole)
+}
+
+/// All sounds of the board: what is said, then the noises in the order they begin, then the music.
+pub fn spans(board: &Board, takes: &[Take]) -> Vec<Span> {
+    let whole = film::whole(takes);
+    let mut lines = Vec::new();
+    let mut noises = Vec::new();
+    let span = |place, cue: &Cue, from: f32, to: f32| Span {
+        place,
+        from,
+        to,
+        rings: !matches!(place, Place::Line(_))
+            && to - from + cue.skip > cue.sound.seconds() + 0.06,
+        row: 0,
+        cue: cue.clone(),
+    };
+    for take in takes {
+        let shot = board.shot(take.shot);
+        let long = take.long as f32 / 10.;
+        // It begins while the shot is there, however short that has become.
+        let begins = |cue: &Cue| take.from as f32 / 10. + cue.at.clamp(0., long - LEAST);
+        if let Some(cue) = &shot.line {
+            let from = begins(cue);
+            let to = (from + cue.sound.seconds()).min(whole);
+            lines.push(span(Place::Line(take.shot), cue, from, to));
+        }
+        for (n, cue) in shot.noises.iter().enumerate() {
+            let from = begins(cue);
+            let to = until(board, takes, cue, from, whole);
+            noises.push(span(Place::Noise(take.shot, n), cue, from, to));
+        }
+    }
+    noises.sort_by(|a, b| a.from.total_cmp(&b.from));
+    let mut ends: Vec<f32> = Vec::new();
+    for noise in &mut noises {
+        let free = ends.iter().position(|end| *end <= noise.from + 0.02);
+        noise.row = free.unwrap_or(ends.len()).min(ROWS - 1);
+        match ends.get_mut(noise.row) {
+            Some(end) => *end = end.max(noise.to),
+            None => ends.push(noise.to),
+        }
+    }
+    lines.extend(noises);
+    if let Some(cue) = board.music.as_ref().filter(|_| whole > 0.) {
+        let from = cue.at.clamp(0., whole - LEAST);
+        let to = until(board, takes, cue, from, whole);
+        lines.push(span(Place::Music, cue, from, to));
+    }
+    lines
+}
+
+/// How many rows the noises have.
+pub fn rows(spans: &[Span]) -> usize {
+    let noises = spans.iter().filter(|s| matches!(s.place, Place::Noise(..)));
+    noises.map(|s| s.row + 1).max().unwrap_or(0)
+}
+
+/// By how many seconds what is said is longer than its shot.
+pub fn over(board: &Board, shot: usize) -> Option<f32> {
+    let s = board.shot(shot);
+    let cue = s.line.as_ref()?;
+    let long = film::long(s) as f32 / 10.;
+    let more = cue.at.clamp(0., long - LEAST) + cue.sound.seconds() - long;
+    (more > 0.06).then_some(more)
+}
+
+/// So long, in tenths of a second, a shot has to be for something that ends then: in halves of a second.
+pub fn need(seconds: f32) -> u32 {
+    ((((seconds - 0.05) * 2.).ceil() * 5.) as u32).clamp(5, crate::board::LONGEST)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::board::{Dot, Mark, Slot};
+    use crate::sound::{Sound, RATE};
+    use std::sync::Arc;
+
+    /// Without a file it is as good as one with.
+    pub fn sound(name: &str, seconds: f32) -> Arc<Sound> {
+        let count = (seconds * RATE as f32).round() as usize;
+        let samples: Vec<_> = (0..count).map(|n| (n as f32 * 0.06).sin() * 0.5).collect();
+        Arc::new(Sound::heard(name.into(), &samples))
+    }
+
+    /// Three shots of 2, 3 and 2 seconds.
+    pub fn board() -> Board {
+        let mut board = Board::default();
+        for (shot, time) in [0, 30, 20].into_iter().enumerate() {
+            let slot = Slot { shot, last: false };
+            let mark = Mark::Subject(vec![Dot::default()]);
+            board.picture_mut(slot).marks.push(Arc::new(mark));
+            board.shot_mut(shot).time = time;
+        }
+        board
+    }
+
+    fn all(board: &Board) -> Vec<(Place, f32, f32, bool, usize)> {
+        let short = |s: f32| (s * 100.).round() / 100.;
+        let spans = spans(board, &film::takes(board, None));
+        let of = |s: &Span| (s.place, short(s.from), short(s.to), s.rings, s.row);
+        spans.iter().map(of).collect()
+    }
+
+    #[test]
+    fn each_sound_lies_where_its_shot_is() {
+        let mut board = board();
+        board.shot_mut(1).line = Some(Cue::line(sound("a", 4.)));
+        let door = Cue::noise(sound("门", 0.5), 1.);
+        board.shot_mut(0).noises = vec![door.clone()];
+        board.music = Some(Cue::music(sound("曲", 3.)));
+        let want = [
+            (Place::Line(1), 2., 6., false, 0),
+            (Place::Noise(0, 0), 1., 1.5, false, 0),
+            (Place::Music, 0., 7., true, 0),
+        ];
+        assert_eq!(all(&board), want);
+        assert_eq!((over(&board, 1), over(&board, 0)), (Some(1.), None));
+        assert_eq!(
+            (need(4.), need(4.04), need(4.2), need(0.1)),
+            (40, 40, 45, 5)
+        );
+        // The shot is shorter now, and the noise still in it. What is said ends with the film.
+        board.shot_mut(0).time = 5;
+        board.shot_mut(2).time = 5;
+        assert_eq!(all(&board)[0], (Place::Line(1), 0.5, 4., false, 0));
+        assert_eq!(all(&board)[1], (Place::Noise(0, 0), 0.4, 0.9, false, 0));
+        // Without a shot there is no film, and nothing in it.
+        let none = Board {
+            music: board.music.clone(),
+            ..Default::default()
+        };
+        assert!(all(&none).is_empty());
+    }
+
+    #[test]
+    fn a_noise_ends_with_a_shot() {
+        let mut board = board();
+        let id = board.id(1);
+        assert_eq!((id, board.id(1), board.id(2)), (1, 1, 2));
+        let mut rain = Cue::noise(sound("雨", 1.), 0.5);
+        rain.till = Till::Shot(id);
+        board.shot_mut(0).noises = vec![rain.clone()];
+        assert_eq!(all(&board)[0], (Place::Noise(0, 0), 0.5, 5., true, 0));
+        board.shot_mut(1).time = 60;
+        assert_eq!(all(&board)[0].2, 8.);
+        // The shot goes before it, or is gone: it is as long as it was.
+        board.carry(1, 0);
+        assert_eq!(all(&board)[0].1, 6.5);
+        assert_eq!(all(&board)[0].2, 7.5);
+        board.remove(0);
+        assert_eq!(all(&board)[0].2, 1.5);
+        rain.till = Till::End;
+        board.shot_mut(0).noises = vec![rain];
+        assert_eq!(all(&board)[0].2, 4.);
+    }
+
+    #[test]
+    fn noises_at_the_same_time_are_in_rows() {
+        let mut board = board();
+        let at = |at: f32| Cue::noise(sound("a", 1.), at);
+        board.shot_mut(0).noises = [1., 0., 0.5, 0.6, 0.7, 0.8].map(at).to_vec();
+        let rows: Vec<_> = all(&board).iter().map(|s| (s.1, s.4)).collect();
+        assert_eq!(
+            rows,
+            [(0., 0), (0.5, 1), (0.6, 2), (0.7, 3), (0.8, 3), (1., 0)]
+        );
+        assert_eq!(super::rows(&spans(&board, &film::takes(&board, None))), 4);
+    }
+
+    #[test]
+    fn a_second_is_in_a_shot() {
+        let takes = film::takes(&board(), None);
+        let near = |s, want: (usize, f32)| {
+            let (shot, into) = shot_at(&takes, s).unwrap();
+            assert!(
+                shot == want.0 && (into - want.1).abs() < 0.001,
+                "{s}: {shot} {into}"
+            );
+        };
+        near(0., (0, 0.));
+        near(1.5, (0, 1.5));
+        near(2., (1, 0.));
+        near(6.9, (2, 1.9));
+        assert!(shot_at(&[], 0.).is_none());
+    }
+}

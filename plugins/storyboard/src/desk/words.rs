@@ -152,8 +152,9 @@ impl Desk {
         }
     }
 
-    /// Before a step.
+    /// Before a step. What is being recorded is one of its own, while the shots are still where they were.
     pub(super) fn keep(&mut self, cx: &mut Context<Self>) {
+        self.end_take(true, cx);
         self.end_typing(cx);
         self.history.keep(&self.board);
     }

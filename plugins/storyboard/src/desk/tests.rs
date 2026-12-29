@@ -12,6 +12,8 @@ use crate::ink::Layers;
 use crate::pen::Touch;
 use crate::sheet::Sheet;
 
+mod sound;
+
 type Cx<'a> = &'a mut VisualTestContext;
 
 fn open<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {

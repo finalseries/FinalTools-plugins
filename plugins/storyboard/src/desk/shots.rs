@@ -377,8 +377,7 @@ impl Desk {
         }
         if !self.full(cx) {
             self.keep(cx);
-            let copy = self.board.shots[shot].clone();
-            self.board.insert(shot + 1, copy);
+            self.board.double(shot);
             self.reordered(shot + 1, cx);
         }
     }

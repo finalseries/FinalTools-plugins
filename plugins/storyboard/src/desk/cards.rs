@@ -34,6 +34,12 @@ pub(super) enum Card {
     Lent,
     /// Around the pen, here.
     Ring(Point<Pixels>),
+    /// What is said in the shot.
+    Voice,
+    /// What can be done with a sound of the film.
+    Sound(crate::board::Place),
+    /// What a sound is that was let go here.
+    Dropped(Point<Pixels>),
 }
 
 /// The spot of the card itself.
@@ -65,8 +71,10 @@ impl Card {
             Card::Words => "words",
             Card::Eye => "eye",
             Card::Shot => "shot",
+            Card::Voice => "voice",
             // They have places of their own.
-            Card::Last | Card::Pen | Card::Mark | Card::Lent | Card::Ring(_) => "",
+            Card::Last | Card::Pen | Card::Mark | Card::Lent => "",
+            Card::Ring(_) | Card::Sound(_) | Card::Dropped(_) => "",
         }
     }
 }
@@ -300,6 +308,21 @@ impl Desk {
             Card::Lent => {
                 let (inside, at) = self.lent_card(cx)?;
                 (bubble(body()).children(inside), self.next_to(at))
+            }
+            Card::Voice => {
+                let voice = plain(body()).w(px(320.));
+                (voice.children(self.voice_card(cx)), beside)
+            }
+            Card::Sound(place) => {
+                let row = self.frame().row();
+                let at = point(self.sounds.tapped, px(row.y + 18.));
+                let bar = bubble(body()).p(px(6.)).gap(px(8.)).items_center();
+                let bar = bar.children(self.sound_card(place, cx)?);
+                (bar, (at, Anchor::TopCenter))
+            }
+            Card::Dropped(at) => {
+                let menu = menu(body()).p(px(8.)).children(self.dropped_card(cx)?);
+                (menu, (at, Anchor::BottomCenter))
             }
             Card::Ring(_) => return None,
         };

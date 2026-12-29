@@ -4,7 +4,7 @@
 use crate::board::WIDE;
 use crate::sheet::Area;
 
-/// How high the row of shots is, and how much of it is seen while somebody draws.
+/// How high the row of shots is without any sounds, and how much of it is seen while somebody draws.
 pub(super) const ROW: f32 = 112.;
 const PEEK: f32 = 28.;
 /// Left of the picture are the pens, and below them the button that plays.
@@ -64,8 +64,11 @@ pub(super) struct Frame {
     /// The row of shots stays up while the film runs, and on the wall.
     pub open: bool,
     pub runs: bool,
-    /// How far up the row is now, from 0 to 1.
+    /// The sounds are put where they belong. The row is up then.
+    pub mixes: bool,
+    /// How far up the row is now, from 0 to 1, and how high it is.
     pub up: f32,
+    pub row: f32,
 }
 
 impl Frame {
@@ -79,14 +82,14 @@ impl Frame {
 
     /// Whether the row is to be up without anybody pointing at it.
     pub fn raised(&self) -> bool {
-        self.open && (self.runs && self.skin != Skin::List || self.skin == Skin::Wall)
+        self.mixes || self.open && (self.runs && self.skin != Skin::List || self.skin == Skin::Wall)
     }
 
     /// From where to where the picture may be, and how high all that is below it.
     fn room(&self) -> (f32, f32, f32) {
         let foot = match self.skin {
             Skin::List => 24.,
-            _ if self.runs && self.open => ROW + 52.,
+            _ if self.mixes || self.runs && self.open => self.row + 52.,
             _ => 80.,
         };
         let (left, right) = match self.skin {
@@ -117,12 +120,12 @@ impl Frame {
     }
 
     pub fn row(&self) -> Area {
-        let below = PEEK + (ROW - PEEK) * self.up;
+        let below = PEEK + (self.row - PEEK) * self.up;
         Area {
             x: LEFT,
             y: self.h - below,
             w: self.w - LEFT,
-            h: ROW,
+            h: self.row,
         }
     }
 
@@ -157,7 +160,7 @@ impl Frame {
 
     /// How high the wall is.
     fn wall(&self) -> f32 {
-        self.h - if self.open { ROW + 112. } else { 144. }
+        self.h - if self.open { self.row + 112. } else { 144. }
     }
 
     /// How much smaller the shots are on the wall, and how many stand next to each other. There is one place more than there
@@ -255,7 +258,9 @@ mod tests {
                         skin,
                         open: true,
                         runs,
+                        mixes: false,
                         up,
+                        row: ROW,
                     })
                 })
             })
@@ -271,6 +276,22 @@ mod tests {
             assert!(stage.y >= 9.9 && (stage.w / stage.h - f.ratio).abs() < 0.001);
             assert!(strip.x >= LEFT && strip.w >= 780., "{f:?} {strip:?}");
             assert!(strip.y + strip.h <= f.row().y);
+        }
+    }
+
+    #[test]
+    fn the_sounds_leave_room_for_the_picture() {
+        for f in all().filter(|f| f.skin == Skin::One && !f.runs) {
+            let row = ROW + 200. + 52.;
+            let f = Frame {
+                mixes: true,
+                up: 1.,
+                row,
+                ..f
+            };
+            let (stage, strip) = (f.stage(), f.strip());
+            assert!(f.raised() && stage.h > 40. && f.row().y == f.h - row);
+            assert!(stage.y + stage.h <= strip.y && stage.y >= 9.9, "{f:?}");
         }
     }
 
