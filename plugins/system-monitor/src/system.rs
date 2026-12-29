@@ -30,7 +30,7 @@ use windows::Win32::System::Time::{
     FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime,
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -455,9 +455,19 @@ pub fn screens() -> Vec<(u64, Screen)> {
                     width: (work.right - work.left) as f32,
                     height: (work.bottom - work.top) as f32,
                 };
-                let scale = x as f32 / 96.;
-                (*(all.0 as *mut Vec<(u64, Screen)>))
-                    .push((monitor.0 as u64, Screen { work, scale }));
+                let border = GetSystemMetricsForDpi(SM_CYSIZEFRAME, x)
+                    + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, x);
+                let frame = GetSystemMetricsForDpi(SM_CYCAPTION, x) + 2 * border;
+                let screen = Screen {
+                    work,
+                    scale: x as f32 / 96.,
+                    // GPUI takes one half of the title bar and the edges as above and the other as below. Of the lower
+                    // edge one pixel is drawn.
+                    above: (frame / 2) as f32,
+                    below: (frame - frame / 2 - border + 1) as f32,
+                    is_first: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+                };
+                (*(all.0 as *mut Vec<(u64, Screen)>)).push((monitor.0 as u64, screen));
             }
         }
         TRUE

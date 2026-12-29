@@ -16,7 +16,7 @@ use gpui::{
 use crate::diagnostics::{self, note, short, End, Event};
 use crate::disk::Folder;
 use crate::ending::Ending;
-use crate::frame::{place, Frame};
+use crate::frame::{middle, place, Frame};
 use crate::mail::Mail;
 use crate::running::{self, Before};
 use crate::settings::keeper::{Answer, Keeper};
@@ -274,7 +274,7 @@ fn open(start: Start, cx: &mut App) {
     let before = start.frame.as_ref();
     let placed = before.and_then(|f| place(f.area, LEAST, &only));
     let usual = size(px(USUAL.0), px(USUAL.1));
-    let (bounds, display) = match placed {
+    let (bounds, display) = match placed.or_else(|| middle(USUAL, LEAST, &only)) {
         Some((at, a)) => {
             let bounds = Bounds::new(point(px(a.x), px(a.y)), size(px(a.width), px(a.height)));
             (bounds, Some(DisplayId::new(screens[at].0)))

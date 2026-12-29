@@ -34,6 +34,36 @@ pub struct Frame {
 pub struct Screen {
     pub work: Area,
     pub scale: f32,
+    /// What Windows draws of a window above and below the place it is asked for, in pixels: an [`Area`] is without the
+    /// title bar.
+    pub above: f32,
+    pub below: f32,
+    pub is_first: bool,
+}
+
+impl Screen {
+    /// The nearest to `area` that has all of the window on it, in pixels of 100 %.
+    fn fit(&self, area: Area, least: (f32, f32)) -> Area {
+        let fit = |start: f32, length: f32, from: f32, room: f32, least: f32| {
+            let (start, from, room) = (start / self.scale, from / self.scale, room / self.scale);
+            let length = length.max(least).min(room);
+            // The room that is left first: `from + room` may be rounded to less than `from + length`.
+            (start.clamp(from, from + (room - length)), length)
+        };
+        let work = self.work;
+        let (top, room) = (
+            work.y + self.above,
+            (work.height - self.above - self.below).max(0.),
+        );
+        let (x, width) = fit(area.x, area.width, work.x, work.width, least.0);
+        let (y, height) = fit(area.y, area.height, top, room, least.1);
+        Area {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
 }
 
 impl Frame {
@@ -65,24 +95,22 @@ pub fn place(area: Area, least: (f32, f32), screens: &[Screen]) -> Option<(usize
         (w.x..w.x + w.width).contains(&x) && (w.y..w.y + w.height).contains(&y)
     };
     let at = screens.iter().position(holds)?;
-    let Screen { work, scale } = screens[at];
-    let fit = |start: f32, length: f32, from: f32, room: f32, least: f32| {
-        let (start, from, room) = (start / scale, from / scale, room / scale);
-        let length = length.max(least).min(room);
-        // The room that is left first: `from + room` may be rounded to less than `from + length`.
-        (start.clamp(from, from + (room - length)), length)
+    Some((at, screens[at].fit(area, least)))
+}
+
+/// The place for a window of that size when there is none from before: in the middle of the first screen, and all of it
+/// can be seen there too.
+pub fn middle(usual: (f32, f32), least: (f32, f32), screens: &[Screen]) -> Option<(usize, Area)> {
+    let at = screens.iter().position(|s| s.is_first)?;
+    let s = &screens[at];
+    let height = usual.1 * s.scale + s.above + s.below;
+    let area = Area {
+        x: s.work.x + (s.work.width - usual.0 * s.scale) / 2.,
+        y: s.work.y + (s.work.height - height) / 2. + s.above,
+        width: usual.0,
+        height: usual.1,
     };
-    let (x, width) = fit(area.x, area.width, work.x, work.width, least.0);
-    let (y, height) = fit(area.y, area.height, work.y, work.height, least.1);
-    Some((
-        at,
-        Area {
-            x,
-            y,
-            width,
-            height,
-        },
-    ))
+    Some((at, s.fit(area, least)))
 }
 
 #[cfg(test)]
@@ -105,6 +133,18 @@ mod tests {
         Screen {
             work: area(x, 0., width, height),
             scale,
+            above: 0.,
+            below: 0.,
+            is_first: x == 0.,
+        }
+    }
+
+    /// With the title bar and the lower edge that Windows draws at 100 %.
+    fn framed(screen: Screen) -> Screen {
+        Screen {
+            above: 19. * screen.scale,
+            below: 13. * screen.scale,
+            ..screen
         }
     }
 
@@ -131,6 +171,37 @@ mod tests {
             let whole = area(1920. / scale, 0., 2560. / scale, 1380. / scale);
             assert_eq!(large, Some((0, whole)));
         }
+    }
+
+    #[test]
+    fn its_title_bar_is_on_the_screen_too() {
+        for scale in [1., 1.5, 2.] {
+            let one = [framed(screen(0., 1280. * scale, 752. * scale, scale))];
+            // From a larger screen, and one that was moved half beyond the upper end.
+            let large = place(area(145. * scale, 110. * scale, 1285., 938.), LEAST, &one);
+            assert_eq!(large, Some((0, area(0., 19., 1280., 720.))));
+            let high = place(area(100. * scale, 2., 900., 600.), LEAST, &one);
+            assert_eq!(high, Some((0, area(100., 19., 900., 600.))));
+            let low = place(area(100. * scale, 700. * scale, 900., 600.), LEAST, &one);
+            assert_eq!(low, Some((0, area(100., 139., 900., 600.))));
+        }
+    }
+
+    #[test]
+    fn the_first_time_it_is_in_the_middle_of_the_first_screen() {
+        let usual = (1040., 720.);
+        let two = [
+            framed(screen(2560., 1920., 1040., 1.)),
+            framed(screen(0., 2560., 1392., 1.)),
+        ];
+        let there = middle(usual, LEAST, &two);
+        assert_eq!(there, Some((1, area(760., 339., 1040., 720.))));
+        // Many a laptop: 1920 × 1080 at 150 %.
+        let small = [framed(screen(0., 1920., 1020., 1.5))];
+        let there = middle(usual, LEAST, &small);
+        assert_eq!(there, Some((0, area(120., 19., 1040., 648.))));
+        assert_eq!(middle(usual, LEAST, &two[..1]), None);
+        assert_eq!(middle(usual, LEAST, &[]), None);
     }
 
     #[test]
