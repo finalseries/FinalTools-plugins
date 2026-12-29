@@ -9,19 +9,17 @@ use crate::hand::REACH;
 pub(super) const PENS: [f32; 8] = [1.5, 3., 4.5, 6., 9., 14., 24., 40.];
 pub(super) const ERASERS: [f32; 8] = [6., 16., 26., 40., 64., 100., 160., 260.];
 pub(super) const LETTERS: [f32; 8] = [20., 28., 35., 42., 52., 64., 84., 110.];
-/// Those that have a button.
-pub(super) const USUAL: [usize; 3] = [1, 3, 5];
-
 /// How much nearer one press of a key goes.
 const NEARER: f32 = 1.25;
 
 impl Desk {
     /// Which of the widths the tool has.
-    fn has_width(&self) -> Option<usize> {
-        match self.tool {
-            Tool::Pen => Some(0),
-            Tool::Eraser => Some(1),
-            Tool::Words => Some(2),
+    pub(super) fn has_width(&self) -> Option<usize> {
+        match (self.tool, self.layer) {
+            (Tool::Pen, Layer::Draft) => Some(0),
+            (Tool::Pen, Layer::Ink) => Some(1),
+            (Tool::Eraser, _) => Some(2),
+            (Tool::Words, _) => Some(3),
             _ => None,
         }
     }
@@ -29,7 +27,7 @@ impl Desk {
     /// The next width, or the one before.
     pub(super) fn widen(&mut self, more: bool, cx: &mut Context<Self>) {
         let Some(which) = self.has_width() else {
-            return self.say("先选笔、橡皮或文字，再调大小", cx);
+            return self.say("先拿笔、橡皮或写字，再调大小", cx);
         };
         let now = &mut self.widths[which];
         *now = if more {
@@ -37,21 +35,14 @@ impl Desk {
         } else {
             now.saturating_sub(1)
         };
-        let (name, all) = [("笔", PENS), ("橡皮", ERASERS), ("文字", LETTERS)][which];
-        let said = format!("{name}的大小：第 {} 级，共 {} 级", *now + 1, all.len());
+        let name = ["草稿笔", "线稿笔", "橡皮", "字"][which];
+        let said = format!("{name}的大小：第 {} 级，共 {} 级", *now + 1, PENS.len());
         self.say(said, cx);
     }
 
-    /// As steady as the next one says, and after the last one not at all.
-    pub(super) fn steady(&mut self, cx: &mut Context<Self>) {
-        self.store.steady = (self.store.steady + 1) % REACH.len();
-        self.store.keep();
-        cx.notify();
-    }
-
-    /// How far the line stays behind the hand, in units of a picture that is so wide on the page.
-    pub(super) fn reach(&self, area: Area) -> f32 {
-        REACH[self.store.steady].1 / self.view.k * WIDE / area.w
+    /// How far the line stays behind the hand, in units of a picture.
+    pub(super) fn reach(&self) -> f32 {
+        REACH[self.store.steady].1 / self.view.k
     }
 
     /// Nearer or farther, where the mouse or the pen is.
@@ -66,40 +57,36 @@ impl Desk {
         let over = self.bounds.contains(&at).then_some(at);
         if over != self.over {
             self.over = over;
-            if matches!(self.tool, Tool::Pen | Tool::Eraser) {
+            // The circle goes along, and the cursor says what is there.
+            if self.wall || matches!(self.tool, Tool::Pen | Tool::Eraser) {
                 cx.notify();
             }
         }
     }
 
     /// The circle that a pen pressed half would fill: its middle, and how far it reaches.
-    pub(super) fn tip(&self, sheet: &Sheet) -> Option<(Point<Pixels>, f32)> {
+    pub(super) fn tip(&self) -> Option<(Point<Pixels>, f32)> {
         let at = self.over?;
-        if self.space || self.pan.is_some() || self.menu.is_some() {
+        if self.space.is_some() || self.pan.is_some() || self.player.holds() {
             return None;
         }
         let wide = match self.live.as_ref().map(|l| &l.mark) {
             Some(Mark::Stroke(stroke)) => stroke.width,
             Some(_) => return None,
-            None => {
-                let (x, y) = self.on_page(at);
-                if !sheet.cells.iter().any(|c| c.has(x, y)) {
-                    return None;
-                }
-                match self.tool {
-                    Tool::Pen => PENS[self.widths[0]],
-                    Tool::Eraser => ERASERS[self.widths[1]],
-                    _ => return None,
-                }
-            }
+            None if !self.free(at) || self.film_seen().is_some() => return None,
+            None => match self.has_width()? {
+                2 => ERASERS[self.widths[2]],
+                3 => return None,
+                pen => PENS[self.widths[pen]],
+            },
         };
-        let far = wide / 2. * sheet.cells.first()?.w / WIDE * self.view.k;
+        let far = wide / 2. * self.view.k;
         // Smaller ones are hidden by the cross.
         (far >= 3.).then_some((at, far))
     }
 
-    pub(super) fn paint_tip(&self, sheet: &Sheet, window: &mut Window) {
-        let Some((at, far)) = self.tip(sheet) else {
+    pub(super) fn paint_tip(&self, window: &mut Window) {
+        let Some((at, far)) = self.tip() else {
             return;
         };
         if self.live.is_none() && !window.is_window_hovered() {

@@ -6,9 +6,11 @@ use gpui::{Entity, Image, ImageFormat, Modifiers, MouseButton, TestAppContext, V
 use serde_json::json;
 
 use super::*;
+use crate::board::Layout;
 use crate::file::tests::{png, Folder};
 use crate::ink::Layers;
 use crate::pen::Touch;
+use crate::sheet::Sheet;
 
 type Cx<'a> = &'a mut VisualTestContext;
 
@@ -27,15 +29,23 @@ fn open<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a
     (desk, cx)
 }
 
-/// Where something in the n-th cell of the page is in the window: parts of its size from its corner.
+/// Where something in the picture of a shot is in the window: parts of its size from its corner. Goes there first.
 fn spot(desk: &Entity<Desk>, n: usize, (x, y): (f32, f32), cx: Cx) -> Point<Pixels> {
+    desk.update(cx, |d, cx| {
+        if d.slot.shot != n {
+            d.go(
+                Slot {
+                    shot: n,
+                    last: false,
+                },
+                cx,
+            );
+        }
+    });
+    cx.run_until_parked();
     desk.update(cx, |d, _| {
-        let cell = d.sheet().cells[n];
-        let (v, o) = (d.view, d.bounds.origin);
-        point(
-            o.x + px(v.x + (cell.x + cell.w * x) * v.k),
-            o.y + px(v.y + (cell.y + cell.h * y) * v.k),
-        )
+        let at = d.place(d.sheet());
+        at.origin + point(at.size.width * x, at.size.height * y)
     })
 }
 
@@ -50,6 +60,13 @@ fn draw(desk: &Entity<Desk>, n: usize, line: &[(f32, f32)], how: Modifiers, cx: 
 }
 
 const WAVE: [(f32, f32); 5] = [(0.1, 0.2), (0.3, 0.6), (0.5, 0.3), (0.7, 0.8), (0.9, 0.4)];
+const NONE: Modifiers = Modifiers {
+    control: false,
+    alt: false,
+    shift: false,
+    platform: false,
+    function: false,
+};
 
 fn marks(desk: &Entity<Desk>, shot: usize, cx: Cx) -> Vec<Arc<Mark>> {
     desk.update(cx, |d, _| d.board.shot(shot).first.marks.clone())
@@ -77,7 +94,7 @@ fn assert_shown(desk: &Entity<Desk>, slot: Slot, cx: Cx) {
 fn what_is_drawn_is_there_and_goes_step_by_step(cx: &mut TestAppContext) {
     let folder = Folder::new("draw");
     let (desk, cx) = open(&folder, cx);
-    draw(&desk, 1, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 1, &WAVE, NONE, cx);
     let slot = |shot| Slot { shot, last: false };
     assert_shown(&desk, slot(1), cx);
     let first = marks(&desk, 1, cx);
@@ -96,9 +113,9 @@ fn what_is_drawn_is_there_and_goes_step_by_step(cx: &mut TestAppContext) {
     assert!((from.y + 0.3 * 562.5).abs() < 3., "{from:?}");
 
     cx.simulate_keystrokes("1");
-    draw(&desk, 1, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 1, &WAVE, NONE, cx);
     cx.simulate_keystrokes("2 e");
-    draw(&desk, 1, &[(0.2, 0.5), (0.8, 0.5)], Modifiers::none(), cx);
+    draw(&desk, 1, &[(0.2, 0.5), (0.8, 0.5)], NONE, cx);
     assert_shown(&desk, slot(1), cx);
     let all = marks(&desk, 1, cx);
     let kinds = all.iter().map(|m| match &**m {
@@ -127,16 +144,10 @@ fn what_is_drawn_is_there_and_goes_step_by_step(cx: &mut TestAppContext) {
 fn the_other_tools_draw_theirs_and_slips_leave_nothing(cx: &mut TestAppContext) {
     let folder = Folder::new("tools");
     let (desk, cx) = open(&folder, cx);
-    for key in ["a", "s", "r"] {
+    for (key, y) in [("a", 0.2), ("s", 0.5), ("r", 0.7)] {
         cx.simulate_keystrokes(key);
-        draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-        draw(
-            &desk,
-            0,
-            &[(0.5, 0.5), (0.501, 0.501)],
-            Modifiers::none(),
-            cx,
-        );
+        draw(&desk, 0, &[(0.2, y), (0.6, y + 0.1)], NONE, cx);
+        draw(&desk, 0, &[(0.8, y), (0.801, y)], NONE, cx);
     }
     let all = marks(&desk, 0, cx);
     assert!(matches!(
@@ -167,7 +178,8 @@ fn the_pen_has_its_pressure_and_its_other_end_erases(cx: &mut TestAppContext) {
     let folder = Folder::new("pen");
     let (desk, cx) = open(&folder, cx);
     let line: Vec<_> = WAVE.iter().map(|p| spot(&desk, 0, *p, cx)).collect();
-    let outside = desk.update(cx, |d, _| d.bounds.origin + point(px(2.), px(2.)));
+    // On the row of shots, which is no paper.
+    let outside = desk.update(cx, |d, _| d.bounds.bottom_right() - point(px(300.), px(5.)));
     for eraser in [false, true] {
         cx.update(|window, cx| {
             let scale = window.scale_factor();
@@ -224,8 +236,8 @@ fn the_mouse_that_moves_along_with_a_pen_does_not_lift_it(cx: &mut TestAppContex
             };
             desk.update(cx, |d, cx| d.pen(&[what], window, cx));
         });
-        cx.simulate_mouse_move(*at, None, Modifiers::none());
-        cx.simulate_mouse_up(*at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(*at, None, NONE);
+        cx.simulate_mouse_up(*at, MouseButton::Left, NONE);
     }
     assert!(marks(&desk, 0, cx).is_empty(), "it still touches");
     cx.update(|window, cx| desk.update(cx, |d, cx| d.pen(&[Pen::Up], window, cx)));
@@ -247,13 +259,13 @@ fn a_board_is_saved_by_itself_and_open_the_next_time(cx: &mut TestAppContext) {
         !boards.exists(),
         "nothing is made before something is drawn"
     );
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     cx.executor().advance_clock(SAVE);
     cx.run_until_parked();
     let files = file::list(&boards);
     assert_eq!(files.len(), 1);
     assert_eq!(file::open(&files[0]).unwrap().used(), 1);
-    draw(&desk, 2, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 2, &WAVE, NONE, cx);
     assert!(desk.update(cx, |d, cx| d.keep_now(cx)));
     assert_eq!(file::list(&boards), files);
 
@@ -279,7 +291,7 @@ fn a_board_that_cannot_be_read_is_left_alone(cx: &mut TestAppContext) {
     fs::write(data.join("settings.json"), text).unwrap();
     let (desk, cx) = open(&folder, cx);
     desk.update(cx, |d, _| assert!(d.said.contains("旧的")));
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     assert!(desk.update(cx, |d, cx| d.keep_now(cx)));
     assert_eq!(fs::read(&broken).unwrap(), b"not a board");
     assert_eq!(file::list(&boards).len(), 2);
@@ -291,7 +303,7 @@ fn a_window_that_could_not_save_asks_once(cx: &mut TestAppContext) {
     let (desk, cx) = open(&folder, cx);
     // A file where the folder should be.
     fs::write(folder.0.join("boards"), "").unwrap();
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     desk.update(cx, |d, cx| {
         assert!(!d.goes(cx) && d.alarm);
         assert!(d.goes(cx));
@@ -305,33 +317,37 @@ fn a_window_that_could_not_save_asks_once(cx: &mut TestAppContext) {
     assert_eq!(file::list(&folder.0.join("boards")).len(), 1);
 }
 
+fn image(cx: Cx) -> image::RgbImage {
+    cx.run_until_parked();
+    let item = cx.read_from_clipboard().expect("a copy");
+    let Some(ClipboardEntry::Image(image)) = item.entries().first() else {
+        panic!("no picture");
+    };
+    image::load_from_memory(&image.bytes).unwrap().into_rgb8()
+}
+
 #[gpui::test]
-fn copies_are_pictures_of_the_page_and_of_the_cell(cx: &mut TestAppContext) {
+fn copies_are_pictures_of_the_shot_and_of_the_page(cx: &mut TestAppContext) {
     let folder = Folder::new("copy");
     let (desk, cx) = open(&folder, cx);
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-    let mut size = |keys: &str| {
-        cx.simulate_keystrokes(keys);
-        cx.run_until_parked();
-        let item = cx.read_from_clipboard().expect("a copy");
-        let Some(ClipboardEntry::Image(image)) = item.entries().first() else {
-            panic!("no picture");
-        };
-        image::load_from_memory(&image.bytes)
-            .unwrap()
-            .into_rgb8()
-            .dimensions()
-    };
-    assert_eq!(size("ctrl-shift-c"), (1920, 1080));
-    let sheet = Sheet::new(&Board::default(), 0, true);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("ctrl-c");
+    let one = image(cx);
+    assert_eq!(one.dimensions(), (1920, 1080));
+    // The lines that help are only for the hand.
+    desk.update(cx, |d, _| (d.store.thirds, d.store.safe) = (true, true));
+    cx.simulate_keystrokes("ctrl-c");
+    assert!(image(cx) == one);
+    cx.simulate_keystrokes("ctrl-e ctrl-c");
+    let sheet = Sheet::new(&Board::default(), 0);
     let page = ((sheet.w * 2.).round() as u32, (sheet.h * 2.).round() as u32);
-    assert_eq!(size("ctrl-c"), page);
+    assert_eq!(image(cx).dimensions(), page);
 }
 
 #[gpui::test]
 fn a_picture_is_put_under_the_drawing(cx: &mut TestAppContext) {
     let folder = Folder::new("reference");
-    let (desk, cx) = open(&folder, cx);
+    let (desk, cx) = told(&folder, cx);
     cx.simulate_keystrokes("tab");
     let image = Image::from_bytes(ImageFormat::Png, png(64, 48));
     cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
@@ -344,11 +360,14 @@ fn a_picture_is_put_under_the_drawing(cx: &mut TestAppContext) {
         d.step(true, cx);
         assert_eq!(d.board.shot(1).first.opacity, 50);
         d.step(true, cx);
-        assert!(d.board.shot(1).blank());
+        assert!(d.board.shot(1).first.blank());
+        d.show_all(true, cx);
     });
+    cx.run_until_parked();
+    // On the wall it goes to the shot it is let go on.
     let file = folder.0.join("a.png");
     fs::write(&file, png(20, 20)).unwrap();
-    let at = spot(&desk, 3, (0.5, 0.5), cx);
+    let at = on_wall(&desk, 3, cx).center();
     let paths = ExternalPaths([file].into_iter().collect());
     desk.update(cx, |d, cx| d.dropped(&paths, at, cx));
     cx.run_until_parked();
@@ -358,86 +377,237 @@ fn a_picture_is_put_under_the_drawing(cx: &mut TestAppContext) {
     });
 }
 
-#[gpui::test]
-fn keys_go_from_cell_to_cell_and_near_and_far(cx: &mut TestAppContext) {
-    let folder = Folder::new("keys");
-    let (desk, cx) = open(&folder, cx);
-    let where_ = |cx: Cx| desk.update(cx, |d, _| (d.slot.shot, d.page, d.alone));
-    cx.simulate_keystrokes("tab tab shift-tab f");
-    cx.run_until_parked();
-    assert_eq!(where_(cx), (1, 0, true));
-    let near = desk.update(cx, |d, _| d.view.k);
-    // The next page is there once this one is used.
-    cx.simulate_keystrokes("0 pagedown");
-    assert_eq!(where_(cx), (1, 0, false));
-    cx.run_until_parked();
-    assert!(desk.update(cx, |d, _| d.view.k) < near);
-    draw(&desk, 4, &WAVE, Modifiers::none(), cx);
-    cx.simulate_keystrokes("tab");
-    assert_eq!(where_(cx), (5, 1, false));
-    cx.simulate_keystrokes("pagedown");
-    assert_eq!(where_(cx), (5, 1, false));
-    cx.simulate_keystrokes("pageup shift-tab");
-    assert_eq!(where_(cx), (0, 0, false));
-    // What a step takes back is seen.
-    cx.simulate_keystrokes("pagedown ctrl-z");
-    assert_eq!(where_(cx), (4, 0, false));
+/// Where a shot is on the wall.
+fn on_wall(desk: &Entity<Desk>, n: usize, cx: Cx) -> Bounds<Pixels> {
+    desk.update(cx, |d, _| {
+        assert!(d.wall);
+        let other = d.others().into_iter().find(|o| o.0 == n);
+        other.map_or_else(|| d.place(d.sheet()), |o| o.1)
+    })
 }
 
 #[gpui::test]
-fn another_layout_shows_the_same_shots(cx: &mut TestAppContext) {
+fn keys_go_from_shot_to_shot_and_to_all_of_them(cx: &mut TestAppContext) {
+    let folder = Folder::new("keys");
+    let (desk, cx) = open(&folder, cx);
+    let where_ = |cx: Cx| desk.update(cx, |d, _| (d.slot.shot, d.wall));
+    // The next one is there once this one is used.
+    cx.simulate_keystrokes("tab");
+    assert_eq!(where_(cx), (0, false));
+    assert!(desk.update(cx, |d, _| d.said.contains("空的")));
+    draw(&desk, 0, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("tab tab");
+    assert_eq!(where_(cx), (1, false));
+    cx.simulate_keystrokes("shift-tab left right pageup 0");
+    assert_eq!(where_(cx), (0, true));
+    let far = desk.update(cx, |d, _| d.view.k);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(where_(cx), (0, false));
+    assert!(desk.update(cx, |d, _| d.view.k) > far * 1.5);
+    draw(&desk, 4, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("home");
+    assert_eq!(where_(cx), (0, false));
+    cx.simulate_keystrokes("end");
+    assert_eq!(where_(cx), (4, false));
+    // What a step takes back is seen.
+    cx.simulate_keystrokes("home ctrl-z");
+    assert_eq!(where_(cx), (4, false));
+}
+
+#[gpui::test]
+fn the_wall_shows_all_and_takes_the_shot_that_is_meant(cx: &mut TestAppContext) {
+    let folder = Folder::new("wall");
+    let (desk, cx) = told(&folder, cx);
+    let middle = desk.update(cx, |d, _| d.bounds.center());
+    // Farther than the whole picture are all of them.
+    desk.update(cx, |d, cx| d.zoom(middle, 0.9, cx));
+    cx.run_until_parked();
+    assert!(desk.update(cx, |d, _| d.wall));
+    // The first line on another one is drawn there.
+    let at = on_wall(&desk, 2, cx);
+    let line = [at.center(), at.center() + point(px(40.), px(9.))];
+    cx.simulate_mouse_down(line[0], MouseButton::Left, NONE);
+    cx.simulate_mouse_move(line[1], MouseButton::Left, NONE);
+    cx.simulate_mouse_up(line[1], MouseButton::Left, NONE);
+    cx.run_until_parked();
+    assert_eq!(marks(&desk, 2, cx).len(), 1);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.wall)), (2, true));
+    // It has not moved by that.
+    let now = on_wall(&desk, 2, cx);
+    assert!(f32::from((now.origin.x - at.origin.x).abs()) < 0.1);
+    // By its name it is put elsewhere, and is there before it is let go.
+    let name = |n: usize, cx: Cx| on_wall(&desk, n, cx).bottom_left() + point(px(20.), px(16.));
+    let (from, to) = (name(2, cx), on_wall(&desk, 0, cx).center());
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(from + (to - from) * 0.5, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    assert_eq!(acts(&desk, cx), ["c", "a", "b", "d"]);
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+    // A tap goes into it, and one after the last makes another.
+    let at = on_wall(&desk, 3, cx).center();
+    click(at, cx);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.wall)), (3, false));
+    assert!(marks(&desk, 3, cx).is_empty());
+    cx.simulate_keystrokes("0");
+    let at = on_wall(&desk, 4, cx).center();
+    click(at, cx);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.count())), (4, 5));
+    // Near to one on the wall is that one.
+    desk.update(cx, |d, cx| d.show_all(true, cx));
+    let at = on_wall(&desk, 1, cx).center();
+    desk.update(cx, |d, cx| d.zoom(at, 9., cx));
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.wall)), (1, false));
+}
+
+#[gpui::test]
+fn what_is_beside_the_picture_is_kept(cx: &mut TestAppContext) {
+    let folder = Folder::new("beside");
+    let (desk, cx) = told(&folder, cx);
+    desk.update(cx, |d, cx| {
+        assert_eq!((d.skin(), d.others().len()), (Skin::One, 0));
+        d.go_by(1, cx);
+        d.set_beside(Beside::Near, cx);
+        assert_eq!(d.skin(), Skin::Near);
+    });
+    cx.run_until_parked();
+    // A press on the next one goes there, and draws nothing.
+    let next = desk.update(cx, |d, _| d.others().into_iter().find(|o| o.0 == 2));
+    let at = next.unwrap().1.origin + point(px(20.), px(80.));
+    click(at, cx);
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (2, 1));
+    desk.update(cx, |d, cx| d.set_beside(Beside::List, cx));
+    assert!(Store::new(&folder.0.join("data")).beside == Beside::List);
+    types(&desk, What::Act, cx);
+    cx.simulate_input("!");
+    assert_eq!(acts(&desk, cx)[2], "c!");
+    // It is typed in the list itself.
+    assert!(desk.update(cx, |d, _| d.card.is_none()));
+    draw(&desk, 2, &WAVE, NONE, cx);
+    assert_eq!(marks(&desk, 2, cx).len(), 1);
+}
+
+/// Something that opens a card.
+fn opener(desk: &Entity<Desk>, name: &'static str, cx: Cx) -> Point<Pixels> {
+    cx.run_until_parked();
+    desk.update(cx, |d, _| d.spots.borrow()[name].center())
+}
+
+#[gpui::test]
+fn one_card_is_open_at_a_time_and_a_press_elsewhere_closes_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("cards");
+    let (desk, cx) = told(&folder, cx);
+    let card = |cx: Cx| desk.update(cx, |d, _| d.card);
+    let places = [
+        ("size", Card::Size),
+        ("way", Card::Way),
+        ("words", Card::Words),
+        ("eye", Card::Eye),
+        ("boards", Card::Boards),
+        ("ratios", Card::Ratios),
+    ];
+    for (name, opens) in places {
+        let at = opener(&desk, name, cx);
+        click(at, cx);
+        assert_eq!(card(cx), Some(opens), "{name}");
+    }
+    for (name, opens) in places {
+        let at = opener(&desk, name, cx);
+        click(at, cx);
+        assert_eq!(card(cx), Some(opens), "{name}");
+        click(at, cx);
+        assert_eq!(card(cx), None, "{name}: the same button closes it");
+    }
+    let at = opener(&desk, "way", cx);
+    click(at, cx);
+    // On the picture it closes, and the line is drawn.
+    draw(&desk, 0, &WAVE, NONE, cx);
+    assert_eq!((card(cx), marks(&desk, 0, cx).len()), (None, 1));
+    let at = opener(&desk, "way", cx);
+    click(at, cx);
+    cx.simulate_keystrokes("escape");
+    assert_eq!(card(cx), None);
+}
+
+#[gpui::test]
+fn the_seconds_are_dragged_or_typed(cx: &mut TestAppContext) {
+    let folder = Folder::new("seconds");
+    let (desk, cx) = told(&folder, cx);
+    let time = |cx: Cx| desk.update(cx, |d, _| d.board.shot(0).time);
+    let from = opener(&desk, "time", cx);
+    let to = from + point(px(60.), px(0.));
+    let pull = |to: Point<Pixels>, ends: &str, cx: Cx| {
+        cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(from + (to - from) * 0.5, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+        cx.simulate_keystrokes(ends);
+        cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+        cx.run_until_parked();
+    };
+    // Nobody has said how long it is: it begins at 2 seconds.
+    pull(to, "", cx);
+    assert_eq!(time(cx), 45);
+    pull(to, "escape", cx);
+    assert_eq!(time(cx), 45);
+    pull(from - point(px(400.), px(0.)), "", cx);
+    assert_eq!(time(cx), 5);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
+    assert_eq!(time(cx), 0);
+    assert!(desk.update(cx, |d, _| !d.history.can().0));
+    // A tap is for typing, and another one closes it.
+    click(from, cx);
+    assert_eq!(desk.update(cx, |d, _| d.card), Some(Card::Time));
+    cx.simulate_input("2.5");
+    assert_eq!(time(cx), 25);
+    click(from, cx);
+    assert_eq!(desk.update(cx, |d, _| d.card), None);
+    cx.simulate_keystrokes("e");
+    assert_eq!(desk.update(cx, |d, _| d.tool), Tool::Eraser);
+}
+
+#[gpui::test]
+fn other_pages_show_the_same_shots(cx: &mut TestAppContext) {
     let folder = Folder::new("layouts");
     let (desk, cx) = open(&folder, cx);
-    draw(&desk, 3, &WAVE, Modifiers::none(), cx);
-    for (layout, ..) in [
-        Layout::ALL[3],
-        Layout::ALL[2],
-        Layout::ALL[1],
-        Layout::ALL[0],
+    draw(&desk, 7, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("ctrl-e");
+    let page = |cx: Cx| desk.update(cx, |d, _| d.give.as_ref().map(|g| (g.ai, g.page)));
+    // The one with the shot that is worked on.
+    assert_eq!(page(cx), Some((false, 1)));
+    for (layout, last) in [
+        (Layout::Grid, 1),
+        (Layout::Thumbs, 0),
+        (Layout::Pairs, 3),
+        (Layout::Japanese, 1),
     ] {
         desk.update(cx, |d, cx| d.set_layout(layout, cx));
         cx.run_until_parked();
-        desk.update(cx, |d, _| {
-            assert_eq!(
-                d.slot,
-                Slot {
-                    shot: 3,
-                    last: false
-                }
-            );
-            assert!(d.area(d.slot).is_some(), "{layout:?}");
-        });
-        assert_shown(
-            &desk,
-            Slot {
-                shot: 3,
-                last: false,
-            },
-            cx,
-        );
+        assert_eq!(page(cx), Some((false, 0)));
+        cx.simulate_keystrokes("pagedown pagedown pagedown pagedown pagedown");
+        cx.run_until_parked();
+        assert_eq!(page(cx), Some((false, last)), "{layout:?}");
     }
-    desk.update(cx, |d, cx| d.set_layout(Layout::Pairs, cx));
-    cx.simulate_keystrokes("tab");
-    cx.run_until_parked();
-    assert_eq!(desk.update(cx, |d, _| d.title()), "镜头 4 尾帧");
-    draw(&desk, 3, &WAVE, Modifiers::none(), cx);
+    // The keys of the pens do nothing here, and Escape goes back to the shot.
+    cx.simulate_keystrokes("e left escape");
+    assert_eq!(page(cx), None);
     desk.update(cx, |d, cx| {
-        assert_eq!(d.board.shot(3).last.marks.len(), 1);
+        assert_eq!((d.tool, d.slot.shot), (Tool::Pen, 7));
         d.set_ratio(1, cx);
     });
     cx.run_until_parked();
     assert_shown(
         &desk,
         Slot {
-            shot: 3,
-            last: true,
+            shot: 7,
+            last: false,
         },
         cx,
     );
 }
 
 #[gpui::test]
-fn the_page_is_held_with_the_space_bar_and_grows_at_the_mouse(cx: &mut TestAppContext) {
+fn the_picture_is_held_with_the_space_bar_and_grows_at_the_mouse(cx: &mut TestAppContext) {
     let folder = Folder::new("view");
     let (desk, cx) = open(&folder, cx);
     let view = |cx: Cx| desk.update(cx, |d, _| d.view);
@@ -445,41 +615,48 @@ fn the_page_is_held_with_the_space_bar_and_grows_at_the_mouse(cx: &mut TestAppCo
     let at = spot(&desk, 0, (0.5, 0.5), cx);
     cx.update(|window, cx| {
         desk.update(cx, |d, cx| {
-            let on = d.on_page(at);
+            let on = d.on_sheet(at);
             d.zoom(at, 1.5, cx);
-            let now = d.on_page(at);
+            let now = d.on_sheet(at);
             assert!((on.0 - now.0).abs() < 0.1 && (on.1 - now.1).abs() < 0.1);
-            d.space = true;
+            d.space = Some(Instant::now());
             window.refresh();
         });
     });
     cx.run_until_parked();
     let zoomed = view(cx);
     assert!((zoomed.k / before.k - 1.5).abs() < 0.001);
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_move(
-        at + point(px(30.), px(-9.)),
-        MouseButton::Left,
-        Modifiers::none(),
-    );
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_down(at, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(at + point(px(30.), px(-9.)), MouseButton::Left, NONE);
+    cx.simulate_mouse_up(at, MouseButton::Left, NONE);
     let held = view(cx);
     assert_eq!((held.x - zoomed.x, held.y - zoomed.y), (30., -9.));
     assert!(marks(&desk, 0, cx).is_empty());
-}
-
-/// The middle of an area of the page, in the window.
-fn on(desk: &Entity<Desk>, area: impl Fn(&Sheet) -> Area, cx: Cx) -> Point<Pixels> {
+    // It was held, so letting go of the space bar plays nothing.
+    let space = |down: bool, cx: Cx| {
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        if down {
+            cx.simulate_keystrokes("space");
+        } else {
+            cx.simulate_event(KeyUpEvent { keystroke });
+        }
+        cx.run_until_parked();
+    };
     desk.update(cx, |d, _| {
-        let (a, v, o) = (area(&d.sheet()), d.view, d.bounds.origin);
-        let (x, y) = (a.x + a.w / 2., a.y + a.h / 2.);
-        point(o.x + px(v.x + x * v.k), o.y + px(v.y + y * v.k))
-    })
+        d.board.shot_mut(0).act = "a".into();
+        d.space = Some(Instant::now() - TAP * 2);
+    });
+    space(false, cx);
+    assert!(desk.update(cx, |d, _| !d.player.timed() && d.space.is_none()));
+    // A tap does.
+    space(true, cx);
+    space(false, cx);
+    assert!(desk.update(cx, |d, _| d.player.timed()));
 }
 
 fn click(at: Point<Pixels>, cx: Cx) {
-    cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_down(at, MouseButton::Left, NONE);
+    cx.simulate_mouse_up(at, MouseButton::Left, NONE);
     cx.run_until_parked();
 }
 
@@ -506,10 +683,16 @@ fn told<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a
     (desk, cx)
 }
 
+/// Goes to the box where this is typed.
+fn types(desk: &Entity<Desk>, what: What, cx: Cx) {
+    cx.update(|window, cx| desk.update(cx, |d, cx| d.focus_field(what, window, cx)));
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
     let folder = Folder::new("typed");
-    let (desk, cx) = open(&folder, cx);
+    let (desk, cx) = told(&folder, cx);
     let shot = |n: usize, cx: Cx| {
         desk.update(cx, |d, _| {
             let shot = d.board.shot(n);
@@ -517,11 +700,10 @@ fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
         })
     };
     let is = |time: u32, act: &str, say: &str| (time, act.to_string(), say.to_string());
-    // Where it stands on the page it is pressed to be written.
-    let act = on(&desk, |s| s.fields.iter().find(|f| f.1 == 1).unwrap().0, cx);
-    click(act, cx);
+    cx.simulate_keystrokes("tab");
+    types(&desk, What::Act, cx);
     // Letters that are tools elsewhere, and numbers that are layers.
-    cx.simulate_input("bear 12");
+    cx.simulate_input("ear 12");
     assert_eq!(shot(1, cx), is(0, "bear 12", ""));
     desk.update(cx, |d, _| {
         assert_eq!((d.tool, d.layer, d.slot.shot), (Tool::Pen, Layer::Ink, 1));
@@ -529,25 +711,28 @@ fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("tab");
     cx.simulate_input("wind");
-    // From the last box to the first one of the next shot.
+    // From the last box to the first one of the next shot, and back.
     cx.simulate_keystrokes("tab");
-    cx.simulate_input("2.5");
-    cx.simulate_keystrokes("enter");
     cx.simulate_input("x");
     assert_eq!(shot(1, cx), is(0, "bear 12", "wind"));
-    assert_eq!(shot(2, cx), is(25, "x", ""));
-    cx.simulate_keystrokes("shift-tab shift-tab shift-tab");
+    assert_eq!(shot(2, cx), is(0, "cx", ""));
+    cx.simulate_keystrokes("shift-tab");
     cx.simulate_input("s");
-    assert_eq!(shot(1, cx), is(0, "bear 12s", "wind"));
+    assert_eq!(shot(1, cx), is(0, "bear 12", "winds"));
+    types(&desk, What::Time, cx);
+    cx.simulate_input("2.5");
+    assert_eq!(shot(1, cx), is(25, "bear 12", "winds"));
     // The keys are for the drawing again.
-    cx.simulate_keystrokes("escape e");
-    assert_eq!(desk.update(cx, |d, _| d.tool), Tool::Eraser);
+    cx.simulate_keystrokes("enter e");
+    desk.update(cx, |d, _| {
+        assert!(d.tool == Tool::Eraser && d.card.is_none())
+    });
     let steps = [
+        (1, is(0, "bear 12", "winds")),
         (1, is(0, "bear 12", "wind")),
-        (2, is(25, "", "")),
-        (2, is(0, "", "")),
+        (2, is(0, "c", "")),
         (1, is(0, "bear 12", "")),
-        (1, is(0, "", "")),
+        (1, is(0, "b", "")),
     ];
     for (n, want) in steps {
         cx.simulate_keystrokes("ctrl-z");
@@ -566,31 +751,33 @@ fn what_is_typed_belongs_to_the_shot_and_is_one_step(cx: &mut TestAppContext) {
 fn what_was_typed_in_one_shot_does_not_come_back_in_another(cx: &mut TestAppContext) {
     let folder = Folder::new("back");
     let (desk, cx) = open(&folder, cx);
-    let act = |n: usize| move |s: &Sheet| s.fields.iter().find(|f| f.1 == n).unwrap().0;
-    let (one, two) = (on(&desk, act(0), cx), on(&desk, act(1), cx));
+    let act = |shot: usize, cx: Cx| {
+        desk.update(cx, |d, cx| d.go(Slot { shot, last: false }, cx));
+        types(&desk, What::Act, cx);
+    };
     // Both are empty again, so nothing about the box itself says that it is of another shot.
-    click(one, cx);
+    act(0, cx);
     cx.simulate_input("k");
     cx.simulate_keystrokes("backspace");
-    click(two, cx);
+    act(1, cx);
     cx.simulate_keystrokes("ctrl-z");
     assert!(acts(&desk, cx).is_empty());
     // A stroke was drawn after the word: it is the first to go, and then the word.
-    click(one, cx);
+    act(0, cx);
     cx.simulate_input("a");
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-    click(one, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    act(0, cx);
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(acts(&desk, cx), ["a"]);
     assert!(marks(&desk, 0, cx).is_empty());
     cx.simulate_keystrokes("ctrl-z");
     assert!(acts(&desk, cx).is_empty());
     // Another board has nothing of it, either.
-    click(one, cx);
+    act(0, cx);
     cx.simulate_input("k");
     cx.simulate_keystrokes("backspace");
     desk.update(cx, |d, cx| d.begin_new(cx));
-    click(one, cx);
+    act(0, cx);
     cx.simulate_keystrokes("ctrl-z");
     assert!(acts(&desk, cx).is_empty());
 }
@@ -623,9 +810,7 @@ fn what_is_no_time_changes_nothing(cx: &mut TestAppContext) {
             (d.board.shot(0).time, text)
         })
     };
-    let field = |s: &Sheet| s.fields.iter().find(|f| f.2 == What::Time).unwrap().0;
-    let at = on(&desk, field, cx);
-    click(at, cx);
+    types(&desk, What::Time, cx);
     cx.simulate_input("3");
     assert_eq!(time(cx), (30, "3".into()));
     cx.simulate_input("x");
@@ -634,8 +819,7 @@ fn what_is_no_time_changes_nothing(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(time(cx), (30, "3".into()));
     // It is typed and taken away again: that is no step.
-    let at = on(&desk, |s| s.fields[0].0, cx);
-    click(at, cx);
+    types(&desk, What::Act, cx);
     cx.simulate_input("k");
     cx.simulate_keystrokes("backspace escape ctrl-z");
     cx.run_until_parked();
@@ -677,9 +861,9 @@ fn a_note_is_written_moved_changed_and_taken_away(cx: &mut TestAppContext) {
     let on_it = spot(&desk, 0, (0.31, 0.5), cx);
     let to = spot(&desk, 0, (0.51, 0.7), cx);
     let drag = |from, to, cx: Cx| {
-        cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-        cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+        cx.simulate_mouse_up(to, MouseButton::Left, NONE);
         cx.run_until_parked();
     };
     drag(on_it, to, cx);
@@ -690,10 +874,17 @@ fn a_note_is_written_moved_changed_and_taken_away(cx: &mut TestAppContext) {
     let (_, x, y) = note(cx).unwrap();
     assert!(x < 1000. && y < 282., "{x} {y}");
     cx.simulate_keystrokes("ctrl-z");
-    // The first press picks it, the second one is for its text.
+    // A press picks it, and says what can be done with it.
     click(to, cx);
-    assert!(desk.update(cx, |d, _| d.note.is_none() && d.picked.is_some()));
-    click(to, cx);
+    desk.update(cx, |d, _| {
+        assert!(d.note.is_none() && d.picked.is_some() && d.card == Some(Card::Mark));
+    });
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            let slot = d.slot;
+            d.write_note(slot, Dot::default(), Some(0), window, cx);
+        });
+    });
     assert!(desk.update(cx, |d, _| d.note.is_some()));
     cx.simulate_input("s");
     cx.simulate_keystrokes("enter");
@@ -704,8 +895,12 @@ fn a_note_is_written_moved_changed_and_taken_away(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(note(cx).unwrap().0, "teas");
     // With no text left it is gone.
-    cx.simulate_keystrokes("t");
-    click(to, cx);
+    cx.update(|window, cx| {
+        desk.update(cx, |d, cx| {
+            let slot = d.slot;
+            d.write_note(slot, Dot::default(), Some(0), window, cx);
+        });
+    });
     cx.simulate_keystrokes("ctrl-a backspace escape");
     assert_eq!(note(cx), None);
 }
@@ -715,15 +910,15 @@ fn marks_are_picked_and_strokes_are_not(cx: &mut TestAppContext) {
     let folder = Folder::new("picked");
     let (desk, cx) = open(&folder, cx);
     let line = [(0.2, 0.5), (0.8, 0.5)];
-    draw(&desk, 0, &line, Modifiers::none(), cx);
+    draw(&desk, 0, &line, NONE, cx);
     cx.simulate_keystrokes("v");
     let middle = spot(&desk, 0, (0.5, 0.5), cx);
     click(middle, cx);
     assert_eq!(desk.update(cx, |d, _| d.picked), None);
     cx.simulate_keystrokes("a");
-    draw(&desk, 0, &line, Modifiers::none(), cx);
+    draw(&desk, 0, &line, NONE, cx);
     cx.simulate_keystrokes("v");
-    draw(&desk, 0, &[(0.5, 0.5), (0.5, 0.7)], Modifiers::none(), cx);
+    draw(&desk, 0, &[(0.5, 0.5), (0.5, 0.7)], NONE, cx);
     let all = marks(&desk, 0, cx);
     let Mark::Camera(a, b) = &*all[1] else {
         panic!("another mark");
@@ -732,10 +927,10 @@ fn marks_are_picked_and_strokes_are_not(cx: &mut TestAppContext) {
     assert_shown(&desk, Slot::default(), cx);
     // Escape lets it go where it was.
     let from = spot(&desk, 0, (0.5, 0.7), cx);
-    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_move(middle, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(middle, MouseButton::Left, NONE);
     cx.simulate_keystrokes("escape");
-    cx.simulate_mouse_up(middle, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(middle, MouseButton::Left, NONE);
     assert_eq!(marks(&desk, 0, cx), all);
     // Not from another picture.
     cx.simulate_keystrokes("tab delete shift-tab delete");
@@ -758,14 +953,14 @@ fn marks_are_picked_and_strokes_are_not(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn after_a_note_the_keys_are_for_the_page_again(cx: &mut TestAppContext) {
+fn after_a_note_the_keys_are_for_the_picture_again(cx: &mut TestAppContext) {
     let folder = Folder::new("keys");
     let (desk, cx) = open(&folder, cx);
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     let at = spot(&desk, 0, (0.3, 0.5), cx);
     let beside = spot(&desk, 0, (0.3, 0.9), cx);
-    for ends in ["pagedown", "ctrl-y", "ctrl-z", "wheel"] {
-        cx.simulate_keystrokes("pageup t");
+    for ends in ["ctrl-y", "ctrl-z", "wheel"] {
+        cx.simulate_keystrokes("f t");
         click(at, cx);
         assert!(desk.update(cx, |d, _| d.note.is_some()), "{ends}");
         match ends {
@@ -781,27 +976,40 @@ fn after_a_note_the_keys_are_for_the_page_again(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("e");
         let tool = desk.update(cx, |d, _| d.tool);
         assert_eq!(tool, Tool::Eraser, "{ends}");
-        cx.simulate_keystrokes("0");
+        cx.simulate_keystrokes("b");
     }
+}
+
+/// The mouse is on the row of shots, so it comes up. Where a shot is in it.
+fn in_row(desk: &Entity<Desk>, n: usize, cx: Cx) -> Bounds<Pixels> {
+    let low = desk.update(cx, |d, _| d.bounds.bottom_right() - point(px(9.), px(5.)));
+    cx.simulate_mouse_move(low, None, NONE);
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let (row, seg) = (d.frame().row(), d.segs()[n]);
+        assert!(row.y + row.h < f32::from(d.bounds.size.height) + 0.1);
+        Bounds {
+            origin: point(px(row.x + seg.x - d.player.scroll), px(row.y + 14.)),
+            size: gpui::size(px(seg.w), px(64.)),
+        }
+    })
 }
 
 #[gpui::test]
 fn shots_change_their_order(cx: &mut TestAppContext) {
     let folder = Folder::new("order");
     let (desk, cx) = told(&folder, cx);
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-    // The number of the first is held and let go below the third.
-    let grip = on(&desk, |s| s.grips[0], cx);
-    let low = |s: &Sheet| Area {
-        y: s.shots[2].y + s.shots[2].h * 0.7,
-        h: 4.,
-        ..s.shots[2]
+    draw(&desk, 0, &WAVE, NONE, cx);
+    let (from, to) = (in_row(&desk, 0, cx).center(), in_row(&desk, 2, cx).center());
+    let hold = |from: Point<Pixels>, to: Point<Pixels>, cx: Cx| {
+        cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(from + (to - from) * 0.5, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
     };
-    let to = on(&desk, low, cx);
-    cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
-    assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
-    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    // The others make room before it is let go.
+    hold(from, to, cx);
+    assert_eq!(acts(&desk, cx), ["b", "c", "a", "d"]);
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
     assert_eq!(acts(&desk, cx), ["b", "c", "a", "d"]);
     let slot = Slot {
         shot: 2,
@@ -814,15 +1022,17 @@ fn shots_change_their_order(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_shown(&desk, slot, cx);
-    // A press alone picks the shot, and Escape lets it stay.
-    let grip = on(&desk, |s| s.grips[1], cx);
-    click(grip, cx);
+    // A press alone goes to the shot, and Escape lets it be where it was.
+    let from = in_row(&desk, 1, cx).center();
+    let to = in_row(&desk, 3, cx).center();
+    click(from, cx);
     assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (1, 3));
-    cx.simulate_mouse_down(grip, MouseButton::Left, Modifiers::none());
-    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::none());
+    hold(from, to, cx);
+    assert_eq!(acts(&desk, cx), ["b", "a", "d", "c"]);
     cx.simulate_keystrokes("escape");
-    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
     assert_eq!(acts(&desk, cx), ["b", "c", "a", "d"]);
+    assert_eq!(desk.update(cx, |d, _| d.slot.shot), 1);
 
     cx.simulate_keystrokes("ctrl-right ctrl-right ctrl-right");
     assert_eq!(acts(&desk, cx), ["b", "a", "d", "c"]);
@@ -830,82 +1040,87 @@ fn shots_change_their_order(cx: &mut TestAppContext) {
     assert_eq!(acts(&desk, cx), ["b", "a", "c", "c", "d"]);
     cx.simulate_keystrokes("ctrl-enter");
     assert_eq!(acts(&desk, cx), ["b", "a", "c", "c", "", "d"]);
-    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.page)), (4, 0));
+    assert_eq!(desk.update(cx, |d, _| d.slot.shot), 4);
     cx.simulate_keystrokes("ctrl-delete shift-tab ctrl-delete");
     assert_eq!(acts(&desk, cx), ["b", "a", "c", "d"]);
     // At the end there is an empty one: that is no step.
     let steps = desk.update(cx, |d, _| d.changes);
     cx.simulate_keystrokes("tab ctrl-enter ctrl-delete ctrl-d ctrl-right ctrl-left");
-    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (5, steps));
+    assert_eq!(desk.update(cx, |d, _| (d.slot.shot, d.changes)), (4, steps));
     for _ in 0..8 {
         cx.simulate_keystrokes("ctrl-z");
     }
     assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
+    // Where the last one was there is the one before.
+    cx.simulate_keystrokes("end ctrl-delete");
+    assert_eq!(acts(&desk, cx), ["a", "b", "c"]);
+    assert_eq!(desk.update(cx, |d, _| d.slot.shot), 2);
 }
 
 #[gpui::test]
-fn the_page_for_a_program_has_line_art_only(cx: &mut TestAppContext) {
-    let folder = Folder::new("plain");
-    let (desk, cx) = told(&folder, cx);
-    draw(&desk, 1, &WAVE, Modifiers::none(), cx);
-    desk.update(cx, |d, cx| d.set_plain(true, cx));
+fn the_mouse_on_the_row_shows_a_shot_and_leaves_no_trace(cx: &mut TestAppContext) {
+    let folder = Folder::new("skim");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    let seen = |cx: Cx| desk.update(cx, |d, _| d.film_seen().map(|s| s.slot.shot));
+    let at = in_row(&desk, 3, cx).center();
+    cx.simulate_mouse_move(at, None, NONE);
+    assert_eq!(seen(cx), None, "not when it only comes by");
+    cx.executor().advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
-    let slot = |shot| Slot { shot, last: false };
-    desk.update(cx, |d, _| {
-        assert!(d.sheet().words.is_empty());
-        assert_eq!(d.area(slot(1)), Some(d.sheet().cells[1]));
-    });
-    let changes = desk.update(cx, |d, _| d.changes);
-    // Arrows and drafts would not be seen.
-    for keys in ["a", "t", "1"] {
-        cx.simulate_keystrokes(keys);
-        draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-        desk.update(cx, |d, _| {
-            assert!(d.said.contains("给人看"));
-            assert!(d.note.is_none() && d.changes == changes);
-        });
-    }
-    cx.simulate_keystrokes("2");
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-    assert_eq!(marks(&desk, 0, cx).len(), 1);
-    desk.update(cx, |d, cx| d.copy_prompt(cx));
-    let said = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
-    assert!(said.starts_with("@图1 是 2 格分镜"), "{said}");
-    assert!(said.contains("镜头 2（图上第 2 格）：b。"), "{said}");
-    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(seen(cx), Some(3));
+    let away = desk.update(cx, |d, _| d.bounds.center());
+    cx.simulate_mouse_move(away, None, NONE);
     cx.run_until_parked();
-    let item = cx.read_from_clipboard().unwrap();
-    let Some(ClipboardEntry::Image(image)) = item.entries().first() else {
-        panic!("no picture");
-    };
-    let size = image::load_from_memory(&image.bytes).unwrap().into_rgb8();
-    let sheet = desk.update(cx, |d, _| d.sheet());
-    assert_eq!(size.dimensions().1, (sheet.end * 2.).round() as u32);
-    // Nothing of it is kept in the file, and all is there again.
-    desk.update(cx, |d, cx| {
-        d.set_plain(false, cx);
-        assert_eq!(d.show, Show::default());
-        assert!(!d.sheet().words.is_empty());
-    });
+    assert_eq!((seen(cx), desk.update(cx, |d, _| d.slot.shot)), (None, 0));
 }
 
-/// It is not running any more, and every picture that is needed is there.
-fn still(desk: &Entity<Desk>, cx: Cx) {
-    cx.simulate_keystrokes("space");
+#[gpui::test]
+fn a_program_gets_line_art_and_words(cx: &mut TestAppContext) {
+    let folder = Folder::new("plain");
+    let (desk, cx) = told(&folder, cx);
+    draw(&desk, 1, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("ctrl-shift-e");
     cx.run_until_parked();
-    desk.update(cx, |d, _| assert!(!d.runs()));
+    assert!(desk.update(cx, |d, _| d.give.as_ref().unwrap().ai));
+    let text = |cx: Cx| cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+    desk.update(cx, |d, cx| d.copy_prompt(1, cx));
+    let said = text(cx);
+    assert!(said.starts_with("@图1 是首帧。"), "{said}");
+    assert!(said.ends_with("镜头 2：b。"), "{said}");
+    desk.update(cx, |d, cx| {
+        d.copy_prompt(0, cx);
+        assert!(d.said.contains("还没有线稿"));
+    });
+    assert_eq!(text(cx), said);
+    cx.simulate_keystrokes("ctrl-c");
+    let all = text(cx);
+    assert!(
+        all.contains("【02.png】") && all.contains("镜头 1：a"),
+        "{all}"
+    );
 }
 
 /// Three shots of 1, 2 (nobody has said) and 3 seconds, with a blank one between.
 fn film(desk: &Entity<Desk>, cx: Cx) {
-    draw(desk, 0, &WAVE, Modifiers::none(), cx);
-    draw(desk, 1, &WAVE, Modifiers::none(), cx);
-    draw(desk, 3, &WAVE, Modifiers::none(), cx);
-    desk.update(cx, |d, _| {
+    draw(desk, 0, &WAVE, NONE, cx);
+    draw(desk, 1, &WAVE, NONE, cx);
+    draw(desk, 3, &WAVE, NONE, cx);
+    desk.update(cx, |d, cx| {
         d.board.shot_mut(0).time = 10;
         d.board.shot_mut(3).time = 30;
-        d.slot = Slot::default();
+        d.go(Slot::default(), cx);
     });
+    cx.run_until_parked();
+}
+
+/// The film is seen and does not run, and every picture that is needed is there.
+fn still(desk: &Entity<Desk>, cx: Cx) {
+    cx.simulate_keystrokes("p");
+    assert!(desk.update(cx, |d, _| d.player.runs()));
+    cx.simulate_keystrokes("space");
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert!(!d.player.runs() && d.player.timed()));
 }
 
 #[gpui::test]
@@ -914,21 +1129,17 @@ fn a_film_runs_from_shot_to_shot_and_stops_at_its_end(cx: &mut TestAppContext) {
     let (desk, cx) = open(&folder, cx);
     // There is nothing to see yet.
     cx.simulate_keystrokes("p");
-    desk.update(cx, |d, _| assert!(d.player.is_none() && !d.said.is_empty()));
+    desk.update(cx, |d, _| assert!(!d.player.timed() && !d.said.is_empty()));
     film(&desk, cx);
-    cx.simulate_keystrokes("p");
     still(&desk, cx);
     desk.update(cx, |d, cx| {
         cx.notify();
-        let pass = |d: &mut Desk, seconds: f32, cx: &mut Context<Desk>| {
-            for _ in 0..(seconds / 0.1).round() as usize {
-                d.pass(0.1, cx);
-            }
-            d.now()
-        };
         let start = d.now().1;
         assert!(start < 0.5, "{start}");
-        assert_eq!(pass(d, 0.4, cx).0, 0);
+        for _ in 0..4 {
+            d.pass(0.1, cx);
+        }
+        assert_eq!(d.now().0, 0);
         // A window that was not drawn for a while has not missed any of it.
         let before = d.now().1;
         d.pass(60., cx);
@@ -936,7 +1147,7 @@ fn a_film_runs_from_shot_to_shot_and_stops_at_its_end(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("home right");
     cx.run_until_parked();
-    desk.update(cx, |d, _| assert_eq!(d.now(), (1, 1.)));
+    desk.update(cx, |d, _| assert_eq!((d.now(), d.slot.shot), ((1, 1.), 1)));
     cx.simulate_keystrokes("right");
     cx.run_until_parked();
     desk.update(cx, |d, cx| {
@@ -944,20 +1155,17 @@ fn a_film_runs_from_shot_to_shot_and_stops_at_its_end(cx: &mut TestAppContext) {
         for _ in 0..40 {
             d.pass(0.1, cx);
         }
-        assert_eq!(d.now(), (3, 6.));
+        assert_eq!(d.now(), (3, 5.999));
     });
     cx.simulate_keystrokes("left left");
     desk.update(cx, |d, _| assert_eq!(d.now(), (1, 1.)));
-    // Back to the page, at the shot that was looked at.
-    cx.simulate_keystrokes("escape");
+    // Back to drawing, at the shot that was looked at.
+    cx.simulate_keystrokes("escape e");
     cx.run_until_parked();
     desk.update(cx, |d, _| {
-        assert!(d.player.is_none());
-        assert_eq!(d.slot.shot, 1);
+        assert!(!d.player.timed() && !d.wall);
+        assert_eq!((d.slot.shot, d.tool), (1, Tool::Eraser));
     });
-    // Keys are the page's again.
-    cx.simulate_keystrokes("e");
-    desk.update(cx, |d, _| assert_eq!(d.tool, Tool::Eraser));
 }
 
 #[gpui::test]
@@ -965,85 +1173,81 @@ fn the_end_of_a_shot_is_dragged_and_taken_back_in_one_step(cx: &mut TestAppConte
     let folder = Folder::new("drag-end");
     let (desk, cx) = open(&folder, cx);
     film(&desk, cx);
-    cx.simulate_keystrokes("p");
     still(&desk, cx);
     let steps = desk.update(cx, |d, _| d.history.can());
     let time = |shot: usize, cx: Cx| desk.update(cx, |d, _| d.board.shot(shot).time);
-    let end = |second: f32, cx: Cx| {
-        cx.run_until_parked();
-        cx.update(|window, cx| desk.read(cx).line_at(second, window))
+    let end = |cx: Cx| {
+        let at = in_row(&desk, 1, cx);
+        point(at.right(), at.center().y)
     };
-    let (from, to) = (end(3., cx), end(4.5, cx));
-    let from = from - point(px(5.), px(0.));
-    let to = to - point(px(5.), px(0.));
-    let none = Modifiers::none();
+    let second = desk.update(cx, |d, _| d.second_wide());
+    let from = end(cx);
+    let to = from + point(px(second * 1.6), px(0.));
     // Only pressed: nobody has said how long it is.
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
-    cx.simulate_mouse_up(from, MouseButton::Left, none);
+    click(from, cx);
     assert_eq!((time(1, cx), steps), (0, (true, false)));
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
     for n in 1..=5 {
         let at = from + (to - from) * (n as f32 / 5.);
-        cx.simulate_mouse_move(at, MouseButton::Left, none);
+        cx.simulate_mouse_move(at, MouseButton::Left, NONE);
     }
     assert_eq!(time(1, cx), 0, "not before it is let go");
-    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    // By half seconds.
     assert_eq!(time(1, cx), 35);
     cx.simulate_keystrokes("ctrl-z");
     assert_eq!(time(1, cx), 0);
     cx.simulate_keystrokes("ctrl-y");
     assert_eq!(time(1, cx), 35);
-    // As short as it goes, and Esc leaves it as it was.
-    let from = end(4.5, cx) - point(px(5.), px(0.));
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
-    cx.simulate_mouse_move(point(px(0.), from.y), MouseButton::Left, none);
-    cx.simulate_keystrokes("escape");
-    cx.simulate_mouse_up(point(px(0.), from.y), MouseButton::Left, none);
-    assert_eq!(time(1, cx), 35);
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
-    cx.simulate_mouse_move(point(px(0.), from.y), MouseButton::Left, none);
-    cx.simulate_mouse_up(point(px(0.), from.y), MouseButton::Left, none);
-    assert_eq!(time(1, cx), 5);
-    // A press elsewhere on the line goes there.
-    let at = end(2., cx);
-    cx.simulate_mouse_down(at, MouseButton::Left, none);
-    cx.simulate_mouse_up(at, MouseButton::Left, none);
-    desk.update(cx, |d, _| assert!((d.now().1 - 2.).abs() < 0.05));
+    // Escape leaves it as it was, and it can only be so short.
+    for (ends, want) in [("escape", 35), ("", 5)] {
+        let from = end(cx);
+        let to = point(px(0.), from.y);
+        cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+        cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+        cx.simulate_keystrokes(ends);
+        cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+        assert_eq!(time(1, cx), want);
+    }
+    // A press on the seconds above goes there.
+    let last = in_row(&desk, 3, cx);
+    let at = point(last.center().x, last.top() - px(8.));
+    click(at, cx);
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 3.)));
 }
 
 #[gpui::test]
-fn a_film_without_shots_goes_away_and_a_pen_draws_nothing_on_it(cx: &mut TestAppContext) {
+fn a_pen_stops_the_film_and_then_draws(cx: &mut TestAppContext) {
     let folder = Folder::new("film-gone");
     let (desk, cx) = open(&folder, cx);
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    let line = WAVE.map(|p| spot(&desk, 0, p, cx));
     cx.simulate_keystrokes("p");
-    still(&desk, cx);
-    let touch = Touch {
-        x: 500.,
-        y: 300.,
-        p: 0.5,
-        eraser: false,
-    };
-    cx.update(|window, cx| {
-        desk.update(cx, |d, cx| {
-            assert!(!d.pen(&[Pen::Down(touch)], window, cx));
-            assert!(d.live.is_none());
-        });
+    pen_goes(&desk, &line, false, cx);
+    desk.update(cx, |d, _| {
+        assert!(!d.player.runs() && d.player.timed() && d.live.is_none());
+        assert_eq!(d.changes, 1);
     });
-    cx.simulate_keystrokes("ctrl-z");
+    pen_goes(&desk, &line, false, cx);
+    desk.update(cx, |d, _| assert!(!d.player.timed()));
+    assert_eq!(marks(&desk, 0, cx).len(), 2);
+    // Without any shot there is no film.
+    still(&desk, cx);
+    cx.simulate_keystrokes("ctrl-z ctrl-z");
     cx.run_until_parked();
-    desk.update(cx, |d, _| assert!(d.player.is_none()));
+    desk.update(cx, |d, _| assert!(!d.player.timed()));
 }
 
 #[gpui::test]
 fn all_pages_go_into_one_file(cx: &mut TestAppContext) {
     let folder = Folder::new("pdf");
     let (desk, cx) = open(&folder, cx);
-    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_keystrokes("ctrl-e ctrl-p");
     assert!(!cx.did_prompt_for_new_path());
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    cx.simulate_keystrokes("escape");
+    draw(&desk, 0, &WAVE, NONE, cx);
     desk.update(cx, |d, _| d.board.shot_mut(6).act = "x".into());
-    cx.simulate_keystrokes("ctrl-e");
+    cx.simulate_keystrokes("ctrl-e ctrl-p");
     cx.run_until_parked();
     let to = folder.0.join("all.pdf");
     cx.simulate_new_path_selection(|_| Some(to.clone()));
@@ -1060,32 +1264,30 @@ fn a_step_back_leaves_the_film_within_its_length(cx: &mut TestAppContext) {
     let folder = Folder::new("film-step");
     let (desk, cx) = open(&folder, cx);
     film(&desk, cx);
-    cx.simulate_keystrokes("p");
     still(&desk, cx);
-    let end = |second: f32, cx: Cx| {
-        cx.run_until_parked();
-        let at = cx.update(|window, cx| desk.read(cx).line_at(second, window));
-        at - point(px(5.), px(0.))
+    let end = |n: usize, cx: Cx| {
+        let at = in_row(&desk, n, cx);
+        point(at.right(), at.center().y)
     };
-    let none = Modifiers::none();
     // The last one is 9 seconds long instead of 3, and the film is at its end.
-    let (from, to) = (end(6., cx), end(12., cx));
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
-    cx.simulate_mouse_move(to, MouseButton::Left, none);
-    cx.simulate_mouse_up(to, MouseButton::Left, none);
-    cx.simulate_keystrokes("end");
-    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 12.)));
-    // With the button above the film, as with the keys.
-    desk.update(cx, |d, cx| d.play_step(true, cx));
-    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 6.)));
-    // An end that is held is let go: what the mouse does then is not kept.
-    cx.simulate_keystrokes("ctrl-y");
-    let from = end(1., cx);
-    let to = from + point(px(90.), px(0.));
-    cx.simulate_mouse_down(from, MouseButton::Left, none);
-    cx.simulate_mouse_move(to, MouseButton::Left, none);
+    let from = end(3, cx);
+    let second = desk.update(cx, |d, _| d.second_wide());
+    let to = from + point(px(second * 6.), px(0.));
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
+    cx.simulate_keystrokes("end right");
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 11.999)));
     cx.simulate_keystrokes("ctrl-z");
-    cx.simulate_mouse_up(to, MouseButton::Left, none);
+    desk.update(cx, |d, _| assert_eq!(d.now(), (3, 5.999)));
+    // An end that is held is let go: what the mouse does then is not kept.
+    cx.simulate_keystrokes("home");
+    let from = end(0, cx);
+    let to = from + point(px(90.), px(0.));
+    cx.simulate_mouse_down(from, MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    cx.simulate_keystrokes("ctrl-z");
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
     desk.update(cx, |d, _| {
         let times = [0, 1, 3].map(|n| d.board.shot(n).time);
         assert_eq!(times, [10, 0, 30]);
@@ -1139,20 +1341,12 @@ fn a_hand_that_shakes_draws_a_calm_line_to_its_end(cx: &mut TestAppContext) {
             panic!("another mark");
         };
         let (dots, end) = (&stroke.dots, stroke.dots.last().unwrap());
-        let last = desk.update(cx, |d, _| d.dot(line[200], d.area(slot).unwrap(), 0.5));
+        let last = desk.update(cx, |d, _| d.dot(line[200], 0.5));
         assert!(end.far(last) < 0.6, "{shot}: {end:?} {last:?}");
         let inside = &dots[..dots.len() - 1];
         shakes.push(inside.iter().fold(0f32, |most, d| most.max(d.y.abs())));
     }
     assert!(shakes.windows(2).all(|two| two[1] < two[0]), "{shakes:?}");
-    // One press goes on to the next, and it is there the next time.
-    desk.update(cx, |d, cx| {
-        assert_eq!(d.store.steady, 3);
-        d.steady(cx);
-        assert_eq!(d.store.steady, 0);
-        d.steady(cx);
-    });
-    assert_eq!(Store::new(&folder.0.join("data")).steady, 1);
 }
 
 #[gpui::test]
@@ -1160,8 +1354,8 @@ fn keys_change_how_wide_and_how_near(cx: &mut TestAppContext) {
     let folder = Folder::new("wide");
     let (desk, cx) = open(&folder, cx);
     let at = spot(&desk, 0, (0.5, 0.5), cx);
-    cx.simulate_mouse_move(at, None, Modifiers::none());
-    let tip = |cx: Cx| desk.update(cx, |d, _| d.tip(&d.sheet()));
+    cx.simulate_mouse_move(at, None, NONE);
+    let tip = |cx: Cx| desk.update(cx, |d, _| d.tip());
     let wide = |cx: Cx| {
         cx.run_until_parked();
         tip(cx).map(|t| t.1)
@@ -1173,21 +1367,21 @@ fn keys_change_how_wide_and_how_near(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("[ [");
     assert!(wide(cx).unwrap() < usual);
     cx.simulate_keystrokes("[ [ [ [ [ [ [ [ [ [");
-    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 0, 3]);
+    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 3, 0, 3]);
     cx.simulate_keystrokes("] ] ] ] ] ] ] ] ] ]");
-    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 7, 3]);
+    assert_eq!(desk.update(cx, |d, _| d.widths), [3, 3, 7, 3]);
     // Nearer, and what is under the mouse stays there.
-    let (k, place) = desk.update(cx, |d, _| (d.view.k, d.on_page(at)));
+    let (k, place) = desk.update(cx, |d, _| (d.view.k, d.on_sheet(at)));
     cx.simulate_keystrokes("ctrl-=");
     cx.simulate_keystrokes("ctrl-=");
     desk.update(cx, |d, _| {
         assert!((d.view.k / k - 1.5625).abs() < 0.001);
-        let now = d.on_page(at);
+        let now = d.on_sheet(at);
         assert!((now.0 - place.0).abs() < 0.01 && (now.1 - place.1).abs() < 0.01);
     });
     cx.simulate_keystrokes("ctrl--");
     desk.update(cx, |d, _| assert!((d.view.k / k - 1.25).abs() < 0.001));
-    cx.simulate_keystrokes("ctrl-0");
+    cx.simulate_keystrokes("f");
     cx.run_until_parked();
     desk.update(cx, |d, _| assert!((d.view.k / k - 1.).abs() < 0.001));
     // Only where something would be drawn.
@@ -1195,15 +1389,15 @@ fn keys_change_how_wide_and_how_near(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("a");
     assert!(tip(cx).is_none());
     cx.simulate_keystrokes("e");
-    let beside = desk.update(cx, |d, _| d.bounds.origin + point(px(3.), px(3.)));
-    cx.simulate_mouse_move(beside, None, Modifiers::none());
+    let beside = desk.update(cx, |d, _| d.bounds.bottom_right() - point(px(9.), px(5.)));
+    cx.simulate_mouse_move(beside, None, NONE);
     assert!(tip(cx).is_none());
-    cx.simulate_mouse_move(point(px(2.), px(2.)), None, Modifiers::none());
+    cx.simulate_mouse_move(point(px(-2.), px(2.)), None, NONE);
     assert_eq!(desk.update(cx, |d, _| d.over), None);
 }
 
 #[gpui::test]
-fn the_button_of_a_pen_and_the_other_one_of_a_mouse_hold_the_page(cx: &mut TestAppContext) {
+fn the_button_of_a_pen_and_the_other_one_of_a_mouse_hold_the_picture(cx: &mut TestAppContext) {
     let folder = Folder::new("grab");
     let (desk, cx) = open(&folder, cx);
     let from = spot(&desk, 0, (0.4, 0.5), cx);
@@ -1214,22 +1408,25 @@ fn the_button_of_a_pen_and_the_other_one_of_a_mouse_hold_the_page(cx: &mut TestA
     let now = view(cx);
     assert!((now.x - was.x - 40.).abs() < 0.01 && (now.y - was.y + 25.).abs() < 0.01);
     assert!(desk.update(cx, |d, _| d.pan.is_none() && d.changes == 0));
-    let none = Modifiers::none();
-    cx.simulate_mouse_down(to, MouseButton::Right, none);
-    cx.simulate_mouse_move(from, MouseButton::Right, none);
-    cx.simulate_mouse_up(from, MouseButton::Right, none);
+    cx.simulate_mouse_down(to, MouseButton::Right, NONE);
+    cx.simulate_mouse_move(from, MouseButton::Right, NONE);
+    cx.simulate_mouse_up(from, MouseButton::Right, NONE);
     let now = view(cx);
     assert!((now.x - was.x).abs() < 0.01 && (now.y - was.y).abs() < 0.01);
     assert!(desk.update(cx, |d, _| d.pan.is_none() && d.changes == 0));
+    // Where it is not moved there is a ring with all that the pen can be.
+    pen_goes(&desk, &[from, from], true, cx);
+    assert!(desk.update(cx, |d, _| matches!(d.card, Some(Card::Ring(_)))));
+    cx.simulate_keystrokes("escape");
     // It does not end a line that is drawn with the first one.
     let line: Vec<_> = WAVE.iter().map(|p| spot(&desk, 0, *p, cx)).collect();
-    cx.simulate_mouse_down(line[0], MouseButton::Left, none);
-    cx.simulate_mouse_move(line[1], MouseButton::Left, none);
-    cx.simulate_mouse_down(line[1], MouseButton::Right, none);
-    cx.simulate_mouse_up(line[1], MouseButton::Right, none);
+    cx.simulate_mouse_down(line[0], MouseButton::Left, NONE);
+    cx.simulate_mouse_move(line[1], MouseButton::Left, NONE);
+    cx.simulate_mouse_down(line[1], MouseButton::Right, NONE);
+    cx.simulate_mouse_up(line[1], MouseButton::Right, NONE);
     assert!(desk.update(cx, |d, _| d.live.is_some() && d.pan.is_none()));
-    cx.simulate_mouse_move(line[2], MouseButton::Left, none);
-    cx.simulate_mouse_up(line[2], MouseButton::Left, none);
+    cx.simulate_mouse_move(line[2], MouseButton::Left, NONE);
+    cx.simulate_mouse_up(line[2], MouseButton::Left, NONE);
     let all = marks(&desk, 0, cx);
     let Mark::Stroke(stroke) = &*all[0] else {
         panic!("another mark");
@@ -1245,18 +1442,18 @@ fn a_picture_that_is_erased_is_empty_again(cx: &mut TestAppContext) {
     let line = [(0.2, 0.5), (0.4, 0.5), (0.8, 0.5)];
     // Nothing is erased where nothing is.
     cx.simulate_keystrokes("e");
-    draw(&desk, 0, &line, Modifiers::none(), cx);
+    draw(&desk, 0, &line, NONE, cx);
     desk.update(cx, |d, _| assert!(d.changes == 0 && !d.history.can().0));
     cx.simulate_keystrokes("1 b");
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     cx.simulate_keystrokes("2 b");
-    draw(&desk, 0, &line, Modifiers::none(), cx);
+    draw(&desk, 0, &line, NONE, cx);
     cx.simulate_keystrokes("e");
     // Half of it: the rest is there.
-    draw(&desk, 0, &line[..2], Modifiers::none(), cx);
+    draw(&desk, 0, &line[..2], NONE, cx);
     assert_eq!(marks(&desk, 0, cx).len(), 3);
     assert_shown(&desk, Slot::default(), cx);
-    draw(&desk, 0, &line, Modifiers::none(), cx);
+    draw(&desk, 0, &line, NONE, cx);
     assert_shown(&desk, Slot::default(), cx);
     // The draft has not been touched.
     desk.update(cx, |d, _| {
@@ -1267,11 +1464,11 @@ fn a_picture_that_is_erased_is_empty_again(cx: &mut TestAppContext) {
     // A wide one, for the line is rounder than its corners.
     cx.simulate_keystrokes("1 e ] ] ]");
     for (x, y) in WAVE.iter().zip(&WAVE[1..]) {
-        draw(&desk, 0, &[*x, *y], Modifiers::none(), cx);
+        draw(&desk, 0, &[*x, *y], NONE, cx);
     }
     desk.update(cx, |d, _| assert_eq!(d.board.used(), 0));
     cx.simulate_keystrokes("p");
-    desk.update(cx, |d, _| assert!(d.player.is_none()));
+    desk.update(cx, |d, _| assert!(!d.player.timed()));
     // All of it comes back, one step after the other.
     cx.simulate_keystrokes("ctrl-z ctrl-z ctrl-z ctrl-z ctrl-z");
     cx.run_until_parked();
@@ -1287,12 +1484,10 @@ fn a_film_begins_at_the_shot_that_is_worked_on(cx: &mut TestAppContext) {
     // The third one is blank, so the next is meant. After the last one it is the beginning.
     for (shot, begins) in [(0, (0, 0.)), (1, (1, 1.)), (2, (3, 3.)), (4, (0, 0.))] {
         desk.update(cx, |d, cx| d.go(Slot { shot, last: false }, cx));
-        cx.update(|window, cx| {
-            desk.update(cx, |d, cx| {
-                d.play(window, cx);
-                assert_eq!(d.now(), begins);
-                d.leave(cx);
-            });
+        desk.update(cx, |d, cx| {
+            d.play_or_pause(cx);
+            assert_eq!(d.now(), begins);
+            d.end_film(cx);
         });
     }
 }
@@ -1302,14 +1497,12 @@ fn the_last_picture_begins_as_the_first(cx: &mut TestAppContext) {
     let folder = Folder::new("pair");
     let (desk, cx) = open(&folder, cx);
     desk.update(cx, |d, cx| {
-        d.set_layout(Layout::Pairs, cx);
         d.last_from_first(cx);
-        assert!(d.said.contains("还空着") && d.changes == 1);
+        assert!(d.said.contains("还空着") && d.changes == 0 && !d.slot.last);
     });
-    cx.run_until_parked();
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
     cx.simulate_keystrokes("r");
-    draw(&desk, 0, &[(0.2, 0.2), (0.7, 0.7)], Modifiers::none(), cx);
+    draw(&desk, 0, &[(0.2, 0.2), (0.7, 0.7)], NONE, cx);
     desk.update(cx, |d, cx| d.last_from_first(cx));
     let last = Slot {
         shot: 0,
@@ -1325,7 +1518,7 @@ fn the_last_picture_begins_as_the_first(cx: &mut TestAppContext) {
     assert_shown(&desk, last, cx);
     // What is drawn on it is not in the first one.
     cx.simulate_keystrokes("b");
-    draw(&desk, 1, &[(0.1, 0.9), (0.9, 0.9)], Modifiers::none(), cx);
+    draw(&desk, 0, &[(0.1, 0.9), (0.9, 0.9)], NONE, cx);
     assert_eq!(marks(&desk, 0, cx).len(), 2);
     desk.update(cx, |d, cx| d.last_from_first(cx));
     desk.update(cx, |d, _| {
@@ -1334,23 +1527,30 @@ fn the_last_picture_begins_as_the_first(cx: &mut TestAppContext) {
     });
     cx.simulate_keystrokes("ctrl-z");
     desk.update(cx, |d, _| assert_eq!(d.board.shot(0).last.marks.len(), 2));
+    // And it can be taken away.
+    desk.update(cx, |d, cx| d.no_last(cx));
+    desk.update(cx, |d, _| {
+        assert!(d.board.shot(0).last.blank() && !d.slot.last);
+        assert_eq!(d.board.shot(0).first.marks.len(), 2);
+    });
 }
 
 #[gpui::test]
 fn pictures_go_into_files_of_their_own(cx: &mut TestAppContext) {
     let folder = Folder::new("files");
     let (desk, cx) = open(&folder, cx);
-    cx.simulate_keystrokes("ctrl-shift-e");
+    cx.simulate_keystrokes("ctrl-shift-e ctrl-s");
     assert!(!cx.did_prompt_for_paths());
-    draw(&desk, 0, &WAVE, Modifiers::none(), cx);
-    draw(&desk, 2, &WAVE, Modifiers::none(), cx);
+    cx.simulate_keystrokes("escape");
+    draw(&desk, 0, &WAVE, NONE, cx);
+    draw(&desk, 2, &WAVE, NONE, cx);
     desk.update(cx, |d, _| d.board.shot_mut(2).act = "x".into());
     let out = folder.0.join("out");
     fs::create_dir(&out).unwrap();
     let mut before = Vec::new();
     // The second time nothing of the first is written over.
     for time in 1..=2 {
-        cx.simulate_keystrokes("ctrl-shift-e");
+        cx.simulate_keystrokes("ctrl-shift-e ctrl-s");
         cx.run_until_parked();
         cx.simulate_path_prompt_response(|_| Some(vec![out.clone()]));
         cx.run_until_parked();
@@ -1374,7 +1574,9 @@ fn pictures_go_into_files_of_their_own(cx: &mut TestAppContext) {
         before.extend(new);
     }
     // One by itself, as it is seen.
-    desk.update(cx, |d, cx| d.ask_save_picture(true, cx));
+    desk.update(cx, |d, cx| {
+        d.ask_save_picture(give::Taken::Picture(d.slot), cx)
+    });
     cx.run_until_parked();
     let to = folder.0.join("one.png");
     cx.simulate_new_path_selection(|_| Some(to.clone()));

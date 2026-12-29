@@ -95,14 +95,6 @@ impl Block {
     }
 }
 
-/// What is written of a shot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum What {
-    Time,
-    Act,
-    Say,
-}
-
 /// One page.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Sheet {
@@ -113,14 +105,6 @@ pub struct Sheet {
     pub rules: Vec<Rule>,
     pub words: Vec<Words>,
     pub blocks: Vec<Block>,
-    /// Each shot with all that belongs to it, whether the next one is to its right, and where it is held to be carried.
-    pub shots: Vec<Area>,
-    pub level: bool,
-    pub grips: Vec<Area>,
-    /// Where a press is for something that is written, and of which shot on the page.
-    pub fields: Vec<(Area, usize, What)>,
-    /// How much of the page is copied, from the top.
-    pub end: f32,
 }
 
 /// A text in lines that are so many times as wide as a letter is high. What finds no room ends with 「…」.
@@ -183,69 +167,14 @@ pub fn per(layout: Layout) -> usize {
 }
 
 impl Sheet {
-    /// A page of the board, counted from 0. Without `words` there are only the pictures, for programs that would draw the
-    /// words, too, and a frame only where something is drawn.
-    pub fn new(board: &Board, page: usize, words: bool) -> Sheet {
-        let foot = |high: f32| if words { high } else { 0. };
-        let mut sheet = match board.layout {
-            Layout::Japanese if words => rows(board, page),
-            Layout::Japanese => grid(board, page, 1, 400., 0., 0.),
-            Layout::Grid => grid(board, page, 3, 420., 26., foot(84.)),
-            Layout::Thumbs => grid(board, page, 5, 250., 18., foot(24.)),
-            Layout::Pairs => grid(board, page, 2, 560., 60., foot(66.)),
-        };
-        sheet.end = sheet.h;
-        if !words {
-            sheet.words.clear();
-            sheet.rules.clear();
-            let first = page * per(board.layout);
-            let inked = |n: usize| board.picture(board.layout.slot(first + n)).inked();
-            let inked: Vec<Area> = (0..sheet.cells.len())
-                .filter(|n| inked(*n))
-                .map(|n| sheet.cells[n])
-                .collect();
-            for cell in &inked {
-                sheet.frame(*cell, 1.5, EDGE);
-            }
-            if let Some(last) = inked.last() {
-                sheet.end = last.y + last.h + MARGIN;
-            }
+    /// A page of the board, counted from 0.
+    pub fn new(board: &Board, page: usize) -> Sheet {
+        match board.layout {
+            Layout::Japanese => rows(board, page),
+            Layout::Grid => grid(board, page, 3, 420., 26., 84.),
+            Layout::Thumbs => grid(board, page, 5, 250., 18., 24.),
+            Layout::Pairs => grid(board, page, 2, 560., 60., 66.),
         }
-        sheet
-    }
-
-    /// Between which shots a place is: before the n-th on the page, and the line that shows it.
-    pub fn between(&self, x: f32, y: f32) -> (usize, Rule) {
-        let off = |a: &Area| {
-            let (dx, dy) = (x - a.x - a.w / 2., y - a.y - a.h / 2.);
-            // The row counts before the place in it.
-            (dy.abs() / a.h).max(0.5) * 100. + dx.abs() / a.w
-        };
-        let near = (0..self.shots.len()).min_by(|a, b| {
-            let (a, b) = (off(&self.shots[*a]), off(&self.shots[*b]));
-            a.total_cmp(&b)
-        });
-        let n = near.unwrap_or_default();
-        let a = self.shots.get(n).copied().unwrap_or_default();
-        let after = if self.level {
-            x > a.x + a.w / 2.
-        } else {
-            y > a.y + a.h / 2.
-        };
-        let (right, down) = (a.x + a.w, a.y + a.h);
-        let (from, to) = match (self.level, after) {
-            (true, false) => ((a.x - 8., a.y), (a.x - 8., down)),
-            (true, true) => ((right + 8., a.y), (right + 8., down)),
-            (false, false) => ((a.x, a.y), (right, a.y)),
-            (false, true) => ((a.x, down), (right, down)),
-        };
-        let line = Rule {
-            from,
-            to,
-            width: 4.,
-            color: RED,
-        };
-        (n + usize::from(after), line)
     }
 
     fn rule(&mut self, from: (f32, f32), to: (f32, f32), width: f32, color: u32) {
@@ -342,32 +271,18 @@ fn rows(board: &Board, page: usize) -> Sheet {
         let shot = board.shot(n);
         let mut x = cell.x + w;
         sheet.tag(shot, x + 10., y + 23., None);
-        let all = Area {
-            x: MARGIN,
-            y,
-            w: right - MARGIN,
-            h,
-        };
-        sheet.shots.push(all);
-        sheet.grips.push(Area { w: NUMBER, ..all });
-        let whats = [What::Act, What::Say, What::Time];
-        for (what, (_, wide)) in whats.into_iter().zip(COLUMNS) {
-            let column = Area { x, y, w: wide, h };
-            sheet.fields.push((column, row, what));
-            let (text, base) = match what {
-                What::Time if shot.time == 0 => (String::new(), 0.),
-                What::Time => {
-                    let time = seconds(shot.time);
-                    sheet.say(time, x + 10., y + 27., 17., true, INK);
-                    (String::new(), 0.)
-                }
-                What::Act if shot.tag().is_empty() => (shot.act.clone(), y + 23.),
-                What::Act => (shot.act.clone(), y + 45.),
-                What::Say => (shot.say.clone(), y + 23.),
-            };
+        let below = if shot.tag().is_empty() { 23. } else { 45. };
+        for (text, down, wide) in [
+            (&shot.act, below, COLUMNS[0].1),
+            (&shot.say, 23., COLUMNS[1].1),
+        ] {
+            let base = y + down;
             let lines = ((y + h - 8. - base) / 20.).max(0.) as usize + 1;
-            sheet.tell(&text, x + 10., base, wide - 20., lines, 13.);
+            sheet.tell(text, x + 10., base, wide - 20., lines, 13.);
             x += wide;
+        }
+        if shot.time > 0 {
+            sheet.say(seconds(shot.time), x + 10., y + 27., 17., true, INK);
         }
     }
     sheet
@@ -395,32 +310,13 @@ fn grid(board: &Board, page: usize, across: usize, wide: f32, gap: f32, foot: f3
         sheet.cells.push(cell);
         sheet.frame(cell, 1.5, EDGE);
         let shot = board.shot(slot.shot);
-        let under = Area {
-            y: cell.y + h,
-            h: foot,
-            ..cell
-        };
-        let all = Area {
-            h: h + foot,
-            ..cell
-        };
-        // The two frames of a shot are one, with one tag, and what is done and said stands under one each.
-        if slot.last {
-            for part in [&mut sheet.shots, &mut sheet.grips] {
-                if let Some(first) = part.last_mut() {
-                    first.w = cell.x + w - first.x;
-                }
-            }
-        } else {
-            sheet.shots.push(all);
-            sheet.grips.push(Area { h: 26., ..under });
-        }
         let mut name = (slot.shot + 1).to_string();
         if layout == Layout::Pairs {
             name += if slot.last { "  尾帧" } else { "  首帧" };
         }
-        let base = under.y + 20.;
+        let base = cell.y + h + 20.;
         sheet.say(name, cell.x, base, 14., true, INK);
+        // The two frames of a shot have one tag, and what is done and said stands under one each.
         if !slot.last {
             // A thumbnail has room for its number and its time only.
             if layout != Layout::Thumbs {
@@ -434,36 +330,23 @@ fn grid(board: &Board, page: usize, across: usize, wide: f32, gap: f32, foot: f3
                 }
             }
         }
-        let (what, text, lines) = match layout {
-            Layout::Pairs if slot.last => (What::Say, shot.say.clone(), 2),
-            Layout::Pairs => (What::Act, shot.act.clone(), 2),
-            Layout::Grid if shot.say.is_empty() => (What::Act, shot.act.clone(), 3),
+        let (text, lines) = match layout {
+            Layout::Pairs if slot.last => (shot.say.clone(), 2),
+            Layout::Pairs => (shot.act.clone(), 2),
+            Layout::Grid if shot.say.is_empty() => (shot.act.clone(), 3),
             Layout::Grid => {
                 let say = format!("台词：{}", shot.say);
                 let both = [&shot.act, &say].map(|t| t.trim());
-                (What::Act, both.join("\n").trim().into(), 3)
+                (both.join("\n").trim().into(), 3)
             }
             _ => continue,
         };
         sheet.tell(&text, cell.x, base + 20., w, lines, 12.);
-        let below = Area {
-            y: under.y + 26.,
-            h: foot - 26.,
-            ..under
-        };
-        let n = sheet.shots.len() - 1;
-        sheet.fields.push((below, n, what));
         if layout == Layout::Pairs && !slot.last {
             let (x, y) = (cell.x + w + 18., cell.y + h / 2.);
             sheet.say("→".into(), x, y + 9., 26., false, 0x8a8a90);
         }
     }
-    if foot == 0. {
-        sheet.grips.clear();
-        sheet.fields.clear();
-        sheet.blocks.clear();
-    }
-    sheet.level = across > 1 && layout != Layout::Pairs;
     sheet
 }
 
@@ -481,7 +364,7 @@ mod tests {
                     ratio,
                     ..Default::default()
                 };
-                let sheet = Sheet::new(&board, 3, true);
+                let sheet = Sheet::new(&board, 3);
                 assert_eq!(sheet.cells.len(), per(layout));
                 for (n, a) in sheet.cells.iter().enumerate() {
                     assert!((a.w / a.h - board.ratio()).abs() < 0.001);
@@ -533,7 +416,7 @@ mod tests {
         (shot.time, shot.act, shot.say) = (25, "她推门".into(), "谁？".into());
         for (layout, ..) in Layout::ALL {
             board.layout = layout;
-            let sheet = Sheet::new(&board, 0, true);
+            let sheet = Sheet::new(&board, 0);
             let thumbs = layout == Layout::Thumbs;
             let told: String = sheet.blocks.iter().map(|b| b.text.as_str()).collect();
             assert_eq!(told.contains("她推门") && told.contains("谁？"), !thumbs);
@@ -542,64 +425,7 @@ mod tests {
                 let last = block.base + block.step * (block.lines - 1) as f32;
                 assert!(block.x + block.wide <= sheet.w && last + 4. < sheet.h);
             }
-            // Where it is pressed to be written is where it stands.
-            for (area, shot, what) in &sheet.fields {
-                assert!(area.w > 0. && area.h > 0. && *shot < sheet.shots.len());
-                let inside = |b: &&Block| area.has(b.x, b.base);
-                let of = sheet.blocks.iter().filter(inside).count();
-                let says = *what != What::Time && *shot == 1;
-                assert_eq!(of, usize::from(says), "{layout:?} {what:?} {shot}");
-            }
-            assert_eq!(sheet.grips.len(), sheet.shots.len());
-            for cell in &sheet.cells {
-                let on = |a: &Area| a.has(cell.x + cell.w / 2., cell.y + cell.h / 2.);
-                assert_eq!(sheet.shots.iter().filter(|s| on(s)).count(), 1);
-                assert!(!sheet.grips.iter().any(on) && !sheet.fields.iter().any(|f| on(&f.0)));
-            }
         }
-    }
-
-    #[test]
-    fn a_shot_is_put_between_the_two_it_is_held_at() {
-        for (layout, ..) in Layout::ALL {
-            let board = Board {
-                layout,
-                ..Default::default()
-            };
-            let sheet = Sheet::new(&board, 0, true);
-            for (n, a) in sheet.shots.iter().enumerate() {
-                let (x, y) = (a.x + a.w / 2., a.y + a.h / 2.);
-                let near = |by: f32| match sheet.level {
-                    true => sheet.between(x + a.w * by, y).0,
-                    false => sheet.between(x, y + a.h * by).0,
-                };
-                assert_eq!((near(-0.3), near(0.3)), (n, n + 1), "{layout:?}");
-            }
-            let last = sheet.shots.len();
-            assert_eq!(sheet.between(1e5, 1e5).0, last);
-            assert_eq!(sheet.between(-1e5, -1e5).0, 0);
-        }
-    }
-
-    #[test]
-    fn for_a_program_there_are_only_the_pictures() {
-        let mut board = crate::export::tests::sample();
-        board.shot_mut(0).act = "x".into();
-        for (layout, ..) in Layout::ALL {
-            board.layout = layout;
-            let sheet = Sheet::new(&board, 0, false);
-            assert_eq!(sheet.cells.len(), per(layout));
-            assert!(sheet.words.is_empty() && sheet.blocks.is_empty());
-            // Of the pictures that have a drawing: the first, and in one layout the last of its shot.
-            let framed = if layout == Layout::Pairs { 2 } else { 1 };
-            assert_eq!(sheet.rules.len(), framed * 4, "{layout:?}");
-            let last = sheet.cells[framed - 1];
-            assert_eq!(sheet.end, last.y + last.h + MARGIN);
-            assert!(sheet.fields.is_empty() && sheet.grips.is_empty());
-        }
-        board.shots.clear();
-        let sheet = Sheet::new(&board, 0, false);
-        assert_eq!((sheet.rules.len(), sheet.end), (0, sheet.h));
     }
 
     #[test]
@@ -609,7 +435,7 @@ mod tests {
         board.shot_mut(1).way = "推";
         for (layout, ..) in Layout::ALL {
             board.layout = layout;
-            let tags = Sheet::new(&board, 0, true).words;
+            let tags = Sheet::new(&board, 0).words;
             let tags = tags.iter().filter(|w| w.text == "近景 · 推").count();
             assert_eq!(tags, usize::from(layout != Layout::Thumbs), "{layout:?}");
         }

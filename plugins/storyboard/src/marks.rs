@@ -28,6 +28,23 @@ pub fn stays(mark: &Mark) -> bool {
     }
 }
 
+/// How the camera moves when such a mark is drawn, the likelier way first.
+pub fn ways(mark: &Mark) -> Option<[&'static str; 2]> {
+    Some(match mark {
+        Mark::Frame(..) => ["推", "拉"],
+        Mark::Camera(a, b) => {
+            let (x, y) = (b.x - a.x, b.y - a.y);
+            match (x.abs() > y.abs(), x > 0., y > 0.) {
+                (true, true, _) => ["右摇", "右移"],
+                (true, false, _) => ["左摇", "左移"],
+                (false, _, true) => ["下摇", "降"],
+                (false, _, false) => ["上摇", "升"],
+            }
+        }
+        _ => return None,
+    })
+}
+
 /// Strokes have none: they are pixels ([`crate::ink`]). Nor have words, which are letters.
 pub fn pieces(mark: &Mark) -> Vec<Piece> {
     if !stays(mark) {

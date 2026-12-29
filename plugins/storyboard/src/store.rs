@@ -18,6 +18,27 @@ pub struct Store {
     pub knows: bool,
     /// Which one of [`REACH`]: how much a hand that shakes is held.
     pub steady: usize,
+    /// What is seen beside the picture.
+    pub beside: Beside,
+    /// The row of shots stays up while the film runs.
+    pub open: bool,
+    /// The lines that divide a picture in three, and those that no screen cuts off.
+    pub thirds: bool,
+    pub safe: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Beside {
+    #[default]
+    Nothing,
+    /// The shots before and after it.
+    Near,
+    /// The list of all shots.
+    List,
+}
+
+impl Beside {
+    const NAMES: [(Beside, &str); 2] = [(Beside::Near, "near"), (Beside::List, "list")];
 }
 
 impl Store {
@@ -26,6 +47,8 @@ impl Store {
         let all = fs::read(&settings).unwrap_or_default();
         let all: Value = serde_json::from_slice(&all).unwrap_or_default();
         let path = |name: &str| all[name].as_str().map(PathBuf::from);
+        let on = |name: &str| all[name].as_bool();
+        let beside = Beside::NAMES.iter().find(|n| all["beside"] == n.1);
         Store {
             settings,
             folder: path("folder").unwrap_or_else(|| {
@@ -33,7 +56,11 @@ impl Store {
                 documents.join("分镜速写板")
             }),
             last: path("last"),
-            knows: all["knows"].as_bool().unwrap_or(false),
+            knows: on("knows").unwrap_or(false),
+            beside: beside.map_or(Beside::Nothing, |n| n.0),
+            open: on("open").unwrap_or(true),
+            thirds: on("thirds").unwrap_or(false),
+            safe: on("safe").unwrap_or(false),
             steady: all["steady"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -52,6 +79,11 @@ impl Store {
         all["last"] = json!(self.last);
         all["knows"] = json!(self.knows);
         all["steady"] = json!(self.steady);
+        let beside = Beside::NAMES.iter().find(|n| n.0 == self.beside);
+        all["beside"] = json!(beside.map(|n| n.1));
+        all["open"] = json!(self.open);
+        all["thirds"] = json!(self.thirds);
+        all["safe"] = json!(self.safe);
         let done = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
         let done = done.and_then(|()| file::write(&self.settings, all.to_string().as_bytes()));
         if let Err(e) = done {
@@ -113,11 +145,15 @@ mod tests {
         assert_eq!(store.folder, boards);
         store.last = Some(boards.join("a.ftboard"));
         assert_eq!(store.steady, 2);
+        assert!(store.open && store.beside == Beside::Nothing);
         (store.knows, store.steady) = (true, 0);
+        (store.beside, store.open, store.safe) = (Beside::List, false, true);
         store.keep();
         let again = Store::new(&folder.0);
         assert_eq!((again.folder, again.last), (store.folder, store.last));
         assert!(again.knows && again.steady == 0);
+        assert!(again.beside == Beside::List && !again.open);
+        assert!(again.safe && !again.thirds);
         // One that is not there is the usual one.
         let text = json!({ "folder": boards, "steady": 9 }).to_string();
         fs::write(folder.0.join("settings.json"), text).unwrap();

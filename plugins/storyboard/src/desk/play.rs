@@ -1,197 +1,223 @@
-//! The board as a film: the picture large, and below it a line of time on which each shot is as wide as it is long.
+//! The board as a film. The big picture shows it, and the row of shots below becomes a line of time meanwhile.
 
-use std::time::Instant;
+use gpui::{size, RenderImage};
 
-use gpui::{
-    canvas, fill, img, size, AnyElement, ContentMask, CursorStyle, FontWeight, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, RenderImage, ScrollEvent,
-};
-
-use super::bars::{icon, tip};
+use super::shots::pulled;
 use super::*;
-use crate::board::{seconds, LONGEST};
 use crate::film::{self, Take};
-use crate::{icons, theme};
 
-/// How many pixels a second has on the line: at first, at least and at most.
-const USUAL: f32 = 72.;
-const LEAST: f32 = 14.;
-const MOST: f32 = 320.;
-/// Beside the first shot and the last one.
-const ROOM: f32 = 20.;
-/// The picture of a shot on the line, and what is written below it.
-const SMALL: f32 = 48.;
-const LABEL: f32 = 22.;
-const RULER: f32 = 22.;
-const HIGH: f32 = RULER + SMALL + LABEL + 18.;
-/// Nobody drags a shot shorter than this, in tenths of a second: there would be nothing to hold any more.
-const SHORTEST: u32 = 5;
 /// The widest a picture is made, in pixels.
 const WIDEST: u32 = 2400;
 /// When the window is not drawn for longer than this, the film waits for it.
 const LATE: f32 = 0.2;
+/// The end of the film is still in the last shot.
+const END: f32 = 0.001;
+/// How long a camera is tried, in seconds.
+const TRIED: f32 = 1.9;
+/// How long the mouse rests on a shot before it is seen.
+const LOOK: Duration = Duration::from_millis(140);
+/// No more small pictures than this are kept that nobody sees.
+const KEPT: usize = 200;
 
+#[derive(Default)]
 pub(super) struct Player {
     /// Which second is seen.
     at: f32,
     /// When it was seen last, as long as the film runs.
     runs: Option<Instant>,
-    /// Pixels for each second, and how many of them are out of sight to the left.
-    k: f32,
-    scroll: f32,
-    /// How wide the line is.
-    wide: f32,
+    /// The row is a line of time. It still is when the film stands still.
+    timed: bool,
+    /// How much of the row is out of sight to the left.
+    pub scroll: f32,
+    /// The shot that the row was moved to, to have it in sight.
+    pub follows: Option<(usize, bool)>,
     grab: Option<Grab>,
-    prints: HashMap<(Slot, bool), Print>,
+    /// The shot on which the mouse rests, and how much of it is over.
+    skim: Option<(usize, f32)>,
+    wait: Option<Task<()>>,
+    /// A way of the camera that is tried, and since when.
+    way: Option<(&'static str, Instant)>,
 }
 
-/// What the mouse holds on the line.
+/// What the mouse holds on the line of time.
 #[derive(Clone, Copy, PartialEq)]
 enum Grab {
     /// Where the film is.
     Place,
-    /// The end of a shot, where it was taken, and how long the shot was and is.
+    /// The end of a shot, where it was taken, and how long the shot was and is. A second stays as wide as it was.
     End {
         shot: usize,
-        from: f32,
+        from: Pixels,
         was: u32,
         is: u32,
+        wide: f32,
     },
 }
 
-/// A picture as one image, large or for the line.
-struct Print {
-    of: Arc<Picture>,
-    show: Show,
-    width: u32,
-    image: Option<Arc<RenderImage>>,
-    job: Option<Task<()>>,
-}
-
 impl Player {
-    fn x(&self, second: f32) -> f32 {
-        ROOM + second * self.k - self.scroll
+    pub fn runs(&self) -> bool {
+        self.runs.is_some()
     }
 
-    fn held(&self) -> Option<(usize, u32)> {
+    pub fn timed(&self) -> bool {
+        self.timed
+    }
+
+    pub fn holds(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    /// What is held is as it was.
+    pub fn let_go(&mut self) {
+        self.grab = None;
+    }
+
+    /// The shot whose end is held, how long it is, and how wide a second.
+    pub fn held(&self) -> Option<(usize, u32, f32)> {
         match self.grab {
-            Some(Grab::End { shot, is, .. }) => Some((shot, is)),
+            Some(Grab::End { shot, is, wide, .. }) => Some((shot, is, wide)),
             _ => None,
         }
     }
 
-    /// As far as there is something to see.
-    fn scroll_to(&mut self, scroll: f32, whole: f32) {
-        let most = whole * self.k + ROOM * 2. - self.wide;
-        self.scroll = scroll.min(most).max(0.);
+    pub fn skims(&self) -> Option<usize> {
+        self.skim.map(|s| s.0)
     }
 }
 
+/// What a picture is made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Print {
+    /// The film.
+    Large,
+    /// The row and the list.
+    Small,
+    /// A page.
+    Page,
+    /// The list of what a program gets.
+    Plain,
+    /// The first picture under the last one.
+    Ghost,
+}
+
+/// A picture as one image.
+pub(super) struct Printed {
+    of: Arc<Picture>,
+    show: Show,
+    width: u32,
+    pub image: Option<Arc<RenderImage>>,
+    job: Option<Task<()>>,
+}
+
+impl Printed {
+    pub fn is(&self, picture: &Arc<Picture>) -> bool {
+        // One that is being made is asked for under its old number.
+        Arc::ptr_eq(&self.of, picture) && self.job.is_none()
+    }
+}
+
+/// What is seen in place of the picture that is worked on.
+pub(super) struct Sight {
+    pub slot: Slot,
+    area: Area,
+}
+
 impl Desk {
-    fn takes(&self) -> Vec<Take> {
-        let held = self.player.as_ref().and_then(Player::held);
+    pub(super) fn takes(&self) -> Vec<Take> {
+        let held = self.player.held().map(|(shot, is, _)| (shot, is));
         film::takes(&self.board, held)
     }
 
-    /// The board is seen as a film, from the shot that is worked on.
-    pub(super) fn play(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn play_or_pause(&mut self, cx: &mut Context<Self>) {
+        if self.player.runs() {
+            self.pause(cx);
+        } else {
+            self.play(cx);
+        }
+    }
+
+    /// The board is seen as a film, from the shot that is worked on, or from where it was stopped.
+    fn play(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         self.end_typing(cx);
-        self.picked = None;
+        (self.picked, self.card) = (None, None);
+        self.unskim(cx);
+        self.player.way = None;
         let takes = self.takes();
         let whole = film::whole(&takes);
-        // Those without anything in them are not in it.
-        let from = takes.iter().find(|t| t.shot >= self.slot.shot);
         if whole == 0. {
             return self.say("还没有画东西，先画一格再播放", cx);
         }
-        window.focus(&self.focus, cx);
-        // All of it is seen at once if that is not too small to work with.
-        let wide = f32::from(window.viewport_size().width);
-        self.player = Some(Player {
-            at: from.map_or(0., |t| t.from as f32 / 10.),
-            runs: Some(Instant::now()),
-            k: ((wide - ROOM * 2.) / whole).clamp(40., USUAL),
-            scroll: 0.,
-            wide,
-            grab: None,
-            prints: HashMap::new(),
-        });
-        self.follow(cx);
-        cx.notify();
-    }
-
-    /// Back to the page, at the shot that was looked at. Who has seen all of it goes back to where they were.
-    pub(super) fn leave(&mut self, cx: &mut Context<Self>) {
-        let takes = self.takes();
-        let Some(player) = self.drop_player() else {
-            return;
-        };
-        if player.at < film::whole(&takes) {
-            if let Some((take, over)) = film::at(&takes, player.at) {
-                self.go(film::picture(&self.board, take.shot, over), cx);
-            }
+        self.land();
+        if !self.player.timed {
+            // Those without anything in them are not in it.
+            let from = takes.iter().find(|t| t.shot >= self.slot.shot);
+            self.player.at = from.map_or(0., |t| t.from as f32 / 10.);
         }
-        self.fits = true;
-        cx.notify();
+        if self.player.at >= whole - END * 2. {
+            self.player.at = 0.;
+        }
+        (self.player.runs, self.player.timed) = (Some(Instant::now()), true);
+        if self.wall {
+            (self.wall, self.gone) = (false, true);
+        }
+        self.fly_home();
+        self.follow_film(cx);
     }
 
-    pub(super) fn drop_player(&mut self) -> Option<Player> {
-        let mut player = self.player.take()?;
-        let images = player.prints.drain().filter_map(|p| p.1.image);
-        self.old.extend(images);
-        Some(player)
-    }
-
-    /// Runs, or stands still. At the end it begins again.
-    fn run(&mut self, runs: bool, cx: &mut Context<Self>) {
-        let whole = film::whole(&self.takes());
-        if let Some(player) = &mut self.player {
-            if runs && player.at >= whole {
-                player.at = 0.;
-            }
-            player.runs = runs.then(Instant::now);
+    /// The film stands still.
+    pub(super) fn pause(&mut self, cx: &mut Context<Self>) {
+        if self.player.runs.take().is_some() {
+            self.fly_home();
             cx.notify();
         }
     }
 
-    pub(super) fn runs(&self) -> bool {
-        self.player.as_ref().is_some_and(|p| p.runs.is_some())
-    }
-
-    fn turn(&mut self, cx: &mut Context<Self>) {
-        self.run(!self.runs(), cx);
-    }
-
-    fn seek(&mut self, second: f32, cx: &mut Context<Self>) {
-        let whole = film::whole(&self.takes());
-        if let Some(player) = &mut self.player {
-            player.at = second.clamp(0., whole);
-            // The film may be shorter than it was.
-            player.scroll_to(player.scroll, whole);
+    /// The picture is there to be drawn on again.
+    pub(super) fn end_film(&mut self, cx: &mut Context<Self>) {
+        self.pause(cx);
+        self.unskim(cx);
+        self.player.grab = None;
+        if std::mem::take(&mut self.player.timed) {
             cx.notify();
         }
     }
 
-    /// A step back or forward. What is held is let go as it was, and the film may be shorter afterwards, or gone.
-    pub(super) fn play_step(&mut self, back: bool, cx: &mut Context<Self>) {
-        if let Some(player) = &mut self.player {
-            player.grab = None;
+    /// The film may be shorter than it was, or gone.
+    pub(super) fn within_film(&mut self) {
+        let whole = film::whole(&self.takes());
+        self.player.at = self.player.at.min(whole - END).max(0.);
+        if whole == 0. {
+            (self.player.runs, self.player.timed) = (None, false);
         }
-        self.step(back, cx);
-        if self.takes().is_empty() {
-            return self.leave(cx);
-        }
-        let at = self.player.as_ref().map_or(0., |p| p.at);
-        self.seek(at, cx);
     }
 
-    /// To where the next shot begins, or this one, or the one before when this one has only begun.
-    fn skip(&mut self, back: bool, cx: &mut Context<Self>) {
+    pub(super) fn seek(&mut self, second: f32, cx: &mut Context<Self>) {
+        self.player.at = second;
+        self.within_film();
+        self.follow_film(cx);
+    }
+
+    /// The shot that is seen is the one that is worked on.
+    fn follow_film(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
         let takes = self.takes();
-        let Some(at) = self.player.as_ref().map(|p| p.at) else {
+        let Some((take, over)) = film::at(&takes, self.player.at) else {
             return;
         };
+        let slot = film::picture(&self.board, take.shot, over);
+        if self.player.timed && slot != self.slot {
+            self.work_on(slot, cx);
+        }
+    }
+
+    /// The next shot or the one before. In the film this one begins again first.
+    pub(super) fn skip(&mut self, back: bool, cx: &mut Context<Self>) {
+        if !self.player.timed {
+            return self.go_by(if back { -1 } else { 1 }, cx);
+        }
+        let takes = self.takes();
+        let at = self.player.at;
         let starts = || takes.iter().map(|t| t.from as f32 / 10.);
         let to = if back {
             starts().rfind(|s| *s < at - 0.4).unwrap_or(0.)
@@ -200,178 +226,140 @@ impl Desk {
             next.unwrap_or(film::whole(&takes))
         };
         self.seek(to, cx);
-        self.follow(cx);
     }
 
-    /// The place that is seen is on the line, too.
-    fn follow(&mut self, cx: &mut Context<Self>) {
-        let whole = film::whole(&self.takes());
-        if let Some(player) = &mut self.player {
-            let x = player.x(player.at);
-            if !(ROOM..=player.wide - ROOM * 3.).contains(&x) {
-                let to = player.scroll + x - player.wide * 0.25;
-                player.scroll_to(to, whole);
-                cx.notify();
-            }
+    pub(super) fn skip_to(&mut self, shot: usize, cx: &mut Context<Self>) {
+        let begins = self.takes().iter().find(|t| t.shot == shot).map(|t| t.from);
+        match begins {
+            Some(from) if self.player.timed => self.seek(from as f32 / 10., cx),
+            _ => self.go(Slot { shot, last: false }, cx),
         }
     }
 
     /// So many seconds have gone by.
     pub(super) fn pass(&mut self, seconds: f32, cx: &mut Context<Self>) {
-        let takes = self.takes();
-        let whole = film::whole(&takes);
-        let Some(player) = &mut self.player else {
-            return;
-        };
+        let whole = film::whole(&self.takes());
         // It waits for a picture that is not there yet.
-        let slot = film::at(&takes, player.at)
-            .map(|(take, over)| film::picture(&self.board, take.shot, over));
-        let there = |slot| {
-            player
-                .prints
-                .get(&(slot, true))
-                .is_some_and(|p| p.image.is_some())
-        };
-        if !slot.is_some_and(there) {
+        let there = |sight: Sight| self.printed(sight.slot, Print::Large).is_some();
+        if !self.film_seen().is_some_and(there) {
             return;
         }
-        player.at += seconds.min(LATE);
-        if player.at >= whole {
-            player.at = whole;
-            player.runs = None;
+        let at = self.player.at + seconds.min(LATE);
+        self.seek(at, cx);
+        if at >= whole {
+            self.pause(cx);
         }
-        self.follow(cx);
     }
 
-    pub(super) fn play_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
-        let key = &event.keystroke;
-        let held = event.is_held;
-        let whole = film::whole(&self.takes());
-        match (key.modifiers.control, key.key.as_str()) {
-            (false, "space") if !held => self.turn(cx),
-            (false, "escape" | "p") if !held => {
-                let end = matches!(
-                    self.player.as_ref().and_then(|p| p.grab),
-                    Some(Grab::End { .. })
-                );
-                match &mut self.player {
-                    // It is as long as it was.
-                    Some(player) if end => player.grab = None,
-                    _ => self.leave(cx),
+    // What the mouse does to it.
+
+    pub(super) fn take_place(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.pause(cx);
+        self.player.grab = Some(Grab::Place);
+        self.move_grab(at, cx);
+    }
+
+    pub(super) fn take_end(&mut self, shot: usize, at: Point<Pixels>, cx: &mut Context<Self>) {
+        self.pause(cx);
+        let long = film::long(self.board.shot(shot));
+        self.player.grab = Some(Grab::End {
+            shot,
+            from: at.x,
+            was: long,
+            is: long,
+            wide: self.second_wide(),
+        });
+    }
+
+    pub(super) fn move_grab(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        match &mut self.player.grab {
+            None => {}
+            Some(Grab::Place) => {
+                let second = self.second_at(at.x);
+                self.seek(second, cx);
+            }
+            Some(Grab::End {
+                from,
+                was,
+                is,
+                wide,
+                ..
+            }) => {
+                let x = f32::from(at.x - *from);
+                if x.abs() > 2. || is != was {
+                    *is = pulled(*was, x / *wide);
                 }
                 cx.notify();
             }
-            (false, "left") => self.skip(true, cx),
-            (false, "right") => self.skip(false, cx),
-            (false, "home") => {
-                self.seek(0., cx);
-                self.follow(cx);
-            }
-            (false, "end") => {
-                self.seek(whole, cx);
-                self.follow(cx);
-            }
-            (true, "z") => self.play_step(!key.modifiers.shift, cx),
-            (true, "y") => self.play_step(false, cx),
-            (true, "e") if !held && key.modifiers.shift => self.ask_files(cx),
-            (true, "e") if !held => self.ask_save_pdf(cx),
-            _ => return,
-        }
-        cx.stop_propagation();
-    }
-
-    // The line of time and the mouse.
-
-    fn take_place(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if let Some(player) = &mut self.player {
-            player.grab = Some(Grab::Place);
-            player.runs = None;
-        }
-        self.move_grab(event.position, cx);
-    }
-
-    fn take_end(&mut self, take: Take, event: &MouseDownEvent, cx: &mut Context<Self>) {
-        if let Some(player) = &mut self.player {
-            player.runs = None;
-            player.grab = Some(Grab::End {
-                shot: take.shot,
-                from: f32::from(event.position.x) + player.scroll,
-                was: take.long,
-                is: take.long,
-            });
-            cx.notify();
         }
     }
 
-    fn move_grab(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(player) = &mut self.player else {
-            return;
-        };
-        let x = f32::from(at.x) + player.scroll;
-        match &mut player.grab {
-            None => {}
-            Some(Grab::Place) => {
-                let second = (x - ROOM) / player.k;
-                self.seek(second, cx);
-            }
-            Some(Grab::End { from, was, is, .. }) => {
-                let tenths = *was as f32 + (x - *from) / player.k * 10.;
-                *is = (tenths.round() as u32).clamp(SHORTEST.min(*was), LONGEST);
-                cx.notify();
-            }
-        }
-    }
-
-    fn drop_grab(&mut self, cx: &mut Context<Self>) {
-        let grab = self.player.as_mut().and_then(|p| p.grab.take());
-        if let Some(Grab::End { shot, was, is, .. }) = grab {
+    pub(super) fn drop_grab(&mut self, cx: &mut Context<Self>) {
+        if let Some(Grab::End { shot, was, is, .. }) = self.player.grab.take() {
             // Only pressed, it stays one that nobody has said the length of.
             if was != is {
                 self.keep(cx);
                 self.board.shot_mut(shot).time = is;
                 self.changed(cx);
             }
-            let at = self.player.as_ref().map_or(0., |p| p.at);
-            self.seek(at, cx);
+            self.within_film();
+            self.follow_film(cx);
         }
     }
 
-    fn wheel(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let whole = film::whole(&self.takes());
-        let far = event.delta.pixel_delta(px(40.));
-        let far = f32::from(if far.x.abs() > far.y.abs() {
-            far.x
-        } else {
-            far.y
-        });
-        if let Some(player) = self.player.as_mut().filter(|p| p.grab.is_none()) {
-            if event.modifiers.control {
-                // What is under the mouse stays there.
-                let x = f32::from(event.position.x);
-                let second = (x + player.scroll - ROOM) / player.k;
-                player.k = (player.k * (far * 0.004).exp()).clamp(LEAST, MOST);
-                player.scroll_to(second * player.k + ROOM - x, whole);
-            } else {
-                player.scroll_to(player.scroll - far, whole);
-            }
+    /// The mouse is on a shot of the row, so far from where it begins. After a moment the big picture shows it.
+    pub(super) fn skim(&mut self, shot: usize, over: f32, cx: &mut Context<Self>) {
+        if self.player.runs() || self.wall || self.card.is_some() || self.carried.is_some() {
+            return self.unskim(cx);
+        }
+        let to = Some((shot, over));
+        if self.player.skim.is_some() {
+            self.player.skim = to;
+            return cx.notify();
+        }
+        self.player.wait = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(LOOK).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.player.skim = to;
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn unskim(&mut self, cx: &mut Context<Self>) {
+        self.player.wait = None;
+        if self.player.skim.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// The picture moves as the camera would.
+    pub(super) fn try_way(&mut self, way: Option<&'static str>, cx: &mut Context<Self>) {
+        if self.player.way.map(|w| w.0) != way {
+            self.player.way = way.map(|w| (w, Instant::now()));
             cx.notify();
         }
     }
 
     // The pictures.
 
+    pub(super) fn printed(&self, slot: Slot, kind: Print) -> Option<Arc<RenderImage>> {
+        self.prints.get(&(slot, kind))?.image.clone()
+    }
+
     /// Sees to it that a picture is there, or will be soon.
-    fn print(&mut self, slot: Slot, large: bool, width: u32, cx: &mut Context<Self>) {
-        let show = Show {
-            marks: false,
-            ..self.show
+    pub(super) fn print(&mut self, slot: Slot, kind: Print, width: u32, cx: &mut Context<Self>) {
+        let show = match kind {
+            Print::Large => Show {
+                marks: false,
+                ..self.show
+            },
+            Print::Small | Print::Page => self.show,
+            Print::Plain | Print::Ghost => Show::PLAIN,
         };
+        let width = width.clamp(1, WIDEST);
         let picture = self.board.picture(slot);
-        let Some(player) = &mut self.player else {
-            return;
-        };
-        let print = player.prints.entry((slot, large));
-        let print = print.or_insert_with(|| Print {
+        let print = self.prints.entry((slot, kind)).or_insert_with(|| Printed {
             of: picture.clone(),
             show,
             width: 0,
@@ -379,21 +367,24 @@ impl Desk {
             job: None,
         });
         let same = Arc::ptr_eq(&print.of, picture) && print.show == show;
-        if print.job.is_some() || same && print.width == width {
+        // The small ones are asked for in more than one size, and the largest of them does for all.
+        let fits = print.width == width || kind == Print::Small && print.width > width;
+        if print.job.is_some() || same && fits {
             return;
         }
-        if !same {
-            self.old.extend(print.image.take());
-        }
+        // Until the new one is there the old one is seen, for a line more or less.
         (print.of, print.show, print.width) = (picture.clone(), show, width);
         let (picture, ratio) = (picture.clone(), self.board.ratio());
         print.job = Some(cx.spawn(async move |this, cx| {
-            let made =
-                cx.background_spawn(async move { export::still(&picture, width, ratio, show) });
+            let made = cx.background_spawn(async move {
+                match kind {
+                    Print::Ghost => export::ghost(&picture, width, ratio),
+                    _ => export::still(&picture, width, ratio, show),
+                }
+            });
             let made = made.await;
             let _ = this.update(cx, |desk, cx| {
-                let print = desk.player.as_mut();
-                if let Some(print) = print.and_then(|p| p.prints.get_mut(&(slot, large))) {
+                if let Some(print) = desk.prints.get_mut(&(slot, kind)) {
                     print.job = None;
                     desk.old.extend(print.image.replace(made));
                     cx.notify();
@@ -402,465 +393,120 @@ impl Desk {
         }));
     }
 
-    /// What is seen now and next is made in the size it has there, and what has gone by is forgotten.
-    fn print_large(&mut self, wide: f32, takes: &[Take], cx: &mut Context<Self>) {
-        let Some(at) = self.player.as_ref().map(|p| p.at) else {
-            return;
-        };
-        let Some((now, over)) = film::at(takes, at) else {
-            return;
-        };
-        let place = takes.iter().position(|t| t.shot == now.shot).unwrap_or(0);
+    /// Only those stay of a kind that are still wanted.
+    pub(super) fn forget_prints(&mut self, stays: impl Fn(Slot, Print) -> bool) {
+        let gone = self
+            .prints
+            .extract_if(|(slot, kind), _| !stays(*slot, *kind));
+        self.old.extend(gone.filter_map(|p| p.1.image));
+    }
+
+    /// Of a long board only some of the small pictures are kept.
+    pub(super) fn forget_small(&mut self, seen: &[Slot]) {
+        if self.prints.len() > seen.len() + KEPT {
+            self.forget_prints(|slot, kind| kind != Print::Small || seen.contains(&slot));
+        }
+    }
+
+    /// Before anything is drawn: the time that has gone by is over, and the pictures that are seen now and next are made in
+    /// the size they have there.
+    pub(super) fn lay_film(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(last) = &mut self.player.runs {
+            let gone = now - std::mem::replace(last, now);
+            self.pass(gone.as_secs_f32(), cx);
+            window.request_animation_frame();
+        }
+        if self.card != Some(Card::Way) {
+            self.player.way = None;
+        }
+        if self.player.way.is_some() {
+            window.request_animation_frame();
+        }
         let mut needs = Vec::new();
-        for take in &takes[place..takes.len().min(place + 3)] {
-            let near = film::nearest(&self.board, take.shot, take.long as f32 / 10.);
-            let width = (wide * near.min(2.)).round() as u32;
-            for over in [0., 1.] {
-                let slot = film::picture(&self.board, take.shot, over);
-                if !needs.iter().any(|(s, _)| *s == slot) {
-                    needs.push((slot, width.clamp(1, WIDEST)));
+        if let Some(seen) = self.film_seen() {
+            let wide = self.frame().stage().w * window.scale_factor();
+            let takes = self.takes();
+            let place = takes.iter().position(|t| t.shot == seen.slot.shot);
+            needs.push((seen.slot, wide * (WIDE / seen.area.w).min(2.)));
+            let next = place.filter(|_| self.player.timed).unwrap_or(takes.len());
+            for take in takes.iter().skip(next).take(3) {
+                let near = film::nearest(&self.board, take.shot, take.long as f32 / 10.);
+                for over in [0., 1.] {
+                    let slot = film::picture(&self.board, take.shot, over);
+                    needs.retain(|n| n.0 != slot);
+                    needs.push((slot, wide * near.min(2.)));
                 }
             }
+            needs.sort_by_key(|n| n.0 != seen.slot);
         }
-        let seen = film::picture(&self.board, now.shot, over);
-        needs.sort_by_key(|(slot, _)| *slot != seen);
-        if let Some(player) = &mut self.player {
-            let old = &mut self.old;
-            player.prints.retain(|(slot, large), print| {
-                let stays = !large || needs.iter().any(|n| n.0 == *slot);
-                if !stays {
-                    old.extend(print.image.take());
-                }
-                stays
-            });
-        }
-        for (slot, width) in needs {
-            self.print(slot, true, width, cx);
+        self.forget_prints(|slot, kind| kind != Print::Large || needs.iter().any(|n| n.0 == slot));
+        for (slot, wide) in needs {
+            self.print(slot, Print::Large, wide.round() as u32, cx);
         }
     }
 
     // What it looks like.
 
-    pub(super) fn film(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let now = Instant::now();
-        let Some(player) = &mut self.player else {
-            return div().into_any_element();
+    /// What is seen of the film now, or of a shot that is only looked at.
+    pub(super) fn film_seen(&self) -> Option<Sight> {
+        let sight = |shot: usize, over: f32| {
+            let long = film::long(self.board.shot(shot)) as f32 / 10.;
+            Some(Sight {
+                slot: film::picture(&self.board, shot, over),
+                area: film::seen(&self.board, shot, over, long),
+            })
         };
-        player.wide = f32::from(window.viewport_size().width);
-        if let Some(last) = &mut player.runs {
-            let gone = now - std::mem::replace(last, now);
-            self.pass(gone.as_secs_f32(), cx);
-            window.request_animation_frame();
+        if let Some((shot, over)) = self.player.skim {
+            return sight(shot, over);
         }
-        let takes = self.takes();
-        let (at, runs) = match &self.player {
-            Some(player) => (player.at, player.runs.is_some()),
-            None => return div().into_any_element(),
+        if self.player.timed {
+            let (take, over) = film::at(&self.takes(), self.player.at)?;
+            return sight(take.shot, over);
+        }
+        let (way, since) = self.player.way?;
+        let slot = Slot {
+            last: false,
+            ..self.slot
         };
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(theme::desk())
-            .child(self.stage(cx))
-            .child(self.told(&takes, at))
-            .child(self.transport(at, runs, film::whole(&takes), cx))
-            .child(self.time_line(&takes, at, window, cx))
-            .into_any_element()
+        let over = (since.elapsed().as_secs_f32() / TRIED).fract();
+        let (picture, ratio) = (self.board.picture(slot), self.board.ratio());
+        Some(Sight {
+            slot,
+            area: film::moves(way, picture, ratio, over, TRIED),
+        })
     }
 
-    /// The picture, as the camera sees it.
-    fn stage(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let me = cx.entity();
-        let lay = {
-            let me = me.clone();
-            move |bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-                me.update(cx, |desk, cx| {
-                    desk.drop_old(window);
-                    let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    let ratio = desk.board.ratio();
-                    let wide = (w - ROOM * 2.).min((h - ROOM) * ratio).max(1.);
-                    let high = wide / ratio;
-                    let place = Bounds {
-                        origin: bounds.origin
-                            + point(px((w - wide) / 2.), px((h - high + 8.) / 2.)),
-                        size: size(px(wide), px(high)),
-                    };
-                    let takes = desk.takes();
-                    desk.print_large(wide * window.scale_factor(), &takes, cx);
-                    place
-                })
-            }
-        };
-        let paint =
-            move |_: Bounds<Pixels>, place: Bounds<Pixels>, window: &mut Window, cx: &mut App| {
-                window.paint_quad(fill(place, gpui::white()));
-                window.with_content_mask(Some(ContentMask { bounds: place }), |window| {
-                    me.update(cx, |desk, _| desk.paint_film(place, window));
-                });
-                // Also outside of the line, as long as the button is held.
-                let desk = me.clone();
-                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                    if phase.bubble() {
-                        desk.update(cx, |desk, cx| match event.pressed_button {
-                            Some(MouseButton::Left) => desk.move_grab(event.position, cx),
-                            // It was let go where nobody told of it.
-                            _ => desk.drop_grab(cx),
-                        });
-                    }
-                });
-                let desk = me.clone();
-                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                    if phase.bubble() && event.button == MouseButton::Left {
-                        desk.update(cx, |desk, cx| desk.drop_grab(cx));
-                    }
-                });
-            };
-        div()
-            .id("film")
-            .flex_1()
-            .min_h_0()
-            .on_click(cx.listener(|desk, _, _, cx| desk.turn(cx)))
-            .child(canvas(lay, paint).size_full())
-    }
-
-    fn paint_film(&self, place: Bounds<Pixels>, window: &mut Window) {
-        let takes = self.takes();
-        let Some(player) = &self.player else {
+    /// The picture as the camera sees it.
+    pub(super) fn paint_film(&self, at: Bounds<Pixels>, window: &mut Window) {
+        let Some(Sight { slot, area }) = self.film_seen() else {
             return;
         };
-        let Some((take, over)) = film::at(&takes, player.at) else {
+        let large = self.printed(slot, Print::Large);
+        let Some(image) = large.or_else(|| self.printed(slot, Print::Small)) else {
             return;
         };
-        let slot = film::picture(&self.board, take.shot, over);
-        let print = player.prints.get(&(slot, true));
-        let Some(image) = print.and_then(|p| p.image.clone()) else {
-            return;
-        };
-        let long = take.long as f32 / 10.;
-        let seen = film::seen(&self.board, take.shot, over, long);
-        let k = f32::from(place.size.width) / seen.w;
+        let k = f32::from(at.size.width) / area.w;
         let high = WIDE / self.board.ratio();
         let whole = Bounds {
-            origin: place.origin - point(px(seen.x * k), px((seen.y + high / 2.) * k)),
+            origin: at.origin - point(px(area.x * k), px((area.y + high / 2.) * k)),
             size: size(px(WIDE * k), px(high * k)),
         };
         let _ = window.paint_image(whole, whole, Default::default(), image, 0, false);
     }
 
-    /// What is said in the shot, and what it is.
-    fn told(&self, takes: &[Take], at: f32) -> impl IntoElement {
-        let shot = film::at(takes, at).map_or(0, |t| t.0.shot);
-        let is = self.board.shot(shot);
-        let one = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let mut what = vec![format!("镜头 {}", shot + 1)];
-        what.extend(
-            [is.tag(), one(&is.act)]
-                .into_iter()
-                .filter(|t| !t.is_empty()),
-        );
-        let line = || div().max_w_full().truncate();
-        div()
-            .flex_none()
-            .h(px(56.))
-            .px(px(40.))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(3.))
-            .child(
-                line()
-                    .text_size(px(16.))
-                    .line_height(px(22.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(one(&is.say)),
-            )
-            .child(
-                line()
-                    .text_size(px(12.))
-                    .text_color(theme::faint())
-                    .child(what.join(" · ")),
-            )
+    /// The second that is seen, and how many there are.
+    pub(super) fn clock(&self) -> (f32, f32) {
+        (self.player.at, film::whole(&self.takes()))
     }
-
-    fn transport(
-        &self,
-        at: f32,
-        runs: bool,
-        whole: f32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let (data, says) = if runs {
-            (icons::PAUSE, "暂停（空格）")
-        } else {
-            (icons::PLAY, "播放（空格）")
-        };
-        let play = self
-            .button("run", cx, |desk, _, _, cx| desk.turn(cx))
-            .size(px(38.))
-            .rounded_full()
-            .bg(theme::accent())
-            .hover(|d| d.bg(theme::accent().opacity(0.88)))
-            .tooltip(tip(says))
-            .child(icon(data, gpui::white()));
-        let back = self.icon_button(
-            icons::FIRST,
-            "上一个镜头（←）",
-            true,
-            cx,
-            |desk, cx| desk.skip(true, cx),
-        );
-        let on = self.icon_button(
-            icons::NEXT,
-            "下一个镜头（→）",
-            true,
-            cx,
-            |desk, cx| desk.skip(false, cx),
-        );
-        let beside = || div().flex_1().min_w_0().px(px(ROOM));
-        div()
-            .flex_none()
-            .h(px(54.))
-            .flex()
-            .items_center()
-            .bg(theme::bar())
-            .border_t_1()
-            .border_color(theme::line())
-            .child(beside().child(format!("{} / {} 秒", clock(at), clock(whole))))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(14.))
-                    .child(back)
-                    .child(play)
-                    .child(on),
-            )
-            .child(
-                beside()
-                    .text_right()
-                    .text_size(px(12.))
-                    .text_color(theme::faint())
-                    .truncate()
-                    .child("拖动格子的右边改时长"),
-            )
-    }
-
-    fn time_line(
-        &mut self,
-        takes: &[Take],
-        at: f32,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let ratio = self.board.ratio();
-        let small = (SMALL * ratio * window.scale_factor()).round().max(1.) as u32;
-        let Some((k, first, wide)) = self.player.as_ref().map(|p| (p.k, p.x(0.), p.wide)) else {
-            return div().into_any_element();
-        };
-        let x = |tenths: u32| first + tenths as f32 / 10. * k;
-        let seen: Vec<Take> = takes
-            .iter()
-            .filter(|t| x(t.from + t.long) > 0. && x(t.from) < wide)
-            .copied()
-            .collect();
-        self.forget_small(&seen);
-        for take in &seen {
-            self.print(film::picture(&self.board, take.shot, 0.), false, small, cx);
-        }
-        let now = film::at(takes, at).map(|t| t.0.shot);
-        let clips: Vec<_> = seen
-            .iter()
-            .map(|take| self.clip(*take, x(take.from), k, now == Some(take.shot), cx))
-            .collect();
-        // Numbers at least so far from each other.
-        let step = [1, 2, 5, 10, 30, 60];
-        let step = step
-            .into_iter()
-            .find(|s| *s as f32 * k >= 44.)
-            .unwrap_or(60);
-        let end = ((wide - first) / k).max(0.) as u32;
-        let ticks = (((-first / k).max(0.)) as u32 / step..=end / step).map(|n| {
-            div()
-                .absolute()
-                .left(px(first + (n * step) as f32 * k))
-                .bottom_0()
-                .h(px(16.))
-                .pl(px(4.))
-                .border_l_1()
-                .border_color(theme::line())
-                .text_size(px(11.))
-                .line_height(px(14.))
-                .whitespace_nowrap()
-                .text_color(theme::faint())
-                .child(format!("{}", n * step))
-        });
-        let head = div()
-            .absolute()
-            .left(px(first + at * k - 1.))
-            .top(px(6.))
-            .bottom(px(8.))
-            .w(px(2.))
-            .rounded(px(1.))
-            .bg(theme::accent())
-            .child(
-                div()
-                    .absolute()
-                    .left(px(-4.))
-                    .top(px(-1.))
-                    .size(px(10.))
-                    .rounded_full()
-                    .bg(theme::accent()),
-            );
-        div()
-            .id("time")
-            .relative()
-            .flex_none()
-            .h(px(HIGH))
-            .w_full()
-            .overflow_hidden()
-            .bg(theme::bar())
-            .cursor_pointer()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|desk, event, _, cx| desk.take_place(event, cx)),
-            )
-            .on_scroll(cx.listener(|desk, event, _, cx| desk.wheel(event, cx)))
-            .child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .w_full()
-                    .h(px(RULER))
-                    .children(ticks),
-            )
-            .children(clips)
-            .child(head)
-            .into_any_element()
-    }
-
-    /// Of a long film only some of the small pictures are kept.
-    fn forget_small(&mut self, seen: &[Take]) {
-        let Some(player) = self.player.as_mut().filter(|p| p.prints.len() > 200) else {
-            return;
-        };
-        let old = &mut self.old;
-        player.prints.retain(|(slot, large), print| {
-            let stays = *large || seen.iter().any(|t| t.shot == slot.shot);
-            if !stays {
-                old.extend(print.image.take());
-            }
-            stays
-        });
-    }
-
-    /// A shot on the line. Its end can be dragged.
-    fn clip(&self, take: Take, x: f32, k: f32, on: bool, cx: &mut Context<Self>) -> AnyElement {
-        let wide = take.long as f32 / 10. * k;
-        let slot = film::picture(&self.board, take.shot, 0.);
-        let player = self.player.as_ref();
-        let image = player.and_then(|p| p.prints.get(&(slot, false))?.image.clone());
-        let held = player.and_then(Player::held);
-        let long = match take.guess {
-            true => format!("默认 {} 秒", seconds(take.long)),
-            false => format!("{} 秒", seconds(take.long)),
-        };
-        let edge = if on { theme::accent() } else { theme::line() };
-        let end = div()
-            .id(("end", take.shot))
-            .absolute()
-            .right(px(-2.))
-            .top_0()
-            .bottom_0()
-            .w(px(10.))
-            .cursor(CursorStyle::ResizeLeftRight)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |desk, event, _, cx| {
-                    cx.stop_propagation();
-                    desk.take_end(take, event, cx);
-                }),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(4.))
-                    .top(px(16.))
-                    .h(px(SMALL - 32.))
-                    .w(px(3.))
-                    .rounded(px(2.))
-                    .bg(if held.is_some_and(|h| h.0 == take.shot) {
-                        theme::accent()
-                    } else {
-                        theme::faint().opacity(0.6)
-                    }),
-            );
-        let picture = div()
-            .h(px(SMALL))
-            .w_full()
-            .overflow_hidden()
-            .rounded_t(px(6.))
-            .bg(gpui::white())
-            .when_some(image, |d, image| {
-                d.child(
-                    img(image)
-                        .h(px(SMALL))
-                        .w(px(SMALL * self.board.ratio()))
-                        .rounded_tl(px(6.))
-                        .object_fit(ObjectFit::Fill),
-                )
-            });
-        div()
-            .absolute()
-            .left(px(x))
-            .top(px(RULER + 4.))
-            .w(px((wide - 2.).max(2.)))
-            .h(px(SMALL + LABEL))
-            .child(
-                div()
-                    .size_full()
-                    .overflow_hidden()
-                    .rounded(px(7.))
-                    .border_1()
-                    .border_color(edge)
-                    .bg(if on { theme::tinted() } else { theme::well() })
-                    .child(picture)
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .text_size(px(11.))
-                            .line_height(px(LABEL - 2.))
-                            .truncate()
-                            .text_color(if on { theme::accent() } else { theme::faint() })
-                            .child(format!("{} · {long}", take.shot + 1)),
-                    ),
-            )
-            .child(end)
-            .into_any_element()
-    }
-}
-
-/// 「3.2」, with the tenths also when there are none, for the numbers run.
-fn clock(second: f32) -> String {
-    format!("{:.1}", (second * 10.).floor() / 10.)
 }
 
 #[cfg(test)]
 impl Desk {
     /// Which shot is seen, and which second it is.
     pub(super) fn now(&self) -> (usize, f32) {
-        let at = self.player.as_ref().unwrap().at;
+        let at = self.player.at;
         let take = film::at(&self.takes(), at).unwrap().0;
         (take.shot, (at * 1000.).round() / 1000.)
-    }
-
-    /// Where a second is on the line, in the middle of the pictures there.
-    pub(super) fn line_at(&self, second: f32, window: &Window) -> Point<Pixels> {
-        let x = self.player.as_ref().unwrap().x(second);
-        let below = bars::BELOW + HIGH - RULER - SMALL / 2.;
-        point(px(x), window.viewport_size().height - px(below))
     }
 }
