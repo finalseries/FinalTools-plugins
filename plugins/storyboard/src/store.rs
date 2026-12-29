@@ -25,6 +25,8 @@ pub struct Store {
     /// The lines that divide a picture in three, and those that no screen cuts off.
     pub thirds: bool,
     pub safe: bool,
+    /// The pages have lines to write on by hand.
+    pub lines: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,6 +63,7 @@ impl Store {
             open: on("open").unwrap_or(true),
             thirds: on("thirds").unwrap_or(false),
             safe: on("safe").unwrap_or(false),
+            lines: on("lines").unwrap_or(true),
             steady: all["steady"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -84,6 +87,7 @@ impl Store {
         all["open"] = json!(self.open);
         all["thirds"] = json!(self.thirds);
         all["safe"] = json!(self.safe);
+        all["lines"] = json!(self.lines);
         let done = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
         let done = done.and_then(|()| file::write(&self.settings, all.to_string().as_bytes()));
         if let Err(e) = done {
@@ -148,12 +152,13 @@ mod tests {
         assert!(store.open && store.beside == Beside::Nothing);
         (store.knows, store.steady) = (true, 0);
         (store.beside, store.open, store.safe) = (Beside::List, false, true);
+        store.lines = false;
         store.keep();
         let again = Store::new(&folder.0);
         assert_eq!((again.folder, again.last), (store.folder, store.last));
         assert!(again.knows && again.steady == 0);
         assert!(again.beside == Beside::List && !again.open);
-        assert!(again.safe && !again.thirds);
+        assert!(again.safe && !again.thirds && !again.lines);
         // One that is not there is the usual one.
         let text = json!({ "folder": boards, "steady": 9 }).to_string();
         fs::write(folder.0.join("settings.json"), text).unwrap();

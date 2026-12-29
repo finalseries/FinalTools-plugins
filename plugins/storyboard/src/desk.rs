@@ -10,11 +10,11 @@ use std::time::{Duration, Instant};
 use gpui::prelude::*;
 use gpui::{
     div, point, px, App, Bounds, ClipboardEntry, Context, ExternalPaths, FocusHandle, KeyDownEvent,
-    KeyUpEvent, PathPromptOptions, Pixels, Point, SharedString, Task, Window,
+    KeyUpEvent, Modifiers, PathPromptOptions, Pixels, Point, SharedString, Task, Window,
 };
 
 use crate::board::{
-    Board, Dot, History, Layer, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
+    Board, Dot, History, Layer, Light, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
 };
 use crate::export::{self, Made, Show};
 use crate::file::{self, Seen};
@@ -22,12 +22,14 @@ use crate::hand::Hand;
 use crate::icons;
 use crate::marks;
 use crate::pen::{self, Pen};
+use crate::print;
 use crate::sheet::Area;
 use crate::store::{Beside, Store};
 use canvas::{Cell, Growth};
 use cards::Card;
 use frame::{Frame, Skin, View};
 use give::Give;
+use lasso::{Caught, Clip, Hold, Round};
 use play::{Player, Print};
 use shots::{Carried, Held, Pull};
 use tip::{ERASERS, LETTERS, PENS};
@@ -38,6 +40,9 @@ mod canvas;
 mod cards;
 mod frame;
 mod give;
+mod lasso;
+mod light;
+mod paper;
 mod pens;
 mod play;
 mod row;
@@ -75,13 +80,16 @@ enum Tool {
     Camera,
     Subject,
     Frame,
+    Light,
     Words,
+    /// Catches what is drawn, to move it.
+    Lasso,
 }
 
 impl Tool {
     /// One of the things that the marker does.
     fn marks(self) -> bool {
-        !matches!(self, Tool::Pen | Tool::Eraser)
+        !matches!(self, Tool::Pen | Tool::Eraser | Tool::Lasso)
     }
 
     fn sign(self) -> &'static str {
@@ -92,7 +100,9 @@ impl Tool {
             Tool::Camera => icons::CAMERA,
             Tool::Subject => icons::SUBJECT,
             Tool::Frame => icons::FRAME,
+            Tool::Light => icons::LIGHT,
             Tool::Words => icons::WORDS,
+            Tool::Lasso => icons::LASSO,
         }
     }
 }
@@ -104,6 +114,8 @@ struct Live {
     hand: Hand,
     /// How it is on the layer so far. Marks that are no strokes are not on one.
     growth: Option<Growth>,
+    /// Another mark was picked when it was begun.
+    was: bool,
 }
 
 /// The hand holds the picture.
@@ -121,6 +133,8 @@ enum Did {
     Nothing,
     /// A mark is picked, and something can be done with it.
     Mark,
+    /// The sign of a light that an earlier shot has was tapped.
+    Lent,
     /// A shot on the wall was only tapped.
     Tap,
     /// The seconds were only tapped.
@@ -238,6 +252,15 @@ pub struct Desk {
     /// The mark that is picked: the picture, and which of its marks.
     picked: Option<(Slot, usize)>,
     held: Option<Held>,
+    /// What the lasso has, what of it is held, and the loop that is drawn.
+    caught: Option<Caught>,
+    hold: Option<Hold>,
+    round: Option<Round>,
+    /// The tool that was in the hand before all of a shot was caught with a key.
+    came: Option<Tool>,
+    clip: Option<Clip>,
+    /// How the light falls, for each side it was asked for.
+    balls: RefCell<HashMap<(i32, u8), Arc<gpui::RenderImage>>>,
     carried: Option<Carried>,
     pull: Option<Pull>,
     player: Player,
@@ -255,6 +278,9 @@ pub struct Desk {
     note: Option<Writing>,
     /// The page on which the board is handed over.
     give: Option<Give>,
+    /// The window that asks for a printer is open.
+    prints_now: bool,
+    printer: fn(isize, &print::Job) -> Result<Option<usize>, String>,
     /// Where the mouse or the pen is, if it is in the window.
     over: Option<Point<Pixels>>,
     pan: Option<Pan>,
@@ -352,6 +378,12 @@ impl Desk {
             calm: None,
             picked: None,
             held: None,
+            caught: None,
+            hold: None,
+            round: None,
+            came: None,
+            clip: None,
+            balls: RefCell::default(),
             carried: None,
             pull: None,
             player: Player::default(),
@@ -364,6 +396,12 @@ impl Desk {
             typing: None,
             note: None,
             give: None,
+            prints_now: false,
+            // No test opens a window on somebody's screen.
+            printer: match cfg!(test) {
+                true => |_, job| Ok(Some(job.pages)),
+                false => print::ask,
+            },
             over: None,
             pan: None,
             space: None,
@@ -591,6 +629,10 @@ impl Desk {
     // The references.
 
     fn paste(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        if text.is_some_and(|text| self.is_copied(&text)) {
+            return self.paste_caught(cx);
+        }
         for entry in cx
             .read_from_clipboard()
             .iter()
@@ -683,7 +725,8 @@ impl Desk {
 
     fn step(&mut self, back: bool, cx: &mut Context<Self>) {
         // A stroke that is not at its end yet is the last step.
-        if self.live.is_some() || self.pull.is_some() || self.player.holds() {
+        let holds = self.live.is_some() || self.holds_caught();
+        if holds || self.pull.is_some() || self.player.holds() {
             return self.stop(cx);
         }
         self.settle(cx);
@@ -924,7 +967,7 @@ impl Desk {
         let scale = window.scale_factor();
         let at = |t: &pen::Touch| point(px(t.x / scale), px(t.y / scale));
         let mut draws = true;
-        let straight = window.modifiers().alt;
+        let how = window.modifiers();
         for what in what {
             match what {
                 Pen::Down(touch) | Pen::Grab(touch) => {
@@ -940,7 +983,7 @@ impl Desk {
                 }
                 Pen::Move(touch) => {
                     self.hover(at(touch), cx);
-                    self.drag(at(touch), touch.p, straight, cx);
+                    self.drag(at(touch), touch.p, how, cx);
                 }
                 Pen::Up => {
                     self.touched = false;
@@ -1029,7 +1072,15 @@ impl Desk {
             return true;
         }
         self.end_film(cx);
-        if self.press_other(at, cx) {
+        if !eraser && self.hold_caught(at) || self.press_other(at, cx) {
+            return true;
+        }
+        if self.tool == Tool::Lasso && !eraser {
+            if self.wall {
+                self.show_all(false, cx);
+            } else {
+                self.begin_round(at, cx);
+            }
             return true;
         }
         let dot = self.dot(at, p);
@@ -1047,6 +1098,7 @@ impl Desk {
         }
         let slot = self.slot;
         let tool = if eraser { Tool::Eraser } else { self.tool };
+        let was = self.picked_light().is_some();
         if tool.marks() {
             if let Some(n) = self.mark_at(dot, cx) {
                 self.pick(n, dot, cx);
@@ -1058,9 +1110,13 @@ impl Desk {
             Tool::Hand => {
                 if self.wall {
                     self.show_all(false, cx);
+                } else if self.on_sign(dot) {
+                    self.card = Some(Card::Lent);
                 }
                 return true;
             }
+            // It is no pen.
+            Tool::Lasso => return true,
             Tool::Words => {
                 // The first press beside a note is its end.
                 if !wrote {
@@ -1087,11 +1143,21 @@ impl Desk {
                         (_, Layer::Draft) => PENS[self.widths[0]],
                     },
                     dots: vec![dot],
+                    rubs: Vec::new(),
                 })
             }
             Tool::Camera => Mark::Camera(dot, dot),
             Tool::Subject => Mark::Subject(vec![dot]),
             Tool::Frame => Mark::Frame(dot, dot),
+            Tool::Light => {
+                let old = self.board.picture(slot).light();
+                Mark::Light(Light {
+                    sun: dot,
+                    to: dot,
+                    depth: old.map(|l| l.1.depth).unwrap_or_default(),
+                    on: false,
+                })
+            }
         };
         self.show.marks |= !matches!(mark, Mark::Stroke(_));
         let growth = match &mark {
@@ -1104,6 +1170,7 @@ impl Desk {
             mark,
             hand: Hand::new(dot),
             growth,
+            was,
         });
         self.grow(cx);
         true
@@ -1134,7 +1201,7 @@ impl Desk {
     }
 
     /// It is somewhere else now. [`Desk::grow`] shows it.
-    fn drag(&mut self, at: Point<Pixels>, p: f32, straight: bool, cx: &mut Context<Self>) {
+    fn drag(&mut self, at: Point<Pixels>, p: f32, how: Modifiers, cx: &mut Context<Self>) {
         if let Some(pan) = &mut self.pan {
             let by = at - pan.from;
             let (x, y) = (f32::from(by.x), f32::from(by.y));
@@ -1146,6 +1213,7 @@ impl Desk {
             return;
         }
         self.move_held(at);
+        self.move_caught(at, how);
         self.move_carried(at, cx);
         self.move_pull(at, cx);
         self.move_grab(at, cx);
@@ -1162,8 +1230,9 @@ impl Desk {
         let erases = matches!(&live.mark, Mark::Stroke(s) if s.erase);
         match &mut live.mark {
             Mark::Camera(_, to) | Mark::Frame(_, to) => *to = dot,
+            Mark::Light(light) => light.to = dot,
             Mark::Stroke(Stroke { dots, .. }) | Mark::Subject(dots) => {
-                if straight {
+                if how.alt {
                     live.hand.jump(dot);
                     let first = dots[0];
                     // As wide as the hardest press, for a pen is lifted softly.
@@ -1179,7 +1248,7 @@ impl Desk {
                     }
                 }
             }
-            // It is written, not drawn.
+            // They are not drawn.
             Mark::Words(_) => {}
         }
     }
@@ -1201,6 +1270,7 @@ impl Desk {
         match self.lift(cx) {
             Did::Nothing => {}
             Did::Mark => self.card = Some(Card::Mark),
+            Did::Lent => self.card = Some(Card::Lent),
             Did::Tap => self.show_all(false, cx),
             Did::Seconds => self.focus_field(What::Time, window, cx),
         }
@@ -1211,6 +1281,7 @@ impl Desk {
         self.pan = None;
         self.drop_carried(cx);
         self.drop_grab(cx);
+        self.drop_caught(cx);
         if self.drop_pull(cx) {
             return Did::Seconds;
         }
@@ -1243,14 +1314,21 @@ impl Desk {
             self.take_back(live);
             return Did::Tap;
         }
+        if let Mark::Light(light) = live.mark {
+            return self.drop_light(slot, light, live.was, cx);
+        }
         let erased = match &live.mark {
             Mark::Stroke(stroke) if stroke.erase => Some(stroke.layer),
             _ => None,
         };
         // Where nothing is, nothing is erased.
         let nothing = erased.is_some_and(|layer| !self.board.picture(slot).drawn(layer));
-        if nothing || !marks::stays(&live.mark) {
+        if nothing {
             return Did::Nothing;
+        }
+        if !marks::stays(&live.mark) {
+            let sign = !live.was && self.on_sign(live.hand.at);
+            return if sign { Did::Lent } else { Did::Nothing };
         }
         self.keep(cx);
         let ways = marks::ways(&live.mark);
@@ -1281,6 +1359,7 @@ impl Desk {
     fn only_tapped(&self, mark: &Mark) -> bool {
         match mark {
             Mark::Stroke(s) => s.dots.iter().all(|d| d.far(s.dots[0]) * self.view.k < 6.),
+            Mark::Light(light) => light.to.far(light.sun) < 45.,
             mark => !marks::stays(mark),
         }
     }
@@ -1289,6 +1368,7 @@ impl Desk {
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.pan = None;
         self.held = None;
+        self.undo_hold();
         self.undrag(cx);
         self.player.let_go();
         cx.notify();
@@ -1396,7 +1476,18 @@ impl Desk {
                 _ => return,
             }
         }
+        let caught = self.caught().is_some();
+        let far = if shift { 10. } else { 1. };
         match (ctrl, key.key.as_str()) {
+            (false, "left") if caught => self.nudge(-far, 0., cx),
+            (false, "right") if caught => self.nudge(far, 0., cx),
+            (false, "up") if caught => self.nudge(0., -far, cx),
+            (false, "down") if caught => self.nudge(0., far, cx),
+            (false, "enter") if caught => self.release(cx),
+            (false, "delete" | "backspace") if caught => self.remove_caught(cx),
+            (true, "d") if !held && caught => self.double_caught(cx),
+            (true, "c" | "x") if !held && caught => self.copy_caught(key.key == "x", cx),
+            (true, "a") if !held => self.catch_all(cx),
             (true, "d") if !held => self.double_shot(cx),
             (true, "enter") if !held => self.insert_shot(cx),
             (true, "delete" | "backspace") if !held => self.remove_shot(cx),
@@ -1420,6 +1511,8 @@ impl Desk {
             (false, "a") => self.take(Tool::Camera, cx),
             (false, "s") => self.take(Tool::Subject, cx),
             (false, "r") => self.take(Tool::Frame, cx),
+            (false, "g") => self.take(Tool::Light, cx),
+            (false, "l") => self.take(Tool::Lasso, cx),
             (false, "1") => self.draw_on(Layer::Draft, cx),
             (false, "2") => self.draw_on(Layer::Ink, cx),
             (false, "f") if !held && self.wall => self.show_all(false, cx),
@@ -1454,11 +1547,15 @@ impl Desk {
     fn escape(&mut self, cx: &mut Context<Self>) {
         cx.notify();
         let holds = self.live.is_some() || self.held.is_some() || self.carried.is_some();
+        let holds = holds || self.holds_caught();
         if holds || self.pull.is_some() || self.player.holds() {
             return self.stop(cx);
         }
         if self.card.take().is_some() || self.picked.take().is_some() {
             return;
+        }
+        if self.caught().is_some() {
+            return self.release(cx);
         }
         if self.player.timed() {
             self.end_film(cx);
@@ -1487,6 +1584,8 @@ impl Desk {
 
     fn take(&mut self, tool: Tool, cx: &mut Context<Self>) {
         (self.tool, self.picked, self.card) = (tool, None, None);
+        (self.came, self.round) = (None, None);
+        self.check_caught();
         if tool.marks() {
             self.marker = tool;
         }

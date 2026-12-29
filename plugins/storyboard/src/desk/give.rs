@@ -7,10 +7,12 @@ use gpui::{
 
 use super::bars::{icon, tip};
 use super::cards::well;
+use super::paper::Writes;
+use super::row::told;
 use super::*;
 use crate::board::Layout;
-use crate::sheet::{per, Sheet};
-use crate::{icons, pdf, prompt, theme};
+use crate::sheet::{self, per, Sheet};
+use crate::{icons, pdf, print, prompt, theme};
 
 /// How high the top is, and how wide what is beside the page.
 const TOP: f32 = 60.;
@@ -20,6 +22,8 @@ const MINI: f32 = 56.;
 
 /// The page on which the board is handed over.
 pub(super) struct Give {
+    /// Something on the paper itself that is being written.
+    pub writes: Option<Writes>,
     /// To a program.
     pub ai: bool,
     pub page: usize,
@@ -37,19 +41,20 @@ pub(super) enum Taken {
 }
 
 impl Taken {
-    fn made(self, board: &Board, show: Show) -> Made {
+    fn made(self, board: &Board, show: Show, lines: bool) -> Made {
         match self {
             Taken::Picture(slot) => export::cell(board, slot, show),
             Taken::Plain(slot) => export::cell(board, slot, Show::PLAIN),
-            Taken::Page(page) => export::page(board, page, show),
+            Taken::Page(page) => export::page(board, page, show, lines),
         }
     }
 
-    fn name(self) -> String {
+    fn name(self, board: &Board) -> String {
+        let number = |slot: Slot| board.number(slot.shot);
         let end = |slot: Slot| if slot.last { " 尾帧" } else { "" };
         match self {
-            Taken::Picture(slot) => format!("镜头 {}{}", slot.shot + 1, end(slot)),
-            Taken::Plain(slot) => format!("镜头 {}{} 线稿", slot.shot + 1, end(slot)),
+            Taken::Picture(slot) => format!("镜头 {}{}", number(slot), end(slot)),
+            Taken::Plain(slot) => format!("镜头 {}{} 线稿", number(slot), end(slot)),
             Taken::Page(page) => format!("第 {} 页", page + 1),
         }
     }
@@ -70,6 +75,7 @@ impl Desk {
         self.give = Some(Give {
             ai,
             page: page.min(self.pages() - 1),
+            writes: None,
             list: ListState::new(shots, ListAlignment::Top, px(400.)),
         });
         cx.notify();
@@ -83,11 +89,7 @@ impl Desk {
     }
 
     fn pages(&self) -> usize {
-        let last = Slot {
-            shot: self.board.used().saturating_sub(1),
-            last: false,
-        };
-        self.board.layout.cell(last) / per(self.board.layout) + 1
+        sheet::pages(&self.board)
     }
 
     fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
@@ -111,13 +113,19 @@ impl Desk {
     pub(super) fn give_key(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
         let Some((ai, page)) = self.give.as_ref().map(|g| (g.ai, g.page)) else {
             return;
         };
+        if self.give.as_ref().is_some_and(|g| g.writes.is_some()) {
+            if !key.modifiers.control && self.paper_key(&key.key, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
         match (key.modifiers.control, key.key.as_str()) {
             (false, "escape") => self.take_back_board(cx),
             (false, "pageup" | "left") => self.turn(-1, cx),
@@ -127,7 +135,7 @@ impl Desk {
             (true, "c") if !event.is_held => self.copy(Taken::Page(page), cx),
             (true, "s") if !event.is_held && ai => self.ask_files(cx),
             (true, "s") if !event.is_held => self.ask_save_picture(Taken::Page(page), cx),
-            (true, "p") if !event.is_held && !ai => self.ask_save_pdf(cx),
+            (true, "p") if !event.is_held && !ai => self.ask_print(cx),
             _ => return,
         }
         cx.stop_propagation();
@@ -137,9 +145,10 @@ impl Desk {
 
     pub(super) fn copy(&mut self, what: Taken, cx: &mut Context<Self>) {
         self.settle(cx);
-        let (board, show) = (self.board.clone(), self.show);
+        let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
+        let named = what.name(&board);
         let made = cx.background_spawn(async move {
-            let made = what.made(&board, show);
+            let made = what.made(&board, show, lines);
             made.png().map(|png| (png, made))
         });
         let window = self.own;
@@ -149,7 +158,7 @@ impl Desk {
             let _ = window.update(cx, |_, window, cx| {
                 let done = made.and_then(|(png, made)| put(&png, &made, window, cx));
                 let _ = this.update(cx, |desk, cx| match done {
-                    Ok(()) => desk.say(format!("已复制{}", what.name()), cx),
+                    Ok(()) => desk.say(format!("已复制{named}"), cx),
                     Err(e) => desk.say(e, cx),
                 });
             });
@@ -159,7 +168,7 @@ impl Desk {
 
     /// What goes to a program with the pictures of a shot.
     pub(super) fn copy_prompt(&mut self, shot: usize, cx: &mut Context<Self>) {
-        match prompt::prompt(self.board.shot(shot), shot) {
+        match prompt::prompt(&self.board, shot) {
             Ok(text) => {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                 self.say("提示词已复制，和图片一起交给 AI", cx);
@@ -209,10 +218,10 @@ impl Desk {
 
     pub(super) fn ask_save_picture(&mut self, what: Taken, cx: &mut Context<Self>) {
         self.settle(cx);
-        let (board, show) = (self.board.clone(), self.show);
-        let named = format!("{} {}", name(&self.path), what.name());
+        let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
+        let named = format!("{} {}", name(&self.path), what.name(&board));
         let make = move |to: &Path| {
-            let png = what.made(&board, show).png()?;
+            let png = what.made(&board, show, lines).png()?;
             file::write(to, &png).map_err(|e| format!("图片没有存下来：{e}"))
         };
         let done = |(), name| format!("已存成「{name}」");
@@ -220,20 +229,64 @@ impl Desk {
     }
 
     /// All pages in one file, to print or to send.
-    fn ask_save_pdf(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn ask_save_pdf(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         if self.board.used() == 0 {
             return self.say("还没有画东西，先画一格再存 PDF", cx);
         }
-        let (board, show) = (self.board.clone(), self.show);
+        let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
         let make = move |to: &Path| {
-            let pages = export::pages(&board, show)?;
+            let pages = export::pages(&board, show, lines)?;
             let made = pdf::file(&pages)?;
             file::write(to, &made).map_err(|e| format!("PDF 没有存下来：{e}"))?;
             Ok(pages.len())
         };
         let done = |pages, name| format!("已存成「{name}」，共 {pages} 页");
         self.ask_save(name(&self.path), "pdf", make, done, cx);
+    }
+
+    /// All pages on paper. The system's window asks for the printer.
+    fn ask_print(&mut self, cx: &mut Context<Self>) {
+        self.settle(cx);
+        if self.board.used() == 0 {
+            return self.say("还没有画东西，先画一格再打印", cx);
+        }
+        if self.prints_now {
+            return self.say("打印窗口已经开着", cx);
+        }
+        let (board, show, lines) = (self.board.clone(), self.show, self.store.lines);
+        let named = name(&self.path);
+        let (owner, ask) = (self.own, self.printer);
+        self.prints_now = true;
+        cx.spawn(async move |this, cx| {
+            let owner = owner.update(cx, |_, window, _| pen::handle(window));
+            let owner = owner.ok().flatten().map_or(0, |w| w.0 as isize);
+            let done = cx.background_spawn(async move {
+                // The window has a thread of its own, for printers bring windows of their own.
+                let print = std::thread::spawn(move || {
+                    let sheet = Sheet::new(&board, 0, lines);
+                    let job = print::Job {
+                        name: &named,
+                        pages: sheet::pages(&board),
+                        wide: sheet.w > sheet.h,
+                        page: &|n| export::page(&board, n, show, lines),
+                    };
+                    ask(owner, &job)
+                });
+                let done = print.join();
+                done.unwrap_or_else(|_| Err("打印没有做完".into()))
+            });
+            let done = done.await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.prints_now = false;
+                match done {
+                    Ok(Some(pages)) => desk.say(format!("已交给打印机，共 {pages} 页"), cx),
+                    Ok(None) => {}
+                    Err(e) => desk.say(e, cx),
+                }
+            });
+        })
+        .detach();
     }
 
     /// Every picture for a program, one file each, and what is said about them.
@@ -382,7 +435,7 @@ impl Desk {
         wide: f32,
         cx: &mut Context<Self>,
     ) {
-        let sheet = Sheet::new(board, page);
+        let sheet = Sheet::new(board, page, self.store.lines);
         let Some(cell) = sheet.cells.first() else {
             return;
         };
@@ -412,7 +465,7 @@ impl Desk {
                     ..self.board.clone()
                 };
                 let on = layout == self.board.layout;
-                let sheet = Sheet::new(&board, 0);
+                let sheet = Sheet::new(&board, 0, self.store.lines);
                 let k = (MINI / sheet.w).min(MINI / sheet.h);
                 self.print_page(&board, 0, Print::Small, 0.25 * scale, cx);
                 let mini = self.sheet_of(board, 0, k, Print::Small, cx);
@@ -443,7 +496,7 @@ impl Desk {
                 .child(div().child(called).child(says))
             })
             .collect();
-        let sheet = Sheet::new(&self.board, page);
+        let sheet = Sheet::new(&self.board, page, self.store.lines);
         let room = self.bounds.size;
         let (w, h) = (
             f32::from(room.width) - SIDE * 2. - 40.,
@@ -480,7 +533,14 @@ impl Desk {
             .bg(gpui::white())
             .shadow(vec![shadow.blur_radius(px(22.))])
             .child(self.sheet_of(board, page, k, Print::Page, cx))
-            .children(cells);
+            .children(cells)
+            .children(self.paper_spots(&sheet, k, cx))
+            .when(cfg!(test), |d| {
+                let spots = self.spots.clone();
+                d.child(told(move |at| {
+                    spots.borrow_mut().insert("paper", at);
+                }))
+            });
         let pages = self.pages();
         let turn = |id: &'static str, data, can: bool, by, cx: &mut Context<Self>| {
             let color = if can { theme::text() } else { theme::pale() };
@@ -515,6 +575,17 @@ impl Desk {
                 move |desk, cx| desk.ask_save_picture(Taken::Page(page), cx),
             ),
         ];
+        let print = self.wide_button("打印…", "Ctrl+P", false, cx, |desk, cx| {
+            desk.ask_print(cx)
+        });
+        // Thumbnails have no room to write.
+        let lines = (self.board.layout != Layout::Thumbs).then(|| {
+            let on = self.store.lines;
+            self.switch("手写横线", on, cx, move |desk, _| {
+                desk.store.lines = !on;
+                desk.store.keep();
+            })
+        });
         let column = || div().w(px(SIDE)).flex_none().flex().flex_col();
         div()
             .flex_1()
@@ -537,7 +608,15 @@ impl Desk {
                     .child(div().flex_1().min_h_0().flex().items_center().child(paper))
                     .child(div().h(px(56.)).flex().items_center().children(turns)),
             )
-            .child(column().pr(px(24.)).pt(px(16.)).gap(px(10.)).children(acts))
+            .child(
+                column()
+                    .pr(px(24.))
+                    .pt(px(16.))
+                    .gap(px(10.))
+                    .children(acts)
+                    .child(print)
+                    .children(lines),
+            )
             .into_any_element()
     }
 
@@ -560,7 +639,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let me = cx.entity();
-        let sheet = Sheet::new(&board, page);
+        let sheet = Sheet::new(&board, page, self.store.lines);
         let (w, h) = (sheet.w * k, sheet.h * k);
         let paint = move |at: Bounds<Pixels>, (), window: &mut Window, cx: &mut App| {
             let place = |a: Area| Bounds {
@@ -718,11 +797,11 @@ impl Desk {
                 .justify_between()
                 .text_size(px(12.))
                 .text_color(theme::faint())
-                .child(format!("{:02}{which}", n + 1))
+                .child(format!("{:02}{which}", self.board.number(n)))
                 .when(inked, |d| d.child(copy));
             pictures.push(div().flex_none().child(picture).child(below));
         }
-        let (says, can) = match prompt::prompt(&shot, n) {
+        let (says, can) = match prompt::prompt(&self.board, n) {
             Ok(says) => (says, true),
             Err(why) => (why.into(), false),
         };

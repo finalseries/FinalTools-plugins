@@ -81,6 +81,37 @@ pub struct Stroke {
     pub color: u32,
     pub width: f32,
     pub dots: Vec<Dot>,
+    /// What was taken from it before it was moved. It goes along with it.
+    pub rubs: Vec<Rub>,
+}
+
+/// What is taken from a stroke.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Rub {
+    /// What an eraser of this width went over.
+    Line(f32, Vec<Dot>),
+    /// What is in an area, or all that is not. Many strokes may have the same one.
+    Inside(Arc<[Dot]>),
+    Outside(Arc<[Dot]>),
+}
+
+/// Whether a light is on the side of the camera, beside what is seen, or behind it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Depth {
+    Front,
+    #[default]
+    Side,
+    Back,
+}
+
+/// Where the light comes from: a sun, and what it shines at.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Light {
+    pub sun: Dot,
+    pub to: Dot,
+    pub depth: Depth,
+    /// The shots after it have the same one.
+    pub on: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,7 +123,24 @@ pub enum Mark {
     Subject(Vec<Dot>),
     /// What the camera sees at its end.
     Frame(Dot, Dot),
+    /// A picture has one at most.
+    Light(Light),
     Words(Note),
+}
+
+impl Mark {
+    /// The layer it is on. Those that are said about a picture are on none.
+    pub fn layer(&self) -> Option<Layer> {
+        match self {
+            Mark::Stroke(Stroke { layer, .. }) => Some(*layer),
+            _ => None,
+        }
+    }
+
+    /// Whether it only takes away.
+    pub fn takes(&self) -> bool {
+        matches!(self, Mark::Stroke(Stroke { erase: true, .. }))
+    }
 }
 
 /// A line of text in a picture.
@@ -143,20 +191,50 @@ impl Picture {
     }
 
     pub fn drawn(&self, on: Layer) -> bool {
-        let drawn = |m: &Mark| matches!(m, Mark::Stroke(s) if s.layer == on && !s.erase);
+        let drawn = |m: &Mark| m.layer() == Some(on) && !m.takes();
         self.marks.iter().any(|m| drawn(m))
     }
 
     /// Takes away all strokes of a layer.
     pub fn clear(&mut self, layer: Layer) {
-        self.marks
-            .retain(|m| !matches!(&**m, Mark::Stroke(s) if s.layer == layer));
+        self.marks.retain(|m| m.layer() != Some(layer));
+    }
+
+    /// Takes away erasers that have nothing before them any more.
+    pub fn tidy(&mut self) {
+        for layer in [Layer::Draft, Layer::Ink] {
+            let mut drawn = false;
+            self.marks.retain(|m| {
+                let mine = m.layer() == Some(layer);
+                drawn |= mine && !m.takes();
+                !mine || drawn
+            });
+        }
+    }
+
+    /// The light, and which mark it is.
+    pub fn light(&self) -> Option<(usize, &Light)> {
+        let marks = self.marks.iter().enumerate().rev();
+        marks.into_iter().find_map(|(n, m)| match &**m {
+            Mark::Light(light) => Some((n, light)),
+            _ => None,
+        })
+    }
+
+    /// Only the last light stays.
+    pub fn one_light(&mut self) {
+        let last = self.light().map(|l| l.0);
+        let mut n = 0;
+        self.marks.retain(|m| {
+            n += 1;
+            !matches!(**m, Mark::Light(_)) || last == Some(n - 1)
+        });
     }
 
     /// What is drawn in it and lies under it, without what is said about it: arrows, frames and words.
     pub fn bare(&self) -> Picture {
         let strokes = self.marks.iter();
-        let strokes = strokes.filter(|m| matches!(&***m, Mark::Stroke(_)));
+        let strokes = strokes.filter(|m| m.layer().is_some());
         Picture {
             marks: strokes.cloned().collect(),
             ..self.clone()
@@ -175,6 +253,8 @@ pub struct Shot {
     /// What is done in it, and what is said and heard.
     pub act: String,
     pub say: String,
+    /// The light of the shots before it ends here.
+    pub plain: bool,
     pub first: Arc<Picture>,
     pub last: Arc<Picture>,
 }
@@ -249,13 +329,62 @@ pub struct Board {
     pub layout: Layout,
     /// One of [`RATIOS`].
     pub ratio: usize,
+    /// The work, and which scene of it this is.
+    pub film: String,
+    pub scene: String,
+    /// How many shots there are before the first one here, on other boards.
+    pub before: usize,
 }
+
+/// The highest number of a first shot.
+pub const FIRST: usize = 999;
 
 static BLANK: LazyLock<Shot> = LazyLock::new(Shot::default);
 
 impl Board {
     pub fn ratio(&self) -> f32 {
         RATIOS[self.ratio].1
+    }
+
+    /// What the n-th shot is called.
+    pub fn number(&self, n: usize) -> usize {
+        self.before + n + 1
+    }
+
+    /// The n-th shot gets this number, and those before and after it theirs.
+    pub fn renumber(&mut self, n: usize, number: usize) {
+        self.before = number.clamp(n + 1, FIRST + n) - n - 1;
+    }
+
+    /// The light that a shot begins with, and in which picture it is drawn. One that is drawn for a shot only covers that
+    /// shot, and those after it go on with what was before. Of two that go on the one at the end of the shot does.
+    pub fn lit(&self, shot: usize) -> Option<(Slot, &Light)> {
+        let at = |shot, last| {
+            let slot = Slot { shot, last };
+            Some((slot, self.picture(slot).light()?.1))
+        };
+        if let Some(own) = at(shot, false) {
+            return Some(own);
+        }
+        for n in (0..shot).rev() {
+            if self.shot(n + 1).plain {
+                return None;
+            }
+            let (first, last) = (at(n, false), at(n, true));
+            let on = |l: &(Slot, &Light)| l.1.on;
+            if let Some(light) = last.filter(on).or(first.filter(on)) {
+                return Some(light);
+            }
+        }
+        None
+    }
+
+    /// The light that a picture has from another one.
+    pub fn lent(&self, slot: Slot) -> Option<(Slot, &Light)> {
+        if self.picture(slot).light().is_some() {
+            return None;
+        }
+        self.lit(slot.shot)
     }
 
     /// Those after the last one are blank.
@@ -396,6 +525,19 @@ mod tests {
         history.keep(board);
         let line = Mark::Camera(Dot::default(), Dot::default());
         board.picture_mut(slot).marks.push(Arc::new(line));
+    }
+
+    #[test]
+    fn a_number_of_a_later_shot_goes_as_far_as_the_first_can() {
+        let mut board = Board::default();
+        board.renumber(0, FIRST);
+        assert_eq!((board.number(0), board.number(9)), (999, 1008));
+        board.renumber(9, 1007);
+        assert_eq!((board.number(0), board.number(9)), (998, 1007));
+        board.renumber(9, 5000);
+        assert_eq!(board.number(0), 999);
+        board.renumber(9, 1);
+        assert_eq!(board.number(9), 10);
     }
 
     #[test]

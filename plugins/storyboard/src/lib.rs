@@ -4,6 +4,7 @@
 #[cfg(windows)]
 pub mod app;
 pub mod board;
+mod catch;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod clip;
@@ -22,6 +23,9 @@ mod pdf;
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod pen;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod print;
 mod prompt;
 mod sheet;
 mod store;

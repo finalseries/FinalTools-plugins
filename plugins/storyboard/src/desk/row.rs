@@ -405,12 +405,12 @@ impl Desk {
     }
 
     /// A small picture of a shot.
-    pub(super) fn small(&self, shot: usize, wide: f32) -> gpui::Div {
+    pub(super) fn small(&self, shot: usize, wide: f32, cx: &Context<Self>) -> gpui::Div {
         let slot = film::picture(&self.board, shot, 0.);
         let image = self.printed(slot, Print::Small);
         let high = wide / self.board.ratio();
-        let picture = div().w(px(wide)).h(px(high)).flex_none();
-        picture.when_some(image, |d, image| {
+        let picture = div().relative().w(px(wide)).h(px(high)).flex_none();
+        let picture = picture.when_some(image, |d, image| {
             d.child(
                 img(image)
                     .w(px(wide))
@@ -418,7 +418,8 @@ impl Desk {
                     .rounded(px(6.))
                     .object_fit(ObjectFit::Fill),
             )
-        })
+        });
+        picture.children(self.small_sign(shot, wide, cx))
     }
 
     /// That a shot has two pictures.
@@ -487,7 +488,7 @@ impl Desk {
             .line_height(px(18.))
             .text_color(if on { theme::text() } else { theme::faint() })
             .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .child(format!("{}", shot + 1))
+            .child(self.board.number(shot).to_string())
             .when(!is.blank() && (timed || seg.w > 70.), |d| {
                 d.child(format!("{} 秒", seconds(long)))
             });
@@ -500,7 +501,7 @@ impl Desk {
             .overflow_hidden()
             .rounded(px(7.))
             .bg(gpui::white())
-            .child(self.small(shot, self.thumb()));
+            .child(self.small(shot, self.thumb(), cx));
         let me = cx.entity();
         // How far the mouse is from where the shot begins says which moment is seen.
         let from = self.frame().row().x + seg.x - self.player.scroll;
@@ -551,7 +552,7 @@ impl Desk {
     }
 
     /// The shot that is held, where the hand is.
-    pub(super) fn ghost(&self) -> Option<AnyElement> {
+    pub(super) fn ghost(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let carried = self.carried.as_ref().filter(|c| c.goes)?;
         let wide = self.thumb() * 1.06;
         let high = wide / self.board.ratio();
@@ -563,7 +564,7 @@ impl Desk {
             .overflow_hidden()
             .bg(gpui::white())
             .shadow_xl()
-            .child(self.small(carried.shot, wide));
+            .child(self.small(carried.shot, wide, cx));
         Some(ghost.into_any_element())
     }
 }

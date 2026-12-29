@@ -1,10 +1,12 @@
 //! What a program that makes videos is told beside the pictures: all that is not drawn, for the pictures it gets have no words
 //! and no arrows in them.
 
-use crate::board::{seconds, Board, Shot, Slot};
+use crate::board::{seconds, Board, Depth, Light, Slot};
+use crate::marks::whence;
 
 /// For the pictures of one shot. Says why not when there is nothing drawn to go with it.
-pub fn prompt(shot: &Shot, n: usize) -> Result<String, &'static str> {
+pub fn prompt(board: &Board, n: usize) -> Result<String, &'static str> {
+    let shot = board.shot(n);
     let frames = match (shot.first.inked(), shot.last.inked()) {
         (true, true) => "@图1 是首帧，@图2 是尾帧。",
         (true, false) => "@图1 是首帧。",
@@ -12,9 +14,9 @@ pub fn prompt(shot: &Shot, n: usize) -> Result<String, &'static str> {
         (false, false) => return Err("这个镜头还没有线稿，没有图可以给 AI"),
     };
     let style = "只参考构图和动作，不要沿用线稿的画风。";
-    let told = match told(shot) {
+    let told = match told(board, n) {
         told if told.is_empty() => String::new(),
-        told => format!("\n镜头 {}：{told}", n + 1),
+        told => format!("\n镜头 {}：{told}", board.number(n)),
     };
     Ok(format!("{frames}{style}{told}"))
 }
@@ -23,11 +25,11 @@ pub fn prompt(shot: &Shot, n: usize) -> Result<String, &'static str> {
 /// own words there, for programs that make one shot at a time.
 pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
     let used = board.used();
-    let digits = used.to_string().len().max(2);
+    let digits = board.number(used).to_string().len().max(2);
     let (mut pictures, mut words) = (Vec::new(), Vec::new());
     for n in 0..used {
         let shot = board.shot(n);
-        let number = format!("{:0digits$}", n + 1);
+        let number = format!("{:0digits$}", board.number(n));
         let two = shot.last.inked();
         let frames = [(&shot.first, false, " 首帧"), (&shot.last, true, " 尾帧")];
         let frames = frames.into_iter().filter(|(picture, ..)| picture.inked());
@@ -38,17 +40,21 @@ pub fn files(board: &Board) -> (Vec<(Slot, String)>, String) {
                 name
             })
             .collect();
-        match (prompt(shot, n), told(shot)) {
+        match (prompt(board, n), told(board, n)) {
             (Ok(said), _) => words.push(format!("【{}】\n{said}\n", names.join(" + "))),
             (Err(_), told) if told.is_empty() => {}
-            (Err(_), told) => words.push(format!("【没有画】\n镜头 {}：{told}\n", n + 1)),
+            (Err(_), told) => {
+                let number = board.number(n);
+                words.push(format!("【没有画】\n镜头 {number}：{told}\n"));
+            }
         }
     }
     (pictures, words.join("\n"))
 }
 
 /// What is known of a shot, as sentences.
-fn told(shot: &Shot) -> String {
+fn told(board: &Board, n: usize) -> String {
+    let shot = board.shot(n);
     let way = match shot.way {
         "" => "",
         "固定" => "固定机位",
@@ -77,7 +83,13 @@ fn told(shot: &Shot) -> String {
         say if say.is_empty() => say,
         say => format!("台词和声音：{say}"),
     };
-    let all = [first.join("，"), one_line(&shot.act), say];
+    // An empty place at the end has the light of the shots before it, but there is nothing to be told about it.
+    let light = if shot.blank() {
+        String::new()
+    } else {
+        lit(board, n)
+    };
+    let all = [first.join("，"), one_line(&shot.act), light, say];
     all.into_iter()
         .filter(|p| !p.is_empty())
         .map(|p| {
@@ -91,6 +103,30 @@ fn told(shot: &Shot) -> String {
         .collect()
 }
 
+/// How the light is in a shot, and at its end when it is another one there.
+fn lit(board: &Board, n: usize) -> String {
+    let first = board.lit(n).map(|l| shines(l.1));
+    let last = &board.shot(n).last;
+    let last = last.light().map(|l| shines(l.1));
+    match (first, last) {
+        (None, None) => String::new(),
+        (None, Some(last)) => format!("到结尾，{last}"),
+        (Some(first), Some(last)) if first != last => format!("{first}，到结尾变成{last}"),
+        (Some(first), _) => first,
+    }
+}
+
+fn shines(light: &Light) -> String {
+    let from = whence(light);
+    // Beside the camera or behind somebody 「左边」 would be a place, and not a side.
+    let side = from.replace('边', "侧");
+    match light.depth {
+        Depth::Front => format!("光从镜头这边的{side}照过来，正面受光"),
+        Depth::Side => format!("光从画面{from}照过来"),
+        Depth::Back => format!("逆光，光从主体背后的{side}照过来"),
+    }
+}
+
 fn one_line(text: &str) -> String {
     let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
     lines.collect::<Vec<_>>().join(" ")
@@ -99,7 +135,9 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::board::{Dot, Mark};
     use crate::export::tests::sample;
+    use std::sync::Arc;
 
     #[test]
     fn all_that_is_not_drawn_is_told() {
@@ -107,7 +145,7 @@ mod tests {
         let shot = board.shot_mut(0);
         (shot.time, shot.act, shot.say) = (30, "她推开门\n停下".into(), "「谁？」".into());
         board.shot_mut(0).last = Default::default();
-        let said = prompt(board.shot(0), 0).unwrap();
+        let said = prompt(&board, 0).unwrap();
         let lines: Vec<_> = said.lines().collect();
         assert!(lines[0].starts_with("@图1 是首帧。只参考构图"));
         assert_eq!(
@@ -119,13 +157,53 @@ mod tests {
     #[test]
     fn a_pair_names_the_frames_that_are_there() {
         let mut board = sample();
-        let said = prompt(board.shot(0), 0).unwrap();
+        let said = prompt(&board, 0).unwrap();
         assert!(said.starts_with("@图1 是首帧，@图2 是尾帧。"));
         assert!(said.ends_with("镜头 1：近景，镜头向左摇。"));
         board.shot_mut(0).last = Default::default();
-        let said = prompt(board.shot(0), 0).unwrap();
+        let said = prompt(&board, 0).unwrap();
         assert!(said.starts_with("@图1 是首帧。只"));
-        assert!(prompt(board.shot(1), 1).is_err());
+        assert!(prompt(&board, 1).is_err());
+    }
+
+    #[test]
+    fn the_light_of_an_earlier_shot_is_told_until_it_ends() {
+        let mut board = Board::default();
+        let sun = |x: f32, y: f32, depth, on| {
+            let dot = |x, y| Dot { x, y, p: 0.5 };
+            Arc::new(Mark::Light(Light {
+                sun: dot(500. + x, y),
+                to: dot(500., 0.),
+                depth,
+                on,
+            }))
+        };
+        for n in 0..5 {
+            board.shot_mut(n).act = "她站着".into();
+        }
+        let put = |board: &mut Board, shot, last, light| {
+            let marks = &mut board.picture_mut(Slot { shot, last }).marks;
+            *marks = vec![light];
+        };
+        put(&mut board, 0, false, sun(-100., -100., Depth::Side, true));
+        put(&mut board, 1, false, sun(100., 0., Depth::Back, false));
+        put(&mut board, 2, true, sun(-100., 0., Depth::Front, true));
+        board.shot_mut(4).plain = true;
+        let told = |board: &Board, n| told(board, n).replacen("她站着。", "", 1);
+        assert_eq!(told(&board, 0), "光从画面左上方照过来。");
+        assert_eq!(told(&board, 1), "逆光，光从主体背后的右侧照过来。");
+        let end = "光从镜头这边的左侧照过来，正面受光";
+        let want = format!("光从画面左上方照过来，到结尾变成{end}。");
+        assert_eq!(told(&board, 2), want);
+        // What it ends with goes on.
+        assert_eq!(told(&board, 3), format!("{end}。"));
+        assert_eq!(told(&board, 4), "");
+        // And when that is for its end only, the one from before does.
+        put(&mut board, 2, true, sun(-100., 0., Depth::Front, false));
+        assert_eq!(told(&board, 3), "光从画面左上方照过来。");
+        board.shot_mut(2).plain = true;
+        assert_eq!(told(&board, 2), format!("到结尾，{end}。"));
+        assert_eq!(told(&board, 3), "");
     }
 
     #[test]

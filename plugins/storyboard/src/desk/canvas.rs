@@ -34,6 +34,13 @@ pub(super) struct Cell {
     job: Option<Task<()>>,
 }
 
+impl Cell {
+    /// How many pixels it has.
+    pub fn size(&self) -> Option<(u32, u32)> {
+        self.made.as_ref().map(|b| b.layers.size())
+    }
+}
+
 #[cfg(test)]
 impl Cell {
     pub fn shown(&self) -> Option<(&Layers, &[Shown])> {
@@ -42,7 +49,7 @@ impl Cell {
 }
 
 /// A part of a picture, and what is seen there unless that is nothing.
-type Shown = (Part, Option<Arc<RenderImage>>);
+pub(super) type Shown = (Part, Option<Arc<RenderImage>>);
 
 /// A picture as pixels.
 struct Baked {
@@ -52,6 +59,8 @@ struct Baked {
     tiles: Vec<Shown>,
     /// The reference, and where in the picture it lies, in pixels.
     under: Option<(Area, Arc<RenderImage>)>,
+    /// It was moved as pixels, and does only until the strokes are made anew.
+    rough: bool,
 }
 
 impl Baked {
@@ -66,6 +75,7 @@ impl Baked {
             layers,
             picture,
             show,
+            rough: false,
         }
     }
 
@@ -76,10 +86,21 @@ impl Baked {
 
     /// The layers have changed in a part. Gives the images that nobody needs any more.
     fn redo(&mut self, part: Part, old: &mut Vec<Arc<RenderImage>>) {
-        for (at, image) in self.tiles.iter_mut().filter(|t| t.0.meets(&part)) {
-            old.extend(image.take());
-            *image = self.layers.tile(*at, self.show.draft, self.show.ink);
-        }
+        retile(&mut self.tiles, &self.layers, self.show, part, old);
+    }
+}
+
+/// Makes the pieces anew that something has changed in. Gives those that nobody needs any more to `old`.
+pub(super) fn retile(
+    tiles: &mut [Shown],
+    layers: &Layers,
+    show: Show,
+    part: Part,
+    old: &mut Vec<Arc<RenderImage>>,
+) {
+    for (at, image) in tiles.iter_mut().filter(|t| t.0.meets(&part)) {
+        old.extend(image.take());
+        *image = layers.tile(*at, show.draft, show.ink);
     }
 }
 
@@ -165,7 +186,7 @@ impl Desk {
         // What is being made would be without the stroke.
         cell.job = None;
         let old = cell.made.take();
-        let now = |b: &Baked| Arc::ptr_eq(&b.picture, &picture) && b.show == show;
+        let now = |b: &Baked| Arc::ptr_eq(&b.picture, &picture) && b.show == show && !b.rough;
         let baked = match old {
             Some(baked) if now(&baked) => baked,
             old => {
@@ -184,9 +205,38 @@ impl Desk {
         }
     }
 
+    /// The strokes of a picture were moved as pixels. That is seen until they are made anew.
+    pub(super) fn nearly(
+        &mut self,
+        slot: Slot,
+        picture: Arc<Picture>,
+        layers: Layers,
+        tiles: Vec<Shown>,
+    ) {
+        let show = self.show;
+        let cell = self.cells.entry(slot).or_default();
+        // What is being made is without the move.
+        cell.job = None;
+        let mut old = cell.made.take();
+        let size = layers.size();
+        // The reference is where it was.
+        let under = old.as_mut().filter(|o| o.layers.size() == size);
+        let under = under.and_then(|o| o.under.take());
+        self.old.extend(old.into_iter().flat_map(Baked::images));
+        cell.made = Some(Baked {
+            picture,
+            show,
+            layers,
+            tiles,
+            under,
+            rough: true,
+        });
+    }
+
     /// Shows what the hand has done since the last time.
     pub(super) fn grow(&mut self, cx: &mut Context<Self>) {
         let holds = self.held.is_some() || self.carried.is_some() || self.pull.is_some();
+        let holds = holds || self.holds_caught();
         if self.pan.is_some() || holds || self.player.holds() {
             cx.notify();
         }
@@ -324,7 +374,8 @@ impl Desk {
                 continue;
             }
             let made = cell.made.as_ref();
-            let same = made.is_some_and(|b| Arc::ptr_eq(&b.picture, picture) && b.show == show);
+            let same = |b: &Baked| Arc::ptr_eq(&b.picture, picture) && b.show == show && !b.rough;
+            let same = made.is_some_and(same);
             if same && made.is_some_and(|b| b.layers.size() == size) {
                 continue;
             }
@@ -404,6 +455,7 @@ impl Desk {
         }
         self.paint_picture(self.slot, at, window, cx);
         self.paint_guides(at, window);
+        self.paint_caught(window);
         let empty = self.board.shot(self.slot.shot).blank() && !self.slot.last;
         if empty && self.live.is_none() && self.note.is_none() && !self.on_wall() {
             let says = "从这里画起，也可以拖一张参考图进来";
@@ -438,7 +490,7 @@ impl Desk {
     fn paint_name(&self, shot: usize, at: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         let is = self.board.shot(shot);
         let base = at.bottom_left() + point(px(2.), px(22.));
-        let number = (shot + 1).to_string();
+        let number = self.board.number(shot).to_string();
         let after = write_in(&number, 14., true, theme::text(), base, window, cx) + 10.;
         let time = match is.blank() {
             true => String::new(),
@@ -501,7 +553,8 @@ impl Desk {
             }
             return;
         };
-        let k = f32::from(at.size.width) / baked.layers.size().0 as f32;
+        let wide = f32::from(at.size.width);
+        let k = wide / baked.layers.size().0 as f32;
         let place = |x: f32, y: f32, w: f32, h: f32| Bounds {
             origin: at.origin + point(px(x * k), px(y * k)),
             size: size(px(w * k), px(h * k)),
@@ -518,10 +571,16 @@ impl Desk {
                 show(window, at, &image);
             }
         }
-        for (p, image) in &baked.tiles {
+        // While some of the strokes are held all of them are seen as they would be then.
+        let made = (baked.layers.size().0, &baked.tiles[..]);
+        let (pixels, tiles) = self.held_tiles(slot).unwrap_or(made);
+        let k = wide / pixels as f32;
+        for (p, image) in tiles {
             if let Some(image) = image {
-                let (x, y) = (p.x as f32, p.y as f32);
-                show(window, place(x, y, p.r as f32 - x, p.b as f32 - y), image);
+                let (x, y) = (p.x as f32 * k, p.y as f32 * k);
+                let size = size(px((p.r - p.x) as f32 * k), px((p.b - p.y) as f32 * k));
+                let origin = at.origin + point(px(x), px(y));
+                show(window, Bounds { origin, size }, image);
             }
         }
     }
@@ -533,22 +592,40 @@ impl Desk {
         let k = f32::from(at.size.width) / WIDE;
         let middle = at.origin + point(px(0.), at.size.height / 2.);
         let live = self.live.iter().filter(|l| l.slot == slot).map(|l| &l.mark);
-        let marks = self.board.picture(slot).marks.iter().map(|m| &**m);
+        let marks = &self.board.picture(slot).marks;
+        let (there, high) = (marks.len(), self.sheet().h);
+        let marks = marks.iter().map(|m| &**m);
+        let mut lit = false;
         for (n, mark) in marks.chain(live).enumerate() {
             if self.note.as_ref().is_some_and(|w| w.hides(slot, n)) {
                 continue;
             }
             let picked = self.picked == Some((slot, n));
             let held = self.held.as_ref().filter(|_| picked);
-            let moved = held.map(|h| marks::moved(mark, h.by));
+            let moved = match (held, mark) {
+                (Some(held), _) => Some(held.mark(mark)),
+                // It is seen as it will be.
+                (None, Mark::Light(light)) if n >= there => {
+                    Some(Mark::Light(marks::aimed(*light, high)))
+                }
+                _ => self.held_mark(slot, n, mark),
+            };
             let mark = moved.as_ref().unwrap_or(mark);
             for piece in marks::pieces(mark) {
-                paint_piece(piece, middle, k, window);
+                paint_piece(piece, middle, k, 1., window);
             }
-            if let Mark::Words(note) = mark {
-                let words = export::words(note);
+            if let Some(note) = marks::note(mark, high) {
+                let words = export::words(&note);
                 let from = middle + point(px(words.x * k), px(words.base * k));
                 write(&words, from, k, window, cx);
+            }
+            if let Mark::Light(light) = mark {
+                let moves = n >= there || held.is_some_and(|h| h.goes);
+                if picked || moves {
+                    self.paint_light_help(light, moves, middle, k, window, cx);
+                }
+                lit = true;
+                continue;
             }
             if picked {
                 let a = marks::area(mark, |note| Self::wide(note, cx));
@@ -560,6 +637,16 @@ impl Desk {
                 line.border_widths = px(1.5).into();
                 window.paint_quad(line.corner_radii(px(4.)));
             }
+        }
+        if !lit {
+            self.paint_sign(
+                slot,
+                middle,
+                k,
+                if k < 0.5 { 0.85 } else { 0.6 },
+                window,
+                cx,
+            );
         }
     }
 
@@ -607,6 +694,11 @@ impl Desk {
             () if self.space.is_some() => CursorStyle::OpenHand,
             () if over.is_some_and(|at| self.name_at(at).is_some()) => CursorStyle::OpenHand,
             () if self.player.runs() || self.tool == Tool::Hand => CursorStyle::Arrow,
+            () if self.hold.is_some() => CursorStyle::ClosedHand,
+            () if self.tool == Tool::Lasso => {
+                let over = self.over.map(|at| self.grip_look(at));
+                over.unwrap_or(CursorStyle::Crosshair)
+            }
             () if self.tool == Tool::Words => CursorStyle::IBeam,
             () => CursorStyle::Crosshair,
         };
@@ -649,7 +741,7 @@ impl Desk {
     fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &Window, cx: &mut Context<Self>) {
         self.hover(event.position, cx);
         let holds = self.held.is_some() || self.carried.is_some() || self.pull.is_some();
-        let draws = self.live.is_some() || self.pan.is_some();
+        let draws = self.live.is_some() || self.pan.is_some() || self.holds_caught();
         if self.touched || !draws && !holds && !self.player.holds() {
             return;
         }
@@ -658,7 +750,7 @@ impl Desk {
             self.lift(cx);
             return;
         }
-        self.drag(event.position, 0.5, event.modifiers.alt, cx);
+        self.drag(event.position, 0.5, event.modifiers, cx);
         self.grow(cx);
     }
 }
@@ -746,7 +838,7 @@ pub(super) fn write(
     )
 }
 
-fn write_in(
+pub(super) fn write_in(
     text: &str,
     size: f32,
     bold: bool,
@@ -781,7 +873,13 @@ pub(super) fn plain(color: u32) -> Hsla {
     gpui::rgb(color).into()
 }
 
-fn paint_piece(piece: Piece, middle: Point<Pixels>, k: f32, window: &mut Window) {
+pub(super) fn paint_piece(
+    piece: Piece,
+    middle: Point<Pixels>,
+    k: f32,
+    alpha: f32,
+    window: &mut Window,
+) {
     let place = |(x, y): &(f32, f32)| middle + point(px(x * k), px(y * k));
     let (points, mut path, closed, color) = match piece {
         Piece::Fill(points, color, alpha) => {
@@ -796,6 +894,6 @@ fn paint_piece(piece: Piece, middle: Point<Pixels>, k: f32, window: &mut Window)
     let points: Vec<_> = points.iter().map(place).collect();
     path.add_polygon(&points, closed);
     if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+        window.paint_path(path, color.opacity(alpha));
     }
 }
