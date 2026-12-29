@@ -165,7 +165,14 @@ fn open(folder: &Path, front: bool, cx: &mut App) {
     };
     let window = cx.open_window(options, |window, cx| {
         dress(window);
-        cx.new(|cx| Desk::new(store, window, cx))
+        let new = store.is_new();
+        cx.new(|cx| {
+            let mut desk = Desk::new(store, window, cx);
+            if new {
+                desk.show_example(cx);
+            }
+            desk
+        })
     });
     cx.spawn(async move |cx| {
         let window = window.await.ok();

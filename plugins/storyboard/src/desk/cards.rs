@@ -354,9 +354,10 @@ impl Desk {
     // The board.
 
     fn boards(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let items: [(&str, &str, Act); 4] = [
+        let items: [(&str, &str, Act); 5] = [
             ("新建", "Ctrl+N", |desk, cx| desk.begin_new(cx)),
             ("打开…", "Ctrl+O", |desk, cx| desk.ask_open(cx)),
+            ("看示例", "", |desk, cx| desk.show_example(cx)),
             ("另存为…", "Ctrl+Shift+S", |desk, cx| {
                 desk.ask_save_as(cx)
             }),

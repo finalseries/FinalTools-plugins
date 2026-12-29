@@ -95,6 +95,11 @@ impl Store {
         }
     }
 
+    /// Nobody has drawn anything here yet.
+    pub fn is_new(&self) -> bool {
+        self.last.is_none() && file::list(&self.folder).is_empty()
+    }
+
     /// The name of a new board, that nobody has.
     pub fn fresh(&self) -> PathBuf {
         file::free(&self.folder.join(format!("分镜 {}.{}", today(), file::END)))
@@ -175,5 +180,23 @@ mod tests {
         fs::write(&first, "").unwrap();
         assert_ne!(store.fresh(), first);
         assert_eq!(store.fresh().parent(), first.parent());
+    }
+
+    #[test]
+    fn nobody_was_here_until_there_is_a_board() {
+        let folder = Folder::new("nobody");
+        let boards = folder.0.join("boards");
+        let text = json!({ "folder": boards }).to_string();
+        fs::write(folder.0.join("settings.json"), text).unwrap();
+        let mut store = Store::new(&folder.0);
+        assert!(store.is_new());
+        store.last = Some(boards.join("elsewhere.ftboard"));
+        assert!(!store.is_new());
+        store.last = None;
+        fs::create_dir_all(&boards).unwrap();
+        fs::write(boards.join("a.txt"), "").unwrap();
+        assert!(store.is_new());
+        fs::write(boards.join("a.ftboard"), "").unwrap();
+        assert!(!store.is_new());
     }
 }

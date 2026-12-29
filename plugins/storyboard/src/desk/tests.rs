@@ -2129,3 +2129,49 @@ fn pages_are_printed(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-p");
     assert_eq!(wait(cx), "打印机没有收下");
 }
+
+#[gpui::test]
+fn the_example_is_a_file_only_when_somebody_changes_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("example");
+    let (desk, cx) = open(&folder, cx);
+    let boards = folder.0.join("boards");
+    desk.update(cx, |d, cx| {
+        assert!(d.store.is_new());
+        d.show_example(cx);
+        assert!(d.wall && d.example);
+        assert_eq!(d.board.shots.len(), 9);
+        assert!(d.keep_now(cx) && file::list(&boards).is_empty() && d.store.is_new());
+    });
+    cx.run_until_parked();
+    // It is played from here.
+    still(&desk, cx);
+    cx.simulate_keystrokes("escape");
+    desk.update(cx, |d, _| assert_eq!(d.changes, d.saved));
+
+    draw(&desk, 2, &WAVE, NONE, cx);
+    // Another one does not take its place, even before it was saved, and one's own begins blank.
+    desk.update(cx, |d, cx| {
+        assert_ne!(d.changes, d.saved);
+        let name = d.path.clone();
+        d.show_example(cx);
+        assert!(d.example && d.path != name && !d.store.is_new());
+        assert_eq!(file::list(&boards), std::slice::from_ref(&name));
+        d.begin_new(cx);
+        assert!(!d.example && !d.wall && d.board.shots.iter().all(|s| s.blank()));
+        assert!(d.board.music.is_none() && d.board.film.is_empty());
+        assert_eq!(file::list(&boards), [name]);
+    });
+}
+
+#[gpui::test]
+fn what_is_seen_no_more_is_let_go(cx: &mut TestAppContext) {
+    let folder = Folder::new("let-go");
+    let (desk, cx) = open(&folder, cx);
+    for _ in 0..3 {
+        draw(&desk, 0, &WAVE, NONE, cx);
+        // One more frame, and all that the stroke has replaced is gone.
+        desk.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        desk.update(cx, |d, _| assert_eq!(d.old.len(), 0));
+    }
+}

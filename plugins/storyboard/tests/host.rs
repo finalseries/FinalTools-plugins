@@ -88,7 +88,9 @@ fn start() -> (Run, HWND, PathBuf) {
     let began = Instant::now();
     let mut run = Run::start(&exe, |folder| {
         boards = folder.join("boards");
-        let settings = json!({ "folder": boards }).to_string();
+        // One was open before, so it begins with a blank board and not with the one to look at.
+        let last = boards.join("gone.ftboard");
+        let settings = json!({ "folder": boards, "last": last }).to_string();
         fs::write(folder.join("settings.json"), settings).unwrap();
     });
     run.tell(|h| h.open(Some(Record::Empty)));

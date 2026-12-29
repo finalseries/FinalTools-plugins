@@ -16,6 +16,7 @@ use gpui::{
 use crate::board::{
     Board, Dot, History, Layer, Light, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
 };
+use crate::example;
 use crate::export::{self, Made, Show};
 use crate::file::{self, Seen};
 use crate::hand::Hand;
@@ -232,6 +233,8 @@ pub struct Desk {
     slot: Slot,
     /// All shots are seen.
     wall: bool,
+    /// The board is [the one to look at](example), not one of the person's own.
+    example: bool,
     /// The shots are still where they are on the wall, while the picture flies away from it.
     gone: bool,
     view: View,
@@ -364,6 +367,7 @@ impl Desk {
             show: Show::default(),
             slot: Slot::default(),
             wall: false,
+            example: false,
             gone: false,
             view: View {
                 x: 0.,
@@ -550,6 +554,7 @@ impl Desk {
         (self.changes, self.saved, self.alarm) = (0, 0, false);
         self.forget();
         (self.slot, self.wall, self.fits) = (Slot::default(), false, true);
+        self.example = false;
         self.land();
         self.refill(cx);
         self.read_sounds(cx);
@@ -582,6 +587,24 @@ impl Desk {
             };
             let path = self.store.fresh();
             self.turn_to(board, path, cx);
+        }
+    }
+
+    /// A finished board, all shots at once. It becomes a file only when somebody changes it.
+    pub fn show_example(&mut self, cx: &mut Context<Self>) {
+        // One that was changed is saved first, so that this one gets another name.
+        if !self.keep_now(cx) {
+            return;
+        }
+        let name = format!("{}.{}", example::NAME, file::END);
+        let path = file::free(&self.store.folder.join(name));
+        match example::board() {
+            Ok(board) => {
+                if self.turn_to(board, path, cx) {
+                    (self.wall, self.example) = (true, true);
+                }
+            }
+            Err(e) => self.say(e, cx),
         }
     }
 

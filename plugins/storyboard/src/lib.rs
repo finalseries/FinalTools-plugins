@@ -14,6 +14,8 @@ mod clip;
 mod cues;
 #[cfg(windows)]
 mod desk;
+#[cfg(windows)]
+mod example;
 mod export;
 mod file;
 mod film;
