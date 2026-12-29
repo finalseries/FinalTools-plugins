@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
-use ft_plugin_core::protocol::{self, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
+use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PassOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
@@ -42,6 +42,7 @@ enum Pending {
     Http,
     Save,
     Tool,
+    Pass,
 }
 
 /// Where the person typed a text, or set a number.
@@ -74,6 +75,7 @@ impl Pending {
             Pending::Http => ToPlugin::Http { request, outcome: HttpOutcome::Unreachable },
             Pending::Save => ToPlugin::Saved { request, outcome: SaveOutcome::Failed },
             Pending::Tool => ToPlugin::Tool { request, outcome: ToolOutcome::Unreachable },
+            Pending::Pass => ToPlugin::Pass { request, outcome: PassOutcome::Unreachable },
         }
     }
 }
@@ -107,7 +109,10 @@ pub(crate) struct Session {
     saves: bool,
     /// How the plug-in's service stands; none for a plug-in that is no app, whose tools are refused.
     app: Option<AppState>,
-    /// The plug-in is handling an event and has not opened a window for it, with `Reveal` or `Connect`.
+    /// How the person's account stands for the plug-in; none for one that does not use it, whose passes are refused.
+    account: Option<AccountState>,
+    /// The plug-in is handling an event and has not opened a window for it, with `Reveal`, `Connect` or `SignIn`, nor had the
+    /// person asked, with `Pass`.
     may_show: bool,
     /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
     answered: Option<RequestId>,
@@ -138,6 +143,7 @@ impl Session {
             picture_bytes: 0,
             saves: false,
             app: None,
+            account: None,
             may_show: false,
             answered: None,
             unheard: Vec::new(),
@@ -244,7 +250,7 @@ impl Session {
             Some(Record::Failed) => (Some(RecordOutcome::Failed), Vec::new()),
             None => (None, Vec::new()),
         };
-        self.send(ToPlugin::Open { api: API, record, app: self.app }, bytes);
+        self.send(ToPlugin::Open { api: API, record, app: self.app, account: self.account }, bytes);
     }
 
     /// How the plug-in's service stands, told with the next `Open` and, when it is another while the panel is open, at
@@ -255,6 +261,15 @@ impl Session {
         }
         self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::App { .. }, _)));
         self.send(ToPlugin::App { app }, Vec::new());
+    }
+
+    /// How the person's account stands for the plug-in, as [`Session::app`].
+    pub(crate) fn account(&mut self, account: AccountState) {
+        if self.account.replace(account) == Some(account) || !self.open {
+            return;
+        }
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Account { .. }, _)));
+        self.send(ToPlugin::Account { account }, Vec::new());
     }
 
     /// The panel closes. What waited for it is not handed over any more; an `Open` still waiting is taken back.
@@ -318,7 +333,7 @@ impl Session {
         self.files.clear();
         self.pictures.clear();
         self.picture_bytes = 0;
-        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. }, _)));
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Account { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. }, _)));
         if tell {
             self.send(ToPlugin::Close, Vec::new());
         }
@@ -523,6 +538,13 @@ impl Session {
         self.send(ToPlugin::Tool { request, outcome }, result);
     }
 
+    /// `pass` is the pass, with `Granted`.
+    pub(crate) fn passed(&mut self, request: RequestId, outcome: PassOutcome, pass: Vec<u8>) {
+        let Some(request) = self.answered(request, Pending::Pass) else { return };
+        let pass = if matches!(outcome, PassOutcome::Granted { .. }) { pass } else { Vec::new() };
+        self.send(ToPlugin::Pass { request, outcome }, pass);
+    }
+
     /// An answer of this module's own. So many may wait: a plug-in that asks without looking at the answers is stopped.
     fn answer(&mut self, message: ToPlugin) -> Result<Option<Action>, Fault> {
         if self.queue.iter().filter(|o| matches!(o, Outgoing::Own(_))).count() >= self.limits.replies_per_message {
@@ -573,6 +595,15 @@ impl Session {
         if let FromPlugin::Strip { strip } = message {
             return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
         }
+        if let FromPlugin::Pass { request } = message {
+            // With a panel or not: a plug-in that goes on without one may be sending a file still.
+            if self.account.is_none() {
+                return self.answer(ToPlugin::Pass { request, outcome: PassOutcome::Refused });
+            }
+            // Only where the person would be asked: with their leave given, what they did may open a window yet.
+            let ask = self.told && self.taken && self.account == Some(AccountState::Ask) && std::mem::take(&mut self.may_show);
+            return Ok(Some(Action::Pass { request: self.begin(request, Pending::Pass)?, ask }));
+        }
         if !self.told {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
@@ -581,7 +612,7 @@ impl Session {
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -644,8 +675,10 @@ impl Session {
             }
             FromPlugin::Connect if self.app.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
             FromPlugin::Connect => Action::Connect,
+            FromPlugin::SignIn if self.account.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
+            FromPlugin::SignIn => Action::SignIn,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
-            FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
+            FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
             FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
             FromPlugin::Front => return Ok(None),
             FromPlugin::Close => {
@@ -665,16 +698,16 @@ fn has_extension(name: &str, extension: &str) -> bool {
 /// The number of the request this is.
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
-        FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } | FromPlugin::Pass { request } => Some(*request),
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
 /// The number of the request this answers.
 fn answers(message: &ToPlugin) -> Option<RequestId> {
     match message {
-        ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } | ToPlugin::Tool { request, .. } => Some(*request),
-        ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
+        ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } | ToPlugin::Tool { request, .. } | ToPlugin::Pass { request, .. } => Some(*request),
+        ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Account { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
     }
 }
 
@@ -717,7 +750,7 @@ mod tests {
     fn opened() -> Session {
         let mut s = Session::new(Limits::default());
         s.open(Some(Record::Empty));
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty), app: None });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty), app: None, account: None });
         assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(tree())));
         s.done();
         s
@@ -807,7 +840,7 @@ mod tests {
         s.app(AppState::Ready);
         assert!(!s.has_work(), "told with the panel");
         s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready) });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None });
         s.done();
         s
     }
@@ -856,6 +889,86 @@ mod tests {
         assert_eq!(handed(&mut s), unreachable(2));
     }
 
+    fn pass(request: u32) -> FromPlugin {
+        FromPlugin::Pass { request: RequestId(request) }
+    }
+
+    /// Opened, for a plug-in that uses the account.
+    fn with_account(account: AccountState) -> Session {
+        let mut s = Session::new(Limits::default());
+        s.account(account);
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(account) });
+        s.done();
+        s
+    }
+
+    #[test]
+    fn a_pass_is_the_answers_payload_and_goes_with_no_other_outcome() {
+        let mut s = with_account(AccountState::Ready);
+        let granted = PassOutcome::Granted { seconds: 60 };
+        for (outcome, payload) in [(granted, b"secret".to_vec()), (PassOutcome::Declined, vec![])] {
+            let Some(Action::Pass { request, ask: false }) = ask(&mut s, pass(3)) else { panic!() };
+            assert_eq!(s.receive(pass(3), &[]), Err(Fault::Request(RequestId(3))), "still open");
+            s.passed(request, outcome, b"secret".to_vec());
+            assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Pass { request: RequestId(3), outcome }, payload)));
+            assert!(s.take_up());
+        }
+    }
+
+    #[test]
+    fn the_person_is_asked_once_for_what_they_did_and_not_unasked() {
+        let mut s = with_account(AccountState::Ask);
+        let asks = |s: &mut Session, n| match ask(s, pass(n)) {
+            Some(Action::Pass { ask, .. }) => ask,
+            other => panic!("{other:?}"),
+        };
+        assert!(!asks(&mut s, 1), "an open panel is not something the person did in it");
+        let click = |s: &mut Session| {
+            s.event(Event::Clicked { id: "x".into() });
+            handed(s);
+        };
+        click(&mut s);
+        assert_eq!([asks(&mut s, 2), asks(&mut s, 3)], [true, false]);
+        assert_eq!(ask(&mut s, FromPlugin::SignIn), None, "one of the two for each event");
+        click(&mut s);
+        assert_eq!([(); 2].map(|()| ask(&mut s, FromPlugin::SignIn)), [Some(Action::SignIn), None]);
+        click(&mut s);
+        s.done();
+        assert!(!asks(&mut s, 4), "after the event was handled");
+        assert_eq!(ask(&mut s, FromPlugin::SignIn), None);
+    }
+
+    #[test]
+    fn a_plug_in_that_does_not_use_the_account_gets_no_pass_and_opens_no_sign_in() {
+        let mut s = opened();
+        assert_eq!(ask(&mut s, pass(1)), None);
+        assert_eq!(handed(&mut s), ToPlugin::Pass { request: RequestId(1), outcome: PassOutcome::Refused });
+        s.event(Event::Clicked { id: "x".into() });
+        handed(&mut s);
+        assert_eq!(ask(&mut s, FromPlugin::SignIn), None);
+    }
+
+    #[test]
+    fn a_pass_may_be_asked_for_with_no_panel_and_the_account_is_told_with_the_next() {
+        let mut s = with_account(AccountState::Ready);
+        assert!(matches!(ask(&mut s, pass(1)), Some(Action::Pass { .. })));
+        s.close();
+        assert_eq!(handed(&mut s), ToPlugin::Close);
+        assert_eq!(handed(&mut s), ToPlugin::Pass { request: RequestId(1), outcome: PassOutcome::Unreachable });
+        let Some(Action::Pass { request, ask: false }) = ask(&mut s, pass(2)) else { panic!() };
+        s.passed(request, PassOutcome::Out, vec![]);
+        assert_eq!(handed(&mut s), ToPlugin::Pass { request: RequestId(2), outcome: PassOutcome::Out });
+        s.account(AccountState::Out);
+        assert!(!s.has_work());
+        s.open(None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(AccountState::Out) });
+        s.account(AccountState::Waiting);
+        s.account(AccountState::Ask);
+        assert_eq!(handed(&mut s), ToPlugin::Account { account: AccountState::Ask }, "the last alone");
+        assert!(!s.has_work());
+    }
+
     #[test]
     fn an_app_is_told_of_its_service_when_that_changes_while_its_panel_is_open() {
         let mut s = an_app();
@@ -871,7 +984,7 @@ mod tests {
         s.app(AppState::Ready);
         assert!(!s.has_work());
         s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready) });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None });
     }
 
     #[test]
@@ -903,7 +1016,7 @@ mod tests {
         assert!(!s.has_work());
 
         s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None });
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: None });
         ask(&mut s, FromPlugin::Ui { tree: tree() });
         let newer = drop_one(&mut s);
         assert_ne!(newer, file, "a number is not used twice");
@@ -1040,7 +1153,7 @@ mod tests {
         }
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
         s.open(Some(Record::Data(vec![1; 11])));
-        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed), app: None }, vec![])), "longer than this host hands over");
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed), app: None, account: None }, vec![])), "longer than this host hands over");
         assert!(s.take_up());
         assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new"), Ok(None));
         let mut s = opened();

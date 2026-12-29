@@ -49,13 +49,16 @@ pub enum ToPlugin {
     /// plug-in).
     /// `app` says how the service in the manifest's `app` stands. Absent for a plug-in that names none, and from a host
     /// from before it, to which a plug-in sends neither `Tool` nor `Connect` (it does not know them and would stop the
-    /// plug-in): the person needs a newer FinalTools.
+    /// plug-in): the person needs a newer FinalTools. `account` is the same for the manifest's `account`, and for `Pass`
+    /// and `SignIn`.
     Open {
         api: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         record: Option<RecordOutcome>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<AppState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        account: Option<AccountState>,
     },
     /// What the person typed after the keyword in the input window, whole, after each change.
     Input { text: String },
@@ -73,6 +76,11 @@ pub enum ToPlugin {
     App { app: AppState },
     /// The answer to a `Tool`: with `Done`, the frame's payload is what the tool gave, as JSON.
     Tool { request: RequestId, outcome: ToolOutcome },
+    /// The person signed in or out, or allowed the plug-in to use their account or took that back. Only when `Open` carried
+    /// `account`.
+    Account { account: AccountState },
+    /// The answer to a `Pass`: with `Granted`, the frame's payload is the pass.
+    Pass { request: RequestId, outcome: PassOutcome },
     /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
@@ -180,6 +188,41 @@ pub enum ToolOutcome {
     TooLarge,
 }
 
+/// How the person's FinalTools account stands for a plug-in that uses it. Nothing else of the account is told: neither whose
+/// it is nor how it is signed in to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AccountState {
+    /// Signed in, and the person allowed this plug-in to use the account.
+    Ready,
+    /// Signed in, and the person was not asked yet, or did not allow it: a `Pass` sent while handling an `Event` has
+    /// FinalTools ask them.
+    Ask,
+    /// The site's page is open in the browser, and the person has not allowed the sign-in there yet.
+    Waiting,
+    /// Not signed in.
+    Out,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PassOutcome {
+    /// The payload holds the pass, good for so many seconds. It is a credential: not for a file, a log or the panel.
+    Granted { seconds: u32 },
+    /// The person did not allow it, or was not asked, since the plug-in was not handling an `Event`.
+    Declined,
+    /// Not signed in.
+    Out,
+    /// Signed in, but from before an account could be used for this: the person is to sign in once more (`SignIn`).
+    Again,
+    /// The site gives no passes now.
+    Unavailable,
+    /// No connection, or the host's time limit passed.
+    Unreachable,
+    /// The plug-in's manifest does not name this use of the account.
+    Refused,
+}
+
 /// One HTTP header, as sent or as received.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Header {
@@ -249,6 +292,15 @@ pub enum FromPlugin {
     /// message, as `Reveal`; one at any other time is passed over. No answer: an `App` says when it is connected. Only when
     /// `Open` carried `app`.
     Connect,
+    /// A pass for the use of the account that the manifest names, to send with the plug-in's own requests to the site.
+    /// Answered by `Pass`. The first time, FinalTools asks the person in the panel's place, which takes as long as they do; only
+    /// a `Pass` sent while handling an `Event` has it ask, at most one per host message, as `Reveal`. With no panel open too,
+    /// for a plug-in that goes on without one. Only when `Open` carried `account`.
+    Pass { request: RequestId },
+    /// Open the sign-in in the person's browser, or its page again while it waits. Only while handling an `Event`, at most one
+    /// per host message, as `Reveal`; one at any other time is passed over. No answer: an `Account` says how it went. Only when
+    /// `Open` carried `account`.
+    SignIn,
     /// A line the host shows the person outside the panel (the input window's notice).
     Notify {
         text: String,
@@ -543,7 +595,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Front | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -672,7 +724,7 @@ mod tests {
 
     #[test]
     fn host_messages_are_tagged_json_objects() {
-        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None }).unwrap();
+        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None, account: None }).unwrap();
         assert_eq!(open, r#"{"type":"open","api":2}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
@@ -696,6 +748,8 @@ mod tests {
             FromPlugin::Picture { picture: PictureId(1) },
             FromPlugin::Tool { request: RequestId(5), tool: "GMAIL_FETCH_EMAILS".into() },
             FromPlugin::Connect,
+            FromPlugin::Pass { request: RequestId(6) },
+            FromPlugin::SignIn,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Front,
             FromPlugin::Close,
@@ -735,18 +789,18 @@ mod tests {
 
     #[test]
     fn open_tells_of_the_record_only_when_the_host_keeps_one() {
-        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None }).unwrap();
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None, account: None }).unwrap();
         assert_eq!(open(None), r#"{"type":"open","api":2}"#, "what a host from before records sends");
         assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":2,"record":{"kind":"data","size":3}}"#);
         assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":2,"record":{"kind":"empty"}}"#);
-        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None });
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None, account: None });
         let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
         assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
     }
 
     #[test]
     fn open_tells_of_the_app_only_to_one() {
-        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart) };
+        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart), account: None };
         let text = serde_json::to_string(&open).unwrap();
         assert_eq!(text, r#"{"type":"open","api":2,"app":{"kind":"apart"}}"#);
         assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
@@ -754,6 +808,20 @@ mod tests {
         assert_eq!(serde_json::from_str::<ToPlugin>(ready).unwrap(), ToPlugin::App { app: AppState::Ready });
         let failed = ToPlugin::Tool { request: RequestId(2), outcome: ToolOutcome::Failed { text: "no".into() } };
         assert_eq!(serde_json::to_string(&failed).unwrap(), r#"{"type":"tool","request":2,"outcome":{"kind":"failed","text":"no"}}"#);
+    }
+
+    #[test]
+    fn open_tells_of_the_account_only_to_one_that_uses_it() {
+        let open = ToPlugin::Open { api: 2, record: None, app: None, account: Some(AccountState::Ask) };
+        let text = serde_json::to_string(&open).unwrap();
+        assert_eq!(text, r#"{"type":"open","api":2,"account":{"kind":"ask"}}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
+        let granted = ToPlugin::Pass { request: RequestId(2), outcome: PassOutcome::Granted { seconds: 3600 } };
+        assert_eq!(serde_json::to_string(&granted).unwrap(), r#"{"type":"pass","request":2,"outcome":{"kind":"granted","seconds":3600}}"#, "the pass is the payload");
+        assert_eq!(serde_json::to_string(&FromPlugin::SignIn).unwrap(), r#"{"type":"sign_in"}"#);
+        for m in [FromPlugin::SignIn, FromPlugin::Pass { request: RequestId(1) }] {
+            assert_eq!((m.check(0), m.check(1)), (Ok(()), Err(Fault::Payload)));
+        }
     }
 
     #[test]

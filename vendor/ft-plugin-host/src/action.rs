@@ -18,8 +18,8 @@ pub enum Record {
     Failed,
 }
 
-/// What the program does for the plug-in, in order. It answers `Read`, `Write`, `Http`, `Save` and `Tool` with the
-/// request's number.
+/// What the program does for the plug-in, in order. It answers `Read`, `Write`, `Http`, `Save`, `Tool` and `Pass` with
+/// the request's number.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     /// Draw this tree.
@@ -40,6 +40,11 @@ pub enum Action {
     Tool { request: RequestId, tool: String, arguments: String },
     /// Show where the plug-in's service is connected. At most one for each event.
     Connect,
+    /// A pass for what the plug-in's manifest uses the person's account for, and answer `request`. `ask`: the person may be
+    /// asked for it now, if they did not allow it yet; otherwise that is the answer.
+    Pass { request: RequestId, ask: bool },
+    /// Open the sign-in to the person's account in their browser. At most one for each event.
+    SignIn,
     /// A picture arrived or changed.
     Picture(PictureId),
     /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
