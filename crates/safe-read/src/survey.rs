@@ -5,6 +5,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStringExt;
 
+use crate::beside;
 use crate::location::{Location, Root};
 use crate::reason::Reason;
 use crate::win::{self, Entry, Facts};
@@ -24,10 +25,18 @@ pub struct Surveyed {
     pub network: bool,
     /// It has a reparse point that is no link: a file of the cloud, or one Windows keeps in another form.
     pub reparse: bool,
-    /// Where it is with every link on the way there followed. None on another computer, and where nobody could tell.
-    pub real: Option<Location>,
+    /// The folder it really is in. None on another computer, and where nobody could tell.
+    pub home: Option<Home>,
     /// There is no link on the way to it, and it is read only while that is so.
     pub straight: bool,
+}
+
+/// A folder a file was seen in, behind every link on the way there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Home {
+    pub at: Location,
+    /// Another folder may have its place later on, and that is not this one.
+    pub(crate) id: (u64, u128),
 }
 
 /// Why a file is not read.
@@ -111,7 +120,7 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
             facts,
             network,
             reparse: entry.is_reparse(),
-            real: None,
+            home: None,
             straight: false,
         })));
     }
@@ -132,7 +141,7 @@ pub fn survey(path: &OsStr, fetch: bool) -> Result<Surveyed, Stop> {
         facts,
         network,
         reparse: entry.is_reparse(),
-        real: if network { None } else { real_location(&file) },
+        home: if network { None } else { home(&file, &facts) },
         straight: false,
     };
     if !fetch && (entry.is_online() || win::is_online(facts.attributes)) {
@@ -180,6 +189,20 @@ pub(crate) fn is_network(at: &Location) -> bool {
 
 fn true_location(file: &std::os::windows::io::OwnedHandle) -> Option<Location> {
     Location::parse(&win::true_path(file)?)
+}
+
+/// The folder an open file is in: the one at that place that has this very file in it.
+fn home(file: &std::os::windows::io::OwnedHandle, facts: &Facts) -> Option<Home> {
+    let real = real_location(file)?;
+    let at = real.folder();
+    let folder = beside::open_folder(&at).ok()?;
+    let same = win::open_facts_in(&folder, real.name()?).ok()?;
+    let same = win::facts(&same, false).ok()?;
+    if same.id.is_none() || same.id != facts.id {
+        return None;
+    }
+    let id = win::facts(&folder, false).ok()?.id?;
+    Some(Home { at, id })
 }
 
 /// Where a file of this computer is, from the root of its volume. By a drive's letter where the volume has no other name.

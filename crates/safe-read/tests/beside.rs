@@ -402,19 +402,39 @@ fn never_is_a_byte_from_outside_read_whenever_the_file_is_swapped() {
     swap(&place, &link, "in.png", &["in.png"]);
 }
 
+/// No link this time: a folder like any other has the place of the one the chosen file was in.
+#[test]
+fn a_folder_that_takes_the_place_of_the_chosen_files_is_not_its_folder() {
+    let place = Place::new("moved");
+    fs::rename(place.path("doc"), place.path("was")).unwrap();
+    fs::rename(place.path("out"), place.path("doc")).unwrap();
+    assert_eq!(place.read("in.png"), Err(NOT_FOUND));
+    // Nor by a link to what is there now, and the right one is no longer where it was.
+    junction(&place.path(r"doc\was"), &place.path("was"));
+    assert_eq!(place.read("was/in.png"), Err(NOT_FOUND));
+    fs::remove_dir(place.path(r"doc\was")).unwrap();
+    fs::rename(place.path("doc"), place.path("out")).unwrap();
+    fs::rename(place.path("was"), place.path("doc")).unwrap();
+    assert_eq!(place.read("in.png").as_deref(), Ok(INSIDE), "it is back");
+}
+
 /// Puts what is called `what` and `link` in the same place, again and again, while the file `names` is looked for and read.
 fn swap(place: &Place, link: &Path, what: &str, names: &[&str]) {
     let here = place.path("doc").join(what);
     let away = place.path("away");
     let (done, swaps) = (AtomicBool::new(false), AtomicU32::new(0));
-    let until = |from: &Path, to: &Path| {
-        while fs::rename(from, to).is_err() {
-            std::thread::yield_now();
+    let by = Instant::now() + Duration::from_secs(40);
+    // Somebody may have it open just then. What goes on failing is told, and nobody waits for it for good.
+    let until = |from: &Path, to: &Path| loop {
+        match fs::rename(from, to) {
+            Err(e) if Instant::now() > by => panic!("{} to {}: {e}", from.display(), to.display()),
+            Err(_) => std::thread::yield_now(),
+            Ok(()) => return,
         }
     };
     let (mut inside, mut refused, mut rounds, mut wrong) = (0, 0, 0, None);
     std::thread::scope(|scope| {
-        scope.spawn(|| {
+        let swapping = scope.spawn(|| {
             while !done.load(Ordering::Relaxed) {
                 until(&here, &away);
                 until(link, &here);
@@ -425,17 +445,15 @@ fn swap(place: &Place, link: &Path, what: &str, names: &[&str]) {
                 std::thread::yield_now();
             }
         });
-        let began = Instant::now();
         // It is to have been swapped often enough to mean something, however slow this computer is.
         while (rounds < 1_000 || swaps.load(Ordering::Relaxed) < 100)
-            && began.elapsed() < Duration::from_secs(40)
+            && Instant::now() < by
+            && !swapping.is_finished()
         {
             rounds += 1;
             let mut bytes = [0; 16];
-            let read = find(&place.chosen, names).map(|file| {
-                let mut source = Source::new(file, false).unwrap();
-                source.read(0, &mut bytes)
-            });
+            let read = find(&place.chosen, names)
+                .map(|file| Source::new(file, false).and_then(|mut s| s.read(0, &mut bytes)));
             match read {
                 Ok(Ok(n)) if bytes[..n] == *INSIDE => inside += 1,
                 Ok(Ok(n)) => wrong = Some(bytes[..n].to_vec()),

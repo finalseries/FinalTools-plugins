@@ -181,11 +181,7 @@ impl Input<'_> {
             let extension = file.at.extension();
             let name = file.at.name().unwrap_or_default().to_string_lossy();
             let name = name.into_owned();
-            let begun = Source::new(file, false).and_then(|mut source| {
-                let (head, read) = head(&mut source, self.pipe);
-                read.map(|()| (source, head))
-            });
-            let (source, head) = match begun {
+            let (source, head) = match begin(file, self.pipe) {
                 Ok(begun) => begun,
                 // It is another one by now, or somewhere else.
                 Err(Fault::Replaced) => continue,
@@ -349,6 +345,17 @@ fn head(source: &mut Source, pipe: &Pipe) -> (Vec<u8>, Result<(), Fault>) {
     };
     head.truncate(got);
     (head, done)
+}
+
+/// Opens a file that is read only as it was found, and what it begins with.
+fn begin(file: Surveyed, pipe: &Pipe) -> Result<(Source, Vec<u8>), Fault> {
+    let mut source = Source::new(file, false)?;
+    let (head, read) = head(&mut source, pipe);
+    read?;
+    if source.changed() {
+        return Err(Fault::Replaced);
+    }
+    Ok((source, head))
 }
 
 /// What a decoder shows, in the order it comes.
@@ -1437,6 +1444,19 @@ mod tests {
                 assert!(matches!(pair, [Said::Waiting, Said::Working]), "{pair:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_file_that_changed_since_it_was_found_is_not_begun() {
+        let folder = crate::testing::Folder::new();
+        let path = folder.0.join("a.png");
+        std::fs::write(&path, "one").unwrap();
+        let said = std::fs::File::create_new(folder.0.join("said")).unwrap();
+        let pipe = Pipe(Mutex::new(said));
+        let found = survey(path.as_os_str(), false).unwrap();
+        assert_eq!(begin(found.clone(), &pipe).ok().unwrap().1, b"one");
+        std::fs::write(&path, "another").unwrap();
+        assert_eq!(begin(found, &pipe).err(), Some(Fault::Replaced));
     }
 
     #[test]

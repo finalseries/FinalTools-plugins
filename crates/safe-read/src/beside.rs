@@ -39,12 +39,16 @@ pub fn find(chosen: &Surveyed, names: &[&str]) -> Result<Surveyed, Refused> {
     let names: Option<VecDeque<_>> = names.iter().map(|name| own_name(name)).collect();
     let names = names.filter(|n| !n.is_empty());
     let names = names.ok_or(Refused::NotAllowed)?;
-    let real = chosen.real.as_ref();
-    let home = real.ok_or(Refused::Failed(Reason::Unreadable))?.folder();
-    let failed = |error| Refused::Failed(survey::why(&home, error));
+    let home = chosen.home.as_ref();
+    let survey::Home { at: home, id } = home.ok_or(Refused::Failed(Reason::Unreadable))?;
+    let failed = |error| Refused::Failed(survey::why(home, error));
 
-    let folder = open_folder(&home).map_err(failed)?;
+    let folder = open_folder(home).map_err(failed)?;
     let about = win::facts(&folder, false).map_err(failed)?;
+    if about.id != Some(*id) {
+        // Another one has its place.
+        return Err(Refused::Failed(Reason::NotFound));
+    }
     if win::is_online(about.attributes) {
         return Err(Refused::Online);
     }
@@ -89,7 +93,7 @@ pub fn find(chosen: &Surveyed, names: &[&str]) -> Result<Surveyed, Refused> {
             for name in to.names().iter().rev() {
                 left.push_front(name.clone());
             }
-            step = from_root(&to, about.id).ok_or(Refused::NotAllowed)?;
+            step = from_root(&to, *id).ok_or(Refused::NotAllowed)?;
             continue;
         }
         if win::is_online(facts.attributes) {
@@ -106,17 +110,16 @@ pub fn find(chosen: &Surveyed, names: &[&str]) -> Result<Surveyed, Refused> {
         }
         if !is_folder {
             let below = below.ok_or(Refused::NotAllowed)?;
-            let at = home.with(&below);
             return Ok(Surveyed {
-                real: Some(at.clone()),
-                at,
+                at: home.clone().with(&below),
+                home: None,
                 facts,
                 network: false,
                 reparse: tag != 0,
                 straight: true,
             });
         }
-        if about.id.is_some() && facts.id == about.id {
+        if facts.id == Some(*id) {
             below = Some(Vec::new());
         }
         step = Step {
@@ -137,7 +140,7 @@ struct Step {
 }
 
 /// The root that `to` begins at. None if it is another computer's, which is not asked anything.
-fn from_root(to: &Location, home: Option<(u64, u128)>) -> Option<Step> {
+fn from_root(to: &Location, home: (u64, u128)) -> Option<Step> {
     if survey::is_network(to) {
         return None;
     }
@@ -148,7 +151,7 @@ fn from_root(to: &Location, home: Option<(u64, u128)>) -> Option<Step> {
     }
     let id = win::facts(&folder, false).ok()?.id;
     Some(Step {
-        below: (id.is_some() && id == home).then(Vec::new),
+        below: (id == Some(home)).then(Vec::new),
         folder,
         at,
     })
@@ -173,7 +176,7 @@ fn target(opened: &OwnedHandle, link: Location) -> Option<Location> {
 }
 
 /// With no link gone through on the way.
-fn open_folder(at: &Location) -> Result<OwnedHandle, u32> {
+pub(crate) fn open_folder(at: &Location) -> Result<OwnedHandle, u32> {
     let root = win::open_root(&at.first(0).path())?;
     if at.names().is_empty() {
         return Ok(root);
