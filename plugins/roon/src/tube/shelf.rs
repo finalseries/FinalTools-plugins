@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 
 use super::api::{tracks, Client, Found, Kind, Link, List, Wrong};
 use super::deck::Track;
+use super::taste::{Guess, Pick};
 use super::Heard;
 use crate::browse::Act;
 use crate::finder::Opening;
@@ -17,6 +18,9 @@ use crate::lock;
 
 /// Searched for, it is the person's own lists. Nobody can type it.
 pub const LIBRARY: &str = "\u{0}library";
+
+/// Searched for, with a number after it, it is songs that the person may like. See [`Guess::list`].
+pub const GUESS: &str = "\u{0}guess ";
 
 /// What there is to search for, as the server would call it.
 const KINDS: [(&str, Kind); 5] = [
@@ -32,6 +36,8 @@ enum Node {
     /// All of a kind that is found with these words.
     Group(&'static str, Kind, String),
     Track(Track),
+    /// One that may be liked, with the reason.
+    Pick(Pick),
     List(List),
     /// All songs of the list it is in, which is called this.
     Whole(&'static str, Arc<Vec<Track>>),
@@ -40,6 +46,7 @@ enum Node {
 
 impl Node {
     fn told(&self, key: String) -> Value {
+        let why;
         let (title, subtitle, image, hint) = match self {
             // How many there are is not known before it is opened.
             Node::Group(name, ..) => (*name, "1 Results", None, "list"),
@@ -55,6 +62,14 @@ impl Node {
                     track.image.as_ref(),
                     "action_list",
                 )
+            }
+            Node::Pick(Pick { track, why: of }) => {
+                why = match track.artist.as_str() {
+                    "" => of.clone(),
+                    artist => format!("{artist} · {of}"),
+                };
+                let title = track.title.as_str();
+                (title, why.as_str(), track.image.as_ref(), "action_list")
             }
             Node::List(list) => {
                 let of = (list.title.as_str(), list.subtitle.as_str());
@@ -77,6 +92,7 @@ fn acts(tracks: Arc<Vec<Track>>) -> Vec<Node> {
         ("Add Next", Act::Next),
         ("Queue", Act::Queue),
         ("Start Radio", Act::Radio),
+        ("Never Offer", Act::Never),
     ];
     let one = |(name, act)| Node::Does(name, act, tracks.clone());
     all.into_iter().map(one).collect()
@@ -133,15 +149,17 @@ impl Session {
 #[derive(Clone)]
 pub struct Shelf {
     client: Client,
+    guess: Arc<Guess>,
     /// To the thread that plays.
     back: Sender<Input>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<Session>>>>>,
 }
 
 impl Shelf {
-    pub fn new(client: Client, back: Sender<Input>) -> Shelf {
+    pub fn new(client: Client, guess: Arc<Guess>, back: Sender<Input>) -> Shelf {
         Shelf {
             client,
+            guess,
             back,
             sessions: Arc::default(),
         }
@@ -197,13 +215,17 @@ impl Shelf {
                 }
                 Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
                 Node::List(list) => self.list(&list),
-                Node::Track(track) => {
+                Node::Track(track) | Node::Pick(Pick { track, .. }) => {
                     let _ = self.back.send(Input::Tube(Heard::Soon(track.clone())));
                     let mut acts = acts(Arc::new(vec![track]));
                     acts.retain(|a| !matches!(a, Node::Does(_, Act::Shuffle, _)));
                     Ok(acts)
                 }
-                Node::Whole(_, tracks) => Ok(acts(tracks)),
+                Node::Whole(_, tracks) => {
+                    let mut acts = acts(tracks);
+                    acts.retain(|a| !matches!(a, Node::Does(_, Act::Never, _)));
+                    Ok(acts)
+                }
             }
         };
         match found {
@@ -226,6 +248,13 @@ impl Shelf {
     fn search(&self, text: &str, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
         if text == LIBRARY {
             return self.client.library(wanted).map(nodes);
+        }
+        if let Some(number) = text.strip_prefix(GUESS) {
+            let picks = self.guess.list(number.parse().unwrap_or(0), &self.client)?;
+            let songs = picks.iter().map(|p| p.track.clone()).collect();
+            let whole = Node::Whole("Play Playlist", Arc::new(songs));
+            let picks = picks.into_iter().map(Node::Pick);
+            return Ok(std::iter::once(whole).chain(picks).collect());
         }
         let Some(link) = Link::read(text) else {
             let group = |(name, kind)| Node::Group(name, kind, text.into());
@@ -294,11 +323,16 @@ mod tests {
         Some((200, answer.to_string().into_bytes()))
     }
 
+    /// It has no file to read, and none that could be written.
+    fn guess() -> Arc<Guess> {
+        Arc::new(Guess::new("no folder/taste.bin".into()))
+    }
+
     fn test() -> (Finder, Receiver<(Act, usize)>) {
         let (orders, inputs) = channel();
         let (say, done) = channel();
         let fetch: Fetch = Arc::new(site);
-        let shelf = Shelf::new(Client::new(fetch, None), orders.clone());
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders.clone());
         std::thread::spawn(move || {
             for input in inputs {
                 match input {
@@ -354,7 +388,7 @@ mod tests {
             }
             site(ask)
         });
-        let shelf = Shelf::new(Client::new(fetch, None), orders);
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders);
         let dispatch = |expected| {
             let Input::Call {
                 method,
@@ -380,7 +414,7 @@ mod tests {
     fn a_queued_library_browse_cannot_replace_a_newer_list() {
         let (orders, inputs) = channel();
         let finder = Finder::new(orders.clone(), Arc::new(|| ()));
-        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders);
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), guess(), orders);
         finder.library(super::super::OUTPUT);
         let Input::Call {
             method,
@@ -412,7 +446,7 @@ mod tests {
     #[test]
     fn a_song_that_is_looked_at_is_told_and_nothing_is_done_with_it() {
         let (orders, inputs) = channel();
-        let shelf = Shelf::new(Client::new(Arc::new(site), None), orders.clone());
+        let shelf = Shelf::new(Client::new(Arc::new(site), None), guess(), orders.clone());
         let (say, told) = channel();
         std::thread::spawn(move || {
             for input in inputs {
@@ -494,7 +528,7 @@ mod tests {
     fn a_key_is_good_for_its_own_list_only() {
         let (back, _) = channel();
         let fetch: Fetch = Arc::new(site);
-        let shelf = Shelf::new(Client::new(fetch, None), back);
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), back);
         let ask = |method: &str, mut body: Value| {
             body["multi_session_key"] = json!("a");
             shelf.answer(method, &body, &|| true)

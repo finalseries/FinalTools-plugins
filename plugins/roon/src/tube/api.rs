@@ -573,6 +573,18 @@ impl Client {
         Ok(found)
     }
 
+    /// Songs the first page offers: to who signed in, for them, and else what is heard where they are.
+    pub fn home(&self) -> Result<Vec<Track>, Wrong> {
+        let answer = self.ask("browse", json!({"browseId": "FEmusic_home"}))?;
+        Ok(tracks(read(&answer)))
+    }
+
+    /// Songs that who signed in said they like, the latest of them.
+    pub fn liked(&self) -> Result<Vec<Track>, Wrong> {
+        let answer = self.ask_known("browse", json!({"browseId": "VLLM"}), true)?;
+        Ok(tracks(read(first(&answer, "musicPlaylistShelfRenderer"))))
+    }
+
     /// The song with this id.
     pub fn song(&self, id: &str) -> Result<Track, Wrong> {
         let ask = || {

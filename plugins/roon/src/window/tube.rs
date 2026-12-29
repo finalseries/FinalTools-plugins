@@ -52,11 +52,13 @@ impl Board {
         self.played = None;
         self.finder.forget();
         self.lists.forget();
+        self.guess.forget();
         if let Some(panel) = &mut self.panel {
             panel.only = None;
             if source != Source::YouTube && panel.tab == super::panel::Tab::Lists {
                 panel.tab = super::panel::Tab::Next;
             }
+            panel.begins = true;
             panel.turn.go(source, cx);
             self.shine.again();
             // It is still in FinalTools' box.

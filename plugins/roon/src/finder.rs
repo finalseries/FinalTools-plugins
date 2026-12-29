@@ -18,7 +18,8 @@ use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
-use crate::tube::{shelf::LIBRARY, OUTPUT};
+use crate::tube::shelf::{GUESS, LIBRARY};
+use crate::tube::OUTPUT;
 use crate::{lock, Bell};
 
 /// Of each kind at first, in each way to write the words.
@@ -415,6 +416,17 @@ impl Finder {
         self.open_ways(None, Some(Kind::Playlist), vec![way], output);
     }
 
+    /// Opens songs that the person may like, the list of them with this number, and nothing else.
+    pub fn guess(&self, number: u64, output: &str) {
+        self.clear();
+        self.open_ways(None, Some(Kind::Track), vec![guessed(number)], output);
+    }
+
+    /// Plays all of them.
+    pub fn play_guess(&self, number: u64, output: &str) {
+        self.act_on(guessed(number), Act::Now, output);
+    }
+
     fn open_ways(&self, of: Option<Entry>, kind: Option<Kind>, ways: Vec<Way>, output: &str) {
         let number = {
             let mut state = lock(&self.state);
@@ -495,7 +507,11 @@ impl Finder {
     /// Does something with `entry` in the zone of `output`. Nothing while something else is about to be done, but for one more
     /// song at the end of the queue: many are put there one after the other.
     pub fn act(&self, entry: &Entry, act: Act, output: &str) {
-        let (finder, way, output) = (self.clone(), entry.way.clone(), output.to_string());
+        self.act_on(entry.way.clone(), act, output);
+    }
+
+    fn act_on(&self, way: Way, act: Act, output: &str) {
+        let (finder, output) = (self.clone(), output.to_string());
         let mut state = lock(&self.state);
         if act != Act::Queue {
             if !std::mem::replace(&mut state.acting, true) {
@@ -550,6 +566,7 @@ impl Finder {
                 (Ok(()), Act::Shuffle) => ("正在随机播放".into(), false),
                 (Ok(()), Act::Radio) if output == OUTPUT => ("正在放类似的音乐".into(), false),
                 (Ok(()), Act::Radio) => ("已开始 Roon Radio".into(), false),
+                (Ok(()), Act::Never) => ("以后不再推荐这首".into(), false),
                 (Err(Stop::Said(why)), _) => (why, true),
                 (Err(_), _) if output == OUTPUT => ("没有做到，请再试一次".into(), true),
                 (Err(_), _) => ("Roon 没有执行这个操作".into(), true),
@@ -762,6 +779,14 @@ impl Walk<'_> {
 
 /// Those that can be opened or played. What does something at once has no place among music, and the kinds that a search
 /// leads to are sections of their own.
+fn guessed(number: u64) -> Way {
+    Way {
+        slot: 0,
+        text: format!("{GUESS}{number}"),
+        steps: vec![],
+    }
+}
+
 fn entries(items: &[Item], kind: Kind, list: &Way) -> Vec<Entry> {
     let top = list.steps.is_empty();
     let music = |i: &&Item| i.key.is_some() && !i.whole && !i.does && !(top && i.group.is_some());

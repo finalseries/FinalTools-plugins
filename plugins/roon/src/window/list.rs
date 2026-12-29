@@ -187,6 +187,9 @@ impl Board {
         if self.in_lists() {
             return self.lists_grid.scroll_to_item(n);
         }
+        if self.is_guessing() {
+            return;
+        }
         // Of what was found there are the headings too, which are the children in between.
         let (mut child, mut heads) = (n, 0);
         if let Some(found) = self.finder.found() {
@@ -210,7 +213,10 @@ impl Board {
     /// What plays next.
     fn queue(&mut self, live: bool, cx: &mut Context<Self>) -> AnyElement {
         let settings = self.player().shown().and_then(|z| z.settings);
-        let (body, count) = self.next_up(live, cx);
+        let (body, count) = match self.is_guessing() {
+            true => (self.guessed(20., live, cx), 0),
+            false => self.next_up(live, cx),
+        };
         div()
             .flex_1()
             .min_h_0()
@@ -276,10 +282,16 @@ impl Board {
                     return board.after_all(live, cx).into_any_element();
                 };
                 let id = item.id;
-                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
+                let play = move |board: &mut Board| {
                     board.played = None;
                     board.player().play_from(ask, id);
+                };
+                let twice = cx.listener(move |board: &mut Board, e: &ClickEvent, _, _| {
+                    if live && e.click_count() == 2 {
+                        play(board);
+                    }
                 });
+                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| play(board));
                 let by = item.lines.line2.clone().unwrap_or_default();
                 let title = item.lines.line1.clone();
                 let right = item.length.filter(|l| *l > 0.).map(time);
@@ -290,6 +302,7 @@ impl Board {
                 let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
                     .row(n, chosen, (picture, None, false), title, by, right, acts)
+                    .on_click(twice)
                     .into_any_element()
             };
             range.map(one).collect::<Vec<_>>()
@@ -585,7 +598,7 @@ impl Board {
             )
     }
 
-    fn entry(
+    pub(super) fn entry(
         &mut self,
         n: usize,
         entries: &Arc<Vec<Entry>>,
@@ -609,8 +622,8 @@ impl Board {
             })
         };
         let mut acts = Vec::new();
-        // In the panel's column there is no room for it, and it is in the menu.
-        if !entry.opens && !self.in_lists() {
+        // In the panel's column there is no room for it, and it is in the menu. While nothing plays there is no next.
+        if !entry.opens && !self.in_lists() && !self.is_guessing() {
             let id = "play-next";
             let next = button(
                 id,
@@ -633,21 +646,42 @@ impl Board {
             self.play_over(n, self.main_of(entry), play)
                 .into_any_element()
         });
+        let guessed = self.is_guessing();
+        if guessed && live {
+            let entries = entries.clone();
+            let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                board.play(&entries[n], cx);
+            });
+            acts.push(self.go("guess-go", n, play).into_any_element());
+        }
         // It is seen which one plays, without looking for it with the pointer.
         let on = self.is_on(entry);
         let (title, by) = (entry.title.clone(), entry.subtitle.clone());
         let chosen = self.chosen == Some(n);
         let picture = (picture, play, on);
-        let add = (live && !entry.opens).then(|| self.add_button(n, entries, cx));
+        // With nothing in the queue it would do no more than play it.
+        let add = (live && !entry.opens && !guessed).then(|| self.add_button(n, entries, cx));
         let row = self.row(n, chosen, picture, title, by, None, live.then_some(acts));
         let row = row.children(add);
         let entries = entries.clone();
         if !entry.opens {
+            let own = entries.clone();
             let looks = cx.listener(move |board: &mut Board, over: &bool, _, cx| match over {
                 true => board.look_at(&entries[n], cx),
                 false => board.look_away(&entries[n]),
             });
-            return row.when(live, |d| d.on_hover(looks)).into_any_element();
+            let twice = {
+                let entries = own.clone();
+                cx.listener(move |board: &mut Board, e: &ClickEvent, _, cx| {
+                    // What plays goes on.
+                    let plays = board.main_of(&entries[n]) == Some(icons::pause);
+                    if e.click_count() == 2 && !plays {
+                        board.play(&entries[n], cx);
+                    }
+                })
+            };
+            let row = row.when(live, |d| d.on_hover(looks).on_click(twice));
+            return row.into_any_element();
         }
         let open = cx.listener(move |board, _: &ClickEvent, _, cx| board.open(&entries[n], cx));
         row.child(icon(icons::forth, 16., theme::faint()))

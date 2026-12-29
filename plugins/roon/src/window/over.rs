@@ -563,8 +563,16 @@ impl Board {
                 } else {
                     "登录 Google"
                 };
+                let forget = cx.listener(|board, _: &ClickEvent, _, cx| {
+                    board.over = None;
+                    board.player().order(Order::Forget);
+                    board.guess.forget();
+                    board.unwanted.clear();
+                    cx.notify();
+                });
                 lines.extend([
                     item("sign", words, false).on_click(sign),
+                    item("forget", "清空「猜你喜欢」的记录", false).on_click(forget),
                     rule().id("rule-compat"),
                     item("compat", "兼容播放模式", now.compat).on_click(compat),
                     told.id("told-compat"),
@@ -634,10 +642,18 @@ impl Board {
             acts.insert(1, ("mixed", "随机播放", Act::Shuffle));
         }
         acts.push(("similar", "播放类似的音乐", Act::Radio));
+        if self.is_guessing() {
+            // Nothing plays that it could come after.
+            acts.retain(|a| a.2 != Act::Next && a.2 != Act::Queue);
+            acts.push(("never", "不再推荐这首", Act::Never));
+        }
         let high = LINE * acts.len() as f32 + 14.;
         let lines = acts.into_iter().map(|(id, words, act)| {
             let entry = entry.clone();
-            let press = cx.listener(move |board, _: &ClickEvent, _, cx| board.act(&entry, act, cx));
+            let press = cx.listener(move |board, _: &ClickEvent, _, cx| match act {
+                Act::Never => board.never(&entry, cx),
+                act => board.act(&entry, act, cx),
+            });
             item(id, words, false).on_click(press)
         });
         let lines = lines.collect();

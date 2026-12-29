@@ -92,6 +92,8 @@ pub enum Order {
     },
     /// Tell no queue any more.
     Unqueue,
+    /// What was heard from YouTube is not to be known any more.
+    Forget,
     /// These outputs play the same, which is what the first one's zone has.
     Group(Vec<String>),
     /// This output plays by itself.

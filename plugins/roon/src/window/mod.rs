@@ -7,6 +7,7 @@
 
 mod covers;
 mod foot;
+mod guess;
 pub mod icons;
 mod list;
 mod lists;
@@ -213,6 +214,12 @@ pub struct Board {
     lists: Finder,
     lists_at: UniformListScrollHandle,
     lists_grid: ScrollHandle,
+    /// Songs the person may like, the number of their list, whose they are, and those that they do not want.
+    guess: Finder,
+    guess_at: u64,
+    guess_signed: bool,
+    guess_list: UniformListScrollHandle,
+    unwanted: Vec<Entry>,
     /// What plays next is one line under them.
     folded: bool,
     /// Songs that were put into the queue a moment ago.
@@ -279,6 +286,7 @@ impl Board {
         };
         let mut board = Board {
             lists: Finder::named("finaltools-lists", running.orders.clone(), bell.clone()),
+            guess: Finder::named("finaltools-guess", running.orders.clone(), bell.clone()),
             finder: Finder::new(running.orders, bell),
             player: running.player,
             covers: Covers::default(),
@@ -307,6 +315,10 @@ impl Board {
             list: UniformListScrollHandle::new(),
             lists_at: UniformListScrollHandle::new(),
             lists_grid: ScrollHandle::new(),
+            guess_at: 0,
+            guess_signed: false,
+            guess_list: UniformListScrollHandle::new(),
+            unwanted: Vec::new(),
             folded: true,
             added: Vec::new(),
             played: None,
@@ -480,8 +492,11 @@ impl Board {
         for picture in pictures {
             self.read(picture, window, cx);
         }
+        self.begin_tab();
         self.follow_lists(cx);
+        self.follow_guess();
         let found = self.finder.told().into_iter().chain(self.lists.told());
+        let found = found.chain(self.guess.told());
         for told in told.into_iter().chain(found) {
             self.say(told, cx);
         }

@@ -121,6 +121,7 @@ fn made(folder: &Folder) -> Tube<Out> {
         patience: (NATIVE, WEB),
         file: folder.0.join("account.bin"),
         notes: folder.0.join("sign-in.txt"),
+        taste: folder.0.join("taste.bin"),
     };
     let (orders, inputs) = channel();
     let desk = Desk::new(Out(channel().0, Arc::default()), Kept::default());
@@ -217,6 +218,7 @@ impl Run {
             patience,
             file: file.clone(),
             notes: folder.0.join("sign-in.txt"),
+            taste: folder.0.join("taste.bin"),
         };
         let desk = Desk::new(Out(tell, saved.clone()), kept);
         let tube = Tube::new(desk, tools, orders.clone(), inputs);
@@ -1196,4 +1198,56 @@ fn a_real_song_that_was_found_begins_at_once() {
     }
     orders.send(Input::Order(Order::Stop)).unwrap();
     work.join().unwrap();
+}
+
+/// What is remembered of these songs, by whether they are not to be offered.
+fn unwanted(run: &Run, id: &str) -> bool {
+    let guess = Guess::new(run.file.with_file_name("taste.bin"));
+    guess.unwanted(&track(id))
+}
+
+#[test]
+fn what_is_left_at_once_is_not_offered_and_what_is_heard_is() {
+    let mut run = Run::plain();
+    let file = run.file.with_file_name("taste.bin");
+    run.does(Act::Now, &["a", "b", "c", "b"]);
+    run.started();
+    // It is heard to its half, bit by bit. A jump is not that.
+    for at in [0.0, 1.0, 60.0, 61.0] {
+        run.at(at, true);
+    }
+    run.zone(|z| z.state == State::Playing && z.playing.as_ref().unwrap().position == Some(61.0));
+    assert!(!file.exists());
+    for at in 62..=110 {
+        run.at(f64::from(at), true);
+    }
+    run.zone(|z| z.playing.as_ref().unwrap().position == Some(110.0));
+    assert!(file.exists());
+    run.control("next");
+    assert_eq!(run.started().1, "b");
+    for next in ["c", "b"] {
+        run.at(0.0, true);
+        run.at(2.0, true);
+        run.control("next");
+        assert_eq!(run.started().1, next);
+    }
+    run.at(0.0, true);
+    run.at(2.0, true);
+    // Alone it has nothing after it, and is left for another.
+    run.does(Act::Queue, &["d"]);
+    run.control("next");
+    assert_eq!(run.started().1, "d");
+    assert!(!unwanted(&run, "a") && unwanted(&run, "b") && !unwanted(&run, "c"));
+    // Asked for by hand, or that it never be.
+    run.does(Act::Never, &["d"]);
+    run.does(Act::Now, &["e"]);
+    assert_eq!(run.started().1, "e");
+    assert!(unwanted(&run, "d"));
+    run.order(Order::Forget);
+    run.news(|n| match n {
+        News::Said { wrong, .. } => (!wrong).then_some(()),
+        _ => None,
+    });
+    assert!(!file.exists());
+    run.end();
 }

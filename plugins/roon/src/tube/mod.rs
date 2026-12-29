@@ -15,6 +15,7 @@ mod native;
 mod quick;
 pub mod shelf;
 mod tape;
+mod taste;
 pub mod tv;
 #[allow(unsafe_code)]
 mod web;
@@ -37,6 +38,7 @@ use api::{Account, Client, Fetch, Renew, Unrenewed, Wrong};
 pub use api::{Plan, Who};
 use deck::{Deck, Track};
 use shelf::Shelf;
+use taste::Guess;
 use tv::{Screen, Site, Unlinked};
 pub use web::{close_page, move_page, next_page};
 
@@ -61,6 +63,12 @@ const NATIVE: Duration = Duration::from_secs(180);
 const WEB: Duration = Duration::from_secs(45);
 /// One search is refused for each kind there is, and that is said once.
 const ONCE: Duration = Duration::from_secs(10);
+/// Heard for so long, or for half of it, a song says something of the person. Left sooner than that by its own button, it says
+/// the opposite.
+const LISTENED: f64 = 240.0;
+const LEFT: f64 = 30.0;
+/// The voice tells where it is more often than this. A longer way is one that was jumped.
+const TICK: f64 = 5.0;
 /// So many lines are kept of what became of the account.
 const LINES: usize = 20;
 /// What could not be asked is asked again after this.
@@ -278,6 +286,8 @@ pub struct Tools {
     pub tvs: PathBuf,
     /// What became of the account, for whoever looks into it. Nothing of the account is in it.
     pub notes: PathBuf,
+    /// What the person heard here.
+    pub taste: PathBuf,
 }
 
 impl Tools {
@@ -311,6 +321,7 @@ impl Tools {
             file: folder.join("account.bin"),
             tvs: folder.join("tvs.bin"),
             notes: folder.join("sign-in.txt"),
+            taste: folder.join("taste.bin"),
         }
     }
 }
@@ -377,6 +388,32 @@ fn write_tvs(file: &Path, all: &[Screen]) -> bool {
     sealed.is_some_and(|sealed| std::fs::write(file, sealed).is_ok())
 }
 
+/// How much of a song was heard, however often it was begun.
+#[derive(Default)]
+struct Ear {
+    /// The one of the deck.
+    item: u64,
+    heard: f64,
+    at: Option<f64>,
+    /// That it was heard is told.
+    told: bool,
+}
+
+impl Ear {
+    fn at(&mut self, at: f64) {
+        let gone = self.at.replace(at).map_or(0.0, |before| at - before);
+        if (0.0..TICK).contains(&gone) {
+            self.heard += gone;
+        }
+    }
+
+    /// Of a song this long. That it is enough is told once.
+    fn has_enough(&mut self, of: Option<f64>) -> bool {
+        let enough = self.heard >= of.map_or(LISTENED, |of| (of / 2.0).min(LISTENED));
+        enough && !std::mem::replace(&mut self.told, true)
+    }
+}
+
 type Wanted = (String, Side, u64);
 
 pub struct Tube<W> {
@@ -386,6 +423,8 @@ pub struct Tube<W> {
     tools: Tools,
     client: Client,
     shelf: Shelf,
+    guess: Arc<Guess>,
+    ear: Ear,
     pictures: Sender<Wanted>,
     deck: Deck,
     voice: Option<Box<dyn Voice>>,
@@ -487,6 +526,7 @@ impl<W: Way> Tube<W> {
         deck.set_shuffle(desk.kept.tube.shuffle);
         let now = Instant::now();
         let tvs = read_tvs(&tools.tvs);
+        let guess = Arc::new(Guess::new(tools.taste.clone()));
         Tube {
             standing: Standing {
                 tvs: names(&tvs),
@@ -495,7 +535,9 @@ impl<W: Way> Tube<W> {
                 signed: client.is_signed_in(),
                 ..Standing::default()
             },
-            shelf: Shelf::new(client.clone(), back.clone()),
+            shelf: Shelf::new(client.clone(), guess.clone(), back.clone()),
+            guess,
+            ear: Ear::default(),
             pictures: painters(&client, &back),
             desk,
             inputs,
@@ -683,6 +725,7 @@ impl<W: Way> Tube<W> {
                 self.stand();
             }
             Order::SignOut => self.sign_out(),
+            Order::Forget => self.forget(),
             // What only a server has, and what was meant for one.
             _ => {}
         }
@@ -715,12 +758,33 @@ impl<W: Way> Tube<W> {
                     voice.pause(true);
                 }
             }
-            "next" if self.deck.next(true) => return self.begin(0.0),
+            "next" if self.deck.has_next() => {
+                self.is_left();
+                self.deck.next(true);
+                return self.begin(0.0);
+            }
             "previous" if self.at <= ANEW && self.deck.previous() => return self.begin(0.0),
             "previous" => return self.seek(0.0),
             _ => return,
         }
         self.tell();
+    }
+
+    /// The person does not want to hear the rest of it.
+    fn is_left(&mut self) {
+        let heard = self.begun && !self.ear.told && self.ear.heard < LEFT;
+        if let Some(item) = self.deck.current().filter(|_| heard) {
+            self.guess.skipped(&item.track);
+        }
+    }
+
+    /// What the person heard here is not to be known any more.
+    fn forget(&mut self) {
+        let (text, wrong) = match self.guess.forget() {
+            true => ("已清空听歌记录，从头开始猜".into(), false),
+            false => ("没能删除听歌记录，请再试一次".into(), true),
+        };
+        self.desk.way.tell(News::Said { text, wrong });
     }
 
     fn set(&mut self, name: &str, to: &Value) {
@@ -878,9 +942,16 @@ impl<W: Way> Tube<W> {
 
     /// Plays the song the deck is at.
     fn begin(&mut self, from: f64) {
-        let Some(track) = self.deck.current().map(|i| i.track.clone()) else {
+        let Some((item, track)) = self.deck.current().map(|i| (i.id, i.track.clone())) else {
             return;
         };
+        if self.ear.item != item || from == 0.0 {
+            self.ear = Ear {
+                item,
+                ..Ear::default()
+            };
+        }
+        self.ear.at = None;
         self.runs += 1;
         self.run = Some(self.runs);
         let now = Instant::now();
@@ -1134,11 +1205,12 @@ impl<W: Way> Tube<W> {
                 self.soon = Some(track);
                 self.make_ready();
             }
-            Heard::More(ask, tracks) => {
+            Heard::More(ask, mut tracks) => {
                 if self.more.as_ref().is_none_or(|m| m.0 != ask) {
                     return;
                 }
                 self.more = None;
+                tracks.retain(|t| !self.guess.unwanted(t));
                 let before = self.deck.left().len();
                 self.deck.add_new(tracks);
                 let came = self.deck.left().len() > before;
@@ -1204,6 +1276,7 @@ impl<W: Way> Tube<W> {
                 if let Some(account) = account {
                     let kept = write(&self.tools.file, &account);
                     self.client.sign(Some(account));
+                    self.guess.other_person();
                     self.persons += 1;
                     (self.standing.signed, self.standing.who) = (true, None);
                     self.ask_who();
@@ -1248,6 +1321,7 @@ impl<W: Way> Tube<W> {
                 remove(&self.tools.file);
                 note(&self.tools.notes, "已请用户重新登录");
                 self.client.sign(None);
+                self.guess.other_person();
                 self.persons += 1;
                 (self.standing.signed, self.standing.who) = (false, None);
                 let text = "需要重新登录 Google 才能看到你的歌单".into();
@@ -1272,6 +1346,7 @@ impl<W: Way> Tube<W> {
         let gone = forgot && remove(&self.tools.file);
         if gone {
             self.client.sign(None);
+            self.guess.other_person();
             self.persons += 1;
             (self.standing.signed, self.standing.who) = (false, None);
         } else {
@@ -1308,6 +1383,14 @@ impl<W: Way> Tube<W> {
                 }
                 self.begun = true;
                 (self.at, self.of) = (at, of.or(self.of));
+                if plays {
+                    self.ear.at(at);
+                }
+                if self.ear.has_enough(self.of) {
+                    if let Some(item) = self.deck.current() {
+                        self.guess.heard(&item.track);
+                    }
+                }
                 self.state = if plays { State::Playing } else { State::Paused };
                 if self.standing.ad.take().is_some() {
                     self.stand();
@@ -1350,6 +1433,13 @@ impl<W: Way> Tube<W> {
         let Some(first) = tracks.first().cloned() else {
             return;
         };
+        if act == Act::Never {
+            return self.guess.never(&first);
+        }
+        // Of a whole list nobody knows which of them the person wants.
+        if tracks.len() == 1 {
+            self.guess.chosen(&first);
+        }
         self.passed = 0;
         let empty = self.deck.current().is_none();
         match act {
@@ -1374,6 +1464,7 @@ impl<W: Way> Tube<W> {
                 self.desk.kept.tube.radio = true;
                 self.desk.save_or_warn();
             }
+            Act::Never => return,
         }
         self.more = None;
         self.begin(0.0);

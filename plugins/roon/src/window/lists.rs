@@ -53,6 +53,7 @@ impl Board {
     pub(super) fn finds(&self) -> &Finder {
         match self.in_lists() {
             true => &self.lists,
+            false if self.is_guessing() => &self.guess,
             false => &self.finder,
         }
     }
@@ -60,6 +61,7 @@ impl Board {
     pub(super) fn rows_at(&self) -> &UniformListScrollHandle {
         match self.in_lists() {
             true => &self.lists_at,
+            false if self.is_guessing() => &self.guess_list,
             false => &self.list,
         }
     }

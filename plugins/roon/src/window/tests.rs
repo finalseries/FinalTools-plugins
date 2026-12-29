@@ -228,6 +228,29 @@ fn click_in(row: &'static str, id: &'static str, cx: &mut VisualTestContext) {
     click(id, cx);
 }
 
+/// Presses twice, fast, beside the buttons of the row.
+fn click_twice(row: &'static str, cx: &mut VisualTestContext) {
+    let position = at(row, cx).origin + point(px(120.), px(20.));
+    cx.simulate_mouse_move(position, None, Modifiers::none());
+    for click_count in 1..=2 {
+        let (button, modifiers) = (MouseButton::Left, Modifiers::none());
+        cx.simulate_event(gpui::MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+            first_mouse: false,
+        });
+        cx.simulate_event(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count,
+        });
+    }
+    cx.run_until_parked();
+}
+
 /// The place this far along a bar.
 fn along(id: &'static str, part: f32, cx: &mut VisualTestContext) -> Point<Pixels> {
     let bar = at(id, cx);
@@ -288,7 +311,9 @@ fn what_plays_next_is_chosen_by_its_button_or_by_keys(cx: &mut TestAppContext) {
     assert_eq!(t.ordered(), [play_from(9)]);
     let title = at("row-0", cx).origin + point(px(70.), px(20.));
     cx.simulate_click(title, Modifiers::none());
-    assert_eq!(t.ordered(), [], "only the button plays");
+    assert_eq!(t.ordered(), [], "one press on the name does not play");
+    click_twice("row-1", cx);
+    assert_eq!(t.ordered(), [play_from(9)]);
     cx.simulate_keystrokes("down enter up enter");
     assert_eq!(t.ordered(), [play_from(8), control("pause")]);
     // What was chosen is not what is typed then.

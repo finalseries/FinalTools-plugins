@@ -34,7 +34,7 @@ pub struct Place {
     pub stand: Option<Stand>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Tab {
     Words,
     Next,
@@ -45,7 +45,7 @@ pub(super) enum Tab {
 pub(super) struct Panel {
     pub place: Place,
     /// It is to be seen: FinalTools opened it and did not close it since.
-    open: bool,
+    pub(super) open: bool,
     /// What FinalTools was told of the keys: see [`Board::stand`].
     told: Option<(bool, bool)>,
     pub tab: Tab,
@@ -59,6 +59,8 @@ pub(super) struct Panel {
     aside: bool,
     pub sung: Sung,
     pub turn: Turn,
+    /// Nobody has chosen what is on the right since it was opened, nor is it known whether something plays.
+    pub begins: bool,
 }
 
 impl Panel {
@@ -74,6 +76,7 @@ impl Panel {
             aside: false,
             sung: Sung::default(),
             turn: Turn::new(source),
+            begins: true,
         }
     }
 }
@@ -92,7 +95,12 @@ impl Board {
             (panel.open, panel.told) = (true, None);
             (panel.query, panel.address) = Default::default();
             (panel.only, panel.aside) = (None, false);
+            panel.begins = true;
         }
+        // It may be another list by now.
+        self.guess.forget();
+        self.begin_tab();
+        self.follow_guess();
         self.stand();
         cx.notify();
     }
@@ -302,12 +310,29 @@ impl Board {
         cx.notify();
     }
 
+    /// While YouTube plays nothing there are no words, and what to play is on the right.
+    pub(super) fn begin_tab(&mut self) {
+        let tube = self.tube().is_some();
+        let plays = self.player().live().map(|z| z.playing.is_some());
+        let Some(panel) = self.panel.as_mut().filter(|p| p.open && p.begins) else {
+            return;
+        };
+        if let (true, Some(plays)) = (tube, plays) {
+            panel.begins = false;
+            if !plays {
+                panel.tab = Tab::Next;
+            }
+        }
+    }
+
     fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             panel.tab = tab;
+            panel.begins = false;
         }
         self.chosen = None;
         self.follow_lists(cx);
+        self.follow_guess();
         cx.notify();
     }
 
@@ -917,6 +942,7 @@ impl Board {
             (Some(view), _) => self.before(view, cx),
             (None, Tab::Words) => self.words(live, window, cx),
             (None, Tab::Lists) => self.my_lists(wide, live, cx),
+            (None, Tab::Next) if self.is_guessing() => self.guessed(36., live, cx),
             (None, Tab::Next) => {
                 let (list, count) = self.next_up(live, cx);
                 let line = faint(format!("{count} 首")).px(px(36.)).pb(px(4.));

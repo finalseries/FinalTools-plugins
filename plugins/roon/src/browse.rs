@@ -49,6 +49,8 @@ pub enum Act {
     Queue,
     Shuffle,
     Radio,
+    /// Not to be offered any more. Only YouTube has it, which a server cannot do.
+    Never,
 }
 
 /// A list and as much of it as came.
@@ -180,6 +182,7 @@ pub fn page(body: &Value, from: usize) -> Option<Page> {
             "Queue" => Some(Act::Queue),
             "Shuffle" => Some(Act::Shuffle),
             "Start Radio" => Some(Act::Radio),
+            "Never Offer" => Some(Act::Never),
             _ => None,
         };
         const WHOLE: [&str; 6] = [

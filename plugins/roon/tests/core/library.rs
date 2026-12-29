@@ -50,6 +50,8 @@ pub struct Library {
 
 /// Searched for, it is those. See `roon::tube::shelf::LIBRARY`.
 const OWN: &str = "\u{0}library";
+/// And with this before a number, songs that may be liked, each time from another one on. See `roon::tube::shelf::GUESS`.
+const GUESS: &str = "\u{0}guess ";
 
 fn list(
     title: &str,
@@ -80,9 +82,16 @@ fn act(title: &str, of: &str) -> Item {
 }
 
 fn acts(of: &str) -> Vec<Item> {
-    ["Play Now", "Add Next", "Queue", "Shuffle", "Start Radio"]
-        .map(|title| act(title, of))
-        .into()
+    [
+        "Play Now",
+        "Add Next",
+        "Queue",
+        "Shuffle",
+        "Start Radio",
+        "Never Offer",
+    ]
+    .map(|title| act(title, of))
+    .into()
 }
 
 impl Library {
@@ -155,6 +164,19 @@ impl Library {
                 list(name, count, Some(image), "list", items)
             };
             return self.own.iter().map(one).collect();
+        }
+        if let Some(number) = text.strip_prefix(GUESS) {
+            let whole = list("Play Playlist", "", None, "action_list", acts("guess"));
+            let mut songs = self.songs.clone();
+            let count = songs.len().max(1);
+            songs.rotate_left((number.parse::<u64>().unwrap_or(0) % count as u64) as usize);
+            let why = ["和《晴天》相似", "大家在听", "你听过 3 次"];
+            let one = |(song, why): (&Song, &&str)| Item {
+                subtitle: format!("{} · {why}", song.1),
+                ..self.song(song)
+            };
+            let songs = songs.iter().zip(why.iter().cycle()).map(one);
+            return std::iter::once(whole).chain(songs).collect();
         }
         let text = text.to_lowercase();
         let has = |t: &str| t.to_lowercase().contains(&text);

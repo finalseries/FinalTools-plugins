@@ -478,7 +478,7 @@ fn a_film_is_for_who_has_the_panel_open(cx: &mut TestAppContext) {
 fn the_small_window_has_the_lists_in_place_of_the_queue(cx: &mut TestAppContext) {
     let (mut t, board, cx) = open(cx);
     from(Source::YouTube, &t, &board, cx);
-    zoned("stopped", false, &mut t, &board, cx);
+    zoned("paused", true, &mut t, &board, cx);
     click("library", cx);
     assert_eq!(t.ordered(), [Order::SignIn(None)]);
     // The window for it is on its way.
@@ -568,7 +568,7 @@ fn an_ad_can_be_skipped_once_the_site_lets_it_be(cx: &mut TestAppContext) {
 #[gpui::test]
 fn what_was_searched_for_elsewhere_is_searched_for_anew(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
-    zoned("stopped", false, &mut t, &board, cx);
+    zoned("paused", true, &mut t, &board, cx);
     board.update(cx, |b, cx| b.typed("周杰伦", cx));
     cx.executor().advance_clock(PAUSE);
     cx.run_until_parked();
@@ -679,4 +679,117 @@ fn the_code_of_a_tv_is_typed_or_pasted(cx: &mut TestAppContext) {
     press("1", &board, cx);
     stands(turn(Linking::Linked), &t, &board, cx);
     assert!(!there("code", cx) && !there("place-0", cx));
+}
+
+fn guessed(b: &mut Board) -> bool {
+    b.guess.opened().is_some_and(|o| !o.busy)
+}
+
+#[gpui::test]
+fn while_nothing_plays_there_are_songs_that_may_be_liked(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    // The words are first otherwise.
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched, ["\u{0}guess 0"]);
+    assert!(there("guessed", cx) && there("row-0", cx));
+    let title = |n: usize, cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| match &b.rows {
+            Rows::Entries(entries) => entries[n].title.clone(),
+            _ => panic!(),
+        })
+    };
+    // By two presses, by the keys, and all of them.
+    click_twice("row-1", cx);
+    let acts = |b: &mut Board| b.guess.acting();
+    until(&board, cx, |b| !acts(b));
+    let second = title(1, cx);
+    assert_eq!(t.done(), [format!("Play Now: {second}")]);
+    press("down enter", &board, cx);
+    until(&board, cx, |b| !acts(b));
+    assert_eq!(t.done(), [format!("Play Now: {}", title(0, cx))]);
+    click("guess-play", cx);
+    until(&board, cx, |b| !acts(b));
+    assert_eq!(t.done(), ["Play Now: guess"]);
+    // Others have a number of their own, which is asked for again when the panel is opened once more.
+    click("guess-others", cx);
+    until(&board, cx, guessed);
+    let number = board.update(cx, |b, _| b.guess_at);
+    assert!(number != 0);
+    let last = lock(&t.library).searched.last().cloned();
+    assert_eq!(last, Some(format!("\u{0}guess {number}")));
+    // Something plays, and what comes next is there again.
+    zoned("playing", true, &mut t, &board, cx);
+    assert!(!there("guessed", cx));
+}
+
+#[gpui::test]
+fn a_song_that_is_not_wanted_is_gone_at_once(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    until(&board, cx, guessed);
+    let titles = |b: &mut Board| match &b.rows {
+        Rows::Entries(entries) => entries.iter().map(|e| e.title.clone()).collect::<Vec<_>>(),
+        _ => panic!(),
+    };
+    let before = board.update(cx, |b, _| titles(b));
+    click_in("row-0", "entry-more", cx);
+    assert!(!there("after", cx) && !there("last", cx));
+    click("never", cx);
+    until(&board, cx, |b| !b.guess.acting());
+    assert_eq!(t.done(), [format!("Never Offer: {}", before[0])]);
+    assert_eq!(board.update(cx, |b, _| titles(b)), before[1..]);
+    click("more", cx);
+    click("forget", cx);
+    assert_eq!(t.ordered(), [Order::Forget]);
+    until(&board, cx, guessed);
+    assert_eq!(board.update(cx, |b, _| titles(b)), before);
+}
+
+#[gpui::test]
+fn only_an_empty_youtube_begins_with_what_comes_next(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    let tab = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.panel.as_ref().unwrap().tab);
+    let words = crate::window::panel::Tab::Words;
+    assert_eq!(tab(cx), words);
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(cx), words);
+    // What the person was at when it ended stays, until they come again.
+    zoned("stopped", false, &mut t, &board, cx);
+    assert_eq!(tab(cx), words);
+    board.update(cx, |b, cx| b.closed(cx));
+    board.update(cx, |b, cx| b.again_open(Host::default().remote(), cx));
+    cx.run_until_parked();
+    assert!(tab(cx) != words);
+    until(&board, cx, guessed);
+    // For another person it is another.
+    let asked = lock(&t.library).searched.len();
+    stands(signed(), &t, &board, cx);
+    until(&board, cx, guessed);
+    assert_eq!(lock(&t.library).searched.len(), asked + 1);
+    // A server has none.
+    from(Source::Roon, &t, &board, cx);
+    zoned("stopped", false, &mut t, &board, cx);
+    assert!(!there("guessed", cx));
+}
+
+#[gpui::test]
+fn a_song_that_was_found_is_played_by_two_presses(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    board.update(cx, |b, cx| b.typed("月光", cx));
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    until(&board, cx, |b| b.finder.found().is_some_and(|f| !f.busy));
+    let one = at("row-0", cx).origin + point(px(120.), px(20.));
+    cx.simulate_click(one, Modifiers::none());
+    cx.run_until_parked();
+    assert!(!board.update(cx, |b, _| b.finder.acting()) && t.done().is_empty());
+    click_twice("row-0", cx);
+    until(&board, cx, |b| !b.finder.acting());
+    let done = t.done();
+    assert!(
+        done.len() == 1 && done[0].starts_with("Play Now: "),
+        "{done:?}"
+    );
 }
