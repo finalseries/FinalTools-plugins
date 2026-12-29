@@ -201,7 +201,7 @@ fn moved(input: LPARAM) -> Option<Moved> {
     }
 }
 
-/// Whether it is a pen that tells how hard it is pressed. Some do not.
+/// Whether it is a pen that tells how hard it is pressed.
 fn has_pressure(id: u32) -> bool {
     let mut kind = POINTER_INPUT_TYPE::default();
     let mut info = POINTER_PEN_INFO::default();
@@ -211,7 +211,12 @@ fn has_pressure(id: u32) -> bool {
             && kind == PT_PEN
             && GetPointerPenInfo(id, &mut info).is_ok()
     };
-    pen && info.penMask & PEN_MASK_PRESSURE != 0
+    pen && presses(&info)
+}
+
+/// Some pens do not tell it. They draw as if they were pressed half.
+fn presses(info: &POINTER_PEN_INFO) -> bool {
+    info.penMask & PEN_MASK_PRESSURE != 0
 }
 
 /// The tablet that moved the cursor, or that is there, or one of which only the driver is seen.
@@ -345,6 +350,19 @@ mod tests {
         assert_eq!(name(HANDLE::default()), None);
     }
 
+    /// Windows' own pen says that it has a pressure whatever it is told, so the test below has none without.
+    #[test]
+    fn a_pen_without_pressure_is_not_what_was_missing() {
+        let pen = |mask| POINTER_PEN_INFO {
+            penMask: mask,
+            pressure: 512,
+            ..Default::default()
+        };
+        assert!(!presses(&pen(PEN_MASK_NONE)));
+        assert!(!presses(&pen(PEN_MASK_TILT_X | PEN_MASK_TILT_Y)));
+        assert!(presses(&pen(PEN_MASK_PRESSURE | PEN_MASK_TILT_X)));
+    }
+
     /// What came to the window until nothing did for a moment.
     fn news(ear: &Ear) -> Vec<News> {
         let mut all = Vec::new();
@@ -455,33 +473,30 @@ mod tests {
             assert_eq!(tablet(&ear), [], "once is enough");
 
             let pen = CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE).unwrap();
-            // One that does not tell how hard it is pressed is not what was missing.
-            for (mask, want) in [(0, &[][..]), (PEN_MASK_PRESSURE, &[News::Ink])] {
-                let mut all = Vec::new();
-                for n in 0..5 {
-                    let pointer = POINTER_INFO {
-                        pointerType: PT_PEN,
-                        pointerFlags: POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
-                        ptPixelLocation: POINT {
-                            x: 200 + n * 5,
-                            y: 220,
-                        },
-                        ..Default::default()
-                    };
-                    let pen_info = POINTER_PEN_INFO {
-                        pointerInfo: pointer,
-                        penMask: mask,
-                        ..Default::default()
-                    };
-                    let info = POINTER_TYPE_INFO {
-                        r#type: PT_PEN,
-                        Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
-                    };
-                    InjectSyntheticPointerInput(pen, &[info]).unwrap();
-                    all.extend(news(&ear));
-                }
-                assert_eq!(all, want);
+            let mut all = Vec::new();
+            for n in 0..5 {
+                let pointer = POINTER_INFO {
+                    pointerType: PT_PEN,
+                    pointerFlags: POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE,
+                    ptPixelLocation: POINT {
+                        x: 200 + n * 5,
+                        y: 220,
+                    },
+                    ..Default::default()
+                };
+                let pen_info = POINTER_PEN_INFO {
+                    pointerInfo: pointer,
+                    penMask: PEN_MASK_PRESSURE,
+                    ..Default::default()
+                };
+                let info = POINTER_TYPE_INFO {
+                    r#type: PT_PEN,
+                    Anonymous: POINTER_TYPE_INFO_0 { penInfo: pen_info },
+                };
+                InjectSyntheticPointerInput(pen, &[info]).unwrap();
+                all.extend(news(&ear));
             }
+            assert_eq!(all, [News::Ink]);
             DestroySyntheticPointerDevice(pen);
             let _ = DestroyWindow(window);
         }
