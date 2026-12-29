@@ -8,21 +8,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use preview_window::body::{
-    self, Area, Did, Field, Go, Hand, Letters, Menu, Motion, New, Own, Script, Unit, OWN,
+    self, Area, Did, Field, Go, Hand, Letters, Menu, Motion, New, Own, Script, Unit,
 };
 use preview_window::look::{Color, Look};
 use preview_window::{Cluster, Code, Painter, Rows};
 use safe_read::Content;
 
-use crate::character::Characters;
 use crate::doc::{Doc, Place, Source, COLOURED};
 use crate::encoding::Encoding;
-use crate::find::{find, Found};
 use crate::job::Job;
-use crate::letters::word;
 use crate::lex::{Class, Lang, Span};
 use crate::line::{Line, Near, Pen, Room, Row};
 use crate::page::{On, Page};
+use crate::seek::{Mark, Picked, Seek};
 
 /// Of the letters at 100 %, in units.
 pub const SIZE: f32 = 14.0;
@@ -53,25 +51,11 @@ const WRAP: &str = "text.wrap";
 pub const ENCODING: usize = 5;
 const SEARCH: usize = 6;
 const COPY: usize = 7;
-/// Beside what is looked for.
-const EXACT: usize = OWN;
-const BEFORE: usize = OWN + 1;
-const NEXT: usize = OWN + 2;
-const CLOSE: usize = OWN + 3;
-
-/// No more characters are looked for.
-const ASKED: usize = 1_000;
 /// While the mouse is held outside, the text moves on this often.
 const PULL: Duration = Duration::from_millis(30);
-/// So much of a line is said when something is found in it, in bytes.
-const SAID: usize = 300;
-
 const READING: &str = "正在读取…";
 const NOTHING: &str = "没有文字";
-const SEARCHING: &str = "正在搜索…";
 const BROKEN: &str = "有部分文字无法用这种编码解读，显示为 \u{FFFD}";
-const ONLY_SHOWN: &str = "搜索只涵盖已显示的范围";
-
 /// What the languages have: on what [`preview_window::look::LIGHT`] has behind it, and on that of the dark one.
 pub(crate) fn colour(class: Class, is_dark: bool) -> Color {
     let (light, dark) = match class {
@@ -86,39 +70,6 @@ pub(crate) fn colour(class: Class, is_dark: bool) -> Color {
     Color(r, g, b)
 }
 
-/// What is found and not selected: what is behind it, the letters, and the edge around it. For who picked the colours there is
-/// only the edge.
-fn found(look: &Look) -> (Option<Color>, Color, Color) {
-    if look.contrast {
-        (None, look.text, look.text)
-    } else if look.dark {
-        (
-            Some(Color(0x5C, 0x4A, 0x00)),
-            look.text,
-            Color(0xE0, 0xC0, 0x60),
-        )
-    } else {
-        (
-            Some(Color(0xFF, 0xE0, 0x8A)),
-            look.text,
-            Color(0x8A, 0x6D, 0x00),
-        )
-    }
-}
-
-/// From where to where the person selected, in bytes of the text: the one end stays when the other is moved.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Picked {
-    anchor: usize,
-    caret: usize,
-}
-
-impl Picked {
-    fn range(self) -> Range<usize> {
-        self.anchor.min(self.caret)..self.anchor.max(self.caret)
-    }
-}
-
 /// What can only be done where letters can be measured.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Ask {
@@ -131,19 +82,6 @@ enum Ask {
     See(usize, bool),
     /// Have that at the upper edge, or at the lower one.
     Put(usize, bool),
-}
-
-struct Search {
-    text: String,
-    exact: bool,
-    /// Where the person was when they began. What is found first is the next from there.
-    from: usize,
-    found: Found,
-    job: Option<Job<Found>>,
-    /// The next thing that comes is to be selected, and then the person already wants to go on, or back.
-    is_first: bool,
-    wants: Option<bool>,
-    says: String,
 }
 
 pub struct Body {
@@ -171,14 +109,11 @@ pub struct Body {
     size: Cell<(f32, f32)>,
     /// What was seen of the text.
     seen: RefCell<Range<usize>>,
-    picked: Option<Picked>,
-    /// How far to the right the person wants to be, whatever row they are in.
-    aside: Option<f32>,
+    seek: Seek,
     asks: Vec<Ask>,
     /// Where the mouse is while it selects, and when the text moves on because that is outside.
     drag: Option<(f32, f32)>,
     pull: Option<Instant>,
-    search: Option<Search>,
 }
 
 /// What the next body is told.
@@ -298,12 +233,10 @@ impl Body {
             drawn: Cell::new((SIZE * HIGH, 1.0)),
             size: Cell::default(),
             seen: RefCell::default(),
-            picked: None,
-            aside: None,
+            seek: Seek::default(),
             asks: Vec::new(),
             drag: None,
             pull: None,
-            search: None,
         };
         body.take(new.content);
         body
@@ -314,6 +247,7 @@ impl Body {
         let is_cut = content.coming || content.partial.is_some();
         let is_other = is_more || is_cut != self.source.is_cut;
         self.coming = content.coming;
+        (self.seek.is_cut, self.seek.coming) = (is_cut, content.coming);
         if is_other {
             self.source.parts.clone_from(&content.parts);
             self.source.is_cut = is_cut;
@@ -340,230 +274,47 @@ impl Body {
     }
 
     fn set(&mut self, doc: Doc) {
-        let before = std::mem::replace(&mut self.doc, Arc::new(doc));
+        self.doc = Arc::new(doc);
         self.page.get_mut().forget();
         self.settle();
-        // More of the same leaves what is selected as it is.
-        let doc = &self.doc;
-        self.picked = self.picked.filter(|picked| {
-            let had = before.text(0..picked.range().end).as_bytes();
-            doc.text(0..doc.end()).as_bytes().starts_with(had)
-        });
-        // What came may belong to the last character that was there: then all of it is selected.
-        if let Some(Picked { anchor, caret }) = self.picked {
-            let part = self.whole(anchor.min(caret)..anchor.max(caret));
-            let (anchor, caret) = if anchor > caret {
-                (part.end, part.start)
-            } else {
-                (part.start, part.end)
-            };
-            self.picked = Some(Picked { anchor, caret });
-        }
         self.asks.clear();
-        let from = self.search.as_ref().map(|search| self.snap(search.from));
-        if let (Some(search), Some(from)) = (&mut self.search, from) {
-            search.from = from;
-            self.look_for(false);
-        }
+        self.seek.set(self.doc.clone());
+        self.see();
     }
 
-    /// Where the character begins that is there, for a place that may be of another text.
-    fn snap(&self, at: usize) -> usize {
-        if at < self.doc.end() {
-            self.doc.unit(Unit::Character, at).start
-        } else {
-            self.doc.end()
-        }
+    /// The first character that is seen.
+    fn first(&self) -> usize {
+        self.seek.snap(self.doc.offset(self.page.borrow().top()))
     }
 
-    /// That part with all of each character that is in it. Nothing stays nothing.
-    fn whole(&self, part: Range<usize>) -> Range<usize> {
-        let start = self.snap(part.start);
-        if part.is_empty() {
-            return start..start;
-        }
-        let mut end = self.snap(part.end);
-        if end < part.end.min(self.doc.end()) {
-            end = self.doc.unit(Unit::Character, end).end;
-        }
-        start..end
+    /// Does something with what is selected or looked for, and has seen what comes of it.
+    fn seek(&mut self, what: impl FnOnce(&mut Seek, usize) -> Did) -> Did {
+        let first = self.first();
+        let did = what(&mut self.seek, first);
+        self.see();
+        did
     }
 
-    /// Where the person is in the text: what is selected, or the first that is seen.
-    fn here(&self) -> Range<usize> {
-        match self.picked {
-            Some(picked) => picked.range(),
-            None => {
-                let top = self.page.borrow().top();
-                let at = self.snap(self.doc.offset(top));
-                at..at
-            }
+    fn see(&mut self) {
+        let sees = self.seek.sees();
+        if !sees.is_empty() {
+            self.wanted = None;
         }
+        let asks = sees.into_iter().map(|(at, middle)| Ask::See(at, middle));
+        self.asks.extend(asks);
     }
 
-    fn pick(&mut self, anchor: usize, caret: usize) {
-        self.picked = Some(Picked { anchor, caret });
-        self.aside = None;
+    /// The same is looked for in `to`, which is seen in place of this from now on: `top` is the first that is seen there.
+    pub fn hand_over(&mut self, to: &mut Seek, top: usize) {
+        self.seek.hand_over(to, top);
+        self.see();
     }
 
-    fn select(&mut self, part: Range<usize>, middle: bool) {
-        self.wanted = None;
-        // The end first: if there is not room for both, it is the beginning that is seen.
-        self.asks.push(Ask::See(part.end, middle));
-        self.asks.push(Ask::See(part.start, middle));
-        self.pick(part.start, part.end);
-    }
-
-    fn all(&mut self) -> Did {
-        self.pick(0, self.doc.end());
-        self.count();
-        Did::Say(match self.doc.end() {
-            0 => NOTHING.into(),
-            _ if self.is_partly() => "已全选，只包含已显示的部分".into(),
-            _ => "已全选".into(),
-        })
-    }
-
-    /// Whether there is more of the file than is shown.
-    fn is_partly(&self) -> bool {
-        self.source.is_cut && !self.coming || self.doc.has_long()
-    }
-
-    fn copy(&self) -> Did {
-        let part = self.picked.map(Picked::range).unwrap_or_default();
-        if part.is_empty() {
-            return Did::Say("没有选取文字，剪贴板没有改变".into());
-        }
-        let is_all = part.end == self.doc.end();
-        let copied = self.doc.copy(part);
-        if copied.text.is_empty() {
-            return Did::Say("选取的部分没有显示，剪贴板没有改变".into());
-        }
-        let mut says = String::from("已复制");
-        if copied.cut {
-            says.push_str("，太长的行少了没有显示的部分");
-        }
-        if is_all && self.source.is_cut {
-            says.push_str("，只包含文件已显示的部分");
-        }
-        if copied.nul {
-            says.push_str("，空字符（NUL）换成了 \u{FFFD}");
-        }
-        Did::Copy(copied.text, says)
-    }
-
-    // ---- what is looked for ----
-
-    fn open(&mut self) -> Did {
-        if self.search.is_none() {
-            self.search = Some(Search {
-                text: String::new(),
-                exact: false,
-                from: self.here().start,
-                found: Found::default(),
-                job: None,
-                is_first: false,
-                wants: None,
-                says: String::new(),
-            });
-        }
-        Did::Field
-    }
-
-    /// `is_first`: it is something else than before, so the person is to see where the first one is.
-    fn look_for(&mut self, is_first: bool) -> Did {
-        let Some(search) = &mut self.search else {
-            return Did::Nothing;
-        };
-        search.is_first |= is_first;
-        search.job = None;
-        let (doc, text, exact) = (self.doc.clone(), search.text.clone(), search.exact);
-        if text.is_empty() || doc.end() <= AT_ONCE {
-            let found = find(&doc, &text, exact, &AtomicBool::new(false));
-            return self.found(found.unwrap_or_default());
-        }
-        search.job = Some(Job::new(move |stop| find(&doc, &text, exact, stop)));
-        // What was found is not of this.
-        (search.found, search.says) = (Found::default(), SEARCHING.into());
-        Did::Redraw
-    }
-
-    fn found(&mut self, found: Found) -> Did {
-        let Some(search) = &mut self.search else {
-            return Did::Nothing;
-        };
-        search.found = found;
-        let (is_first, wants) = (std::mem::take(&mut search.is_first), search.wants.take());
-        if !is_first {
-            self.count();
-            return match wants {
-                Some(back) => body::Body::find(self, back),
-                None => Did::Redraw,
-            };
-        }
-        let (n, from) = (search.found.from(search.from), search.from);
-        let first = search.found.get(n).or_else(|| search.found.get(0));
-        let is_none = search.text.is_empty();
-        match first {
-            Some(first) => self.select(first, true),
-            None => self.pick(from, from),
-        }
-        self.count();
-        match wants {
-            Some(back) => body::Body::find(self, back),
-            None if is_none => Did::Redraw,
-            None => Did::Aloud(self.told()),
-        }
-    }
-
-    /// The number of the one that is selected.
-    fn now(&self) -> Option<usize> {
-        let (search, picked) = (self.search.as_ref()?, self.picked?.range());
-        let n = search.found.from(picked.start);
-        (search.found.get(n)? == picked).then_some(n)
-    }
-
-    /// Writes down what is seen of the result.
-    fn count(&mut self) {
-        let now = self.now();
-        let Some(search) = self.search.as_mut().filter(|search| search.job.is_none()) else {
-            return;
-        };
-        let more = if search.found.more { "+" } else { "" };
-        search.says = match (search.found.len(), now) {
-            _ if search.text.is_empty() => String::new(),
-            (0, _) => "找不到".into(),
-            (all, Some(n)) => format!("{} / {all}{more}", n + 1),
-            (all, None) => format!("{all}{more} 个"),
-        };
-    }
-
-    /// The same for who does not see it, with the line it is in.
-    fn told(&self) -> String {
-        let Some(search) = &self.search else {
-            return String::new();
-        };
-        let (all, more) = (search.found.len(), search.found.more);
-        let more = if more { "以上" } else { "" };
-        let mut says = match self.now().and_then(|n| Some((n, search.found.get(n)?))) {
-            _ if search.job.is_some() => SEARCHING.into(),
-            _ if all == 0 => format!("找不到“{}”", search.text),
-            None => format!("共 {all} 个{more}"),
-            Some((n, at)) => {
-                let line = self.doc.line_of(at.start);
-                let (range, _) = self.doc.line(line);
-                // Of a long line, from there on.
-                let is_far = at.start - range.start > SAID / 2;
-                let from = if is_far { at.start } else { range.start };
-                let text = Letters::text(&*self.doc, from..range.end, SAID);
-                let (n, line) = (n + 1, line + 1);
-                format!("第 {n} 个，共 {all} 个{more}，第 {line} 行：{text}")
-            }
-        };
-        if self.is_partly() {
-            says = format!("{says}。{ONLY_SHOWN}");
-        }
-        says
+    /// What is looked for in `from` is looked for here.
+    pub fn take_over(&mut self, from: &mut Seek) {
+        let first = self.first();
+        from.hand_over(&mut self.seek, first);
+        self.see();
     }
 
     /// Does what was asked for.
@@ -574,24 +325,22 @@ impl Body {
         match ask {
             Ask::From(at) => {
                 let at = doc.offset(page.hit(on, spot(at), Near::Edge));
-                self.pick(at, at);
+                self.seek.pick(at, at);
             }
             Ask::To(at) => {
                 let at = doc.offset(page.hit(on, spot(at), Near::Edge));
-                if let Some(picked) = self.picked {
-                    self.pick(picked.anchor, at);
+                if let Some(picked) = self.seek.picked() {
+                    self.seek.pick(picked.anchor, at);
                 }
             }
             Ask::Word(at) => {
                 let place = page.hit(on, spot(at), Near::Under);
-                let (line, _) = doc.line(place.line);
-                let word = word(doc.text(line.clone()), place.at);
-                self.pick(line.start + word.start, line.start + word.end);
+                self.seek.pick_word(doc.offset(place));
             }
             Ask::See(at, middle) => page.reveal(on, doc.place(at.min(end)), middle),
             Ask::Put(at, top) => page.put(on, doc.place(at.min(end)), top),
             Ask::Stretch(motion) => {
-                let picked = self.picked.unwrap_or_else(|| {
+                let picked = self.seek.picked().unwrap_or_else(|| {
                     let at = doc.offset(page.top()).min(end);
                     Picked {
                         anchor: at,
@@ -615,14 +364,14 @@ impl Body {
                     Motion::End => end,
                     _ => {
                         let from = doc.place(at);
-                        let (to, x) = page.step(on, from, rows as isize, self.aside);
+                        let (to, x) = page.step(on, from, rows as isize, self.seek.aside);
                         aside = Some(x);
                         doc.offset(to)
                     }
                 };
                 page.reveal(on, doc.place(to), false);
-                self.pick(picked.anchor, to);
-                self.aside = aside;
+                self.seek.pick(picked.anchor, to);
+                self.seek.aside = aside;
             }
         }
     }
@@ -656,60 +405,6 @@ impl Body {
         }
     }
 
-    /// What is behind that part of the text, and the colour of its letters there: what is selected, and what is found.
-    fn marks(&self, part: &Range<usize>, look: &Look) -> Vec<Mark> {
-        let mut marks = Vec::new();
-        let picked = self.picked.map(Picked::range).unwrap_or_default();
-        if let Some(search) = &self.search {
-            let (back, text, edge) = found(look);
-            for one in search
-                .found
-                .within(part)
-                .filter_map(|n| search.found.get(n))
-            {
-                // What is selected goes over it.
-                for at in [
-                    one.start..one.end.min(picked.start.max(one.start)),
-                    one.start.max(picked.end.min(one.end))..one.end,
-                ] {
-                    if picked.is_empty() {
-                        marks.push(Mark {
-                            at: one.clone(),
-                            back,
-                            text,
-                            edge: Some(edge),
-                        });
-                        break;
-                    }
-                    if !at.is_empty() {
-                        marks.push(Mark {
-                            at,
-                            back,
-                            text,
-                            edge: Some(edge),
-                        });
-                    }
-                }
-            }
-        }
-        let at = picked.start.max(part.start)..picked.end.min(part.end);
-        if at.start < at.end {
-            let n = marks.partition_point(|mark| mark.at.start < at.start);
-            let (back, text) = (Some(look.on), look.on_on);
-            let edge = None;
-            marks.insert(
-                n,
-                Mark {
-                    at,
-                    back,
-                    text,
-                    edge,
-                },
-            );
-        }
-        marks
-    }
-
     /// Goes back to where it was, once that is there, or will never be.
     fn settle(&mut self) {
         let is_all = !self.coming && self.job.is_none();
@@ -717,21 +412,6 @@ impl Body {
         if let Some(place) = self.wanted.take_if(is_there) {
             self.page.get_mut().go(place);
         }
-    }
-
-    /// The lines of what is selected, for who does not see it.
-    fn says_picked(&self) -> Option<String> {
-        let picked = self.picked?.range();
-        let line = self.doc.line_of(picked.start) + 1;
-        if picked.is_empty() {
-            return Some(format!("位置在第 {line} 行"));
-        }
-        let last = self.doc.line_of(picked.end - 1) + 1;
-        Some(if line == last {
-            format!("选取了第 {line} 行的文字")
-        } else {
-            format!("选取了第 {line} 到 {last} 行")
-        })
     }
 
     fn zoom(&mut self, to: f32) -> Did {
@@ -800,56 +480,6 @@ impl Body {
         }
         Did::Redraw
     }
-
-    /// It is looked through.
-    fn searched(&mut self, now: Instant) -> Did {
-        let Some(search) = &mut self.search else {
-            return Did::Nothing;
-        };
-        match search.job.as_mut().and_then(|job| job.get(now)) {
-            Some(found) => {
-                search.job = None;
-                self.found(found.unwrap_or_default())
-            }
-            None => Did::Nothing,
-        }
-    }
-}
-
-impl Mark {
-    fn draw(&self, to: &Painter, at: Area) {
-        if let Some(back) = self.back {
-            to.fill(at, back);
-        }
-        let Some(edge) = self.edge else {
-            return;
-        };
-        let (right, below) = (at.x + at.w - 1.0, at.y + at.h - 1.0);
-        for side in [
-            Area { h: 1.0, ..at },
-            Area {
-                h: 1.0,
-                y: below,
-                ..at
-            },
-            Area { w: 1.0, ..at },
-            Area {
-                w: 1.0,
-                x: right,
-                ..at
-            },
-        ] {
-            to.fill(side, edge);
-        }
-    }
-}
-
-/// A part of the text that is seen otherwise than the rest.
-struct Mark {
-    at: Range<usize>,
-    back: Option<Color>,
-    text: Color,
-    edge: Option<Color>,
 }
 
 /// How a text is laid out in the room there is.
@@ -1014,7 +644,7 @@ impl body::Body for Body {
             let part = line.of_row(&row.row);
             let start = line.range.start;
             let part = start + part.start..start + part.end;
-            let marks = self.marks(&part, look);
+            let marks = self.seek.marks(&part, look);
             // In whole dots, or there is a line between two of them.
             let whole = |from: f32, wide: f32| Area {
                 x: dots(from),
@@ -1035,7 +665,7 @@ impl body::Body for Body {
                 }
             }
             // The end of a line has no width, but it can be selected.
-            if let (Row::Cells(cells), Some(picked)) = (&row.row, self.picked) {
+            if let (Row::Cells(cells), Some(picked)) = (&row.row, self.seek.picked()) {
                 let (picked, end) = (picked.range(), line.range.end);
                 if part.end == end && picked.start <= end && end < picked.end {
                     let is_last = cells.end == line.cells.len();
@@ -1114,15 +744,11 @@ impl body::Body for Body {
         if is_coming {
             says.push_str("，还在读取");
         }
-        if let Some(picked) = self.says_picked() {
+        if let Some(picked) = self.seek.says_picked() {
             says = format!("{says}。{picked}");
         }
-        if let Some(search) = self
-            .search
-            .as_ref()
-            .filter(|search| !search.text.is_empty())
-        {
-            says = format!("{says}。搜索“{}”：{}", search.text, search.says);
+        if let Some(search) = self.seek.says() {
+            says = format!("{says}。{search}");
         }
         format!("{says}。编码 {}。{}%", self.encoding(), self.percent())
     }
@@ -1131,25 +757,28 @@ impl body::Body for Body {
         // Until there is something, it is only a message.
         (self.doc.lines() > 0).then(|| Script {
             letters: self.doc.clone(),
-            picked: self.here(),
+            picked: self.seek.here(self.first()),
             seen: self.seen.borrow().clone(),
         })
     }
 
     fn go(&mut self, part: Range<usize>, how: Go) -> Did {
         // It may have been said of the text before.
-        let part = self.whole(part);
+        let part = self.seek.whole(part);
         self.wanted = None;
         match how {
-            Go::Select => self.select(part, false),
+            Go::Select => {
+                self.seek.select(part, false);
+                self.see();
+            }
             Go::Top => self.asks.push(Ask::Put(part.start, true)),
             Go::Bottom => {
                 // Where it ends the next line may begin.
                 let last = part.end.saturating_sub(1).max(part.start);
-                self.asks.push(Ask::Put(self.snap(last), false));
+                self.asks.push(Ask::Put(self.seek.snap(last), false));
             }
         }
-        self.count();
+        self.seek.count();
         Did::Redraw
     }
 
@@ -1202,7 +831,7 @@ impl body::Body for Body {
             self.answer(ask, &on, spot);
             self.page.get_mut().settle(&on);
         }
-        self.count();
+        self.seek.count();
     }
 
     fn stretch(&mut self, motion: Motion) -> Did {
@@ -1212,99 +841,23 @@ impl body::Body for Body {
     }
 
     fn field(&self) -> Option<Field> {
-        let search = self.search.as_ref()?;
-        let own = |name: &str, sign, on| Own {
-            name: name.into(),
-            sign,
-            on,
-        };
-        let exact = if search.exact { "开" } else { "关" };
-        Some(Field {
-            name: "搜索文字",
-            sign: "\u{E721}",
-            text: search.text.clone(),
-            says: search.says.clone(),
-            buttons: vec![
-                own(&format!("区分大小写：{exact}"), "Aa", search.exact),
-                own("上一个（Shift+F3）", "\u{E70E}", false),
-                own("下一个（F3）", "\u{E70D}", false),
-                own("关闭搜索（Esc）", "\u{E711}", false),
-            ],
-        })
+        self.seek.field()
     }
 
     fn written(&mut self, text: &str) -> Did {
-        let Some(search) = &mut self.search else {
-            return Did::Nothing;
-        };
-        let line = text.split(['\r', '\n']).next().unwrap_or_default();
-        let mut rest = Characters(line);
-        rest.by_ref().take(ASKED).for_each(drop);
-        let is_over = !rest.0.is_empty();
-        let line = &line[..line.len() - rest.0.len()];
-        let did = if search.text == line {
-            Did::Nothing
-        } else {
-            search.text = line.into();
-            search.wants = None;
-            self.look_for(true)
-        };
-        if is_over {
-            return Did::Say("搜索文字最多 1,000 个字符，后面的没有采用".into());
-        }
-        did
+        self.seek(|seek, _| seek.written(text))
     }
 
     fn find(&mut self, back: bool) -> Did {
-        let here = self.here();
-        let Some(search) = self
-            .search
-            .as_mut()
-            .filter(|search| !search.text.is_empty())
-        else {
-            return self.open();
-        };
-        if search.job.is_some() {
-            search.wants = Some(back);
-            return Did::Nothing;
-        }
-        let found = &search.found;
-        let Some(last) = found.len().checked_sub(1) else {
-            return Did::Aloud(self.told());
-        };
-        let next = if back {
-            // The last one that ends before it.
-            let long = search.text.len();
-            let count = (here.start + 1)
-                .checked_sub(long)
-                .map_or(0, |at| found.from(at));
-            count.checked_sub(1)
-        } else {
-            Some(found.from(here.end)).filter(|n| *n <= last)
-        };
-        let n = next.unwrap_or(if back { last } else { 0 });
-        if let Some(at) = found.get(n) {
-            self.select(at, true);
-        }
-        self.count();
-        match (next, back) {
-            (Some(_), _) => Did::Aloud(self.told()),
-            (None, false) => Did::Say(format!("已到结尾，从开头继续。{}", self.told())),
-            (None, true) => Did::Say(format!("已到开头，从结尾继续。{}", self.told())),
-        }
+        self.seek(|seek, first| seek.find(back, first))
     }
 
     fn layer(&self) -> bool {
-        self.search.is_some()
+        self.seek.is_open()
     }
 
     fn close_layer(&mut self) {
-        // It was only selected to be seen.
-        if self.now().is_some() {
-            let at = self.here().start;
-            self.pick(at, at);
-        }
-        self.search = None;
+        self.seek.close();
     }
 
     fn more(&mut self, content: &Content) {
@@ -1384,9 +937,9 @@ impl body::Body for Body {
 
     fn typed(&mut self, key: char, ctrl: bool) -> Did {
         match key {
-            'A' if ctrl => self.all(),
-            'C' if ctrl => self.copy(),
-            'F' if ctrl => self.open(),
+            'A' if ctrl => self.seek.all(),
+            'C' if ctrl => self.seek.copy(),
+            'F' if ctrl => self.seek(Seek::open),
             '+' => self.zoom(self.percent() + STEP),
             '-' => self.zoom(self.percent() - STEP),
             '0' => self.zoom(100.0),
@@ -1404,7 +957,7 @@ impl body::Body for Body {
             ("放大（+）", "\u{E8A3}", false),
             ("原始大小（0）", "1:1", false),
             ("编码", "\u{E8C1}", false),
-            ("搜索（Ctrl+F）", "\u{E721}", self.search.is_some()),
+            ("搜索（Ctrl+F）", "\u{E721}", self.seek.is_open()),
             ("复制（Ctrl+C）", "\u{E8C8}", false),
         ]
         .map(|(name, sign, on)| Own {
@@ -1429,21 +982,9 @@ impl body::Body for Body {
             3 => self.typed('+', false),
             4 => self.typed('0', false),
             ENCODING => self.choose(),
-            SEARCH => self.open(),
-            COPY => self.copy(),
-            EXACT => {
-                if let Some(search) = &mut self.search {
-                    search.exact = !search.exact;
-                }
-                self.look_for(true)
-            }
-            BEFORE => body::Body::find(self, true),
-            NEXT => body::Body::find(self, false),
-            CLOSE => {
-                self.close_layer();
-                Did::Redraw
-            }
-            _ => Did::Nothing,
+            SEARCH => self.seek(Seek::open),
+            COPY => self.seek.copy(),
+            _ => self.seek(|seek, first| seek.press(button, first)),
         }
     }
 
@@ -1479,28 +1020,24 @@ impl body::Body for Body {
         if self.lang.is_some() && self.bytes > COLOURED {
             notes.push("文件太大，没有上色".into());
         }
-        if let Some(search) = &self.search {
-            if self.is_partly() {
-                notes.push(ONLY_SHOWN.into());
-            }
-            if search.found.more {
-                notes.push("找到的超过 100,000 个，只标出前面这些".into());
-            }
-        }
+        notes.extend(self.seek.notes());
         notes
     }
 
     fn due(&self) -> Option<Instant> {
-        let search = self.search.as_ref().and_then(|search| search.job.as_ref());
-        let jobs = [
-            self.job.as_ref().map(|job| job.due),
-            search.map(|job| job.due),
-        ];
-        jobs.into_iter().chain([self.pull]).flatten().min()
+        let job = self.job.as_ref().map(|job| job.due);
+        [job, self.seek.due(), self.pull]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn tick(&mut self, now: Instant) -> Did {
-        let all = [self.pulled(now), self.came(now), self.searched(now)];
+        let all = [
+            self.pulled(now),
+            self.came(now),
+            self.seek(|seek, _| seek.tick(now)),
+        ];
         // One of them may be said.
         let says = |did: &Did| matches!(did, Did::Say(_) | Did::Aloud(_));
         let seen = all.iter().any(|did| *did != Did::Nothing);
@@ -1522,6 +1059,7 @@ mod tests {
     use preview_window::look::{contrast, DARK, LIGHT};
 
     use super::*;
+    use crate::seek::{found, BEFORE, EXACT, NEXT, ONLY_SHOWN, SEARCHING};
 
     fn content(parts: &[&[u8]], coming: bool) -> Content {
         Content {
@@ -1578,12 +1116,12 @@ mod tests {
             body.answer(ask, &on, |(x, y)| (x / 14.0, y / 20.0));
             body.page.get_mut().settle(&on);
         }
-        body.count();
+        body.seek.count();
     }
 
     fn picked(body: &Body) -> &str {
         body.doc
-            .text(body.picked.map(Picked::range).unwrap_or_default())
+            .text(body.seek.picked().map(Picked::range).unwrap_or_default())
     }
 
     fn looks_for(body: &mut Body, what: &str) -> Did {
@@ -1675,7 +1213,7 @@ mod tests {
         assert_eq!(go(&[End]).len(), text.len());
         assert_eq!(go(&[Home]), "");
         // From the first that is seen, if there is nothing else.
-        body.picked = None;
+        body.seek.picked = None;
         body.page().by(1.0);
         measured(&mut body, 5.0);
         body.stretch(Down);
@@ -1761,7 +1299,7 @@ mod tests {
         body.close_layer();
         assert!(!body.layer() && body.field().is_none());
         assert_eq!(
-            body.picked,
+            body.seek.picked(),
             Some(Picked {
                 anchor: 13,
                 caret: 13
@@ -1834,10 +1372,13 @@ mod tests {
         all.partial = partial(12, 99);
         body.more(&all);
         assert_eq!(body.notes(), [ONLY_SHOWN]);
-        assert!(body.told().ends_with(ONLY_SHOWN));
+        assert!(body.seek.told().ends_with(ONLY_SHOWN));
         // In another encoding it is another text.
         body.chose(1);
-        assert_eq!((found_says(&body), body.picked), ("找不到".into(), None));
+        assert_eq!(
+            (found_says(&body), body.seek.picked()),
+            ("找不到".into(), None)
+        );
     }
 
     #[test]
@@ -1845,20 +1386,26 @@ mod tests {
         for (first, next, whole) in [("abe", "\u{301}f\n", "e\u{301}"), ("ab\r", "\nf\n", "\r\n")] {
             let mut all = content(&[first.as_bytes()], true);
             let mut empty = body("a.txt", &all, None, false);
-            empty.pick(3, 3);
+            empty.seek.pick(3, 3);
             let mut body = body("a.txt", &all, None, false);
-            body.pick(2, 3);
+            body.seek.pick(2, 3);
             all.parts.push(Arc::from(next.as_bytes()));
             body.more(&all);
             assert_eq!(picked(&body), whole);
             empty.more(&all);
-            assert_eq!(empty.picked.map(|at| (at.anchor, at.caret)), Some((2, 2)));
+            assert_eq!(
+                empty.seek.picked().map(|at| (at.anchor, at.caret)),
+                Some((2, 2))
+            );
             // Nothing stays nothing, and a part of it is all of it.
             body.go(3..3, Go::Select);
-            assert_eq!(body.picked.map(|at| (at.anchor, at.caret)), Some((2, 2)));
+            assert_eq!(
+                body.seek.picked().map(|at| (at.anchor, at.caret)),
+                Some((2, 2))
+            );
             body.go(2..3, Go::Select);
             assert_eq!(picked(&body), whole);
-            body.pick(3, 2);
+            body.seek.pick(3, 2);
             body.more(&content(&[first.as_bytes(), next.as_bytes()], false));
             assert_eq!(picked(&body), whole);
         }
@@ -1873,12 +1420,13 @@ mod tests {
         assert_eq!(found_says(&body), "1 / 65536");
         body.written("zz");
         assert_eq!(
-            (found_says(&body).as_str(), body.told().as_str()),
+            (found_says(&body).as_str(), body.seek.told().as_str()),
             (SEARCHING, SEARCHING)
         );
         measured(&mut body, 5.0);
         assert_eq!(found_says(&body), SEARCHING);
         assert!(body
+            .seek
             .marks(&(0..9), &LIGHT)
             .iter()
             .all(|mark| mark.edge.is_none()));
@@ -1916,7 +1464,7 @@ mod tests {
             measured(&mut body, 5.0);
             body.typed('C', true);
             body.says();
-            body.told();
+            body.seek.told();
         }
         assert_eq!(found_says(&body), "16384 个");
     }
@@ -1926,7 +1474,7 @@ mod tests {
         let mut body = body("a.txt", &content(&[b"abcabcabc"], false), None, false);
         looks_for(&mut body, "abc");
         let marks = |body: &Body, look| -> Vec<_> {
-            let marks = body.marks(&(0..9), look).into_iter();
+            let marks = body.seek.marks(&(0..9), look).into_iter();
             marks.map(|mark| (mark.at, mark.back)).collect()
         };
         let (on, back) = (Some(LIGHT.on), found(&LIGHT).0);
