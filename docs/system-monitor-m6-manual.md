@@ -2,7 +2,9 @@
 
 分成两段，可以在不同的日子做。每步在「结果」写下通过，或看到、听到了什么。所有命令用一般权限的 PowerShell，不需要管理员身份；用的都是测试版或临时文件夹，不会碰到你自己的设置。
 
-程序已经编好，放在工作树的 `target\quiet`（不进仓库）。
+> **状态：先不做，以后可能再做（2026-12-30 决定）。** 下面每一项都是「未执行」，不算通过。要做的时候从这份文件开始：先照「附：重新准备程序」编出当时的程序，再照步骤做。只想做一段的话，先做第二段：它看插件会不会吵醒休眠的显卡、占多少资源，而且只要执行一条命令。
+
+程序与两个脚本放在工作树的 `target\quiet`，不进仓库，清理后就没有了；重新准备的方法在最后。
 
 ## 一、你在场（约 45 分钟）
 
@@ -82,3 +84,61 @@ powershell -ExecutionPolicy Bypass -File target\quiet\quiet.ps1
 它会等到开机满 10 分钟，然后依序做：启动 20 次；不开窗口看显卡 10 分钟，再看每一页打开与最小化；用一次显卡之后多久再休眠，以及停在效能页 30 分钟；五页各停 10 分钟的开销，效能页另加最小化 10 分钟；「很大的电脑」三次。最后写 `all done`。
 
 结果在 `target\quiet\result.txt`，告诉我「量完了」就好，判读由我来做。出现下面的情况时我会判为无效，不会记为通过：不开窗口的 10 分钟里显卡自己醒过，或中途有其他程序占用电脑。
+
+## 附：重新准备程序
+
+在工作树根目录用 PowerShell 执行：
+
+```powershell
+cargo build -p system-monitor --release --target-dir target/rt --features trial --bins --examples
+cargo test -p system-monitor --release --target-dir target/rt --features trial --test performance --no-run
+New-Item -ItemType Directory -Force target\quiet
+Copy-Item target\rt\release\system-monitor-plugin.exe target\quiet\system-monitor-trial.exe
+Copy-Item target\rt\release\examples\look.exe, target\rt\release\examples\measure.exe target\quiet
+```
+
+第二条命令会写出 `performance-….exe` 的位置，把它复制成 `target\quiet\performance.exe`。它会启动 `target\rt\release` 里的程序，所以那个文件夹也要留着。
+
+下面两个脚本存成带 BOM 的 UTF-8，放在 `target\quiet`。
+
+`present.ps1`：
+
+```powershell
+# 打开测试版的窗口 50 分钟，数据在临时文件夹，关闭后删除
+$t=Join-Path $env:TEMP "sm-manual-$([guid]::NewGuid())"; New-Item -ItemType Directory "$t\data" -ErrorAction Stop | Out-Null
+$env:SYSTEM_MONITOR_TRIAL=$t; $env:SYSTEM_MONITOR_DATA="$t\data"
+[IO.File]::WriteAllText("$t\data\window.json",'{"area":{"x":80,"y":60,"width":1240,"height":800},"maximized":false,"page":"page-performance"}')
+try { & "$PSScriptRoot\measure.exe" open "$PSScriptRoot\system-monitor-trial.exe" 3000 } finally { Remove-Item Env:SYSTEM_MONITOR_TRIAL,Env:SYSTEM_MONITOR_DATA; Start-Sleep 1; if($t -like "$env:TEMP\sm-manual-*"){ Remove-Item -Recurse -Force $t } }
+```
+
+`quiet.ps1`：
+
+```powershell
+# 重启后的安静测量（SM-SAFE-13、SM-REQ-331、102、108、SM-EDGE-609），约 3 小时，不用人看着。不需要管理员身份。
+# 只开关系统监控自己的窗口，不改任何系统设置；电脑不会睡眠，结束后照原来的设置。
+$ErrorActionPreference='Continue'; [Console]::OutputEncoding=[Text.Encoding]::UTF8; $here=$PSScriptRoot; $log="$here\result.txt"
+function say($t){ $l="$(Get-Date -Format HH:mm:ss) $t"; $l; Add-Content -Encoding utf8 $log $l }
+function run($what){ say "== $what"; & $args[0] @($args | Select-Object -Skip 1) 2>&1 | ForEach-Object { "$_" } | Tee-Object -Variable out | Out-Host; $out | Add-Content -Encoding utf8 $log }
+Set-Content -Encoding utf8 $log "began $(Get-Date -Format o)"
+$awake=Add-Type -PassThru -Name Stay -Namespace Sm -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint f);'
+[void]$awake::SetThreadExecutionState([uint32]"0x80000001")
+$boot=(Get-CimInstance Win32_OperatingSystem).LastBootUpTime
+if(((Get-Date)-$boot).TotalHours -gt 1){ say "电脑不是刚重启的（$boot）。照样量，但会写明。" }
+$left=600-((Get-Date)-$boot).TotalSeconds; if($left -gt 0){ say "等开机满 10 分钟：还有 $([int]$left) 秒"; Start-Sleep $left }
+say "其他程序（处理器时间最多的 12 个）："; Get-Process | Sort-Object CPU -Descending | Select-Object -First 12 | ForEach-Object { say "   $($_.Name) $([int]$_.CPU)" }
+$c=(Get-Counter '\Processor(_Total)\% Processor Time' -SampleInterval 2 -MaxSamples 30).CounterSamples.CookedValue | Measure-Object -Average -Maximum
+say "一分钟内整台电脑平均 $([math]::Round($c.Average,1))%，最高 $([math]::Round($c.Maximum,1))%"
+$look="$here\look.exe"; $measure="$here\measure.exe"; $trial="$here\system-monitor-trial.exe"
+run '启动 20 次 SM-REQ-102' $measure start $trial 21
+run '休眠的显卡：先 10 分钟不开窗口，再每一页打开与最小化各 150 秒 SM-SAFE-13' $look gpurest $trial 150 1 processes performance settings privacy about
+run '用一次之后多久再休眠，以及停在效能页 30 分钟 SM-REQ-331' $look gpusleep $trial 1800
+foreach($page in 'processes','performance','settings','privacy','about'){
+ $d="$here\data-$page"; Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue; New-Item -ItemType Directory -Force "$d\data" | Out-Null
+ [IO.File]::WriteAllText("$d\data\window.json",'{"area":{"x":60,"y":60,"width":1240,"height":800},"maximized":false,"page":"page-'+$page+'"}'); [IO.File]::WriteAllText("$d\behind",'')
+ $env:SYSTEM_MONITOR_TRIAL=$d; $env:SYSTEM_MONITOR_DATA="$d\data"
+ if($page -eq 'performance'){ run "开销，$page，打开与最小化各 10 分钟 SM-REQ-108" $measure cost $trial 600 open minimized } else { run "开销，$page，打开 10 分钟 SM-REQ-108" $measure cost $trial 600 open }
+ Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue }
+$env:SYSTEM_MONITOR_TRIAL=$null; $env:SYSTEM_MONITOR_DATA=$null
+foreach($n in 1..3){ run "很大的电脑，第 $n 次 SM-EDGE-609" "$here\performance.exe" --ignored --nocapture --exact a_very_large_computer_can_be_looked_at }
+[void]$awake::SetThreadExecutionState([uint32]"0x80000000"); say 'all done'; "完成。结果在 $log"
+```
