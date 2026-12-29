@@ -1,6 +1,7 @@
 //! What there is and what happens to it: the ticket on the panel, the send that is on its way, the ones before, and the pass
 //! they take. What takes time is on threads, which look the state up again when they are done.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -817,11 +818,7 @@ impl Hub {
                 (state.said, state.room) = (None, false);
                 &mut state.files
             };
-            for item in items {
-                // The same file once more is the file as it is now.
-                to.retain(|i| i.path != item.path);
-                to.push(item);
-            }
+            merge_files(to, items);
             state.all = false;
         });
     }
@@ -902,6 +899,28 @@ impl Hub {
     }
 }
 
+/// Re-adding a file moves it to the end with its latest name and metadata.
+fn merge_files(to: &mut Vec<Item>, mut items: Vec<Item>) {
+    match items.as_slice() {
+        [] => return,
+        [one] => to.retain(|old| old.path != one.path),
+        _ => {
+            // Mark the last occurrence of each path before moving any of the borrowed paths.
+            let mut paths = HashSet::with_capacity(items.len());
+            let mut keep: Vec<_> = items.iter().rev().map(|i| paths.insert(&i.path)).collect();
+            to.retain(|old| !paths.contains(&old.path));
+            if paths.len() != items.len() {
+                items.retain(|_| keep.pop().unwrap());
+            }
+        }
+    }
+    if to.is_empty() {
+        *to = items;
+    } else {
+        to.extend(items);
+    }
+}
+
 fn says(no: No, limits: Limits) -> String {
     match no {
         No::Unreachable => "连不上 yohaneowo.com，请检查网络后再试".into(),
@@ -915,4 +934,40 @@ fn says(no: No, limits: Limits) -> String {
             "服务器暂时没有回应，过一会儿再试".into()
         }
     }
+}
+
+#[test]
+fn readded_files_keep_their_last_position_and_metadata() {
+    let item = |path: &str, version: u64| Item {
+        path: path.into(),
+        name: format!("name-{version}"),
+        bytes: version,
+        changed: version * 10,
+    };
+    let mut files = vec![
+        item(r"C:\dir\a", 1),
+        item(r"C:\dir\A", 2),
+        item(r"\\server\share\b", 3),
+        item(r"C:\dir\c", 4),
+    ];
+    merge_files(
+        &mut files,
+        vec![
+            item("C:/dir/a", 5),
+            item(r"C:\dir\d", 6),
+            item(r"\\server\share\.\b", 7),
+            item(r"C:\dir\.\a", 8),
+        ],
+    );
+    assert_eq!(
+        files,
+        [
+            item(r"C:\dir\A", 2),
+            item(r"C:\dir\c", 4),
+            item(r"C:\dir\d", 6),
+            item(r"\\server\share\.\b", 7),
+            item(r"C:\dir\.\a", 8),
+        ]
+    );
+    assert_eq!(files[4].path.as_os_str(), r"C:\dir\.\a");
 }
