@@ -178,13 +178,19 @@ pub fn files(board: &Board, folder: &Path) -> Result<usize, String> {
 
 /// All pages with something on them, as PNGs.
 pub fn pages(board: &Board, show: Show, lines: bool) -> Result<Vec<Vec<u8>>, String> {
-    many(sheet::pages(board), |n| page(board, n, show, lines).png())
+    let fonts = Fonts::default();
+    many(sheet::pages(board), |n| {
+        page_with_fonts(board, n, show, lines, &fonts).png()
+    })
 }
 
 /// A page, counted from 0. With `lines` there is something to write on by hand.
 pub fn page(board: &Board, page: usize, show: Show, lines: bool) -> Made {
+    page_with_fonts(board, page, show, lines, &Fonts::default())
+}
+
+fn page_with_fonts(board: &Board, page: usize, show: Show, lines: bool, fonts: &Fonts) -> Made {
     let sheet = Sheet::new(board, page, lines);
-    let fonts = Fonts::default();
     let side = |v: f32| (v * SHARP).round() as u32;
     let mut out = Pixmap::new(side(sheet.w), side(sheet.h)).expect("a page is not empty");
     out.fill(ink::color(0xffffff, 1.));
@@ -196,7 +202,7 @@ pub fn page(board: &Board, page: usize, show: Show, lines: bool) -> Made {
         }
         let (left, top) = (side(area.x), side(area.y));
         let size = (side(area.x + area.w) - left, side(area.y + area.h) - top);
-        let drawn = drawn(picture, size, show, &fonts);
+        let drawn = drawn(picture, size, show, fonts);
         out.draw_pixmap(
             left as i32,
             top as i32,
@@ -545,6 +551,19 @@ pub(crate) mod tests {
             h: 24.,
         };
         assert!(dark(&made, number) > 20, "the number of the shot");
+    }
+
+    #[test]
+    fn all_pages_match_the_individual_pages_in_order() {
+        let mut board = sample();
+        board.shot_mut(per(board.layout)).act = "她推开门，走进来。".into();
+        let show = Show::default();
+        let all = pages(&board, show, true).unwrap();
+        assert_eq!(all.len(), 2);
+        for (n, png) in all.into_iter().enumerate() {
+            let single = page(&board, n, show, true).png().unwrap();
+            assert!(png == single, "page {n}");
+        }
     }
 
     #[test]
