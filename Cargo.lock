@@ -3634,6 +3634,7 @@ dependencies = [
  "ft-plugin-run",
  "preview-archive",
  "preview-image",
+ "preview-markdown",
  "preview-media",
  "preview-pdf",
  "preview-text",
@@ -3678,10 +3679,13 @@ name = "preview-markdown"
 version = "0.1.0"
 dependencies = [
  "memchr",
+ "preview-text",
+ "preview-window",
  "pulldown-cmark",
  "safe-read",
  "serde_json",
  "url",
+ "windows 0.101.0",
 ]
 
 [[package]]
