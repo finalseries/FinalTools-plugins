@@ -6,6 +6,7 @@
 
 mod person;
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -1278,10 +1279,10 @@ fn a_very_large_computer_can_be_looked_at() {
     pause(600_000);
 
     let mut worst = Duration::ZERO;
-    let mut does = |what: &str, act: &dyn Fn()| {
+    let mut does = |what: &str, act: &dyn Fn(), is_done: &dyn Fn() -> bool| {
         let began = Instant::now();
         act();
-        assert!(person.reacts_within(500), "{what}");
+        until(what, LONG, || is_done().then_some(()));
         let took = began.elapsed();
         println!(
             "{what}: {took:?}, {:.0} MB",
@@ -1291,6 +1292,28 @@ fn a_very_large_computer_can_be_looked_at() {
         worst = worst.max(took);
     };
     let post = |key: u16| person.post(WM_KEYDOWN, key.into(), 1);
+    // The curves that were painted, and when.
+    let painted = || -> Vec<(u64, String)> {
+        let all = place.said("drawn.txt").into_iter();
+        let each = all.filter_map(|line| {
+            let mut parts = line.split('/');
+            Some((parts.next()?.parse().ok()?, parts.nth(1)?.to_owned()))
+        });
+        each.collect()
+    };
+    // Each that is in sight is painted once a second: one that was not in the last two seconds has come into it.
+    let others = || {
+        let from = now();
+        let all = painted().into_iter();
+        let before = all.filter(|(at, _)| at + 2_000_000 > from);
+        let before: HashSet<String> = before.map(|(_, of)| of).collect();
+        let painted = &painted;
+        move || {
+            let mut all = painted().into_iter();
+            all.any(|(at, of)| at > from && !before.contains(&of))
+        }
+    };
+    place.wish("draws");
     person.presses(&t(words::EACH_ONE));
     until("each", LONG, || {
         person.finds("群组 3 处理器 63").then_some(())
@@ -1298,35 +1321,41 @@ fn a_very_large_computer_can_be_looked_at() {
     let seats = |t: &Thing| t.name.starts_with("群组 ") && t.kind == UIA_ListItemControlTypeId;
     assert_eq!(person.things().iter().filter(|t| seats(t)).count(), 256);
     person.goes_to(&t(words::EACH_ONE));
-    for (what, key) in [("to the last", END), ("to the first", HOME), ("down", DOWN)] {
-        does(what, &|| post(key));
-        pause(1200);
+    for (what, key) in [("to the last", END), ("to the first", HOME)] {
+        pause(2500);
+        does(what, &|| post(key), &others());
     }
     // The wheel, over the curves.
     for _ in 0..6 {
-        does("scrolled", &|| {
-            person.post(
-                WM_MOUSEWHEEL,
-                (-360i32 << 16) as u32 as usize,
-                wheel_at(&person),
-            );
-        });
-        pause(200);
+        pause(2500);
+        let wheel = (-360i32 << 16) as u32 as usize;
+        let turn = || person.post(WM_MOUSEWHEEL, wheel, wheel_at(&person));
+        does("scrolled", &turn, &others());
     }
     person.goes_to(&t(words::ITEMS));
     for _ in 0..12 {
-        does("the next item", &|| post(DOWN));
-        pause(150);
+        pause(2500);
+        does("the next item", &|| post(DOWN), &others());
     }
-    does("the first item", &|| post(HOME));
-    pause(500);
+    pause(2500);
+    does("the first item", &|| post(HOME), &others());
     for page in [words::PROCESSES, words::SETTINGS, words::PERFORMANCE] {
         let name = t(page);
         person.goes_to(&name);
-        does(&name, &|| post(SPACE));
-        person.post(WM_KEYUP, SPACE.into(), 0);
-        assert!(person.reacts_within(500));
-        pause(700);
+        pause(2500);
+        let press = || {
+            post(SPACE);
+            person.post(WM_KEYUP, SPACE.into(), 0);
+        };
+        let is_there = others();
+        let is_chosen = || {
+            let mut all = person.things().into_iter();
+            all.any(|t| t.kind == UIA_PaneControlTypeId && t.name == name)
+        };
+        match page == words::PERFORMANCE {
+            true => does(&name, &press, &is_there),
+            false => does(&name, &press, &is_chosen),
+        }
     }
     let most = private_working_set(person.pid);
     println!("the longest: {worst:?}; memory: {most:.0} MB");

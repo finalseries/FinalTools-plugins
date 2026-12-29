@@ -69,9 +69,12 @@ pub fn top(most: f64, least: f64) -> f64 {
     }
 }
 
-/// To the second.
+/// To the second. Little is not nothing here, either.
 pub fn long(of: Duration) -> SharedString {
     let seconds = of.as_secs_f64().round() as u64;
+    if seconds == 0 && !of.is_zero() {
+        return words::LESS_THAN.with(&[&words::SECONDS.with(&["1"])]);
+    }
     let (minutes, rest) = (seconds / 60, seconds % 60);
     match (minutes, rest) {
         (0, rest) => words::SECONDS.with(&[&rest.to_string()]),
@@ -132,7 +135,7 @@ mod tests {
     #[test]
     fn times_are_in_minutes_and_seconds() {
         let long = |s| long(Duration::from_secs_f64(s));
-        let all = [long(0.2), long(12.4), long(60.), long(199.6)];
-        assert_eq!(all, ["0 秒", "12 秒", "1 分钟", "3 分 20 秒"]);
+        let all = [long(0.), long(0.2), long(12.4), long(60.), long(199.6)];
+        assert_eq!(all, ["0 秒", "小于 1 秒", "12 秒", "1 分钟", "3 分 20 秒"]);
     }
 }
