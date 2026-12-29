@@ -427,14 +427,14 @@ impl Shots {
             let wide = self.width(n, need.wide);
             (is_it && self.find(n, wide).is_none()).then_some((n, wide, need.picture))
         })?;
-        let seen: Vec<_> = needs.iter().filter(|need| need.is_seen).collect();
-        let keeps = self.held.iter().map(|held| {
-            seen.iter().any(|need| {
-                let file = self.file(need.picture);
-                file == Some(held.file) && self.width(held.file, need.wide) == held.wide
-            })
-        });
-        let keeps: Vec<_> = keeps.collect();
+        // Only what is as it is wanted now: anything else is read again anyway.
+        let mut keeps = vec![false; self.held.len()];
+        for need in needs.iter().filter(|need| need.is_seen) {
+            let file = self.file(need.picture);
+            if let Some(at) = file.and_then(|n| self.find(n, self.width(n, need.wide))) {
+                keeps[at] = true;
+            }
+        }
         let mut keeps = keeps.into_iter();
         self.held.retain(|_| keeps.next().unwrap_or(false));
         // What is seen besides it leaves so much.
@@ -916,6 +916,32 @@ mod tests {
             test.came((4_000, 4_000));
         }
         assert_eq!(test.there().len(), 4);
+    }
+
+    #[test]
+    fn what_has_other_squares_leaves_its_room_to_one_alone() {
+        let mut test = Test::of(3);
+        test.saw(&[0, 1, 2], &[], 4_000);
+        // 32 MB each, which is nearly all there is.
+        while !test.asks.is_empty() {
+            test.came((4_000, 2_000));
+        }
+        assert_eq!(test.there().len(), 3);
+        let needs = test.shots.needs.borrow().clone();
+        test.now += STILL;
+        test.shots.saw(needs, 16, test.now);
+        test.now += STILL;
+        test.ask();
+        assert_eq!(test.asked(), [0, 1, 2]);
+        test.answer(Vec::new(), Some(Failed::Memory));
+        assert_eq!(test.asked(), [0]);
+        assert!(test.shots.asked[0].want.dots >= 8_000_000);
+        while !test.asks.is_empty() {
+            test.came((4_000, 2_000));
+            assert!(test.shots.bytes() <= HOLD);
+        }
+        assert_eq!(test.there().len(), 3);
+        assert_eq!(test.shots.says(), vec![Says::Shown(None); 3]);
     }
 
     #[test]
