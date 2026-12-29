@@ -750,6 +750,19 @@ fn a_search_that_finds_nothing_says_so_and_one_too_long_changes_nothing(cx: &mut
 }
 
 #[gpui::test]
+fn how_many_were_found_is_not_said_of_another_page(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, few());
+    key(cx, "ctrl-f");
+    type_in(cx, "nothing like it");
+    press(&shell, cx, "page-about");
+    let before = shell.update(cx, |s, _| s.said.clone());
+    cx.executor().advance_clock(TYPED * 2);
+    cx.run_until_parked();
+    assert_eq!(shell.update(cx, |s, _| s.said.clone()), before);
+}
+
+#[gpui::test]
 fn how_it_is_shown_is_kept_and_the_rest_is_not(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx, _) = open(&stage, cx, few());

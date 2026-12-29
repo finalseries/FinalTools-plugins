@@ -162,7 +162,11 @@ fn what_is_left_is_told_before_it_goes(cx: &mut TestAppContext) {
         this.update(cx, |t, _| matches!(t.step, Step::Left(_)))
     });
     let step = this.update(cx, |t, _| t.step.clone());
-    assert_eq!(step, Step::Left(vec!["window.json".into()]));
+    let left = crate::own_data::Left {
+        names: vec!["window.json".into()],
+        is_unsure: false,
+    };
+    assert_eq!(step, Step::Left(left));
     assert_eq!((said.get(), at(&this, cx)), (None, DONE));
     key(cx, "enter");
     assert_eq!(said.get(), Some(true));

@@ -116,6 +116,22 @@ fn records(folder: &Folder) -> usize {
 }
 
 #[gpui::test]
+fn how_many_were_found_is_not_said_of_another_page(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, None);
+    give(&shell, cx, three(), KNOWN);
+    shell.update(cx, |s, cx| {
+        s.startup.search.update(cx, |f, cx| f.set("alp", cx));
+        s.search_startup(cx);
+    });
+    press(&shell, cx, "page-about");
+    let before = shell.update(cx, |s, _| s.said.clone());
+    cx.executor().advance_clock(TYPED * 2);
+    cx.run_until_parked();
+    assert_eq!(shell.update(cx, |s, _| s.said.clone()), before);
+}
+
+#[gpui::test]
 fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx, taken) = open(&stage, cx, None);

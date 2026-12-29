@@ -3,15 +3,22 @@
 //!   cargo test -p system-monitor --features trial --test startup
 //!   cargo test -p system-monitor --features trial --test startup -- --ignored   what takes minutes
 //!
-//! What is started here is in a hive and in folders of the test's own, of which Windows starts nothing. What this
+//! In a virtual machine that can be set back, with Windows' own places:
+//!
+//!   set SM_RESTORABLE=1
+//!   startup.exe --ignored --test-threads=1 --nocapture of_windows
+//!
+//! Otherwise what is started here is in a hive and in folders of the test's own, of which Windows starts nothing. What this
 //! computer starts is neither read nor changed: that is for a virtual machine (docs/system-monitor-m7.md).
 #![cfg(windows)]
 
 mod person;
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::windows::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +43,29 @@ struct Case {
     place: Place,
     roots: Roots,
     folder: Folder,
+    /// What was put into Windows' own places, which goes with the test.
+    in_windows: Option<RefCell<BTreeSet<Vec<String>>>>,
+}
+
+const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const SWITCHES: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
+
+/// Windows' own program for the registry, which knows nothing of this one.
+fn reg(arguments: &[&str]) -> bool {
+    let done = Command::new("reg.exe").args(arguments).output().unwrap();
+    done.status.success()
+}
+
+impl Drop for Case {
+    fn drop(&mut self) {
+        for what in self.in_windows.iter().flat_map(RefCell::take) {
+            match &what[..] {
+                [file] => drop(std::fs::remove_file(file)),
+                [key, name] => drop(reg(&["delete", key, "/v", name, "/f"])),
+                _ => unreachable!(),
+            }
+        }
+    }
 }
 
 fn text(of: &str) -> Vec<u8> {
@@ -55,12 +85,92 @@ impl Case {
             place,
             roots,
             folder,
+            in_windows: None,
         };
-        let program = text(r"C:\Windows\System32\where.exe --secret");
-        case.roots.plant(&case.key(), Some((TEXT, &program)));
+        let program = r"C:\Windows\System32\where.exe --secret";
+        case.plant(&case.key(), program);
         let of_all = Key::new(Origin::MachineRun, &units("Computer"));
-        case.roots.plant(&of_all, Some((TEXT, &program)));
+        case.plant(&of_all, program);
         case
+    }
+
+    /// The same with what this computer starts, where that can be put back.
+    fn of_windows(name: &str) -> Case {
+        let place = Place::new(name);
+        place.takes_windows_own();
+        std::fs::create_dir_all(place.data("")).unwrap();
+        let case = Case {
+            roots: Roots::of_windows(),
+            folder: Folder::new(place.data("")),
+            place,
+            in_windows: Some(RefCell::default()),
+        };
+        case.plant(&case.key(), r"C:\Windows\System32\where.exe --secret");
+        case
+    }
+
+    /// The keys of the registry that one is in, and its switch.
+    fn paths(of: Origin) -> (String, String) {
+        let (root, switch) = match of {
+            Origin::UserRun => ("HKCU", "Run"),
+            Origin::UserFolder => ("HKCU", "StartupFolder"),
+            Origin::MachineRun => ("HKLM", "Run"),
+            other => panic!("{other:?}"),
+        };
+        (
+            format!(r"{root}\{RUN}"),
+            format!(r"{root}\{SWITCHES}\{switch}"),
+        )
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        let folder = self.roots.folder(Origin::UserFolder).unwrap();
+        PathBuf::from(String::from_utf16(folder).unwrap()).join(name)
+    }
+
+    /// Something to be started: a command, or the content of a file.
+    fn plant(&self, key: &Key, what: &str) {
+        let name = String::from_utf16(&key.name).unwrap();
+        if key.origin.is_folder() {
+            let file = self.file(&name);
+            std::fs::write(&file, what).unwrap();
+            let file = vec![file.to_string_lossy().into_owned()];
+            if let Some(all) = &self.in_windows {
+                all.borrow_mut().insert(file);
+            }
+            return;
+        }
+        let Some(all) = &self.in_windows else {
+            return self.roots.plant(key, Some((TEXT, &text(what))));
+        };
+        let at = Case::paths(key.origin).0;
+        assert!(reg(&[
+            "add", &at, "/v", &name, "/t", "REG_SZ", "/d", what, "/f"
+        ]));
+        all.borrow_mut().insert(vec![at, name]);
+    }
+
+    /// Its switch, as if another program had set it.
+    fn turn(&self, key: &Key, to: &[u8]) {
+        let Some(all) = &self.in_windows else {
+            return self.roots.turn(key, Some((BINARY, to)));
+        };
+        let name = String::from_utf16(&key.name).unwrap();
+        let hex: String = to.iter().map(|b| format!("{b:02x}")).collect();
+        let at = Case::paths(key.origin).1;
+        let add = [
+            "add",
+            &at,
+            "/v",
+            &name,
+            "/t",
+            "REG_BINARY",
+            "/d",
+            &hex,
+            "/f",
+        ];
+        assert!(reg(&add));
+        all.borrow_mut().insert(vec![at, name]);
     }
 
     fn key(&self) -> Key {
@@ -224,28 +334,83 @@ impl Chance {
 
 type Dump = BTreeMap<String, Vec<u8>>;
 
-/// All there is at every place, to the last byte: what is started, and what is saved of its switch.
+/// All that is started, to the last byte.
 fn dump(case: &Case) -> Dump {
     let mut all = Dump::new();
-    for of in [Origin::UserRun, Origin::MachineRun, Origin::MachineRun32] {
-        for value in case.roots.values(of).unwrap() {
-            all.insert(
-                format!("{of:?} {:?}", String::from_utf16_lossy(&value.name)),
-                [&value.kind.to_le_bytes()[..], &value.bytes.unwrap()].concat(),
-            );
+    let folders = match case.in_windows {
+        Some(_) => {
+            all = exported(&[
+                format!(r"HKCU\{RUN}"),
+                format!(r"HKLM\{RUN}"),
+                RUN.replace("Software", r"HKLM\Software\Wow6432Node"),
+            ]);
+            let folders = [Origin::UserFolder, Origin::MachineFolder];
+            folders.map(|of| {
+                PathBuf::from(String::from_utf16(case.roots.folder(of).unwrap()).unwrap())
+            })
         }
-    }
-    for of in ["user", "machine"] {
-        for file in std::fs::read_dir(case.place.startup().join(of)).unwrap() {
+        None => {
+            for of in [Origin::UserRun, Origin::MachineRun, Origin::MachineRun32] {
+                for value in case.roots.values(of).unwrap() {
+                    all.insert(
+                        format!("{of:?} {:?}", String::from_utf16_lossy(&value.name)),
+                        [&value.kind.to_le_bytes()[..], &value.bytes.unwrap()].concat(),
+                    );
+                }
+            }
+            ["user", "machine"].map(|of| case.place.startup().join(of))
+        }
+    };
+    for folder in folders {
+        for file in std::fs::read_dir(folder).unwrap() {
             let file = file.unwrap();
             let about = file.metadata().unwrap();
             let mut content = std::fs::read(file.path()).unwrap();
             content.extend(about.last_write_time().to_le_bytes());
             content.extend(about.file_attributes().to_le_bytes());
-            all.insert(format!("{of} {:?}", file.file_name()), content);
+            all.insert(file.path().display().to_string(), content);
         }
     }
     all
+}
+
+/// What `reg.exe` says of these, one line for each value.
+fn exported(paths: &[String]) -> Dump {
+    let to = std::env::temp_dir().join(format!("system-monitor-{}.reg", std::process::id()));
+    let mut all = Dump::new();
+    for path in paths {
+        let _ = std::fs::remove_file(&to);
+        // Without such a key there is no file.
+        reg(&["export", path, to.to_str().unwrap(), "/y"]);
+        let bytes = std::fs::read(&to).unwrap_or_default();
+        let units: Vec<u16> = bytes
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect();
+        let lines = String::from_utf16(&units).unwrap().replace("\\\r\n  ", "");
+        let mut key = "";
+        for line in lines.lines().skip(1).filter(|l| !l.is_empty()) {
+            match line.strip_prefix('[') {
+                Some(name) => key = name,
+                None => {
+                    let (name, value) = line.split_once("\"=").or(line.split_once('=')).unwrap();
+                    all.insert(format!("{key} {name}"), value.into());
+                }
+            }
+        }
+    }
+    let _ = std::fs::remove_file(&to);
+    all
+}
+
+/// All switches Windows has, by the names of what they are about. Nothing where the places are the test's own.
+fn all_switches(case: &Case) -> Dump {
+    match case.in_windows {
+        Some(_) => exported(&["HKCU", "HKLM"].map(|root| format!(r"{root}\{SWITCHES}"))),
+        None => Dump::new(),
+    }
 }
 
 /// The switch of each, by its place in the list of keys.
@@ -253,12 +418,20 @@ fn switches(case: &Case, keys: &[Key]) -> Vec<Saved> {
     keys.iter().map(|k| case.roots.saved(k).unwrap()).collect()
 }
 
-/// The first automatic check of 07 (SM-REQ-712, 713, 717 to 720), in places Windows knows nothing of. With Windows' own it
-/// is done in a virtual machine.
+/// The first automatic check of 07 (SM-REQ-712, 713, 717 to 720).
 #[test]
 #[ignore = "takes five minutes"]
 fn a_hundred_switches_change_nothing_else() {
-    let case = Case::new("hundred");
+    a_hundred(&Case::new("hundred"));
+}
+
+#[test]
+#[ignore = "only in a virtual machine"]
+fn a_hundred_switches_of_windows_change_nothing_else() {
+    a_hundred(&Case::of_windows("hundred"));
+}
+
+fn a_hundred(case: &Case) {
     let mut chance = Chance::new();
     let mut keys = Vec::new();
     for n in 0..60 {
@@ -266,15 +439,7 @@ fn a_hundred_switches_change_nothing_else() {
         let own = format!("Item{:02}x.cmd", if n % 5 == 4 { n - 1 } else { n });
         let of = [Origin::UserRun, Origin::UserFolder][n % 2];
         let key = Key::new(of, &units(&own));
-        match of {
-            Origin::UserRun => {
-                let bytes = text(&format!(r"C:\Apps\{n}.exe --number {n}"));
-                case.roots.plant(&key, Some((TEXT, &bytes)));
-            }
-            _ => {
-                std::fs::write(case.place.startup().join("user").join(&own), n.to_string()).unwrap()
-            }
-        }
+        case.plant(&key, &format!(r"C:\Apps\{n}.exe --number {n}"));
         // A third has no switch yet. The last ten were off before, and nobody goes near them.
         let mut six = [0; 12];
         six[0] = 6;
@@ -283,11 +448,12 @@ fn a_hundred_switches_change_nothing_else() {
             _ => [None, Some(ON), Some(six)][n % 3],
         };
         if let Some(bytes) = before {
-            case.roots.turn(&key, Some((BINARY, &bytes)));
+            case.turn(&key, &bytes);
         }
         keys.push(key);
     }
-    let (first, all) = (switches(&case, &keys), dump(&case));
+    let (first, all) = (switches(case, &keys), dump(case));
+    let every = all_switches(case);
     let person = case.place.open(exe());
     person.stays_back();
     person.presses(&t(words::STARTUP));
@@ -295,7 +461,8 @@ fn a_hundred_switches_change_nothing_else() {
     let mut is_off = [false; 50];
     let mut turn = |n: usize| {
         let key = &keys[n];
-        let before = switches(&case, &keys);
+        let before = switches(case, &keys);
+        let every = all_switches(case);
         person.goes_to(&t(words::STARTUP_SEARCH));
         person.key(0x1b);
         let name = String::from_utf16(&key.name).unwrap();
@@ -323,10 +490,17 @@ fn a_hundred_switches_change_nothing_else() {
             (book.entries().count() == count).then_some(())
         });
         person.waits_for(told, LONG);
-        for (at, (now, before)) in switches(&case, &keys).iter().zip(&before).enumerate() {
+        for (at, (now, before)) in switches(case, &keys).iter().zip(&before).enumerate() {
             assert_eq!(now == before, at != n, "{at} as {n} was switched");
         }
-        assert_eq!(dump(&case), all, "nothing that is started is another");
+        assert_eq!(dump(case), all, "nothing that is started is another");
+        let now = all_switches(case);
+        let is_same = |a: &Dump, b: &Dump| {
+            let of_it = format!("\"{name}");
+            a.iter()
+                .all(|(k, v)| k.ends_with(&of_it) || b.get(k) == Some(v))
+        };
+        assert!(is_same(&every, &now) && is_same(&now, &every), "{now:?}");
         is_off[n]
     };
     let mut off_now = BTreeSet::new();
@@ -341,30 +515,57 @@ fn a_hundred_switches_change_nothing_else() {
         turn(n);
     }
     person.closes();
-    assert_eq!(switches(&case, &keys), first);
-    assert_eq!(dump(&case), all);
+    assert_eq!(switches(case, &keys), first);
+    assert_eq!(dump(case), all);
+    assert_eq!(all_switches(case), every);
 }
 
 /// The third of them (SM-EDGE-701): ended whenever it may be, twenty times each way.
 #[test]
 fn ended_whenever_it_may_be_there_is_no_third_way() {
+    ended_whenever(&Case::new("chance"));
+}
+
+#[test]
+#[ignore = "only in a virtual machine"]
+fn ended_with_what_is_of_windows_there_is_no_third_way() {
+    ended_whenever(&Case::of_windows("chance"));
+}
+
+fn ended_whenever(case: &Case) {
     let mut chance = Chance::new();
     let mut seen = BTreeMap::new();
-    let case = Case::new("chance");
-    let what = dump(&case);
+    let what = dump(case);
     for n in 0..40 {
-        let goes_off = !case.is_off();
+        // Twenty times each way, whatever came of the one before.
+        let goes_off = n % 2 == 0;
         let person = case.page();
-        let word = t([words::SWITCH_ON, words::SWITCH_OFF][usize::from(goes_off)]);
+        let word = |goes_off| t([words::SWITCH_ON, words::SWITCH_OFF][usize::from(goes_off)]);
+        if case.is_off() == goes_off {
+            person.presses(&word(!goes_off));
+        }
+        until("how it is to begin", LONG, || {
+            let is_ready = case.record() == (!goes_off).then_some(true);
+            (is_ready && case.is_off() != goes_off).then_some(())
+        });
+        let word = word(goes_off);
+        person.waits_for(&word, LONG);
         let after = Duration::from_micros(chance.below(60_000) as u64);
         person.killed_during(after, |person| person.tries_to_press(&word));
         let (is_off, record) = (case.is_off(), case.record());
         // Off without a record there is not. A record of what is on says nothing, and goes with the next start.
         assert_eq!(record.unwrap_or(false), is_off, "{n}: {record:?}");
-        assert_eq!(dump(&case), what);
+        assert_eq!(dump(case), what);
         *seen.entry((goes_off, is_off, record)).or_insert(0) += 1;
     }
     println!("which way, off, record: {seen:?}");
+    for goes_off in [false, true] {
+        let times: i32 = seen
+            .iter()
+            .filter_map(|((of, ..), times)| (*of == goes_off).then_some(times))
+            .sum();
+        assert_eq!(times, 20);
+    }
 }
 
 /// The records are as they were, whatever another program did (SM-REQ-717).
@@ -533,4 +734,36 @@ fn a_thousand_are_there_and_can_be_read_to_the_last() {
     }
     person.presses(&t(words::CANCEL));
     assert!(!answer(person));
+}
+
+/// The fourth of them (SM-REQ-704): each that is not listed is not known, cannot be switched, and stays as it is.
+#[test]
+#[ignore = "only in a virtual machine"]
+fn a_switch_of_windows_nobody_knows_stays_as_it_is() {
+    let case = Case::of_windows("unknown");
+    let mut odd: Vec<Vec<u8>> = vec![vec![], vec![2], ON[..11].to_vec(), [&ON[..], &[0]].concat()];
+    odd.extend((0..=255).filter(|b| ![2, 3, 6, 7].contains(b)).map(|b| {
+        let mut bytes = ON.to_vec();
+        bytes[0] = b;
+        bytes
+    }));
+    let person = case.page();
+    for bytes in odd {
+        case.turn(&case.key(), &bytes);
+        // The page looks every three seconds.
+        until("unknown", LONG, || {
+            person.finds(&words::LOCKED_UNSURE.text()).then_some(())
+        });
+        person.tries_to_press(&t(words::SWITCH_OFF));
+        person.tries_to_press(&t(words::SWITCH_ON));
+        assert_eq!(
+            case.roots.saved(&case.key()),
+            Ok(Saved::Value(BINARY, bytes))
+        );
+        // So that the next is seen to be unknown, and not still this one.
+        case.turn(&case.key(), &ON);
+        person.waits_without(&words::LOCKED_UNSURE.text(), LONG);
+    }
+    assert_eq!(case.record(), None);
+    person.closes();
 }

@@ -466,13 +466,7 @@ mod tests {
         std::fs::write(real.join("a.exe"), b"x").unwrap();
         let mut path = native(&real.join("a.exe"));
         assert!(open(&path).is_ok());
-        // What an ordinary person may make: a junction, which can lead to any disk.
-        let made = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/j"])
-            .args([&link, &real])
-            .output()
-            .unwrap();
-        assert!(made.status.success());
+        crate::disk::tests::leads(&link, &real);
         let end = path.len() - r"real\a.exe".len();
         path.splice(end.., units(r"link\a.exe"));
         assert!(matches!(open(&path).err(), Some(NotRead::Lack(_))));

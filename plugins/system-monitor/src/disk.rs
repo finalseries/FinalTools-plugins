@@ -3,9 +3,12 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 /// What is about to be done to a file, for tests to stand in its way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +166,25 @@ impl Folder {
         Ok(names)
     }
 
+    /// The names of all that is in it, folders and what is another's too. None when there is no such folder.
+    pub fn everything(&self) -> io::Result<Option<Vec<String>>> {
+        self.may(Step::List, "")?;
+        let entries = match fs::read_dir(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            entries => entries?,
+        };
+        let name = |e: io::Result<fs::DirEntry>| Ok(e?.file_name().to_string_lossy().into_owned());
+        entries.map(name).collect::<io::Result<_>>().map(Some)
+    }
+
+    /// Whether what is in it is somewhere else, where another folder or disk has it.
+    pub fn leads_elsewhere(&self) -> io::Result<bool> {
+        match fs::symlink_metadata(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            about => Ok(about?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0),
+        }
+    }
+
     /// The folder `name` in this one.
     pub fn inner(&self, name: &str) -> Folder {
         Folder {
@@ -226,6 +248,16 @@ impl Drop for Staged {
 pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Makes what an ordinary person may make: a junction, which can lead to any disk.
+    pub fn leads(way: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/j"])
+            .args([way, to])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+    }
 
     /// A folder of a test's own, removed with it.
     pub(crate) struct Temp(pub PathBuf);

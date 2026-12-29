@@ -65,6 +65,11 @@ fn wide_until(bytes: &[u8]) -> Result<Vec<u16>, Damaged> {
     Ok(units)
 }
 
+fn until_end(bytes: &[u8]) -> Result<&[u8], Damaged> {
+    let end = bytes.iter().position(|b| *b == 0).ok_or(Damaged)?;
+    Ok(&bytes[..end])
+}
+
 /// `letters` reads a text in the letters of this computer's language, as older programs write them.
 pub fn read(bytes: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Link, Damaged> {
     let mut rest = Bytes(bytes);
@@ -106,8 +111,13 @@ pub fn read(bytes: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Link, D
             break;
         };
         if block[..4] == NAMES.to_le_bytes() {
-            let of = block.get(4 + 260..4 + 260 + 520).ok_or(Damaged)?;
-            let of = wide_until(of)?;
+            let (old, new) = block[4..].split_at_checked(260).ok_or(Damaged)?;
+            let of = wide_until(new.get(..520).ok_or(Damaged)?)?;
+            // Older programs write the first alone.
+            let of = match of.is_empty() {
+                true => letters(until_end(old)?),
+                false => of,
+            };
             if !of.is_empty() {
                 target = Some(of);
             }
@@ -123,10 +133,7 @@ pub fn read(bytes: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Link, D
 fn place(info: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Option<Vec<u16>>, Damaged> {
     let number = |at: usize| Bytes(info.get(at..).ok_or(Damaged)?).long();
     let from = |at: u32| info.get(at as usize..).ok_or(Damaged);
-    let until = |bytes: &[u8]| {
-        let end = bytes.iter().position(|b| *b == 0).ok_or(Damaged)?;
-        Ok(letters(&bytes[..end]))
-    };
+    let until = |bytes: &[u8]| Ok(letters(until_end(bytes)?));
     let (head, flags) = (number(4)?, number(8)?);
     let has_wide = head >= 0x24;
     // The first of the two is there in the newer form alone.
@@ -138,8 +145,14 @@ fn place(info: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Option<Vec<
         text(28, 16)?
     } else if flags & 2 != 0 {
         let network = from(number(20)?)?;
-        let name = Bytes(network.get(8..).ok_or(Damaged)?).long()?;
-        until(network.get(name as usize..).ok_or(Damaged)?)?
+        let number = |at: usize| Bytes(network.get(at..).ok_or(Damaged)?).long();
+        let from = |at: u32| network.get(at as usize..).ok_or(Damaged);
+        // Only behind a longer head is there a second one.
+        let name = number(8)?;
+        match (name > 0x14).then(|| number(20)).transpose()? {
+            Some(at @ 1..) => wide_until(from(at)?)?,
+            _ => until(from(name)?)?,
+        }
     } else {
         return Ok(None);
     };
@@ -235,6 +248,37 @@ pub mod tests {
         out.extend(name);
         out.extend(b"a.exe\0");
         assert_eq!(read(&out), link(r"\\server\share\a.exe", ""));
+    }
+
+    #[test]
+    fn the_name_on_the_network_is_read_in_full() {
+        let mut out = head(HAS_INFO);
+        let (old, new) = (
+            b"\\\\s\\?\0",
+            [bytes("\\\\s\\\u{4e0d}"), vec![0; 2]].concat(),
+        );
+        let long = 0x1c + old.len() as u32 + new.len() as u32;
+        let numbers = [0x1c + long + 6, 0x1c, 2, 0, 0, 0x1c, 0x1c + long];
+        out.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        let numbers = [long, 0, 0x1c, 0, 0, 0x1c + old.len() as u32, 0];
+        out.extend(numbers.iter().flat_map(|n| n.to_le_bytes()));
+        out.extend(old);
+        out.extend(new);
+        out.extend(b"a.exe\0");
+        assert_eq!(read(&out), link("\\\\s\\\u{4e0d}\\a.exe", ""));
+    }
+
+    #[test]
+    fn names_in_older_letters_count_where_there_are_no_others() {
+        let mut of = to(r"C:\old.exe", "");
+        of[21] |= (HAS_NAMES >> 8) as u8;
+        of.extend(788_u32.to_le_bytes());
+        of.extend(NAMES.to_le_bytes());
+        let mut names = br"%ProgramFiles%\a.exe".to_vec();
+        names.resize(260 + 520, 0);
+        of.extend(names);
+        of.extend([0; 4]);
+        assert_eq!(read(&of), link(r"%ProgramFiles%\a.exe", ""));
     }
 
     #[test]

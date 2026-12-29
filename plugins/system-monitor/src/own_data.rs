@@ -1,8 +1,7 @@
 //! All of the person's data, for the one time it is deleted: as the program is removed and they chose that (SM-REQ-133). Only
-//! files of the names this program gives go. Whatever else somebody put there stays, and the folder with it.
+//! files of the names this program gives go. Whatever else somebody put there stays, and the folder with it. Nothing is
+//! deleted by a way that leads to another folder: what is there is not known to be this program's.
 
-use std::io::ErrorKind;
-use std::path::Path;
 use std::time::Duration;
 
 use crate::diagnostics::{self, Log};
@@ -15,11 +14,26 @@ use crate::{frame, running};
 /// Another program has a file for a moment, such as one that looks for viruses.
 const TRIES: u32 = 5;
 
-/// What is still there then, by the path from the folder on.
-pub fn delete(folder: &Folder) -> Vec<String> {
+/// What is still there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    /// By the path from the folder on. The folder itself has none.
+    pub names: Vec<String>,
+    /// Some folder of them was not looked into, or not to its end. More may be there.
+    pub is_unsure: bool,
+}
+
+impl Left {
+    pub fn is_empty(&self) -> bool {
+        self.names.is_empty() && !self.is_unsure
+    }
+}
+
+/// What is still there then.
+pub fn delete(folder: &Folder) -> Left {
     for n in 1.. {
         delete_once(folder);
-        let left = left(folder.path());
+        let left = left(folder);
         if left.is_empty() || n == TRIES {
             return left;
         }
@@ -33,59 +47,81 @@ fn is_own(name: &str) -> bool {
     own.contains(&name) || running::is_mark(name)
 }
 
+/// It is no way to another folder, for certain.
+fn is_itself(folder: &Folder) -> bool {
+    folder.leads_elsewhere().is_ok_and(|elsewhere| !elsewhere)
+}
+
 /// Whatever does not go is found afterwards, by looking.
 fn delete_once(folder: &Folder) {
+    if !is_itself(folder) {
+        return;
+    }
     let mut names = folder.names().unwrap_or_default();
     names.retain(|n| is_own(n));
     names.extend(folder.left_over(is_own).unwrap_or_default());
     for name in names {
         let _ = folder.remove(&name);
     }
-    let _ = store::originals(folder).clear();
-    let _ = records::originals(folder).clear();
-    let _ = Log::new(folder.inner(diagnostics::FOLDER)).clear();
-    // Only one that is empty goes.
-    for name in [KEPT, diagnostics::FOLDER] {
-        let _ = std::fs::remove_dir(folder.path().join(name));
+    let (kept, log) = (folder.inner(KEPT), folder.inner(diagnostics::FOLDER));
+    if is_itself(&kept) {
+        let _ = store::originals(folder).clear();
+        let _ = records::originals(folder).clear();
+        // Only one that is empty goes.
+        let _ = std::fs::remove_dir(kept.path());
+    }
+    if is_itself(&log) {
+        let _ = Log::new(log.clone()).clear();
+        let _ = std::fs::remove_dir(log.path());
     }
     let _ = std::fs::remove_dir(folder.path());
 }
 
-fn left(folder: &Path) -> Vec<String> {
-    let mut all = Vec::new();
-    let mut look = |inner: &str| {
-        let entries = match std::fs::read_dir(folder.join(inner)) {
-            Ok(entries) => entries.flatten(),
-            Err(e) if e.kind() == ErrorKind::NotFound => return,
-            Err(_) => return all.push(inner.to_owned()),
-        };
-        let names = entries.map(|e| e.file_name().to_string_lossy().into_owned());
-        let before = all.len();
-        for name in names {
-            let is_looked_into = inner.is_empty() && [KEPT, diagnostics::FOLDER].contains(&&*name);
-            if !is_looked_into {
-                all.push(Path::new(inner).join(name).to_string_lossy().into_owned());
-            }
-        }
-        // The folder itself, when nothing that is in it says why.
-        if all.len() == before {
-            all.push(inner.to_owned());
+fn left(folder: &Folder) -> Left {
+    let mut left = Left::default();
+    let all = match is_itself(folder).then(|| folder.everything()) {
+        Some(Ok(None)) => return left,
+        Some(Ok(Some(all))) => all,
+        _ => {
+            left.names.push(String::new());
+            left.is_unsure = true;
+            return left;
         }
     };
-    for inner in [KEPT, diagnostics::FOLDER, ""] {
-        look(inner);
+    for name in all {
+        let inner = folder.inner(&name);
+        if ![KEPT, diagnostics::FOLDER].contains(&&*name) || inner.path().is_file() {
+            left.names.push(name);
+            continue;
+        }
+        match is_itself(&inner).then(|| inner.everything()) {
+            Some(Ok(None)) => {}
+            Some(Ok(Some(all))) if !all.is_empty() => {
+                let names = all.iter().map(|n| format!(r"{name}\{n}"));
+                left.names.extend(names);
+            }
+            // Nothing that is in it says why it is there.
+            Some(Ok(_)) => left.names.push(name),
+            _ => {
+                left.names.push(name);
+                left.is_unsure = true;
+            }
+        }
     }
-    if all.len() > 1 {
-        all.retain(|n| !n.is_empty());
+    // The same goes for the folder itself.
+    if left.names.is_empty() {
+        left.names.push(String::new());
     }
-    all.sort();
-    all
+    left.names.sort();
+    left
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::disk::tests::Temp;
+    use crate::disk::tests::{leads, Temp};
     use crate::disk::Step;
 
     fn fill(folder: &Path) {
@@ -127,7 +163,12 @@ mod tests {
             "notes.txt",
             "settings.json.bak",
             r"kept\diary.txt",
+            r"kept\settings-1.json",
+            r"kept\settings-0000001.json",
+            r"kept\startup-+00001.json",
             r"log\log-1.zip",
+            r"log\log-2.txt",
+            "running-07-7.txt",
         ];
         for name in others {
             std::fs::write(folder.join(name), "x").unwrap();
@@ -137,7 +178,46 @@ mod tests {
         let mut expected: Vec<_> = others.map(str::to_owned).into();
         expected.push("photos".into());
         expected.sort();
-        assert_eq!(left, expected);
+        assert_eq!(left.names, expected);
+        assert!(!left.is_unsure);
+    }
+
+    /// Where the way goes, a file may have the very name this program gives.
+    #[test]
+    fn nothing_goes_by_a_way_that_leads_elsewhere() {
+        for inner in [KEPT, diagnostics::FOLDER, ""] {
+            let temp = Temp::new();
+            let (folder, other) = (temp.0.join("data"), temp.0.join("other"));
+            fill(&folder);
+            fill(&other);
+            let (way, to) = match inner {
+                "" => (folder.clone(), other.clone()),
+                _ => (folder.join(inner), other.join(inner)),
+            };
+            std::fs::remove_dir_all(&way).unwrap();
+            leads(&way, &to);
+            let there = || Folder::new(&to).everything().unwrap().unwrap();
+            let before = there();
+            let left = delete(&Folder::new(&folder));
+            let expected = Left {
+                names: vec![inner.into()],
+                is_unsure: true,
+            };
+            assert_eq!(left, expected);
+            assert_eq!(there(), before);
+            std::fs::remove_dir(&way).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_looked_through_is_told_of() {
+        let temp = Temp::new();
+        let folder = temp.0.join("data");
+        fill(&folder);
+        let fault =
+            |step, _: &str| (step == Step::List).then(|| std::io::Error::from_raw_os_error(5));
+        let left = delete(&Folder::with_fault(&folder, fault));
+        assert_eq!((left.names, left.is_unsure), (vec![String::new()], true));
     }
 
     #[test]
@@ -150,6 +230,9 @@ mod tests {
             is_it.then(|| std::io::Error::from_raw_os_error(5))
         };
         let left = delete(&Folder::with_fault(&folder, fault));
-        assert_eq!(left, ["window.json"]);
+        assert_eq!(
+            (&left.names[..], left.is_unsure),
+            (&["window.json".into()][..], false)
+        );
     }
 }

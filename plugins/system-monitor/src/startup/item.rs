@@ -257,8 +257,9 @@ fn see(path: &[u16], is_link: bool, seen: Option<&(Stamp, Seen)>) -> (Option<Sta
         }),
         what: read.ok_or(unknown),
     };
-    // Whoever wrote to it meanwhile has it read again the next time.
-    (stamp.filter(|s| file.stamp() == Some(*s)), seen)
+    // It is read again the next time if that did not work, or somebody wrote to it meanwhile.
+    let is_read = seen.what.is_ok();
+    (stamp.filter(|s| is_read && file.stamp() == Some(*s)), seen)
 }
 
 fn is_link(name: &[u16]) -> bool {
@@ -282,14 +283,19 @@ fn of_file(
         Some(Ok(link)) => {
             let target = link.target.as_ref().map(|t| names.put_into(t));
             let target = target.filter(|t| plug::is_whole(t));
-            let mut command = link.target.clone().unwrap_or_default();
-            if !link.arguments.is_empty() {
-                command.push(b' '.into());
-                command.extend(&link.arguments);
-            }
-            (Some(command), target.map_or(Program::Unsure, known))
+            // Without a target the arguments alone are no command.
+            let command = link.target.clone().map(|mut command| {
+                if !link.arguments.is_empty() {
+                    command.push(b' '.into());
+                    command.extend(&link.arguments);
+                }
+                command
+            });
+            (command, target.map_or(Program::Unsure, known))
         }
         Some(Err(_)) => (None, Program::Unsure),
+        // It could not be read, and is not what is started.
+        None if is_link(name) => (None, Program::Unsure),
         // It leads to a page, and nobody says here with what that is shown.
         None if command::kind(name) == "url" => (Some(own), Program::Unsure),
         None => (Some(own.clone()), known(own)),
@@ -545,6 +551,45 @@ mod tests {
         std::fs::remove_file(folder.join("run.cmd")).unwrap();
         assert_eq!(now(&roots, &awake(), &run.key), Ok(None));
         assert_eq!(read().len(), 2);
+    }
+
+    #[test]
+    fn a_shortcut_that_does_not_say_what_it_starts_is_not_said_to_start_anything() {
+        let folder = units(r"C:\Startup");
+        let of = |link: Option<Link>, what| {
+            let link = link.map(Ok);
+            let seen = Seen { what, link };
+            let names = Names::of(&[]);
+            let item = of_file(
+                Origin::UserFolder,
+                &folder,
+                &units("a.lnk"),
+                seen,
+                Ok(Saved::None),
+                &names,
+            );
+            (item.command, item.program)
+        };
+        let without = Link {
+            target: None,
+            arguments: units("--secret"),
+        };
+        let nothing = (None, Program::Unsure);
+        assert_eq!(of(Some(without), Ok([0; 32])), nothing);
+        assert_eq!(of(None, Err(NotRead::Lack(Lack::Denied))), nothing);
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_read_again() {
+        let temp = Temp::new();
+        let path = temp.0.join("a.lnk");
+        std::fs::write(&path, "x").unwrap();
+        let of = std::fs::File::options().write(true).open(&path).unwrap();
+        // More than is read of one.
+        of.set_len(link::MOST + 1).unwrap();
+        let native = plug::native(&units(path.to_str().unwrap())).unwrap();
+        let (stamp, seen) = see(&native, true, None);
+        assert!(stamp.is_none() && seen.what.is_err());
     }
 
     #[test]

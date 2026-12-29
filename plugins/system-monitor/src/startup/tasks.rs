@@ -233,7 +233,9 @@ fn declared(xml: &[u8]) -> Option<Vec<Declared>> {
                 is_task = attribute(&reader, "Category").as_deref() == Some("windows.startupTask");
                 instead = attribute(&reader, "Executable");
             }
-            "StartupTask" if is_task && out.len() < MOST_TASKS => {
+            // Whoever has more is not said to have so many.
+            "StartupTask" if is_task && out.len() == MOST_TASKS => return None,
+            "StartupTask" if is_task => {
                 let id = attribute(&reader, "TaskId");
                 out.extend(id.map(|id| Declared {
                     name: attribute(&reader, "DisplayName").unwrap_or_else(|| id.clone()),
@@ -303,6 +305,19 @@ mod tests {
         assert_eq!(declared(list.as_bytes()), Some(expected));
         assert_eq!(declared(&list.as_bytes()[..400]), None);
         assert_eq!(declared(b"no list"), None);
+    }
+
+    #[test]
+    fn a_list_that_is_too_long_is_not_cut_off_unsaid() {
+        let of = |count: usize| {
+            let tasks: String = (0..count)
+                .map(|n| format!(r#"<StartupTask TaskId="{n}"/>"#))
+                .collect();
+            let begin = r#"<Extension Category="windows.startupTask">"#;
+            declared(format!("{begin}{tasks}</Extension>").as_bytes()).map(|all| all.len())
+        };
+        assert_eq!(of(MOST_TASKS), Some(MOST_TASKS));
+        assert_eq!(of(MOST_TASKS + 1), None);
     }
 
     #[test]

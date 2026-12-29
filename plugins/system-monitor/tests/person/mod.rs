@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, Interface, BOOL, BSTR, HRESULT, HSTRING};
+use windows::core::{implement, w, Interface, BOOL, BSTR, HRESULT, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
@@ -151,6 +152,28 @@ pub fn windows(pid: u32) -> Vec<HWND> {
     found.1
 }
 
+/// What changes a computer does not run on one somebody works at.
+pub fn only_where_it_can_be_set_back() {
+    let mut maker = [0_u16; 64];
+    let mut bytes = size_of_val(&maker) as u32;
+    // SAFETY: the place is of the length said and outlives the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"HARDWARE\DESCRIPTION\System\BIOS"),
+            w!("SystemManufacturer"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(maker.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let maker = String::from_utf16_lossy(&maker);
+    let is_virtual = read.is_ok() && maker.starts_with("QEMU");
+    let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
+    assert!(is_virtual && is_meant, "not a computer to be set back");
+}
+
 /// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
 pub struct Place(PathBuf);
 
@@ -172,6 +195,12 @@ impl Place {
     /// What stands for the places Windows starts programs from.
     pub fn startup(&self) -> PathBuf {
         self.0.join("startup")
+    }
+
+    /// From now on it is about what this computer starts itself.
+    pub fn takes_windows_own(&self) {
+        only_where_it_can_be_set_back();
+        std::fs::write(self.0.join("of-windows"), "").unwrap();
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) {
@@ -231,6 +260,15 @@ impl Place {
         // Never what this computer starts at sign-in.
         let startup = self.startup();
         std::fs::create_dir_all(&startup).unwrap();
+        // Or, where that can be put back, what it does start.
+        let of_windows = self.0.join("of-windows").exists();
+        let startup = match of_windows {
+            true => {
+                only_where_it_can_be_set_back();
+                PathBuf::from("windows")
+            }
+            false => startup,
+        };
         let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
         Run::start(exe, |_| ())
     }

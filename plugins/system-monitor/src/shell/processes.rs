@@ -273,6 +273,10 @@ impl Shell {
         if !self.is_looking() {
             self.reader.forget_processes();
         }
+        if self.page != Page::Processes || self.minimized {
+            // How many were found is not said of another page.
+            self.processes.counting = None;
+        }
         self.read(window, cx);
         self.begin_or_end_startup(window, cx);
         if self.is_looking_at_computer() {

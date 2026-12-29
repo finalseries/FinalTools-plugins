@@ -104,12 +104,15 @@ pub struct Log {
     file: Option<(File, u64)>,
 }
 
-fn number(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("log-")?.strip_suffix(".txt")?;
-    digits
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| digits.parse().ok())?
+fn name(number: u64) -> String {
+    format!("log-{number:06}.txt")
+}
+
+/// Only of a name that [`name`] gives: a file that is called almost so is somebody else's.
+fn number(file: &str) -> Option<u64> {
+    let digits = file.strip_prefix("log-")?.strip_suffix(".txt")?;
+    let number = digits.parse().ok()?;
+    (name(number) == file).then_some(number)
 }
 
 impl Log {
@@ -141,7 +144,7 @@ impl Log {
             let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
             if names.last().is_none_or(|n| length(n) >= LENGTH) {
                 let last = names.last().and_then(|n| number(n)).unwrap_or(0);
-                names.push(format!("log-{:06}.txt", last + 1));
+                names.push(name(last + 1));
                 for name in &names[..names.len().saturating_sub(FILES)] {
                     self.folder.remove(name)?;
                 }

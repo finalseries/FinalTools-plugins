@@ -25,15 +25,17 @@ fn name(process: Process) -> String {
     format!("{PREFIX}{}-{}.txt", process.id, process.began)
 }
 
-fn parse(name: &str) -> Option<Process> {
-    let (id, began) = name
+/// Only of a name that [`name`] gives.
+fn parse(file: &str) -> Option<Process> {
+    let (id, began) = file
         .strip_prefix(PREFIX)?
         .strip_suffix(".txt")?
         .split_once('-')?;
-    Some(Process {
+    let process = Process {
         id: id.parse().ok()?,
         began: began.parse().ok()?,
-    })
+    };
+    (name(process) == file).then_some(process)
 }
 
 /// Whether a file is such a mark, by its name.

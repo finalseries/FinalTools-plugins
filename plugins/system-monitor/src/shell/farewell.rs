@@ -48,7 +48,7 @@ pub enum Letter {
     /// What stays switched off.
     Found(All),
     /// The data was deleted, but for these.
-    Deleted(Vec<String>),
+    Deleted(own_data::Left),
     Look,
     Show,
 }
@@ -61,7 +61,7 @@ enum Step {
     Asking,
     Deleting,
     /// Something is left, which the person is told before the program goes.
-    Left(Vec<String>),
+    Left(own_data::Left),
 }
 
 pub struct Start {
@@ -448,8 +448,10 @@ impl Farewell {
         all
     }
 
-    fn told_what_is_left(&self, left: &[String]) -> Vec<AnyElement> {
+    fn told_what_is_left(&self, left: &own_data::Left) -> Vec<AnyElement> {
         let mut all = vec![self.heading("title", words::REMOVE_LEFT.text())];
+        let is_unsure = left.is_unsure;
+        let left = &left.names;
         let what = words::REMOVE_LEFT_WHAT.with(&[&left.len().to_string(), &self.shown_as]);
         all.push(self.line("left-what", what));
         let named = left.iter().take(NAMED).enumerate().map(|(n, name)| {
@@ -469,6 +471,9 @@ impl Farewell {
         if left.len() > NAMED {
             let more = (left.len() - NAMED).to_string();
             all.push(self.line("left-more", words::REMOVE_LEFT_MORE.with(&[&more])));
+        }
+        if is_unsure {
+            all.push(self.line("left-unsure", words::REMOVE_LEFT_UNSURE.text()));
         }
         all
     }

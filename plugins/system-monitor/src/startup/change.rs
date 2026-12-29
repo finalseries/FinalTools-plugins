@@ -245,10 +245,10 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
     let is_same = match &what {
         Ok(Some(what)) => *what == seen.what,
         Ok(None) => false,
-        Err(_) => {
+        Err(why) => {
             return match saved == seen.saved {
                 true => Outcome::Unchanged(not_done),
-                false => Outcome::Unsure(not_read(&what)),
+                false => Outcome::Unsure(Why::NotRead(*why)),
             }
         }
     };
@@ -273,13 +273,6 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
     match world.saved(key).as_ref() == Ok(&seen.saved) {
         true => Outcome::Unchanged(replaced),
         false => Outcome::Unsure(replaced),
-    }
-}
-
-fn not_read(what: &Result<Option<What>, NotRead>) -> Why {
-    match what {
-        Err(why) => Why::NotRead(*why),
-        Ok(_) => Why::Other,
     }
 }
 

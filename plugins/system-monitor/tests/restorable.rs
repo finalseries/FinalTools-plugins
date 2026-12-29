@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use asks::*;
-use person::{pause, until, Person, Place, LONG};
+use person::{only_where_it_can_be_set_back, pause, until, Person, Place, LONG};
 use sample::Made;
 use serde_json::{json, Value};
 use system_monitor::metrics::identity::{Identity, Sequence};
@@ -33,34 +33,11 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
-use windows::Win32::System::Registry::*;
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Accessibility::UIA_ImageControlTypeId;
 
 const ENTER: u16 = 0x0d;
-
-/// Nothing here runs on a computer somebody works at.
-fn only_where_it_can_be_set_back() {
-    let mut maker = [0_u16; 64];
-    let mut bytes = size_of_val(&maker) as u32;
-    // SAFETY: the place is of the length said and outlives the call.
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            w!(r"HARDWARE\DESCRIPTION\System\BIOS"),
-            w!("SystemManufacturer"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(maker.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        )
-    };
-    let maker = String::from_utf16_lossy(&maker);
-    let is_virtual = read.is_ok() && maker.starts_with("QEMU");
-    let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
-    assert!(is_virtual && is_meant, "not a computer to be set back");
-}
 
 /// What one is, as far as ending it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

@@ -256,7 +256,7 @@ impl Shell {
     fn above(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         let processes = &self.processes;
-        let long = processes.search.read(cx).text().encode_utf16().count();
+        let is_empty = processes.search.read(cx).text().is_empty();
         let search = self.search_view(SEARCH, &processes.search, window, cx);
         let commands = self.control(
             "processes-commands",
@@ -266,7 +266,7 @@ impl Shell {
             cx,
             |this, _, cx| this.search_commands(cx),
         );
-        let clear = (long > 0).then(|| {
+        let clear = (!is_empty).then(|| {
             self.button(
                 "processes-clear",
                 words::SEARCH_CLEAR.text(),

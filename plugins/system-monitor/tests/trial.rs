@@ -919,8 +919,17 @@ fn there_is_one_window_however_often_it_is_started() {
     println!("20 starts in {:?}", began.elapsed());
     for mut other in others {
         let pid = other.pid();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        // Its windows go with it, so it is looked for them as long as it runs.
+        let looks = std::thread::spawn(move || {
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                assert!(windows(pid).is_empty());
+                pause(5);
+            }
+        });
         other.tell_last(|h| h.open(Some(Record::Empty)), LONG);
-        assert!(windows(pid).is_empty());
+        drop(stop);
+        looks.join().unwrap();
     }
     until("restored", seconds(10), || {
         (!unsafe { IsIconic(person.window) }.as_bool()).then_some(())

@@ -84,12 +84,15 @@ impl<'a> Originals<'a> {
         }
     }
 
+    fn name(&self, number: u64) -> String {
+        format!("{}{number:06}.json", self.prefix)
+    }
+
+    /// Only of a name that [`Self::name`] gives: a file that is called almost so is somebody else's.
     fn number(&self, name: &str) -> Option<u64> {
         let digits = name.strip_prefix(self.prefix)?.strip_suffix(".json")?;
-        digits
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| digits.parse().ok())?
+        let number = digits.parse().ok()?;
+        (self.name(number) == name).then_some(number)
     }
 
     /// Their names, the oldest first.
@@ -126,7 +129,7 @@ impl<'a> Originals<'a> {
             return Ok(name);
         }
         let last = kept.last().and_then(|n| self.number(n)).unwrap_or(0);
-        let name = format!("{}{:06}.json", self.prefix, last + 1);
+        let name = self.name(last + 1);
         let mut from = File::open(self.folder.path().join(self.file))?;
         self.folder
             .inner(KEPT)

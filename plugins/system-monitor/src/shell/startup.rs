@@ -153,6 +153,8 @@ impl Shell {
     pub(super) fn begin_or_end_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.startup.timer = None;
         if !self.is_looking_at_startup() {
+            // How many were found is not said of another page.
+            self.startup.counting = None;
             return;
         }
         #[cfg(feature = "trial")]
