@@ -828,6 +828,8 @@ impl Board {
             cx.notify();
         });
         let back = button("back", icons::back, (30., 18.), "返回", Some(back));
+        // At YouTube there is nothing to play then either.
+        let silent = opened.entries.is_empty() && !opened.busy && self.tube().is_some();
         let head = match &opened.of {
             None if opened.own => titled("我的歌单", back),
             None => titled(kind(opened.kind), back),
@@ -865,7 +867,7 @@ impl Board {
                             )
                             .child(faint(of.subtitle.clone()).truncate()),
                     )
-                    .when(live, |d| {
+                    .when(live && !silent, |d| {
                         d.child(button(
                             "mix",
                             icons::shuffle,
@@ -891,6 +893,9 @@ impl Board {
             (true, ..) if opened.own => {
                 let how = "在 YouTube Music 里建立或收藏的歌单会显示在这里";
                 note("还没有歌单", how).into_any_element()
+            }
+            (true, ..) if self.tube().is_some() => {
+                note("里面没有歌", "在 YouTube Music 里加入的歌会显示在这里").into_any_element()
             }
             (true, ..) => note("里面没有内容", "可以直接播放").into_any_element(),
             _ => {

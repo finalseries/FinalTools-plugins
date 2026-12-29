@@ -2,7 +2,7 @@
   "api": 2,
   "id": "roon",
   "name": "音乐",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "author": "FinalTools",
   "description": "音乐播放器，就在 FinalTools 的面板里，支持 Roon 和 YouTube：看歌曲、封面和歌词，搜索并播放，简体和繁体一起找；暂停、切歌、拖动进度和音量，看接下来放什么，选在哪个音箱播放。叫出 FinalTools 时，正在播放的音乐就在输入框上方，可以直接暂停、切歌和换音箱。歌词默认显示，逐字变色，外语歌带翻译；从 AMLL 和 lrclib.net 查，lrclib 会收到歌名、歌手、专辑和时长，可以关掉。可以收成一直在最前面的小窗口，也可以设全局快捷键，不打开面板就暂停和切歌。为此会在后台运行。这台电脑也能当 Roon 的音箱，不用打开 Roon。用 Roon 需要局域网里有 Roon Server，第一次要在它的扩展设置里启用。没有 Roon 就把来源换成 YouTube，在这台电脑上播放，有 MV 就放在封面的位置；第一次播放时会从 GitHub 下载播放组件 yt-dlp 和 QuickJS，核对过才使用；登录 Google 可以看到自己的歌单；用电视上 YouTube 的代码连接一次，就能把音乐和 MV 投到电视。不是 Roon Labs 或 YouTube 的产品。",
   "keywords": ["音乐", "音乐播放器", "听歌", "music", "player", "roon", "youtube", "投屏"],

@@ -621,6 +621,94 @@ mod tests {
         assert_eq!(opened(&finder).len(), 2);
     }
 
+    /// The own lists are those `lists` has by now, and there is nothing in any that is not among them.
+    fn changing(lists: Arc<Mutex<Vec<&'static str>>>) -> Finder {
+        let fetch: Fetch = Arc::new(move |ask| {
+            let body: Value = serde_json::from_slice(ask.body.as_ref()?).ok()?;
+            let lists = lock(&lists);
+            let tile = |id: &&str| {
+                let runs = json!({"runs": [{"text": id}]});
+                json!({"musicTwoRowItemRenderer": {
+                    "title": runs, "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+            };
+            let answer = match body["browseId"].as_str()? {
+                "FEmusic_liked_playlists" => json!(lists.iter().map(tile).collect::<Vec<_>>()),
+                id if lists.contains(&id) => {
+                    json!({"musicPlaylistShelfRenderer": [line("aaaaaaaaaaa", "月光", &[("林夜", "")], "3:00")]})
+                }
+                // So it answers who may not see it.
+                _ => json!({"microformat": {"microformatDataRenderer": {}}}),
+            };
+            Some((200, answer.to_string().into_bytes()))
+        });
+        let (orders, inputs) = channel();
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders.clone());
+        std::thread::spawn(move || {
+            for input in inputs {
+                if let Input::Call {
+                    method,
+                    body,
+                    answer,
+                    opening,
+                } = input
+                {
+                    shelf.call(method, body, answer, opening);
+                }
+            }
+        });
+        Finder::new(orders, Arc::new(|| ()))
+    }
+
+    fn titles(finder: &Finder) -> Vec<String> {
+        opened(finder).iter().map(|e| e.title.clone()).collect()
+    }
+
+    #[test]
+    fn the_own_lists_are_asked_for_anew_each_time() {
+        let lists = Arc::new(Mutex::new(vec!["VLPL1"]));
+        let finder = changing(lists.clone());
+        finder.library(super::super::OUTPUT);
+        assert_eq!(titles(&finder), ["VLPL1"]);
+        // The person made one, and opens the panel again.
+        lock(&lists).push("VLPL2");
+        finder.clear();
+        finder.library(super::super::OUTPUT);
+        assert_eq!(titles(&finder), ["VLPL1", "VLPL2"]);
+        // Or is another by now.
+        *lock(&lists) = vec!["VLPL3"];
+        finder.clear();
+        finder.library(super::super::OUTPUT);
+        assert_eq!(titles(&finder), ["VLPL3"]);
+        // While it is looked at, too.
+        let mut more = lock(&lists);
+        more.push("VLPL4");
+        finder.library_again(super::super::OUTPUT);
+        // The site cannot answer yet, and what was there stays.
+        assert_eq!(finder.opened().unwrap().entries.len(), 1);
+        drop(more);
+        assert_eq!(titles(&finder), ["VLPL3", "VLPL4"]);
+        finder.open(&opened(&finder)[0], super::super::OUTPUT);
+        assert_eq!(titles(&finder), ["月光"]);
+        // Nothing is done under one that is open.
+        finder.library_again(super::super::OUTPUT);
+        assert!(!finder.opened().unwrap().busy);
+    }
+
+    #[test]
+    fn a_list_that_is_not_shown_to_the_person_is_no_empty_one() {
+        let lists = Arc::new(Mutex::new(vec!["VLPL1"]));
+        let finder = changing(lists.clone());
+        finder.library(super::super::OUTPUT);
+        let gone = opened(&finder)[0].clone();
+        lock(&lists).clear();
+        finder.open(&gone, super::super::OUTPUT);
+        assert!(until(|| finder.opened().filter(|o| !o.busy)).failed);
+        finder.act(&gone, Act::Now, super::super::OUTPUT);
+        until(|| (!finder.acting()).then_some(()));
+        let told = finder.told();
+        assert!(told[0].wrong && !told[0].text.contains("Roon"), "{told:?}");
+    }
+
     #[test]
     fn a_key_is_good_for_its_own_list_only() {
         let (back, _) = channel();

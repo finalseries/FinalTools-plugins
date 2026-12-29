@@ -195,6 +195,7 @@ impl Board {
                 })
                 .children(self.ad_pills(cx)),
         };
+        let written = playing.and_then(|p| p.lines.written());
         div()
             .w_full()
             .flex_none()
@@ -202,31 +203,40 @@ impl Board {
             .flex_col()
             .items_center()
             .child(
-                div()
-                    .id("title")
-                    .debug_selector(|| "title".into())
-                    .mt(px(14.))
-                    .w_full()
-                    .h(px(23.))
-                    .truncate()
-                    .text_size(px(16.))
-                    .line_height(px(23.))
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .when(title.chars().count() > 15, |d| {
-                        d.tooltip(tip(title.clone()))
-                    })
-                    .child(title),
+                self.copies(
+                    div()
+                        .id("title")
+                        .debug_selector(|| "title".into())
+                        .mt(px(14.))
+                        .max_w_full()
+                        .h(px(23.))
+                        .truncate()
+                        .text_size(px(16.))
+                        .line_height(px(23.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .when(title.chars().count() > 15, |d| {
+                            d.tooltip(tip(title.clone()))
+                        })
+                        .child(title),
+                    written.clone(),
+                    cx,
+                ),
             )
             .child(
-                div()
-                    .id("by")
-                    .w_full()
-                    .h(px(18.))
-                    .truncate()
-                    .line_height(px(18.))
-                    .text_color(theme::soft())
-                    .when(by.chars().count() > 19, |d| d.tooltip(tip(by.clone())))
-                    .child(by),
+                self.copies(
+                    div()
+                        .id("by")
+                        .debug_selector(|| "by".into())
+                        .max_w_full()
+                        .h(px(18.))
+                        .truncate()
+                        .line_height(px(18.))
+                        .text_color(theme::soft())
+                        .when(by.chars().count() > 19, |d| d.tooltip(tip(by.clone())))
+                        .child(by),
+                    written,
+                    cx,
+                ),
             )
             .child(div().h(px(6.)))
             .child(middle)

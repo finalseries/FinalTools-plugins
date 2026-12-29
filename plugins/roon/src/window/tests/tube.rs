@@ -319,6 +319,51 @@ fn the_own_lists_are_there_for_who_signed_in(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_list_that_was_made_since_is_there_once_the_tab_is_pressed(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    lock(&t.library).own = vec![("夜里听", "2 首", "1")];
+    zoned("playing", true, &mut t, &board, cx);
+    stands(signed(), &t, &board, cx);
+    click("tab-lists", cx);
+    until(&board, cx, |b| b.lists.opened().is_some_and(|o| !o.busy));
+    assert!(there("list-0", cx) && !there("list-1", cx));
+    lock(&t.library).own.push(("海边", "2 首", "2"));
+    click("tab-lists", cx);
+    until(&board, cx, |b| b.lists.opened().is_some_and(|o| !o.busy));
+    assert!(there("list-1", cx));
+}
+
+#[gpui::test]
+fn the_song_is_copied_by_its_name_or_who_sings_it(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    let copied = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+    };
+    zoned("playing", false, &mut t, &board, cx);
+    click("title", cx);
+    assert_eq!(copied(cx), None, "nothing plays");
+    let mut one = zone(1, "playing", "歌", 30);
+    one["zone_id"] = json!(OUTPUT);
+    one["outputs"][0]["output_id"] = json!(OUTPUT);
+    one["now_playing"]["three_line"] =
+        json!({"line1": "江南", "line2": "林俊杰", "line3": "第二天堂"});
+    t.zones(json!([one]), &board, cx);
+    for id in ["title", "by"] {
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("x".into())));
+        click(id, cx);
+        assert_eq!(copied(cx).as_deref(), Some("林俊杰 - 江南"));
+    }
+    assert!(there("toast", cx));
+    // Beside a short name there is nothing to press, and a long one ends where the cover does.
+    let cover = at("cover", cx);
+    assert!(at("title", cx).right() < cover.center().x);
+    one["now_playing"]["three_line"]["line1"] = json!("江南".repeat(60));
+    t.zones(json!([one]), &board, cx);
+    assert!(at("title", cx).right() <= cover.right());
+    assert!(at("title", cx).right() > cover.center().x);
+}
+
+#[gpui::test]
 fn what_plays_next_is_folded_under_the_lists(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     lock(&t.library).own = vec![("夜里听", "2 首", "1")];
