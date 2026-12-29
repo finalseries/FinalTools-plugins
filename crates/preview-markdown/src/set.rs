@@ -1,7 +1,7 @@
 //! One item of a [`Flow`] as it is seen where it has so much room: Windows lays out its letters, and what is around them is
 //! put beside them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::btree_map::{BTreeMap, Entry};
 use std::ops::Range;
 
@@ -122,7 +122,8 @@ impl Words {
                 other.is_some_and(|other| other.picture == span.picture)
             };
             let is_picture = span.picture.is_some();
-            if is_picture && !is_same(n.checked_sub(1)) {
+            // Only in the part it begins in.
+            if is_picture && start >= part.start && !is_same(n.checked_sub(1)) {
                 words.text.push_str("[图片");
                 if span.end > start {
                     words.text.push('：');
@@ -291,10 +292,26 @@ pub(crate) struct Cells {
     pub edges: Vec<f32>,
     /// Those that were laid out, by column.
     laid: RefCell<BTreeMap<usize, Words>>,
-    /// Where the letters begin.
+    /// Where the letters begin, and how high there is room for them.
     over: f32,
+    high: Cell<f32>,
     is_head: bool,
     pub is_last: bool,
+}
+
+impl Cells {
+    /// Of the edges, those from the last one that is before what is seen, up to the first one after it.
+    fn around(&self, aside: f32, wide: f32) -> (usize, usize) {
+        let first = self.edges.partition_point(|edge| *edge <= aside);
+        let last = self.edges.partition_point(|edge| *edge < aside + wide);
+        (first.saturating_sub(1), last)
+    }
+
+    /// The columns that are seen.
+    fn seen(&self, aside: f32, wide: f32) -> Range<usize> {
+        let (first, last) = self.around(aside, wide);
+        first..last.min(self.edges.len() - 1).max(first)
+    }
 }
 
 /// Lays out what is seen.
@@ -469,17 +486,9 @@ impl Press<'_> {
         &text[..end]
     }
 
-    /// Lays out a cell in so much room, or as wide as it gets.
-    fn cell(
-        &self,
-        leaf: &Leaf,
-        part: &Range<u32>,
-        room: Option<f32>,
-        align: Align,
-        is_head: bool,
-    ) -> Words {
+    fn how(&self, room: Option<f32>, align: Align, is_head: bool) -> How {
         let size = self.room.size;
-        let how = How {
+        How {
             size,
             high: self.dots(size * HIGH),
             room,
@@ -491,7 +500,19 @@ impl Press<'_> {
             },
             is_bold: is_head,
             is_markup: false,
-        };
+        }
+    }
+
+    /// Lays out a cell in so much room, or as wide as it gets.
+    fn cell(
+        &self,
+        leaf: &Leaf,
+        part: &Range<u32>,
+        room: Option<f32>,
+        align: Align,
+        is_head: bool,
+    ) -> Words {
+        let how = self.how(room, align, is_head);
         let from_right = begins_right(self.first(leaf));
         Words::of(self.flow, leaf, part, how).lay(self.to, self.flow, from_right, how)
     }
@@ -543,8 +564,10 @@ impl Press<'_> {
                 high = high.max(words.all());
                 laid.insert(column, words);
             } else {
-                let text = &flow.document.text[range.start as usize..range.end as usize];
-                let rows = (crate::flow::letters(text) * 1.15 / columns[column]).ceil();
+                // About so many. Those that are seen are laid out before they are, see `see`.
+                let how = self.how(Some(room), of.columns[column], is_head);
+                let text = Words::of(flow, leaf, &range, how).text;
+                let rows = (crate::flow::letters(&text) * 1.15 / columns[column]).ceil();
                 high = high.max(rows * row);
             }
         }
@@ -560,10 +583,51 @@ impl Press<'_> {
             edges,
             laid: laid.into(),
             over,
+            high: high.into(),
             is_head,
             is_last: is_last && x > wide,
         };
         (cells, all)
+    }
+
+    /// Of a row with many columns, lays out those that are seen when it is moved to the left by `aside`. How much higher it has
+    /// to be for them than was thought.
+    pub fn see(&self, n: usize, cells: &Cells, aside: f32, wide: f32) -> f32 {
+        let item = &self.flow.items[n];
+        let What::Row { table, part } = item.what else {
+            return 0.0;
+        };
+        let of = &self.flow.tables[table as usize];
+        if of.columns.len() <= COLUMNS {
+            return 0.0;
+        }
+        let seen = cells.seen(aside, wide);
+        let mut laid = cells.laid.borrow_mut();
+        // What was seen is not kept once it is far away.
+        laid.retain(|column, _| seen.contains(column));
+        let first = seen.start;
+        for (n, (block, leaf)) in self
+            .flow
+            .cells(item)
+            .skip(first)
+            .take(seen.len())
+            .enumerate()
+        {
+            let column = first + n;
+            let Entry::Vacant(free) = laid.entry(column) else {
+                continue;
+            };
+            if let Some(range) = self.flow.part(block, leaf, part) {
+                let edges = cells.edges[column + 1] - cells.edges[column];
+                let room = edges - 2.0 * BESIDE * self.room.size;
+                let align = of.columns[column];
+                free.insert(self.cell(leaf, &range, Some(room), align, cells.is_head));
+            }
+        }
+        let high = laid.values().map(Words::all).fold(0.0, f32::max);
+        let more = (high - cells.high.get()).max(0.0);
+        cells.high.set(cells.high.get() + more);
+        more
     }
 
     /// Draws the cells of a row that are seen, which is moved to the left by `aside`.
@@ -577,11 +641,11 @@ impl Press<'_> {
         wide: f32,
     ) {
         let item = &self.flow.items[n];
-        let What::Row { table, part } = item.what else {
+        let What::Row { part, .. } = item.what else {
             return;
         };
         let (look, inks) = (self.to.look, Inks::of(self.to.look));
-        let of = &self.flow.tables[table as usize];
+        self.see(n, cells, aside, wide);
         let size = self.room.size;
         let end = cells.edges.last().copied().unwrap_or(0.0).min(aside + wide);
         let area = |from: f32, to: f32| preview_window::body::Area {
@@ -593,31 +657,14 @@ impl Press<'_> {
         if cells.is_head && !look.contrast {
             self.to.fill(area(aside, end), inks.code);
         }
-        let first = cells
-            .edges
-            .partition_point(|edge| *edge <= aside)
-            .saturating_sub(1);
-        let last = cells.edges.partition_point(|edge| *edge < aside + wide);
-        let mut laid = cells.laid.borrow_mut();
-        // What was seen of a row with many is not kept once it is far away.
-        if of.columns.len() > COLUMNS {
-            laid.retain(|column, _| (first..last).contains(column));
-        }
-        for column in first..last.min(of.columns.len()) {
-            if let Entry::Vacant(free) = laid.entry(column) {
-                let cell = self.flow.cells(item).nth(column);
-                let range = cell.and_then(|(block, leaf)| self.flow.part(block, leaf, part));
-                let room = cells.edges[column + 1] - cells.edges[column] - 2.0 * BESIDE * size;
-                if let Some(((_, leaf), range)) = cell.zip(range) {
-                    let align = of.columns[column];
-                    free.insert(self.cell(leaf, &range, Some(room), align, cells.is_head));
-                }
-            }
+        let laid = cells.laid.borrow();
+        for column in cells.seen(aside, wide) {
             if let Some(words) = laid.get(&column) {
                 let from = x + cells.edges[column] - aside + BESIDE * size;
                 words.draw(self.to, (from, y + cells.over));
             }
         }
+        let (first, last) = cells.around(aside, wide);
         let thin = self.thin();
         let all = cells.edges.last().copied().unwrap_or(0.0);
         for edge in &cells.edges[first..last.max(first)] {
@@ -734,6 +781,16 @@ mod tests {
         assert_eq!(words("![](d.png)").text, "[图片]");
         assert_eq!(words("![](d.png)![](e.png)").text, "[图片][图片]");
         assert_eq!(words("x![](d.png)").text, "x[图片]");
+        // One that is said at length is one still.
+        let flow = flow(&format!("![{}](d.png)", "字".repeat(5_000)));
+        let leaf = flow.leaf(&flow.items[0]).unwrap();
+        assert!(flow.items.len() > 2);
+        let parts = flow.items.iter().map(|i| i.from..i.to);
+        let parts: String = parts
+            .map(|part| Words::of(&flow, leaf, &part, how()).text)
+            .collect();
+        assert_eq!(parts, Words::of(&flow, leaf, &leaf.text, how()).text);
+        assert_eq!(parts.matches(['[', ']']).count(), 2);
     }
 
     #[test]

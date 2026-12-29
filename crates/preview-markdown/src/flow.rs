@@ -276,9 +276,15 @@ impl Flow {
         part(n).is_some() && part(n + 1).is_some_and(|part| part > 0)
     }
 
+    /// The line after the last one that anything is in.
+    fn end(&self) -> u32 {
+        let last = self.items.last().map_or(0, |item| item.line);
+        self.document.lines.max(last)
+    }
+
     /// Says of the parts of one leaf in which line of the file each may be: those of a text are not as in the file.
     fn lines(&mut self) {
-        let (mut end, mut last) = (self.items.len(), u32::MAX);
+        let (mut end, mut last) = (self.items.len(), self.end());
         while end > 0 {
             let block = self.items[end - 1].block;
             let mut from = end - 1;
@@ -289,7 +295,7 @@ impl Flow {
             let is_text = self.items[from].what == What::Text;
             let count = (end - from) as u64;
             for (n, item) in self.items[from..end].iter_mut().enumerate() {
-                if is_text && last != u32::MAX {
+                if is_text {
                     let more = u64::from(last - first) * n as u64 / count;
                     item.line = first + more as u32;
                 }
@@ -306,11 +312,12 @@ impl Flow {
         let last = after.saturating_sub(1);
         let of = self.items.get(last).map_or(0, |item| item.line);
         let n = self.items[..last].partition_point(|item| item.line < of);
-        let Some(next) = self.items.get(after) else {
+        if line <= of as usize || self.items.is_empty() {
             return (n, 0.0);
-        };
-        let all = (next.line - of) as f32;
-        (last, (line as f32 - of as f32).max(0.0) / all.max(1.0))
+        }
+        let next = self.items.get(after).map_or(self.end(), |next| next.line);
+        let part = (line - of as usize) as f32 / next.saturating_sub(of).max(1) as f32;
+        (last, part.min(1.0))
     }
 
     /// In which line of the file that part of an item is.
@@ -318,10 +325,11 @@ impl Flow {
         let Some(item) = self.items.get(n) else {
             return 0;
         };
-        let next = self.items.get(n + 1).map_or(item.line, |next| next.line);
+        let next = self.items.get(n + 1).map_or(self.end(), |next| next.line);
         let more = (next - item.line) as f32 * part.clamp(0.0, 1.0);
         // As much as adding up may leave out.
-        item.line as usize + (more + 0.01) as usize
+        let line = item.line as usize + (more + 0.01) as usize;
+        line.min(self.end().saturating_sub(1).max(item.line) as usize)
     }
 }
 
@@ -661,6 +669,21 @@ pub(crate) mod tests {
             assert!(back.abs_diff(line) <= 1, "{line} is {back}");
         }
         assert_eq!(flow.at_line(1_000_000).0, flow.items.len() - 1);
+        // Nothing comes after this one.
+        let last = self::flow(&"字。\n".repeat(5_000));
+        assert!(last.items.len() > 2);
+        for line in [0, 1, 2_500, 4_999] {
+            let (n, part) = last.at_line(line);
+            assert!(last.line_at(n, part).abs_diff(line) <= 1, "{line}");
+        }
+        assert_eq!(last.line_at(last.items.len() - 1, 1.0), 4_999);
+        // What begins in that line is seen from where it begins, in however many parts it is.
+        let row = self::flow(&format!(
+            "a\n\n|a|\n|-|\n|{}|\n|b|\n\nc\n",
+            "字".repeat(LONG)
+        ));
+        assert_eq!(row.items.iter().filter(|item| item.line == 4).count(), 3);
+        assert_eq!(row.at_line(4), (2, 0.0));
         assert_eq!(Flow::default().at_line(3), (0, 0.0));
         assert_eq!(Flow::default().line_at(0, 0.5), 0);
         assert!(flow.items.is_sorted_by_key(|item| item.line));

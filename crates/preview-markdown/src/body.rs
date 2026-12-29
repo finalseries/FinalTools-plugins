@@ -43,10 +43,6 @@ struct Work {
 pub struct Body {
     raw: Raw,
     book: Option<Book>,
-    /// How much of the file there is, and how much it is said to have.
-    bytes: u64,
-    total: u64,
-    coming: bool,
     /// The person wants to see it as it is written.
     is_raw: bool,
     view: Option<View>,
@@ -82,9 +78,6 @@ impl Body {
         let mut body = Body {
             raw: Raw::of(new),
             book: None,
-            bytes: 0,
-            total: 0,
-            coming: true,
             is_raw: kept.is_some_and(|(is_raw, _)| is_raw),
             view: None,
             plain: None,
@@ -102,17 +95,12 @@ impl Body {
 
     /// What there is of the file by now.
     fn take(&mut self, content: &Content) {
-        self.coming = content.coming;
-        self.bytes = content.parts.iter().map(|part| part.len() as u64).sum();
-        self.total = content
-            .partial
-            .and_then(|p| p.total)
-            .unwrap_or(0)
-            .max(self.bytes);
+        let bytes = content.parts.iter().map(|part| part.len() as u64).sum();
+        let said = content.partial.and_then(|p| p.total);
         if self.plain.is_some() || self.book.is_some() {
             return;
         }
-        if self.total > LONGEST {
+        if said.unwrap_or(0).max(bytes) > LONGEST {
             self.plain = Some(Plain::Size);
         } else if !content.coming {
             match &content.book {
@@ -146,9 +134,20 @@ impl Body {
         book.want(vec![ask]);
     }
 
+    /// Where the person is by now, or is to be: whatever is still seen may have been moved since something else was asked for.
+    fn place(&mut self) -> Option<usize> {
+        let start = self.start.take();
+        if self.raw_moved {
+            return Some(self.raw.top());
+        }
+        let view = self.view.as_ref().filter(|_| self.view_moved);
+        view.map(View::line).or(start)
+    }
+
     fn end(&mut self, plain: Plain) -> Did {
+        let line = self.place();
         (self.work, self.view, self.plain) = (None, None, Some(plain));
-        if let Some(line) = self.start.take().filter(|_| !self.raw_moved) {
+        if let Some(line) = line.filter(|_| !self.raw_moved) {
             self.raw.go_to(line);
         }
         if let Some(book) = &self.book {
@@ -160,12 +159,14 @@ impl Body {
 
     fn set(&mut self, flow: Flow) -> Did {
         let mut view = View::new(flow);
-        let line = self.start.take().filter(|_| !self.raw_moved);
-        if let Some(line) = line.or(self.raw_moved.then(|| self.raw.top())) {
+        let line = self.place();
+        if let Some(line) = line {
             view.go_to(line);
         }
         (self.view, self.work) = (Some(view), None);
-        (self.raw_moved, self.view_moved) = (false, line.is_some());
+        // The text need not have been where this is.
+        self.view_moved = line.is_some() && !self.raw_moved;
+        self.raw_moved = false;
         Did::Redraw
     }
 
@@ -232,8 +233,11 @@ impl Body {
         if let Some(plain) = self.plain {
             return Did::Say(plain.text().into());
         }
-        self.is_raw = !self.is_raw;
+        // From the one that is seen, which may be the text only because there is nothing else yet.
+        self.is_raw = !self.shows_raw();
         let Some(view) = &mut self.view else {
+            // What is seen meanwhile stays.
+            self.is_late = true;
             let says = if self.is_raw { RAW } else { WORKING };
             return Did::Say(says.into());
         };
@@ -249,6 +253,9 @@ impl Body {
             }
         }
         (self.raw_moved, self.view_moved) = (false, false);
+        if self.start.is_some() {
+            self.start = Some(self.line_seen());
+        }
         Did::Aloud(if self.is_raw { RAW } else { SET }.into())
     }
 
@@ -431,8 +438,13 @@ impl body::Body for Body {
         let line = self.line_seen();
         let did = self.raw.chose(choice);
         if self.book.is_some() {
-            // What is seen stays until there is something else.
-            (self.start, self.raw_moved) = (Some(line), false);
+            // What is seen stays until there is something else, and both are where it is.
+            match &mut self.view {
+                Some(view) if self.is_raw => view.go_to(line),
+                _ => self.raw.go_to(line),
+            }
+            self.start = Some(line);
+            (self.raw_moved, self.view_moved) = (false, false);
             self.begin();
         }
         did
@@ -776,6 +788,24 @@ mod tests {
         assert!(!test.body.shows_raw());
         assert_eq!(test.body.line_seen(), 200);
 
+        // Who wants it typeset has that as soon as it is, and who wants the text keeps it.
+        for (presses, is_raw) in [(1, false), (2, false), (0, false)] {
+            let mut test = Test::new(&long());
+            test.body.tick(test.body.made + PATIENCE);
+            for _ in 0..presses {
+                assert_eq!(test.first_button(), "排版（R）");
+                assert_eq!(test.body.press(0), Did::Say(WORKING.into()));
+                assert!(test.body.shows_raw(), "there is nothing else yet");
+            }
+            test.says(&long());
+            assert_eq!(test.body.shows_raw(), is_raw);
+        }
+        let mut test = Test::new(&long());
+        assert_eq!(test.first_button(), "原始文字（R）");
+        test.body.press(0);
+        test.says(&long());
+        assert!(test.body.shows_raw());
+
         let mut test = Test::new(&long());
         test.body.tick(test.body.made + PATIENCE);
         let since = test.body.work.as_ref().unwrap().since;
@@ -800,6 +830,33 @@ mod tests {
         assert!(!test.body.shows_raw(), "it stays until the other is there");
         test.says(&long());
         assert_eq!(test.body.line_seen(), 100);
+
+        // They read on in what is still there meanwhile, in the one way or the other.
+        for fails in [false, true] {
+            for is_raw in [false, true] {
+                let mut test = Test::set(&long());
+                test.body.view.as_mut().unwrap().go_to(100);
+                test.body.view_moved = true;
+                test.body.chose(4);
+                if is_raw {
+                    test.body.typed('R', false);
+                    assert_eq!(test.body.line_seen(), 100);
+                    test.body.raw.go_to(300);
+                    test.body.raw_moved = true;
+                    test.body.typed('R', false);
+                } else {
+                    test.body.view.as_mut().unwrap().go_to(300);
+                    test.body.view_moved = true;
+                }
+                if fails {
+                    test.fails(Failed::Broke);
+                } else {
+                    test.says(&long());
+                }
+                assert_eq!(test.body.shows_raw(), fails);
+                assert_eq!(test.body.line_seen(), 300, "{fails} {is_raw}");
+            }
+        }
 
         // From the text it was shown as instead there is no empty page.
         let mut test = Test::new(&long());

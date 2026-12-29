@@ -25,6 +25,8 @@ const ASIDE: f32 = 4.0;
 /// The bar that moves something aside is so high, and what is held of it at least so long.
 const THIN: f32 = 6.0;
 const SHORT: f32 = 24.0;
+/// So often it is looked at again whether what is seen is as high as was thought.
+const TIMES: usize = 16;
 
 /// Something that may be wider than there is room for: a code by its block, or a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -138,8 +140,8 @@ impl View {
                 }
             }
             Hand::Down(x, y) | Hand::Twice(x, y) => {
-                let all = self.broad.get_mut().clone();
-                let under = all.iter().find(|broad| is_in(&broad.area, (x, y)));
+                let mut all = self.broad.get_mut().iter();
+                let under = all.find(|broad| is_in(&broad.area, (x, y))).copied();
                 let Some(broad) = under else {
                     return false;
                 };
@@ -249,15 +251,38 @@ impl View {
             (high, laid)
         };
         let mut page = self.page.borrow_mut();
-        page.settle(&On {
+        let on = On {
             count: self.flow.items.len(),
             high: area.h,
             size,
             wide,
             lay: &lay,
-        });
+        };
+        let is_end = page.goes_to_end();
+        page.settle(&on);
+        // How high some of it is is only known now that it is to be seen, and that may have others seen in its place.
+        for _ in 0..TIMES {
+            let mut is_higher = false;
+            for (n, _) in page.seen.clone() {
+                let more = page
+                    .laid(n)
+                    .map_or(0.0, |(_, laid)| self.more(&press, n, laid));
+                if more > 0.0 {
+                    page.grow(n, more);
+                    is_higher = true;
+                }
+            }
+            if !is_higher {
+                break;
+            }
+            if is_end {
+                page.end();
+            }
+            page.settle(&on);
+        }
         self.drawn.set((size, dots(size * HIGH), area.h));
         self.lines.borrow_mut().begin();
+        self.bring_back(&press, &page);
         let mut all = self.broad.borrow_mut();
         all.clear();
         for (n, y) in &page.seen {
@@ -278,6 +303,54 @@ impl View {
             let (bar, held) = broad.bar(*aside * size);
             to.fill(bar, Inks::of(to.look).edge);
             to.fill(held, to.look.quiet);
+        }
+    }
+
+    /// How much higher that one has to be than was thought.
+    fn more(&self, press: &Press, n: usize, laid: &Laid) -> f32 {
+        let (Placed::Row(cells), What::Row { table, .. }) = (&laid.what, self.flow.items[n].what)
+        else {
+            return 0.0;
+        };
+        let wide = cells.edges.last().copied().unwrap_or(0.0);
+        let aside = self.moved_by(Of::Table(table), press.room.size, Some(wide - laid.wide));
+        press.see(n, cells, aside, laid.wide)
+    }
+
+    /// A code that has more room by now, or whose long lines are not seen any more, may be moved further than there is
+    /// anything of it.
+    fn bring_back(&self, press: &Press, page: &Page<Laid>) {
+        let size = press.room.size;
+        let mut all: HashMap<Of, (f32, f32)> = HashMap::new();
+        for (n, _) in &page.seen {
+            let (Some((_, laid)), item) = (page.laid(*n), &self.flow.items[*n]) else {
+                continue;
+            };
+            let Placed::Code { high, .. } = laid.what else {
+                continue;
+            };
+            let of = Of::Code(item.block);
+            let look = self.look_of(of, size, high, laid.wide);
+            let lines = item.from as usize..item.to as usize;
+            let mut kept = self.lines.borrow_mut();
+            let wide = kept.wide(press.to, &self.flow.code, lines, look);
+            let most = all.entry(of).or_default();
+            *most = (most.0.max(wide), look.room);
+        }
+        let mut asides = self.asides.borrow_mut();
+        for (of, (wide, room)) in all {
+            if let Some(aside) = asides.get_mut(&of) {
+                *aside = aside.min((wide - room).max(0.0) / size);
+            }
+        }
+    }
+
+    fn look_of(&self, of: Of, size: f32, high: f32, wide: f32) -> listing::Look {
+        listing::Look {
+            size,
+            high,
+            left: self.moved_by(of, size, None),
+            room: (wide - 2.0 * PAD * size).max(1.0),
         }
     }
 
@@ -408,12 +481,7 @@ impl View {
         }
         let pad = PAD * size;
         let of = Of::Code(block);
-        let look = listing::Look {
-            size,
-            high,
-            left: self.moved_by(of, size, None),
-            room: (area.w - 2.0 * pad).max(1.0),
-        };
+        let look = self.look_of(of, size, high, area.w);
         let inside = Area {
             x: area.x + pad,
             w: look.room,

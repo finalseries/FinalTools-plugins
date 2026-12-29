@@ -1,5 +1,6 @@
 //! The windows that ship, on a desktop of their own that nobody sees: whoever uses the computer meanwhile is in nobody's way.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::channel;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -133,7 +134,10 @@ impl Stage {
                 says.starts_with(&*name) && says.contains('%') && !says.contains("正在")
             })
         });
-        Shown::find().unwrap()
+        let shown = Shown::find().unwrap();
+        // From the first one on, so that no test has to wait for that where it measures, and what is around it is no news.
+        shown.focus();
+        shown
     }
 }
 
@@ -240,7 +244,8 @@ impl Shown {
         nap(30);
     }
 
-    /// The content gets the focus. On this desktop it is nobody else's.
+    /// The content gets the focus. On this desktop it is nobody else's. The first time on a thread Windows waits two seconds
+    /// there for what people write with, which is not on this desktop.
     pub fn focus(&self) {
         // SAFETY: only what is given and taken by the threads of this process.
         unsafe {
@@ -248,7 +253,16 @@ impl Shown {
                 GetCurrentThreadId(),
                 GetWindowThreadProcessId(self.content, None),
             );
+            let mut how = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..GUITHREADINFO::default()
+            };
+            if GetGUIThreadInfo(theirs, &mut how).is_ok() && how.hwndFocus == self.content {
+                return;
+            }
             let _ = AttachThreadInput(own, theirs, true);
+            // Whoever uses the computer may hold Ctrl right now. Nobody would tell this desktop that they let go of it.
+            let _ = SetKeyboardState(&[0; 256]);
             let _ = SetFocus(Some(self.content));
             let _ = AttachThreadInput(own, theirs, false);
         }
@@ -269,6 +283,20 @@ impl Shown {
         // SAFETY: the window is this process's.
         unsafe { SetWindowPos(self.window, None, 0, 0, w, h, how) }.unwrap();
         nap(60);
+    }
+
+    /// How long the thread that draws was at work so far. What else the computer does meanwhile is not in that.
+    pub fn worked(&self) -> Duration {
+        let mut times = [FILETIME::default(); 4];
+        // SAFETY: only asks, and the handle is closed.
+        unsafe {
+            let id = GetWindowThreadProcessId(self.content, None);
+            let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, id).unwrap();
+            let [made, ended, system, own] = &mut times;
+            let _ = GetThreadTimes(thread, made, ended, system, own);
+            let _ = CloseHandle(thread);
+        }
+        time_of(times[2]) + time_of(times[3])
     }
 
     pub fn look(&self, of: HWND) -> Look {
@@ -368,9 +396,14 @@ pub fn memory() -> (usize, usize) {
     }
 }
 
-/// How long all those that read for this one were at work, as long as they are there.
-pub fn busy() -> Duration {
-    let mut all = 0;
+fn time_of(time: FILETIME) -> Duration {
+    let all = u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
+    Duration::from_nanos(all * 100)
+}
+
+/// How long each of those that read for this one was at work, as long as it is there.
+pub fn busy() -> HashMap<u32, Duration> {
+    let mut all = HashMap::new();
     for id in readers() {
         // SAFETY: only asks, and the handle is closed.
         unsafe {
@@ -381,10 +414,8 @@ pub fn busy() -> Duration {
             let [made, ended, system, own] = &mut times;
             let _ = GetProcessTimes(process, made, ended, system, own);
             let _ = CloseHandle(process);
-            for time in [system, own] {
-                all += u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime);
-            }
+            all.insert(id, time_of(*system) + time_of(*own));
         }
     }
-    Duration::from_nanos(all * 100)
+    all
 }

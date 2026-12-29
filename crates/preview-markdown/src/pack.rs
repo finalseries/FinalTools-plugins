@@ -66,6 +66,7 @@ pub(crate) fn pack(read: &Result<Document, Plain>) -> Vec<u8> {
     let mut to = Vec::with_capacity(document.text.len() + document.blocks.len() * 6 + 64);
     to.push(DOCUMENT);
     put_text(&mut to, &document.text);
+    put(&mut to, document.lines as usize);
     put(&mut to, document.links.len());
     for link in &document.links {
         put_text(&mut to, &link.to);
@@ -250,6 +251,7 @@ enum Within {
 fn document(from: &mut From) -> Option<Document> {
     let mut document = Document {
         text: from.text()?.into(),
+        lines: from.number()?,
         ..Document::default()
     };
     let count = from.count()?;

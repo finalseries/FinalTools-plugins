@@ -87,6 +87,18 @@ impl<T> Page<T> {
         (self.to, self.by) = (Some(To::Item(item, part)), 0.0);
     }
 
+    /// It is to be seen at its end, once it is drawn.
+    pub fn goes_to_end(&self) -> bool {
+        self.to == Some(To::End)
+    }
+
+    /// That one is so much higher than was thought.
+    pub fn grow(&mut self, item: usize, by: f32) {
+        if let Some((high, _)) = self.laid.get_mut(&item) {
+            high.all += by;
+        }
+    }
+
     /// The first that is seen, and how much of it is not.
     pub fn top(&self) -> (usize, f32) {
         if let Some(To::Item(item, part)) = self.to {
@@ -126,6 +138,7 @@ impl<T> Page<T> {
         if self.of.replace((on.wide, on.size)) != Some((on.wide, on.size)) {
             self.laid.clear();
         }
+        let stays = self.to.is_none() && self.by == 0.0;
         let (mut item, mut y) = match self.to.take() {
             Some(To::End) => (last, f32::MAX),
             Some(To::Item(item, part)) => {
@@ -138,6 +151,7 @@ impl<T> Page<T> {
                 (item, y + self.top.by * on.size)
             }
         };
+        let before = (item, y);
         if y < f32::MAX {
             y += std::mem::take(&mut self.by);
             (item, y) = self.walk(on, last, item, y);
@@ -149,6 +163,16 @@ impl<T> Page<T> {
             self.look(on, last, item, y);
         }
         self.by = 0.0;
+        // Where nobody moved it the letter stays the one it was, though it may be in the middle of a row by now. If it was the
+        // first of that row from then on, each other width would have it a little further up.
+        if !stays || before != (item, y) || item != self.top.item {
+            self.top = self.found(on, item, y);
+        }
+        self.around(on, last);
+    }
+
+    /// The row that is there, and how far down in it that is.
+    fn found(&self, on: &On<T>, item: usize, y: f32) -> Top {
         let (high, _) = &self.laid[&item];
         let n = high.rows.partition_point(|(_, at)| *at <= y + LITTLE);
         let (row, at) = high
@@ -157,8 +181,7 @@ impl<T> Page<T> {
             .copied()
             .unwrap_or_default();
         let by = (y - at) / on.size;
-        self.top = Top { item, row, by };
-        self.around(on, last);
+        Top { item, row, by }
     }
 
     /// How far down in that one the row is that was seen first.
@@ -357,7 +380,36 @@ mod tests {
         test.page.by(5.0);
         assert_eq!(test.settle(), (2, 820, 0.0));
         test.wide = 40.0;
-        assert_eq!(test.settle(), (2, 800, 0.0));
+        test.settle();
+        assert_eq!(test.page.seen[0], (2, -200.0));
+    }
+
+    #[test]
+    fn it_does_not_wander_off_while_the_window_is_made_wider() {
+        let mut test = Test::new([1, 1, 50, 1, 9, 9]);
+        test.page.go(2, 0.4);
+        test.settle();
+        let before = test.page.seen.clone();
+        for wide in [41.0, 39.0, 57.0, 33.0, 41.0, 40.0] {
+            test.wide = wide;
+            assert_eq!(test.settle(), (2, 800, 0.0));
+        }
+        assert_eq!(test.page.seen, before);
+        test.wide = 41.0;
+        test.settle();
+        // Moved from there on it goes by what is seen.
+        test.page.by(10.0);
+        assert_eq!(test.settle(), (2, 820, 0.0));
+    }
+
+    #[test]
+    fn one_that_is_higher_than_thought_moves_what_is_below() {
+        let mut test = Test::new([1; 100]);
+        test.settle();
+        assert_eq!(test.page.seen[3], (3, 30.0));
+        test.page.grow(1, 25.0);
+        test.settle();
+        assert_eq!(test.page.seen[1..4], [(1, 10.0), (2, 45.0), (3, 55.0)]);
     }
 
     #[test]

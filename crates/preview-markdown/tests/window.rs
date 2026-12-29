@@ -16,8 +16,8 @@ const ALL: &str = include_str!("common/all.md");
 const MOST: usize = 300;
 const MEMORY: &str = "排版需要的内存超过上限，没有排版";
 const R: VIRTUAL_KEY = VK_R;
-/// A build that is not made to be fast, or a computer that does other things as well.
-const SLOW: u32 = 10;
+/// What a key may cost, in a build that is not made to be fast.
+const KEY: Duration = Duration::from_millis(400);
 
 /// 1,000 lines, of which each second one is empty.
 fn long() -> String {
@@ -45,8 +45,6 @@ fn a_document_is_typeset() {
     let shown = stage.show(&stage.file("all.md", ALL));
     assert!(shown.says().contains("排版。第 1 行起"), "{}", shown.says());
     shown.resize(900, 1_100);
-    // What is around it then is not news below.
-    shown.focus();
     let names: Vec<_> = shown.buttons().into_iter().map(|(_, name)| name).collect();
     assert!(names.contains(&"原始文字（R）".into()), "{names:?}");
     shown.keep("all-1");
@@ -89,7 +87,7 @@ fn r_and_the_button_stay_near_what_is_read_and_as_large() {
     while line(shown) < 500 {
         let before = line(shown);
         shown.key(VK_NEXT);
-        assert!(line(shown) > before, "{}", shown.says());
+        until("the next page", || line(shown) > before);
     }
     let at = line(shown);
     shown.key(R);
@@ -177,6 +175,47 @@ fn any(mut seed: u32, count: usize) -> String {
         all.push_str(PIECES[(seed >> 16) as usize % PIECES.len()]);
     }
     all
+}
+
+/// Whether the letters of a row end where there is room for them.
+#[test]
+fn a_row_with_many_columns_is_as_high_as_what_is_seen_of_it() {
+    let stage = Stage::new();
+    let row = |cell: &str| format!("{}|\n", format!("|{cell}").repeat(70));
+    let pictures = "![](a)".repeat(12);
+    let table = |cells: &str| format!("{}{}{}\n", row("a"), row("-"), row(cells).repeat(3));
+    let shown = stage.show(&stage.file("few.md", table("b") + "end"));
+    shown.resize(900, 900);
+    let few = shown.look(shown.content);
+    let shown = stage.show(&stage.file("many.md", table(&pictures) + "end"));
+    let many = shown.look(shown.content);
+    shown.keep("many");
+    // How far down the last thing is that is drawn, which is the word after the table.
+    let last = |look: &Look| {
+        let (w, h) = look.size;
+        let is_drawn = |y: &usize| {
+            look.dots[y * w + 20..(y + 1) * w - 20]
+                .iter()
+                .any(|d| *d != look.dots[w * 8 + 8])
+        };
+        (0..h - 8).rev().find(is_drawn).unwrap()
+    };
+    let more = last(&many) - last(&few);
+    assert!(more > 100, "{more}");
+}
+
+#[test]
+fn code_that_has_room_again_is_seen_from_its_beginning() {
+    let stage = Stage::new();
+    let shown = stage.show(&stage.file("code.md", format!("```\n{}\n```\n", "word ".repeat(16))));
+    shown.resize(1_400, 700);
+    let all = shown.look(shown.content);
+    shown.resize(500, 700);
+    let narrow = shown.look(shown.content);
+    shown.key(VK_RIGHT);
+    assert!(shown.look(shown.content).dots != narrow.dots);
+    shown.resize(1_400, 700);
+    assert!(shown.look(shown.content).dots == all.dots);
 }
 
 #[test]
@@ -318,13 +357,18 @@ fn the_text_is_there_whatever_happens_to_the_process_that_reads() {
         shown.keep(name);
         // The person reads on in it, and it stays as it is.
         shown.key(VK_NEXT);
-        assert!(line(shown) > 1);
+        until("the next page", || line(shown) > 1);
         shown.key(R);
         assert!(shown.says().contains(reason), "{}", shown.says());
         // Nobody is at it any more.
         let before = busy();
         nap(500);
-        let after = busy() - before;
+        // One may have ended since, and another begun.
+        let was = |id| before.get(id).copied().unwrap_or_default();
+        let after = busy()
+            .iter()
+            .map(|(id, time)| time.saturating_sub(was(id)))
+            .sum::<Duration>();
         assert!(after < Duration::from_millis(100), "{name}: {after:?}");
     }
     let shown = stage.show(&stage.file("after.md", "# 之后的照常排版"));
@@ -335,6 +379,7 @@ fn the_text_is_there_whatever_happens_to_the_process_that_reads() {
 #[test]
 fn both_processes_take_no_more_than_300_mb() {
     let stage = Stage::new();
+    stage.show(&stage.file("before.md", "x"));
     let full = |unit: &str| unit.repeat((2 << 20) / unit.len());
     let address = "b".repeat(4_095);
     let mut documents = vec![
@@ -392,16 +437,19 @@ fn both_processes_take_no_more_than_300_mb() {
             }
             documents.push((name, text[..half].into()));
         }
-        let mut slowest = Duration::ZERO;
+        let (mut slowest, mut most_work) = (Duration::ZERO, Duration::ZERO);
         for key in [VK_NEXT, VK_END, VK_PRIOR, VK_HOME, VK_RIGHT] {
-            let since = Instant::now();
+            let (since, worked) = (Instant::now(), shown.worked());
             shown.key(key);
             shown.look(shown.content);
             slowest = slowest.max(since.elapsed());
+            most_work = most_work.max(shown.worked() - worked);
             watch();
         }
-        println!("{name}: {took:?}, a key {slowest:?}, {most:?} MB, {says}");
+        println!(
+            "{name}: {took:?}, a key {slowest:?} with {most_work:?} of work, {most:?} MB, {says}"
+        );
         assert!(most.0 + most.1 <= MOST, "{name}: {most:?} MB");
-        assert!(slowest < Duration::from_millis(100) * SLOW, "{slowest:?}");
+        assert!(most_work < KEY, "{name}: {most_work:?}");
     }
 }

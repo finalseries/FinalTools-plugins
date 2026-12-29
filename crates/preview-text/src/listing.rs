@@ -112,8 +112,42 @@ impl Lines {
         self.lines.clear();
     }
 
-    /// Draws these lines from there on, and says how wide the widest of them is as far as that is known. There is always
-    /// something to move on to as long as not all of it is.
+    fn room(ink: &Ink, look: Look) -> Room {
+        Room {
+            wide: None,
+            digit: ink.digit(),
+            seen: look.room / look.size,
+            size: (look.size, look.high),
+        }
+    }
+
+    /// How wide the widest of these lines is as far as that is known. There is always something to move on to as long as not
+    /// all of it is.
+    pub fn wide(
+        &mut self,
+        to: &Painter,
+        listing: &Listing,
+        lines: Range<usize>,
+        look: Look,
+    ) -> f32 {
+        let (size, high) = (look.size, look.high);
+        let ink = Ink { to, size, high };
+        let (doc, room) = (&listing.doc, Lines::room(&ink, look));
+        let mut wide = 0.0_f32;
+        for n in lines {
+            let line = self.lines.entry(n).or_insert_with(|| {
+                let (range, left) = doc.line(n);
+                Line::new(range.clone(), left, doc.text(range), true)
+            });
+            line.fit(room);
+            let text = doc.text(line.range.clone());
+            let more = line.reach((look.left + look.room) / size, text, &ink);
+            wide = wide.max(line.wide * size + if more { look.room } else { 0.0 });
+        }
+        wide
+    }
+
+    /// Draws these lines from there on, and says how wide they are.
     pub fn draw(
         &mut self,
         to: &Painter,
@@ -126,23 +160,13 @@ impl Lines {
         let ink = Ink { to, size, high };
         let doc = &listing.doc;
         let paint = Paint { doc, look: to.look };
-        let room = Room {
-            wide: None,
-            digit: ink.digit(),
-            seen: look.room / size,
-            size: (size, high),
-        };
-        let mut wide = 0.0_f32;
+        let wide = self.wide(to, listing, lines.clone(), look);
         for n in lines {
             self.seen.push(n);
-            let line = self.lines.entry(n).or_insert_with(|| {
-                let (range, left) = doc.line(n);
-                Line::new(range.clone(), left, doc.text(range), true)
-            });
-            line.fit(room);
+            let Some(line) = self.lines.get_mut(&n) else {
+                continue;
+            };
             let text = doc.text(line.range.clone());
-            let more = line.reach((look.left + look.room) / size, text, &ink);
-            wide = wide.max(line.wide * size + if more { look.room } else { 0.0 });
             let mut rows = 0;
             while let Some(row) = line.row(rows, text, &ink) {
                 let at = (x - look.left, y);

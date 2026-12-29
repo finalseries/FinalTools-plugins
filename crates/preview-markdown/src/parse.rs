@@ -139,6 +139,7 @@ fn parse(whole: &str, body: &Body, by: Instant) -> Result<Option<Document>, Plai
         builder.take(event, range)?;
     }
     builder.lost(text.len());
+    builder.count_lines();
     on_time()?;
     Ok(Some(builder.document))
 }
@@ -166,6 +167,8 @@ struct Builder<'a> {
     seen: usize,
     /// How many lines end before this place.
     line: (usize, u32),
+    /// Where the last leaf ends.
+    end: usize,
 }
 
 struct Begun {
@@ -215,7 +218,18 @@ impl<'a> Builder<'a> {
             notes,
             seen: body.blank,
             line: (body.blank, 0),
+            end: body.blank,
         }
+    }
+
+    fn count_lines(&mut self) {
+        let last = self
+            .body
+            .text
+            .get(self.line.0..self.end)
+            .unwrap_or_default();
+        let ends = memchr::memchr_iter(b'\n', last.trim_end().as_bytes()).count();
+        self.document.lines = self.line.1 + number(ends) + 1;
     }
 
     /// How much memory the document takes, or is about to: a row that is nearly full will be moved to one twice as long.
@@ -582,6 +596,7 @@ impl<'a> Builder<'a> {
         let lines = between.map_or(0, |bytes| memchr::memchr_iter(b'\n', bytes).count());
         self.line = (from.max(self.line.0), self.line.1 + number(lines));
         self.seen = self.seen.max(to);
+        self.end = to;
         document.blocks.push(Block::Leaf(Leaf {
             kind: leaf.kind,
             text: number(leaf.text)..number(document.text.len()),
