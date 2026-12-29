@@ -26,6 +26,7 @@ pub(crate) struct Link {
     strip: bool,
     blocks: bool,
     stacks: bool,
+    six: bool,
     hosted: bool,
     /// The host's process.
     host: u32,
@@ -81,6 +82,10 @@ impl Link {
 
     pub(crate) fn takes_stacks(&self) -> bool {
         self.stacks
+    }
+
+    pub(crate) fn takes_six(&self) -> bool {
+        self.six
     }
 
     pub(crate) fn takes_strip(&self) -> bool {
@@ -149,9 +154,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, host: of_host, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, host: of_host, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, hosted, host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, hosted, host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();

@@ -326,7 +326,7 @@ pub enum FromPlugin {
     Close,
 }
 
-/// An icon with up to two rings around it, each filled as far as something is left.
+/// An icon with up to three rings around it, each filled as far as something is left.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gauge {
     /// How many bytes of the payload are its icon.
@@ -484,9 +484,9 @@ pub enum Level {
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
 /// Gauges the input row has room for.
-pub const MAX_GAUGES: usize = 5;
+pub const MAX_GAUGES: usize = 6;
 /// Rings around one icon.
-pub const MAX_RINGS: usize = 2;
+pub const MAX_RINGS: usize = 3;
 /// Characters of a gauge's badge.
 pub const MAX_BADGE: usize = 2;
 /// The loudest step of a [`Glow`].

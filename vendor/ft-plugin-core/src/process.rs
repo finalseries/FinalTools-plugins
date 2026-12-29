@@ -29,7 +29,8 @@ pub enum ToProcess {
     /// [`crate::protocol::FromPlugin::Gauges`]; one from before it says nothing, and would end the plug-in for sending it. `strip`: so
     /// with [`crate::protocol::FromPlugin::Strip`]. `blocks`: the layout form of that message. `hosted`: so with [`crate::ui::Kind::Window`] and
     /// [`crate::protocol::FromPlugin::Front`]. `host`: the number of the host's process, which alone is then let come to the front. `stacks`: it shows
-    /// what stands over a gauge ([`crate::protocol::Gauge::others`]) and the small cards of dials ([`crate::ui::Kind::Dials`]).
+    /// what stands over a gauge ([`crate::protocol::Gauge::others`]) and the small cards of dials ([`crate::ui::Kind::Dials`]). `six`: it takes
+    /// that many gauges and three rings around an icon; one from before it takes five and two, and would end the plug-in for sending more.
     Hello {
         api: u32,
         data_dir: String,
@@ -44,6 +45,8 @@ pub enum ToProcess {
         hosted: bool,
         #[serde(default)]
         stacks: bool,
+        #[serde(default)]
+        six: bool,
         #[serde(default)]
         host: u32,
     },
@@ -175,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);
