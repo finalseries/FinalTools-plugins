@@ -45,9 +45,9 @@ fn within_bounds(what: &str, text: &str) -> Result<Document, Plain> {
     MOST.set(had);
     let begun = Instant::now();
     let read = read(text, text.len() as u64, begun + TIME);
-    let (took, most) = (begun.elapsed(), (MOST.get() - had) >> 20);
+    let (took, most) = (begun.elapsed(), MOST.get() - had);
     assert!(took < TIME, "{what}: {took:?}");
-    assert!(most <= MB, "{what}: {most} MB");
+    assert!(most <= MB << 20, "{what}: {most} bytes");
     read
 }
 
@@ -157,6 +157,15 @@ fn what_is_referred_to_is_8_mb_long_in_all_and_no_longer() {
         assert_eq!(found, times, "{unit:?} {long}");
         let more = within_bounds(unit, &text(times + 1));
         assert_eq!(more, Err(Plain::Links), "{unit:?} {long}");
+    }
+}
+
+/// The parser alone leaves some of these out, and there is nothing to be seen of that.
+#[test]
+fn none_is_left_out_of_a_short_file() {
+    for times in [1, 30, 33, 34, 35, 100, 2_000] {
+        let read = within_bounds("short", &bomb(3_000, "[a] ", times)).unwrap();
+        assert_eq!(linked(&read), times);
     }
 }
 

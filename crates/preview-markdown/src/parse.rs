@@ -26,6 +26,8 @@ const DEEPEST: usize = 32;
 const CELLS: usize = 100_000;
 /// How long what is referred to may be, written out each time.
 const REFERRED: usize = 8 << 20;
+/// So much of that the parser writes out however short its text is.
+const ALWAYS: usize = 100_000;
 /// What the parser may take of the memory at once, a third of which it gives back before the document is made.
 const ROOM: usize = 160 << 20;
 /// What the document may, while it is made. With what the parser still has, it is less than what a preview may have in all.
@@ -119,11 +121,13 @@ fn parse(whole: &str, body: &Body, by: Instant) -> Result<Option<Document>, Plai
         let long = defs.map(|(_, def)| def.dest.len() + def.title.as_ref().map_or(0, |t| t.len()));
         let longest = long.max().unwrap_or(0);
         let most = memchr::memchr_iter(b']', text.as_bytes()).count();
-        if longest.saturating_mul(most) >= text.len() {
+        if longest.saturating_mul(most) >= text.len().max(ALWAYS) {
             return Ok(None);
         }
     }
-    let mut builder = Builder::new(body);
+    let defs = parser.reference_definitions().iter();
+    let notes = defs.filter(|(name, _)| name.starts_with('^'));
+    let mut builder = Builder::new(body, notes.map(|(_, def)| def.span.clone()).collect());
     builder.front(&whole[..body.from]);
     for (n, (event, range)) in parser.into_offset_iter().enumerate() {
         if n % STEP == 0 {
@@ -154,9 +158,10 @@ struct Builder<'a> {
     columns: usize,
     referred: usize,
     links: HashMap<(String, String), u32>,
-    /// Where notes begin that the parser may take for something else, in order.
-    notes: std::vec::IntoIter<usize>,
-    next_note: Option<usize>,
+    /// Where notes are that the parser may take for something else, in order. Of one that it does not tell of, only where
+    /// it begins.
+    notes: std::vec::IntoIter<Range<usize>>,
+    next_note: Option<Range<usize>>,
     /// Up to here all is in the document.
     seen: usize,
     /// How many lines end before this place.
@@ -188,8 +193,12 @@ fn number(n: usize) -> u32 {
 }
 
 impl<'a> Builder<'a> {
-    fn new(body: &'a Body) -> Builder<'a> {
-        let mut notes = notes(&body.text, body.blank).into_iter();
+    fn new(body: &'a Body, mut notes: Vec<Range<usize>>) -> Builder<'a> {
+        // Of two by one name it knows the first alone.
+        notes.extend(starts_of_notes(&body.text, body.blank).map(|at| at..at));
+        notes.sort_unstable_by_key(|note| (note.start, std::cmp::Reverse(note.end)));
+        notes.dedup_by_key(|note| note.start);
+        let mut notes = notes.into_iter();
         Builder {
             body,
             document: Document::default(),
@@ -624,19 +633,24 @@ impl<'a> Builder<'a> {
     /// Of the notes before `at` that nothing in the document has, each gets a paragraph. `[^1]: word` is what CommonMark
     /// has for the address of a link by the name of `^1`, which is not seen. Whoever wrote it meant a note, and wants it read.
     fn lost(&mut self, at: usize) {
-        while let Some(note) = self.next_note.filter(|note| *note < at) {
+        while let Some(note) = self.next_note.take_if(|note| note.start < at) {
             self.next_note = self.notes.next();
-            if note < self.seen {
+            if note.start < self.seen {
                 continue;
             }
-            let until = self.next_note.map_or(at, |next| next.min(at));
-            let (text, end) = note_at(&self.body.text[..until], note);
+            let next = self.next_note.as_ref().map_or(at, |next| next.start);
+            let (text, end) = if note.end > note.start {
+                whole_note(&self.body.text[note.clone()])
+            } else {
+                first_note(&self.body.text[note.start..next.min(at)])
+            };
+            let end = note.start + end;
             // Not `begin`, which looks for these.
             self.leaf = Some(Begun {
                 kind: Kind::Paragraph { is_tight: false },
                 text: self.document.text.len(),
                 spans: self.document.spans.len(),
-                source: note..end,
+                source: note.start..end,
             });
             self.say(&text, Style::default());
             self.finish(end);
@@ -655,40 +669,57 @@ fn level_of(level: HeadingLevel) -> u8 {
     level as u8
 }
 
-/// What may be before a block on its line.
-fn past_marks(line: &str) -> &str {
-    line.trim_start_matches(|c: char| {
-        matches!(c, ' ' | '\t' | '>' | '-' | '+' | '*' | '.' | ')') || c.is_ascii_digit()
+/// Where the name in brackets that `text` begins with ends, if it is followed by `:`.
+fn end_of_name(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut at = 1;
+    loop {
+        match *bytes.get(at)? {
+            b'\\' => at += 2,
+            b'[' => return None,
+            b']' => return (bytes.get(at + 1) == Some(&b':')).then_some(at + 2),
+            _ => at += 1,
+        }
+    }
+}
+
+/// Where a line begins with `[^…]:`, from `at` on, whatever may be before a block on its line.
+fn starts_of_notes(text: &str, at: usize) -> impl Iterator<Item = usize> + use<'_> {
+    let mut next = at;
+    text[at..].split_inclusive('\n').filter_map(move |line| {
+        next += line.len();
+        let bare = line.trim_start_matches(|c: char| {
+            matches!(c, ' ' | '\t' | '>' | '-' | '+' | '*' | '.' | ')') || c.is_ascii_digit()
+        });
+        let at = next - bare.len();
+        (bare.starts_with("[^") && end_of_name(&text[at..]).is_some()).then_some(at)
     })
 }
 
-/// Where a line begins with `[^…]:`, from `at` on.
-fn notes(text: &str, mut at: usize) -> Vec<usize> {
-    let mut notes = Vec::new();
-    while at < text.len() {
-        let end = memchr::memchr(b'\n', &text.as_bytes()[at..]).map_or(text.len(), |n| at + n);
-        let line = past_marks(&text[at..end]);
-        let label = line
-            .strip_prefix("[^")
-            .and_then(|rest| rest.split_once(']'));
-        if label.is_some_and(|(label, rest)| !label.contains('[') && rest.starts_with(':')) {
-            notes.push(end - line.len());
-        }
-        at = end + 1;
-    }
-    notes
+/// A line without what says that it goes on in the quote or the item of the one before it.
+fn going_on(line: &str) -> &str {
+    line.trim_start_matches([' ', '\t', '>']).trim_end()
 }
 
-/// The note at `at` as it is written, and where it ends: before a blank line or the next thing in brackets.
-fn note_at(text: &str, at: usize) -> (String, usize) {
-    let (mut all, mut end) = (String::new(), at);
-    for line in text[at..].split_inclusive('\n') {
-        let bare = if end == at { line } else { past_marks(line) };
-        let bare = bare.trim_end();
-        if bare.is_empty() || end > at && bare.starts_with('[') {
+/// The note that is all of `text`, on one line, and how long it is there.
+fn whole_note(text: &str) -> (String, usize) {
+    let lines: Vec<_> = text.lines().map(going_on).collect();
+    (lines.join(" ").trim_end().to_owned(), text.len())
+}
+
+/// The note that `text` begins with, on one line, and how long it is there: up to a blank line, or to where the next thing
+/// is said by its name.
+fn first_note(text: &str) -> (String, usize) {
+    let name = end_of_name(text).unwrap_or_default();
+    let (mut all, mut end) = (String::new(), 0);
+    for line in text.split_inclusive('\n') {
+        let bare = going_on(line);
+        // What is right after the name is the note's in any case.
+        let is_next = || end > name && bare.starts_with('[') && end_of_name(bare).is_some();
+        if end > 0 && (bare.is_empty() || !all.ends_with("]:") && is_next()) {
             break;
         }
-        if end > at {
+        if end > 0 {
             all.push(' ');
         }
         all.push_str(bare);

@@ -1,5 +1,6 @@
 //! What a document says, and how that is put together.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use crate::link::Goes;
@@ -136,27 +137,28 @@ impl Document {
         })
     }
 
-    /// The block of the heading that a link in the document means by `name` ([`Goes::Here`]). Headings of one name are
-    /// told apart by a number after it: `name`, `name-1`, `name-2`.
+    /// The block of the heading that a link in the document means by `name` ([`Goes::Here`]). One whose name another has
+    /// before it gets a number after it, the first that makes it a name of its own: `name`, `name-1`, `name-2`.
     pub fn heading(&self, name: &str) -> Option<usize> {
-        // One of these is what it is without a number, if the last part of it is one.
-        let numbered = name.rsplit_once('-').and_then(|(base, number)| {
-            let which = number.parse::<usize>().ok()?;
-            (which > 0 && which.to_string() == number).then_some((base, which))
-        });
-        let mut before = 0;
+        // Of each name that is taken, the last number that was put after it.
+        let mut taken: HashMap<String, usize> = HashMap::new();
         self.headings
             .iter()
             .map(|block| *block as usize)
             .find(|block| {
-                let own = self.name(*block);
-                match numbered {
-                    Some((base, which)) if own == base => {
-                        before += 1;
-                        before > which
-                    }
-                    _ => own == name,
+                let first = self.name(*block);
+                let mut own = first.clone();
+                let mut number = taken.get(&first).copied();
+                while let Some(last) = number.filter(|_| taken.contains_key(&own)) {
+                    own = format!("{first}-{}", last + 1);
+                    number = Some(last + 1);
                 }
+                if let Some(last) = number {
+                    taken.insert(first, last);
+                }
+                let is_it = own == name;
+                taken.insert(own, 0);
+                is_it
             })
     }
 

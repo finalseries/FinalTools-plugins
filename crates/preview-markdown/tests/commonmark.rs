@@ -209,7 +209,7 @@ fn seen(html: &str) -> Vec<String> {
             rest = &rest[next..];
         }
     }
-    // Letters with the same around them belong together, and blanks beside a block are nobody's.
+    // Letters with the same around them belong together, and blanks beside a block are nobody's, if they are not code.
     let mut runs: Vec<(String, String)> = Vec::new();
     for (text, marks) in all {
         match runs.last_mut() {
@@ -225,7 +225,7 @@ fn seen(html: &str) -> Vec<String> {
     let mut all = Vec::new();
     for (n, (text, marks)) in runs.iter().enumerate() {
         let mut text = &**text;
-        if marks != "block" {
+        if marks != "block" && !marks.split(',').any(|mark| mark == "code") {
             if is_block(n.checked_sub(1).and_then(|before| runs.get(before))) {
                 text = text.trim_start_matches(' ');
             }
@@ -309,6 +309,8 @@ fn the_comparison_sees_what_differs() {
             "<pre><code>a\nb</code></pre>",
         ),
         ("<ol start=\"2\"></ol>", "<ol></ol>"),
+        ("<p><code>  </code></p>", "<p></p>"),
+        ("<p><code> a</code></p>", "<p><code>a</code></p>"),
     ] {
         assert_ne!(seen(one), seen(other));
     }

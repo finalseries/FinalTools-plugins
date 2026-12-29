@@ -314,6 +314,19 @@ fn a_note_is_seen_as_it_is_written() {
         ("[^1]: a\n\n[^1]: b\n", &["[^1]: a", "[^1]: b"]),
         ("[^1]: a \"b\"\n", &["[^1]: a \"b\""]),
         ("[^1]:\n  note\n\ntext", &["[^1]: note", "text"]),
+        ("[^1]:\n2026\n\ntext", &["[^1]: 2026", "text"]),
+        ("> [^1]:\n> 2.5\n", &["[^1]: 2.5"]),
+        ("[^1]:\n[a]\n\n[a]", &["[^1]: [a]", "[a]"]),
+        ("[^1]: a '\n[b]: c\nd'\n", &["[^1]: a ' [b]: c d'"]),
+        ("[^a\\]b]: note\n", &["[^a\\]b]: note"]),
+        ("[^a\nb]: note\n", &["[^a b]: note"]),
+        // The same of one that the parser does not tell of.
+        (
+            "[^1]: a\n\n[^1]:\n2026\n\ntext",
+            &["[^1]: a", "[^1]: 2026", "text"],
+        ),
+        ("[^1]: a\n\n[^1]:\n[a]\n[b]: c\n", &["[^1]: a", "[^1]: [a]"]),
+        ("[^a\\]b]: a\n[^a\\]b]: c", &["[^a\\]b]: a", "[^a\\]b]: c"]),
         ("- [^1]: note\n- b\n", &["[^1]: note", "b"]),
         ("> [^1]: note\n\ntext", &["[^1]: note", "text"]),
         ("[^1]: a\n[foo]: /url\n\n[foo]", &["[^1]: a", "foo"]),
@@ -457,11 +470,73 @@ fn a_heading_is_found_by_its_name() {
         ("中文-標題", Some(3)),
         ("one-2", Some(4)),
         ("other", Some(6)),
+        ("one-1-1", Some(5)),
         ("one-3", None),
         ("One", None),
         ("", None),
         ("one-01", None),
     ] {
         assert_eq!(line(name), is, "{name}");
+    }
+    // One may have the name already that another would get.
+    let read = document("# a\n\n# a-1\n\n# a\n\n# a\n\n# a-1\n");
+    let found = ["a", "a-1", "a-2", "a-3", "a-1-1", "a-4"].map(|name| read.heading(name));
+    assert_eq!(found, [Some(0), Some(1), Some(2), Some(3), Some(4), None]);
+}
+
+/// However notes are written, no word in them is gone. Without numbers of lists, which would take some for theirs.
+#[test]
+fn no_word_of_a_note_is_lost() {
+    const PARTS: [&str; 21] = [
+        "[^1]: ",
+        "[^1]: ",
+        "[^2]:",
+        "[^3]:\n",
+        "[^a\\]b]: ",
+        "[^a\nb]: ",
+        "[^1]",
+        "\n",
+        "\n",
+        "\n\n",
+        "\r\n",
+        "> ",
+        "- ",
+        "  ",
+        "\t",
+        "\"",
+        "\"",
+        "'",
+        "(",
+        "# ",
+        " ",
+    ];
+    let mut seed = 3_u64;
+    let mut any = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    for _ in 0..40_000 {
+        let mut text = String::new();
+        let mut words = Vec::new();
+        for n in 0..1 + any(16) {
+            if any(3) == 0 {
+                // Some are only numbers.
+                words.push(format!("{}{}", ["w", ""][any(2)], 100 + n));
+                text += &words[words.len() - 1];
+            } else {
+                text += PARTS[any(PARTS.len())];
+            }
+        }
+        let read = document(&text);
+        check(&text, &read);
+        for word in &words {
+            assert!(
+                read.text.contains(word),
+                "{word} of {text:?}: {:?}",
+                read.text
+            );
+        }
     }
 }
