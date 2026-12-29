@@ -443,8 +443,8 @@ fn a_file_that_is_dropped_becomes_what_is_said_a_noise_or_music(cx: &mut TestApp
     cx.run_until_parked();
     desk.update(cx, |d, _| {
         assert_eq!(d.card, Some(Card::Dropped(at)));
-        let (sound, shot) = d.sounds.dropped.clone().unwrap();
-        assert_eq!((&*sound.name, shot), ("开门", 1));
+        let (sound, id) = d.sounds.dropped.clone().unwrap();
+        assert_eq!((&*sound.name, id), ("开门", d.board.shot(1).id));
         assert!(d.board.sounds().is_empty(), "nobody has said yet");
     });
     cx.simulate_keystrokes("escape n");
@@ -596,10 +596,7 @@ fn a_noise_that_is_changed_is_found_or_left(cx: &mut TestAppContext) {
         d.add_noise(&old, Some(0.2), cx);
         d.add_noise(&old, Some(0.6), cx);
         d.add_noise(&tone(0.5), Some(1.5), cx);
-        let swap = |d: &Desk, n: usize| {
-            let cue = &d.board.shot(0).noises[n];
-            For::Swap(cue.tag, cue.sound.clone())
-        };
+        let swap = |d: &Desk, n: usize| For::Swap(d.board.shot(0).noises[n].tag);
         // The one before it is gone when the other sound is there. That is known already, and there once.
         let what = swap(d, 1);
         d.remove_cue(Place::Noise(0, 0), cx);
@@ -630,8 +627,112 @@ fn tapped_twice_where_the_film_stands_a_noise_is_there_once(cx: &mut TestAppCont
         d.seek(from, cx);
         d.press_pad(0, cx);
         assert!(sound.is_read());
+        assert!(d.sounds.solo.is_some());
+        d.seek(3.5, cx);
+        d.press_pad(1, cx);
+        assert!(
+            d.sounds.solo.is_some(),
+            "it is heard while it comes to the board"
+        );
     });
-    assert_eq!(count(&desk, cx), 1);
+    assert_eq!(count(&desk, cx), 2);
+}
+
+#[gpui::test]
+fn the_sound_that_was_wanted_last_is_the_one(cx: &mut TestAppContext) {
+    let folder = Folder::new("last");
+    let (desk, cx) = mixes(&folder, cx);
+    let file = |name: &str, seconds: f32| {
+        let path = folder.0.join(name);
+        let Source::File { bytes, .. } = &tone(seconds).from else {
+            panic!("no file");
+        };
+        fs::write(&path, bytes).unwrap();
+        path
+    };
+    let (a, b) = (file("a.wav", 0.5), file("b.wav", 0.7));
+    // Whichever is read first.
+    desk.update(cx, |d, cx| {
+        d.load_sound(&a, For::Line(0), cx);
+        d.load_sound(&b, For::Line(0), cx);
+        d.load_sound(&a, For::Music, cx);
+        d.load_sound(&b, For::Music, cx);
+        d.load_sound(&a, For::Line(1), cx);
+        d.set_line(1, tone(1.), cx);
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let line = |n: usize| d.board.shot(n).line.as_ref().unwrap().sound.name.clone();
+        assert_eq!((&*line(0), &*line(1)), ("b", "曲子"));
+        assert_eq!(d.board.music.as_ref().unwrap().sound.name, "b");
+    });
+    // A noise finds its shot, too. What was read for another board says nothing here.
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        d.load_sound(&a, For::Noise(Some(1.4)), cx);
+        d.board.shot_mut(0).time = 20;
+    });
+    cx.run_until_parked();
+    near(noise(&desk, 1, 0, cx).at, 0.4);
+    let bad = folder.0.join("c.wav");
+    fs::write(&bad, "no sound").unwrap();
+    desk.update(cx, |d, cx| {
+        d.load_sound(&bad, For::Music, cx);
+        d.begin_new(cx);
+        d.say("新的", cx);
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| assert_eq!(&*d.said, "新的"));
+}
+
+#[gpui::test]
+fn noises_over_each_other_are_taken_one_after_the_other(cx: &mut TestAppContext) {
+    let folder = Folder::new("over");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        let noises = (1..=6).map(|n| Cue::noise(tone(0.5 + n as f32 / 100.), 0.2));
+        d.board.shot_mut(0).noises = noises.collect();
+        d.changed(cx);
+        let more: Vec<_> = d.spans().iter().map(|s| s.more).collect();
+        assert_eq!(more, [0, 0, 0, 2, 2, 2]);
+    });
+    let at = block(&desk, Place::Noise(0, 5), cx).center();
+    let mut taken = Vec::new();
+    for _ in 0..4 {
+        click(at, cx);
+        cx.run_until_parked();
+        desk.update(cx, |d, _| match d.card {
+            Some(Card::Sound(Place::Noise(0, n))) => taken.push(n),
+            other => panic!("{other:?}"),
+        });
+    }
+    assert_eq!(taken, [5, 3, 4, 5]);
+    // The one that is chosen is the one that is dragged.
+    click(at, cx);
+    pull(&desk, at, 0.2, "", cx);
+    let ats: Vec<_> = (0..6).map(|n| noise(&desk, 0, n, cx).at).collect();
+    assert!(ats[3] > 0.3, "{ats:?}");
+    assert_eq!(ats.iter().filter(|at| **at == 0.2).count(), 5);
+}
+
+#[gpui::test]
+fn music_that_is_short_already_is_not_made_longer(cx: &mut TestAppContext) {
+    let folder = Folder::new("short");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.got_sound(tone(20.), For::Music, cx);
+        d.edit_cue(Place::Music, cx, |cue| {
+            (cue.at, cue.skip, cue.till, cue.long) = (4.5, 4.5, Till::Long, 0.25);
+        });
+    });
+    let at = block(&desk, Place::Music, cx);
+    let from = point(at.left() + px(1.), at.center().y);
+    pull(&desk, from, 0.3, "", cx);
+    desk.update(cx, |d, _| {
+        let span = &d.spans()[0];
+        assert!(span.from >= 4.5, "{span:?}");
+        near(span.to, 4.75);
+    });
 }
 
 #[gpui::test]

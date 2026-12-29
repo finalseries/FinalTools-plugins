@@ -20,6 +20,8 @@ pub struct Span {
     pub rings: bool,
     /// Which row it is in, for one of the noises.
     pub row: usize,
+    /// How many others are in that row at the same time.
+    pub more: usize,
 }
 
 impl Span {
@@ -71,6 +73,7 @@ pub fn spans(board: &Board, takes: &[Take]) -> Vec<Span> {
         rings: !matches!(place, Place::Line(_))
             && to - from + cue.skip > cue.sound.seconds() + 0.06,
         row: 0,
+        more: 0,
         cue: cue.clone(),
     };
     for take in takes {
@@ -98,6 +101,16 @@ pub fn spans(board: &Board, takes: &[Take]) -> Vec<Span> {
             None => ends.push(noise.to),
         }
     }
+    for n in 0..noises.len() {
+        let (row, to) = (noises[n].row, noises[n].to - 0.02);
+        let later = (n + 1..noises.len()).take_while(|o| noises[*o].from < to);
+        for other in later.filter(|_| row == ROWS - 1).collect::<Vec<_>>() {
+            if noises[other].row == row {
+                noises[n].more += 1;
+                noises[other].more += 1;
+            }
+        }
+    }
     lines.extend(noises);
     if let Some(cue) = board.music.as_ref().filter(|_| whole > 0.) {
         let from = cue.at.clamp(0., whole - LEAST);
@@ -122,9 +135,10 @@ pub fn over(board: &Board, shot: usize) -> Option<f32> {
     (more > 0.06).then_some(more)
 }
 
-/// So long, in tenths of a second, a shot has to be for something that ends then: in halves of a second.
+/// So long, in tenths of a second, a shot has to be for something that ends then: in halves of a second. Nothing of it is cut
+/// off, but for what comes from counting.
 pub fn need(seconds: f32) -> u32 {
-    ((((seconds - 0.05) * 2.).ceil() * 5.) as u32).clamp(5, crate::board::LONGEST)
+    ((((seconds - 0.001) * 2.).ceil() * 5.) as u32).clamp(5, crate::board::LONGEST)
 }
 
 #[cfg(test)]
@@ -176,7 +190,7 @@ pub(crate) mod tests {
         assert_eq!((over(&board, 1), over(&board, 0)), (Some(1.), None));
         assert_eq!(
             (need(4.), need(4.04), need(4.2), need(0.1)),
-            (40, 40, 45, 5)
+            (40, 45, 45, 5)
         );
         // The shot is shorter now, and the noise still in it. What is said ends with the film.
         board.shot_mut(0).time = 5;

@@ -436,7 +436,7 @@ impl Board {
 
     /// Where the sound is now. None when it is gone.
     pub fn place(&self, tag: Tag) -> Option<Place> {
-        let is = |cue: &Cue| cue.tag.is(tag);
+        let is = |cue: &Cue| cue.tag.number() == tag.number();
         let mut shots = self.shots.iter().enumerate();
         let of = shots.find_map(|(shot, s)| match s.noises.iter().position(is) {
             Some(n) => Some(Place::Noise(shot, n)),

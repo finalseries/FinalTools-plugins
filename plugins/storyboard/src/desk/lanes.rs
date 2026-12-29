@@ -320,6 +320,8 @@ impl Desk {
             );
         let mut all = vec![ground.into_any_element()];
         let mut says = None;
+        // Over all others, for they may be in the same place.
+        let mut top_most = None;
         for span in &spans {
             let at = self.block_place(span, segs, &lanes);
             let (left, top) = (f32::from(at.origin.x), f32::from(at.origin.y) - 2.);
@@ -331,9 +333,14 @@ impl Desk {
             }
             if left + wide > 0. && left < room {
                 let chosen = held.is_some() || self.card == Some(Card::Sound(span.place));
-                all.push(self.block(span, segs, at, chosen, &said, cx));
+                let block = self.block(span, segs, at, chosen, &said, cx);
+                match chosen {
+                    true => top_most = Some(block),
+                    false => all.push(block),
+                }
             }
         }
+        all.extend(top_most);
         if cues::rows(&spans) == 0 {
             let hint = div()
                 .absolute()
@@ -426,6 +433,10 @@ impl Desk {
         let mut name = self.called(mine);
         if span.rings {
             name = format!("↻ {name}");
+        }
+        if span.more > 0 {
+            // They lie over each other, and each tap takes the next one.
+            name = format!("+{} {name}", span.more);
         }
         if mine == Place::Music && span.cue.skip > 0.05 {
             name = format!("{name}　从 {} 放起", minutes(span.cue.skip));
@@ -650,10 +661,11 @@ impl Desk {
             }
             (Part::Start, _) => {
                 let first = (was.from - was.cue.skip).max(0.);
-                let mut from =
-                    second((grab.ends.0 + far).max(0.)).clamp(first, (was.to - 0.5).max(first));
+                // As short as its end can make it, or as it is already.
+                let last = (was.to - 0.2).max(was.from);
+                let mut from = second((grab.ends.0 + far).max(0.)).clamp(first, last);
                 if let Some((near, _)) = self.pulls(&segs, from, red) {
-                    if near < was.to - 0.4 && near >= first {
+                    if (first..=last).contains(&near) {
                         from = near;
                     }
                 }
@@ -785,8 +797,12 @@ impl Desk {
         };
         cx.notify();
         if !grab.goes {
-            if self.shut != Some(Card::Sound(grab.place)) {
-                self.open_sound(grab.place, grab.from.x, cx);
+            let next = match self.shut == Some(Card::Sound(grab.place)) {
+                true => self.under(grab.place, grab.from),
+                false => Some(grab.place),
+            };
+            if let Some(place) = next {
+                self.open_sound(place, grab.from.x, cx);
             }
             return;
         }
@@ -803,6 +819,18 @@ impl Desk {
             Some(_) => self.hear_cue(grab.place, cx),
             None => {}
         }
+    }
+
+    /// The next one of the blocks that lie over each other there. None if there is only this one.
+    fn under(&self, mine: Place, at: Point<Pixels>) -> Option<Place> {
+        let spans = self.spans();
+        let (segs, lanes) = (self.segs(), self.lanes(&spans));
+        let row = self.frame().row();
+        let at = at - point(px(row.x), px(row.y));
+        let there = |s: &&Span| self.block_place(s, &segs, &lanes).contains(&at);
+        let all: Vec<_> = spans.iter().filter(there).map(|s| s.place).collect();
+        let n = all.iter().position(|p| *p == mine)?;
+        Some(all[(n + 1) % all.len()]).filter(|next| *next != mine)
     }
 
     pub(super) fn undo_sound(&mut self, cx: &mut Context<Self>) {

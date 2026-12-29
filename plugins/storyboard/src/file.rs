@@ -1,6 +1,7 @@
 //! A board as a file: a zip with `board.json`, the reference pictures and the sounds. Marks are lists of whole numbers there, tenths of a
 //! unit and thousandths of the pressure.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{Cursor, ErrorKind, Read, Write};
@@ -256,7 +257,12 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
         music: None,
     };
     let mut sounds = Vec::new();
+    let mut files = HashSet::new();
     for value in all["sounds"].as_array().into_iter().flatten() {
+        // Each file is one sound, or there would be more in memory than can be saved.
+        if value["file"].as_str().is_some_and(|f| !files.insert(f)) {
+            return Err(broken());
+        }
         sounds.push(Arc::new(unsound(&mut zip, value).ok_or_else(broken)?));
     }
     // None is no sound, and one that cannot be read breaks the file.
@@ -270,6 +276,7 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
         return Err(broken());
     }
     let mut pictures: Vec<(String, Arc<Reference>)> = Vec::new();
+    let mut ids = HashSet::new();
     for shot in shots {
         let one = |from: &[&'static str], what: &Value| {
             let found = from.iter().find(|w| Some(**w) == what.as_str());
@@ -307,6 +314,9 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
         };
         let text = |what: &Value| what.as_str().unwrap_or_default().to_string();
         let time = shot["time"].as_u64().unwrap_or_default();
+        let id = shot["id"].as_u64().and_then(|id| u32::try_from(id).ok());
+        // No two shots are known by the same one.
+        let id = id.filter(|id| ids.insert(*id)).unwrap_or(0);
         let noises = shot["noises"].as_array().map_or(&[][..], |all| all);
         if noises.len() > NOISES {
             return Err(broken());
@@ -323,10 +333,12 @@ pub fn unpack(bytes: &[u8]) -> Result<Board, String> {
             last: picture(&shot["last"]).ok_or_else(broken)?,
             line: cue(&shot["line"])?,
             noises: noises?.into_iter().flatten().collect(),
-            id: shot["id"]
-                .as_u64()
-                .map_or(0, |id| id.try_into().unwrap_or(0)),
+            id,
         }));
+    }
+    // It could be opened, but never saved again.
+    if !has_room(&board, 0) {
+        return Err(broken());
     }
     Ok(board)
 }
@@ -919,6 +931,13 @@ pub(crate) mod tests {
         assert!(with(many.clone()).is_ok());
         many["shots"][0]["noises"] = vec![cue; NOISES + 1].into();
         assert!(with(many).is_err());
+        let mut twice = sound.clone();
+        let shot = &mut twice["shots"][0];
+        shot["id"] = 7.into();
+        let shot = shot.clone();
+        twice["shots"] = json!([shot, shot]);
+        let twice = with(twice).unwrap();
+        assert_eq!((twice.shot(0).id, twice.shot(1).id), (7, 0));
         for (what, value) in [
             ("sound", json!(1)),
             ("till", json!("x")),

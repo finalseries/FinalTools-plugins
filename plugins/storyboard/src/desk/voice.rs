@@ -318,9 +318,9 @@ impl Desk {
                     let blue = gpui::Hsla::from(gpui::rgb(0x7b8fd6)).opacity(0.28);
                     all.push(ducks.when(on, |d| d.bg(blue)).into_any_element());
                 }
-                let (tag, old) = (cue.tag, cue.sound.clone());
+                let tag = cue.tag;
                 let swap = self.act("换一个", false, cx, move |desk, cx| {
-                    desk.ask_sound(For::Swap(tag, old.clone()), cx)
+                    desk.ask_sound(For::Swap(tag), cx)
                 });
                 all.push(swap.into_any_element());
             }
@@ -386,8 +386,8 @@ impl Desk {
 
     /// What a sound is that was dropped. A long one is music, and a short one is said.
     pub(super) fn dropped_card(&self, cx: &mut Context<Self>) -> Option<Vec<AnyElement>> {
-        let (sound, shot) = self.sounds.dropped.as_ref()?;
-        let (sound, shot) = (sound.clone(), *shot);
+        let (sound, id) = self.sounds.dropped.clone()?;
+        let shot = self.board.shots.iter().position(|s| s.id == id)?;
         let listen = {
             let sound = sound.clone();
             let on = self.tries(&sound).is_some();

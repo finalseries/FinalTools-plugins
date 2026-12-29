@@ -49,15 +49,19 @@ impl Mix {
     pub fn new(spans: &[Span], whole: f32) -> Mix {
         let track = |s: &Span| {
             let sound = &s.cue.sound;
-            let cut = s.rings || s.to < s.from + sound.seconds() - s.cue.skip - 0.03;
+            let wave = sound.wave();
+            let heard = frame(s.to) - frame(s.from) + frame(s.cue.skip);
+            let left = wave.frames().saturating_sub(heard) as f32 / RATE as f32;
             let out = match s.place {
                 Place::Music => OUT,
                 _ if s.rings && s.to > whole - 0.05 => 1.,
-                _ if cut => CUT,
+                _ if s.rings || left > 0.03 => CUT,
+                // Hardly anything is missing, and that makes no click.
+                _ if left > 0. => IN,
                 _ => 0.,
             };
             Track {
-                wave: sound.wave(),
+                wave,
                 ring: s.rings.then(|| sound.ring()),
                 from: s.from,
                 to: s.to,
@@ -271,6 +275,21 @@ mod tests {
         let mut part = vec![[0.; 2]; 500];
         mix.render(frame(1.2), &mut part);
         assert_eq!(part, all[frame(1.2)..frame(1.2) + 500]);
+    }
+
+    #[test]
+    fn hardly_shorter_it_ends_without_a_click() {
+        let mut board = board();
+        let mut cue = Cue::noise(sound("a", 1.02), 0.);
+        cue.long = 1.;
+        board.shot_mut(0).noises = vec![cue];
+        let mut all = vec![[0.; 2]; frame(1.1)];
+        mix(&board).render(0, &mut all);
+        let end = frame(1.);
+        assert!(all[end - 1][0].abs() < 0.01 && all[end] == [0.; 2]);
+        // Before that it is as loud as ever.
+        let loud = |at: usize| all[at..at + 200].iter().fold(0f32, |l, s| l.max(s[0]));
+        assert!(loud(end - 600) > 0.3);
     }
 
     #[test]

@@ -39,10 +39,20 @@ pub(super) enum For {
     /// A noise in this second. Where there is none, where the film is.
     Noise(Option<f32>),
     Music,
-    /// It comes in place of another one, if that is still there.
-    Swap(Tag, Arc<Sound>),
+    /// It comes in place of the sound of this one, if that is still there.
+    Swap(Tag),
     /// Nobody has said it yet: it was let go here, on this shot.
     Ask(Point<Pixels>, usize),
+}
+
+/// What can only have one sound: the last one that somebody asked for.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Only {
+    /// What is said in the shot with this [`id`](crate::board::Shot::id).
+    Line(u32),
+    Music,
+    Swap(u64),
+    Ask,
 }
 
 /// What is written down now.
@@ -77,8 +87,10 @@ pub(super) struct Sounds {
     made: HashMap<&'static str, Arc<Sound>>,
     /// Noises from files and from the microphone, for the pads.
     pub own: Vec<Arc<Sound>>,
-    /// The one of which nobody has said what it is.
-    pub dropped: Option<(Arc<Sound>, usize)>,
+    /// The one of which nobody has said what it is, and the [`id`](crate::board::Shot::id) of the shot it was let go on.
+    pub dropped: Option<(Arc<Sound>, u32)>,
+    /// How often somebody has asked for a sound. One that was read for an earlier time is not wanted any more.
+    turns: HashMap<Only, u64>,
     pub grab: Option<lanes::Grab>,
     pub louder: Option<lanes::Louder>,
     /// Where the block was tapped of which the card is open.
@@ -126,7 +138,9 @@ impl Desk {
     pub(super) fn remix(&mut self) {
         match &self.sounds.speaker {
             Some(speaker) => speaker.change(self.mix()),
-            None => self.begin_sound(),
+            None if self.player.runs() => self.begin_sound(),
+            // One that is tried goes on.
+            None => {}
         }
     }
 
@@ -186,6 +200,7 @@ impl Desk {
             to: sound.seconds(),
             rings: false,
             row: 0,
+            more: 0,
         };
         self.sounds.solo = Some(Solo {
             sound: sound.clone(),
@@ -223,6 +238,8 @@ impl Desk {
         self.pause(cx);
         self.unskim(cx);
         self.card = Some(Card::Voice);
+        let id = self.board.id(self.slot.shot);
+        self.asks(Only::Line(id));
         self.record(Taken::Line(self.slot.shot), cx);
     }
 
@@ -361,6 +378,8 @@ impl Desk {
             return;
         }
         self.keep(cx);
+        let id = self.board.id(shot);
+        self.asks(Only::Line(id));
         let shot = self.board.shot_mut(shot);
         // Nobody has said how long it is: as long as what is said.
         if shot.time == 0 {
@@ -373,6 +392,7 @@ impl Desk {
     fn set_music(&mut self, sound: Arc<Sound>, cx: &mut Context<Self>) {
         if self.has_room(&sound, Some(Place::Music), cx) {
             self.keep(cx);
+            self.asks(Only::Music);
             self.board.music = Some(Cue::music(sound));
             self.changed(cx);
         }
@@ -420,6 +440,16 @@ impl Desk {
     pub(super) fn remove_cue(&mut self, place: Place, cx: &mut Context<Self>) {
         self.card = None;
         self.keep(cx);
+        match place {
+            Place::Line(shot) => {
+                let id = self.board.id(shot);
+                self.asks(Only::Line(id));
+            }
+            Place::Music => {
+                self.asks(Only::Music);
+            }
+            Place::Noise(..) => {}
+        }
         self.board.remove_cue(place);
         self.changed(cx);
     }
@@ -546,19 +576,38 @@ impl Desk {
         .detach();
     }
 
-    /// What the shot is known by that a sound is for: others may come before it until the sound is there.
-    fn whose(&mut self, what: &For) -> Option<u32> {
-        match what {
-            For::Line(shot) | For::Ask(_, shot) => Some(self.board.id(*shot)),
-            _ => None,
-        }
+    /// What the shot is known by that a sound is for, and how many seconds after its start: others may come before it until the
+    /// sound is there.
+    fn whose(&mut self, what: &For) -> Option<(u32, f32)> {
+        let (shot, into) = match what {
+            For::Line(shot) | For::Ask(_, shot) => (*shot, 0.),
+            For::Noise(second) => cues::shot_at(&self.takes(), (*second)?)?,
+            _ => return None,
+        };
+        Some((self.board.id(shot), into))
+    }
+
+    /// Somebody asks for a sound once more. What was asked for earlier is not wanted any more.
+    fn asks(&mut self, only: Only) -> u64 {
+        let turn = self.sounds.turns.entry(only).or_default();
+        *turn += 1;
+        *turn
     }
 
     /// The same for where that shot is now. None when it is gone.
-    fn still(&self, what: For, whose: Option<u32>) -> Option<For> {
-        let shot = || self.board.shots.iter().position(|s| Some(s.id) == whose);
+    fn still(&self, what: For, whose: Option<(u32, f32)>) -> Option<For> {
+        let shot = || {
+            let id = whose?.0;
+            self.board.shots.iter().position(|s| s.id == id)
+        };
         Some(match what {
             For::Line(_) => For::Line(shot()?),
+            For::Noise(Some(_)) => {
+                let (shot, into) = (shot()?, whose?.1);
+                let take = self.takes().into_iter().find(|t| t.shot == shot)?;
+                let into = cues::begins(into, take.long as f32 / 10.);
+                For::Noise(Some(take.from as f32 / 10. + into))
+            }
             For::Ask(at, _) => For::Ask(at, shot()?),
             other => other,
         })
@@ -566,6 +615,19 @@ impl Desk {
 
     pub(super) fn load_sound(&mut self, path: &Path, what: For, cx: &mut Context<Self>) {
         let whose = self.whose(&what);
+        let only = match (&what, whose) {
+            (For::Line(_), Some((id, _))) => Some(Only::Line(id)),
+            (For::Music, _) => Some(Only::Music),
+            (For::Swap(tag), _) => {
+                if self.board.place(*tag) == Some(Place::Music) {
+                    self.asks(Only::Music);
+                }
+                Some(Only::Swap(tag.number()))
+            }
+            (For::Ask(..), _) => Some(Only::Ask),
+            _ => None,
+        };
+        let turn = only.map(|only| (only, self.asks(only)));
         self.say(format!("正在读「{}」…", name(path)), cx);
         let from = path.to_path_buf();
         let read = cx.background_spawn(async move {
@@ -584,15 +646,17 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let read = read.await;
             let _ = this.update(cx, |desk, cx| {
+                // Another board is open, or another sound was wanted since.
+                let last = |(only, turn)| desk.sounds.turns.get(&only) == Some(&turn);
+                if !Arc::ptr_eq(&place.0, &desk.place.0) || !turn.is_none_or(last) {
+                    return;
+                }
                 (desk.said, desk.hush) = (SharedString::default(), None);
                 match read {
-                    Ok(sound) if Arc::ptr_eq(&place.0, &desk.place.0) => {
-                        match desk.still(what, whose) {
-                            Some(what) => desk.got_sound(sound, what, cx),
-                            None => desk.say("那一格已经不在了，声音没有放进去", cx),
-                        }
-                    }
-                    Ok(_) => {}
+                    Ok(sound) => match desk.still(what, whose) {
+                        Some(what) => desk.got_sound(sound, what, cx),
+                        None => desk.say("那一格已经不在了，声音没有放进去", cx),
+                    },
                     Err(e) => desk.say(e, cx),
                 }
                 cx.notify();
@@ -628,11 +692,9 @@ impl Desk {
                 self.set_music(sound, cx);
                 self.begin_mix(cx);
             }
-            For::Swap(tag, old) => {
+            For::Swap(tag) => {
                 // It may have been moved since, or others were removed before it.
-                let place = self.board.place(tag);
-                let same = |p: &Place| self.board.cue(*p).is_some_and(|c| c.sound == old);
-                let Some(place) = place.filter(same) else {
+                let Some(place) = self.board.place(tag) else {
                     return self.say("那个声音已经不在了，没有换", cx);
                 };
                 if !self.has_room(&sound, Some(place), cx) {
@@ -654,7 +716,7 @@ impl Desk {
                 self.hear_cue(place, cx);
             }
             For::Ask(at, shot) => {
-                self.sounds.dropped = Some((sound, shot));
+                self.sounds.dropped = Some((sound, self.board.id(shot)));
                 self.card = Some(Card::Dropped(at));
             }
         }

@@ -215,8 +215,8 @@ impl Tag {
         Tag(NEXT.fetch_add(1, Ordering::Relaxed))
     }
 
-    pub fn is(self, other: Tag) -> bool {
-        self.0 == other.0
+    pub fn number(self) -> u64 {
+        self.0
     }
 }
 
