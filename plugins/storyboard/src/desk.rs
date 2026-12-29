@@ -1,10 +1,11 @@
 //! The window: a board, the hand that draws on it, and what is around it.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
@@ -13,27 +14,33 @@ use gpui::{
 };
 
 use crate::board::{
-    Board, Dot, History, Layer, Layout, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
+    Board, Dot, History, Layer, Mark, Picture, Reference, Shot, Slot, Stroke, SHOTS, WIDE,
 };
 use crate::export::{self, Made, Show};
 use crate::file::{self, Seen};
 use crate::hand::Hand;
+use crate::icons;
 use crate::marks;
-use crate::pdf;
 use crate::pen::{self, Pen};
-use crate::prompt;
-use crate::sheet::{per, Area, Sheet, What};
-use crate::store::Store;
-use bars::Menu;
+use crate::sheet::Area;
+use crate::store::{Beside, Store};
 use canvas::{Cell, Growth};
-use play::Player;
-use shots::{Carried, Held};
-use tip::{ERASERS, LETTERS, PENS, USUAL};
-use words::{Fields, Writing};
+use cards::Card;
+use frame::{Frame, Skin, View};
+use give::Give;
+use play::{Player, Print};
+use shots::{Carried, Held, Pull};
+use tip::{ERASERS, LETTERS, PENS};
+use words::{Fields, What, Writing};
 
 mod bars;
 mod canvas;
+mod cards;
+mod frame;
+mod give;
+mod pens;
 mod play;
+mod row;
 mod shots;
 #[cfg(test)]
 mod tests;
@@ -44,9 +51,20 @@ mod words;
 const SAVE: Duration = Duration::from_secs(2);
 /// How long after it could not be.
 const AGAIN: Duration = Duration::from_secs(15);
+/// How long the picture flies from where it was to where it will be.
+const FLIGHT: f32 = 0.3;
+/// How long after a line the names around the picture come back.
+const CALM: Duration = Duration::from_millis(650);
+/// A press of the space bar that is shorter plays; a longer one holds the picture.
+const TAP: Duration = Duration::from_millis(260);
+/// How far beside a picture a line may begin, in pixels.
+const BESIDE: f32 = 70.;
 
-const DRAFTS: [u32; 5] = [0x8db9ec, 0xf0a39b, 0x9ccc9c, 0xc9b3e6, 0xc4c4ca];
-const INKS: [u32; 5] = [0x1c1c1e, 0xd9372c, 0x1f6fd6, 0x2e7d4f, 0x8a8a90];
+const DRAFT: u32 = 0x6aa6ea;
+const INKS: [u32; 5] = [0x1c1c1e, 0xd9372c, 0x1f6fd6, 0x2a8049, 0x8a8a90];
+
+/// Whether something may be seen on its way.
+static MOVES: LazyLock<bool> = LazyLock::new(|| !cfg!(test) && pen::moves());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Tool {
@@ -60,22 +78,91 @@ enum Tool {
     Words,
 }
 
-/// Where the page is in the window: how far its corner is from the drawing's, and how large a unit of it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct View {
-    x: f32,
-    y: f32,
-    k: f32,
+impl Tool {
+    /// One of the things that the marker does.
+    fn marks(self) -> bool {
+        !matches!(self, Tool::Pen | Tool::Eraser)
+    }
+
+    fn sign(self) -> &'static str {
+        match self {
+            Tool::Pen => icons::PEN,
+            Tool::Eraser => icons::ERASER,
+            Tool::Hand => icons::HAND,
+            Tool::Camera => icons::CAMERA,
+            Tool::Subject => icons::SUBJECT,
+            Tool::Frame => icons::FRAME,
+            Tool::Words => icons::WORDS,
+        }
+    }
 }
 
 /// A mark that is being drawn.
 struct Live {
     slot: Slot,
-    area: Area,
     mark: Mark,
     hand: Hand,
     /// How it is on the layer so far. Marks that are no strokes are not on one.
     growth: Option<Growth>,
+}
+
+/// The hand holds the picture.
+struct Pan {
+    from: Point<Pixels>,
+    view: View,
+    moved: bool,
+    /// With the pen's button or the mouse's other one, which show the ring when nothing is moved.
+    ring: bool,
+}
+
+/// What came of it when the hand was lifted.
+#[derive(PartialEq)]
+enum Did {
+    Nothing,
+    /// A mark is picked, and something can be done with it.
+    Mark,
+    /// A shot on the wall was only tapped.
+    Tap,
+    /// The seconds were only tapped.
+    Seconds,
+}
+
+/// A number on its way to another one.
+struct Glide {
+    from: f32,
+    to: f32,
+    since: Option<Instant>,
+}
+
+impl Glide {
+    fn new(at: f32) -> Glide {
+        Glide {
+            from: at,
+            to: at,
+            since: None,
+        }
+    }
+
+    fn now(&self) -> f32 {
+        let Some(since) = self.since else {
+            return self.to;
+        };
+        let left = 1. - (since.elapsed().as_secs_f32() / 0.25).min(1.);
+        self.to + (self.from - self.to) * left.powi(3)
+    }
+
+    /// True as long as it is on its way.
+    fn go(&mut self, to: f32) -> bool {
+        if to != self.to {
+            (self.from, self.to) = (self.now(), to);
+            self.since = MOVES.then(Instant::now);
+        }
+        let done = self.since.is_none_or(|s| s.elapsed().as_secs_f32() > 0.25);
+        if done {
+            self.since = None;
+        }
+        !done
+    }
 }
 
 /// Where the board is saved. Only one thread at a time saves it.
@@ -96,6 +183,8 @@ impl Place {
 
 pub struct Desk {
     store: Store,
+    /// The window it is in, which the clipboard wants to know.
+    own: gpui::AnyWindowHandle,
     focus: FocusHandle,
     board: Board,
     history: History,
@@ -111,48 +200,72 @@ pub struct Desk {
     warned: bool,
 
     tool: Tool,
+    /// What the marker does when it is taken.
+    marker: Tool,
+    /// The layer of the pen that was in the hand last, and the one that is erased if it is always the same.
     layer: Layer,
-    /// Which of [`PENS`], [`ERASERS`] and [`LETTERS`], and which of the colours each layer has.
-    widths: [usize; 3],
-    colors: [usize; 2],
+    rubs: Option<Layer>,
+    /// Which of [`PENS`] for the draft and for the ink, of [`ERASERS`] and of [`LETTERS`].
+    widths: [usize; 4],
+    color: usize,
     show: Show,
-    /// The page is as a program gets it that makes a video: [`Show::PLAIN`], whatever is in `show`.
-    plain: bool,
 
     /// The picture that is worked on.
     slot: Slot,
-    page: usize,
-    /// It alone is seen.
-    alone: bool,
+    /// All shots are seen.
+    wall: bool,
+    /// The shots are still where they are on the wall, while the picture flies away from it.
+    gone: bool,
     view: View,
-    /// All of the page or the picture is to be seen, whatever size the window has.
+    /// It is where it belongs, whatever size the window has.
     fits: bool,
-    /// Where the drawing is in the window.
+    /// From where it flies there, and since when.
+    fly: Option<(View, Instant)>,
+    /// To which side the shot before went.
+    slide: Option<(f32, Instant)>,
+    /// The wheel that turned the wall into a picture turns on for a while.
+    quiet: Option<Instant>,
+    /// The whole window.
     bounds: Bounds<Pixels>,
     cells: HashMap<Slot, Cell>,
+    prints: HashMap<(Slot, Print), play::Printed>,
     /// Pieces of the screen that nobody will see again.
     old: Vec<Arc<gpui::RenderImage>>,
     live: Option<Live>,
+    /// Somebody draws, so what is around the picture is not seen.
+    draws: bool,
+    calm: Option<Task<()>>,
     /// The mark that is picked: the picture, and which of its marks.
     picked: Option<(Slot, usize)>,
     held: Option<Held>,
     carried: Option<Carried>,
-    /// The board is seen as a film, and not as a page.
-    player: Option<Player>,
+    pull: Option<Pull>,
+    player: Player,
+    /// How far up the row of shots is, whether the mouse is on it, and whether it was folded there.
+    up: Glide,
+    near: bool,
+    folded: bool,
+    /// The list beside the picture, and what it was measured for.
+    list: gpui::ListState,
+    listed: (u64, usize, usize),
     /// What is known of the shot that is worked on.
     fields: Fields,
     /// What is typed now, and in the shot of which number. All of it is one step.
     typing: Option<(usize, What)>,
     note: Option<Writing>,
-    /// Where the mouse or the pen is, if it is in the drawing.
+    /// The page on which the board is handed over.
+    give: Option<Give>,
+    /// Where the mouse or the pen is, if it is in the window.
     over: Option<Point<Pixels>>,
-    /// Where the hand holds the page.
-    pan: Option<Point<Pixels>>,
-    space: bool,
+    pan: Option<Pan>,
+    space: Option<Instant>,
 
-    menu: Option<Menu>,
-    /// Where the button of [`Menu::Ratios`] begins.
-    ratios: Rc<std::cell::Cell<Pixels>>,
+    card: Option<Card>,
+    /// The one that the press closed. Its button does not open it again.
+    shut: Option<Card>,
+    /// Where the cards belong, by name, and where nothing is drawn because something lies there.
+    spots: Rc<RefCell<HashMap<&'static str, Bounds<Pixels>>>>,
+    solid: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     said: SharedString,
     hush: Option<Task<()>>,
     /// A pen touches. The mouse that Windows moves along with it does not count.
@@ -180,9 +293,9 @@ impl Desk {
             me.update(cx, |desk, cx| desk.goes(cx)).unwrap_or(true)
         });
         // The space bar is let go in another window.
-        cx.observe_window_activation(window, |desk, _, _| desk.space = false)
+        cx.observe_window_activation(window, |desk, _, _| desk.space = None)
             .detach();
-        // The keys go to the page again when what they were for is gone, such as the box of a note.
+        // The keys go to the picture again when what they were for is gone, such as the box of a note.
         cx.on_focus_lost(window, |desk, window, cx| window.focus(&desk.focus, cx))
             .detach();
         // The board that was open last. What cannot be read stays as it is, and is said.
@@ -200,6 +313,7 @@ impl Desk {
         }
         let mut desk = Desk {
             store,
+            own: window.window_handle(),
             focus,
             board,
             history: History::default(),
@@ -211,36 +325,52 @@ impl Desk {
             alarm: false,
             warned: false,
             tool: Tool::Pen,
+            marker: Tool::Camera,
             layer: Layer::Ink,
-            widths: [USUAL[1]; 3],
-            colors: [0, 0],
+            rubs: None,
+            widths: [3; 4],
+            color: 0,
             show: Show::default(),
-            plain: false,
             slot: Slot::default(),
-            page: 0,
-            alone: false,
+            wall: false,
+            gone: false,
             view: View {
                 x: 0.,
                 y: 0.,
                 k: 1.,
             },
             fits: true,
+            fly: None,
+            slide: None,
+            quiet: None,
             bounds: Bounds::default(),
             cells: HashMap::new(),
+            prints: HashMap::new(),
             old: Vec::new(),
             live: None,
+            draws: false,
+            calm: None,
             picked: None,
             held: None,
             carried: None,
-            player: None,
+            pull: None,
+            player: Player::default(),
+            up: Glide::new(0.),
+            near: false,
+            folded: false,
+            list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(200.)),
+            listed: (0, 0, 0),
             fields: Fields::new(window, cx),
             typing: None,
             note: None,
+            give: None,
             over: None,
             pan: None,
-            space: false,
-            menu: None,
-            ratios: Rc::default(),
+            space: None,
+            card: None,
+            shut: None,
+            spots: Rc::default(),
+            solid: Rc::default(),
             said: SharedString::default(),
             hush: None,
             touched: false,
@@ -368,11 +498,12 @@ impl Desk {
         (self.path, self.board) = (path, board);
         self.history = History::default();
         self.end_typing(cx);
-        self.picked = None;
-        self.drop_player();
+        (self.picked, self.card, self.give) = (None, None, None);
+        self.player = Player::default();
         (self.changes, self.saved, self.alarm) = (0, 0, false);
         self.forget();
-        (self.slot, self.page, self.alone, self.fits) = (Slot::default(), 0, false, true);
+        (self.slot, self.wall, self.fits) = (Slot::default(), false, true);
+        self.land();
         self.refill(cx);
         cx.notify();
         true
@@ -457,169 +588,6 @@ impl Desk {
         }
     }
 
-    // Copies.
-
-    fn copy(&mut self, one: bool, window: &Window, cx: &mut Context<Self>) {
-        self.settle(cx);
-        let (board, slot, page, show) = (self.board.clone(), self.slot, self.page, self.shows());
-        let what = if one { self.title() } else { "整页".into() };
-        let what = format!("{what}{}", if self.plain { "的线稿" } else { "" });
-        let made = cx.background_spawn(async move {
-            let made = if one {
-                export::cell(&board, slot, show)
-            } else {
-                export::page(&board, page, show)
-            };
-            made.png().map(|png| (png, made))
-        });
-        let window = window.window_handle();
-        self.say("正在复制…", cx);
-        cx.spawn(async move |this, cx| {
-            let made = made.await;
-            let _ = window.update(cx, |_, window, cx| {
-                let done = made.and_then(|(png, made)| put(&png, &made, window, cx));
-                let _ = this.update(cx, |desk, cx| match done {
-                    Ok(()) => desk.say(format!("已复制{what}"), cx),
-                    Err(e) => desk.say(e, cx),
-                });
-            });
-        })
-        .detach();
-    }
-
-    /// What goes to a program with the pictures.
-    fn copy_prompt(&mut self, cx: &mut Context<Self>) {
-        self.settle(cx);
-        match prompt::prompt(&self.board, self.page, self.slot.shot) {
-            Ok(text) => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-                self.say("已复制提示词。图片要另外复制，一起交给 AI", cx);
-            }
-            Err(why) => self.say(why, cx),
-        }
-    }
-
-    /// The page, or `one` picture of it.
-    fn ask_save_picture(&mut self, one: bool, cx: &mut Context<Self>) {
-        self.settle(cx);
-        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
-        let plain = if self.plain { " 线稿" } else { "" };
-        let which = if one {
-            self.title()
-        } else {
-            format!("第 {} 页", self.page + 1).into()
-        };
-        let name_ = format!("{stem} {which}{plain}.png");
-        let folder = self.path.parent().unwrap_or(&self.store.folder);
-        let asked = cx.prompt_for_new_path(&existing(folder), Some(&name_));
-        let (board, slot, page, show) = (self.board.clone(), self.slot, self.page, self.shows());
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = asked.await else {
-                return;
-            };
-            if path.extension().is_none() {
-                // The dialog has not asked about this one.
-                path = file::free(&path.with_extension("png"));
-            }
-            let to = path.clone();
-            let done = cx.background_spawn(async move {
-                let made = if one {
-                    export::cell(&board, slot, show)
-                } else {
-                    export::page(&board, page, show)
-                };
-                let png = made.png()?;
-                file::write(&to, &png).map_err(|e| format!("图片没有存下来：{e}"))
-            });
-            let done = done.await;
-            let _ = this.update(cx, |desk, cx| match done {
-                Ok(()) => desk.say(format!("已存成「{}」", name(&path)), cx),
-                Err(e) => desk.say(e, cx),
-            });
-        })
-        .detach();
-    }
-
-    /// All pages in one file, to print or to send.
-    fn ask_save_pdf(&mut self, cx: &mut Context<Self>) {
-        self.settle(cx);
-        let used = self.board.used();
-        if used == 0 {
-            return self.say("还没有画东西，先画一格再存 PDF", cx);
-        }
-        let stem = self.path.file_stem().unwrap_or_default().to_string_lossy();
-        let plain = if self.plain { " 线稿" } else { "" };
-        let folder = self.path.parent().unwrap_or(&self.store.folder);
-        let asked = cx.prompt_for_new_path(&existing(folder), Some(&format!("{stem}{plain}.pdf")));
-        let (board, show) = (self.board.clone(), self.shows());
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(mut path))) = asked.await else {
-                return;
-            };
-            if path.extension().is_none() {
-                // The dialog has not asked about this one.
-                path = file::free(&path.with_extension("pdf"));
-            }
-            let _ = this.update(cx, |desk, cx| desk.say("正在存 PDF…", cx));
-            let to = path.clone();
-            let done = cx.background_spawn(async move {
-                let pages = export::pages(&board, show)?;
-                let made = pdf::file(&pages)?;
-                file::write(&to, &made).map_err(|e| format!("PDF 没有存下来：{e}"))?;
-                Ok::<_, String>(pages.len())
-            });
-            let done = done.await;
-            let _ = this.update(cx, |desk, cx| match done {
-                Ok(n) => desk.say(format!("已存成「{}」，共 {n} 页", name(&path)), cx),
-                Err(e) => desk.say(e, cx),
-            });
-        })
-        .detach();
-    }
-
-    /// Every picture for a program, one file each, and what is said about them.
-    fn ask_files(&mut self, cx: &mut Context<Self>) {
-        self.settle(cx);
-        if prompt::files(&self.board).0.is_empty() {
-            return self.say("线稿层还没有画，没有图可以给 AI", cx);
-        }
-        let asked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("存到这里".into()),
-        });
-        let name_ = format!("{} 给 AI", name(&self.path));
-        let board = self.board.clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = asked.await else {
-                return;
-            };
-            let Some(folder) = paths.first() else {
-                return;
-            };
-            // Another time it is another folder, so nothing in one is lost.
-            let to = file::free(&folder.join(name_));
-            let _ = this.update(cx, |desk, cx| desk.say("正在导出…", cx));
-            let done = cx.background_spawn({
-                let to = to.clone();
-                async move { export::files(&board, &to) }
-            });
-            let done = done.await;
-            let _ = this.update(cx, |desk, cx| match done {
-                Ok(n) => {
-                    let folder = to.file_name().unwrap_or_default().to_string_lossy();
-                    desk.say(
-                        format!("已导出 {n} 张图和提示词，在「{folder}」文件夹里"),
-                        cx,
-                    );
-                }
-                Err(e) => desk.say(e, cx),
-            });
-        })
-        .detach();
-    }
-
     // The references.
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -685,8 +653,14 @@ impl Desk {
         {
             return self.open(&path.clone(), cx);
         }
-        let slot = self.cell_at(at).map_or(self.slot, |(slot, _)| slot);
-        self.go(slot, cx);
+        // It goes to the shot it is let go on.
+        let other = self.shot_at(at).filter(|n| *n < self.count());
+        let slot = other.map_or(self.slot, |shot| Slot { shot, last: false });
+        match other {
+            Some(shot) if self.wall => self.choose(shot, cx),
+            Some(_) => self.go(slot, cx),
+            None => {}
+        }
         self.refer_to(path.clone(), slot, cx);
     }
 
@@ -709,59 +683,66 @@ impl Desk {
 
     fn step(&mut self, back: bool, cx: &mut Context<Self>) {
         // A stroke that is not at its end yet is the last step.
-        if self.live.is_some() {
-            self.stop();
-            return cx.notify();
+        if self.live.is_some() || self.pull.is_some() || self.player.holds() {
+            return self.stop(cx);
         }
         self.settle(cx);
         self.end_typing(cx);
-        self.picked = None;
+        (self.picked, self.card) = (None, None);
         match self.history.step(&mut self.board, back) {
             Some(slot) => {
-                let slot = self.seen(slot);
-                self.go(slot, cx);
+                self.move_to(slot, cx);
                 self.changed(cx);
+                self.within_film();
             }
             None if back => self.say("没有可以撤销的了", cx),
             None => self.say("没有可以重做的了", cx),
         }
     }
 
-    /// The picture, or the first one of its shot where the last one is not seen.
-    fn seen(&self, slot: Slot) -> Slot {
-        Slot {
-            last: slot.last && self.board.layout == Layout::Pairs,
-            ..slot
-        }
-    }
-
-    /// How many cells there are to go to: a page more than what is used.
+    /// How many shots are seen. The one that is worked on is, also when nothing is in it yet.
     fn count(&self) -> usize {
-        let used = match self.board.layout {
-            Layout::Pairs => self.board.used() * 2,
-            _ => self.board.used(),
-        };
-        let per = per(self.board.layout);
-        (used.div_ceil(per) + 1).max(self.page + 1).min(SHOTS / per) * per
+        self.board.used().max(self.slot.shot + 1)
     }
 
-    fn pages(&self) -> usize {
-        self.count() / per(self.board.layout)
-    }
-
+    /// Goes to a picture to draw on it.
     fn go(&mut self, slot: Slot, cx: &mut Context<Self>) {
         self.settle(cx);
-        let page = self.board.layout.cell(slot) / per(self.board.layout);
-        if page != self.page {
-            self.forget();
-            self.fits = true;
-        }
-        self.fits |= self.alone && slot != self.slot;
-        self.work_on(slot, cx);
-        self.page = page;
+        self.card = None;
+        self.end_film(cx);
+        self.move_to(slot, cx);
     }
 
-    /// The picture is on the page already.
+    fn move_to(&mut self, slot: Slot, cx: &mut Context<Self>) {
+        let (from, to) = (self.slot.shot, slot.shot);
+        if from != to && !self.player.timed() {
+            self.land();
+            if self.wall {
+                self.shift_view(to);
+            } else if *MOVES {
+                self.slide = Some(((to as f32 - from as f32).signum(), Instant::now()));
+            }
+        }
+        self.work_on(slot, cx);
+        if from != to {
+            if self.wall {
+                self.fly_home();
+            } else {
+                self.fits = true;
+            }
+        }
+    }
+
+    /// Another shot is the one that all others are counted from. It stays where it is in the window.
+    fn shift_view(&mut self, to: usize) {
+        let shots = self.count().max(to + 1);
+        let (x, y) = self
+            .frame()
+            .apart(self.on_wall(), self.slot.shot, to, shots);
+        self.view.x += x * self.view.k;
+        self.view.y += y * self.view.k;
+    }
+
     fn work_on(&mut self, slot: Slot, cx: &mut Context<Self>) {
         if slot.shot != self.slot.shot {
             self.end_typing(cx);
@@ -773,38 +754,154 @@ impl Desk {
         cx.notify();
     }
 
-    fn go_by(&mut self, by: isize, cx: &mut Context<Self>) {
-        let layout = self.board.layout;
-        let cell = layout.cell(self.slot).saturating_add_signed(by);
-        self.go(layout.slot(cell.min(self.count() - 1)), cx);
-    }
-
-    fn go_page(&mut self, page: usize, cx: &mut Context<Self>) {
-        if page >= self.pages() {
-            return self.say("这一页还空着，先画了再翻", cx);
+    /// The shot on the wall is worked on where it is.
+    fn choose(&mut self, shot: usize, cx: &mut Context<Self>) {
+        if shot != self.slot.shot {
+            self.shift_view(shot);
+            self.fits = false;
         }
-        let layout = self.board.layout;
-        self.go(layout.slot(page * per(layout)), cx);
+        self.work_on(Slot { shot, last: false }, cx);
     }
 
-    fn look(&mut self, alone: bool, cx: &mut Context<Self>) {
-        self.settle(cx);
-        (self.alone, self.fits) = (alone, true);
-        cx.notify();
+    fn go_by(&mut self, by: isize, cx: &mut Context<Self>) {
+        let shot = self.slot.shot;
+        match shot.checked_add_signed(by) {
+            Some(to) if to < self.count() => self.go(
+                Slot {
+                    shot: to,
+                    last: false,
+                },
+                cx,
+            ),
+            Some(to) if to < SHOTS && by > 0 => self.go_new(cx),
+            _ => {}
+        }
     }
 
-    fn set_layout(&mut self, layout: Layout, cx: &mut Context<Self>) {
-        if layout == self.board.layout {
+    /// The place after the last shot.
+    fn go_new(&mut self, cx: &mut Context<Self>) {
+        let used = self.board.used();
+        if self.slot.shot >= used {
+            return self.say("这一格还是空的，先画了再加", cx);
+        }
+        if used < SHOTS {
+            self.go(
+                Slot {
+                    shot: used,
+                    last: false,
+                },
+                cx,
+            );
+        }
+    }
+
+    // What is seen, and where.
+
+    fn on_wall(&self) -> bool {
+        self.wall || self.gone
+    }
+
+    fn skin(&self) -> Skin {
+        match self.store.beside {
+            _ if self.wall => Skin::Wall,
+            Beside::Nothing => Skin::One,
+            Beside::Near => Skin::Near,
+            Beside::List => Skin::List,
+        }
+    }
+
+    fn frame(&self) -> Frame {
+        Frame {
+            w: f32::from(self.bounds.size.width),
+            h: f32::from(self.bounds.size.height),
+            ratio: self.board.ratio(),
+            skin: self.skin(),
+            open: self.store.open,
+            runs: self.player.runs(),
+            up: self.up.now(),
+        }
+    }
+
+    fn home(&self) -> View {
+        self.frame().home(self.slot.shot, self.count())
+    }
+
+    /// The picture is where it belongs.
+    fn land(&mut self) {
+        (self.fly, self.slide, self.gone) = (None, None, false);
+        if self.fits {
+            self.view = self.home();
+        }
+    }
+
+    /// The picture goes from where it is to where it belongs now.
+    fn fly_home(&mut self) {
+        self.fits = true;
+        if *MOVES {
+            self.fly = Some((self.view, Instant::now()));
+        } else {
+            self.land();
+        }
+    }
+
+    /// Where the picture is in this moment.
+    fn settle_view(&mut self, window: &mut Window) {
+        self.bounds.size = window.viewport_size();
+        // A line that is drawn down to the row does not call it.
+        let near = self.near && !self.folded && self.live.is_none();
+        let raised = self.frame().raised() || near;
+        if self.up.go(f32::from(raised)) {
+            window.request_animation_frame();
+        }
+        if self
+            .slide
+            .is_some_and(|s| s.1.elapsed().as_secs_f32() > 0.25)
+        {
+            self.slide = None;
+        }
+        if self.slide.is_some() {
+            window.request_animation_frame();
+        }
+        if !self.fits || self.live.is_some() {
+            return;
+        }
+        let home = self.home();
+        self.view = home;
+        if let Some((from, since)) = self.fly {
+            let t = since.elapsed().as_secs_f32() / FLIGHT;
+            if t < 1. {
+                self.view = from.to(home, 1. - (1. - t).powi(3));
+                window.request_animation_frame();
+            } else {
+                (self.fly, self.gone) = (None, false);
+            }
+        }
+    }
+
+    /// All shots, or the one that is worked on.
+    fn show_all(&mut self, all: bool, cx: &mut Context<Self>) {
+        if all == self.wall {
             return;
         }
         self.settle(cx);
-        self.board.layout = layout;
-        self.picked = None;
-        self.forget();
-        self.slot = self.seen(self.slot);
-        self.page = layout.cell(self.slot) / per(layout);
-        (self.alone, self.fits) = (false, true);
-        self.changed(cx);
+        self.end_film(cx);
+        (self.picked, self.card) = (None, None);
+        if all {
+            self.slot.last = false;
+        }
+        (self.wall, self.gone) = (all, !all);
+        self.fly_home();
+        cx.notify();
+    }
+
+    fn set_beside(&mut self, beside: Beside, cx: &mut Context<Self>) {
+        self.settle(cx);
+        self.store.beside = beside;
+        self.store.keep();
+        if !self.wall {
+            self.fly_home();
+        }
+        cx.notify();
     }
 
     fn set_ratio(&mut self, ratio: usize, cx: &mut Context<Self>) {
@@ -812,45 +909,16 @@ impl Desk {
             self.settle(cx);
             self.board.ratio = ratio;
             self.fits = true;
+            self.land();
             self.changed(cx);
         }
-    }
-
-    /// For a program, or for people.
-    fn set_plain(&mut self, plain: bool, cx: &mut Context<Self>) {
-        self.settle(cx);
-        (self.plain, self.picked) = (plain, None);
-        self.fits = true;
-        cx.notify();
-    }
-
-    fn shows(&self) -> Show {
-        if self.plain {
-            Show::PLAIN
-        } else {
-            self.show
-        }
-    }
-
-    fn sheet(&self) -> Sheet {
-        Sheet::new(&self.board, self.page, self.shows().words)
-    }
-
-    /// 「镜头 3」, or 「镜头 3 尾帧」.
-    fn title(&self) -> SharedString {
-        let which = match (self.board.layout, self.slot.last) {
-            (Layout::Pairs, true) => " 尾帧",
-            (Layout::Pairs, false) => " 首帧",
-            _ => "",
-        };
-        format!("镜头 {}{which}", self.slot.shot + 1).into()
     }
 
     // The hand.
 
     fn pen(&mut self, what: &[Pen], window: &mut Window, cx: &mut Context<Self>) -> bool {
         // There is nothing to draw on: it presses the buttons, as a mouse.
-        if self.player.is_some() {
+        if self.give.is_some() {
             return false;
         }
         let scale = window.scale_factor();
@@ -862,7 +930,7 @@ impl Desk {
                 Pen::Down(touch) | Pen::Grab(touch) => {
                     self.hover(at(touch), cx);
                     draws = if matches!(what, Pen::Grab(_)) {
-                        self.grab(at(touch), cx)
+                        self.grab(at(touch), true, cx)
                     } else {
                         self.press(at(touch), touch.p, touch.eraser, window, cx)
                     };
@@ -872,7 +940,7 @@ impl Desk {
                 }
                 Pen::Move(touch) => {
                     self.hover(at(touch), cx);
-                    self.drag(at(touch), touch.p, straight);
+                    self.drag(at(touch), touch.p, straight, cx);
                 }
                 Pen::Up => {
                     self.touched = false;
@@ -888,53 +956,54 @@ impl Desk {
         draws
     }
 
-    /// The picture at a place in the window, and where on the page it is.
-    fn cell_at(&self, at: Point<Pixels>) -> Option<(Slot, Area)> {
-        if !self.bounds.contains(&at) {
-            return None;
+    /// The picture that is worked on, in its own units.
+    fn sheet(&self) -> Area {
+        Area {
+            x: 0.,
+            y: 0.,
+            w: WIDE,
+            h: WIDE / self.board.ratio(),
         }
-        let (x, y) = self.on_page(at);
-        let cells = self.sheet().cells;
-        let n = cells.iter().position(|c| c.has(x, y))?;
-        let first = self.page * per(self.board.layout);
-        Some((self.board.layout.slot(first + n), cells[n]))
     }
 
-    fn on_page(&self, at: Point<Pixels>) -> (f32, f32) {
-        let (x, y) = (at.x - self.bounds.origin.x, at.y - self.bounds.origin.y);
+    fn on_sheet(&self, at: Point<Pixels>) -> (f32, f32) {
         let v = self.view;
-        ((f32::from(x) - v.x) / v.k, (f32::from(y) - v.y) / v.k)
+        ((f32::from(at.x) - v.x) / v.k, (f32::from(at.y) - v.y) / v.k)
     }
 
-    fn dot(&self, at: Point<Pixels>, area: Area, p: f32) -> Dot {
-        let (x, y) = self.on_page(at);
-        let k = WIDE / area.w;
+    fn dot(&self, at: Point<Pixels>, p: f32) -> Dot {
+        let (x, y) = self.on_sheet(at);
         Dot {
-            x: (x - area.x) * k,
-            y: (y - area.y - area.h / 2.) * k,
+            x,
+            y: y - self.sheet().h / 2.,
             p,
         }
     }
 
-    /// Whether something can be pressed there that is no button.
+    /// Whether something can be drawn there: nothing lies on it.
     fn free(&self, at: Point<Pixels>) -> bool {
-        // A note has a box of its own.
-        let note = self.note_place().is_some_and(|b| b.contains(&at));
-        self.menu.is_none() && self.bounds.contains(&at) && !note
+        self.bounds.contains(&at) && !self.solid.borrow().iter().any(|b| b.contains(&at))
     }
 
-    /// The hand takes the page. False when it is not there.
-    fn grab(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+    /// The hand takes the picture. False when it is not there.
+    fn grab(&mut self, at: Point<Pixels>, ring: bool, cx: &mut Context<Self>) -> bool {
         let free = self.free(at);
         if free {
             self.lift(cx);
-            self.pan = Some(at);
+            self.land();
+            self.card = None;
+            self.pan = Some(Pan {
+                from: at,
+                view: self.view,
+                moved: false,
+                ring,
+            });
             cx.notify();
         }
         free
     }
 
-    /// The pen or the mouse goes down. False when there is nothing to draw on.
+    /// The pen or the mouse goes down. False when there is something else than the picture.
     fn press(
         &mut self,
         at: Point<Pixels>,
@@ -948,55 +1017,75 @@ impl Desk {
         }
         let wrote = self.note.is_some();
         self.settle(cx);
+        self.land();
+        self.card = None;
         window.focus(&self.focus, cx);
-        if self.space {
-            self.pan = Some(at);
+        cx.notify();
+        if self.space.is_some() {
+            return self.grab(at, false, cx);
+        }
+        if self.player.runs() {
+            self.pause(cx);
             return true;
         }
-        let Some((slot, area)) = self.cell_at(at) else {
-            self.picked = None;
-            return self.press_beside(at, window, cx);
+        self.end_film(cx);
+        if self.press_other(at, cx) {
+            return true;
+        }
+        let dot = self.dot(at, p);
+        // A line may begin beside the picture and go into it.
+        let near = if self.wall || self.skin() == Skin::Near {
+            10.
+        } else {
+            BESIDE
         };
-        self.work_on(slot, cx);
-        let dot = self.dot(at, area, p);
-        let tool = if eraser { Tool::Eraser } else { self.tool };
-        let draft = self.layer == Layer::Draft;
-        let ink = matches!(tool, Tool::Pen | Tool::Eraser) && !draft;
-        if self.plain && !ink && tool != Tool::Hand {
-            self.say("给 AI 的画面只有线稿。切回「给人看」再画草稿和标记", cx);
+        let more = near / self.view.k;
+        let high = self.sheet().h / 2. + more;
+        if dot.x < -more || dot.x > WIDE + more || dot.y.abs() > high {
+            self.picked = None;
             return true;
         }
+        let slot = self.slot;
+        let tool = if eraser { Tool::Eraser } else { self.tool };
+        if tool.marks() {
+            if let Some(n) = self.mark_at(dot, cx) {
+                self.pick(n, dot, cx);
+                return true;
+            }
+        }
+        self.picked = None;
         let mark = match tool {
             Tool::Hand => {
-                self.pick(slot, area, dot, cx);
+                if self.wall {
+                    self.show_all(false, cx);
+                }
                 return true;
             }
             Tool::Words => {
                 // The first press beside a note is its end.
-                let there = self.mark_at(slot, area, dot, cx);
-                let marks = &self.board.picture(slot).marks;
-                let there = there.filter(|n| matches!(*marks[*n], Mark::Words(_)));
-                if !wrote || there.is_some() {
+                if !wrote {
                     self.show.marks = true;
-                    self.write_note(slot, dot, there, window, cx);
+                    self.write_note(slot, dot, None, window, cx);
                 }
                 return true;
             }
             Tool::Pen | Tool::Eraser => {
                 let erase = tool == Tool::Eraser;
-                let widths = [PENS, ERASERS];
-                let colors = if draft { DRAFTS } else { INKS };
+                let layer = self.rubs.filter(|_| erase).unwrap_or(self.layer);
                 // What is drawn is seen.
-                *(if draft {
-                    &mut self.show.draft
-                } else {
-                    &mut self.show.ink
-                }) = true;
+                *self.shows(layer) = true;
                 Mark::Stroke(Stroke {
-                    layer: self.layer,
+                    layer,
                     erase,
-                    color: colors[self.colors[usize::from(!draft)]],
-                    width: widths[usize::from(erase)][self.widths[usize::from(erase)]],
+                    color: match layer {
+                        Layer::Draft => DRAFT,
+                        Layer::Ink => INKS[self.color],
+                    },
+                    width: match (erase, layer) {
+                        (true, _) => ERASERS[self.widths[2]],
+                        (_, Layer::Ink) => PENS[self.widths[1]],
+                        (_, Layer::Draft) => PENS[self.widths[0]],
+                    },
                     dots: vec![dot],
                 })
             }
@@ -1005,37 +1094,68 @@ impl Desk {
             Tool::Frame => Mark::Frame(dot, dot),
         };
         self.show.marks |= !matches!(mark, Mark::Stroke(_));
-        let growth = matches!(mark, Mark::Stroke(_)).then(|| self.growth(slot));
+        let growth = match &mark {
+            Mark::Stroke(stroke) => Some(self.growth(slot, stroke.layer)),
+            _ => None,
+        };
+        (self.draws, self.calm) = (true, None);
         self.live = Some(Live {
             slot,
-            area,
             mark,
             hand: Hand::new(dot),
             growth,
         });
         self.grow(cx);
-        cx.notify();
+        true
+    }
+
+    /// Something else than the shot that is worked on is meant by the press.
+    fn press_other(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) -> bool {
+        if !self.wall && self.skin() != Skin::Near {
+            return false;
+        }
+        match self.shot_at(at) {
+            Some(shot) if shot == self.count() => self.go_new(cx),
+            Some(shot) if !self.wall => self.go(Slot { shot, last: false }, cx),
+            Some(shot) => {
+                self.choose(shot, cx);
+                return false;
+            }
+            None if self.wall => match self.name_at(at) {
+                Some(shot) => {
+                    self.choose(shot, cx);
+                    self.carry(shot, at, false);
+                }
+                None => return false,
+            },
+            None => return false,
+        }
         true
     }
 
     /// It is somewhere else now. [`Desk::grow`] shows it.
-    fn drag(&mut self, at: Point<Pixels>, p: f32, straight: bool) {
-        if let Some(from) = self.pan {
-            self.view.x += f32::from(at.x - from.x);
-            self.view.y += f32::from(at.y - from.y);
-            self.fits = false;
-            self.pan = Some(at);
+    fn drag(&mut self, at: Point<Pixels>, p: f32, straight: bool, cx: &mut Context<Self>) {
+        if let Some(pan) = &mut self.pan {
+            let by = at - pan.from;
+            let (x, y) = (f32::from(by.x), f32::from(by.y));
+            pan.moved |= x.hypot(y) > if pan.ring { 18. } else { 4. };
+            if pan.moved {
+                (self.view.x, self.view.y) = (pan.view.x + x, pan.view.y + y);
+                self.fits = false;
+            }
             return;
         }
         self.move_held(at);
-        self.move_carried(at);
-        let Some(area) = self.live.as_ref().map(|l| l.area) else {
+        self.move_carried(at, cx);
+        self.move_pull(at, cx);
+        self.move_grab(at, cx);
+        if self.live.is_none() {
             return;
-        };
-        let dot = self.dot(at, area, p);
+        }
+        let dot = self.dot(at, p);
         // Half a pixel, in units.
-        let near = 0.5 / self.view.k * WIDE / area.w;
-        let reach = self.reach(area);
+        let near = 0.5 / self.view.k;
+        let reach = self.reach();
         let Some(live) = &mut self.live else {
             return;
         };
@@ -1070,26 +1190,48 @@ impl Desk {
         self.end_note(cx);
     }
 
-    /// The pen or the mouse is lifted. A note that was only pressed, once it is picked, is written in.
+    /// The pen or the mouse is lifted.
     fn let_go(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some((slot, n)) = self.lift(cx) {
-            self.write_note(slot, Dot::default(), Some(n), window, cx);
+        if let Some(pan) = self.pan.take() {
+            if pan.ring && !pan.moved {
+                self.card = Some(Card::Ring(pan.from));
+            }
+            return cx.notify();
+        }
+        match self.lift(cx) {
+            Did::Nothing => {}
+            Did::Mark => self.card = Some(Card::Mark),
+            Did::Tap => self.show_all(false, cx),
+            Did::Seconds => self.focus_field(What::Time, window, cx),
         }
     }
 
-    /// What was drawn or moved stays. Gives the note that is meant, if it was one and nothing else was done.
-    fn lift(&mut self, cx: &mut Context<Self>) -> Option<(Slot, usize)> {
+    /// What was drawn or moved stays.
+    fn lift(&mut self, cx: &mut Context<Self>) -> Did {
         self.pan = None;
         self.drop_carried(cx);
-        let note = self.drop_held(cx);
-        self.drop_live(cx);
-        note
+        self.drop_grab(cx);
+        if self.drop_pull(cx) {
+            return Did::Seconds;
+        }
+        if self.drop_held(cx) {
+            return Did::Mark;
+        }
+        self.drop_live(cx)
     }
 
-    fn drop_live(&mut self, cx: &mut Context<Self>) {
+    fn drop_live(&mut self, cx: &mut Context<Self>) -> Did {
         let Some(mut live) = self.live.take() else {
-            return;
+            return Did::Nothing;
         };
+        cx.notify();
+        self.calm = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(CALM).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.draws = false;
+                cx.notify();
+            });
+        }));
         // The line ends where the hand has.
         if let Mark::Stroke(Stroke { dots, .. }) | Mark::Subject(dots) = &mut live.mark {
             if dots.last().is_some_and(|d| d.far(live.hand.at) > 0.5) {
@@ -1097,6 +1239,10 @@ impl Desk {
             }
         }
         let slot = live.slot;
+        if self.wall && self.only_tapped(&live.mark) {
+            self.take_back(live);
+            return Did::Tap;
+        }
         let erased = match &live.mark {
             Mark::Stroke(stroke) if stroke.erase => Some(stroke.layer),
             _ => None,
@@ -1104,10 +1250,11 @@ impl Desk {
         // Where nothing is, nothing is erased.
         let nothing = erased.is_some_and(|layer| !self.board.picture(slot).drawn(layer));
         if nothing || !marks::stays(&live.mark) {
-            cx.notify();
-            return;
+            return Did::Nothing;
         }
         self.keep(cx);
+        let ways = marks::ways(&live.mark);
+        let stroke = matches!(live.mark, Mark::Stroke(_));
         self.board.picture_mut(slot).marks.push(Arc::new(live.mark));
         if let Some(growth) = live.growth {
             self.grown(slot, growth);
@@ -1115,30 +1262,90 @@ impl Desk {
         // With nothing left of it a layer is as it was before anybody drew.
         if let Some(layer) = erased.filter(|layer| self.cleared(slot, *layer)) {
             self.board.picture_mut(slot).clear(layer);
-            self.picked = None;
+        }
+        // An arrow says how the camera moves, so nobody has to write it, too.
+        if let Some(ways) = ways.filter(|_| !slot.last) {
+            let shot = self.board.shot_mut(slot.shot);
+            if !ways.contains(&shot.way) {
+                shot.way = ways[0];
+            }
         }
         self.changed(cx);
+        if stroke {
+            return Did::Nothing;
+        }
+        self.picked = Some((slot, self.board.picture(slot).marks.len() - 1));
+        Did::Mark
+    }
+
+    fn only_tapped(&self, mark: &Mark) -> bool {
+        match mark {
+            Mark::Stroke(s) => s.dots.iter().all(|d| d.far(s.dots[0]) * self.view.k < 6.),
+            mark => !marks::stays(mark),
+        }
     }
 
     /// As if nothing had been begun.
-    fn stop(&mut self) {
-        (self.pan, self.held, self.carried) = (None, None, None);
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        self.pan = None;
+        self.held = None;
+        self.undrag(cx);
+        self.player.let_go();
+        cx.notify();
         if let Some(live) = self.live.take() {
-            if let (Mark::Stroke(stroke), Some(growth)) = (&live.mark, live.growth) {
-                self.ungrown(live.slot, stroke.layer, growth);
-            }
+            // What is around the picture is seen again.
+            (self.draws, self.calm) = (false, None);
+            self.take_back(live);
         }
     }
 
+    fn take_back(&mut self, live: Live) {
+        if let (Mark::Stroke(stroke), Some(growth)) = (&live.mark, live.growth) {
+            self.ungrown(live.slot, stroke.layer, growth);
+        }
+    }
+
+    /// Nearer or farther. Beyond the whole picture are all of them, and near to one on the wall is that one.
     fn zoom(&mut self, at: Point<Pixels>, by: f32, cx: &mut Context<Self>) {
+        if self.fly.is_some() || self.player.runs() || self.live.is_some() {
+            return;
+        }
         self.end_note(cx);
-        let (x, y) = self.on_page(at);
-        let k = (self.view.k * by).clamp(0.1, 12.);
+        self.card = None;
+        cx.notify();
+        let whole = self.frame().stage().w / WIDE;
+        if !self.wall && by < 1. && self.view.k <= whole * 1.001 {
+            self.quiet = Some(Instant::now());
+            return self.show_all(true, cx);
+        }
+        let least = self.home().k;
+        let k = (self.view.k * by).clamp(least, whole * 8.);
+        if self.wall && by > 1. && k > whole * 0.8 {
+            if let Some(shot) = self.shot_at(at).filter(|n| *n < self.count()) {
+                self.choose(shot, cx);
+            }
+            self.quiet = Some(Instant::now());
+            return self.show_all(false, cx);
+        }
+        if by < 1. && k <= least * 1.03 {
+            self.fits = true;
+            return self.land();
+        }
+        let (x, y) = self.on_sheet(at);
         self.view.x += x * (self.view.k - k);
         self.view.y += y * (self.view.k - k);
         self.view.k = k;
         self.fits = false;
-        cx.notify();
+    }
+
+    /// The wheel turns on for a moment after it has changed what is seen.
+    fn wheel(&mut self, at: Point<Pixels>, far: f32, cx: &mut Context<Self>) {
+        let still = self.quiet.is_some_and(|q| q.elapsed().as_millis() < 400);
+        if still || self.fly.is_some() {
+            self.quiet = Some(Instant::now());
+            return;
+        }
+        self.zoom(at, (far * 0.0035).exp(), cx);
     }
 
     fn mouse_lifted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1168,15 +1375,8 @@ impl Desk {
         if key.modifiers.platform || key.modifiers.alt && !ctrl && self.live.is_none() {
             return;
         }
-        if self.player.is_some() {
-            return self.play_key(event, cx);
-        }
-        if self.menu.take().is_some() {
-            cx.notify();
-            if key.key == "escape" {
-                cx.stop_propagation();
-                return;
-            }
+        if self.give.is_some() {
+            return self.give_key(event, window, cx);
         }
         let held = event.is_held;
         // What is typed is no order, but some are the same everywhere.
@@ -1184,6 +1384,7 @@ impl Desk {
             match (ctrl, key.key.as_str()) {
                 (false, "escape") => {
                     self.settle(cx);
+                    self.card = None;
                     window.focus(&self.focus, cx);
                     return cx.stop_propagation();
                 }
@@ -1191,7 +1392,6 @@ impl Desk {
                     self.next_field(shift, window, cx);
                     return cx.stop_propagation();
                 }
-                (false, "pageup" | "pagedown") => {}
                 (true, "s" | "e" | "o" | "n" | "z" | "y" | "v") => {}
                 _ => return,
             }
@@ -1203,17 +1403,16 @@ impl Desk {
             (true, "left") => self.shift_shot(true, cx),
             (true, "right") => self.shift_shot(false, cx),
             (false, "delete" | "backspace") => self.remove_picked(cx),
-            (true, "c") if !held => self.copy(shift, window, cx),
+            (true, "c") if !held => self.copy(give::Taken::Picture(self.slot), cx),
             (true, "v") if !held => self.paste(cx),
             (true, "s") if !held && shift => self.ask_save_as(cx),
-            (true, "s") if !held => self.ask_save_picture(false, cx),
-            (true, "e") if !held && shift => self.ask_files(cx),
-            (true, "e") if !held => self.ask_save_pdf(cx),
+            (true, "s") if !held => self.ask_save_picture(give::Taken::Picture(self.slot), cx),
+            (true, "e") if !held => self.hand_over(shift, cx),
             (true, "o") if !held => self.ask_open(cx),
             (true, "n") if !held => self.begin_new(cx),
             (true, "z") => self.step(!shift, cx),
             (true, "y") => self.step(false, cx),
-            (false, "p") if !held => self.play(window, cx),
+            (false, "p") if !held => self.play_or_pause(cx),
             (false, "v") => self.take(Tool::Hand, cx),
             (false, "t") => self.take(Tool::Words, cx),
             (false, "b") => self.take(Tool::Pen, cx),
@@ -1223,56 +1422,88 @@ impl Desk {
             (false, "r") => self.take(Tool::Frame, cx),
             (false, "1") => self.draw_on(Layer::Draft, cx),
             (false, "2") => self.draw_on(Layer::Ink, cx),
-            (false, "f") if !held => self.look(!self.alone, cx),
-            (_, "0") => self.look(false, cx),
+            (false, "f") if !held && self.wall => self.show_all(false, cx),
+            (false, "f") if !held => self.whole(cx),
+            (_, "0") if !held => self.show_all(!self.wall, cx),
             (true, "=" | "+") => self.zoom_by_key(true, cx),
             (true, "-" | "_") => self.zoom_by_key(false, cx),
             (false, "[") => self.widen(false, cx),
             (false, "]") => self.widen(true, cx),
-            (false, "tab") => self.go_by(if shift { -1 } else { 1 }, cx),
-            (false, "pageup") => self.go_page(self.page.saturating_sub(1), cx),
-            (false, "pagedown") => self.go_page(self.page + 1, cx),
+            (false, "tab") => self.skip(shift, cx),
+            (false, "left" | "pageup") => self.skip(true, cx),
+            (false, "right" | "pagedown") => self.skip(false, cx),
+            (false, "home") => self.skip_to(0, cx),
+            (false, "end") => self.skip_to(self.board.used().saturating_sub(1), cx),
             (false, "space") => {
-                self.space = true;
-                cx.notify();
-            }
-            (false, "escape") => {
-                if self.live.is_some() || self.held.is_some() || self.carried.is_some() {
-                    self.stop();
+                if self.player.timed() {
+                    if !held {
+                        self.play_or_pause(cx);
+                    }
+                } else if self.space.is_none() {
+                    self.space = Some(Instant::now());
                     cx.notify();
-                } else if self.picked.take().is_some() {
-                    cx.notify();
-                } else if self.alone {
-                    self.look(false, cx);
                 }
             }
+            (false, "escape") => self.escape(cx),
             _ => return,
         }
         cx.stop_propagation();
     }
 
+    /// Away with what was done last.
+    fn escape(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        let holds = self.live.is_some() || self.held.is_some() || self.carried.is_some();
+        if holds || self.pull.is_some() || self.player.holds() {
+            return self.stop(cx);
+        }
+        if self.card.take().is_some() || self.picked.take().is_some() {
+            return;
+        }
+        if self.player.timed() {
+            self.end_film(cx);
+        } else if self.wall {
+            self.show_all(false, cx);
+        } else {
+            self.whole(cx);
+        }
+    }
+
+    /// All of the picture is seen again.
+    fn whole(&mut self, cx: &mut Context<Self>) {
+        self.fly_home();
+        cx.notify();
+    }
+
     fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
         if event.keystroke.key == "space" {
-            self.space = false;
+            let tapped = self.space.take().is_some_and(|s| s.elapsed() < TAP);
+            if tapped && self.pan.is_none() {
+                self.play_or_pause(cx);
+            }
             cx.notify();
         }
     }
 
     fn take(&mut self, tool: Tool, cx: &mut Context<Self>) {
-        (self.tool, self.picked) = (tool, None);
+        (self.tool, self.picked, self.card) = (tool, None, None);
+        if tool.marks() {
+            self.marker = tool;
+        }
         cx.notify();
+    }
+
+    fn shows(&mut self, layer: Layer) -> &mut bool {
+        match layer {
+            Layer::Draft => &mut self.show.draft,
+            Layer::Ink => &mut self.show.ink,
+        }
     }
 
     fn draw_on(&mut self, layer: Layer, cx: &mut Context<Self>) {
         self.layer = layer;
-        *(match layer {
-            Layer::Draft => &mut self.show.draft,
-            Layer::Ink => &mut self.show.ink,
-        }) = true;
-        if !matches!(self.tool, Tool::Pen | Tool::Eraser) {
-            self.tool = Tool::Pen;
-        }
-        cx.notify();
+        *self.shows(layer) = true;
+        self.take(Tool::Pen, cx);
     }
 }
 
@@ -1286,15 +1517,4 @@ fn name(path: &Path) -> String {
 fn existing(folder: &Path) -> PathBuf {
     let there = folder.ancestors().find(|f| f.is_dir());
     there.unwrap_or(folder).into()
-}
-
-fn put(png: &[u8], made: &Made, window: &Window, cx: &mut App) -> Result<(), String> {
-    // Tests have a clipboard of their own.
-    if cfg!(test) {
-        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png.to_vec());
-        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
-        return Ok(());
-    }
-    let window = pen::handle(window).ok_or("剪贴板用不了")?;
-    crate::clip::put(window, png, &made.dib())
 }

@@ -2,11 +2,10 @@
 
 use super::*;
 use crate::board::Note;
-use crate::sheet::Rule;
+use crate::film;
 
 /// A mark that is held.
 pub(super) struct Held {
-    area: Area,
     /// Where in the picture it was taken.
     from: Dot,
     /// The middle of the mark, before.
@@ -14,21 +13,42 @@ pub(super) struct Held {
     pub by: (f32, f32),
     /// It has moved. A hand that only pressed is not quite still.
     goes: bool,
-    /// It was picked before the press.
-    again: bool,
 }
 
 /// A shot that is held.
 pub(super) struct Carried {
     pub shot: usize,
+    /// Which one it was before.
+    pub was: usize,
     from: Point<Pixels>,
     pub at: Point<Pixels>,
-    /// Before which shot of the page it goes, once it has moved.
-    pub to: Option<(usize, Rule)>,
+    /// It has moved, and the others make room for it.
+    pub goes: bool,
+    /// In the row, and not on the wall.
+    pub row: bool,
+}
+
+/// The seconds of the shot, which are dragged.
+pub(super) struct Pull {
+    from: Point<Pixels>,
+    /// How long it was, in tenths of a second.
+    was: u32,
+    pub goes: bool,
 }
 
 /// How far, in the window, the hand goes before what it holds does.
 const STILL: f32 = 5.;
+const HEAVY: f32 = 8.;
+/// So many pixels are one second.
+const SECOND: f32 = 24.;
+/// How long a shot is that is dragged, at least and at most, in tenths of a second.
+pub(super) const PULLED: (u32, u32) = (5, 600);
+
+/// How long it is when the hand has gone so many seconds from `was`: by half seconds.
+pub(super) fn pulled(was: u32, by: f32) -> u32 {
+    let halves = ((was as f32 / 10. + by) * 2.).round().max(0.) as u32;
+    (halves * 5).clamp(PULLED.0, PULLED.1.max(was))
+}
 
 impl Desk {
     // The marks.
@@ -40,45 +60,36 @@ impl Desk {
     }
 
     /// The mark that is meant by a press. The last one lies on top.
-    pub(super) fn mark_at(&self, slot: Slot, area: Area, at: Dot, cx: &App) -> Option<usize> {
-        if !self.shows().marks {
+    pub(super) fn mark_at(&self, at: Dot, cx: &App) -> Option<usize> {
+        if !self.show.marks {
             return None;
         }
-        let off = (8. / self.view.k * WIDE / area.w).clamp(4., 60.);
-        let marks = &self.board.picture(slot).marks;
+        let off = (8. / self.view.k).clamp(4., 60.);
+        let marks = &self.board.picture(self.slot).marks;
         marks
             .iter()
             .rposition(|m| marks::meant(m, at, off, |note| Self::wide(note, cx)))
     }
 
     /// Picks what is there, and holds it.
-    pub(super) fn pick(&mut self, slot: Slot, area: Area, at: Dot, cx: &mut Context<Self>) {
-        let found = self.mark_at(slot, area, at, cx).map(|n| (slot, n));
-        let again = found.is_some() && found == self.picked;
-        self.picked = found;
-        self.held = found.map(|(_, n)| {
-            let mark = &self.board.picture(slot).marks[n];
-            let a = marks::area(mark, |note| Self::wide(note, cx));
-            Held {
-                area,
-                from: at,
-                middle: (a.x + a.w / 2., a.y + a.h / 2.),
-                by: (0., 0.),
-                goes: false,
-                again,
-            }
+    pub(super) fn pick(&mut self, n: usize, at: Dot, cx: &mut Context<Self>) {
+        self.picked = Some((self.slot, n));
+        let mark = &self.board.picture(self.slot).marks[n];
+        let a = marks::area(mark, |note| Self::wide(note, cx));
+        self.held = Some(Held {
+            from: at,
+            middle: (a.x + a.w / 2., a.y + a.h / 2.),
+            by: (0., 0.),
+            goes: false,
         });
         cx.notify();
     }
 
     /// It is moved with the hand, but not so far that its middle is out of the picture.
     pub(super) fn move_held(&mut self, at: Point<Pixels>) {
-        let Some(area) = self.held.as_ref().map(|h| h.area) else {
-            return;
-        };
-        let dot = self.dot(at, area, 0.);
-        let near = STILL / self.view.k * WIDE / area.w;
-        let half = WIDE / self.board.ratio() / 2.;
+        let dot = self.dot(at, 0.);
+        let near = STILL / self.view.k;
+        let half = self.sheet().h / 2.;
         if let Some(held) = &mut self.held {
             held.goes |= dot.far(held.from) > near;
             if held.goes {
@@ -91,18 +102,20 @@ impl Desk {
         }
     }
 
-    /// It is let go. Gives a note that was only pressed once more, for that is to be written in.
-    pub(super) fn drop_held(&mut self, cx: &mut Context<Self>) -> Option<(Slot, usize)> {
-        let (held, (slot, n)) = (self.held.take()?, self.picked?);
-        let mark = self.board.picture(slot).marks.get(n)?.clone();
-        if !held.goes {
-            let note = matches!(*mark, Mark::Words(_));
-            return (held.again && note).then_some((slot, n));
+    /// It is let go. True when there was one.
+    pub(super) fn drop_held(&mut self, cx: &mut Context<Self>) -> bool {
+        let (Some(held), Some((slot, n))) = (self.held.take(), self.picked) else {
+            return false;
+        };
+        let Some(mark) = self.board.picture(slot).marks.get(n).cloned() else {
+            return false;
+        };
+        if held.goes {
+            self.keep(cx);
+            self.board.picture_mut(slot).marks[n] = Arc::new(marks::moved(&mark, held.by));
+            self.changed(cx);
         }
-        self.keep(cx);
-        self.board.picture_mut(slot).marks[n] = Arc::new(marks::moved(&mark, held.by));
-        self.changed(cx);
-        None
+        true
     }
 
     /// Shows or hides one of the kinds of things in a picture.
@@ -114,6 +127,7 @@ impl Desk {
 
     pub(super) fn remove_picked(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
+        self.card = None;
         let Some((slot, n)) = self.picked.take() else {
             return;
         };
@@ -126,53 +140,60 @@ impl Desk {
 
     // The shots.
 
-    /// The shot or the text at a place beside the pictures. False when there is none.
-    pub(super) fn press_beside(
-        &mut self,
-        at: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let sheet = self.sheet();
-        let (x, y) = self.on_page(at);
-        let first = self.page * sheet.shots.len();
-        let slot = |n| Slot {
-            shot: first + n,
-            last: false,
-        };
-        if let Some(n) = sheet.grips.iter().position(|g| g.has(x, y)) {
-            self.go(slot(n), cx);
-            self.carried = Some(Carried {
-                shot: first + n,
-                from: at,
-                at,
-                to: None,
-            });
-            return true;
-        }
-        let Some((_, n, what)) = sheet.fields.iter().find(|f| f.0.has(x, y)) else {
-            return false;
-        };
-        if self.slot.shot != first + n {
-            self.go(slot(*n), cx);
-        }
-        self.focus_field(*what, window, cx);
-        true
+    pub(super) fn carry(&mut self, shot: usize, at: Point<Pixels>, row: bool) {
+        self.carried = Some(Carried {
+            shot,
+            was: shot,
+            from: at,
+            at,
+            goes: false,
+            row,
+        });
     }
 
-    pub(super) fn move_carried(&mut self, at: Point<Pixels>) {
-        if self.carried.is_none() {
+    /// The others make room for it where it is held.
+    pub(super) fn move_carried(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(carried) = &mut self.carried else {
             return;
-        }
-        let (x, y) = self.on_page(at);
-        let to = self.sheet().between(x, y);
-        if let Some(carried) = &mut self.carried {
-            carried.at = at;
+        };
+        carried.at = at;
+        let (shot, row, first) = (carried.shot, carried.row, !carried.goes);
+        if first {
             let off = at - carried.from;
-            let far = f32::from(off.x).hypot(f32::from(off.y)) > STILL;
-            if far || carried.to.is_some() {
-                carried.to = Some(to);
+            // One that is empty stays: it is only the place for the next.
+            let there = shot < self.board.used();
+            if f32::from(off.x).hypot(f32::from(off.y)) <= HEAVY || !there {
+                return;
             }
+            carried.goes = true;
+            self.pause(cx);
+            // Before it moves: where it goes may be the number of the one that was worked on.
+            self.see_as(shot, cx);
+            self.keep(cx);
+        }
+        let to = if row {
+            self.lands_in_row(shot, at)
+        } else {
+            self.nearest_on_wall(at)
+        };
+        if let Some(to) = to.filter(|to| *to != shot && *to < self.board.used()) {
+            let to = self.board.carry(shot, to + usize::from(to > shot));
+            if let Some(carried) = &mut self.carried {
+                carried.shot = to;
+            }
+            self.rematch();
+        }
+        self.see_as(self.carried.as_ref().map_or(shot, |c| c.shot), cx);
+    }
+
+    /// This one is worked on from now on, wherever it is.
+    fn see_as(&mut self, shot: usize, cx: &mut Context<Self>) {
+        if self.slot.shot != shot {
+            if self.wall {
+                self.shift_view(shot);
+            }
+            self.work_on(Slot { shot, last: false }, cx);
+            self.film_to(shot, cx);
         }
     }
 
@@ -181,10 +202,68 @@ impl Desk {
             return;
         };
         cx.notify();
-        if let Some((n, _)) = carried.to {
-            let first = self.page * self.sheet().shots.len();
-            self.put_before(carried.shot, first + n, cx);
+        if carried.goes {
+            // Two that are alike have changed places, or it is where it was.
+            self.history.drop_empty(&self.board);
+            self.picked = None;
+            self.changed(cx);
+        } else if carried.row {
+            self.tap_in_row(carried.shot, cx);
         }
+    }
+
+    pub(super) fn begin_pull(&mut self, at: Point<Pixels>) {
+        self.pull = Some(Pull {
+            from: at,
+            was: film::long(self.board.shot(self.slot.shot)),
+            goes: false,
+        });
+    }
+
+    /// Farther to the right it is longer.
+    pub(super) fn move_pull(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(pull) = &mut self.pull else {
+            return;
+        };
+        let x = f32::from(at.x - pull.from.x);
+        let first = !pull.goes && x.abs() > STILL;
+        pull.goes |= first;
+        let (goes, was) = (pull.goes, pull.was);
+        if first {
+            self.keep(cx);
+        }
+        if goes {
+            self.board.shot_mut(self.slot.shot).time = pulled(was, x / SECOND);
+            self.refill(cx);
+            cx.notify();
+        }
+    }
+
+    /// True when it was only tapped, and not to close what was open.
+    pub(super) fn drop_pull(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pull) = self.pull.take() else {
+            return false;
+        };
+        if pull.goes {
+            self.history.drop_empty(&self.board);
+            self.changed(cx);
+        }
+        !pull.goes && self.shut != Some(Card::Time)
+    }
+
+    /// What was dragged is as it was before.
+    pub(super) fn undrag(&mut self, cx: &mut Context<Self>) {
+        let carried = self.carried.take().filter(|c| c.goes);
+        let pulled = self.pull.take().is_some_and(|p| p.goes);
+        if carried.is_none() && !pulled {
+            return;
+        }
+        self.history.drop_last(&mut self.board);
+        self.rematch();
+        if let Some(carried) = carried {
+            self.see_as(carried.was, cx);
+        }
+        self.changed(cx);
     }
 
     /// The shot goes before another one, by its number now.
@@ -214,11 +293,11 @@ impl Desk {
     pub(super) fn shift_shot(&mut self, back: bool, cx: &mut Context<Self>) {
         let shot = self.slot.shot;
         if shot >= self.board.used() {
-            self.say("这个镜头还空着", cx);
+            self.say("这一格还空着", cx);
         } else if back && shot == 0 {
-            self.say("已经是第一个镜头了", cx);
+            self.say("已经是第一格了", cx);
         } else if !back && shot + 1 >= self.board.used() {
-            self.say("已经是最后一个镜头了", cx);
+            self.say("已经是最后一格了", cx);
         } else {
             self.put_before(shot, if back { shot - 1 } else { shot + 2 }, cx);
         }
@@ -227,7 +306,7 @@ impl Desk {
     fn full(&mut self, cx: &mut Context<Self>) -> bool {
         let full = self.board.used() >= SHOTS;
         if full {
-            self.say(format!("最多 {SHOTS} 个镜头"), cx);
+            self.say(format!("最多 {SHOTS} 格"), cx);
         }
         full
     }
@@ -238,14 +317,7 @@ impl Desk {
         let next = self.slot.shot + 1;
         if next >= self.board.used() {
             // There is an empty one.
-            let next = next.min(SHOTS - 1);
-            return self.go(
-                Slot {
-                    shot: next,
-                    last: false,
-                },
-                cx,
-            );
+            return self.go_new(cx);
         }
         if !self.full(cx) {
             self.keep(cx);
@@ -259,7 +331,7 @@ impl Desk {
         self.settle(cx);
         let shot = self.slot.shot;
         if self.board.shot(shot).blank() {
-            return self.say("这个镜头还空着", cx);
+            return self.say("这一格还空着", cx);
         }
         if !self.full(cx) {
             self.keep(cx);
@@ -292,15 +364,27 @@ impl Desk {
         );
     }
 
+    /// The shot has only one picture.
+    pub(super) fn no_last(&mut self, cx: &mut Context<Self>) {
+        let shot = self.slot.shot;
+        if !self.board.shot(shot).last.blank() {
+            self.edit_shot(cx, |shot| shot.last = Arc::default());
+            self.say("尾帧拿掉了，按 Ctrl+Z 拿回来", cx);
+        }
+        self.go(Slot { shot, last: false }, cx);
+    }
+
     pub(super) fn remove_shot(&mut self, cx: &mut Context<Self>) {
         self.settle(cx);
         let shot = self.slot.shot;
         if shot >= self.board.used() {
-            return self.say("这个镜头还空着", cx);
+            return self.say("这一格还空着", cx);
         }
         self.keep(cx);
         self.board.remove(shot);
-        self.reordered(shot, cx);
+        // After the last one is gone the one before is there, and not an empty one.
+        let next = shot.min(self.board.used().saturating_sub(1));
+        self.reordered(next, cx);
         let said = format!("删掉了镜头 {}，按 Ctrl+Z 拿回来", shot + 1);
         self.say(said, cx);
     }

@@ -13,13 +13,15 @@ use tiny_skia::{
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
-use crate::board::{Board, Mark, Note, Picture, Slot, WIDE};
+use crate::board::{Board, Layer, Mark, Note, Picture, Slot, WIDE};
 use crate::ink::{self, Layers};
 use crate::marks::{base, pieces, Piece};
 use crate::sheet::{per, Area, Sheet, Words};
 
 /// How many pixels one unit of a page becomes.
 const SHARP: f32 = 2.;
+/// How much is seen of what is drawn on, in a hundred.
+const FAINT: u32 = 13;
 
 /// What is seen of a picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,8 +30,6 @@ pub struct Show {
     pub ink: bool,
     pub marks: bool,
     pub reference: bool,
-    /// What is written around the pictures of a page.
-    pub words: bool,
 }
 
 impl Show {
@@ -39,7 +39,6 @@ impl Show {
         ink: true,
         marks: false,
         reference: false,
-        words: false,
     };
 }
 
@@ -50,7 +49,6 @@ impl Default for Show {
             ink: true,
             marks: true,
             reference: true,
-            words: true,
         }
     }
 }
@@ -125,6 +123,19 @@ pub fn still(picture: &Picture, width: u32, ratio: f32, show: Show) -> Arc<gpui:
     ink::picture(size.0, size.1, pixels.collect())
 }
 
+/// The line art of a picture, so faint that another one can be drawn on it.
+pub fn ghost(picture: &Picture, width: u32, ratio: f32) -> Arc<gpui::RenderImage> {
+    let size = ink::size(width, ratio);
+    let layers = ink::Layers::of(picture, size);
+    let pixels = layers.layer(Layer::Ink).pixels().iter();
+    let pixels = pixels.flat_map(|p| {
+        let p = p.demultiply();
+        let faint = (u32::from(p.alpha()) * FAINT / 100) as u8;
+        [p.blue(), p.green(), p.red(), faint]
+    });
+    ink::picture(size.0, size.1, pixels.collect())
+}
+
 /// Does something for each number below `count`, several at a time.
 fn many<T: Send>(
     count: usize,
@@ -177,10 +188,10 @@ pub fn pages(board: &Board, show: Show) -> Result<Vec<Vec<u8>>, String> {
 
 /// A page, counted from 0.
 pub fn page(board: &Board, page: usize, show: Show) -> Made {
-    let sheet = Sheet::new(board, page, show.words);
+    let sheet = Sheet::new(board, page);
     let fonts = Fonts::default();
     let side = |v: f32| (v * SHARP).round() as u32;
-    let mut out = Pixmap::new(side(sheet.w), side(sheet.end)).expect("a page is not empty");
+    let mut out = Pixmap::new(side(sheet.w), side(sheet.h)).expect("a page is not empty");
     out.fill(ink::color(0xffffff, 1.));
     let first = page * per(board.layout);
     for (n, area) in sheet.cells.iter().enumerate() {
@@ -517,7 +528,7 @@ pub(crate) mod tests {
     fn a_page_has_the_picture_the_number_and_the_tag() {
         let board = sample();
         let made = page(&board, 0, Show::default());
-        let sheet = Sheet::new(&board, 0, true);
+        let sheet = Sheet::new(&board, 0);
         assert_eq!(
             made.size(),
             ((sheet.w * 2.) as u32, (sheet.h * 2.).round() as u32)
@@ -547,7 +558,6 @@ pub(crate) mod tests {
             ink: false,
             marks: false,
             reference: false,
-            words: false,
         };
         let count = |show| {
             let made = cell(&board, Slot::default(), show);
@@ -575,25 +585,20 @@ pub(crate) mod tests {
     #[test]
     fn words_are_written_on_a_page_and_in_a_picture() {
         let mut board = sample();
+        let empty = page(&board, 0, Show::default());
         let shot = board.shot_mut(1);
-        (shot.time, shot.act, shot.say) = (30, "她推开门，走进来。".into(), "谁？".into());
+        (shot.act, shot.say) = ("她推开门，走进来。".into(), "谁？".into());
         let made = page(&board, 0, Show::default());
-        let sheet = Sheet::new(&board, 0, true);
-        for (area, shot, what) in &sheet.fields {
-            let row = sheet.shots[*shot];
-            // Below the tag, and not on the lines around it.
-            let inside = Area {
-                x: area.x + 4.,
-                y: row.y
-                    + if *what == crate::sheet::What::Act {
-                        32.
-                    } else {
-                        4.
-                    },
-                w: area.w - 8.,
-                h: row.h - 40.,
+        let sheet = Sheet::new(&board, 0);
+        assert_eq!(sheet.blocks.len(), 2);
+        for block in &sheet.blocks {
+            let line = Area {
+                x: block.x,
+                y: block.base - block.size,
+                w: block.wide,
+                h: block.size * 1.3,
             };
-            assert_eq!(dark(&made, inside) > 20, *shot == 1, "{what:?} {shot}");
+            assert!(dark(&made, line) > 20 && dark(&empty, line) == 0);
         }
         let slot = Slot {
             shot: 2,
@@ -624,24 +629,22 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn for_a_program_a_page_is_the_line_art_and_nothing_else() {
-        let mut board = sample();
-        board.shot_mut(0).act = "她推开门".into();
-        for (layout, ..) in Layout::ALL {
-            board.layout = layout;
-            let made = page(&board, 0, Show::PLAIN);
-            let sheet = Sheet::new(&board, 0, false);
-            assert_eq!(made.size().1, (sheet.end * SHARP).round() as u32);
-            // The arrows are red and blue, the draft is light blue; the ink is grey.
-            let color = |p: &PremultipliedColorU8| {
-                let all = [p.red(), p.green(), p.blue()];
-                all.iter().max().unwrap() - all.iter().min().unwrap() > 20
-            };
-            let colored = made.0.pixels().iter().filter(|p| color(p)).count();
-            // Only the last picture of the first shot is drawn in red.
-            assert_eq!(colored > 0, layout == Layout::Pairs, "{layout:?}");
-            assert!(dark(&made, sheet.cells[0]) > 500);
-        }
+    fn for_a_program_a_picture_is_the_line_art_and_nothing_else() {
+        let board = sample();
+        let made = cell(&board, Slot::default(), Show::PLAIN);
+        // The arrows are red and blue, the draft is light blue; the ink is grey.
+        let color = |p: &PremultipliedColorU8| {
+            let all = [p.red(), p.green(), p.blue()];
+            all.iter().max().unwrap() - all.iter().min().unwrap() > 20
+        };
+        assert_eq!(made.0.pixels().iter().filter(|p| color(p)).count(), 0);
+        let whole = Area {
+            x: 0.,
+            y: 0.,
+            w: 960.,
+            h: 540.,
+        };
+        assert!(dark(&made, whole) > 500);
     }
 
     #[test]
@@ -693,8 +696,6 @@ pub(crate) mod tests {
             board.layout = layout;
             let png = page(&board, 0, Show::default()).png().unwrap();
             std::fs::write(folder.join(format!("{name}.png")), png).unwrap();
-            let png = page(&board, 0, Show::PLAIN).png().unwrap();
-            std::fs::write(folder.join(format!("{name}-plain.png")), png).unwrap();
             for n in 3..60 {
                 board.shots.resize_with(n + 1, Arc::default);
                 board.shots[n] = board.shots[n % 3].clone();
