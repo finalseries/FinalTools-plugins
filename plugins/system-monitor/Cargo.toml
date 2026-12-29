@@ -35,6 +35,15 @@ required-features = ["trial"]
 name = "processes"
 required-features = ["trial"]
 
+[[test]]
+name = "ending"
+required-features = ["trial"]
+
+# Only for a virtual machine that can be set back.
+[[test]]
+name = "restorable"
+required-features = ["trial"]
+
 [target.'cfg(windows)'.dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
 line-field = { path = "../../crates/line-field", version = "0.1.0" }
@@ -68,15 +77,18 @@ features = [
     "Win32_Security_Authorization",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Ioctl",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
@@ -96,6 +108,7 @@ gpui = { version = "=0.3.0", default-features = false, features = ["test-support
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.101"
 features = [
+    "Win32_Globalization",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",

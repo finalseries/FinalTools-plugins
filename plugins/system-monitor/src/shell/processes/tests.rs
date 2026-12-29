@@ -15,10 +15,10 @@ use crate::settings::COLUMN;
 use crate::source::Lack;
 use crate::system::News;
 
-type Taken = Arc<Mutex<Vec<(String, bool)>>>;
+pub type Taken = Arc<Mutex<Vec<(String, bool)>>>;
 
 /// The page with these processes, and what was copied from it.
-fn open<'a>(
+pub fn open<'a>(
     stage: &Stage,
     cx: &'a mut TestAppContext,
     all: Vec<Entry>,
@@ -28,6 +28,7 @@ fn open<'a>(
     let to = taken.clone();
     shell.update(cx, |s, _| {
         s.processes.is_given = true;
+        s.processes.ends.given = Some(Vec::new());
         s.processes.clipboard = Arc::new(move |text, is_private| {
             let text = String::from_utf16_lossy(text);
             to.lock().unwrap().push((text, is_private));
@@ -39,7 +40,7 @@ fn open<'a>(
     (shell, cx, taken)
 }
 
-fn give(shell: &Entity<Shell>, cx: &mut VisualTestContext, all: Vec<Entry>) {
+pub fn give(shell: &Entity<Shell>, cx: &mut VisualTestContext, all: Vec<Entry>) {
     shell.update(cx, |s, cx| {
         s.show_processes(Shown::Value(snapshot(all)), cx);
     });
@@ -48,7 +49,7 @@ fn give(shell: &Entity<Shell>, cx: &mut VisualTestContext, all: Vec<Entry>) {
     std::thread::sleep(Duration::from_millis(55));
 }
 
-fn few() -> Vec<Entry> {
+pub fn few() -> Vec<Entry> {
     vec![
         entry(1, "top.exe", 0),
         entry(2, "a.exe", 1),
@@ -58,7 +59,7 @@ fn few() -> Vec<Entry> {
 }
 
 /// As a list, by their numbers.
-fn in_order(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+pub fn in_order(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
     shell.update(cx, |s, cx| {
         s.show_by([(VIEW, 1)], cx);
         s.sort_by(Field::Pid, cx);
@@ -86,7 +87,7 @@ fn shown(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Vec<u32> {
     })
 }
 
-fn word(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+pub fn word(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
     shell.update(cx, |s, _| s.processes.word.to_string())
 }
 
@@ -210,11 +211,17 @@ fn no_key_and_no_control_is_for_ending_anything(cx: &mut TestAppContext) {
     key(cx, "menu");
     let acts = shell.update(cx, |s, _| match &s.processes.popup.as_ref().unwrap().what {
         popup::What::Menu { acts, .. } => acts.clone(),
-        popup::What::Columns => panic!(),
+        _ => panic!(),
     });
     use popup::Act::*;
     assert_eq!(acts[..3], [Look, Place, CopyRow]);
-    assert!(acts[3..].iter().all(|a| matches!(a, CopyCell(_))));
+    // Below all that changes nothing, and they ask first.
+    let (copies, ends) = acts[3..].split_at(acts.len() - 5);
+    assert!(copies.iter().all(|a| matches!(a, CopyCell(_))));
+    use ends::Kind::{One, Tree};
+    assert_eq!(ends, [End(One), End(Tree)]);
+    let given = shell.update(cx, |s, _| s.processes.ends.given.clone());
+    assert_eq!(given, Some(Vec::new()));
 }
 
 #[gpui::test]
@@ -387,7 +394,7 @@ fn one_that_cannot_be_told_from_another_is_not_chosen_and_nothing_is_done_to_the
     key(cx, "menu");
     let acts = shell.update(cx, |s, _| match &s.processes.popup.as_ref().unwrap().what {
         popup::What::Menu { acts, .. } => acts.len(),
-        popup::What::Columns => panic!(),
+        _ => panic!(),
     });
     assert_eq!(acts, 0);
     key(cx, "enter");
@@ -519,7 +526,7 @@ fn a_command_line_is_copied_as_it_is_or_after_a_question(cx: &mut TestAppContext
         assert_eq!(at(&shell, cx), controls::CANCEL);
         // It is gone while the person thinks, and what is copied is what was asked about.
         give(&shell, cx, vec![again(7, "tool.exe", 0)]);
-        wait();
+        wait(&shell, cx);
         press(&shell, cx, answer);
         assert_eq!(asks(&shell, cx), None);
         match expected {

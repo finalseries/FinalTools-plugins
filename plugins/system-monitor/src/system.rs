@@ -19,6 +19,8 @@ use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::{
     IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_AMD64, OSVERSIONINFOW,
@@ -258,6 +260,11 @@ fn began(process: HANDLE) -> Option<u64> {
 }
 
 fn process(id: u32) -> Option<(Owned, Process)> {
+    #[cfg(feature = "trial")]
+    crate::trial::rights(
+        id,
+        (PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE).0,
+    );
     // SAFETY: a call by value; the handle is closed by `Owned`.
     let handle = unsafe {
         OpenProcess(
@@ -297,6 +304,21 @@ pub fn host_process() -> Option<Process> {
     let id = u32::try_from(basic.InheritedFromUniqueProcessId).ok()?;
     let host = process(id)?.1;
     (host.began <= own_process().began).then_some(host)
+}
+
+/// What waits in this program's standard input, up to `most` bytes, and stays there. None when that is no pipe, or closed.
+pub fn waiting_input(most: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0_u8; most];
+    let mut read = 0;
+    // SAFETY: the handle is the process's own and nobody has taken it yet; the buffer is as long as said and outlives the
+    // call.
+    unsafe {
+        let input = GetStdHandle(STD_INPUT_HANDLE).ok()?;
+        let to = Some(out.as_mut_ptr().cast());
+        PeekNamedPipe(input, to, most as u32, Some(&mut read), None, None).ok()?;
+    }
+    out.truncate(read as usize);
+    Some(out)
 }
 
 /// Whether this very process still runs.

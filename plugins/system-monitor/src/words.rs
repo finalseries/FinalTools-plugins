@@ -230,6 +230,80 @@ words! {
     OPEN_PLACE_FAILED = "没能打开文件位置";
     OPEN_PLACE_ODD = "这个路径不能交给文件资源管理器";
 
+    // Ending processes.
+    END_PROCESS = "结束进程";
+    END_GROUP = "结束分组";
+    END_TREE = "结束进程树";
+    END_WHAT = "会立即强制结束。没有保存的数据会丢失，而且无法恢复。";
+    END_ASK = "{}？";
+    END_ASK_MANY = "{}？共 {} 个进程";
+    END_CONFIRM = "结束 {} 个进程";
+    END_LIST = "要结束的进程";
+    END_ALL_ENDED = "这些进程都已经结束，没有可以结束的了";
+    END_LOOKING = "正在重新读取要结束的进程…";
+    END_BUSY = "前一次操作还没有结果，请等它完成";
+    END_CLOSING = "窗口正在关闭";
+    END_ALONE = "这个进程没有下层进程";
+    END_NO_NUMBERS = "这个 Windows 版本无法可靠地确认父子关系；“结束进程”和“结束分组”照常可用";
+    END_NO_NUMBER = "无法确认这个进程和其他进程的父子关系";
+    END_OF_GROUP = "选取的是分组，不是一个进程";
+    END_NOT = "不能{}：{}";
+    END_ASKED_OTHER = "没有结束任何进程：另一个确认框已经打开，请先处理它，再重新操作。";
+    END_CREATED = "，建立于 ";
+    END_PATH = "路径：";
+    END_LEVEL = "，第 {} 层";
+    END_TAG_ENDED = "，已结束";
+    END_TAG_OTHER = "，其他用户的进程";
+    END_TAG_SYSTEM = "，Windows 服务账号的进程";
+    END_BELOW_ONE = "它有 {} 个下层进程，不会一起结束。";
+    END_BELOW = "另有 {} 个下层进程不在清单里，不会一起结束。";
+    END_HIDDEN = "其中 {} 个因为搜索或收合，没有显示在进程页。";
+    END_CERTAIN = "只包含能确认父子关系的进程。";
+    END_STILL = "另有 {} 个先前已经要求结束、仍在等待停止，没有列入。";
+    END_OTHER = "其中 {} 个由另一个用户账号运行，结束后会影响那位用户；清单里已经标出。";
+    END_SYSTEM = "其中 {} 个由 Windows 的服务账号运行，结束后可能使某个系统功能或服务停止；清单里已经标出。";
+
+    // Why one is not ended.
+    KEPT_CRITICAL = "它是系统关键进程，结束后整台电脑可能立即死机";
+    KEPT_KERNEL = "它是 Windows 核心的进程，不是一般程序，不能安全结束";
+    KEPT_SESSION = "它是登录会话的系统进程，结束后可能立即登出，或使桌面停止工作";
+    KEPT_OWN = "它是系统监控自己，结束后无法回报结果";
+    KEPT_HOST = "它是启动系统监控的 FinalTools，结束后系统监控会一起关闭";
+    KEPT_UNSURE = "无法确认它是否受保护（{}）";
+    KEPT_UNKNOWN = "无法确认它是哪一个进程";
+    KEPT_UNKNOWN_WHY = "无法确认它是不是清单里的那一个（{}）";
+    NOT_ENDED = "没有结束 {}：{}。";
+    NOT_ENDED_MANY = "没有结束任何进程：其中有 {} 个受保护或无法确认。可以改为逐一结束其他进程。";
+    NOT_ENDED_GONE = "没有打开确认框：选取的进程或分组已经结束。";
+    NOT_ENDED_UNREAD = "没有结束任何进程：无法重新读取进程（{}）。";
+    NOT_ENDED_STILL = "没有打开确认框：已经要求结束，仍在等待停止。";
+    NOT_ENDED_ALONE = "没有打开确认框：这个进程已经没有下层进程。";
+    /// Without an administrator's rights.
+    MAY_BE_REFUSED = "以管理员身份运行时也许可以，但仍可能被拒绝；说明在“关于”页。";
+    REFUSED_ALWAYS = "已经是管理员身份，但 Windows 仍然拒绝。";
+
+    // What came of it.
+    END_IS = "{}：{}。";
+    END_IS_WHY = "{}：{}，{}。";
+    END_COUNT = "{} {} 个";
+    END_ENDED = "已结束";
+    END_BEFORE = "原本就已结束";
+    END_REFUSED = "被 Windows 拒绝";
+    END_NOT_YET = "尚未完成";
+    END_NOT_DONE = "没有执行";
+    END_NOT_YET_WHY = "可能在等待设备或其他工作，停止后会自动更新";
+    END_OTHERS = "因为其他目标没有结束";
+    END_CLOSED = "窗口正在关闭";
+    END_NOTHING = "没有可以结束的进程，原本的目标都已经结束。";
+    END_LASTS = "已经结束的无法恢复。";
+    END_NEW = "确认框打开后又看到 {} 个新的相关进程，没有包含在内；要结束它们，请重新操作。";
+    END_EACH = "查看每一个";
+    END_RESULTS = "每一个进程的结果";
+    TO_ABOUT = "前往说明";
+    EARLIER = "先前要求结束的 {} 仍未停止。";
+    EARLIER_MANY = "先前要求结束的进程里，还有 {} 个仍未停止。";
+    EARLIER_DONE = "先前要求结束、尚未停止的进程，现在都已经结束。";
+
     COLUMNS_CHOOSE = "选择栏位和栏宽";
     COLUMNS_CHOOSE_WHAT = "停在一栏上时，按左右方向键可以改变它的宽度；也可以用鼠标拖动列表里标题的右边缘。";
     COLUMN_WIDTH = "{}，宽 {}";
@@ -356,7 +430,7 @@ words! {
     UPDATE_WHAT = "在 FinalTools 的插件商店更新。系统监控自己不会检查新版，也不会连接网络。";
     RIGHTS = "权限";
     RIGHTS_NORMAL = "以一般权限运行。";
-    RIGHTS_WHAT = "插件版不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。需要管理员身份才能读取的内容，会在原位置说明。";
+    RIGHTS_WHAT = "插件版不提供“以管理员重新打开”：插件的程序文件放在一般权限可以修改的位置，从那里提高权限不安全。需要管理员身份才能读取的内容，会在原位置说明。结束进程时也一样：Windows 不让一般权限结束的进程，系统监控不会用其他方法结束它。";
     INFO = "诊断信息";
     INFO_WHAT = "回报问题时可以附上。会先让你看到全部文字，确认后才放进剪贴板。";
     INFO_COPY = "复制诊断信息";

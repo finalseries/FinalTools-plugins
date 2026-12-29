@@ -11,6 +11,7 @@ use crate::frame::Frame;
 use crate::running::{self, Process};
 use crate::settings::keeper::Keeper;
 use crate::settings::store::Failure;
+use crate::stop::Brake;
 
 /// Of the two seconds. The process has to be gone within them, too.
 const LIMIT: Duration = Duration::from_millis(1400);
@@ -20,6 +21,8 @@ pub struct Ending {
     pub keeper: Keeper,
     pub own: Process,
     pub host: Option<Process>,
+    /// Of what ends other processes.
+    pub brake: Arc<Brake>,
     /// How the window is now.
     frame: Mutex<Option<Frame>>,
     /// Held while the end is on its way: whoever comes second waits for it, for the process ends when it returns.
@@ -37,6 +40,7 @@ impl Ending {
             keeper,
             own,
             host,
+            brake: Arc::default(),
             frame: Mutex::new(None),
             ended: Mutex::new(false),
         }
@@ -56,6 +60,8 @@ impl Ending {
     /// Keeps what is not kept yet, and says in the files that this is an end as it should be. Nobody is asked anything.
     /// It returns in time whatever the disk does.
     pub fn finish(self: &Arc<Self>, by: End) {
+        // Before all else, and without waiting for anything.
+        self.brake.hold();
         let mut ended = lock(&self.ended);
         if std::mem::replace(&mut *ended, true) {
             return;
@@ -85,5 +91,6 @@ impl Ending {
         if std::mem::replace(&mut *ended, false) {
             self.mark();
         }
+        self.brake.let_go();
     }
 }

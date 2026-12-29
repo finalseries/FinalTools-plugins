@@ -1,9 +1,11 @@
 //! What the values are read with. All calls into Windows for them are here, and those that a disk, another process or a
-//! card could be harmed by are each in one place that allows no others: [`device`], [`process`] and [`card`].
+//! card could be harmed by are each in one place that allows no others: [`device`], [`process`] and [`card`]. What ends a
+//! process is in [`end`], and nowhere else.
 
 pub mod card;
 pub mod computer;
 pub mod device;
+pub mod end;
 pub mod file;
 pub mod list;
 pub mod network;

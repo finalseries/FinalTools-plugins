@@ -75,6 +75,9 @@ fn has_nothing_it_should_not(exe: &Path) {
             "SYSTEM_MONITOR_DATA",
             "page-fails",
             "text-200",
+            "guard-critical",
+            "end-ignored",
+            "rights.txt",
         ] {
             assert!(!has(&program, wish), "{wish}");
         }

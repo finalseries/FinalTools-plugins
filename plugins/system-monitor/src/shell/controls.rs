@@ -122,6 +122,12 @@ impl Controls {
         self.now.iter().map(|s| s.name.clone()).collect()
     }
 
+    #[cfg(test)]
+    pub fn place_of(&self, name: &str) -> Bounds<Pixels> {
+        let seen = self.now.iter().find(|s| s.name == name);
+        seen.unwrap().place.as_ref().unwrap().get()
+    }
+
     fn is_there(&self, name: &str) -> bool {
         self.now.iter().any(|s| s.name == name)
     }
@@ -171,6 +177,8 @@ impl Controls {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Button,
+    /// One that does nothing now.
+    Off,
     /// One of the pages, or of the choices of a setting, and whether it is the one.
     Tab(bool),
     Choice(bool),
@@ -272,6 +280,7 @@ impl Shell {
         let (behind, text, edge) = match kind {
             _ if chosen => (colors.chosen, colors.on_chosen, colors.edge),
             Kind::Tab(_) => (colors.side, colors.text, colors.side),
+            Kind::Off => (colors.paper, colors.faint, colors.line),
             _ => (colors.card, colors.text, colors.edge),
         };
         let inside = div()
@@ -285,6 +294,7 @@ impl Shell {
             .border_color(color(edge))
             .bg(color(behind))
             .text_color(color(text))
+            .when(kind == Kind::Off, |d| d.border_dashed())
             .when(!chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
             // Which one it is does not hang on the colour alone.
             .when(matches!(kind, Kind::Choice(_)), |d| {
@@ -317,7 +327,7 @@ impl Shell {
             })
             .child(div().min_w_0().child(label.clone()));
         let role = match kind {
-            Kind::Button => Role::Button,
+            Kind::Button | Kind::Off => Role::Button,
             Kind::Tab(_) => Role::Tab,
             Kind::Choice(_) => Role::RadioButton,
             Kind::Check(_) => Role::CheckBox,
@@ -339,6 +349,28 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         self.control(name, label, Kind::Button, Some(region), cx, does)
+    }
+
+    /// A button that does nothing now but say why: the keyboard comes to it all the same, so that anybody can find out.
+    /// `why` is None when it can be pressed.
+    pub(super) fn button_or_why(
+        &self,
+        name: impl Into<SharedString>,
+        label: SharedString,
+        why: Option<SharedString>,
+        region: Region,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> Stateful<Div> {
+        let kind = match why {
+            Some(_) => Kind::Off,
+            None => Kind::Button,
+        };
+        let button = self.control(name, label, kind, Some(region), cx, does);
+        match why {
+            Some(why) => switched_off(button).aria_description(why),
+            None => button,
+        }
     }
 
     /// Scrolls what the keyboard has just come to into sight. Not under the pointer: a press would miss.
@@ -395,9 +427,14 @@ impl Shell {
     }
 }
 
+/// Has a screen reader say that it does nothing now.
+pub fn switched_off(of: Stateful<Div>) -> Stateful<Div> {
+    of.a11y_synthetic_children(|parts| parts.parent_node().set_disabled())
+}
+
 fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
-        Kind::Button => None,
+        Kind::Button | Kind::Off => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) | Kind::Check(chosen) => Some(chosen),
     }
 }

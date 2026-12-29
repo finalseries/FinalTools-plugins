@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, BOOL, BSTR, HSTRING};
+use windows::core::{implement, Interface, BOOL, BSTR, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
@@ -346,6 +346,16 @@ impl Person {
         }
     }
 
+    /// From now on a press does not bring the window to the front first. On a desktop nobody is at, Windows waits two
+    /// seconds for that each time. What is about where the keyboard is needs it.
+    pub fn stays_back(&self) {
+        // SAFETY: as above.
+        unsafe {
+            let ui: IUIAutomation2 = self.ui.cast().unwrap();
+            ui.SetAutoSetFocus(false).unwrap();
+        }
+    }
+
     /// All there is, in order. That nothing can be learned of the window is not that there is nothing: then it is asked
     /// again, and in the end that is a failure.
     pub fn things(&self) -> Vec<Thing> {
@@ -463,9 +473,15 @@ impl Person {
     }
 
     pub fn waits_without(&self, words: &str, limit: Duration) {
-        until(&format!("end of “{words}”"), limit, || {
-            (!self.finds(words)).then_some(())
-        });
+        let end = Instant::now() + limit;
+        while self.finds(words) {
+            assert!(
+                Instant::now() < end,
+                "“{words}” is there after {limit:?}: {:#?}",
+                self.things()
+            );
+            pause(30);
+        }
     }
 
     /// Presses what has this name, as a screen reader does.
@@ -606,6 +622,14 @@ impl Person {
         }
     }
 
+    /// Any text, as it comes from the keyboard of another language.
+    pub fn writes(&self, text: &str) {
+        for unit in text.encode_utf16() {
+            self.post(WM_CHAR, unit.into(), 1);
+        }
+        pause(60);
+    }
+
     /// Once, and it is no matter if the window is gone by then.
     pub fn tries_to_press(&self, name: &str) {
         let all = self.elements().unwrap_or_default();
@@ -672,10 +696,16 @@ impl Person {
 
     pub fn waits_to_hear(&self, words: &str, limit: Duration) {
         let mut all = String::new();
-        until(&format!("“{words}” read out"), limit, || {
+        let end = Instant::now() + limit;
+        while !all.contains(words) {
+            assert!(
+                Instant::now() < end,
+                "“{words}” is not read out in {limit:?}, but {all:?}: {:#?}",
+                self.things()
+            );
+            pause(30);
             all.push_str(&self.hears());
-            all.contains(words).then_some(())
-        });
+        }
     }
 
     /// Whether the process is there, and what it said as it ended.

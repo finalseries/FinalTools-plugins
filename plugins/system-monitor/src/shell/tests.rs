@@ -81,6 +81,7 @@ impl Stage {
             build: 26100,
             shown_as: "data".into(),
             private: true,
+            ours: Arc::new(Ours::new(None)),
             frame: Some(Frame {
                 area: Place::default(),
                 maximized: false,
@@ -149,8 +150,14 @@ pub(super) fn asks(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<
     shell.update(cx, |s, _| s.asking.as_ref().map(|a| a.question.clone()))
 }
 
-pub fn wait() {
+pub fn wait(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    drawn(shell, cx);
     std::thread::sleep(READY + Duration::from_millis(20));
+}
+
+/// There are no frames here: the windows of `tests` have them.
+pub fn drawn(shell: &Entity<Shell>, cx: &mut VisualTestContext) {
+    shell.update(cx, |s, _| s.is_drawn(s.asked));
 }
 
 #[gpui::test]
@@ -196,7 +203,7 @@ fn enter_and_escape_change_nothing_and_go_back(cx: &mut TestAppContext) {
             press(&shell, cx, button);
             assert!(asks(&shell, cx).is_some(), "{button}");
             assert_eq!(at(&shell, cx), controls::CANCEL);
-            wait();
+            wait(&shell, cx);
             key(cx, with);
             assert_eq!(asks(&shell, cx), None);
             assert_eq!(at(&shell, cx), button);
@@ -222,9 +229,10 @@ fn the_keyboard_stays_in_the_question_and_an_early_yes_does_not_count(cx: &mut T
     cx.simulate_keystrokes("tab");
     cx.run_until_parked();
     assert_eq!(at(&shell, cx), controls::CONFIRM);
+    drawn(&shell, cx);
     key(cx, "enter");
     assert_eq!(asks(&shell, cx), Some(Question::Reset), "too early");
-    wait();
+    wait(&shell, cx);
     // Brought to the front again it is as if it had just come up.
     shell.update_in(cx, |s, window, cx| s.take(Letter::Show, window, cx));
     key(cx, "enter");
@@ -238,7 +246,7 @@ fn the_keyboard_stays_in_the_question_and_an_early_yes_does_not_count(cx: &mut T
         cx.run_until_parked();
         assert_eq!(at(&shell, cx), expected);
     }
-    wait();
+    wait(&shell, cx);
     key(cx, "enter");
     until(&shell, cx, |s| s.settings.value(INTERVAL) == 0);
     assert_eq!(asks(&shell, cx), None);
@@ -313,7 +321,7 @@ fn given_up_changes_are_gone_and_the_window_with_them(cx: &mut TestAppContext) {
     until(&shell, cx, |s| s.settings.failure.is_some());
     shell.update_in(cx, |s, window, cx| s.may_close(window, cx));
     until(&shell, cx, |s| s.asking.is_some());
-    wait();
+    wait(&shell, cx);
     stage.is_full.store(false, Ordering::Relaxed);
     key(cx, "tab");
     key(cx, "enter");
@@ -392,7 +400,7 @@ fn start_late<'a>(
 fn what_is_given_up_while_the_disk_is_late_is_not_kept_after_all(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (go, shell, cx) = start_late(&stage, cx);
-    wait();
+    wait(&shell, cx);
     key(cx, "tab");
     assert_eq!(at(&shell, cx), controls::CONFIRM);
     std::thread::spawn(move || {
@@ -527,7 +535,7 @@ fn what_is_not_known_is_not_said_to_be_nothing(cx: &mut TestAppContext) {
     let (shell, cx) = stage.start(cx);
     until(&shell, cx, |s| s.log == Shown::Unavailable(Lack::Unknown));
     press(&shell, cx, "log-clear");
-    wait();
+    wait(&shell, cx);
     key(cx, "tab");
     key(cx, "enter");
     until(&shell, cx, |s| s.done.is_some());
@@ -558,4 +566,30 @@ fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| s.trial.fails = false);
     press(&shell, cx, "page-retry");
     assert!(!is_broken(cx));
+}
+
+/// SM-REQ-114, 529: what became of a big group and that nothing is chosen any more come at the same time.
+#[gpui::test]
+fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |all: &[&str], cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            for word in all {
+                s.say(word.to_string().into(), cx);
+            }
+        });
+        let said = shell.update(cx, |s, _| s.said.to_string());
+        cx.run_until_parked();
+        said
+    };
+    assert_eq!(say(&["one", "two", "two"], cx), "one two");
+    // They were drawn, and are not read out again; the same once more is new.
+    assert_eq!(say(&["three"], cx), "three");
+    assert_eq!(say(&["three"], cx), "three ");
+    // So are two of them.
+    assert_eq!(say(&["one", "two"], cx), "one two");
+    assert_eq!(say(&["one", "two"], cx), "one two ");
+    assert_eq!(say(&["one", "two"], cx), "one two");
 }

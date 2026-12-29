@@ -26,6 +26,8 @@ use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{Settings, Tell, APPEARANCE, COLUMN, ITEMS};
 use crate::source::{Lack, Shown};
+use crate::stop::guard::Ours;
+use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
@@ -39,6 +41,8 @@ actions!(
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
 const READY: Duration = Duration::from_millis(500);
+/// What waits to be read out does not grow without end while nothing is drawn.
+const SAID_AT_ONCE: usize = 600;
 
 pub enum Letter {
     Keeper(Answer),
@@ -56,6 +60,8 @@ pub enum Letter {
     CommandCopied(bool),
     /// Whether the place of a file was shown.
     Place(Result<(), system::NoPlace>),
+    /// Of the operation of that number.
+    Ends(u64, stop::News),
     /// Whether all was kept, before the window closes.
     Kept(Result<(), Failure>),
     #[cfg(feature = "trial")]
@@ -75,6 +81,8 @@ pub struct Start {
     pub shown_as: String,
     /// It was made sure that nobody else may read what is in it.
     pub private: bool,
+    /// What is never ended because it is this program's own.
+    pub ours: Arc<Ours>,
     pub frame: Option<Frame>,
 }
 
@@ -142,18 +150,26 @@ enum Question {
     CopyInfo(SharedString),
     /// With what was shown when it was asked (SM-EDGE-411).
     CopyCommand(CommandLine),
+    /// To end processes: which, [`processes`] has.
+    End,
     /// To close with changes that cannot be kept (SM-REQ-210).
     Leave(Failure),
 }
 
 struct Asking {
     question: Question,
-    /// An answer other than the one that changes nothing counts from then on.
-    ready: Instant,
+    /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
+    ready: Option<Instant>,
     /// The press of the button began when it counted.
     armed: bool,
     /// The control that brought it up.
     back: Option<SharedString>,
+}
+
+impl Asking {
+    fn is_ready(&self) -> bool {
+        self.ready.is_some_and(|ready| Instant::now() >= ready)
+    }
 }
 
 /// Something told at the top. It takes nothing away from the person: all else can be used meanwhile.
@@ -168,6 +184,10 @@ enum Does {
     Dismiss,
     Retry,
     Choose(Pick),
+    /// Shows what became of each process.
+    Each,
+    /// Goes to where the rights are explained.
+    About,
 }
 
 pub struct Shell {
@@ -188,6 +208,8 @@ pub struct Shell {
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
+    /// How many questions there have been.
+    asked: u64,
     log: Shown<Summary>,
     /// The word on what was just done.
     done: Option<SharedString>,
@@ -197,6 +219,8 @@ pub struct Shell {
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
     said: SharedString,
+    /// What of that was drawn last, so that a screen reader has it.
+    drawn: RefCell<SharedString>,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -286,7 +310,8 @@ impl Shell {
         ];
         let widths = start.frame.as_ref().map(|f| f.columns.clone());
         let colors = palette(start.settings.value(APPEARANCE), &start.look);
-        let processes = Processes::new(&start.settings, widths, colors, window, cx);
+        let stopper = Stopper::new(start.ours, start.ending.brake.clone());
+        let processes = Processes::new(&start.settings, widths, colors, stopper, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
@@ -305,11 +330,13 @@ impl Shell {
             processes,
             broken: HashSet::new(),
             asking: None,
+            asked: 0,
             log: Shown::Reading,
             done: None,
             dismissed: HashSet::new(),
             told: HashSet::new(),
             said: SharedString::default(),
+            drawn: RefCell::default(),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -411,6 +438,7 @@ impl Shell {
             Letter::Copied(result) => self.copied(result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),
             Letter::Place(result) => self.place_shown(result, cx),
+            Letter::Ends(number, news) => self.ends_news(number, news, window, cx),
             Letter::News(News::Minimized(is)) => {
                 self.minimized = is;
                 self.begin_or_end_looking(window, cx);
@@ -543,6 +571,9 @@ impl Shell {
         if let Some(done) = &self.done {
             add("done", done.clone(), &[Does::Dismiss]);
         }
+        for (key, text, does) in self.processes.ends.notices() {
+            add(key, text, &does);
+        }
         all
     }
 
@@ -558,28 +589,41 @@ impl Shell {
             .map(|t| t.as_str())
             .collect();
         if !new.is_empty() {
-            let mut said = new.join(" ");
-            // The same once more is something new to say, which another program only sees by another text.
-            if self.said == said {
-                said.push(' ');
-            }
-            self.said = said.into();
+            self.read_aloud(&new.join(" "));
             cx.notify();
         }
         self.told = now.into_iter().collect();
     }
 
-    fn does(&mut self, does: Does, key: &'static str, cx: &mut Context<Self>) {
+    /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
+    fn read_aloud(&mut self, words: &str) {
+        let drawn = self.drawn.borrow();
+        let waits = self.said != *drawn && !self.said.is_empty() && self.said.len() < SAID_AT_ONCE;
+        let mut said = match waits {
+            false => words.to_owned(),
+            true if self.said.trim_end().ends_with(words) => return,
+            true => format!("{} {words}", self.said.trim_end()),
+        };
+        // The same once more is something new to say, which another program only sees by another text.
+        if *drawn == said {
+            said.push(' ');
+        }
+        self.said = said.into();
+    }
+
+    fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         match does {
             Does::Dismiss => {
                 if key == "done" {
                     self.done = None;
-                } else {
+                } else if !self.processes.ends.dismiss(key) {
                     self.dismissed.insert(key);
                 }
                 // The same is something new when it comes again.
                 self.read_out(cx);
             }
+            Does::Each => self.show_each(window, cx),
+            Does::About => self.go(Page::About, window, cx),
             Does::Retry | Does::Choose(_) if self.closing => {}
             Does::Retry => {
                 let ask = self.settings.save();
@@ -614,21 +658,36 @@ impl Shell {
         let controls = self.controls.get_mut();
         let back = controls.focused(window);
         let cancel = controls.handle(controls::CANCEL, cx);
+        self.asked += 1;
+        let number = self.asked;
         self.asking = Some(Asking {
             question,
-            ready: Instant::now() + READY,
+            ready: None,
             armed: false,
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
         window.focus(&cancel, cx);
+        // It counts from when it can be seen, however long that takes: the second frame begins when the first is there.
+        cx.on_next_frame(window, move |_, window, cx| {
+            cx.on_next_frame(window, move |this, _, _| this.is_drawn(number));
+            cx.notify();
+        });
         cx.notify();
     }
 
-    /// The question is as if it had just come up.
+    /// The question of that number can be seen. Another may have come instead of it.
+    fn is_drawn(&mut self, number: u64) {
+        let asking = self.asking.as_mut().filter(|_| self.asked == number);
+        if let Some(asking) = asking {
+            asking.ready.get_or_insert_with(|| Instant::now() + READY);
+        }
+    }
+
+    /// The question is as if it had just come up. One that has not been drawn waits for that all the same.
     fn wait_again(&mut self) {
         if let Some(asking) = &mut self.asking {
-            asking.ready = Instant::now() + READY;
+            asking.ready = asking.ready.map(|_| Instant::now() + READY);
             asking.armed = false;
         }
     }
@@ -636,6 +695,9 @@ impl Shell {
     /// The question goes, and the keyboard is where it was before it (SM-REQ-138).
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
         let asking = self.asking.take()?;
+        if asking.question == Question::End {
+            self.processes.ends.cancel();
+        }
         let back = asking.back.unwrap_or_else(|| self.page.key().into());
         let back = self.controls.get_mut().handle(back, cx);
         window.focus(&back, cx);
@@ -646,7 +708,7 @@ impl Shell {
     /// Begins a press of the button that does it.
     fn arm(&mut self) {
         if let Some(asking) = &mut self.asking {
-            asking.armed = Instant::now() >= asking.ready;
+            asking.armed = asking.is_ready();
         }
     }
 
@@ -655,9 +717,12 @@ impl Shell {
         if !self
             .asking
             .as_ref()
-            .is_some_and(|a| a.armed && Instant::now() >= a.ready)
+            .is_some_and(|a| a.armed && a.is_ready())
         {
             return;
+        }
+        if self.asks_to_end() {
+            return self.end_confirmed(window, cx);
         }
         match self.settle(window, cx) {
             Some(Question::Reset) if self.closing => {}
@@ -677,6 +742,7 @@ impl Shell {
                 self.read_out(cx);
             }
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
+            Some(Question::End) => {}
             Some(Question::Leave(_)) => {
                 let ask = self.settings.drop_changes();
                 self.keep(Some(ask));
@@ -745,6 +811,8 @@ impl Shell {
 
     /// Whether the window may close at once. If something is not kept yet it closes later, or asks (SM-REQ-208, 210).
     fn may_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        // Whatever is being ended is not gone on with, even if the window stays after all (SM-EDGE-506).
+        self.ending.brake.pull();
         if !self.settings.has_changes() {
             self.ending.finish(Ended::Window);
             return true;
@@ -811,7 +879,7 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.said = words::SAID_WITH_MARK.with(&[&text, &why]);
+        self.read_aloud(&words::SAID_WITH_MARK.with(&[&text, &why]));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
@@ -825,6 +893,9 @@ impl Shell {
     /// keyboard is there and not all of it fits, or else the page.
     fn scroll(&self, by: impl Fn(Pixels) -> Pixels, window: &Window, cx: &mut Context<Self>) {
         let is_at_notices = self.controls.borrow().region(window) == Some(Region::Notices);
+        if self.asks_to_end() {
+            return;
+        }
         let handle = match self.asking {
             Some(_) => &self.question_scroll,
             None if self.has_popup() => &self.processes.popup_scroll,

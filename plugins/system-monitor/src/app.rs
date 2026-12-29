@@ -23,6 +23,7 @@ use crate::settings::keeper::{Answer, Keeper};
 use crate::settings::store::{self, State, Store};
 use crate::settings::{Settings, ITEMS};
 use crate::shell::{self, Letter, Shell, Start};
+use crate::stop::guard::{self, Ours};
 use crate::system::{self, Instance, Look};
 use crate::words;
 
@@ -88,6 +89,8 @@ impl Plugin for Guest {
 pub fn run() {
     let (tx, rx) = channel();
     let _ = STARTED.set(Mutex::new(tx));
+    // Before the SDK takes it.
+    let host = guard::hear_host();
     std::thread::spawn(|| ft_plugin_guest::run::<Guest>());
     if rx.recv().is_err() {
         return;
@@ -164,6 +167,7 @@ pub fn run() {
         build,
         shown_as,
         private,
+        ours: Arc::new(Ours::new(host)),
         frame: Frame::read(&folder),
     };
     let platform = gpui_platform_windows::WindowsPlatform::new(false);

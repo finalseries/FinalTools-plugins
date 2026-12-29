@@ -18,6 +18,7 @@ use super::super::{scroll_by, Down, End, Home, PageDown, PageUp, Shell, Up};
 use super::{name_of_process, time_of};
 use crate::metrics::outside::{mark, Outside};
 use crate::processes::field::{cell, Cell, Field, Part, State, ALL};
+use crate::processes::table::Of;
 use crate::processes::{Entry, Found, Snapshot};
 use crate::source::{Lack, Shown};
 use crate::theme::color;
@@ -268,6 +269,10 @@ impl Shell {
                 let why = words::NO_PARENT.text();
                 reasons.push(words::GO_TO_PARENT_NOT.with(&[&why]));
             }
+        }
+        if let Some(of) = of {
+            let of = Of::Process(of);
+            buttons.extend(self.end_buttons("closer", &of, has_ended, cx));
         }
         buttons.push(self.button(
             "closer-copy",
