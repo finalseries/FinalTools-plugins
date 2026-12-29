@@ -36,7 +36,7 @@ struct Pass {
 #[derive(Clone)]
 enum Want {
     List,
-    Create(New, Vec<Item>),
+    Create(Order),
     Keep {
         id: String,
         days: u32,
@@ -46,6 +46,17 @@ enum Want {
         id: String,
         told: bool,
     },
+}
+
+/// A link that is asked for.
+#[derive(Clone)]
+struct Order {
+    items: Vec<Item>,
+    days: u32,
+    password: Option<String>,
+    max: Option<u32>,
+    /// The person knows that the oldest may go for it.
+    warned: bool,
 }
 
 /// The last link, until the person begins another.
@@ -85,11 +96,16 @@ pub struct State {
     pub all: bool,
     /// What went wrong with this ticket.
     pub said: Option<String>,
+    /// It was not sent, since the oldest would have gone for it unsaid; the next time it is.
+    pub room: bool,
     choosing: bool,
     pass: Option<Pass>,
     asked: Option<RequestId>,
     requests: u32,
-    wants: Vec<Want>,
+    /// With whether another pass may still help, if it is refused.
+    wants: Vec<(Want, bool)>,
+    /// Another with every sign-in: what was asked for in the one before is not for this one.
+    era: u64,
     serial: u64,
     drawn: Option<Tree>,
     gauge: Option<(u8, Level, String)>,
@@ -116,11 +132,13 @@ impl State {
             deleting: None,
             all: false,
             said: None,
+            room: false,
             choosing: false,
             pass: None,
             asked: None,
             requests: 0,
             wants: Vec::new(),
+            era: 0,
             serial: 0,
             drawn: None,
             gauge: None,
@@ -159,6 +177,10 @@ impl State {
         if self.pass.as_ref().is_some_and(|p| p.text == used) {
             self.pass = None;
         }
+    }
+
+    pub fn redraw(&mut self) {
+        self.drawn = None;
     }
 
     fn warn(&self, text: &str) {
@@ -251,6 +273,11 @@ impl Hub {
         out
     }
 
+    /// The same, unless the person signed out since `era`.
+    fn still<T>(self: &Arc<Hub>, era: u64, change: impl FnOnce(&mut State) -> T) -> Option<T> {
+        self.change(|state| (state.era == era).then(|| change(state)))
+    }
+
     // What FinalTools says.
 
     /// The process runs: what was on its way goes on.
@@ -270,9 +297,9 @@ impl Hub {
             state.remote = remote;
             state.open = true;
             state.drawn = None;
-            (state.sure, state.all, state.deleting, state.said) = (false, false, None, None);
+            (state.sure, state.all, state.deleting) = (false, false, None);
             if state.done.as_ref().is_some_and(|d| d.seen) {
-                state.done = None;
+                self.another(state);
             }
             if let Some(done) = &mut state.done {
                 done.seen = true;
@@ -283,8 +310,10 @@ impl Hub {
 
     pub fn closed(self: &Arc<Hub>) {
         self.change(|state| {
-            state.open = false;
-            state.password.clear();
+            (state.open, state.said) = (false, None);
+            if state.job.is_none() {
+                state.password.clear();
+            }
             if state.account != Some(AccountState::Ready) {
                 // The question went with the panel.
                 (state.asked, state.making) = (None, false);
@@ -311,7 +340,13 @@ impl Hub {
                 state.pass = None;
             }
             Some(AccountState::Out | AccountState::Waiting) | None => {
-                (state.pass, state.listed) = (None, None);
+                state.era += 1;
+                (state.pass, state.asked, state.listed) = (None, None, None);
+                (state.making, state.all, state.deleting) = (false, false, None);
+                state.wants.clear();
+                if state.done.is_some() {
+                    self.another(state);
+                }
             }
         }
     }
@@ -340,9 +375,10 @@ impl Hub {
                     job.has_pass();
                 }
                 if let Some(pass) = state.pass() {
-                    for want in std::mem::take(&mut state.wants) {
+                    let era = state.era;
+                    for (want, first) in std::mem::take(&mut state.wants) {
                         let pass = pass.clone();
-                        self.aside(move |hub| hub.carry_out(want, pass, true));
+                        self.aside(move |hub| hub.carry_out(want, pass, first, era));
                     }
                 }
                 return;
@@ -362,11 +398,11 @@ impl Hub {
         }
         let wants = std::mem::take(&mut state.wants);
         state.making = false;
-        if open && wants.iter().any(|w| matches!(w, Want::Create(..))) {
-            state.said = Some(said.into());
+        if open && wants.iter().any(|(w, _)| matches!(w, Want::Create(_))) {
+            self.anew(state, said.into());
         } else if wants
             .iter()
-            .any(|w| matches!(w, Want::Keep { .. } | Want::Remove { told: true, .. }))
+            .any(|(w, _)| matches!(w, Want::Keep { .. } | Want::Remove { told: true, .. }))
         {
             state.warn(said);
         }
@@ -376,77 +412,132 @@ impl Hub {
 
     fn want(self: &Arc<Hub>, state: &mut State, want: Want) {
         match state.pass() {
-            Some(pass) => self.aside(move |hub| hub.carry_out(want, pass, true)),
+            Some(pass) => {
+                let era = state.era;
+                self.aside(move |hub| hub.carry_out(want, pass, true, era));
+            }
             None => {
-                state.wants.push(want);
+                state.wants.push((want, true));
                 state.ask_pass();
             }
         }
     }
 
     /// `first`: with another pass it may still do.
-    fn carry_out(self: &Arc<Hub>, want: Want, pass: String, first: bool) {
+    fn carry_out(self: &Arc<Hub>, want: Want, pass: String, first: bool, era: u64) {
         let failed = match &want {
             Want::List => self.site.list(&pass).map(|listed| {
-                self.change(|state| state.listed = Some(listed));
+                self.still(era, |state| state.listed = Some(listed));
             }),
-            Want::Create(new, items) => self.site.create(&pass, new).map(|made| {
-                let kept = Kept {
-                    id: made.id,
-                    link: self.site.link(&made.path),
-                    title: new.title.clone(),
-                    days: new.days,
-                    items: items.clone(),
-                    done: items.iter().map(|i| i.bytes == 0).collect(),
-                };
-                self.change(|state| {
-                    state.making = false;
-                    state.files.clear();
-                    state.password.clear();
-                    if !made.removed.is_empty() {
-                        let gone =
-                            format!("为了腾出空间，删掉了最旧的：{}", made.removed.join("、"));
-                        let gone: String = gone.chars().take(200).collect();
-                        state.remote.notify(&gone, Level::Info);
-                    }
-                    self.begin(state, kept, panel::fixed(new));
-                });
-            }),
+            Want::Create(order) => self.create(order, &pass, era),
             Want::Keep { id, days } => self.site.keep(&pass, id, *days).map(|until| {
-                self.change(|state| {
-                    let days = panel::left(&until);
-                    state
-                        .remote
-                        .notify(&format!("好了，这条链接{days}"), Level::Info);
-                    self.want(state, Want::List);
-                });
-            }),
-            Want::Remove { id, told } => self.site.remove(&pass, id).map(|()| {
-                self.change(|state| {
-                    if *told {
-                        state.remote.notify("已删除，链接不能再用了", Level::Info);
+                self.still(era, |state| {
+                    if let Some(done) = state.done.as_mut().filter(|d| d.id == *id) {
+                        done.days = *days;
                     }
+                    let left = panel::left(&until);
+                    let said = format!("好了，这条链接{left}");
+                    state.remote.notify(&said, Level::Info);
                     self.want(state, Want::List);
                 });
             }),
+            Want::Remove { id, told } => match self.site.remove(&pass, id) {
+                // Gone already is as good.
+                Ok(()) | Err(No::Gone) => {
+                    self.still(era, |state| {
+                        if let Some(listed) = &mut state.listed {
+                            listed.sends.retain(|s| s.id != *id);
+                        }
+                        if *told {
+                            state.remote.notify("已删除，链接不能再用了", Level::Info);
+                        }
+                        self.want(state, Want::List);
+                    });
+                    Ok(())
+                }
+                Err(no) => Err(no),
+            },
         };
         let Err(no) = failed else { return };
-        self.change(|state| {
+        self.still(era, |state| {
             if no == No::Pass {
                 state.drop_pass(&pass);
                 if first {
-                    state.wants.push(want);
+                    state.wants.push((want, false));
                     state.ask_pass();
                     return;
                 }
             }
             let said = says(no, state.limits());
             match want {
-                Want::Create(..) => (state.making, state.said) = (false, Some(said)),
+                Want::Create(_) => self.anew(state, said),
                 Want::Keep { .. } | Want::Remove { told: true, .. } => state.warn(&said),
                 Want::List | Want::Remove { .. } => {}
             }
         });
+    }
+
+    /// Asks for the link, and begins to send. Not if something came out before that the person is to see first.
+    fn create(self: &Arc<Hub>, order: &Order, pass: &str, era: u64) -> Result<(), No> {
+        let mut items = Vec::new();
+        for item in &order.items {
+            let Some(now) = item.again() else {
+                let said = format!("找不到「{}」，它可能被移走了", panel::called(&item.name));
+                self.still(era, |state| self.anew(state, said));
+                return Ok(());
+            };
+            items.push(now);
+        }
+        let listed = self.site.list(pass)?;
+        let goes = self.still(era, |state| {
+            state.listed = Some(listed);
+            state.files = items.clone();
+            let unsaid = panel::no_room(state) && !order.warned;
+            let goes = panel::too_much(state).is_none() && !unsaid;
+            (state.making, state.room) = (goes, unsaid);
+            if !goes && !state.open {
+                state.warn("还没有发出去，打开「发链接」看看");
+            }
+            goes
+        });
+        if goes != Some(true) {
+            return Ok(());
+        }
+        let file = |i: &Item| NewFile {
+            name: i.name.clone(),
+            bytes: i.bytes,
+        };
+        let new = New {
+            title: files::title(&items),
+            days: order.days,
+            password: order.password.clone(),
+            max_downloads: order.max,
+            files: items.iter().map(file).collect(),
+        };
+        let made = self.site.create(pass, &new)?;
+        let kept = Kept {
+            id: made.id.clone(),
+            link: self.site.link(&made.path),
+            title: new.title.clone(),
+            days: new.days,
+            done: items.iter().map(|i| i.bytes == 0).collect(),
+            items,
+        };
+        let begun = self.still(era, |state| {
+            (state.making, state.room) = (false, false);
+            state.files.clear();
+            if !made.removed.is_empty() {
+                let gone = format!("为了腾出空间，删掉了最旧的：{}", made.removed.join("、"));
+                let gone: String = gone.chars().take(200).collect();
+                state.remote.notify(&gone, Level::Info);
+            }
+            self.begin(state, kept, panel::fixed(&new));
+        });
+        if begun.is_none() {
+            // They signed out meanwhile. If this fails too, the site clears it up by itself.
+            let _ = self.site.remove(pass, &made.id);
+        }
+        Ok(())
     }
 
     // The send on its way.
@@ -528,14 +619,12 @@ impl Hub {
                     let job = state.job.as_mut().filter(|j| j.serial == serial);
                     job.map(|j| j.went(bytes)).is_some()
                 };
-                let done = item.open().ok_or(No::File).and_then(|file| {
-                    self.site.put(&part, &file, &on)?;
-                    item.unchanged(&file).then_some(()).ok_or(No::File)
-                });
+                let done = item
+                    .read(part.from, part.bytes)
+                    .and_then(|bytes| self.site.put(&part.url, &bytes, &on));
                 self.of(serial, |state| {
                     let job = state.job.as_mut()?;
-                    job.put(n, &part, went.get(), done, Instant::now());
-                    Some(After::GoesOn)
+                    Some(job.put(n, &part, went.get(), done, Instant::now()))
                 });
             }
         }
@@ -551,14 +640,31 @@ impl Hub {
             Some(After::Ready) => self.ready(&mut state),
             Some(After::Gone) => {
                 if let Some(job) = self.end(&mut state) {
-                    state.said = Some("之前传的已经被清掉了，要重新生成链接".into());
                     state.files = job.kept.items;
                 }
-                state.draw();
+                self.anew(&mut state, "之前传的已经被清掉了，要重新生成链接".into());
+            }
+            Some(After::Changed(name)) => {
+                self.call_off(&mut state);
+                let name = panel::called(&name);
+                self.anew(
+                    &mut state,
+                    format!("「{name}」在传的时候被改了，要重新生成链接"),
+                );
             }
             Some(After::GoesOn) | None => {}
         }
         self.turn.notify_all();
+    }
+
+    /// The files are on the ticket again, and this is why.
+    fn anew(&self, state: &mut State, said: String) {
+        state.making = false;
+        if !state.open {
+            state.warn(&said);
+        }
+        state.said = Some(said);
+        state.draw();
     }
 
     /// Nothing more is done for the job, which is not kept any longer.
@@ -572,6 +678,7 @@ impl Hub {
         let Some(job) = self.end(state) else { return };
         let (count, bytes) = (job.kept.items.len(), job.total());
         let Kept { id, link, days, .. } = job.kept;
+        state.password.clear();
         state.done = Some(Done {
             id,
             link,
@@ -595,7 +702,7 @@ impl Hub {
 
     /// Draws how far it is, and keeps it.
     fn watch(self: &Arc<Hub>, serial: u64) {
-        let (mut saved, mut had) = (Instant::now(), None);
+        let (mut saved, mut had, mut warned) = (Instant::now(), None, false);
         loop {
             std::thread::sleep(TICK);
             let mut state = self.lock();
@@ -604,8 +711,12 @@ impl Hub {
             };
             job.sample(Instant::now());
             if saved.elapsed() >= SAVE && had.as_ref() != Some(&job.kept.done) {
-                let _ = kept::save(&self.folder(), &job.kept);
-                (saved, had) = (Instant::now(), Some(job.kept.done.clone()));
+                saved = Instant::now();
+                if kept::save(&self.folder(), &job.kept).is_some() {
+                    had = Some(job.kept.done.clone());
+                } else if !std::mem::replace(&mut warned, true) {
+                    state.warn("进度存不下来，硬盘可能满了。传完之前请不要关掉 FinalTools");
+                }
             }
             state.draw();
         }
@@ -676,7 +787,7 @@ impl Hub {
             let to = if busy {
                 &mut state.next
             } else {
-                state.said = None;
+                (state.said, state.room) = (None, false);
                 &mut state.files
             };
             for item in items {
@@ -692,20 +803,16 @@ impl Hub {
         if panel::too_much(state).is_some() || state.files.is_empty() {
             return;
         }
-        let file = |i: &Item| NewFile {
-            name: i.name.clone(),
-            bytes: i.bytes,
-        };
-        let new = New {
-            title: files::title(&state.files),
+        let order = Order {
+            items: state.files.clone(),
             days: state.days,
             password: (!state.password.is_empty()).then(|| state.password.clone()),
-            max_downloads: state.max,
-            files: state.files.iter().map(file).collect(),
+            max: state.max,
+            // It was on the ticket, where nothing else stood in its place.
+            warned: state.room || (panel::no_room(state) && state.said.is_none()),
         };
         (state.making, state.said) = (true, None);
-        let items = state.files.clone();
-        self.want(state, Want::Create(new, items));
+        self.want(state, Want::Create(order));
     }
 
     /// The files go back to the ticket.
@@ -723,6 +830,7 @@ impl Hub {
         state.done = None;
         state.files = std::mem::take(&mut state.next);
         (state.days, state.max, state.said) = (state.limits().days, None, None);
+        state.room = false;
         state.password.clear();
     }
 
@@ -740,7 +848,12 @@ impl Hub {
         });
     }
 
-    pub fn copy(self: &Arc<Hub>, id: &str) {
+    /// The link of one before, if it works.
+    pub fn copy(self: &Arc<Hub>, state: &State, id: &str) {
+        let mut sends = state.listed.iter().flat_map(|l| &l.sends);
+        if !sends.any(|s| s.id == id && s.state == "ready") {
+            return;
+        }
         let link = self.site.link(&format!("/s/{id}"));
         self.aside(move |hub| {
             let copied = hub.desktop.copy(&link);
@@ -758,9 +871,6 @@ impl Hub {
     }
 
     pub fn remove(self: &Arc<Hub>, state: &mut State, id: String) {
-        if let Some(listed) = &mut state.listed {
-            listed.sends.retain(|s| s.id != id);
-        }
         self.want(state, Want::Remove { id, told: true });
     }
 }
@@ -774,6 +884,8 @@ fn says(no: No, limits: Limits) -> String {
         No::Full => "服务器现在满了，过一会儿再试".into(),
         No::TooMany | No::Today => "今天的次数用完了，明天再试".into(),
         No::Slow => "太快了，过一会儿再试".into(),
-        No::Busy | No::Broken | No::Stopped | No::File => "服务器暂时没有回应，过一会儿再试".into(),
+        No::Busy | No::Broken | No::Stopped | No::File | No::InUse | No::Changed => {
+            "服务器暂时没有回应，过一会儿再试".into()
+        }
     }
 }

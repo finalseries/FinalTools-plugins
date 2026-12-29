@@ -1,10 +1,17 @@
 //! The files the person hands over, those of a folder among them, and whether one is still what it was.
 
-use std::fs::{File, Metadata};
+use std::fs::{Metadata, OpenOptions};
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use serde::{Deserialize, Serialize};
+use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+use crate::site::No;
+
+const SHARING_VIOLATION: i32 = ERROR_SHARING_VIOLATION.0 as i32;
 
 /// Where the looking ends: far more than can be sent.
 const ENOUGH: usize = 5_000;
@@ -35,14 +42,38 @@ impl Item {
         about.is_file() && (about.len(), changed(about)) == (self.bytes, self.changed)
     }
 
-    /// The file to read from, unless it is another by now.
-    pub fn open(&self) -> Option<File> {
-        let file = File::open(&self.path).ok()?;
-        self.unchanged(&file).then_some(file)
+    /// `bytes` from `from` on, as they were when the file was handed over. Nobody writes to it meanwhile, and that takes no
+    /// longer than the reading: whoever has it open for writing already is waited for.
+    pub fn read(&self, from: u64, bytes: u64) -> Result<Vec<u8>, No> {
+        let file = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&self.path)
+            .map_err(|e| match e.raw_os_error() {
+                Some(SHARING_VIOLATION) => No::InUse,
+                _ => No::File,
+            })?;
+        let same = || match file.metadata() {
+            Ok(about) if self.is(&about) => Ok(()),
+            Ok(_) => Err(No::Changed),
+            Err(_) => Err(No::File),
+        };
+        same()?;
+        let mut all = vec![0; bytes as usize];
+        let mut at = 0;
+        while at < all.len() {
+            let read = file.seek_read(&mut all[at..], from + at as u64);
+            at += read.ok().filter(|n| *n > 0).ok_or(No::File)?;
+        }
+        same()?;
+        Ok(all)
     }
 
-    pub fn unchanged(&self, file: &File) -> bool {
-        file.metadata().is_ok_and(|m| self.is(&m))
+    /// The file as it is by now.
+    pub fn again(&self) -> Option<Item> {
+        let about = std::fs::metadata(&self.path).ok()?;
+        let name = self.name.clone();
+        about.is_file().then(|| Item::of(&self.path, name, &about))
     }
 }
 

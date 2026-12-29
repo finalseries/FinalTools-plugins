@@ -1,8 +1,6 @@
 //! What the plug-in asks of yohaneowo.com (that repository's docs/send.md): the person's sends, a new one, where the parts of
 //! its files that are missing go, and those parts.
 
-use std::fs::File;
-
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -38,8 +36,12 @@ pub enum No {
     Broken,
     /// It was called off.
     Stopped,
-    /// The file on this computer is not what it was.
+    /// The file on this computer cannot be read.
     File,
+    /// Another program has it open for writing.
+    InUse,
+    /// It is not what it was.
+    Changed,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
@@ -216,14 +218,9 @@ impl Site {
     }
 
     /// Puts a part where it goes. No pass goes there: the address is all it takes.
-    pub fn put(&self, part: &Part, file: &File, went: &dyn Fn(u64) -> bool) -> Result<(), No> {
-        let body = Body::Part {
-            file,
-            from: part.from,
-            bytes: part.bytes,
-            went,
-        };
-        let (status, said) = self.line.ask("PUT", &part.url, None, body).map_err(lost)?;
+    pub fn put(&self, url: &str, bytes: &[u8], went: &dyn Fn(u64) -> bool) -> Result<(), No> {
+        let body = Body::Part { bytes, went };
+        let (status, said) = self.line.ask("PUT", url, None, body).map_err(lost)?;
         match status {
             200 => Ok(()),
             429 if String::from_utf8_lossy(&said).contains("today") => Err(No::Today),
@@ -238,6 +235,5 @@ fn lost(failed: Failed) -> No {
     match failed {
         Failed::Unreachable => No::Unreachable,
         Failed::Stopped => No::Stopped,
-        Failed::File => No::File,
     }
 }

@@ -60,8 +60,10 @@ pub enum Why {
     Today,
     /// FinalTools gives no pass: the person signed out, or took their leave back.
     Pass,
-    /// This file is not what it was.
+    /// This file is not there, or cannot be read.
     File(String),
+    /// Another program has this one open for writing.
+    InUse(String),
 }
 
 #[derive(Debug)]
@@ -78,6 +80,8 @@ pub enum After {
     Ready,
     /// The site has it no more.
     Gone,
+    /// This file is not what it was: what is there and what is missing are not of one file.
+    Changed(String),
 }
 
 #[derive(Debug)]
@@ -94,6 +98,8 @@ pub struct Job {
     samples: VecDeque<(Instant, u64)>,
 }
 
+/// The site's parts are 8 MB, and each is held in memory while it goes.
+const LARGEST: u64 = 64 << 20;
 /// How long until it is tried again, longer each time.
 const AGAIN: [u64; 6] = [2, 5, 10, 20, 30, 60];
 const WINDOW: Duration = Duration::from_secs(10);
@@ -197,14 +203,16 @@ impl Job {
             self.turns[n] = Turn::Done;
             self.there[n] = bytes;
             self.kept.done[n] = true;
-            self.well();
+            self.well(now);
             if self.ask_all_if_done() {
                 self.pause(Why::Site, now);
             }
             return After::GoesOn;
         }
-        let fits =
-            |p: &Part| p.bytes > 0 && p.from.checked_add(p.bytes).is_some_and(|e| e <= bytes);
+        let fits = |p: &Part| {
+            (1..=LARGEST).contains(&p.bytes)
+                && p.from.checked_add(p.bytes).is_some_and(|e| e <= bytes)
+        };
         if parts.parts.is_empty() || !parts.parts.iter().all(fits) {
             self.turns[n] = Turn::Ask;
             return self.fail(No::Broken, n, now);
@@ -220,12 +228,19 @@ impl Job {
             left: parts.parts.into(),
             out: 0,
         };
-        self.well();
+        self.well(now);
         After::GoesOn
     }
 
     /// A part of file `n` is through, or not. `went` of it had been told.
-    pub fn put(&mut self, n: usize, part: &Part, went: u64, done: Result<(), No>, now: Instant) {
+    pub fn put(
+        &mut self,
+        n: usize,
+        part: &Part,
+        went: u64,
+        done: Result<(), No>,
+        now: Instant,
+    ) -> After {
         self.live = self.live.saturating_sub(went);
         if let Turn::Parts { left, out } = &mut self.turns[n] {
             *out -= 1;
@@ -239,17 +254,19 @@ impl Job {
         match done {
             Ok(()) => {
                 self.there[n] += part.bytes;
-                self.well();
+                self.well(now);
+                After::GoesOn
             }
-            Err(no) => {
-                self.fail(no, n, now);
-            }
+            Err(no) => self.fail(no, n, now),
         }
     }
 
-    fn well(&mut self) {
-        // What the others found out meanwhile stands: a file that is another now, a day that is used up.
-        let lasts = |h: &Hold| matches!(h.why, Why::File(_) | Why::Pass | Why::Today);
+    fn well(&mut self, now: Instant) {
+        // What the others found out meanwhile stands as long as it is waited for: a file that cannot be read, a day that is
+        // used up.
+        let lasts = |h: &Hold| {
+            !matches!(h.why, Why::Net | Why::Site | Why::Slow) && h.until.is_none_or(|u| u > now)
+        };
         if !self.hold.as_ref().is_some_and(lasts) {
             self.hold = None;
             self.fails = 0;
@@ -265,7 +282,9 @@ impl Job {
             No::Unreachable => Why::Net,
             No::Slow => Why::Slow,
             No::Today => Why::Today,
+            No::Changed => return After::Changed(self.kept.items[n].name.clone()),
             No::File => Why::File(self.kept.items[n].name.clone()),
+            No::InUse => Why::InUse(self.kept.items[n].name.clone()),
             No::Busy | No::Full | No::TooBig | No::Broken => Why::Site,
         };
         self.pause(why, now);
@@ -274,13 +293,15 @@ impl Job {
 
     pub fn pause(&mut self, why: Why, now: Instant) {
         let waits = |h: &Hold| h.until.is_none_or(|u| u > now);
-        if self.hold.as_ref().is_some_and(waits) && !matches!(why, Why::File(_)) {
-            // Of the parts that went at the same time only the first counts.
+        let first = matches!(why, Why::File(_) | Why::Pass);
+        if self.hold.as_ref().is_some_and(waits) && !first {
+            // Of the parts that went at the same time only the first counts, but for what only the person can change.
             return;
         }
         let secs = match why {
             Why::Pass | Why::File(_) => None,
             Why::Slow => Some(5),
+            Why::InUse(_) => Some(10),
             Why::Today => Some(to_midnight(unix_now())),
             Why::Net | Why::Site => Some(AGAIN[self.fails.min(AGAIN.len() - 1)]),
         };
@@ -495,7 +516,14 @@ mod tests {
         j.has_pass();
         assert!(j.why().is_some());
         j.go_on();
+        j.pause(Why::Today, now);
+        let next = now + Duration::from_secs(90_000);
+        assert!(j.waits(next).is_none());
+        j.well(next);
+        assert_eq!(j.why(), None, "the day is over, and so is what was said");
+        j.pause(Why::Site, now);
         j.pause(Why::Pass, now);
+        j.pause(Why::Net, now);
         assert_eq!(waits(&mut j, now + Duration::from_secs(9_999)), 60);
         j.has_pass();
         assert!(matches!(task(&mut j, now), Task::Ask(0)));

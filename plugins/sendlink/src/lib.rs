@@ -91,28 +91,29 @@ impl SendLink {
                     "days" => state.days = n,
                     "max" => state.max = (n > 0).then_some(n),
                     "done-days" => {
-                        let Some(done) = &mut state.done else { return };
-                        done.days = n;
+                        let Some(done) = &state.done else { return };
                         let id = done.id.clone();
                         hub.keep(state, id, n);
                     }
                     _ => {}
                 }
+                // What was chosen is on the panel only once it is so.
+                state.redraw();
             }
             Event::RowButton { list, row, button } if list == "names" && button == "drop" => {
                 if let Some(at) = row.parse().ok().filter(|i| *i < state.files.len()) {
                     state.files.remove(at);
-                    state.said = None;
+                    (state.said, state.room) = (None, false);
                 }
             }
             Event::RowClicked { list, row } if list == "kept" => {
                 state.deleting = None;
-                hub.copy(&row);
+                hub.copy(state, &row);
             }
             Event::RowButton { list, row, button } if list == "kept" => {
                 state.deleting = None;
                 match button.as_str() {
-                    "copy" => hub.copy(&row),
+                    "copy" => hub.copy(state, &row),
                     "longer" => {
                         let days = state.limits().max_days;
                         hub.keep(state, row, days);

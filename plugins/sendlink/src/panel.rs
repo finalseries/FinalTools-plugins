@@ -105,6 +105,12 @@ pub fn too_much(state: &State) -> Option<String> {
     over.then(|| format!("太大了，一次最多发 {}", size(limits.bytes)))
 }
 
+/// Whether the site makes room for this by deleting the oldest.
+pub fn no_room(state: &State) -> bool {
+    let used = state.listed.as_ref().map_or(0, |l| l.used);
+    used + bytes(&state.files) > state.limits().bytes
+}
+
 /// The options of a send, in words: they stay as they are.
 pub fn fixed(new: &New) -> Vec<String> {
     let mut all = vec![format!("保留 {} 天", new.days)];
@@ -130,7 +136,8 @@ pub fn headline(state: &State, job: &Job) -> String {
         Some(Why::Today) => "今天的额度用完了".into(),
         Some(Why::Pass) if state.signed_in() => "需要你允许".into(),
         Some(Why::Pass) => "需要登录".into(),
-        Some(Why::File(_)) => "有文件变了".into(),
+        Some(Why::File(_)) => "有文件读不到".into(),
+        Some(Why::InUse(_)) => "等文件关掉".into(),
     }
 }
 
@@ -149,8 +156,16 @@ fn going(job: &Job) -> String {
         Some(Why::Site | Why::Slow) => format!("会自动再试，已传的 {there} 都还在"),
         Some(Why::Today) => format!("额度恢复后自动接着传，已传的 {there} 都还在"),
         Some(Why::Pass) => format!("之后会接着传，已传的 {there} 都还在"),
-        Some(Why::File(name)) => format!("「{}」被改过或不见了", short(name, 24)),
+        Some(Why::File(name)) => format!("找不到「{}」，放回原处再重试", called(name)),
+        Some(Why::InUse(name)) => {
+            format!("「{}」正被别的程序打开，关掉后会接着传", called(name))
+        }
     }
+}
+
+/// A file as it is called in a sentence.
+pub fn called(name: &str) -> String {
+    line(&short(name, 24))
 }
 
 fn short(name: &str, most: usize) -> String {
@@ -423,10 +438,13 @@ fn ready(state: &State, making: bool) -> Parts {
     ];
     let much = too_much(state);
     let stopped = much.is_some() || state.said.is_some();
-    let used = state.listed.as_ref().map_or(0, |l| l.used);
     let room = || {
-        let full = used + total > limits.bytes;
-        full.then(|| "空间不够，会先删掉你最早发的".to_string())
+        let said = if state.room {
+            "空间不够，再按一次就先删掉你最早发的"
+        } else {
+            "空间不够，会先删掉你最早发的"
+        };
+        no_room(state).then(|| said.to_string())
     };
     if let Some(note) = much.clone().or(state.said.clone()).or_else(room) {
         paper.push(text("note", note, TextStyle::Hint));

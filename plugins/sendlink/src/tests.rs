@@ -3,10 +3,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{
@@ -57,6 +58,8 @@ impl Stored {
 #[derive(Default)]
 struct Books {
     sends: Vec<(String, Stored)>,
+    /// No two have the same name: parts of one that is gone may still be on their way.
+    made: usize,
     asked: Vec<String>,
     /// Passes that are good.
     passes: HashSet<String>,
@@ -68,12 +71,17 @@ struct Books {
     down: bool,
     /// Parts wait so long before they are taken.
     slow: Duration,
+    /// The list takes so long.
+    late: Duration,
+    used: u64,
     removed: Vec<&'static str>,
 }
 
 struct Fake {
     books: Arc<Mutex<Books>>,
     port: u16,
+    over: Arc<AtomicBool>,
+    door: Option<JoinHandle<()>>,
 }
 
 impl Fake {
@@ -81,14 +89,33 @@ impl Fake {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let books = Arc::<Mutex<Books>>::default();
-        let theirs = books.clone();
-        std::thread::spawn(move || {
+        let over = Arc::<AtomicBool>::default();
+        let (theirs, ends) = (books.clone(), over.clone());
+        let door = std::thread::spawn(move || {
+            let mut visits = Vec::new();
             for stream in listener.incoming().flatten() {
-                let books = theirs.clone();
-                std::thread::spawn(move || while serve(&stream, &books, port).is_some() {});
+                if ends.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (books, line) = (theirs.clone(), stream.try_clone().unwrap());
+                let visit = move || {
+                    while serve(&stream, &books, port).is_some() {}
+                    // The other one is still held for the end.
+                    let _ = stream.shutdown(Shutdown::Both);
+                };
+                visits.push((line, std::thread::spawn(visit)));
+            }
+            for (line, visit) in visits {
+                let _ = line.shutdown(Shutdown::Both);
+                visit.join().unwrap();
             }
         });
-        Fake { books, port }
+        Fake {
+            books,
+            port,
+            over,
+            door: Some(door),
+        }
     }
 
     fn books(&self) -> MutexGuard<'_, Books> {
@@ -106,6 +133,16 @@ impl Fake {
     fn puts(&self) -> usize {
         let books = self.books();
         books.asked.iter().filter(|a| a.starts_with("PUT")).count()
+    }
+}
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        let door = self.door.take().map(JoinHandle::join);
+        // Not a second panic in a test that failed.
+        assert!(std::thread::panicking() || door.is_some_and(|d| d.is_ok()));
     }
 }
 
@@ -147,9 +184,14 @@ fn serve(stream: &TcpStream, books: &Mutex<Books>, port: u16) -> Option<()> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body).ok()?;
-    let slow = books.lock().unwrap().slow;
-    if put && !slow.is_zero() {
-        std::thread::sleep(slow);
+    let (slow, late) = {
+        let books = books.lock().unwrap();
+        (books.slow, books.late)
+    };
+    match put {
+        true => std::thread::sleep(slow),
+        false if request.starts_with("GET") => std::thread::sleep(late),
+        false => {}
     }
     let (status, answer) = answer(&mut books.lock().unwrap(), &request, &pass, body, port);
     let head = format!(
@@ -200,7 +242,8 @@ fn answer(b: &mut Books, request: &str, pass: &str, body: Vec<u8>, port: u16) ->
             let name = f["name"].as_str().unwrap().to_string();
             (name, f["bytes"].as_u64().unwrap() as usize)
         };
-        let id = format!("send{}", b.sends.len());
+        let id = format!("send{}", b.made);
+        b.made += 1;
         let send = Stored {
             title: body["title"].as_str().unwrap().into(),
             days: body["days"].as_u64().unwrap(),
@@ -227,7 +270,7 @@ fn answer(b: &mut Books, request: &str, pass: &str, body: Vec<u8>, port: u16) ->
         let limits = json!({ "bytes": 2_000_000_000u64, "days": 3, "maxDays": 7, "files": 500 });
         return (
             200,
-            json!({ "sends": sends, "used": 0, "limits": limits }).to_string(),
+            json!({ "sends": sends, "used": b.used, "limits": limits }).to_string(),
         );
     }
     let Some(at) = b.sends.iter().position(|s| s.0 == id) else {
@@ -434,6 +477,23 @@ impl Panel {
         self.look();
     }
 
+    /// Lets what goes on by itself go on for so long, with no pass given.
+    fn wait(&mut self, millis: u64) {
+        std::thread::sleep(Duration::from_millis(millis));
+        self.look();
+    }
+
+    fn sign(&mut self, account: AccountState) {
+        self.tell(ToPlugin::Account { account });
+    }
+
+    /// Open, with the list there.
+    fn listed(fake: &Fake, dir: &Folder) -> Panel {
+        let mut p = Panel::open(fake, dir, AccountState::Ready);
+        p.until("the list", |p| p.plugin.hub.lock().listed.is_some());
+        p
+    }
+
     /// Waits for it, and gives a pass whenever one is asked for.
     fn until(&mut self, what: &str, done: impl Fn(&Panel) -> bool) {
         let end = Instant::now() + LONG;
@@ -442,12 +502,12 @@ impl Panel {
             if done(self) {
                 return;
             }
+            let shown = self.tree.as_ref().map(words);
+            assert!(Instant::now() < end, "{what}: {shown:?} {:?}", self.notices);
             if !self.asked.is_empty() {
                 self.answer(PassOutcome::Granted { seconds: 3_600 });
                 continue;
             }
-            let shown = self.tree.as_ref().map(words);
-            assert!(Instant::now() < end, "{what}: {shown:?} {:?}", self.notices);
             std::thread::sleep(Duration::from_millis(5));
         }
     }
@@ -479,6 +539,13 @@ impl Panel {
             p.tree().find("days").is_some()
         });
         self.press("main");
+    }
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // Its threads end, and with them the connections.
+        self.plugin.hub.lock().job = None;
     }
 }
 
@@ -549,6 +616,7 @@ fn files_become_a_link_that_is_copied() {
     assert!(p.rows("kept").is_empty());
     p.press("another");
     assert!(p.says("把文件放上来"));
+    p.until("a stub", |p| !p.rows("kept").is_empty());
     assert_eq!(p.rows("kept")[0].title, "成片.mov 等 4 个");
     p.event(Event::RowClicked {
         list: "kept".into(),
@@ -722,11 +790,206 @@ fn a_file_that_changed_is_not_sent_as_if_it_had_not() {
     let file = dir.file("a.bin", 60 * PART);
     p.send(&[&file]);
     p.until("on its way", |_| fake.puts() > 2);
-    std::fs::write(&file, b"another").unwrap();
-    p.until("it is said", |p| p.says("「a.bin」被改过或不见了"));
+    // Not while a part is being read.
+    let end = Instant::now() + LONG;
+    while std::fs::write(&file, b"another").is_err() {
+        assert!(Instant::now() < end);
+    }
+    p.until("it is said", |p| p.says("「a.bin」在传的时候被改了"));
+    p.until("nobody gets a mixture", |_| fake.books().sends.is_empty());
+    assert!(kept::load(&dir.data()).is_none());
     p.press("main");
-    p.until("it is said again", |p| p.says("「a.bin」被改过或不见了"));
-    assert!(!fake.books().sends[0].1.ready);
+    p.until("the link", |p| p.says("链接已复制"));
+    assert_eq!(fake.books().sends[0].1.whole(0), b"another");
+}
+
+#[test]
+fn a_file_somebody_writes_to_is_waited_for() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let mut p = Panel::open(&fake, &dir, AccountState::Ready);
+    let file = dir.file("a.bin", PART);
+    let writer = std::fs::OpenOptions::new().append(true).open(&file);
+    p.send(&[&file]);
+    p.until("it is said", |p| {
+        p.says("「a.bin」正被别的程序打开") && p.says("等文件关掉")
+    });
+    drop(writer.unwrap());
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+    // One that is gone is not another by that: it may come back.
+    p.press("another");
+    fake.books().slow = Duration::from_millis(30);
+    let (file, aside) = (dir.file("b.bin", 60 * PART), dir.0.join("c.bin"));
+    p.send(&[&file]);
+    p.until("on its way", |_| fake.puts() > 3);
+    while std::fs::rename(&file, &aside).is_err() {}
+    p.until("it is said", |p| p.says("找不到「b.bin」"));
+    std::fs::rename(&aside, &file).unwrap();
+    fake.books().slow = Duration::ZERO;
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+    assert_eq!(fake.puts(), 61, "nothing is sent twice");
+}
+
+#[test]
+fn nothing_goes_for_a_new_one_before_that_was_said() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    fake.books().used = 2_000_000_000;
+    // Before the first leave nobody knows how much there is.
+    let mut p = Panel::open(&fake, &dir, AccountState::Ask);
+    let made = || fake.books().asked.iter().any(|a| a == "POST /api/send");
+    p.send(&[&dir.file("a.txt", 5)]);
+    p.until("it is said", |p| p.says("再按一次就先删掉你最早发的"));
+    p.wait(50);
+    assert!(!made() && p.says("[生成链接]"));
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+    // With the panel gone it is told.
+    p.press("another");
+    p.drop(&[&dir.file("c.txt", 5)]);
+    p.until("a file", |p| p.says("1 个文件"));
+    p.plugin.hub.lock().listed = None;
+    p.press("main");
+    p.tell(ToPlugin::Close);
+    p.until("told", |p| {
+        p.notices.iter().any(|n| n.starts_with("还没有发出去"))
+    });
+    p.summon(Some(AccountState::Ready));
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+    // What the ticket says by itself is not asked once more.
+    p.press("another");
+    p.drop(&[&dir.file("b.txt", 5)]);
+    p.until("it is said", |p| p.says("会先删掉你最早发的"));
+    p.press("main");
+    p.until("the link", |p| p.says("链接已复制"));
+}
+
+#[test]
+fn what_was_asked_for_before_a_sign_out_is_not_shown_after() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let old = Stored {
+        title: "旧的".into(),
+        files: vec![("a".into(), 5)],
+        ready: true,
+        ..Stored::default()
+    };
+    fake.books().sends = vec![("old".into(), old)];
+    fake.books().late = Duration::from_millis(200);
+    let mut p = Panel::open(&fake, &dir, AccountState::Ready);
+    p.answer(PassOutcome::Granted { seconds: 3_600 });
+    p.sign(AccountState::Out);
+    p.wait(400);
+    assert!(p.says("登录就能发") && p.rows("kept").is_empty());
+    fake.books().late = Duration::ZERO;
+    p.sign(AccountState::Ready);
+    p.until("the list", |p| p.rows("kept").len() == 1);
+    // A link that came only then is nobody's.
+    p.drop(&[&dir.file("a.txt", 5)]);
+    p.until("a file", |p| p.says("1 个文件"));
+    fake.books().late = Duration::from_millis(200);
+    p.press("main");
+    p.sign(AccountState::Out);
+    p.wait(400);
+    assert!(p.says("放好的 1 个文件都还在"));
+    assert_eq!(fake.books().sends.len(), 1);
+}
+
+#[test]
+fn a_site_that_takes_no_pass_is_not_asked_for_ever() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let mut p = Panel::listed(&fake, &dir);
+    p.drop(&[&dir.file("a.txt", 5)]);
+    p.until("a file", |p| p.says("1 个文件"));
+    let no = ("POST /api/send", 401, r#"{"error":"unauthorized"}"#);
+    fake.books().odd = vec![no; 5];
+    p.press("main");
+    p.until("it is said", |p| {
+        p.says("登录失效了") && p.says("[生成链接]")
+    });
+    assert_eq!(fake.books().odd.len(), 3, "once more with another pass");
+}
+
+#[test]
+fn what_waited_is_on_the_ticket_when_it_is_opened_again() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let mut p = Panel::open(&fake, &dir, AccountState::Ready);
+    fake.books().slow = Duration::from_millis(30);
+    p.send(&[&dir.file("a.bin", 40 * PART)]);
+    p.until("on its way", |p| p.says("正在传"));
+    p.drop(&[&dir.file("b.bin", 5)]);
+    p.until("the link", |p| p.says("链接已复制") && p.says("下一张"));
+    p.tell(ToPlugin::Close);
+    p.summon(Some(AccountState::Ready));
+    assert!(p.says("1 个文件 | 5 B") && p.says("[生成链接]") && !p.says("下一张"));
+}
+
+#[test]
+fn what_the_site_did_not_do_is_not_shown_as_done() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    let old = Stored {
+        title: "没传完".into(),
+        files: vec![("a".into(), 5)],
+        ..Stored::default()
+    };
+    fake.books().sends = vec![("old".into(), old)];
+    let mut p = Panel::open(&fake, &dir, AccountState::Ready);
+    p.until("the list", |p| p.rows("kept").len() == 1);
+    let (list, row) = ("kept".to_string(), "old".to_string());
+    p.event(Event::RowClicked { list, row });
+    p.wait(50);
+    assert!(p.copied().is_empty(), "nobody can download it yet");
+
+    let delete = Event::RowButton {
+        list: "kept".into(),
+        row: "old".into(),
+        button: "delete".into(),
+    };
+    fake.books().odd = vec![("DELETE", 502, "")];
+    p.event(delete.clone());
+    p.until("told", |p| !p.notices.is_empty());
+    assert_eq!(p.rows("kept").len(), 1);
+    p.event(delete);
+    p.until("gone", |p| p.rows("kept").is_empty());
+
+    p.send(&[&dir.file("a.txt", 5)]);
+    p.until("the link", |p| p.says("链接已复制"));
+    let days = |p: &Panel| match p.tree().find("done-days").map(|n| n.kind.clone()) {
+        Some(Kind::Select { chosen, .. }) => chosen,
+        other => panic!("{other:?}"),
+    };
+    let seven = Event::Chosen {
+        id: "done-days".into(),
+        option: "7".into(),
+    };
+    fake.books().odd = vec![("PATCH", 502, "")];
+    p.notices.clear();
+    p.tree = None;
+    p.event(seven.clone());
+    assert_eq!(days(&p), "3", "drawn once more as it is");
+    p.until("told", |p| !p.notices.is_empty());
+    assert_eq!(days(&p), "3");
+    p.event(seven);
+    p.until("longer", |p| days(p) == "7");
+}
+
+#[test]
+fn what_cannot_be_kept_is_said_and_tried_again() {
+    let (fake, dir) = (Fake::new(), Folder::new());
+    // In the way of the file that is written.
+    let block = dir.data().join("going.new");
+    std::fs::create_dir(&block).unwrap();
+    fake.books().slow = Duration::from_millis(200);
+    let mut p = Panel::open(&fake, &dir, AccountState::Ready);
+    p.send(&[&dir.file("a.bin", 200 * PART)]);
+    p.until("it is said", |p| {
+        p.notices.iter().any(|n| n.starts_with("进度存不下来"))
+    });
+    assert!(kept::load(&dir.data()).is_none());
+    std::fs::remove_dir(&block).unwrap();
+    p.until("kept", |_| kept::load(&dir.data()).is_some());
+    fake.books().slow = Duration::ZERO;
+    p.until("the link", |p| p.says("链接已复制"));
 }
 
 #[test]
@@ -792,12 +1055,8 @@ fn a_stub_is_deleted_once_that_was_said_twice() {
         ..Stored::default()
     };
     let names = ["一", "二", "三", "四", "五", "六"];
-    let sends = names
-        .iter()
-        .map(|n| (format!("id{n}").replace(*n, &n.len().to_string()), send(n)));
-    let sends = sends
-        .enumerate()
-        .map(|(i, (id, s))| (format!("{id}{i}"), s));
+    let sends = names.iter().enumerate();
+    let sends = sends.map(|(i, name)| (format!("id{i}"), send(name)));
     fake.books().sends = sends.collect();
     let mut p = Panel::open(&fake, &dir, AccountState::Ready);
     p.until("five of six", |p| {

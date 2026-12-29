@@ -2,9 +2,7 @@
 //! Cloudflare cuts small parts off that go beside large ones (yohaneowo.com's docs/send.md).
 
 use std::ffi::c_void;
-use std::fs::File;
 use std::mem::size_of;
-use std::os::windows::fs::FileExt;
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 
@@ -25,11 +23,9 @@ const AGENT: &str = concat!("FinalTools-sendlink/", env!("CARGO_PKG_VERSION"));
 pub enum Body<'a> {
     None,
     Json(Vec<u8>),
-    /// `bytes` of `file` from `from` on. `went` is told of each piece, and says whether to go on.
+    /// `went` is told of each piece, and says whether to go on.
     Part {
-        file: &'a File,
-        from: u64,
-        bytes: u64,
+        bytes: &'a [u8],
         went: &'a dyn Fn(u64) -> bool,
     },
 }
@@ -40,8 +36,6 @@ pub enum Failed {
     Unreachable,
     /// `went` said no.
     Stopped,
-    /// The file could not be read as far as it was to be.
-    File,
 }
 
 /// Closed when it is dropped.
@@ -109,10 +103,10 @@ impl Line {
         let lines: Vec<u16> = lines.encode_utf16().collect();
         let length = match &body {
             Body::None => 0,
-            Body::Json(json) => json.len() as u64,
-            Body::Part { bytes, .. } => *bytes,
+            Body::Json(json) => json.len(),
+            Body::Part { bytes, .. } => bytes.len(),
         };
-        let length = u32::try_from(length).map_err(|_| Failed::File)?;
+        let length = u32::try_from(length).map_err(|_| Failed::Unreachable)?;
         let (host, path, verb) = (
             HSTRING::from(host),
             HSTRING::from(path),
@@ -148,21 +142,10 @@ impl Line {
             match body {
                 Body::None => {}
                 Body::Json(json) => write(&json)?,
-                Body::Part {
-                    file,
-                    from,
-                    bytes,
-                    went,
-                } => {
-                    let mut piece = vec![0; PIECE];
-                    let mut at = 0;
-                    while at < bytes {
-                        let room = piece.len().min((bytes - at) as usize);
-                        let read = file.seek_read(&mut piece[..room], from + at);
-                        let read = read.ok().filter(|n| *n > 0).ok_or(Failed::File)?;
-                        write(&piece[..read])?;
-                        at += read as u64;
-                        if !went(read as u64) {
+                Body::Part { bytes, went } => {
+                    for piece in bytes.chunks(PIECE) {
+                        write(piece)?;
+                        if !went(piece.len() as u64) {
                             return Err(Failed::Stopped);
                         }
                     }
