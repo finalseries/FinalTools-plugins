@@ -167,6 +167,8 @@ impl Desk {
             }
             carried.goes = true;
             self.pause(cx);
+            // Before it moves: where it goes may be the number of the one that was worked on.
+            self.see_as(shot, cx);
             self.keep(cx);
         }
         let to = if row {

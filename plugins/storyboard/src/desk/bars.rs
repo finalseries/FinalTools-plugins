@@ -246,6 +246,7 @@ impl Desk {
                 let shot = desk.slot.shot;
                 desk.go(Slot { shot, last: false }, cx);
             });
+            // `Card::Last` is not beside these buttons: it is always in the middle of the picture's lower edge.
             let last = self.button("end", cx, |desk, _, _, cx| {
                 let shot = desk.slot.shot;
                 let again = desk.slot.last && !desk.player.timed();

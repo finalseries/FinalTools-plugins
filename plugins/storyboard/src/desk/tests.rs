@@ -1270,6 +1270,19 @@ fn a_shot_that_is_dragged_in_the_film_is_the_one_that_is_seen(cx: &mut TestAppCo
     cx.simulate_keystrokes("escape");
     cx.simulate_mouse_up(to, MouseButton::Left, NONE);
     assert_eq!(seen(cx), (0, 0));
+    // All at once, to where the one is that was seen.
+    desk.update(cx, |d, cx| d.skip_to(1, cx));
+    assert_eq!(seen(cx), (1, 1));
+    let (from, to) = (in_row(&desk, 0, cx), in_row(&desk, 1, cx));
+    let to = to.top_right() + point(px(-2.), px(9.));
+    cx.simulate_mouse_down(from.center(), MouseButton::Left, NONE);
+    cx.simulate_mouse_move(to, MouseButton::Left, NONE);
+    assert_eq!(acts(&desk, cx), ["b", "a", "c", "d"]);
+    let at = desk.update(cx, |d, _| d.clock().0);
+    let begins = desk.update(cx, |d, _| d.takes()[1].from as f32 / 10.);
+    assert_eq!((seen(cx), at), ((1, 1), begins));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(to, MouseButton::Left, NONE);
     assert_eq!(acts(&desk, cx), ["a", "b", "c", "d"]);
 }
 
