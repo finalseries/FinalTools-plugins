@@ -542,7 +542,15 @@ impl Board {
         lines.push(rule().id("rule"));
         lines.extend(keys);
         match self.tube() {
-            None => lines.push(item("leave", "更换 Roon Server", false).on_click(leave)),
+            None => {
+                let afar = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                    board.chose(|look| look.afar = !look.afar, cx);
+                });
+                lines.extend([
+                    item("afar", "媒体键也管别处的音箱", look.afar).on_click(afar),
+                    item("leave", "更换 Roon Server", false).on_click(leave),
+                ]);
+            }
             Some(now) => {
                 let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                     board.over = None;

@@ -743,11 +743,11 @@ impl Browser {
         // them or is counted by them.
         unsafe {
             // The same for all that use the folder at the same time: the site begins without a click, and does not rest
-            // because nobody sees it.
+            // because nobody sees it. The media keys are not its own: this program has them for all it plays.
             let options = CoreWebView2EnvironmentOptions::default();
             options.set_additional_browser_arguments(
                 "--autoplay-policy=no-user-gesture-required \
-                 --disable-features=CalculateNativeWinOcclusion"
+                 --disable-features=CalculateNativeWinOcclusion,HardwareMediaKeyHandling"
                     .into(),
             );
             let options: ICoreWebView2EnvironmentOptions = options.into();

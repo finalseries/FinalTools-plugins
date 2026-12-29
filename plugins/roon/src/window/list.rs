@@ -1150,6 +1150,30 @@ impl Board {
                 )
         };
         let lines: Vec<_> = names.into_iter().map(line).collect();
+        let filled = known.as_ref().map(|k| k.0.filled());
+        let filled = filled.filter(|f| known.as_ref().is_some_and(|k| k.0 != *f));
+        let fill = filled.map(|filled| {
+            let fill = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
+                (board.setting, board.wrong) = (None, None);
+                board.player().set_keys(filled.clone());
+                board.focus(window, cx);
+                cx.notify();
+            });
+            div().pt(px(8.)).flex().child(
+                div()
+                    .id("keys-fill")
+                    .debug_selector(|| "keys-fill".into())
+                    .h(px(30.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(8.))
+                    .text_color(tint.color)
+                    .hover(|s| s.bg(theme::fill()))
+                    .on_click(fill)
+                    .child("使用推荐按键"),
+            )
+        });
         div()
             .flex_1()
             .px(px(12.))
@@ -1161,6 +1185,7 @@ impl Board {
                 .mx(px(-12.)),
             )
             .children(lines)
+            .children(fill)
             .child(
                 div()
                     .px(px(8.))
@@ -1169,6 +1194,17 @@ impl Board {
                     .line_height(px(19.))
                     .text_color(theme::soft())
                     .child("在别的程序里也能用，这个窗口关着也可以。控制的是最后显示的播放区域。"),
+            )
+            .child(
+                div()
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .text_size(px(12.))
+                    .line_height(px(19.))
+                    .text_color(theme::soft())
+                    .child(
+                        "键盘和耳机上的播放、上一首、下一首键不用设置，在这台电脑上放歌时就能用。",
+                    ),
             )
             .into_any_element()
     }

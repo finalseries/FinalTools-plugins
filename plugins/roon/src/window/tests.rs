@@ -694,6 +694,38 @@ fn the_strip_is_chosen_in_the_menu(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_keys_that_are_missing_are_filled_in_with_a_press(cx: &mut TestAppContext) {
+    let (t, board, cx) = playing(cx);
+    let own = Keys {
+        play: "Ctrl+Alt+M".into(),
+        ..Keys::default()
+    };
+    let news = News::Keys {
+        keys: own.clone(),
+        taken: vec![Press::Play],
+        kept: None,
+    };
+    t.news(news, &board, cx);
+    click("more", cx);
+    click("keys", cx);
+    click("keys-fill", cx);
+    assert_eq!(t.ordered(), [Order::Keys(own.filled())]);
+    assert!(cx.debug_bounds("keys-fill").is_none(), "none is missing");
+    // The one that was there is as it was.
+    assert_eq!(lock(&t.player).keys().unwrap().1, [Press::Play]);
+}
+
+#[gpui::test]
+fn the_media_keys_are_for_other_places_once_that_is_chosen(cx: &mut TestAppContext) {
+    let (t, _board, cx) = playing(cx);
+    for on in [true, false] {
+        click("more", cx);
+        click("afar", cx);
+        assert_eq!(lock(&t.player).look().afar, on);
+    }
+}
+
+#[gpui::test]
 fn hotkeys_are_set_by_pressing_them(cx: &mut TestAppContext) {
     let (t, board, cx) = playing(cx);
     let keys = |keys: Keys| News::Keys {
