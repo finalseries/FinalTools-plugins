@@ -35,10 +35,13 @@ fn pieces(of: &Outside, is_line: bool, colors: Palette) -> Vec<AnyElement> {
     if of.is_empty() {
         return vec![boxed(words::BLANK.text(), colors).into_any_element()];
     }
-    let pieces = of.pieces().into_iter().map(|piece| match piece {
+    let pieces = of.pieces().into_iter().enumerate();
+    let pieces = pieces.map(|(n, piece)| match piece {
+        // How it begins says the most: what comes after that gives way first.
         Piece::Plain(text) => div()
             .min_w_0()
             .when(is_line, |d| d.truncate())
+            .when(is_line && n > 0, |d| d.flex_shrink(1000.))
             .child(text)
             .into_any_element(),
         Piece::Mark(c) => div()

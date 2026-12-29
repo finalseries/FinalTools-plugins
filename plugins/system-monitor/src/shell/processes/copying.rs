@@ -105,6 +105,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.copy_item(),
+            Page::Startup => return self.copy_startup(window, cx),
             _ => return,
         }
         let at = self.controls.get_mut().focused(window);

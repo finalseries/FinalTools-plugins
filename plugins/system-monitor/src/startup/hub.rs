@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 
 use super::change::{self, Ask, Outcome, Real, Seen};
 use super::item::{self, Awake, Found, Item, Program, State};
-use super::records::{self, Book, NotBegun, Records};
+use super::records::{Book, NotBegun, Records};
 use super::sys::Roots;
 use super::{tasks, Origin};
 use crate::diagnostics::{note, Event};
 use crate::disk::Folder;
 use crate::metrics::details::{about, About, Worker};
+use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::sys::device::Power;
 use crate::metrics::sys::file::Unread;
-use crate::originals::NotCleared;
 use crate::source::{Lack, Shown, Source};
 
 /// Often enough for whatever another program does to be seen within ten seconds (SM-REQ-708).
@@ -65,6 +65,8 @@ pub struct Row {
     pub about: Shown<Arc<About>>,
     /// What would have to be asked before it is switched on.
     pub ask: Option<Ask>,
+    /// Where it is written, as people write that.
+    pub place: Arc<Outside>,
 }
 
 impl Row {
@@ -95,8 +97,6 @@ pub enum Do {
     Off(Seen),
     On(Seen, Option<Ask>),
     BeginAnew,
-    /// Removes the originals of records.
-    ClearKept,
     Tidy,
 }
 
@@ -108,7 +108,6 @@ pub enum Did {
         outcome: Outcome,
     },
     Begun(Result<Option<String>, NotBegun>),
-    Cleared(Result<(), NotCleared>),
     Tidied(bool),
 }
 
@@ -122,6 +121,7 @@ pub struct With {
 
 pub struct Hub {
     places: Vec<(Origin, Source<Read>)>,
+    roots: Arc<Roots>,
     files: Worker<Vec<u16>, Arc<About>>,
     asks: Sender<Do>,
     done: Receiver<Did>,
@@ -159,6 +159,7 @@ impl Hub {
             || Arc::new(About::Unavailable(Lack::Unknown)),
             to(),
         );
+        let roots = with.roots.clone();
         let (asks, asked) = channel();
         let (tell, done) = channel();
         let woken = to();
@@ -172,6 +173,7 @@ impl Hub {
         });
         Hub {
             places,
+            roots,
             files,
             asks,
             done,
@@ -283,11 +285,12 @@ impl Hub {
                 shown.map(|r| r.found.as_ref().map(|_| ()).map_err(|e| *e)),
             ));
             let Shown::Value(read) = shown else { continue };
-            if let Some(of) = &read.records {
-                records.get_or_insert_with(|| told(of));
+            if let Some(all) = &read.records {
+                records.get_or_insert_with(|| told(all));
             }
+            let place = Arc::new(Outside::new(&self.roots.at(*of), LONG));
             for item in read.found.iter().flatten() {
-                rows.push(self.row(item, read.records.as_ref(), now));
+                rows.push(self.row(item, place.clone(), read.records.as_ref(), now));
             }
         }
         Snapshot {
@@ -297,7 +300,13 @@ impl Hub {
         }
     }
 
-    fn row(&self, item: &Arc<Item>, records: Option<&Records>, now: Instant) -> Row {
+    fn row(
+        &self,
+        item: &Arc<Item>,
+        place: Arc<Outside>,
+        records: Option<&Records>,
+        now: Instant,
+    ) -> Row {
         let about = match native(item) {
             Some(path) => self.files.shown(path, now).map(Arc::clone),
             None => Shown::Unavailable(Lack::Unknown),
@@ -306,6 +315,7 @@ impl Hub {
             by_us: None,
             about,
             ask: None,
+            place,
             item: item.clone(),
         };
         if let (Some(records), Some(seen), State::Off) = (records, row.seen(), item.state) {
@@ -403,25 +413,36 @@ fn does(with: &With, what: Do) -> Did {
         folder: &with.folder,
         awake: &with.awake,
     };
-    match what {
-        Do::Off(seen) => Did::Switched {
-            outcome: change::switch_off(&mut world, &seen),
-            to_off: true,
-            seen,
-        },
-        Do::On(seen, answered) => Did::Switched {
-            outcome: change::switch_on(&mut world, &seen, answered),
-            to_off: false,
-            seen,
-        },
-        Do::BeginAnew => Did::Begun(change::begin_anew(&with.roots, &with.folder)),
-        Do::ClearKept => Did::Cleared(records::originals(&with.folder).clear()),
-        Do::Tidy => Did::Tidied(change::clean(&mut world)),
+    let (seen, outcome, to_off) = match what {
+        Do::Off(seen) => {
+            let outcome = change::switch_off(&mut world, &seen);
+            (seen, outcome, true)
+        }
+        Do::On(seen, answered) => {
+            let outcome = change::switch_on(&mut world, &seen, answered);
+            (seen, outcome, false)
+        }
+        Do::BeginAnew => {
+            let begun = change::begin_anew(&with.roots, &with.folder);
+            note(Event::RecordsBegun(
+                begun.as_ref().err().map_or(0, |e| e.code()),
+            ));
+            return Did::Begun(begun);
+        }
+        Do::Tidy => return Did::Tidied(change::clean(&mut world)),
+    };
+    let (kind, code) = outcome.code();
+    note(Event::Switched(to_off, seen.key.origin as u32, kind, code));
+    Did::Switched {
+        seen,
+        to_off,
+        outcome,
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::records;
     use super::super::sys::TEXT;
     use super::super::Key;
     use super::*;

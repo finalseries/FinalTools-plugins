@@ -12,7 +12,7 @@ pub mod records;
 pub mod switch;
 #[allow(unsafe_code)]
 pub mod sys;
-//pub mod table;
+pub mod table;
 pub mod tasks;
 
 use std::sync::Arc;

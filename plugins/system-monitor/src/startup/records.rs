@@ -282,6 +282,13 @@ pub enum NotBegun {
     NotSaved(Failure),
 }
 
+impl NotBegun {
+    pub fn code(self) -> i32 {
+        let (NotBegun::NotKept(failure) | NotBegun::NotSaved(failure)) = self;
+        failure.code()
+    }
+}
+
 /// Keeps what cannot be read elsewhere, and begins with nothing (SM-REQ-736). The path of what was kept, if there was
 /// something: by now it may be readable, and then it stays.
 pub fn begin_anew(folder: &Folder) -> Result<Option<String>, NotBegun> {
@@ -333,7 +340,7 @@ pub mod tests {
         half.key = Key::new(Origin::UserFolder, &[0xd800, 0x61]);
         half.before = Saved::None;
         let book = Book::default()
-            .with(entry("名\u{202e}字\0", 1))
+            .with(entry("\u{540d}\u{202e}\u{5b57}\0", 1))
             .with(half.clone())
             .with(entry("gone", 2));
         book.without(&key("gone")).save(&folder).unwrap();
@@ -341,7 +348,7 @@ pub mod tests {
         assert_eq!(again.entries().count(), 2);
         assert_eq!(again.find(&half.key), Some(&half));
         assert!(!again.has_unknown());
-        let one = again.find(&key("名\u{202e}字\0")).unwrap();
+        let one = again.find(&key("\u{540d}\u{202e}\u{5b57}\0")).unwrap();
         assert_eq!(one.is_same(&what("command")), Some(true));
         assert_eq!(one.is_same(&what("other")), Some(false));
         assert_eq!(again.by_us(&one.key, &one.wrote), Some(one));

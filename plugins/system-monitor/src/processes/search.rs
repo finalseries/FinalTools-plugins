@@ -62,7 +62,7 @@ impl Query {
     }
 
     /// As it came, as it is shown, as it would be when it is pasted, or without what cannot be seen (SM-REQ-427).
-    fn is_in(&self, of: &Outside) -> bool {
+    pub(crate) fn is_in(&self, of: &Outside) -> bool {
         let raw = lower(&String::from_utf16_lossy(of.kept()));
         if raw.contains(&self.text) {
             return true;

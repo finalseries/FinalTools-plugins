@@ -692,6 +692,11 @@ pub fn show_folder(folder: &Path) -> std::io::Result<()> {
     explorer(|explorer| explorer.arg(folder))
 }
 
+/// Opens the page of Windows' settings that has the same switches.
+pub fn show_startup_settings() -> std::io::Result<()> {
+    explorer(|explorer| explorer.arg("ms-settings:startupapps"))
+}
+
 fn explorer(with: impl FnOnce(&mut Command) -> &mut Command) -> std::io::Result<()> {
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
     let mut explorer = Command::new(Path::new(&windows).join("explorer.exe"));

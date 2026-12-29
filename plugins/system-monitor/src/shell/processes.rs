@@ -1,13 +1,13 @@
 //! The page of processes (04): when it shows what, what the person does there, and what is said of that. Which rows there are is
 //! decided in [`crate::processes::table`]; [`list`], [`closer`] and [`popup`] draw it, and [`copying`] has the clipboard.
 
-mod closer;
+pub(super) mod closer;
 mod copying;
 mod ends;
-mod list;
-mod popup;
+pub(super) mod list;
+pub(super) mod popup;
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -23,9 +23,10 @@ use gpui::{
 use line_field::{Colors, Field as Line, Left, Said};
 
 use super::controls::Region;
-use super::{Letter, Page, Shell};
+use super::{startup, Letter, Page, Shell};
 use crate::clipboard;
 use crate::metrics::identity::Identity;
+use crate::metrics::outside::Outside;
 use crate::processes::field::{Field, State};
 use crate::processes::search::{self, Query};
 use crate::processes::table::{Go, How, Key, Lost, Of, Table};
@@ -77,13 +78,13 @@ pub struct Processes {
     /// Where the pointer began to drag, and what was there then.
     drag: (Pixels, Pixels),
     search: Entity<Line>,
-    /// What the box is drawn with.
-    colors: Rc<Cell<Palette>>,
+    /// What the boxes are drawn with.
+    pub(super) colors: Rc<Cell<Palette>>,
     size: f32,
     with_commands: bool,
     counting: Option<Task<()>>,
     closer: Option<Closer>,
-    popup: Option<Popup>,
+    pub(super) popup: Option<Popup>,
     pub popup_scroll: ScrollHandle,
     /// The keyboard has gone to another row or field, which is to be in sight in a page that is longer than the window.
     moved: Cell<bool>,
@@ -119,6 +120,36 @@ fn drawn_with(of: Palette) -> Colors {
     }
 }
 
+/// A box to look for something in a list.
+pub(super) fn search_box(
+    hint: SharedString,
+    colors: &Rc<Cell<Palette>>,
+    typed: fn(&mut Shell, Said, &mut Window, &mut Context<Shell>),
+    window: &mut Window,
+    cx: &mut Context<Shell>,
+) -> Entity<Line> {
+    let of = colors.clone();
+    let search = cx.new(|cx| {
+        let field = Line::new("", hint.clone(), 14., move || drawn_with(of.get()), cx);
+        field.whole(search::MOST, search::pasted).named(hint)
+    });
+    cx.subscribe_in(&search, window, move |this, _, said: &Said, window, cx| {
+        typed(this, *said, window, cx);
+    })
+    .detach();
+    cx.subscribe(&search, |this, _, left: &Left, cx| {
+        this.say(
+            match left {
+                Left::TooLong(long) => words::SEARCH_TOO_LONG.with(&[&long.to_string()]),
+                Left::LineEnd => words::SEARCH_LINE_END.text(),
+            },
+            cx,
+        );
+    })
+    .detach();
+    search
+}
+
 /// How wide a column is until the person changes it, in lengths of the text.
 fn usual_width(of: Field) -> f32 {
     match of {
@@ -144,26 +175,7 @@ impl Processes {
         cx: &mut Context<Shell>,
     ) -> Processes {
         let colors = Rc::new(Cell::new(colors));
-        let of = colors.clone();
-        let hint = words::SEARCH.text();
-        let search = cx.new(|cx| {
-            let field = Line::new("", hint.clone(), 14., move || drawn_with(of.get()), cx);
-            field.whole(search::MOST, search::pasted).named(hint)
-        });
-        cx.subscribe_in(&search, window, |this, _, said: &Said, window, cx| {
-            this.typed(*said, window, cx);
-        })
-        .detach();
-        cx.subscribe(&search, |this, _, left: &Left, cx| {
-            this.say(
-                match left {
-                    Left::TooLong(long) => words::SEARCH_TOO_LONG.with(&[&long.to_string()]),
-                    Left::LineEnd => words::SEARCH_LINE_END.text(),
-                },
-                cx,
-            );
-        })
-        .detach();
+        let search = search_box(words::SEARCH.text(), &colors, Shell::typed, window, cx);
         let mut widths = widths.unwrap_or_default();
         widths.retain(|_, width| (WIDTHS.0..=WIDTHS.1).contains(width));
         Processes {
@@ -239,6 +251,8 @@ impl Shell {
     pub(super) fn processes_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = self.processes.search.focus_handle(cx);
         self.controls.get_mut().adopt(SEARCH, field);
+        let field = self.startup.search.focus_handle(cx);
+        self.controls.get_mut().adopt(startup::SEARCH, field);
         self.begin_or_end_looking(window, cx);
     }
 
@@ -246,9 +260,9 @@ impl Shell {
     /// and what is old by then is not shown again (SM-REQ-325).
     pub(super) fn begin_or_end_looking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if self.page != Page::Processes || self.minimized {
+        if !matches!(self.page, Page::Processes | Page::Startup) || self.minimized {
             self.close_popup(window, cx);
-        } else {
+        } else if self.page == Page::Processes {
             let longest = self.interval() + LIMIT;
             let processes = &mut self.processes;
             let read = processes.table.snapshot().map(|s| s.at);
@@ -260,6 +274,7 @@ impl Shell {
             self.reader.forget_processes();
         }
         self.read(window, cx);
+        self.begin_or_end_startup(window, cx);
         if self.is_looking_at_computer() {
             // What was noted meanwhile is there at once.
             self.show_computer(now, cx);
@@ -327,12 +342,13 @@ impl Shell {
 
     /// The same of what was asked for on that page. Whoever has left it finds the word there, and does not take it for one
     /// about what is here.
-    fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
+    pub(super) fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
         if page == self.page {
             self.read_aloud(&word);
         }
         match page {
             Page::Performance => self.performance.word = word,
+            Page::Startup => self.startup.word = word,
             _ => self.processes.word = word,
         }
         cx.notify();
@@ -442,8 +458,10 @@ impl Shell {
     /// else, that place is known from their entry among the controls (`Controls::arrived`).
     pub(super) fn line_to_show(&self, window: &Window) -> Option<(Region, Bounds<Pixels>)> {
         let moved = [self.processes.moved.take(), self.has_moved()];
+        let is_startup = self.startup.moved.take();
         let at = || self.controls.borrow().focused(window);
         let place = match (self.page, moved) {
+            (Page::Startup, _) if is_startup => self.startup_place(&at()?, window)?,
             (Page::Performance, [_, true]) => return self.place_to_show(&at()?),
             (Page::Processes, [true, _]) => match &*at()? {
                 LIST => self.row_place(self.processes.table.at(), window),
@@ -562,12 +580,17 @@ impl Shell {
     }
 
     pub(super) fn go_to_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.page != Page::Processes || self.asking.is_some() {
+        let (name, search) = match self.page {
+            Page::Processes => (SEARCH, self.processes.search.clone()),
+            Page::Startup => (startup::SEARCH, self.startup.search.clone()),
+            _ => return,
+        };
+        if self.asking.is_some() {
             return;
         }
         self.close_popup(window, cx);
-        self.focus_on(SEARCH, window, cx);
-        self.processes.search.update(cx, |s, cx| s.select_all(cx));
+        self.focus_on(name, window, cx);
+        search.update(cx, |s, cx| s.select_all(cx));
     }
 
     fn typed(&mut self, said: Said, window: &mut Window, cx: &mut Context<Self>) {
@@ -624,6 +647,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.leave_curve(cx),
+            Page::Startup => return self.dismiss_in_startup(window, cx),
             _ => return,
         }
         let at = self.controls.get_mut().focused(window);
@@ -666,9 +690,12 @@ impl Shell {
 
     /// Opens the folder of the program's file, and never the file (SM-REQ-424).
     fn open_place(&mut self, of: &Entry, cx: &mut Context<Self>) {
-        let Some(path) = of.text(|d| &d.path).value().filter(|p| !p.is_empty()) else {
-            return;
-        };
+        if let Some(path) = of.text(|d| &d.path).value().filter(|p| !p.is_empty()) {
+            self.open_place_of(path, cx);
+        }
+    }
+
+    pub(super) fn open_place_of(&mut self, path: &Outside, cx: &mut Context<Self>) {
         // What is opened by an administrator's program would be one too (SM-REQ-120).
         if self.elevated {
             return self.say(words::OPEN_PLACE_ADMINISTRATOR.text(), cx);
@@ -697,9 +724,9 @@ impl Shell {
     pub(super) fn fit_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let size = f32::from(window.rem_size()) * 0.875;
         if std::mem::replace(&mut self.processes.size, size) != size {
-            self.processes
-                .search
-                .update(cx, |search, cx| search.resize(size, cx));
+            for search in [&self.processes.search, &self.startup.search] {
+                search.update(cx, |search, cx| search.resize(size, cx));
+            }
         }
     }
 

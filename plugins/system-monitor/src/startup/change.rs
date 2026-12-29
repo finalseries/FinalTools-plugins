@@ -57,6 +57,30 @@ pub enum Why {
     NotTaken,
 }
 
+impl Outcome {
+    /// Three of them, by numbers for the log, and Windows' own.
+    pub fn code(self) -> (u32, i32) {
+        let (kind, why) = match self {
+            Outcome::Done => return (0, 0),
+            Outcome::Unchanged(why) => (1, why),
+            Outcome::Unsure(why) => (2, why),
+        };
+        let code = match why {
+            Why::Refused(code) => code,
+            Why::NotSaved(failure) => failure.code(),
+            Why::Busy => -10,
+            Why::Gone => -11,
+            Why::Other => -12,
+            Why::Switched => -13,
+            Why::NotRead(_) => -14,
+            Why::NoRecords => -15,
+            Why::ToAsk(_) => -16,
+            Why::NotTaken => -17,
+        };
+        (kind, code)
+    }
+}
+
 /// What the person has to hear before it is switched on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ask {

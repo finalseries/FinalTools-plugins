@@ -5,7 +5,7 @@ use std::ops::Range;
 
 use super::field::{before, missing, Cell, Field, Part};
 use crate::metrics::outside::{mark, Outside};
-use crate::words;
+use crate::words::{self, Word};
 
 /// What is not to be copied, as far as this computer knows it by itself.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +44,18 @@ pub fn row(cells: Vec<(Field, Cell)>, names: &Names) -> Copied {
     }
     copied.text = format!("{}\r\n{}", titles.join("\t"), values.join("\t"));
     copied
+}
+
+/// The same of any other list.
+pub fn table(titles: &[Word], cells: &[Cell], names: &Names) -> Copied {
+    let titles: Vec<_> = titles.iter().map(|t| t.text().to_string()).collect();
+    let cells: Vec<Copied> = cells.iter().map(|of| cell(of, names)).collect();
+    let values: Vec<&str> = cells.iter().map(|c| c.text.as_str()).collect();
+    Copied {
+        text: format!("{}\r\n{}", titles.join("\t"), values.join("\t")),
+        replaced: cells.iter().map(|c| c.replaced).sum(),
+        left_out: Vec::new(),
+    }
 }
 
 /// One below the other.

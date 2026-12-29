@@ -199,8 +199,8 @@ pub mod tests {
 
     #[test]
     fn a_target_is_what_is_written() {
-        let of = to(r"D:\不在\gone.exe", "--quiet");
-        assert_eq!(read(&of), link(r"D:\不在\gone.exe", "--quiet"));
+        let of = to("D:\\\u{4e0d}\u{5728}\\gone.exe", "--quiet");
+        assert_eq!(read(&of), link("D:\\\u{4e0d}\u{5728}\\gone.exe", "--quiet"));
         // Every part of it that is cut off, or nothing at all.
         for long in 0..of.len() {
             let _ = read(&of[..long]);

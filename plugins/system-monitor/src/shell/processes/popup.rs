@@ -41,6 +41,8 @@ pub enum What {
         acts: Vec<Act>,
         why_not: Option<SharedString>,
     },
+    /// Of a row of what is started, at the place it was asked for.
+    Startup(Point<Pixels>),
     Columns,
     /// What became of each.
     Each,
@@ -61,7 +63,7 @@ impl Shell {
         self.has_popup() && self.asking.is_none()
     }
 
-    fn open_popup(
+    pub(in super::super) fn open_popup(
         &mut self,
         what: What,
         first: SharedString,
@@ -220,6 +222,11 @@ impl Shell {
                 let menu = self.menu_view(acts, why_not.as_ref(), window, cx);
                 place.child(menu).into_any_element()
             }
+            What::Startup(at) => {
+                let place = anchored().position(*at).snap_to_window_with_margin(px(8.));
+                let menu = self.startup_menu(window, cx);
+                place.child(menu).into_any_element()
+            }
             What::Columns => div()
                 .size_full()
                 .flex()
@@ -316,6 +323,15 @@ impl Shell {
                 .max_w(rems(20.))
                 .child(words_of("menu-why", why.clone()))
         });
+        self.menu_of(why, items, window)
+    }
+
+    pub(in super::super) fn menu_of(
+        &self,
+        why: Option<gpui::Div>,
+        items: Vec<impl IntoElement>,
+        window: &Window,
+    ) -> AnyElement {
         self.popup_box()
             .role(Role::Menu)
             .aria_label(words::MENU.text())
@@ -326,14 +342,14 @@ impl Shell {
             .into_any_element()
     }
 
-    fn menu_item(
+    pub(in super::super) fn menu_item(
         &self,
         name: SharedString,
         label: SharedString,
         why_not: Option<SharedString>,
         cx: &mut Context<Self>,
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
-    ) -> impl IntoElement {
+    ) -> AnyElement {
         let colors = self.colors();
         let is_off = why_not.is_some();
         let inside = div()
@@ -355,6 +371,7 @@ impl Shell {
             .child(inside)
             .flex_none()
             .when_some(why_not, |d, why| switched_off(d).aria_description(why))
+            .into_any_element()
     }
 
     /// Those there are, which of them are shown, and how wide they are. The command line is none of them (SM-REQ-406).

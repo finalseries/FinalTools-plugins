@@ -35,6 +35,10 @@ pub enum Event {
     FrameNotSaved(i32),
     MarkNotWritten(i32),
     SourceSilent(u32),
+    /// Something that is started was to be switched: whether off, the place it is in, what came of it, and Windows' number.
+    Switched(bool, u32, u32, i32),
+    /// What the program wrote down of what it had switched off was begun anew.
+    RecordsBegun(i32),
     /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
     Panic(&'static str, u32),
     #[cfg(feature = "trial")]
@@ -65,6 +69,14 @@ impl Event {
             Event::FrameNotSaved(code) => write!(line, "window-not-saved code={code}"),
             Event::MarkNotWritten(code) => write!(line, "mark-not-written code={code}"),
             Event::SourceSilent(source) => write!(line, "source-silent source={source}"),
+            Event::Switched(to_off, place, outcome, code) => {
+                let to = if to_off { "off" } else { "on" };
+                write!(
+                    line,
+                    "startup-switched to={to} place={place} outcome={outcome} code={code}"
+                )
+            }
+            Event::RecordsBegun(code) => write!(line, "startup-records-begun code={code}"),
             Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
             #[cfg(feature = "trial")]
             Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),

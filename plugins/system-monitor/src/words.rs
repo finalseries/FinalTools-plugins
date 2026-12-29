@@ -309,6 +309,114 @@ words! {
     COLUMN_WIDTH = "{}，宽 {}";
     WIDTHS_BACK = "恢复默认栏宽";
 
+    // What is started when the person signs in.
+    STARTUP = "启动项";
+    STARTUP_SEARCH = "搜索名称、执行文件路径、文件说明或公司；最多 256 个字";
+    STARTUP_STATE = "状态";
+    STARTUP_SCOPE = "范围";
+    STARTUP_SOURCE = "来源";
+    STARTUP_PATH = "执行文件路径";
+    STARTUP_COMMAND = "启动命令";
+    STARTUP_PLACE = "来源位置";
+    STARTUP_SINCE = "停用时间";
+    STATE_ON = "启用";
+    STATE_OFF = "停用";
+    STATE_MANAGED = "由组织管理";
+    SCOPE_USER = "目前用户";
+    SCOPE_MACHINE = "全机";
+    SOURCE_RUN = "注册表";
+    SOURCE_RUN_32 = "注册表（32 位）";
+    SOURCE_FOLDER = "启动文件夹";
+    SOURCE_FOLDER_ALL = "共用启动文件夹";
+    SOURCE_PACKAGE = "应用包";
+    /// Whose it is, and what it is.
+    PLACE_IS = "{}，{}";
+    PLACE_PACKAGE = "由应用自己的包声明";
+    COMMAND_OF_PACKAGE = "由应用自己的包声明，没有启动命令";
+    COMMAND_NONE = "没有可以显示的启动命令";
+    SINCE_NONE = "没有停用";
+    SINCE_OTHER = "不是由系统监控停用，没有记录";
+    BY_US = "由系统监控停用";
+    STARTUP_BAD = "不是有效的启动命令";
+    STARTUP_DAMAGED = "快捷方式无法辨认";
+    STARTUP_MISSING = "找不到文件";
+    STARTUP_PASSED = "不会执行";
+    BAD_NOT_TEXT = "它的内容不是文字，不是有效的启动命令。";
+    BAD_EMPTY = "它的内容是空的，不是有效的启动命令。";
+    BAD_NO_NAME = "它没有名称，不是有效的启动命令。";
+    DAMAGED_WHAT = "无法辨认这个快捷方式的内容，所以不知道它会执行什么。";
+    MISSING_WHAT = "找不到它要执行的文件。仍然可以停用或启用。";
+    LONG_WHAT = "启动命令超过 260 个字，超过了 Windows 说明文件所写的上限，所以可能不会执行。";
+    PASSED_WHAT = "组织的原则让 Windows 略过这个来源，即使状态是启用也不会执行。";
+    STARTUP_WHAT = "这里列出登录 Windows 时自动执行的程序。不包含计划任务、系统服务、只执行一次的项目（RunOnce）、由组织原则指定的程序，以及其他账号的启动项，所以清单以外仍可能有程序在登录时执行。";
+    STARTUP_COUNT = "共 {} 个启动项";
+    STARTUP_FOUND = "符合 {} 个，共 {} 个启动项";
+    STARTUP_NONE = "这些来源里没有启动项";
+    STARTUP_NONE_READ = "没有读到任何启动项，原因在下面";
+    STARTUP_NONE_FOUND = "没有符合搜索的启动项";
+    STARTUP_STILL_READING = "还在读取：{}";
+    STARTUP_LOST_GONE = "选取的启动项已不在清单里：{}";
+    STARTUP_NOT_CHOSEN = "不能选取：这个启动项已不在清单里";
+    STARTUP_NOTHING_CHOSEN = "还没有选取启动项";
+    STARTUP_GONE = "已不在清单里";
+    STARTUP_SETTINGS = "前往 Windows 启动设置";
+    STARTUP_SETTINGS_FAILED = "没能打开 Windows 设置。请从开始菜单打开“设置”，再选“应用”里的“启动”";
+    STARTUP_SETTINGS_ADMINISTRATOR = "系统监控正以管理员身份运行，无法用一般权限打开 Windows 设置，所以没有打开。请从开始菜单打开“设置”，再选“应用”里的“启动”";
+    NOT_COPIED_STARTUP = "没有复制：启动命令可能含有密码，系统监控不提供复制它的方式";
+
+    SWITCH_OFF = "停用";
+    SWITCH_ON = "启用";
+    SWITCH_NOT_OFF = "不能停用：{}";
+    SWITCH_NOT_ON = "不能启用：{}";
+    SWITCHING = "正在处理：{}";
+    SWITCH_BUSY = "前一次操作还没有结果，请等它完成";
+    LOCKED_MACHINE = "它影响这台电脑的所有账号，系统监控不修改这种启动项。需要时，请到 Windows 启动设置里改";
+    LOCKED_PACKAGE = "应用包的启动项只能在 Windows 启动设置里改";
+    LOCKED_BAD = "它不是有效的启动命令，系统监控不修改它";
+    LOCKED_NAME = "它的名称里有 U+0000，不能保证只改到这一个";
+    LOCKED_UNSURE = "Windows 为它保存的启用状态，系统监控不认得，所以不修改。请到 Windows 启动设置里查看";
+    LOCKED_UNAVAILABLE = "读不到它目前的启用状态";
+    LOCKED_NOT_READ = "无法核对它目前的内容（{}），所以不修改。请到 Windows 启动设置里改";
+    LOCKED_RECORDS = "停用记录现在读不到或无法辨认，不能记下是由系统监控停用的";
+    LOCKED_CUT = "停用之后它的内容可能变了，而启动命令太长，看不到全文。请到 Windows 启动设置里启用";
+    LOCKED_NO_COMMAND = "停用之后它的内容可能变了，而系统监控读不出它的启动命令。请到 Windows 启动设置里启用";
+    SWITCH_ASK = "启用“{}”？";
+    SWITCH_ASK_CHANGED = "停用之后，它的内容已经和当时不同。请先看目前的启动命令，再决定是否仍要启用。";
+    SWITCH_ASK_UNKNOWN = "停用记录读不到、无法辨认，或有不认得的部分，所以无法核对停用之后它的内容有没有改变。启用之后，Windows 为它保存的内容也可能和停用之前不同。请先看目前的启动命令，再决定是否仍要启用。";
+    SWITCH_ASK_COMMAND = "目前的启动命令";
+
+    SWITCHED_OFF = "已停用 {}。之后登录时，Windows 不再执行它；目前正在执行的程序不受影响。";
+    SWITCHED_ON = "已启用 {}。下次登录时才会执行，现在不会启动它。";
+    SWITCHED_ON_DOUBTFUL = "已启用 {}，启用状态已经改变。{}";
+    SWITCH_UNCHANGED = "没有改变 {}：{}。";
+    SWITCH_UNSURE = "无法确认 {} 目前的状态：{}。请看清单或 Windows 启动设置里的状态。";
+    SWITCH_WHY_BUSY = "另一个修改正在进行，等了 5 秒仍未结束";
+    SWITCH_WHY_GONE = "它已经不存在";
+    SWITCH_WHY_OTHER = "它的内容已经和画面显示的不同，请看过更新后的内容再操作";
+    SWITCH_WHY_SWITCHED = "它的启用状态已经被其他程序改变";
+    SWITCH_WHY_NOT_READ = "无法核对它目前的内容，{}";
+    SWITCH_WHY_RECORDS = "停用记录读不到或无法辨认，所以没有停用";
+    SWITCH_WHY_NOT_SAVED = "停用记录无法保存（{}），所以没有停用";
+    SWITCH_WHY_ASK = "启用前需要先确认，请再操作一次";
+    SWITCH_WHY_DENIED = "Windows 拒绝修改";
+    SWITCH_WHY_REFUSED = "Windows 没有完成修改（错误 {}）";
+    SWITCH_WHY_NOT_TAKEN = "重新读取后，启用状态不是预期的样子";
+
+    RECORDS_BUSY = "暂时读不到停用记录，会自动再试。现在无法得知哪些是由系统监控停用的，也不能停用；仍然可以启用，但每次都会先询问。";
+    RECORDS_BROKEN = "无法辨认停用记录，原来的内容不会改变。现在无法得知哪些是由系统监控停用的，也不能停用；仍然可以启用，但每次都会先询问。";
+    RECORDS_UNKNOWN = "停用记录里有这个版本不认得的部分，会照原样保留；启用没有标示的停用项目时会先询问。";
+    RECORDS_BEGIN = "保留原件并重新开始记录";
+    RECORDS_BEGUN = "已重新开始记录，可以停用了。原件保留在 {}";
+    RECORDS_READABLE = "停用记录现在读得到，没有重新开始";
+    RECORDS_NOT_KEPT = "没有重新开始记录：无法另外保留原件。{}。原件没有改变。";
+    RECORDS_NOT_SAVED = "没有重新开始记录：新的记录无法保存。{}。原件没有改变。";
+    RECORDS_KEPT = "停用记录的原件";
+    RECORDS_KEPT_WHAT = "停用记录无法辨认而重新开始时，会先另外保留那一份原件，最多 3 份。";
+    RECORDS_KEPT_CLEAR = "清除停用记录的原件";
+    RECORDS_KEPT_CLEAR_ASK = "清除停用记录的所有原件？";
+    RECORDS_KEPT_CLEAR_WHAT = "会删除 {} 份停用记录的原件，无法复原。目前的停用记录和所有启动项都不变。";
+    RECORDS_KEPT_CLEARED = "停用记录的原件已清除";
+
     // The page of the computer as a whole.
     PERFORMANCE = "效能";
     PROCESSOR = "处理器";
@@ -453,9 +561,9 @@ words! {
     LIST = "、";
 
     RESET = "重置所有设置";
-    RESET_WHAT = "让所有设置回到默认值。诊断记录、保留的原件和窗口大小不受影响。";
+    RESET_WHAT = "让所有设置回到默认值。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
     RESET_ASK = "重置所有设置？";
-    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。诊断记录、保留的原件和窗口状态不变。";
+    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
     RESET_DONE = "所有设置都已回到默认值";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
 
@@ -519,7 +627,7 @@ words! {
     WHY_FULL = "磁盘已满，请先释放空间";
     WHY_DENIED = "Windows 拒绝访问，请检查文件夹的权限";
     WHY_IN_USE = "文件正被其他程序使用，请稍后再试";
-    WHY_TOO_BIG = "设置超过 1 MB";
+    WHY_TOO_BIG = "内容超过 1 MB";
     WHY_GONE = "找不到存放数据的位置";
     WHY_LATE = "磁盘一直没有回应";
     WHY_OTHER = "Windows 错误 {}";
@@ -557,8 +665,9 @@ words! {
     PRIVACY_KINDS = "保存哪些数据";
     PRIVACY_SETTINGS = "设置：你在设置页选的值，以及上一份可用的设置（{}）。一直保留，“重置所有设置”会让它回到默认值。不含命令行、账号、电脑名称或 IP 地址。";
     PRIVACY_FRAME = "窗口状态：大小、位置、是否最大化、上次停留的页面，以及进程页的栏宽（{}）。每次关闭时更新。";
+    PRIVACY_STARTUP = "停用记录：由系统监控停用的启动项的原名、来源、停用时间、停用前后 Windows 保存的启用状态，以及一个用来核对内容有没有改变的摘要（{}）。原名会照样保留，即使里面刚好有账号名称或命令；不含启动命令、路径和文件内容，也不能从摘要还原出来。重新启用后就删除。";
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
-    PRIVACY_KEPT = "保留的原件：无法辨认的设置，最多 3 份（{}）。可以在设置页全部清除。";
+    PRIVACY_KEPT = "保留的原件：无法辨认的设置和停用记录，各最多 3 份（{}）。可以在设置页全部清除。";
     PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
     PRIVACY_DELETE = "怎么全部删除";

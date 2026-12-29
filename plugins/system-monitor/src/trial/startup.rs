@@ -7,15 +7,26 @@
 //!   startup-recorded, startup-written, startup-settled   it waits at that moment as long as the file is there, and says so
 //!                       in startup.txt
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use super::{say, wants};
 use crate::startup::change::Moment;
+use crate::startup::sys::Roots;
 
-pub fn place() -> Option<PathBuf> {
-    std::env::var_os("SYSTEM_MONITOR_STARTUP").map(PathBuf::from)
+/// Never the places of the computer it is tried on, unless that is asked for by `windows` in the place of a folder: only
+/// in a virtual machine that can be put back.
+pub fn roots(data: &Path) -> Roots {
+    match std::env::var_os("SYSTEM_MONITOR_STARTUP").map(PathBuf::from) {
+        Some(place) if place.as_os_str() == "windows" => Roots::of_windows(),
+        Some(place) => Roots::apart(&place),
+        None => {
+            let place = data.join("startup");
+            let _ = std::fs::create_dir_all(&place);
+            Roots::apart(&place)
+        }
+    }
 }
 
 static IS_WRITTEN: AtomicBool = AtomicBool::new(false);
