@@ -113,15 +113,40 @@ impl Plan {
         }
     }
 
-    /// From the menu of music's page: who has it is offered it no more, and has a page of what they pay for. A channel may be
-    /// on that as well, so neither is enough alone.
-    fn in_menu(answer: &Value) -> Option<Plan> {
+    /// Lite has the sign of what has everything, and no word on it tells them apart. Music does: it is a part of the whole, and
+    /// who has Lite is still offered it.
+    fn of(sign: Option<Plan>, music: Music) -> Option<Plan> {
+        match (sign, music) {
+            (Some(Plan::Premium), Music::Offered) => Some(Plan::Lite),
+            (None, Music::Paid) => Some(Plan::Music),
+            (sign, _) => sign,
+        }
+    }
+}
+
+/// What the menu of music's page says of paying for music.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Music {
+    Offered,
+    Paid,
+    Unknown,
+}
+
+impl Music {
+    /// Who has it is offered it no more, and has a page of what they pay for. A channel may be on that as well, so neither is
+    /// enough alone.
+    fn in_menu(answer: &Value) -> Music {
         let has = |icon: &str, page: &str| {
             let is = |of: &Value| of["iconType"] == icon || of["browseId"] == page;
             any(answer, &is)
         };
-        let music = !has("UNLIMITED", "SPunlimited") && has("MONETIZATION_ON", "SPmemberships");
-        music.then_some(Plan::Music)
+        if has("UNLIMITED", "SPunlimited") {
+            Music::Offered
+        } else if has("MONETIZATION_ON", "SPmemberships") {
+            Music::Paid
+        } else {
+            Music::Unknown
+        }
     }
 }
 
@@ -614,24 +639,28 @@ impl Client {
         Ok(film(&self.answer(&ask, false)?, song))
     }
 
-    /// Who signed in: the name, and the picture as a key for [`Self::picture`].
-    pub fn who(&self) -> Result<Who, Wrong> {
+    /// Who signed in: the name, and the picture as a key for [`Self::picture`]. What they pay for is [`Self::plan`], which wants
+    /// what is said of music here.
+    pub fn who(&self) -> Result<(Who, Music), Wrong> {
         let answer = self.ask_known("account/account_menu", json!({}), true)?;
         let own = first(&answer, "activeAccountHeaderRenderer");
         let name = clean(&text(&own["accountName"]));
         match name.is_empty() {
             true => Err(Wrong::Silent),
-            false => Ok(Who {
-                name,
-                image: image(&own["accountPhoto"]),
-                plan: Plan::in_menu(&answer),
-            }),
+            false => {
+                let (image, plan) = (image(&own["accountPhoto"]), None);
+                Ok((Who { name, image, plan }, Music::in_menu(&answer)))
+            }
         }
     }
 
     /// What the person pays for, as YouTube's front page has it, which knows more than music's menu. Music's own address has
     /// that page too, so that nobody else is sent who asks. Nothing hangs on it: when it is not told, all else is asked on.
-    pub fn plan(&self) -> Option<Plan> {
+    pub fn plan(&self, music: Music) -> Option<Plan> {
+        Plan::of(self.front(), music)
+    }
+
+    fn front(&self) -> Option<Plan> {
         self.may_ask().ok()?;
         let version = version(seconds()).replacen("1.", "2.", 1);
         let client = json!({"clientName": "WEB", "clientVersion": version, "hl": "en"});
@@ -1717,10 +1746,27 @@ pub mod tests {
                 sign("NEW_LOGO", "YouTube Premium Home"),
                 Some(Plan::Premium),
             ),
+            // As YouTube has it for Lite, whose sign is the whole one's.
+            (
+                menu(&[offer]),
+                sign("YOUTUBE_PREMIUM_LOGO", "YouTube Home"),
+                Some(Plan::Lite),
+            ),
             (
                 menu(&[offer, pays]),
+                sign("YOUTUBE_PREMIUM_LOGO", "YouTube Home"),
+                Some(Plan::Lite),
+            ),
+            (
+                menu(&[pays]),
                 sign("YOUTUBE_PREMIUM_LOGO", "YouTube Premium Lite Home"),
                 Some(Plan::Lite),
+            ),
+            // Nothing is said of music.
+            (
+                menu(&[]),
+                sign("YOUTUBE_PREMIUM_LOGO", "YouTube Home"),
+                Some(Plan::Premium),
             ),
             (menu(&[pays]), none(), Some(Plan::Music)),
             // A channel is paid for, or music cannot be paid for there.
@@ -1732,9 +1778,9 @@ pub mod tests {
         ] {
             let (client, asked) = client(vec![menu, sign]);
             client.sign(Some(Account(vec![("SAPISID".into(), "own".into())])));
-            let who = client.who().unwrap();
+            let (who, music) = client.who().unwrap();
             assert_eq!(who.name, "林夜");
-            assert_eq!(client.plan().or(who.plan), plan);
+            assert_eq!(client.plan(music), plan);
             assert_eq!(client.may_ask(), Ok(()), "music is asked for on");
             let asked = lock(&asked);
             assert_eq!(asked.len(), 2);
