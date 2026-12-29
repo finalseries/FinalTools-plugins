@@ -1,0 +1,15 @@
+{
+  "api": 2,
+  "id": "sendlink",
+  "name": "发链接",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "把文件变成一条链接，对方用浏览器就能下载，不用登录。用你的 FinalTools 账号发，断线后自动接着传，关掉面板也会传完。文件默认保留 3 天，最长 7 天，可以设密码和下载次数。",
+  "keywords": ["发链接", "sendlink", "传大文件", "flj"],
+  "entry": "sendlink.exe",
+  "background": true,
+  "gauges": true,
+  "large": true,
+  "account": "send",
+  "icon": "icon.png"
+}
