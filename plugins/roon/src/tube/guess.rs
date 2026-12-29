@@ -782,7 +782,7 @@ impl Guess {
             let before = lists.iter().flat_map(|l| &l.picks).chain(&there);
             let before = before.filter(|p| p.by_claude);
             let mut seen: HashSet<String> = before.map(|p| name(&p.track)).collect();
-            let mut draws = |seen: &mut HashSet<String>| {
+            let draws = |seen: &mut HashSet<String>| {
                 let mut from = Vec::new();
                 for _ in 0..DRAWS {
                     let more = drawing.list(seen, &mut chance);
