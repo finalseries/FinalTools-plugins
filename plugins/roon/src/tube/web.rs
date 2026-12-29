@@ -17,8 +17,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::*;
 use webview2_com::{
     take_pwstr, wait_with_pump, AcceleratorKeyPressedEventHandler,
     AddScriptToExecuteOnDocumentCreatedCompletedHandler,
-    CallDevToolsProtocolMethodCompletedHandler, CoreWebView2EnvironmentOptions,
-    CreateCoreWebView2CompositionControllerCompletedHandler,
+    CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2CompositionControllerCompletedHandler,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     ExecuteScriptCompletedHandler, GetCookiesCompletedHandler, NavigationCompletedEventHandler,
     NewWindowRequestedEventHandler, ProcessFailedEventHandler, SourceChangedEventHandler,
@@ -883,10 +883,12 @@ impl Browser {
         account_of(&self.cookies()?, on)
     }
 
-    /// Google's page leads to the site once somebody is signed in. Says who then, and ends what waits for messages.
+    /// Google's page leads to the site once somebody is signed in. Says who then, and ends what waits for messages. The site's
+    /// cookies came with its answer: they are looked for as soon as its page begins, since all of that takes many seconds more,
+    /// and once it is there if they were not.
     fn arrives(&self, say: Sender<Account>) -> Result<()> {
         let cookies = self.cookies()?;
-        let arrived = NavigationCompletedEventHandler::create(Box::new(move |view, _| {
+        let look = move |view: Option<ICoreWebView2>| {
             let Some(view) = view else { return Ok(()) };
             if !place(&view)?.starts_with(SITE) {
                 return Ok(());
@@ -897,10 +899,16 @@ impl Browser {
                 // SAFETY: no pointers.
                 unsafe { PostQuitMessage(0) };
             })
-        }));
+        };
+        let again = look.clone();
+        let begins = ContentLoadingEventHandler::create(Box::new(move |view, _| look(view)));
+        let ends = NavigationCompletedEventHandler::create(Box::new(move |view, _| again(view)));
         let mut token = 0;
-        // SAFETY: called on the browser's thread with a place that outlives the call.
-        unsafe { self.view.add_NavigationCompleted(&arrived, &mut token) }
+        // SAFETY: called on the browser's thread with a place that outlives the calls.
+        unsafe {
+            self.view.add_ContentLoading(&begins, &mut token)?;
+            self.view.add_NavigationCompleted(&ends, &mut token)
+        }
     }
 }
 
@@ -1072,7 +1080,10 @@ pub fn close_page(window: isize) {
     LEFT.store(PAGES.load(Ordering::SeqCst), Ordering::SeqCst);
     if let Some(page) = page_in(window) {
         // SAFETY: no pointers. A window that is gone does nothing.
-        let _ = unsafe { PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        unsafe {
+            let _ = ShowWindowAsync(page, SW_HIDE);
+            let _ = PostMessageW(Some(page), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
     }
 }
 
@@ -1541,6 +1552,92 @@ mod tests {
         assert!(ASKS.try_lock().is_ok());
         // The browser lets go of its files a moment later.
         std::thread::sleep(Duration::from_secs(2));
+    }
+
+    #[test]
+    #[ignore = "opens the site, over the network, in a browser that has the cookie of nobody"]
+    fn who_signed_in_is_known_before_all_of_the_site_is_there() {
+        let folder = crate::tests::Folder::new();
+        with_com(|| {
+            let browser = Browser::open(&folder.0.join("web"), unseen().unwrap(), false).unwrap();
+            // SAFETY: called on the browser's thread, and the texts are constants.
+            unsafe {
+                let cookies = browser.cookies().unwrap();
+                let (name, value) = (w!("SAPISID"), w!("nobody"));
+                let one = cookies.CreateCookie(name, value, w!(".youtube.com"), w!("/"));
+                let one = one.unwrap();
+                one.SetIsSecure(true).unwrap();
+                cookies.AddOrUpdateCookie(&one).unwrap();
+            }
+            let began = Instant::now();
+            let whole = Rc::new(Cell::new(None));
+            let own = whole.clone();
+            let ends = NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+                own.set(Some(began.elapsed()));
+                Ok(())
+            }));
+            let mut token = 0;
+            // SAFETY: as above.
+            unsafe { browser.view.add_NavigationCompleted(&ends, &mut token) }.unwrap();
+            let (say, came) = channel();
+            browser.arrives(say).unwrap();
+            browser.go(SITE).unwrap();
+            while pump() {}
+            let known = began.elapsed();
+            assert!(came.try_iter().last().is_some_and(|a| a.is_somebody()));
+            assert_eq!(whole.get(), None, "it waited for all of the page");
+            let by = Instant::now() + Duration::from_secs(40);
+            // SAFETY: no pointers. A message for this thread, so that it looks at the time.
+            unsafe { SetTimer(None, 0, 200, None) };
+            while whole.get().is_none() && Instant::now() < by && pump() {}
+            println!("known after {known:?}, all there after {:?}", whole.get());
+        });
+    }
+
+    #[test]
+    #[ignore = "opens Google's page, over the network, in a window that nobody sees"]
+    fn a_page_that_is_closed_makes_room_for_the_next() {
+        let folder = crate::tests::Folder::new();
+        let within = unseen().unwrap();
+        let window = within.0 as isize;
+        let (back, heard) = channel();
+        let frame = Frame {
+            wide: 900,
+            high: 600,
+            ..Frame::default()
+        };
+        // Closed while the browser is being made, and once its page is there.
+        for asks in [false, true] {
+            let ask = next_page();
+            let nest = Some(Nest { window, frame, ask });
+            sign_in(folder.0.join("web"), nest, back.clone());
+            // SAFETY: no pointers. A message for this thread, so that it looks at the time.
+            unsafe { SetTimer(None, 0, 20, None) };
+            let by = Instant::now() + Duration::from_secs(20);
+            let is_there = |heard: &Receiver<Input>| match asks {
+                false => page_in(window).is_some(),
+                true => {
+                    matches!(heard.try_recv(), Ok(Input::Tube(Heard::Asks(host))) if host == "accounts.google.com")
+                }
+            };
+            while !is_there(&heard) {
+                assert!(Instant::now() < by && pump());
+            }
+            let began = Instant::now();
+            close_page(window);
+            let end = loop {
+                assert!(Instant::now() < by && pump());
+                match heard.try_recv() {
+                    Ok(Input::Tube(Heard::Asks(_))) | Err(_) => {}
+                    Ok(end) => break end,
+                }
+            };
+            println!("closed after {:?}", began.elapsed());
+            assert!(matches!(end, Input::Tube(Heard::Account(None))));
+            assert!(page_in(window).is_none());
+        }
+        // SAFETY: made above, on this thread.
+        unsafe { DestroyWindow(within) }.unwrap();
     }
 
     #[test]

@@ -678,6 +678,38 @@ fn the_volume_is_remembered_once_it_rests() {
 }
 
 #[test]
+fn a_page_that_is_asked_for_meanwhile_has_its_turn() {
+    let mut run = Run::plain();
+    let nest = |ask| {
+        let frame = crate::stage::Frame::default();
+        let window = 0;
+        Order::SignIn(Some(Nest { window, frame, ask }))
+    };
+    run.order(nest(1));
+    run.told(Told::SignIn);
+    run.stands(|s| s.signing && s.page == 1);
+    run.order(nest(2));
+    run.stands(|s| s.signing && s.page == 2);
+    // The first one was closed.
+    run.hears(Heard::Account(None));
+    run.told(Told::SignIn);
+    run.stands(|s| s.signing && s.page == 2);
+    // Whoever signed in on the one needs no other.
+    run.order(nest(3));
+    let account = Account(vec![("SAPISID".into(), "a".into())]);
+    run.hears(Heard::Account(Some(account)));
+    assert!(run.stands(|s| !s.signing && s.page == 3).signed);
+    // Pressed twice, it is forgotten once.
+    run.order(Order::SignOut);
+    run.order(Order::SignOut);
+    run.told(Told::Forget);
+    run.stands(|s| !s.signed);
+    run.order(Order::SignIn(None));
+    run.told(Told::SignIn);
+    run.end();
+}
+
+#[test]
 fn an_account_is_kept_sealed_until_the_person_leaves() {
     let mut run = Run::plain();
     run.order(Order::SignIn(None));
