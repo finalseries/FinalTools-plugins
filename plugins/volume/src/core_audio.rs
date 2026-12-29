@@ -1032,7 +1032,9 @@ struct Running {
 }
 
 /// A running program. None for one that this may not ask, and for one that is no more. When it is not `sure` that the number
-/// is still that of who made a session, none either for one that cannot have made any.
+/// is still that of who made a session, none either for one that cannot have made any. One that can and was given the number
+/// after the maker ended is taken for it: Windows tells nothing more of the maker, and keeps neither it nor its number. That
+/// takes a session that a third program still plays in; Media Foundation's have a name of their own each, and end with it.
 fn program_of(process: u32, sure: bool) -> Result<Option<Running>> {
     if process == 0 {
         return Ok(None);
