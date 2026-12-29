@@ -20,6 +20,7 @@
 - **播放**：点左下角的播放键，或轻点空格。按秒数一格一格放，推、拉、摇、移会动，台词显示成字幕。画了画框的，镜头走到画框为止；画了两个，就从第一个走到第二个；「拉」是从画框退到全图。没有画框的按运镜给一个大概的动作，环绕和手持只是示意。有尾帧的先放首帧，过半换成尾帧。没写秒数的先按 2 秒播，空的镜头不播。播放时进度条展开，拖格子的右边改时长，也可以收起来让画面变大。
 - **对白**：点文字旁边的麦克风，念一遍或选一个声音文件，就知道这句话要几秒。比画面长的会标出来，点一下就把这一格改成够长。一次最多录 90 秒。
 - **音效和配乐**：点音符打开。对白、音效、配乐在进度条下面各占一条，塞不下的音效会多叠一行。拖着放位置，拖尾端定长短，音效可以一直响到后面的格。下面有 8 个现成的音效，按数字键就落在播到的那一刻；也能自己录、选文件，或把文件拖进来。有人说话时，配乐会自动变小，也可以关掉。点一块声音可以试听、调大小、换一个、删掉。
+- **总音量、喇叭和麦克风**：点音符旁边的喇叭按钮。总音量只管分镜速写板，不动 Windows 的音量，播放时也能调。喇叭和麦克风默认跟随系统，也可以各选一个，会记住。没在播放时，松开音量或换喇叭会响一声给你听。选的那个没接上时先用系统默认的，录音时会说一声。录到一半换麦克风，下一次才用新的。
 - **尾帧**：点「＋尾帧」再画一张，首帧会淡淡地垫在下面。也可以把首帧复制过来改。
 - **参考图**：粘贴或拖进画面，垫在线稿下面，可以调深浅。
 - **自动保存**：存在「文档 › 分镜速写板」，一个分镜一个 `.ftboard` 文件。画了两秒后就会存，关窗口时也会存。删掉插件，分镜还在。文件被别的程序改过时，不会盖掉它，会另存一份。
@@ -87,6 +88,7 @@
 cargo test -p storyboard --lib               # 逻辑测试，包括不上屏幕的窗口
 cargo test -p storyboard --test host         # 用 FinalTools 自己的宿主跑发行版程序，会开一个窗口几秒
 FT_PEN=1 cargo test -p storyboard --test host a_pen    # 用 Windows 造的笔画，会占用指针；CI 上一直都跑
+cargo test -p storyboard --lib what_this_computer_has -- --ignored --nocapture    # 列出并逐个打开这台电脑的喇叭和麦克风，不出声也不录
 cargo run -p storyboard -- --data <文件夹> [--dark]     # 不经过 FinalTools 打开
 FT_SHEETS=<文件夹> cargo test -p storyboard --lib sheets_to_look_at -- --ignored    # 把四种版面存成图片和 PDF 来看
 ```
@@ -99,8 +101,8 @@ FT_SHEETS=<文件夹> cargo test -p storyboard --lib sheets_to_look_at -- --igno
 - `src/file.rs` 读写 `.ftboard`：一个 zip，里面是 `board.json`、参考图和声音。
 - `src/prompt.rs` 写给 AI 的提示词。
 - `src/catch.rs` 是套索圈到了什么、怎么剪；`src/print.rs` 把页面交给 Windows 的打印窗口。
-- `src/sound.rs` 是一段声音和它的波形；`src/noise.rs` 用算式做出 8 个现成的音效，没有用别人的录音；`src/cues.rs` 算每段声音什么时候响；`src/mix.rs` 把它们混在一起；`src/audio.rs` 用 Windows 读声音文件、播放和录音。
-- `src/desk.rs` 和 `src/desk/` 是窗口：`frame.rs` 按窗口大小算每样东西在哪里；`canvas.rs` 是画面；`pens.rs` 是左边的笔，`tip.rs` 是笔的粗细和圆圈，`lasso.rs` 是套索，`light.rs` 是光源；`bars.rs` 是四周的按钮，`cards.rs` 是点开的卡片；`row.rs` 是进度条，`play.rs` 是播放；`sounds.rs` 管声音的加、删、录和播，`lanes.rs` 是进度条下面的声音，`voice.rs` 是对白和声音的卡片；`shots.rs` 管选中的标记和镜头的顺序，`words.rs` 是打字的地方，`give.rs` 是交付页，`paper.rs` 是在纸上改字。打字的框是 `shared/text_field.rs`，和 LocalSend 共用。
+- `src/sound.rs` 是一段声音和它的波形；`src/noise.rs` 用算式做出 8 个现成的音效，没有用别人的录音；`src/cues.rs` 算每段声音什么时候响；`src/mix.rs` 把它们混在一起；`src/audio.rs` 用 Windows 读声音文件、播放和录音，也列出有哪些喇叭和麦克风。
+- `src/desk.rs` 和 `src/desk/` 是窗口：`frame.rs` 按窗口大小算每样东西在哪里；`canvas.rs` 是画面；`pens.rs` 是左边的笔，`tip.rs` 是笔的粗细和圆圈，`lasso.rs` 是套索，`light.rs` 是光源；`bars.rs` 是四周的按钮，`cards.rs` 是点开的卡片；`row.rs` 是进度条，`play.rs` 是播放；`sounds.rs` 管声音的加、删、录和播，`lanes.rs` 是进度条下面的声音，`voice.rs` 是对白和声音的卡片，`out.rs` 是总音量、喇叭和麦克风；`shots.rs` 管选中的标记和镜头的顺序，`words.rs` 是打字的地方，`give.rs` 是交付页，`paper.rs` 是在纸上改字。打字的框是 `shared/text_field.rs`，和 LocalSend 共用。
 - `unsafe` 代码都用于调用 Windows：`pen.rs` 收笔的压力，`clip.rs` 写剪贴板，`print.rs` 打印，`audio.rs` 播放和录音，还有 `file.rs` 换文件、`store.rs` 查文件夹和日期。
 
 图标来自 [Lucide](https://lucide.dev)（ISC，见 `LICENSE-lucide`），运镜箭头是自己画的。

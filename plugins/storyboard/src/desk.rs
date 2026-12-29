@@ -46,6 +46,7 @@ mod give;
 mod lanes;
 mod lasso;
 mod light;
+mod out;
 mod paper;
 mod pens;
 mod play;

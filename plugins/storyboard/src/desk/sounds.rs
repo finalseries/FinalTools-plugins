@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use super::*;
-use crate::audio::{Ear, Ears, Speaker, LONGEST_LINE};
+use crate::audio::{Devices, Ear, Ears, Speaker, LONGEST_LINE};
 use crate::board::Place;
 use crate::cues::{self, Span};
 use crate::film;
@@ -72,14 +72,14 @@ pub(super) enum Taken {
 pub(super) struct Solo {
     sound: Arc<Sound>,
     since: Instant,
-    _speaker: Speaker,
+    pub speaker: Speaker,
 }
 
 #[derive(Default)]
 pub(super) struct Sounds {
     /// The row shows all sounds, to be put where they belong.
     pub mixes: bool,
-    speaker: Option<Speaker>,
+    pub speaker: Option<Speaker>,
     /// Only a part of the film is heard: until when, and where the film goes back to.
     part: Option<(f32, f32)>,
     pub solo: Option<Solo>,
@@ -93,6 +93,13 @@ pub(super) struct Sounds {
     turns: HashMap<Only, u64>,
     pub grab: Option<lanes::Grab>,
     pub louder: Option<lanes::Louder>,
+    /// How loud all of it is, while that is dragged.
+    pub all: Option<out::Loudness>,
+    /// What there was the last time somebody looked, and who looks.
+    pub devices: Option<Devices>,
+    pub asks: Option<Task<()>>,
+    /// The outputs or the microphones are shown, to choose one.
+    pub lists: Option<out::Which>,
     /// Where the block was tapped of which the card is open.
     pub tapped: Pixels,
     /// The pad that was pressed last.
@@ -102,7 +109,7 @@ pub(super) struct Sounds {
 impl Sounds {
     /// Something of them is dragged.
     pub fn holds(&self) -> bool {
-        self.grab.is_some() || self.louder.is_some()
+        self.grab.is_some() || self.louder.is_some() || self.all.is_some()
     }
 }
 
@@ -126,7 +133,7 @@ impl Desk {
         }
         let mix = self.mix();
         if !mix.is_quiet() {
-            self.sounds.speaker = Some(Speaker::new(mix, self.clock().0));
+            self.sounds.speaker = Some(Speaker::new(mix, self.clock().0, self.store.out()));
         }
     }
 
@@ -202,10 +209,11 @@ impl Desk {
             row: 0,
             more: 0,
         };
+        let mix = Arc::new(Mix::new(&[span], sound.seconds()));
         self.sounds.solo = Some(Solo {
             sound: sound.clone(),
             since: Instant::now(),
-            _speaker: Speaker::new(Arc::new(Mix::new(&[span], sound.seconds())), 0.),
+            speaker: Speaker::new(mix, 0., self.store.out()),
         });
         cx.notify();
     }
@@ -252,7 +260,7 @@ impl Desk {
     fn record(&mut self, of: Taken, cx: &mut Context<Self>) {
         self.sounds.solo = None;
         self.sounds.take = Some(Taking {
-            ear: Ear::new(),
+            ear: Ear::new(self.store.mic.as_ref().map(|d| d.id.clone())),
             of,
         });
         cx.notify();
@@ -283,6 +291,7 @@ impl Desk {
         let Some(take) = &self.sounds.take else {
             return;
         };
+        let other = take.ear.is_other();
         match take.ear.is() {
             Ears::Opens => {}
             Ears::Deaf(why) => {
@@ -309,6 +318,9 @@ impl Desk {
                 }
             }
         }
+        if other {
+            self.say("选的麦克风没有接上，这次用系统默认的", cx);
+        }
     }
 
     /// Nothing more is written down. It is kept, unless nothing was heard. Says where the noise is, if it is one.
@@ -324,7 +336,7 @@ impl Desk {
             return None;
         }
         let Some((samples, skip)) = sound::trimmed(&samples) else {
-            self.say("没有录到声音，看看麦克风有没有选对", cx);
+            self.say("没有录到声音。点右下角的喇叭，看看麦克风有没有选对", cx);
             return None;
         };
         match of {
@@ -518,22 +530,25 @@ impl Desk {
             .collect()
     }
 
+    /// One of [`noise::ALL`].
+    pub(super) fn made(&mut self, name: &'static str) -> Arc<Sound> {
+        let made = self.sounds.made.entry(name);
+        let made = made.or_insert_with(|| {
+            // The board may have it already.
+            let all = self.board.sounds().into_iter();
+            let mut all = all.filter(|s| s.from == Source::Made);
+            let there = all.find(|s| s.name == *name);
+            // One of a board that was just opened may not be read yet.
+            there.iter().for_each(|s| s.read());
+            there.unwrap_or_else(|| Arc::new(Sound::made(name).expect("one of ALL")))
+        });
+        made.clone()
+    }
+
     /// The pad is pressed: its noise is heard, and stays where the film is.
     pub(super) fn press_pad(&mut self, n: usize, cx: &mut Context<Self>) {
         let sound = match noise::ALL.get(n) {
-            Some(name) => {
-                let made = self.sounds.made.entry(name);
-                let made = made.or_insert_with(|| {
-                    // The board may have it already.
-                    let all = self.board.sounds().into_iter();
-                    let mut all = all.filter(|s| s.from == Source::Made);
-                    let there = all.find(|s| s.name == *name);
-                    // One of a board that was just opened may not be read yet.
-                    there.iter().for_each(|s| s.read());
-                    there.unwrap_or_else(|| Arc::new(Sound::made(name).expect("one of ALL")))
-                });
-                made.clone()
-            }
+            Some(name) => self.made(name),
             None => match self.sounds.own.get(n - noise::ALL.len()) {
                 Some(sound) => sound.clone(),
                 None => return,

@@ -44,6 +44,36 @@ fn wave(sound: &Sound, over: Option<f32>) -> impl IntoElement {
     .size_full()
 }
 
+/// A track so wide on which something is so loud.
+pub(super) fn track(wide: f32, loud: f32) -> Div {
+    const KNOB: f32 = 16.;
+    div()
+        .relative()
+        .w(px(wide))
+        .h(px(6.))
+        .rounded_full()
+        .bg(theme::line())
+        .child(
+            div()
+                .h_full()
+                .w(px(wide * loud))
+                .rounded_full()
+                .bg(theme::text()),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(wide * loud - KNOB / 2.))
+                .top(px((6. - KNOB) / 2.))
+                .size(px(KNOB))
+                .rounded_full()
+                .bg(gpui::white())
+                .border_1()
+                .border_color(theme::line())
+                .shadow_md(),
+        )
+}
+
 impl Desk {
     /// A button in one of these cards. The one that is meant most is in the program's own colour.
     fn act(
@@ -334,34 +364,7 @@ impl Desk {
 
     /// How loud it is, on a track.
     fn volume(&self, place: Place, loud: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        const WIDE: f32 = 120.;
-        const KNOB: f32 = 16.;
-        let track = div()
-            .relative()
-            .w(px(WIDE))
-            .h(px(6.))
-            .rounded_full()
-            .bg(theme::line())
-            .child(self.tell(TRACK))
-            .child(
-                div()
-                    .h_full()
-                    .w(px(WIDE * loud))
-                    .rounded_full()
-                    .bg(theme::text()),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(WIDE * loud - KNOB / 2.))
-                    .top(px((6. - KNOB) / 2.))
-                    .size(px(KNOB))
-                    .rounded_full()
-                    .bg(gpui::white())
-                    .border_1()
-                    .border_color(theme::line())
-                    .shadow_md(),
-            );
+        let track = track(120., loud).child(self.tell(TRACK));
         div()
             .id("volume")
             .flex_none()

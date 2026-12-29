@@ -590,6 +590,7 @@ impl Desk {
 
     pub(super) fn move_sound(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         self.move_volume(at, cx);
+        self.move_loudness(at, cx);
         let Some(grab) = &mut self.sounds.grab else {
             return;
         };
@@ -792,6 +793,7 @@ impl Desk {
     /// The block is let go: it is heard there. One that was only tapped says what can be done with it.
     pub(super) fn drop_sound(&mut self, cx: &mut Context<Self>) {
         self.drop_volume(cx);
+        self.drop_loudness(cx);
         let Some(grab) = self.sounds.grab.take() else {
             return;
         };
@@ -834,6 +836,9 @@ impl Desk {
     }
 
     pub(super) fn undo_sound(&mut self, cx: &mut Context<Self>) {
+        if self.undo_loudness() {
+            return;
+        }
         if self.sounds.louder.take().is_some() {
             self.history.drop_last(&mut self.board);
             return self.changed(cx);

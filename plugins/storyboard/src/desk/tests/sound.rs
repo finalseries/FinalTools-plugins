@@ -1,10 +1,12 @@
 //! The sounds, without any that is heard: no test opens an output or a microphone.
 
 use super::*;
+use crate::audio::{Devices, Kind};
 use crate::board::Place;
 use crate::desk::sounds::{samples, For};
 use crate::noise;
 use crate::sound::{Cue, Sound, Source, Till};
+use crate::store::{Device, Out};
 
 /// [`film`], with the row as the place for sounds.
 fn mixes<'a>(folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
@@ -811,5 +813,123 @@ fn sounds_are_there_when_the_board_is_opened_again(cx: &mut TestAppContext) {
     again.update(cx, |d, _| {
         assert_eq!(d.board.shot(1).noises, d.board.shot(0).noises);
         assert_eq!(d.board.sounds().len(), 2);
+    });
+}
+
+#[gpui::test]
+fn all_of_it_is_louder_and_comes_from_elsewhere(cx: &mut TestAppContext) {
+    let folder = Folder::new("loud");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| d.add_noise(&tone(1.), Some(1.5), cx));
+    let changes = desk.update(cx, |d, cx| {
+        d.run_from(0., cx);
+        d.changes
+    });
+    cx.run_until_parked();
+    let spot = |name: &'static str, cx: Cx| desk.update(cx, |d, _| d.spots.borrow()[name]);
+    let button = spot("out", cx).center();
+    click(button, cx);
+    // The film goes on, and is as loud as is said while it is dragged.
+    let out = |cx: Cx| desk.update(cx, |d, _| d.speaker().expect("it runs").out());
+    desk.update(cx, |d, _| {
+        assert!(d.card == Some(Card::Out) && d.player.runs());
+        assert!(d.sounds.devices.is_some());
+    });
+    let track = spot("loudness", cx);
+    let at = |part: f32| point(track.left() + track.size.width * part, track.center().y);
+    cx.simulate_mouse_down(at(0.9), MouseButton::Left, NONE);
+    cx.simulate_mouse_move(at(0.5), MouseButton::Left, NONE);
+    assert_eq!(out(cx).loud, 0.5);
+    cx.simulate_mouse_up(at(0.5), MouseButton::Left, NONE);
+    // One that is stopped is as it was.
+    cx.simulate_mouse_down(at(0.1), MouseButton::Left, NONE);
+    assert_eq!(out(cx).loud, 0.1);
+    cx.simulate_keystrokes("escape");
+    cx.simulate_mouse_up(at(0.1), MouseButton::Left, NONE);
+    assert_eq!(out(cx).loud, 0.5);
+
+    let device = |id: &str| Device {
+        id: id.into(),
+        name: format!("耳机 {id}"),
+    };
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.card, Some(Card::Out));
+        let kind = |id| Kind {
+            all: vec![device(id)],
+            usual: Some("音箱".into()),
+        };
+        d.sounds.devices = Some(Devices {
+            outputs: kind("out"),
+            mics: kind("mic"),
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    // Below the track: a line, the outputs, and the microphones. One of the two is open, and the card grows upwards.
+    let line = |n: f32, cx: Cx| {
+        let track = spot("loudness", cx);
+        point(track.left(), track.bottom() + px(17. + 13. + 40. * n + 20.))
+    };
+    click(line(0., cx), cx);
+    // The usual one, and then the one that is there.
+    let row = |n: f32, cx: Cx| line(1., cx) + point(px(0.), px(36. * n - 2.));
+    click(row(1., cx), cx);
+    assert_eq!(out(cx).device, Some("out".into()));
+    click(row(0., cx), cx);
+    assert_eq!(
+        out(cx),
+        Out {
+            loud: 0.5,
+            device: None
+        }
+    );
+    click(line(0., cx), cx);
+    click(line(1., cx), cx);
+    let below = row(1., cx) + point(px(0.), px(40.));
+    click(below, cx);
+    desk.update(cx, |d, _| {
+        assert_eq!(d.store.mic, Some(device("mic")));
+        assert_eq!(d.store.output, None);
+        assert_eq!(d.card, Some(Card::Out));
+    });
+    let track = spot("loudness", cx);
+
+    // Silent, and as loud as before. None of it is a change of the board.
+    let mute = track.left() - px(12. + 18.);
+    click(point(mute, track.center().y), cx);
+    assert_eq!(out(cx).loud, 0.);
+    click(point(mute, track.center().y), cx);
+    assert_eq!(out(cx).loud, 0.5);
+    click(button, cx);
+    desk.update(cx, |d, _| {
+        assert!(d.card.is_none() && d.changes == changes);
+        assert!(d.player.runs() && d.sounds.solo.is_none());
+    });
+    // It stays so for the next time, also for a sound that is tried.
+    let store = Store::new(&folder.0.join("data"));
+    assert_eq!((store.loud, store.silent), (0.5, false));
+    assert_eq!((store.output, store.mic), (None, Some(device("mic"))));
+    desk.update(cx, |d, cx| {
+        d.pause(cx);
+        d.try_sound(&tone(1.), 1., cx);
+        let solo = d.sounds.solo.as_ref().unwrap();
+        assert_eq!(solo.speaker.out().loud, 0.5);
+    });
+}
+
+#[gpui::test]
+fn it_is_said_when_another_microphone_listens(cx: &mut TestAppContext) {
+    let folder = Folder::new("other");
+    let (desk, cx) = open(&folder, cx);
+    draw(&desk, 0, &WAVE, NONE, cx);
+    cx.simulate_keystrokes("m");
+    desk.update(cx, |d, cx| {
+        d.ear().takes_another();
+        d.ear().hears(&samples(0.5));
+        d.listen(cx);
+        assert!(d.said.contains("没有接上"), "{}", d.said);
+        d.said = SharedString::default();
+        d.listen(cx);
+        assert!(d.said.is_empty() && d.sounds.take.is_some());
     });
 }
