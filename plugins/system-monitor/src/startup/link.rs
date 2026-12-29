@@ -144,7 +144,10 @@ fn place(info: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Option<Vec<
     let mut path = if flags & 1 != 0 {
         text(28, 16)?
     } else if flags & 2 != 0 {
+        // It says how long it is itself, and what is behind it is something else.
         let network = from(number(20)?)?;
+        let long = Bytes(network).long()? as usize;
+        let network = network.get(..long).ok_or(Damaged)?;
         let number = |at: usize| Bytes(network.get(at..).ok_or(Damaged)?).long();
         let from = |at: u32| network.get(at as usize..).ok_or(Damaged);
         // Only behind a longer head is there a second one.
@@ -266,6 +269,12 @@ pub mod tests {
         out.extend(new);
         out.extend(b"a.exe\0");
         assert_eq!(read(&out), link("\\\\s\\\u{4e0d}\\a.exe", ""));
+        // A name behind the end of that part is a piece of something else.
+        let part = 76 + 0x1c;
+        out[part + 20..part + 24].copy_from_slice(&long.to_le_bytes());
+        out.extend([0; 2]);
+        out[76] += 2;
+        assert_eq!(read(&out), Err(Damaged));
     }
 
     #[test]

@@ -44,7 +44,7 @@ struct Case {
     roots: Roots,
     folder: Folder,
     /// What was put into Windows' own places, which goes with the test.
-    in_windows: Option<RefCell<BTreeSet<Vec<String>>>>,
+    in_windows: Option<RefCell<BTreeSet<Key>>>,
 }
 
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -58,12 +58,15 @@ fn reg(arguments: &[&str]) -> bool {
 
 impl Drop for Case {
     fn drop(&mut self) {
-        for what in self.in_windows.iter().flat_map(RefCell::take) {
-            match &what[..] {
-                [file] => drop(std::fs::remove_file(file)),
-                [key, name] => drop(reg(&["delete", key, "/v", name, "/f"])),
-                _ => unreachable!(),
+        for key in self.in_windows.iter().flat_map(RefCell::take) {
+            let name = String::from_utf16(&key.name).unwrap();
+            let (at, switch) = Case::paths(key.origin);
+            match key.origin.is_folder() {
+                true => drop(std::fs::remove_file(self.file(&name))),
+                false => drop(reg(&["delete", &at, "/v", &name, "/f"])),
             }
+            // The program may have made it, and been ended before it took it away.
+            reg(&["delete", &switch, "/v", &name, "/f"]);
         }
     }
 }
@@ -131,23 +134,26 @@ impl Case {
     /// Something to be started: a command, or the content of a file.
     fn plant(&self, key: &Key, what: &str) {
         let name = String::from_utf16(&key.name).unwrap();
-        if key.origin.is_folder() {
-            let file = self.file(&name);
-            std::fs::write(&file, what).unwrap();
-            let file = vec![file.to_string_lossy().into_owned()];
-            if let Some(all) = &self.in_windows {
-                all.borrow_mut().insert(file);
-            }
-            return;
+        if let Some(all) = &self.in_windows {
+            // Whatever has that name already is not this test's to write over, and to take away afterwards.
+            let is_free = match key.origin.is_folder() {
+                true => !self.file(&name).try_exists().unwrap(),
+                false => self.roots.value(key).unwrap().is_none(),
+            };
+            assert!(is_free, "there is a {name:?} already");
+            assert_eq!(self.roots.saved(key), Ok(Saved::None), "{name}");
+            all.borrow_mut().insert(key.clone());
         }
-        let Some(all) = &self.in_windows else {
+        if key.origin.is_folder() {
+            return std::fs::write(self.file(&name), what).unwrap();
+        }
+        if self.in_windows.is_none() {
             return self.roots.plant(key, Some((TEXT, &text(what))));
-        };
+        }
         let at = Case::paths(key.origin).0;
         assert!(reg(&[
             "add", &at, "/v", &name, "/t", "REG_SZ", "/d", what, "/f"
         ]));
-        all.borrow_mut().insert(vec![at, name]);
     }
 
     /// Its switch, as if another program had set it.
@@ -155,6 +161,7 @@ impl Case {
         let Some(all) = &self.in_windows else {
             return self.roots.turn(key, Some((BINARY, to)));
         };
+        assert!(all.borrow().contains(key), "it is not the test's own");
         let name = String::from_utf16(&key.name).unwrap();
         let hex: String = to.iter().map(|b| format!("{b:02x}")).collect();
         let at = Case::paths(key.origin).1;
@@ -170,7 +177,6 @@ impl Case {
             "/f",
         ];
         assert!(reg(&add));
-        all.borrow_mut().insert(vec![at, name]);
     }
 
     fn key(&self) -> Key {
@@ -365,7 +371,10 @@ fn dump(case: &Case) -> Dump {
         for file in std::fs::read_dir(folder).unwrap() {
             let file = file.unwrap();
             let about = file.metadata().unwrap();
-            let mut content = std::fs::read(file.path()).unwrap();
+            let mut content = match about.is_file() {
+                true => std::fs::read(file.path()).unwrap(),
+                false => Vec::new(),
+            };
             content.extend(about.last_write_time().to_le_bytes());
             content.extend(about.file_attributes().to_le_bytes());
             all.insert(file.path().display().to_string(), content);
@@ -374,15 +383,46 @@ fn dump(case: &Case) -> Dump {
     all
 }
 
+/// Whether there is such a key. Not to be told that is no answer.
+fn is_there(path: &str) -> bool {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let (root, rest) = path.split_once('\\').unwrap();
+    let root = match root {
+        "HKCU" => HKEY_CURRENT_USER,
+        "HKLM" => HKEY_LOCAL_MACHINE,
+        other => panic!("{other}"),
+    };
+    let mut key = HKEY::default();
+    // SAFETY: the place for the key outlives the call, and one that was opened is closed once.
+    let opened = unsafe {
+        let opened = RegOpenKeyExW(root, &HSTRING::from(rest), None, KEY_READ, &mut key);
+        if opened == ERROR_SUCCESS {
+            let _ = RegCloseKey(key);
+        }
+        opened
+    };
+    assert!(
+        [ERROR_SUCCESS, ERROR_FILE_NOT_FOUND].contains(&opened),
+        "{path}: {opened:?}"
+    );
+    opened == ERROR_SUCCESS
+}
+
 /// What `reg.exe` says of these, one line for each value.
 fn exported(paths: &[String]) -> Dump {
     let to = std::env::temp_dir().join(format!("system-monitor-{}.reg", std::process::id()));
     let mut all = Dump::new();
     for path in paths {
+        if !is_there(path) {
+            continue;
+        }
         let _ = std::fs::remove_file(&to);
-        // Without such a key there is no file.
-        reg(&["export", path, to.to_str().unwrap(), "/y"]);
-        let bytes = std::fs::read(&to).unwrap_or_default();
+        assert!(reg(&["export", path, to.to_str().unwrap(), "/y"]), "{path}");
+        let bytes = std::fs::read(&to).unwrap();
         let units: Vec<u16> = bytes
             .as_chunks()
             .0
@@ -495,11 +535,11 @@ fn a_hundred(case: &Case) {
         }
         assert_eq!(dump(case), all, "nothing that is started is another");
         let now = all_switches(case);
-        let is_same = |a: &Dump, b: &Dump| {
-            let of_it = format!("\"{name}");
-            a.iter()
-                .all(|(k, v)| k.ends_with(&of_it) || b.get(k) == Some(v))
-        };
+        // As it is in what was exported: the whole key, as others have a value of that name.
+        let at = Case::paths(key.origin).1;
+        let of_it = format!("{}] \"{name}", at.replace("HKCU", "HKEY_CURRENT_USER"));
+        let is_same =
+            |a: &Dump, b: &Dump| a.iter().all(|(k, v)| *k == of_it || b.get(k) == Some(v));
         assert!(is_same(&every, &now) && is_same(&now, &every), "{now:?}");
         is_off[n]
     };
