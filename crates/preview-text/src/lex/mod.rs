@@ -102,6 +102,40 @@ impl Lang {
     }
 }
 
+impl Lang {
+    /// By an extension, or by what people call the language. Only the first word says it: what comes after it is for
+    /// others.
+    pub fn named(name: &str) -> Option<Lang> {
+        let word =
+            name.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '{' | '}'));
+        let word = word
+            .map(|w| w.trim_start_matches('.'))
+            .find(|w| !w.is_empty())?;
+        let word = word.to_ascii_lowercase();
+        Lang::of(&word).or_else(|| {
+            Some(match &*word {
+                "c++" | "cc" | "cxx" | "hxx" | "objc" => Lang::C,
+                "c#" | "csharp" => Lang::Cs,
+                "kotlin" | "kts" => Lang::Kotlin,
+                "golang" => Lang::Go,
+                "rust" => Lang::Rust,
+                "python" | "python3" | "py3" => Lang::Python,
+                "ruby" => Lang::Ruby,
+                "javascript" | "node" | "cjs" => Lang::Js,
+                "typescript" | "mts" | "cts" => Lang::Ts,
+                "xhtml" => Lang::Html,
+                "json5" | "jsonc" => Lang::Json,
+                "dosini" | "properties" => Lang::Ini,
+                "bash" | "shell" | "zsh" | "shellscript" => Lang::Sh,
+                "powershell" | "pwsh" | "psm1" => Lang::PowerShell,
+                "batch" | "batchfile" | "dos" => Lang::Bat,
+                "markdown" | "mkd" => Lang::Markdown,
+                _ => return None,
+            })
+        })
+    }
+}
+
 /// In order, and none over another.
 pub(crate) fn colour(text: &str, lang: Lang) -> Vec<Span> {
     let mut at = At::new(text);

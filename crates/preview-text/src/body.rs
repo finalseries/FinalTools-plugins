@@ -3,8 +3,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,15 +18,16 @@ use crate::character::Characters;
 use crate::doc::{Doc, Place, Source, COLOURED};
 use crate::encoding::Encoding;
 use crate::find::{find, Found};
+use crate::job::Job;
 use crate::letters::word;
 use crate::lex::{Class, Lang, Span};
 use crate::line::{Line, Near, Pen, Room, Row};
 use crate::page::{On, Page};
 
 /// Of the letters at 100 %, in units.
-const SIZE: f32 = 14.0;
+pub const SIZE: f32 = 14.0;
 /// From one row to the next, in sizes of the letters.
-const HIGH: f32 = 1.4;
+pub const HIGH: f32 = 1.4;
 /// Around the text.
 const EDGE: f32 = 12.0;
 const ABOVE: f32 = 6.0;
@@ -37,20 +37,20 @@ const LEAST: f32 = 6.0;
 const STEP: f32 = 20.0;
 const SMALLEST: f32 = 60.0;
 const LARGEST: f32 = 400.0;
-/// For one notch of the wheel.
-const NOTCH: f32 = 3.0;
+/// Rows for one notch of the wheel.
+pub const NOTCH: f32 = 3.0;
 /// So far a key goes to the side, in sizes of the letters.
 const ASIDE: f32 = 4.0;
 /// So many characters are drawn at a time.
 const DRAWN: usize = 200;
 /// So much is read at once. More would keep the window waiting.
 const AT_ONCE: usize = 64 << 10;
-const SOON: Duration = Duration::from_millis(15);
 
 const LINES: &str = "text.lines";
 const WRAP: &str = "text.wrap";
 
-const ENCODING: usize = 5;
+/// The button to choose another encoding with.
+pub const ENCODING: usize = 5;
 const SEARCH: usize = 6;
 const COPY: usize = 7;
 /// Beside what is looked for.
@@ -69,10 +69,11 @@ const SAID: usize = 300;
 const READING: &str = "正在读取…";
 const NOTHING: &str = "没有文字";
 const SEARCHING: &str = "正在搜索…";
+const BROKEN: &str = "有部分文字无法用这种编码解读，显示为 \u{FFFD}";
 const ONLY_SHOWN: &str = "搜索只涵盖已显示的范围";
 
 /// What the languages have: on what [`preview_window::look::LIGHT`] has behind it, and on that of the dark one.
-fn colour(class: Class, is_dark: bool) -> Color {
+pub(crate) fn colour(class: Class, is_dark: bool) -> Color {
     let (light, dark) = match class {
         Class::Word => (0x0A5C9E, 0x7AB8FF),
         Class::Text => (0x1D6B2C, 0x8FD08A),
@@ -186,54 +187,82 @@ struct Kept {
     place: Place,
     left: f32,
     encoding: Option<Encoding>,
-}
-
-/// Something that is done beside this thread.
-struct Job<T> {
-    stop: Arc<AtomicBool>,
-    done: Receiver<T>,
-    due: Instant,
-}
-
-impl<T> Drop for Job<T> {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-impl<T: Send + 'static> Job<T> {
-    fn new(what: impl FnOnce(&AtomicBool) -> Option<T> + Send + 'static) -> Job<T> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let (give, done) = channel();
-        let stopped = stop.clone();
-        std::thread::spawn(move || {
-            if let Some(what) = what(&stopped) {
-                let _ = give.send(what);
-            }
-        });
-        Job {
-            stop,
-            done,
-            due: Instant::now() + SOON,
-        }
-    }
-
-    /// None as long as it is not done, and then what came of it, if anything did.
-    fn get(&mut self, now: Instant) -> Option<Option<T>> {
-        match self.done.try_recv() {
-            Err(TryRecvError::Empty) => {
-                self.due = now + SOON;
-                None
-            }
-            Ok(what) => Some(Some(what)),
-            Err(TryRecvError::Disconnected) => Some(None),
-        }
-    }
+    is_raw: bool,
 }
 
 /// What a window makes of a text.
 pub fn make(new: &New) -> Box<dyn body::Body> {
-    Box::new(Body::new(new, Encoding::of_system()))
+    Box::new(Body::of(new))
+}
+
+/// For what shows a text in another way as well, and has this beside it as the file has it.
+impl Body {
+    pub fn of(new: &New) -> Body {
+        Body::new(new, Encoding::of_system())
+    }
+
+    /// The first line that is seen, or is to be.
+    pub fn top(&self) -> usize {
+        self.wanted.unwrap_or(self.page.borrow().top()).line
+    }
+
+    /// Has that line be the first that is seen, as soon as it is there.
+    pub fn go_to(&mut self, line: usize) {
+        self.wanted = Some(Place { line, at: 0 });
+        self.settle();
+    }
+
+    pub fn lines(&self) -> usize {
+        self.doc.lines()
+    }
+
+    /// How large the letters are, in percent.
+    pub fn percent(&self) -> f32 {
+        (self.zoom / STEP).round() * STEP
+    }
+
+    /// The encoding it is read in, as a person is told of it.
+    pub fn encoding(&self) -> String {
+        let name = self.doc.encoding.map_or("", Encoding::name);
+        let guessed = if self.doc.guessed { "（推测）" } else { "" };
+        format!("{name}{guessed}")
+    }
+
+    /// The one the person chose, if they did.
+    pub fn chosen(&self) -> Option<Encoding> {
+        self.source.encoding
+    }
+
+    /// Whether all of the file is there and read.
+    pub fn is_read(&self) -> bool {
+        !self.coming && self.job.is_none()
+    }
+
+    /// What there is to say if some of it is no text in that encoding.
+    pub fn broken(&self) -> Option<&'static str> {
+        self.doc.broken.then_some(BROKEN)
+    }
+
+    /// What the next body is told. If the person sees the text in the other way, `line` is the first that is seen there; and
+    /// `is_raw` if they wanted it as it is.
+    pub fn keep_as(&self, line: Option<usize>, is_raw: bool) -> Box<dyn Any> {
+        let page = self.page.borrow();
+        let place = line.map(|line| Place { line, at: 0 });
+        Box::new(Kept {
+            zoom: self.zoom,
+            place: place.or(self.wanted).unwrap_or(page.top()),
+            left: page.left,
+            encoding: self.source.encoding,
+            is_raw,
+        })
+    }
+}
+
+/// Whether the person wanted the text before this one as it is in its file, and which line of it was the first. None if there was no
+/// text.
+pub fn was_raw(kept: &dyn Any) -> Option<(bool, usize)> {
+    let kept = kept.downcast_ref::<Kept>()?;
+    Some((kept.is_raw, kept.place.line))
 }
 
 impl Body {
@@ -604,7 +633,7 @@ impl Body {
         let size = SIZE * self.percent() / 100.0;
         let high = dots(size * HIGH);
         let ink = Ink { to, size, high };
-        let digit = ink.clusters("0").first().map_or(0.5, |c| c.wide);
+        let digit = ink.digit();
         // Not another width with every hundred lines that come.
         let digits = self.doc.lines().max(100).ilog10() + 1;
         let numbers = EDGE + digits as f32 * digit * size;
@@ -705,10 +734,6 @@ impl Body {
         })
     }
 
-    fn percent(&self) -> f32 {
-        (self.zoom / STEP).round() * STEP
-    }
-
     fn zoom(&mut self, to: f32) -> Did {
         let before = self.percent();
         self.zoom = to.clamp(SMALLEST, LARGEST);
@@ -722,12 +747,6 @@ impl Body {
     fn page(&mut self) -> &mut Page {
         self.wanted = None;
         self.page.get_mut()
-    }
-
-    fn encoding(&self) -> String {
-        let name = self.doc.encoding.map_or("", Encoding::name);
-        let guessed = if self.doc.guessed { "（推测）" } else { "" };
-        format!("{name}{guessed}")
     }
 
     fn choose(&self) -> Did {
@@ -858,14 +877,19 @@ impl Sheet<'_> {
 }
 
 /// Windows measures, in units of the letters' size.
-struct Ink<'a> {
-    to: &'a Painter<'a>,
-    size: f32,
-    high: f32,
+pub(crate) struct Ink<'a> {
+    pub to: &'a Painter<'a>,
+    pub size: f32,
+    pub high: f32,
 }
 
 impl Ink<'_> {
-    fn code<'t>(&self, text: &'t str) -> Code<'t> {
+    /// How wide a digit is.
+    pub fn digit(&self) -> f32 {
+        self.clusters("0").first().map_or(0.5, |c| c.wide)
+    }
+
+    pub fn code<'t>(&self, text: &'t str) -> Code<'t> {
         Code {
             text,
             size: self.size,
@@ -878,7 +902,7 @@ impl Ink<'_> {
     }
 
     /// Of these cells of a line, those that are in the window.
-    fn cells(
+    pub fn cells(
         &self,
         line: &Line,
         cells: &Range<usize>,
@@ -935,14 +959,14 @@ impl Pen for Ink<'_> {
 }
 
 /// What the text is drawn with.
-struct Paint<'a> {
-    doc: &'a Doc,
-    look: &'a Look,
+pub(crate) struct Paint<'a> {
+    pub doc: &'a Doc,
+    pub look: &'a Look,
 }
 
 impl Paint<'_> {
     /// From the first of the cells on.
-    fn colours(
+    pub fn colours(
         &self,
         line: &Line,
         cells: Range<usize>,
@@ -1451,9 +1475,7 @@ impl body::Body for Body {
 
     fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
-        if self.doc.broken {
-            notes.push("有部分文字无法用这种编码解读，显示为 \u{FFFD}".into());
-        }
+        notes.extend(self.broken().map(String::from));
         if self.lang.is_some() && self.bytes > COLOURED {
             notes.push("文件太大，没有上色".into());
         }
@@ -1487,13 +1509,7 @@ impl body::Body for Body {
     }
 
     fn keep(&self) -> Option<Box<dyn Any>> {
-        let page = self.page.borrow();
-        Some(Box::new(Kept {
-            zoom: self.zoom,
-            place: self.wanted.unwrap_or(page.top()),
-            left: page.left,
-            encoding: self.source.encoding,
-        }))
+        Some(self.keep_as(None, false))
     }
 }
 

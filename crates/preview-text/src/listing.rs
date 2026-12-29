@@ -1,0 +1,196 @@
+//! Code that is in something else, such as a document: many pieces of it, each in its own language, in the colours and with
+//! the characters a file of it has. Whoever has them says where they are seen, and only that much is measured.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use preview_window::Painter;
+
+use crate::body::{colour, Ink, Paint};
+use crate::doc::{Doc, COLOURED};
+use crate::lex::{self, Class, Lang, Span};
+use crate::line::{Line, Room, Row};
+
+/// All pieces, one after another. It is made beside the thread that draws.
+#[derive(Debug, Default)]
+pub struct Listing {
+    doc: Doc,
+}
+
+/// Lines that were measured. They are kept as long as they are seen.
+#[derive(Debug, Default)]
+pub struct Lines {
+    lines: BTreeMap<usize, Line>,
+    seen: Vec<usize>,
+}
+
+/// How the lines are seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Look {
+    /// Of the letters, and from one row to the next, in units.
+    pub size: f32,
+    pub high: f32,
+    /// How far they are moved to the left, and how much of them there is room for.
+    pub left: f32,
+    pub room: f32,
+}
+
+/// The colours letters may have besides that of the text and of what is quiet.
+pub fn colours(is_dark: bool) -> [preview_window::look::Color; 6] {
+    [
+        Class::Word,
+        Class::Text,
+        Class::Note,
+        Class::Number,
+        Class::Name,
+        Class::Gone,
+    ]
+    .map(|class| colour(class, is_dark))
+}
+
+impl Listing {
+    /// Of texts, each with what its language is called: an extension, or a name people have for it. What is none of
+    /// those that are known is not coloured. Says also which lines each of them has. None if it is not wanted any more.
+    pub fn new<'a>(
+        all: impl Iterator<Item = (&'a str, &'a str)>,
+        stop: &AtomicBool,
+    ) -> Option<(Listing, Vec<Range<u32>>)> {
+        let (mut text, mut spans, mut places) = (String::new(), Vec::new(), Vec::new());
+        let mut lines = 0;
+        for (code, language) in all {
+            if stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            let same: Cow<str> = if memchr::memchr(b'\r', code.as_bytes()).is_some() {
+                code.replace("\r\n", "\n").replace('\r', "\n").into()
+            } else {
+                code.into()
+            };
+            let code = &*same;
+            let from = text.len() as u32;
+            if let Some(lang) = Lang::named(language).filter(|_| code.len() <= COLOURED) {
+                spans.extend(lex::colour(code, lang).into_iter().map(|span| Span {
+                    start: from + span.start,
+                    end: from + span.end,
+                    ..span
+                }));
+            }
+            let first = lines;
+            if !code.is_empty() {
+                lines += memchr::memchr_iter(b'\n', code.as_bytes()).count() as u32 + 1;
+                text.push_str(code);
+                text.push('\n');
+            }
+            places.push(first..lines);
+        }
+        let mut doc = Doc::new(text);
+        doc.set_spans(spans);
+        Some((Listing { doc }, places))
+    }
+
+    /// How many rows a line has: one more if it is too long to be shown, that says so.
+    pub fn rows(&self, line: usize) -> usize {
+        1 + usize::from(self.doc.line(line).1 > 0)
+    }
+
+    pub fn text(&self, line: usize) -> &str {
+        self.doc.text(self.doc.line(line).0)
+    }
+}
+
+impl Lines {
+    /// Those that are not drawn again until the next time are let go of.
+    pub fn begin(&mut self) {
+        let seen = std::mem::take(&mut self.seen);
+        self.lines.retain(|line, _| seen.contains(line));
+    }
+
+    /// All of them are to be measured anew.
+    pub fn forget(&mut self) {
+        self.lines.clear();
+    }
+
+    /// Draws these lines from there on, and says how wide the widest of them is as far as that is known. There is always
+    /// something to move on to as long as not all of it is.
+    pub fn draw(
+        &mut self,
+        to: &Painter,
+        listing: &Listing,
+        lines: Range<usize>,
+        (x, mut y): (f32, f32),
+        look: Look,
+    ) -> f32 {
+        let (size, high) = (look.size, look.high);
+        let ink = Ink { to, size, high };
+        let doc = &listing.doc;
+        let paint = Paint { doc, look: to.look };
+        let room = Room {
+            wide: None,
+            digit: ink.digit(),
+            seen: look.room / size,
+            size: (size, high),
+        };
+        let mut wide = 0.0_f32;
+        for n in lines {
+            self.seen.push(n);
+            let line = self.lines.entry(n).or_insert_with(|| {
+                let (range, left) = doc.line(n);
+                Line::new(range.clone(), left, doc.text(range), true)
+            });
+            line.fit(room);
+            let text = doc.text(line.range.clone());
+            let more = line.reach((look.left + look.room) / size, text, &ink);
+            wide = wide.max(line.wide * size + if more { look.room } else { 0.0 });
+            let mut rows = 0;
+            while let Some(row) = line.row(rows, text, &ink) {
+                let at = (x - look.left, y);
+                match &row {
+                    Row::Cells(cells) => ink.cells(line, cells, at, x + look.room, &paint, &[]),
+                    Row::Of(_) => {
+                        if let Some(laid) = &line.laid {
+                            let colours = paint.colours(line, 0..line.cells.len(), &[]);
+                            to.laid(laid, &line.shown, at, &colours, &[], |_| {});
+                        }
+                    }
+                    Row::Left(_) => {
+                        let says = line.says(&row);
+                        let all = [(0..says.len(), to.look.quiet)];
+                        to.code(&ink.code(&says), (x, y), &all);
+                    }
+                }
+                rows += 1;
+                y += high;
+            }
+        }
+        wide
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_piece_has_its_own_lines_and_language() {
+        let all = [
+            ("let a = 1;\n\nb", "Rust"),
+            ("", "rs"),
+            ("# x\r\n", "python,ignore"),
+            ("# x", "nobody knows"),
+        ];
+        let stop = AtomicBool::new(false);
+        let (listing, places) = Listing::new(all.into_iter(), &stop).unwrap();
+        assert_eq!(places, [0..3, 3..3, 3..5, 5..6]);
+        let lines: Vec<_> = (0..6).map(|n| listing.text(n)).collect();
+        assert_eq!(lines, ["let a = 1;", "", "b", "# x", "", "# x"]);
+        let spans = |line| listing.doc.spans(&listing.doc.line(line).0).to_vec();
+        let word = spans(0)[0];
+        assert_eq!((word.start, word.end, word.class), (0, 3, Class::Word));
+        assert_eq!(spans(3)[0].class, Class::Note);
+        assert_eq!((spans(2), spans(5)), (vec![], vec![]));
+        stop.store(true, Ordering::Relaxed);
+        assert!(Listing::new(all.into_iter(), &stop).is_none());
+    }
+}

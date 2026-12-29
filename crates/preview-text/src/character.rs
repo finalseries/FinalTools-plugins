@@ -1,6 +1,8 @@
 //! What a person takes for one character, and how it is seen: what would not be seen, or would have the others seen in another
 //! order than they are in, is written out.
 
+use std::ops::Range;
+
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::side::goes_right;
@@ -90,6 +92,34 @@ pub(crate) fn show(character: &str, to: &mut String) -> bool {
     written
 }
 
+/// How long all the characters at the beginning of a text are that are no longer than so many bytes together. If there is none,
+/// the first one is.
+pub fn whole(text: &str, most: usize) -> usize {
+    let mut all = 0;
+    for one in Characters(text) {
+        if all > 0 && all + one.len() > most {
+            break;
+        }
+        all += one.len();
+    }
+    all
+}
+
+/// Writes down a text as it is to be seen, where each `\n` ends a line. `signs` gets where in `to` something was written out.
+pub fn write(text: &str, to: &mut String, signs: &mut Vec<Range<usize>>) {
+    for one in Characters(text) {
+        let from = to.len();
+        if one == "\n" {
+            to.push('\n');
+        } else if show(one, to) {
+            match signs.last_mut().filter(|last| last.end == from) {
+                Some(last) => last.end = to.len(),
+                None => signs.push(from..to.len()),
+            }
+        }
+    }
+}
+
 fn is_joiner(c: char) -> bool {
     matches!(c, '\u{200C}' | '\u{200D}')
 }
@@ -139,7 +169,7 @@ pub(crate) fn is_from_right(c: char) -> bool {
 
 /// Whether the first letter of a line that goes one way goes from the right.
 /// <https://www.unicode.org/reports/tr9/#The_Paragraph_Level>
-pub(crate) fn begins_right(line: &str) -> bool {
+pub fn begins_right(line: &str) -> bool {
     line.chars().find_map(goes_right).unwrap_or(false)
 }
 
@@ -196,6 +226,23 @@ mod tests {
         assert_eq!(shown("a\u{200D}\u{301}b"), "a[U+200D]\u{301}b");
         // More of them than anybody needs.
         assert_eq!(shown("👩\u{200D}\u{200D}👩"), "👩[U+200D][U+200D]👩");
+    }
+
+    #[test]
+    fn a_text_is_cut_after_a_whole_character() {
+        assert_eq!(whole("中文", 5), 3);
+        assert_eq!(whole("中文", 6), 6);
+        assert_eq!(whole("ae\u{301}x", 2), 1);
+        assert_eq!((whole("中", 1), whole("", 1)), (3, 0));
+    }
+
+    #[test]
+    fn a_text_is_written_line_by_line() {
+        let (mut to, mut signs) = (String::from("x"), Vec::new());
+        write("a\n\0\u{202E}b\u{200B}", &mut to, &mut signs);
+        assert_eq!(to, "xa\n␀[U+202E]b[U+200B]");
+        let signs: Vec<_> = signs.into_iter().map(|at| &to[at]).collect();
+        assert_eq!(signs, ["␀[U+202E]", "[U+200B]"]);
     }
 
     #[test]
