@@ -642,6 +642,44 @@ impl Desk {
         Some(toast.into_any_element())
     }
 
+    /// Says that the board is one to look at, and where one's own begins.
+    fn about_example(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        (self.example && self.wall && !self.draws).then_some(())?;
+        let own = self
+            .button("own", cx, |desk, _, _, cx| desk.begin_new(cx))
+            .h(px(28.))
+            .px(px(12.))
+            .rounded(px(8.))
+            .bg(theme::accent())
+            .text_color(gpui::white())
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .hover(|d| d.opacity(0.9))
+            .child("新建我的分镜");
+        let says = div()
+            .id("example")
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .h(px(36.))
+            .pl(px(14.))
+            .pr(px(4.))
+            .rounded(px(12.))
+            .whitespace_nowrap()
+            .child("这是示例，按空格播放，也可以随便改")
+            .child(own)
+            .child(over(&self.solid));
+        let line = div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .top(px(12.))
+            .flex()
+            .justify_center()
+            .child(lies(says));
+        Some(line.into_any_element())
+    }
+
     /// What is said in the film.
     fn subtitle(&self) -> Option<AnyElement> {
         let seen = self.film_seen()?;
@@ -778,6 +816,7 @@ impl Render for Desk {
         let film = runs && !self.hears_part();
         let top = if film { Vec::new() } else { self.top(cx) };
         let pens = if film { Vec::new() } else { self.pens(cx) };
+        let about = if film { None } else { self.about_example(cx) };
         root.child(self.drawing(cx))
             .children(strip)
             .child(quiet(self.draws, row.into_iter().collect()))
@@ -785,6 +824,7 @@ impl Render for Desk {
             .child(self.play_area(cx))
             .children(pens)
             .child(quiet(self.draws, top))
+            .children(about)
             .children(self.subtitle())
             .children(self.note_box())
             .children(self.warning(cx))
