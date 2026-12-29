@@ -1112,8 +1112,30 @@ fn a_new_list_is_named_in_the_box(cx: &mut TestAppContext) {
     click("save-new", cx);
     press("backspace", &board, cx);
     assert!(!there("save-name", cx) && there("save-sheet", cx));
+    // What is in the box is the name, whatever was searched for before it.
+    let naming = |cx: &mut VisualTestContext| board.update(cx, |b, _| b.naming.clone());
+    click("save-new", cx);
+    typed("海边", cx);
     press("escape", &board, cx);
+    click("save-new", cx);
+    assert_eq!(naming(cx), Some("海边".into()));
+    press("escape escape", &board, cx);
     assert!(!there("save-sheet", cx));
+    typed("周杰伦", cx);
+    typed("", cx);
+    click("save", cx);
+    stands(saves(3, none()), &t, &board, cx);
+    click("save-new", cx);
+    assert_eq!(naming(cx), Some(String::new()));
+    // Nor is it what was typed for the page to sign in with.
+    typed("雨天", cx);
+    press("escape escape", &board, cx);
+    board.update(cx, |b, cx| {
+        b.signs = true;
+        b.typed("a password", cx);
+        b.signs = false;
+    });
+    board.update(cx, |b, _| assert_eq!(b.panel.as_ref().unwrap().boxed, ""));
 }
 
 #[gpui::test]

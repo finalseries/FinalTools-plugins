@@ -51,6 +51,8 @@ pub(super) struct Panel {
     pub tab: Tab,
     /// What is typed in FinalTools' box to search for.
     pub query: String,
+    /// All that is in FinalTools' box, whatever it is for. Nothing here can take it out.
+    pub(super) boxed: String,
     /// What is typed there while the server is asked for: its address, and nothing to search for once it is there.
     address: String,
     /// Of what was found, only these.
@@ -71,6 +73,7 @@ impl Panel {
             told: None,
             tab: if lyrics { Tab::Words } else { Tab::Next },
             query: String::new(),
+            boxed: String::new(),
             address: String::new(),
             only: None,
             aside: false,
@@ -94,6 +97,7 @@ impl Board {
             panel.place.remote = remote;
             (panel.open, panel.told) = (true, None);
             (panel.query, panel.address) = Default::default();
+            panel.boxed.clear();
             (panel.only, panel.aside) = (None, false);
             panel.begins = true;
         }
@@ -152,8 +156,12 @@ impl Board {
     /// `text` is in FinalTools' box now.
     pub fn typed(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = crate::zones::clean(text);
-        // It may be a password that was meant for the page: it is not searched for.
-        if self.signs && !text.is_empty() {
+        // It may be a password that was meant for the page: it is not searched for, nor kept.
+        let secret = self.signs && !text.is_empty();
+        if let Some(panel) = &mut self.panel {
+            panel.boxed = if secret { String::new() } else { text.clone() };
+        }
+        if secret {
             self.strays = true;
             return cx.notify();
         }

@@ -86,7 +86,7 @@ impl Board {
 
     fn name_it(&mut self, cx: &mut Context<Self>) {
         // What is in the box already cannot be taken out of it, and is what is typed on.
-        let there = self.panel.as_ref().map(|p| p.query.clone());
+        let there = self.panel.as_ref().map(|p| p.boxed.clone());
         self.naming = there;
         self.stand();
         cx.notify();

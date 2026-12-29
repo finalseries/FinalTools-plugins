@@ -782,11 +782,23 @@ impl Guess {
             let before = lists.iter().flat_map(|l| &l.picks).chain(&there);
             let before = before.filter(|p| p.by_claude);
             let mut seen: HashSet<String> = before.map(|p| name(&p.track)).collect();
-            let mut from = Vec::new();
-            for _ in 0..DRAWS {
-                let more = drawing.list(&seen, &mut chance);
-                seen.extend(more.iter().map(|p| name(&p.track)));
-                from.extend(more);
+            let mut draws = |seen: &mut HashSet<String>| {
+                let mut from = Vec::new();
+                for _ in 0..DRAWS {
+                    let more = drawing.list(seen, &mut chance);
+                    seen.extend(more.iter().map(|p| name(&p.track)));
+                    from.extend(more);
+                }
+                from
+            };
+            let mut from = draws(&mut seen);
+            if from.len() < PICKS {
+                // All was chosen before. It begins anew.
+                from = draws(&mut HashSet::new());
+            }
+            if from.len() < TOO_FEW {
+                // It is not asked for nothing: that counts.
+                return Err(Unpicked::Failed);
             }
             let told = drawing.told(&from);
             (from, told)
@@ -1516,6 +1528,38 @@ mod tests {
         });
         assert_eq!(guess.pick(&client, &asker), Err(Unpicked::Failed));
         assert!(lock(&guess.lists).is_empty());
+    }
+
+    #[test]
+    fn claude_chooses_anew_once_all_was_chosen_and_is_not_asked_for_nothing() {
+        let folder = Folder::new();
+        let guess = new(&folder);
+        for by in ["a", "b", "c"] {
+            guess.love(&paged(by, by), true);
+        }
+        let (client, _) = counted();
+        guess.list(0, &client).unwrap();
+        // There are no more than so many to choose from, and nothing else is asked for.
+        let leaves = |count: usize| {
+            guess.change(|t| {
+                t.pool.home.clear();
+                (t.pool.pages, t.pool.genres) = Default::default();
+                t.pool.alike.truncate(1);
+                t.pool.alike[0].tracks = many("only", count);
+            });
+        };
+        leaves(6);
+        let says =
+            r#"[{"n":1,"why":"一"},{"n":2,"why":"二"},{"n":3,"why":"三"},{"n":4,"why":"四"}]"#;
+        let (asker, told) = claude(says);
+        for _ in 0..4 {
+            guess.pick(&client, &asker).unwrap();
+        }
+        let from = |n: usize| lock(&told)[n].1["candidates"].as_array().unwrap().len();
+        assert_eq!([from(0), from(3)], [6, 6]);
+        leaves(2);
+        assert_eq!(guess.pick(&client, &asker), Err(Unpicked::Failed));
+        assert_eq!(lock(&told).len(), 4);
     }
 
     #[test]
