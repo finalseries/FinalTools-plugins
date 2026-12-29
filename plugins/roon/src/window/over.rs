@@ -11,7 +11,7 @@ use crate::tube::shelf::{HEARTS, NEVERS};
 use crate::zones::{Output, State, Zone};
 
 const MENU: f32 = 188.;
-const LINE: f32 = 34.;
+pub(super) const LINE: f32 = 34.;
 /// This near to where a volume is, a press is on its knob.
 const KNOB: f32 = 7.;
 /// What a notch of the wheel moves a volume by at the least, as a part of all there is, and how far a notch is.
@@ -75,6 +75,7 @@ impl Board {
             Over::Devices => self.devices(window, cx),
             Over::More => self.more(window, cx),
             Over::Sites => self.sites(window, cx),
+            Over::Screens => self.screens_sheet(window, cx),
             Over::Who => self.who_sheet(window, cx),
             Over::Save => self.save_sheet(window, cx),
             Over::Entry(entry, at) => self.entry_menu(*entry, at, window, cx),
@@ -540,6 +541,9 @@ impl Board {
             lines.extend(self.strip_lines(cx));
         }
         lines.push(rule().id("rule"));
+        let screens = cx.listener(|board, _: &ClickEvent, _, cx| board.open_screens(cx));
+        let on = self.has_screen();
+        lines.push(item("screens", "在电视上显示…", on).on_click(screens));
         lines.extend(keys);
         match self.tube() {
             None => {
@@ -596,7 +600,7 @@ impl Board {
         menu(self.under_more(window), lines, window)
     }
 
-    fn under_more(&self, window: &Window) -> Point<Pixels> {
+    pub(super) fn under_more(&self, window: &Window) -> Point<Pixels> {
         let from_right = if self.panel.is_some() { 24. } else { 12. };
         let right = window.viewport_size().width - px(from_right + MENU);
         point(right, px(46.))
@@ -750,7 +754,11 @@ pub(super) fn item(
 }
 
 /// Where the window is too low for all of it, it scrolls.
-fn menu(at: Point<Pixels>, lines: Vec<gpui::Stateful<gpui::Div>>, window: &Window) -> AnyElement {
+pub(super) fn menu(
+    at: Point<Pixels>,
+    lines: Vec<gpui::Stateful<gpui::Div>>,
+    window: &Window,
+) -> AnyElement {
     sheet()
         .id("menu")
         .debug_selector(|| "menu".into())

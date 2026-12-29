@@ -28,7 +28,7 @@
 | 接下来 | 最多 100 首，双击一首，或按它右边的播放键，就从它开始。来源是 YouTube 而还没有放歌时，或关了 ∞ 而正在放最后一首时，这里是「猜你喜欢」，见「从 YouTube 播放」。最后一行写着播完之后怎样：由 Roon Radio 继续，还是停下 |
 | 随机、循环、Roon Radio | 随机和循环在播放键两边，Roon Radio 是右上方的 ∞ |
 | 音乐来源 | 封面下面并排写着 Roon 和 YouTube，有颜色、字比较大的是现在的来源，按另一个就换过去。登录的账号是会员时，YouTube 下面多一行小字：Premium、Premium Lite 或 Music Premium。打开面板时它会带着金粉出场，之后换歌时和每 30 秒左右闪一下，鼠标移上去会散开再聚回来；Windows 关掉动画效果时都不动。小窗口里在「更多」 |
-| 更多 | 收成小窗口、显示歌词或不显示、歌词来源和翻译、输入框上方用哪一种长条、全局快捷键、更换 Roon Server |
+| 更多 | 收成小窗口、显示歌词或不显示、歌词来源和翻译、输入框上方用哪一种长条、在电视上显示、全局快捷键、更换 Roon Server |
 
 | 按键 | |
 | --- | --- |
@@ -132,6 +132,16 @@ yt-dlp 和 QuickJS 不放在插件包里：YouTube 常改，yt-dlp 也要跟着�
 - 会员专属、私人或地区限制的内容放不了，会跳到下一首并说明。
 - 队列只在播放时存在，插件结束后不保留。没有打开「在后台运行」时，关掉面板音乐就停。
 
+## 在电视上显示
+
+「更多 → 在电视上显示…」把封面和歌词放到电视上，声音还是从现在的音箱出来，Roon 和 YouTube 都可以。它和「投到电视」不同：那个是让电视播放 YouTube，声音也从电视出来。
+
+- 电视要有 Google Cast（多数 Android TV 和 Google TV 都有），开着，能上网，并和电脑在同一个网络。打开清单时会找一次，按名字就显示，再按一次停止，电视回到原来的地方。
+- 左边是封面、歌名和歌手，右边是歌词，跟着唱到的地方走；知道每个字什么时候唱时逐字变亮。有翻译时，译文是每句下面的小字；想反过来，就打开「电视上用中文大字」。没有歌词时，封面放在中间。
+- 用遥控器打开别的，或另一台电脑换上它自己的画面，插件就停下来，不去抢。
+- 一次显示在一台电视上。不会记住：下次打开插件时电视上什么都没有，要再按一次。
+- 没有打开「在后台运行」时，关掉面板电视上的画面也会关掉。电脑突然关机或断网时，电视一分钟后自己回到原来的地方。
+
 ## 小窗口
 
 「更多 → 收成小窗口」把正在播放的放进一个 320 像素宽的窗口，面板关上，它留在桌面上。「小窗口保持在最前面」让别的程序盖不住它。
@@ -200,6 +210,7 @@ Roon 和 YouTube 都不提供歌词，插件里也没有附带任何歌词，只
 - 按了「让 Claude 帮你挑」才会运行这台电脑上的 Claude Code，由它用你的登录连接 Anthropic。交给它的是：你最喜欢的 40 首以内的歌名、歌手、听过几次和有没有按 ♥（登录后包括你在 YouTube 赞过的），最常听的 15 位歌手和曲风，不要再推荐的 15 首，和九十首左右给它挑的歌；没有你的账号、名字和听歌的时间。它的工具、MCP 和设置都不带进去，挑出来的只留在内存里。没有按就不运行。
 - 按了「加到歌单」时，向 music.youtube.com 问你有哪些歌单，再把这首歌的编号加进你选的那一个，或用你打的名字新建一个。
 - 连接了电视时，由 www.youtube.com 转达给电视：放哪个视频、从哪里开始、暂停和音量，不带你的 Google 账号，电视上显示的名字是「FinalTools」。哪几台电视连接过，按 Windows 账户加密存在插件自己的文件夹里（`tvs.bin`）；拿到它的人可以在那台电视上放视频，移除电视时一起删掉。
+- 打开「在电视上显示」的清单时，才向局域网询问有哪些 Google Cast 的电视（mDNS，UDP 5353）。选了一台之后只和它连线（TCP 8009，加密；电视用的是自己签的证书，所以不能证明它是谁），告诉它歌名、歌手、专辑、封面、歌词、译文和唱到哪里。封面由这台电脑取好再交给它，电视不用自己去取。电视上的画面是一张 FinalTools 自己的网页，由电视从 finalseries.github.io 打开，并从 gstatic.com 取 Google Cast 的组件；网页不把收到的东西传到别处。
 - 登录 Google 之后，YouTube 的登录 cookie 按 Windows 账户加密，存在插件自己的文件夹里（`account.bin`）；登录和兼容模式用的浏览器资料在同一个文件夹的 `web` 里。cookie 只发给 music.youtube.com。YouTube 会不断换新 cookie：用兼容模式播放时，每分钟把新的存回来；YouTube 不认得登录时，插件先在看不见的浏览器里打开 Google 的登录页取新的（最多等 10 秒），Google 也要求登录才请你重新登录。最近 20 次的结果和时间写在同一个文件夹的 `sign-in.txt`，没有账号和 cookie，只留在这台电脑上。退出登录时两边的登录记录都删掉。
 - 在「我的插件」里关掉「在后台运行」，关掉面板后插件就结束。
 - 记住的有：用过的 Roon Server 的编号、地址和它发的授权码，选中的设备，窗口的样子、要不要歌词和翻译、歌词来源，这台电脑是不是音箱和它的编号，最近放过歌的几个 YouTube 歌单的编号（退出登录就清掉），以及快捷键。由 FinalTools 加密保存，随插件一起移除。设了快捷键，或在 Roon 里启用之后，插件自己的文件夹里另有一份，同样按 Windows 账户加密，因为没有打开面板时 FinalTools 不会把记录交给插件。
@@ -221,6 +232,8 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/source.rs` | 音乐从哪里来：在同一个线程上，从 Roon Server 换到 YouTube，或换回来 |
 | `src/here/` | 这台电脑当 Roon 的音箱。`wire.rs` 和服务器说的话，`decode.rs` 把收到的变成声音，`tape.rs` 收到了还没放的，`desk.rs` 收的、放的和听指挥的三个线程共用的，`sound.rs` 交给 Windows（WASAPI） |
 | `src/tube/` | YouTube。`mod.rs` 是那个线程，说的话和 `link.rs` 一样，所以画面不用知道差别；`deck.rs` 队列；`api.rs` 向网站问什么、怎么读；`shelf.rs` 把结果排成 Roon 的浏览清单那样；`taste.rs` 记住听了什么、喜欢什么；`guess.rs` 向网站要可能喜欢的，从里面挑出「猜你喜欢」，或请 Claude 挑；`native.rs` 默认的播放方式，`quick.rs` 直接问 YouTube 一首歌在哪里，`tape.rs` 一边下载一边给人读，`kit.rs` 下载备用的 yt-dlp 和 QuickJS，`media.rs` 用 Windows 放声音和 MV，`web.rs` 兼容模式和登录页，`tv.rs` 电视 |
+| `src/cast/` | 在电视上显示：`find.rs` 在局域网里找电视，`wire.rs` 和电视说的话（Google Cast），`tell.rs` 告诉那张网页现在该显示什么，`mod.rs` 打开它、断了重连、让开和关掉 |
+| `tv/index.html` | 电视打开的那张网页，不在插件包里。在电脑的浏览器里打开时不等电视，可以用 `hear({...})` 直接交给它一条消息来试 |
 | `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
@@ -236,6 +249,6 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/lyrics.rs`、`src/lyrics/`、`src/net.rs` | 歌词：`amll.rs` 找和读 AMLL 的 TTML，`lrclib.rs` 和 `file.rs` 问和读 lrclib，`sheet.rs` 把两边合成一份，`translate.rs` 交给 Claude Code 翻译，以及用 Windows 自带的 WinHTTP 去问 |
 | `src/claude.rs` | 运行这台电脑上的 Claude Code，问一件事；翻译歌词和挑歌都用它 |
 | `src/app.rs` | 程序本身：FinalTools 说的话交给面板或小窗口。第一次打开才启动 GPUI；面板关上后窗口藏着留半分钟，再打开马上就有，之后把显卡放开，所以在后台占得很少；开着窗口时结束，也先关窗口 |
-| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`guess.rs` 猜你喜欢、我的口味和 ♥，`save.rs` 加到歌单，`tube.rs` 只有 YouTube 才有的，`tvs.rs` 选电视和输入它的代码，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
+| `src/window/` | 画面：`mod.rs` 小窗口的展开和收起，`panel.rs` 面板和它的按键（怎么放进 FinalTools 的面板在 `crates/own-window`），`words.rs` 歌词，`now.rs` 小窗口的左边，`list.rs` 接下来和搜索的结果，`over.rs` 音箱清单和菜单，`guess.rs` 猜你喜欢、我的口味和 ♥，`save.rs` 加到歌单，`tube.rs` 只有 YouTube 才有的，`tvs.rs` 选电视和输入它的代码，`screens.rs` 选在哪台电视上显示，`lists.rs` 自己的歌单、登录页和头像，`covers.rs` 封面和它的颜色 |
 
 依据：Roon 的 [API 说明](https://roonlabs.github.io/node-roon-api/)，roon-rs 项目的两份[协议说明](https://github.com/shin1ohno/roon-rs/tree/HEAD/docs/protocols)（只用文档，没有用它或其他 Roon 程序的源码），RFC 6455，以及对一台 Roon Server 2.75 的实测；当音箱的部分依据 Lyrion 的 [SlimProto 说明](https://lyrion.org/reference/slimproto-protocol/)、[slim-client-protocol-rs](https://github.com/GeoffClements/slim-client-protocol-rs)（MIT，只对照消息的格式）和同一台的实测；歌词依据 [LRCLIB 的 API 说明](https://lrclib.net/docs)。YouTube Music 的接口没有说明，依据的是对网站回应的实测；电视的部分依据 [ytcast](https://github.com/MarcoLucidi01/ytcast)（MIT，只看它怎么说话，没有用它的源码）和对 YouTube 官方电视版的实测。

@@ -84,6 +84,8 @@ pub struct Look {
     pub classic: bool,
     /// The media keys are also for what a Roon Server plays elsewhere.
     pub afar: bool,
+    /// On a TV that shows what plays ([`crate::cast`]), what the words mean is the large line and they are the small one.
+    pub under_first: bool,
 }
 
 impl Default for Look {
@@ -97,6 +99,7 @@ impl Default for Look {
             meaning: true,
             classic: false,
             afar: false,
+            under_first: false,
         }
     }
 }
@@ -262,6 +265,7 @@ mod tests {
                 meaning: false,
                 classic: true,
                 afar: true,
+                under_first: true,
             },
             source: Source::YouTube,
             tube: Tube {
