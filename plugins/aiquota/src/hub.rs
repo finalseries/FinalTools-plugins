@@ -73,6 +73,13 @@ pub struct Signing {
     stop: Arc<AtomicBool>,
 }
 
+impl Signing {
+    /// Whether it was given up and only has to end yet.
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+}
+
 #[derive(Default)]
 pub struct State {
     pub kept: Kept,
@@ -1357,7 +1364,7 @@ mod tests {
         hub.open();
         let now = settled(&hub);
         let badges: Vec<_> = now.gauges.iter().map(|g| g.badge.as_str()).collect();
-        assert_eq!(badges, ["", "", "", "O", "T"]);
+        assert_eq!(badges, ["", "", "", "On", "Tw"]);
         let glows: Vec<_> = now.gauges.iter().map(|g| g.glow).collect();
         assert_eq!(glows, [None, Some(GLOW), None, None, None]);
         let codex = "ChatGPT 本周剩 24% · 重置卡还剩 24 小时 · a@example.com";
@@ -1378,11 +1385,26 @@ mod tests {
         );
         assert_eq!(codex.foot, "还剩 24 小时");
 
-        // The same letter tells nothing.
-        let same = said("other@example.com", vec![week(42.0)]);
-        lock(&world.says).insert(SECOND, Ok(same));
-        let now = click(&hub, "again");
-        assert_eq!([&now.gauges[3].badge, &now.gauges[4].badge], ["1", "2"]);
+        // Where two begin alike, what tells them apart does.
+        for (one, two, badges) in [
+            ("other", "one", ["Ot", "On"]),
+            ("demo.work", "demo.team", ["Dw", "Dt"]),
+            ("a", "b", ["A", "B"]),
+            // One goes on where the other ends, and the same address elsewhere.
+            ("demo", "demo2", ["D", "D2"]),
+            ("demo", "demo", ["1", "2"]),
+        ] {
+            let mails = [
+                (GEMINI, format!("{one}@example.com")),
+                (SECOND, format!("{two}@example.org")),
+            ];
+            for (account, mail) in mails {
+                lock(&world.says).insert(account, Ok(said(&mail, vec![week(42.0)])));
+            }
+            world.now.fetch_add(DAY, Ordering::Relaxed);
+            let now = click(&hub, "again");
+            assert_eq!([&now.gauges[3].badge, &now.gauges[4].badge], badges);
+        }
     }
 
     #[test]
@@ -2036,6 +2058,8 @@ mod tests {
         sign(Some(Err(Failure::Unknown)));
         assert_eq!(settled(&hub).text("note"), "Gemini 没有登录成功");
         add();
+        let signing = seen();
+        assert!(signing.has("stop") && !signing.has("add"));
         assert_eq!(click(&hub, "stop").text("note"), "已取消登录");
 
         // The browser comes forward, which closes the panel.
@@ -2050,7 +2074,7 @@ mod tests {
         assert_eq!(added.notes, ["已添加 two@example.com"]);
         assert_eq!(
             (added.gauges.len(), added.gauges[1].badge.as_str()),
-            (2, "T")
+            (2, "Tw")
         );
         assert!(store.of(SECOND).exists());
         assert!(store.read().unwrap().added.contains(&SECOND));

@@ -23,7 +23,7 @@ use time::OffsetDateTime;
 
 use crate::kept::{Pending, Store};
 use crate::service::{Account, Card, Failure, Limit, Service};
-use crate::win::{self, Job};
+use crate::win::{self, Console, Job};
 
 /// How long a program has for all of its answer. Antigravity's unpacks itself each time.
 const PATIENCE: Duration = Duration::from_secs(45);
@@ -232,7 +232,12 @@ impl Programs {
     }
 
     /// Its program asks and answers in a window of its own, since it may want a code typed.
-    fn sign_in_gemini(&self, account: Account, program: &Path) -> Result<(), Failure> {
+    fn sign_in_gemini(
+        &self,
+        account: Account,
+        program: &Path,
+        stop: &AtomicBool,
+    ) -> Result<(), Failure> {
         let folder = program.parent().ok_or(Failure::Unknown)?;
         let path = std::env::var_os("PATH").unwrap_or_default();
         let path = std::iter::once(folder.into()).chain(std::env::split_paths(&path));
@@ -246,10 +251,24 @@ impl Programs {
             .env("PATH", path)
             .stdin(Stdio::null())
             .stdout(Stdio::null());
-        let ended = win::outliving(&mut command, CREATE_NO_WINDOW).and_then(|mut c| c.wait());
-        let ended = ended.map_err(|_| Failure::Unknown)?;
-        // Whether it is signed in is asked next.
-        ended.success().then_some(()).ok_or(Failure::Unknown)
+        let mut process =
+            win::outliving(&mut command, CREATE_NO_WINDOW).map_err(|_| Failure::Unknown)?;
+        let Ok(console) = Console::around(&process) else {
+            // One that could not be given up is not begun.
+            let _ = process.kill();
+            return Err(Failure::Unknown);
+        };
+        loop {
+            if let Some(ended) = process.try_wait().map_err(|_| Failure::Unknown)? {
+                // Whether it is signed in is asked next.
+                return ended.success().then_some(()).ok_or(Failure::Unknown);
+            }
+            if stop.load(Ordering::Relaxed) {
+                console.end();
+                return Err(Failure::Silent);
+            }
+            std::thread::sleep(LOOK);
+        }
     }
 
     fn sign_in_codex(
@@ -339,7 +358,7 @@ impl Ask for Programs {
         std::fs::create_dir_all(self.store.of(account)).map_err(|_| Failure::Unknown)?;
         match account.service {
             Service::ChatGpt => self.sign_in_codex(account, program, stop),
-            Service::Gemini => self.sign_in_gemini(account, program),
+            Service::Gemini => self.sign_in_gemini(account, program, stop),
             Service::Claude | Service::Grok => Err(Failure::Unknown),
         }
     }
@@ -977,6 +996,25 @@ set /p x="#;
         let own = store.of(gemini);
         assert_eq!(heard.trim(), format!("login {} 1.", own.display()));
         assert!(own.is_dir());
+
+        // It is given up: what runs in the window ends, and lets go of its files.
+        let held = folder.0.join("held.txt");
+        let line = r#"ping -n 60 127.0.0.1 >"%~dp0held.txt""#;
+        let agy = write(&folder, "agy.cmd", line);
+        let began = Instant::now();
+        std::thread::scope(|scope| {
+            let signs = scope.spawn(|| programs.sign_in(gemini, &agy, &stop));
+            while std::fs::read(&held).is_ok_and(|said| said.is_empty()) || !held.exists() {
+                assert!(began.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(std::fs::remove_file(&held).is_err());
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(signs.join().unwrap(), Err(Failure::Silent));
+        });
+        assert!(began.elapsed() < Duration::from_secs(30));
+        std::fs::remove_file(&held).unwrap();
+        stop.store(false, Ordering::Relaxed);
 
         // No address, so no browser.
         let lines = r#"
