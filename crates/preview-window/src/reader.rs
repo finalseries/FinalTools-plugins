@@ -197,7 +197,8 @@ impl IRawElementProviderFragmentRoot_Impl for Content_Impl {
     }
 
     fn GetFocus(&self) -> Result<IRawElementProviderFragment> {
-        let link = self.0.text.link().and_then(|at| self.0.around(&at));
+        let link = self.0.text.link().filter(|_| self.0.has_focus());
+        let link = link.and_then(|at| self.0.around(&at));
         link.map_or_else(none, |link| Ok(link.into()))
     }
 }

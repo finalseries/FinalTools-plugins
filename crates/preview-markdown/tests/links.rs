@@ -10,6 +10,7 @@ mod reader;
 mod stage;
 
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use reader::*;
 use stage::*;
@@ -445,31 +446,57 @@ fn many_clicks_ask_once_and_answer_nothing() {
     let reader = Reader::new();
     let shown = stage.show(&stage.file("page.md", "[甲](https://a.example)\n"));
     let at = reader.place(shown, "甲").0;
-    click(shown.content, at);
-    asks(shown);
-    let open = button(shown, "打开这个").unwrap();
-    // On what was asked meanwhile as well, and longer than two clicks take.
-    for n in 0..12 {
-        let (window, at) = if n % 2 == 0 {
-            (shown.content, at)
-        } else {
-            (open, (5, 5))
-        };
-        let message = if n % 4 == 0 {
-            WM_LBUTTONDBLCLK
-        } else {
-            WM_LBUTTONDOWN
-        };
-        mouse(window, message, at);
-        mouse(window, WM_LBUTTONUP, at);
-        nap(40);
-        assert!(asked(shown).is_some(), "click {n}");
-    }
+    // SAFETY: only asks.
+    let most = Duration::from_millis(unsafe { GetDoubleClickTime() }.into());
+    // A busy computer may be too slow for that, which says nothing: these are not one after another then.
+    let clicks = || {
+        let led = stage.led();
+        let mut last = Instant::now();
+        click(shown.content, at);
+        asks(shown);
+        let open = button(shown, "打开这个").unwrap();
+        // On what was asked meanwhile as well, and longer than two clicks take.
+        for n in 0..12 {
+            let (window, at) = if n % 2 == 0 {
+                (shown.content, at)
+            } else {
+                (open, (5, 5))
+            };
+            let message = if n % 4 == 0 {
+                WM_LBUTTONDBLCLK
+            } else {
+                WM_LBUTTONDOWN
+            };
+            let before = std::mem::replace(&mut last, Instant::now());
+            mouse(window, message, at);
+            mouse(window, WM_LBUTTONUP, at);
+            if before.elapsed() >= most {
+                return false;
+            }
+            assert!(asked(shown).is_some(), "click {n}");
+            nap(40);
+        }
+        assert_eq!(stage.led(), led);
+        true
+    };
+    let is_done = (0..10).any(|_| {
+        let is_done = clicks();
+        if !is_done {
+            // One of them may have been an answer.
+            nap(1_500);
+            if asked(shown).is_some() {
+                press(shown, &[], VK_ESCAPE);
+            }
+        }
+        is_done
+    });
+    assert!(is_done, "the computer is too slow");
     has_focus(shown, button(shown, "取消").unwrap());
-    assert_eq!(stage.led(), "");
+    let led = stage.led();
     rest();
     click(shown.content, at);
     asks_nothing(shown);
+    assert_eq!(stage.led(), led);
 }
 
 #[test]
@@ -533,9 +560,28 @@ fn it_is_seen_where_a_link_leads_before_anything_is_asked() {
     let before = status();
     let at = reader.place(shown, "甲").0;
     let own = stays(shown.content);
+    // Whoever goes on with the keys sees where these are, and whoever moves the mouse after that where that is.
+    press(shown, &[], VK_TAB);
+    press(shown, &[], VK_TAB);
+    until("where the keys are", || status() != before);
+    let second = status();
     mouse(shown.content, WM_MOUSEMOVE, at);
-    until("where it leads", || status() != before);
+    until("where the mouse is", || status() != second);
+    let first = status();
+    assert!(first != before);
+    press(shown, &[VK_SHIFT], VK_TAB);
+    press(shown, &[], VK_TAB);
+    // Windows says that again and again.
+    mouse(shown.content, WM_MOUSEMOVE, at);
+    until("where the keys are", || status() == second);
+    mouse(shown.content, WM_MOUSEMOVE, (at.0 + 1, at.1));
+    until("where the mouse is", || status() == first);
     shown.keep("hovers");
+    // The keys leave it.
+    press(shown, &[VK_SHIFT], VK_TAB);
+    press(shown, &[VK_SHIFT], VK_TAB);
+    shown.focus();
+    heard(shown);
     let ((x, y), _) = reader.place(shown, "乙");
     mouse(shown.content, WM_MOUSEMOVE, (x + 200, y));
     until("nothing any more", || status() == before);
@@ -611,4 +657,127 @@ fn copied() -> Option<String> {
         let _ = CloseClipboard();
         text
     }
+}
+
+#[test]
+fn what_is_asked_stays_whatever_a_screen_reader_does_meanwhile() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let more = "填充\n\n".repeat(60);
+    let text = format!("[甲](https://a.example) [乙](https://b.example) [丙](#尾)\n\n{more}# 尾\n");
+    let shown = stage.show(&stage.file("page.md", text));
+    let others = ["乙", "丙"].map(|name| reader.find(shown, UIA_HyperlinkControlTypeId, name));
+    let line = shown.says();
+    invoke(&reader, shown, "甲");
+    asks(shown);
+    for other in &others {
+        // SAFETY: as a screen reader does.
+        unsafe {
+            let does: IUIAutomationInvokePattern =
+                other.GetCurrentPatternAs(UIA_InvokePatternId).unwrap();
+            does.Invoke().unwrap();
+            let _ = other.SetFocus();
+        }
+        heard(shown);
+        assert_eq!(asked(shown).unwrap().to, "https://a.example");
+        has_focus(shown, button(shown, "取消").unwrap());
+        assert_eq!(at_link(&reader, shown), None);
+    }
+    press(shown, &[], VK_ESCAPE);
+    asks_nothing(shown);
+    assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+    assert_eq!(shown.says(), line);
+}
+
+#[test]
+fn one_that_fails_late_says_nothing_of_the_next() {
+    let stage = Stage::new();
+    let reader = Reader::new();
+    let text = "[甲](https://slow.nobody.example) [乙](https://b.example)\n";
+    let shown = stage.show(&stage.file("page.md", text));
+    let last = || {
+        let look = shown.look(shown.window);
+        look.dots[look.dots.len() - 20 * look.size.0..].to_vec()
+    };
+    for name in ["甲", "乙"] {
+        invoke(&reader, shown, name);
+        asks(shown);
+        rest();
+        shown.press("打开这个");
+        asks_nothing(shown);
+    }
+    until("both", || stage.led().lines().count() == 2);
+    assert!(!stage.led().contains("failed"));
+    let before = last();
+    until("it fails", || stage.led().contains("failed"));
+    nap(400);
+    heard(shown);
+    assert!(last() == before, "something is said");
+    // It is, when it was the last one.
+    invoke(&reader, shown, "甲");
+    asks(shown);
+    rest();
+    shown.press("打开这个");
+    until("what came of it", || last() != before);
+}
+
+#[test]
+fn a_long_address_is_beside_the_window_wherever_that_goes() {
+    let stage = Stage::new();
+    let text = format!("[甲](https://a.example/{})\n", "b/".repeat(150));
+    let shown = stage.show(&stage.file("page.md", text));
+    let at = |window: HWND| {
+        let mut at = RECT::default();
+        // SAFETY: only asks.
+        unsafe { GetWindowRect(window, &mut at) }.unwrap();
+        at
+    };
+    let tip = || {
+        let mut last = None;
+        // SAFETY: only asks.
+        unsafe {
+            while let Ok(one) = FindWindowExW(None, last, w!("tooltips_class32"), PCWSTR::null()) {
+                let mut process = 0;
+                GetWindowThreadProcessId(one, Some(&mut process));
+                let place = at(one);
+                if process == std::process::id()
+                    && IsWindowVisible(one).as_bool()
+                    && place.bottom - place.top > 40
+                {
+                    return Some(place);
+                }
+                last = Some(one);
+            }
+        }
+        None
+    };
+    press(shown, &[], VK_TAB);
+    let mut places = Vec::new();
+    // None of these is by the edge of the window, as somebody would do it.
+    for (x, y, w, h) in [(60, 40, 900, 500), (200, 90, 900, 500), (200, 90, 640, 460)] {
+        // SAFETY: the window is this process's.
+        unsafe {
+            SetWindowPos(
+                shown.window,
+                None,
+                x,
+                y,
+                w,
+                h,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        }
+        .unwrap();
+        until("it is beside the window", || {
+            let window = at(shown.window);
+            tip().is_some_and(|tip| {
+                let is_there = (tip.left - window.left).abs() < 60;
+                is_there && (tip.top - window.bottom).abs() < 30 && tip.right < window.right + 30
+            })
+        });
+        places.push(tip().unwrap());
+    }
+    assert!(places[0].left != places[1].left);
+    press(shown, &[VK_SHIFT], VK_TAB);
+    until("the keys are elsewhere", || tip().is_none());
 }

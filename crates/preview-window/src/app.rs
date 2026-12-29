@@ -98,8 +98,8 @@ enum Word {
     Order(Order),
     View(Load, View),
     Opened(Id, How, Came),
-    /// An address was given to a program, or not.
-    Led(Id, bool, Came),
+    /// An address was given to a program, or not: the how manieth that was.
+    Led(Id, u64, bool, Came),
     End,
 }
 
@@ -482,11 +482,15 @@ struct Open {
     read: Option<u64>,
     /// Until then a click may still belong to those that had something be asked.
     quick: Option<Instant>,
+    /// The address that was opened from here last, by its number.
+    led: u64,
 }
 
 /// An address was opened from this window, which stays for that.
 struct Led {
     from: Id,
+    /// The how manieth.
+    which: u64,
     since: Instant,
     /// The person is where it was opened, or went on from there.
     went: bool,
@@ -525,6 +529,8 @@ struct App {
     screens: Option<Instant>,
     opening: Option<Opening>,
     led: Option<Led>,
+    /// So many addresses were opened so far.
+    leads: u64,
     /// Where Enter went down.
     enter: Option<(Id, Focus, Option<Button>)>,
     /// When something could not be drawn last.
@@ -572,6 +578,7 @@ impl App {
             screens: None,
             opening: None,
             led: None,
+            leads: 0,
             enter: None,
             lost: None,
             menu: None,
@@ -630,7 +637,7 @@ impl App {
                     self.act(effects);
                 }
                 Word::Opened(id, how, came) => self.opened(id, how, came),
-                Word::Led(id, is_mail, came) => self.followed(id, is_mail, came),
+                Word::Led(id, which, is_mail, came) => self.followed(id, which, is_mail, came),
                 // SAFETY: only asks.
                 Word::End => unsafe {
                     if self.chooses.take().is_some() {
@@ -784,6 +791,7 @@ impl App {
                 was: String::new(),
                 read: None,
                 quick: None,
+                led: 0,
             };
             self.open.insert(id, open);
             if lost {
@@ -987,8 +995,14 @@ impl App {
             return;
         };
         self.dismiss(id);
+        self.leads += 1;
+        let which = self.leads;
+        if let Some(open) = self.open.get_mut(&id) {
+            open.led = which;
+        }
         self.led = Some(Led {
             from: id,
+            which,
             since: Instant::now(),
             went: false,
         });
@@ -997,18 +1011,20 @@ impl App {
         let to = self.remote.clone();
         let leads = move || {
             let came = open::lead(&program, argument, &address.to);
-            to.send(Word::Led(id, address.is_mail, came));
+            to.send(Word::Led(id, which, address.is_mail, came));
         };
         if std::thread::Builder::new().spawn(leads).is_err() {
-            self.followed(id, address.is_mail, Came::Failed);
+            self.followed(id, which, address.is_mail, Came::Failed);
         }
     }
 
-    fn followed(&mut self, id: Id, is_mail: bool, came: Came) {
-        if came == Came::Done {
+    /// It may take any time until that is known. Nothing is said of one after which another was opened from the same window.
+    fn followed(&mut self, id: Id, which: u64, is_mail: bool, came: Came) {
+        let is_last = self.open.get(&id).is_some_and(|open| open.led == which);
+        if came == Came::Done || !is_last {
             return;
         }
-        self.led.take_if(|led| led.from == id);
+        self.led.take_if(|led| led.which == which);
         let what = if is_mail { "邮件程序" } else { "浏览器" };
         self.say(id, &format!("没有打开：找不到{what}，或它没有打开"));
     }
@@ -1069,9 +1085,12 @@ impl App {
                     pane.write(&taken.text);
                 }
             }
+            // A screen reader may still be at the links while it is asked about one: that is answered first.
+            Event::Go(id, _, Go::Focus | Go::Follow)
+                if self.open.get(&id).is_some_and(|o| o.pane.is_asking()) => {}
             Event::Go(id, part, how) => {
                 if let Some(open) = self.open.get(&id).filter(|_| how == Go::Focus) {
-                    open.pane.keyboard.set(true);
+                    open.pane.with_keys();
                     open.pane.focus_content();
                 }
                 self.body(id, |body| body.go(part, how));
@@ -1462,9 +1481,9 @@ impl App {
                     pane.say(None);
                 }
                 let is_in = |pane: &Pane| pane.focus() == Some(Focus::Content);
-                let was = pane.keyboard.replace(true);
+                let is_new = pane.with_keys();
                 if is_in(pane) && self.body(id, |body| body.tab(back, false)) {
-                    if !was {
+                    if is_new {
                         pane.redraw_content();
                     }
                     return true;

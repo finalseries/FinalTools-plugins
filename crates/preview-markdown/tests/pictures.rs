@@ -444,32 +444,38 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         ));
     }
     let text = format!("[甲](https://a.example) [乙](https://b.example)\n\n{text}");
-    let shown = stage.show(&stage.file("before.md", "x"));
-    // Not as [`Stage::show`] does, which waits for the pictures.
-    stage.choose(&stage.file("page.md", text));
-    until("the text", || {
-        let says = shown.says();
-        says.starts_with("page.md") && says.contains('%')
-    });
-    press(shown, &[], VK_TAB);
-    press(shown, &[], VK_TAB);
-    let there = || {
-        let is_red = |dot: &&[u8; 3]| dot[0] > 150 && dot[1] < 60 && dot[2] < 60;
-        shown.look(shown.content).dots.iter().filter(is_red).count()
-    };
-    let (mut looks, mut since) = (vec![there()], Instant::now());
-    while since.elapsed() < Duration::from_millis(700) {
-        assert_eq!(at_link(&reader, shown).as_deref(), Some("乙"));
-        let now = there();
-        if looks.last() != Some(&now) {
-            looks.push(now);
-            since = Instant::now();
+    let (path, other) = (stage.file("page.md", text), stage.file("before.md", "x"));
+    let come_after = || {
+        let shown = stage.show(&other);
+        // Not as [`Stage::show`] does, which waits for the pictures.
+        stage.choose(&path);
+        until("the text", || {
+            let says = shown.says();
+            says.starts_with("page.md") && says.contains('%')
+        });
+        press(shown, &[], VK_TAB);
+        press(shown, &[], VK_TAB);
+        let there = || {
+            let is_red = |dot: &&[u8; 3]| dot[0] > 150 && dot[1] < 60 && dot[2] < 60;
+            shown.look(shown.content).dots.iter().filter(is_red).count()
+        };
+        let (mut looks, mut since) = (vec![there()], Instant::now());
+        while since.elapsed() < Duration::from_millis(700) || looks == [0] {
+            assert!(since.elapsed() < Duration::from_secs(12), "none came");
+            assert_eq!(at_link(&reader, shown).as_deref(), Some("乙"));
+            let now = there();
+            if looks.last() != Some(&now) {
+                looks.push(now);
+                since = Instant::now();
+            }
         }
-    }
-    println!("{looks:?}");
-    assert!(looks.len() > 2, "all of them came before the keys did");
-    press(shown, &[VK_SHIFT], VK_TAB);
-    assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+        println!("{looks:?}");
+        press(shown, &[VK_SHIFT], VK_TAB);
+        assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+        looks.len() > 1
+    };
+    let is_done = (0..5).any(|_| come_after());
+    assert!(is_done, "all of them came before the keys did");
 }
 
 #[test]

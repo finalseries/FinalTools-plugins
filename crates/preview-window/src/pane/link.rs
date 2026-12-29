@@ -12,8 +12,21 @@ pub(super) struct Leads {
     under: Cell<Option<(f32, f32)>>,
     /// Where that leads.
     to: RefCell<Option<String>>,
+    /// Where it was last, also if it left since. Windows says that it moves whenever something else is under it.
+    last: Cell<Option<(f32, f32)>>,
+    /// The keys were used after the mouse.
+    by_keys: Cell<bool>,
     /// All of it is written beside the last line.
-    tip: RefCell<Option<String>>,
+    tip: RefCell<Option<Tip>>,
+}
+
+/// What is written there, from where on the screen, how wide it may be, and with letters of which scale.
+#[derive(Clone, PartialEq)]
+struct Tip {
+    to: String,
+    at: (i32, i32),
+    room: i32,
+    dpi: u32,
 }
 
 /// The text in rows that are no wider than that.
@@ -42,7 +55,19 @@ impl Pane {
     /// The mouse is there on the content, or not on it any more.
     pub(super) fn point_at(&self, at: Option<(f32, f32)>) {
         self.leads.under.set(at);
+        if at.is_some() && self.leads.last.replace(at) != at && self.leads.by_keys.replace(false) {
+            self.redraw_status();
+        }
         self.look_under();
+    }
+
+    /// The person goes on with the keys: it is said where these are, and not the mouse, until that moves. Whether it was not so
+    /// before.
+    pub fn with_keys(&self) -> bool {
+        if !self.leads.by_keys.replace(true) {
+            self.redraw_status();
+        }
+        !self.keyboard.replace(true)
     }
 
     /// Something else may be there by now.
@@ -61,11 +86,13 @@ impl Pane {
     }
 
     /// Where the link leads that is seen outside of the content now: the one under the mouse, or else the one the keys are at.
+    /// Whoever goes on with the keys has only the latter.
     pub(super) fn link(&self) -> Option<String> {
         if self.is_asking() {
             return None;
         }
-        if let Some(to) = self.leads.to.borrow().as_ref() {
+        let under = self.leads.to.borrow();
+        if let Some(to) = under.as_ref().filter(|_| !self.leads.by_keys.get()) {
             return Some(to.clone());
         }
         // SAFETY: only asks.
@@ -86,23 +113,29 @@ impl Pane {
         };
         let is_free = self.message.borrow().is_none() && !self.moving.get();
         let to = self.link().filter(|_| is_free).filter(is_long);
-        if *self.leads.tip.borrow() == to {
-            return;
-        }
-        self.leads.tip.borrow_mut().clone_from(&to);
-        let Some(to) = to else {
-            return self.follow_tip(None);
-        };
-        // SAFETY: only asks, of a window of this thread's.
-        let font = unsafe { SendMessageW(self.tip.get(), WM_GETFONT, None, None) };
-        let most = room.min(units(WIDEST, dpi)).max(units(100, dpi));
-        let rows = measured(HFONT(font.0 as _), |width| in_rows(&to, most, width));
         let mut at = POINT {
             x: status.x + units(12, dpi),
             y: status.y + status.h,
         };
         // SAFETY: the window is this thread's.
         let _ = unsafe { ClientToScreen(self.window.get(), &mut at) };
+        let tip = to.map(|to| Tip {
+            to,
+            at: (at.x, at.y),
+            room,
+            dpi,
+        });
+        if *self.leads.tip.borrow() == tip {
+            return;
+        }
+        self.leads.tip.borrow_mut().clone_from(&tip);
+        let Some(Tip { to, .. }) = tip else {
+            return self.follow_tip(None);
+        };
+        // SAFETY: only asks, of a window of this thread's.
+        let font = unsafe { SendMessageW(self.tip.get(), WM_GETFONT, None, None) };
+        let most = room.min(units(WIDEST, dpi)).max(units(100, dpi));
+        let rows = measured(HFONT(font.0 as _), |width| in_rows(&to, most, width));
         self.follow_tip(Some((at, rows.clone())));
         // Below the window, or above its last line where the screen ends.
         let high = self.high_of_tip();

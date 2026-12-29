@@ -15,7 +15,7 @@ fn main() {
 #[cfg(not(windows))]
 fn main() {}
 
-/// A line with what it was told, at once. Of `nobody` it says that there is no program for it.
+/// A line with what it was told, at once. Of `nobody` it says that there is no program for it, and of a `slow` one much later.
 #[cfg(windows)]
 fn opens(to: &str, how: &[String]) -> i32 {
     use std::io::{Read, Write};
@@ -28,6 +28,10 @@ fn opens(to: &str, how: &[String]) -> i32 {
     let mut all = std::fs::OpenOptions::new();
     let mut file = all.create(true).append(true).open(to).unwrap();
     file.write_all(line.as_bytes()).unwrap();
+    if name.contains("slow.") {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        file.write_all(b"failed\n").unwrap();
+    }
     i32::from(name.contains("nobody"))
 }
 

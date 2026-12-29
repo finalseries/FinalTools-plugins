@@ -1931,6 +1931,10 @@ impl Pane {
                 }
                 DONE
             }
+            WM_MOVE => {
+                self.tell_link();
+                None
+            }
             WM_ENTERSIZEMOVE | WM_EXITSIZEMOVE => {
                 self.moving.set(message == WM_ENTERSIZEMOVE);
                 self.tell_link();
@@ -2651,6 +2655,11 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
                 };
                 SetCursor(LoadCursorW(None, cursor).ok());
                 LRESULT(1)
+            }
+            // A screen reader may put it here whatever is asked.
+            WM_SETFOCUS if pane.is_asking() => {
+                pane.focus_content();
+                LRESULT(0)
             }
             WM_SETFOCUS | WM_KILLFOCUS => {
                 pane.redraw_content();
