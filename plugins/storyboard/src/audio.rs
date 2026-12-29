@@ -6,12 +6,14 @@ use std::sync::{mpsc, Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::core::{s, w, Interface, Result, GUID, HRESULT};
+use windows::core::{s, w, Interface, Result, GUID, HRESULT, HSTRING};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, E_FAIL, HANDLE};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoUninitialize, IStream, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IStream, CLSCTX_ALL,
+    COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -21,6 +23,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use crate::mix::Mix;
 use crate::sound::{at_our_rate, too_long, Wave, LONGEST, RATE};
+use crate::store::{Device, Out};
 
 /// What the output has in hand, in units of 100 nanoseconds. What changes is heard after this long at most.
 const AHEAD: i64 = 600_000;
@@ -247,10 +250,76 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
     }
 }
 
+// Where it is heard, and with what.
+
+/// Those of one kind that are there now, and what the one is called that Windows has chosen.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Kind {
+    pub all: Vec<Device>,
+    pub usual: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Devices {
+    pub outputs: Kind,
+    pub mics: Kind,
+}
+
+/// What is there now. It may take a while.
+pub fn devices() -> Devices {
+    // The tests do not ask what this computer has.
+    if cfg!(test) {
+        return Devices::default();
+    }
+    let ask = || {
+        let _com = Com::start();
+        let kind = |flow| kind(flow).unwrap_or_default();
+        Devices {
+            outputs: kind(eRender),
+            mics: kind(eCapture),
+        }
+    };
+    thread::scope(|scope| scope.spawn(ask).join().unwrap_or_default())
+}
+
+fn enumerator() -> Result<IMMDeviceEnumerator> {
+    // SAFETY: COM runs on this thread.
+    unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
+}
+
+fn kind(flow: EDataFlow) -> Result<Kind> {
+    let all = enumerator()?;
+    let called = |device: &IMMDevice| -> Result<String> {
+        // SAFETY: calls on objects of this thread. The value frees itself.
+        let name = unsafe {
+            let store = device.OpenPropertyStore(STGM_READ)?;
+            store.GetValue(&PKEY_Device_FriendlyName)?
+        };
+        Ok(name.to_string())
+    };
+    let one = |device: IMMDevice| -> Result<Device> {
+        let (id, name) = (id(&device)?, called(&device)?);
+        Ok(Device { id, name })
+    };
+    // SAFETY: as above.
+    unsafe {
+        let there = all.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let count = there.GetCount()?;
+        // One that goes away meanwhile is left out.
+        let devices = (0..count).filter_map(|n| one(there.Item(n).ok()?).ok());
+        let usual = all.GetDefaultAudioEndpoint(flow, eMultimedia);
+        Ok(Kind {
+            all: devices.collect(),
+            usual: usual.and_then(|device| called(&device)).ok(),
+        })
+    }
+}
+
 // What is heard.
 
 struct Shared {
     mix: Mutex<Arc<Mix>>,
+    out: Mutex<Out>,
     /// Which second is heard, and when it was.
     clock: Mutex<Option<(f32, Instant)>>,
     stops: AtomicBool,
@@ -263,9 +332,10 @@ pub struct Speaker {
 }
 
 impl Speaker {
-    pub fn new(mix: Arc<Mix>, from: f32) -> Speaker {
+    pub fn new(mix: Arc<Mix>, from: f32, out: Out) -> Speaker {
         let shared = Arc::new(Shared {
             mix: Mutex::new(mix),
+            out: Mutex::new(out),
             clock: Mutex::default(),
             stops: AtomicBool::new(false),
         });
@@ -284,6 +354,11 @@ impl Speaker {
     /// Something else is heard from now on, at the same place.
     pub fn change(&self, mix: Arc<Mix>) {
         *lock(&self.shared.mix) = mix;
+    }
+
+    /// It is louder from now on, or comes from another output, at the same place.
+    pub fn turn(&self, out: Out) {
+        *lock(&self.shared.out) = out;
     }
 
     /// Which second is heard now. None while there is no sound, which it may come to later or never.
@@ -305,6 +380,11 @@ impl Speaker {
     #[cfg(test)]
     pub fn mix(&self) -> Arc<Mix> {
         lock(&self.shared.mix).clone()
+    }
+
+    #[cfg(test)]
+    pub fn out(&self) -> Out {
+        lock(&self.shared.out).clone()
     }
 }
 
@@ -337,17 +417,47 @@ fn format(channels: u16) -> WAVEFORMATEX {
     }
 }
 
-/// The output or the microphone that Windows has chosen. It says `ready` when there is something to do.
-fn open(flow: EDataFlow, channels: u16, ready: &Event) -> Result<IAudioClient> {
+fn id(of: &IMMDevice) -> Result<String> {
+    // SAFETY: calls on an object of this thread. The text is copied, and then given back.
+    unsafe {
+        let id = of.GetId()?;
+        let copy = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        Ok(copy?)
+    }
+}
+
+/// The device with this [`id`](Device::id). When it is not there, or none was said, it is the one that Windows has chosen.
+/// True when it is another one than was said.
+fn device(
+    all: &IMMDeviceEnumerator,
+    flow: EDataFlow,
+    wanted: Option<&str>,
+) -> Result<(IMMDevice, bool)> {
+    let there = |id: &str| {
+        // SAFETY: calls on objects of this thread.
+        unsafe {
+            let device = all.GetDevice(&HSTRING::from(id)).ok()?;
+            (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+        }
+    };
+    if let Some(device) = wanted.and_then(there) {
+        return Ok((device, false));
+    }
+    // SAFETY: as above.
+    let usual = unsafe { all.GetDefaultAudioEndpoint(flow, eMultimedia) }?;
+    Ok((usual, wanted.is_some()))
+}
+
+/// Opens an output or a microphone. It says `ready` when there is something to do.
+fn open(of: &IMMDevice, channels: u16, ready: &Event) -> Result<IAudioClient> {
     let how = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let format = format(channels);
     // SAFETY: COM runs on this thread, and `format` outlives the call that reads it. The event is closed after the client.
     unsafe {
-        let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let device = all.GetDefaultAudioEndpoint(flow, eMultimedia)?;
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let client: IAudioClient = of.Activate(CLSCTX_ALL, None)?;
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, how, AHEAD, 0, &format, None)?;
         client.SetEventHandle(ready.0)?;
         Ok(client)
@@ -361,25 +471,49 @@ fn event() -> Result<Event> {
 
 fn play(shared: &Shared, from: f32) {
     let began = Instant::now();
-    let mut next = from;
+    // Where the film was, and when. It goes on without sound, also while an output is opened.
+    let mut was: Option<(f32, Instant)> = None;
     while !shared.stops.load(Ordering::Relaxed) {
-        if song(shared, next).is_ok() {
-            return;
-        }
-        // The film goes on without sound. When there is an output again, that one is heard from where the film is.
-        let last = lock(&shared.clock).take();
-        thread::sleep(LOOK);
-        next = match last {
-            Some((second, then)) => second + then.elapsed().as_secs_f32(),
-            None => next.max(from + began.elapsed().as_secs_f32()),
+        let now = || was.map_or(from, |(at, then)| at + then.elapsed().as_secs_f32());
+        let turned = match song(shared, now) {
+            Ok(false) => return,
+            Ok(true) => true,
+            Err(_) => false,
         };
+        let last = lock(&shared.clock).take();
+        was = last.or(was).or(Some((from, began)));
+        if !turned {
+            thread::sleep(LOOK);
+        }
     }
 }
 
-/// Plays until it is to stop, or the mix is over.
-fn song(shared: &Shared, from: f32) -> Result<()> {
+/// Makes it so loud, from as loud as it was. It gets there little by little, so that nothing clicks.
+fn turned(to: &mut [[f32; 2]], loud: &mut f32, want: f32) {
+    let step = 1. / SOFT as f32;
+    for to in to {
+        *loud += (want - *loud).clamp(-step, step);
+        *to = to.map(|s| s * *loud);
+    }
+}
+
+/// Plays until it is to stop, or the mix is over. True when it is to go on from another output. `from` says where it begins
+/// once the output is open, for that may take a while.
+fn song(shared: &Shared, from: impl Fn() -> f32) -> Result<bool> {
     let ready = event()?;
-    let client = open(eRender, 2, &ready)?;
+    let Out {
+        mut loud,
+        device: wanted,
+    } = lock(&shared.out).clone();
+    let all = enumerator()?;
+    let (output, _) = device(&all, eRender, wanted.as_deref())?;
+    let (client, mine) = (open(&output, 2, &ready)?, id(&output)?);
+    // Windows may choose another one meanwhile, and the one that was wanted may come back.
+    let is_other = || {
+        let now = device(&all, eRender, wanted.as_deref()).and_then(|(now, _)| id(&now));
+        now.is_ok_and(|now| now != mine)
+    };
+    let mut looked = Instant::now();
     // SAFETY: calls without memory of ours, but for the numbers, which outlive them.
     let (render, clock, size) = unsafe {
         let render: IAudioRenderClient = client.GetService()?;
@@ -388,13 +522,22 @@ fn song(shared: &Shared, from: f32) -> Result<()> {
     };
     // SAFETY: as above.
     let hertz = unsafe { clock.GetFrequency() }?.max(1) as f64;
-    let first = (from as f64 * RATE as f64) as usize;
+    let first = (from() as f64 * RATE as f64) as usize;
     let mut next = first;
     let mut was = lock(&shared.mix).clone();
     let mut old = Vec::new();
     let mut goes = false;
     loop {
-        let stops = shared.stops.load(Ordering::Relaxed);
+        let (want, mut moves) = {
+            let out = lock(&shared.out);
+            (out.loud, out.device != wanted)
+        };
+        if looked.elapsed() > LOOK {
+            looked = Instant::now();
+            moves |= is_other();
+        }
+        let ended = shared.stops.load(Ordering::Relaxed);
+        let stops = ended || moves;
         // SAFETY: as above.
         let free = size - unsafe { client.GetCurrentPadding() }?;
         if free > 0 {
@@ -425,6 +568,7 @@ fn song(shared: &Shared, from: f32) -> Result<()> {
                     };
                     *to = to.map(|s| s * begins * ends);
                 }
+                turned(to, &mut loud, want);
                 render.ReleaseBuffer(free, 0)?;
             }
             next += free as usize;
@@ -438,7 +582,7 @@ fn song(shared: &Shared, from: f32) -> Result<()> {
         if stops || over {
             // What it has in hand is heard to its end, which is quiet.
             thread::sleep(Duration::from_nanos(AHEAD as u64 * 100));
-            return Ok(());
+            return Ok(moves && !ended && !over);
         }
         let mut heard = 0;
         // SAFETY: as above.
@@ -469,6 +613,8 @@ struct Heard {
     samples: Vec<f32>,
     /// How loud the last moment was.
     loud: f32,
+    /// The microphone that was chosen is not there, and nobody was told yet.
+    other: bool,
 }
 
 /// Writes down what the microphone hears, until it is dropped.
@@ -480,7 +626,8 @@ pub struct Ear {
 }
 
 impl Ear {
-    pub fn new() -> Ear {
+    /// The microphone with this [`id`](Device::id), or the one that Windows has chosen.
+    pub fn new(wanted: Option<String>) -> Ear {
         let (goes, over) = mpsc::channel::<()>();
         let ear = Ear {
             heard: Arc::default(),
@@ -493,7 +640,7 @@ impl Ear {
             thread::spawn(move || {
                 let _goes = goes;
                 let _com = Com::start();
-                if let Err(e) = listen(&heard, &stops) {
+                if let Err(e) = listen(&heard, &stops, wanted.as_deref()) {
                     let mut heard = lock(&heard);
                     let deaf = if heard.is == Ears::Hears {
                         "麦克风断开了"
@@ -511,6 +658,11 @@ impl Ear {
 
     pub fn is(&self) -> Ears {
         lock(&self.heard).is.clone()
+    }
+
+    /// Says once that another microphone hears than the one that was chosen, which is not there.
+    pub fn is_other(&self) -> bool {
+        std::mem::take(&mut lock(&self.heard).other)
     }
 
     /// How many seconds there are, and how loud it is.
@@ -532,6 +684,11 @@ impl Ear {
     #[cfg(test)]
     pub fn hears(&self, samples: &[f32]) {
         lock(&self.heard).hears(samples);
+    }
+
+    #[cfg(test)]
+    pub fn takes_another(&self) {
+        lock(&self.heard).other = true;
     }
 
     #[cfg(test)]
@@ -566,15 +723,17 @@ impl Heard {
     }
 }
 
-fn listen(heard: &Mutex<Heard>, stops: &AtomicBool) -> Result<()> {
+fn listen(heard: &Mutex<Heard>, stops: &AtomicBool, wanted: Option<&str>) -> Result<()> {
     let ready = event()?;
-    let client = open(eCapture, 1, &ready)?;
+    let (mic, other) = device(&enumerator()?, eCapture, wanted)?;
+    let client = open(&mic, 1, &ready)?;
     // SAFETY: calls without memory of ours.
     let capture: IAudioCaptureClient = unsafe {
         let capture = client.GetService()?;
         client.Start()?;
         capture
     };
+    lock(heard).other = other;
     let mut next = None;
     loop {
         // What is there when it is to stop is written down before it does.
@@ -691,8 +850,78 @@ mod tests {
     }
 
     #[test]
+    fn it_becomes_louder_without_a_click() {
+        let mut loud = 1.;
+        let mut all = vec![[0.5, -0.5]; SOFT * 2];
+        turned(&mut all, &mut loud, 0.5);
+        let mut last = 0.5;
+        for [left, right] in all {
+            assert!(left <= last && last - left < 0.01 && right == -left);
+            last = left;
+        }
+        assert!((last - 0.25).abs() < 1e-4 && (loud - 0.5).abs() < 1e-4);
+        // Off is off.
+        let mut all = vec![[1.; 2]; SOFT * 2];
+        turned(&mut all, &mut loud, 0.);
+        assert_eq!((all[SOFT * 2 - 1], loud), ([0.; 2], 0.));
+    }
+
+    /// Asks this computer, and plays nothing that can be heard. By hand: `-- --ignored --nocapture`.
+    #[test]
+    #[ignore = "asks for the outputs and microphones of this computer"]
+    fn what_this_computer_has() {
+        let _com = Com::start();
+        for (flow, channels) in [(eRender, 2), (eCapture, 1)] {
+            let kind = kind(flow).unwrap();
+            println!("{kind:#?}");
+            let all = enumerator().unwrap();
+            for one in &kind.all {
+                let (found, other) = device(&all, flow, Some(&one.id)).unwrap();
+                assert!(!other && id(&found).unwrap() == one.id);
+                let opened = open(&found, channels, &event().unwrap());
+                println!("{}: {:?}", one.name, opened.map(|_| ()));
+            }
+            if kind.usual.is_some() {
+                let (usual, other) = device(&all, flow, None).unwrap();
+                let (instead, gone) = device(&all, flow, Some("gone")).unwrap();
+                assert!(!other && gone);
+                assert_eq!(id(&usual).unwrap(), id(&instead).unwrap());
+            }
+        }
+        // The film goes from one output to the next one, at the same place.
+        let outputs = kind(eRender).unwrap().all;
+        let quiet = |device: Option<String>| Out { loud: 0., device };
+        let mut mix = Mix::default();
+        mix.whole = 10.;
+        let shared = Arc::new(Shared {
+            mix: Mutex::new(Arc::new(mix)),
+            out: Mutex::new(quiet(None)),
+            clock: Mutex::default(),
+            stops: AtomicBool::new(false),
+        });
+        let plays = {
+            let shared = shared.clone();
+            thread::spawn(move || {
+                let _com = Com::start();
+                play(&shared, 2.);
+            })
+        };
+        let began = Instant::now();
+        for device in outputs.into_iter().take(3) {
+            thread::sleep(Duration::from_millis(1000));
+            let (second, then) = lock(&shared.clock).expect("it is heard");
+            let at = second + then.elapsed().as_secs_f32();
+            let late = 2. + began.elapsed().as_secs_f32() - at;
+            println!("{at:.3}, late by {late:.3}");
+            *lock(&shared.out) = quiet(Some(device.id));
+        }
+        shared.stops.store(true, Ordering::Relaxed);
+        plays.join().unwrap();
+    }
+
+    #[test]
     fn no_more_is_written_down_than_there_is_room() {
-        let ear = Ear::new();
+        let ear = Ear::new(None);
         assert_eq!(ear.is(), Ears::Opens);
         ear.hears(&vec![0.5; RATE as usize * LONGEST_LINE - 5]);
         ear.hears(&[0.1; 100]);

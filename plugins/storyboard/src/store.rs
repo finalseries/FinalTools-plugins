@@ -27,6 +27,28 @@ pub struct Store {
     pub safe: bool,
     /// The pages have lines to write on by hand.
     pub lines: bool,
+    /// How loud all is that is heard here, from 0 to 1, and whether it is silent although it says so.
+    pub loud: f32,
+    pub silent: bool,
+    /// The output and the microphone that were chosen. Without one it is the one that Windows has chosen.
+    pub output: Option<Device>,
+    pub mic: Option<Device>,
+}
+
+/// An output or a microphone: what Windows knows it by, and what people do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+}
+
+/// How all that is heard comes out.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Out {
+    /// From 0 to 1.
+    pub loud: f32,
+    /// The [`id`](Device::id) of the output. Without one it is the one that Windows has chosen.
+    pub device: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,6 +73,11 @@ impl Store {
         let path = |name: &str| all[name].as_str().map(PathBuf::from);
         let on = |name: &str| all[name].as_bool();
         let beside = Beside::NAMES.iter().find(|n| all["beside"] == n.1);
+        let device = |name: &str| {
+            let text = |what: &str| all[name][what].as_str().map(String::from);
+            let (id, name) = (text("id")?, text("name")?);
+            Some(Device { id, name })
+        };
         Store {
             settings,
             folder: path("folder").unwrap_or_else(|| {
@@ -64,6 +91,12 @@ impl Store {
             thirds: on("thirds").unwrap_or(false),
             safe: on("safe").unwrap_or(false),
             lines: on("lines").unwrap_or(true),
+            loud: all["volume"]
+                .as_f64()
+                .map_or(1., |v| v.clamp(0., 1.) as f32),
+            silent: on("silent").unwrap_or(false),
+            output: device("output"),
+            mic: device("microphone"),
             steady: all["steady"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok())
@@ -88,10 +121,35 @@ impl Store {
         all["thirds"] = json!(self.thirds);
         all["safe"] = json!(self.safe);
         all["lines"] = json!(self.lines);
+        all["volume"] = json!(self.loud);
+        all["silent"] = json!(self.silent);
+        let device = |of: &Option<Device>| {
+            let of = of.as_ref();
+            of.map(|d| json!({ "id": d.id, "name": d.name }))
+        };
+        all["output"] = json!(device(&self.output));
+        all["microphone"] = json!(device(&self.mic));
         let done = self.settings.parent().map_or(Ok(()), fs::create_dir_all);
         let done = done.and_then(|()| file::write(&self.settings, all.to_string().as_bytes()));
         if let Err(e) = done {
             eprintln!("设置没有存下来：{e}");
+        }
+    }
+
+    /// How loud all that is heard really is.
+    pub fn heard(&self) -> f32 {
+        if self.silent {
+            0.
+        } else {
+            self.loud
+        }
+    }
+
+    /// How all that is heard comes out.
+    pub fn out(&self) -> Out {
+        Out {
+            loud: self.heard(),
+            device: self.output.as_ref().map(|d| d.id.clone()),
         }
     }
 
@@ -162,16 +220,31 @@ mod tests {
         (store.knows, store.steady) = (true, 0);
         (store.beside, store.open, store.safe) = (Beside::List, false, true);
         store.lines = false;
+        assert_eq!((store.out().loud, store.out().device), (1., None));
+        (store.loud, store.silent) = (0.5, true);
+        let device = |id: &str| Device {
+            id: id.into(),
+            name: format!("耳机 {id}"),
+        };
+        store.output = Some(device("a"));
+        store.mic = Some(device("b"));
         store.keep();
         let again = Store::new(&folder.0);
+        assert!(again.loud == 0.5 && again.silent);
+        assert_eq!(
+            (again.out().loud, again.out().device),
+            (0., Some("a".into()))
+        );
         assert_eq!((again.folder, again.last), (store.folder, store.last));
         assert!(again.knows && again.steady == 0);
         assert!(again.beside == Beside::List && !again.open);
         assert!(again.safe && !again.thirds && !again.lines);
+        assert_eq!((again.output, again.mic), (store.output, store.mic));
         // One that is not there is the usual one.
-        let text = json!({ "folder": boards, "steady": 9 }).to_string();
+        let text = json!({ "folder": boards, "steady": 9, "volume": 7, "output": "x" }).to_string();
         fs::write(folder.0.join("settings.json"), text).unwrap();
-        assert_eq!(Store::new(&folder.0).steady, 2);
+        let odd = Store::new(&folder.0);
+        assert_eq!((odd.steady, odd.loud, odd.output), (2, 1., None));
     }
 
     #[test]

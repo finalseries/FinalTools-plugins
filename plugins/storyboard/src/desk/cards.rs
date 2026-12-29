@@ -24,6 +24,8 @@ pub(super) enum Card {
     Pen,
     /// What is seen.
     Eye,
+    /// How loud all is, and what it is heard and recorded with.
+    Out,
     /// What can be done with the shot.
     Shot,
     /// And with its last picture.
@@ -70,6 +72,7 @@ impl Card {
             Card::Time => "time",
             Card::Words => "words",
             Card::Eye => "eye",
+            Card::Out => "out",
             Card::Shot => "shot",
             Card::Voice => "voice",
             // They have places of their own.
@@ -84,7 +87,7 @@ pub(super) fn heading(says: impl Into<SharedString>) -> Div {
     says.text_size(px(12.)).text_color(theme::faint())
 }
 
-fn line() -> Div {
+pub(super) fn line() -> Div {
     let line = div().h(px(1.)).my(px(6.)).mx(px(8.)).flex_none();
     line.bg(theme::line())
 }
@@ -286,6 +289,11 @@ impl Desk {
                 let at = point(from.right(), from.top() - px(14.));
                 let eye = menu(body()).children(self.eye(cx));
                 (eye, (at, Anchor::BottomRight))
+            }
+            Card::Out => {
+                let at = point(from.right(), from.top() - px(14.));
+                let out = menu(body()).w(px(320.)).children(self.out_card(cx));
+                (out, (at, Anchor::BottomRight))
             }
             Card::Shot => {
                 let at = point(from.left(), from.top() - px(8.));

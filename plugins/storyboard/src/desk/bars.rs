@@ -307,6 +307,7 @@ impl Desk {
             .gap(px(4.))
             .when(!self.wall, |d| d.child(ends))
             .child(self.tune(cx))
+            .child(self.speakers(cx))
             .child(eye)
             .child(all)
     }
