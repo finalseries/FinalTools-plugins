@@ -1,0 +1,314 @@
+//! What packaged programs have started when the person signs in (SM-REQ-727). Windows has a state for each of their tasks;
+//! what a task is called and starts is in the package's own list of what it brings along. Nothing here is written.
+#![allow(unsafe_code)]
+
+use std::collections::HashMap;
+
+use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Data::Xml::XmlLite::{
+    CreateXmlReader, IXmlReader, XmlNodeType, XmlNodeType_Element, XmlNodeType_None,
+};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, S_OK};
+use windows::Win32::Storage::Packaging::Appx::{
+    FindPackagesByPackageFamily, GetPackagePathByFullName, PACKAGE_FILTER_HEAD,
+};
+use windows::Win32::UI::Shell::{SHCreateMemStream, SHLoadIndirectString};
+
+use super::item::{inside, may_read, of_task, Awake, Item};
+use super::sys::Roots;
+use super::{Key, Origin};
+use crate::metrics::outside::{Outside, SHORT};
+use crate::metrics::sys::{file, plug};
+use crate::source::Lack;
+
+/// The most of such a list that is read, and of tasks in it.
+const MOST: u64 = 8 << 20;
+const MOST_TASKS: usize = 256;
+
+/// A task as a package has it in its list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Declared {
+    id: String,
+    name: String,
+    program: Option<String>,
+}
+
+/// A task by the name it has in the person's language, and the whole path of what it starts.
+#[derive(Clone)]
+struct Named {
+    id: String,
+    name: Outside,
+    program: Option<Vec<u16>>,
+}
+
+#[derive(Default)]
+pub struct Reader {
+    /// By the full name of the package, which another version has not.
+    known: HashMap<String, Vec<Named>>,
+}
+
+impl Reader {
+    pub fn read(&mut self, roots: &Roots, awake: &Awake) -> Result<Vec<Item>, Lack> {
+        let mut out = Vec::new();
+        let mut before = std::mem::take(&mut self.known);
+        for family in roots.families()? {
+            let tasks = roots.tasks(&family)?;
+            if tasks.is_empty() {
+                continue;
+            }
+            let family = String::from_utf16_lossy(&family);
+            // Windows may still have a state of what is not there any more.
+            let Some(package) = packages(&family)?.into_iter().next() else {
+                continue;
+            };
+            let named = before.remove(&package).or_else(|| named(&package, awake));
+            for (id, state) in tasks {
+                let key: Vec<u16> = format!("{family}!")
+                    .encode_utf16()
+                    .chain(id.iter().copied())
+                    .collect();
+                let key = Key::new(Origin::Tasks, &key);
+                let of = named.as_ref().map(|all| {
+                    let id = String::from_utf16_lossy(&id);
+                    all.iter().find(|n| n.id.eq_ignore_ascii_case(&id))
+                });
+                out.push(match of {
+                    // It is not in the list, so there is no such task.
+                    Some(None) => continue,
+                    Some(Some(of)) => of_task(key, of.name.clone(), state, of.program.clone()),
+                    None => of_task(key, Outside::of(&family, SHORT), state, None),
+                });
+            }
+            if let Some(named) = named {
+                self.known.insert(package, named);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The full names of the person's packages of that family. Not those that are only parts of another.
+fn packages(family: &str) -> Result<Vec<String>, Lack> {
+    let family = HSTRING::from(family);
+    let (mut count, mut long) = (0, 0);
+    // SAFETY: with no room there is only told how much it takes.
+    let asked = unsafe {
+        FindPackagesByPackageFamily(
+            &family,
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            None,
+            &mut long,
+            None,
+            None,
+        )
+    };
+    match asked {
+        ERROR_SUCCESS => return Ok(Vec::new()),
+        ERROR_INSUFFICIENT_BUFFER => {}
+        _ => return Err(Lack::Unknown),
+    }
+    let mut names = vec![PWSTR::null(); count as usize];
+    let mut text = vec![0_u16; long as usize];
+    // SAFETY: both are as long as said and outlive the call; what is put into the first points into the second.
+    unsafe {
+        let asked = FindPackagesByPackageFamily(
+            &family,
+            PACKAGE_FILTER_HEAD,
+            &mut count,
+            Some(names.as_mut_ptr()),
+            &mut long,
+            Some(PWSTR(text.as_mut_ptr())),
+            None,
+        );
+        // One that has come or gone in between is seen the next time.
+        if asked != ERROR_SUCCESS {
+            return Err(Lack::Unknown);
+        }
+        let names = names.iter().take(count as usize).filter(|n| !n.is_null());
+        Ok(names.filter_map(|n| n.to_string().ok()).collect())
+    }
+}
+
+fn folder(package: &str) -> Option<Vec<u16>> {
+    let package = HSTRING::from(package);
+    let mut path = vec![0_u16; 1 << 15];
+    let mut long = path.len() as u32;
+    // SAFETY: the buffer is as long as said, and all outlive the call.
+    let asked =
+        unsafe { GetPackagePathByFullName(&package, &mut long, Some(PWSTR(path.as_mut_ptr()))) };
+    (asked == ERROR_SUCCESS).then(|| {
+        path.truncate((long as usize).saturating_sub(1));
+        path
+    })
+}
+
+/// None when the package's list cannot be read.
+fn named(package: &str, awake: &Awake) -> Option<Vec<Named>> {
+    let folder = folder(package)?;
+    let native = plug::native(&folder)?;
+    may_read(&native, awake).ok()?;
+    let list: Vec<u16> = "AppxManifest.xml".encode_utf16().collect();
+    let mut bytes = Vec::new();
+    let file = file::open(&inside(&native, &list)).ok()?;
+    file.all(MOST, |part| {
+        bytes.extend_from_slice(part);
+        Some(())
+    })?;
+    let of = |task: Declared| Named {
+        name: Outside::of(&name(package, &task.name), SHORT),
+        program: task.program.map(|p| {
+            let program: Vec<u16> = p.replace('/', "\\").encode_utf16().collect();
+            inside(&folder, &program)
+        }),
+        id: task.id,
+    };
+    Some(declared(&bytes)?.into_iter().map(of).collect())
+}
+
+/// The name in the person's language, or that of the package when Windows has none.
+fn name(package: &str, written: &str) -> String {
+    let Some(of) = written.strip_prefix("ms-resource:") else {
+        return written.to_owned();
+    };
+    let own = package.split('_').next().unwrap_or_default();
+    let ways = match of.strip_prefix('/') {
+        Some(whole) if whole.starts_with('/') => vec![written.to_owned()],
+        Some(path) => vec![format!("ms-resource://{own}/{path}")],
+        None => vec![
+            format!("ms-resource://{own}/Resources/{of}"),
+            format!("ms-resource://{own}/{of}"),
+        ],
+    };
+    let mut names = ways.iter().filter_map(|way| {
+        let mut out = vec![0; SHORT];
+        // SAFETY: both outlive the call.
+        let asked = unsafe {
+            SHLoadIndirectString(
+                &HSTRING::from(format!("@{{{package}?{way}}}")),
+                &mut out,
+                None,
+            )
+        };
+        asked.ok()?;
+        let end = out.iter().position(|u| *u == 0)?;
+        Some(String::from_utf16_lossy(&out[..end])).filter(|n| !n.is_empty())
+    });
+    names.next().unwrap_or_else(|| own.to_owned())
+}
+
+/// The tasks in the list. None when it cannot be made out.
+fn declared(xml: &[u8]) -> Option<Vec<Declared>> {
+    // SAFETY: the reader is given what it has to say where to put it, and holds on to the stream itself. It looks for
+    // nothing outside the text, as it is by itself.
+    let reader = unsafe {
+        let mut reader = std::ptr::null_mut();
+        CreateXmlReader(&IXmlReader::IID, &mut reader, None).ok()?;
+        let reader = IXmlReader::from_raw(reader);
+        reader.SetInput(&SHCreateMemStream(Some(xml))?).ok()?;
+        reader
+    };
+    let mut out = Vec::new();
+    // What the program starts by itself, and what the part of the list that is read starts instead.
+    let (mut own, mut instead, mut is_task) = (None, None, false);
+    loop {
+        let mut kind = XmlNodeType::default();
+        // SAFETY: the place outlives the call.
+        let read = unsafe { reader.Read(Some(&mut kind)) };
+        if read.is_err() {
+            return None;
+        }
+        if read != S_OK || kind == XmlNodeType_None {
+            return Some(out);
+        }
+        if kind != XmlNodeType_Element {
+            continue;
+        }
+        match &*local(&reader)? {
+            "Application" => {
+                own = attribute(&reader, "Executable");
+                is_task = false;
+            }
+            "Extension" => {
+                is_task = attribute(&reader, "Category").as_deref() == Some("windows.startupTask");
+                instead = attribute(&reader, "Executable");
+            }
+            "StartupTask" if is_task && out.len() < MOST_TASKS => {
+                let id = attribute(&reader, "TaskId");
+                out.extend(id.map(|id| Declared {
+                    name: attribute(&reader, "DisplayName").unwrap_or_else(|| id.clone()),
+                    program: instead.clone().or_else(|| own.clone()),
+                    id,
+                }));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn local(reader: &IXmlReader) -> Option<String> {
+    let (mut name, mut long) = (PCWSTR::null(), 0);
+    // SAFETY: the text is the reader's, as long as it says, and copied before it goes on.
+    unsafe {
+        reader.GetLocalName(&mut name, Some(&mut long)).ok()?;
+        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
+            name.0,
+            long as usize,
+        )))
+    }
+}
+
+fn attribute(reader: &IXmlReader, name: &str) -> Option<String> {
+    let (mut value, mut long) = (PCWSTR::null(), 0);
+    // SAFETY: as above. It goes back to where it was.
+    unsafe {
+        if reader.MoveToAttributeByName(&HSTRING::from(name), PCWSTR::null()) != S_OK {
+            return None;
+        }
+        let asked = reader.GetValue(&mut value, Some(&mut long));
+        let out = asked
+            .is_ok()
+            .then(|| String::from_utf16_lossy(std::slice::from_raw_parts(value.0, long as usize)));
+        let _ = reader.MoveToElement();
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tasks_are_found_in_the_list_of_a_package() {
+        let list = r#"<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://a" xmlns:desktop="http://b" xmlns:uap5="http://c"><Applications>
+<Application Id="App" Executable="App.exe"><Extensions>
+  <uap5:Extension Category="windows.startupTask">
+    <uap5:StartupTask TaskId="One" Enabled="false" DisplayName="ms-resource:Name"/>
+  </uap5:Extension>
+  <desktop:Extension Category="windows.startupTask" Executable="in\other.exe" EntryPoint="x">
+    <desktop:StartupTask TaskId="Two" DisplayName="A &amp; B"/>
+  </desktop:Extension>
+  <Extension Category="windows.other"><StartupTask TaskId="None"/></Extension>
+</Extensions></Application></Applications></Package>"#;
+        let of = |id: &str, name: &str, program: &str| Declared {
+            id: id.into(),
+            name: name.into(),
+            program: Some(program.into()),
+        };
+        let expected = vec![
+            of("One", "ms-resource:Name", "App.exe"),
+            of("Two", "A & B", r"in\other.exe"),
+        ];
+        assert_eq!(declared(list.as_bytes()), Some(expected));
+        assert_eq!(declared(&list.as_bytes()[..400]), None);
+        assert_eq!(declared(b"no list"), None);
+    }
+
+    #[test]
+    fn a_family_that_is_not_there_has_no_package() {
+        let none = "Nobody.HasThis_8wekyb3d8bbwe";
+        assert_eq!(packages(none), Ok(Vec::new()));
+        assert!(folder("Nobody.HasThis_1.0.0.0_x64__8wekyb3d8bbwe").is_none());
+    }
+}

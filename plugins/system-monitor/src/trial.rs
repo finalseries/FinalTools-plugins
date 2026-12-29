@@ -59,9 +59,12 @@
 //!   made-up.json   a computer that is made up (see [`fake`])
 //!   draws          what is painted of each curve is noted in drawn.txt
 //!
+//! For what is started when the person signs in: [`startup`].
+//!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
 pub(crate) mod fake;
+pub mod startup;
 
 use std::cell::RefCell;
 use std::collections::HashMap;

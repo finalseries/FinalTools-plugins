@@ -123,6 +123,13 @@ impl Folder {
         self.stage(name, bytes)?.put()
     }
 
+    /// The same, and it has its name on the disk too before anything that comes after it.
+    pub fn write_for_good(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        self.write(name, bytes)?;
+        let file = File::options().write(true).open(self.path.join(name))?;
+        file.sync_all()
+    }
+
     /// Removes a file. One that is not there is no mistake.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         self.may(Step::Write, name)?;

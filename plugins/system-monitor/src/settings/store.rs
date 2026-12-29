@@ -1,80 +1,21 @@
 //! What is done to the files of the settings, one thing after the other, without a thread or a clock of its own. While
 //! the content is not known, or the person has not chosen what to do about it, nothing here writes (SM-SAFE-14).
 
-use std::fs::File;
-use std::io::{self, ErrorKind, Read};
+use std::io::ErrorKind;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use super::file::{Document, Unreadable, MOST};
 use super::{Changes, Item, Values};
 use crate::disk::{Content, Folder};
-use crate::words::{self, Word};
+use crate::originals::Originals;
+pub use crate::originals::{Failure, NotCleared, KEPT};
 
 pub const FILE: &str = "settings.json";
 pub const PREVIOUS: &str = "settings.previous.json";
-/// The folder of what could not be read and is kept (SM-REQ-216).
-pub const KEPT: &str = "kept";
-const KEPT_MOST: usize = 3;
-
-/// Why something was not written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
-    Full,
-    Denied,
-    InUse,
-    TooBig,
-    Gone,
-    /// The disk has not answered yet.
-    Late,
-    Other(i32),
-}
-
-impl From<io::Error> for Failure {
-    fn from(e: io::Error) -> Failure {
-        match e.raw_os_error() {
-            Some(39 | 112) => Failure::Full,
-            Some(5 | 19) => Failure::Denied,
-            Some(32 | 33) => Failure::InUse,
-            Some(2 | 3 | 21) => Failure::Gone,
-            code => Failure::Other(code.unwrap_or_default()),
-        }
-    }
-}
-
-impl Failure {
-    pub fn why(self) -> gpui::SharedString {
-        let word: Word = match self {
-            Failure::Full => words::WHY_FULL,
-            Failure::Denied => words::WHY_DENIED,
-            Failure::InUse => words::WHY_IN_USE,
-            Failure::TooBig => words::WHY_TOO_BIG,
-            Failure::Gone => words::WHY_GONE,
-            Failure::Late => words::WHY_LATE,
-            Failure::Other(code) => return words::WHY_OTHER.with(&[&code.to_string()]),
-        };
-        word.text()
-    }
-
-    /// For the log.
-    pub fn code(self) -> i32 {
-        match self {
-            Failure::Full => 112,
-            Failure::Denied => 5,
-            Failure::InUse => 32,
-            Failure::TooBig => -1,
-            Failure::Gone => 3,
-            Failure::Late => -2,
-            Failure::Other(code) => code,
-        }
-    }
-}
 
 /// The names of what is kept, the oldest first. None when Windows does not say them.
 pub type Kept = Option<Vec<String>>;
-
-/// How many files are left, unless Windows does not say it, and why.
-pub type NotCleared = (Option<usize>, Failure);
 
 /// What the window is told of the files.
 #[derive(Clone, Debug)]
@@ -251,7 +192,7 @@ impl Store {
     }
 
     pub fn state(&self) -> State {
-        let kept = self.kept().ok();
+        let kept = self.originals().all().ok();
         match &self.now {
             Now::Busy => State::Busy,
             Now::Ready { document, lost, .. } => {
@@ -391,7 +332,7 @@ impl Store {
         }
         let kept = match why {
             Why::Gone => None,
-            _ => Some(self.keep().map_err(ChoiceFailure::NotKept)?),
+            _ => Some(self.originals().keep().map_err(ChoiceFailure::NotKept)?),
         };
         self.folder
             .write(FILE, &bytes)
@@ -402,104 +343,33 @@ impl Store {
             lost: false,
         };
         // Only now that the choice is safe.
-        let all = self.kept().unwrap_or_default();
-        for name in &all[..all.len().saturating_sub(KEPT_MOST)] {
-            let _ = self.folder.inner(KEPT).remove(name);
-        }
+        self.originals().drop_oldest();
         Ok(kept.map(|name| format!("{KEPT}\\{name}")))
     }
 
-    /// What was kept, the oldest first: by its number, whatever the clock said (SM-REQ-216).
-    fn kept(&self) -> io::Result<Vec<String>> {
-        let mut names = self.folder.inner(KEPT).names()?;
-        names.retain(|n| is_kept(n));
-        names.sort_by_key(|n| number(n));
-        Ok(names)
-    }
-
-    /// The one that is kept already and has the same content as the file.
-    fn same(&self, kept: &[String]) -> io::Result<Option<String>> {
-        let own = self.folder.path().join(FILE);
-        for name in kept.iter().rev() {
-            let other = self.folder.path().join(KEPT).join(name);
-            if is_same(File::open(&own)?, File::open(other)?)? {
-                return Ok(Some(name.clone()));
-            }
-        }
-        Ok(None)
+    fn originals(&self) -> Originals<'_> {
+        originals(&self.folder)
     }
 
     fn will_drop(&self, kept: &[String]) -> Option<String> {
         let gone = matches!(self.now, Now::Broken { why: Why::Gone });
-        let more = usize::from(!gone && !matches!(self.same(kept), Ok(Some(_))));
-        (kept.len() + more > KEPT_MOST).then(|| kept.first().cloned())?
-    }
-
-    /// Copies the file to where it is kept, unless the same is there already. Not when it is not known what is there: one
-    /// of the same number would be lost.
-    fn keep(&self) -> Result<String, Failure> {
-        let kept = self.kept()?;
-        if let Some(name) = self.same(&kept)? {
-            return Ok(name);
-        }
-        let last = kept.last().and_then(|n| number(n)).unwrap_or(0);
-        let name = format!("settings-{:06}.json", last + 1);
-        let mut from = File::open(self.folder.path().join(FILE))?;
-        self.folder
-            .inner(KEPT)
-            .stage_from(&name, &mut from)?
-            .put()?;
-        Ok(name)
+        self.originals().will_drop(kept, gone)
     }
 
     /// Removes all that was kept, and what is left of a copy that was not finished.
     pub fn clear_kept(&mut self) -> Result<(), NotCleared> {
-        let folder = self.folder.inner(KEPT);
-        let unknown = |e: io::Error| (None, e.into());
-        let mut all = self.kept().map_err(unknown)?;
-        all.extend(folder.left_over(is_kept).map_err(unknown)?);
-        let failed: Vec<_> = all.iter().filter_map(|n| folder.remove(n).err()).collect();
-        let left = failed.len();
-        match failed.into_iter().next() {
-            Some(e) => Err((Some(left), e.into())),
-            None => Ok(()),
-        }
+        self.originals().clear()
     }
+}
+
+fn originals(folder: &Folder) -> Originals<'_> {
+    Originals::new(folder, FILE, "settings-")
 }
 
 /// Takes away what a process left that was ended while it wrote.
 pub fn sweep(folder: &Folder) {
     folder.sweep(|_| true);
-    folder.inner(KEPT).sweep(is_kept);
-}
-
-fn is_kept(name: &str) -> bool {
-    number(name).is_some()
-}
-
-fn number(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("settings-")?.strip_suffix(".json")?;
-    digits
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| digits.parse().ok())?
-}
-
-fn is_same(mut a: File, mut b: File) -> io::Result<bool> {
-    if a.metadata()?.len() != b.metadata()?.len() {
-        return Ok(false);
-    }
-    let (mut one, mut two) = (vec![0; 1 << 16], vec![0; 1 << 16]);
-    loop {
-        let n = a.read(&mut one)?;
-        if n == 0 {
-            return Ok(true);
-        }
-        b.read_exact(&mut two[..n])?;
-        if one[..n] != two[..n] {
-            return Ok(false);
-        }
-    }
+    originals(folder).sweep();
 }
 
 #[cfg(test)]

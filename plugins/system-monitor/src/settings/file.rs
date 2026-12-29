@@ -16,7 +16,7 @@ pub const MOST: u64 = 1 << 20;
 
 /// An object's members in their order.
 #[derive(Clone, Default)]
-struct Members(Vec<(String, Box<RawValue>)>);
+pub(crate) struct Members(Vec<(String, Box<RawValue>)>);
 
 impl<'de> Deserialize<'de> for Members {
     fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Members, D::Error> {
@@ -38,13 +38,44 @@ impl<'de> Deserialize<'de> for Members {
     }
 }
 
+impl fmt::Debug for Members {
+    // Its content is not for a log.
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Members({})", self.0.len())
+    }
+}
+
 impl Members {
-    fn get(&self, key: &str) -> Option<&RawValue> {
+    pub fn get(&self, key: &str) -> Option<&RawValue> {
         // With two of a name the last counts, as everywhere.
         self.0.iter().rev().find(|m| m.0 == key).map(|m| &*m.1)
     }
 
-    fn set(&mut self, key: &str, value: Box<RawValue>) {
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(|m| &*m.0)
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.0.retain(|m| m.0 != key);
+    }
+
+    /// Whether this version can read what is around it.
+    pub fn check_format(&self) -> Result<(), Unreadable> {
+        let format = self.get("format");
+        match format.and_then(|f| f.get().parse::<u64>().ok()) {
+            Some(FORMAT) => Ok(()),
+            Some(later) if later > FORMAT => Err(Unreadable::Newer),
+            _ => Err(Unreadable::Broken),
+        }
+    }
+
+    pub fn text(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out);
+        out
+    }
+
+    pub fn set(&mut self, key: &str, value: Box<RawValue>) {
         let at = self.0.iter().position(|m| m.0 == key);
         self.0.retain(|m| m.0 != key);
         let at = at.unwrap_or(self.0.len()).min(self.0.len());
@@ -65,7 +96,7 @@ impl Members {
     }
 }
 
-fn raw(json: &str) -> Box<RawValue> {
+pub(crate) fn raw(json: &str) -> Box<RawValue> {
     serde_json::from_str(json).expect("the program's own JSON")
 }
 
@@ -104,21 +135,12 @@ impl Document {
 
     pub fn read(bytes: &[u8]) -> Result<Document, Unreadable> {
         let mut around: Members = serde_json::from_slice(bytes).map_err(|_| Unreadable::Broken)?;
-        let format = around
-            .get("format")
-            .and_then(|f| f.get().parse::<u64>().ok())
-            .ok_or(Unreadable::Broken)?;
-        if format > FORMAT {
-            return Err(Unreadable::Newer);
-        }
-        if format != FORMAT {
-            return Err(Unreadable::Broken);
-        }
+        around.check_format()?;
         let items = around
             .get("items")
             .and_then(|i| serde_json::from_str(i.get()).ok())
             .ok_or(Unreadable::Broken)?;
-        around.0.retain(|m| m.0 != "items");
+        around.remove("items");
         Ok(Document { around, items })
     }
 
@@ -161,12 +183,9 @@ impl Document {
     }
 
     pub fn bytes(&self) -> Vec<u8> {
-        let mut items = String::new();
-        self.items.write(&mut items);
         let mut all = self.around.clone();
-        all.set("items", raw(&items));
-        let mut out = String::new();
-        all.write(&mut out);
+        all.set("items", raw(&self.items.text()));
+        let mut out = all.text();
         out.push('\n');
         out.into_bytes()
     }

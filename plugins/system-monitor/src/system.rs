@@ -85,7 +85,7 @@ pub fn is_elevated() -> bool {
 }
 
 /// The account's number, as text.
-fn account() -> windows::core::Result<String> {
+pub fn account() -> windows::core::Result<String> {
     let token = token()?;
     // The longest there is, with the pointer to it in front, on a boundary for that.
     let mut user = [0u64; 32];

@@ -1,11 +1,12 @@
-use std::fs;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::{fs, io};
 
 use super::*;
 use crate::disk::tests::Temp;
 use crate::disk::Step;
 use crate::settings::{defaults, Choice, APPEARANCE, INTERVAL, ITEMS};
+use crate::words;
 
 fn open(temp: &Temp) -> Store {
     Store::open(Folder::new(&temp.0), &ITEMS, false)

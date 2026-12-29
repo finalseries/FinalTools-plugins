@@ -18,12 +18,16 @@ use crate::source::Lack;
 
 /// All readings go through here, by the name of their source: a build for tests can have each of them fail.
 #[cfg(not(feature = "trial"))]
-fn read<T>(_: &'static str, _: &str, read: impl FnOnce() -> Result<T, Lack>) -> Result<T, Lack> {
+pub(crate) fn read<T>(
+    _: &'static str,
+    _: &str,
+    read: impl FnOnce() -> Result<T, Lack>,
+) -> Result<T, Lack> {
     read()
 }
 
 #[cfg(feature = "trial")]
-fn read<T: Counters>(
+pub(crate) fn read<T: Counters>(
     name: &'static str,
     of: &str,
     read: impl FnOnce() -> Result<T, Lack>,
