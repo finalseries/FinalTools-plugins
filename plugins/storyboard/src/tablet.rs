@@ -61,7 +61,7 @@ pub struct Ear {
     /// The moves since the last one that a mouse or a finger made, and where the cursor was.
     strange: Cell<u32>,
     at: Cell<isize>,
-    /// The device that told last where it is.
+    /// The device that told where it is in one of those moves.
     from: Cell<HANDLE>,
 }
 
@@ -96,8 +96,14 @@ impl Ear {
             }
             _ => return,
         };
-        self.strange.set(0);
+        self.anew();
         self.state.set(now);
+    }
+
+    /// What moved the cursor until now says nothing about what will.
+    fn anew(&self) {
+        self.strange.set(0);
+        self.from.set(HANDLE::default());
     }
 
     fn becomes(&self, state: State) {
@@ -116,11 +122,11 @@ impl Ear {
                     self.becomes(State::Done);
                     return Some(News::Ink);
                 }
-                self.strange.set(0);
+                self.anew();
             }
             WM_DEVICECHANGE if w.0 == DEVICES_CHANGED => self.look(),
             WM_INPUT if state == State::Listens => match moved(l) {
-                Some(Moved::By) => self.strange.set(0),
+                Some(Moved::By) => self.anew(),
                 Some(Moved::To(from)) => self.from.set(from),
                 None => {}
             },
@@ -128,12 +134,15 @@ impl Ear {
                 // SAFETY: only asks.
                 let front = unsafe { GetForegroundWindow() } == self.window;
                 // Mice are only told to the window in front.
-                let strange = if front { self.strange.get() + 1 } else { 0 };
-                self.strange.set(strange);
-                if strange >= ENOUGH {
-                    self.strange.set(0);
+                if !front {
+                    self.anew();
+                    return None;
+                }
+                self.strange.set(self.strange.get() + 1);
+                if self.strange.get() >= ENOUGH {
                     // It may have been pulled out meanwhile.
                     let maker = (self.finds)(self.from.get());
+                    self.anew();
                     self.becomes(maker.map_or(State::Alone, |_| State::Told));
                     return maker.map(News::Mute);
                 }
@@ -433,10 +442,15 @@ mod tests {
             drop(quiet);
 
             let ear = Ear::with(window, true, |_| Some(Maker::Wacom));
+            ear.from.set(HANDLE(1 as _));
             for n in 0..40 {
                 send(if n % 8 < 4 { 3 } else { -3 }, 0, MOUSEEVENTF_MOVE);
                 assert_eq!(news(&ear), [], "a mouse is no tablet");
             }
+            assert!(
+                ear.from.get().is_invalid(),
+                "the tablet from before is forgotten"
+            );
             assert_eq!(tablet(&ear), [News::Mute(Maker::Wacom)]);
             assert_eq!(tablet(&ear), [], "once is enough");
 
