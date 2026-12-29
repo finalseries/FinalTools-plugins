@@ -18,6 +18,7 @@ use crate::board::{
     Board, Depth, Dot, Layer, Layout, Light, Mark, Note, Picture, Reference, Rub, Shot, Stroke,
     FIRST, LONGEST as LONGEST_SHOT, RATIOS, SHOTS, SIZES, WAYS,
 };
+use crate::marks;
 
 /// How the files end.
 pub const END: &str = "ftboard";
@@ -293,17 +294,22 @@ fn unrub(value: &Value) -> Option<Rub> {
     let dots = dots(value)?;
     Some(match value["kind"].as_str()? {
         "line" => Rub::Line(place(&value["width"])?.clamp(0.1, 5000.), dots),
-        "inside" => Rub::Inside(dots),
-        "outside" => Rub::Outside(dots),
+        "inside" => Rub::Inside(dots.into()),
+        "outside" => Rub::Outside(dots.into()),
         _ => return None,
     })
 }
 
 /// An early version cut an area out of a whole layer. Now each stroke knows by itself what it has lost.
 fn cut(picture: &mut Picture, value: &Value) -> Option<()> {
-    let (layer, area) = (layer(value)?, dots(value)?);
+    let (layer, dots) = (layer(value)?, dots(value)?);
+    let line = Mark::Subject(dots.clone());
+    let (cut, area): (_, Arc<[Dot]>) = (marks::area(&line, |_| 0.), dots.into());
     for mark in &mut picture.marks {
-        if mark.layer() == Some(layer) && !mark.takes() {
+        let a = marks::area(mark, |_| 0.);
+        let apart = a.x > cut.x + cut.w || cut.x > a.x + a.w;
+        let apart = apart || a.y > cut.y + cut.h || cut.y > a.y + a.h;
+        if mark.layer() == Some(layer) && !mark.takes() && !apart {
             if let Mark::Stroke(stroke) = Arc::make_mut(mark) {
                 stroke.rubs.push(Rub::Inside(area.clone()));
             }
@@ -658,8 +664,8 @@ pub(crate) mod tests {
             dots: dots(9),
             rubs: vec![
                 Rub::Line(24., dots(3)),
-                Rub::Inside(dots(4)),
-                Rub::Outside(dots(5)),
+                Rub::Inside(dots(4).into()),
+                Rub::Outside(dots(5).into()),
             ],
         };
         marks.push(Arc::new(Mark::Stroke(line)));
@@ -750,6 +756,7 @@ pub(crate) mod tests {
         let mut cut = good.clone();
         cut["shots"][0]["first"]["marks"] = json!([
             line("ink", "pen"), line("ink", "erase"), line("draft", "pen"),
+            { "kind": "pen", "layer": "ink", "color": "000000", "width": 60, "dots": [0, 5000, 500] },
             { "kind": "cut", "layer": "ink", "dots": [0, 0, 0, 9, 0, 0, 9, 9, 0] },
             line("ink", "pen"),
         ]);
@@ -759,7 +766,7 @@ pub(crate) mod tests {
             Mark::Stroke(s) => s.rubs.len(),
             _ => panic!("another mark"),
         });
-        assert_eq!(rubs.collect::<Vec<_>>(), [1, 0, 0, 0]);
+        assert_eq!(rubs.collect::<Vec<_>>(), [1, 0, 0, 0, 0]);
         let mut far = good.clone();
         far["shots"][0]["first"]["marks"] = json!([{ "kind": "subject", "dots": [1e300, 0, 1] }]);
         let far = with(far).unwrap();

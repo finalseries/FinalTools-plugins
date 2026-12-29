@@ -96,8 +96,8 @@ pub fn bent(mark: &Mark, turn: Turn) -> Mark {
                 .iter()
                 .map(|rub| match rub {
                     Rub::Line(width, dots) => Rub::Line(width * k, turn.dots(dots)),
-                    Rub::Inside(dots) => Rub::Inside(turn.dots(dots)),
-                    Rub::Outside(dots) => Rub::Outside(turn.dots(dots)),
+                    Rub::Inside(dots) => Rub::Inside(turn.dots(dots).into()),
+                    Rub::Outside(dots) => Rub::Outside(turn.dots(dots).into()),
                 })
                 .collect(),
             ..s.clone()
@@ -210,8 +210,8 @@ fn gone(rubs: &[&Rub], (x, y, reach): (f32, f32, f32)) -> bool {
 /// The area around what an eraser takes, to see at once that it is far away.
 fn around(rub: &Rub) -> Option<(f32, f32, f32, f32)> {
     let (dots, more) = match rub {
-        Rub::Line(width, dots) => (dots, *width),
-        Rub::Inside(dots) => (dots, 0.),
+        Rub::Line(width, dots) => (&dots[..], *width),
+        Rub::Inside(dots) => (&dots[..], 0.),
         Rub::Outside(_) => return None,
     };
     let first = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
@@ -444,10 +444,11 @@ pub fn part(
     match round {
         // Others may reach into the loop, and lose nothing.
         Some(round) => {
+            let round: Arc<[Dot]> = round.into();
             for thing in caught {
                 let mark = rest.marks.get_mut(thing.n).map(Arc::make_mut);
                 if let Some(Mark::Stroke(stroke)) = mark {
-                    stroke.rubs.push(Rub::Inside(round.to_vec()));
+                    stroke.rubs.push(Rub::Inside(round.clone()));
                 }
             }
         }
@@ -465,6 +466,7 @@ pub fn part(
 
 /// What is caught by itself, with all that was taken from it.
 pub fn loose(picture: &Picture, caught: &[Thing], round: Option<&[Dot]>) -> Vec<Arc<Mark>> {
+    let round = round.map(|round| Rub::Outside(round.into()));
     let loose = caught.iter().filter_map(|thing| {
         let mark = picture.marks.get(thing.n)?;
         let Mark::Stroke(stroke) = &**mark else {
@@ -475,8 +477,7 @@ pub fn loose(picture: &Picture, caught: &[Thing], round: Option<&[Dot]>) -> Vec<
         }
         let mut stroke = stroke.clone();
         stroke.rubs.extend(thing.rubs.iter().cloned());
-        let round = round.map(|round| Rub::Outside(round.to_vec()));
-        stroke.rubs.extend(round);
+        stroke.rubs.extend(round.clone());
         Some(Arc::new(Mark::Stroke(stroke)))
     });
     loose.collect()

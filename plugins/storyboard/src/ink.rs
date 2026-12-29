@@ -687,7 +687,7 @@ mod tests {
         layers.draw(&line(20., Vec::new()));
         let rubs = [
             Rub::Line(60., vec![dot(500., -50.), dot(500., 50.)]),
-            Rub::Inside(area(200.)),
+            Rub::Inside(area(200.).into()),
         ];
         layers.draw(&line(-20., rubs.to_vec()));
         for (x, there) in [(500., 0), (250., 0), (400., 255), (700., 255)] {
@@ -695,12 +695,12 @@ mod tests {
             assert_eq!(at(&layers, x, 24.), 255, "{x}");
         }
         let mut layers = Layers::new(SIZE);
-        layers.draw(&line(0., vec![Rub::Outside(area(200.))]));
+        layers.draw(&line(0., vec![Rub::Outside(area(200.).into())]));
         assert_eq!([250., 150., 350.].map(|x| at(&layers, x, 0.)), [255, 0, 0]);
         // And one with a hole in it.
         let cut = [Arc::new(Mark::Stroke(line(
             0.,
-            vec![Rub::Inside(area(200.))],
+            vec![Rub::Inside(area(200.).into())],
         )))];
         let layers = Layers::with(&cut, SIZE);
         assert_eq!(

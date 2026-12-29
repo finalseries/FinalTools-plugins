@@ -90,9 +90,9 @@ pub struct Stroke {
 pub enum Rub {
     /// What an eraser of this width went over.
     Line(f32, Vec<Dot>),
-    /// What is in an area, or all that is not.
-    Inside(Vec<Dot>),
-    Outside(Vec<Dot>),
+    /// What is in an area, or all that is not. Many strokes may have the same one.
+    Inside(Arc<[Dot]>),
+    Outside(Arc<[Dot]>),
 }
 
 /// Whether a light is on the side of the camera, beside what is seen, or behind it.
