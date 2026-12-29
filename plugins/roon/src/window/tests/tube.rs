@@ -370,6 +370,63 @@ fn the_page_to_sign_in_with_is_in_the_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_page_stays_when_what_was_told_before_comes_after_it(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    click("sign-in", cx);
+    let nest = signs(&t);
+    // As when the person signed out just before, which takes a while.
+    stands(Standing::default(), &t, &board, cx);
+    assert!(there("page-back", cx) && !there("main", cx));
+    let page = nest.ask;
+    let asks = Standing {
+        signing: true,
+        page,
+        ..Standing::default()
+    };
+    stands(asks, &t, &board, cx);
+    assert!(there("page-back", cx));
+    let done = Standing { page, ..signed() };
+    stands(done, &t, &board, cx);
+    assert!(!there("page-back", cx) && there("main", cx));
+}
+
+#[gpui::test]
+fn the_page_goes_at_once_and_comes_again(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    click("sign-in", cx);
+    let first = signs(&t);
+    // The browser has not said yet that it ended, nor that it began.
+    click("page-back", cx);
+    assert!(!there("page-back", cx) && there("main", cx));
+    click("sign-in", cx);
+    let second = signs(&t);
+    assert!(second.ask > first.ask && there("page-back", cx));
+    press("escape", &board, cx);
+    assert!(!there("page-back", cx) && there("main", cx));
+}
+
+#[gpui::test]
+fn what_is_typed_beside_the_page_is_not_searched_for(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    zoned("playing", true, &mut t, &board, cx);
+    click("sign-in", cx);
+    signs(&t);
+    assert!(!there("page-strays", cx));
+    board.update(cx, |b, cx| b.typed("a password", cx));
+    press("enter space left tab", &board, cx);
+    cx.executor().advance_clock(LONGER);
+    cx.run_until_parked();
+    assert!(there("page-strays", cx) && there("page-back", cx));
+    press("escape", &board, cx);
+    cx.executor().advance_clock(LONGER);
+    changed(&board, cx);
+    assert!(there("main", cx) && t.ordered().is_empty());
+    assert!(lock(&t.library).searched.is_empty());
+}
+
+#[gpui::test]
 fn a_song_is_put_into_the_queue_by_the_button_at_its_end(cx: &mut TestAppContext) {
     let (mut t, board, cx) = tube(cx);
     zoned("playing", true, &mut t, &board, cx);
