@@ -150,7 +150,12 @@ impl Reader {
         // SAFETY: this thread has an apartment as long as it runs.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            Reader(CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).unwrap())
+            let all: IUIAutomation2 =
+                CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).unwrap();
+            // Before it does something it has the window come to the front, for which it waits two seconds: that is never done
+            // on this desktop.
+            all.SetAutoSetFocus(false).unwrap();
+            Reader(all.into())
         }
     }
 
@@ -271,4 +276,20 @@ pub fn number(of: &Element, what: UIA_PROPERTY_ID) -> i32 {
     // SAFETY: only asks.
     let value = unsafe { of.GetCurrentPropertyValue(what) }.unwrap();
     i32::try_from(&value).unwrap_or(-1)
+}
+
+/// The link the keys are at.
+pub fn at_link(reader: &Reader, shown: Shown) -> Option<String> {
+    shown.drawn();
+    let mut around = vec![reader.of(shown.content)];
+    while let Some(of) = around.pop() {
+        // SAFETY: only asks.
+        if unsafe { of.CurrentHasKeyboardFocus() }.is_ok_and(|is| is.as_bool())
+            && kind_of(&of) == UIA_HyperlinkControlTypeId
+        {
+            return Some(name_of(&of));
+        }
+        around.extend(reader.inside(&of));
+    }
+    None
 }

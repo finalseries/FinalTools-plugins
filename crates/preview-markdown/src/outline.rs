@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use preview_window::body::brief_address;
 use preview_window::outline::{Is, Node, Outline, Way};
 
 use crate::document::{Block, Kind, Leaf, Open, Span};
@@ -323,6 +324,15 @@ impl Outline for Structure {
             _ => Which::Block(n),
         };
         Some(which.number())
+    }
+
+    fn leads(&self, node: u64) -> Option<String> {
+        let Which::Link(n, run) = Which::of(node) else {
+            return None;
+        };
+        let link = self.leaf(n)?.1.get(run)?.link?;
+        let link = self.flow.document.links.get(link as usize)?;
+        Some(brief_address(&link.to))
     }
 
     fn cell(&self, table: u64, row: u32, column: u32) -> Option<u64> {

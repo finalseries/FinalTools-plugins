@@ -177,6 +177,19 @@ pub struct Layout {
     pub side: Rect,
     /// Where a secret is written, below the content, if one is.
     pub lock: Rect,
+    /// Where it is asked whether something is to be opened, if it is.
+    pub ask: Rect,
+}
+
+/// How what is asked shares its place: the question, the frame around the address, that, and what there is to say of it, one
+/// below the other. The buttons are in the lowest row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ask {
+    pub title: Rect,
+    pub frame: Rect,
+    pub to: Rect,
+    pub says: Rect,
+    pub buttons: Rect,
 }
 
 /// How what is needed to write a secret shares its place: the frame around the line, that line, the two buttons, and what
@@ -209,6 +222,14 @@ const LEFT: i32 = 360;
 const LOCK: i32 = 440;
 const LINE: i32 = 36;
 const SAYS: i32 = 22;
+/// Of what is asked: its edges, the question, the buttons, between these, and around the address in its frame.
+const PAD: i32 = 12;
+const TITLE: i32 = 26;
+const PRESS: i32 = 30;
+const GAP: i32 = 8;
+const INSIDE: i32 = 6;
+/// There is so much of the content above it, or none.
+const ABOVE: i32 = 96;
 
 /// The height of all but the content, in dots.
 pub fn chrome(notes: i32, action: bool, own: bool, dpi: u32) -> i32 {
@@ -251,7 +272,13 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dp
         status: row(name + tools + field + free + bar, status),
         side: Rect::default(),
         lock: Rect::default(),
+        ask: Rect::default(),
     }
+}
+
+/// How wide the address may be that is asked about, in a window that is so wide.
+pub fn asked_width(width: i32, dpi: u32) -> i32 {
+    (width - 2 * units(PAD + INSIDE, dpi)).max(1)
 }
 
 impl Layout {
@@ -303,6 +330,79 @@ impl Layout {
             h: all.h - h,
             ..all
         };
+    }
+
+    /// Has a place for what is asked below the content, or in place of all between the name and the last line where there is no
+    /// room for both. `to` and `says` are how high the address and what there is to say of it are.
+    pub fn ask(&mut self, to: i32, says: i32, dpi: u32) {
+        let gaps = PAD * 2 + TITLE + PRESS + GAP * 2 + INSIDE * 2;
+        let high = units(gaps, dpi) + to + if says > 0 { says + units(GAP, dpi) } else { 0 };
+        let (from, end) = (self.tools.y, self.status.y);
+        let all = Rect {
+            x: 0,
+            y: from,
+            w: self.name.w,
+            h: end - from,
+        };
+        if self.content.h >= high + units(ABOVE, dpi) {
+            self.content.h -= high;
+            let y = self.content.y + self.content.h;
+            self.ask = Rect { y, h: high, ..all };
+        } else {
+            let above = [
+                &mut self.tools,
+                &mut self.notes,
+                &mut self.field,
+                &mut self.content,
+            ];
+            for part in above {
+                (part.y, part.h) = (from, 0);
+            }
+            for part in [&mut self.slide, &mut self.own] {
+                (part.y, part.h) = (end, 0);
+            }
+            self.ask = all;
+        }
+        (self.side.y, self.side.h) = (self.content.y, self.content.h);
+    }
+
+    /// The same two heights, of which each gets less if there is no room for both: they can be scrolled.
+    pub fn asked(&self, to: i32, says: i32, dpi: u32) -> Ask {
+        let (pad, gap, inside) = (units(PAD, dpi), units(GAP, dpi), units(INSIDE, dpi));
+        let at = self.ask;
+        let row = |y: i32, h: i32| Rect {
+            x: pad,
+            y,
+            w: (at.w - 2 * pad).max(0),
+            h: h.max(0),
+        };
+        let title = row(at.y + pad, units(TITLE, dpi));
+        let press = units(PRESS, dpi);
+        let buttons = row(at.y + at.h - pad - press, press);
+        let top = title.y + title.h;
+        let between = if says > 0 { gap } else { 0 };
+        let room = (buttons.y - gap - top - 2 * inside - between).max(0);
+        let says = says.min((room - to).max(room / 2));
+        let frame = row(top, to.min(room - says) + 2 * inside);
+        let to = Rect {
+            x: frame.x + inside,
+            y: frame.y + inside,
+            w: (frame.w - 2 * inside).max(0),
+            h: (frame.h - 2 * inside).max(0),
+        };
+        // Below each other they begin at the same place.
+        let says = Rect {
+            y: frame.y + frame.h + between,
+            h: says,
+            ..to
+        };
+        Ask {
+            title,
+            frame,
+            to,
+            says,
+            buttons,
+        }
     }
 
     /// `letters` is how high a line of them is, in dots.
@@ -541,6 +641,47 @@ mod tests {
                 assert!(parts.frame.x + parts.frame.w < parts.open.x);
                 // Each can be hit.
                 assert!(parts.show.w >= units(32, dpi) - 1 && parts.open.w >= units(32, dpi));
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_asked_is_below_the_content_or_in_place_of_it() {
+        for dpi in [96, 120, 144, 192] {
+            let row = units(19, dpi);
+            for (w, h) in [(344, 232), (620, 400), (960, 600), (3_840, 2_100)] {
+                for (to, says) in [(row, 0), (row, row), (6 * row, 5 * row)] {
+                    for (notes, field) in [(0, false), (4, true)] {
+                        let inside = at(units(w, dpi), units(h, dpi));
+                        let mut all = layout(inside, notes, false, true, field, dpi);
+                        all.slide(dpi);
+                        let was = all;
+                        all.ask(to, says, dpi);
+                        let what = format!("{w} {h} {to} {says} {notes} {dpi}: {all:?}");
+                        assert_eq!((all.name, all.status), (was.name, was.status));
+                        let ask = all.ask;
+                        if all.content.h > 0 {
+                            assert!(all.content.h >= units(96, dpi), "{what}");
+                            assert_eq!(all.content.y + all.content.h, ask.y);
+                            assert_eq!(ask.y + ask.h, was.slide.y);
+                        } else {
+                            assert_eq!(ask.y, all.name.y + all.name.h);
+                            assert_eq!(ask.y + ask.h, all.status.y);
+                        }
+                        let parts = all.asked(to, says, dpi);
+                        assert!(parts.to.h >= row && parts.to.h <= to, "{what} {parts:?}");
+                        assert!(parts.says.h >= says.min(row) && parts.says.h <= says);
+                        let rows = [parts.title, parts.frame, parts.says, parts.buttons];
+                        let mut y = ask.y;
+                        for part in rows {
+                            assert!(part.y >= y && part.w > 0, "{what} {parts:?}");
+                            y = part.y + part.h;
+                        }
+                        assert!(y < ask.y + ask.h);
+                        assert!(parts.buttons.h >= units(30, dpi) - 1);
+                        assert_eq!(parts.to.w, asked_width(inside.w, dpi));
+                    }
+                }
             }
         }
     }

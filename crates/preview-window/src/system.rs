@@ -19,7 +19,9 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetDoubleClickTime, GetLastInputInfo, LASTINPUTINFO,
+};
 use windows::Win32::UI::Shell::{
     AssocIsDangerous, ITaskbarList2, IVirtualDesktopManager, TaskbarList, VirtualDesktopManager,
 };
@@ -48,6 +50,12 @@ pub fn tick() -> u32 {
 pub fn since(tick: u32) -> Duration {
     let ago = self::tick().wrapping_sub(tick) as i32;
     Duration::from_millis(ago.max(0).unsigned_abs().into())
+}
+
+/// Two clicks that are no further from each other are one after another.
+pub fn double_click() -> Duration {
+    // SAFETY: only asks.
+    Duration::from_millis(unsafe { GetDoubleClickTime() }.into())
 }
 
 /// When a key or the mouse was used last.

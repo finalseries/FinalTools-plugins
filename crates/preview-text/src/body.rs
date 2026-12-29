@@ -817,6 +817,7 @@ impl body::Body for Body {
     fn script(&self) -> Option<Script> {
         // Until there is something, it is only a message.
         (self.doc.lines() > 0).then(|| Script {
+            link: None,
             letters: self.doc.clone(),
             outline: None,
             picked: self.seek.here(self.first()),
@@ -833,6 +834,8 @@ impl body::Body for Body {
                 self.seek.select(part, false);
                 self.see();
             }
+            // It has no links.
+            Go::Focus | Go::Follow => {}
             Go::Top => self.asks.push(Ask::Put(part.start, true)),
             Go::Bottom => {
                 // Where it ends the next line may begin.

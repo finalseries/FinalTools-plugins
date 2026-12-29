@@ -69,6 +69,11 @@ pub trait Outline: Send + Sync {
     /// The innermost one with that byte of the text in it.
     fn at(&self, place: usize) -> Option<u64>;
 
+    /// Where a link leads, as [`crate::body::Body::leads`] has it.
+    fn leads(&self, _node: u64) -> Option<String> {
+        None
+    }
+
     /// A cell of a table.
     fn cell(&self, table: u64, row: u32, column: u32) -> Option<u64>;
 }
