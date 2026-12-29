@@ -19,15 +19,16 @@ use ft_plugin_run::{build, Run};
 use roon::kept::{Kept, Look, Store};
 use roon::keys::{Combo, Keys};
 use serde_json::json;
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, TRUE, WPARAM};
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, PostMessageW, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    EnumWindows, FindWindowExW, GetClientRect, GetWindowTextW, GetWindowThreadProcessId, IsWindow,
+    IsWindowVisible, PostMessageW, SendMessageW, SetWindowPos, ShowWindow, HWND_TOPMOST,
+    SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_QUERYENDSESSION,
 };
 
 const SOON: Duration = Duration::from_secs(20);
@@ -368,6 +369,23 @@ fn it_plays_searches_and_ends() {
     wait("");
 }
 
+/// Asks the process as Windows does before it ends. None while it has no window for that.
+fn asks_to_end(process: u32) -> Option<()> {
+    let mut window = None;
+    loop {
+        let mut of = 0;
+        // SAFETY: the title and the number outlive the calls. The message has no pointers.
+        unsafe {
+            window = FindWindowExW(None, window, PCWSTR::null(), roon::ENDS).ok();
+            GetWindowThreadProcessId(window?, Some(&raw mut of));
+            if of == process {
+                assert_eq!(SendMessageW(window?, WM_QUERYENDSESSION, None, None).0, 1);
+                return Some(());
+            }
+        }
+    }
+}
+
 /// Whether this process could have the hotkey, which it gives back at once.
 fn free(combo: Combo) -> bool {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -405,6 +423,10 @@ fn its_hotkeys_are_there_from_the_start_and_go_with_it() {
     let memory = run.memory() >> 10;
     println!("private memory in the background: {memory} KB");
     assert!(memory < 10 << 10);
+    // Windows is about to end: it answers, and goes on for as long as that takes.
+    until("window that hears of it", || asks_to_end(run.pid()));
+    run.tell(|h| h.theme(true));
+    assert!(!free(combo));
     run.quit();
     assert!(free(combo));
 }

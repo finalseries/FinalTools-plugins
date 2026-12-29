@@ -699,6 +699,10 @@ impl<W: Way> Tube<W> {
                     opening,
                 }) => self.shelf.call(method, body, answer, opening),
                 Ok(Input::Tube(heard)) => self.hear(heard),
+                Ok(Input::Save(_done)) => match self.moved.take() {
+                    Some(_) => self.desk.save_or_warn(),
+                    None => self.desk.close(),
+                },
                 // From a server that was left.
                 Ok(Input::Heard(..) | Input::Here(..)) | Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break End::Stop,

@@ -1,6 +1,6 @@
 {
-  "version": "0.15.0",
-  "released": "2026-12-29",
+  "version": "0.15.1",
+  "released": "2026-12-30",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "features": [
     "看正在播放的歌曲和封面，暂停、切歌、随机、循环",
@@ -13,9 +13,7 @@
     "键盘和耳机上的播放、上一首、下一首键直接能用；也可以设全局快捷键"
   ],
   "changes": [
-    "键盘和耳机上的播放、上一首、下一首键直接能用，不用打开面板，也不用设置：听 YouTube，或这台电脑当 Roon 音箱时",
-    "Roon 在别处的音箱放歌时，媒体键默认不管它；想用就在「更多」里打开「媒体键也管别处的音箱」",
-    "全局快捷键可以按「使用推荐按键」一次填好"
+    "听 YouTube 时，刚调完音量就关机或注销，下次打开也是调好的音量"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
   "network": "局域网里的 Roon Server；YouTube 和 Google；查歌词时连接 lrclib.net（收到歌名、歌手、专辑和时长），可关；GitHub；请 Claude 时连接 Anthropic",

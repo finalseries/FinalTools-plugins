@@ -76,11 +76,14 @@ use link::{Desk, Input, News, Order, Way};
 use player::Player;
 use sood::Server;
 use tube::Tools;
+pub use win::ENDS;
 
 /// How long the end waits for what the person pressed last; FinalTools gives two seconds.
 const LAST: Duration = Duration::from_millis(500);
 /// And for the window to go.
 const DRAWN: Duration = Duration::from_millis(1200);
+/// How long the end of Windows waits for what is not saved yet. It gives a program five seconds.
+const SAVED: Duration = Duration::from_secs(2);
 /// How long servers have to answer: the one used last, and any.
 const FOR_ONE: Duration = Duration::from_millis(1500);
 const FOR_ALL: Duration = Duration::from_millis(800);
@@ -368,6 +371,20 @@ impl Engine {
         });
     }
 
+    /// Saves what is not saved yet, as how loud it was made a moment ago, and goes on. Returns once that is done.
+    fn save(own: &Mutex<Engine>) {
+        let (done, saved) = channel();
+        // Not locked while it waits: what is before it may need the engine.
+        let sent = {
+            let engine = lock(own);
+            let open = engine.open.as_ref();
+            open.is_some_and(|o| o.running.orders.send(Input::Save(done)).is_ok())
+        };
+        if sent {
+            let _ = saved.recv_timeout(SAVED);
+        }
+    }
+
     /// Leaves the server. The other end is dropped once it did.
     pub fn close(&mut self) -> Option<Receiver<()>> {
         let open = self.open.take()?;
@@ -386,7 +403,10 @@ impl Default for Roon {
     /// that it is time for it. FinalTools has it work in the plug-in's own folder.
     fn default() -> Roon {
         let folder = std::env::current_dir().unwrap_or_default();
-        Roon(Arc::new(Mutex::new(Engine::new(folder, Times::default()))))
+        let engine = Arc::new(Mutex::new(Engine::new(folder, Times::default())));
+        let own = engine.clone();
+        win::before_the_end(move || Engine::save(&own));
+        Roon(engine)
     }
 }
 
@@ -618,6 +638,38 @@ mod tests {
         say(&roon, Press::Previous);
         let (mut away, _) = core.listener(zones());
         assert_eq!(controlled(&mut away).1, "previous");
+    }
+
+    #[test]
+    fn how_loud_it_was_made_is_saved_before_windows_ends() {
+        let folder = Folder::new();
+        let kept = Kept {
+            source: kept::Source::YouTube,
+            saved: 5,
+            ..Kept::default()
+        };
+        let engine = Engine::new(folder.0.clone(), Times::default());
+        let engine = Arc::new(Mutex::new(engine));
+        let own = engine.clone();
+        win::before_the_end(move || Engine::save(&own));
+        // Nothing is open yet, and nothing in the way.
+        win::tests::windows_ends();
+        let saved = || Store::new(folder.0.clone()).read();
+        assert_eq!(saved(), None);
+
+        let running = open(&mut lock(&engine), Some(kept));
+        // Windows may be told to stay after all, so that there is a second time.
+        for to in [20.0, 70.0] {
+            let output = tube::OUTPUT.into();
+            let louder = Order::Volume { output, to, ask: 1 };
+            running.orders.send(Input::Order(louder)).unwrap();
+            win::tests::windows_ends();
+            assert_eq!(saved().unwrap().tube.volume, to);
+        }
+        // Once each: with nothing new there is nothing to save.
+        win::tests::windows_ends();
+        close(&mut lock(&engine));
+        assert_eq!(saved().unwrap().saved, 7);
     }
 
     /// The next strip that is as it should be.
