@@ -1293,25 +1293,24 @@ fn a_very_large_computer_can_be_looked_at() {
     };
     let post = |key: u16| person.post(WM_KEYDOWN, key.into(), 1);
     // The curves that were painted, and when.
-    let painted = || -> Vec<(u64, String)> {
-        let all = place.said("drawn.txt").into_iter();
+    let painted = |from: u64| -> (Vec<(u64, String)>, u64) {
+        let (all, end) = place.said_from("drawn.txt", from);
+        // The last may not be written to its end yet.
+        let all = all.into_iter().filter(|line| line.contains('|'));
         let each = all.filter_map(|line| {
             let mut parts = line.split('/');
             Some((parts.next()?.parse().ok()?, parts.nth(1)?.to_owned()))
         });
-        each.collect()
+        (each.collect(), end)
     };
     // Each that is in sight is painted once a second: one that was not in the last two seconds has come into it.
     let others = || {
         let from = now();
-        let all = painted().into_iter();
-        let before = all.filter(|(at, _)| at + 2_000_000 > from);
+        let (all, end) = painted(0);
+        let before = all.into_iter().filter(|(at, _)| at + 2_000_000 > from);
         let before: HashSet<String> = before.map(|(_, of)| of).collect();
         let painted = &painted;
-        move || {
-            let mut all = painted().into_iter();
-            all.any(|(at, of)| at > from && !before.contains(&of))
-        }
+        move || painted(end).0.iter().any(|(_, of)| !before.contains(of))
     };
     place.wish("draws");
     person.presses(&t(words::EACH_ONE));

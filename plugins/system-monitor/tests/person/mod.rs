@@ -2,6 +2,7 @@
 //! what is in the files meanwhile.
 #![allow(dead_code)]
 
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -177,6 +178,18 @@ impl Place {
     pub fn said(&self, name: &str) -> Vec<String> {
         let all = std::fs::read_to_string(self.0.join("wishes").join(name)).unwrap_or_default();
         all.lines().map(str::to_owned).collect()
+    }
+
+    /// What it said under that name from there on, and where that ends. The whole can be long.
+    pub fn said_from(&self, name: &str, from: u64) -> (Vec<String>, u64) {
+        let mut all = Vec::new();
+        if let Ok(mut file) = std::fs::File::open(self.0.join("wishes").join(name)) {
+            file.seek(SeekFrom::Start(from)).unwrap();
+            file.read_to_end(&mut all).unwrap();
+        }
+        let lines = String::from_utf8_lossy(&all);
+        let lines = lines.lines().map(str::to_owned).collect();
+        (lines, from + all.len() as u64)
     }
 
     /// One start, without waiting for its window.
