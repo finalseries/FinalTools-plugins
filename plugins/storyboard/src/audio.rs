@@ -424,6 +424,15 @@ fn format(channels: u16) -> WAVEFORMATEX {
     }
 }
 
+/// The device with this [`id`](Device::id), if it is there.
+fn there(all: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
+    // SAFETY: calls on objects of this thread.
+    unsafe {
+        let device = all.GetDevice(&HSTRING::from(id)).ok()?;
+        (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+    }
+}
+
 /// The output or the microphone with this [`id`](Device::id). When it is not there, or none was said, it is the one that
 /// Windows has chosen. It says `ready` when there is something to do. True when it is another one than was said.
 fn open(
@@ -439,11 +448,7 @@ fn open(
     // SAFETY: COM runs on this thread, and `format` outlives the call that reads it. The event is closed after the client.
     unsafe {
         let all = enumerator()?;
-        let there = |id: &str| {
-            let device = all.GetDevice(&HSTRING::from(id)).ok()?;
-            (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
-        };
-        let found = wanted.and_then(there);
+        let found = wanted.and_then(|id| there(&all, id));
         let other = wanted.is_some() && found.is_none();
         let device = match found {
             Some(device) => device,
@@ -494,7 +499,12 @@ fn turned(to: &mut [[f32; 2]], loud: &mut f32, want: f32) {
 fn song(shared: &Shared, from: impl Fn() -> f32) -> Result<bool> {
     let ready = event()?;
     let Out { mut loud, device } = lock(&shared.out).clone();
-    let (client, _) = open(eRender, 2, &ready, device.as_deref())?;
+    let (client, other) = open(eRender, 2, &ready, device.as_deref())?;
+    // Another one is heard than was chosen: that one is looked for, and taken when it is there again.
+    let missed = device.as_deref().filter(|_| other);
+    let missed = missed.map(|id| Ok::<_, windows::core::Error>((id, enumerator()?)));
+    let missed = missed.transpose()?;
+    let mut looked = Instant::now();
     // SAFETY: calls without memory of ours, but for the numbers, which outlive them.
     let (render, clock, size) = unsafe {
         let render: IAudioRenderClient = client.GetService()?;
@@ -509,10 +519,14 @@ fn song(shared: &Shared, from: impl Fn() -> f32) -> Result<bool> {
     let mut old = Vec::new();
     let mut goes = false;
     loop {
-        let (want, moves) = {
+        let (want, mut moves) = {
             let out = lock(&shared.out);
             (out.loud, out.device != device)
         };
+        if let Some((id, all)) = missed.as_ref().filter(|_| looked.elapsed() > LOOK) {
+            looked = Instant::now();
+            moves |= there(all, id).is_some();
+        }
         let ended = shared.stops.load(Ordering::Relaxed);
         let stops = ended || moves;
         // SAFETY: as above.

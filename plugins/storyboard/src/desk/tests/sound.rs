@@ -915,6 +915,20 @@ fn all_of_it_is_louder_and_comes_from_elsewhere(cx: &mut TestAppContext) {
         let solo = d.sounds.solo.as_ref().unwrap();
         assert_eq!(solo.speaker.out().loud, 0.5);
     });
+    // One that is tried goes on when it becomes louder. When nothing is heard, something is.
+    let long = tone(20.);
+    desk.update(cx, |d, cx| d.try_sound(&long, 1., cx));
+    click(button, cx);
+    let track = spot("loudness", cx);
+    let at = point(track.left() + track.size.width * 0.8, track.center().y);
+    click(at, cx);
+    desk.update(cx, |d, _| {
+        assert!(d.tries(&long).is_some());
+        assert_eq!(d.sounds.solo.as_ref().unwrap().speaker.out().loud, 0.8);
+        d.sounds.solo = None;
+    });
+    click(at, cx);
+    desk.update(cx, |d, _| assert!(d.sounds.solo.is_some()));
 }
 
 #[gpui::test]

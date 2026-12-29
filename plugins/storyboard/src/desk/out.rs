@@ -36,6 +36,15 @@ pub(super) enum Which {
 const ROW: f32 = 36.;
 const REST: f32 = 178.;
 
+/// What the chosen one is called. It may be called something else than when it was chosen.
+fn named(chosen: Option<&Device>, there: &[Device]) -> String {
+    let Some(chosen) = chosen else {
+        return "跟随系统".into();
+    };
+    let now = there.iter().find(|d| d.id == chosen.id);
+    now.unwrap_or(chosen).name.clone()
+}
+
 /// How high a list is that has so much room. One that is cut off shows half of the next one, so that somebody scrolls.
 fn high(rows: usize, room: f32) -> f32 {
     let all = rows as f32 * ROW;
@@ -173,10 +182,7 @@ impl Desk {
                 .font_weight(FontWeight::NORMAL)
                 .text_color(theme::faint())
         };
-        let now = match chosen {
-            Some(device) => device.name.clone(),
-            None => "跟随系统".into(),
-        };
+        let now = named(chosen.as_ref(), there);
         let sign = if opens {
             icons::CHEVRON_UP
         } else {
@@ -290,11 +296,14 @@ impl Desk {
         }
     }
 
-    /// Something short, to hear how loud it is and where. The film says so itself, and a microphone would hear it.
+    /// Something short, to hear how loud it is and where. The film says so itself, or a sound that is tried, and a
+    /// microphone would hear it.
     fn try_out(&mut self, cx: &mut Context<Self>) {
         if !self.player.runs() && self.sounds.take.is_none() {
             let sound = self.made(TRIED);
-            self.try_sound(&sound, 0.7, cx);
+            if !self.tries_other(&sound) {
+                self.try_sound(&sound, 0.7, cx);
+            }
         }
     }
 
@@ -331,6 +340,19 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_chosen_one_is_called_as_it_is_now() {
+        let device = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+        };
+        let chosen = device("a", "耳机");
+        let there = [device("b", "音箱"), device("a", "新耳机")];
+        assert_eq!(named(Some(&chosen), &there), "新耳机");
+        assert_eq!(named(Some(&chosen), &there[..1]), "耳机");
+        assert_eq!(named(None, &there), "跟随系统");
+    }
 
     #[test]
     fn a_list_that_is_cut_off_looks_so() {

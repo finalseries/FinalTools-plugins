@@ -225,6 +225,12 @@ impl Desk {
         (Arc::ptr_eq(&solo.sound, sound) && over < 1.).then_some(over)
     }
 
+    /// Something else than this one is tried now.
+    pub(super) fn tries_other(&self, than: &Arc<Sound>) -> bool {
+        let solo = self.sounds.solo.as_ref();
+        solo.is_some_and(|s| !Arc::ptr_eq(&s.sound, than) && self.tries(&s.sound).is_some())
+    }
+
     /// Tries it, or stops that.
     pub(super) fn try_or_stop(&mut self, sound: &Arc<Sound>, cx: &mut Context<Self>) {
         if self.tries(sound).is_some() {
