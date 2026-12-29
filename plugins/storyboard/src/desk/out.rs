@@ -55,14 +55,18 @@ fn high(rows: usize, room: f32) -> f32 {
 }
 
 impl Desk {
-    /// The button behind which all this is. The film goes on, for somebody may want to hear it louder.
-    pub(super) fn speakers(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
-        let quiet = self.store.out().loud == 0.;
-        let (data, color) = if quiet {
+    /// Whether anything is heard.
+    fn loud_or_not(&self) -> gpui::Svg {
+        let (data, color) = if self.store.heard() == 0. {
             (icons::OFF, theme::accent())
         } else {
             (icons::LOUD, theme::text())
         };
+        icon(data, color).size(px(20.))
+    }
+
+    /// The button behind which all this is. The film goes on, for somebody may want to hear it louder.
+    pub(super) fn speakers(&self, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
         let on = self.card == Some(Card::Out);
         let says = "总音量、喇叭和麦克风";
         self.button("out", cx, |desk, _, _, cx| {
@@ -79,7 +83,7 @@ impl Desk {
         .when(!on, |d| d.tooltip(tip(says)))
         .hover(|d| d.bg(theme::hover()))
         .child(self.tell(Card::Out.spot()))
-        .child(icon(data, color).size(px(20.)))
+        .child(self.loud_or_not())
     }
 
     /// Looks what is there, and again and again as long as the card is open.
@@ -101,12 +105,7 @@ impl Desk {
     }
 
     pub(super) fn out_card(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let out = self.store.out().loud;
-        let (data, color) = if out == 0. {
-            (icons::OFF, theme::accent())
-        } else {
-            (icons::LOUD, theme::text())
-        };
+        let out = self.store.heard();
         let mute = self
             .button("silent", cx, |desk, _, _, cx| desk.silence(cx))
             .w(px(36.))
@@ -114,7 +113,7 @@ impl Desk {
             .rounded(px(10.))
             .hover(|d| d.bg(theme::hover()))
             .tooltip(tip("静音"))
-            .child(icon(data, color).size(px(20.)));
+            .child(self.loud_or_not());
         let slider = div()
             .id("loudness")
             .flex_none()
@@ -275,7 +274,7 @@ impl Desk {
 
     fn silence(&mut self, cx: &mut Context<Self>) {
         let store = &mut self.store;
-        if store.out().loud > 0. {
+        if store.heard() > 0. {
             store.silent = true;
         } else {
             store.silent = false;

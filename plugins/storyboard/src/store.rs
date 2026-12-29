@@ -136,10 +136,19 @@ impl Store {
         }
     }
 
+    /// How loud all that is heard really is.
+    pub fn heard(&self) -> f32 {
+        if self.silent {
+            0.
+        } else {
+            self.loud
+        }
+    }
+
     /// How all that is heard comes out.
     pub fn out(&self) -> Out {
         Out {
-            loud: if self.silent { 0. } else { self.loud },
+            loud: self.heard(),
             device: self.output.as_ref().map(|d| d.id.clone()),
         }
     }

@@ -298,14 +298,7 @@ fn kind(flow: EDataFlow) -> Result<Kind> {
         Ok(name.to_string())
     };
     let one = |device: IMMDevice| -> Result<Device> {
-        // SAFETY: as above. The text is copied, and then given back.
-        let id = unsafe {
-            let id = device.GetId()?;
-            let copy = id.to_string();
-            CoTaskMemFree(Some(id.0.cast()));
-            copy?
-        };
-        let name = called(&device)?;
+        let (id, name) = (id(&device)?, called(&device)?);
         Ok(Device { id, name })
     };
     // SAFETY: as above.
@@ -424,40 +417,50 @@ fn format(channels: u16) -> WAVEFORMATEX {
     }
 }
 
-/// The device with this [`id`](Device::id), if it is there.
-fn there(all: &IMMDeviceEnumerator, id: &str) -> Option<IMMDevice> {
-    // SAFETY: calls on objects of this thread.
+fn id(of: &IMMDevice) -> Result<String> {
+    // SAFETY: calls on an object of this thread. The text is copied, and then given back.
     unsafe {
-        let device = all.GetDevice(&HSTRING::from(id)).ok()?;
-        (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+        let id = of.GetId()?;
+        let copy = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        Ok(copy?)
     }
 }
 
-/// The output or the microphone with this [`id`](Device::id). When it is not there, or none was said, it is the one that
-/// Windows has chosen. It says `ready` when there is something to do. True when it is another one than was said.
-fn open(
+/// The device with this [`id`](Device::id). When it is not there, or none was said, it is the one that Windows has chosen.
+/// True when it is another one than was said.
+fn device(
+    all: &IMMDeviceEnumerator,
     flow: EDataFlow,
-    channels: u16,
-    ready: &Event,
     wanted: Option<&str>,
-) -> Result<(IAudioClient, bool)> {
+) -> Result<(IMMDevice, bool)> {
+    let there = |id: &str| {
+        // SAFETY: calls on objects of this thread.
+        unsafe {
+            let device = all.GetDevice(&HSTRING::from(id)).ok()?;
+            (device.GetState().ok()? == DEVICE_STATE_ACTIVE).then_some(device)
+        }
+    };
+    if let Some(device) = wanted.and_then(there) {
+        return Ok((device, false));
+    }
+    // SAFETY: as above.
+    let usual = unsafe { all.GetDefaultAudioEndpoint(flow, eMultimedia) }?;
+    Ok((usual, wanted.is_some()))
+}
+
+/// Opens an output or a microphone. It says `ready` when there is something to do.
+fn open(of: &IMMDevice, channels: u16, ready: &Event) -> Result<IAudioClient> {
     let how = AUDCLNT_STREAMFLAGS_EVENTCALLBACK
         | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
         | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     let format = format(channels);
     // SAFETY: COM runs on this thread, and `format` outlives the call that reads it. The event is closed after the client.
     unsafe {
-        let all = enumerator()?;
-        let found = wanted.and_then(|id| there(&all, id));
-        let other = wanted.is_some() && found.is_none();
-        let device = match found {
-            Some(device) => device,
-            None => all.GetDefaultAudioEndpoint(flow, eMultimedia)?,
-        };
-        let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+        let client: IAudioClient = of.Activate(CLSCTX_ALL, None)?;
         client.Initialize(AUDCLNT_SHAREMODE_SHARED, how, AHEAD, 0, &format, None)?;
         client.SetEventHandle(ready.0)?;
-        Ok((client, other))
+        Ok(client)
     }
 }
 
@@ -498,12 +501,18 @@ fn turned(to: &mut [[f32; 2]], loud: &mut f32, want: f32) {
 /// once the output is open, for that may take a while.
 fn song(shared: &Shared, from: impl Fn() -> f32) -> Result<bool> {
     let ready = event()?;
-    let Out { mut loud, device } = lock(&shared.out).clone();
-    let (client, other) = open(eRender, 2, &ready, device.as_deref())?;
-    // Another one is heard than was chosen: that one is looked for, and taken when it is there again.
-    let missed = device.as_deref().filter(|_| other);
-    let missed = missed.map(|id| Ok::<_, windows::core::Error>((id, enumerator()?)));
-    let missed = missed.transpose()?;
+    let Out {
+        mut loud,
+        device: wanted,
+    } = lock(&shared.out).clone();
+    let all = enumerator()?;
+    let (output, _) = device(&all, eRender, wanted.as_deref())?;
+    let (client, mine) = (open(&output, 2, &ready)?, id(&output)?);
+    // Windows may choose another one meanwhile, and the one that was wanted may come back.
+    let is_other = || {
+        let now = device(&all, eRender, wanted.as_deref()).and_then(|(now, _)| id(&now));
+        now.is_ok_and(|now| now != mine)
+    };
     let mut looked = Instant::now();
     // SAFETY: calls without memory of ours, but for the numbers, which outlive them.
     let (render, clock, size) = unsafe {
@@ -521,11 +530,11 @@ fn song(shared: &Shared, from: impl Fn() -> f32) -> Result<bool> {
     loop {
         let (want, mut moves) = {
             let out = lock(&shared.out);
-            (out.loud, out.device != device)
+            (out.loud, out.device != wanted)
         };
-        if let Some((id, all)) = missed.as_ref().filter(|_| looked.elapsed() > LOOK) {
+        if looked.elapsed() > LOOK {
             looked = Instant::now();
-            moves |= there(all, id).is_some();
+            moves |= is_other();
         }
         let ended = shared.stops.load(Ordering::Relaxed);
         let stops = ended || moves;
@@ -716,7 +725,8 @@ impl Heard {
 
 fn listen(heard: &Mutex<Heard>, stops: &AtomicBool, wanted: Option<&str>) -> Result<()> {
     let ready = event()?;
-    let (client, other) = open(eCapture, 1, &ready, wanted)?;
+    let (mic, other) = device(&enumerator()?, eCapture, wanted)?;
+    let client = open(&mic, 1, &ready)?;
     // SAFETY: calls without memory of ours.
     let capture: IAudioCaptureClient = unsafe {
         let capture = client.GetService()?;
@@ -864,14 +874,18 @@ mod tests {
         for (flow, channels) in [(eRender, 2), (eCapture, 1)] {
             let kind = kind(flow).unwrap();
             println!("{kind:#?}");
-            for device in &kind.all {
-                let opened = open(flow, channels, &event().unwrap(), Some(&device.id));
-                println!("{}: {:?}", device.name, opened.map(|o| o.1));
+            let all = enumerator().unwrap();
+            for one in &kind.all {
+                let (found, other) = device(&all, flow, Some(&one.id)).unwrap();
+                assert!(!other && id(&found).unwrap() == one.id);
+                let opened = open(&found, channels, &event().unwrap());
+                println!("{}: {:?}", one.name, opened.map(|_| ()));
             }
             if kind.usual.is_some() {
-                let ready = event().unwrap();
-                assert!(open(flow, channels, &ready, Some("gone")).unwrap().1);
-                assert!(!open(flow, channels, &ready, None).unwrap().1);
+                let (usual, other) = device(&all, flow, None).unwrap();
+                let (instead, gone) = device(&all, flow, Some("gone")).unwrap();
+                assert!(!other && gone);
+                assert_eq!(id(&usual).unwrap(), id(&instead).unwrap());
             }
         }
         // The film goes from one output to the next one, at the same place.
