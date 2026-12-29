@@ -560,7 +560,7 @@ impl Desk {
     }
 
     /// The end of a shot or the red line, if one is near to that second. Says the end of which shot it is.
-    fn pulls(&self, segs: &[Seg], second: f32, red: f32) -> Option<(f32, Option<usize>)> {
+    fn pulls(&self, segs: &[Seg], second: f32, red: Option<f32>) -> Option<(f32, Option<usize>)> {
         let wide = self.second_wide();
         let shots = segs.iter().filter(|s| s.long > 0);
         let cuts = shots.flat_map(|s| {
@@ -568,7 +568,7 @@ impl Desk {
             [(ends.0, None), (ends.1, Some(s.shot))]
         });
         // The end of one is the start of the next, and to end with a shot says more.
-        let red = (!self.player.runs()).then_some((red, None));
+        let red = red.filter(|_| !self.player.runs()).map(|red| (red, None));
         let near = |c: &(f32, Option<usize>)| (c.0 - second).abs() * wide;
         let all = cuts.chain(red).filter(|c| near(c) < NEAR);
         all.min_by(|a, b| {
@@ -607,7 +607,7 @@ impl Desk {
         let far = f32::from(at.x - grab.from.x) + self.player.scroll - grab.scroll;
         let (segs, takes) = (self.segs(), self.takes());
         let whole = film::whole(&takes);
-        let (was, red, mine) = (grab.was.clone(), grab.second, grab.place);
+        let (was, red, mine) = (grab.was.clone(), Some(grab.second), grab.place);
         let second = |x: f32| super::row::second(&segs, x);
         // Which shot it is in, and how far.
         let where_ = |at: f32| cues::shot_at(&takes, at).unwrap_or_default();
@@ -655,7 +655,8 @@ impl Desk {
                 cue.at = from;
                 cue.skip = was.cue.skip + from - was.from;
                 if cue.till == Till::Long {
-                    cue.long = was.to - from;
+                    // The end of the film may hide some of it.
+                    cue.long = was.cue.long + was.from - from;
                 }
                 let says = match from < 0.01 {
                     true => "从头开始".to_string(),
@@ -717,7 +718,7 @@ impl Desk {
                 let long = was.to - was.from;
                 let to = from + long;
                 let ends = self
-                    .pulls(&segs, to, to)
+                    .pulls(&segs, to, None)
                     .and_then(|(near, of)| of.map(|of| (near, of)));
                 if was.cue.till != Till::Long {
                     // The end of the film may hide some of one that is as long as it says.

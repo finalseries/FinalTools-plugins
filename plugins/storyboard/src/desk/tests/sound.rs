@@ -3,6 +3,7 @@
 use super::*;
 use crate::board::Place;
 use crate::desk::sounds::{samples, For};
+use crate::noise;
 use crate::sound::{Cue, Sound, Source, Till};
 
 /// [`film`], with the row as the place for sounds.
@@ -508,6 +509,73 @@ fn nothing_is_lost_when_a_sound_is_moved(cx: &mut TestAppContext) {
     let music = desk.update(cx, |d, _| d.board.music.clone().unwrap());
     assert!(music.at > 2.);
     near(music.skip, 1.);
+}
+
+#[gpui::test]
+fn a_noise_goes_on_to_end_with_the_shot_it_is_moved_to(cx: &mut TestAppContext) {
+    let folder = Folder::new("ends");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.add_noise(&tone(0.5), Some(0.5), cx);
+        let id = d.board.id(0);
+        d.edit_cue(Place::Noise(0, 0), cx, |cue| cue.till = Till::Shot(id));
+    });
+    let at = block(&desk, Place::Noise(0, 0), cx).center();
+    // It ends within a hair of the end of the second shot.
+    let (wide, gap) = desk.update(cx, |d, _| {
+        let segs = d.segs();
+        (d.second_wide(), segs[1].x - segs[0].x - segs[0].w)
+    });
+    pull(&desk, at, 2.01 + gap / wide, "", cx);
+    desk.update(cx, |d, _| {
+        let span = &d.spans()[0];
+        assert_eq!(span.cue.till, Till::Shot(d.board.shot(1).id), "{span:?}");
+        assert_eq!(span.to, 3.);
+    });
+}
+
+#[gpui::test]
+fn a_line_finds_its_shot_when_others_came_before_it(cx: &mut TestAppContext) {
+    let folder = Folder::new("finds");
+    let (desk, cx) = open(&folder, cx);
+    film(&desk, cx);
+    let file = folder.0.join("a.wav");
+    let Source::File { bytes, .. } = &tone(0.5).from else {
+        panic!("no file");
+    };
+    fs::write(&file, bytes).unwrap();
+    desk.update(cx, |d, cx| {
+        d.load_sound(&file, For::Line(1), cx);
+        d.board.insert(0, Default::default());
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let lines = d.board.shots.iter().map(|s| s.line.is_some());
+        assert_eq!(lines.collect::<Vec<_>>()[..3], [false, false, true]);
+    });
+    // One that is gone gets none, and no other does.
+    desk.update(cx, |d, cx| {
+        d.load_sound(&file, For::Line(1), cx);
+        d.board.remove(1);
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, _| {
+        let lines = d.board.shots.iter().filter(|s| s.line.is_some());
+        assert_eq!(lines.count(), 1);
+        assert!(d.said.contains("不在"), "{}", d.said);
+    });
+}
+
+#[gpui::test]
+fn the_same_file_twice_is_one_pad_and_one_sound(cx: &mut TestAppContext) {
+    let folder = Folder::new("twice");
+    let (desk, cx) = mixes(&folder, cx);
+    desk.update(cx, |d, cx| {
+        d.got_sound(tone(0.3), For::Noise(Some(0.2)), cx);
+        d.got_sound(tone(0.3), For::Noise(Some(1.4)), cx);
+        assert_eq!(d.board.sounds().len(), 1);
+        assert_eq!(d.pads().len(), noise::ALL.len() + 1);
+    });
 }
 
 #[gpui::test]

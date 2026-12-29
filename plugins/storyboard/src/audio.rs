@@ -89,6 +89,32 @@ unsafe fn found<F: Copy>(library: windows::core::PCWSTR, name: windows::core::PC
     }
 }
 
+/// How much of each channel the left and the right ear get. `mask` says where the speakers stand, one bit for each.
+fn shares(channels: usize, mask: u32) -> Vec<[f32; 2]> {
+    if channels <= 2 {
+        return [[1., 0.], [0., 1.]][..channels].to_vec();
+    }
+    // As they are where nobody says so: 3, 4, 5, 6, 7 and 8 of them.
+    let usual = [0x7, 0x33, 0x37, 0x3f, 0x70f, 0x63f];
+    let mask = match mask.count_ones() as usize == channels {
+        true => mask,
+        false => usual.get(channels - 3).copied().unwrap_or(0),
+    };
+    let stand = (0..32).map(|n| 1u32 << n).filter(|bit| mask & bit != 0);
+    let part = |bit| match bit {
+        0x1 => [1., 0.],
+        0x2 => [0., 1.],
+        // Behind, beside, and a bit to one side.
+        0x10 | 0x40 | 0x200 => [0.7, 0.],
+        0x20 | 0x80 | 0x400 => [0., 0.7],
+        // The one in the middle has what is said.
+        0x4 => [0.7; 2],
+        _ => [0.5; 2],
+    };
+    let all = stand.map(part).chain(std::iter::repeat([0.5; 2]));
+    all.take(channels).collect()
+}
+
 /// How many frames there are too few before one that is heard so long after the first, in ten millionths of a second.
 fn missing(time: i64, rate: u32, there: usize) -> usize {
     let frames = i128::from(time.max(0)) * i128::from(rate) / 10_000_000;
@@ -149,12 +175,15 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
             let is = reader.GetCurrentMediaType(sound)?;
             let channels = is.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
             let rate = is.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
-            match channels > 0 && (4000..=400_000).contains(&rate) {
-                true => Ok((channels, rate)),
+            // Many files with two do not say which ones they are.
+            let mask = is.GetUINT32(&MF_MT_AUDIO_CHANNEL_MASK).unwrap_or(0);
+            match (1..=64).contains(&channels) && (4000..=400_000).contains(&rate) {
+                true => Ok((channels, rate, mask)),
                 false => Err(gone()),
             }
         };
-        let (mut channels, mut rate) = form()?;
+        let (mut channels, mut rate, mut mask) = form()?;
+        let mut parts = shares(channels, mask);
         let mut ears = channels.min(2);
         let mut samples: Vec<i16> = Vec::new();
         let (mut first, mut gap) = (None, false);
@@ -166,11 +195,11 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
             if has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) {
                 // Some only say so with the first samples what they are. Nobody hears one that becomes another later.
                 let now = form()?;
-                if !samples.is_empty() && now != (channels, rate) {
+                if !samples.is_empty() && now != (channels, rate, mask) {
                     return Err(gone());
                 }
-                (channels, rate) = now;
-                ears = channels.min(2);
+                (channels, rate, mask) = now;
+                (ears, parts) = (channels.min(2), shares(channels, mask));
             }
             gap |= has(MF_SOURCE_READERF_STREAMTICK);
             if let Some(sample) = sample {
@@ -193,12 +222,14 @@ fn read(bytes: &[u8]) -> Result<Option<Wave>> {
                         let at = c * 4;
                         f32::from_le_bytes([frame[at], frame[at + 1], frame[at + 2], frame[at + 3]])
                     };
-                    // The one in the middle has what is said.
-                    let middle = if channels > 2 { one(2) * 0.7 } else { 0. };
-                    for c in 0..ears {
-                        let sample = (one(c) + middle).clamp(-1., 1.);
-                        samples.push((sample * 32767.).round() as i16);
+                    let mut both = [0.; 2];
+                    for (c, part) in parts.iter().enumerate() {
+                        let sample = one(c);
+                        both[0] += sample * part[0];
+                        both[1] += sample * part[1];
                     }
+                    let both = both.map(|s| (s.clamp(-1., 1.) * 32767.).round() as i16);
+                    samples.extend(&both[..ears]);
                 }
                 buffer.Unlock()?;
             }
@@ -512,6 +543,16 @@ impl Heard {
     }
 }
 
+impl Heard {
+    /// Nothing was written down for so long, in ten millionths of a second.
+    fn misses(&mut self, lost: u64) {
+        let room = (LONGEST_LINE * RATE as usize - self.samples.len()) as u64;
+        let lost = lost.saturating_mul(RATE.into()) / 10_000_000;
+        let there = self.samples.len() + lost.min(room) as usize;
+        self.samples.resize(there, 0.);
+    }
+}
+
 fn listen(heard: &Mutex<Heard>, stops: &AtomicBool) -> Result<()> {
     let ready = event()?;
     let client = open(eCapture, 1, &ready)?;
@@ -521,14 +562,28 @@ fn listen(heard: &Mutex<Heard>, stops: &AtomicBool) -> Result<()> {
         client.Start()?;
         capture
     };
+    let mut next = None;
     while !stops.load(Ordering::Relaxed) {
         // SAFETY: Windows gives so many frames, one float each, until it gets them back. What is called silent need not be
         // written, so that is not read.
         unsafe {
             while capture.GetNextPacketSize()? > 0 {
                 let (mut at, mut count, mut flags) = (std::ptr::null_mut(), 0, 0);
-                capture.GetBuffer(&mut at, &mut count, &mut flags, None, None)?;
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                let mut then = 0;
+                capture.GetBuffer(&mut at, &mut count, &mut flags, None, Some(&mut then))?;
+                let says = |flag: _AUDCLNT_BUFFERFLAGS| flags & flag.0 as u32 != 0;
+                // When its first frame was heard, in ten millionths of a second. Some was lost if that is later than it
+                // would be, and what comes after that keeps its place.
+                if says(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) {
+                    next = None;
+                } else {
+                    if says(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+                        let lost = next.map_or(0, |next| then.saturating_sub(next));
+                        lock(heard).misses(lost);
+                    }
+                    next = Some(then + u64::from(count) * 10_000_000 / u64::from(RATE));
+                }
+                if says(AUDCLNT_BUFFERFLAGS_SILENT) {
                     lock(heard).hears(&vec![0.; count as usize]);
                 } else {
                     let part = std::slice::from_raw_parts(at.cast::<f32>(), count as usize);
@@ -585,6 +640,30 @@ mod tests {
         for bad in [&b""[..], b"no sound", &crate::file::tests::png(9, 9)] {
             assert!(decode(bad).err().unwrap().contains("打不开"));
         }
+    }
+
+    #[test]
+    fn every_channel_is_heard() {
+        assert_eq!(shares(1, 0), [[1., 0.]]);
+        assert_eq!(shares(2, 3), [[1., 0.], [0., 1.]]);
+        for channels in 3..12 {
+            let all = shares(channels, 0);
+            assert_eq!(all.len(), channels);
+            assert!(all.iter().all(|s| s[0] + s[1] > 0.5), "{channels}");
+        }
+        // Six of them: the last two are behind, to the left and to the right.
+        assert_eq!(shares(6, 0x3f)[4..], [[0.7, 0.], [0., 0.7]]);
+        assert_eq!(shares(4, 0x107)[3], [0.5; 2]);
+    }
+
+    #[test]
+    fn what_was_lost_is_quiet_and_as_long() {
+        let mut heard = Heard::default();
+        heard.hears(&[0.5; 10]);
+        heard.misses(100_000);
+        assert_eq!(heard.samples.len(), 10 + 441);
+        heard.misses(u64::MAX / 100_000);
+        assert_eq!(heard.samples.len(), LONGEST_LINE * RATE as usize);
     }
 
     #[test]

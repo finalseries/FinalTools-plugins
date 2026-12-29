@@ -27,7 +27,7 @@ pub const END: &str = "ftboard";
 /// Files of a later version say a higher number, and are not opened, for what is new in them would be lost.
 /// Those of the first one have no time and no text, and those of the second no light, nothing that was moved with what was
 /// erased, no names and no sounds. They are read as if there were none.
-const VERSION: u64 = 3;
+const VERSION: u64 = 4;
 /// The most that is read of a file, of `board.json` in it, and of one picture.
 const LARGEST: u64 = 1 << 30;
 const LARGEST_JSON: u64 = 256 << 20;

@@ -9,7 +9,7 @@ use crate::cues::{self, Span};
 use crate::film;
 use crate::mix::Mix;
 use crate::noise;
-use crate::sound::{self, Cue, Sound, Source, Till};
+use crate::sound::{self, Cue, Sound, Source, Till, RATE};
 
 /// While the film runs the hand is so much behind the ear.
 const BEHIND: f32 = 0.12;
@@ -315,9 +315,12 @@ impl Desk {
             Taken::Noise(from) => {
                 let recorded = |s: &&Arc<Sound>| s.name.starts_with("录音");
                 let n = self.sounds.own.iter().filter(recorded).count() + 1;
+                let at = from.unwrap_or(self.clock().0) + skip;
+                // What was heard before the film began is not in it.
+                let early = ((-at).max(0.) * RATE as f32) as usize;
+                let samples = samples.get(early..).filter(|s| !s.is_empty())?;
                 let sound = Arc::new(Sound::heard(format!("录音 {n}"), samples));
                 self.own(&sound);
-                let at = from.unwrap_or(self.clock().0) + skip;
                 self.add_noise(&sound, Some(at), cx)
             }
         }
@@ -456,10 +459,14 @@ impl Desk {
 
     // The pads.
 
-    pub(super) fn own(&mut self, sound: &Arc<Sound>) {
-        if !self.sounds.own.iter().any(|s| s == sound) {
-            self.sounds.own.push(sound.clone());
+    /// It has a pad from now on. Says which one is on it, for it may have been there before.
+    pub(super) fn own(&mut self, sound: &Arc<Sound>) -> Arc<Sound> {
+        let own = &mut self.sounds.own;
+        if let Some(there) = own.iter().find(|s| *s == sound) {
+            return there.clone();
         }
+        own.push(sound.clone());
+        sound.clone()
     }
 
     /// What is on them: the noises that are made here, and all others that the film has.
@@ -467,7 +474,9 @@ impl Desk {
         let noises = self.board.shots.iter().flat_map(|s| &s.noises);
         let own = noises.filter(|c| c.sound.from != Source::Made);
         let own: Vec<_> = own.map(|c| c.sound.clone()).collect();
-        own.iter().for_each(|sound| self.own(sound));
+        for sound in &own {
+            self.own(sound);
+        }
         let made = noise::ALL.iter().map(|n| n.to_string());
         made.chain(self.sounds.own.iter().map(|s| s.name.clone()))
             .collect()
@@ -505,6 +514,7 @@ impl Desk {
 
     pub(super) fn ask_sound(&mut self, what: For, cx: &mut Context<Self>) {
         self.pause(cx);
+        let whose = self.whose(&what);
         let asked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -514,7 +524,7 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = asked.await {
                 let _ = this.update(cx, |desk, cx| {
-                    if let Some(path) = paths.first() {
+                    if let (Some(path), Some(what)) = (paths.first(), desk.still(what, whose)) {
                         desk.load_sound(path, what, cx);
                     }
                 });
@@ -523,7 +533,26 @@ impl Desk {
         .detach();
     }
 
+    /// What the shot is known by that a sound is for: others may come before it until the sound is there.
+    fn whose(&mut self, what: &For) -> Option<u32> {
+        match what {
+            For::Line(shot) | For::Ask(_, shot) => Some(self.board.id(*shot)),
+            _ => None,
+        }
+    }
+
+    /// The same for where that shot is now. None when it is gone.
+    fn still(&self, what: For, whose: Option<u32>) -> Option<For> {
+        let shot = || self.board.shots.iter().position(|s| Some(s.id) == whose);
+        Some(match what {
+            For::Line(_) => For::Line(shot()?),
+            For::Ask(at, _) => For::Ask(at, shot()?),
+            other => other,
+        })
+    }
+
     pub(super) fn load_sound(&mut self, path: &Path, what: For, cx: &mut Context<Self>) {
+        let whose = self.whose(&what);
         self.say(format!("正在读「{}」…", name(path)), cx);
         let from = path.to_path_buf();
         let read = cx.background_spawn(async move {
@@ -545,7 +574,10 @@ impl Desk {
                 (desk.said, desk.hush) = (SharedString::default(), None);
                 match read {
                     Ok(sound) if Arc::ptr_eq(&place.0, &desk.place.0) => {
-                        desk.got_sound(sound, what, cx);
+                        match desk.still(what, whose) {
+                            Some(what) => desk.got_sound(sound, what, cx),
+                            None => desk.say("那一格已经不在了，声音没有放进去", cx),
+                        }
                     }
                     Ok(_) => {}
                     Err(e) => desk.say(e, cx),
@@ -566,7 +598,7 @@ impl Desk {
                 }
             }
             For::Noise(at) => {
-                self.own(&sound);
+                let sound = self.own(&sound);
                 if let Some(place) = self.add_noise(&sound, at, cx) {
                     self.hear_cue(place, cx);
                 }
@@ -582,9 +614,10 @@ impl Desk {
                 {
                     return;
                 }
-                if matches!(place, Place::Noise(..)) {
-                    self.own(&sound);
-                }
+                let sound = match place {
+                    Place::Noise(..) => self.own(&sound),
+                    _ => sound,
+                };
                 self.edit_cue(place, cx, |cue| {
                     if cue.till == Till::Long {
                         cue.long = sound.seconds();
