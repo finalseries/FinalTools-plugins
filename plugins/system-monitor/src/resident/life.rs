@@ -210,7 +210,7 @@ impl<H: Hands> Life<H> {
             Event::Icon(Press::End) => self.end_all(at),
             Event::Stays(on) => {
                 self.now.stays = Some(on);
-                if self.sent.is_some_and(|sent| sent != on) && self.late > 0 {
+                if self.sent != Some(on) && self.late > 0 {
                     // It is the answer to a question that is not waited for any more.
                     self.late -= 1;
                 } else {

@@ -538,6 +538,12 @@ fn each_choice_to_stay_is_asked_after_the_answer_to_the_one_before() {
     case.says(ToResident::Stay(3, false));
     case.after(ANSWER);
     assert_eq!((case.now().stays, case.now().asked), (Some(true), None));
+    // That answer comes as nothing is asked, and the next one refuses what was asked after it.
+    case.take(Event::Stays(true));
+    case.says(ToResident::Stay(4, false));
+    assert_eq!(case.now().asked, Some(false));
+    case.take(Event::Stays(true));
+    assert_eq!((case.now().stays, case.now().asked), (Some(true), None));
 }
 
 #[test]
