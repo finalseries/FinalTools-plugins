@@ -252,6 +252,38 @@ fn nothing_of_a_pin_is_ever_sent_as_a_text(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_search_arrow_only_asks_the_board_for_one_more_frame(cx: &mut TestAppContext) {
+    let searching = |peers| Board {
+        looking: true,
+        ..board(peers)
+    };
+    let (view, heard, cx) = hosted(board(vec![]), vec![], cx);
+    let frame = |cx: &mut VisualTestContext| cx.update(|window, cx| window.simulate_next_frame(cx));
+    click_on("look", cx);
+    assert_eq!(said(&heard), [Act::Look]);
+    tell(&view, searching(vec![]), cx);
+    assert!(cx.debug_bounds("look").is_none());
+    assert_eq!(frame(cx), 1);
+    assert_eq!(frame(cx), 0);
+
+    // A device arriving during the search does not start the turn over.
+    tell(&view, searching(vec![peer(1, PeerState::Idle)]), cx);
+    assert!(cx.debug_bounds("go").is_some());
+    assert_eq!(frame(cx), 0);
+    tell(&view, board(vec![]), cx);
+    assert!(cx.debug_bounds("look").is_some());
+    assert_eq!(frame(cx), 0);
+    tell(&view, searching(vec![]), cx);
+    assert_eq!(frame(cx), 1);
+    assert_eq!(frame(cx), 0);
+
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    tell(&view, board(vec![]), cx);
+    tell(&view, searching(vec![]), cx);
+    assert_eq!(frame(cx), 0);
+}
+
+#[gpui::test]
 fn a_chosen_device_that_is_away_is_not_another_one(cx: &mut TestAppContext) {
     let peers = |all: &[u64]| all.iter().map(|id| peer(*id, PeerState::Idle)).collect();
     let (view, heard, cx) = hosted(board(peers(&[1, 2])), vec![pick(1)], cx);
