@@ -61,6 +61,19 @@ fn letting_go_of_the_original_also_releases_the_previous_preview() {
 }
 
 #[test]
+fn the_same_thumbnail_serves_the_gallery_and_a_reference_until_both_are_gone() {
+    let mut p = three_pictures();
+    let thumb = Arc::downgrade(p.entries[2].thumb.as_ref().unwrap());
+    assert_eq!(thumb.strong_count(), 2, "the entry and its gallery icon");
+    act(&mut p, "go_on");
+    assert_eq!(thumb.strong_count(), 3, "also the reference icon");
+    act(&mut p, "remove");
+    assert_eq!(thumb.strong_count(), 1);
+    press(&mut p, "references", 0, "remove");
+    assert!(thumb.upgrade().is_none());
+}
+
+#[test]
 fn removing_or_clearing_an_entry_drops_its_preview_even_if_the_icon_is_reused() {
     let mut p = three_pictures();
     let icon = p.entries[2].icon;
@@ -92,10 +105,12 @@ fn the_previous_preview_leaves_with_the_oldest_file() {
     click(&mut p, "all");
     look(&mut p, MAX_ENTRIES - 1);
     let previous = Arc::downgrade(p.entries.last().unwrap().preview.as_ref().unwrap());
+    let thumb = Arc::downgrade(p.entries.last().unwrap().thumb.as_ref().unwrap());
     let job = presses(&mut p, 1)[0].request;
     make(&mut p, job, &image, 99);
     assert_eq!(p.entries.len(), MAX_ENTRIES);
     assert!(previous.upgrade().is_none());
+    assert!(thumb.upgrade().is_none());
 }
 
 #[test]
@@ -135,8 +150,14 @@ fn closing_and_restoring_keeps_only_thumbnails() {
         &record,
     );
     assert!(restored.entries.iter().all(|e| e.preview.is_none()));
+    let thumb = Arc::downgrade(restored.entries[2].thumb.as_ref().unwrap());
+    assert_eq!(thumb.strong_count(), 2);
+    assert_eq!(restored.record(), record);
     assert!(matches!(
         &look(&mut restored, 2)[..],
         [(FromPlugin::Ui { .. }, _)]
     ));
+    click(&mut restored, "clear");
+    click(&mut restored, "clear");
+    assert!(thumb.upgrade().is_none());
 }

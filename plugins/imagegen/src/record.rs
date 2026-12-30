@@ -5,6 +5,8 @@
 //! The record is one JSON object after its length (four bytes, little-endian), then the small JPEGs one after another
 //! in the entries' order, each as long as its entry says.
 
+use std::sync::Arc;
+
 use ft_plugin_guest::core::protocol::MAX_RECORD;
 use serde::{Deserialize, Serialize};
 
@@ -31,7 +33,7 @@ pub struct Entry {
     pub origin: Origin,
     /// The name the host gave the file, once it is written.
     pub file: Option<String>,
-    pub thumb: Option<Vec<u8>>,
+    pub thumb: Option<Arc<[u8]>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -104,7 +106,7 @@ impl ImageGen {
                 .map(|e| HeadEntry {
                     origin: &e.origin,
                     file: e.file.as_deref(),
-                    thumb: e.thumb.as_ref().map_or(0, Vec::len),
+                    thumb: e.thumb.as_deref().map_or(0, <[u8]>::len),
                 })
                 .collect(),
         };
@@ -163,7 +165,7 @@ impl Record {
             entries.push(Entry {
                 origin: e.origin,
                 file: e.file,
-                thumb: (!thumb.is_empty()).then(|| thumb.to_vec()),
+                thumb: (!thumb.is_empty()).then(|| Arc::from(thumb)),
             });
         }
         // What is no longer offered, and what version 1 did not have, is as at the beginning.
@@ -198,7 +200,7 @@ mod tests {
         Entry {
             origin,
             file: i.is_multiple_of(2).then(|| format!("{i}.png")),
-            thumb: (thumb > 0).then(|| vec![i as u8; thumb]),
+            thumb: (thumb > 0).then(|| vec![i as u8; thumb].into()),
         }
     }
 
@@ -248,7 +250,7 @@ mod tests {
         assert_eq!(serde_json::to_vec(&owned).unwrap(), json);
         assert_eq!(thumbs, [3, 3, 1]);
         assert_eq!(Record::decode(&bytes), Some(r.clone()));
-        r.entries[1].thumb = Some(Vec::new());
+        r.entries[1].thumb = Some(Arc::default());
         assert_eq!(r.encode(), bytes);
     }
 
@@ -259,7 +261,7 @@ mod tests {
         // The thumbnail length stays seven decimal digits throughout.
         let exact = 8_000_000 + MAX_RECORD - r.encode().len();
         for size in [exact - 1, exact, exact + 1] {
-            r.entries[0].thumb.as_mut().unwrap().resize(size, 1);
+            r.entries[0].thumb = Some(vec![1; size].into());
             let bytes = r.encode();
             if size <= exact {
                 assert_eq!(bytes.len(), MAX_RECORD + size - exact);
@@ -271,7 +273,7 @@ mod tests {
             longer.entries.extend([entry(3, 1), entry(4, 1000)]);
             assert!(longer.encode() == bytes);
         }
-        r.entries[0].thumb.as_mut().unwrap().resize(MAX_RECORD, 1);
+        r.entries[0].thumb = Some(vec![1; MAX_RECORD].into());
         assert_eq!(r.encode(), record(vec![]).encode());
     }
 
