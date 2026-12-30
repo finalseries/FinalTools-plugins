@@ -20,7 +20,7 @@ use crate::proto::{clean, Accepted, FileInfo, Info, Offer, BASE, MAX_FILES, MAX_
 use crate::scene::{Answer, Look};
 use crate::settings::{folder, Trusted};
 use crate::tls::{fingerprint, hex, secret};
-use crate::win::composed;
+use crate::win::compose;
 
 /// Connections at once. Each has a thread.
 const MAX_CONNECTIONS: usize = 64;
@@ -397,7 +397,7 @@ impl Visit {
             }
         }
         for file in offer.files.values_mut() {
-            file.file_name = composed(&file.file_name);
+            compose(&mut file.file_name);
         }
         let (id, gone) = (secret(), Arc::new(AtomicBool::new(false)));
         {
@@ -468,11 +468,7 @@ impl Visit {
         secure: bool,
         gone: &AtomicBool,
     ) -> (Answer, u64) {
-        let sizes = offer.files.values().map(|f| f.size);
-        let question = Question {
-            names: offer.files.values().map(|f| f.file_name.clone()).collect(),
-            size: sizes.fold(0, u64::saturating_add),
-        };
+        let question = Question::new(offer);
         let conn = self.wire.get_mut();
         let mut left = || {
             if conn.gone() {

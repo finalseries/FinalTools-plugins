@@ -280,12 +280,37 @@ fn a_no_is_a_no_and_a_yes_can_be_for_always() {
 }
 
 #[test]
+fn a_card_names_the_first_three_files_but_counts_them_all() {
+    let b = Side::new("乙", None);
+    let offer: Offer = serde_json::from_str(
+        r#"{"info":{"alias":"甲"},"files":{
+            "3":{"fileName":"last","size":18446744073709551615},
+            "2":{"fileName":"dir/a.txt","size":1},
+            "10":{"fileName":"照\t片","size":2},
+            "1":{"fileName":"z.txt","size":3}
+        }}"#,
+    )
+    .unwrap();
+    let about = About::Question(Question::new(&offer), None);
+    let id = b.hub.state().put("甲", Look::Phone, true, about);
+    let cards = b.scene().cards;
+    let Face::Ask { names, count, size } = &cards[0].face else {
+        panic!();
+    };
+    assert_eq!(names, &["z.txt", "照 片", "dir/a.txt"]);
+    assert_eq!((*count, *size), (4, u64::MAX));
+    b.hub.act(Act::Answer(id, Answer::Yes));
+    assert!(matches!(&b.scene().cards[0].face, Face::Coming { what, .. } if what == "4 个文件"));
+}
+
+#[test]
 fn a_card_does_not_say_yes_by_itself() {
     let b = Side::new("乙", None);
-    let question = Question {
-        names: vec!["a.txt".into()],
-        size: 1,
-    };
+    let offer = serde_json::from_str(
+        r#"{"info":{"alias":"丙"},"files":{"1":{"fileName":"a.txt","size":1}}}"#,
+    )
+    .unwrap();
+    let question = Question::new(&offer);
     let ask = |secure, gone: &mut dyn FnMut() -> bool| {
         let (answer, _) = b.hub.ask("丙", Look::Phone, secure, question.clone(), gone);
         answer

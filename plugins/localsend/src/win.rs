@@ -74,19 +74,23 @@ pub fn downloads() -> Option<PathBuf> {
     }
 }
 
-/// The name with each letter and its marks as one character, as Windows' programs write it: a Mac sends them apart.
-pub fn composed(name: &str) -> String {
+/// Put each letter and its marks together as Windows' programs do. A Mac sends them apart.
+pub fn compose(name: &mut String) {
+    if name.is_ascii() {
+        // Do not keep spare capacity while waiting for the answer or receiving the files.
+        name.shrink_to_fit();
+        return;
+    }
     let wide: Vec<u16> = name.encode_utf16().collect();
-    if name.is_ascii() || i32::try_from(wide.len()).is_err() {
-        return name.into();
+    if i32::try_from(wide.len()).is_err() {
+        return;
     }
     // Composed it is mostly shorter; a few characters are taken apart, into at most three times as much.
     let mut to = vec![0; 3 * wide.len()];
     // SAFETY: both slices live through the call, which is told their lengths.
     let length = unsafe { NormalizeString(NormalizationC, &wide, Some(&mut to)) };
-    match usize::try_from(length) {
-        Ok(length) if length > 0 => String::from_utf16_lossy(&to[..length]),
-        _ => name.into(),
+    if length > 0 {
+        *name = String::from_utf16_lossy(&to[..length as usize]);
     }
 }
 
@@ -423,6 +427,12 @@ mod tests {
 
     #[test]
     fn a_macs_name_is_composed() {
+        let composed = |text: &str| {
+            let mut name = text.to_owned();
+            compose(&mut name);
+            name
+        };
+        assert_eq!(composed("dir/a.txt"), "dir/a.txt");
         assert_eq!(composed("e\u{301}.txt"), "é.txt");
         assert_eq!(composed("\u{1112}\u{1161}\u{11ab}"), "한");
         assert_eq!(composed("照片 1.jpg"), "照片 1.jpg");
