@@ -6,8 +6,9 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use ft_plugin_guest::core::protocol::FromPlugin;
-use ft_plugin_guest::{sent, Host};
+use ft_plugin_guest::core::protocol::{FromPlugin, ToPlugin};
+use ft_plugin_guest::core::settings::{Kind, Page, Value};
+use ft_plugin_guest::{deliver, sent, Host};
 
 use crate::client::{Address, Client, Load};
 use crate::desk::{About, Question};
@@ -15,7 +16,7 @@ use crate::http::encode;
 use crate::hub::{Cargo, Device, Hub, Listen, Stage, Transfer};
 use crate::proto::{Accepted, FileInfo, Offer, MAX_MESSAGE};
 use crate::scene::{Act, Answer, Board, Face, Look, Meeting, PeerState, Scene};
-use crate::settings::{Settings, Store};
+use crate::settings::{Settings, Store, Trusted};
 use crate::testing::{lock, until, Folder, Person};
 use crate::tls::{hex, Identity};
 
@@ -1165,6 +1166,83 @@ fn settings_are_not_reported_as_saved_after_a_failed_write() {
     a.hub.act(Act::Name("乙".into()));
     assert!(a.board().note.is_none());
     assert_eq!(a.hub.store.settings().unwrap().alias, "乙");
+}
+
+#[test]
+fn the_settings_page_says_what_is_kept_and_changes_it() {
+    let a = Side::new("甲", None);
+    a.hub.act(Act::Folder(None));
+    let page = |hub: &Hub| {
+        let page = crate::page::page(&hub.state());
+        assert_eq!(page.check(0), Ok(()));
+        page
+    };
+    assert!(page(&a.hub).row("usual").is_none() && page(&a.hub).pages.is_empty());
+    let text = |text: &str| Value::Text(text.into());
+    assert_eq!(a.hub.set("name", &text(" 乙 ")), Ok(()));
+    assert_eq!(a.hub.set("receive", &Value::On(false)), Ok(()));
+    assert!(a.hub.info().is_none(), "nothing listens any more");
+    assert!(!page(&a.hub).takes("place", &Value::Pressed));
+    let kept = a.hub.store.settings().unwrap();
+    assert_eq!((&*kept.alias, kept.receive), ("乙", false));
+    // The names of two devices may be the same, and need not be there.
+    a.hub.change(|state| {
+        let friend = |n: &str, alias: &str| Trusted {
+            fingerprint: n.repeat(64),
+            alias: alias.into(),
+        };
+        state.settings.trusted = vec![friend("A", "手机"), friend("b", "手机"), friend("c", "")];
+        state.settings.folder = Some("D:/收".into());
+    });
+    let shown = page(&a.hub);
+    assert_eq!(shown.pages[0].groups[0].rows.len(), 3);
+    assert!(shown.row("usual").is_some());
+    let row = shown.pages[0].groups[0].rows[0].id.clone();
+    assert_eq!(a.hub.set(&row, &Value::Pressed), Ok(()));
+    let left = a.hub.store.settings().unwrap().trusted;
+    assert_eq!(left.len(), 2);
+    assert!(left[0].fingerprint.starts_with('b'));
+    let block = a.folder.0.join("own/settings.json.new");
+    std::fs::create_dir(&block).unwrap();
+    assert!(a.hub.set("name", &text("丙")).is_err());
+}
+
+#[test]
+fn settings_before_the_first_use_take_nothing_until_they_are_told_to() {
+    let folder = Folder::new();
+    let person = Box::new(Arc::new(Person::default()));
+    let hub = Hub::new(Store::new(folder.0.clone()), person, Listen::HERE);
+    let on = |hub: &Hub| match crate::page::page(&hub.state()).row("receive").unwrap().kind {
+        Kind::Switch { on } => on,
+        _ => panic!(),
+    };
+    assert!(!on(&hub));
+    hub.set("name", &Value::Text("书房".into())).unwrap();
+    assert!(!on(&hub) && !hub.store.settings().unwrap().receive);
+    hub.set("receive", &Value::On(true)).unwrap();
+    assert!(on(&hub) && hub.info().is_some());
+    hub.quit();
+}
+
+#[test]
+fn the_settings_page_hears_of_what_changes_elsewhere() {
+    let a = Side::new("甲", None);
+    let mut plugin = crate::LocalSend(a.hub.clone());
+    let (session, record) = (1, None);
+    let open = ToPlugin::SettingsOpen { session, record };
+    deliver(&mut plugin, open, &[]);
+    sent();
+    a.hub.act(Act::Name("乙".into()));
+    let is = |page: &Page| {
+        let row = &page.row("name").unwrap().kind;
+        matches!(row, Kind::Text { value, .. } if value == "乙")
+    };
+    until("told of the name", || {
+        let said = |(message, _)| matches!(message, FromPlugin::Settings { page, .. } if is(&page));
+        sent().into_iter().any(said)
+    });
+    deliver(&mut plugin, ToPlugin::SettingsClose { session }, &[]);
+    assert!(a.hub.state().sheet.is_none());
 }
 
 #[test]

@@ -51,12 +51,20 @@ impl Panel {
     }
 
     pub(super) fn draw(&mut self) {
-        self.send_tree(self.sidebar());
+        self.show();
+        self.tell_page();
+    }
+
+    /// The panel alone.
+    pub(super) fn show(&mut self) {
+        if self.seen {
+            self.send_tree(self.sidebar());
+        }
     }
 
     pub(super) fn refresh_sidebar(&mut self) {
         let sidebar = self.sidebar();
-        if self.shown.as_ref() != Some(&sidebar) {
+        if self.seen && self.shown.as_ref() != Some(&sidebar) {
             self.send_tree(sidebar);
         }
     }
@@ -285,7 +293,7 @@ impl Panel {
     }
 
     /// Where `who` is asked when it is not here.
-    fn place(&self, who: Who) -> String {
+    pub(super) fn place(&self, who: Who) -> String {
         let kind = if self.apps[who as usize] {
             "桌面版"
         } else {
@@ -443,6 +451,11 @@ impl Panel {
 
     /// Those of the one that is chosen above, and then those of all.
     fn settings_part(&self, children: &mut Vec<Node>) -> Vec<Action> {
+        if self.apart {
+            let at = "先问哪一家、回答在哪里、API 密钥和对话记录，都在「管理中心 › 我的扩展 › 问 AI」里设置。";
+            children.push(text("apart", at, TextStyle::Body));
+            return vec![action("back", "返回提问", "", true)];
+        }
         let who = self.who();
         let own = self.kept.of(who);
         let way = self.way(who);
@@ -526,6 +539,14 @@ impl Panel {
             let label = format!("{} 的模型", who.name());
             children.push(node("first_model", select(&label, options, chosen)));
         }
+        let plans = self.plans();
+        if !plans.is_empty() {
+            children.push(text("plans", &plans, TextStyle::Hint));
+        }
+    }
+
+    /// Which plans the person has, as far as that is known.
+    pub(super) fn plans(&self) -> String {
         let mut plans = Vec::new();
         for who in Who::ALL {
             match self.kept.of(who).plan.as_deref() {
@@ -538,9 +559,9 @@ impl Panel {
                 None => {}
             }
         }
-        if !plans.is_empty() {
-            let plans = format!("自动会先问有订阅的。你的订阅：{}。", plans.join("，"));
-            children.push(text("plans", &plans, TextStyle::Hint));
+        match plans.is_empty() {
+            true => String::new(),
+            false => format!("自动会先问有订阅的。你的订阅：{}。", plans.join("，")),
         }
     }
 
@@ -733,7 +754,7 @@ fn plain(question: &str) -> String {
 }
 
 /// The first `most` characters of a question, in one line.
-fn cut(question: &str, most: usize) -> String {
+pub(super) fn cut(question: &str, most: usize) -> String {
     let line = |c: char| if c.is_control() { ' ' } else { c };
     let mut out: String = question.chars().take(most).map(line).collect();
     if question.chars().nth(most).is_some() {
@@ -799,7 +820,7 @@ fn toggle(id: &str, label: &str, on: bool) -> Node {
 }
 
 /// No more than `most` of the models, and `chosen` with them.
-fn some_of(mut models: Vec<Offer>, chosen: &str, most: usize) -> Vec<Offer> {
+pub(super) fn some_of(mut models: Vec<Offer>, chosen: &str, most: usize) -> Vec<Offer> {
     if let Some(at) = models.iter().position(|m| m.id == chosen) {
         if at >= most {
             models.swap(at, most - 1);

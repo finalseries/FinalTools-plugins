@@ -15,8 +15,8 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{nap, press, says, shows, switch, tree, until, windows};
-use ft_plugin_guest::core::ui::Event;
+use common::{nap, press, says, shows, switch, until, windows};
+use ft_plugin_guest::core::settings::Value;
 use ft_plugin_run::host::Record;
 use ft_plugin_run::{build, Run};
 use windows::core::w;
@@ -224,9 +224,7 @@ impl Plugin {
         let mut data = PathBuf::new();
         let mut run = Run::start(&exe, |at| data = at.into());
         run.tell(|h| h.open(Some(Record::Empty)));
-        let (id, value) = ("extension".to_string(), skip.to_string());
-        let received = run.tell(|h| h.event(Event::Submitted { id, value }));
-        tree(&mut run, &received, |t| t.find("skip").is_some());
+        common::set(&mut run, "extension", Value::Text(skip.into()));
         Plugin { run, data }
     }
 

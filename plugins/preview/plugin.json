@@ -8,5 +8,6 @@
   "keywords": ["预览", "preview", "yulan", "图片", "文本", "压缩", "视频", "音频"],
   "entry": "preview.exe",
   "icon": "icon.png",
-  "background": true
+  "background": true,
+  "settings": true
 }

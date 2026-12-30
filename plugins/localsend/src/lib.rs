@@ -6,7 +6,8 @@
 //! ([`window`]) that stands in FinalTools' panel, which [`app`] has in this process from when it is opened. The cards at the
 //! corner of the screen are a process of their own that [`front`] starts when there is something to be seen and ends when
 //! there is not: what draws them is many times larger than all of this. So is the window for a FinalTools that has no place
-//! for it in its panel. [`desk`] is what they show and do.
+//! for it in its panel. [`desk`] is what they show and do. The settings are a page of FinalTools' own ([`page`]), where it has
+//! one for them.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
@@ -20,6 +21,7 @@ pub mod front;
 pub mod http;
 pub mod hub;
 pub mod names;
+mod page;
 pub mod proto;
 pub mod scene;
 pub mod server;
@@ -37,7 +39,8 @@ use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::ToPlugin;
+use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin};
 
@@ -91,6 +94,22 @@ impl Plugin for LocalSend {
             ToPlugin::Input { text } => self.0.typed(text),
             _ => {}
         }
+    }
+
+    fn settings_open(&mut self, _: Option<RecordOutcome>, _: &[u8], host: &mut Host) {
+        self.0.change(|state| state.sheet = Some(host.remote()));
+    }
+
+    fn settings(&mut self, _: &mut Host) -> Page {
+        page::page(&self.0.state())
+    }
+
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        self.0.set(id, &value)
+    }
+
+    fn settings_closed(&mut self, _: &mut Host) {
+        self.0.change(|state| state.sheet = None);
     }
 
     fn theme(&mut self, dark: bool, _: &mut Host) {

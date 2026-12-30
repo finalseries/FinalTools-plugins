@@ -17,6 +17,7 @@
 #[cfg(test)]
 #[path = "../tests/common/folder.rs"]
 mod folder;
+mod page;
 mod panel;
 mod resident;
 mod settings;
@@ -25,7 +26,8 @@ mod shown;
 use std::sync::mpsc::{channel, Sender};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::ToPlugin;
+use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 use safe_read::worker::Decoder;
 
@@ -72,10 +74,10 @@ impl Preview {
     }
 
     /// Waits until that is done, but not for good.
-    fn ask(&self, word: impl FnOnce(Sender<()>) -> Word) {
+    fn ask<T>(&self, word: impl FnOnce(Sender<T>) -> Word) -> Option<T> {
         let (done, is_done) = channel();
         self.tell(word(done));
-        let _ = is_done.recv_timeout(LAST);
+        is_done.recv_timeout(LAST).ok()
     }
 }
 
@@ -83,7 +85,9 @@ impl Plugin for Preview {
     fn handle(&mut self, message: ToPlugin, _: &[u8], host: &mut Host) {
         match message {
             // An empty panel would be seen for a moment, and take no file.
-            ToPlugin::Open { .. } => self.ask(|done| Word::Open(host.remote(), done)),
+            ToPlugin::Open { .. } => {
+                self.ask(|done| Word::Open(host.remote(), done));
+            }
             ToPlugin::Event { event } => self.tell(Word::Event(event)),
             ToPlugin::Close => self.tell(Word::Close),
             _ => {}
@@ -92,6 +96,24 @@ impl Plugin for Preview {
 
     fn theme(&mut self, _: bool, host: &mut Host) {
         self.tell(Word::Way(host.remote()));
+    }
+
+    fn settings_open(&mut self, _: Option<RecordOutcome>, _: &[u8], host: &mut Host) {
+        self.tell(Word::Sheet(Some(host.remote())));
+    }
+
+    fn settings(&mut self, _: &mut Host) -> Page {
+        // One that comes later is shown when it does.
+        self.ask(Word::Page).unwrap_or_default()
+    }
+
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        let set = self.ask(|done| Word::Set(id.into(), value, done));
+        set.unwrap_or_else(|| Err("文件预览没有响应，请再试一次".into()))
+    }
+
+    fn settings_closed(&mut self, _: &mut Host) {
+        self.tell(Word::Sheet(None));
     }
 
     fn quit(&mut self, _: &mut Host) {

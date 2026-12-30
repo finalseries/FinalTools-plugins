@@ -5,6 +5,7 @@
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{HttpOutcome, SaveOutcome};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
@@ -33,7 +34,9 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     let exe = build("gemini");
     println!("program: {} KB", exe.metadata().unwrap().len() / 1024);
     let began = Instant::now();
-    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    // With a FinalTools without a page for the settings they are in the panel.
+    let mut run = Run::start_before_settings(&exe, |_| ());
+    let actions = run.tell(|h| h.open(Some(Record::Empty)));
     println!("first tree after {} ms", began.elapsed().as_millis());
     assert!(tree(&actions).find("who").is_some());
 
@@ -126,6 +129,55 @@ fn it_asks_shows_the_answer_and_remembers_the_key() {
     assert_eq!(body["messages"][2]["content"], "晚霞呢");
     assert!(tree(&asking).acts("do", "stop"));
     run.tell(|h| h.close());
+    run.quit();
+}
+
+/// The last page of the settings that was sent.
+fn page(actions: &[Action]) -> &Page {
+    let page = actions.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    });
+    page.expect("a page")
+}
+
+#[test]
+fn what_is_set_without_a_panel_is_there_when_it_opens() {
+    let mut run = Run::start(&build("gemini"), |_| ());
+    let mut record = Vec::new();
+    let actions = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    assert!(page(&actions).row("key.claude").is_some());
+    let sets = [
+        ("first", Value::Chosen("claude".into())),
+        ("way.claude", Value::Chosen("here".into())),
+        ("key.claude", Value::Text("sk-ant-abcdefgh".into())),
+    ];
+    for (id, value) in sets {
+        let actions = run.tell(|h| assert_eq!(h.set(id, value), None));
+        assert!(page(&actions).trouble.is_none(), "{id}");
+        assert!(!actions.iter().any(|a| matches!(a, Action::Ui(_))));
+        for action in actions {
+            if let Action::Save { request, bytes } = action {
+                record = bytes;
+                run.tell(|h| h.saved(request, SaveOutcome::Saved));
+            }
+        }
+    }
+    let actions = run.tell(|h| h.open(Some(Record::Data(record))));
+    let does = tree(&actions).find("does").map(|n| &n.kind);
+    assert!(
+        matches!(does, Some(Kind::Text { text, .. }) if text.contains("API 密钥")),
+        "{does:?}"
+    );
+    let settings = Event::Acted {
+        id: "do".into(),
+        action: "settings".into(),
+    };
+    let actions = run.tell(|h| h.event(settings));
+    let shown = tree(&actions);
+    assert!(shown.find("apart").is_some() && shown.find("way").is_none());
+    run.tell(|h| h.close());
+    run.tell(|h| h.close_settings());
     run.quit();
 }
 

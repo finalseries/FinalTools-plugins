@@ -9,6 +9,7 @@ use ft_plugin_guest::core::protocol::{
     FileId, FromPlugin, Header, HttpOutcome, Level as Loud, Method, RecordOutcome, RequestId,
     SaveOutcome, ToPlugin,
 };
+use ft_plugin_guest::core::settings::{Kind as Row, Page, Value};
 use ft_plugin_guest::core::ui::{DroppedFile, Event, Kind, ListRow, Tree};
 use ft_plugin_guest::{deliver, sent};
 
@@ -135,7 +136,9 @@ impl Panel {
     fn open_with(record: Option<RecordOutcome>, bytes: &[u8]) -> Panel {
         sent();
         let desk = Arc::new(Desk::default());
-        let plugin = TinyImg::on(desk.clone(), false);
+        let mut plugin = TinyImg::on(desk.clone(), false);
+        // A FinalTools without a page for the settings, which has more of them in the panel.
+        plugin.apart = |_| false;
         let nothing = r#"{"root":{"id":"none","kind":"divider"}}"#;
         let mut panel = Panel {
             plugin,
@@ -1500,6 +1503,124 @@ fn another_key_does_not_show_the_count_of_the_one_before() {
     panel.event(Event::Submitted { id, value });
     panel.answer(request, 429, &[("Compression-Count", "500")], &[]);
     assert_eq!(panel.text("key-state"), "密钥已设置，尚未确认保存");
+}
+
+/// Under a FinalTools that has a page for the settings, which is open: its last answer is the page.
+struct Sheet {
+    panel: Panel,
+    page: Page,
+}
+
+impl Sheet {
+    fn open(record: Option<RecordOutcome>, bytes: &[u8]) -> Sheet {
+        let mut panel = Panel::open();
+        panel.plugin.apart = |_| true;
+        panel.tell(ToPlugin::Close, &[]);
+        panel.out.clear();
+        let mut sheet = Sheet {
+            panel,
+            page: Page::new(),
+        };
+        sheet.tell(ToPlugin::SettingsOpen { session: 1, record }, bytes);
+        sheet
+    }
+
+    fn tell(&mut self, message: ToPlugin, bytes: &[u8]) {
+        self.panel.tell(message, bytes);
+        for (message, payload) in std::mem::take(&mut self.panel.out) {
+            match message {
+                FromPlugin::Settings { page, .. } => {
+                    assert_eq!(page.check(payload.len()), Ok(()));
+                    self.page = *page;
+                }
+                message => self.panel.out.push((message, payload)),
+            }
+        }
+    }
+
+    fn set(&mut self, id: &str, value: Value) {
+        assert!(self.page.takes(id, &value), "{id}");
+        let (session, id) = (1, id.into());
+        self.tell(ToPlugin::Set { session, id, value }, &[]);
+    }
+
+    fn open_panel(&mut self, bytes: &[u8]) {
+        let size = bytes.len() as u64;
+        let open = ToPlugin::Open {
+            api: 2,
+            record: Some(RecordOutcome::Data { size }),
+            app: None,
+            account: None,
+        };
+        self.tell(open, bytes);
+    }
+
+    fn detail(&self, id: &str) -> &str {
+        &self.page.row(id).unwrap().detail
+    }
+}
+
+#[test]
+fn the_settings_are_kept_without_a_panel() {
+    let mut sheet = Sheet::open(Some(RecordOutcome::Empty), &[]);
+    assert!(!sheet.page.takes("key", &Value::Text("k".into())), "off");
+    sheet.set("place", Value::Chosen("replace".into()));
+    let (request, _) = sheet.panel.record().expect("saved");
+    let saved = |request| ToPlugin::Saved {
+        request,
+        outcome: SaveOutcome::Saved,
+    };
+    sheet.tell(saved(request), &[]);
+    sheet.set("cloud", Value::On(true));
+    assert!(sheet.detail("cloud").contains("不会上传"));
+    let (request, _) = sheet.panel.record().expect("saved");
+    sheet.set("key", Value::Text("密钥".into()));
+    assert!(sheet.page.trouble.as_ref().unwrap().text.contains("不像"));
+    sheet.set("key", Value::Text(" k3y ".into()));
+    let row = &sheet.page.row("key").unwrap().kind;
+    assert!(matches!(row, Row::Secret { filled: true, .. }));
+    assert!(!serde_json::to_string(&sheet.page).unwrap().contains("k3y"));
+    sheet.tell(saved(request), &[]);
+    let (_, record) = sheet.panel.record().expect("what came meanwhile");
+    let kept = crate::settings::Settings::decode(&record);
+    assert_eq!((kept.replace, kept.cloud, &*kept.key), (true, true, "k3y"));
+    sheet.tell(ToPlugin::SettingsClose { session: 1 }, &[]);
+    assert!(sheet.panel.plugin.shared.lock().settings.key.is_empty());
+}
+
+#[test]
+fn a_panel_beside_the_settings_does_what_they_say() {
+    let dir = Folder::new();
+    let path = dir.file("a.png", &picture());
+    let mut sheet = Sheet::open(Some(RecordOutcome::Empty), &[]);
+    sheet.set("cloud", Value::On(true));
+    sheet.set("key", Value::Text("secret".into()));
+    // The record that comes with it is older.
+    sheet.open_panel(br#"{"level":"smaller"}"#);
+    for gone in ["cloud", "local", "beside", "replace", "key", "change_key"] {
+        assert!(sheet.panel.tree.find(gone).is_none(), "{gone}");
+    }
+    assert!(sheet.panel.text("place-meaning").contains("我的扩展"));
+    sheet.panel.drop(&[&path]);
+    sheet.panel.work();
+    assert_eq!(sheet.panel.requests().len(), 1, "to Tinify");
+    sheet.set("cloud", Value::On(false));
+    assert!(sheet.panel.tree.find("smaller").is_some());
+    sheet.panel.click("lossless");
+    // Either is closed without taking the other's away.
+    sheet.tell(ToPlugin::Close, &[]);
+    sheet.set("place", Value::Chosen("replace".into()));
+    let state = sheet.panel.plugin.shared.lock();
+    assert_eq!(state.settings.level, crate::settings::Level::Lossless);
+    assert!(state.settings.replace && !state.settings.key.is_empty());
+}
+
+#[test]
+fn settings_that_cannot_be_kept_are_not_changed() {
+    let mut sheet = Sheet::open(Some(RecordOutcome::Failed), &[]);
+    sheet.set("place", Value::Chosen("replace".into()));
+    assert!(sheet.page.trouble.is_some() && sheet.panel.record().is_none());
+    assert!(!sheet.panel.plugin.shared.lock().settings.replace);
 }
 
 #[test]

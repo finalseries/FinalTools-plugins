@@ -4,13 +4,14 @@
 //! recycle bin. Compression is this computer's own (`tinyimg-core`); with Tinify chosen and the person's own key, the
 //! picture goes to that service instead (`https://api.tinify.com`), and the panel says so.
 //!
-//! [`state`] is what there is and what happens to it, [`panel`] how it is shown, [`work`] the threads that do the work,
-//! [`files`] what is written, [`tinify`] the service, [`desktop`] what Windows is asked for.
+//! [`state`] is what there is and what happens to it, [`panel`] how it is shown, [`page`] its settings in FinalTools, [`work`]
+//! the threads that do the work, [`files`] what is written, [`tinify`] the service, [`desktop`] what Windows is asked for.
 
 #![deny(unsafe_code)]
 
 mod desktop;
 mod files;
+mod page;
 mod panel;
 mod settings;
 mod state;
@@ -20,10 +21,11 @@ mod work;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use ft_plugin_guest::core::protocol::{Level as Loud, ToPlugin};
+use ft_plugin_guest::core::protocol::{Level as Loud, RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin};
 
@@ -42,6 +44,8 @@ pub struct TinyImg {
     /// The work goes on by itself. Off in tests, which do it step by step.
     threads: bool,
     started: bool,
+    /// Whether this FinalTools has a page for the settings, so that the panel has none.
+    apart: fn(&Host) -> bool,
 }
 
 #[cfg(windows)]
@@ -60,6 +64,7 @@ impl TinyImg {
             copies: Arc::default(),
             threads,
             started: false,
+            apart: |host| host.takes_settings(),
         }
     }
 
@@ -266,6 +271,17 @@ fn take_in(shared: &Shared, paths: Vec<PathBuf>, order: Order) {
     });
 }
 
+impl TinyImg {
+    /// What came of something the person or FinalTools did is saved, shown and worked on.
+    fn go_on(&self, mut state: MutexGuard<'_, State>) {
+        state.pump();
+        state.save();
+        state.draw();
+        drop(state);
+        self.shared.wake();
+    }
+}
+
 impl Plugin for TinyImg {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         if self.threads && !self.started {
@@ -279,6 +295,7 @@ impl Plugin for TinyImg {
                 match message {
                     ToPlugin::Open { record, .. } => {
                         state.remote = host.remote();
+                        state.apart = (self.apart)(host);
                         state.opened(record, payload);
                     }
                     ToPlugin::Close => state.closed(),
@@ -289,12 +306,29 @@ impl Plugin for TinyImg {
                 }
             }
         }
+        self.go_on(self.shared.lock());
+    }
+
+    fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {
         let mut state = self.shared.lock();
-        state.pump();
-        state.save();
-        state.draw();
-        drop(state);
-        self.shared.wake();
+        state.remote = host.remote();
+        state.apart = true;
+        state.settings_opened(record, bytes);
+    }
+
+    fn settings(&mut self, _: &mut Host) -> Page {
+        page::page(&self.shared.lock())
+    }
+
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        let mut state = self.shared.lock();
+        page::set(&mut state, id, &value)?;
+        self.go_on(state);
+        Ok(())
+    }
+
+    fn settings_closed(&mut self, _: &mut Host) {
+        self.shared.lock().settings_closed();
     }
 
     fn quit(&mut self, _: &mut Host) {

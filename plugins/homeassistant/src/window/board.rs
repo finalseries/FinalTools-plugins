@@ -21,6 +21,7 @@ use crate::kept::{Account, Chosen, Folder};
 use crate::link::{Link, Said, Status};
 use crate::login;
 use crate::net::Trouble;
+use crate::page;
 use crate::sign_in::{self, SignIn};
 use crate::token;
 
@@ -157,6 +158,8 @@ pub struct Board {
     _rests: Task<()>,
     pub sure: Option<Asks>,
     pub menu: bool,
+    /// Whether this FinalTools has a page for the settings, where the way out is.
+    pub apart: bool,
 
     /// What was done, and whether it went wrong.
     pub said: Option<(SharedString, bool)>,
@@ -175,6 +178,7 @@ impl Board {
         let bell = Bell::default();
         let rings = bell.clone();
         let sign_in = SignIn::new(begin.tools.ways.clone(), move || rings.ring());
+        let apart = begin.remote.takes_settings();
         let mut board = Board {
             account: None,
             chosen: begin.folder.chosen(),
@@ -207,6 +211,7 @@ impl Board {
             _rests: Task::ready(()),
             sure: None,
             menu: false,
+            apart,
             said: None,
             _unsaid: Task::ready(()),
             pictures: HashMap::new(),
@@ -317,6 +322,7 @@ impl Board {
             (self.token, self.words) = (None, String::new());
             let line = Line::new(account, self.tools.patience, Bell::default());
             self.enter(line, cx);
+            self.remote.settings(page::page(&self.folder, false));
         }
         self.tell();
         cx.notify();
@@ -693,12 +699,10 @@ impl Board {
             self.say("没能删掉登录信息，请再试一次", true, cx);
             return;
         }
-        self.link = None;
-        self.drop_open();
-        (self.said, self.words, self.leftover) = Default::default();
-        self._told = Task::ready(());
-        self.sign_in.wrong(None);
-        if let Some(account) = self.account.take() {
+        let account = self.account.take();
+        self.signed_off(cx);
+        self.remote.settings(page::page(&self.folder, false));
+        if let Some(account) = account {
             // It is gone from this computer whether or not Home Assistant hears of it.
             let told = cx
                 .background_executor()
@@ -706,15 +710,24 @@ impl Board {
             cx.spawn(async move |board, cx| {
                 if told.await.is_err() {
                     let _ = board.update(cx, |board, cx| {
-                        let text = "这台电脑已退出。没能告诉 Home Assistant，可以在它的「个人资料 › 安全」里删掉这次登录";
-                        board.sign_in.wrong(Some(text.into()));
+                        board.sign_in.wrong(Some(page::UNTOLD.into()));
                         cx.notify();
                     });
                 }
             })
             .detach();
         }
+    }
+
+    /// The account is gone from this computer, and so is what was seen with it.
+    pub fn signed_off(&mut self, cx: &mut Context<Self>) {
+        (self.link, self.account) = (None, None);
+        self.drop_open();
+        (self.said, self.words, self.leftover) = Default::default();
+        self._told = Task::ready(());
+        self.sign_in.wrong(None);
         self.look();
+        cx.notify();
     }
 
     pub fn to_top(&self) {

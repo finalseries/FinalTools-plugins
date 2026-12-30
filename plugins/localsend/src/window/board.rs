@@ -1766,7 +1766,7 @@ impl BoardView {
             )
             .hover(|d| d.bg(theme::fill()))
             .on_click(cx.listener(|view, _, window, cx| view.turn(Page::Address, window, cx)));
-        div()
+        let page = div()
             .id("page")
             .flex_1()
             .min_h_0()
@@ -1774,50 +1774,55 @@ impl BoardView {
             .track_scroll(&self.page_at)
             .px(px(self.beside_page()))
             .pt(px(4.))
-            .pb(px(20.))
-            .child(
-                group()
-                    .child(name)
-                    .child(
-                        line()
-                            .border_t_1()
-                            .border_color(theme::line())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .child("接收")
-                                    .child(small(12., 17.).child(about)),
-                            )
-                            .child(receive),
-                    )
-                    .child(
-                        div()
-                            .border_t_1()
-                            .border_color(theme::line())
-                            .when(!on, |d| d.opacity(0.5))
-                            .child(place),
-                    ),
-            )
-            .when(!board.usual, |d| {
-                d.child(div().mt(px(4.)).px(px(4.)).flex().child(usual))
-            })
-            .child(title("设备"))
-            .child(group().child(address))
-            .child(title("自动接收"))
-            .child(
-                group()
-                    .when(!on, |d| d.opacity(0.5))
-                    .map(|d| match friends.is_empty() {
-                        true => d.child(none),
-                        false => d.children(friends),
-                    }),
-            )
-            .child(
-                small(12., 17.)
-                    .mt(px(7.))
-                    .px(px(12.))
-                    .child("这些设备发来的文件会直接保存，不再询问。仅支持加密连接。"),
-            )
+            .pb(px(20.));
+        if board.apart {
+            let at = "名称、接收、保存位置和自动接收的设备，在「管理中心 › 我的扩展 › LocalSend 互传」里设置。";
+            let at = small(12., 17.).mt(px(9.)).px(px(12.)).child(at);
+            return page.child(group().child(address)).child(at);
+        }
+        page.child(
+            group()
+                .child(name)
+                .child(
+                    line()
+                        .border_t_1()
+                        .border_color(theme::line())
+                        .child(
+                            div()
+                                .flex_1()
+                                .child("接收")
+                                .child(small(12., 17.).child(about)),
+                        )
+                        .child(receive),
+                )
+                .child(
+                    div()
+                        .border_t_1()
+                        .border_color(theme::line())
+                        .when(!on, |d| d.opacity(0.5))
+                        .child(place),
+                ),
+        )
+        .when(!board.usual, |d| {
+            d.child(div().mt(px(4.)).px(px(4.)).flex().child(usual))
+        })
+        .child(title("设备"))
+        .child(group().child(address))
+        .child(title("自动接收"))
+        .child(
+            group()
+                .when(!on, |d| d.opacity(0.5))
+                .map(|d| match friends.is_empty() {
+                    true => d.child(none),
+                    false => d.children(friends),
+                }),
+        )
+        .child(
+            small(12., 17.)
+                .mt(px(7.))
+                .px(px(12.))
+                .child("这些设备发来的文件会直接保存，不再询问。仅支持加密连接。"),
+        )
     }
 
     fn by_address(&mut self, cx: &mut Context<Self>) -> Div {

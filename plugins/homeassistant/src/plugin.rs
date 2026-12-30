@@ -1,12 +1,13 @@
 //! What FinalTools speaks with: it hands on what it hears to the window in the panel ([`crate::app`]), or, for a FinalTools
 //! that has no place for one, to a panel of components and the thread that draws it when the house changed.
 
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::protocol::ToPlugin;
+use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 
 use crate::app::{self, Ask};
@@ -15,7 +16,7 @@ use crate::link::{Link, Patience};
 use crate::panel::{Desktop, Panel};
 use crate::sign_in::Ways;
 use crate::window::{Begin, Bell, Line, Tools};
-use crate::{login, win};
+use crate::{login, page, win};
 
 /// How long `Open` waits for the house, so that the first tree is mostly the real one.
 const FIRST: Duration = Duration::from_millis(150);
@@ -60,6 +61,10 @@ impl Desktop for Windows {
 pub struct HomeAssistant {
     /// Only for a FinalTools without a place for the window.
     open: Option<Arc<Mutex<Panel>>>,
+    /// Home Assistant could not be told that the person signed out in the settings.
+    untold: Arc<AtomicBool>,
+    /// Ends when it was told, or not.
+    telling: Option<Receiver<()>>,
 }
 
 fn held(panel: &Mutex<Panel>) -> MutexGuard<'_, Panel> {
@@ -129,6 +134,33 @@ impl HomeAssistant {
             }
         }
     }
+
+    /// The account is gone from this computer when this returns, and Home Assistant is told.
+    fn sign_out(&mut self, host: &Host) -> Result<(), String> {
+        let folder = Folder::new(host.data_dir());
+        let account = folder.account();
+        if !folder.forget_account() {
+            return Err("没能删掉登录信息，请再试一次".into());
+        }
+        // A FinalTools with a page for the settings has a place for the window as well.
+        if host.is_hosted() {
+            app::ask(Ask::SignedOut);
+        }
+        let Some(account) = account else {
+            return Ok(());
+        };
+        let (untold, remote) = (self.untold.clone(), host.remote());
+        let (done, telling) = channel();
+        std::thread::spawn(move || {
+            if login::sign_out(&account).is_err() {
+                untold.store(true, Ordering::Relaxed);
+                remote.settings(page::page(&folder, true));
+            }
+            let _ = done.send(());
+        });
+        self.telling = Some(telling);
+        Ok(())
+    }
 }
 
 impl Plugin for HomeAssistant {
@@ -163,7 +195,27 @@ impl Plugin for HomeAssistant {
         }
     }
 
+    fn settings_open(&mut self, _: Option<RecordOutcome>, _: &[u8], _: &mut Host) {
+        self.untold.store(false, Ordering::Relaxed);
+    }
+
+    fn settings(&mut self, host: &mut Host) -> Page {
+        let folder = Folder::new(host.data_dir());
+        page::page(&folder, self.untold.load(Ordering::Relaxed))
+    }
+
+    fn changed(&mut self, id: &str, _: Value, host: &mut Host) -> Result<(), String> {
+        match id {
+            page::SIGN_OUT => self.sign_out(host),
+            _ => Ok(()),
+        }
+    }
+
     fn quit(&mut self, host: &mut Host) {
+        // Mostly it takes no longer than the person takes to leave.
+        if let Some(telling) = self.telling.take() {
+            let _ = telling.recv_timeout(LAST);
+        }
         match host.is_hosted() {
             true => app::end(),
             false => self.close(),

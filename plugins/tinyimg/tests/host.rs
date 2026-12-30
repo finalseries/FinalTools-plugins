@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, workspace, Run};
@@ -100,6 +101,35 @@ fn every_test_picture_is_compressed_beside_its_original() {
         assert_eq!(written, results, "{level}");
         run.quit();
     }
+}
+
+/// The last page of the settings that was sent.
+fn page(seen: &[Action]) -> &Page {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    });
+    page.expect("a page")
+}
+
+#[test]
+fn its_settings_are_in_one_place_with_either_finaltools() {
+    let mut run = Run::start(program(), |_| ());
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    assert!(page(&seen).row("place").is_some());
+    let replace = Value::Chosen("replace".into());
+    let seen = run.tell(|h| assert_eq!(h.set("place", replace), None));
+    assert!(page(&seen).trouble.is_none());
+    let kept = seen.iter().any(|a| matches!(a, Action::Save { .. }));
+    assert!(kept, "it is kept though there is no panel");
+    let seen = run.tell(|h| h.open(Some(Record::Empty)));
+    let open = tree(&mut run, seen, |tree| tree.find("balanced").is_some());
+    assert!(open.find("replace").is_none() && open.find("cloud").is_none());
+    run.quit();
+    let mut run = Run::start_before_settings(program(), |_| ());
+    let seen = run.tell(|h| h.open(Some(Record::Empty)));
+    tree(&mut run, seen, |tree| tree.find("replace").is_some());
+    run.quit();
 }
 
 /// Regression: the pictures were compressed on the thread that answers FinalTools, so that nothing on the panel moved

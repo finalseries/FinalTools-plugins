@@ -1,4 +1,4 @@
-//! What the panel shows: the settings, and a place to drop a file on.
+//! What the panel shows: a place to drop a file on and, for a FinalTools without a page for them ([`crate::page`]), the settings.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -27,6 +27,24 @@ pub(crate) struct Look<'a> {
     pub refused: Option<&'a str>,
     /// Why there is no preview any more, if nobody closed it.
     pub broken: Option<&'a str>,
+    /// Whether this FinalTools has a page for the settings, so that the panel has none.
+    pub apart: bool,
+}
+
+/// What is said of it, and the button that is about it.
+pub(crate) fn trouble(trouble: &Trouble) -> (String, &'static str, &'static str) {
+    match trouble {
+        Trouble::Unread => {
+            let says = "设置文件现在打不开，先使用默认设置。原来的设置没有动。";
+            (says.into(), LOOK, "重新读取")
+        }
+        Trouble::Damaged(name) => {
+            let says = format!(
+                "设置已损坏，现在使用默认设置。原来的内容保留在插件的数据文件夹里，文件名是 {name}"
+            );
+            (says, UNDERSTOOD, "知道了")
+        }
+    }
 }
 
 /// The id of an extension's row: the panel may show one that is gone by now, so its place in the list will not do.
@@ -39,35 +57,31 @@ pub fn row(extension: &str) -> String {
 pub(crate) fn of(look: &Look) -> Tree {
     let settings = look.settings;
     let mut all = Vec::new();
-    match &look.trouble {
-        Some(Trouble::Unread) => {
-            let says = "设置文件现在打不开，先使用默认设置。原来的设置没有动。";
-            all.push(text("trouble", says, TextStyle::Body));
-            all.push(button(LOOK, "重新读取"));
-        }
-        Some(Trouble::Damaged(name)) => {
-            let says = format!(
-                "设置已损坏，现在使用默认设置。原来的内容保留在插件的数据文件夹里，文件名是 {name}"
-            );
-            all.push(text("trouble", &says, TextStyle::Body));
-            all.push(button(UNDERSTOOD, "知道了"));
-        }
-        None => {}
+    if let Some(what) = &look.trouble {
+        let (says, id, label) = trouble(what);
+        all.push(text("trouble", &says, TextStyle::Body));
+        all.push(button(id, label));
     }
-    all.push(toggle(ON, "空白键预览", settings.on, true));
+    if !look.apart {
+        all.push(toggle(ON, "空白键预览", settings.on, true));
+    } else if !settings.on {
+        all.push(text("off", "空白键预览现在关着", TextStyle::Body));
+    }
     if settings.on && !look.works {
         let says = "现在无法使用：Windows 没有把按键告诉这个插件。";
         all.push(text("deaf", says, TextStyle::Body));
         all.push(button(RETRY, "重试"));
     }
-    all.push(toggle(
-        HOLD,
-        "按住时预览：按住空白键才显示，放开就关闭",
-        settings.hold,
-        settings.on,
-    ));
-    let leaves = "离开时关闭：切换到其他窗口时关闭预览，固定的除外";
-    all.push(toggle(LEAVE, leaves, settings.leave, settings.on));
+    if !look.apart {
+        all.push(toggle(
+            HOLD,
+            "按住时预览：按住空白键才显示，放开就关闭",
+            settings.hold,
+            settings.on,
+        ));
+        let leaves = "离开时关闭：切换到其他窗口时关闭预览，固定的除外";
+        all.push(toggle(LEAVE, leaves, settings.leave, settings.on));
+    }
     let limits = "在文件资源管理器或桌面选取文件，按空白键预览，再按一次关闭。固定的预览会一直留着，直到把它关闭。\
         以管理员身份运行的窗口里没有作用。要在关闭这个面板后继续使用，请保持「在后台运行」开启。";
     all.push(text("limits", limits, TextStyle::Hint));
@@ -88,6 +102,20 @@ pub(crate) fn of(look: &Look) -> Tree {
     all.push(text("so_far", so_far, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
+    if look.apart {
+        let place = "空白键的开关、略过的类型：管理中心 › 我的扩展 › 文件预览";
+        all.push(text("apart", place, TextStyle::Hint));
+    } else {
+        skips(look, &mut all);
+    }
+    let kind = Kind::Column { children: all };
+    Tree {
+        root: node("all", kind),
+    }
+}
+
+fn skips(look: &Look, all: &mut Vec<Node>) {
+    let settings = look.settings;
     all.push(text("skips", "略过的类型", TextStyle::Title));
     let what = "这些扩展名的文件只显示信息，不读取内容。";
     all.push(text("skips_what", what, TextStyle::Hint));
@@ -115,10 +143,6 @@ pub(crate) fn of(look: &Look) -> Tree {
         });
         let rows = rows.collect();
         all.push(node(SKIP, Kind::List { rows }));
-    }
-    let kind = Kind::Column { children: all };
-    Tree {
-        root: node("all", kind),
     }
 }
 
@@ -177,16 +201,28 @@ mod tests {
                 Some(Trouble::Unread),
                 Some(Trouble::Damaged("a".into())),
             ] {
-                let tree = of(&Look {
+                let mut look = Look {
                     settings,
                     trouble: trouble.clone(),
                     works: false,
                     draft: "mp",
                     refused: Some("x"),
                     broken: Some("x"),
-                });
+                    apart: false,
+                };
+                let tree = of(&look);
                 assert_eq!(tree.check(), Ok(()));
                 assert!(tree.find(RETRY).is_some());
+                look.apart = true;
+                let tree = of(&look);
+                assert_eq!(tree.check(), Ok(()));
+                assert!(tree.find(RETRY).is_some() && tree.find("file").is_some());
+                for set in [ON, HOLD, LEAVE, EXTENSION, SKIP] {
+                    assert!(tree.find(set).is_none(), "{set} is on the page");
+                }
+                let page = crate::page::of(&look);
+                assert_eq!(page.check(0), Ok(()));
+                assert!(page.row(RETRY).is_some());
             }
         }
     }

@@ -27,6 +27,7 @@ pub mod login;
 #[path = "../../../shared/mail.rs"]
 mod mail;
 pub mod net;
+pub mod page;
 pub mod panel;
 mod plugin;
 pub mod sign_in;

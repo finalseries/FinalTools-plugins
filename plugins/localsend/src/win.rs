@@ -39,11 +39,12 @@ use windows::Win32::UI::Shell::{
     SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateIconFromResourceEx, GetWindow, GetWindowLongPtrW, PostMessageW,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ASFW_ANY, GWL_STYLE, GW_ENABLEDPOPUP,
-    HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDCANCEL, LR_DEFAULTCOLOR, SWP_FRAMECHANGED,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    WINDOWPOS, WM_COMMAND, WM_NCDESTROY, WM_SETICON, WM_WINDOWPOSCHANGED, WS_CAPTION, WS_POPUP,
+    AllowSetForegroundWindow, CreateIconFromResourceEx, GetForegroundWindow, GetWindow,
+    GetWindowLongPtrW, PostMessageW, SendMessageW, SetWindowLongPtrW, SetWindowPos, ASFW_ANY,
+    GWL_STYLE, GW_ENABLEDPOPUP, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IDCANCEL, LR_DEFAULTCOLOR,
+    SWP_FRAMECHANGED, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WINDOWPOS, WM_COMMAND, WM_NCDESTROY, WM_SETICON, WM_WINDOWPOSCHANGED,
+    WS_CAPTION, WS_POPUP,
 };
 
 /// Encrypts for this Windows account.
@@ -98,6 +99,12 @@ pub fn compose(name: &mut String) {
 pub fn let_front() {
     // SAFETY: takes no pointer.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+}
+
+/// The window the person is in, which is FinalTools' while they do something there.
+pub fn foremost() -> isize {
+    // SAFETY: takes nothing and has no conditions.
+    unsafe { GetForegroundWindow() }.0 as isize
 }
 
 /// For a thread that asks for pictures, once.

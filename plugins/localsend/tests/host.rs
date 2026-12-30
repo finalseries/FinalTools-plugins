@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::settings::{Kind as Row, Page, Value};
 use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
@@ -116,6 +117,44 @@ fn it_is_small_while_it_waits_and_does_nothing_before_the_first_use() {
     std::thread::sleep(Duration::from_millis(300));
     println!("not used yet: {} KiB", run.memory() >> 10);
     run.quit_and(|own| assert_eq!(std::fs::read_dir(own).unwrap().count(), 0));
+}
+
+/// The last page of the settings that was sent.
+fn page(seen: &[Action]) -> &Page {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    });
+    page.expect("a page")
+}
+
+#[test]
+fn it_is_set_without_its_panel() {
+    let _alone = alone();
+    let settings = Settings {
+        only_here: Some(0),
+        ..Settings::default()
+    };
+    let mut run = Run::start(program(), |own| {
+        assert!(Store::new(own.into()).keep(&settings));
+    });
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    assert_eq!(
+        page(&seen).row("receive").unwrap().kind,
+        Row::Switch { on: true }
+    );
+    let name = Value::Text("书房".into());
+    let seen = run.tell(|h| assert_eq!(h.set("name", name), None));
+    assert!(page(&seen).trouble.is_none());
+    let seen = run.tell(|h| assert_eq!(h.set("receive", Value::On(false)), None));
+    let off = Row::Switch { on: false };
+    assert_eq!(page(&seen).row("receive").unwrap().kind, off);
+    assert!(page(&seen).row("place").unwrap().off);
+    run.tell(|h| h.close_settings());
+    run.quit_and(|own| {
+        let kept = std::fs::read_to_string(own.join("settings.json")).unwrap();
+        assert!(kept.contains("书房"), "{kept}");
+    });
 }
 
 /// Does FinalTools' part until the plug-in names the window that is its panel.

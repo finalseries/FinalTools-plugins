@@ -5,8 +5,9 @@ pub(super) mod folder;
 
 use std::time::{Duration, Instant};
 
-use ft_plugin_guest::core::ui::{Event, Kind, Tree};
-use ft_plugin_run::host::Action;
+use ft_plugin_guest::core::settings::{Kind, Page, Value};
+use ft_plugin_guest::core::ui::Tree;
+use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::Run;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
@@ -23,13 +24,25 @@ pub fn tree(run: &mut Run, received: &[Action], enough: impl Fn(&Tree) -> bool) 
     }
 }
 
+/// Sets a row of the settings' page, as 我的扩展 does, and says what that page is then.
+pub fn set(run: &mut Run, id: &str, value: Value) -> Page {
+    let mut last = None;
+    let opened = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    let set = run.tell(|h| assert_eq!(h.set(id, value), None, "{id}"));
+    for action in opened.into_iter().chain(set) {
+        if let Action::Settings { page, .. } = action {
+            last = Some(page);
+        }
+    }
+    run.tell(|h| h.close_settings());
+    let page = Page::clone(&last.expect("a page"));
+    assert_eq!(page.trouble, None);
+    page
+}
+
 pub fn switch(run: &mut Run, id: &str, on: bool) {
-    let received = run.tell(|h| h.event(Event::Switched { id: id.into(), on }));
-    tree(
-        run,
-        &received,
-        |t| matches!(t.find(id).map(|n| &n.kind), Some(Kind::Toggle { on: value, .. }) if *value == on),
-    );
+    let page = set(run, id, Value::On(on));
+    assert_eq!(page.row(id).unwrap().kind, Kind::Switch { on });
 }
 
 pub fn nap(ms: u64) {
