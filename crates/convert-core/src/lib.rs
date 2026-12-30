@@ -6,6 +6,8 @@
 //! - `picture`: decodes and encodes with Windows' own codecs, a few rows at a time;
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
+//! - `media`: sound and moving pictures, by FFmpeg;
+//! - [`kit`]: where FFmpeg is, or is fetched from;
 //! - `place`: where a result goes. No file that is there is ever replaced, and one that is not whole never has its name.
 //!
 //! Files come from anywhere, so this belongs in a process of its own that ends with the work.
@@ -14,6 +16,10 @@
 #![deny(unsafe_code)]
 
 mod book;
+#[allow(unsafe_code)]
+pub mod kit;
+#[allow(unsafe_code)]
+mod media;
 #[allow(unsafe_code)]
 mod picture;
 #[allow(unsafe_code)]
@@ -35,6 +41,9 @@ const AT_ONCE: usize = 4;
 pub enum Kind {
     Picture,
     Pdf,
+    /// With pictures that move, and mostly sound.
+    Video,
+    Sound,
 }
 
 /// What a file is, by its name.
@@ -44,13 +53,26 @@ pub fn kind(path: &Path) -> Option<Kind> {
         "heif", "avif", "arw", "cr2", "cr3", "crw", "dng", "nef", "nrw", "orf", "pef", "raf",
         "raw", "rw2", "srw", "3fr",
     ];
+    // Not `ts`, which is mostly something else.
+    const VIDEOS: [&str; 20] = [
+        "mp4", "m4v", "mov", "qt", "mkv", "webm", "avi", "wmv", "asf", "flv", "f4v", "mpg", "mpeg",
+        "vob", "mts", "m2ts", "3gp", "3g2", "rm", "rmvb",
+    ];
+    const SOUNDS: [&str; 21] = [
+        "mp3", "m4a", "m4b", "aac", "wav", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff",
+        "caf", "ape", "wv", "amr", "ac3", "eac3", "dts", "mka", "tta",
+    ];
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     if extension == "pdf" {
         return Some(Kind::Pdf);
     }
-    PICTURES
-        .contains(&extension.as_str())
-        .then_some(Kind::Picture)
+    let kinds = [
+        (&PICTURES[..], Kind::Picture),
+        (&VIDEOS, Kind::Video),
+        (&SOUNDS, Kind::Sound),
+    ];
+    let of = |k: &(&[&str], Kind)| k.0.contains(&extension.as_str());
+    kinds.into_iter().find(of).map(|k| k.1)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -64,6 +86,37 @@ pub enum To {
     OnePdf,
     /// Each page of a PDF into a PDF.
     Pages,
+    Mp4,
+    Webm,
+    Gif,
+    /// The sound of a file.
+    Mp3,
+    M4a,
+    Wav,
+    Flac,
+}
+
+impl To {
+    /// Whether FFmpeg does it.
+    pub fn takes_ffmpeg(self) -> bool {
+        use To::*;
+        matches!(self, Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac)
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            To::Png => "png",
+            To::Jpg => "jpg",
+            To::Pdf | To::OnePdf | To::Pages => "pdf",
+            To::Mp4 => "mp4",
+            To::Webm => "webm",
+            To::Gif => "gif",
+            To::Mp3 => "mp3",
+            To::M4a => "m4a",
+            To::Wav => "wav",
+            To::Flac => "flac",
+        }
+    }
 }
 
 /// What all of these can be made into. Nothing when one of them is of no kind that is known. What a file is already is left
@@ -82,6 +135,21 @@ pub fn offers(files: &[PathBuf]) -> Vec<To> {
     let pictures = kinds.contains(&Kind::Picture);
     let pdfs = kinds.contains(&Kind::Pdf);
     let mut to = Vec::new();
+    let is_media = |k: &Kind| matches!(k, Kind::Video | Kind::Sound);
+    if kinds.iter().any(is_media) {
+        // Together with others there is nothing all of them can be.
+        if kinds.iter().all(is_media) {
+            let all = |kind| kinds.iter().all(|k| *k == kind);
+            let more: &[To] = match (all(Kind::Video), all(Kind::Sound)) {
+                (true, _) => &[To::Mp4, To::Gif, To::Mp3, To::Webm, To::M4a],
+                (_, true) => &[To::Mp3, To::Wav, To::Flac, To::M4a],
+                _ => &[To::Mp3, To::M4a],
+            };
+            let is_new = |t: &&To| !all_named(&[t.extension()]);
+            to.extend(more.iter().filter(is_new));
+        }
+        return to;
+    }
     if !all_named(&["jpg", "jpeg", "jpe", "jfif"]) {
         to.push(To::Jpg);
     }
@@ -111,6 +179,17 @@ pub enum Failed {
     TooLarge,
     /// A PDF that asks for a password.
     Locked,
+    /// There are no moving pictures in it.
+    NoPictures,
+    NoSound,
+    /// It goes on for longer than is taken for a GIF.
+    TooLong,
+    /// FFmpeg is not here.
+    NoFfmpeg,
+    /// FFmpeg did not come, or is not what was asked for.
+    Offline,
+    /// What FFmpeg said when it did not do it: mostly that something is wrong with the file.
+    Said(String),
     /// It cannot be read, or the result not be written.
     File(io::Error),
     Cancelled,
@@ -123,6 +202,12 @@ impl fmt::Display for Failed {
             Failed::Damaged => write!(f, "damaged"),
             Failed::TooLarge => write!(f, "too large"),
             Failed::Locked => write!(f, "asks for a password"),
+            Failed::NoPictures => write!(f, "has no moving pictures"),
+            Failed::NoSound => write!(f, "has no sound"),
+            Failed::TooLong => write!(f, "too long"),
+            Failed::NoFfmpeg => write!(f, "no FFmpeg"),
+            Failed::Offline => write!(f, "FFmpeg could not be fetched"),
+            Failed::Said(said) => write!(f, "FFmpeg: {}", said.trim()),
             Failed::File(e) => write!(f, "{e}"),
             Failed::Cancelled => write!(f, "cancelled"),
         }
@@ -147,6 +232,14 @@ pub struct Done {
     pub result: Result<PathBuf>,
 }
 
+/// What is told while it goes on.
+#[derive(Debug)]
+pub enum Told {
+    /// How much of the file of this number is done, of 1. Not of every one it is known.
+    Part(usize, f32),
+    Done(Done),
+}
+
 /// Whether to go on. Asked between two steps, none of which takes long.
 pub(crate) struct Go<'a>(&'a AtomicBool);
 
@@ -159,10 +252,22 @@ impl Go<'_> {
     }
 }
 
-/// Makes `files` into `to`, each beside itself. `done` is told of each when it is, from any thread. When `cancel` is set, what
-/// is not finished fails with [`Failed::Cancelled`] and leaves nothing behind.
-pub fn convert(files: &[PathBuf], to: To, cancel: &AtomicBool, done: &(dyn Fn(Done) + Sync)) {
+/// Puts FFmpeg into this folder. `tell` hears how much of it is there, of 1.
+pub fn fetch(folder: &Path, cancel: &AtomicBool, tell: &dyn Fn(f32)) -> Result<PathBuf> {
+    kit::fetch(folder, &Go(cancel), tell)
+}
+
+/// Makes `files` into `to`, each beside itself. `tell` hears of each when it is done, from any thread. When `cancel` is set,
+/// what is not finished fails with [`Failed::Cancelled`] and leaves nothing behind. `ffmpeg` is only used for what takes it.
+pub fn convert(
+    files: &[PathBuf],
+    to: To,
+    ffmpeg: Option<&Path>,
+    cancel: &AtomicBool,
+    tell: &(dyn Fn(Told) + Sync),
+) {
     let go = Go(cancel);
+    let done = |done| tell(Told::Done(done));
     if to == To::OnePdf {
         let (file, result) = match one(files, &go) {
             Ok(path) => (0, Ok(path)),
@@ -176,12 +281,24 @@ pub fn convert(files: &[PathBuf], to: To, cancel: &AtomicBool, done: &(dyn Fn(Do
             let n = next.fetch_add(1, Ordering::Relaxed);
             files.get(n).map(|f| (n, f))
         } {
-            let result = go.on().and_then(|()| each(path, to, &go));
+            let part = |part| tell(Told::Part(file, part));
+            let result = go.on().and_then(|()| match (to.takes_ffmpeg(), ffmpeg) {
+                (false, _) => each(path, to, &go),
+                (_, None) => Err(Failed::NoFfmpeg),
+                (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
+                    media::make(program, path, to, out, &go, &part)
+                }),
+            });
             done(Done { file, result });
         }
     };
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get() / 2);
-    let threads = cores.clamp(1, AT_ONCE).min(files.len());
+    // One film takes all of the computer that there is.
+    let at_once = match to {
+        To::Mp4 | To::Webm | To::Gif => 1,
+        _ => AT_ONCE,
+    };
+    let threads = cores.clamp(1, at_once).min(files.len());
     std::thread::scope(|all| {
         for _ in 1..threads {
             all.spawn(work);
@@ -199,6 +316,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             place::file(&[path], "pdf", go, |to| book.save(to))
         }
         (Kind::Pdf, To::Png | To::Jpg) => pages(path, to, go),
+        (Kind::Video | Kind::Sound, _) => Err(Failed::Unknown),
         (Kind::Pdf, _) => {
             let from = book::Source::read(path)?;
             place::several(path, "pdf", from.count(), go, |n, to| {
@@ -210,24 +328,16 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     }
 }
 
-fn extension(to: To) -> &'static str {
-    match to {
-        To::Png => "png",
-        To::Jpg => "jpg",
-        _ => "pdf",
-    }
-}
-
 fn pictures(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     let from = picture::read(path)?;
-    place::several(path, extension(to), from.count(), go, |n, out| {
+    place::several(path, to.extension(), from.count(), go, |n, out| {
         from.open(n)?.save(to, out, go)
     })
 }
 
 fn pages(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
     let from = render::Pages::open(path)?;
-    place::several(path, extension(to), from.count(), go, |n, out| {
+    place::several(path, to.extension(), from.count(), go, |n, out| {
         let png = from.draw(n)?;
         picture::of_bytes(png)?.open(0)?.save(to, out, go)
     })
@@ -248,6 +358,7 @@ fn one(files: &[PathBuf], go: &Go) -> std::result::Result<PathBuf, (usize, Faile
                     let from = book::Source::read(path)?;
                     book.pages(&from, 0..from.count(), Some(path))
                 }
+                Kind::Video | Kind::Sound => Err(Failed::Unknown),
             }
         };
         add().map_err(|why| (n, why))?;
@@ -285,6 +396,12 @@ mod tests {
         assert_eq!(of(&["a.pdf", "b.png"]), [To::Jpg, To::Png, To::OnePdf]);
         assert_eq!(of(&["a.pdf", "b.exe"]), []);
         assert_eq!(of(&["png"]), []);
+        let film = [To::Mp4, To::Gif, To::Mp3, To::Webm, To::M4a];
+        assert_eq!(of(&["a.MOV", "b.mp4"]), film);
+        assert_eq!(of(&["a.mp4"]), film[1..]);
+        assert_eq!(of(&["a.mp3"]), [To::Wav, To::Flac, To::M4a]);
+        assert_eq!(of(&["a.mp3", "b.mkv"]), [To::Mp3, To::M4a]);
+        assert_eq!(of(&["a.mp4", "b.png"]), []);
         assert_eq!(of(&[]), []);
     }
 }

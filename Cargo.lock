@@ -718,6 +718,7 @@ dependencies = [
 name = "convert-core"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "gif",
  "image",
  "image-webp",
