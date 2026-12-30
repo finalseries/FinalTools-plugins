@@ -234,8 +234,10 @@ impl Reader {
     /// The left end and the right end of the first of those, in the middle of the line, from the corner of the content.
     #[track_caller]
     pub fn place(&self, shown: Shown, what: &str) -> ((i32, i32), (i32, i32)) {
-        let all = self.areas(shown, what);
-        let at = all.first().unwrap_or_else(|| panic!("{what} is not seen"));
+        // What changes between finding it and asking where it is leaves none until it is drawn again.
+        let mut looks = (0..20).map(|_| self.areas(shown, what));
+        let all = looks.find(|all| !all.is_empty());
+        let at = all.unwrap_or_else(|| panic!("{what} is not seen"))[0];
         let mut from = POINT {
             x: at.left,
             y: (at.top + at.bottom) / 2,
@@ -278,16 +280,17 @@ pub fn number(of: &Element, what: UIA_PROPERTY_ID) -> i32 {
     i32::try_from(&value).unwrap_or(-1)
 }
 
-/// The link the keys are at.
+/// The link the keys are at. None also if the content changed while it was gone through.
 pub fn at_link(reader: &Reader, shown: Shown) -> Option<String> {
     shown.drawn();
     let mut around = vec![reader.of(shown.content)];
     while let Some(of) = around.pop() {
         // SAFETY: only asks.
-        if unsafe { of.CurrentHasKeyboardFocus() }.is_ok_and(|is| is.as_bool())
-            && kind_of(&of) == UIA_HyperlinkControlTypeId
-        {
-            return Some(name_of(&of));
+        let (has_focus, kind) = unsafe { (of.CurrentHasKeyboardFocus(), of.CurrentControlType()) };
+        if has_focus.is_ok_and(|is| is.as_bool()) && kind == Ok(UIA_HyperlinkControlTypeId) {
+            // SAFETY: as above.
+            let name = unsafe { of.CurrentName() }.ok()?;
+            return Some(String::from_utf16_lossy(&name));
         }
         around.extend(reader.inside(&of));
     }

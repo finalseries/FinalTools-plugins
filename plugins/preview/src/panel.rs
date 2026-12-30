@@ -91,9 +91,8 @@ pub(crate) fn of(look: &Look) -> Tree {
         slim: true,
     };
     all.push(node("file", drop_zone));
-    let so_far =
-        "开发中：现在能显示图片、文本、PDF 和压缩文件的清单，能播放影音，其他文件只显示信息";
-    all.push(text("so_far", so_far, TextStyle::Hint));
+    let kinds = "能显示图片、文本、代码、Markdown、PDF 和压缩文件的清单，也能播放影片与声音。其他文件只显示信息。";
+    all.push(text("kinds", kinds, TextStyle::Hint));
 
     all.push(node("line2", Kind::Divider));
     all.push(text("skips", "略过的类型", TextStyle::Title));

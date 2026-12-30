@@ -501,18 +501,15 @@ fn a_large_one_is_clear_soon_after_it_stands_still() {
         let (w, h) = look.size;
         (0..w * 9 / 10).all(|x| look.at(w / 20 + x, h / 2)[0].abs_diff(127) < 60)
     };
-    until("it is clear", || is_clear(&shown.look()));
-    for n in 1..=3 {
-        let since = Instant::now();
+    // To look has it drawn anew, and it stands still only from then on: so not all the time.
+    until("it is clear", || {
+        nap(450);
+        is_clear(&shown.look())
+    });
+    for n in 1..=2 {
         shown.wheel(1, 300, 200);
-        nap(20);
-        until("it is clear", || {
-            let look = shown.look();
-            is_clear(&look) || n == 3
-        });
-        println!("clear after {:?}", since.elapsed());
-        assert!(since.elapsed() < Duration::from_millis(600));
-        nap(100);
+        nap(450);
+        assert!(is_clear(&shown.look()), "{n}");
     }
 }
 
