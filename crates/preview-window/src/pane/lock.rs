@@ -6,7 +6,9 @@ use windows::core::w;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::CF_UNICODETEXT;
-use windows::Win32::UI::Input::Ime::{ImmAssociateContextEx, GCS_RESULTSTR, IACE_DEFAULT};
+use windows::Win32::UI::Input::Ime::{
+    ImmAssociateContextEx, GCS_RESULTSTR, IACE_DEFAULT, IMR_DOCUMENTFEED, IMR_RECONVERTSTRING,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
@@ -19,7 +21,7 @@ thread_local! {
     static OWN: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Whether it is this that changes the text just now, and not the person.
+/// Whether it is this that changes or reads the text just now, and not the person or Windows.
 pub(super) fn is_own() -> bool {
     OWN.get()
 }
@@ -100,12 +102,15 @@ fn cover(field: HWND, is: bool) {
 
 /// With a 0 behind it, as Windows writes it.
 fn units_of(field: HWND) -> Units {
+    let was = OWN.replace(true);
     // SAFETY: the window is this thread's; no more is written than there is room for.
-    unsafe {
+    let units = unsafe {
         let mut units = Units(vec![0; GetWindowTextLengthW(field).max(0) as usize + 1]);
         GetWindowTextW(field, &mut units.0);
         units
-    }
+    };
+    OWN.set(was);
+    units
 }
 
 /// The same as [`Secret`], as Windows has it.
@@ -220,6 +225,28 @@ fn back(field: HWND) {
     if let Some((from, to)) = choose(field, Cell::take).filter(|(from, to)| from < to) {
         send(field, EM_SETSEL, from, to as isize);
     }
+}
+
+/// Writes as many dots as there are letters, for whoever asks for the text while it is seen. That is Windows' own text input,
+/// which asks as soon as there are no dots any more, for the sake of suggestions. It would keep what it got for as long as the
+/// process lives, where nobody can write over it. As many, for it counts in them where the next letter goes.
+///
+/// # Safety
+/// As many units as are said can be written there.
+unsafe fn tell_dots(field: HWND, room: usize, to: *mut u16) -> usize {
+    if room == 0 || to.is_null() {
+        return 0;
+    }
+    // SAFETY: the window is this thread's.
+    let many = unsafe { GetWindowTextLengthW(field) }.max(0) as usize;
+    let many = many.min(room - 1);
+    for at in 0..many {
+        // SAFETY: less than there is room for.
+        unsafe { to.add(at).write_unaligned(DOT as u16) };
+    }
+    // SAFETY: as above.
+    unsafe { to.add(many).write_unaligned(0) };
+    many
 }
 
 /// Does what would leave a part of the secret somewhere, or have it be seen elsewhere, in another way. Whether that is all
@@ -493,6 +520,12 @@ extern "system" fn procedure(
         match message {
             // It is one also while it is seen, for whoever asks: a screen reader does so this way.
             EM_GETPASSWORDCHAR => return LRESULT(DOT as isize),
+            WM_GETTEXT if !is_own() => return LRESULT(tell_dots(window, w.0, l.0 as _) as isize),
+            // The same in other ways, of which none is needed: a line of it, and what is around the next letter.
+            EM_GETLINE => return LRESULT(0),
+            WM_IME_REQUEST if [IMR_RECONVERTSTRING, IMR_DOCUMENTFEED].contains(&(w.0 as u32)) => {
+                return LRESULT(0);
+            }
             WM_KILLFOCUS => {
                 let pane = GetParent(window).ok().and_then(|parent| of(parent));
                 if let Some(pane) = pane {

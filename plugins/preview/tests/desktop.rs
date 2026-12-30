@@ -268,13 +268,13 @@ fn a_space_in_file_explorer_shows_the_file() {
         until("a window", common::SOON, || !all().is_empty());
         println!("a window after {:?}", began.elapsed());
         assert!(began.elapsed() <= AT_ONCE);
-        let window = one(&["a.txt", "大小：5 字节"]);
+        let window = one(&["a.txt", "共 1 行"]);
         println!("the content after {:?}", began.elapsed());
         assert_eq!(front(), folder.window);
         folder.press(VK_DOWN);
         assert_eq!(one(&["b.mp4", "略过预览"]), window);
         folder.press(VK_DOWN);
-        one(&["c.txt", "大小：3 字节"]);
+        one(&["c.txt", "共 1 行"]);
         folder.press(VK_SPACE);
         until("it closes", AT_ONCE * 2, || all().is_empty());
         folder.press(VK_HOME);
@@ -283,7 +283,7 @@ fn a_space_in_file_explorer_shows_the_file() {
 
     // The panel closes and the preview does not.
     folder.press(VK_SPACE);
-    let window = one(&["a.txt", "大小：5 字节"]);
+    let window = one(&["a.txt", "共 1 行"]);
     plugin.run.tell(|h| h.close());
     nap(300);
     assert_eq!(all(), [window]);
@@ -306,7 +306,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
     folder.open("a.txt");
     for key in [VK_ESCAPE, VK_SPACE] {
         folder.press(VK_SPACE);
-        let window = one(&["a.txt", "大小：5 字节"]);
+        let window = one(&["a.txt", "共 1 行"]);
         click(window);
         // What is a key for the list is none for the preview.
         press_in(window, VK_DOWN);
@@ -321,7 +321,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
         folder.press(VK_DOWN);
         nap(200);
         folder.press(VK_SPACE);
-        one(&["b.txt", "大小：4 字节"]);
+        one(&["b.txt", "共 1 行"]);
         folder.press(VK_SPACE);
         until("it closes", AT_ONCE * 2, || all().is_empty());
         folder.press(VK_HOME);
@@ -332,7 +332,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
     assert_eq!(front(), folder.window);
     key(VK_SPACE, false);
     until("a preview", common::SOON, || !all().is_empty());
-    let held = one(&["a.txt", "大小：5 字节"]);
+    let held = one(&["a.txt", "共 1 行"]);
     press(held, "固定");
     one(&["a.txt", "已固定"]);
     nap(700);
@@ -344,7 +344,7 @@ fn who_closes_the_preview_goes_on_in_file_explorer() {
 
     // A pinned one stays while the selection and the keys are about another.
     folder.press(VK_SPACE);
-    let pinned = one(&["a.txt", "大小：5 字节"]);
+    let pinned = one(&["a.txt", "共 1 行"]);
     press(pinned, "固定");
     one(&["a.txt", "已固定"]);
     nap(200);
@@ -376,14 +376,14 @@ fn who_wants_it_so_leaves_the_preview_behind() {
     other.open("z.txt");
     folder.open("a.txt");
     folder.press(VK_SPACE);
-    let window = one(&["a.txt", "大小：5 字节"]);
+    let window = one(&["a.txt", "共 1 行"]);
     click(window);
     until("the preview", AT_ONCE * 2, || front() == window);
     nap(300);
     folder.front();
     assert_eq!(all(), [window]);
     folder.press(VK_DOWN);
-    one(&["b.txt", "大小：4 字节"]);
+    one(&["b.txt", "共 1 行"]);
     other.front();
     assert!(all().is_empty());
     assert_eq!(front(), other.window);
@@ -398,7 +398,7 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
     let mut other = Folder::new(&[("z.txt", "z")]);
     folder.open("a.txt");
     folder.press(VK_SPACE);
-    let first = one(&["a.txt", "大小：5 字节"]);
+    let first = one(&["a.txt", "共 1 行"]);
     let desktop = Desktop::new();
     assert!(is_elsewhere(folder.window));
     assert!(
@@ -408,7 +408,7 @@ fn on_another_desktop_there_is_only_what_is_opened_there() {
     other.open("z.txt");
     assert!(!is_elsewhere(other.window));
     other.press(VK_SPACE);
-    let here = one(&["z.txt", "大小：1 字节"]);
+    let here = one(&["z.txt", "共 1 行"]);
     println!("the same window: {}", here == first);
     assert!(!is_elsewhere(here));
     assert_eq!(front(), other.window);
@@ -458,7 +458,7 @@ fn what_is_no_file_has_a_card_too() {
     let window = one(&["名称：a.mp4", "文件：1", "文件夹：1", "总大小：5 字节"]);
     println!("counted after {:?}", began.elapsed());
     folder.press(VK_DOWN);
-    assert_eq!(one(&["名称：z.txt", "大小：5 字节"]), window);
+    assert_eq!(one(&["z.txt", "共 1 行"]), window);
     folder.press(VK_SPACE);
     until("it closes", AT_ONCE * 2, || all().is_empty());
     drop(folder);

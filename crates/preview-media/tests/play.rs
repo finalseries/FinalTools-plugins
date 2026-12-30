@@ -137,6 +137,12 @@ fn one_without_the_other_is_played_and_said() {
     assert_eq!(of("ac3.mkv"), (is, silent, Some((160, 90))));
     assert_eq!(of("turned.mp4"), (is, heard, Some((90, 160))));
     assert_eq!(of("film.ts"), (is, heard, Some((160, 90))));
+    // Stored as 320 x 192 dots, for that is whole blocks. Not every Windows has what it takes to read it.
+    let view = preview.show(sample("blocks.mp4"));
+    match play_of(&view) {
+        Some(play) => assert_eq!(play.media().size, Some((320, 180))),
+        None => println!("no film of this kind here: {:?}", why(&view)),
+    }
     // What it is called does not matter.
     let folder = Folder::new();
     let film = std::fs::read(sample("film.mp4")).unwrap();
