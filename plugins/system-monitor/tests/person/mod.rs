@@ -2,6 +2,8 @@
 //! what is in the files meanwhile.
 #![allow(dead_code)]
 
+pub mod unseen;
+
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,7 +17,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
-use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::ProcessStatus::{
+    K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo,
+    PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
@@ -133,8 +138,96 @@ pub fn pause(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
-/// The windows of a process that can be seen, a minimized one too.
+/// The process of the window, if that one runs which FinalTools started: the same program once more.
+pub fn window_process(resident: u32) -> Option<u32> {
+    // SAFETY: a structure of the length said that outlives the calls; the handle is closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let mut process = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let (mut own, mut below) = (None, Vec::new());
+        let mut is_one = Process32FirstW(all, &mut process).is_ok();
+        while is_one {
+            if process.th32ProcessID == resident {
+                own = Some(process.szExeFile);
+            } else if process.th32ParentProcessID == resident {
+                below.push((process.th32ProcessID, process.szExeFile));
+            }
+            is_one = Process32NextW(all, &mut process).is_ok();
+        }
+        let _ = CloseHandle(all);
+        let name = |of: [u16; 260]| of.into_iter().take_while(|c| *c != 0).collect::<Vec<_>>();
+        let own = name(own?);
+        let found = below.into_iter().find(|(_, of)| name(*of) == own);
+        found.map(|(pid, _)| pid)
+    }
+}
+
+/// The windows of a process, and of the one it has for them, that can be seen: a minimized one too.
 pub fn windows(pid: u32) -> Vec<HWND> {
+    let mut all = windows_of(pid);
+    all.extend(window_process(pid).map(windows_of).unwrap_or_default());
+    all
+}
+
+pub fn process_of(window: HWND) -> u32 {
+    let mut of = 0;
+    // SAFETY: a number that outlives the call.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut of)) };
+    of
+}
+
+/// In MB.
+pub fn private_working_set(pid: u32) -> f64 {
+    let mut all = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a structure of the length said that outlives the call, and a handle that is closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        let to = (&raw mut all).cast::<PROCESS_MEMORY_COUNTERS>();
+        K32GetProcessMemoryInfo(process, to, all.cb).unwrap();
+        CloseHandle(process).unwrap();
+    }
+    all.PrivateWorkingSetSize as f64 / 1048576.
+}
+
+/// How long it has had a processor to itself, all of them together.
+pub fn processor_time(pid: u32) -> Duration {
+    let mut times = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut times;
+    // SAFETY: the places outlive the call, and the handle is closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        GetProcessTimes(process, made, ended, kernel, user).unwrap();
+        CloseHandle(process).unwrap();
+    }
+    let of = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((of(kernel) + of(user)) * 100)
+}
+
+/// The window that is never seen, of the process FinalTools started: what Windows has to say of the icon goes there.
+pub fn unseen_window(resident: u32) -> HWND {
+    until("the window of the icon", LONG, || find_unseen(resident))
+}
+
+pub fn find_unseen(resident: u32) -> Option<HWND> {
+    let mut last = None;
+    loop {
+        let class = w!("FinalTools.SystemMonitor.Resident");
+        // SAFETY: the text is written here, and a window that is gone gives an error.
+        let next = unsafe { FindWindowExW(None, last, class, None) }.ok()?;
+        if process_of(next) == resident {
+            return Some(next);
+        }
+        last = Some(next);
+    }
+}
+
+fn windows_of(pid: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
         unsafe {
@@ -263,6 +356,22 @@ impl Place {
             .collect()
     }
 
+    /// All that is kept, in the folders below as well.
+    pub fn all_files(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.0.join("data")];
+        let mut all = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false => all.push(path),
+                }
+            }
+        }
+        all
+    }
+
     pub fn wish(&self, name: &str) {
         self.wish_with(name, "");
     }
@@ -295,6 +404,11 @@ impl Place {
 
     /// One start, without waiting for its window.
     pub fn launch(&self, exe: &Path) -> Run {
+        self.launch_with(exe, None)
+    }
+
+    /// Under a FinalTools that can keep it running without a window, and does so or not.
+    pub fn launch_with(&self, exe: &Path, stays: Option<bool>) -> Run {
         // The process takes them from this one, and tests run beside each other.
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let _held = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -315,7 +429,10 @@ impl Place {
             false => startup,
         };
         let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
-        Run::start(exe, |_| ())
+        match stays {
+            Some(stays) => Run::start_with_stays(exe, stays, |_| ()),
+            None => Run::start(exe, |_| ()),
+        }
     }
 
     pub fn open(&self, exe: &Path) -> Person {
@@ -435,9 +552,12 @@ pub struct Thing {
 
 pub struct Person {
     run: Option<Run>,
+    /// The one FinalTools started, and the one that has the window. They are the same as the plug-in is removed.
+    pub resident: u32,
     pub pid: u32,
     pub window: HWND,
     process: HANDLE,
+    other: HANDLE,
     ui: IUIAutomation,
     heard: Arc<Mutex<Vec<String>>>,
 }
@@ -446,8 +566,9 @@ pub struct Person {
 /// gives an error.
 impl Person {
     pub fn at(run: Run) -> Person {
-        let pid = run.pid();
-        let window = until("window", LONG, || windows(pid).first().copied());
+        let resident = run.pid();
+        let window = until("window", LONG, || windows(resident).first().copied());
+        let pid = process_of(window);
         // SAFETY: as above.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -456,6 +577,7 @@ impl Person {
             let rights =
                 PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
             let process = OpenProcess(rights, false, pid).unwrap();
+            let other = OpenProcess(rights, false, resident).unwrap();
             let heard = Arc::new(Mutex::new(Vec::new()));
             let handler: IUIAutomationEventHandler = Hears(heard.clone()).into();
             let root = until("root", LONG, || ui.ElementFromHandle(window).ok());
@@ -464,9 +586,11 @@ impl Person {
                 .unwrap();
             let person = Person {
                 run: Some(run),
+                resident,
                 pid,
                 window,
                 process,
+                other,
                 ui,
                 heard,
             };
@@ -815,6 +939,21 @@ impl Person {
         pause(60);
     }
 
+    /// Where on the screen that is what has this name.
+    pub fn place_of(&self, name: &str) -> RECT {
+        until(&format!("the place of “{name}”"), LONG, || {
+            self.reads(|all| {
+                for e in all {
+                    if Self::kind_of(e, name)?.is_some() {
+                        // SAFETY: as above.
+                        return unsafe { e.CurrentBoundingRectangle() }.map(Some);
+                    }
+                }
+                Ok(None)
+            })
+        })
+    }
+
     /// Letters and numbers alone: each is a key.
     pub fn types(&self, text: &str) {
         for c in text.chars() {
@@ -1053,10 +1192,33 @@ impl Person {
             // Nothing is asked of how long that takes.
             assert_eq!(WaitForSingleObject(self.process, 60_000), WAIT_OBJECT_0);
         }
+        self.has_ended();
         drop(self.run.take());
     }
 
-    /// The person closes it: how long until the process is gone.
+    /// Without its window the other process ends as well, where the person has not chosen that it stays.
+    fn has_ended(&self) {
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.other, 20_000) } == WAIT_OBJECT_0;
+        assert!(gone, "the program is there without a window");
+    }
+
+    /// Of one whose window is gone already.
+    pub fn takes_run(mut self) -> Run {
+        self.run.take().unwrap()
+    }
+
+    /// The person closes the window of one that stays.
+    pub fn leaves(mut self) -> Run {
+        hurry(self.pid);
+        self.post(WM_CLOSE, 0, 0);
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.process, 20_000) } == WAIT_OBJECT_0;
+        assert!(gone, "it does not close: {:#?}", self.things());
+        self.run.take().unwrap()
+    }
+
+    /// The person closes it: how long until both processes are gone.
     pub fn closes(mut self) -> Duration {
         hurry(self.pid);
         let began = Instant::now();
@@ -1064,13 +1226,19 @@ impl Person {
         // SAFETY: the handle lives.
         let gone = unsafe { WaitForSingleObject(self.process, 20_000) } == WAIT_OBJECT_0;
         assert!(gone, "it does not close: {:#?}", self.things());
+        self.has_ended();
+        let took = began.elapsed();
         drop(self.run.take());
-        began.elapsed()
+        took
     }
 
     pub fn quits(mut self) {
         hurry(self.pid);
         self.run.take().unwrap().quit();
+        // It has nothing left to do, but Windows may take long to clear it away while the computer has much to do.
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.process, 60_000) } == WAIT_OBJECT_0;
+        assert!(gone, "the window is there without the program");
     }
 }
 
@@ -1079,6 +1247,7 @@ impl Drop for Person {
         // SAFETY: closed once.
         unsafe {
             let _ = CloseHandle(self.process);
+            let _ = CloseHandle(self.other);
         }
     }
 }

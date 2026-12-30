@@ -190,7 +190,7 @@ fn parent() -> u32 {
 fn both_lists_of_the_protected_are_the_same() {
     only_where_it_can_be_set_back();
     let host = parent();
-    let by = Arc::new(Ours::new(Some(host)));
+    let by = Arc::new(Ours::new(Some(host), None, None));
     let named = names();
     let (mut count, mut left_out) = (BTreeMap::<Told, u32>::new(), Vec::new());
     let (mut wrong, mut unsure) = (Vec::new(), Vec::new());
@@ -690,6 +690,8 @@ fn a_clock_set_back_makes_nobody_a_parent() {
     let place = Place::new("set-back");
     let by = Arc::new(Ours::new(
         system_monitor::system::host_process().map(|p| p.id),
+        None,
+        None,
     ));
     let tree = plan(&Op::Tree(id), &Default::default(), &by);
     assert!(matches!(tree, Err(NoPlan::Alone)), "{:?}", tree.err());

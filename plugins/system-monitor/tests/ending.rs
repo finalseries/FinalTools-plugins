@@ -93,7 +93,7 @@ impl<'a> Ends<'a> {
             wishes.wish("sequences-unsupported");
         }
         let host = system_monitor::system::host_process().unwrap().id;
-        let ours = Arc::new(Ours::new(Some(host)));
+        let ours = Arc::new(Ours::new(Some(host), None, None));
         Ends { ours, wishes }
     }
 
@@ -798,18 +798,22 @@ fn the_window_and_its_host_are_not_ended() {
     let place = Place::new("ends-none");
     let person = open(&place, "list");
     let host = std::process::id();
-    for (pid, why) in [(host, words::KEPT_HOST), (person.pid, words::KEPT_OWN)] {
+    for (pid, why, below) in [
+        (host, words::KEPT_HOST, 3),
+        (person.resident, words::KEPT_OWN, 2),
+        (person.pid, words::KEPT_OWN, 1),
+    ] {
         for what in [words::END_PROCESS, words::END_TREE] {
             // There is nothing below the window.
             let is_tree = what.text() == words::END_TREE.text();
-            if is_tree && (pid != host || !can_end_trees(&person, pid)) {
+            if is_tree && (below == 1 || !can_end_trees(&person, pid)) {
                 continue;
             }
             chooses(&person, pid);
             person.presses(&t(what));
             if what.text() == words::END_TREE.text() {
-                // Both of them are in it, and each has its reason.
-                person.waits_for(&words::NOT_ENDED_MANY.with(&["2"]), LONG);
+                // All of them are in it, and each has its reason.
+                person.waits_for(&words::NOT_ENDED_MANY.with(&[&below.to_string()]), LONG);
                 person.presses(&t(words::END_EACH));
                 person.waits_for(&words::KEPT_OWN.text(), LONG);
             }

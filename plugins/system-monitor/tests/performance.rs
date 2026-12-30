@@ -11,13 +11,10 @@ use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_plugin_run::host::Record;
-use person::{has_word, pause, until, Person, Place, Thing, LONG};
+use person::{has_word, pause, private_working_set, until, Person, Place, Thing, LONG};
 use serde_json::{json, Value};
 use system_monitor::words::{self, Word};
 use windows::Win32::Foundation::{CloseHandle, LPARAM, RECT, WPARAM};
-use windows::Win32::System::ProcessStatus::{
-    K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
-};
 use windows::Win32::System::Threading::{
     GetProcessIoCounters, OpenProcess, IO_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION,
 };
@@ -436,8 +433,11 @@ fn ten_minutes_of_curves_are_written_nowhere() {
     place.wish("clipboard");
     let mut run = place.launch(exe());
     run.tell(|h| h.open(Some(Record::Empty)));
-    let pid = run.pid();
-    let window = until("window", LONG, || person::windows(pid).first().copied());
+    let resident = run.pid();
+    let window = until("window", LONG, || {
+        person::windows(resident).first().copied()
+    });
+    let both = [resident, person::process_of(window)];
     let post = |key: u16| {
         for (message, l) in [(WM_KEYDOWN, 1), (WM_KEYUP, 0xc000_0001_u32 as i32 as isize)] {
             // SAFETY: messages without pointers.
@@ -449,7 +449,7 @@ fn ten_minutes_of_curves_are_written_nowhere() {
     pause(5000);
     let to_the_list = 4;
     (0..to_the_list).for_each(|_| post(TAB));
-    let before = written(pid);
+    let before = both.map(written);
     let end = Instant::now() + seconds(600);
     while Instant::now() < end {
         // Through all of them and back.
@@ -458,7 +458,7 @@ fn ten_minutes_of_curves_are_written_nowhere() {
             pause(4000);
         }
     }
-    let after = written(pid);
+    let after = both.map(written);
     println!("written in ten minutes: {before:?} to {after:?}");
     assert_eq!(after, before);
     let person = Person::at(run);
@@ -1257,21 +1257,6 @@ fn another_rate_changes_nothing_that_was_and_makes_no_gap() {
     person.quits();
 }
 
-fn private_working_set(pid: u32) -> f64 {
-    let mut all = PROCESS_MEMORY_COUNTERS_EX2 {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: a structure of the length said that outlives the call, and a handle that is closed once.
-    unsafe {
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
-        let to = (&raw mut all).cast::<PROCESS_MEMORY_COUNTERS>();
-        K32GetProcessMemoryInfo(process, to, all.cb).unwrap();
-        CloseHandle(process).unwrap();
-    }
-    all.PrivateWorkingSetSize as f64 / MB
-}
-
 /// SM-EDGE-609.
 #[test]
 #[ignore = "takes eleven minutes"]
@@ -1307,7 +1292,7 @@ fn a_very_large_computer_can_be_looked_at() {
         act();
         until(what, LONG, || is_done().then_some(()));
         let took = began.elapsed();
-        let used = private_working_set(person.pid);
+        let used = memory_of(&person);
         println!("{what}: {took:?}, {used:.0} MB");
         most = most.max(used);
         assert!(took < Duration::from_millis(500), "{what}: {took:?}");
@@ -1378,10 +1363,15 @@ fn a_very_large_computer_can_be_looked_at() {
             false => does(&name, &press, &is_chosen),
         }
     }
-    let most = most.max(private_working_set(person.pid));
+    let most = most.max(memory_of(&person));
     println!("the longest: {worst:?}; memory: {most:.0} MB");
     assert!(most <= 200., "{most}");
     person.quits();
+}
+
+/// Of both processes.
+fn memory_of(person: &Person) -> f64 {
+    private_working_set(person.pid) + private_working_set(person.resident)
 }
 
 /// A place over what is chosen, on the screen.
