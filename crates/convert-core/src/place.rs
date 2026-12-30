@@ -27,14 +27,17 @@ pub fn file(
     let from = *all.first().ok_or(Failed::Unknown)?;
     let folder = from.parent().unwrap_or(Path::new("."));
     let stem = from.file_stem().unwrap_or_default().to_string_lossy();
-    let part = Part::new(folder, &stem)?;
-    make(&part.0)?;
+    let mut part = Part::new(folder, &stem)?;
+    make(&part.path)?;
     go.on()?;
-    mark(all, &part.0);
+    mark(all, &part.path);
     for n in 0..NAMES {
         let to = folder.join(name(&stem, n, Some(extension)));
-        match rename(&part.0, &to) {
-            Ok(()) => return Ok(to),
+        match rename(&part.path, &to) {
+            Ok(()) => {
+                part.is_whole = true;
+                return Ok(to);
+            }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -114,13 +117,21 @@ fn mark(from: &[&Path], to: &Path) {
 /// The higher, the farther away: 3 is the internet, 4 what is known to be bad.
 fn number(said: &[u8]) -> Option<u32> {
     let said = String::from_utf8_lossy(said);
-    let mut lines = said.lines().filter_map(|l| l.split_once('='));
+    let is_start = |l: &&str| l.eq_ignore_ascii_case("[ZoneTransfer]");
+    let mut lines = said.lines().map(str::trim).skip_while(|l| !is_start(l));
+    lines.next()?;
+    let mut lines = lines
+        .take_while(|l| !l.starts_with('['))
+        .filter_map(|l| l.split_once('='));
     let (_, number) = lines.find(|(name, _)| name.trim().eq_ignore_ascii_case("ZoneId"))?;
     number.trim().parse().ok()
 }
 
-/// A file that is gone with this, unless it got another name.
-struct Part(PathBuf);
+/// A file that is gone with this, unless it got another name. Then this one may be somebody else's already.
+struct Part {
+    path: PathBuf,
+    is_whole: bool,
+}
 
 impl Part {
     /// It is there from now on, so that nobody else has this name and nothing of others is written over or taken away.
@@ -129,7 +140,12 @@ impl Part {
         for n in 0..NAMES {
             let path = folder.join(format!("~{stem}.{process}-{n}.part"));
             match fs::File::create_new(&path) {
-                Ok(_) => return Ok(Part(path)),
+                Ok(_) => {
+                    return Ok(Part {
+                        path,
+                        is_whole: false,
+                    })
+                }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.into()),
             }
@@ -140,7 +156,9 @@ impl Part {
 
 impl Drop for Part {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        if !self.is_whole {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -179,5 +197,36 @@ impl Drop for Folder {
             }
             let _ = fs::remove_dir(&self.path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_zone_is_what_stands_in_its_part() {
+        assert_eq!(number(b"[ZoneTransfer]\r\nZoneId=3\r\n"), Some(3));
+        let other = b"[Other]\r\nZoneId=4\r\n[zonetransfer]\r\nHostUrl=a\r\nzoneid = 1\r\n";
+        assert_eq!(number(other), Some(1));
+        assert_eq!(number(b"[ZoneTransfer]\r\n[Other]\r\nZoneId=4\r\n"), None);
+        assert_eq!(number(b"ZoneId=4"), None);
+    }
+
+    #[test]
+    fn what_got_its_name_is_not_taken_away() {
+        let folder = std::env::temp_dir().join(format!("convert-place-{}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let mut one = Part::new(&folder, "a").unwrap();
+        rename(&one.path, &folder.join("a.jpg")).unwrap();
+        one.is_whole = true;
+        let two = Part::new(&folder, "a").unwrap();
+        assert_eq!(one.path, two.path);
+        drop(one);
+        assert!(two.path.exists());
+        let path = two.path.clone();
+        drop(two);
+        assert!(!path.exists());
+        fs::remove_dir_all(folder).unwrap();
     }
 }

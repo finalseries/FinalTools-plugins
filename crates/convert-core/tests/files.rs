@@ -712,6 +712,14 @@ fn form(name: &str) -> Document {
     let mut doc = paper(name, 2);
     let pages: Vec<_> = doc.page_iter().collect();
     let above = doc.new_object_id();
+    let group = doc.new_object_id();
+    let mut show = |field: Dictionary, n: usize| -> Object {
+        let id = doc.add_object(field);
+        let page = doc.get_dictionary_mut(pages[n]).unwrap();
+        let notes = page.get_mut(b"Annots").unwrap().as_array_mut().unwrap();
+        notes.push(id.into());
+        id.into()
+    };
     let kids: Vec<Object> = (0..2)
         .map(|n| {
             let field = dictionary! {
@@ -720,13 +728,25 @@ fn form(name: &str) -> Document {
                 "V" => Object::string_literal(format!("secret{n}")),
                 "Rect" => vec![10.into(), 10.into(), 90.into(), 30.into()], "P" => pages[n],
             };
-            let id = doc.add_object(field);
-            let page = doc.get_dictionary_mut(pages[n]).unwrap();
-            let notes = page.get_mut(b"Annots").unwrap().as_array_mut().unwrap();
-            notes.push(id.into());
-            id.into()
+            show(field, n)
         })
         .collect();
+    let buttons: Vec<Object> = (0..2)
+        .map(|n| {
+            let button = dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "Parent" => group,
+                "Rect" => vec![10.into(), 40.into(), 20.into(), 50.into()], "P" => pages[n],
+            };
+            show(button, n)
+        })
+        .collect();
+    // Its name is somewhere else.
+    let called = doc.add_object(Object::string_literal(format!("Group {name}")));
+    let stand_for = ["one", "two"].map(Object::string_literal).to_vec();
+    doc.set_object(
+        group,
+        dictionary! { "FT" => "Btn", "Ff" => 1 << 15, "T" => called, "Kids" => buttons, "Opt" => stand_for },
+    );
     doc.set_object(
         above,
         dictionary! { "T" => Object::string_literal("2-Name"), "Kids" => kids },
@@ -758,8 +778,14 @@ fn a_page_does_not_tell_what_was_filled_in_on_others() {
         };
         assert!(has(format!("secret{n}")) && !has(format!("secret{other}")));
         let mut above = doc.objects.values().filter_map(|o| o.as_dict().ok());
-        let above = above.find(|d| d.has(b"T") && d.has(b"Kids")).unwrap();
-        assert_eq!(above.get(b"Kids").unwrap().as_array().unwrap().len(), 1);
+        let above = above.find(|d| d.has(b"T") && d.has(b"Kids") && !d.has(b"Opt"));
+        let kids = above.unwrap().get(b"Kids").unwrap();
+        assert_eq!(kids.as_array().unwrap().len(), 1);
+        let mut group = doc.objects.values().filter_map(|o| o.as_dict().ok());
+        let group = group.find(|d| d.has(b"Opt")).unwrap();
+        assert_eq!(group.get(b"Kids").unwrap().as_array().unwrap().len(), 1);
+        let right = vec![Object::string_literal(["one", "two"][n])];
+        assert_eq!(group.get(b"Opt").unwrap().as_array().unwrap(), &right);
         let page = doc.page_iter().next().unwrap();
         let fonts = doc.get_page_fonts(page).unwrap();
         assert!(fonts[&b"Dest"[..]].has(b"BaseFont"));
@@ -781,13 +807,16 @@ fn no_two_fields_have_one_name() {
         .iter()
         .map(|f| {
             let field = doc.get_dictionary(f.as_reference().unwrap()).unwrap();
-            lopdf::decode_text_string(field.get(b"T").unwrap()).unwrap()
+            lopdf::decode_text_string(field.get_deref(b"T", &doc).unwrap()).unwrap()
         })
         .collect();
-    assert_eq!(names.len(), 6);
+    assert_eq!(names.len(), 8);
+    for name in ["Group a.pdf", "Group b.pdf"] {
+        assert!(names.iter().any(|n| n == name), "{names:?}");
+    }
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 6, "{names:?}");
+    assert_eq!(names.len(), 8, "{names:?}");
 }
 
 #[test]

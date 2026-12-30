@@ -317,22 +317,23 @@ impl Book {
 
     /// Two of one name would be one field, and what is written into the one be in the other.
     fn field(&mut self, id: ObjectId) {
-        let (files, names) = (self.files, &mut self.field_names);
-        if let Ok(field) = self.doc.get_dictionary_mut(id) {
-            if let Ok(old) = field.get(b"T") {
-                let old = lopdf::decode_text_string(old).unwrap_or_default();
-                let mut name = old.clone();
-                let mut n = files;
-                while !names.insert(name.clone()) {
-                    // A point would be a field in a field.
-                    name = format!("{n}-{old}");
-                    n += 1;
-                }
-                if name != old {
-                    field.set("T", text_string(&name));
-                }
-            }
-            self.fields.push(id.into());
+        let Ok(field) = self.doc.get_dictionary(id) else {
+            return;
+        };
+        self.fields.push(id.into());
+        let old = field.get_deref(b"T", &self.doc);
+        let Some(old) = old.and_then(lopdf::decode_text_string).ok() else {
+            return;
+        };
+        let mut name = old.clone();
+        let mut n = self.files;
+        while !self.field_names.insert(name.clone()) {
+            // A point would be a field in a field.
+            name = format!("{n}-{old}");
+            n += 1;
+        }
+        if let (true, Ok(field)) = (name != old, self.doc.get_dictionary_mut(id)) {
+            field.set("T", text_string(&name));
         }
     }
 
@@ -531,6 +532,21 @@ fn others(doc: &Document, pages: &[ObjectId], roots: &[ObjectId]) -> HashSet<Obj
     others
 }
 
+/// It may be said by one above it.
+fn is_button(doc: &Document, field: &Dictionary) -> bool {
+    let mut field = Some(field);
+    for _ in 0..DEEPEST {
+        let Some(this) = field else {
+            break;
+        };
+        if let Ok(kind) = this.get_deref(b"FT", doc) {
+            return kind.as_name().is_ok_and(|kind| kind == b"Btn");
+        }
+        field = dict(doc, this.get(b"Parent").ok());
+    }
+    false
+}
+
 /// Takes things from one to the other, each once, with all they lead to.
 struct Copy<'a> {
     from: &'a Source,
@@ -596,6 +612,7 @@ impl Copy<'_> {
                 // The names are of the whole. Elsewhere it may be what a font is called.
                 b"Dest" if is_link => self.place(value, depth),
                 b"Kids" => self.kids(value, depth),
+                b"Opt" => self.options(old, value, depth),
                 b"D" if leads => self.place(value, depth),
                 _ => self.object(value, depth + 1),
             };
@@ -612,6 +629,23 @@ impl Copy<'_> {
         };
         let all = all.iter().map(|kid| self.object(kid, depth + 1));
         Object::Array(all.filter(|kid| !kid.is_null()).collect())
+    }
+
+    /// What each button of a group stands for is in the order of the buttons, so it stays with those that go along.
+    fn options(&mut self, field: &Dictionary, options: &Object, depth: usize) -> Object {
+        let doc = &self.from.doc;
+        let kids = list(doc, field.get(b"Kids").ok());
+        let all = list(doc, Some(options));
+        if kids.is_empty() || kids.len() != all.len() || !is_button(doc, field) {
+            return self.object(options, depth + 1);
+        }
+        let mut stay = Vec::new();
+        for (kid, option) in kids.iter().zip(all) {
+            if !self.object(kid, depth + 1).is_null() {
+                stay.push(self.object(option, depth + 1));
+            }
+        }
+        Object::Array(stay)
     }
 
     fn place(&mut self, to: &Object, depth: usize) -> Object {
