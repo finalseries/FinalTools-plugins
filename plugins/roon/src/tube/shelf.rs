@@ -20,6 +20,9 @@ use crate::lock;
 /// Searched for, it is the person's own lists. Nobody can type it.
 pub const LIBRARY: &str = "\u{0}library";
 
+/// The person left before we entered the item. The finder can still use the parent.
+pub const CANCELLED: &str = "cancelled";
+
 /// Searched for, with a number after it, it is songs that the person may like. See [`Guess::list`].
 pub const GUESS: &str = "\u{0}guess ";
 
@@ -270,11 +273,21 @@ impl Shelf {
         let name = body["multi_session_key"].as_str()?;
         let session = lock(&self.sessions).entry(name.into()).or_default().clone();
         let mut session = lock(&session);
-        match method {
+        let reply = match method {
             "browse" if wanted() => self.browse(&mut session, body, wanted),
             "load" => session.load(body),
             _ => None,
-        }
+        };
+        // Only opening an item leaves the session intact on cancellation. A search
+        // or a pop may already have removed lists by the time we notice.
+        reply.or_else(|| {
+            (method == "browse"
+                && body["input"].is_null()
+                && body["pop_levels"].is_null()
+                && body["item_key"].is_string()
+                && !wanted())
+            .then(|| json!({"action": CANCELLED}))
+        })
     }
 
     fn browse(
@@ -298,7 +311,7 @@ impl Shelf {
                     return Some(json!({"action": "none"}));
                 }
                 Node::Group(_, kind, text) => self.client.search(kind, &text).map(nodes),
-                Node::List(list) => self.list(&list),
+                Node::List(list) => self.list(&list, wanted),
                 Node::Track(track) | Node::Pick(Pick { track, .. }) => {
                     let _ = self.back.send(Input::Tube(Heard::Soon(track.clone())));
                     let mut acts = acts(Arc::new(vec![track]));
@@ -379,8 +392,8 @@ impl Shelf {
         Ok(found)
     }
 
-    fn list(&self, list: &List) -> Result<Vec<Node>, Wrong> {
-        let (_, found) = self.client.list(&list.id)?;
+    fn list(&self, list: &List, wanted: &dyn Fn() -> bool) -> Result<Vec<Node>, Wrong> {
+        let (_, found) = self.client.list_while(&list.id, wanted)?;
         let songs = tracks(found.clone());
         let name = match list.kind {
             Kind::Album => "Play Album",
@@ -621,18 +634,21 @@ mod tests {
         assert_eq!(opened(&finder).len(), 2);
     }
 
+    fn tile(id: &str) -> Value {
+        json!({"musicTwoRowItemRenderer": {
+            "title": {"runs": [{"text": id}]},
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
+    }
+
     /// The own lists are those `lists` has by now, and there is nothing in any that is not among them.
     fn changing(lists: Arc<Mutex<Vec<&'static str>>>) -> Finder {
         let fetch: Fetch = Arc::new(move |ask| {
             let body: Value = serde_json::from_slice(ask.body.as_ref()?).ok()?;
             let lists = lock(&lists);
-            let tile = |id: &&str| {
-                let runs = json!({"runs": [{"text": id}]});
-                json!({"musicTwoRowItemRenderer": {
-                    "title": runs, "navigationEndpoint": {"browseEndpoint": {"browseId": id}}}})
-            };
             let answer = match body["browseId"].as_str()? {
-                "FEmusic_liked_playlists" => json!(lists.iter().map(tile).collect::<Vec<_>>()),
+                "FEmusic_liked_playlists" => {
+                    json!(lists.iter().copied().map(tile).collect::<Vec<_>>())
+                }
                 id if lists.contains(&id) => {
                     json!({"musicPlaylistShelfRenderer": [line("aaaaaaaaaaa", "月光", &[("林夜", "")], "3:00")]})
                 }
@@ -641,8 +657,12 @@ mod tests {
             };
             Some((200, answer.to_string().into_bytes()))
         });
+        browsing(fetch)
+    }
+
+    fn browsing(fetch: Fetch) -> Finder {
         let (orders, inputs) = channel();
-        let shelf = Shelf::new(Client::new(fetch, None), guess(), orders.clone());
+        let shelf = Shelf::new(Client::new(fetch, None), guess(), channel().0);
         std::thread::spawn(move || {
             for input in inputs {
                 if let Input::Call {
@@ -661,6 +681,66 @@ mod tests {
 
     fn titles(finder: &Finder) -> Vec<String> {
         opened(finder).iter().map(|e| e.title.clone()).collect()
+    }
+
+    #[test]
+    fn switching_lists_skips_the_old_continuation_and_keeps_the_parent() {
+        use super::super::OUTPUT;
+
+        let (send, asked) = channel();
+        let finder = browsing(Arc::new(move |ask| {
+            let body: Value = serde_json::from_slice(ask.body.as_ref()?).ok()?;
+            let (answer, reply) = channel::<Option<Value>>();
+            send.send((body, answer)).ok()?;
+            let page = reply.recv_timeout(Duration::from_secs(10)).ok()??;
+            Some((200, page.to_string().into_bytes()))
+        }));
+        let next = |id: &str| {
+            let (body, answer) = asked.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(
+                body["browseId"].as_str().or(body["continuation"].as_str()),
+                Some(id)
+            );
+            answer
+        };
+        let song = |id, title| line(id, title, &[], "3:00");
+        let first = json!({"musicPlaylistShelfRenderer": {
+            "contents": [song("aaaaaaaaaaa", "First")],
+            "nextContinuationData": {"continuation": "more"}
+        }});
+        finder.library(OUTPUT);
+        next("FEmusic_liked_playlists")
+            .send(Some(json!([tile("VLA"), tile("VLB")])))
+            .unwrap();
+        let lists = opened(&finder);
+        finder.open(&lists[0], OUTPUT);
+        let late = next("VLA");
+        assert!(finder.back());
+        finder.open(&lists[1], OUTPUT);
+        late.send(Some(first.clone())).unwrap();
+        next("VLB")
+            .send(Some(
+                json!({"musicPlaylistShelfRenderer": [song("bbbbbbbbbbb", "Other")]}),
+            ))
+            .unwrap();
+        assert_eq!(titles(&finder), ["Other"]);
+
+        // Neither the cancelled list nor one interrupted by a lost connection is kept.
+        assert!(finder.back());
+        finder.open(&lists[0], OUTPUT);
+        next("VLA").send(Some(first.clone())).unwrap();
+        next("more").send(None).unwrap();
+        assert_eq!(titles(&finder), ["First"]);
+        assert!(finder.back());
+        finder.open(&lists[0], OUTPUT);
+        next("VLA").send(Some(first)).unwrap();
+        next("more")
+            .send(Some(json!([song("ccccccccccc", "Last")])))
+            .unwrap();
+        assert_eq!(titles(&finder), ["First", "Last"]);
+        assert!(finder.back());
+        finder.open(&lists[0], OUTPUT);
+        assert_eq!(titles(&finder), ["First", "Last"]);
     }
 
     #[test]
@@ -725,6 +805,11 @@ mod tests {
         assert_eq!(
             ask("browse", json!({"input": "x"})).unwrap()["list"]["level"],
             0
+        );
+        let queued = json!({"multi_session_key": "a", "item_key": "1:0"});
+        assert_eq!(
+            shelf.answer("browse", &queued, &|| false),
+            Some(json!({"action": CANCELLED}))
         );
         assert!(ask("browse", json!({"item_key": "1:0"})).is_some());
         assert_eq!(ask("browse", json!({"item_key": "1:0"})), None);

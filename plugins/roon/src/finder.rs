@@ -18,7 +18,7 @@ use crate::browse::{self, Answer, Item, Page, PART};
 pub use crate::browse::{Act, Kind};
 use crate::chinese;
 use crate::link::Input;
-use crate::tube::shelf::{GUESS, LIBRARY, TASTE};
+use crate::tube::shelf::{CANCELLED, GUESS, LIBRARY, TASTE};
 use crate::tube::OUTPUT;
 use crate::{lock, Bell};
 
@@ -160,7 +160,7 @@ struct State {
     told: Vec<Told>,
 }
 
-/// A browse of the library can take many requests. It belongs to this particular
+/// A browse of a YouTube list can take many requests. It belongs to this particular
 /// opening, even when another list has been opened over it in the meantime.
 #[derive(Clone)]
 pub struct Opening {
@@ -695,18 +695,26 @@ impl Walk<'_> {
             return Err(Stop::Off);
         }
         let (answer, answered) = channel();
+        let item = self.output == OUTPUT && self.opening.is_some() && body["item_key"].is_string();
         let call = Input::Call {
             method,
-            opening: self.opening.filter(|_| body["input"] == LIBRARY).cloned(),
+            opening: self
+                .opening
+                .filter(|_| item || body["input"] == LIBRARY)
+                .cloned(),
             body,
             answer,
         };
         let _ = self.orders.send(call);
-        answered.recv_timeout(PATIENCE).map_err(|_| {
+        let reply = answered.recv_timeout(PATIENCE).map_err(|_| {
             // Where the server is now is not known.
             self.place.text.clear();
             Stop::Failed
-        })
+        })?;
+        if item && reply["action"] == CANCELLED {
+            return Err(Stop::Off);
+        }
+        Ok(reply)
     }
 
     fn step(&mut self, body: Value) -> Result<Answer, Stop> {
