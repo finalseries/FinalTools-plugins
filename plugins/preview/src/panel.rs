@@ -27,6 +27,8 @@ pub(crate) struct Look<'a> {
     pub refused: Option<&'a str>,
     /// Why there is no preview any more, if nobody closed it.
     pub broken: Option<&'a str>,
+    /// Whether this FinalTools has it show files beside its results.
+    pub beside: bool,
 }
 
 /// The id of an extension's row: the panel may show one that is gone by now, so its place in the list will not do.
@@ -71,6 +73,12 @@ pub(crate) fn of(look: &Look) -> Tree {
     let limits = "在文件资源管理器或桌面选取文件，按空白键预览，再按一次关闭。固定的预览会一直留着，直到把它关闭。\
         以管理员身份运行的窗口里没有作用。要在关闭这个面板后继续使用，请保持「在后台运行」开启。";
     all.push(text("limits", limits, TextStyle::Hint));
+    if look.beside {
+        let beside =
+            "在 FinalTools 里搜索文件时，选中的文件也由它显示在结果旁边，不受上面的开关影响。\
+            不需要时，在 FinalTools 的设置里关闭「预览文件」。";
+        all.push(text("beside", beside, TextStyle::Hint));
+    }
 
     all.push(node("line1", Kind::Divider));
     if let Some(broken) = look.broken {
@@ -162,6 +170,7 @@ mod tests {
         let manifest = include_str!("../plugin.json");
         let plugin = ft_plugin_guest::core::manifest::decode(manifest).unwrap();
         assert_eq!(plugin.version.to_string(), env!("CARGO_PKG_VERSION"));
+        assert!(plugin.previews);
     }
 
     #[test]
@@ -184,6 +193,7 @@ mod tests {
                     draft: "mp",
                     refused: Some("x"),
                     broken: Some("x"),
+                    beside: true,
                 });
                 assert_eq!(tree.check(), Ok(()));
                 assert!(tree.find(RETRY).is_some());

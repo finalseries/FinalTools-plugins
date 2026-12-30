@@ -49,15 +49,15 @@ pub fn until(what: &str, limit: Duration, done: impl Fn() -> bool) {
 pub fn windows(of: u32) -> Vec<HWND> {
     all(None, w!("FinalTools.Preview"))
         .into_iter()
-        .filter(|window| {
-            let mut process = 0;
-            // SAFETY: only asks, and writes the one number.
-            unsafe {
-                GetWindowThreadProcessId(*window, Some(&mut process));
-                process == of && is_seen(*window)
-            }
-        })
+        .filter(|window| process_of(*window) == of && is_seen(*window))
         .collect()
+}
+
+pub fn process_of(window: HWND) -> u32 {
+    let mut process = 0;
+    // SAFETY: only asks, and writes the one number.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    process
 }
 
 /// Not one that is there for Windows, but that its own program has nobody see yet.
