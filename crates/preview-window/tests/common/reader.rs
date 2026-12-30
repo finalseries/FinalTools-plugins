@@ -218,12 +218,20 @@ impl Drop for Words {
     }
 }
 
+/// A window nobody sees, for the clipboard: held by none, it is not kept from others by every Windows.
+fn owner() -> HWND {
+    let (class, at) = (windows::core::w!("STATIC"), WINDOW_EX_STYLE(0));
+    let (none, over) = (WINDOW_STYLE(0), Some(HWND_MESSAGE));
+    // SAFETY: it goes with this thread.
+    unsafe { CreateWindowExW(at, class, None, none, 0, 0, 0, 0, over, None, None, None) }.unwrap()
+}
+
 /// Has the clipboard until it is dropped.
 pub struct Held;
 
 impl Held {
     pub fn new() -> Held {
-        Held::by(None).expect("another program has the clipboard")
+        Held::by(Some(owner())).expect("another program has the clipboard")
     }
 
     /// Whoever writes to it needs a window.
