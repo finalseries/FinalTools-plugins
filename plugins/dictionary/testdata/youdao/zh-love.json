@@ -1,0 +1,339 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "爱",
+    "trans": [
+     {
+      "value": "love",
+      "support": 4958
+     },
+     {
+      "value": "affection",
+      "support": 976
+     }
+    ]
+   },
+   {
+    "key": "真爱",
+    "trans": [
+     {
+      "value": "Truelove"
+     },
+     {
+      "value": "MELODY OF LOVE"
+     },
+     {
+      "value": "Real Love"
+     }
+    ]
+   },
+   {
+    "key": "爱丁堡",
+    "trans": [
+     {
+      "value": "Edinburgh"
+     },
+     {
+      "value": "Edimbourg"
+     }
+    ]
+   },
+   {
+    "key": "爱彼",
+    "trans": [
+     {
+      "value": "Audemars Piguet"
+     }
+    ]
+   }
+  ]
+ },
+ "input": "爱",
+ "ce": {
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "n.",
+         "i": [
+          "",
+          {
+           "#text": "love",
+           "@action": "link",
+           "@href": "app:ds:love"
+          }
+         ],
+         "#tran": "（对家庭成员或挚友的）喜爱，关爱；爱情，"
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "n.",
+         "i": [
+          "",
+          {
+           "#text": "like",
+           "@action": "link",
+           "@href": "app:ds:like"
+          }
+         ],
+         "#tran": "像，如同；符合……的方式；（指某人常做的"
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "n.",
+         "i": [
+          "",
+          {
+           "#text": "affection",
+           "@action": "link",
+           "@href": "app:ds:affection"
+          }
+         ],
+         "#tran": "喜爱，关爱；爱恋，爱慕之情；精神状况，感"
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "",
+          {
+           "#text": "be",
+           "@action": "link",
+           "@href": "app:ds:be"
+          },
+          " ",
+          {
+           "#text": "fond",
+           "@action": "link",
+           "@href": "app:ds:fond"
+          },
+          " ",
+          {
+           "#text": "of",
+           "@action": "link",
+           "@href": "app:ds:of"
+          }
+         ],
+         "#tran": "喜欢：指对某事物或某人有深厚的喜爱和钟爱"
+        }
+       }
+      ]
+     }
+    ],
+    "phone": "ài",
+    "return-phrase": {
+     "l": {
+      "i": "爱"
+     }
+    }
+   }
+  ]
+ },
+ "meta": {
+  "input": "爱",
+  "guessLanguage": "zh",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "ce",
+   "meta",
+   "ce_new",
+   "simple"
+  ]
+ },
+ "ce_new": {
+  "source": {
+   "name": "新汉英大辞典"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "pos": "动词",
+      "tr": [
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "love one's country;"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "爱祖国"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（对人或事物有很深的感情） love:"
+         ]
+        }
+       },
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "like watching TV;"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "爱看电视"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（喜欢； 爱好； 喜好） like; be fond of; be keen on:"
+         ]
+        }
+       },
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "take good care of public property;"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "爱公物"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（爱惜； 爱护） cherish; treasure; hold dear; take good care of:"
+         ]
+        }
+       },
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "be apt to lose one's temper; be short-tempered;"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "爱发脾气"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（常常发生某种行为； 容易发生某种变化） be apt to; be in the habit of:"
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "pos": "名词",
+      "tr": [
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "universal fraternity [love];"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "博爱"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（深厚的感情; 深切的关怀; 特指男女之间的爱情） love; affection:"
+         ]
+        }
+       },
+       {
+        "exam": [
+         {
+          "i": {
+           "f": {
+            "l": {
+             "i": "Ai Shen"
+            }
+           },
+           "n": {
+            "l": {
+             "i": "爱申"
+            }
+           }
+          }
+         }
+        ],
+        "l": {
+         "i": [
+          "（姓氏） a surname:"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "phone": "ài",
+    "return-phrase": {
+     "l": {
+      "i": [
+       "爱(愛)"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "le": "en",
+ "lang": "eng"
+}

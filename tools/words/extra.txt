@@ -1,0 +1,358 @@
+# Words of our own, written for this plug-in: what ECDICT lacks, or has only in an old or a wrong meaning.
+#
+#   word :: UK sound :: US sound :: meanings
+#
+# Meanings are divided by ` | `, each with its part of speech where it has one. A word that begins with `^` keeps
+# what ECDICT has and puts these before it; with `+`, after it; with neither, this is all there is.
+# `=be` in place of the meanings says that it is a form of that word.
+
+# --- The smallest words, where ECDICT has abbreviations in the way
+a :: ə, eɪ :: ə, eɪ :: art. 一，一个；每一 | n. 字母 A
+an :: ən, æn :: ən, æn :: art. 一，一个（用于元音前）
+the :: ðə, ði :: ðə, ði :: art. 这，那；这些，那些（指已提到或特定的人或事物）
+am :: æm :: æm :: =be
+is :: ɪz :: ɪz :: =be
+are :: ɑː :: ɑːr :: =be
+was :: wɒz :: wɑːz :: =be
+were :: wɜː :: wɜːr :: =be
+been :: biːn :: bɪn :: =be
+does :: dʌz :: dʌz :: =do
+be :: biː :: biː :: v. 是，存在，成为 | aux. 与分词连用，构成进行时和被动语态
+do :: duː :: duː :: v. 做，干，进行；行，足够 | aux. 构成疑问句和否定句
+it :: ɪt :: ɪt :: pron. 它；（指天气、时间、距离等）
+I :: aɪ :: aɪ :: pron. 我
+^us :: ʌs :: ʌs :: pron. 我们（宾格） | abbr. （US）美国
+^can :: kæn :: kæn :: aux. 能，可以，会
+PM :: ˌpiː ˈem :: ˌpiː ˈem :: abbr. 下午（p.m.）；产品经理，项目经理；私信
+may :: meɪ :: meɪ :: aux. 可以，也许，愿 | n. （May）五月
+march :: mɑːtʃ :: mɑːrtʃ :: v. 行进，行军，游行 | n. 行军，进行曲，进展 | n. （March）三月
+that :: ðæt :: ðæt :: pron. 那，那个 | adj. 那，那个 | conj. 引出从句，不必译出 | adv. 那么
+this :: ðɪs :: ðɪs :: pron. 这，这个 | adj. 这，这个，本 | adv. 这么
+as :: æz :: æz :: conj. 当…时；因为；像…一样，正如 | prep. 作为，当作 | adv. 同样地，一样
+found :: faʊnd :: faʊnd :: vt. 建立，创立 | find 的过去式、过去分词：找到，发现
+wound :: wuːnd, waʊnd :: wuːnd, waʊnd :: n. 伤口，创伤 | vt. 使受伤，伤害 | wind 的过去式、过去分词：缠绕，上发条
+
+leaves :: liːvz :: liːvz :: leaf 的复数：叶子 | leave 的第三人称单数：离开，留下
+lives :: laɪvz, lɪvz :: laɪvz, lɪvz :: life 的复数：生命，生活 | live 的第三人称单数：住，活着
+axes :: ˈæksiːz, ˈæksɪz :: ˈæksiːz, ˈæksɪz :: axis 的复数：轴 | axe 的复数：斧头
+
+# --- Reading code and working with it
+^AI :: ˌeɪ ˈaɪ :: ˌeɪ ˈaɪ :: abbr. 人工智能（Artificial Intelligence）
+API :: :: :: abbr. 应用程序接口（Application Programming Interface）
+app :: æp :: æp :: n. 应用，应用程序
+bot :: bɒt :: bɑːt :: n. 机器人程序，自动程序
+backend :: ˈbækend :: ˈbækend :: n. 后端
+frontend :: ˌfrʌntˈend :: ˌfrʌntˈend :: n. 前端
+full-stack :: :: :: adj. 全栈的（前端后端都做的）
+^browser :: ˈbraʊzə :: ˈbraʊzər :: n. 浏览器
+^build :: bɪld :: bɪld :: v. 建造，建立；（软件）构建，编译 | n. （软件）构建版本；体格
+bytecode :: :: :: n. 字节码
+^cache :: kæʃ :: kæʃ :: n. 缓存，高速缓存；（隐藏的）储备 | v. 缓存；藏起来
+callback :: ˈkɔːlbæk :: ˈkɔːlbæk :: n. 回调，回调函数；回电
+changelog :: :: :: n. 更新日志，变更记录
+^checkout :: ˈtʃekaʊt :: ˈtʃekaʊt :: n. 结账，收银台；（版本库）检出
+checkbox :: ˈtʃekbɒks :: ˈtʃekbɑːks :: n. 复选框
+CI :: :: :: abbr. 持续集成（Continuous Integration）
+CLI :: :: :: abbr. 命令行界面（Command-Line Interface）
+^clone :: kləʊn :: kloʊn :: n. 克隆，复制品 | v. 克隆，复制
+codebase :: :: :: n. 代码库
+^commit :: kəˈmɪt :: kəˈmɪt :: vt. 犯（罪、错）；承诺，投入；（向版本库）提交 | n. 一次提交
+commits :: :: :: =commit
+^container :: kənˈteɪnə :: kənˈteɪnər :: n. 容器；集装箱
+cookie :: ˈkʊki :: ˈkʊki :: n. 曲奇饼干；（网站存在浏览器里的）小段数据
+^credential :: krəˈdenʃl :: krəˈdenʃl :: n. 凭据，凭证；资格证明
+^cron :: krɒn :: krɑːn :: n. （类 Unix 系统的）定时任务程序
+CRUD :: krʌd :: krʌd :: abbr. 增查改删（Create, Read, Update, Delete） | n. 污垢，脏东西
+CSS :: :: :: abbr. 层叠样式表（Cascading Style Sheets）
+dashboard :: ˈdæʃbɔːd :: ˈdæʃbɔːrd :: n. 仪表盘，仪表板；（软件）总览页
+dataset :: ˈdeɪtəset :: ˈdeɪtəset :: n. 数据集
+debounce :: :: :: v. 防抖（短时间内多次触发只算一次）
+^debug :: ˌdiːˈbʌɡ :: ˌdiːˈbʌɡ :: vt. 调试，排除（程序的）错误
+^default :: dɪˈfɔːlt :: dɪˈfɔːlt :: n. 默认，默认值；违约，拖欠 | v. 默认；违约，拖欠
+^deploy :: dɪˈplɔɪ :: dɪˈplɔɪ :: v. 部署；（有效地）运用
+^deprecate :: ˈdeprəkeɪt :: ˈdeprəkeɪt :: vt. （软件）弃用，不再推荐使用；反对，不赞成
+deprecated :: ˈdeprəkeɪtɪd :: ˈdeprəkeɪtɪd :: adj. 已弃用的，不再推荐使用的 | deprecate 的过去式、过去分词：反对，不赞成
+DevOps :: :: :: n. 开发运维一体化
+diff :: dɪf :: dɪf :: n. 差异，差异对比
+docker :: ˈdɒkə :: ˈdɑːkər :: n. （Docker）一种容器平台；码头工人
+docs :: dɒks :: dɑːks :: n. 文档
+DOM :: dɒm :: dɑːm :: abbr. 文档对象模型（Document Object Model）
+^endpoint :: ˈendpɔɪnt :: ˈendpɔɪnt :: n. 端点，（接口的）网址；终点
+^enum :: ˈiːnʌm :: ˈiːnʌm :: n. 枚举
+env :: :: :: abbr. 环境，环境变量（environment）
+^fallback :: ˈfɔːlbæk :: ˈfɔːlbæk :: n. 后备方案，退路；回退
+favicon :: ˈfævɪkɒn :: ˈfævɪkɑːn :: n. 网站图标
+^fetch :: fetʃ :: fetʃ :: vt. 取来，获取，抓取；售得（价钱）
+^flag :: flæɡ :: flæɡ :: n. 旗；标志；（命令行的）选项 | vt. 标记，指出
+^fork :: fɔːk :: fɔːrk :: n. 叉，餐叉；分叉，岔路；（代码库的）复刻
+^framework :: ˈfreɪmwɜːk :: ˈfreɪmwɜːrk :: n. 框架，结构；准则体系
+fullscreen :: :: :: adj. 全屏的 | n. 全屏
+^git :: ɡɪt :: ɡɪt :: n. （Git）一种版本控制系统；蠢货
+GitHub :: ˈɡɪthʌb :: ˈɡɪthʌb :: n. （GitHub）代码托管平台
+google :: ˈɡuːɡl :: ˈɡuːɡl :: n. （Google）谷歌 | v. 用谷歌搜索，上网查
+GPU :: :: :: abbr. 图形处理器，显卡（Graphics Processing Unit）
+GraphQL :: :: :: n. 一种接口查询语言
+hardcode :: :: :: v. 写死（把数值直接写进代码）
+^hash :: hæʃ :: hæʃ :: n. 哈希，散列；井号；剁碎的食物 | v. 计算哈希
+^hook :: hʊk :: hʊk :: n. 钩子；（程序的）挂钩；吸引人的开头 | v. 钩住，勾住
+hotfix :: :: :: n. 紧急修复
+IDE :: :: :: abbr. 集成开发环境（Integrated Development Environment）
+^implement :: ˈɪmplɪment :: ˈɪmplɪment :: vt. 实现，实施，执行 | n. 工具，器具
+^instance :: ˈɪnstəns :: ˈɪnstəns :: n. 实例；例子，情况
+iOS :: :: :: n. （iOS）苹果手机的操作系统
+^issue :: ˈɪʃuː :: ˈɪʃuː :: n. 问题，议题；（刊物的）一期；发行 | vt. 发布，发行，发给
+JSON :: ˈdʒeɪsən :: ˈdʒeɪsən :: abbr. 一种数据格式（JavaScript Object Notation）
+JWT :: :: :: abbr. JSON 网络令牌（JSON Web Token）
+^kernel :: ˈkɜːnl :: ˈkɜːrnl :: n. 内核；核仁；核心
+Kubernetes :: ˌkuːbəˈnetiːz :: ˌkuːbərˈnetiːz :: n. （Kubernetes）一种容器编排系统
+lint :: lɪnt :: lɪnt :: v. 静态检查（代码） | n. 绒毛，棉绒
+linter :: ˈlɪntə :: ˈlɪntər :: n. 代码检查工具
+Linux :: ˈlɪnəks :: ˈlɪnəks :: n. （Linux）一种开源操作系统
+localhost :: :: :: n. 本机，本机地址
+lockfile :: :: :: n. 锁文件（记下依赖的确切版本）
+^log :: lɒɡ :: lɔːɡ :: n. 日志，记录；原木 | v. 记录
+login :: ˈlɒɡɪn :: ˈlɔːɡɪn :: n. 登录，登录名
+logout :: ˈlɒɡaʊt :: ˈlɔːɡaʊt :: n. 退出登录，注销
+macOS :: :: :: n. （macOS）苹果电脑的操作系统
+^merge :: mɜːdʒ :: mɜːrdʒ :: v. 合并，融合
+microservice :: :: :: n. 微服务
+middleware :: ˈmɪdlweə :: ˈmɪdlwer :: n. 中间件
+misconfiguration :: :: :: n. 配置错误
+misconfigured :: :: :: adj. 配置错误的
+^mock :: mɒk :: mɑːk :: v. 嘲笑，模仿；（测试中）模拟 | adj. 模拟的，假的 | n. （测试用的）模拟对象
+monorepo :: :: :: n. 单一代码库（多个项目放在一个版本库里）
+mutex :: ˈmjuːteks :: ˈmjuːteks :: n. 互斥锁，互斥量
+^namespace :: ˈneɪmspeɪs :: ˈneɪmspeɪs :: n. 命名空间
+^null :: nʌl :: nʌl :: n. 空，空值 | adj. 空的；无效的
+nullable :: :: :: adj. 可为空的
+OAuth :: :: :: n. （OAuth）一种开放授权协议
+offline :: ˌɒfˈlaɪn :: ˌɔːfˈlaɪn :: adj. 离线的，脱机的；线下的 | adv. 离线
+online :: ˌɒnˈlaɪn :: ˌɑːnˈlaɪn :: adj. 在线的，联网的；网上的 | adv. 在线，在网上
+ORM :: :: :: abbr. 对象关系映射（Object-Relational Mapping）
+^override :: ˌəʊvəˈraɪd :: ˌoʊvərˈraɪd :: vt. 覆盖，重写；推翻，优先于
+^parse :: pɑːz :: pɑːrs :: vt. 解析，分析（语法）
+parser :: ˈpɑːzə :: ˈpɑːrsər :: n. 解析器
+^patch :: pætʃ :: pætʃ :: n. 补丁；小块，斑 | vt. 修补，打补丁
+^payload :: ˈpeɪləʊd :: ˈpeɪloʊd :: n. 有效载荷；（请求里的）数据内容
+ping :: pɪŋ :: pɪŋ :: v. （用 ping）测试连通；给（某人）发个消息 | n. 砰的一声；网络延迟
+pipeline :: ˈpaɪplaɪn :: ˈpaɪplaɪn :: n. 管道，管线；流水线，流程
+^plugin :: ˈplʌɡɪn :: ˈplʌɡɪn :: n. 插件
+^prompt :: prɒmpt :: prɑːmpt :: vt. 促使，引起；提示 | n. 提示，提示词；命令提示符 | adj. 迅速的，及时的
+PowerShell :: :: :: n. （PowerShell）微软的命令行外壳
+pull request :: :: :: n. 拉取请求，合并请求（请别人把改动合进代码库）
+merge request :: :: :: n. 合并请求
+push :: pʊʃ :: pʊʃ :: v. 推，按；推动，催促；推送 | n. 推，努力
+^python :: ˈpaɪθən :: ˈpaɪθɑːn :: n. （Python）一种编程语言；蟒蛇
+^queue :: kjuː :: kjuː :: n. 队，队列 | v. 排队
+readme :: :: :: n. （README）说明文件
+rebase :: ˌriːˈbeɪs :: ˌriːˈbeɪs :: v. （Git）变基：把提交接到另一个起点上
+^redirect :: ˌriːdəˈrekt :: ˌriːdəˈrekt :: vt. 重定向；改寄，改变方向 | n. 重定向
+refactor :: ˌriːˈfæktə :: ˌriːˈfæktər :: v. 重构（不改变行为，只改写代码） | n. 重构
+refactoring :: ˌriːˈfæktərɪŋ :: ˌriːˈfæktərɪŋ :: n. 重构（不改变行为，只改写代码）
+^regression :: rɪˈɡreʃn :: rɪˈɡreʃn :: n. 倒退；（软件）原来好的功能又坏了；（统计）回归
+^release :: rɪˈliːs :: rɪˈliːs :: v. 释放，放开；发布，发行 | n. 发布，发行版本；释放
+^render :: ˈrendə :: ˈrendər :: vt. 使成为，使变得；渲染，绘制；给予，提供
+repo :: ˈriːpəʊ :: ˈriːpoʊ :: n. 代码仓库，版本库（repository）
+^repository :: rɪˈpɒzətri :: rɪˈpɑːzətɔːri :: n. 仓库，存放处；（代码）版本库
+^resolve :: rɪˈzɒlv :: rɪˈzɑːlv :: v. 解决；决心，决定；解析 | n. 决心
+retry :: ˌriːˈtraɪ :: ˌriːˈtraɪ :: v. 重试
+^rollback :: ˈrəʊlbæk :: ˈroʊlbæk :: n. 回滚，退回原来的版本
+rollout :: ˈrəʊlaʊt :: ˈroʊlaʊt :: n. 推出，（逐步）上线
+^runtime :: ˈrʌntaɪm :: ˈrʌntaɪm :: n. 运行时，运行环境；运行时间
+rust :: rʌst :: rʌst :: n. 锈；（Rust）一种编程语言 | v. 生锈
+SaaS :: sæs :: sæs :: abbr. 软件即服务（Software as a Service）
+^sandbox :: ˈsændbɒks :: ˈsændbɑːks :: n. 沙盒，隔离环境；沙坑
+^schema :: ˈskiːmə :: ˈskiːmə :: n. 模式，（数据的）结构定义；概要
+screenshot :: ˈskriːnʃɒt :: ˈskriːnʃɑːt :: n. 截图，屏幕截图
+SDK :: :: :: abbr. 软件开发工具包（Software Development Kit）
+serverless :: :: :: adj. 无服务器的（不用自己管服务器）
+^shell :: ʃel :: ʃel :: n. 壳，外壳；（系统的）命令行外壳
+^snippet :: ˈsnɪpɪt :: ˈsnɪpɪt :: n. 片段，小段；代码片段
+^snapshot :: ˈsnæpʃɒt :: ˈsnæpʃɑːt :: n. 快照，某一刻的样子
+^socket :: ˈsɒkɪt :: ˈsɑːkɪt :: n. 插座，插口；（网络）套接字
+SQL :: :: :: abbr. 结构化查询语言（Structured Query Language）
+SSH :: :: :: abbr. 安全外壳协议（Secure Shell）
+^stack :: stæk :: stæk :: n. 一叠，一堆；（数据结构）栈；技术组合 | v. 堆叠
+^staging :: ˈsteɪdʒɪŋ :: ˈsteɪdʒɪŋ :: n. 预发布环境；上演
+startup :: ˈstɑːtʌp :: ˈstɑːrtʌp :: n. 创业公司；启动
+^stash :: stæʃ :: stæʃ :: vt. 存放，藏起来；（Git）暂存改动
+stderr :: :: :: n. 标准错误输出
+^stream :: striːm :: striːm :: n. 小溪；流，数据流 | v. 流动；在线播放，直播
+^string :: strɪŋ :: strɪŋ :: n. 线，细绳；一串；字符串
+struct :: strʌkt :: strʌkt :: n. 结构体
+symlink :: ˈsɪmlɪŋk :: ˈsɪmlɪŋk :: n. 符号链接，软链接
+textarea :: :: :: n. 多行文本框
+^thread :: θred :: θred :: n. 线；线程；（讨论的）主题串；思路
+^throttle :: ˈθrɒtl :: ˈθrɑːtl :: v. 限流，限速；掐住 | n. 油门，节流阀
+timeout :: ˈtaɪmaʊt :: ˈtaɪmaʊt :: n. 超时；（比赛）暂停
+timestamp :: ˈtaɪmstæmp :: ˈtaɪmstæmp :: n. 时间戳
+^toggle :: ˈtɒɡl :: ˈtɑːɡl :: v. 切换（开和关） | n. 开关
+^token :: ˈtəʊkən :: ˈtoʊkən :: n. 令牌；代币；标记；（语言模型的）词元
+traceback :: ˈtreɪsbæk :: ˈtreɪsbæk :: n. （报错时的）调用栈回溯
+^trigger :: ˈtrɪɡə :: ˈtrɪɡər :: v. 触发，引起 | n. 扳机；触发器；诱因
+tuple :: ˈtjuːpl :: ˈtuːpl :: n. 元组
+typescript :: ˈtaɪpskrɪpt :: ˈtaɪpskrɪpt :: n. （TypeScript）一种编程语言；打字稿
+UI :: :: :: abbr. 用户界面（User Interface）
+UX :: :: :: abbr. 用户体验（User Experience）
+unhandled :: ˌʌnˈhændld :: ˌʌnˈhændld :: adj. 未处理的
+^upstream :: ˌʌpˈstriːm :: ˌʌpˈstriːm :: adj. 上游的 | adv. 向上游
+upload :: ˌʌpˈləʊd :: ˌʌpˈloʊd :: v. 上传 | n. 上传
+download :: ˌdaʊnˈləʊd :: ˌdaʊnˈloʊd :: v. 下载 | n. 下载
+URL :: :: :: abbr. 网址（Uniform Resource Locator）
+USB :: :: :: abbr. 通用串行总线，U 盘接口（Universal Serial Bus）
+UTF-8 :: :: :: n. 一种 Unicode 编码
+webhook :: ˈwebhʊk :: ˈwebhʊk :: n. 网络钩子（有事时主动通知某个网址）
+WebSocket :: :: :: n. 一种双向的网络连接
+whitelist :: ˈwaɪtlɪst :: ˈwaɪtlɪst :: n. 白名单 | v. 加入白名单
+allowlist :: :: :: n. 允许名单 | v. 加入允许名单
+windows :: ˈwɪndəʊz :: ˈwɪndoʊz :: n. （Windows）微软的操作系统 | window 的复数：窗户，窗口
+^workaround :: ˈwɜːkəraʊnd :: ˈwɜːrkəraʊnd :: n. 变通办法，权宜之计
+YAML :: ˈjæməl :: ˈjæməl :: abbr. 一种配置文件格式（YAML Ain't Markup Language）
+
+# --- What a program says when it fails
+permission denied :: :: :: 权限不足，拒绝访问
+access denied :: :: :: 拒绝访问，没有权限
+access violation :: :: :: 访问冲突（程序读写了不属于它的内存）
+file not found :: :: :: 找不到文件
+not found :: :: :: 找不到，未找到
+page not found :: :: :: 找不到网页
+no such file or directory :: :: :: 没有这个文件或文件夹
+command not found :: :: :: 找不到命令
+connection refused :: :: :: 连接被拒绝
+connection reset :: :: :: 连接被重置，连接中断
+connection timed out :: :: :: 连接超时
+timed out :: :: :: 已超时
+bad request :: :: :: 请求有误
+bad gateway :: :: :: 网关错误（上游服务器的回应无效）
+too many requests :: :: :: 请求过多，请求太频繁
+internal server error :: :: :: 服务器内部错误
+service unavailable :: :: :: 服务不可用
+out of memory :: :: :: 内存不足
+out of range :: :: :: 超出范围，越界
+index out of range :: :: :: 下标越界
+index out of bounds :: :: :: 下标越界
+null pointer :: :: :: 空指针
+type mismatch :: :: :: 类型不匹配
+syntax error :: :: :: 语法错误
+stack overflow :: :: :: 栈溢出
+stack trace :: :: :: 调用栈，堆栈跟踪
+segmentation fault :: :: :: 段错误（程序访问了不该访问的内存）
+memory leak :: :: :: 内存泄漏
+race condition :: :: :: 竞态条件（结果取决于谁先谁后）
+disk full :: :: :: 磁盘已满
+merge conflict :: :: :: 合并冲突
+unexpected token :: :: :: 意外的符号（语法错误）
+invalid argument :: :: :: 参数无效
+rate limit :: :: :: 频率限制，请求上限
+network error :: :: :: 网络错误
+login failed :: :: :: 登录失败
+something went wrong :: :: :: 出错了
+
+# --- Around software
+neural network :: :: :: n. 神经网络
+hard drive :: :: :: n. 硬盘
+solid state drive :: :: :: n. 固态硬盘
+key binding :: :: :: n. 快捷键绑定
+password reset :: :: :: n. 重设密码
+large language model :: :: :: n. 大语言模型
+unit test :: :: :: n. 单元测试
+integration test :: :: :: n. 集成测试
+code review :: :: :: n. 代码审查
+code base :: :: :: n. 代码库
+edge case :: :: :: n. 边界情况，极端情况
+corner case :: :: :: n. 边角情况，少见的情况
+breaking change :: :: :: n. 不兼容的改动
+bug fix :: :: :: n. 错误修复
+release notes :: :: :: n. 发布说明，更新说明
+feature flag :: :: :: n. 功能开关
+version control :: :: :: n. 版本控制
+dependency injection :: :: :: n. 依赖注入
+technical debt :: :: :: n. 技术债
+tech debt :: :: :: n. 技术债
+dead code :: :: :: n. 死代码，不会执行到的代码
+happy path :: :: :: n. 正常流程（不出错的情况）
+force push :: :: :: n. 强制推送
+dry run :: :: :: n. 试运行，演练
+early return :: :: :: n. 提前返回
+thread safe :: :: :: adj. 线程安全的
+dark mode :: :: :: n. 深色模式
+single sign-on :: :: :: n. 单点登录
+two-factor authentication :: :: :: n. 双重验证
+terms of service :: :: :: n. 服务条款
+privacy policy :: :: :: n. 隐私政策
+open source :: :: :: adj. 开源的 | n. 开源
+sign in :: :: :: 登录；签到
+sign up :: :: :: 注册，报名
+sign out :: :: :: 退出登录；签字离开
+log in :: :: :: 登录
+log out :: :: :: 退出登录，注销
+opt in :: :: :: 选择加入
+opt out :: :: :: 选择退出，不参加
+time out :: :: :: 超时；暂停
+^roll back :: :: :: 回滚，退回；击退；降低（价格）
+^fall back :: :: :: 退回，后退；退而使用
+work in progress :: :: :: n. 尚未完成的工作
+proof of concept :: :: :: n. 概念验证
+under the hood :: :: :: 在内部，在底层
+out of the box :: :: :: 开箱即用；新颖地
+TL;DR :: :: :: abbr. 太长不看，长话短说（too long; didn't read）
+LGTM :: :: :: abbr. 我看没问题（looks good to me）
+WIP :: :: :: abbr. 尚未完成（work in progress）
+ASAP :: ˌeɪ es eɪ ˈpiː :: ˌeɪ es eɪ ˈpiː :: abbr. 尽快（as soon as possible）
+FYI :: :: :: abbr. 供你参考（for your information）
+BTW :: :: :: abbr. 顺便说一下（by the way）
+IMO :: :: :: abbr. 在我看来（in my opinion）
+IIRC :: :: :: abbr. 如果我没记错（if I recall correctly）
+FAQ :: :: :: abbr. 常见问题（Frequently Asked Questions）
+ETA :: :: :: abbr. 预计到达时间，预计完成时间
+EOD :: :: :: abbr. 今天下班前（end of day）
+TBD :: :: :: abbr. 待定（to be determined）
+NDA :: :: :: abbr. 保密协议（Non-Disclosure Agreement）
+KPI :: :: :: abbr. 关键绩效指标（Key Performance Indicator）
+ROI :: :: :: abbr. 投资回报率（Return on Investment）
+
+# --- Newer words, and foreign ones that keep their marks
+bitcoin :: ˈbɪtkɔɪn :: ˈbɪtkɔɪn :: n. 比特币
+blockchain :: ˈblɒktʃeɪn :: ˈblɑːktʃeɪn :: n. 区块链
+cryptocurrency :: ˈkrɪptəʊˌkʌrənsi :: ˈkrɪptoʊˌkɜːrənsi :: n. 加密货币
+chatbot :: ˈtʃætbɒt :: ˈtʃætbɑːt :: n. 聊天机器人
+ChatGPT :: :: :: n. （ChatGPT）OpenAI 的聊天机器人
+crowdfunding :: ˈkraʊdfʌndɪŋ :: ˈkraʊdfʌndɪŋ :: n. 众筹
+deepfake :: ˈdiːpfeɪk :: ˈdiːpfeɪk :: n. 深度伪造（用 AI 换脸或仿声）
+email :: ˈiːmeɪl :: ˈiːmeɪl :: n. 电子邮件 | v. 发电子邮件
+e-mail :: ˈiːmeɪl :: ˈiːmeɪl :: n. 电子邮件 | v. 发电子邮件
+gaslighting :: ˈɡæslaɪtɪŋ :: ˈɡæslaɪtɪŋ :: n. 煤气灯效应（操纵别人，让他怀疑自己）
+gig economy :: :: :: n. 零工经济
+greenwashing :: ˈɡriːnwɒʃɪŋ :: ˈɡriːnwɑːʃɪŋ :: n. 漂绿（假装环保的宣传）
+influencer :: ˈɪnfluənsə :: ˈɪnfluənsər :: n. 有影响力的人，网红
+laptop :: ˈlæptɒp :: ˈlæptɑːp :: n. 笔记本电脑
+livestream :: ˈlaɪvstriːm :: ˈlaɪvstriːm :: n. 直播 | v. 直播
+metaverse :: ˈmetəvɜːs :: ˈmetəvɜːrs :: n. 元宇宙
+onboarding :: ˈɒnbɔːdɪŋ :: ˈɑːnbɔːrdɪŋ :: n. 新人入职培训；新用户引导
+phishing :: ˈfɪʃɪŋ :: ˈfɪʃɪŋ :: n. 网络钓鱼（骗取密码等资料）
+ransomware :: ˈrænsəmweə :: ˈrænsəmwer :: n. 勒索软件
+remote work :: :: :: n. 远程办公
+binge-watch :: ˈbɪndʒwɒtʃ :: ˈbɪndʒwɑːtʃ :: v. 刷剧，一口气看很多集
+smartwatch :: ˈsmɑːtwɒtʃ :: ˈsmɑːrtwɑːtʃ :: n. 智能手表
+^tweet :: twiːt :: twiːt :: n. 推文；（小鸟的）啁啾声 | v. 发推文；啁啾
+upcycle :: ˈʌpsaɪkl :: ˈʌpsaɪkl :: v. 升级再造，旧物改造
+WiFi :: ˈwaɪfaɪ :: ˈwaɪfaɪ :: n. 无线网络
+Wi-Fi :: ˈwaɪfaɪ :: ˈwaɪfaɪ :: n. 无线网络
+café :: ˈkæfeɪ :: kæˈfeɪ :: n. 咖啡馆，小餐馆
+naïve :: naɪˈiːv :: naɪˈiːv :: adj. 天真的，幼稚的
+résumé :: ˈrezjumeɪ :: ˈrezəmeɪ :: n. 简历；摘要
+cliché :: ˈkliːʃeɪ :: kliːˈʃeɪ :: n. 陈词滥调，老套的说法
+fiancé :: fiˈɒnseɪ :: ˌfiːɑːnˈseɪ :: n. 未婚夫
+fiancée :: fiˈɒnseɪ :: ˌfiːɑːnˈseɪ :: n. 未婚妻
+^resume :: rɪˈzjuːm :: rɪˈzuːm :: v. 继续，恢复，重新开始 | n. 简历（résumé）
+think outside the box :: :: :: 跳出框框思考，打破常规
+raise the bar :: :: :: 提高标准
+rethrow :: ˌriːˈθrəʊ :: ˌriːˈθroʊ :: v. （编程）重新抛出（异常）
+rethrown :: :: :: =rethrow
+rethrew :: :: :: =rethrow
+at the end of the day :: :: :: 归根结底，说到底；在一天结束时
+long story short :: :: :: 长话短说
+it depends :: :: :: 看情况，不一定
+no worries :: :: :: 没关系，别担心
+my bad :: :: :: 是我的错，怪我
+fair enough :: :: :: 有道理，说得过去

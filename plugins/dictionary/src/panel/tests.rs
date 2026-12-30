@@ -1,0 +1,1114 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use ft_plugin_guest::core::settings::Page as Settings;
+use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node};
+use ft_plugin_guest::{deliver, sent, Host, Plugin};
+
+use super::*;
+use crate::kinds::{Example, Sense, Word};
+
+#[derive(Default)]
+struct World {
+    millis: AtomicU64,
+    copied: Mutex<Vec<String>>,
+    browsed: Mutex<Vec<String>>,
+    played: Mutex<Vec<Vec<u8>>>,
+}
+
+struct Fake(Arc<World>);
+
+impl Desktop for Fake {
+    fn copy(&self, text: &str) -> bool {
+        self.0.copied.lock().unwrap().push(text.into());
+        true
+    }
+    fn browse(&self, url: &str) -> bool {
+        self.0.browsed.lock().unwrap().push(url.into());
+        true
+    }
+    fn play(&self, mp3: &[u8]) {
+        self.0.played.lock().unwrap().push(mp3.into());
+    }
+    fn hush(&self) {}
+    fn now(&self) -> u64 {
+        1_798_675_509
+    }
+    fn east(&self) -> i64 {
+        8 * 3600
+    }
+    fn millis(&self) -> u64 {
+        self.0.millis.load(Ordering::Relaxed)
+    }
+}
+
+fn sense(part: &str, text: &str) -> Sense {
+    Sense {
+        part: part.into(),
+        text: text.into(),
+    }
+}
+
+fn known(word: &str) -> Option<Entry> {
+    let (word, form, us, senses) = match word {
+        "love" => (
+            "love",
+            None,
+            "lʌv",
+            vec![sense("n.", "爱"), sense("vt.", "爱")],
+        ),
+        "lovely" => ("lovely", None, "", vec![sense("a.", "可爱的")]),
+        "go" => ("go", None, "ɡoʊ", vec![sense("v.", "去")]),
+        "went" => ("go", Some("went".into()), "ɡoʊ", vec![sense("v.", "去")]),
+        "idempotent" => ("idempotent", None, "", vec![sense("", "[计] 幂等")]),
+        "quota" => ("quota", None, "", vec![sense("n.", "配额")]),
+        "everywhere" => ("everywhere", None, "", vec![sense("adv.", "到处")]),
+        _ => return None,
+    };
+    Some(Entry {
+        word: word.into(),
+        form,
+        us: us.into(),
+        senses,
+        ..Entry::default()
+    })
+}
+
+fn read(text: &str) -> Asked {
+    let entry = |word| known(word).unwrap();
+    match text {
+        "" => Asked::Nothing,
+        "isIdempotent" => Asked::Parts(vec![entry("idempotent")]),
+        "quota_love" => Asked::Parts(vec![entry("quota"), entry("love"), entry("quota")]),
+        _ if known(text).is_some() => Asked::Known(entry(text)),
+        _ if !text.is_ascii() => Asked::Chinese(text.into()),
+        "deep fake" => Asked::Unknown(text.into()),
+        _ if text.contains([' ', '1']) => Asked::Other,
+        _ => Asked::Unknown(text.into()),
+    }
+}
+
+/// The body says for which word it is.
+fn found(body: &[u8]) -> Option<Found> {
+    let entry = |word: &str, us: &str, senses| {
+        Some(Entry {
+            word: word.into(),
+            us: us.into(),
+            senses,
+            ..Entry::default()
+        })
+    };
+    let examples = |english: &str| {
+        vec![Example {
+            english: english.into(),
+            chinese: "例句".into(),
+        }]
+    };
+    let english = |words: &[&str]| {
+        let word = |w: &&str| Word {
+            word: (*w).into(),
+            ..Word::default()
+        };
+        words.iter().map(word).collect()
+    };
+    Some(match body {
+        b"love" => Found {
+            entry: entry(
+                "love",
+                "other",
+                vec![sense("v.", "热爱"), sense("adj.", "网上的")],
+            ),
+            examples: examples("I *love* it"),
+            ..Found::default()
+        },
+        b"deepfake" => Found {
+            entry: entry("deepfake", "ˈdiːpfeɪk", vec![sense("n.", "深度伪造")]),
+            ..Found::default()
+        },
+        b"zh" => Found {
+            english: english(&["ubiquitous", "everywhere", "ubiquitous", "be all over"]),
+            ..Found::default()
+        },
+        b"nothing" => Found::default(),
+        _ => return None,
+    })
+}
+
+struct Rig {
+    panel: Panel,
+    world: Arc<World>,
+}
+
+impl Default for Rig {
+    fn default() -> Rig {
+        let world = Arc::<World>::default();
+        let books = Books {
+            read,
+            look: known,
+            url: |q| {
+                let q = if q.is_ascii() { q } else { "zh" };
+                format!("https://youdao.test/?q={}", q.replace(' ', "+"))
+            },
+            found,
+            voice: |word, accent| format!("https://youdao.test/{accent:?}/{word}"),
+        };
+        let remote = Host::default().remote();
+        let panel = Panel::new(remote, Box::new(Fake(world.clone())), books);
+        Rig { panel, world }
+    }
+}
+
+/// As `lib.rs` hands them on.
+impl Plugin for Rig {
+    fn handle(&mut self, message: ToPlugin, payload: &[u8], _: &mut Host) {
+        self.panel.hear(message, payload);
+    }
+    fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], _: &mut Host) {
+        self.panel.settings_open(record, bytes);
+    }
+    fn settings(&mut self, _: &mut Host) -> Settings {
+        self.panel.settings()
+    }
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        self.panel.changed(id, &value)
+    }
+    fn settings_closed(&mut self, _: &mut Host) {
+        self.panel.settings_closed();
+    }
+}
+
+/// The host's side: what it was sent, as far as a test asks for it.
+struct Desk {
+    rig: Rig,
+    tree: Option<Tree>,
+    trees: usize,
+    asked: Vec<(RequestId, String)>,
+    /// How many of `asked` were looked at.
+    seen: usize,
+    record: Vec<u8>,
+    saves: Vec<RequestId>,
+    files: Vec<(RequestId, String, Vec<u8>)>,
+    said: Vec<String>,
+    page: Option<Settings>,
+    reveals: usize,
+    closes: usize,
+}
+
+impl Desk {
+    /// Nothing is open yet.
+    fn away(kept: &Kept) -> Desk {
+        sent();
+        Desk {
+            rig: Rig::default(),
+            tree: None,
+            trees: 0,
+            asked: vec![],
+            seen: 0,
+            record: kept.record(),
+            saves: vec![],
+            files: vec![],
+            said: vec![],
+            page: None,
+            reveals: 0,
+            closes: 0,
+        }
+    }
+
+    fn with(kept: &Kept) -> Desk {
+        let mut desk = Desk::away(kept);
+        desk.open();
+        desk
+    }
+
+    fn new() -> Desk {
+        Desk::with(&Kept::default())
+    }
+
+    fn data(&self) -> Option<RecordOutcome> {
+        let size = self.record.len() as u64;
+        Some(RecordOutcome::Data { size })
+    }
+
+    fn open(&mut self) {
+        self.open_as(self.data());
+    }
+
+    fn open_as(&mut self, record: Option<RecordOutcome>) {
+        let message = ToPlugin::Open {
+            api: 2,
+            record,
+            app: None,
+            account: None,
+        };
+        let payload = self.record.clone();
+        self.tell_with(message, &payload);
+    }
+
+    fn tell(&mut self, message: ToPlugin) {
+        self.tell_with(message, &[]);
+    }
+
+    fn tell_with(&mut self, message: ToPlugin, payload: &[u8]) {
+        deliver(&mut self.rig, message, payload);
+        self.take();
+    }
+
+    fn take(&mut self) {
+        for (message, payload) in sent() {
+            message.check(payload.len()).expect("the host takes it");
+            match message {
+                FromPlugin::Ui { tree } => {
+                    tree.check().unwrap();
+                    self.tree = Some(tree);
+                    self.trees += 1;
+                }
+                FromPlugin::Http { request, url, .. } => self.asked.push((request, url)),
+                FromPlugin::Save { request } => {
+                    self.record = payload;
+                    self.saves.push(request);
+                }
+                FromPlugin::Write { request, name, .. } => {
+                    self.files.push((request, name, payload));
+                }
+                FromPlugin::Notify { text, .. } => self.said.push(text),
+                FromPlugin::Settings { page, .. } => {
+                    page.check(0).unwrap();
+                    self.page = Some(*page);
+                }
+                FromPlugin::Reveal { .. } => self.reveals += 1,
+                FromPlugin::Close => self.closes += 1,
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        self.tell(ToPlugin::Input { text: text.into() });
+    }
+
+    fn event(&mut self, event: Event) {
+        self.tell(ToPlugin::Event { event });
+    }
+
+    /// Enter in the input box, or an action of the menu. The host lets no other through.
+    fn act(&mut self, action: &str) {
+        let id = "actions".to_string();
+        let action = action.to_string();
+        let tree = self.tree.as_ref().unwrap();
+        assert!(tree.acts(&id, &action), "{action}: {:?}", self.actions());
+        self.event(Event::Acted { id, action });
+    }
+
+    fn enter(&mut self) {
+        let first = self.actions()[0].id.clone();
+        self.act(&first);
+    }
+
+    fn click(&mut self, list: &str, word: &str) {
+        let row = self.row(list, word);
+        self.event(Event::RowClicked {
+            list: list.into(),
+            row,
+        });
+    }
+
+    fn row(&self, list: &str, word: &str) -> String {
+        let rows = self.rows(list);
+        let row = rows.iter().find(|r| r.title == word);
+        row.unwrap_or_else(|| panic!("{word}: {rows:?}")).id.clone()
+    }
+
+    /// Time passes, as [`Timed`] tells it.
+    fn wait(&mut self, ms: u64) {
+        let millis = &self.rig.world.millis;
+        let end = millis.load(Ordering::Relaxed) + ms;
+        while let Some(next) = self.rig.panel.wait() {
+            let at = millis.load(Ordering::Relaxed) + next;
+            if at > end {
+                break;
+            }
+            millis.store(at, Ordering::Relaxed);
+            self.rig.panel.tick();
+        }
+        millis.store(end, Ordering::Relaxed);
+        self.take();
+    }
+
+    /// The addresses asked for since the last time.
+    fn urls(&mut self) -> Vec<String> {
+        let new = self.asked[self.seen..].iter().map(|(_, url)| url.clone());
+        let new = new.collect();
+        self.seen = self.asked.len();
+        new
+    }
+
+    /// The answer to the request for this address that was sent last.
+    fn answer(&mut self, end: &str, body: &str) {
+        let request = self.request(end);
+        let outcome = HttpOutcome::Response {
+            status: 200,
+            headers: vec![],
+        };
+        self.tell_with(ToPlugin::Http { request, outcome }, body.as_bytes());
+    }
+
+    fn fail(&mut self, end: &str) {
+        let request = self.request(end);
+        let outcome = HttpOutcome::Unreachable;
+        self.tell(ToPlugin::Http { request, outcome });
+    }
+
+    fn request(&self, end: &str) -> RequestId {
+        let mut asked = self.asked.iter().rev();
+        asked.find(|(_, url)| url.ends_with(end)).expect(end).0
+    }
+
+    fn find(&self, id: &str) -> Option<&Kind> {
+        let tree = self.tree.as_ref().expect("a tree");
+        tree.find(id).map(|node: &Node| &node.kind)
+    }
+
+    /// The text of this component, or nothing.
+    fn reads(&self, id: &str) -> &str {
+        match self.find(id) {
+            Some(Kind::Text { text, .. } | Kind::Document { text }) => text,
+            _ => "",
+        }
+    }
+
+    fn rows(&self, id: &str) -> &[ListRow] {
+        match self.find(id) {
+            Some(Kind::List { rows }) => rows,
+            _ => &[],
+        }
+    }
+
+    fn titles(&self, id: &str) -> Vec<&str> {
+        self.rows(id).iter().map(|r| r.title.as_str()).collect()
+    }
+
+    fn actions(&self) -> &[Action] {
+        let actions = self.tree.as_ref().and_then(Tree::actions);
+        actions.map_or(&[], |(_, actions)| actions)
+    }
+
+    fn label(&self, id: &str) -> &str {
+        let action = self.actions().iter().find(|a| a.id == id);
+        action.map_or("", |a| &a.label)
+    }
+
+    fn kept(&self) -> Kept {
+        Kept::read(&self.record).unwrap()
+    }
+
+    fn seen_words(&self) -> Vec<String> {
+        self.kept().seen().iter().map(|n| n.word.clone()).collect()
+    }
+
+    fn played(&self) -> Vec<Vec<u8>> {
+        self.rig.world.played.lock().unwrap().clone()
+    }
+
+    fn copied(&self) -> Vec<String> {
+        self.rig.world.copied.lock().unwrap().clone()
+    }
+
+    fn set(&mut self, id: &str, value: Value) {
+        let id = id.to_string();
+        let page = self.page.as_ref().unwrap();
+        assert!(page.takes(&id, &value), "{id}: {page:?}");
+        self.tell(ToPlugin::Set {
+            session: 1,
+            id,
+            value,
+        });
+    }
+
+    fn settings(&mut self) {
+        let message = ToPlugin::SettingsOpen {
+            session: 1,
+            record: self.data(),
+        };
+        let payload = self.record.clone();
+        self.tell_with(message, &payload);
+    }
+}
+
+#[test]
+fn what_is_here_is_read_at_once_and_youdao_comes_under_it() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    assert_eq!(desk.reads("word"), "love");
+    assert_eq!(desk.reads("under"), "美 /lʌv/");
+    let own = desk.reads("senses").to_string();
+    assert_eq!(own, "*n.*  爱\n\n*vt.*  爱");
+    assert!(desk.find("examples").is_none());
+    assert!(desk.urls().is_empty(), "nobody waited yet");
+    desk.wait(299);
+    assert!(desk.urls().is_empty());
+    desk.wait(1);
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=love"]);
+    desk.answer("love", "love");
+    // What was there is where it was. Only the part of speech that was not there is new.
+    assert_eq!(desk.reads("under"), "美 /lʌv/");
+    assert_eq!(desk.reads("senses"), format!("{own}\n\n*adj.*  网上的"));
+    assert_eq!(desk.reads("examples"), "I \\*love\\* it\n例句");
+    // It is known from now on.
+    desk.text("");
+    desk.text("love ");
+    assert!(desk.find("examples").is_some());
+    desk.wait(5000);
+    assert!(desk.urls().is_empty());
+}
+
+#[test]
+fn an_answer_for_another_word_is_never_drawn() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    desk.wait(300);
+    desk.text("deepfake");
+    assert_eq!(desk.reads("under"), "正在联网查…");
+    let trees = desk.trees;
+    desk.answer("love", "love");
+    assert_eq!(desk.trees, trees);
+    assert_eq!(desk.reads("word"), "deepfake");
+    desk.wait(300);
+    assert_eq!(desk.asked.len(), 2);
+    // Back and forth while it is asked: it is asked once.
+    desk.text("lovely");
+    desk.text("deepfake");
+    desk.wait(1000);
+    assert_eq!(desk.asked.len(), 2);
+    desk.answer("deepfake", "deepfake");
+    assert_eq!(desk.reads("under"), "美 /ˈdiːpfeɪk/");
+    assert_eq!(desk.reads("senses"), "*n.*  深度伪造");
+    // A second answer to the same request is none.
+    desk.answer("deepfake", "nothing");
+    assert_eq!(desk.reads("senses"), "*n.*  深度伪造");
+    // And a failure of another word is not this one's.
+    desk.text("rizz");
+    desk.wait(300);
+    desk.text("love");
+    desk.fail("rizz");
+    assert_eq!(desk.reads("trouble"), "");
+}
+
+#[test]
+fn only_the_word_a_person_stops_at_is_asked_for() {
+    let mut desk = Desk::new();
+    for text in ["d", "de", "dee", "deep"] {
+        desk.text(text);
+        desk.wait(200);
+    }
+    desk.wait(100);
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=deep"]);
+    // Opened with a text, nobody types: it is asked for at once.
+    desk.tell(ToPlugin::Close);
+    desk.open();
+    desk.text("rizz");
+    desk.event(Event::Entered {
+        text: "rizz".into(),
+    });
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=rizz"]);
+}
+
+#[test]
+fn a_sentence_goes_nowhere() {
+    let mut desk = Desk::new();
+    let sentence = "It is safe to retry failed requests.";
+    desk.text(sentence);
+    desk.event(Event::Entered {
+        text: sentence.into(),
+    });
+    desk.wait(5000);
+    assert!(desk.reads("said").contains("不会发送出去"));
+    // The input box is empty once the panel is gone: the text has to be copied first, which is what Enter does.
+    assert!(desk.reads("ask").contains("按 Enter 复制，按 Esc"));
+    assert_eq!(desk.actions()[0].label, "复制");
+    desk.enter();
+    assert_eq!(desk.copied(), [sentence]);
+    // A key that was copied is no sentence, and stays here too.
+    desk.text("sk-1 ");
+    assert!(desk.reads("said").starts_with("这不是词典里的词"));
+    desk.wait(5000);
+    assert!(desk.asked.is_empty() && desk.seen_words().is_empty());
+}
+
+#[test]
+fn what_may_be_a_sentence_is_asked_for_only_when_the_person_says_so() {
+    for (text, url, body) in [
+        ("供应链管理系统", "zh", "zh"),
+        ("deep fake", "deep+fake", "deepfake"),
+    ] {
+        let mut desk = Desk::new();
+        desk.text(text);
+        // The Enter that opened the panel: the person has not seen what the next one does.
+        desk.event(Event::Entered { text: text.into() });
+        desk.wait(5000);
+        assert!(desk.asked.is_empty(), "{text}");
+        assert!(desk.reads("under").contains("按 Enter 联网"), "{text}");
+        assert!(desk.label("again").starts_with("联网"));
+        // Turning it off and on is no word on this text either.
+        desk.settings();
+        desk.set("online", Value::On(false));
+        assert!(desk.reads("under").contains("现在关着"));
+        desk.set("online", Value::On(true));
+        desk.wait(5000);
+        assert!(desk.asked.is_empty(), "{text}");
+        desk.enter();
+        assert_eq!(desk.urls(), [format!("https://youdao.test/?q={url}")]);
+        assert!(desk.reads("under").starts_with("正在"));
+        desk.fail(url);
+        assert_eq!(desk.label("again"), "再查一次");
+        desk.enter();
+        desk.answer(url, body);
+        assert_eq!(desk.label("again"), "");
+        assert!(desk.find("english").or(desk.find("senses")).is_some());
+    }
+}
+
+#[test]
+fn a_starred_word_that_only_youdao_has_can_be_read_and_let_go_of_without_the_net() {
+    let mut kept = Kept::default();
+    assert!(kept.star("deepfake", "n. 深度伪造", 1));
+    kept.saw("rizz", "n. 魅力", 2);
+    kept.online = false;
+    let mut desk = Desk::with(&kept);
+    desk.text("");
+    desk.click("words", "deepfake");
+    assert_eq!(desk.reads("senses"), "n. 深度伪造");
+    assert_eq!(desk.reads("under"), "美音  ·  ★ 已收藏");
+    desk.act("star");
+    assert!(desk.kept().starred().is_empty());
+    // It is among those looked up now, as is one that never was starred.
+    assert_eq!(desk.reads("senses"), "n. 深度伪造");
+    desk.text("rizz");
+    assert_eq!(desk.reads("senses"), "n. 魅力");
+    assert!(desk.asked.is_empty());
+
+    // The net fails, and then it does not: what Youdao says takes the place of what was kept.
+    kept.online = true;
+    let mut desk = Desk::with(&kept);
+    desk.text("deepfake");
+    desk.wait(300);
+    desk.fail("deepfake");
+    assert_eq!(desk.reads("senses"), "n. 深度伪造");
+    assert!(desk.reads("trouble").starts_with("没连上网"));
+    desk.act("again");
+    desk.answer("deepfake", "deepfake");
+    assert_eq!(desk.reads("senses"), "*n.*  深度伪造");
+    desk.act("star");
+    assert!(desk.kept().starred().is_empty());
+}
+
+#[test]
+fn without_the_net_what_is_here_stays() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    desk.wait(300);
+    let own = desk.reads("senses").to_string();
+    desk.fail("love");
+    assert_eq!(desk.reads("senses"), own);
+    assert_eq!(desk.reads("trouble"), "没连上网，这里只有本机的释义");
+    assert_eq!(desk.actions()[0].id, "say");
+    desk.act("again");
+    assert_eq!(desk.reads("trouble"), "");
+    desk.answer("love", "odd");
+    assert!(desk.reads("trouble").starts_with("有道这次没有"));
+
+    desk.text("deepfake");
+    desk.wait(300);
+    desk.fail("deepfake");
+    assert_eq!(desk.reads("under"), "本机没有这个词，也没连上网");
+    desk.enter();
+    assert_eq!(desk.reads("under"), "正在联网查…");
+    desk.answer("deepfake", "nothing");
+    assert_eq!(desk.reads("under"), "没有查到这个词");
+    assert!(!desk.tree.as_ref().unwrap().acts("actions", "star"));
+
+    desk.text("无处不在");
+    desk.wait(300);
+    desk.fail("zh");
+    assert_eq!(desk.reads("under"), "没连上网，找不了英文说法");
+    desk.enter();
+    desk.answer("zh", "zh");
+    assert_eq!(desk.rows("english").len(), 3);
+}
+
+#[test]
+fn enter_says_the_word_again_and_again() {
+    let mut desk = Desk::new();
+    desk.text("went");
+    assert_eq!(desk.reads("under"), "美 /ɡoʊ/  ·  went 的原形");
+    desk.enter();
+    desk.enter();
+    desk.enter();
+    assert_eq!(desk.urls(), ["https://youdao.test/Us/go"]);
+    desk.answer("Us/go", "mp3");
+    assert_eq!(desk.played().len(), 1, "once for all three");
+    desk.enter();
+    desk.enter();
+    assert_eq!(desk.played(), vec![b"mp3".to_vec(); 3]);
+    assert!(desk.urls().is_empty(), "it is here");
+
+    desk.act("accent");
+    assert_eq!(desk.kept().accent, Accent::Uk);
+    assert_eq!(desk.label("accent"), "换成美音");
+    desk.enter();
+    desk.fail("Uk/go");
+    assert_eq!(desk.said, ["没连上网，放不了发音"]);
+    // Whoever has gone on to another word does not hear this one.
+    desk.enter();
+    desk.text("love");
+    desk.answer("Uk/go", "late");
+    assert_eq!(desk.played().len(), 3);
+    desk.text("go");
+    desk.enter();
+    assert_eq!(desk.played().last().unwrap(), b"late");
+}
+
+#[test]
+fn english_for_chinese_is_chosen_and_copied() {
+    let mut desk = Desk::new();
+    desk.text("无处不在");
+    assert_eq!(desk.reads("under"), "正在找「无处不在」的英文…");
+    desk.wait(300);
+    desk.answer("zh", "zh");
+    let words = ["ubiquitous", "everywhere", "be all over"];
+    assert_eq!(desk.titles("english"), words, "each once");
+    assert_eq!(desk.rows("english")[1].subtitle, "adv. 到处");
+    assert_eq!(desk.actions()[0].label, "复制 ubiquitous");
+    desk.enter();
+    desk.click("english", "everywhere");
+    assert_eq!(desk.copied(), ["ubiquitous", "everywhere"]);
+    assert!(desk.said[1].starts_with("已复制 everywhere"));
+    assert_eq!(desk.seen_words(), ["无处不在"]);
+    assert_eq!(
+        desk.kept().seen()[0].meaning,
+        "ubiquitous；everywhere；be all over"
+    );
+
+    // What it means before it is taken, and back.
+    let row = desk.row("english", "be all over");
+    let (list, button) = ("english".into(), "details".into());
+    desk.event(Event::RowButton { list, row, button });
+    assert_eq!(desk.reads("word"), "be all over");
+    assert!(desk.asked.last().unwrap().1.ends_with("be+all+over"));
+    desk.act("back");
+    assert_eq!(desk.titles("english"), words);
+}
+
+#[test]
+fn a_name_in_code_comes_apart() {
+    let mut desk = Desk::new();
+    desk.text("isIdempotent");
+    assert_eq!(desk.reads("word"), "idempotent");
+    assert_eq!(desk.reads("under"), "美音  ·  取自 isIdempotent");
+    desk.text("quota_love");
+    assert_eq!(desk.titles("parts"), ["quota", "love"]);
+    desk.wait(5000);
+    assert!(desk.asked.is_empty(), "a name is not sent whole");
+    desk.click("parts", "love");
+    assert_eq!(desk.reads("word"), "love");
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=love"]);
+    desk.act("back");
+    desk.enter();
+    assert_eq!(desk.reads("word"), "quota");
+    // Another text is another page.
+    desk.text("quota_lov");
+    assert_eq!(desk.reads("word"), "quota_lov");
+}
+
+#[test]
+fn a_word_is_starred_and_not() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    assert_eq!(desk.actions()[1].shortcut, "ctrl+s");
+    desk.act("star");
+    assert_eq!(desk.reads("under"), "美 /lʌv/  ·  ★ 已收藏");
+    assert_eq!(desk.label("star"), "取消收藏");
+    let kept = desk.kept();
+    let note = &kept.starred()[0];
+    assert_eq!(
+        (note.word.as_str(), note.meaning.as_str()),
+        ("love", "n. 爱；vt. 爱")
+    );
+    desk.act("export");
+    let (request, name, csv) = desk.files[0].clone();
+    assert_eq!(name, "查词收藏.csv");
+    assert_eq!(csv, kept::csv(kept.starred(), 8 * 3600));
+    assert_eq!(desk.label("folder"), "");
+    let outcome = WriteOutcome::Written {
+        file: FileId(7),
+        name: "查词收藏 (2).csv".into(),
+    };
+    desk.tell(ToPlugin::Written { request, outcome });
+    assert_eq!(desk.said, ["已导出 查词收藏 (2).csv"]);
+    desk.act("folder");
+    assert_eq!(desk.reveals, 1);
+    desk.act("star");
+    assert!(desk.kept().starred().is_empty());
+    let request = *desk.saves.last().unwrap();
+    let outcome = SaveOutcome::Failed;
+    desk.tell(ToPlugin::Saved { request, outcome });
+    assert_eq!(desk.said[1], "没能保存，请再试一次");
+}
+
+#[test]
+fn the_empty_panel_has_what_was_looked_up_and_starred() {
+    let mut desk = Desk::new();
+    assert_eq!(desk.trees, 0, "a text may come yet");
+    desk.wait(40);
+    assert_eq!(desk.reads("said"), "打英文看意思，打中文找英文说法");
+    assert!(desk.actions().is_empty());
+
+    let mut kept = Kept::default();
+    assert!(kept.star("quota", "n. 配额", 1) && kept.star("love", "n. 爱", 2));
+    for word in ["a", "b", "c", "无处不在", "love", "went"] {
+        kept.saw(word, "", 3);
+    }
+    let mut desk = Desk::with(&kept);
+    desk.text("");
+    let words = ["went", "love", "无处不在", "c", "b", "quota"];
+    assert_eq!(desk.titles("words"), words);
+    let stars: Vec<bool> = desk.rows("words").iter().map(|r| r.right == "★").collect();
+    assert_eq!(stars, [false, true, false, false, false, true]);
+    desk.click("words", "无处不在");
+    assert_eq!(desk.urls().len(), 1, "nobody types");
+    desk.answer("zh", "zh");
+    desk.act("back");
+    desk.enter();
+    assert_eq!(desk.reads("word"), "go");
+    desk.act("back");
+    desk.act("forget");
+    assert_eq!(desk.titles("words"), ["love", "quota"]);
+}
+
+#[test]
+fn what_was_looked_at_is_remembered_and_what_was_passed_is_not() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    desk.wait(999);
+    desk.text("lovely");
+    desk.wait(999);
+    assert!(desk.seen_words().is_empty());
+    desk.wait(1);
+    assert_eq!(desk.seen_words(), ["lovely"]);
+    let saves = desk.saves.len();
+    desk.wait(5000);
+    desk.act("copy");
+    assert_eq!(desk.saves.len(), saves, "once");
+    // Who does something with it has seen it.
+    desk.text("quota");
+    desk.act("copy");
+    assert_eq!(desk.seen_words(), ["quota", "lovely"]);
+    // Of one that is not here there is something to see when Youdao has answered.
+    desk.text("deepfake");
+    desk.wait(2000);
+    desk.answer("deepfake", "deepfake");
+    desk.wait(999);
+    assert_eq!(desk.seen_words().len(), 2);
+    desk.wait(1);
+    assert_eq!(desk.seen_words()[0], "deepfake");
+    let mut forgets = Kept::default();
+    forgets.remember = false;
+    let mut desk = Desk::with(&forgets);
+    desk.text("love");
+    desk.wait(5000);
+    assert!(desk.seen_words().is_empty() && desk.saves.is_empty());
+}
+
+#[test]
+fn nothing_is_sent_while_it_is_turned_off() {
+    let mut offline = Kept::default();
+    offline.online = false;
+    let mut desk = Desk::with(&offline);
+    for text in ["love", "deepfake", "无处不在"] {
+        desk.text(text);
+        desk.event(Event::Entered { text: text.into() });
+        desk.wait(5000);
+    }
+    assert!(desk.reads("under").contains("现在关着"));
+    desk.text("deepfake");
+    assert!(desk.reads("under").contains("现在关着"));
+    desk.enter();
+    assert!(desk.said[0].starts_with("发音要联网"));
+    assert!(desk.asked.is_empty());
+    // It is asked for when that is turned on with the panel open, and not while there is none.
+    desk.settings();
+    desk.set("online", Value::On(true));
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=deepfake"]);
+    desk.set("online", Value::On(false));
+    desk.text("rizz");
+    desk.tell(ToPlugin::Close);
+    desk.set("online", Value::On(true));
+    desk.wait(5000);
+    assert!(desk.urls().is_empty() && desk.kept().online);
+}
+
+#[test]
+fn turned_off_in_the_pause_it_is_not_sent() {
+    let mut desk = Desk::new();
+    desk.settings();
+    desk.text("deepfake");
+    desk.set("online", Value::On(false));
+    desk.wait(5000);
+    assert!(desk.asked.is_empty());
+}
+
+#[test]
+fn the_settings_are_what_is_kept() {
+    let mut desk = Desk::away(&Kept::default());
+    desk.settings();
+    let off = |desk: &Desk, id| desk.page.as_ref().unwrap().row(id).unwrap().off;
+    assert!(off(&desk, "forget") && off(&desk, "export"));
+    desk.set("accent", Value::Chosen("uk".into()));
+    desk.set("remember", Value::On(false));
+    assert_eq!(
+        (desk.kept().accent, desk.kept().remember),
+        (Accent::Uk, false)
+    );
+    let request = *desk.saves.last().unwrap();
+    let outcome = SaveOutcome::Failed;
+    desk.tell(ToPlugin::Saved { request, outcome });
+    let trouble = desk.page.as_ref().unwrap().trouble.clone().unwrap();
+    assert_eq!(trouble.row, "remember");
+    desk.tell(ToPlugin::SettingsClose { session: 1 });
+
+    let mut kept = Kept::default();
+    kept.saw("love", "", 1);
+    assert!(kept.star("love", "", 1));
+    let mut desk = Desk::away(&kept);
+    desk.settings();
+    desk.set("forget", Value::Pressed);
+    assert!(desk.seen_words().is_empty() && off(&desk, "forget"));
+    // The host opens the panel with this.
+    let row = desk.page.as_ref().unwrap().row("export").unwrap();
+    let settings::Kind::Panel { input } = row.kind.clone() else {
+        panic!("{row:?}");
+    };
+    desk.open();
+    desk.text(&input);
+    desk.wait(5000);
+    assert!(desk.reads("said").contains("1 个词") && desk.asked.is_empty());
+    desk.enter();
+    assert_eq!(desk.files.len(), 1);
+}
+
+#[test]
+fn what_the_closed_panel_could_not_save_is_saved_by_the_next() {
+    let fail = |desk: &mut Desk| {
+        let request = desk.saves.pop().unwrap();
+        let outcome = SaveOutcome::Failed;
+        desk.tell(ToPlugin::Saved { request, outcome });
+    };
+    let starred = || {
+        let mut desk = Desk::new();
+        desk.text("love");
+        desk.act("star");
+        desk.tell(ToPlugin::Close);
+        // As the host says it of every save that is on its way then, whether it is kept or not.
+        fail(&mut desk);
+        assert!(desk.said.is_empty(), "nobody looks");
+        desk
+    };
+    // It was kept.
+    let mut desk = starred();
+    let after = desk.record.clone();
+    let saves = desk.saves.len();
+    desk.open();
+    assert_eq!((desk.saves.len(), &desk.record), (saves, &after));
+    // It was not.
+    let mut desk = starred();
+    desk.record = Kept::default().record();
+    desk.open();
+    assert_eq!(desk.record, after);
+    desk.tell(ToPlugin::Close);
+    // The record became another: that is the one that holds.
+    let mut other = Kept::default();
+    assert!(other.star("quota", "n. 配额", 1));
+    desk.record = other.record();
+    desk.open();
+    desk.text("");
+    assert_eq!(desk.kept(), other);
+    assert_eq!(desk.titles("words"), ["quota"]);
+}
+
+#[test]
+fn a_record_that_is_not_understood_is_written_over_only_when_that_is_pressed() {
+    let mut desk = Desk::away(&Kept::default());
+    desk.record = b"?".to_vec();
+    desk.open();
+    assert!(desk.said[0].contains("已损坏"));
+    desk.text("love");
+    desk.wait(5000);
+    desk.act("star");
+    assert!(desk.asked.is_empty(), "the person may have turned it off");
+    assert_eq!(desk.record, b"?");
+    desk.settings();
+    let page = desk.page.clone().unwrap();
+    assert!(page.row("online").is_none() && page.row("restart").is_some());
+    // One of a page from before.
+    let (id, value) = ("online".into(), Value::On(true));
+    desk.tell(ToPlugin::Set {
+        session: 1,
+        id,
+        value,
+    });
+    assert_eq!(desk.record, b"?");
+    desk.set("restart", Value::Pressed);
+    assert_eq!(desk.kept(), Kept::default());
+    assert!(desk.page.as_ref().unwrap().row("online").is_some());
+
+    // It could not be read just now: it is left alone.
+    let mut desk = Desk::away(&Kept::default());
+    desk.open_as(Some(RecordOutcome::Failed));
+    desk.text("love");
+    desk.wait(5000);
+    assert!(desk.asked.is_empty() && desk.saves.is_empty());
+}
+
+#[test]
+fn a_page_in_the_browser_takes_the_place_of_the_panel() {
+    let mut desk = Desk::new();
+    desk.text("went");
+    for site in ["cambridge", "webster", "etymonline"] {
+        desk.act(site);
+    }
+    let pages = desk.rig.world.browsed.lock().unwrap().clone();
+    assert!(pages[0].ends_with("&q=go") && pages[1].ends_with("/dictionary/go"));
+    assert_eq!(pages[2], "https://www.etymonline.com/search?q=go");
+    assert_eq!(desk.closes, 3);
+    assert_eq!(view::SITES[1].url("a b&c")[43..], *"a%20b%26c");
+}
+
+#[test]
+fn texts_of_any_length_with_any_mark_fit() {
+    let long = "**[a](https://b.example)** `c` \u{7}\n# ".repeat(200);
+    let senses = vec![sense(&long, &long); 200];
+    let entry = Entry {
+        word: long.clone(),
+        form: Some("x".repeat(9000)),
+        uk: long.clone(),
+        us: long.clone(),
+        senses,
+    };
+    let example = Example {
+        english: long.clone(),
+        chinese: long.clone(),
+    };
+    let word = |n| Word {
+        word: format!("{n}{long}"),
+        meaning: long.clone(),
+    };
+    let found = Found {
+        entry: Some(entry.clone()),
+        english: (0..500).map(word).collect(),
+        examples: vec![example; 200],
+    };
+    let mut kept = Kept::default();
+    let some: String = long.chars().take(300).collect();
+    for n in 0..300 {
+        assert!(kept.star(&format!("{n}{some}"), &some, n));
+    }
+    for n in 0..9 {
+        kept.saw(&format!("s{n}{some}"), &some, n);
+    }
+    let pages = [
+        Page::Empty,
+        Page::Export,
+        Page::Parts(
+            (0..9)
+                .map(|n| Entry {
+                    word: format!("{n}{long}"),
+                    ..entry.clone()
+                })
+                .collect(),
+        ),
+        Page::Chinese(long.clone()),
+        Page::Other(long.clone()),
+        Page::Word {
+            word: long.clone(),
+            offline: Some(entry.clone()),
+            inside: Some(long.clone()),
+        },
+    ];
+    for page in &pages {
+        let tree = view::tree(&view::Scene {
+            page,
+            entry: Some(entry.clone()),
+            found: Some(&found),
+            waits: false,
+            held: true,
+            trouble: Some(Trouble::Net),
+            kept: &kept,
+            keeps: Keeps::Odd(kept::Odd::Newer),
+            back: true,
+            wrote: true,
+            all: true,
+        });
+        tree.check().unwrap();
+        if let Some(Kind::Document { text }) = tree.find("senses").map(|n| &n.kind) {
+            // Every mark of the text itself is a plain character.
+            let blocks = ft_plugin_guest::core::document::parse(text);
+            let spans = blocks.iter().flat_map(|b| b.spans());
+            assert!(spans
+                .clone()
+                .all(|s| s.link.is_none() && !s.bold && !s.code));
+            assert!(blocks.len() < 40);
+        }
+    }
+}
+
+#[test]
+fn the_thread_does_what_is_due() {
+    /// The computer's own clock.
+    struct Real(std::time::Instant);
+    impl Desktop for Real {
+        fn copy(&self, _: &str) -> bool {
+            true
+        }
+        fn browse(&self, _: &str) -> bool {
+            true
+        }
+        fn play(&self, _: &[u8]) {}
+        fn hush(&self) {}
+        fn now(&self) -> u64 {
+            0
+        }
+        fn east(&self) -> i64 {
+            0
+        }
+        fn millis(&self) -> u64 {
+            self.0.elapsed().as_millis() as u64
+        }
+    }
+    sent();
+    let rig = Rig::default();
+    let clock = Box::new(Real(std::time::Instant::now()));
+    let panel = Panel::new(Host::default().remote(), clock, rig.panel.books);
+    let timed = Timed::new(panel);
+    let open = ToPlugin::Open {
+        api: 2,
+        record: Some(RecordOutcome::Empty),
+        app: None,
+        account: None,
+    };
+    timed.with(|p| p.hear(open, &[]));
+    let text = "deepfake".into();
+    timed.with(|p| p.hear(ToPlugin::Input { text }, &[]));
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let asks = |sent: Vec<(FromPlugin, Vec<u8>)>| {
+        let mut sent = sent.into_iter();
+        sent.any(|(m, _)| matches!(m, FromPlugin::Http { .. }))
+    };
+    while !asks(sent()) {
+        assert!(std::time::Instant::now() < end, "it was not asked for");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let shared = Arc::downgrade(&timed.0);
+    drop(timed);
+    while shared.strong_count() > 0 {
+        assert!(std::time::Instant::now() < end, "the thread goes on");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
