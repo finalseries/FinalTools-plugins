@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::super::controls::{switched_off, Kind, Region};
+use super::super::listed::on_pane;
 use super::super::view::words_of;
 use super::super::Shell;
 use super::ends::{Kind as End, EACH};
@@ -41,8 +42,8 @@ pub enum What {
         acts: Vec<Act>,
         why_not: Option<SharedString>,
     },
-    /// Of a row of what is started, at the place it was asked for.
-    Startup(Point<Pixels>),
+    /// Of the row that is chosen on another page, at the place it was asked for.
+    Listed(Point<Pixels>),
     Columns,
     /// What became of each.
     Each,
@@ -222,9 +223,10 @@ impl Shell {
                 let menu = self.menu_view(acts, why_not.as_ref(), window, cx);
                 place.child(menu).into_any_element()
             }
-            What::Startup(at) => {
+            What::Listed(at) => {
                 let place = anchored().position(*at).snap_to_window_with_margin(px(8.));
-                let menu = self.startup_menu(window, cx);
+                let menu =
+                    on_pane!(self.page, P => self.menu_in::<P>(window, cx), _ => return None);
                 place.child(menu).into_any_element()
             }
             What::Columns => div()

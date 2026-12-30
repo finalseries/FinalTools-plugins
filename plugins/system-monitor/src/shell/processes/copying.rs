@@ -6,6 +6,7 @@ use std::sync::mpsc::{channel, Sender};
 
 use gpui::{Context, SharedString, Window};
 
+use super::super::listed::on_pane;
 use super::super::{Letter, Page, Question, Shell};
 use super::name_of;
 use crate::metrics::outside::Outside;
@@ -105,8 +106,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.copy_item(),
-            Page::Startup => return self.copy_startup(window, cx),
-            _ => return,
+            page => return on_pane!(page, P => self.copy_in::<P>(window, cx), _ => {}),
         }
         let at = self.controls.get_mut().focused(window);
         match at.is_some_and(|at| at == super::closer::FIELDS) {

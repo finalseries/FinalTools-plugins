@@ -8,6 +8,7 @@ use gpui::prelude::*;
 use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
 
 use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::startup::OfStartup;
 use super::*;
 use crate::startup::change::Ask;
 use crate::theme::color;
@@ -277,7 +278,7 @@ impl Shell {
             Page::All => self.all_page(cx),
             Page::Processes => self.processes_page(window, cx),
             Page::Performance => self.performance_page(window, cx),
-            Page::Startup => self.startup_page(window, cx),
+            Page::Startup => self.listed_page::<OfStartup>(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),

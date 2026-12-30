@@ -9,7 +9,7 @@ pub(super) mod popup;
 #[cfg(test)]
 pub mod tests;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -23,7 +23,10 @@ use gpui::{
 use line_field::{Colors, Field as Line, Left, Said};
 
 use super::controls::Region;
-use super::{startup, Letter, Page, Shell};
+use super::listed::{on_pane, Pane};
+use super::startup::OfStartup;
+use super::steady::Steady;
+use super::{Letter, Page, Shell};
 use crate::clipboard;
 use crate::metrics::identity::Identity;
 use crate::metrics::outside::Outside;
@@ -70,7 +73,7 @@ pub struct Processes {
     still: Option<Instant>,
     list: UniformListScrollHandle,
     /// What a screen reader had of the row the keyboard is at the last time it was drawn.
-    said: RefCell<Option<RowSaid>>,
+    said: Steady,
     /// How much of the columns beside the name is left of the window.
     aside: Pixels,
     /// How wide the person made them, by [`Field::key`].
@@ -97,16 +100,6 @@ pub struct Processes {
     pub(super) ends: Ends,
     /// What was chosen when there was a list the last time, to say what it was if it is gone in the next.
     last_chosen: Option<Of>,
-}
-
-/// Which row it was, what was said of it, how far down and how high it was, and which one of how many when the keyboard
-/// came to it.
-struct RowSaid {
-    id: SharedString,
-    name: String,
-    place: (Pixels, Pixels),
-    seat: (usize, usize),
-    was_focused: bool,
 }
 
 type Clipboard = Arc<dyn Fn(&[u16], bool) -> bool + Send + Sync>;
@@ -184,7 +177,7 @@ impl Processes {
             table: Table::new(settings.how()),
             still: None,
             list: UniformListScrollHandle::new(),
-            said: RefCell::default(),
+            said: Steady::default(),
             aside: px(0.),
             widths,
             drag: Default::default(),
@@ -243,7 +236,7 @@ fn name_of_process(of: &Entry) -> String {
     format!("{}{}", of.of.name.within(), words::NUMBER_IS.with(&[&pid]))
 }
 
-fn time_of(clock: i64) -> String {
+pub(super) fn time_of(clock: i64) -> String {
     crate::time::text(crate::system::local(clock))
 }
 
@@ -251,8 +244,7 @@ impl Shell {
     pub(super) fn processes_opened(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let field = self.processes.search.focus_handle(cx);
         self.controls.get_mut().adopt(SEARCH, field);
-        let field = self.startup.search.focus_handle(cx);
-        self.controls.get_mut().adopt(startup::SEARCH, field);
+        self.adopt_search::<OfStartup>(cx);
         self.begin_or_end_looking(window, cx);
     }
 
@@ -352,8 +344,7 @@ impl Shell {
         }
         match page {
             Page::Performance => self.performance.word = word,
-            Page::Startup => self.startup.word = word,
-            _ => self.processes.word = word,
+            _ => on_pane!(page, P => P::of_mut(self).word = word, _ => self.processes.word = word),
         }
         cx.notify();
     }
@@ -462,10 +453,13 @@ impl Shell {
     /// else, that place is known from their entry among the controls (`Controls::arrived`).
     pub(super) fn line_to_show(&self, window: &Window) -> Option<(Region, Bounds<Pixels>)> {
         let moved = [self.processes.moved.take(), self.has_moved()];
-        let is_startup = self.startup.moved.take();
+        let is_listed = on_pane!(self.page, P => P::of(self).moved.take(), _ => false);
         let at = || self.controls.borrow().focused(window);
         let place = match (self.page, moved) {
-            (Page::Startup, _) if is_startup => self.startup_place(&at()?, window)?,
+            (page, _) if is_listed => {
+                let at = at()?;
+                on_pane!(page, P => self.listed_place::<P>(&at, window)?, _ => return None)
+            }
             (Page::Performance, [_, true]) => return self.place_to_show(&at()?),
             (Page::Processes, [true, _]) => match &*at()? {
                 LIST => self.row_place(self.processes.table.at(), window),
@@ -586,8 +580,7 @@ impl Shell {
     pub(super) fn go_to_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (name, search) = match self.page {
             Page::Processes => (SEARCH, self.processes.search.clone()),
-            Page::Startup => (startup::SEARCH, self.startup.search.clone()),
-            _ => return,
+            page => on_pane!(page, P => (P::SEARCH, P::of(self).search.clone()), _ => return),
         };
         if self.asking.is_some() {
             return;
@@ -651,8 +644,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.leave_curve(cx),
-            Page::Startup => return self.dismiss_in_startup(window, cx),
-            _ => return,
+            page => return on_pane!(page, P => self.dismiss_in::<P>(window, cx), _ => {}),
         }
         let at = self.controls.get_mut().focused(window);
         let is_at_search = at.as_ref().is_some_and(|at| at == SEARCH);
@@ -728,7 +720,7 @@ impl Shell {
     pub(super) fn fit_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let size = f32::from(window.rem_size()) * 0.875;
         if std::mem::replace(&mut self.processes.size, size) != size {
-            for search in [&self.processes.search, &self.startup.search] {
+            for search in [&self.processes.search, &self.startup.page.search] {
                 search.update(cx, |search, cx| search.resize(size, cx));
             }
         }

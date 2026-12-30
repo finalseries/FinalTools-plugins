@@ -1,0 +1,420 @@
+//! The rows of a list that is read again and again: in what order they are, which of them are looked for, which one the
+//! person has chosen and where the keyboard is. A row is known by what it stands for, never by where it is (SM-REQ-708, 828).
+
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::processes::table::Go;
+
+/// What a list can be of.
+pub trait Listable: Clone {
+    type Key: Clone + Eq + Hash + Ord;
+    /// By what it can be put in order.
+    type Field: Copy + Eq;
+    type Order: Ord;
+    /// What is looked for.
+    type Query: PartialEq;
+
+    fn key(&self) -> &Self::Key;
+
+    /// Where it is by that. None of what has no value is before anything that has one, whatever the order (SM-REQ-410).
+    fn order(&self, by: Self::Field) -> Option<Self::Order>;
+
+    /// Which of two that look the same is first, so that they stay where they are from one time to the next.
+    fn settle(&self, other: &Self) -> Ordering {
+        self.key().cmp(other.key())
+    }
+
+    fn is_found(&self, query: &Self::Query) -> bool;
+
+    /// How many it stands for.
+    fn times(&self) -> usize {
+        1
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Listed<R> {
+    pub row: R,
+    /// It stays until the rows may move again (SM-REQ-413).
+    pub is_gone: bool,
+}
+
+impl<R: Listable> Listed<R> {
+    pub fn key(&self) -> &R::Key {
+        self.row.key()
+    }
+}
+
+/// Why nothing is chosen any more.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    Gone,
+    Unseen,
+}
+
+/// A key that is pressed right after the rows have moved was meant for those that were still to be seen.
+pub const LATE: Duration = Duration::from_millis(50);
+
+struct Before<R> {
+    until: Instant,
+    rows: Arc<Vec<Listed<R>>>,
+    at: usize,
+}
+
+pub struct Table<R: Listable> {
+    by: R::Field,
+    falling: bool,
+    query: Option<R::Query>,
+    /// All there are, found or not.
+    all: Vec<R>,
+    rows: Arc<Vec<Listed<R>>>,
+    before: Option<Before<R>>,
+    chosen: Option<R::Key>,
+    at: usize,
+    at_key: Option<R::Key>,
+}
+
+impl<R: Listable> Table<R> {
+    pub fn new(by: R::Field, falling: bool) -> Table<R> {
+        Table {
+            by,
+            falling,
+            query: None,
+            all: Vec::new(),
+            rows: Arc::default(),
+            before: None,
+            chosen: None,
+            at: 0,
+            at_key: None,
+        }
+    }
+
+    pub fn rows(&self) -> &Arc<Vec<Listed<R>>> {
+        &self.rows
+    }
+
+    pub fn order(&self) -> (R::Field, bool) {
+        (self.by, self.falling)
+    }
+
+    pub fn chosen(&self) -> Option<&R::Key> {
+        self.chosen.as_ref()
+    }
+
+    /// The chosen one as it is now. None also while it is not known whether it is there.
+    pub fn chosen_row(&self) -> Option<&R> {
+        self.find(self.chosen.as_ref()?)
+    }
+
+    pub fn find(&self, key: &R::Key) -> Option<&R> {
+        self.all.iter().find(|r| r.key() == key)
+    }
+
+    pub fn at(&self) -> usize {
+        self.at
+    }
+
+    pub fn row_at(&self) -> Option<&Listed<R>> {
+        self.rows.get(self.at)
+    }
+
+    pub fn is_looking(&self) -> bool {
+        self.query.is_some()
+    }
+
+    /// How many were found of how many.
+    pub fn count(&self) -> (usize, usize) {
+        let is_found = |row: &&R| self.query.as_ref().is_none_or(|q| row.is_found(q));
+        let found = self.all.iter().filter(is_found).map(R::times).sum();
+        (found, self.all.iter().map(R::times).sum())
+    }
+
+    /// What there is now. While the person is at the rows they stay where they are, with what is in them now. Of what
+    /// `is_unknown` says, nobody knows at the moment whether it is there: it is not taken for gone.
+    pub fn take(
+        &mut self,
+        all: Vec<R>,
+        is_unknown: impl Fn(&R::Key) -> bool,
+        is_still: bool,
+        now: Instant,
+    ) -> Option<Lost> {
+        self.all = all;
+        if is_still && !self.rows.is_empty() {
+            let new: HashMap<&R::Key, &R> = self.all.iter().map(|r| (r.key(), r)).collect();
+            let rows = self.rows.iter().filter_map(|was| match new.get(was.key()) {
+                Some(row) => Some(Listed {
+                    row: (*row).clone(),
+                    is_gone: false,
+                }),
+                // Nothing old is shown as if it was of now.
+                None if is_unknown(was.key()) => None,
+                None => Some(Listed {
+                    row: was.row.clone(),
+                    is_gone: true,
+                }),
+            });
+            self.rows = Arc::new(rows.collect());
+            self.put_keyboard_back();
+        } else {
+            self.arrange(now);
+        }
+        self.follow(is_unknown)
+    }
+
+    pub fn look_for(&mut self, query: Option<R::Query>, now: Instant) -> Option<Lost> {
+        if self.query == query {
+            return None;
+        }
+        self.query = query;
+        self.arrange(now);
+        self.follow(|_| true)
+    }
+
+    /// By this column, in that direction.
+    pub fn sort(&mut self, by: R::Field, falling: bool, now: Instant) {
+        if (self.by, self.falling) != (by, falling) {
+            (self.by, self.falling) = (by, falling);
+            self.arrange(now);
+        }
+    }
+
+    /// Lets go of what was chosen when it is not there, or not to be seen because of a search. Never for another.
+    fn follow(&mut self, is_unknown: impl Fn(&R::Key) -> bool) -> Option<Lost> {
+        let chosen = self.chosen.as_ref()?;
+        let lost = match (self.chosen_row(), &self.query) {
+            (None, _) if is_unknown(chosen) => return None,
+            (None, _) => Lost::Gone,
+            (Some(row), Some(query)) if !row.is_found(query) => Lost::Unseen,
+            _ => return None,
+        };
+        self.chosen = None;
+        Some(lost)
+    }
+
+    fn arranged(&self) -> Vec<Listed<R>> {
+        let is_shown = |row: &&R| self.query.as_ref().is_none_or(|q| row.is_found(q));
+        let shown = self.all.iter().filter(is_shown);
+        let mut all: Vec<_> = shown.map(|row| (row.order(self.by), row)).collect();
+        all.sort_by(|(a, one), (b, other)| {
+            let first = match (a, b) {
+                (Some(a), Some(b)) if self.falling => b.cmp(a),
+                (Some(a), Some(b)) => a.cmp(b),
+                (a, b) => b.is_some().cmp(&a.is_some()),
+            };
+            first.then_with(|| one.settle(other))
+        });
+        let listed = |row: &R| Listed {
+            row: row.clone(),
+            is_gone: false,
+        };
+        all.into_iter().map(|(_, row)| listed(row)).collect()
+    }
+
+    fn arrange(&mut self, now: Instant) {
+        let rows = self.arranged();
+        let before = std::mem::replace(&mut self.rows, Arc::new(rows));
+        let until = now + LATE;
+        if self.before.as_ref().is_none_or(|b| b.until != until) {
+            self.before = Some(Before {
+                until,
+                rows: before,
+                at: self.at,
+            });
+        }
+        self.put_keyboard_back();
+    }
+
+    /// The keyboard stays with what it was at, or is at what is in its place.
+    fn put_keyboard_back(&mut self) {
+        let place = self.at_key.as_ref().and_then(|key| self.place_of(key));
+        let last = self.rows.len().saturating_sub(1);
+        self.at = place.unwrap_or(self.at.min(last));
+        self.at_key = self.row_at().map(|r| r.key().clone());
+    }
+
+    fn place_of(&self, key: &R::Key) -> Option<usize> {
+        self.rows.iter().position(|r| r.key() == key)
+    }
+
+    /// A row was pressed: `key` is what was drawn there. Whether it could be chosen.
+    pub fn press(&mut self, key: &R::Key) -> bool {
+        self.chosen = None;
+        let Some(place) = self.place_of(key) else {
+            return false;
+        };
+        let seen = self.before.as_mut();
+        let was = seen.and_then(|before| {
+            let was = before.rows.iter().position(|r| r.key() == key)?;
+            before.at = was;
+            Some(was)
+        });
+        if was.is_none() {
+            // Who came to it has seen the rows as they are now.
+            self.before = None;
+        }
+        self.at = place;
+        self.at_key = Some(key.clone());
+        if !self.rows[place].is_gone {
+            self.chosen = Some(key.clone());
+        }
+        self.follow(|_| false).is_none() && self.chosen.is_some()
+    }
+
+    fn seen(&self, now: Instant) -> (&Arc<Vec<Listed<R>>>, usize) {
+        match &self.before {
+            Some(before) if now < before.until => (&before.rows, before.at),
+            _ => (&self.rows, self.at),
+        }
+    }
+
+    /// What a key is for that is pressed at `now`.
+    pub fn key_seen(&self, now: Instant) -> Option<R::Key> {
+        let (rows, at) = self.seen(now);
+        rows.get(at).map(|r| r.key().clone())
+    }
+
+    /// Moves the keyboard, and chooses the row it comes to. Whether that could be chosen; None when there is no row.
+    pub fn go(&mut self, go: Go, now: Instant) -> Option<bool> {
+        let (seen, at) = self.seen(now);
+        let last = seen.len().checked_sub(1)?;
+        let to = match go {
+            Go::By(n) => at.saturating_add_signed(n).min(last),
+            Go::First => 0,
+            Go::Last => last,
+        };
+        let key = seen[to].key().clone();
+        Some(self.press(&key))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum By {
+        Name,
+        Number,
+    }
+
+    /// Its name, its number if it has one, and how many it stands for.
+    #[derive(Clone, Debug)]
+    struct One(&'static str, Option<u32>, usize);
+
+    impl Listable for One {
+        type Key = &'static str;
+        type Field = By;
+        type Order = (u32, &'static str);
+        type Query = &'static str;
+
+        fn key(&self) -> &&'static str {
+            &self.0
+        }
+
+        fn order(&self, by: By) -> Option<(u32, &'static str)> {
+            match by {
+                By::Name => Some((0, self.0)),
+                By::Number => self.1.map(|n| (n, "")),
+            }
+        }
+
+        fn is_found(&self, query: &&'static str) -> bool {
+            self.0.contains(query)
+        }
+
+        fn times(&self) -> usize {
+            self.2
+        }
+    }
+
+    fn four() -> Vec<One> {
+        let of = |(name, number)| One(name, number, 1);
+        [("d", Some(1)), ("b", None), ("c", Some(2)), ("a", Some(1))]
+            .map(of)
+            .to_vec()
+    }
+
+    fn table(all: Vec<One>, now: Instant) -> Table<One> {
+        let mut table = Table::new(By::Name, false);
+        table.take(all, |_| false, false, now);
+        table
+    }
+
+    fn names(table: &Table<One>) -> String {
+        table.rows().iter().map(|r| r.row.0).collect()
+    }
+
+    #[test]
+    fn what_has_no_value_is_last_and_the_same_stay_in_their_order() {
+        let now = Instant::now();
+        let mut table = table(four(), now);
+        assert_eq!(names(&table), "abcd");
+        table.sort(By::Name, true, now);
+        assert_eq!(names(&table), "dcba");
+        table.sort(By::Number, false, now);
+        assert_eq!(names(&table), "adcb");
+        table.sort(By::Number, true, now);
+        assert_eq!(names(&table), "cadb");
+    }
+
+    #[test]
+    fn what_is_chosen_goes_with_it_and_never_to_another() {
+        let mut now = Instant::now();
+        let mut table = table(four(), now);
+        assert!(table.press(&"b"));
+        let without = || four().into_iter().filter(|o| o.0 != "b").collect();
+        // Nobody could say whether it is there.
+        assert_eq!(table.take(Vec::new(), |_| true, false, now), None);
+        assert_eq!((table.chosen(), table.rows().len()), (Some(&"b"), 0));
+        assert!(table.chosen_row().is_none());
+        assert_eq!(table.take(four(), |_| false, false, now), None);
+        assert!(table.chosen_row().is_some());
+        let lost = table.take(without(), |_| false, false, now);
+        assert_eq!((lost, table.chosen()), (Some(Lost::Gone), None));
+        now += LATE;
+        assert_eq!(table.go(Go::First, now), Some(true));
+        assert_eq!(table.look_for(Some("d"), now), Some(Lost::Unseen));
+        assert_eq!(table.chosen(), None);
+    }
+
+    #[test]
+    fn while_the_person_is_at_the_rows_they_stay_and_what_is_in_them_does_not() {
+        let now = Instant::now();
+        let mut table = table(four(), now);
+        let new = vec![One("d", Some(9), 1), One("a", None, 1), One("0", None, 1)];
+        table.take(new.clone(), |key| *key == "c", true, now);
+        assert_eq!(names(&table), "abd", "nobody knows of c");
+        assert_eq!(table.rows()[2].row.1, Some(9));
+        assert!(table.rows()[1].is_gone);
+        assert!(!table.press(&"b"));
+        assert_eq!(table.chosen(), None);
+        table.take(new, |_| false, false, now);
+        assert_eq!(names(&table), "0ad");
+    }
+
+    #[test]
+    fn a_key_right_after_the_rows_moved_is_for_what_was_there() {
+        let start = Instant::now();
+        let mut table = table(four(), start);
+        let now = start + LATE * 2;
+        assert_eq!(table.go(Go::First, now), Some(true));
+        let mut more = four();
+        more.push(One("aa", None, 1));
+        table.take(more, |_| false, false, now);
+        table.go(Go::By(1), now + LATE / 2);
+        assert_eq!(table.chosen(), Some(&"b"));
+    }
+
+    #[test]
+    fn one_row_may_stand_for_several() {
+        let now = Instant::now();
+        let mut table = table(vec![One("a", None, 3), One("b", None, 1)], now);
+        assert_eq!(table.count(), (4, 4));
+        table.look_for(Some("a"), now);
+        assert_eq!((table.count(), table.rows().len()), ((3, 4), 1));
+    }
+}

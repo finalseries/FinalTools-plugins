@@ -190,6 +190,7 @@ words! {
     NOTHING_CHOSEN = "还没有选取进程";
     LOST_ENDED = "选取的进程已结束：{}";
     LOST_UNSURE = "无法再确认选取的进程，已取消选取：{}";
+    FILTERED_BY = "{}；筛选：{}";
     LOST_UNSEEN = "选取的项目不符合搜索，已取消选取：{}";
     LOST_UNGROUPED = "选取的分组已不再显示，已取消选取：{}";
 
@@ -218,6 +219,8 @@ words! {
     COPY_KEPT = "复制保留的部分";
 
     CLAIMED = "文件自己宣称，未经验证";
+    /// What became of something that is looked at closer, and when that was found.
+    GONE_SINCE = "{}（{} 发现）";
     HAS_ENDED = "已结束（{} 发现）";
     IS_UNSURE = "无法确认是不是同一个进程，已停止更新（{} 发现）";
     GO_TO_PARENT = "前往父进程";

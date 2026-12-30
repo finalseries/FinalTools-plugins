@@ -4,11 +4,13 @@
 
 mod controls;
 pub mod farewell;
+mod listed;
 mod pages;
 mod performance;
 mod processes;
 mod reading;
 mod startup;
+mod steady;
 #[cfg(feature = "trial")]
 mod trial;
 mod values;

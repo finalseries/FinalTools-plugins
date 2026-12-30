@@ -103,17 +103,19 @@ impl Closer {
 pub struct FieldList {
     /// Among the controls.
     pub name: &'static str,
-    pub count: usize,
+    pub count: fn(&Shell) -> usize,
     /// Which one the keyboard is at, and how they are scrolled. None when there are none.
     pub at: fn(&Shell) -> Option<(usize, &ScrollHandle)>,
     /// The keyboard goes to that one.
     pub go: fn(&mut Shell, usize),
+    /// What Enter does at that one. Without this it does nothing.
+    pub enter: Option<fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)>,
 }
 
 /// One of them.
 pub struct OneField {
-    pub key: &'static str,
-    pub name: Word,
+    pub key: SharedString,
+    pub name: SharedString,
     pub what: Option<Word>,
     pub value: Cell,
     /// It may be very long.
@@ -122,7 +124,7 @@ pub struct OneField {
 
 const LISTED: FieldList = FieldList {
     name: FIELDS,
-    count: ALL.len(),
+    count: |_| ALL.len(),
     at: |this| {
         let closer = this.processes.closer.as_ref()?;
         Some((closer.at, &closer.scroll))
@@ -133,6 +135,7 @@ const LISTED: FieldList = FieldList {
             this.processes.moved.set(true);
         }
     },
+    enter: None,
 };
 
 /// Where the field the keyboard is at is in the window.
@@ -189,7 +192,7 @@ impl Shell {
         let Some((at, scroll)) = (list.at)(self) else {
             return;
         };
-        let to = to(at).min(list.count - 1);
+        let to = to(at).min((list.count)(self).saturating_sub(1));
         scroll.scroll_to_item(to);
         (list.go)(self, to);
         cx.notify();
@@ -358,8 +361,8 @@ impl Shell {
     fn fields_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let closer = self.processes.closer.as_ref()?;
         let fields = ALL.iter().map(|field| OneField {
-            key: field.key(),
-            name: field.name(),
+            key: field.key().into(),
+            name: field.name().text(),
             what: match matches!(field, Field::Description | Field::Company | Field::Version) {
                 true => Some(words::CLAIMED),
                 false => field.what(),
@@ -400,7 +403,7 @@ impl Shell {
                 .child(
                     list.role(Role::ListBox)
                         .aria_label(words::DETAILS.text())
-                        .aria_size_of_set(of.count)
+                        .aria_size_of_set((of.count)(self))
                         .track_focus(&handle)
                         .absolute()
                         .inset_0()
@@ -427,11 +430,16 @@ impl Shell {
                             this.scroll_fields(of, |h| h * 0.8, cx);
                         }))
                         // Enter is no button here, and does nothing to anything.
-                        .on_key_down(|e: &KeyDownEvent, _, cx| {
-                            if e.keystroke.key == "enter" {
-                                cx.stop_propagation();
+                        .on_key_down(cx.listener(move |this, e: &KeyDownEvent, window, cx| {
+                            if e.keystroke.key != "enter" {
+                                return;
                             }
-                        })
+                            cx.stop_propagation();
+                            let at = (of.at)(this).map(|(at, _)| at);
+                            if let (Some(enter), Some(at), false) = (of.enter, at, e.is_held) {
+                                enter(this, at, window, cx);
+                            }
+                        }))
                         .border_1()
                         .border_color(color(colors.line))
                         .rounded_md()
@@ -454,7 +462,7 @@ impl Shell {
             key, what, value, ..
         } = &field;
         let what = *what;
-        let name = field.name.text();
+        let name = field.name.clone();
         let said = words::IS.with(&[&name, &spoken(value)]);
         let come_to = cx.listener(move |this, _: &(), window, cx| {
             if this.is_reached(Some(Region::Page)) {
@@ -469,7 +477,7 @@ impl Shell {
             }
             _ => self.in_full(value).into_any_element(),
         };
-        let option = div().id(*key).role(Role::ListBoxOption);
+        let option = div().id(key.clone()).role(Role::ListBoxOption);
         named_quietly(option, said.to_string())
             .aria_position_in_set(n)
             .aria_selected(is_at)

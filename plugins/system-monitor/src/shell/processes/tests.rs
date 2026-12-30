@@ -312,7 +312,7 @@ fn which_row_it_is_stays_as_long_as_the_keyboard_does(cx: &mut TestAppContext) {
     let goes_to = |cx: &mut VisualTestContext, name| {
         shell.update_in(cx, |s, window, cx| s.focus_on(name, window, cx));
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.processes.said.borrow().as_ref().unwrap().seat)
+        shell.update(cx, |s, _| s.processes.said.last_seat())
     };
     shell.update(cx, |s, cx| s.press_row(&Key::Process(id(2)), cx));
     assert_eq!(goes_to(cx, LIST), (1, 4));
