@@ -4,7 +4,7 @@
 
 use std::ffi::OsString;
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfoEx, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
@@ -62,7 +62,7 @@ impl Held {
 
     /// Removes the file `name` that is in this folder and in no other. `path` is how it is reached.
     pub fn remove(&self, path: &Path, name: &str) -> io::Result<()> {
-        let file = to_delete(path)?;
+        let file = to_delete(path, false)?;
         let is_here = place(&file)?
             .as_os_str()
             .eq_ignore_ascii_case(self.path.join(name).as_os_str());
@@ -75,20 +75,26 @@ impl Held {
 
 /// Removes the folder if nothing is in it. A way to another one stays, as whoever made it wants it there.
 pub fn remove_empty(folder: &Path) -> io::Result<()> {
-    let file = to_delete(folder)?;
+    let file = to_delete(folder, true)?;
     match file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 {
         0 => delete(&file),
         _ => Err(leads_elsewhere()),
     }
 }
 
-/// Opens it so that nobody can move it or give it another name meanwhile: what is looked at then is what is deleted.
-fn to_delete(path: &Path) -> io::Result<File> {
-    File::options()
+/// Opens it so that nobody can move it or give it another name meanwhile: what is looked at then is what is deleted. Fails
+/// when a file is there in the place of a folder, or the other way round.
+fn to_delete(path: &Path, is_folder: bool) -> io::Result<File> {
+    let file = File::options()
         .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(path)
+        .open(path)?;
+    let is = file.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+    match is == is_folder {
+        true => Ok(file),
+        false => Err(ErrorKind::InvalidInput.into()),
+    }
 }
 
 fn delete(file: &File) -> io::Result<()> {

@@ -402,6 +402,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_folder_goes_only_as_a_folder_and_a_file_only_as_a_file() {
+        let temp = Temp::new();
+        fs::create_dir(temp.0.join("a")).unwrap();
+        fs::write(temp.0.join("b"), "x").unwrap();
+        let folder = Folder::new(&temp.0);
+        let held = folder.held().unwrap().unwrap();
+        assert!(held.remove("a").is_err());
+        assert!(held.inner("b").remove_empty().is_err());
+        assert!(temp.0.join("a").is_dir() && temp.0.join("b").is_file());
+        held.inner("a").remove_empty().unwrap();
+        held.remove("b").unwrap();
+        assert_eq!(held.everything().unwrap().unwrap(), [""; 0]);
+    }
+
+    #[test]
     fn a_folder_that_is_not_there_is_empty() {
         let temp = Temp::new();
         let folder = Folder::new(temp.0.join("none"));
