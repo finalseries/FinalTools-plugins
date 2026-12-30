@@ -455,6 +455,12 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         });
         press(shown, &[], VK_TAB);
         press(shown, &[], VK_TAB);
+        // With each picture that comes there is a new tree to read. Whoever goes through the old one just then finds nothing at
+        // its end, but never another link, and finds this one the next time.
+        let is_at = |name: &str| {
+            let found = (0..20).find_map(|_| at_link(&reader, shown));
+            assert_eq!(found.as_deref(), Some(name));
+        };
         let there = || {
             let is_red = |dot: &&[u8; 3]| dot[0] > 150 && dot[1] < 60 && dot[2] < 60;
             shown.look(shown.content).dots.iter().filter(is_red).count()
@@ -462,7 +468,7 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         let (mut looks, mut since) = (vec![there()], Instant::now());
         while since.elapsed() < Duration::from_millis(700) || looks == [0] {
             assert!(since.elapsed() < Duration::from_secs(12), "none came");
-            assert_eq!(at_link(&reader, shown).as_deref(), Some("乙"));
+            is_at("乙");
             let now = there();
             if looks.last() != Some(&now) {
                 looks.push(now);
@@ -471,7 +477,7 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         }
         println!("{looks:?}");
         press(shown, &[VK_SHIFT], VK_TAB);
-        assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+        is_at("甲");
         looks.len() > 1
     };
     let is_done = (0..5).any(|_| come_after());
