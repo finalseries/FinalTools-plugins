@@ -222,8 +222,8 @@ function colours(img) {
 }
 
 /** The hues, in degrees, of four who sing: the two there are most of in the cover, and two between them. */
-let tones = [];
 const PLAIN = [28, 205, 130, 310];
+let tones = PLAIN;
 function singers(hues, lead, points) {
   if (lead[3] / points < .02) return PLAIN;
   const angle = ([r, g, b]) => (Math.atan2((g - b) * .866, r - (g + b) / 2) * 180 / Math.PI + 360) % 360;

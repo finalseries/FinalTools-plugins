@@ -534,11 +534,8 @@ impl Board {
                     };
                     let words = match verse.text.is_empty() {
                         true if effects => {
-                            let long = lines
-                                .get(n + 1)
-                                .map_or(0, |l| l.at.saturating_sub(verse.at));
                             let gone = if line == Some(n) { gone(n) } else { 0 };
-                            dots(gone, long.max(1), shades[n])
+                            dots(effects::rest(lines, n, gone), shades[n])
                         }
                         true => coloured("· · ·", 0, &ink),
                         false => some(own, 0, &verse.ruby, &ink),

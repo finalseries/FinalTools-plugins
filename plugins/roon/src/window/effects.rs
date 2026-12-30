@@ -364,8 +364,16 @@ pub fn out(time: Option<(u32, u32)>, gone: u32) -> f32 {
     part * part * (3. - 2. * part)
 }
 
+/// How much of the rest at `n` is gone, and how long it is. After the last line nothing comes that could be waited for.
+pub fn rest(lines: &[Verse], n: usize, gone: u32) -> (u32, u32) {
+    match lines.get(n + 1) {
+        Some(next) => (gone, next.at.saturating_sub(lines[n].at)),
+        None => (0, u32::MAX),
+    }
+}
+
 /// The three dots of a rest, which are lit one after another and shrink when it is over.
-pub fn dots(gone: u32, long: u32, dark: f32) -> AnyElement {
+pub fn dots((gone, long): (u32, u32), dark: f32) -> AnyElement {
     let left = long.saturating_sub(gone);
     let part = gone as f32 / long.saturating_sub(700).max(1) as f32 * 3.;
     let side = 9. * (left as f32 / 500.).min(1.);
@@ -399,10 +407,8 @@ impl Lights {
     /// These are to be on, each at its place. False when nothing changes any more.
     pub fn go(&mut self, to: [Option<f32>; 5], still: bool) -> bool {
         let now = Instant::now();
-        let gone = self
-            .drawn
-            .replace(now)
-            .map_or(0., |d| (now - d).as_secs_f32());
+        // It is drawn rarely while nothing changes: that is not a part of the way.
+        let gone = self.drawn.map_or(0., |d| (now - d).as_secs_f32().min(0.1));
         let part = if still {
             1.
         } else {
@@ -418,6 +424,7 @@ impl Lights {
             }
             moves |= *strong != end;
         }
+        self.drawn = moves.then_some(now);
         moves
     }
 
@@ -512,6 +519,8 @@ mod tests {
         // It goes on for a moment only, or into a rest.
         assert_eq!(first_of(&lines, 2, 5_050), 2);
         assert_eq!(first_of(&lines, 3, 5_600), 3);
+        assert_eq!(rest(&lines, 0, 200), (200, 3_000));
+        assert_eq!(rest(&lines, 3, 9_000), (0, u32::MAX));
         assert_eq!(left_of(&lines, 0, 4_999), 0.);
         assert_eq!(left_of(&lines, 0, 5_210), 0.5);
         assert_eq!(left_of(&lines, 0, 6_000), 0.);
@@ -533,6 +542,8 @@ mod tests {
         assert!(lights.go(to, false), "it has only begun");
         assert!(!lights.go(to, true));
         assert_eq!(lights.each[0], (1., 0.9));
+        // However long ago that was, it goes out slowly.
+        assert!(lights.go([None; 5], false) && lights.each[0].0 > 0.5);
         assert!(!lights.go([None; 5], true));
         assert_eq!(lights.each[0], (0., 0.9));
     }
