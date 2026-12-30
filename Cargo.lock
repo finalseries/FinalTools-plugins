@@ -2597,16 +2597,20 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
  "image",
+ "own-window",
  "png 0.18.1",
  "program-about",
  "serde",
  "serde_json",
  "shown-pictures",
+ "windows 0.101.0",
 ]
 
 [[package]]

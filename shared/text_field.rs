@@ -103,6 +103,16 @@ impl Field {
         self.go(self.text.len(), false, cx);
     }
 
+    /// Larger or smaller letters, for a box that is seen from nearer or farther. `lines` only of a field with many.
+    #[allow(dead_code)]
+    pub fn scale(&mut self, size: f32, lines: f32) {
+        if self.size != size {
+            self.size = size;
+            self.lines = self.lines.map(|_| lines);
+            self.follow = true;
+        }
+    }
+
     /// What was typed so far cannot be taken back any more.
     #[allow(dead_code)]
     pub fn forget(&mut self) {

@@ -2195,3 +2195,92 @@ fn store_shots() {
     shots.take(click(&mut p, "generate"));
     shots.save("reference", "");
 }
+
+/// The panel with a folder that a canvas reads.
+fn beside_a_canvas(
+    p: &mut ImageGen,
+    folder: &crate::shared::tests::Folder,
+) -> crate::shared::Shared {
+    p.side = side::Side::new(&folder.0);
+    assert!(p.share(true, &Host::default()));
+    crate::shared::Shared::new(&folder.0).unwrap()
+}
+
+#[test]
+fn the_canvas_is_told_what_changes_and_nothing_before_it_is_wanted() {
+    let folder = crate::shared::tests::Folder::new();
+    let mut p = ready();
+    p.side = side::Side::new(&folder.0);
+    change(&mut p, "prompt", "猫");
+    let shared = crate::shared::Shared::new(&folder.0).unwrap();
+    assert!(shared.changed().is_none(), "nobody asked for a canvas");
+    beside_a_canvas(&mut p, &folder);
+    assert_eq!(shared.load().unwrap().key, KEY);
+    let square = shape_id(&api::shapes(p.lane)[1]);
+    pick(&mut p, "shape", &square);
+    assert_eq!(shared.load().unwrap().shape, "1:1");
+    click(&mut p, "settings");
+    click(&mut p, "change_key");
+    click(&mut p, "forget_key");
+    assert_eq!(shared.load().unwrap().key, "");
+}
+
+#[test]
+fn a_sign_in_renewed_by_the_canvas_is_taken_and_saved() {
+    use crate::shared::tests::session;
+    let folder = crate::shared::tests::Folder::new();
+    let mut p = signed_in("access-1", "refresh-1");
+    let account = p.session.clone().unwrap().account;
+    let shared = beside_a_canvas(&mut p, &folder);
+    let newer = Session {
+        account,
+        ..session(2)
+    };
+    let mut handed = shared.load().unwrap();
+    handed.sign(Some(newer.clone()), true);
+    let lock = shared.lock(std::time::Duration::ZERO).unwrap();
+    shared.write(&lock, &handed).unwrap();
+    drop(lock);
+    // Refused, it goes on with the one of the canvas, and asks for none.
+    change(&mut p, "prompt", "猫");
+    let all = presses(&mut p, 1);
+    let out = answer(&mut p, all[0].request, 401, vec![], b"{}");
+    assert!(sent_to(&out, chatgpt::TOKEN).is_none());
+    assert_eq!(bearer(&asked(&out)[0]), "access-2");
+    let (_, record) = record_in(&out).expect("the one before is used up");
+    assert_eq!(Record::decode(&record).unwrap().session, Some(newer));
+
+    // A record from before that is not newer than what the canvas has.
+    let mut old = signed_in("access-1", "refresh-1");
+    old.side = side::Side::new(&folder.0);
+    let out = change(&mut old, "prompt", "狗");
+    assert_eq!(old.session.as_ref().unwrap().access, "access-2");
+    assert!(record_in(&out).is_some());
+    // One that signed in anew is.
+    let mut new = signed_in("access-9", "refresh-9");
+    new.side = side::Side::new(&folder.0);
+    change(&mut new, "prompt", "狗");
+    assert_eq!(shared.load().unwrap().session.unwrap().access, "access-9");
+}
+
+#[test]
+fn the_canvas_waits_while_the_panel_renews() {
+    let folder = crate::shared::tests::Folder::new();
+    let mut p = signed_in("access-1", "refresh-1");
+    let shared = beside_a_canvas(&mut p, &folder);
+    change(&mut p, "prompt", "猫");
+    let all = presses(&mut p, 1);
+    let out = answer(&mut p, all[0].request, 401, vec![], b"{}");
+    let (request, ..) = sent_to(&out, chatgpt::TOKEN).unwrap();
+    let now = std::time::Duration::ZERO;
+    assert!(shared.lock(now).is_none());
+    let account = p.session.clone().unwrap().account;
+    let tokens = chatgpt::tests::tokens(&account, "access-2", "refresh-2");
+    answer(&mut p, request, 200, vec![], &tokens);
+    assert!(shared.lock(now).is_some());
+    let handed = shared.load().unwrap();
+    assert_eq!(handed.session, p.session);
+    assert_eq!(handed.from.len(), 2);
+    click(&mut p, "sign_out");
+    assert_eq!(shared.load().unwrap().session, None);
+}

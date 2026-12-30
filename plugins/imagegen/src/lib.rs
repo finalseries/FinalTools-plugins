@@ -15,14 +15,18 @@
 //! The parts that speak to the services, name the files and write the prompt into them are ported from ima2-gen; each
 //! of those modules says so.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod api;
 mod base64;
+pub mod canvas;
 mod chatgpt;
 mod name;
 mod picture;
 mod record;
+#[allow(unsafe_code)]
+mod shared;
+mod side;
 
 use std::cmp::Reverse;
 use std::rc::Rc;
@@ -122,6 +126,7 @@ pub struct ImageGen {
     all: bool,
     /// 清空记录 was pressed once.
     clearing: bool,
+    side: side::Side,
 }
 
 impl Default for ImageGen {
@@ -158,6 +163,7 @@ impl Default for ImageGen {
             settings_open: false,
             all: false,
             clearing: false,
+            side: side::Side::default(),
         }
     }
 }
@@ -337,6 +343,7 @@ impl Plugin for ImageGen {
             ToPlugin::Written { request, outcome } => self.on_written(request, outcome, host),
             ToPlugin::Saved { request, outcome } => self.on_saved(request, outcome, host),
             ToPlugin::Close => {
+                self.side.stay();
                 for e in &mut self.entries {
                     e.preview = None;
                 }
@@ -352,9 +359,14 @@ impl Plugin for ImageGen {
             | ToPlugin::Set { .. }
             | ToPlugin::SettingsClose { .. } => return,
         }
+        self.hand_over(host);
         self.save(host);
         let tree = self.tree();
         self.pictures.show(host, tree);
+    }
+
+    fn theme(&mut self, _: bool, host: &mut Host) {
+        self.hand_over(host);
     }
 }
 
@@ -389,6 +401,7 @@ impl ImageGen {
     }
 
     fn on_open(&mut self, record: Option<RecordOutcome>, payload: &[u8], host: &mut Host) {
+        self.side.stay();
         let Some(record) = record else { return };
         self.host_ok = true;
         self.keeps = record != RecordOutcome::Failed;
@@ -413,6 +426,7 @@ impl ImageGen {
                 Level::Warning,
             ),
         }
+        self.side = side::Side::new(host.data_dir());
     }
 
     fn restore(&mut self, r: Record, host: &mut Host) {
@@ -649,6 +663,7 @@ impl ImageGen {
         let lane = lane.unwrap_or(self.lane);
         match what {
             "generate" => return self.generate(host),
+            "canvas" => return self.open_canvas(host),
             "settings" => {
                 self.settings_open = !self.settings_open;
                 return;
@@ -1354,6 +1369,7 @@ impl ImageGen {
     fn sign_out(&mut self, host: &mut Host) {
         self.session = None;
         self.strays.extend(self.renewing.take());
+        self.side.unlock();
         self.settle("已退出 ChatGPT，重新登录后再重试", host);
     }
 
@@ -1463,6 +1479,20 @@ impl ImageGen {
             // Whatever token this one had, the one there is now is refused already.
             Some(s) if s.account == *account && self.renewing.is_some() => {}
             Some(s) if s.account == *account && s.access == *access => {
+                // The canvas may have done it already.
+                match self.side.before_renewal(s) {
+                    side::Found::Newer(session) => {
+                        self.session = session;
+                        self.changed = true;
+                        let why = "ChatGPT 登录已失效，重新登录后再重试";
+                        return self.settle_one(i, why, host);
+                    }
+                    side::Found::Busy => {
+                        let why = "节点画布正在续期 ChatGPT 登录，稍等再重试";
+                        return self.settle_one(i, why, host);
+                    }
+                    side::Found::Same => {}
+                }
                 let body = chatgpt::ask_renewal(s);
                 let request = self.ask(chatgpt::TOKEN, chatgpt::json_headers(), &body, None, host);
                 self.renewing = Some(request);
@@ -1493,6 +1523,7 @@ impl ImageGen {
         } else {
             "ChatGPT 登录过期了，续期没有成功；检查网络后再重试"
         };
+        self.side.renewed(&self.session, status);
         self.settle(why, host);
     }
 
@@ -1739,6 +1770,7 @@ impl ImageGen {
                 },
             ));
         }
+        status.push(button("canvas", "节点画布"));
         children.push(row("status_row", status));
     }
 
