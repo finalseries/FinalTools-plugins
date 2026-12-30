@@ -155,7 +155,7 @@ impl Results {
         previous: Option<Self>,
     ) -> Self {
         let mut candidates = previous
-            .filter(|r| r.from == from && r.since == since)
+            .filter(|r| r.from == from && r.since <= since)
             .and_then(|r| r.candidates);
         let counts = |s: &Source| from == ALL || from == browser(s) || from == profile(s);
         let (found, total) = pages.first(
@@ -927,6 +927,60 @@ mod tests {
         *fake.later.lock().unwrap() += 1;
         panel.draw();
         assert_eq!(titles(&tree()), ["New line", "a.b/yesterday"]);
+    }
+
+    #[test]
+    fn a_moving_week_regroups_aliases_and_restores_expired_hits_on_clock_rollback() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let cutoff = NOW - 7 * DAY;
+        // The older alias puts a before b in a tie. Once it expires, b was seen first.
+        let mut visits = vec![
+            visit("https://a/?utm_source=old", "Rust", cutoff),
+            visit("https://b/", "Rust", NOW),
+            visit("https://a/", "Rust", NOW),
+        ];
+        visits.extend((2..MAX_ROWS).map(|i| visit(&format!("https://other/{i}"), "Rust", NOW)));
+        let mut last = visit("https://last/", "Rust", cutoff);
+        last.time += MICROS - 1;
+        visits.push(last);
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.event(chosen("when", "week"));
+        panel.typed("rust");
+        for (second, first, more) in [
+            (0, "https://a/", 1),
+            (1, "https://b/", 0),
+            (0, "https://a/", 1),
+        ] {
+            *fake.later.lock().unwrap() = second;
+            panel.draw();
+            assert_eq!(panel.rows().len(), MAX_ROWS);
+            assert_eq!(panel.rows()[0].url, first);
+            assert_eq!(panel.results.as_ref().unwrap().more, more);
+        }
+    }
+
+    #[test]
+    fn refining_and_backspacing_recheck_the_moving_cutoff() {
+        let fake = Fake::default();
+        let (mut panel, _asked) = panel(&fake);
+        let cutoff = NOW - 30 * DAY;
+        let visits = vec![
+            visit("https://a/", "Rust book", cutoff),
+            visit("https://b/", "Rust book", cutoff + 1),
+            visit("https://c/", "Rust blog", cutoff + 2),
+        ];
+        panel.loaded(Pages::new(vec![(source("Chrome", ""), Some(visits))]));
+        panel.event(chosen("when", "month"));
+        panel.typed("rust");
+        *fake.later.lock().unwrap() = 1;
+        panel.typed("rust book");
+        assert_eq!(panel.rows().len(), 1);
+        assert_eq!(panel.rows()[0].url, "https://b/");
+        *fake.later.lock().unwrap() = 2;
+        panel.typed("rust");
+        assert_eq!(panel.rows().len(), 1);
+        assert_eq!(panel.rows()[0].url, "https://c/");
     }
 
     #[test]

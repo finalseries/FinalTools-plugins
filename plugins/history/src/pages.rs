@@ -125,7 +125,8 @@ impl Pages {
             .0
     }
 
-    /// The first hits and the exact total. Only pass candidates from the same pages, sources and cutoff.
+    /// The first hits and the exact total. Only pass candidates from the same pages and sources
+    /// with an equal or earlier cutoff.
     pub(crate) fn first(
         &self,
         text: &str,
@@ -186,7 +187,12 @@ impl Pages {
         previous: &mut Option<Candidates>,
     ) -> Vec<Group> {
         let mut groups = Vec::new();
-        if let Some(old) = previous.as_ref().filter(|old| old.words == words) {
+        // A later cutoff only excludes pages: titles and counts still use all selected visits.
+        // If even a hidden alias expires, rebuild the groups below in surviving page order.
+        if let Some(old) = previous.as_ref().filter(|old| {
+            old.words == words
+                && (since == i64::MIN || old.hits.iter().all(|hit| hit.time >= since))
+        }) {
             // Each address ages separately, including those hidden behind another address or below the limit.
             for hit in &old.hits {
                 hit.rank(now, &mut groups);
