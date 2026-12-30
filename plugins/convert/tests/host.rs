@@ -143,6 +143,70 @@ fn files_on_the_panel_become_what_was_asked_for() {
     run.quit();
 }
 
+/// A computer without FFmpeg, whatever this one has: none is found on the way there.
+fn without_ffmpeg() -> Run {
+    let program = program();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs = std::env::split_paths(&path).filter(|d| !d.join("ffmpeg.exe").exists());
+    std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+    Run::open(program, Record::Empty).0
+}
+
+/// A second of a tone.
+fn tone(folder: &Folder, name: &str) -> Dropped {
+    let samples = (0..8000u32).flat_map(|n| ((n % 20 * 800) as i16).to_le_bytes());
+    let mut wav = b"RIFF\xA4\x3E\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+    wav.extend(8000u32.to_le_bytes());
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend(b"\x02\0\x10\0data\x80\x3E\0\0");
+    wav.extend(samples);
+    let path = folder.0.join(name);
+    std::fs::write(&path, &wav).unwrap();
+    Dropped {
+        name: name.into(),
+        size: wav.len() as u64,
+        path,
+    }
+}
+
+#[test]
+fn nothing_is_fetched_without_a_yes() {
+    let folder = Folder::new("asks");
+    let mut run = without_ffmpeg();
+    let seen = run.tell(|h| h.drop_files("files", vec![tone(&folder, "a.wav")]));
+    tree(&mut run, seen, |t| t.find("make8").is_some());
+    let seen = click(&mut run, "make8");
+    let asks = tree(&mut run, seen, |t| t.find("fetch").is_some());
+    assert_eq!(says(&asks, "asks"), "1 个文件在等 FFmpeg");
+    let seen = click(&mut run, "not");
+    tree(&mut run, seen, |t| t.find("fetch").is_none());
+    assert_eq!(folder.names(), ["a.wav"]);
+    run.quit();
+}
+
+#[test]
+#[ignore = "fetches 37 MB from GitHub"]
+fn after_a_yes_it_is_fetched_and_done() {
+    let folder = Folder::new("fetches");
+    let mut run = without_ffmpeg();
+    let seen = run.tell(|h| h.drop_files("files", vec![tone(&folder, "a.wav")]));
+    tree(&mut run, seen, |t| t.find("make8").is_some());
+    let seen = click(&mut run, "make8");
+    tree(&mut run, seen, |t| t.find("fetch").is_some());
+    let seen = click(&mut run, "fetch");
+    let going = tree(&mut run, seen, |t| t.find("part").is_some());
+    println!("{}", says(&going, "job"));
+    let done = tree(&mut run, vec![], |t| {
+        t.find("job").is_some() && t.find("part").is_none()
+    });
+    assert_eq!(says(&done, "job"), "已转成 MP3", "{:?}", rows(&done));
+    assert_eq!(folder.names(), ["a.mp3", "a.wav"]);
+    // It is there from now on.
+    let done = made(&mut run, vec![tone(&folder, "b.wav")], "make8");
+    assert_eq!(says(&done, "job"), "已转成 MP3");
+    run.quit();
+}
+
 /// As many are being made into PNGs.
 fn sixty(folder: &Folder) -> (Run, Vec<Action>) {
     let files: Vec<_> = (0..60)

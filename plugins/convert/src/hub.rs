@@ -13,7 +13,7 @@ use ft_plugin_guest::Remote;
 
 use crate::panel::{self, Look};
 use crate::settings::{Settings, Store};
-use crate::work::{self, Done, Running};
+use crate::work::{self, Done, News, Running};
 
 pub enum Word {
     /// Answered when the panel has something on it.
@@ -28,7 +28,7 @@ pub enum Word {
     /// The person wants to see what the ring said is done.
     Clicked,
     /// Of the piece of work of this number; None when it ended.
-    Worked(u64, Option<Done>),
+    Worked(u64, Option<News>),
     /// Everything is to end.
     End(Sender<()>),
 }
@@ -52,6 +52,12 @@ pub struct Job {
     pub files: Vec<PathBuf>,
     /// Of each file. Of one PDF of all there is one, at the first or at the one it failed at.
     pub results: Vec<Option<Result<PathBuf, String>>>,
+    /// How much of each is done, where that is known.
+    pub parts: Vec<f32>,
+    /// How much of FFmpeg is there, while it is fetched.
+    pub fetched: Option<f32>,
+    /// It cannot be done without FFmpeg, which is not here.
+    lacks: bool,
     ended: bool,
     pub cancelled: bool,
 }
@@ -67,17 +73,28 @@ impl Job {
     }
 
     pub fn part(&self) -> f32 {
-        let done = self.results.iter().flatten().count();
-        done as f32 / self.files.len().max(1) as f32
+        if let Some(fetched) = self.fetched {
+            return fetched;
+        }
+        let each = self.results.iter().zip(&self.parts);
+        let done: f32 = each.map(|(r, p)| if r.is_some() { 1.0 } else { *p }).sum();
+        done / self.files.len().max(1) as f32
     }
 
     pub fn says(&self) -> String {
         if self.ended {
             return panel::finished(self);
         }
+        let percent = match (self.part() * 100.0) as u32 {
+            0 => String::new(),
+            n => format!(" {n}%"),
+        };
+        if self.fetched.is_some() {
+            return format!("正在下载 FFmpeg{percent}");
+        }
         let done = self.results.iter().flatten().count();
         match self.files.len() {
-            1 => format!("正在转成 {}", work::result(self.to)),
+            1 => format!("正在转成 {}{percent}", work::result(self.to)),
             all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
             all => format!("正在转换 {done} / {all}"),
         }
@@ -98,16 +115,19 @@ impl Job {
     fn on_ring(&self) -> Say {
         let all = self.files.len();
         if !self.ended {
-            let what = if self.to == To::OnePdf {
+            let what = if self.fetched.is_some() {
+                "下载 FFmpeg".into()
+            } else if self.to == To::OnePdf {
                 "合成 PDF".into()
             } else {
                 format!("转成 {}", work::result(self.to))
             };
             // Of one there is nothing to count.
-            let is_one = all == 1 || self.to == To::OnePdf;
+            let is_one = all == 1 || self.to == To::OnePdf || self.fetched.is_some();
             let done = self.results.iter().flatten().count();
             let count = (!is_one).then_some((done, all));
-            return Say::Going { count, what };
+            let part = self.part();
+            return Say::Going { count, part, what };
         }
         let failed = self.failed();
         if failed == 0 {
@@ -137,6 +157,11 @@ impl Job {
 
 struct Hub {
     words: Sender<Word>,
+    /// Where FFmpeg goes, and whether the person said that it may.
+    folder: PathBuf,
+    may_fetch: bool,
+    /// What waits for that.
+    asks: Vec<Job>,
     store: Store,
     ring: Option<Ring>,
     dark: bool,
@@ -161,15 +186,15 @@ struct Ear(Sender<Word>);
 impl Hears for Ear {
     fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
         let part = |to: To| {
-            let (name, note, way) = work::on_ring(to, files);
-            Part {
+            let (name, note, way) = work::on_ring(to, files)?;
+            Some(Part {
                 id: work::number(to),
                 name: name.into(),
                 note: note.into(),
                 way,
-            }
+            })
         };
-        offers(files).into_iter().map(part).collect()
+        offers(files).into_iter().filter_map(part).collect()
     }
 
     fn chosen(&self, files: Vec<PathBuf>, id: u8) {
@@ -185,6 +210,9 @@ impl Hub {
     fn new(data: &Path, words: Sender<Word>) -> Hub {
         Hub {
             words,
+            folder: data.join("ffmpeg"),
+            may_fetch: false,
+            asks: Vec::new(),
             store: Store::open(data),
             ring: None,
             dark: false,
@@ -237,6 +265,9 @@ impl Hub {
             Word::Close => {
                 self.panel = None;
                 self.picked.clear();
+                // What the ring asks may still be answered there.
+                let on_ring = self.on_ring;
+                self.asks.retain(|j| Some(j.number) == on_ring);
                 // What is done was seen.
                 self.job.take_if(|j| j.ended);
             }
@@ -263,7 +294,9 @@ impl Hub {
                 }
             }
             Word::Clicked => {
-                if let Some(made) = &self.ring_made {
+                if self.asks.iter().any(|j| Some(j.number) == self.on_ring) {
+                    self.fetch();
+                } else if let Some(made) = &self.ring_made {
                     reveal(made);
                 }
             }
@@ -285,6 +318,8 @@ impl Hub {
             Event::Clicked { id } => match id.as_str() {
                 panel::CLEAR => self.picked.clear(),
                 panel::CANCEL => self.cancel(),
+                panel::FETCH => self.fetch(),
+                panel::NOT => self.decline(),
                 _ => {
                     let number = id.strip_prefix(panel::MAKE).and_then(|n| n.parse().ok());
                     if let Some(to) = number.and_then(work::numbered) {
@@ -350,6 +385,9 @@ impl Hub {
             number: self.jobs,
             to,
             results: files.iter().map(|_| None).collect(),
+            parts: vec![0.0; files.len()],
+            fetched: None,
+            lacks: false,
             files,
             ended: false,
             cancelled: false,
@@ -359,6 +397,7 @@ impl Hub {
             if let (Some(ring), true) = (&self.ring, self.running.is_some()) {
                 ring.say(Say::Going {
                     count: None,
+                    part: 0.0,
                     what: "等前一批转完".into(),
                 });
             }
@@ -373,8 +412,9 @@ impl Hub {
                 return;
             };
             let (words, number) = (self.words.clone(), job.number);
-            let started = work::start(job.files.clone(), job.to, move |done| {
-                let _ = words.send(Word::Worked(number, done));
+            let (files, may) = (job.files.clone(), self.may_fetch);
+            let started = work::start(files, job.to, &self.folder, may, move |news| {
+                let _ = words.send(Word::Worked(number, news));
             });
             match started {
                 Ok(running) => self.running = Some(running),
@@ -388,15 +428,68 @@ impl Hub {
         }
     }
 
-    fn worked(&mut self, number: u64, done: Option<Done>) {
+    /// The person said yes: what waited for it goes first.
+    fn fetch(&mut self) {
+        self.may_fetch = true;
+        for job in self.asks.drain(..).rev() {
+            self.waiting.push_front(job);
+        }
+        self.next();
+    }
+
+    fn decline(&mut self) {
+        let was_there = self.asks.drain(..).any(|j| Some(j.number) == self.on_ring);
+        if let (Some(ring), true) = (&self.ring, was_there) {
+            ring.say(Say::Failed {
+                what: "已取消".into(),
+                then: String::new(),
+            });
+        }
+    }
+
+    fn worked(&mut self, number: u64, news: Option<News>) {
         let Some(job) = self.job.as_mut().filter(|j| j.number == number) else {
             return;
         };
-        if let Some(Done { file, result }) = done {
-            if let Some(place) = job.results.get_mut(file) {
-                *place = Some(result);
+        match news {
+            Some(News::Fetched(part)) => job.fetched = Some(part),
+            Some(News::Part(file, part)) => {
+                job.fetched = None;
+                if let Some(place) = job.parts.get_mut(file) {
+                    *place = part;
+                }
             }
-            return self.say();
+            Some(News::Done(Done { file, result })) => {
+                job.fetched = None;
+                if let Some(place) = job.results.get_mut(file) {
+                    *place = Some(result);
+                }
+            }
+            // It is asked for when the process has ended: its end is not to be taken for that of the next one.
+            Some(News::NoFfmpeg) => {
+                job.lacks = true;
+                return;
+            }
+            None => return self.ended(),
+        }
+        self.say();
+    }
+
+    fn ended(&mut self) {
+        let Some(job) = &mut self.job else {
+            return;
+        };
+        self.running = None;
+        if job.lacks && !job.cancelled {
+            job.lacks = false;
+            if let (Some(ring), true) = (&self.ring, self.on_ring == Some(job.number)) {
+                ring.say(Say::Ask {
+                    what: "还缺 FFmpeg".into(),
+                    then: format!("点这里下载 {}", panel::SIZE),
+                });
+            }
+            self.asks.extend(self.job.take());
+            return self.next();
         }
         // It ended, and whatever it said nothing of did not come about.
         let why = if job.cancelled {
@@ -405,8 +498,7 @@ impl Hub {
             "转换时意外中断"
         };
         job.fails(why);
-        job.ended = true;
-        self.running = None;
+        (job.ended, job.fetched) = (true, None);
         self.say();
         self.next();
     }
@@ -450,6 +542,7 @@ impl Hub {
             offers: &offers(&self.picked),
             job: self.job.as_ref(),
             waiting: self.waiting.len(),
+            asks: self.asks.iter().map(|j| j.files.len()).sum(),
             settings: self.store.now,
             has_page: remote.takes_settings(),
             trouble: self.trouble.as_deref(),

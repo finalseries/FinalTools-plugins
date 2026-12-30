@@ -14,6 +14,10 @@ pub const CANCEL: &str = "cancel";
 pub const DONE: &str = "done";
 pub const SHOW: &str = "show";
 pub const RING: &str = "ring";
+pub const FETCH: &str = "fetch";
+pub const NOT: &str = "not";
+/// What is fetched of FFmpeg.
+pub const SIZE: &str = "37 MB";
 /// Before the number of what is to be made.
 pub const MAKE: &str = "make";
 
@@ -30,6 +34,8 @@ pub struct Look<'a> {
     /// The last piece of work, and how many wait after it.
     pub job: Option<&'a Job>,
     pub waiting: usize,
+    /// How many files wait for FFmpeg to be fetched.
+    pub asks: usize,
     pub settings: Settings,
     /// Whether these can be set elsewhere.
     pub has_page: bool,
@@ -42,10 +48,10 @@ pub fn of(look: &Look) -> Tree {
     all.push(node(
         FILES,
         Kind::DropZone {
-            label: "把图片或 PDF 拖到这里".into(),
+            label: "把图片、PDF、视频或音频拖到这里".into(),
             accept: Vec::new(),
             multiple: true,
-            slim: look.job.is_some() || !look.picked.is_empty(),
+            slim: look.job.is_some() || look.asks > 0 || !look.picked.is_empty(),
         },
     ));
     if !look.picked.is_empty() {
@@ -56,7 +62,7 @@ pub fn of(look: &Look) -> Tree {
         }
         all.push(text("picked", &names, TextStyle::Body));
         if look.offers.is_empty() {
-            let none = "这些文件里有不能转的。能转的是图片（JPG、PNG、HEIC、WebP、GIF、BMP、TIFF、AVIF、相机 RAW）和 PDF。";
+            let none = "这些文件不能一起转。能转的是图片和 PDF，或者视频和音频，两种要分开。";
             all.push(text("none", none, TextStyle::Hint));
         }
         let make = |to: &To| {
@@ -66,6 +72,20 @@ pub fn of(look: &Look) -> Tree {
         let mut children: Vec<_> = look.offers.iter().map(make).collect();
         children.push(button(CLEAR, "清空", false));
         all.push(node("makes", Kind::Row { children }));
+    }
+    if look.asks > 0 {
+        let what = format!(
+            "视频和音频由 FFmpeg 来转，它是免费的开源程序。从 GitHub 下载 {SIZE}，装好占 106 MB，只要一次。"
+        );
+        let children = vec![
+            button(FETCH, "下载并开始转", true),
+            button(NOT, "不用了", false),
+        ];
+        all.push(node("line0", Kind::Divider));
+        let title = format!("{} 个文件在等 FFmpeg", look.asks);
+        all.push(text("asks", &title, TextStyle::Title));
+        all.push(text("why", &what, TextStyle::Body));
+        all.push(node("answers", Kind::Row { children }));
     }
     if let Some(job) = look.job {
         all.push(node("line1", Kind::Divider));
@@ -108,6 +128,10 @@ fn job_of(job: &Job, waiting: usize) -> Vec<Node> {
     let row = |n: usize| {
         let path = &job.files[n];
         let (subtitle, buttons) = match &job.results[n] {
+            None if job.is_going() && job.parts[n] > 0.0 => (
+                format!("已转 {}%", (job.parts[n] * 100.0) as u32),
+                Vec::new(),
+            ),
             None if job.is_going() => ("还没转".into(), Vec::new()),
             None => (String::new(), Vec::new()),
             Some(Err(why)) => (why.clone(), Vec::new()),
@@ -159,7 +183,7 @@ pub fn page(settings: Settings) -> Page {
         }],
         note: "在关闭面板后也要用，请保持「在后台运行」开启。\
             拖到一半才按 Ctrl，还是原来的复制；以管理员身份运行的窗口里没有作用。\
-            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不联网。"
+            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。"
             .into(),
         ..Group::default()
     });

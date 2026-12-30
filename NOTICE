@@ -5,3 +5,8 @@ https://github.com/finalseries/FinalTools-plugins
 The idea of plugins/convert, a ring around the pointer that files are dragged to, is
 from Filee (https://github.com/KnifeLemon/Filee), Copyright (c) KnifeLemon, MIT
 License. None of its code or pictures is used.
+
+FFmpeg (https://ffmpeg.org) converts films and sounds for plugins/convert. It is not in
+this repository or in any package: after the user agrees, the plug-in fetches the build of
+gyan.dev from https://github.com/GyanD/codexffmpeg, under the GNU General Public License
+version 3, puts its license next to it, and runs it as a program of its own.
