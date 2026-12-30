@@ -702,6 +702,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "convert"
+version = "0.1.0"
+dependencies = [
+ "convert-core",
+ "drag-ring",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "convert-core"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image",
+ "image-webp",
+ "jpeg-encoder",
+ "lopdf",
+ "png 0.18.1",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -962,6 +988,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "drag-ring"
+version = "0.1.0"
+dependencies = [
+ "png 0.18.1",
+ "tiny-skia 0.12.0",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
