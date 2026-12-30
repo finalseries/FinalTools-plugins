@@ -19,7 +19,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{actions, px, Context, Pixels, ScrollHandle, SharedString, Subscription, Window};
+use gpui::{
+    actions, px, Context, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
+};
 
 use crate::diagnostics::{self, note, End as Ended, Event, Summary};
 use crate::ending::Ending;
@@ -184,19 +187,60 @@ struct Asking {
     question: Question,
     /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
     ready: Option<Instant>,
-    /// The press of the button began when it counted.
-    armed: bool,
+    armed: Armed,
     /// The control that brought it up.
     back: Option<SharedString>,
 }
 
-/// Whether a button is pressed by it. Any other one that goes down meanwhile says nothing of when the press began.
-fn is_press(event: &gpui::MouseDownEvent) -> bool {
-    event.button == gpui::MouseButton::Left
+/// A press of a button counts by when it began, and each way to press says that for itself: what else goes down or up
+/// meanwhile makes no early press count.
+#[derive(Default)]
+struct Armed {
+    pointer: bool,
+    keys: bool,
+    /// Of the press that ends just now.
+    counts: bool,
 }
 
-fn is_press_key(event: &gpui::KeyDownEvent) -> bool {
-    matches!(&*event.keystroke.key, "enter" | "space")
+impl Armed {
+    fn pointer_down(&mut self, event: &MouseDownEvent, is_ready: bool) {
+        if event.button == MouseButton::Left {
+            self.pointer = is_ready;
+        }
+    }
+
+    fn pointer_up(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.counts = std::mem::take(&mut self.pointer);
+        }
+    }
+
+    /// One that is held down says so again and again, and is not pressed anew.
+    fn key_down(&mut self, event: &KeyDownEvent, is_ready: bool) {
+        if presses(&event.keystroke) && !event.is_held {
+            self.keys = is_ready;
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        if presses(&event.keystroke) {
+            self.counts = std::mem::take(&mut self.keys);
+        }
+    }
+
+    /// By a screen reader, which presses all at once.
+    fn at_once(&mut self, is_ready: bool) {
+        self.counts = is_ready;
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.counts)
+    }
+}
+
+/// Whether a button is pressed with that key.
+fn presses(keystroke: &Keystroke) -> bool {
+    matches!(&*keystroke.key, "enter" | "space")
 }
 
 impl Asking {
@@ -711,7 +755,7 @@ impl Shell {
         self.asking = Some(Asking {
             question,
             ready: None,
-            armed: false,
+            armed: Armed::default(),
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
@@ -736,7 +780,7 @@ impl Shell {
     fn wait_again(&mut self) {
         if let Some(asking) = &mut self.asking {
             asking.ready = asking.ready.map(|_| Instant::now() + READY);
-            asking.armed = false;
+            asking.armed = Armed::default();
         }
     }
 
@@ -753,20 +797,18 @@ impl Shell {
         Some(asking.question)
     }
 
-    /// Begins a press of the button that does it.
-    fn arm(&mut self) {
+    /// The button that does it is pressed, or let go.
+    fn arm(&mut self, with: impl FnOnce(&mut Armed, bool)) {
         if let Some(asking) = &mut self.asking {
-            asking.armed = asking.is_ready();
+            let is_ready = asking.is_ready();
+            with(&mut asking.armed, is_ready);
         }
     }
 
     /// `is_other`: by the other button of a question that has two that do something.
     fn confirm(&mut self, is_other: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .asking
-            .as_ref()
-            .is_some_and(|a| a.armed && a.is_ready())
-        {
+        let asking = self.asking.as_mut();
+        if !asking.is_some_and(|a| a.armed.take() && a.is_ready()) {
             return;
         }
         if self.asks_to_end() {

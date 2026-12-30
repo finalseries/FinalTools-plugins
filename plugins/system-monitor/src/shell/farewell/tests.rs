@@ -121,6 +121,7 @@ fn another_key_does_not_make_an_early_press_count(cx: &mut TestAppContext) {
     let up = |name| gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse(name).unwrap(),
     };
+    cx.simulate_event(up("a"));
     cx.simulate_event(up("enter"));
     cx.run_until_parked();
     assert_eq!(said.get(), None);

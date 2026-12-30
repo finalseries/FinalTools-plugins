@@ -145,6 +145,11 @@ fn text(bytes: &[u8]) -> Vec<u16> {
     out
 }
 
+/// What Windows reads of a command: what comes before the first 0.
+fn until_end(written: &[u16]) -> &[u16] {
+    written.split(|u| *u == 0).next().unwrap_or_default()
+}
+
 /// The program at that path.
 fn known(path: Vec<u16>) -> Program {
     Program::Known {
@@ -172,11 +177,9 @@ fn is_doubtful(of: Origin, written: &[u16], path: &[u16], names: &Names) -> bool
 fn of_value(of: Origin, value: Value, saved: Result<Saved, i32>, names: &Names) -> Item {
     let is_text = matches!(value.kind, TEXT | TEXT_WITH_NAMES);
     let written = value.bytes.as_deref().filter(|_| is_text).map(text);
-    // Windows reads it up to the first 0.
-    let is_empty = written.as_ref().is_some_and(|w| {
-        let mut units = w.iter().take_while(|u| **u != 0);
-        units.all(|u| matches!(u, 9 | 32))
-    });
+    let is_empty = written
+        .as_ref()
+        .is_some_and(|w| until_end(w).iter().all(|u| matches!(u, 9 | 32)));
     let bad = if value.name.is_empty() {
         Some(Bad::NoName)
     } else if !is_text {
@@ -188,7 +191,7 @@ fn of_value(of: Origin, value: Value, saved: Result<Saved, i32>, names: &Names) 
         .as_ref()
         .filter(|_| bad.is_none())
         .and_then(|written| {
-            let path = command::program(&names.put_into(written)?)?;
+            let path = command::program(&names.put_into(until_end(written))?)?;
             (!is_doubtful(of, written, &path, names)).then(|| known(path))
         });
     Item {
@@ -503,6 +506,8 @@ mod tests {
         roots.plant(&run("b"), Some((4, &[1, 0, 0, 0])));
         roots.plant(&run("c"), Some((TEXT, &[0, 0])));
         roots.plant(&run("f"), Some((TEXT, &bytes("\0C:\\a.exe"))));
+        let more = format!("C:\\b.exe\0{}", "x".repeat(40_000));
+        roots.plant(&run("g"), Some((TEXT, &bytes(&more))));
         roots.plant(&run(""), Some((TEXT, &command)));
         roots.plant(&run("d\0e"), Some((TEXT, &command)));
         roots.plant(&run("e"), Some((TEXT, &bytes(r"C:\My App\a.exe"))));
@@ -510,7 +515,8 @@ mod tests {
         roots.turn(&run("e"), Some((3, &[9])));
         let all = read(Origin::UserRun, &roots);
         let of = |name: &str| all.iter().find(|i| i.key == run(name)).unwrap();
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 8);
+        assert_eq!(shown(&of("g").program).as_deref(), Some(r"C:\b.exe"));
         assert_eq!((of("a").state, of("a").locked()), (State::Off, None));
         let written = r#""%SystemRoot%\explorer.exe" /x"#;
         assert_eq!(of("a").command.as_ref().unwrap().shown(), written);

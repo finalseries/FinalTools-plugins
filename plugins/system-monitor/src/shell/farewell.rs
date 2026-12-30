@@ -21,7 +21,7 @@ use gpui::{
 use super::controls::{as_chosen, faced, Kind};
 use super::values::full;
 use super::view::words_of;
-use super::{is_press, is_press_key, scroll_by, Down, Next, PageDown, PageUp, Previous, Up, READY};
+use super::{presses, scroll_by, Armed, Down, Next, PageDown, PageUp, Previous, Up, READY};
 use super::{Dismiss, End, Home};
 use crate::disk::Folder;
 use crate::frame::{middle, Screen};
@@ -83,8 +83,7 @@ pub struct Farewell {
     step: Step,
     /// When an answer counts: it could be read by then. None as long as it was not drawn.
     ready: Option<Instant>,
-    /// The press of the button began when it counted.
-    armed: bool,
+    armed: Armed,
     controls: RefCell<HashMap<&'static str, FocusHandle>>,
     /// What the keyboard was at in the last frame.
     at: Option<&'static str>,
@@ -150,7 +149,7 @@ impl Farewell {
             deletes: false,
             step: Step::Asking,
             ready: None,
-            armed: false,
+            armed: Armed::default(),
             controls: RefCell::default(),
             at: None,
             scroll: ScrollHandle::new(),
@@ -216,7 +215,7 @@ impl Farewell {
                     system::bring_forward(own);
                 }
                 self.ready = self.ready.map(|_| Instant::now() + READY);
-                self.armed = false;
+                self.armed = Armed::default();
             }
         }
         cx.notify();
@@ -230,7 +229,7 @@ impl Farewell {
         cx: &mut Context<Self>,
     ) {
         self.ready = None;
-        self.armed = false;
+        self.armed = Armed::default();
         window.focus(&self.handle(at, cx), cx);
         cx.on_next_frame(window, |_, window, cx| {
             cx.on_next_frame(window, |this, _, _| this.is_drawn());
@@ -266,7 +265,7 @@ impl Farewell {
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let counts = self.armed && self.is_ready() && self.found.is_some();
+        let counts = self.armed.take() && self.is_ready() && self.found.is_some();
         if !counts || self.step != Step::Asking {
             return;
         }
@@ -304,7 +303,8 @@ impl Farewell {
         let (does, to) = (Rc::new(does), handle.clone());
         let read = does.clone();
         let pressed = cx.listener(move |this, _: &(), window, cx| {
-            this.armed = this.is_ready();
+            let is_ready = this.is_ready();
+            this.armed.at_once(is_ready);
             read(this, window, cx);
         });
         let role = match kind {
@@ -326,17 +326,18 @@ impl Farewell {
             .cursor_pointer()
             // The press counts by when it began, and a key that is held down is not one.
             .capture_any_mouse_down(cx.listener(|this, event, _, _| {
-                if is_press(event) {
-                    this.armed = this.is_ready();
-                }
+                let is_ready = this.is_ready();
+                this.armed.pointer_down(event, is_ready);
             }))
+            .capture_any_mouse_up(cx.listener(|this, event, _, _| this.armed.pointer_up(event)))
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
-                match event.is_held {
-                    _ if !is_press_key(event) => {}
-                    true => window.prevent_default(),
-                    false => this.armed = this.is_ready(),
+                let is_ready = this.is_ready();
+                this.armed.key_down(event, is_ready);
+                if event.is_held && presses(&event.keystroke) {
+                    window.prevent_default();
                 }
             }))
+            .capture_key_up(cx.listener(|this, event, _, _| this.armed.key_up(event)))
             .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))
             .on_a11y_action(Action::Click, move |_, window, cx| pressed(&(), window, cx))
             .on_a11y_action(Action::Focus, move |_, window, cx| window.focus(&to, cx))

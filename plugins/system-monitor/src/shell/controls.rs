@@ -12,7 +12,7 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 
-use super::Shell;
+use super::{Armed, Shell};
 use crate::theme::{color, Palette};
 
 /// The button of a question that changes nothing.
@@ -236,7 +236,7 @@ impl Shell {
         let pressed = cx.listener(move |this, _: &(), window, cx| {
             if reached {
                 if is_answer {
-                    this.arm();
+                    this.arm(Armed::at_once);
                 }
                 read(this, window, cx);
             }
