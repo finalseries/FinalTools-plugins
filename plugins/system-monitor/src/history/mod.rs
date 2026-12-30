@@ -8,9 +8,12 @@ pub mod device;
 pub mod keeper;
 pub mod minute;
 pub mod recording;
+pub mod said;
 pub mod segment;
 pub mod shelf;
 pub mod talk;
+pub mod track;
+pub mod view;
 
 use std::sync::Arc;
 

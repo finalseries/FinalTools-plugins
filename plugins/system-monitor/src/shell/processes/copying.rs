@@ -106,6 +106,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.copy_item(),
+            Page::History => return self.copy_history(),
             page => return on_pane!(page, P => self.copy_in::<P>(window, cx), _ => {}),
         }
         let at = self.controls.get_mut().focused(window);

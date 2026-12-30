@@ -1,0 +1,236 @@
+use std::time::Duration;
+
+use super::super::device::Is;
+use super::super::segment::tests::{about, minute, segment, value};
+use super::super::segment::Segment;
+use super::super::{Kind, Minute};
+use super::*;
+
+/// What is read of one item when these minutes are in the files.
+pub fn strips(minutes: &[Minute], key: Key) -> Strips {
+    let mut all = Vec::new();
+    for (n, minutes) in minutes.chunks(60).enumerate() {
+        let mut segment = Segment::new(about(n as u64 * 60));
+        minutes.iter().for_each(|m| segment.push(m.clone()));
+        let column = segment.columns.into_iter().find(|c| c.key == key);
+        all.push(column.map(|c| {
+            Ok(Arc::new(Strip {
+                first: n as u64 * 60,
+                cells: c.cells,
+                more: c.more,
+            }))
+        }));
+    }
+    Strips { key, all }
+}
+
+struct Test {
+    folder: Folder,
+    path: std::path::PathBuf,
+}
+
+impl Test {
+    fn new(name: &str) -> Test {
+        let path = std::env::temp_dir().join(format!("sm-view-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Test {
+            folder: Folder::new(&path),
+            path,
+        }
+    }
+
+    fn put(&self, segment: &Segment) {
+        let file = self.path.join(name(segment.about.first));
+        std::fs::write(file, segment.bytes()).unwrap();
+    }
+
+    fn index(&self, before: &Index) -> Index {
+        Index::read(&self.folder, before).unwrap()
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+const PROCESSORS: Key = Key::only(Kind::Processors);
+
+fn averages(index: &Index, strips: &Strips) -> Vec<Option<f32>> {
+    let of = |(n, hour): (usize, &Hour)| {
+        let points = strips.points(n, hour.first, 0).take(hour.count as usize);
+        let of = |p| match p {
+            Point::Value { average, .. } => Some(average),
+            _ => None,
+        };
+        points.map(of).collect::<Vec<_>>()
+    };
+    index.hours.iter().enumerate().flat_map(of).collect()
+}
+
+#[test]
+fn all_that_is_there_is_read_and_only_what_is_new_again() {
+    let test = Test::new("all");
+    assert!(test.index(&Index::default()).is_empty());
+    for n in 0..5 {
+        test.put(&segment(n * 60, 60));
+    }
+    test.put(&segment(300, 7));
+    let index = test.index(&Index::default());
+    assert_eq!((index.range(), index.hours.len()), ((0, 307), 6));
+    assert_eq!(index.time(305).unwrap().minute, 305);
+    assert_eq!(index.time(307), None);
+    let kinds: Vec<_> = index.items.iter().map(|(key, _)| key.kind).collect();
+    assert_eq!(kinds, [Kind::Processors, Kind::Memory, Kind::Disk]);
+    assert_eq!(index.boots, [11]);
+    let strips = Strips::read(&test.folder, &index, PROCESSORS, None);
+    let expected: Vec<_> = (0..307).map(|n| Some(n as f32 / 256.)).collect();
+    assert_eq!(averages(&index, &strips), expected);
+
+    // One more, and the first two gone, and what is between is not read again.
+    test.put(&segment(300, 8));
+    test.put(&{
+        let mut rest = segment(0, 60).without(2);
+        rest.about.first = 2;
+        rest
+    });
+    std::fs::remove_file(test.path.join(name(2))).unwrap_or_default();
+    std::fs::write(test.path.join(name(0)), segment(0, 60).without(2).bytes()).unwrap();
+    std::fs::write(test.path.join(name(120)), b"other").unwrap();
+    let next = test.index(&index);
+    assert_eq!(next.range(), (2, 308));
+    assert!(Arc::ptr_eq(
+        next.hours[2].head.as_ref().unwrap(),
+        index.hours[2].head.as_ref().unwrap()
+    ));
+    let known = Known::new(&index, &strips);
+    let again = Strips::read(&test.folder, &next, PROCESSORS, Some(&known));
+    let expected: Vec<_> = (2..308).map(|n| Some(n as f32 / 256.)).collect();
+    assert_eq!(averages(&next, &again), expected);
+}
+
+#[test]
+fn one_that_is_damaged_leaves_the_others() {
+    let test = Test::new("bad");
+    for n in 0..4 {
+        test.put(&segment(n * 60, 60));
+    }
+    for bytes in [&b""[..], &[0; 9000], b"SMHISTRY\x09\0\0\0"] {
+        std::fs::write(test.path.join(name(60)), bytes).unwrap();
+        let index = test.index(&Index::default());
+        assert_eq!(index.range(), (0, 240));
+        assert_eq!(index.hours[1].head, Err(Bad::Unreadable));
+        assert_eq!((index.hours[1].count, index.time(61)), (60, None));
+        let strips = Strips::read(&test.folder, &index, PROCESSORS, None);
+        let points: Vec<_> = strips.points(1, 60, 0).take(60).collect();
+        assert_eq!(points, [Point::Lost; 60]);
+        assert!(averages(&index, &strips)[120..].iter().all(Option::is_some));
+    }
+    // Its beginning is right, and the values are not.
+    let mut bytes = segment(60, 60).bytes();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(test.path.join(name(60)), &bytes).unwrap();
+    let index = test.index(&Index::default());
+    let disk = index.items[2].0;
+    let strips = Strips::read(&test.folder, &index, disk, None);
+    assert_eq!(strips.points(1, 60, 0).next(), Some(Point::Lost));
+    assert_ne!(strips.points(2, 120, 0).next(), Some(Point::Lost));
+}
+
+#[test]
+fn one_that_is_written_anew_between_is_read_as_it_is_now() {
+    let test = Test::new("between");
+    test.put(&segment(0, 10));
+    let index = test.index(&Index::default());
+    let mut now = segment(0, 10).without(4);
+    now.push(minute(10));
+    std::fs::write(test.path.join(name(0)), now.bytes()).unwrap();
+    let strips = Strips::read(&test.folder, &index, PROCESSORS, None);
+    let all = averages(&index, &strips);
+    assert_eq!(all[..4], [None; 4]);
+    let expected: Vec<_> = (4..10).map(|n| Some(n as f32 / 256.)).collect();
+    assert_eq!(all[4..], expected);
+    let busiest = busiest(&test.folder, &index.hours[0]).unwrap();
+    assert_eq!((busiest.first, busiest.tops.len()), (4, 7));
+}
+
+#[test]
+fn one_begun_anew_is_another_although_its_names_are_the_same() {
+    let test = Test::new("anew");
+    for n in 0..6 {
+        test.put(&segment(n * 60, 60));
+    }
+    let before = test.index(&Index::default());
+    assert!(!test.index(&before).is_another(&before));
+    for n in 0..6 {
+        let mut other = segment(n * 60, 60);
+        other.about.salt = [9; 16];
+        other.columns[0].cells[0] = value(1., 1., 60);
+        test.put(&other);
+    }
+    let now = test.index(&before);
+    assert!(now.is_another(&before));
+    let salts = now
+        .hours
+        .iter()
+        .map(|h| h.head.as_ref().unwrap().about.salt);
+    assert!(salts.eq([[9; 16]; 6]));
+}
+
+#[test]
+fn the_thread_tells_what_there_is_and_the_last_that_was_wanted() {
+    let test = Test::new("thread");
+    let data = Folder::new(&test.path);
+    std::fs::create_dir_all(test.path.join(FOLDER)).unwrap();
+    let write = |segment: &Segment| {
+        let file = test.path.join(FOLDER).join(name(segment.about.first));
+        std::fs::write(file, segment.bytes()).unwrap();
+    };
+    write(&segment(0, 60));
+    let (to, got) = channel();
+    let viewer = Viewer::start(&data, PROCESSORS, move |of| drop(to.send(of)));
+    let next = || got.recv_timeout(Duration::from_secs(10)).unwrap();
+    viewer.want(Want::New);
+    let Got::Seen(index, None) = next() else {
+        panic!("first what there is");
+    };
+    assert_eq!(index.range(), (0, 60));
+    let Got::Seen(_, Some(strips)) = next() else {
+        panic!("then the values");
+    };
+    assert_eq!(strips.key, PROCESSORS);
+    let memory = Key::only(Kind::Memory);
+    viewer.want(Want::Item(memory));
+    let Got::Seen(_, Some(strips)) = next() else {
+        panic!("the values of another");
+    };
+    assert_eq!(
+        (strips.key, strips.more(0, 3)),
+        (memory, Some((16 << 30) + 3))
+    );
+    viewer.want(Want::Busiest(12));
+    let Got::Busiest(12, Ok(busiest)) = next() else {
+        panic!("the busiest");
+    };
+    assert_eq!(busiest.tops.len(), 60);
+    // A device that is there now, by the number it has in this history.
+    let is = Is::Network(7);
+    let known = Keys::new([7; 16]).of(Kind::Network, is.clone()).unwrap();
+    viewer.want(Want::There(vec![(Kind::Network, is)]));
+    let Got::There(there) = next() else {
+        panic!("which are there");
+    };
+    assert_eq!(there, HashSet::from([known]));
+    write(&segment(60, 1));
+    viewer.want(Want::New);
+    let Got::Seen(index, Some(strips)) = next() else {
+        panic!("both at once");
+    };
+    assert_eq!(
+        (index.range(), strips.more(1, 60)),
+        ((0, 61), Some((16 << 30) + 60))
+    );
+}

@@ -283,6 +283,7 @@ impl Shell {
         self.begin_or_end_startup(window, cx);
         self.begin_or_end_services(window, cx);
         self.begin_or_end_links(window, cx);
+        self.begin_or_end_history(cx);
         if self.is_looking_at_computer() {
             // What was noted meanwhile is there at once.
             self.show_computer(now, cx);
@@ -356,6 +357,7 @@ impl Shell {
         }
         match page {
             Page::Performance => self.performance.word = word,
+            Page::History => self.history.word = word,
             _ => on_pane!(page, P => P::of_mut(self).word = word, _ => self.processes.word = word),
         }
         cx.notify();
@@ -476,6 +478,12 @@ impl Shell {
             (page, _) if is_listed => {
                 let at = at()?;
                 on_pane!(page, P => self.listed_place::<P>(&at, window)?, _ => return None)
+            }
+            (Page::History, _) => {
+                if !self.history.moved.take() {
+                    return None;
+                }
+                self.history_place(&at()?)?
             }
             (Page::Performance, [_, true]) => return self.place_to_show(&at()?),
             (Page::Processes, [true, _]) => match &*at()? {
@@ -662,6 +670,7 @@ impl Shell {
         match self.page {
             Page::Processes => {}
             Page::Performance => return self.leave_curve(cx),
+            Page::History => return self.leave_spot(cx),
             page => return on_pane!(page, P => self.dismiss_in::<P>(window, cx), _ => {}),
         }
         let at = self.controls.get_mut().focused(window);

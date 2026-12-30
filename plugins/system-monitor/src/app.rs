@@ -16,7 +16,6 @@ use gpui::{App, Application, KeyBinding, QuitMode};
 use crate::between::WINDOW;
 use crate::diagnostics::{self, note, short, Event};
 use crate::disk::Folder;
-use crate::keys::Keys;
 use crate::mail::Mail;
 use crate::resident::{self, life, Way};
 use crate::settings::store;
@@ -29,11 +28,12 @@ use crate::words;
 pub use window::LEAST;
 
 /// What this folder has when it is this program's: `make_private` sets no rights on one it did not make.
-const OWN: [&str; 5] = [
+const OWN: [&str; 6] = [
     "settings.json",
     "settings.previous.json",
     "window.json",
     "startup.json",
+    "history",
     "log",
 ];
 
@@ -165,12 +165,12 @@ pub fn run() {
     let elevated = is_elevated();
     let place = folder();
     // Nobody waits for one that comes by itself, so it says nothing, and where it cannot stay it is not there (C6).
-    let mut keys: Option<Keys> = None;
+    let mut settings = life::Kept::default();
     if is_kept {
-        let kept = place.as_ref().filter(|_| !elevated && can_run());
-        let read = kept.and_then(|(folder, _)| kept_keys(folder.clone()));
+        let own = place.as_ref().filter(|_| !elevated && can_run());
+        let read = own.and_then(|(folder, _)| kept(folder.clone()));
         match read {
-            Some(read) => keys = read,
+            Some(read) => settings = read,
             // Unless it is opened just now.
             None => match said.recv_timeout(OPENS) {
                 Ok(First::Open) => is_kept = false,
@@ -211,7 +211,7 @@ pub fn run() {
         host,
         way,
         events,
-        stays: is_kept.then_some(keys),
+        stays: is_kept.then_some(settings),
     });
 }
 
@@ -228,10 +228,10 @@ fn can_run() -> bool {
     why_not().is_none()
 }
 
-/// The combination in the settings. None when they cannot be read, or not in time.
-fn kept_keys(folder: Folder) -> Option<Option<Keys>> {
+/// What the settings say. None when they cannot be read, or not in time.
+fn kept(folder: Folder) -> Option<life::Kept> {
     let (to, read) = channel();
-    std::thread::spawn(move || to.send(resident::kept_keys(folder)));
+    std::thread::spawn(move || to.send(resident::kept(folder)));
     read.recv_timeout(Duration::from_secs(5)).ok()?
 }
 

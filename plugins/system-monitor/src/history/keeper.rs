@@ -58,6 +58,7 @@ pub struct Keeper {
     places: HashMap<Is, u64>,
     keys: Option<Keys>,
     version: u64,
+    #[cfg(any(test, feature = "trial"))]
     space: Option<u64>,
 }
 
@@ -103,6 +104,7 @@ impl Keeper {
             places: HashMap::new(),
             keys: None,
             version: 0,
+            #[cfg(any(test, feature = "trial"))]
             space: None,
         }
     }
@@ -189,7 +191,11 @@ impl Keeper {
             return;
         }
         if let Some((gap, since)) = self.stopped.take() {
-            self.miss(self.newest, gap, seconds(at.saturating_duration_since(since)));
+            self.miss(
+                self.newest,
+                gap,
+                seconds(at.saturating_duration_since(since)),
+            );
         }
         match plan.on {
             Some(true) => self.open(at),
@@ -252,12 +258,15 @@ impl Keeper {
             Err(why) => self.is_shut(why, at),
         }
         let count = self.shelf.as_ref().map_or(0, Shelf::count);
-        note(Event::HistoryOpened(count, match self.shut {
-            None => 0,
-            Some(Shut::Busy(why)) => why.code(),
-            Some(Shut::Locked(Unreadable::Broken)) => -1,
-            Some(Shut::Locked(Unreadable::Newer)) => -2,
-        }));
+        note(Event::HistoryOpened(
+            count,
+            match self.shut {
+                None => 0,
+                Some(Shut::Busy(why)) => why.code(),
+                Some(Shut::Locked(Unreadable::Broken)) => -1,
+                Some(Shut::Locked(Unreadable::Newer)) => -2,
+            },
+        ));
     }
 
     fn is_shut(&mut self, why: Shut, at: Instant) {
@@ -281,7 +290,10 @@ impl Keeper {
     /// them no name is kept (SM-REQ-1011).
     pub fn put(&mut self, mut minute: Minute, names: Option<&Names>, may_write: bool, at: Instant) {
         let of = |name: &mut super::Name| {
-            *name = name.take().zip(names).map(|(name, names)| kept(&name, names).into());
+            *name = name
+                .take()
+                .zip(names)
+                .map(|(name, names)| kept(&name, names).into());
         };
         minute.items.iter_mut().for_each(|i| of(&mut i.name));
         minute.programs.iter_mut().for_each(|p| of(&mut p.name));
@@ -289,7 +301,11 @@ impl Keeper {
         self.waiting.push_back(minute);
         if self.waiting.len() > WAITING {
             if let Some(oldest) = self.waiting.pop_front() {
-                self.miss(oldest.time.minute, Gap::NotSaved, oldest.time.seconds.into());
+                self.miss(
+                    oldest.time.minute,
+                    Gap::NotSaved,
+                    oldest.time.seconds.into(),
+                );
             }
         }
         self.save(may_write, at);
@@ -329,7 +345,11 @@ impl Keeper {
                 Trouble::Full | Trouble::Failed(_) => {}
             }
             // Those that waited with it have no more room than this one.
-            let others: u64 = self.waiting.drain(..).map(|m| u64::from(m.time.seconds)).sum();
+            let others: u64 = self
+                .waiting
+                .drain(..)
+                .map(|m| u64::from(m.time.seconds))
+                .sum();
             self.miss(from, gap, long + others);
             note(Event::HistoryNotSaved(failure(why).code()));
         }
@@ -343,7 +363,9 @@ impl Keeper {
         let Some(shelf) = &mut self.shelf else {
             return Err(Trouble::Full);
         };
-        let run = *self.run.get_or_insert_with(|| shelf.last().map_or(0, |t| t.run + 1));
+        let run = *self
+            .run
+            .get_or_insert_with(|| shelf.last().map_or(0, |t| t.run + 1));
         minute.time.run = run;
         minute.time.before = match self.last {
             // The first there is, and what was before it was never to be recorded or was deleted.
@@ -717,7 +739,10 @@ mod tests {
         let mut test = Test::new();
         test.ask(Ask::Plan(OFF));
         test.ask(Ask::Look { again: false });
-        assert_eq!((test.now().place, test.now().stop), (Place::Ready, Some(Stop::Off)));
+        assert_eq!(
+            (test.now().place, test.now().stop),
+            (Place::Ready, Some(Stop::Off))
+        );
         assert!(!test.temp.0.join(FOLDER).exists());
         test.ask(Ask::Plan(ON));
         assert_eq!(test.now().stop, None);
@@ -725,7 +750,10 @@ mod tests {
         // It is known without asking whether there is any.
         assert_eq!(test.now().all.unwrap().count(), 2);
         test.ask(Ask::Plan(OFF));
-        assert_eq!((test.now().stop, test.written().len()), (Some(Stop::Off), 2));
+        assert_eq!(
+            (test.now().stop, test.written().len()),
+            (Some(Stop::Off), 2)
+        );
     }
 
     #[test]
@@ -781,7 +809,10 @@ mod tests {
         test.may_write = true;
         test.put(1);
         // The oldest two had no place to wait any more.
-        assert_eq!(test.times()[..2], [(0, 0, None), (0, 3, Some(Gap::NotSaved))]);
+        assert_eq!(
+            test.times()[..2],
+            [(0, 0, None), (0, 3, Some(Gap::NotSaved))]
+        );
         assert_eq!((test.written().len(), test.now().waiting), (61, 0));
     }
 
@@ -798,7 +829,10 @@ mod tests {
         let salt = Shelf::open(own, [0; 16]).ok().unwrap().salt();
         let mut keys = Keys::new(salt);
         let key = |n, keys: &mut Keys| keys.of(Kind::Network, Is::Network(n)).unwrap();
-        assert_eq!([first[0].key, first[1].key], [key(1, &mut keys), key(2, &mut keys)]);
+        assert_eq!(
+            [first[0].key, first[1].key],
+            [key(1, &mut keys), key(2, &mut keys)]
+        );
         // Without those names nothing is said to be a name.
         let mut test = Test::new();
         test.ask(Ask::Plan(ON));
@@ -814,7 +848,10 @@ mod tests {
         test.ask(Ask::Plan(ON));
         test.put(100);
         let held = test.hold(What::Over(40));
-        assert_eq!((held.stretch.first, held.stretch.end, held.stays), (0, 60, 40));
+        assert_eq!(
+            (held.stretch.first, held.stretch.end, held.stays),
+            (0, 60, 40)
+        );
         test.put(3);
         assert_eq!(test.written().len(), 103);
         test.ask(Ask::Release);
@@ -879,7 +916,10 @@ mod tests {
             test.put(1);
             test.break_it();
             test.ask(Ask::Look { again: true });
-            assert_eq!((test.now().place, test.now().stop), (Place::Broken, Some(Stop::Locked)));
+            assert_eq!(
+                (test.now().place, test.now().stop),
+                (Place::Broken, Some(Stop::Locked))
+            );
             test.put(1);
             test.ask(Ask::Hold(7, What::All));
             assert_eq!(test.done(), Told::Held(7, Err(Fault::Locked)));
@@ -900,7 +940,10 @@ mod tests {
             let all = test.now().originals.clone().unwrap();
             all.into_iter().map(|o| o.name).collect()
         };
-        assert_eq!(names(&test), ["history-000002", "history-000003", "history-000004"]);
+        assert_eq!(
+            names(&test),
+            ["history-000002", "history-000003", "history-000004"]
+        );
         test.put(1);
         test.ask(Ask::ClearOriginals(3));
         assert_eq!(test.done(), Told::Done(3, Ok(Done::Cleared)));

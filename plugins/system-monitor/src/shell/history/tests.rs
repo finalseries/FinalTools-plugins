@@ -1,0 +1,470 @@
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+use gpui::{Entity, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::between::ToWindow;
+use crate::disk::Folder;
+use crate::history::keeper::Keeper;
+use crate::history::segment::tests::{about, minute};
+use crate::history::segment::Segment;
+use crate::history::shelf::name;
+use crate::history::{Minute, FOLDER};
+use crate::settings::store::{State, Store};
+use crate::settings::{HISTORY, ITEMS, KEEP};
+use crate::shell::tests::{at, drawn, key, press, tab_to, Stage};
+use crate::shell::{Question, Start};
+
+/// The window and the other process, of which only the keeper of the history is there.
+struct Both<'a> {
+    stage: Stage,
+    shell: Entity<Shell>,
+    cx: &'a mut VisualTestContext,
+    keeper: Keeper,
+    told: Receiver<Told>,
+    may_write: bool,
+}
+
+/// `count` minutes of one run.
+fn record(folder: &Folder, count: u32) {
+    let folder = folder.path().join(FOLDER);
+    std::fs::create_dir_all(&folder).unwrap();
+    for first in (0..count).step_by(60) {
+        let mut segment = Segment::new(about(first.into()));
+        (first..count.min(first + 60)).for_each(|n| segment.push(one(n)));
+        std::fs::write(folder.join(name(first.into())), segment.bytes()).unwrap();
+    }
+}
+
+fn one(n: u32) -> Minute {
+    let mut one = minute(n);
+    one.time.before = None;
+    one
+}
+
+fn settings(stage: &Stage, of: &[(usize, usize)]) {
+    let mut store = Store::open(stage.folder(), &ITEMS, false);
+    store.save(&of.iter().copied().collect(), 0).unwrap();
+}
+
+impl<'a> Both<'a> {
+    fn new(stage: Stage, page: Page, cx: &'a mut TestAppContext) -> Both<'a> {
+        let (to, told) = channel();
+        let keeper = Keeper::new(stage.folder(), move |t| drop(to.send(t)));
+        let (shell, cx) = stage.start_with(cx, |start: &mut Start| {
+            if let Some(frame) = &mut start.frame {
+                frame.page = page.key().into();
+            }
+        });
+        let mut both = Both {
+            stage,
+            shell,
+            cx,
+            keeper,
+            told,
+            may_write: true,
+        };
+        both.go_on();
+        both
+    }
+
+    /// What either has to say comes to the other, until neither says anything.
+    fn go_on(&mut self) {
+        loop {
+            self.cx.run_until_parked();
+            for ask in self.stage.said_of_history() {
+                self.keeper.ask(ask, self.may_write, Instant::now());
+            }
+            let told: Vec<Told> = self.told.try_iter().collect();
+            if told.is_empty() {
+                return;
+            }
+            for told in told {
+                let letter = Letter::Resident(ToWindow::History(told));
+                self.shell
+                    .update_in(self.cx, |s, window, cx| s.take(letter, window, cx));
+            }
+        }
+    }
+
+    fn until(&mut self, is: impl Fn(&Shell) -> bool) {
+        for _ in 0..1000 {
+            self.go_on();
+            if self.shell.update(self.cx, |s, _| is(s)) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("it did not come");
+    }
+
+    fn press(&mut self, name: &str) {
+        press(&self.shell, self.cx, name);
+        self.go_on();
+    }
+
+    fn see<T>(&mut self, of: impl FnOnce(&mut Shell) -> T) -> T {
+        self.shell.update(self.cx, |s, _| of(s))
+    }
+
+    fn has(&mut self, name: &str) -> bool {
+        let names = self.see(|s| s.controls.borrow().names());
+        names.iter().any(|n| n == name)
+    }
+
+    fn asked(&mut self) -> Option<Asked> {
+        self.see(|s| match s.asking.as_ref().map(|a| a.question.clone()) {
+            Some(Question::History(asked)) => Some(asked),
+            Some(other) => panic!("{other:?}"),
+            None => None,
+        })
+    }
+
+    /// Reads it, and then says yes.
+    fn agree(&mut self) {
+        drawn(&self.shell, self.cx);
+        std::thread::sleep(Duration::from_millis(550));
+        press(&self.shell, self.cx, "confirm");
+        self.go_on();
+    }
+
+    fn put(&mut self, minute: Minute) {
+        self.keeper
+            .put(minute, None, self.may_write, Instant::now());
+        self.go_on();
+    }
+
+    fn word(&mut self) -> String {
+        self.see(|s| s.history.word.to_string())
+    }
+
+    fn kept(&self, item: usize) -> usize {
+        match Store::open(self.stage.folder(), &ITEMS, false).state() {
+            State::Ready(ready) => ready.values[item],
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn files(&self) -> usize {
+        let folder = self.stage.folder().path().join(FOLDER);
+        std::fs::read_dir(folder).map_or(0, |all| all.count())
+    }
+
+    fn count(&mut self) -> u64 {
+        self.see(|s| {
+            s.history
+                .now
+                .as_ref()
+                .and_then(|n| n.all)
+                .map_or(0, |a| a.count())
+        })
+    }
+}
+
+fn is_seen(shell: &Shell) -> bool {
+    shell.history.seen.is_some()
+}
+
+#[gpui::test]
+fn it_is_off_until_it_is_switched_on_and_nothing_is_asked(cx: &mut TestAppContext) {
+    let mut both = Both::new(Stage::new(), Page::History, cx);
+    both.until(|s| s.history.is_read);
+    assert!(both.asked().is_none());
+    assert_eq!(both.files(), 0);
+    assert_eq!((both.kept(HISTORY), both.kept(KEEP)), (0, 1));
+    both.press("history-settings");
+    assert_eq!(at(&both.shell, both.cx), "history-0");
+    both.press("history-1");
+    both.until(|s| !s.settings.has_changes());
+    assert_eq!(both.kept(HISTORY), 1);
+    assert!(both.keeper.is_on());
+    let plan = both.see(|s| s.settings.plan());
+    assert_eq!(
+        plan.keep,
+        Some(720 * 60),
+        "the usual one is written with it"
+    );
+    both.put(one(0));
+    assert_eq!((both.files(), both.count()), (1, 1));
+    both.press("history-0");
+    both.until(|s| !s.settings.has_changes());
+    assert!(!both.keeper.is_on());
+    assert_eq!(both.count(), 1);
+}
+
+#[gpui::test]
+fn each_minute_is_found_and_told_with_what_was_busiest(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    record(&stage.folder(), 300);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    let shown = both.see(|s| s.history.shown());
+    assert_eq!(shown, (0, 300));
+    both.press("history-span-0");
+    assert_eq!(both.see(|s| s.history.shown()), (240, 300));
+    both.press("history-earlier");
+    assert_eq!(both.see(|s| s.history.shown()), (180, 240));
+    both.press("history-earliest");
+    assert_eq!(both.see(|s| s.history.shown()), (0, 60));
+    // With the keyboard from there to the last one before, and it goes with it.
+    both.see(|s| s.controls.get_mut().brings());
+    tab_to(&both.shell, both.cx, CURVES);
+    both.cx.simulate_keystrokes("home");
+    assert_eq!(both.see(|s| s.history.chosen), Some(Spot::Minute(0)));
+    for n in 1..=70 {
+        both.cx.simulate_keystrokes("right");
+        assert_eq!(both.see(|s| s.history.chosen), Some(Spot::Minute(n)));
+        let (first, end) = both.see(|s| s.history.shown());
+        assert!((first..end).contains(&n), "{n} is in {first}..{end}");
+    }
+    both.until(|s| matches!(&s.history.busiest, Some((at, Ok(_))) if *at >= 60));
+    let text = both.see(|s| {
+        let lines = s.history_text();
+        lines
+            .iter()
+            .map(super::super::values::spoken)
+            .collect::<Vec<_>>()
+    });
+    let text = text.join("\n");
+    assert!(
+        text.contains("过去的记录") && text.contains("平均 27%，最大 100%"),
+        "{text}"
+    );
+    assert!(
+        text.contains("a.exe") && text.contains("第 1 次开机"),
+        "{text}"
+    );
+    assert!(text.contains("有 2 个进程没有计入"), "{text}");
+    // Another item, at the same minute.
+    both.press("history-item-1");
+    both.until(is_seen);
+    assert_eq!(both.see(|s| s.history.chosen), Some(Spot::Minute(70)));
+    let lines = both.see(|s| {
+        s.spot_lines()
+            .iter()
+            .map(super::super::values::spoken)
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        lines.iter().any(|l| l.contains("总量 16.0 GB")),
+        "{lines:?}"
+    );
+    // The other page has nothing of it.
+    both.press("page-performance");
+    assert!(both.see(|s| s.history.viewer.is_none() && s.history.seen.is_none()));
+}
+
+#[gpui::test]
+fn what_comes_moves_only_what_ends_with_the_newest(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 0)]);
+    record(&stage.folder(), 168 * 60);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    let last = 168 * 60;
+    let ends = move |end| move |s: &Shell| s.history.index.range().1 == end && is_seen(s);
+    both.press("history-span-0");
+    both.put(one(last as u32));
+    both.until(ends(last + 1));
+    assert_eq!(both.see(|s| s.history.shown()), (last - 59, last + 1));
+    assert_eq!(
+        both.see(|s| s.history.index.range().0),
+        1,
+        "the oldest has gone"
+    );
+    // The person is at the oldest one that is left, and it goes.
+    both.press("history-earliest");
+    let shell = both.shell.clone();
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(1), cx));
+    both.put(one(last as u32 + 1));
+    both.until(ends(last + 2));
+    assert_eq!(both.see(|s| s.history.chosen), None);
+    assert_eq!(both.word(), *words::HISTORY_GONE.text());
+    // One that stays is chosen still, and to be seen where it was.
+    both.press("history-newest");
+    both.press("history-earlier");
+    let chosen = Spot::Minute(last - 90);
+    shell.update(both.cx, |s, cx| s.choose_spot(chosen, cx));
+    let shown = both.see(|s| s.history.shown());
+    both.put(one(last as u32 + 2));
+    both.until(ends(last + 3));
+    assert_eq!(both.see(|s| s.history.chosen), Some(chosen));
+    assert_eq!(both.see(|s| s.history.shown()), shown);
+}
+
+#[gpui::test]
+fn a_smaller_range_is_asked_about_and_kept_before_anything_goes(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    record(&stage.folder(), 170 * 60 + 5);
+    let mut both = Both::new(stage, Page::Settings, cx);
+    both.until(|s| s.history.now.as_ref().is_some_and(|n| n.all.is_some()));
+    for how in ["enter", "space", "escape"] {
+        both.press("history_hours-0");
+        let Some(Asked::Delete { held, sets, .. }) = both.asked() else {
+            panic!("it is asked");
+        };
+        assert_eq!(
+            (held.stretch.count(), held.stays, sets),
+            (125, 168 * 60, Some(0))
+        );
+        assert_eq!(at(&both.shell, both.cx), "cancel");
+        drawn(&both.shell, both.cx);
+        key(both.cx, how);
+        both.go_on();
+        assert!(both.asked().is_none());
+        assert_eq!((both.kept(KEEP), both.count()), (1, 170 * 60 + 5));
+    }
+    // It cannot be kept: nothing goes, and nothing is left to be kept later.
+    both.press("history_hours-0");
+    both.stage.is_full(true);
+    both.agree();
+    both.until(|s| !s.history_is_busy());
+    assert_eq!((both.kept(KEEP), both.count()), (1, 170 * 60 + 5));
+    assert!(both.word().contains("没有改变"), "{}", both.word());
+    assert!(!both.see(|s| s.settings.has_changes()));
+    both.stage.is_full(false);
+    // Three more come while the person reads.
+    both.press("history_hours-0");
+    (0..3).for_each(|n| both.put(one(170 * 60 + 5 + n)));
+    assert_eq!(both.count(), 170 * 60 + 8);
+    both.agree();
+    both.until(|s| !s.history_is_busy());
+    assert_eq!((both.kept(KEEP), both.count()), (0, 168 * 60 + 3));
+    assert_eq!(
+        both.word(),
+        "已删除较旧的 2 小时 5 分钟，留下 168 小时 3 分钟"
+    );
+    // A larger one is not asked about.
+    both.press("history_hours-2");
+    both.until(|s| !s.history_is_busy());
+    assert_eq!((both.kept(KEEP), both.count()), (2, 168 * 60 + 3));
+}
+
+#[gpui::test]
+fn what_is_over_waits_for_the_person_and_can_be_let_be(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    // On, and nobody has said for how long.
+    settings(&stage, &[(HISTORY, 1)]);
+    record(&stage.folder(), 722 * 60);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    assert!(both.has("history-over") && both.has("history-widen"));
+    assert!(both.asked().is_none());
+    both.put(one(722 * 60));
+    assert_eq!(both.count(), 722 * 60 + 1);
+    both.press("history-over");
+    let Some(Asked::Delete { sets, held, .. }) = both.asked() else {
+        panic!("it is asked");
+    };
+    assert_eq!((sets, held.stretch.count()), (Some(1), 121));
+    let words = both.asked().unwrap().words();
+    assert!(words[1].contains("保存为你的选择"), "{words:?}");
+    assert_eq!(words[2], "删除较旧的 2 小时 1 分钟");
+    both.cx.simulate_keystrokes("escape");
+    both.go_on();
+    both.press("history-widen");
+    both.until(|s| !s.history_is_busy());
+    assert_eq!((both.kept(KEEP), both.count()), (2, 722 * 60 + 1));
+    assert!(!both.has("history-over"));
+}
+
+#[gpui::test]
+fn all_goes_but_what_came_meanwhile(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    record(&stage.folder(), 130);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    both.press("history-clear");
+    let words = both.asked().unwrap().words();
+    assert_eq!(words[2], "清除全部 2 小时 10 分钟");
+    (130..133).for_each(|n| both.put(one(n)));
+    both.agree();
+    both.until(|s| !s.history_is_busy() && s.history.index.range() == (130, 133));
+    assert_eq!(
+        (both.count(), both.word()),
+        (3, words::HISTORY_CLEARED.text().to_string())
+    );
+}
+
+#[gpui::test]
+fn one_that_is_damaged_is_locked_and_begun_anew_when_the_person_says_so(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    let folder = stage.folder();
+    let file = folder.path().join(FOLDER).join(name(60));
+    record(&folder, 240);
+    std::fs::write(&file, b"nothing of it").unwrap();
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(|s| is_seen(s) && s.history.now.as_ref().is_some_and(|n| n.place.is_locked()));
+    // The rest can be looked at, and where it is damaged is said.
+    let pieces = both.see(|s| s.history.seen.as_ref().map(|s| s.track.pieces.len()));
+    assert_eq!(pieces, Some(3));
+    both.press("history-clear");
+    assert!(both.asked().is_none(), "it cannot be cleared");
+    for n in 1..=3 {
+        both.press("history-restart");
+        assert!(both.asked().is_none());
+        both.until(|s| !s.history_is_busy() && s.history.index.is_empty());
+        assert!(
+            both.word().contains(&format!("history-{n:06}")),
+            "{}",
+            both.word()
+        );
+        record(&folder, 240);
+        std::fs::write(&file, b"nothing of it").unwrap();
+        both.keeper
+            .ask(Ask::Look { again: true }, true, Instant::now());
+        both.until(|s| s.history.now.as_ref().is_some_and(|n| n.place.is_locked()));
+    }
+    // The fourth costs the oldest.
+    both.press("history-restart");
+    let Some(Asked::Restart { oldest, count, .. }) = both.asked() else {
+        panic!("it is asked");
+    };
+    assert_eq!((&*oldest.name, count), ("history-000001", 3));
+    key(both.cx, "enter");
+    both.go_on();
+    assert!(both.see(|s| s.history.now.as_ref().unwrap().place.is_locked()));
+    both.press("history-restart");
+    both.agree();
+    both.until(|s| {
+        !s.history_is_busy()
+            && s.history
+                .now
+                .as_ref()
+                .is_some_and(|n| n.place == Place::Ready)
+    });
+    let originals = both.see(|s| s.history.now.as_ref().unwrap().originals.clone().unwrap());
+    let names: Vec<_> = originals.iter().map(|o| o.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["history-000002", "history-000003", "history-000004"]
+    );
+    both.press("page-settings");
+    both.press("history-originals-clear");
+    both.agree();
+    both.until(|s| !s.history_is_busy());
+    assert_eq!(both.word(), *words::HISTORY_ORIGINALS_CLEARED.text());
+}
+
+#[gpui::test]
+fn a_locked_setting_leaves_both_choices_alone(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 0)]);
+    record(&stage.folder(), 722 * 60);
+    let file = stage.folder().path().join(crate::settings::store::FILE);
+    std::fs::write(file, b"{").unwrap();
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    for name in ["history-over", "history-widen"] {
+        both.press(name);
+        assert!(both.asked().is_none());
+        assert!(!both.see(|s| s.history_is_busy()));
+    }
+    // All of it may be cleared nevertheless.
+    both.press("history-clear");
+    assert!(both.asked().is_some());
+}

@@ -9,6 +9,7 @@ use super::*;
 use crate::between::ToResident;
 use crate::disk::tests::Temp;
 use crate::disk::{Folder, Step};
+use crate::history::talk::Ask;
 use crate::running::Process;
 use crate::settings::keeper::Keeper;
 use crate::settings::store::{Store, FILE, KEPT};
@@ -44,9 +45,21 @@ impl Stage {
         self.is_full.store(is, Ordering::Relaxed);
     }
 
-    /// What it said to the other process since this was last asked.
+    /// What it said to the other process since this was last asked, but for what it says of the history.
     pub fn said(&self) -> Vec<ToResident> {
-        std::mem::take(&mut *self.said.lock().unwrap())
+        let is_other = |what: &mut ToResident| !matches!(what, ToResident::History(_));
+        self.said.lock().unwrap().extract_if(.., is_other).collect()
+    }
+
+    /// The same of the history.
+    pub fn said_of_history(&self) -> Vec<Ask> {
+        let mut all = self.said.lock().unwrap();
+        let of = |what| match what {
+            ToResident::History(ask) => Some(ask),
+            _ => None,
+        };
+        let is_it = |what: &mut ToResident| matches!(what, ToResident::History(_));
+        all.extract_if(.., is_it).filter_map(of).collect()
     }
 
     /// The settings as the next start has them.

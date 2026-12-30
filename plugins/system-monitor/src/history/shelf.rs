@@ -49,6 +49,11 @@ pub fn numbers(folder: &Folder) -> std::io::Result<Vec<u64>> {
     Ok(all)
 }
 
+/// Whether something was recorded once. `data` is the folder of all data.
+pub fn is_there(data: &Folder) -> bool {
+    numbers(&data.inner(FOLDER)).is_ok_and(|all| !all.is_empty())
+}
+
 /// Why it cannot be used.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shut {
@@ -207,7 +212,10 @@ impl Shelf {
             // What is broken stays so, and what is busy does not.
             let is_locked = |r: &&Result<(), Shut>| matches!(r, Err(Shut::Locked(_)));
             let worst = done.iter().find(is_locked);
-            worst.or(done.iter().find(|r| r.is_err())).copied().unwrap_or(Ok(()))
+            worst
+                .or(done.iter().find(|r| r.is_err()))
+                .copied()
+                .unwrap_or(Ok(()))
         })?;
         let mut all = all.into_inner().map_err(|_| Unreadable::Broken)?;
         all.sort_by_key(|(file, _)| file.number);
@@ -433,7 +441,9 @@ impl Shelf {
         };
         let mut new = self.with(minute.clone());
         let by_space = self.for_space(new.bytes().len() as u64)?;
-        let keep = rule.keep.filter(|_| rule.may_go && !self.is_over(rule.keep));
+        let keep = rule
+            .keep
+            .filter(|_| rule.may_go && !self.is_over(rule.keep));
         let by_range = keep.map_or(0, |keep| (count + 1).saturating_sub(keep.into()));
         let gone = by_space.ok_or(Trouble::Full)?.max(by_range);
         if gone > 0 {
@@ -628,12 +638,24 @@ impl Aside<'_> {
         all.first().filter(|_| all.len() >= Self::MOST)
     }
 
+    /// Where they are, which stays what it is until this is dropped. None when there are none. A way to another folder is
+    /// none of this program's, and nothing of what is there goes.
+    fn held(&self) -> std::io::Result<Option<Folder>> {
+        // Not for longer: the settings are written there meanwhile.
+        match self.0.held()? {
+            Some(_) => self.kept().held(),
+            None => Ok(None),
+        }
+    }
+
     /// Puts the history there, as it is.
     pub fn put(&self) -> Result<Original, Failure> {
         let all = self.all()?;
         let mut number = all.last().and_then(|o| Self::number(&o.name)).unwrap_or(0) + 1;
         let kept = self.kept();
         std::fs::create_dir_all(kept.path())?;
+        // Only to see that it is one: nothing could be put there while it is held.
+        drop(self.held()?);
         let from = self.0.path().join(FOLDER);
         for tries in 0.. {
             let name = Self::name(number);
@@ -659,6 +681,7 @@ impl Aside<'_> {
 
     /// Removes those that are too many.
     pub fn drop_oldest(&self) {
+        let Ok(Some(_kept)) = self.held() else { return };
         let all = self.all().unwrap_or_default();
         for original in &all[..all.len().saturating_sub(Self::MOST)] {
             let _ = self.remove(&original.name);
@@ -675,7 +698,11 @@ impl Aside<'_> {
     }
 
     pub fn clear(&self) -> Result<(), NotCleared> {
-        let all = self.all().map_err(|e| (None, e.into()))?;
+        let unknown = |e: std::io::Error| (None, e.into());
+        let Some(_kept) = self.held().map_err(unknown)? else {
+            return Ok(());
+        };
+        let all = self.all().map_err(unknown)?;
         let failed = all.iter().filter_map(|o| self.remove(&o.name).err());
         let failed: Vec<_> = failed.collect();
         let left = failed.len();
@@ -695,7 +722,11 @@ pub fn empty(folder: &Folder) -> std::io::Result<()> {
     names.retain(|n| is_own(n));
     names.extend(held.left_over(is_own)?);
     let failed = names.iter().filter_map(|n| held.remove(n).err());
-    failed.collect::<Vec<_>>().into_iter().next().map_or(Ok(()), Err)
+    failed
+        .collect::<Vec<_>>()
+        .into_iter()
+        .next()
+        .map_or(Ok(()), Err)
 }
 
 fn size(folder: &Folder) -> u64 {
@@ -966,7 +997,10 @@ mod tests {
         }
         let all = aside.all().unwrap();
         let names: Vec<_> = all.iter().map(|o| o.name.as_str()).collect();
-        assert_eq!(names, ["history-000003", "history-000004", "history-000005"]);
+        assert_eq!(
+            names,
+            ["history-000003", "history-000004", "history-000005"]
+        );
         let newest = temp.0.join(KEPT).join(names[2]).join(name(0));
         assert_eq!(std::fs::read(newest).unwrap(), [4; 9]);
         // Whatever somebody else put there stays, and is told of.

@@ -1,6 +1,7 @@
 //! The thread that records: it has the computer read every ten seconds whether a window is open or not, makes minutes of it,
 //! and gives them to the [`Keeper`]. As long as the history is off it reads nothing and waits (SM-REQ-908).
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -109,7 +110,7 @@ fn work(
 }
 
 /// The drive a path begins with.
-fn letter(path: &Path) -> Option<char> {
+pub fn letter(path: &Path) -> Option<char> {
     let path = path.to_str()?;
     let mut path = path.strip_prefix(r"\\?\").unwrap_or(path).chars();
     let letter = path.next().filter(char::is_ascii_alphabetic)?;
@@ -117,9 +118,40 @@ fn letter(path: &Path) -> Option<char> {
 }
 
 /// The one Windows is on.
-fn system() -> char {
+pub fn system() -> char {
     let drive = std::env::var("SystemDrive").unwrap_or_default();
     letter(Path::new(&drive)).unwrap_or('C')
+}
+
+/// What is known of each device that is there.
+pub type Devices = Vec<(Kind, Is)>;
+
+/// The devices there are, by what they are known again, and the kinds of which one is there that cannot be known yet. None
+/// as long as it is not known which there are.
+pub fn there(hub: &Hub, now: Instant) -> Option<(Devices, HashSet<Kind>)> {
+    let Shown::Value(network) = hub.network.shown(now) else {
+        return None;
+    };
+    let lists = [hub.list_of_disks(now), hub.list_of_cards(now)];
+    if lists.iter().any(|l| !matches!(l, Shown::Value(()))) {
+        return None;
+    }
+    let mut unknown = HashSet::new();
+    let hardware = network.each.iter().filter(|n| n.is_hardware);
+    let mut all: Vec<_> = hardware
+        .map(|n| (Kind::Network, Is::Network(n.key.1)))
+        .collect();
+    for (disk, row) in hub.disks_by(now) {
+        let own = row.shown.and_then(|d| d.own.as_ref());
+        match device::disk(row.of, disk.by, own) {
+            Some(is) => all.push((Kind::Disk, is)),
+            None => drop(unknown.insert(Kind::Disk)),
+        }
+    }
+    for row in hub.cards_there(now) {
+        all.push((Kind::Card, device::card(&row.of.plugged, row.of.by)));
+    }
+    Some((all, unknown))
 }
 
 struct Recording {
@@ -152,7 +184,10 @@ impl Recording {
         let hub = self.hub.as_mut().filter(|_| is_on).map(|h| h.due(now));
         let recorder = self.recorder.as_ref().filter(|_| is_on);
         let recorder = recorder.and_then(Recorder::due);
-        [hub, recorder, self.keeper.due()].into_iter().flatten().min()
+        [hub, recorder, self.keeper.due()]
+            .into_iter()
+            .flatten()
+            .min()
     }
 
     fn ask(&mut self, ask: Ask) {
@@ -264,13 +299,13 @@ impl Recording {
         for minute in all {
             let may_write = self.may_write(now);
             self.keeper.put(minute, names.as_ref(), may_write, now);
-            self.wrote = Some(now).filter(|_| may_write).or(self.wrote);
+            self.wrote = may_write.then_some(now).or(self.wrote);
         }
     }
 
     fn save(&mut self, may_write: bool, now: Instant) {
         self.keeper.save(may_write, now);
-        self.wrote = Some(now).filter(|_| may_write).or(self.wrote);
+        self.wrote = may_write.then_some(now).or(self.wrote);
     }
 
     /// Whether others have used the disk the history is on.
@@ -278,7 +313,11 @@ impl Recording {
         let Some(hub) = &self.hub else { return };
         let volume = self.letter.and_then(|l| hub.volume(l));
         let on = volume.and_then(|v| hub.disks_of(v)).unwrap_or_default();
-        for row in hub.disks_there(now).into_iter().filter(|r| on.contains(r.of)) {
+        for row in hub
+            .disks_there(now)
+            .into_iter()
+            .filter(|r| on.contains(r.of))
+        {
             let (Some(last), Shown::Value(disk)) = (row.last, row.shown) else {
                 continue;
             };
@@ -286,9 +325,7 @@ impl Recording {
                 continue;
             }
             self.seen = Some(last.at);
-            let is_own = self
-                .wrote
-                .is_some_and(|w| last.at < w + EVERY + OWN_USE);
+            let is_own = self.wrote.is_some_and(|w| last.at < w + EVERY + OWN_USE);
             let moved = [disk.read, disk.written].map(|m| m.value().unwrap_or(0.));
             if moved.iter().sum::<f64>() > 0. && !is_own {
                 self.used = Some(last.at);
@@ -430,7 +467,9 @@ fn networks(
     }
     let sums: [Sum; 2] = [all.received, all.sent];
     let is_missing = u64::from(sums.iter().any(|s| s.missing > 0));
-    recorder.item(&covered, total, None, &sums.map(|s| s.sum), |n| n | is_missing);
+    recorder.item(&covered, total, None, &sums.map(|s| s.sum), |n| {
+        n | is_missing
+    });
     there.networks.push(total);
     for network in hardware {
         let key = keeper.key(Kind::Network, Is::Network(network.key.1));
@@ -466,10 +505,12 @@ mod tests {
         let temp = Temp::new();
         let (tell, told) = channel();
         let history = History::start(Folder::new(&temp.0), move |t| _ = tell.send(t));
-        let plan = |on| Ask::Plan(Plan {
-            on: Some(on),
-            keep: Some(1000),
-        });
+        let plan = |on| {
+            Ask::Plan(Plan {
+                on: Some(on),
+                keep: Some(1000),
+            })
+        };
         history.ask(plan(false));
         std::thread::sleep(Duration::from_millis(100));
         assert!(!temp.0.join(super::super::FOLDER).exists());
@@ -485,7 +526,10 @@ mod tests {
             panic!("{all:?}");
         };
         assert_eq!(last.all.unwrap().count(), 1);
-        let file = temp.0.join(super::super::FOLDER).join("minutes-0000000000.bin");
+        let file = temp
+            .0
+            .join(super::super::FOLDER)
+            .join("minutes-0000000000.bin");
         let segment = super::super::segment::Segment::read(&std::fs::read(file).unwrap()).unwrap();
         let minute = segment.minute(0);
         let has = |kind| minute.items.iter().any(|i| i.key.kind == kind);

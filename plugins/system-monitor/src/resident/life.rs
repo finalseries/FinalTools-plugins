@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::between::{Hello, KeysNow, Now, ToResident, ToWindow, Tray};
+use crate::history::talk::{Ask, Plan, Told};
 use crate::keys::{Keys, NotKeys};
 
 /// How long FinalTools may take to say whether the program stays, when its window is gone already, and how long the settings
@@ -38,9 +39,10 @@ pub enum Event {
     Window(u64, ToResident),
     /// Its process is gone.
     Gone(u64),
-    /// The combination in the settings, as they were kept after the window of that number. None inside when there is none, and
-    /// outside when they cannot be read.
-    Read(u64, Option<Option<Keys>>),
+    /// What the settings say, as they were kept after the window of that number. None when they cannot be read.
+    Read(u64, Option<Kept>),
+    /// What came of the history.
+    History(Told),
     /// Windows made the taskbar anew, without icons, or this one was lost.
     Taskbar,
     /// FinalTools ends the program.
@@ -52,6 +54,14 @@ pub enum Press {
     Open,
     Settings,
     End,
+}
+
+/// What the settings say to this process.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Kept {
+    /// None when there are none.
+    pub keys: Option<Keys>,
+    pub plan: Plan,
 }
 
 /// What there is to do it with.
@@ -68,6 +78,10 @@ pub trait Hands {
     fn has_taskbar(&self) -> bool;
     /// Asks Windows for the combination, and gives the one before back once it has it. If it does not get it, all is as before.
     fn keys(&mut self, keys: Option<Keys>) -> Result<(), NotKeys>;
+    /// To the one that writes the history.
+    fn history(&mut self, ask: Ask);
+    /// Whether there is a window now that hears of it.
+    fn history_is_seen(&mut self, is: bool);
     /// Reads the settings after the window of that number: [`Event::Read`] follows.
     fn reads(&mut self, after: u64);
     /// Tells FinalTools.
@@ -168,11 +182,12 @@ impl<H: Hands> Life<H> {
         }
     }
 
-    /// Without a window, as FinalTools starts it with itself: `keys` are those of the settings.
-    pub fn begin(&mut self, keys: Option<Keys>, at: Instant) {
+    /// Without a window, as FinalTools starts it with itself.
+    pub fn begin(&mut self, kept: Kept, at: Instant) {
         self.is_new = false;
-        self.kept = keys;
-        self.chosen(keys);
+        self.kept = kept.keys;
+        self.chosen(kept.keys);
+        self.hands.history(Ask::Plan(kept.plan));
         self.settle(at);
     }
 
@@ -249,7 +264,8 @@ impl<H: Hands> Life<H> {
                     self.gone(at);
                 }
             }
-            Event::Read(after, keys) => self.read(after, keys),
+            Event::Read(after, kept) => self.read(after, kept),
+            Event::History(told) => self.hands.says(ToWindow::History(told)),
             Event::Taskbar => {
                 if self.now.tray != Tray::Off {
                     (self.now.tray, self.says) = (Tray::Coming, None);
@@ -268,12 +284,14 @@ impl<H: Hands> Life<H> {
     }
 
     /// The settings were read after the window of that number, or could not be.
-    fn read(&mut self, after: u64, keys: Option<Option<Keys>>) {
+    fn read(&mut self, after: u64, kept: Option<Kept>) {
         // One that is open by now has said what it goes by, and after another they are read once more.
         if self.window.is_none() && after == self.windows {
             self.reading = None;
+            let plan = kept.map(|k| k.plan).unwrap_or_default();
+            self.hands.history(Ask::Plan(plan));
             // If they cannot be read, what was given up is not to count for that.
-            self.kept = keys.unwrap_or(self.kept);
+            self.kept = kept.map_or(self.kept, |k| k.keys);
             if self.kept != self.now.keys.wanted || self.now.keys.why.is_some() {
                 self.chosen(self.kept);
             }
@@ -318,6 +336,7 @@ impl<H: Hands> Life<H> {
                     }
                 }
             }
+            ToResident::History(ask) => self.hands.history(ask),
             // FinalTools waits for nobody.
             ToResident::Asks | ToResident::Goes if self.quits => {}
             ToResident::Asks if self.end != End::No => self.end = End::Asks,
@@ -400,6 +419,7 @@ impl<H: Hands> Life<H> {
         };
         if self.hands.starts(number, hello) {
             self.reading = None;
+            self.hands.history_is_seen(true);
             self.windows = number;
             self.window = Some(Open {
                 number,
@@ -416,6 +436,7 @@ impl<H: Hands> Life<H> {
 
     fn gone(&mut self, at: Instant) {
         let shows = self.window.take().and_then(|w| w.shows);
+        self.hands.history_is_seen(false);
         // Or it is over now, and nobody needs them.
         let may_stay = self.now.stays == Some(true) || self.answer.is_some();
         if self.end != End::No {

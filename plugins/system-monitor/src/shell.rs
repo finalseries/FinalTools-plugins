@@ -6,6 +6,7 @@ mod background;
 mod controls;
 pub mod farewell;
 mod going;
+mod history;
 mod links;
 mod listed;
 mod pages;
@@ -41,8 +42,8 @@ use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{
-    Settings, Tell, APPEARANCE, ITEMS, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER, SERVICES_SORT,
-    SHORTCUT,
+    Settings, Tell, APPEARANCE, HISTORY, ITEMS, KEEP, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER,
+    SERVICES_SORT, SHORTCUT,
 };
 use crate::source::{Lack, Shown};
 use crate::stop::guard::Ours;
@@ -53,6 +54,7 @@ use crate::words::{self, Word};
 use background::Background;
 use controls::{Controls, Region};
 use going::Going;
+use history::{Asked, History};
 use links::{order_of_links, Links};
 use performance::Performance;
 use processes::{CommandLine, Copied, NotCopied, Processes};
@@ -89,6 +91,8 @@ pub enum Letter {
     /// The same of the services, and of the connections.
     Services,
     Links,
+    /// Of the files of the history.
+    History(crate::history::view::Got),
     /// Whether the process somebody wants to go to is still the one that was shown.
     Checked(u64, Result<Identity, Word>),
     RemoteCopied(bool),
@@ -141,6 +145,7 @@ pub enum Page {
     Startup,
     Services,
     Links,
+    History,
     Settings,
     Privacy,
     About,
@@ -157,6 +162,7 @@ pub const PAGES: &[Page] = &[
     Page::Startup,
     Page::Services,
     Page::Links,
+    Page::History,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -174,6 +180,7 @@ impl Page {
             Page::Startup => words::STARTUP,
             Page::Services => words::SERVICES,
             Page::Links => words::LINKS,
+            Page::History => words::HISTORY_PAGE,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -192,6 +199,7 @@ impl Page {
             Page::Startup => "page-startup",
             Page::Services => "page-services",
             Page::Links => "page-links",
+            Page::History => "page-history",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -213,6 +221,8 @@ enum Question {
     CopyInfo(SharedString),
     /// With what was shown when it was asked (SM-EDGE-411).
     CopyCommand(CommandLine),
+    /// What is deleted of the history, or of what was put aside of it.
+    History(Asked),
     /// To end processes: which, [`processes`] has.
     End,
     /// To close with changes that cannot be kept (SM-REQ-210).
@@ -314,6 +324,8 @@ enum Does {
     Each,
     /// Goes to where the rights are explained.
     About,
+    /// Goes to the history.
+    History,
 }
 
 pub struct Shell {
@@ -336,6 +348,7 @@ pub struct Shell {
     startup: startup::Startup,
     services: Services,
     links: Links,
+    history: History,
     going: Going,
     background: Background,
     /// Pages that broke down, until the person has them tried again.
@@ -481,6 +494,7 @@ impl Shell {
             startup,
             services,
             links,
+            history: History::default(),
             going: Going::default(),
             background,
             broken: HashSet::new(),
@@ -512,6 +526,7 @@ impl Shell {
         window.focus(&first, cx);
         shell.processes_opened(window, cx);
         shell.sync_keys();
+        shell.tells_plan();
         if start.hello.to_background {
             shell.go_to_background(window, cx);
         }
@@ -583,7 +598,11 @@ impl Shell {
         match letter {
             Letter::Keeper(answer) => {
                 let tell = self.settings.answer(answer);
-                self.tell(tell);
+                match tell {
+                    Tell::Firm(result) => self.range_kept(result, cx),
+                    tell => self.tell(tell),
+                }
+                self.tells_plan();
                 self.dress(window);
                 self.list_as_set(cx);
                 self.sync_keys();
@@ -602,6 +621,7 @@ impl Shell {
             Letter::Startup => return self.read_startup(window, cx),
             Letter::Services => return self.read_services(window, cx),
             Letter::Links => return self.read_links(window, cx),
+            Letter::History(got) => return self.history_got(got, cx),
             Letter::Checked(number, result) => self.checked(number, result, window, cx),
             Letter::RemoteCopied(done) => self.remote_copied(done, cx),
             Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),
@@ -663,7 +683,7 @@ impl Shell {
     /// The word on what the person had done to the settings.
     fn tell(&mut self, tell: Tell) {
         self.done = Some(match tell {
-            Tell::Nothing | Tell::NotSaved => return,
+            Tell::Nothing | Tell::NotSaved | Tell::Firm(_) => return,
             Tell::Saved => words::SAVED.text(),
             Tell::Back => words::SETTINGS_BACK.text(),
             Tell::Chosen(Ok(None)) => words::CHOICE_DONE.text(),
@@ -739,6 +759,9 @@ impl Shell {
             let text = words::NOT_SAVED.with(&[&failure.why(), &names]);
             add("unsaved", text, &[Does::Retry]);
         }
+        if let Some(notice) = self.notice_of_history() {
+            add(notice.key, notice.text, &notice.does);
+        }
         if let Some(text) = self.notice_of_background() {
             add("tray", text, &[Does::Dismiss]);
         }
@@ -805,6 +828,7 @@ impl Shell {
             }
             Does::Each => self.show_each(window, cx),
             Does::About => self.go(Page::About, window, cx),
+            Does::History => self.go(Page::History, window, cx),
             Does::Retry | Does::Choose(_) if self.closing => {}
             Does::Retry => {
                 let ask = self.settings.save();
@@ -826,6 +850,14 @@ impl Shell {
     fn change(&mut self, item: usize, choice: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
+        }
+        match item {
+            HISTORY => {
+                self.switch_history(choice);
+                return cx.notify();
+            }
+            KEEP => return self.choose_range(choice, cx),
+            _ => {}
         }
         let ask = self.settings.change(item, choice);
         self.keep(ask);
@@ -875,6 +907,15 @@ impl Shell {
 
     /// The question goes, and the keyboard is where it was before it (SM-REQ-138).
     fn settle(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
+        let question = self.answered(window, cx);
+        if let Some(Question::History(asked)) = &question {
+            self.history_not_confirmed(asked);
+        }
+        question
+    }
+
+    /// The same, when what was asked is to be done.
+    fn answered(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Question> {
         let asking = self.asking.take()?;
         if asking.question == Question::End {
             self.processes.ends.cancel();
@@ -903,7 +944,7 @@ impl Shell {
         if self.asks_to_end() {
             return self.end_confirmed(window, cx);
         }
-        match self.settle(window, cx) {
+        match self.answered(window, cx) {
             Some(Question::Reset) if self.closing => {}
             Some(Question::Reset) => self.keep(Some(Keep::Reset)),
             Some(Question::ClearLog) => {
@@ -913,6 +954,7 @@ impl Shell {
             Some(Question::ClearKept) => self.keep(Some(Keep::ClearKept)),
             Some(Question::ClearRecords) => self.clear_startup_kept(),
             Some(Question::Enable(of)) => self.enable_startup(*of, cx),
+            Some(Question::History(asked)) => self.history_confirmed(asked, cx),
             Some(Question::CopyInfo(text)) => {
                 self.done = Some(
                     match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {
@@ -950,6 +992,12 @@ impl Shell {
         for (name, is) in self.info_of_background() {
             lines.push(words::INFO_SETTING.with(&[&name.text(), &is.text()]));
         }
+        for item in [HISTORY, KEEP] {
+            let of = &ITEMS[item];
+            let choice = of.choices[self.settings.value(item)].name.text();
+            lines.push(words::INFO_SETTING.with(&[&of.name.text(), &choice]));
+        }
+        lines.extend(self.info_of_history());
         let columns = self.settings.columns();
         let columns: Vec<_> = columns
             .iter()

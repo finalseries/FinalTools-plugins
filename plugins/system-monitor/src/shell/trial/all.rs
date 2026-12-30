@@ -33,7 +33,7 @@ pub fn chosen(shell: &mut Shell, now: Instant) {
     let Some(hub) = &shell.reader.hub else { return };
     let all = &mut shell.trial.all;
     if let Shown::Value(list) = hub.processes.shown(now) {
-        let wish = number("chosen").filter(|n| all.chosen.is_none_or(|c| c.pid != *n));
+        let wish = number::<u32>("chosen").filter(|n| all.chosen.is_none_or(|c| c.pid != *n));
         if let Some(wish) = wish {
             let of = list
                 .all

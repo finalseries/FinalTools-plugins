@@ -16,6 +16,8 @@ pub enum Ask {
     /// All that is not kept yet, with a number for the answer, and with [`super::store::Ready::writes`] as it was heard
     /// last.
     Save(u64, Changes, u64),
+    /// Something that only counts once it is kept, and is not wanted any more when it cannot be (SM-REQ-1029).
+    Firm(u64, Changes),
     /// What could not be kept is not wanted any more. With [`super::store::Ready::writes`] as it was heard last:
     /// what a busy disk took in after that is taken back.
     Forget(u64),
@@ -31,6 +33,7 @@ pub enum Ask {
 pub enum Answer {
     State(State),
     Saved(u64, State, Result<(), Failure>),
+    Firm(u64, State, Result<(), Failure>),
     Chosen(State, Result<Option<String>, ChoiceFailure>),
     Reset(State, Result<(), Failure>),
     KeptCleared(State, Result<(), NotCleared>),
@@ -133,6 +136,13 @@ fn work(mut store: Store, asks: &Receiver<Ask>, tell: &dyn Fn(Answer)) {
                 left = None;
                 store.heard(heard);
                 let _ = save(&mut store, &mut left, (serial, changes), tell);
+            }
+            Ask::Firm(number, changes) => {
+                let result = store.save_firmly(&changes, now());
+                if let Err(e) = result {
+                    note(Event::SettingsNotSaved(e.code()));
+                }
+                tell(Answer::Firm(number, store.state(), result));
             }
             Ask::Forget(heard) => {
                 left = None;

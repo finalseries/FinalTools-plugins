@@ -104,12 +104,6 @@ pub fn wants(name: &str) -> bool {
     place().is_some_and(|p| p.join(name).exists())
 }
 
-/// The number in the file `name`.
-pub fn number(name: &str) -> Option<u64> {
-    let text = std::fs::read_to_string(place()?.join(name)).ok()?;
-    text.trim().parse().ok()
-}
-
 /// A line more in the file `name`.
 pub fn say(name: &str, line: &str) {
     if let Some(place) = place() {
@@ -383,7 +377,7 @@ pub(crate) fn card_power(node: &str) -> Option<Power> {
     }
 }
 
-pub fn number(name: &str) -> Option<u32> {
+pub fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     text(name)?.parse().ok()
 }
 
@@ -428,14 +422,14 @@ pub(crate) fn parents() -> HashMap<u32, u32> {
 }
 
 pub(crate) fn hide_created(all: &mut [Raw]) {
-    if let Some(of) = number("created-hidden") {
+    if let Some(of) = number::<u32>("created-hidden") {
         let of = all.iter_mut().filter(|p| p.pid == of);
         of.for_each(|p| p.created = 0);
     }
 }
 
 pub(crate) fn hide_sequence(all: &mut HashMap<u32, u64>) {
-    if let Some(of) = number("sequence-hidden") {
+    if let Some(of) = number::<u32>("sequence-hidden") {
         all.remove(&of);
     }
 }

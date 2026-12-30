@@ -35,7 +35,7 @@ const WITHS: [Word; 3] = [
 ];
 
 pub struct Background {
-    way: Way,
+    pub(super) way: Way,
     now: Now,
     /// The combination is being chosen, and how often that was begun.
     is_choosing: bool,
@@ -164,6 +164,7 @@ impl Shell {
             }
             ToWindow::Now(now) => self.is_now(now),
             ToWindow::Keys(number, done) => self.keys_asked(number, done, window, cx),
+            ToWindow::History(told) => self.heard_history(told, window, cx),
             ToWindow::End => self.end_all(window, cx),
             // Both come to nobody here.
             ToWindow::Hello(_) | ToWindow::Quit => {}

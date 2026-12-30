@@ -175,6 +175,7 @@ impl Shell {
                     Does::Choose(Pick::Previous) => ("previous", self.previous_label()),
                     Does::Each => ("each", words::END_EACH.text()),
                     Does::About => ("about", words::TO_ABOUT.text()),
+                    Does::History => ("history", words::HISTORY_GO.text()),
                 };
                 self.button(
                     format!("{key}-{name}"),
@@ -288,6 +289,7 @@ impl Shell {
             Page::Startup => self.listed_page::<OfStartup>(window, cx),
             Page::Services => self.listed_page::<OfServices>(window, cx),
             Page::Links => self.listed_page::<OfLinks>(window, cx),
+            Page::History => self.history_page(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),
@@ -314,6 +316,10 @@ impl Shell {
         let colors = self.colors();
         let asking = self.asking.as_ref()?;
         let mut other = None;
+        let of_history = match &asking.question {
+            Question::History(asked) => Some(asked.words()),
+            _ => None,
+        };
         let ending = self.asked_to_end();
         let (title, what, confirm, cancel) = match &asking.question {
             Question::Reset => (
@@ -373,6 +379,15 @@ impl Shell {
                 other = marked;
                 (words::COPY_COMMAND_ASK, what, confirm, words::CANCEL)
             }
+            // Its words are not the same each time.
+            Question::History(_) => (
+                words::HISTORY,
+                of_history
+                    .as_ref()
+                    .map_or_else(SharedString::default, |w| w[1].clone()),
+                Some(words::HISTORY_CLEAR),
+                words::CANCEL,
+            ),
             Question::End => (
                 words::END_PROCESS,
                 words::END_WHAT.text(),
@@ -448,9 +463,10 @@ impl Shell {
         });
         let answer = |name, word: Word, cx: &mut Context<Self>| {
             let is_other = name == OTHER;
-            let (label, why) = match &ending {
-                Some(ending) => (ending.confirm.clone(), ending.why_not.clone()),
-                None => (word.text(), None),
+            let (label, why) = match (&ending, &of_history) {
+                (Some(ending), _) => (ending.confirm.clone(), ending.why_not.clone()),
+                (None, Some(words)) => (words[2].clone(), None),
+                (None, None) => (word.text(), None),
             };
             let button = self.button_or_why(
                 name,
@@ -480,6 +496,9 @@ impl Shell {
         let title = match &asking.question {
             Question::CopyCommand(of) => title.with(&[&of.name]),
             Question::Enable(of) => title.with(&[&of.name]),
+            Question::History(_) => of_history
+                .as_ref()
+                .map_or_else(|| title.text(), |w| w[0].clone()),
             _ => title.text(),
         };
         let title = ending.as_ref().map_or(title, |e| e.title.clone());
