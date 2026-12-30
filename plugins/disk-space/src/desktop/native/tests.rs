@@ -313,6 +313,9 @@ fn a_file_is_another_when_it_was_written_to_and_a_folder_is_not() {
     assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
     fs::write(folder.join("new"), "").unwrap();
     assert!(whole.is_some() && Windows.seen(&folder) == whole);
+    assert!(!Windows.seen(&file).unwrap().is_shared());
+    fs::hard_link(&file, folder.join("again")).unwrap();
+    assert!(Windows.seen(&file).unwrap().is_shared());
     assert_eq!(Windows.seen(&own.0.join("none")), None);
     assert_eq!(Windows.seen(Path::new(r"\\server\share\a")), None);
 }
@@ -494,8 +497,10 @@ fn only_a_place_in_a_bin_is_one() {
     assert!(!is(r"C:\$Recycle.Bin\S-1-5-21\mine.txt", r"C:\"));
     assert!(!is(r"C:\a\$R1.txt", r"C:\"));
     assert!(!is(r"C:\a\$Recycle.Bin", r"C:\"));
-    let here = Parts::of(&std::env::temp_dir()).unwrap();
-    assert_eq!(volume(&here), PathBuf::from(format!(r"{}:\", here.drive)));
+    // Windows itself is always on a drive with a letter.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    let root = system.ancestors().last().unwrap().to_owned();
+    assert_eq!(volume(&Parts::of(&system).unwrap()), root);
 }
 
 #[test]

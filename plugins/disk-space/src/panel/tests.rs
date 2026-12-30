@@ -922,6 +922,23 @@ fn a_question_is_about_what_is_there_now() {
     assert_eq!(shown.rings().value, "85 GB", "what the scan had of it went");
 }
 
+/// It was empty when the scan came by.
+#[test]
+fn a_file_that_was_empty_is_asked_about_as_it_is_now() {
+    let scan = Arc::new(Made::new(r"D:\stuff"));
+    let log = scan.file(ROOT, "a.log", 0);
+    scan.end();
+    let mut shown = Shown::new(Some(scan));
+    shown.typed(r"D:\stuff");
+    shown.act("go");
+    shown.row(log);
+    *shown.fake.now.lock().unwrap() = Some((false, 3 * GB));
+    shown.click("move");
+    assert_eq!(shown.says("facts"), "3 GB");
+    shown.answer("yes");
+    assert!(shown.says("about").ends_with("清空后腾出 3 GB"));
+}
+
 /// The program is told to end right after the person said yes, before any thread had its turn.
 #[test]
 fn the_end_waits_for_what_is_to_be_moved() {
@@ -1245,9 +1262,9 @@ fn what_cannot_be_read_and_what_is_empty_says_so() {
     shown.typed(r"D:\stuff");
     shown.act("go");
     let row = shown.rows().iter().find(|r| r.title == "shut").unwrap();
-    assert_eq!(row.subtitle, "没有权限查看");
+    assert_eq!(row.subtitle, "没能查看，可能没有权限");
     shown.row(shut);
-    assert_eq!(shown.says("about"), "没有权限查看");
+    assert_eq!(shown.says("about"), "没能查看，可能没有权限");
     shown.click("rings");
     scan.grow(shut, 5, 1);
     shown.row(shut);

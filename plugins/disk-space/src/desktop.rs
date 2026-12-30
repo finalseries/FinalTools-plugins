@@ -52,6 +52,8 @@ pub struct Seen {
     written: Option<(u64, u64)>,
     /// What it takes up, of a file only.
     takes: Option<u64>,
+    /// How many names a file has.
+    names: u32,
 }
 
 impl Seen {
@@ -62,6 +64,11 @@ impl Seen {
     /// What a file takes up on the drive.
     pub fn takes(&self) -> Option<u64> {
         self.takes
+    }
+
+    /// A file with other names somewhere, which the scan counts at one of them only.
+    pub fn is_shared(&self) -> bool {
+        self.names > 1
     }
 
     #[cfg(test)]

@@ -509,8 +509,9 @@ impl State {
             let (said, level) = moved(&target.name, 0, Some(Binned::Changed));
             return self.say(said, level);
         }
-        // Of a file as it is now. What the scan has as nothing is a further name of one that it has counted.
-        if let Some(takes) = seen.takes().filter(|_| target.size > 0) {
+        // Of a file as it is now. A further name of one that the scan has counted takes up nothing.
+        let counted = target.size > 0 || !seen.is_shared();
+        if let Some(takes) = seen.takes().filter(|_| counted) {
             target.size = takes;
         }
         target.seen = seen;

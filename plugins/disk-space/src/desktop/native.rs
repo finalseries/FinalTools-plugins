@@ -404,14 +404,13 @@ fn see(file: &File) -> Option<Seen> {
     };
     let time = about.ftLastWriteTime;
     let is_file = kind == Kind::File;
+    let about_file = is_file.then(|| standard(file)).flatten();
     Some(Seen {
         volume: about.dwVolumeSerialNumber,
         number: whole(about.nFileIndexHigh, about.nFileIndexLow),
         kind,
-        takes: is_file
-            .then(|| standard(file))
-            .flatten()
-            .map(|a| a.AllocationSize as u64),
+        takes: about_file.map(|a| a.AllocationSize as u64),
+        names: about_file.map_or(0, |a| a.NumberOfLinks),
         written: is_file.then(|| {
             (
                 whole(about.nFileSizeHigh, about.nFileSizeLow),

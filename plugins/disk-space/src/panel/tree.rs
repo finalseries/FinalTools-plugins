@@ -348,12 +348,12 @@ fn about(state: &State, look: &Look, aimed: bool) -> String {
     }
 }
 
-/// Of a folder that could not be read, or not all of it.
+/// Of a folder that could not be read, or not all of it. Nearly always the person may not, but that is not known for sure.
 fn denied(some: bool) -> &'static str {
     if some {
         "有些内容没能查看"
     } else {
-        "没有权限查看"
+        "没能查看，可能没有权限"
     }
 }
 
