@@ -218,20 +218,21 @@ impl Tray {
         done
     }
 
-    /// The same icon as colours and sizes are now.
-    pub fn redraw(&mut self) {
+    /// The same icon as colours and sizes are now. Whether one that was there still is.
+    pub fn redraw(&mut self) -> bool {
         let Some(is_open) = self.is_open else {
             self.icon = None;
-            return;
+            return true;
         };
         if self.icon.as_ref().is_some_and(Icon::is_as_now) {
-            return;
+            return true;
         }
         // The one before stays until there is another in its place.
         let before = self.icon.take();
         if !self.icon(Some(is_open)) && self.icon.is_none() {
             self.icon = before;
         }
+        self.is_open.is_some()
     }
 
     pub fn keys(&mut self, keys: Option<Keys>) -> Result<(), NotKeys> {

@@ -27,11 +27,16 @@ struct Fake {
     asked: Vec<bool>,
     /// Whether FinalTools takes the window for open.
     is_open: bool,
+    /// Windows starts no process.
+    starts_none: bool,
 }
 
 impl Hands for Fake {
     fn starts(&mut self, number: u64, hello: Hello) -> bool {
         assert!(self.open.is_empty(), "a second window");
+        if self.starts_none {
+            return false;
+        }
         self.open.insert(number, Vec::new());
         self.hellos.push(hello);
         true
@@ -493,6 +498,9 @@ fn after_changes_that_were_given_up_the_kept_keys_count() {
     // Not read is not that there is none.
     case.take(Event::Read(2, None));
     assert_eq!(case.now().keys.wanted, Some(M));
+    // Nor does a window that did not come up have the settings read again.
+    case.life.hands.starts_none = true;
+    case.take(Event::Icon(Press::Open));
     case.take(Event::Read(2, Some(None)));
     assert_eq!(case.now().keys.wanted, None);
 }
@@ -515,6 +523,21 @@ fn each_choice_to_stay_is_asked_after_the_answer_to_the_one_before() {
     case.take(Event::Stays(false));
     assert_eq!((case.now().stays, case.now().asked), (Some(false), None));
     assert_eq!(case.life.hands.asked.len(), 2);
+
+    // No answer comes to the first, and then it comes late.
+    let mut case = Case::opened(true);
+    case.says(ToResident::Stay(1, false));
+    case.says(ToResident::Stay(2, true));
+    case.after(ANSWER);
+    assert_eq!(case.life.hands.asked, [false, true]);
+    case.take(Event::Stays(false));
+    assert_eq!(case.now().asked, Some(true));
+    case.take(Event::Stays(true));
+    assert_eq!((case.now().stays, case.now().asked), (Some(true), None));
+    // Nobody answers at all.
+    case.says(ToResident::Stay(3, false));
+    case.after(ANSWER);
+    assert_eq!((case.now().stays, case.now().asked), (Some(true), None));
 }
 
 #[test]

@@ -149,7 +149,9 @@ impl Run {
             Heard::Event(event) => self.way.send(event),
             Heard::Look => {
                 if let Ok(mut life) = self.life.try_borrow_mut() {
-                    life.hands.tray.redraw();
+                    if !life.hands.tray.redraw() {
+                        self.way.send(Event::Taskbar);
+                    }
                 }
             }
             Heard::SessionEnds(true) => {

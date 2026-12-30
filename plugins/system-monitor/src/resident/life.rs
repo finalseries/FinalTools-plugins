@@ -39,7 +39,7 @@ pub enum Event {
     /// The combination in the settings, as they were kept after the window of that number. None inside when there is none, and
     /// outside when they cannot be read.
     Read(u64, Option<Option<Keys>>),
-    /// Windows made the taskbar anew, without icons.
+    /// Windows made the taskbar anew, without icons, or this one was lost.
     Taskbar,
     /// FinalTools ends the program.
     Quit,
@@ -102,6 +102,8 @@ pub struct Life<H> {
     /// Until when FinalTools is waited for, and what it was asked.
     answer: Option<Instant>,
     sent: Option<bool>,
+    /// How many questions it did not answer in time.
+    late: u32,
     window: Option<Open>,
     /// How many windows there were, and how often one was to come forward.
     windows: u64,
@@ -140,6 +142,7 @@ impl<H: Hands> Life<H> {
             told: now,
             answer: None,
             sent: None,
+            late: 0,
             window: None,
             windows: 0,
             shows: 0,
@@ -177,7 +180,12 @@ impl<H: Hands> Life<H> {
 
     pub fn wait(&mut self, at: Instant) {
         if self.answer.is_some_and(|a| a <= at) {
-            (self.answer, self.now.asked, self.sent) = (None, None, None);
+            self.late += 1;
+            let sent = self.sent.take();
+            match self.now.asked {
+                Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
+                _ => (self.answer, self.now.asked) = (None, None),
+            }
         }
         if matches!(self.end, End::By(end) if end <= at) {
             if self.quits {
@@ -202,11 +210,16 @@ impl<H: Hands> Life<H> {
             Event::Icon(Press::End) => self.end_all(at),
             Event::Stays(on) => {
                 self.now.stays = Some(on);
-                let sent = self.sent.take();
-                match self.now.asked {
-                    // That is the answer to an earlier question.
-                    Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
-                    _ => (self.answer, self.now.asked) = (None, None),
+                if self.sent.is_some_and(|sent| sent != on) && self.late > 0 {
+                    // It is the answer to a question that is not waited for any more.
+                    self.late -= 1;
+                } else {
+                    let sent = self.sent.take();
+                    match self.now.asked {
+                        // Something else was chosen since that was asked.
+                        Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
+                        _ => (self.answer, self.now.asked) = (None, None),
+                    }
                 }
             }
             Event::Window(number, what) => {
@@ -339,7 +352,7 @@ impl<H: Hands> Life<H> {
     }
 
     fn start(&mut self, minimized: bool, to_background: bool) {
-        self.windows += 1;
+        let number = self.windows + 1;
         // It is said once the icon knows of the window, and until then the window knows of nothing else.
         self.told = self.now;
         let hello = Hello {
@@ -349,9 +362,10 @@ impl<H: Hands> Life<H> {
             to_background,
             now: self.now,
         };
-        if self.hands.starts(self.windows, hello) {
+        if self.hands.starts(number, hello) {
+            self.windows = number;
             self.window = Some(Open {
-                number: self.windows,
+                number,
                 shows: None,
             });
             if !std::mem::replace(&mut self.is_open, true) {
