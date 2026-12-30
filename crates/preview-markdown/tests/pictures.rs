@@ -399,8 +399,16 @@ fn those_that_come_late_do_not_move_what_is_read() {
         let is = reader.place(shown, &what);
         // It is said a little later.
         until("it is said", || !shown.says().contains("第 1 行起"));
-        let line = shown.says();
-        let line = line.split("行起").next().unwrap().to_owned();
+        let line = || {
+            let says = shown.says();
+            let line = says
+                .split("行起")
+                .next()
+                .and_then(|s| s.split("第 ").nth(1));
+            line.and_then(|n| n.trim().parse::<u32>().ok())
+                .unwrap_or_else(|| panic!("{says}"))
+        };
+        let first = line();
         let (since, mut looks, mut dots) = (Instant::now(), 0, 0);
         while since.elapsed() < Duration::from_secs(3) {
             assert_eq!(
@@ -409,11 +417,10 @@ fn those_that_come_late_do_not_move_what_is_read() {
                 "{what} after {:?}",
                 since.elapsed()
             );
-            assert!(
-                shown.says().starts_with(&line),
-                "{} was {line}",
-                shown.says()
-            );
+            // Of a picture at the top, which has a line before it and one behind it, it is the part of it that is gone past that
+            // says the line, and it gets higher as it comes.
+            let now = line();
+            assert!(now.abs_diff(first) <= 1, "{now} was {first}");
             dots = area(shown, [60, 60, 60, 255]).map_or(dots, |at| at[3]);
             looks += 1;
         }
@@ -455,6 +462,12 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         });
         press(shown, &[], VK_TAB);
         press(shown, &[], VK_TAB);
+        // With each picture that comes there is a new tree to read. Whoever goes through the old one just then finds nothing at
+        // its end, but never another link, and finds this one the next time.
+        let is_at = |name: &str| {
+            let found = (0..20).find_map(|_| at_link(&reader, shown));
+            assert_eq!(found.as_deref(), Some(name));
+        };
         let there = || {
             let is_red = |dot: &&[u8; 3]| dot[0] > 150 && dot[1] < 60 && dot[2] < 60;
             shown.look(shown.content).dots.iter().filter(is_red).count()
@@ -462,7 +475,7 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         let (mut looks, mut since) = (vec![there()], Instant::now());
         while since.elapsed() < Duration::from_millis(700) || looks == [0] {
             assert!(since.elapsed() < Duration::from_secs(12), "none came");
-            assert_eq!(at_link(&reader, shown).as_deref(), Some("乙"));
+            is_at("乙");
             let now = there();
             if looks.last() != Some(&now) {
                 looks.push(now);
@@ -471,7 +484,7 @@ fn the_keys_stay_at_a_link_when_pictures_come() {
         }
         println!("{looks:?}");
         press(shown, &[VK_SHIFT], VK_TAB);
-        assert_eq!(at_link(&reader, shown).as_deref(), Some("甲"));
+        is_at("甲");
         looks.len() > 1
     };
     let is_done = (0..5).any(|_| come_after());

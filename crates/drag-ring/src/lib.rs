@@ -44,17 +44,25 @@ pub trait Hears: Send + 'static {
     /// What can be done with these files, at most [`MOST`]. With nothing there is no ring, and the drag goes on as without.
     fn offers(&self, files: &[PathBuf]) -> Vec<Part>;
     fn chosen(&self, files: Vec<PathBuf>, id: u8);
-    /// The person clicked on what [`Ring::say`] last said, when that was not [`Say::Going`].
+    /// The person clicked on what [`Ring::say`] last said. On [`Say::Going`] it only goes away, and what comes of it is said
+    /// again.
     fn clicked(&self) {}
 }
 
 /// What is said where the ring was, once something was chosen.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Say {
-    /// So many of all are done, when there is something to count.
     Going {
+        /// So many of all are done, when there is something to count.
         count: Option<(usize, usize)>,
+        /// How much of it is done, of 1. Nothing when that is not known.
+        part: f32,
         what: String,
+    },
+    /// It goes on when the person clicks.
+    Ask {
+        what: String,
+        then: String,
     },
     Done {
         what: String,

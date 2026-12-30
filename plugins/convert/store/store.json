@@ -1,5 +1,5 @@
 {
-  "version": "0.1.0",
+  "version": "0.2.0",
   "released": "2026-12-31",
   "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
   "features": [
@@ -7,20 +7,24 @@
     "HEIC、WebP、AVIF、TIFF、相机 RAW 等图片转成 JPG、PNG 或 PDF",
     "多个图片和 PDF 按文件名的顺序合成一个 PDF，保留链接、批注和书签",
     "PDF 拆成单页，或每页转成一张图片",
+    "视频转成 MP4、WebM、GIF，或只留声音；音频转成 MP3、WAV、FLAC、M4A",
     "结果存在原文件旁边，不改原文件，也不覆盖任何文件",
     "不想用圆环，也可以把文件拖进面板"
   ],
   "changes": [
-    "第一个版本"
+    "可以转视频和音频：MP4、WebM、GIF、MP3、M4A、WAV、FLAC",
+    "圆环和面板会显示转到百分之几",
+    "第一次转视频或音频时，会先问要不要下载 FFmpeg（37 MB）；电脑里已有的直接用"
   ],
   "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
-  "network": "不联网",
+  "network": "平时不联网，文件不上传。只有第一次转视频或音频时，问过你才从 GitHub 下载 FFmpeg",
   "running": "在后台等你按住 Ctrl 拖文件；可以在「管理中心 › 我的扩展」里关掉",
   "cost": "免费",
   "note": "以管理员身份运行的窗口里没有圆环",
   "shots": [
     { "file": "ring.png", "title": "按住 Ctrl 拖，选一个格式" },
     { "file": "done.png", "title": "放开就转好" },
+    { "file": "film.png", "title": "视频转 MP4、GIF，或只留声音" },
     { "file": "files.png", "title": "也可以拖进面板" },
     { "file": "made.png", "title": "每个文件都看得到结果" }
   ]

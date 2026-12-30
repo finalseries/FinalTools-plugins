@@ -15,7 +15,9 @@ use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TY
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
-use windows::Win32::System::Com::StructuredStorage::PropVariantToGUID;
+use windows::Win32::System::Com::StructuredStorage::{
+    PropVariantToBuffer, PropVariantToGUID, PropVariantToUInt32, PropVariantToUInt64,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -541,6 +543,54 @@ impl Drop for Engine {
     }
 }
 
+/// Of a picture that is stored in whole blocks, the part that is one, both as they are stored.
+#[derive(Clone, Copy, Debug)]
+struct Area {
+    frame: (u32, u32),
+    seen: (u32, u32),
+    is_on_its_side: bool,
+}
+
+impl Area {
+    /// Of all of it, the right way up, the size and the shape that part has.
+    fn of(self, size: (u32, u32), shape: (u32, u32)) -> ((u32, u32), (u32, u32)) {
+        let across = (self.seen.0, self.frame.0);
+        let down = (self.seen.1, self.frame.1);
+        // The blocks are of 64 dots at most: whatever says more than that is about something else.
+        if [across, down]
+            .iter()
+            .any(|(seen, all)| *seen == 0 || seen > all || all - seen >= 64)
+        {
+            return (size, shape);
+        }
+        let (across, down) = if self.is_on_its_side {
+            (down, across)
+        } else {
+            (across, down)
+        };
+        let part = |all: u32, (seen, of): (u32, u32)| {
+            let (all, seen, of) = (u64::from(all), u64::from(seen), u64::from(of));
+            ((all * seen + of / 2) / of) as u32
+        };
+        let is = (part(size.0, across), part(size.1, down));
+        let wide = u64::from(shape.0) * u64::from(across.0) * u64::from(down.1);
+        let high = u64::from(shape.1) * u64::from(down.0) * u64::from(across.1);
+        (is, shorten(wide, high))
+    }
+}
+
+/// The same shape in numbers as small as there are.
+fn shorten(wide: u64, high: u64) -> (u32, u32) {
+    let (mut most, mut rest) = (wide, high);
+    while rest > 0 {
+        (most, rest) = (rest, most % rest);
+    }
+    let by = most.max(1);
+    let both = (u32::try_from(wide / by), u32::try_from(high / by));
+    // None is known then, and the dots are as wide as high.
+    both.0.ok().zip(both.1.ok()).unwrap_or_default()
+}
+
 impl Engine {
     /// Begins to open the file, paused and without a sound. `name` is what Windows is to take it for.
     pub fn open<T: Send + 'static>(
@@ -602,7 +652,8 @@ impl Engine {
         unsafe { self.0.HasAudio() }.as_bool()
     }
 
-    /// The right way up: as it is stored, and as wide as it is to be seen for each dot of its height.
+    /// The right way up: as it is stored, and as wide as it is to be seen for each dot of its height. Without what only fills
+    /// up the last blocks: Windows counts that, and does not show it.
     pub fn size(&self) -> Option<((u32, u32), (u32, u32))> {
         let (mut size, mut shape) = ((0, 0), (0, 0));
         // SAFETY: what is written to outlives the calls.
@@ -614,7 +665,40 @@ impl Engine {
                 .0
                 .GetVideoAspectRatio(Some(&mut shape.0), Some(&mut shape.1));
         }
+        let area = self.area();
+        let (size, shape) = area.map_or((size, shape), |area| area.of(size, shape));
         (size.0 > 0 && size.1 > 0).then_some((size, shape))
+    }
+
+    /// Which part of the picture that is played is to be seen, if the file says so.
+    fn area(&self) -> Option<Area> {
+        let all = self.streams();
+        let pictures = || {
+            all.iter()
+                .zip(0..)
+                .filter(|((k, _), _)| *k == Kind::Picture)
+        };
+        let is_on = pictures().find(|((_, is_on), _)| *is_on);
+        let ((..), n) = is_on.or_else(|| pictures().next())?;
+        let mut area = MFVideoArea::default();
+        // SAFETY: as above. No more is written than there is room for, and any bytes are an area.
+        unsafe {
+            let frame = self.0.GetStreamAttribute(n, &MF_MT_FRAME_SIZE).ok()?;
+            let frame = PropVariantToUInt64(&frame).ok()?;
+            let seen = self
+                .0
+                .GetStreamAttribute(n, &MF_MT_MINIMUM_DISPLAY_APERTURE)
+                .ok()?;
+            let room = size_of_val(&area) as u32;
+            PropVariantToBuffer(&seen, (&raw mut area).cast(), room).ok()?;
+            let turned = self.0.GetStreamAttribute(n, &MF_MT_VIDEO_ROTATION);
+            let turned = turned.and_then(|turned| PropVariantToUInt32(&turned));
+            Some(Area {
+                frame: ((frame >> 32) as u32, frame as u32),
+                seen: (area.Area.cx.try_into().ok()?, area.Area.cy.try_into().ok()?),
+                is_on_its_side: turned.is_ok_and(|turned| turned % 180 == 90),
+            })
+        }
     }
 
     /// Without this some decoders never have a picture ready.
@@ -819,5 +903,31 @@ mod tests {
         assert_eq!(code(place.wants(number)), MF_E_SHUTDOWN);
         assert_eq!(code(place.go(0, false)), MF_E_SHUTDOWN);
         assert_eq!(code(place.ask(1, 100).map(|_| ())), MF_E_SHUTDOWN);
+    }
+
+    #[test]
+    fn what_only_fills_up_the_last_blocks_is_not_counted() {
+        let of = |frame, seen, is_on_its_side, size, shape| {
+            let area = Area {
+                frame,
+                seen,
+                is_on_its_side,
+            };
+            area.of(size, shape)
+        };
+        let (full, dots) = ((1920, 1080), (1920, 1088));
+        assert_eq!(of(dots, full, false, dots, (30, 17)), (full, (16, 9)));
+        let (up, all) = ((1080, 1920), (1088, 1920));
+        assert_eq!(of(dots, full, true, all, (17, 30)), (up, (9, 16)));
+        let (seen, all) = ((1440, 1080), (1440, 1088));
+        assert_eq!(of(all, seen, false, all, (30, 17)), (seen, (16, 9)));
+        // Nothing fills it up, or what is said cannot be.
+        let as_it_is = (dots, (30, 17));
+        for seen in [dots, (0, 1080), (1920, 0), (1921, 1080), (1920, 1024)] {
+            assert_eq!(of(dots, seen, false, dots, (30, 17)), as_it_is, "{seen:?}");
+        }
+        assert_eq!(of((0, 0), (0, 0), false, dots, (30, 17)), as_it_is);
+        // A shape nobody knows stays one.
+        assert_eq!(of(dots, full, false, dots, (0, 0)), (full, (0, 0)));
     }
 }
