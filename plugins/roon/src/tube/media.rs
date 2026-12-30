@@ -6,7 +6,7 @@
 use std::ffi::c_void;
 use std::sync::Arc;
 
-use windows::core::{implement, s, w, IUnknown, Interface, BSTR, HRESULT};
+use windows::core::{implement, s, w, IUnknown, Interface, BSTR, GUID, HRESULT};
 use windows::Win32::Foundation::{
     E_NOTIMPL, E_POINTER, HMODULE, RECT, STG_E_INVALIDFUNCTION, STG_E_READFAULT, S_OK,
 };
@@ -17,10 +17,11 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Com::{
-    CoCreateInstance, ISequentialStream_Impl, IStream, IStream_Impl, CLSCTX_INPROC_SERVER,
-    LOCKTYPE, STATFLAG, STATSTG, STGC, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END,
-    STREAM_SEEK_SET,
+    CoCreateInstance, CoInitializeEx, CoUninitialize, ISequentialStream_Impl, IStream,
+    IStream_Impl, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, LOCKTYPE, STATFLAG, STATSTG, STGC,
+    STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR, STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 use windows::Win32::System::LibraryLoader::{
     GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
@@ -36,7 +37,7 @@ const NEAR: f64 = 0.04;
 const PACE: f64 = 0.06;
 
 /// Where to say what a player tells of itself.
-type Hears = Box<dyn Fn(i32) + Send + Sync>;
+pub type Hears = Box<dyn Fn(i32) + Send + Sync>;
 
 /// Media Foundation itself. Looked for when it is wanted: some editions of Windows come without it, and this program would
 /// not even start there if it named the library.
@@ -106,6 +107,39 @@ impl Media {
         made.ok_or_else(windows::core::Error::empty)
     }
 
+    fn kind(&self) -> windows::core::Result<IMFMediaType> {
+        type Create = unsafe extern "system" fn(*mut Option<IMFMediaType>) -> HRESULT;
+        let mut made = None;
+        // SAFETY: as above.
+        unsafe {
+            let create = GetProcAddress(self.library, s!("MFCreateMediaType"));
+            let create: Create =
+                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
+            create(&mut made).ok()?;
+        }
+        made.ok_or_else(windows::core::Error::empty)
+    }
+
+    /// What reads this piece by piece. It is in a library of its own.
+    fn reads(&self, of: &IMFByteStream) -> windows::core::Result<IMFSourceReader> {
+        type Create = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut Option<IMFSourceReader>,
+        ) -> HRESULT;
+        let mut made = None;
+        // SAFETY: as in [`Self::start`]. `of` is only borrowed, and what is made holds it by itself.
+        unsafe {
+            let library =
+                LoadLibraryExW(w!("mfreadwrite.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+            let create = GetProcAddress(library, s!("MFCreateSourceReaderFromByteStream"));
+            let create: Create =
+                std::mem::transmute(create.ok_or_else(windows::core::Error::empty)?);
+            create(of.as_raw(), std::ptr::null_mut(), &mut made).ok()?;
+        }
+        made.ok_or_else(windows::core::Error::empty)
+    }
+
     fn stream(&self, of: &IStream) -> windows::core::Result<IMFByteStream> {
         type Create = unsafe extern "system" fn(*mut c_void, *mut Option<IMFByteStream>) -> HRESULT;
         let mut made = None;
@@ -117,6 +151,17 @@ impl Media {
             create(of.as_raw(), &mut made).ok()?;
         }
         made.ok_or_else(windows::core::Error::empty)
+    }
+}
+
+/// Does this with Media Foundation on a thread of its own, on which nothing else is done.
+pub fn alone(does: impl FnOnce(Option<&Media>)) {
+    // SAFETY: no pointers; undone below on the same thread, once all that was made with it is gone.
+    let here = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    does(Media::start().as_ref());
+    if here {
+        // SAFETY: as above.
+        unsafe { CoUninitialize() };
     }
 }
 
@@ -317,6 +362,131 @@ impl Drop for Engine {
         self.1.shut();
         // SAFETY: nothing is asked of it after this.
         let _ = unsafe { self.0.Shutdown() };
+    }
+}
+
+/// Reads a song as it sounds, for whoever plays it.
+pub struct Decoder {
+    reader: IMFSourceReader,
+    rate: u32,
+    sides: usize,
+    /// It was put there, in units of 100 nanoseconds, and what is before that is left out.
+    from: i64,
+}
+
+const AUDIO: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+const UNITS: f64 = 1e7;
+
+impl Decoder {
+    /// Waits for what of the tape is not here yet, until that is shut. For [`alone`].
+    pub fn new(media: &Media, tape: &Arc<Reader>) -> windows::core::Result<Decoder> {
+        // SAFETY: COM and Media Foundation were started on this thread. Each thing made here is counted by whoever holds it.
+        unsafe {
+            let stream = media.stream(&Stream(tape.clone()).into())?;
+            stream
+                .cast::<IMFAttributes>()?
+                .SetString(&MF_BYTESTREAM_CONTENT_TYPE, w!("audio/mp4"))?;
+            let reader = media.reads(&stream)?;
+            reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)?;
+            reader.SetStreamSelection(AUDIO, true)?;
+            let kind = media.kind()?;
+            kind.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            kind.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+            reader.SetCurrentMediaType(AUDIO, None, &kind)?;
+            let mut decoder = Decoder {
+                reader,
+                rate: 0,
+                sides: 0,
+                from: 0,
+            };
+            decoder.look()?;
+            Ok(decoder)
+        }
+    }
+
+    /// How it sounds from here on.
+    fn look(&mut self) -> windows::core::Result<()> {
+        // SAFETY: the reader is alive as long as this.
+        unsafe {
+            let kind = self.reader.GetCurrentMediaType(AUDIO)?;
+            self.rate = kind.GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)?;
+            self.sides = kind.GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)? as usize;
+        }
+        match self.rate > 0 && self.sides > 0 {
+            true => Ok(()),
+            false => Err(windows::core::Error::empty()),
+        }
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// In seconds.
+    pub fn length(&self) -> Option<f64> {
+        let all = MF_SOURCE_READER_MEDIASOURCE.0 as u32;
+        // SAFETY: as above.
+        let of = unsafe { self.reader.GetPresentationAttribute(all, &MF_PD_DURATION) }.ok()?;
+        u64::try_from(&of)
+            .ok()
+            .filter(|of| *of > 0)
+            .map(|of| of as f64 / UNITS)
+    }
+
+    pub fn seek(&mut self, to: f64) -> windows::core::Result<()> {
+        self.from = (to.max(0.0) * UNITS) as i64;
+        let to = PROPVARIANT::from(self.from);
+        // SAFETY: as above; both places outlive the call.
+        unsafe { self.reader.SetCurrentPosition(&GUID::zeroed(), &to) }
+    }
+
+    /// Adds the next of it. False once there is no more.
+    pub fn next(&mut self, to: &mut Vec<[f32; 2]>) -> windows::core::Result<bool> {
+        let (mut flags, mut at, mut sample) = (0, 0, None);
+        // SAFETY: as above; the places outlive the call.
+        unsafe {
+            let (flags, at, sample) = (Some(&raw mut flags), Some(&raw mut at), &raw mut sample);
+            self.reader
+                .ReadSample(AUDIO, 0, None, flags, at, Some(sample))?;
+        }
+        if flags & MF_SOURCE_READERF_ERROR.0 as u32 != 0 {
+            return Err(windows::core::Error::empty());
+        }
+        if flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0 {
+            self.look()?;
+        }
+        if let Some(sample) = sample {
+            // It begins with the part that has this place in it.
+            let before = (self.from - at).max(0) as f64 / UNITS * f64::from(self.rate);
+            self.read(&sample, before.round() as usize, to)?;
+        }
+        Ok(flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 == 0)
+    }
+
+    fn read(
+        &self,
+        sample: &IMFSample,
+        before: usize,
+        to: &mut Vec<[f32; 2]>,
+    ) -> windows::core::Result<()> {
+        // SAFETY: the buffer is Media Foundation's, and is read only while it is locked, no further than it says.
+        unsafe {
+            let buffer: IMFMediaBuffer = sample.ConvertToContiguousBuffer()?;
+            let (mut data, mut length) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut data, None, Some(&mut length))?;
+            if !data.is_null() {
+                let bytes = std::slice::from_raw_parts(data, length as usize);
+                let number = |four: &[u8]| f32::from_le_bytes([four[0], four[1], four[2], four[3]]);
+                let frames = bytes.chunks_exact(4 * self.sides).skip(before);
+                to.extend(frames.map(|frame| {
+                    let left = number(frame);
+                    // With one side it is the same on both. Of more than two the others are left out.
+                    let right = frame.get(4..8).map_or(left, number);
+                    [left, right]
+                }));
+            }
+            buffer.Unlock()
+        }
     }
 }
 

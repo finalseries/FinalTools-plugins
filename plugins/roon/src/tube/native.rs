@@ -1,7 +1,9 @@
 //! Music without a browser: a song is fetched into memory, and Windows' Media Foundation plays it ([`media`]) while it still
 //! comes. YouTube is asked for it right here ([`quick`]), and where that does not lead to it, yt-dlp ([`kit`]) is, which takes
 //! many seconds. Of the songs nothing is written to the disk. The song after it is fetched ahead, and of one that the person
-//! seems to be about to play the beginning. A film comes after its sound.
+//! seems to be about to play the beginning. A film comes after its sound. That may be heard on a TV instead ([`aired`]).
+//!
+//! [`aired`]: super::aired
 
 use std::cell::Cell;
 use std::ffi::OsString;
@@ -16,12 +18,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 
+use super::aired::Aired;
 use super::deck::Track;
 use super::kit::{Kit, Programs};
 use super::media::{Film, Machine, Media};
 use super::quick::{Place, Places, Quick};
 use super::tape::Tape;
 use super::{Heard, Sound, Voice, Why};
+use crate::air::Far;
 use crate::link::Input;
 use crate::lock;
 use crate::win::Job;
@@ -52,6 +56,8 @@ enum Say {
     Seek(f64),
     Volume(f64, bool),
     Watch(bool),
+    /// It is heard on this TV, or here.
+    Air(Option<Arc<Far>>),
     /// From the fetching with this number. With the song, what it is to be made quieter by.
     Came(u64, Result<(Song, f64), Why>),
     /// The same of the film, which comes after its sound or not at all.
@@ -135,6 +141,10 @@ impl Voice for Native {
     fn watch(&mut self, on: bool) {
         self.say(Say::Watch(on));
     }
+
+    fn air(&mut self, far: Option<Arc<Far>>) {
+        self.say(Say::Air(far));
+    }
 }
 
 impl Drop for Native {
@@ -144,9 +154,38 @@ impl Drop for Native {
     }
 }
 
+/// What plays a song.
+enum Player {
+    Here(Machine),
+    Far(Aired),
+}
+
+impl Player {
+    fn pause(&self, on: bool) {
+        match self {
+            Player::Here(own) => own.pause(on),
+            Player::Far(own) => own.pause(on),
+        }
+    }
+
+    fn seek(&self, to: f64) {
+        match self {
+            Player::Here(own) => own.seek(to),
+            Player::Far(own) => own.seek(to),
+        }
+    }
+
+    fn place(&self) -> Option<(f64, Option<f64>, bool)> {
+        match self {
+            Player::Here(own) => own.place(),
+            Player::Far(own) => own.place(),
+        }
+    }
+}
+
 struct Work {
     /// Go before what they are made with.
-    sound: Option<Machine>,
+    sound: Option<Player>,
     film: Option<Film>,
     /// Counts films.
     films: u64,
@@ -164,6 +203,9 @@ struct Work {
     /// The person may play this at any moment.
     soon: Option<Wanted>,
     volume: (f64, bool),
+    /// The TV it is heard on, and how loud that said it is.
+    far: Option<Arc<Far>>,
+    told: Option<(f64, bool)>,
     loads: Vec<Load>,
     /// Counts what was fetched. A song may be fetched, let go of and fetched again.
     fetches: u64,
@@ -251,6 +293,8 @@ impl Work {
             ahead: None,
             soon: None,
             volume: (1.0, false),
+            far: None,
+            told: None,
             loads: Vec::new(),
             fetches: 0,
             sound: None,
@@ -306,10 +350,22 @@ impl Work {
                         film.seek(to);
                     }
                 }
-                Ok(Say::Volume(part, muted)) => {
-                    self.volume = (part, muted);
-                    if let Some(sound) = &self.sound {
-                        self.loud(sound);
+                Ok(Say::Volume(part, muted)) => match &self.far {
+                    // It is the TV's own.
+                    Some(far) => far.turn(part, muted),
+                    None => {
+                        self.volume = (part, muted);
+                        if let Some(sound) = &self.sound {
+                            self.loud(sound);
+                        }
+                    }
+                },
+                Ok(Say::Air(far)) => {
+                    self.tell_place();
+                    (self.far, self.told) = (far, None);
+                    // The same song from where it was, or resting there.
+                    if self.sound.take().is_some() {
+                        self.begin();
                     }
                 }
                 Ok(Say::Watch(on)) => {
@@ -485,10 +541,13 @@ impl Work {
     }
 
     /// Makes what plays as loud as the person wants it, whatever song it is.
-    fn loud(&self, sound: &Machine) {
+    fn loud(&self, sound: &Player) {
         let own = self.loads.iter().find(|l| l.of == self.of);
         let evens = own.map_or(1.0, |l| l.evens);
-        sound.volume(self.volume.0 * evens, self.volume.1);
+        match sound {
+            Player::Here(own) => own.volume(self.volume.0 * evens, self.volume.1),
+            Player::Far(own) => own.loud(evens),
+        }
     }
 
     /// Plays the song, if it is here.
@@ -500,7 +559,11 @@ impl Work {
         let (run, say) = (self.run, self.say.clone());
         let hears = Box::new(move |event| drop(say.send(Say::Event(run, event))));
         let media = self.media.as_ref();
-        match media.and_then(|m| Machine::new(m, song, hears).ok()) {
+        let machine = match &self.far {
+            Some(far) => Some(Player::Far(Aired::new(song, far.clone(), hears))),
+            None => media.and_then(|m| Machine::new(m, song, hears).ok().map(Player::Here)),
+        };
+        match machine {
             Some(machine) => {
                 self.loud(&machine);
                 if self.plays {
@@ -608,7 +671,13 @@ impl Work {
     }
 
     fn tell_place(&mut self) {
-        if let Some((at, of, plays)) = self.sound.as_ref().and_then(Machine::place) {
+        if let Some(loud) = self.far.as_ref().and_then(|f| f.volume()) {
+            if self.told.replace(loud) != Some(loud) {
+                let (part, muted) = loud;
+                self.tell(Sound::Volume { part, muted });
+            }
+        }
+        if let Some((at, of, plays)) = self.sound.as_ref().and_then(Player::place) {
             // Where to go on, should it break.
             self.from = at;
             if let Some(film) = &mut self.film {
@@ -1485,6 +1554,64 @@ mod tests {
         eprintln!("ahead: {:?}", plays(&heard, &mut native, 3, three, 0.0));
         let middle = plays(&heard, &mut native, 4, one, 200.0);
         eprintln!("in the middle: {middle:?}");
+    }
+
+    /// It goes on on a TV from where it was, and here again after that.
+    #[test]
+    #[ignore = "asks YouTube, over the network"]
+    fn a_real_song_goes_to_a_tv_and_back() {
+        let quick = Arc::new(Quick::new(Arc::default(), None));
+        let (back, heard) = channel();
+        let mut native = Native::new(kit(), quick, back);
+        native.volume(0.0, true);
+        let far = Arc::new(Far::default());
+        far.place(true);
+        far.comes();
+        plays(&heard, &mut native, 1, REAL[0], 60.0);
+        // It hears each piece half a second after that came, as fast as it is to be heard.
+        let (mut id, mut given, mut rate, mut since) = (0, 0u64, 1u64, None::<Instant>);
+        let mut last = 0.0;
+        let mut turn = |native: &mut Native, on: bool, long: Duration| {
+            native.air(on.then(|| far.clone()));
+            let by = Instant::now() + long;
+            while Instant::now() < by {
+                for told in far.take() {
+                    match told["t"].as_str().unwrap() {
+                        "drop" => (id, given, since) = (told["id"].as_u64().unwrap(), 0, None),
+                        "pcm" => {
+                            given += told["data"].as_str().unwrap().len() as u64 * 3 / 16;
+                            rate = told["rate"].as_u64().unwrap();
+                            since.get_or_insert_with(Instant::now);
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(since) = since {
+                    let gone = since.elapsed().as_secs_f64() - 0.5;
+                    let at = (gone.max(0.0) * rate as f64) as u64;
+                    assert!(at < given || at == 0, "it runs dry at {at} of {given}");
+                    far.tells(id, at);
+                }
+                for told in heard.try_iter() {
+                    match told {
+                        Input::Tube(Heard::Sound(1, Sound::At { at, plays, .. })) => {
+                            assert!(plays && at + 0.1 >= last && at < last + 4.0 || last == 0.0);
+                            last = at;
+                        }
+                        Input::Tube(Heard::Sound(1, Sound::Wrong(why))) => panic!("{why:?}"),
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            eprintln!("on {on}: {last:.2} s, {given} frames of {rate}");
+            last
+        };
+        let there = turn(&mut native, true, Duration::from_secs(8));
+        assert!((64.0..70.0).contains(&there));
+        let here = turn(&mut native, false, Duration::from_secs(5));
+        assert!(here > there + 2.0);
+        turn(&mut native, true, Duration::from_secs(5));
     }
 
     /// On a slow line it is heard long before it is all here, and what is not here yet holds up nobody who wants another.

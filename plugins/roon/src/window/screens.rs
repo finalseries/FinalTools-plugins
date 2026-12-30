@@ -7,6 +7,8 @@ use super::over::{item, menu, rule, LINE};
 use super::*;
 use crate::cast::find::Tv;
 use crate::cast::{How, Why};
+use crate::here::Standing;
+use crate::player::Silent;
 
 fn says(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
     let says = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
@@ -20,6 +22,23 @@ fn why(why: Why) -> &'static str {
         Why::Refused => "电视没有打开画面。请确认它能上网，再按一次",
         Why::Page => "电视打开了画面，但没有连上。请再按一次",
         Why::Left => "电视上打开了别的，或画面被关掉了",
+    }
+}
+
+/// Why nothing is heard there, and what the person can do about it.
+fn silent(why: Silent, here: Option<Standing>) -> String {
+    let own = crate::here::name();
+    match why {
+        Silent::Wanted => "正在显示，声音留在原来的地方。再按一次就停止".into(),
+        Silent::Page => "正在显示，但这台电视的画面是旧的，还不能放声音。停止后再选一次".into(),
+        Silent::Mute => "正在显示，但这台电视放不出声音".into(),
+        Silent::Compat => "正在显示。兼容模式的声音不能转到电视".into(),
+        Silent::Linked => "正在显示，声音由连接的电视上的 YouTube 播放".into(),
+        Silent::Speaker => match here {
+            Some(Standing::Silent) => "画面有了，声音还差一步：在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」".into(),
+            Some(Standing::Known | Standing::On) => format!("画面有了，声音还差一步：在 Roon 的「设置 → 音频」里启用「{own}」，名字不要改"),
+            _ => "画面有了，正在把声音转过去…".into(),
+        },
     }
 }
 
@@ -37,16 +56,18 @@ impl Board {
     }
 
     pub(super) fn screens_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (screens, big) = {
+        let (screens, look, why_silent) = {
             let player = self.player();
-            (player.screens().clone(), player.look().under_first)
+            let why = player.silent().map(|why| silent(why, player.here()));
+            (player.screens().clone(), player.look(), why)
+        };
+        let (big, only) = (look.under_first, look.tv_silent);
+        let about = match only {
+            true => "电视只显示封面和歌词，声音留在原来的地方",
+            false => "声音和歌词画面都到电视上，停止后回到原来的地方",
         };
         let mut lines = vec![
-            says(
-                "told-screens",
-                "电视显示封面和歌词，声音还是从现在的音箱出来",
-            )
-            .pt(px(6.)),
+            says("told-screens", about).pt(px(6.)),
             rule().id("rule-screens"),
         ];
         // The one that shows it is there also when it did not answer this time.
@@ -62,9 +83,12 @@ impl Board {
             let on = of(&screens.wanted);
             lines.push(self.one_screen(n, tv, on, cx));
             let how = match screens.how {
-                How::Opens if on => "正在打开…",
-                How::Shows if on => "正在显示，再按一次就停止",
-                How::Not(reason) if of(&screens.last) => why(reason),
+                How::Opens if on => "正在打开…".into(),
+                How::Shows if on => match &why_silent {
+                    Some(why) => why.clone(),
+                    None => "正在播放，再按一次就停止".into(),
+                },
+                How::Not(reason) if of(&screens.last) => why(reason).to_string(),
                 _ => continue,
             };
             lines.push(says("told-screen", how).pl(px(36.)));
@@ -83,8 +107,14 @@ impl Board {
             board.chose(|look| look.under_first = !big, cx);
             board.over = Some(Over::Screens);
         });
+        let quiet = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+            board.chose(|look| look.tv_silent = !only, cx);
+            board.over = Some(Over::Screens);
+        });
         lines.extend([
             rule().id("rule-under-first"),
+            item("tv-silent", "只显示画面", only).on_click(quiet),
+            says("told-tv-silent", "声音不到电视上，留在原来的地方"),
             item("under-first", "电视上用中文大字", big).on_click(turn),
             says("told-under-first", "有翻译时，中文是大字，原文在下面"),
         ]);

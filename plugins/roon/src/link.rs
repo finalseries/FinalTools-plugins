@@ -4,10 +4,12 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::air::Far;
 use crate::browse;
 use crate::here::{self, Here};
 use crate::kept::{Kept, Look, Source};
@@ -192,6 +194,12 @@ pub enum Order {
     Watch(bool),
     /// This computer is one of Roon's speakers, or not.
     Here(bool),
+    /// What this computer plays is heard on the TV that shows it, or here again. With `hush` it rests first: nobody is to be
+    /// surprised by it.
+    Air {
+        on: bool,
+        hush: bool,
+    },
     /// YouTube is heard on this TV, or on this computer.
     Place(Option<u64>),
     /// Link the TV that shows this code, or forget how that went the last time.
@@ -249,9 +257,10 @@ pub enum News {
         ask: u64,
         items: Option<Vec<Queued>>,
     },
-    /// An [`Order::Transfer`] was done.
+    /// An [`Order::Transfer`] was done, or was not, which is told as well.
     Moved {
         ask: u64,
+        done: bool,
     },
     /// The hotkeys there are, and which of them another program has.
     Keys {
@@ -337,6 +346,8 @@ pub struct Desk<W> {
     pub kept: Kept,
     /// The last save went wrong. It is tried once more at the end.
     pub unsaved: bool,
+    /// The way of the sound to a TV.
+    pub far: Arc<Far>,
 }
 
 impl<W: Way> Desk<W> {
@@ -345,6 +356,7 @@ impl<W: Way> Desk<W> {
             way,
             kept,
             unsaved: false,
+            far: Arc::default(),
         }
     }
 
@@ -416,7 +428,7 @@ pub struct Link<W> {
 struct Speaker {
     number: u64,
     of: IpAddr,
-    _here: Here,
+    here: Here,
 }
 
 enum End {
@@ -498,6 +510,8 @@ impl<W: Way> Link<W> {
     /// Until it is told to stop; then nothing comes back. All comes back when the music is to come from elsewhere.
     pub fn work(mut self) -> Option<(Desk<W>, Receiver<Input>)> {
         self.desk.way.tell(News::Looking);
+        // It is asked for anew.
+        self.desk.far.place(false);
         loop {
             let end = match self.reach() {
                 Ok((at, connection)) => self.talk(at, connection),
@@ -606,6 +620,13 @@ impl<W: Way> Link<W> {
                 self.desk.kept.here.on = on;
                 self.desk.save_or_warn();
                 self.be_speaker(self.desk.kept.at.map(|at| at.ip()));
+                return None;
+            }
+            Order::Air { on, hush } => {
+                if let Some(speaker) = self.speaker.as_ref().filter(|_| hush) {
+                    speaker.here.hush();
+                }
+                self.desk.far.place(on);
                 return None;
             }
             Order::Choose(server) => {
@@ -827,8 +848,13 @@ impl<W: Way> Link<W> {
                     self.desk.way.tell(News::Queue { ask, items: None });
                 }
             }
-            Asked::Moved(ask) if good => self.desk.way.tell(News::Moved { ask: *ask }),
-            Asked::Moved(_) => self.desk.way.tell(News::Failed),
+            Asked::Moved(ask) => {
+                let ask = *ask;
+                self.desk.way.tell(News::Moved { ask, done: good });
+                if !good {
+                    self.desk.way.tell(News::Failed);
+                }
+            }
             Asked::Volume(ask) => {
                 let ask = *ask;
                 self.desk.way.tell(News::Volume { ask, done: good });
@@ -902,7 +928,7 @@ impl<W: Way> Link<W> {
         self.speaker = Some(Speaker {
             number,
             of,
-            _here: here::start(of, id, here::name(), on),
+            here: here::start(of, id, here::name(), self.desk.far.clone(), on),
         });
     }
 
@@ -1665,7 +1691,7 @@ mod tests {
         left(&mut guest, &fourth);
         run.order(Order::Unqueue);
         for (ends, news) in [
-            ("Success", News::Moved { ask: 7 }),
+            ("Success", News::Moved { ask: 7, done: true }),
             ("ZoneNotFound", News::Failed),
         ] {
             let (from, to) = ("o1".into(), "o2".into());

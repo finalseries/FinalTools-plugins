@@ -5,6 +5,7 @@
 //! linked ([`tv`]). What has a film shows it in the place of the cover ([`crate::stage`]), and where the person wants to see
 //! one, a song is played as in its film.
 
+mod aired;
 pub mod api;
 pub mod deck;
 mod guess;
@@ -29,6 +30,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::air::Far;
 use crate::browse::Act;
 use crate::link::{Desk, Input, News, Order, Side, Target, Way};
 use crate::queue::{self, Queued};
@@ -192,6 +194,8 @@ pub trait Voice: Send {
     fn watch(&mut self, _: bool) {}
     /// The person does not want to hear the rest of what comes before the song.
     fn skip(&mut self) {}
+    /// It is heard on this TV from here on, or on this computer.
+    fn air(&mut self, _: Option<Arc<Far>>) {}
 }
 
 /// What the other threads tell the one that plays.
@@ -323,6 +327,8 @@ pub struct Standing {
     /// The TVs that were linked, by number and name, and the one it is heard on, if not here.
     pub tvs: Vec<(u64, String)>,
     pub tv: Option<u64>,
+    /// It is heard on the TV that shows what plays ([`crate::cast`]).
+    pub airs: bool,
     pub linking: Linking,
     /// The song that was last asked about.
     pub saving: Option<Box<Saving>>,
@@ -680,6 +686,8 @@ impl<W: Way> Tube<W> {
         self.stand();
         self.tell();
         self.ask_who();
+        // It is asked for anew.
+        self.desk.far.place(false);
         let end = loop {
             let ticks = self.waits() || self.moved.is_some();
             let next = match ticks {
@@ -803,6 +811,7 @@ impl<W: Way> Tube<W> {
                 self.play_by(self.desk.kept.tube.compat);
             }
             Order::Place(tv) => self.move_to(tv),
+            Order::Air { on, hush } => self.air(on, hush),
             Order::Link(code) => self.link(code),
             Order::Unlink(tv) => self.unlink(tv),
             Order::Watch(on) => {
@@ -1063,7 +1072,7 @@ impl<W: Way> Tube<W> {
 
     /// So loud, and muted or not, where that is to be another.
     fn loud(&mut self, to: Option<f64>, muted: Option<bool>) {
-        if self.standing.tv.is_some() {
+        if self.is_elsewhere() {
             // What it is here is not for the TV, nor the other way round.
             if let (Some(voice), Some(own)) = (&mut self.voice, &mut self.loud) {
                 *own = (to.unwrap_or(own.0), muted.unwrap_or(own.1));
@@ -1082,6 +1091,42 @@ impl<W: Way> Tube<W> {
         self.tell();
     }
 
+    /// How loud it is there is not decided here.
+    fn is_elsewhere(&self) -> bool {
+        self.standing.tv.is_some() || self.standing.airs
+    }
+
+    /// The same song goes on there from here on: on the TV that shows it, or on this computer. A browser cannot, and one that
+    /// plays by itself need not.
+    fn air(&mut self, on: bool, hush: bool) {
+        if hush {
+            self.control("pause");
+        }
+        if self.standing.airs == on || on && !self.makes_ready() {
+            return;
+        }
+        self.standing.airs = on;
+        (self.loud, self.louder) = (None, None);
+        self.desk.far.place(on);
+        let far = on.then(|| self.desk.far.clone());
+        let own = self.desk.kept.tube;
+        if let Some(voice) = &mut self.voice {
+            voice.air(far);
+            if !on {
+                voice.volume(as_heard(own.volume), own.muted);
+            }
+        }
+        self.stand();
+        self.tell();
+    }
+
+    /// It is not heard on the TV that shows it any more, since another way was chosen.
+    fn unair(&mut self) {
+        if std::mem::take(&mut self.standing.airs) {
+            self.desk.far.place(false);
+        }
+    }
+
     /// The same song goes on there from here on: on this TV, or on this computer.
     fn move_to(&mut self, tv: Option<u64>) {
         let known = tv.is_none_or(|tv| self.tvs.iter().any(|s| s.id == tv));
@@ -1089,6 +1134,7 @@ impl<W: Way> Tube<W> {
             return;
         }
         self.voice = None;
+        self.unair();
         (self.standing.tv, self.standing.fetches) = (tv, None);
         (self.loud, self.louder) = (None, None);
         self.go_on();
@@ -1210,7 +1256,7 @@ impl<W: Way> Tube<W> {
         };
         self.as_film = own.film && !track.film;
         self.of = own.length.or(track.length);
-        let (loud, here) = (self.desk.kept.tube, self.standing.tv.is_none());
+        let (loud, here) = (self.desk.kept.tube, !self.is_elsewhere());
         let (run, watched) = (self.runs, self.watched);
         let voice = self.voice();
         if here {
@@ -1231,7 +1277,11 @@ impl<W: Way> Tube<W> {
                 (None, true) => &self.tools.web,
                 (None, false) => &self.tools.native,
             };
-            make(self.back.clone())
+            let mut voice = make(self.back.clone());
+            if self.standing.airs {
+                voice.air(Some(self.desk.far.clone()));
+            }
+            voice
         });
         voice.as_mut()
     }
@@ -1374,6 +1424,8 @@ impl<W: Way> Tube<W> {
             return self.stand();
         }
         self.voice = None;
+        self.unair();
+        (self.loud, self.louder) = (None, None);
         self.standing.fetches = None;
         self.go_on();
     }
@@ -1719,7 +1771,7 @@ impl<W: Way> Tube<W> {
             }
             Sound::Volume { part, muted } => {
                 // It tells of each step it was led through.
-                if self.standing.tv.is_some() && self.louder.is_none_or(|at| at.elapsed() > OBEYS) {
+                if self.is_elsewhere() && self.louder.is_none_or(|at| at.elapsed() > OBEYS) {
                     self.loud = Some((part * 100.0, muted));
                     self.tell();
                 }
@@ -1855,9 +1907,9 @@ impl<W: Way> Tube<W> {
         let left = self.deck.left();
         let after: f64 = left.iter().skip(1).filter_map(|i| i.track.length).sum();
         let plays = matches!(self.state, State::Playing | State::Loading);
-        let loud = match self.standing.tv {
-            Some(_) => self.loud,
-            None => Some((own.volume, own.muted)),
+        let loud = match self.is_elsewhere() {
+            true => self.loud,
+            false => Some((own.volume, own.muted)),
         };
         let volume = loud.map(|(value, muted)| Volume {
             kind: Some("number".into()),

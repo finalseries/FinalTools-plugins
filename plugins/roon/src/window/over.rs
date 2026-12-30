@@ -543,7 +543,7 @@ impl Board {
         lines.push(rule().id("rule"));
         let screens = cx.listener(|board, _: &ClickEvent, _, cx| board.open_screens(cx));
         let on = self.has_screen();
-        lines.push(item("screens", "在电视上显示…", on).on_click(screens));
+        lines.push(item("screens", "在电视上播放…", on).on_click(screens));
         lines.extend(keys);
         match self.tube() {
             None => {

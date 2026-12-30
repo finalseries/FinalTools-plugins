@@ -1,0 +1,141 @@
+//! A song from YouTube on the TV at an address, without the plug-in around it: `cargo run -p roon --example tv --
+//! <address:8009> <id of the song> [seconds]`. It is heard there, rests, goes on, is put to another place, and goes on here
+//! without a sound. An address of this computer is a TV that is made up, and not encrypted.
+
+use std::net::{SocketAddr, TcpStream};
+use std::sync::mpsc::channel;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use roon::browse::Act;
+use roon::cast::{self, find::Tv, Dial, How};
+use roon::kept::{Kept, Source};
+use roon::keys::{Keys, Press};
+use roon::link::{Desk, Input, News, Order, Way};
+use roon::player::Player;
+use roon::sood::Server;
+use roon::tube::{deck::Track, Heard, Tools, OUTPUT};
+
+struct Out(Arc<Mutex<Player>>);
+
+fn lock(player: &Mutex<Player>) -> MutexGuard<'_, Player> {
+    player.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Way for Out {
+    fn tell(&mut self, news: News) {
+        if let News::Said { text, .. } = &news {
+            eprintln!("said: {text}");
+        }
+        lock(&self.0).news(news);
+    }
+
+    fn save(&mut self, _: &Kept) -> bool {
+        true
+    }
+
+    fn keys(&mut self, _: &Keys) -> Vec<Press> {
+        vec![]
+    }
+
+    fn find(&mut self, _: Option<&str>) -> Vec<Server> {
+        vec![]
+    }
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let at: SocketAddr = args
+        .next()
+        .and_then(|a| a.parse().ok())
+        .expect("an address");
+    let id = args.next().expect("the id of a song");
+    let long = args.next().and_then(|a| a.parse().ok()).unwrap_or(12);
+    let folder = std::env::temp_dir().join("roon-tv-example");
+    std::fs::create_dir_all(&folder).expect("a folder");
+
+    let (orders, inputs) = channel();
+    let (ring, rings) = channel();
+    let mut player = Player::new(
+        orders.clone(),
+        Arc::new(move || ring.send(()).unwrap_or(())),
+    );
+    player.from(Source::YouTube);
+    let far = player.far();
+    let player = Arc::new(Mutex::new(player));
+    let mut kept = Kept {
+        source: Source::YouTube,
+        ..Kept::default()
+    };
+    (kept.tube.muted, kept.tube.radio) = (true, false);
+    let mut desk = Desk::new(Out(player.clone()), kept);
+    desk.far = far;
+    let back = orders.clone();
+    std::thread::spawn(move || roon::source::work(desk, &back, inputs, || Tools::new(&folder)));
+    let dial: Dial = match at.ip().is_loopback() {
+        true => Arc::new(|at| {
+            let socket = TcpStream::connect(at)?;
+            socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+            Ok(Box::new(socket))
+        }),
+        false => cast::dial(),
+    };
+    let (alive, over) = channel();
+    cast::follow(player.clone(), dial, cast::Times::default(), rings, alive);
+
+    let began = Instant::now();
+    let look = |what: &str, long: u64| {
+        eprintln!("-- {what}");
+        for _ in 0..long {
+            std::thread::sleep(Duration::from_secs(1));
+            let player = lock(&player);
+            let zone = player.live();
+            let playing = zone.and_then(|z| z.playing.as_ref());
+            eprintln!(
+                "{:5.1} s: {:?} at {:?}, the TV {:?}, silent {:?}, volume {:?}",
+                began.elapsed().as_secs_f32(),
+                zone.map(|z| z.state),
+                playing.and_then(|p| p.position),
+                player.screens().how,
+                player.silent(),
+                zone.and_then(|z| z.outputs[0].volume.as_ref()?.value),
+            );
+        }
+    };
+    let control = |what| {
+        let zone = OUTPUT.into();
+        lock(&player).order(Order::Control { zone, what });
+    };
+    let track = Track {
+        id,
+        title: "试听".into(),
+        artist: "FinalTools".into(),
+        ..Track::default()
+    };
+    let song = Heard::Do(Act::Now, Arc::new(vec![track]));
+    let _ = orders.send(Input::Tube(song));
+    look("here", 3);
+    let tv = Tv {
+        id: "example".into(),
+        name: "TV".into(),
+        at,
+    };
+    lock(&player).screen(|s| s.show(Some(tv)));
+    let by = Instant::now() + Duration::from_secs(30);
+    while lock(&player).screens().how == How::Opens && Instant::now() < by {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    look("on the TV", long);
+    control("pause");
+    look("it rests", 3);
+    control("play");
+    look("it goes on", 3);
+    let (zone, to) = (OUTPUT.into(), 60);
+    lock(&player).order(Order::Seek { zone, to });
+    look("from 60 s", 6);
+    lock(&player).screen(|s| s.show(None));
+    look("here again", 4);
+    lock(&player).close();
+    let _ = orders.send(Input::Order(Order::Stop));
+    let _ = over.recv_timeout(Duration::from_secs(5));
+}

@@ -1,0 +1,441 @@
+//! What plays is heard on the TV that shows it, unless the person wants only to see it. For Roon this computer has to play it,
+//! which hands it on: then what plays is moved to this computer first, and back to where it was once the TV is not wanted any
+//! more. When the TV went by itself it rests instead, and is not suddenly heard elsewhere.
+
+use super::*;
+use crate::cast::How;
+
+/// How far it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) enum Air {
+    #[default]
+    No,
+    /// YouTube is heard there.
+    Tube,
+    /// Roon: this computer is to become a speaker.
+    Waits,
+    /// What plays is moved here, with the transfer of this number, from the zone of this output.
+    Comes(u64, String),
+    /// It is played here, and was there before, if elsewhere.
+    Here(Option<String>),
+    /// It is moved back.
+    Leaves(u64),
+}
+
+/// Why what plays is only seen on the TV, or how it comes to be heard there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Silent {
+    /// As the person wants it.
+    Wanted,
+    /// The page there is an old one.
+    Page,
+    /// It does not play it.
+    Mute,
+    /// YouTube is played by a browser, or by a TV's own YouTube.
+    Compat,
+    Linked,
+    /// Roon does not play on this computer yet.
+    Speaker,
+}
+
+fn has(zone: &Zone, output: &str) -> bool {
+    zone.outputs.iter().any(|o| o.id == output)
+}
+
+impl Player {
+    /// The way of the sound to the TV.
+    pub fn far(&self) -> Arc<Far> {
+        self.far.clone()
+    }
+
+    /// Why nothing is heard of a TV that shows what plays. None when it is.
+    pub fn silent(&self) -> Option<Silent> {
+        let tube = (self.source == Source::YouTube).then_some(&self.tube);
+        Some(match &self.air {
+            _ if self.look.tv_silent => Silent::Wanted,
+            _ if !self.screens.sounds => Silent::Page,
+            _ if tube.is_some_and(|t| t.tv.is_some()) => Silent::Linked,
+            _ if tube.is_some_and(|t| t.compat) => Silent::Compat,
+            Air::Waits | Air::Comes(..) => Silent::Speaker,
+            _ if self.screens.mute => Silent::Mute,
+            _ => return None,
+        })
+    }
+
+    /// This computer as Roon knows it: one of its outputs, and the zone that has it. By its name, which is all a server tells.
+    fn own_speaker(&self) -> Option<(String, &Zone)> {
+        let View::Zones(zones) = &self.view else {
+            return None;
+        };
+        self.here?;
+        let name = here::name();
+        let own = |z: &Zone| {
+            let output = z.outputs.iter().find(|o| o.name == name)?;
+            Some(output.id.clone())
+        };
+        zones.all.iter().find_map(|z| Some((own(z)?, z)))
+    }
+
+    fn air_to(&self, on: bool, hush: bool) {
+        self.order(Order::Air { on, hush });
+    }
+
+    /// Whatever changed, what plays is to be heard where it should be.
+    pub(super) fn settle_air(&mut self) {
+        if self.closed {
+            return;
+        }
+        let wanted = self.screens.is_heard() && !self.look.tv_silent;
+        // It went by itself.
+        let lost = matches!(self.screens.how, How::Not(_));
+        if self.source == Source::YouTube {
+            let on = wanted && !self.tube.compat && self.tube.tv.is_none();
+            if on != (self.air == Air::Tube) {
+                self.air = if on { Air::Tube } else { Air::No };
+                self.air_to(on, lost);
+            }
+            return;
+        }
+        // Each step may lead to the next at once.
+        while let Some(next) = self.step(wanted, lost) {
+            self.air = next;
+        }
+    }
+
+    /// The next step for Roon, if there is one now.
+    fn step(&mut self, wanted: bool, lost: bool) -> Option<Air> {
+        let moving = self.moving.as_ref().map(|m| m.0);
+        let there = matches!(self.view, View::Zones(_));
+        match self.air.clone() {
+            Air::No | Air::Tube => {
+                if !wanted || !there {
+                    return None;
+                }
+                // Before anything of it plays here, or it would be heard here first.
+                self.air_to(true, false);
+                if self.here.is_none() {
+                    self.speak_here(true);
+                }
+                Some(Air::Waits)
+            }
+            Air::Waits if !wanted => {
+                self.air_to(false, lost);
+                Some(Air::No)
+            }
+            Air::Waits => {
+                let (own, zone) = self.own_speaker()?;
+                if self.chosen.as_ref().is_some_and(|c| has(zone, c)) {
+                    return Some(Air::Here(None));
+                }
+                let zone = zone.id.clone();
+                let from = self.live().filter(|z| z.playing.is_some());
+                let from = from.and_then(|_| self.chosen.clone());
+                let Some(from) = from else {
+                    // There is nothing to be moved, and what is played next is played here.
+                    let before = self.chosen.replace(own.clone());
+                    self.moving = None;
+                    self.order(Order::Keep(own));
+                    return Some(Air::Here(before));
+                };
+                self.transfer(&zone);
+                Some(Air::Comes(self.asks, from))
+            }
+            Air::Comes(ask, _) if moving == Some(ask) => None,
+            Air::Comes(_, from) => Some(Air::Here(Some(from))),
+            Air::Here(_) if wanted => None,
+            Air::Here(before) => {
+                let own = self.own_speaker().map(|(own, zone)| (own, zone.clone()));
+                let Some((own, zone)) = own else {
+                    // Without a server, or this computer is no speaker any more.
+                    self.air_to(false, true);
+                    return Some(Air::No);
+                };
+                if lost {
+                    if zone.pause {
+                        let (zone, what) = (zone.id.clone(), "pause");
+                        self.order(Order::Control { zone, what });
+                    }
+                    self.air_to(false, true);
+                    return Some(Air::No);
+                }
+                let View::Zones(zones) = &self.view else {
+                    return None;
+                };
+                let before =
+                    before.filter(|b| zones.all.iter().any(|z| has(z, b)) && !has(&zone, b));
+                let Some(to) = before else {
+                    self.air_to(false, false);
+                    return Some(Air::No);
+                };
+                if zone.playing.is_some() {
+                    // It stays with the TV, which is silent by now, until it is there.
+                    self.asks += 1;
+                    let (from, ask) = (own, self.asks);
+                    self.moving = Some((ask, to.clone()));
+                    self.order(Order::Transfer { from, to, ask });
+                    return Some(Air::Leaves(ask));
+                }
+                if self.chosen.as_ref().is_some_and(|c| has(&zone, c)) {
+                    self.order(Order::Keep(to.clone()));
+                    self.chosen = Some(to);
+                }
+                self.air_to(false, false);
+                Some(Air::No)
+            }
+            Air::Leaves(ask) if moving == Some(ask) => None,
+            Air::Leaves(_) => {
+                // What was not moved, or is not yet, is not heard here by itself.
+                self.air_to(false, true);
+                Some(Air::No)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::{channel, Receiver};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::cast::find::Tv;
+    use crate::cast::Why;
+    use crate::core::zone;
+
+    struct Test {
+        player: Player,
+        orders: Receiver<Input>,
+    }
+
+    fn tv() -> Tv {
+        Tv {
+            id: "abc".into(),
+            name: "客厅".into(),
+            at: ([192, 0, 2, 7], 8009).into(),
+        }
+    }
+
+    impl Test {
+        fn new(source: Source) -> Test {
+            let (tx, orders) = channel();
+            let mut player = Player::new(tx, Arc::new(|| ()));
+            player.news(News::Source {
+                source,
+                output: Some("o1".into()),
+            });
+            Test { player, orders }
+        }
+
+        /// The first zone, which plays or has nothing to play, and this computer, once it is a speaker.
+        fn zones(&mut self, first: &str, own: Option<&str>) {
+            let one = |n, state| {
+                let mut one = zone(n, state, "A", 30);
+                if state == "stopped" {
+                    one["now_playing"] = json!(null);
+                }
+                one
+            };
+            let mut all = vec![one(1, first)];
+            if let Some(state) = own {
+                let mut own = one(2, state);
+                own["outputs"][0]["display_name"] = json!(here::name());
+                all.push(own);
+            }
+            let mut zones = Zones::default();
+            zones.hear("Subscribed", &json!({ "zones": all }));
+            self.player.news(News::Zones(zones));
+        }
+
+        fn shows(&mut self, sounds: bool) {
+            self.player.screen(|s| {
+                s.show(Some(tv()));
+                (s.how, s.sounds) = (How::Shows, sounds);
+            });
+        }
+
+        fn ordered(&self) -> Vec<Order> {
+            let order = |i| match i {
+                Input::Order(Order::Queue { .. } | Order::Picture { .. } | Order::Look(_)) => None,
+                Input::Order(order) => Some(order),
+                _ => panic!(),
+            };
+            self.orders.try_iter().filter_map(order).collect()
+        }
+
+        fn moved(&mut self, ask: u64, done: bool) {
+            self.player.news(News::Moved { ask, done });
+        }
+
+        /// What plays in the first zone is heard on the TV.
+        fn heard() -> Test {
+            let mut t = Test::new(Source::Roon);
+            t.zones("playing", None);
+            t.shows(true);
+            t.player.news(News::Here(Some(here::Standing::On)));
+            t.zones("playing", Some("stopped"));
+            let ask = t.player.asks_of_transfer();
+            t.moved(ask, true);
+            t.zones("stopped", Some("playing"));
+            t.ordered();
+            t
+        }
+    }
+
+    impl Player {
+        fn asks_of_transfer(&self) -> u64 {
+            self.moving.as_ref().expect("it is moved").0
+        }
+    }
+
+    fn air(on: bool, hush: bool) -> Order {
+        Order::Air { on, hush }
+    }
+
+    fn transfer(from: &str, to: &str, ask: u64) -> Order {
+        let (from, to) = (from.into(), to.into());
+        Order::Transfer { from, to, ask }
+    }
+
+    #[test]
+    fn what_a_server_plays_is_moved_to_the_tv_and_back() {
+        let mut t = Test::new(Source::Roon);
+        t.zones("playing", None);
+        t.ordered();
+        t.player.screen(|s| s.show(Some(tv())));
+        assert_eq!(t.ordered(), [], "the page is not there yet");
+        t.shows(true);
+        assert_eq!(t.ordered(), [air(true, false), Order::Here(true)]);
+        assert_eq!(t.player.silent(), Some(Silent::Speaker));
+        t.player.news(News::Here(Some(here::Standing::Known)));
+        assert_eq!(t.ordered(), []);
+        t.zones("playing", Some("stopped"));
+        let ask = t.player.asks_of_transfer();
+        assert_eq!(t.ordered(), [transfer("o1", "o2", ask)]);
+        t.moved(ask, true);
+        assert_eq!(t.ordered(), [Order::Keep("o2".into())]);
+        assert_eq!(t.player.silent(), None);
+        t.zones("stopped", Some("playing"));
+        // It is stopped, and goes on where it was. Until that is so it is not heard here.
+        t.player.screen(|s| s.show(None));
+        let ask = t.player.asks_of_transfer();
+        assert_eq!(t.ordered(), [transfer("o2", "o1", ask)]);
+        t.moved(ask, true);
+        assert_eq!(t.ordered(), [Order::Keep("o1".into()), air(false, true)]);
+        // Once more, and this time it is only to be seen from then on.
+        t.zones("playing", Some("stopped"));
+        t.shows(true);
+        let ask = t.player.asks_of_transfer();
+        assert_eq!(t.ordered(), [air(true, false), transfer("o1", "o2", ask)]);
+        t.moved(ask, true);
+        t.zones("stopped", Some("playing"));
+        t.ordered();
+        let look = t.player.look();
+        t.player.set_look(Look {
+            tv_silent: true,
+            ..look
+        });
+        let ask = t.player.asks_of_transfer();
+        assert_eq!(t.ordered(), [transfer("o2", "o1", ask)]);
+        assert_eq!(t.player.silent(), Some(Silent::Wanted));
+    }
+
+    #[test]
+    fn when_the_tv_goes_by_itself_nothing_is_heard_elsewhere() {
+        let mut t = Test::heard();
+        t.player
+            .screen(|s| (s.wanted, s.how) = (None, How::Not(Why::Left)));
+        let pause = Order::Control {
+            zone: "z2".into(),
+            what: "pause",
+        };
+        assert_eq!(t.ordered(), [pause, air(false, true)]);
+        // The same without a server.
+        let mut t = Test::heard();
+        t.player.news(News::Lost);
+        assert_eq!(t.ordered(), [], "it may be back in a moment");
+        t.player
+            .screen(|s| (s.wanted, s.how) = (None, How::Not(Why::Left)));
+        assert_eq!(t.ordered(), [air(false, true)]);
+    }
+
+    #[test]
+    fn what_plays_here_already_stays_and_what_does_not_play_is_not_moved() {
+        let mut t = Test::new(Source::Roon);
+        t.player.choose(Some("o2".into()));
+        t.player.news(News::Here(Some(here::Standing::On)));
+        t.zones("playing", Some("playing"));
+        t.ordered();
+        t.shows(true);
+        assert_eq!(
+            (t.ordered(), t.player.silent()),
+            (vec![air(true, false)], None)
+        );
+        t.player.screen(|s| s.show(None));
+        assert_eq!(t.ordered(), [air(false, false)], "it goes on here");
+        // Nothing plays: what is chosen next is heard there.
+        let mut t = Test::new(Source::Roon);
+        t.player.news(News::Here(Some(here::Standing::On)));
+        t.zones("stopped", Some("stopped"));
+        t.ordered();
+        t.shows(true);
+        assert_eq!(t.ordered(), [air(true, false), Order::Keep("o2".into())]);
+        t.player.screen(|s| s.show(None));
+        assert_eq!(t.ordered(), [Order::Keep("o1".into()), air(false, false)]);
+        assert_eq!(t.player.shown().map(|z| z.id.as_str()), Some("z1"));
+    }
+
+    #[test]
+    fn a_transfer_that_is_refused_is_not_tried_all_the_time() {
+        let mut t = Test::new(Source::Roon);
+        t.player.news(News::Here(Some(here::Standing::On)));
+        t.zones("playing", Some("stopped"));
+        t.shows(true);
+        let ask = t.player.asks_of_transfer();
+        t.ordered();
+        t.moved(ask, false);
+        t.zones("playing", Some("stopped"));
+        assert_eq!(t.ordered(), []);
+        t.player.screen(|s| s.show(None));
+        assert_eq!(t.ordered(), [air(false, false)]);
+        assert_eq!(t.player.shown().map(|z| z.id.as_str()), Some("z1"));
+    }
+
+    #[test]
+    fn youtube_goes_there_unless_something_else_plays_it() {
+        let mut t = Test::new(Source::YouTube);
+        t.ordered();
+        t.shows(false);
+        assert_eq!(t.ordered(), []);
+        assert_eq!(t.player.silent(), Some(Silent::Page));
+        t.shows(true);
+        assert_eq!(
+            (t.ordered(), t.player.silent()),
+            (vec![air(true, false)], None)
+        );
+        t.player.screen(|s| s.mute = true);
+        assert_eq!(t.player.silent(), Some(Silent::Mute));
+        t.player.screen(|s| s.mute = false);
+        let compat = Standing {
+            compat: true,
+            ..Standing::default()
+        };
+        t.player.news(News::Tube(compat));
+        assert_eq!(t.ordered(), [air(false, false)]);
+        assert_eq!(t.player.silent(), Some(Silent::Compat));
+        t.player.news(News::Tube(Standing::default()));
+        assert_eq!(t.ordered(), [air(true, false)]);
+        t.player
+            .screen(|s| (s.wanted, s.how) = (None, How::Not(Why::Silent)));
+        assert_eq!(t.ordered(), [air(false, true)]);
+        // The other source is asked for it anew.
+        t.shows(true);
+        t.ordered();
+        t.player.news(News::Source {
+            source: Source::Roon,
+            output: Some("o1".into()),
+        });
+        t.zones("playing", None);
+        assert_eq!(t.ordered(), [air(true, false), Order::Here(true)]);
+    }
+}

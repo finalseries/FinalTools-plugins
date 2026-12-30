@@ -510,8 +510,86 @@ fn one_that_is_not_wanted_any_more_does_not_say_that_the_other_shows_it() {
     let mut screens = Screens::default();
     screens.show(Some(tv("one")));
     screens.show(Some(tv("other")));
-    screens.shows(&tv("one"));
+    screens.shows(&tv("one"), true);
     assert_eq!(screens.how, How::Opens);
-    screens.shows(&tv("other"));
-    assert_eq!(screens.how, How::Shows);
+    assert!(!screens.is_heard());
+    screens.shows(&tv("other"), true);
+    assert!(screens.how == How::Shows && screens.is_heard());
+}
+
+#[test]
+fn a_tv_that_can_is_given_what_is_to_be_heard_and_tells_how_far_it_is() {
+    let test = test();
+    let sound = lock(&test.player).far();
+    sound.place(true);
+    test.show(true);
+    let mut far = test.opened();
+    far.1 = true;
+    far.say("p1", SPACE, json!({"t": "hello", "id": 1, "sound": 1}));
+    test.becomes(How::Shows);
+    assert!(lock(&test.player).screens().is_heard());
+    let id = sound.begin().unwrap();
+    sound.give(id, 48000, &[[0.1; 2]; 20_000]);
+    // What else there is to say comes in between.
+    let next = |far: &mut Far, kinds: &[&str]| loop {
+        let what = far.next(SPACE);
+        if kinds.contains(&what["t"].as_str().unwrap()) {
+            return what;
+        }
+    };
+    loop {
+        let drop = next(&mut far, &["drop", "pcm"]);
+        assert_eq!(drop["t"], "drop");
+        if drop["id"] == id {
+            break;
+        }
+    }
+    for _ in 0..3 {
+        let piece = next(&mut far, &["drop", "pcm"]);
+        assert_eq!((&piece["t"], &piece["id"]), (&json!("pcm"), &json!(id)));
+    }
+    let until = |is: &dyn Fn() -> bool| {
+        let by = Instant::now() + Duration::from_secs(3);
+        while !is() {
+            assert!(Instant::now() < by);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let heard = |far: &mut Far, at: u32, mute: bool| {
+        let heard = json!({"t": "heard", "id": id, "at": at, "mute": mute});
+        far.say("p1", SPACE, heard);
+    };
+    heard(&mut far, 9000, true);
+    until(&|| sound.heard(id).is_some_and(|h| h.frames == 9000));
+    until(&|| lock(&test.player).screens().mute);
+    heard(&mut far, 9500, false);
+    until(&|| !lock(&test.player).screens().mute);
+    // How loud it is is the TV's own, and only what is another is asked for.
+    let status = |level: f64, kind: &str| {
+        let open = json!([{"appId": APP, "transportId": "p1", "sessionId": "s of p1"}]);
+        let volume = json!({"level": level, "muted": false, "controlType": kind});
+        json!({"type": "RECEIVER_STATUS", "status": {"applications": open, "volume": volume}})
+    };
+    far.say(TV, RECEIVER, status(0.2, "attenuation"));
+    until(&|| sound.volume() == Some((0.2, false)));
+    sound.turn(0.3, false);
+    let asked = |far: &mut Far| loop {
+        let by = far.0.hear().unwrap().filter(|m| m.space == RECEIVER);
+        if let Some(m) = by {
+            return serde_json::from_str::<Value>(&m.text).unwrap();
+        }
+    };
+    let louder = asked(&mut far);
+    assert_eq!(
+        (&louder["type"], &louder["volume"]),
+        (&json!("SET_VOLUME"), &json!({"level": 0.3}))
+    );
+    sound.turn(0.2, true);
+    assert_eq!(asked(&mut far)["volume"], json!({"muted": true}));
+    far.say(TV, RECEIVER, status(1.0, "fixed"));
+    until(&|| sound.volume().is_none());
+    // It is away for a moment, and then all is as it was.
+    drop(far);
+    until(&|| sound.heard(id).is_none());
+    assert!(lock(&test.player).screens().is_heard());
 }
