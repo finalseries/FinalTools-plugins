@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::{fs, io};
 
 use super::*;
-use crate::disk::tests::Temp;
+use crate::disk::tests::{leads, Temp};
 use crate::disk::Step;
 use crate::settings::{defaults, Choice, APPEARANCE, INTERVAL, ITEMS};
 use crate::words;
@@ -283,6 +283,35 @@ fn what_is_left_of_a_copy_goes_at_the_next_start() {
     let left = |folder: std::path::PathBuf| fs::read_dir(folder).unwrap().count();
     assert_eq!(left(temp.0.join(KEPT)), 2, "that and what is another's");
     assert_eq!(left(temp.0.clone()), 1);
+}
+
+/// Neither by the folder of the originals nor by the one it is in, where another's file may have the very same name.
+#[test]
+fn at_the_start_nothing_goes_by_a_way_that_leads_elsewhere() {
+    let temp = Temp::new();
+    let (own, other) = (temp.0.join("own"), temp.0.join("other"));
+    fs::create_dir_all(other.join(KEPT)).unwrap();
+    let left = [
+        "startup.json.77.tmp",
+        r"kept\settings-000002.json.77.tmp",
+        r"kept\startup-000002.json.77.tmp",
+    ]
+    .map(|name| other.join(name));
+    for file in &left {
+        fs::write(file, "x").unwrap();
+    }
+    let sweeps = || {
+        sweep(&Folder::new(&own));
+        crate::startup::records::originals(&Folder::new(&own)).sweep();
+        assert!(left.iter().all(|file| file.exists()));
+    };
+    leads(&own, &other);
+    sweeps();
+    fs::remove_dir(&own).unwrap();
+    fs::create_dir(&own).unwrap();
+    leads(&own.join(KEPT), &other.join(KEPT));
+    sweeps();
+    fs::remove_dir(own.join(KEPT)).unwrap();
 }
 
 /// One of the same number would be lost, and nothing is said to be cleared.

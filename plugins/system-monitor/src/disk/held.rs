@@ -17,7 +17,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_READ,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 pub struct Held {
@@ -62,32 +62,51 @@ impl Held {
 
     /// Removes the file `name` that is in this folder and in no other. `path` is how it is reached.
     pub fn remove(&self, path: &Path, name: &str) -> io::Result<()> {
-        let file = File::options()
-            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(path)?;
+        let file = to_delete(path)?;
         let is_here = place(&file)?
             .as_os_str()
             .eq_ignore_ascii_case(self.path.join(name).as_os_str());
-        if !is_here {
-            return Err(leads_elsewhere());
+        match is_here {
+            true => delete(&file),
+            false => Err(leads_elsewhere()),
         }
-        let how = FILE_DISPOSITION_INFO_EX {
-            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
-                FILE_DISPOSITION_FLAG_DELETE.0
-                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
-                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
-            ),
-        };
-        // SAFETY: the handle is open with the right for it, and what is handed over is as long as said.
-        unsafe {
-            SetFileInformationByHandle(
-                HANDLE(file.as_raw_handle()),
-                FileDispositionInfoEx,
-                (&raw const how).cast(),
-                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
-            )
-        }
-        .map_err(|_| io::Error::last_os_error())
     }
+}
+
+/// Removes the folder if nothing is in it. A way to another one stays, as whoever made it wants it there.
+pub fn remove_empty(folder: &Path) -> io::Result<()> {
+    let file = to_delete(folder)?;
+    match file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 {
+        0 => delete(&file),
+        _ => Err(leads_elsewhere()),
+    }
+}
+
+/// Opens it so that nobody can move it or give it another name meanwhile: what is looked at then is what is deleted.
+fn to_delete(path: &Path) -> io::Result<File> {
+    File::options()
+        .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+}
+
+fn delete(file: &File) -> io::Result<()> {
+    let how = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    // SAFETY: the handle is open with the right for it, and what is handed over is as long as said.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            (&raw const how).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    }
+    .map_err(|_| io::Error::last_os_error())
 }

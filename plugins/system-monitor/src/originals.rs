@@ -165,7 +165,8 @@ impl<'a> Originals<'a> {
 
     /// Takes away what a process left that was ended while it copied.
     pub fn sweep(&self) {
-        // The folder it is in stays the one that was looked at meanwhile.
+        // The folder it is in stays the one that was looked at meanwhile. That of the originals is held by `Folder::sweep`:
+        // where either is a way to another, nothing is removed.
         let Ok(Some(_held)) = self.folder.held() else {
             return;
         };

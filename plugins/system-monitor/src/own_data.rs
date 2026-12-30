@@ -63,17 +63,10 @@ fn delete_once(folder: &Folder) {
     let _ = records::originals(&held).clear();
     let _ = Log::new(log.clone()).clear();
     for inner in [kept, log] {
-        remove_if_empty(&inner);
+        let _ = inner.remove_empty();
     }
     drop(held);
-    remove_if_empty(folder);
-}
-
-/// Windows removes only one that is empty. A way to another folder stays, as whoever made it wants it there.
-fn remove_if_empty(folder: &Folder) {
-    if matches!(folder.held(), Ok(Some(_))) {
-        let _ = std::fs::remove_dir(folder.path());
-    }
+    let _ = folder.remove_empty();
 }
 
 /// None when there is no such folder.

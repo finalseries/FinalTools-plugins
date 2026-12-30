@@ -198,6 +198,11 @@ impl Folder {
         }
     }
 
+    /// Removes the folder itself, if nothing is in it and it is no way to another.
+    pub fn remove_empty(&self) -> io::Result<()> {
+        held::remove_empty(&self.path)
+    }
+
     /// The folder `name` in this one. It is not held, even when this one is.
     pub fn inner(&self, name: &str) -> Folder {
         Folder {
@@ -379,10 +384,20 @@ pub(crate) mod tests {
         );
         assert!(other.join("a").exists());
         drop(elsewhere);
-        fs::remove_dir(&path).unwrap();
+        fs::write(path.join("b"), "").unwrap();
+        assert!(folder.remove_empty().is_err());
+        folder.remove("b").unwrap();
+        folder.remove_empty().unwrap();
+        assert!(!path.exists());
         assert!(folder.held().unwrap().is_none());
         leads(&path, &other);
         assert!(folder.held().is_err());
+        // Nothing goes by it, and it stays itself.
+        fs::write(other.join("a.12.tmp"), "").unwrap();
+        folder.sweep(|_| true);
+        assert!(other.join("a.12.tmp").exists());
+        assert!(folder.remove_empty().is_err());
+        assert!(fs::symlink_metadata(&path).is_ok());
         fs::remove_dir(&path).unwrap();
     }
 
