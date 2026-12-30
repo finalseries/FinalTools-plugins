@@ -143,17 +143,23 @@ pub struct Thing {
 /// How far apart the places on a line are.
 const STEP: f32 = 6.;
 
+/// Whether a ray to the right crosses this edge. Keep the direction even for descending edges.
+fn crosses(from: &Dot, to: &Dot, (x, y): (f32, f32)) -> bool {
+    if (to.y > y) != (from.y > y) {
+        let across = (from.x - to.x) * (y - to.y) / (from.y - to.y) + to.x;
+        return x < across;
+    }
+    false
+}
+
 /// Whether a place is in an area with these corners.
-pub fn within(area: &[Dot], (x, y): (f32, f32)) -> bool {
+pub fn within(area: &[Dot], at: (f32, f32)) -> bool {
     let mut inside = false;
     let Some(mut from) = area.last() else {
         return false;
     };
     for to in area {
-        if (to.y > y) != (from.y > y) {
-            let across = (from.x - to.x) * (y - to.y) / (from.y - to.y) + to.x;
-            inside ^= x < across;
-        }
+        inside ^= crosses(from, to, at);
         from = to;
     }
     inside
@@ -353,25 +359,76 @@ pub enum Catch {
     Bits(Vec<Thing>),
 }
 
+/// For many queries on the same loop, keep only the edges that can cross each row.
+fn by_height<'a>(
+    round: &'a [Dot],
+    top: f32,
+    bottom: f32,
+    all: &[Thing],
+) -> Option<impl Fn((f32, f32)) -> bool + 'a> {
+    const ROWS: usize = 64;
+    if !(20..=4096).contains(&round.len())
+        || all.iter().map(|thing| thing.seen.len()).sum::<usize>() < 128
+    {
+        return None;
+    }
+    let scale = ROWS as f32 / (bottom - top);
+    if !scale.is_finite() || scale <= 0. || round.iter().any(|d| !d.y.is_finite()) {
+        return None;
+    }
+    let row = move |y: f32| (((y - top) * scale) as usize).min(ROWS - 1);
+    let mut rows: [Vec<_>; ROWS] = std::array::from_fn(|_| Vec::new());
+    // A loop that doubles back too often would fill most rows. Limit the total to 8 edges
+    // per corner on average and fall back to the full scan if it would cost more.
+    let mut remaining = 8 * round.len();
+    let mut from = round.last()?;
+    for to in round {
+        // row is monotone. Including both ends also covers queries rounded onto a boundary.
+        let (a, b) = (row(from.y), row(to.y));
+        remaining = remaining.checked_sub(a.abs_diff(b) + 1)?;
+        for edges in &mut rows[a.min(b)..=a.max(b)] {
+            edges.push((from, to));
+        }
+        from = to;
+    }
+    Some(move |at: (f32, f32)| {
+        let y = at.1;
+        if y < top || y >= bottom {
+            return false;
+        }
+        let mut inside = false;
+        for &(from, to) in &rows[row(y)] {
+            inside ^= crosses(from, to, at);
+        }
+        inside
+    })
+}
+
 /// A line of which most lies in the loop comes whole.
 pub fn gather(all: Vec<Thing>, round: &[Dot], pen: Layer) -> Catch {
     let (mut l, mut t, mut r, mut b) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
     for d in round {
         (l, t, r, b) = (l.min(d.x), t.min(d.y), r.max(d.x), b.max(d.y));
     }
+    let indexed = by_height(round, t, b, &all);
+    let contains = |at| {
+        indexed
+            .as_ref()
+            .map_or_else(|| within(round, at), |test| test(at))
+    };
     let meant = |thing: &Thing| {
         let inside = thing
             .seen
             .iter()
-            .filter(|(x, y, _)| within(round, (*x, *y)));
-        let inside = inside.count();
+            .filter(|(x, y, _)| contains((*x, *y)))
+            .count();
         if inside * 2 >= thing.seen.len() {
             return true;
         }
         // Or the loop is a bit small but plainly meant for it: around its middle, and not much smaller.
         let a = area(std::slice::from_ref(thing));
         let middle = (a.x + a.w / 2., a.y + a.h / 2.);
-        inside > 0 && a.w < (r - l) * 2. && a.h < (b - t) * 2. && within(round, middle)
+        inside > 0 && a.w < (r - l) * 2. && a.h < (b - t) * 2. && contains(middle)
     };
     let (whole, bits): (Vec<_>, Vec<_>) = all.into_iter().partition(meant);
     for layer in order(pen) {
@@ -384,7 +441,7 @@ pub fn gather(all: Vec<Thing>, round: &[Dot], pen: Layer) -> Catch {
         let mine = bits.iter().filter(|t| t.layer == Some(layer));
         let mine = mine.filter_map(|thing| {
             let mut thing = thing.clone();
-            thing.seen.retain(|(x, y, _)| within(round, (*x, *y)));
+            thing.seen.retain(|(x, y, _)| contains((*x, *y)));
             (!thing.seen.is_empty()).then_some(thing)
         });
         let mine: Vec<_> = mine.collect();
@@ -588,6 +645,53 @@ mod tests {
         assert!(bits[0].seen.iter().all(|s| s.0 >= 500. && s.0 <= 600.));
         let area = round(500., 200., 100., 60.);
         assert!(matches!(gather(things, &area, Layer::Ink), Catch::Nothing));
+    }
+
+    #[test]
+    fn rows_agree_with_the_full_loop_at_edges_and_vertices() {
+        let mut corners = vec![dot(-32., 0.)];
+        corners.extend((0..=64).map(|i| dot(i as f32, i as f32)));
+        corners.push(dot(-32., 64.));
+        let line = Thing {
+            n: 1,
+            layer: Some(Layer::Ink),
+            seen: (-128..128).map(|x| (x as f32, 32., 1.)).collect(),
+            rubs: vec![],
+        };
+        let mut reversed = corners.clone();
+        reversed.reverse();
+        for corners in [corners, reversed] {
+            let indexed = by_height(&corners, 0., 64., std::slice::from_ref(&line)).unwrap();
+            for d in &corners {
+                for y in [d.y.next_down(), d.y, d.y.next_up()] {
+                    for x in [d.x.next_down(), d.x, d.x.next_up()] {
+                        assert_eq!(indexed((x, y)), within(&corners, (x, y)), "{x}, {y}");
+                    }
+                }
+            }
+            let Catch::Bits(bits) = gather(vec![line.clone()], &corners, Layer::Ink) else {
+                panic!("expected the part inside the loop");
+            };
+            assert_eq!(bits[0].seen, line.seen[96..160]);
+        }
+    }
+
+    #[test]
+    fn small_selections_and_repeated_vertical_folds_skip_the_index() {
+        let mut corners: Vec<_> = (0..64).map(|i| dot(i as f32, (i % 2) as f32)).collect();
+        let lines = [Thing {
+            n: 0,
+            layer: Some(Layer::Ink),
+            seen: vec![(0., 0., 1.); 128],
+            rubs: vec![],
+        }];
+        assert!(by_height(&corners, 0., 1., &lines).is_none());
+        corners.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert!(by_height(&corners, 0., 1., &lines).is_some());
+        assert!(by_height(&corners, 0., 1., &[]).is_none());
+        assert!(by_height(&corners[..4], 0., 1., &lines).is_none());
+        corners[1].y = f32::NAN;
+        assert!(by_height(&corners, 0., 1., &lines).is_none());
     }
 
     #[test]
