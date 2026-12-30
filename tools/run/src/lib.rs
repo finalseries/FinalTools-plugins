@@ -138,6 +138,7 @@ impl Run {
             data_dir: folder.0.clone(),
             dark: false,
             settings,
+            stays: None,
         };
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());
