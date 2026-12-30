@@ -511,6 +511,80 @@ fn only_the_word_a_person_stops_at_is_asked_for() {
     assert_eq!(desk.urls(), ["https://youdao.test/?q=rizz"]);
 }
 
+/// A blank after the word is typing too.
+#[test]
+fn whoever_types_on_is_waited_for_though_the_word_is_the_same() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    desk.wait(200);
+    desk.text("love ");
+    desk.wait(299);
+    assert!(desk.urls().is_empty());
+    desk.wait(1);
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=love"]);
+}
+
+#[test]
+fn long_chinese_among_those_looked_up_is_asked_for_only_when_the_person_says_so() {
+    let mut kept = Kept::default();
+    kept.saw("供应链管理系统", "supply chain", 1);
+    kept.saw("rizz", "魅力", 2);
+    let mut desk = Desk::with(&kept);
+    desk.text("");
+    desk.click("words", "供应链管理系统");
+    desk.wait(5000);
+    assert!(desk.asked.is_empty());
+    assert!(desk.reads("under").contains("按 Enter 联网"));
+    desk.enter();
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=zh"]);
+    // A word is no sentence.
+    desk.act("back");
+    desk.click("words", "rizz");
+    assert_eq!(desk.urls(), ["https://youdao.test/?q=rizz"]);
+}
+
+#[test]
+fn the_way_back_goes_through_every_list() {
+    let mut kept = Kept::default();
+    kept.saw("无处不在", "ubiquitous", 1);
+    let mut desk = Desk::with(&kept);
+    desk.text("");
+    desk.click("words", "无处不在");
+    desk.answer("zh", "zh");
+    let row = desk.row("english", "everywhere");
+    let (list, button) = ("english".into(), "details".into());
+    desk.event(Event::RowButton { list, row, button });
+    assert_eq!(desk.reads("word"), "everywhere");
+    desk.act("back");
+    assert_eq!(desk.titles("english").len(), 3);
+    desk.act("back");
+    assert_eq!(desk.titles("words")[0], "无处不在");
+    assert_eq!(desk.label("back"), "");
+}
+
+#[test]
+fn what_is_on_show_is_not_forgotten_for_what_comes_for_another() {
+    let mut desk = Desk::new();
+    desk.text("无处不在");
+    desk.wait(300);
+    desk.answer("zh", "zh");
+    let word = |n: usize| {
+        let letter = |n: usize| char::from(b'a' + n as u8);
+        format!("w{}{}", letter(n / 26), letter(n % 26))
+    };
+    for n in 0..MOST_FOUND {
+        desk.text(&word(n));
+        desk.wait(300);
+        if n + 1 < MOST_FOUND {
+            desk.answer(&word(n), "nothing");
+        }
+    }
+    desk.text("无处不在");
+    desk.answer(&word(MOST_FOUND - 1), "nothing");
+    desk.click("english", "everywhere");
+    assert_eq!(desk.copied(), ["everywhere"]);
+}
+
 #[test]
 fn a_sentence_goes_nowhere() {
     let mut desk = Desk::new();
@@ -664,6 +738,44 @@ fn enter_says_the_word_again_and_again() {
     desk.text("go");
     desk.enter();
     assert_eq!(desk.played().last().unwrap(), b"late");
+}
+
+#[test]
+fn a_sound_in_the_other_accent_is_not_played_once_that_is_changed() {
+    let mut desk = Desk::new();
+    desk.text("go");
+    desk.enter();
+    desk.settings();
+    desk.set("accent", Value::Chosen("uk".into()));
+    desk.answer("Us/go", "mp3");
+    assert!(desk.played().is_empty());
+}
+
+#[test]
+fn a_save_that_fails_is_told_where_it_was_asked_for() {
+    let mut desk = Desk::new();
+    desk.text("love");
+    desk.act("star");
+    desk.settings();
+    desk.set("accent", Value::Chosen("uk".into()));
+    desk.set("remember", Value::On(false));
+    // The first is of the word that was looked at.
+    let [_, star, accent, _] = desk.saves[..] else {
+        panic!("{:?}", desk.saves)
+    };
+    let outcome = SaveOutcome::Failed;
+    desk.tell(ToPlugin::Saved {
+        request: accent,
+        outcome: outcome.clone(),
+    });
+    let page = desk.page.as_ref().unwrap();
+    assert_eq!(page.trouble.as_ref().unwrap().row, "accent");
+    assert!(desk.said.is_empty());
+    desk.tell(ToPlugin::Saved {
+        request: star,
+        outcome,
+    });
+    assert_eq!(desk.said, ["没能保存，请再试一次"]);
 }
 
 #[test]

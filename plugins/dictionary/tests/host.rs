@@ -153,9 +153,9 @@ fn a_word_is_here_at_once_and_youdao_adds_to_it() {
         (false, "明天下午三点开会"),
         (true, "请把文件发给王经理"),
     ] {
-        run.tell(|h| h.input(sentence));
+        let mut actions = run.tell(|h| h.input(sentence));
         std::thread::sleep(Duration::from_secs(1));
-        let actions = run.tell(|h| h.theme(dark));
+        actions.extend(run.tell(|h| h.theme(dark)));
         let http = |a: &Action| matches!(a, Action::Http { .. });
         assert!(!actions.iter().any(http), "{sentence}: {actions:?}");
     }

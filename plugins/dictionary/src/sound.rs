@@ -9,10 +9,12 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::PSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Media::Audio::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
-    waveOutWrite, CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
+    waveOutWrite, CALLBACK_EVENT, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER,
 };
+use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
 
 const MAX_BYTES: usize = 1 << 20;
 /// Windows decodes the whole sound at once: a small file can be a long one.
@@ -99,6 +101,8 @@ struct Format {
 
 struct Playing {
     out: HWAVEOUT,
+    /// Windows sets it when the device is open, when the sound is over, and when the device is closed. Each wait resets it.
+    told: HANDLE,
     /// Of a box, and `sound`'s bytes are what it points to: Windows has both until the header is unprepared.
     header: *mut WAVEHDR,
     sound: Vec<u8>,
@@ -113,22 +117,29 @@ impl Playing {
             length,
             mut bytes,
         } = read(sound)?;
+        // SAFETY: an event of our own, without a name.
+        let told = unsafe { CreateEventW(None, false, false, None) }.ok()?;
         let mut out = HWAVEOUT::default();
         // SAFETY: the format is as long as `cbSize` says, packed as Windows has it, and is read during the call only, as is
-        // the place for the handle written.
+        // the place for the handle written. The event is closed after the device is.
         let opened = unsafe {
             waveOutOpen(
                 Some(&mut out),
                 WAVE_MAPPER,
                 (&raw const format).cast(),
+                Some(told.0 as usize),
                 None,
-                None,
-                CALLBACK_NULL,
+                CALLBACK_EVENT,
             )
         };
         if opened != 0 {
+            // SAFETY: nobody else has it.
+            let _ = unsafe { CloseHandle(told) };
             return None;
         }
+        // That the device is open was said by now. What is said next is that the sound is over.
+        // SAFETY: the event is open.
+        let _ = unsafe { ResetEvent(told) };
         let header = Box::into_raw(Box::new(WAVEHDR {
             lpData: PSTR(bytes.as_mut_ptr()),
             dwBufferLength: bytes.len() as u32,
@@ -138,6 +149,7 @@ impl Playing {
         // From here on `drop` lets go of all of it, whatever fails.
         let playing = Self {
             out,
+            told,
             header,
             sound: bytes,
             until,
@@ -151,10 +163,9 @@ impl Playing {
     }
 
     fn over(&self) -> bool {
-        // SAFETY: the header lives until `drop`. Windows sets the flag on a thread of its own, hence the volatile read of
-        // that one field, by its address.
-        let flags = unsafe { (&raw const (*self.header).dwFlags).read_volatile() };
-        flags & WHDR_DONE != 0 || Instant::now() > self.until
+        // SAFETY: the event is open until `drop`. The header, to which Windows writes on a thread of its own, is not looked at.
+        let told = unsafe { WaitForSingleObject(self.told, 0) } == WAIT_OBJECT_0;
+        told || Instant::now() > self.until
     }
 }
 
@@ -164,7 +175,7 @@ impl Drop for Playing {
     fn drop(&mut self) {
         // SAFETY: the device was opened by `start` and is closed here, once. `waveOutReset` gives the header back, and only
         // a header that Windows let go of is freed; one it did not is left to it, with its bytes. One that was never
-        // prepared counts as let go of.
+        // prepared counts as let go of. The event is closed once the device is.
         unsafe {
             let _ = waveOutReset(self.out);
             if waveOutUnprepareHeader(self.out, self.header, SIZE) == 0 {
@@ -172,7 +183,10 @@ impl Drop for Playing {
             } else {
                 std::mem::forget(std::mem::take(&mut self.sound));
             }
-            let _ = waveOutClose(self.out);
+            // A device that does not close may still set the event.
+            if waveOutClose(self.out) == 0 {
+                let _ = CloseHandle(self.told);
+            }
         }
     }
 }

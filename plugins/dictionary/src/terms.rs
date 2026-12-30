@@ -109,7 +109,7 @@ fn mark(c: char) -> bool {
         || matches!(c, '\u{fe30}'..='\u{fe6b}' | '\u{ff01}'..='\u{ff65}')
 }
 
-fn han(c: char) -> bool {
+pub(crate) fn han(c: char) -> bool {
     matches!(c, '々' | '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
 }
 
@@ -138,8 +138,8 @@ fn few_letters(bare: &str) -> bool {
     let (Some(run), None) = (runs.next(), runs.next()) else {
         return !bare.contains(|c: char| c.is_ascii_alphanumeric());
     };
-    // 密码, 口令, 账号.
-    let names = |before: &str| before.ends_with(['码', '令', '号']);
+    // 密码, 口令, 账号, and as they are written in Taiwan.
+    let names = |before: &str| before.ends_with(['码', '碼', '令', '号', '號']);
     run.len() <= 4
         && run.contains(|c: char| c.is_ascii_alphabetic())
         && run.bytes().filter(u8::is_ascii_digit).count() < 2
@@ -148,9 +148,22 @@ fn few_letters(bare: &str) -> bool {
             .is_some_and(|(before, _)| names(before))
 }
 
+/// The simplified form of what [`sentence`] looks for.
+fn simple(c: char) -> char {
+    const PAIRS: &str = "們们剛刚週周這这個个會会沒没給给現现經经馬马麼么裡里裏里誰谁嗎吗為为終终結结斷断鄉乡國国總总";
+    let mut pairs = PAIRS.chars();
+    while let (Some(from), Some(to)) = (pairs.next(), pairs.next()) {
+        if c == from {
+            return to;
+        }
+    }
+    c
+}
+
 /// Somebody who does something, or when. Of ECDICT's 158,000 Chinese meanings of 3 to 12 characters these are in some 800, most
 /// of which are sentences.
 fn sentence(text: &str, long: usize) -> bool {
+    let text: &str = &text.chars().map(simple).collect::<String>();
     #[rustfmt::skip]
     const WHEN: &[&str] = &[
         "今天", "今晚", "今早", "明天", "明晚", "明早", "昨天", "昨晚", "刚才", "刚刚", "上周", "下周", "这周", "本周",
@@ -776,6 +789,10 @@ mod tests {
             ("一二三四五六七八九十百千万", "other"),
             ("今天天气很好。", "other"),
             ("你好吗？", "other"),
+            ("你好嗎", "other"),
+            ("他們已經走了", "other"),
+            ("你們週末去嗎", "other"),
+            ("國際會議", "chinese 國際會議"),
             ("走吧!", "other"),
             ("我今天不想去上班", "other"),
             ("先查，再打开", "other"),
@@ -795,6 +812,8 @@ mod tests {
             ("3D打印", "chinese 3D打印"),
             ("卡拉OK", "chinese 卡拉OK"),
             ("密码ab1c", "other"),
+            ("密碼ab", "other"),
+            ("帳號ab", "other"),
             ("账号love", "other"),
             ("爱a1b2", "other"),
             ("爱password", "other"),

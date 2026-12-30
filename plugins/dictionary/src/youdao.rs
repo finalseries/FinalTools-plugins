@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::kinds::{Accent, Entry, Example, Found, Sense, Word};
+use crate::terms;
 
 /// The answer is not one of Youdao's, or its form has changed.
 #[derive(Debug, PartialEq, Eq)]
@@ -58,7 +59,8 @@ pub fn read(body: &[u8]) -> Result<Found, Odd> {
     let input = clean(answer["input"].as_str().ok_or(Odd)?, TERM);
     let examples = examples(&answer["blng_sents_part"]["sentence-pair"]);
     let (entry, english, understood) = if has_chinese(&input) {
-        let (english, understood) = english(&answer, &input);
+        let (english, read) = english(&answer, &input);
+        let understood = read || !english.is_empty();
         (None, english, understood)
     } else {
         let entry = entry(&answer["ec"], &input).or_else(|| from_web(&answer["web_trans"], &input));
@@ -405,7 +407,7 @@ fn stem(key: &str) -> &str {
 }
 
 fn has_chinese(text: &str) -> bool {
-    text.contains(|c| matches!(c, '\u{3400}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{3ffff}'))
+    text.contains(terms::han)
 }
 
 /// `（喜欢； 爱好） like; be fond of` is `like; be fond of`, `{数} idempotent` is `idempotent`.
@@ -869,6 +871,16 @@ mod tests {
         assert_eq!(split_part("n.去"), ("n.", "去"));
         assert_eq!(split_part("etc. 等等"), ("", "etc. 等等"));
         assert_eq!(split_part("去"), ("", "去"));
+    }
+
+    #[test]
+    fn what_only_the_web_has_is_read_though_the_dictionary_has_nothing() {
+        for input in ["氛围编程", "〇", "々"] {
+            let web =
+                json!({"web-translation": [{"key": input, "trans": [{"value": "vibe coding"}]}]});
+            let found = of(json!({"input": input, "ce": {"word": []}, "web_trans": web})).unwrap();
+            assert_eq!(found.english[0].word, "vibe coding", "{input}");
+        }
     }
 
     #[test]

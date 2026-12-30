@@ -60,7 +60,7 @@ fn spellings(key: &str) -> Vec<String> {
 fn guesses(word: &str) -> Vec<String> {
     let mut all = Vec::new();
     let mut add = |stem: &str, end: &str| {
-        if stem.len() + end.len() > 2 {
+        if stem.chars().count() + end.len() > 2 {
             all.push(format!("{stem}{end}"));
         }
     };
@@ -95,7 +95,7 @@ fn guesses(word: &str) -> Vec<String> {
         add(stem, "");
         let mut back = stem.chars().rev();
         if let (Some(last), Some(before)) = (back.next(), back.next()) {
-            if last == before && stem.len() > 2 {
+            if last == before && stem.chars().count() > 2 {
                 add(&stem[..stem.len() - last.len_utf8()], "");
             }
         }
@@ -359,6 +359,13 @@ mod tests {
             .iter()
             .map(|first| block(DATA, first).unwrap().opened().unwrap())
             .collect()
+    }
+
+    /// In letters and not in bytes, as `build.py` counts.
+    #[test]
+    fn a_form_is_as_long_as_its_letters() {
+        assert!(guesses("rés").is_empty());
+        assert_eq!(guesses("cafés"), ["café"]);
     }
 
     #[test]

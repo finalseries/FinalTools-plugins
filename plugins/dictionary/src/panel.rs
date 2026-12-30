@@ -129,7 +129,8 @@ pub(crate) enum Keeps {
 enum Job {
     Look(String),
     Voice(Clip),
-    Save,
+    /// With the row of the settings it is for.
+    Save(Option<String>),
     Write,
 }
 
@@ -146,13 +147,13 @@ pub struct Panel {
     open: bool,
     /// The settings are looked at.
     setting: bool,
-    /// The row that was set last.
+    /// The row that is being set.
     set: Option<String>,
     text: String,
     /// What the text comes to.
     page: Page,
-    /// What was opened from a list on it.
-    over: Option<Page>,
+    /// What was opened from a list on it, and from a list on that.
+    over: Vec<Page>,
     drawn: Option<Tree>,
     /// When the first tree is due, if no text comes before.
     first: Option<u64>,
@@ -187,7 +188,7 @@ impl Panel {
             set: None,
             text: String::new(),
             page: Page::Empty,
-            over: None,
+            over: Vec::new(),
             drawn: None,
             first: None,
             due: None,
@@ -242,7 +243,7 @@ impl Panel {
         self.take_record(record, payload);
         self.open = true;
         self.text.clear();
-        (self.page, self.over) = (Page::Empty, None);
+        (self.page, self.over) = (Page::Empty, Vec::new());
         (self.drawn, self.wrote) = (None, None);
         self.turned();
         self.first = Some(self.desktop.millis() + FIRST);
@@ -262,12 +263,12 @@ impl Panel {
         self.open = false;
         // What was on show is not looked up again by what the settings do.
         self.text.clear();
-        (self.page, self.over) = (Page::Empty, None);
+        (self.page, self.over) = (Page::Empty, Vec::new());
         self.desktop.hush();
         (self.first, self.due, self.since, self.say) = (None, None, None, None);
         self.drawn = None;
         // The host answers these no more.
-        self.jobs.retain(|_, job| matches!(job, Job::Save));
+        self.jobs.retain(|_, job| matches!(job, Job::Save(_)));
     }
 
     /// With the panel or the settings open already, what is here is newer than the record.
@@ -305,11 +306,15 @@ impl Panel {
 
     fn typed(&mut self, text: String) {
         let page = self.read(&text);
-        let same = page == self.page && (self.over.is_none() || text == self.text);
+        let typed = text != self.text;
+        let same = page == self.page && (self.over.is_empty() || !typed);
         self.text = text;
         if !same {
-            (self.page, self.over) = (page, None);
+            (self.page, self.over) = (page, Vec::new());
             self.turned();
+        } else if typed && self.due.is_some() {
+            // A blank after the word: the person still types.
+            self.due = Some(self.desktop.millis() + PAUSE);
         }
         self.draw();
     }
@@ -345,7 +350,7 @@ impl Panel {
     }
 
     fn page(&self) -> &Page {
-        self.over.as_ref().unwrap_or(&self.page)
+        self.over.last().unwrap_or(&self.page)
     }
 
     /// Another page is on show.
@@ -370,6 +375,8 @@ impl Panel {
     /// Opens what a list or an answer names, which is no sentence whatever it looks like.
     fn open_word(&mut self, word: &str) {
         self.note();
+        // Long Chinese that was looked up before may be a sentence all the same: that is asked for again.
+        let theirs = matches!(self.page(), Page::Empty);
         let page = match self.read(word) {
             page @ (Page::Word { inside: None, .. } | Page::Chinese(_)) => page,
             _ => Page::Word {
@@ -378,14 +385,17 @@ impl Panel {
                 inside: None,
             },
         };
-        self.go(page);
+        self.go(page, !theirs);
     }
 
-    fn go(&mut self, page: Page) {
-        self.over = Some(page);
+    /// `ours`: it is named by the words here or by Youdao, and not by what the person typed once.
+    fn go(&mut self, page: Page, ours: bool) {
+        self.over.push(page);
         self.turned();
         // Nobody types, and the person chose it: there is nothing to wait for.
-        self.ask();
+        if ours || self.at_once() {
+            self.ask();
+        }
     }
 
     /// What Youdao is still to be asked.
@@ -460,6 +470,13 @@ impl Panel {
                     let entry = (self.books.look)(&word.word);
                     word.meaning = entry.map(|e| gist(&e)).unwrap_or_default();
                 }
+                // What is on show is not the oldest, however long ago it was asked for.
+                let page = self.over.last().unwrap_or(&self.page);
+                let on_show = |(of, _): &(String, Found)| page.query() == Some(of);
+                if let Some(at) = self.found.iter().position(on_show) {
+                    let shows = self.found.remove(at);
+                    self.found.extend(shows);
+                }
                 keep(&mut self.found, query, found, MOST_FOUND);
             }
             Err(trouble) if shown => self.trouble = Some(trouble),
@@ -524,7 +541,7 @@ impl Panel {
 
     fn save(&mut self) {
         if self.keeps == Keeps::Yes {
-            let request = self.begin(Job::Save);
+            let request = self.begin(Job::Save(self.set.clone()));
             let record = self.kept.record();
             self.sent.push(mark(&record));
             self.remote.save(request, &record);
@@ -532,14 +549,16 @@ impl Panel {
     }
 
     fn saved(&mut self, request: RequestId, outcome: &SaveOutcome) {
-        let job = self.jobs.remove(&request);
+        let Some(Job::Save(row)) = self.jobs.remove(&request) else {
+            return;
+        };
         // With both closed the next of them to open sees to it (`take_record`).
         let away = !self.open && !self.setting;
-        if job.is_none() || *outcome == SaveOutcome::Saved || away {
+        if *outcome == SaveOutcome::Saved || away {
             return;
         }
         let text = "没能保存，请再试一次";
-        let row = self.set.clone().filter(|_| self.setting);
+        let row = row.filter(|_| self.setting);
         let mut page = self.settings();
         if let Some(row) = row.filter(|row| page.row(row).is_some()) {
             page.trouble = Some(Refusal {
@@ -580,20 +599,16 @@ impl Panel {
                 self.note();
                 self.copy(&text, "");
             }
-            "accent" => {
-                self.kept.accent = match self.kept.accent {
-                    Accent::Uk => Accent::Us,
-                    Accent::Us => Accent::Uk,
-                };
-                self.say = None;
-                self.save();
-            }
+            "accent" => self.set_accent(match self.kept.accent {
+                Accent::Uk => Accent::Us,
+                Accent::Us => Accent::Uk,
+            }),
             "again" => {
                 self.trouble = None;
                 self.ask();
             }
             "back" => {
-                self.over = None;
+                self.over.pop();
                 self.turned();
             }
             "first" => self.pick_first(false),
@@ -664,7 +679,7 @@ impl Panel {
     fn take(&mut self, word: &str, details: bool) {
         if let Page::Parts(entries) = self.page() {
             if let Some(entry) = entries.iter().find(|e| e.word == word).cloned() {
-                self.go(Page::word(entry));
+                self.go(Page::word(entry), true);
             }
         } else if matches!(self.page(), Page::Chinese(_)) && !details {
             self.give(word);
@@ -799,6 +814,13 @@ impl Panel {
         }
     }
 
+    fn set_accent(&mut self, accent: Accent) {
+        self.kept.accent = accent;
+        // What is on its way is in the other one.
+        self.say = None;
+        self.save();
+    }
+
     fn go_online(&mut self, online: bool) {
         self.kept.online = online;
         self.save();
@@ -827,7 +849,7 @@ impl Panel {
             trouble: self.trouble,
             kept: &self.kept,
             keeps: self.keeps,
-            back: self.over.is_some(),
+            back: !self.over.is_empty(),
             wrote: self.wrote.is_some(),
             all: !self.remote.takes_settings(),
         });
@@ -839,7 +861,7 @@ impl Panel {
 
     pub fn settings_open(&mut self, record: Option<RecordOutcome>, payload: &[u8]) {
         self.take_record(record, payload);
-        (self.setting, self.set) = (true, None);
+        self.setting = true;
     }
 
     pub fn settings_closed(&mut self) {
@@ -851,6 +873,13 @@ impl Panel {
     }
 
     pub fn changed(&mut self, id: &str, value: &Value) -> Result<(), String> {
+        self.set = Some(id.into());
+        let done = self.change(id, value);
+        self.set = None;
+        done
+    }
+
+    fn change(&mut self, id: &str, value: &Value) -> Result<(), String> {
         if id == "restart" {
             self.restart();
         } else if self.keeps != Keeps::Yes {
@@ -860,8 +889,7 @@ impl Panel {
                 ("online", Value::On(on)) => self.go_online(*on),
                 ("accent", Value::Chosen(accent)) => {
                     let uk = accent == view::UK;
-                    self.kept.accent = if uk { Accent::Uk } else { Accent::Us };
-                    self.save();
+                    self.set_accent(if uk { Accent::Uk } else { Accent::Us });
                 }
                 ("remember", Value::On(on)) => {
                     self.kept.remember = *on;
@@ -874,7 +902,6 @@ impl Panel {
                 _ => return Ok(()),
             }
         }
-        self.set = Some(id.into());
         self.draw();
         Ok(())
     }

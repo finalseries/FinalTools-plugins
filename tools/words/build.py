@@ -444,7 +444,7 @@ def main():
         row, more = rows.get(key), extra.get(key)
         w = Word()
         w.key, w.row, w.of, w.rank = key, row, "", rank.get(key, 0)
-        if more and more["alone"]:
+        if more and (more["alone"] or not row):
             w.head, w.uk, w.us, w.of, w.senses = more["head"], more["uk"], more["us"], more["of"], more["senses"]
             if row and not w.uk and not w.us:
                 w.uk, w.us = sound(row["phonetic"])
@@ -584,13 +584,18 @@ def main():
             if w:
                 keep[key] = w
                 if w.of:
-                    keep.setdefault(w.of, make(w.of))
+                    base = make(w.of)
+                    if not base:
+                        sys.exit("%s is said to be a form of %s, of which there is nothing" % (key, w.of))
+                    keep.setdefault(w.of, base)
         count, more = write(keep, rank)
         if len(more) > LIMIT:
             print("tier %2d: %6d words, %d bytes: too much, left out" % (t, len(tiers[t]), len(more)))
             break
         blob = more
         print("tier %2d: %6d words, %6d with it, %6d records, %d bytes" % (t, len(tiers[t]), len(keep), count, len(blob)))
+    if not blob:
+        sys.exit("The first tier alone is larger than LIMIT: %s stays as it was" % OUT)
     print("sha256", hashlib.sha256(blob).hexdigest(), "zlib", zlib.ZLIB_RUNTIME_VERSION)
     with open(OUT, "wb") as f:
         f.write(blob)
