@@ -15,6 +15,7 @@ use std::time::Duration;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::*;
 
+use crate::place::take_away;
 use crate::{Failed, Go, Result, To};
 
 /// A longer one would be many hundred megabytes.
@@ -370,7 +371,7 @@ impl Palette {
 
 impl Drop for Palette {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        take_away(&self.0);
     }
 }
 
