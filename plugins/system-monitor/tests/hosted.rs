@@ -22,12 +22,13 @@ use sample::{again, Sample};
 use serde_json::json;
 use system_monitor::words::{self, Word};
 use system_monitor::{links, services};
-use windows::core::{HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Services::*;
 use windows::Win32::System::SystemInformation::{GetSystemTime, SetSystemTime};
 use windows::Win32::System::Time::FileTimeToSystemTime;
@@ -314,9 +315,23 @@ fn is_there(name: &str) -> bool {
 /// Whether it was put there by [`New::put`]: only that runs this program with names for it. It is asked of the registry, as
 /// some of them do not say what they run.
 fn is_own(name: &str) -> bool {
-    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}");
-    let said = output(&["reg.exe", "query", &key, "/v", "ImagePath"]);
-    said.contains("hosted") && said.contains(" names=Sm")
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
+    let mut path = [0_u16; 1024];
+    let mut bytes = size_of_val(&path) as u32;
+    // SAFETY: the place is of the length said, and all outlive the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &HSTRING::from(key),
+            w!("ImagePath"),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            None,
+            Some(path.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let path = String::from_utf16_lossy(&path);
+    read.is_ok() && path.contains("hosted") && path.contains(" names=Sm")
 }
 
 fn removes(name: &str) {
@@ -853,10 +868,7 @@ impl Clock {
         only_where_it_can_be_set_back();
         // SAFETY: the place outlives the calls.
         unsafe {
-            let clock = Clock {
-                then: SystemTime::now(),
-                since: Instant::now(),
-            };
+            let (now, since) = (SystemTime::now(), Instant::now());
             let then = GetSystemTime();
             let back = SYSTEMTIME {
                 wYear: then.wYear - 10,
@@ -865,7 +877,8 @@ impl Clock {
                 ..then
             };
             SetSystemTime(&back).unwrap();
-            clock
+            // Only now is there something to put right.
+            Clock { then: now, since }
         }
     }
 }

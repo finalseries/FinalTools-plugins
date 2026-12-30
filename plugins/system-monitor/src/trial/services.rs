@@ -67,12 +67,17 @@ pub fn states(mut all: Vec<RawService>) -> Vec<RawService> {
     }
     for line in text("service-states").unwrap_or_default().lines() {
         // There may be spaces in a name.
-        let mut parts = line.rsplitn(3, ' ');
-        let (Some(pid), Some(state), Some(name)) = (parts.next(), parts.next(), parts.next())
-        else {
+        let last = |of: &str| {
+            let (rest, last) = of.trim_end().rsplit_once(char::is_whitespace)?;
+            Some((rest.trim_end().to_owned(), last.to_owned()))
+        };
+        let Some((rest, pid)) = last(line) else {
             continue;
         };
-        let name = units(name);
+        let Some((name, state)) = last(&rest) else {
+            continue;
+        };
+        let name = units(&name);
         for of in all.iter_mut().filter(|of| of.name == name) {
             of.state = state.parse().unwrap_or(of.state);
             of.pid = pid.parse().unwrap_or(of.pid);

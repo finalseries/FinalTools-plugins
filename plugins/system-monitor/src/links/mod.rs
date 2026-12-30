@@ -131,6 +131,16 @@ pub struct Key {
     nth: usize,
 }
 
+impl Key {
+    /// The same for all that are only different in their states. Those are of one process: its number and the time are in it.
+    fn of_all(&self) -> Key {
+        Key {
+            nth: 0,
+            ..self.clone()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Link {
     pub key: Key,
@@ -191,7 +201,7 @@ enum Owner {
     Later,
 }
 
-/// That of each, as long as this window is there (SM-REQ-824).
+/// That of each by [`Key::of_all`], as long as this window is there (SM-REQ-824).
 type Confirmed = HashMap<Key, Owner>;
 
 /// Whose it is. The number alone does not say it: the one that opened it may have ended, and another have its number. So
@@ -208,7 +218,7 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
     let Some((id, name)) = running.get(&key.owner) else {
         return unsure(Doubt::Gone);
     };
-    match before.get(key) {
+    match before.get(&key.of_all()) {
         Some(Owner::Is(before)) => {
             return match id.is(before) {
                 true => Host::Of(*id, name.clone()),
@@ -231,7 +241,7 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
 /// unless it is the very same (SM-REQ-815).
 pub fn host_now(key: &Key, before: &Identity) -> Host {
     let running = Shared::default().after(Instant::now());
-    let before = Confirmed::from([(key.clone(), Owner::Is(*before))]);
+    let before = Confirmed::from([(key.of_all(), Owner::Is(*before))]);
     host(key, running.ok().as_deref(), &before)
 }
 
@@ -341,14 +351,15 @@ impl Reader {
         let links = links.into_iter().map(|mut link| {
             link.host = host(&link.key, running, &self.confirmed);
             // What was found first stays so.
-            let owner = self.confirmed.get(&link.key).copied().or(match &link.host {
+            let key = link.key.of_all();
+            let owner = self.confirmed.get(&key).copied().or(match &link.host {
                 Host::Of(id, _) => Some(Owner::Is(*id)),
                 Host::Unsure(_, Doubt::Gone) => Some(Owner::Gone),
                 Host::Unsure(_, Doubt::Later) => Some(Owner::Later),
                 _ => None,
             });
             if let Some(owner) = owner {
-                confirmed.insert(link.key.clone(), owner);
+                confirmed.insert(key, owner);
             }
             Arc::new(link)
         });
@@ -475,6 +486,21 @@ pub(crate) mod tests {
             let host = one(&mut own, 100, Some(&running(&[(7, began, 2)])));
             assert!(matches!(host, Host::Unsure(7, Doubt::Later)), "{host:?}");
         }
+    }
+
+    /// The same when there were two in different states, and nobody can say which of them is left.
+    #[test]
+    fn one_that_is_numbered_anew_has_the_owner_that_was_found() {
+        let mut own = reader();
+        let mut read = |states: &[u32], began, sequence| {
+            let all = states.iter().map(|s| raw("10.0.0.1", Some(*s), 7, 100));
+            let links = super::together(false, all.collect(), &mut own.numbers);
+            own.join(links, Some(&running(&[(7, began, sequence)])))
+        };
+        assert!(read(&[5, 8], 90, 1).iter().all(|l| l.host.id().is_some()));
+        let left = read(&[6], 10, 2);
+        assert_eq!(left[0].key.nth, 2);
+        assert!(matches!(left[0].host, Host::Unsure(7, Doubt::Another)));
     }
 
     /// SM-REQ-828: what is chosen is never another one, whichever of them goes or changes.
