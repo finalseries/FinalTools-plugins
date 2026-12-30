@@ -197,7 +197,8 @@ struct Asking {
 #[derive(Default)]
 struct Armed {
     pointer: bool,
-    keys: bool,
+    enter: bool,
+    space: bool,
     /// Of the press that ends just now.
     counts: bool,
 }
@@ -217,14 +218,26 @@ impl Armed {
 
     /// One that is held down says so again and again, and is not pressed anew.
     fn key_down(&mut self, event: &KeyDownEvent, is_ready: bool) {
-        if presses(&event.keystroke) && !event.is_held {
-            self.keys = is_ready;
+        if event.is_held {
+            return;
+        }
+        if let Some(key) = self.key(&event.keystroke) {
+            *key = is_ready;
         }
     }
 
     fn key_up(&mut self, event: &KeyUpEvent) {
-        if presses(&event.keystroke) {
-            self.counts = std::mem::take(&mut self.keys);
+        if let Some(key) = self.key(&event.keystroke) {
+            self.counts = std::mem::take(key);
+        }
+    }
+
+    /// Both may be down at once.
+    fn key(&mut self, keystroke: &Keystroke) -> Option<&mut bool> {
+        match &*keystroke.key {
+            "enter" => Some(&mut self.enter),
+            "space" => Some(&mut self.space),
+            _ => None,
         }
     }
 

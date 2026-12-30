@@ -635,6 +635,13 @@ fn a_press_counts_by_when_it_began_itself() {
     );
     armed.key_up(&up("space"));
     assert!(!armed.take());
+    // Both keys at once: the early one goes up first.
+    armed.key_down(&down("enter"), false);
+    armed.key_down(&down("space"), true);
+    armed.key_up(&up("enter"));
+    assert!(!armed.take());
+    armed.key_up(&up("space"));
+    assert!(armed.take());
     armed.pointer_down(&pointer_down(left), true);
     armed.pointer_up(&pointer_up(left));
     assert!(armed.take());
