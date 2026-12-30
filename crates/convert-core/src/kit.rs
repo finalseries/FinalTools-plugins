@@ -65,7 +65,7 @@ struct Piece {
 /// The one that was fetched into this folder, or the first the person has that will do.
 pub fn find(folder: &Path) -> Option<PathBuf> {
     let own = folder.join(PROGRAM.name);
-    if fs::metadata(&own).is_ok_and(|m| m.len() == PROGRAM.size) {
+    if is(&own, &PROGRAM) {
         return Some(own);
     }
     let all = std::env::var_os("PATH")?;
@@ -76,12 +76,34 @@ pub fn find(folder: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file() && will_do(p))
 }
 
+/// Whether it is what was published, still. That takes a fifth of a second.
+fn is(file: &Path, piece: &Piece) -> bool {
+    let read = || -> Result<bool> {
+        let mut from = File::open(file)?;
+        if from.metadata()?.len() != piece.size {
+            return Ok(false);
+        }
+        let mut checked = Checked::new(io::sink())?;
+        io::copy(&mut from, &mut checked)?;
+        Ok(checked.hash()? == piece.hash)
+    };
+    read().unwrap_or(false)
+}
+
 fn will_do(program: &Path) -> bool {
-    let said = Command::new(program)
-        .arg("-version")
-        .creation_flags(NO_WINDOW)
-        .output();
-    said.is_ok_and(|said| has_all(&String::from_utf8_lossy(&said.stdout)))
+    let says = |args: &[&str]| {
+        let mut run = Command::new(program);
+        let said = run.args(args).creation_flags(NO_WINDOW).output();
+        said.map_or(String::new(), |s| {
+            String::from_utf8_lossy(&s.stdout).into_owned()
+        })
+    };
+    has_all(&says(&["-version"])) && is_new(&says(&["-hide_banner", "-h", "long"]))
+}
+
+/// By the newest of what it is told: that came with version 4.4.
+fn is_new(help: &str) -> bool {
+    help.lines().any(|l| l.starts_with("-stats_period"))
 }
 
 fn has_all(said: &str) -> bool {
@@ -127,14 +149,14 @@ fn piece(folder: &Path, piece: &Piece, go: &Go, tell: &dyn Fn(f32)) -> Result<Pa
 }
 
 /// A file, and what is written to it so far in a few bytes.
-struct Checked {
-    file: File,
+struct Checked<W> {
+    file: W,
     size: u64,
     hash: BCRYPT_HASH_HANDLE,
 }
 
-impl Checked {
-    fn new(file: File) -> Result<Checked> {
+impl<W: Write> Checked<W> {
+    fn new(file: W) -> Result<Checked<W>> {
         let mut hash = BCRYPT_HASH_HANDLE::default();
         // SAFETY: writes the handle, which is given back when this is dropped.
         let made = unsafe { BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &mut hash, None, None, 0) };
@@ -155,7 +177,7 @@ impl Checked {
     }
 }
 
-impl Write for Checked {
+impl<W: Write> Write for Checked<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let n = self.file.write(bytes)?;
         // SAFETY: the handle is one, and the bytes live through the call.
@@ -169,7 +191,7 @@ impl Write for Checked {
     }
 }
 
-impl Drop for Checked {
+impl<W> Drop for Checked<W> {
     fn drop(&mut self) {
         // SAFETY: nothing uses it any more.
         let _ = unsafe { BCryptDestroyHash(self.hash) };
@@ -280,6 +302,28 @@ mod tests {
         ));
         assert!(!has_all(&all.replace("ffmpeg", "other")));
         assert!(!has_all(""));
+    }
+
+    #[test]
+    fn one_that_is_too_old_will_not_do() {
+        assert!(is_new("Advanced options:\n-stats_period <time>  set the"));
+        assert!(!is_new("Advanced options:\n-stats              print"));
+    }
+
+    #[test]
+    fn one_that_was_changed_since_is_not_taken() {
+        let folder = Folder::new("changed");
+        let file = folder.0.join("a");
+        let abc = Piece {
+            size: 3,
+            hash: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            ..LICENSE
+        };
+        assert!(!is(&file, &abc));
+        fs::write(&file, "abc").unwrap();
+        assert!(is(&file, &abc));
+        fs::write(&file, "abd").unwrap();
+        assert!(!is(&file, &abc));
     }
 
     #[test]

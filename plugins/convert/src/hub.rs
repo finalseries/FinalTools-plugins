@@ -482,6 +482,13 @@ impl Hub {
         self.running = None;
         if job.lacks && !job.cancelled {
             job.lacks = false;
+            if self.may_fetch {
+                // The person said so while this one was looking.
+                if let Some(job) = self.job.take() {
+                    self.waiting.push_front(job);
+                }
+                return self.next();
+            }
             if let (Some(ring), true) = (&self.ring, self.on_ring == Some(job.number)) {
                 ring.say(Say::Ask {
                     what: "还缺 FFmpeg".into(),

@@ -32,7 +32,7 @@
 
 ## FFmpeg
 
-视频和音频由 [FFmpeg](https://ffmpeg.org/) 来转。电脑里已有的（在 `PATH` 里，而且带有要用的编码器）直接用；没有就先问，同意后从 [gyan.dev 在 GitHub 的发布页](https://github.com/GyanD/codexffmpeg/releases/tag/9.1)下载 9.1 essentials 里的 `ffmpeg.exe`，约 37 MB，装好占 106 MB，只要一次。它的 SHA-256 写在插件里，一样才会使用。它放在插件自己的文件夹的 `ffmpeg` 里，随插件一起移除。
+视频和音频由 [FFmpeg](https://ffmpeg.org/) 来转。电脑里已有的（在 `PATH` 里，4.4 或更新，而且带有要用的编码器）直接用；没有就先问，同意后从 [gyan.dev 在 GitHub 的发布页](https://github.com/GyanD/codexffmpeg/releases/tag/9.1)下载 9.1 essentials 里的 `ffmpeg.exe`，约 37 MB，装好占 106 MB，只要一次。它的 SHA-256 写在插件里，每次用之前都核对，一样才会使用。它放在插件自己的文件夹的 `ffmpeg` 里，随插件一起移除。
 
 FFmpeg 是另一个程序，插件只是运行它，插件包里没有它。这一份的许可是 GPL-3.0，许可文字和它放在一起，源代码在上面的发布页和 [FFmpeg 的网站](https://ffmpeg.org/download.html)。
 

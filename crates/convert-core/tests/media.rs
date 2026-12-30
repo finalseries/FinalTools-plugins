@@ -145,6 +145,15 @@ fn old_and_odd_ones_become_what_everything_plays() {
     has(&made, plain);
     has(&made, &["bt709"]);
     has(&room.made(&hdr, To::Gif), &["Input #0, gif"]);
+    let bright =
+        "-map 0:v -vf setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc \
+        -c:v libvpx-vp9 -profile:v 2 -pix_fmt yuv420p10le -deadline realtime -cpu-used 8";
+    let bright = room.put("d.mkv", 1.0, bright);
+    has(&room.about(&bright), &["smpte2084"]);
+    has(
+        &room.made(&bright, To::Webm),
+        &["Video: vp9", "yuv420p(", "bt709"],
+    );
     let turned = format!("{PLAIN} -metadata:s:v rotate=90");
     let turned = room.put("c.mov", 1.0, &turned);
     has(&room.made(&turned, To::Mp4), &["Video: h264"]);
@@ -182,6 +191,11 @@ fn it_says_why_not_and_leaves_nothing() {
         "-c:v libx264 -preset ultrafast -r 1 -c:a aac",
     );
     assert!(matches!(failed(&long, To::Gif), Failed::TooLong));
+    // One that was written as it was recorded does not say how long it is.
+    let live = "-map 0:v -c:v libvpx -deadline realtime -cpu-used 8 -r 1 -f webm -live 1";
+    let live = room.put("g.webm", 61.0 + 2.0, live);
+    has(&room.about(&live), &["Duration: N/A"]);
+    assert!(matches!(failed(&live, To::Gif), Failed::TooLong));
     let broken = room.folder.join("d.mp4");
     fs::write(&broken, "none").unwrap();
     assert!(matches!(failed(&broken, To::Mp4), Failed::Unknown));
@@ -191,7 +205,10 @@ fn it_says_why_not_and_leaves_nothing() {
     assert!(matches!(failed(&list, To::Mp4), Failed::Unknown));
     let gone = room.folder.join("f.mp4");
     assert!(matches!(failed(&gone, To::Mp4), Failed::File(_)));
-    assert_eq!(room.names(), ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4"]);
+    assert_eq!(
+        room.names(),
+        ["a.mp4", "b.mp4", "c.mp4", "d.mp4", "e.mp4", "g.webm"]
+    );
 }
 
 #[test]

@@ -3,26 +3,26 @@
 
 use std::cell::Cell;
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::windows::io::AsRawHandle;
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::process::{Command, Stdio};
 use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
-use windows::Win32::System::JobObjects::*;
-
+use crate::job::Job;
 use crate::place::take_away;
 use crate::{Failed, Go, Result, To};
 
 /// A longer one would be many hundred megabytes.
 const GIF_SECONDS: f64 = 60.0;
 const GIF_SIDE: u32 = 480;
-/// Of what was said of errors, no more than this is kept.
-const SAID: u64 = 64 << 10;
+/// Of what was said, no more than this is kept, and of a line no more than that. What is in a file is said after all its
+/// chapters, however many they are, and is kept as well.
+const SAID: usize = 64 << 10;
+const FACTS: usize = 1 << 20;
+const LINE: usize = 4 << 10;
+const FACT: [&str; 3] = ["Input #0, ", "Duration: ", "Stream #0:"];
 /// It is asked so often whether to go on.
 const STEP: Duration = Duration::from_millis(100);
 /// It leaves the computer to who works at it.
@@ -64,12 +64,12 @@ impl About {
         let mut about = About::default();
         let mut is_there = false;
         for line in said.lines().map(str::trim) {
-            if let Some(rest) = line.strip_prefix("Input #0, ") {
+            if let Some(rest) = line.strip_prefix(FACT[0]) {
                 is_there = true;
                 about.format = rest.split(", from ").next()?.into();
-            } else if let Some(rest) = line.strip_prefix("Duration: ") {
+            } else if let Some(rest) = line.strip_prefix(FACT[1]) {
                 about.seconds = seconds(rest.split(',').next()?);
-            } else if let Some(rest) = line.strip_prefix("Stream #0:") {
+            } else if let Some(rest) = line.strip_prefix(FACT[2]) {
                 about.add(rest);
             }
         }
@@ -125,8 +125,15 @@ pub fn make(
     go: &Go,
     tell: &dyn Fn(f32),
 ) -> Result<()> {
-    let about = about(program, from, go)?;
-    let palette = Palette::new();
+    let mut about = about(program, from, go)?;
+    // What was written as it was recorded does not say how long it is.
+    if let (To::Gif, None, Some(pictures)) = (to, about.seconds, &about.pictures) {
+        about.seconds = measured(program, from, pictures, go)?;
+    }
+    let palette = match to {
+        To::Gif => Palette::new()?,
+        _ => Palette::default(),
+    };
     for args in steps(&about, to, &palette.0)? {
         let last = args.is_last;
         let mut all = before(from);
@@ -136,17 +143,42 @@ pub fn make(
         // Sound and pictures are not as far as each other, and it says now the one, now the other.
         let most = Cell::new(0.0);
         run(program, &all, go, &|at| {
+            // Whatever the file says of itself.
+            is_short_enough(to, at)?;
             let part = whole.map_or(0.0, |w| (at / w).clamp(0.0, 1.0) as f32);
             if part > most.get() {
                 most.set(part);
                 tell(part);
             }
+            Ok(())
         })?;
     }
     if std::fs::metadata(out)?.len() == 0 {
         return Err(Failed::Damaged);
     }
     Ok(())
+}
+
+fn is_short_enough(to: To, seconds: f64) -> Result<()> {
+    match to {
+        To::Gif if seconds > GIF_SECONDS + 1.0 => Err(Failed::TooLong),
+        _ => Ok(()),
+    }
+}
+
+/// How long it is, by going through it. It is left as soon as it is too long for a GIF.
+fn measured(program: &Path, from: &Path, pictures: &Stream, go: &Go) -> Result<Option<f64>> {
+    let mut words = Words::default();
+    words.map(pictures);
+    words.say("-c copy -f null -");
+    let mut all = before(from);
+    all.extend(words.0.iter().map(OsString::from));
+    let seconds = Cell::new(0.0);
+    run(program, &all, go, &|at| {
+        seconds.set(at.max(seconds.get()));
+        is_short_enough(To::Gif, at)
+    })?;
+    Ok(Some(seconds.get()).filter(|s| *s > 0.0))
 }
 
 /// Before anything of what to do.
@@ -188,11 +220,11 @@ fn file(path: &Path) -> OsString {
 }
 
 fn about(program: &Path, from: &Path, go: &Go) -> Result<About> {
-    std::fs::File::open(from)?;
+    File::open(from)?;
     let mut all: Vec<OsString> = vec!["-hide_banner".into(), "-nostdin".into()];
     all.extend(input(from));
     // It says what is there, and that it was not told what to make.
-    let said = match run(program, &all, go, &|_| ()) {
+    let said = match run(program, &all, go, &|_| Ok(())) {
         Err(Failed::Said(said)) => said,
         Err(why) => return Err(why),
         Ok(()) => String::new(),
@@ -219,7 +251,7 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
             let is_plain = ["yuv420p(", "yuv420p,", "yuvj420p(", "yuvj420p,"]
                 .iter()
                 .any(|p| from.said.contains(p));
-            if is_timed && is_plain && from.is(&["h264"]) {
+            if is_timed && is_plain && from.is(&["h264"]) && !about.is_hdr() {
                 all.say("-c:v copy");
             } else {
                 all.say("-c:v libx264 -preset fast -crf 19 -vf");
@@ -238,7 +270,7 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
         To::Webm => {
             let from = pictures()?;
             all.map(from);
-            if about.has("matroska") && from.is(&["vp8", "vp9", "av1"]) {
+            if about.has("matroska") && from.is(&["vp8", "vp9", "av1"]) && !about.is_hdr() {
                 all.say("-c:v copy");
             } else {
                 all.say("-c:v libvpx-vp9 -crf 31 -b:v 0 -row-mt 1 -deadline good -cpu-used 4 -vf");
@@ -357,36 +389,76 @@ impl Words {
     }
 }
 
-/// The colours of a GIF, in a file that is gone with this.
+/// The colours of a GIF, in a file that is gone with this. There may be none.
+#[derive(Default)]
 struct Palette(PathBuf);
 
 impl Palette {
-    fn new() -> Palette {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let name = format!("finaltools-convert-{}-{n}.png", std::process::id());
-        Palette(std::env::temp_dir().join(name))
+    /// It is there from now on, so that it is nobody else's.
+    fn new() -> Result<Palette> {
+        let (folder, process) = (std::env::temp_dir(), std::process::id());
+        for n in 0..1000 {
+            let path = folder.join(format!("finaltools-convert-{process}-{n}.png"));
+            match File::create_new(&path) {
+                Ok(_) => return Ok(Palette(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
     }
 }
 
 impl Drop for Palette {
     fn drop(&mut self) {
-        take_away(&self.0);
+        if !self.0.as_os_str().is_empty() {
+            take_away(&self.0);
+        }
     }
 }
 
-/// Runs it to its end. `tell` hears at which second of the result it is. When it did not do what it was told, there is what it
+/// What was said, or as much of it as is of use.
+fn heard(from: impl Read) -> String {
+    let (mut from, mut said, mut facts) = (BufReader::new(from), String::new(), 0);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let got = from.by_ref().take(LINE as u64).read_until(b'\n', &mut line);
+        if !got.is_ok_and(|n| n > 0) {
+            return said;
+        }
+        let mut is_whole = line.ends_with(b"\n");
+        let words = String::from_utf8_lossy(&line);
+        if FACT.iter().any(|f| words.trim_start().starts_with(f)) {
+            facts += words.len();
+            if facts < FACTS {
+                said += words.trim_end();
+                said.push('\n');
+            }
+        } else if said.len() + words.len() < SAID {
+            said += words.trim_end();
+            said.push('\n');
+        }
+        // What is left of a line is not the start of one.
+        while !is_whole {
+            line.clear();
+            let got = from.by_ref().take(LINE as u64).read_until(b'\n', &mut line);
+            is_whole = line.ends_with(b"\n") || !got.is_ok_and(|n| n > 0);
+        }
+    }
+}
+
+/// Runs it to its end, or until `tell`, which hears at which second of the result it is, wants no more of it. When it did not do what it was told, there is what it
 /// said ([`Failed::Said`]), if that is not known to mean something else.
-fn run(program: &Path, args: &[OsString], go: &Go, tell: &dyn Fn(f64)) -> Result<()> {
-    let mut child = Command::new(program)
+fn run(program: &Path, args: &[OsString], go: &Go, tell: &dyn Fn(f64) -> Result<()>) -> Result<()> {
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(NO_WINDOW | BELOW_NORMAL)
-        .spawn()?;
-    let running = Running::new(&child);
-    let (Some(out), Some(mut errors)) = (child.stdout.take(), child.stderr.take()) else {
+        .stderr(Stdio::piped());
+    let (mut child, job) = Job::start(&mut command, NO_WINDOW | BELOW_NORMAL)?;
+    let (Some(out), Some(errors)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(io::Error::from(io::ErrorKind::BrokenPipe).into());
     };
     let (send, lines) = channel();
@@ -395,25 +467,20 @@ fn run(program: &Path, args: &[OsString], go: &Go, tell: &dyn Fn(f64)) -> Result
             let _ = send.send(line);
         }
     });
-    let said = std::thread::spawn(move || {
-        let mut said = Vec::new();
-        let _ = errors.by_ref().take(SAID).read_to_end(&mut said);
-        // It must not wait for somebody to hear the rest.
-        let _ = io::copy(&mut errors, &mut io::sink());
-        String::from_utf8_lossy(&said).into_owned()
-    });
+    // To its end: it must not wait for somebody to hear the rest.
+    let said = std::thread::spawn(move || heard(errors));
     let mut stopped = Ok(());
     loop {
         stopped = stopped.and(go.on());
         if stopped.is_err() {
-            running.stop(&mut child);
+            job.stop();
             break;
         }
         match lines.recv_timeout(STEP) {
             Ok(line) => {
                 let at = line.strip_prefix("out_time_us=");
                 if let Some(at) = at.and_then(|a| a.trim().parse::<f64>().ok()) {
-                    tell(at / 1e6);
+                    stopped = stopped.and(tell(at / 1e6));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -432,47 +499,6 @@ fn run(program: &Path, args: &[OsString], go: &Go, tell: &dyn Fn(f64)) -> Result
         return Err(io::Error::from(io::ErrorKind::StorageFull).into());
     }
     Err(Failed::Said(said))
-}
-
-/// The program and whatever it starts: what a package manager puts there only starts another one. They end with this process.
-struct Running(Option<HANDLE>);
-
-impl Running {
-    fn new(child: &Child) -> Running {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        // SAFETY: the limits live through the call, which is told their size. The child's handle is open as long as `child`.
-        unsafe {
-            let Ok(job) = CreateJobObjectW(None, None) else {
-                return Running(None);
-            };
-            let _ = SetInformationJobObject(
-                job,
-                JobObjectExtendedLimitInformation,
-                (&raw const limits).cast(),
-                size_of_val(&limits) as u32,
-            );
-            let _ = AssignProcessToJobObject(job, HANDLE(child.as_raw_handle()));
-            Running(Some(job))
-        }
-    }
-
-    fn stop(&self, child: &mut Child) {
-        if let Some(job) = self.0 {
-            // SAFETY: it is open until this is dropped.
-            let _ = unsafe { TerminateJobObject(job, 1) };
-        }
-        let _ = child.kill();
-    }
-}
-
-impl Drop for Running {
-    fn drop(&mut self) {
-        if let Some(job) = self.0.take() {
-            // SAFETY: nothing uses it any more.
-            let _ = unsafe { CloseHandle(job) };
-        }
-    }
 }
 
 #[cfg(test)]
@@ -516,6 +542,43 @@ At least one output file must be specified";
             None
         );
         assert_eq!(seconds("N/A"), None);
+    }
+
+    #[test]
+    fn what_is_in_it_is_heard_after_any_number_of_chapters() {
+        let (first, rest) = PHONE.split_once('\n').unwrap();
+        let chapter = "    Chapter #0:1: start 0.0, end 1.0\r\n";
+        let long = format!(
+            "    comment : {}Stream #0:7: Audio: none\n",
+            "x".repeat(LINE - 14)
+        );
+        let said = format!("{first}\n{long}{}{rest}", chapter.repeat(5000));
+        let heard = heard(said.as_bytes());
+        assert!(heard.len() < SAID + 1000);
+        assert_eq!(About::read(&heard), About::read(PHONE));
+    }
+
+    #[test]
+    fn what_is_too_bright_is_never_taken_over() {
+        let film = |codec: &str| {
+            let said = "Input #0, matroska,webm, from 'a':\n  Duration: N/A, start: 0\n  Stream #0:0: Video: ";
+            format!("{said}{codec}, yuv420p(tv, bt2020nc/bt2020/smpte2084), 640x360")
+        };
+        for (codec, to) in [("vp9", To::Webm), ("av1", To::Webm), ("h264", To::Mp4)] {
+            let bright = told(&film(codec), to).remove(0);
+            assert!(bright.contains("tonemap") && !bright.contains("copy"));
+            let plain = film(codec).replace("smpte2084", "bt709");
+            assert!(told(&plain, to)[0].contains("-c:v copy"));
+        }
+    }
+
+    #[test]
+    fn a_palette_is_its_own_and_gone_afterwards() {
+        let (a, b) = (Palette::new().unwrap(), Palette::new().unwrap());
+        assert!(a.0 != b.0 && a.0.exists());
+        let path = a.0.clone();
+        drop(a);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -280,6 +280,24 @@ fn it_is_asked_before_ffmpeg_is_fetched() {
 }
 
 #[test]
+fn a_yes_is_for_what_is_still_looking_too() {
+    let (mut hub, _heard) = hub();
+    hub.add(vec!["C:/none/a.wav".into()], To::Mp3, false);
+    hub.add(vec!["C:/none/b.wav".into()], To::Mp3, false);
+    hub.hear(Word::Worked(1, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(1, None));
+    hub.hear(Word::Event(Event::Clicked {
+        id: panel::FETCH.into(),
+    }));
+    hub.hear(Word::Worked(2, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(2, None));
+    assert!(hub.asks.is_empty() && hub.running.is_some());
+    // It is its turn again, and then the first one's.
+    assert_eq!(hub.job.as_ref().unwrap().number, 2);
+    assert_eq!(hub.waiting.len(), 1);
+}
+
+#[test]
 fn no_is_an_answer() {
     let (mut hub, _heard) = hub();
     hub.add(vec!["C:/none/b.wav".into()], To::Mp3, false);

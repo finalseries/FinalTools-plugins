@@ -17,8 +17,9 @@
 
 mod book;
 #[allow(unsafe_code)]
-pub mod kit;
+mod job;
 #[allow(unsafe_code)]
+pub mod kit;
 mod media;
 #[allow(unsafe_code)]
 mod picture;
