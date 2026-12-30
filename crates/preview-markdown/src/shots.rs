@@ -127,10 +127,10 @@ impl Shots {
         let mut shots = Shots::default();
         let mut known = HashMap::new();
         for (n, picture) in document.pictures.iter().enumerate() {
-            let named = match names(&picture.at) {
-                _ if n >= MOST => Err(Why::Many),
-                Ok(names) => Ok(names),
-                Err(refused) => Err(refused.into()),
+            let named = if n >= MOST {
+                Err(Why::Many)
+            } else {
+                names(&picture.at).map_err(Why::from)
             };
             let (file, why) = match named {
                 Ok(names) => {
@@ -705,6 +705,26 @@ mod tests {
         assert!(Test::new(&text).shots.is_empty());
         test.saw(&[MOST as u32], &[], 100);
         assert!(test.asked().is_empty());
+    }
+
+    #[test]
+    fn past_the_limit_even_a_refused_or_missing_picture_says_too_many() {
+        let pair = "![](https://example.org/a.png)![](missing.png)";
+        let text = "![](a.png)\n".repeat(MOST - 2) + pair + pair;
+        let mut test = Test::new(&text);
+        let last = MOST as u32 - 1;
+        test.saw(&[last - 1, last, last + 1, last + 2], &[], 100);
+        assert_eq!(test.asked(), [1]);
+        assert!(test.answer(refused(Why::NotFound), None));
+        assert_eq!(
+            &test.shots.says()[MOST - 2..],
+            [
+                Says::Not(Why::Web),
+                Says::Not(Why::NotFound),
+                Says::Not(Why::Many),
+                Says::Not(Why::Many),
+            ]
+        );
     }
 
     #[test]
