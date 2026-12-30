@@ -911,13 +911,15 @@ impl Person {
     pub fn killed_during(mut self, after: Duration, does: impl FnOnce(&Person)) {
         hurry(self.pid);
         let process = self.process.0 as usize;
-        let ends = std::thread::spawn(move || {
-            std::thread::sleep(after);
-            // SAFETY: the handle has the right for it, and lives until this thread is done.
-            unsafe { TerminateProcess(HANDLE(process as *mut _), 9).unwrap() };
+        // The thread ends in here whatever becomes of the other, so it never has the number of a handle that is closed.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(after);
+                // SAFETY: the handle has the right for it, and lives until this thread is done.
+                unsafe { TerminateProcess(HANDLE(process as *mut _), 9).unwrap() };
+            });
+            does(&self);
         });
-        does(&self);
-        ends.join().unwrap();
         // SAFETY: the handle lives and has the right for it.
         unsafe {
             // Nothing is asked of how long that takes.

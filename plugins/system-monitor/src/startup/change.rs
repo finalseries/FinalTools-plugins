@@ -55,6 +55,8 @@ pub enum Why {
     Refused(i32),
     /// Windows said that it was done, and it was not.
     NotTaken,
+    /// It is not known that the switches are on the disk, so what they are may not outlast the power.
+    NotOnDisk,
 }
 
 impl Outcome {
@@ -76,6 +78,7 @@ impl Outcome {
             Why::NoRecords => -15,
             Why::ToAsk(_) => -16,
             Why::NotTaken => -17,
+            Why::NotOnDisk => -18,
         };
         (kind, code)
     }
@@ -167,6 +170,11 @@ pub fn switch_off(world: &mut impl World, seen: &Seen) -> Outcome {
     let Records::Known(book) = world.records() else {
         return Outcome::Unchanged(Why::NoRecords);
     };
+    // The record that is there may still be of the switch on the disk, whoever has switched it on since. It is written over
+    // only once that is on the disk too.
+    if book.find(&seen.key).is_some() && !world.flush(&seen.key) {
+        return Outcome::Unchanged(Why::NotOnDisk);
+    }
     if let Err(why) = is_as_shown(world, seen) {
         return Outcome::Unchanged(why);
     }
@@ -254,8 +262,10 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
     };
     if saved == *to && is_same {
         // Windows would have it there in a while. Until then what the person is about to be told would not outlast the power.
-        world.flush(key);
-        return Outcome::Done;
+        return match world.flush(key) {
+            true => Outcome::Done,
+            false => Outcome::Unsure(Why::NotOnDisk),
+        };
     }
     let replaced = match what {
         Ok(None) => Why::Gone,
@@ -285,9 +295,11 @@ fn forget(world: &mut impl World, key: &Key, book: &Book) -> bool {
 }
 
 /// Those of the records that are over: the switch is there to be read, or gone, and is not what was written (SM-REQ-733).
+/// Of several for the same one the last counts, and all of them go with it.
 pub fn stale(book: &Book, mut saved: impl FnMut(&Key) -> Result<Saved, i32>) -> Vec<Key> {
     let is_over = |e: &&Entry| saved(&e.key).is_ok_and(|saved| saved != e.wrote);
     book.entries()
+        .filter(|e| book.find(&e.key).is_some_and(|last| std::ptr::eq(last, *e)))
         .filter(is_over)
         .map(|e| e.key.clone())
         .collect()
@@ -406,6 +418,8 @@ mod tests {
         is_busy: bool,
         broken: bool,
         full: bool,
+        /// Windows does not bring the switches to the disk.
+        stuck: bool,
         /// Windows says no, or says yes and does nothing.
         refuses: Option<Result<(), i32>>,
         meddle: Option<Meddle>,
@@ -450,6 +464,9 @@ mod tests {
         }
 
         fn flush(&mut self, _: &Key) -> bool {
+            if self.stuck {
+                return false;
+            }
             self.of.on_disk = self.of.switches.clone();
             self.step();
             true
@@ -702,6 +719,30 @@ mod tests {
         fake.full = false;
         assert!(clean(&mut fake));
         assert_eq!(fake.of.book, Book::default());
+        check_every_step(&fake);
+    }
+
+    /// Then it cannot be said that it is done, and the record stays for what may be found after the power is back.
+    #[test]
+    fn what_does_not_reach_the_disk_is_not_said_to_be_done() {
+        let mut fake = with(Saved::None);
+        fake.stuck = true;
+        assert_eq!(turn_off(&mut fake), Outcome::Unsure(Why::NotOnDisk));
+        assert_eq!(fake.of.book.entries().count(), 1);
+        fake.stuck = false;
+        assert!(fake.flush(&key("a")));
+        fake.stuck = true;
+        assert_eq!(turn_on(&mut fake, None), Outcome::Unsure(Why::NotOnDisk));
+        assert_eq!(fake.of.book.entries().count(), 1);
+        check_every_step(&fake);
+
+        // It is on, and on the disk it is off by this program still. The record of that is not written over.
+        assert!(is_off(&fake.of.on_disk) && !is_off(&fake.of.switches));
+        let (book, writes) = (fake.of.book.clone(), fake.writes);
+        assert_eq!(turn_off(&mut fake), Outcome::Unchanged(Why::NotOnDisk));
+        assert_eq!((&fake.of.book, fake.writes), (&book, writes));
+        fake.stuck = false;
+        assert_eq!(turn_off(&mut fake), Outcome::Done);
         check_every_step(&fake);
     }
 

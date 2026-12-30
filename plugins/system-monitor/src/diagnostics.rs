@@ -204,10 +204,15 @@ impl Log {
     /// Removes all of it.
     pub fn clear(&mut self) -> Result<(), NotCleared> {
         self.file = None;
-        let names = self.names().map_err(|e| (None, e.into()))?;
+        let unknown = |e: std::io::Error| (None, e.into());
+        // Nothing goes where the folder is a way to another.
+        let Some(folder) = self.folder.held().map_err(unknown)? else {
+            return Ok(());
+        };
+        let names = self.names().map_err(unknown)?;
         let failed: Vec<_> = names
             .iter()
-            .filter_map(|n| self.folder.remove(n).err())
+            .filter_map(|n| folder.remove(n).err())
             .collect();
         let left = failed.len();
         match failed.into_iter().next() {

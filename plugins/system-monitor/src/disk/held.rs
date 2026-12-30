@@ -1,0 +1,93 @@
+//! A folder that is held is the one that was looked at, for as long as it is held: it can be neither renamed nor removed.
+//! What is removed from it is asked first where it is, as an empty folder can still be made a way to another one.
+#![allow(unsafe_code)]
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::os::windows::ffi::OsStringExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+
+use windows::Win32::Foundation::{ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE};
+use windows::Win32::Storage::FileSystem::{
+    FileDispositionInfoEx, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
+    FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ,
+};
+
+pub struct Held {
+    path: PathBuf,
+    _file: File,
+}
+
+fn leads_elsewhere() -> io::Error {
+    io::Error::from_raw_os_error(ERROR_REPARSE_POINT_ENCOUNTERED.0 as i32)
+}
+
+/// The path of what is open, without any way to another folder in it.
+fn place(of: &File) -> io::Result<PathBuf> {
+    let mut path = vec![0; 1 << 15];
+    // SAFETY: the handle is open, and the buffer outlives the call.
+    let long = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(of.as_raw_handle()), &mut path, FILE_NAME_NORMALIZED)
+    } as usize;
+    match long {
+        0 => Err(io::Error::last_os_error()),
+        _ if long > path.len() => Err(io::Error::other("the path is too long")),
+        _ => Ok(OsString::from_wide(&path[..long]).into()),
+    }
+}
+
+impl Held {
+    /// Fails for a way to another folder, and while somebody else may be changing what the folder is.
+    pub fn new(folder: &Path) -> io::Result<Held> {
+        let file = File::options()
+            .access_mode(FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0)
+            .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(folder)?;
+        if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+            return Err(leads_elsewhere());
+        }
+        Ok(Held {
+            path: place(&file)?,
+            _file: file,
+        })
+    }
+
+    /// Removes the file `name` that is in this folder and in no other. `path` is how it is reached.
+    pub fn remove(&self, path: &Path, name: &str) -> io::Result<()> {
+        let file = File::options()
+            .access_mode(DELETE.0 | FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        let is_here = place(&file)?
+            .as_os_str()
+            .eq_ignore_ascii_case(self.path.join(name).as_os_str());
+        if !is_here {
+            return Err(leads_elsewhere());
+        }
+        let how = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                FILE_DISPOSITION_FLAG_DELETE.0
+                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+            ),
+        };
+        // SAFETY: the handle is open with the right for it, and what is handed over is as long as said.
+        unsafe {
+            SetFileInformationByHandle(
+                HANDLE(file.as_raw_handle()),
+                FileDispositionInfoEx,
+                (&raw const how).cast(),
+                size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+            )
+        }
+        .map_err(|_| io::Error::last_os_error())
+    }
+}

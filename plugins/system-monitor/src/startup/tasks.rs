@@ -132,7 +132,9 @@ impl Reader {
                 self.without
                     .extend(written.map(|package| (family.clone(), package)));
             }
-            // One that is not in the list is not there, whatever state there still is.
+            // One that is not in the list is not there, whatever state there still is. One without a state is off, also when
+            // the package asks to have it on: Windows shows it as off and does not start it until the person has opened the
+            // program or switched it on (docs/system-monitor-m7.md, §3).
             for of in &named {
                 let known = states
                     .iter()

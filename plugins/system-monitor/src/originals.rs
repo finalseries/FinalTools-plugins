@@ -146,10 +146,12 @@ impl<'a> Originals<'a> {
         }
     }
 
-    /// Removes all of them, and what is left of a copy that was not finished.
+    /// Removes all of them, and what is left of a copy that was not finished. Nothing where the folder is a way to another.
     pub fn clear(&self) -> Result<(), NotCleared> {
-        let folder = self.folder.inner(KEPT);
         let unknown = |e: io::Error| (None, e.into());
+        let Some(folder) = self.folder.inner(KEPT).held().map_err(unknown)? else {
+            return Ok(());
+        };
         let mut all = self.all().map_err(unknown)?;
         let is_one = |name: &str| self.number(name).is_some();
         all.extend(folder.left_over(is_one).map_err(unknown)?);
@@ -163,6 +165,10 @@ impl<'a> Originals<'a> {
 
     /// Takes away what a process left that was ended while it copied.
     pub fn sweep(&self) {
+        // The folder it is in stays the one that was looked at meanwhile.
+        let Ok(Some(_held)) = self.folder.held() else {
+            return;
+        };
         let is_one = |name: &str| self.number(name).is_some();
         self.folder.inner(KEPT).sweep(is_one);
     }

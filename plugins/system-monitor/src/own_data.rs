@@ -47,41 +47,48 @@ fn is_own(name: &str) -> bool {
     own.contains(&name) || running::is_mark(name)
 }
 
-/// It is no way to another folder, for certain.
-fn is_itself(folder: &Folder) -> bool {
-    folder.leads_elsewhere().is_ok_and(|elsewhere| !elsewhere)
+/// Whatever does not go is found afterwards, by looking. The folder stays the one that was looked at until all is done.
+fn delete_once(folder: &Folder) {
+    let Ok(Some(held)) = folder.held() else {
+        return;
+    };
+    let mut names = held.names().unwrap_or_default();
+    names.retain(|n| is_own(n));
+    names.extend(held.left_over(is_own).unwrap_or_default());
+    for name in names {
+        let _ = held.remove(&name);
+    }
+    let (kept, log) = (held.inner(KEPT), held.inner(diagnostics::FOLDER));
+    let _ = store::originals(&held).clear();
+    let _ = records::originals(&held).clear();
+    let _ = Log::new(log.clone()).clear();
+    for inner in [kept, log] {
+        remove_if_empty(&inner);
+    }
+    drop(held);
+    remove_if_empty(folder);
 }
 
-/// Whatever does not go is found afterwards, by looking.
-fn delete_once(folder: &Folder) {
-    if !is_itself(folder) {
-        return;
+/// Windows removes only one that is empty. A way to another folder stays, as whoever made it wants it there.
+fn remove_if_empty(folder: &Folder) {
+    if matches!(folder.held(), Ok(Some(_))) {
+        let _ = std::fs::remove_dir(folder.path());
     }
-    let mut names = folder.names().unwrap_or_default();
-    names.retain(|n| is_own(n));
-    names.extend(folder.left_over(is_own).unwrap_or_default());
-    for name in names {
-        let _ = folder.remove(&name);
+}
+
+/// None when there is no such folder.
+fn everything(folder: &Folder) -> std::io::Result<Option<Vec<String>>> {
+    match folder.held()? {
+        Some(held) => held.everything(),
+        None => Ok(None),
     }
-    let (kept, log) = (folder.inner(KEPT), folder.inner(diagnostics::FOLDER));
-    if is_itself(&kept) {
-        let _ = store::originals(folder).clear();
-        let _ = records::originals(folder).clear();
-        // Only one that is empty goes.
-        let _ = std::fs::remove_dir(kept.path());
-    }
-    if is_itself(&log) {
-        let _ = Log::new(log.clone()).clear();
-        let _ = std::fs::remove_dir(log.path());
-    }
-    let _ = std::fs::remove_dir(folder.path());
 }
 
 fn left(folder: &Folder) -> Left {
     let mut left = Left::default();
-    let all = match is_itself(folder).then(|| folder.everything()) {
-        Some(Ok(None)) => return left,
-        Some(Ok(Some(all))) => all,
+    let all = match everything(folder) {
+        Ok(None) => return left,
+        Ok(Some(all)) => all,
         _ => {
             left.names.push(String::new());
             left.is_unsure = true;
@@ -90,18 +97,20 @@ fn left(folder: &Folder) -> Left {
     };
     for name in all {
         let inner = folder.inner(&name);
-        if ![KEPT, diagnostics::FOLDER].contains(&&*name) || inner.path().is_file() {
+        // Of a way to somewhere else it is not asked what is there.
+        let is_file = || std::fs::symlink_metadata(inner.path()).is_ok_and(|of| of.is_file());
+        if ![KEPT, diagnostics::FOLDER].contains(&&*name) || is_file() {
             left.names.push(name);
             continue;
         }
-        match is_itself(&inner).then(|| inner.everything()) {
-            Some(Ok(None)) => {}
-            Some(Ok(Some(all))) if !all.is_empty() => {
+        match everything(&inner) {
+            Ok(None) => {}
+            Ok(Some(all)) if !all.is_empty() => {
                 let names = all.iter().map(|n| format!(r"{name}\{n}"));
                 left.names.extend(names);
             }
             // Nothing that is in it says why it is there.
-            Some(Ok(_)) => left.names.push(name),
+            Ok(_) => left.names.push(name),
             _ => {
                 left.names.push(name);
                 left.is_unsure = true;
@@ -169,6 +178,8 @@ mod tests {
             r"log\log-1.zip",
             r"log\log-2.txt",
             "running-07-7.txt",
+            "startup.json.00012.tmp",
+            r"kept\startup-000005.json.09.tmp",
         ];
         for name in others {
             std::fs::write(folder.join(name), "x").unwrap();

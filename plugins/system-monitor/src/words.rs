@@ -400,6 +400,7 @@ words! {
     SWITCH_WHY_ASK = "启用前需要先确认，请再操作一次";
     SWITCH_WHY_DENIED = "Windows 拒绝修改";
     SWITCH_WHY_REFUSED = "Windows 没有完成修改（错误 {}）";
+    SWITCH_WHY_NOT_ON_DISK = "Windows 没有确认启用状态已经写到磁盘，断电后可能是另一个状态";
     SWITCH_WHY_NOT_TAKEN = "重新读取后，启用状态不是预期的样子";
 
     RECORDS_BUSY = "暂时读不到停用记录，会自动再试。现在无法得知哪些是由系统监控停用的，也不能停用；仍然可以启用，但每次都会先询问。";

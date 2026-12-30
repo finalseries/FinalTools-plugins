@@ -171,7 +171,9 @@ pub fn cell(row: &Row, field: Field) -> Cell {
         Since => match (row.by_us, item.state) {
             (Some(at), _) => vec![Part::Own(time::text(system::local(at)).into())],
             (None, Is::Off) => own(words::SINCE_OTHER),
-            (None, _) => own(words::SINCE_NONE),
+            (None, Is::On) => own(words::SINCE_NONE),
+            // Whether it is off at all is not known, or not this person's to say.
+            (None, _) => cell(row, State),
         },
         Description => claim(row, |c| &c.description),
         Company => claim(row, |c| &c.company),
@@ -613,6 +615,19 @@ pub mod tests {
         assert_eq!(names(&table), ["Alpha", "beta", "gamma.lnk"]);
         table.sort_by(Scope, now);
         assert_eq!(names(&table), ["Alpha", "gamma.lnk", "beta"]);
+    }
+
+    /// Not to have been switched off is said only of what is on.
+    #[test]
+    fn since_when_it_is_off_is_not_said_when_nobody_knows_whether_it_is() {
+        for state in [Is::Unsure, Is::Unavailable(5), Is::Managed] {
+            let row = row(Origin::UserRun, "a", state);
+            assert_eq!(cell(&row, Since), cell(&row, State), "{state:?}");
+        }
+        for (state, word) in [(Is::On, words::SINCE_NONE), (Is::Off, words::SINCE_OTHER)] {
+            let row = row(Origin::UserRun, "a", state);
+            assert_eq!(cell(&row, Since), vec![Part::Own(word.text())]);
+        }
     }
 
     #[test]

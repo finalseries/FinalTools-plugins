@@ -321,17 +321,22 @@ impl Shell {
         (reading, wrong)
     }
 
-    fn no_startup_rows(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// Why there is not one row.
+    pub(super) fn no_startup_word(&self) -> Word {
         let (_, all) = self.startup.table.count();
         let (reading, wrong) = self.startup_places();
-        let is_none_found = all > 0;
-        let word = match is_none_found {
+        match all > 0 {
             true => words::STARTUP_NONE_FOUND,
             false if !reading.is_empty() || self.startup.places.is_empty() => words::LOADING,
             // It is never said that there are none when that is not known (SM-EDGE-710).
             false if !wrong.is_empty() => words::STARTUP_NONE_READ,
             false => words::STARTUP_NONE,
-        };
+        }
+    }
+
+    fn no_startup_rows(&self, cx: &mut Context<Self>) -> AnyElement {
+        let is_none_found = self.startup.table.count().1 > 0;
+        let word = self.no_startup_word();
         let clear = is_none_found.then(|| {
             self.button(
                 "startup-none-clear",

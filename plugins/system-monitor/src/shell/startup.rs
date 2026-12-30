@@ -7,6 +7,7 @@ mod tests;
 mod view;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -74,8 +75,9 @@ pub struct Startup {
     fields: ScrollHandle,
     /// The keyboard has gone to another row or field, which is to be in sight.
     pub moved: Cell<bool>,
-    /// Which one the button that switches was drawn for, and whether it switches off.
-    offered: RefCell<Option<(Key, bool)>>,
+    /// Which ones the button that switches was drawn for, and whether it switched off when it last was. Another may be
+    /// chosen before it is known what came of the first.
+    offered: RefCell<HashMap<Key, bool>>,
     /// For which ones it got another word just now, and when.
     changed: RefCell<Vec<(Key, Instant)>>,
     /// The last word on what was done here.
@@ -146,6 +148,7 @@ fn why(of: Why) -> SharedString {
         Why::Refused(code) if is_refusal(code) => words::SWITCH_WHY_DENIED,
         Why::Refused(code) => return words::SWITCH_WHY_REFUSED.with(&[&code.to_string()]),
         Why::NotTaken => words::SWITCH_WHY_NOT_TAKEN,
+        Why::NotOnDisk => words::SWITCH_WHY_NOT_ON_DISK,
     };
     word.text()
 }
@@ -373,6 +376,8 @@ impl Shell {
     fn startup_count(&self) -> SharedString {
         let (found, all) = self.startup.table.count();
         match self.startup.table.is_looking() {
+            // Nothing is said to be so many before it is known.
+            _ if all == 0 => self.no_startup_word().text(),
             true if found == 0 => words::STARTUP_NONE_FOUND.text(),
             true => words::STARTUP_FOUND.with(&[&found.to_string(), &all.to_string()]),
             false => words::STARTUP_COUNT.with(&[&all.to_string()]),
@@ -503,12 +508,16 @@ impl Shell {
 
     /// The button has the word for that one now.
     fn offers(&self, row: &Row) {
-        let now = (row.item.key.clone(), row.item.state != State::Off);
-        let before = self.startup.offered.replace(Some(now.clone()));
+        let (key, to_off) = (&row.item.key, row.item.state != State::Off);
+        let before = self
+            .startup
+            .offered
+            .borrow_mut()
+            .insert(key.clone(), to_off);
         let mut changed = self.startup.changed.borrow_mut();
         changed.retain(|(_, at)| at.elapsed() < READY);
-        if before.is_some_and(|(key, to_off)| key == now.0 && to_off != now.1) {
-            changed.push((now.0, Instant::now()));
+        if before.is_some_and(|before| before != to_off) {
+            changed.push((key.clone(), Instant::now()));
         }
     }
 

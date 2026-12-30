@@ -186,6 +186,32 @@ fn all_can_be_done_with_the_keyboard(cx: &mut TestAppContext) {
     assert_eq!(first, "gamma.lnk");
 }
 
+/// Nor is it said that there are none before that is known (SM-EDGE-710).
+#[gpui::test]
+fn what_is_not_read_yet_is_not_said_to_be_none(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx, None);
+    let looks = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.startup.search.update(cx, |f, cx| f.set("alp", cx));
+            s.search_startup(cx);
+        });
+        cx.executor().advance_clock(TYPED * 2);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.said.to_string())
+    };
+    let is = |said: String, word: words::Word| assert!(said.contains(&*word.text()), "{said}");
+    is(looks(cx), words::LOADING);
+    let not_read = Shown::Unavailable(crate::source::Lack::Unknown);
+    shell.update(cx, |s, _| {
+        s.startup.places = vec![(Origin::UserRun, not_read)]
+    });
+    is(looks(cx), words::STARTUP_NONE_READ);
+    let read = Shown::Value(Ok(()));
+    shell.update(cx, |s, _| s.startup.places = vec![(Origin::UserRun, read)]);
+    is(looks(cx), words::STARTUP_NONE);
+}
+
 /// Only what says so switches anything: no letter, no Enter, no two presses (SM-REQ-714).
 #[gpui::test]
 fn no_key_switches_anything(cx: &mut TestAppContext) {
@@ -232,6 +258,14 @@ fn one_is_switched_off_and_on_again(cx: &mut TestAppContext) {
     assert!(shell.update(cx, |s, _| !s.startup.is_busy()));
     shell.update(cx, |s, _| {
         let own = s.startup.table.chosen_row().unwrap().clone();
+        s.offers(&row(Origin::UserRun, "another", State::On));
+        s.offers(&own);
+        assert!(s.is_offered_too_new(&own));
+        // The other was chosen before it was known what came of the first, and that one again only afterwards.
+        s.startup.changed.borrow_mut().clear();
+        let before = row(Origin::UserRun, "a", State::On);
+        s.offers(&before);
+        s.startup.changed.borrow_mut().clear();
         s.offers(&row(Origin::UserRun, "another", State::On));
         s.offers(&own);
         assert!(s.is_offered_too_new(&own));

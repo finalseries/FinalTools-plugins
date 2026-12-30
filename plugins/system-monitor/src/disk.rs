@@ -3,12 +3,13 @@
 
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
-use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+use held::Held;
+
+mod held;
 
 /// What is about to be done to a file, for tests to stand in its way.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,7 @@ type Fault = dyn Fn(Step, &str) -> Option<io::Error> + Send + Sync;
 pub struct Folder {
     path: PathBuf,
     fault: Option<Arc<Fault>>,
+    held: Option<Arc<Held>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +50,7 @@ impl Folder {
         Folder {
             path: path.into(),
             fault: None,
+            held: None,
         }
     }
 
@@ -59,6 +62,7 @@ impl Folder {
         Folder {
             path: path.into(),
             fault: Some(Arc::new(fault)),
+            held: None,
         }
     }
 
@@ -136,7 +140,12 @@ impl Folder {
     /// Removes a file. One that is not there is no mistake.
     pub fn remove(&self, name: &str) -> io::Result<()> {
         self.may(Step::Write, name)?;
-        match fs::remove_file(self.path.join(name)) {
+        let path = self.path.join(name);
+        let done = match &self.held {
+            Some(held) => held.remove(&path, name),
+            None => fs::remove_file(path),
+        };
+        match done {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -177,19 +186,24 @@ impl Folder {
         entries.map(name).collect::<io::Result<_>>().map(Some)
     }
 
-    /// Whether what is in it is somewhere else, where another folder or disk has it.
-    pub fn leads_elsewhere(&self) -> io::Result<bool> {
-        match fs::symlink_metadata(&self.path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-            about => Ok(about?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0),
+    /// The same folder, which stays what it is until this is dropped, and so do those made of it. None when it is not
+    /// there. A way to another folder cannot be held: what is there is not known to be this program's.
+    pub fn held(&self) -> io::Result<Option<Folder>> {
+        match Held::new(&self.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            held => Ok(Some(Folder {
+                held: Some(Arc::new(held?)),
+                ..self.clone()
+            })),
         }
     }
 
-    /// The folder `name` in this one.
+    /// The folder `name` in this one. It is not held, even when this one is.
     pub fn inner(&self, name: &str) -> Folder {
         Folder {
             path: self.path.join(name),
             fault: self.fault.clone(),
+            held: None,
         }
     }
 
@@ -200,9 +214,11 @@ impl Folder {
         Ok(names)
     }
 
+    /// Removes that, unless this is a way to another folder.
     pub fn sweep(&self, of: impl Fn(&str) -> bool) {
-        for name in self.left_over(of).unwrap_or_default() {
-            let _ = self.remove(&name);
+        let Ok(Some(held)) = self.held() else { return };
+        for name in held.left_over(of).unwrap_or_default() {
+            let _ = held.remove(&name);
         }
     }
 }
@@ -213,7 +229,9 @@ fn staged_for(name: &str) -> Option<&str> {
         .strip_suffix(STAGED)?
         .strip_suffix('.')?
         .rsplit_once('.')?;
-    (!pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())).then_some(name)
+    // As it is written there: a name that is only almost so is somebody else's.
+    let number: u32 = pid.parse().ok()?;
+    (number.to_string() == pid).then_some(name)
 }
 
 impl Staged {
@@ -305,13 +323,67 @@ pub(crate) mod tests {
     #[test]
     fn only_what_was_staged_is_swept() {
         let temp = Temp::new();
-        for name in ["a.12.tmp", "a.tmp", "b.x.tmp", "c", "d.1.tmp"] {
+        for name in [
+            "a.12.tmp",
+            "a.0012.tmp",
+            "a.+12.tmp",
+            "a.4294967296.tmp",
+            "a.tmp",
+            "b.x.tmp",
+            "c",
+            "d.1.tmp",
+        ] {
             fs::write(temp.0.join(name), "").unwrap();
         }
         let folder = Folder::new(&temp.0);
         folder.sweep(|n| n == "a");
-        assert_eq!(folder.names().unwrap(), ["a.tmp", "b.x.tmp", "c"]);
+        let left = [
+            "a.+12.tmp",
+            "a.0012.tmp",
+            "a.4294967296.tmp",
+            "a.tmp",
+            "b.x.tmp",
+            "c",
+        ];
+        assert_eq!(folder.names().unwrap(), left);
         assert_eq!(folder.left_over(|_| true).unwrap(), ["d.1.tmp"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_held_stays_what_it_is() {
+        let temp = Temp::new();
+        let (path, other) = (temp.0.join("own"), temp.0.join("other"));
+        for folder in [&path, &other] {
+            fs::create_dir(folder).unwrap();
+            fs::write(folder.join("a"), "").unwrap();
+        }
+        let folder = Folder::new(&path);
+        let held = folder.held().unwrap().unwrap();
+        assert!(fs::rename(&path, temp.0.join("moved")).is_err());
+        assert_eq!(held.names().unwrap(), ["a"]);
+        held.remove("a").unwrap();
+        held.remove("a").unwrap();
+        assert!(held.names().unwrap().is_empty());
+        assert!(fs::remove_dir(&path).is_err());
+        drop(held);
+
+        // The place it was in may lead to another by the time something is removed.
+        let held = folder.held().unwrap().unwrap();
+        let elsewhere = Folder {
+            path: other.clone(),
+            ..held
+        };
+        assert_eq!(
+            elsewhere.remove("a").unwrap_err().raw_os_error(),
+            Some(4395)
+        );
+        assert!(other.join("a").exists());
+        drop(elsewhere);
+        fs::remove_dir(&path).unwrap();
+        assert!(folder.held().unwrap().is_none());
+        leads(&path, &other);
+        assert!(folder.held().is_err());
+        fs::remove_dir(&path).unwrap();
     }
 
     #[test]

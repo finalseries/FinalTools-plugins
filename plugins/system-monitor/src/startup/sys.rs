@@ -327,8 +327,13 @@ fn rule(root: HKEY, path: &str, name: &str) -> Result<Option<Option<u32>>, Lack>
     let Some(key) = open(root, path, KEY_QUERY_VALUE).map_err(why)? else {
         return Ok(None);
     };
+    dword(&key, name)
+}
+
+/// None where there is nothing, and Some(None) where something is that is no number.
+fn dword(key: &Open, name: &str) -> Result<Option<Option<u32>>, Lack> {
     let name: Vec<u16> = name.encode_utf16().collect();
-    let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
+    let of = value(key, &name, 8).map_err(|_| Lack::Unknown)?;
     Ok(of.map(|of| {
         let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
         Some(u32::from_le_bytes(bytes.try_into().ok()?))
@@ -591,18 +596,9 @@ impl Roots {
             let Some(key) = open(self.user, &path, KEY_QUERY_VALUE).map_err(why)? else {
                 continue;
             };
-            let number = |name: &str| {
-                let name: Vec<u16> = name.encode_utf16().collect();
-                let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
-                // None where there is nothing, and Some(None) where something is that is no number.
-                Ok(of.map(|of| {
-                    let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
-                    Some(u32::from_le_bytes(bytes.try_into().ok()?))
-                }))
-            };
             // Other keys are there too, and only those of tasks have this.
-            if let Some(state) = number("State")? {
-                out.push((task, Task::of(state, number("ShowNotification")?)));
+            if let Some(state) = dword(&key, "State")? {
+                out.push((task, Task::of(state, dword(&key, "ShowNotification")?)));
             }
         }
         Ok(out)
