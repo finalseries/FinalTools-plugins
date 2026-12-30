@@ -30,8 +30,27 @@ pub enum Kind {
 impl Kind {
     pub const ALL: [Kind; 4] = [Kind::Tcp4, Kind::Tcp6, Kind::Udp4, Kind::Udp6];
 
+    /// The one that is read for it.
+    pub fn of(key: &Key) -> Kind {
+        match (key.is_udp, key.local.address.is_ipv4()) {
+            (false, true) => Kind::Tcp4,
+            (false, false) => Kind::Tcp6,
+            (true, true) => Kind::Udp4,
+            (true, false) => Kind::Udp6,
+        }
+    }
+
     pub fn is_tcp(self) -> bool {
         matches!(self, Kind::Tcp4 | Kind::Tcp6)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Tcp4 => "TCP IPv4",
+            Kind::Tcp6 => "TCP IPv6",
+            Kind::Udp4 => "UDP IPv4",
+            Kind::Udp6 => "UDP IPv6",
+        }
     }
 
     /// For a test to have it fail.
@@ -137,7 +156,10 @@ type Running = HashMap<u32, (Identity, Arc<Outside>)>;
 
 /// Those who run, read once for all tables that were read just before.
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Option<(Instant, Result<Arc<Running>, Lack>)>>>);
+struct Shared(Arc<Mutex<Option<Known>>>);
+
+/// What was read, and when.
+type Known = (Instant, Result<Arc<Running>, Lack>);
 
 impl Shared {
     /// Never from before `since`: one that came to an end meanwhile and gave its number away would be taken for the owner.
@@ -187,6 +209,14 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
         Some((began, own)) if began > own => unsure(Doubt::Later),
         Some(_) => Host::Of(*id, name.clone()),
     }
+}
+
+/// Whose it is now, before the person is taken there: whoever has the number then is not the one that was found before
+/// unless it is the very same (SM-REQ-815).
+pub fn host_now(key: &Key, before: &Identity) -> Host {
+    let running = Shared::default().after(Instant::now());
+    let before = Confirmed::from([(key.clone(), *before)]);
+    host(key, running.ok().as_deref(), &before)
 }
 
 /// Puts those together that are the same in everything, and gives each of the others a key of its own.
@@ -280,6 +310,15 @@ pub(crate) mod tests {
             owner,
             created,
         }
+    }
+
+    /// One as the page has it, of that process.
+    pub fn link(local: &str, state: Option<u32>, id: Identity) -> Arc<Link> {
+        let link = together(state.is_none(), vec![raw(local, state, id.pid, 100)]);
+        let mut link = link.into_iter().next().unwrap();
+        let name = format!("{}.exe", id.pid);
+        link.host = Host::Of(id, Arc::new(Outside::of(&name, LONG)));
+        Arc::new(link)
     }
 
     fn running(all: &[(u32, u64, u64)]) -> Running {

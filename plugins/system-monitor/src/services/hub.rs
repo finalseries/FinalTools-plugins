@@ -22,8 +22,6 @@ const GATHER: Duration = Duration::from_millis(300);
 pub struct Row {
     pub of: Arc<Service>,
     pub config: Shown<Arc<Config>>,
-    /// Only of the one that is looked at closer.
-    pub about: Shown<Arc<About>>,
 }
 
 /// All there is at one moment.
@@ -48,8 +46,8 @@ pub struct Hub {
     states: Source<States>,
     configs: Source<Configs>,
     files: Worker<Vec<u16>, Arc<About>>,
-    /// Which one is looked at closer.
-    closer: Option<Key>,
+    /// That of the one that is looked at closer.
+    file: Option<Vec<u16>>,
     /// Those that came while somebody looked, and when: what was read of the name before is not theirs (SM-EDGE-806).
     came: HashMap<Key, Instant>,
     asked: Option<Instant>,
@@ -83,7 +81,7 @@ impl Hub {
                 || Arc::new(About::Unavailable(Lack::Unknown)),
                 to(),
             ),
-            closer: None,
+            file: None,
             came: HashMap::new(),
             asked: None,
             asked_configs: None,
@@ -101,27 +99,17 @@ impl Hub {
         (self.asked, self.asked_configs) = (None, None);
     }
 
-    /// Has all of it read at once.
-    pub fn hurry(&mut self) {
-        (self.asked, self.asked_configs) = (None, None);
-    }
-
-    /// Of this one the file is looked at too.
-    pub fn look_closer(&mut self, key: Option<&Key>, now: Instant) {
-        if self.closer.as_ref() != key {
-            self.closer = key.cloned();
-            self.want_file(now);
-        }
-    }
-
-    fn want_file(&mut self, now: Instant) {
-        let config = self
-            .closer
-            .as_ref()
-            .and_then(|key| self.config(key, now).value());
-        let path = config.and_then(|c| c.native().cloned());
+    /// What the file says of itself that is looked at closer, which is read although all else may rest. The services are not
+    /// asked anything for it.
+    pub fn look_at(&mut self, file: Option<&Vec<u16>>, now: Instant) -> Shown<Arc<About>> {
+        self.file = file.cloned();
+        self.files.look(now);
         let is_due = |about: &Arc<About>| about.is_due();
-        self.files.want(path, is_due, now);
+        self.files.want(self.file.clone(), is_due, now);
+        match &self.file {
+            Some(file) => self.files.shown(file, now).map(Arc::clone),
+            None => Shown::Unavailable(Lack::Unknown),
+        }
     }
 
     fn config(&self, key: &Key, now: Instant) -> Shown<&Arc<Config>> {
@@ -159,10 +147,6 @@ impl Hub {
             let read = self.configs.read_at();
             self.came.retain(|_, came| *came >= read);
         }
-        if is_new {
-            self.want_file(now);
-        }
-        is_new |= self.files.look(now);
         let is_due = |asked: Option<Instant>, every| asked.is_none_or(|asked| now >= asked + every);
         if is_due(self.asked, pace.interval) {
             self.asked = Some(now);
@@ -213,17 +197,8 @@ impl Hub {
         let configs = self.configs.shown(now).map(|_| ());
         let row = |of: &Arc<Service>| {
             let config = self.config(&of.key, now).map(Arc::clone);
-            let is_closer = self.closer.as_ref() == Some(&of.key);
-            let native = config.as_ref().value().and_then(|c| c.native().cloned());
-            let about = match native.filter(|_| is_closer) {
-                Some(path) => self.files.shown(&path, now).map(Arc::clone),
-                None => Shown::Unavailable(Lack::Unknown),
-            };
-            Row {
-                of: of.clone(),
-                config,
-                about,
-            }
+            let of = of.clone();
+            Row { of, config }
         };
         let rows: Vec<Row> = shown
             .value()

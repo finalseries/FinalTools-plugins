@@ -7,7 +7,7 @@ use super::controls::{Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
-use crate::settings::{Item, COLUMN, ITEMS, RANGE, VIEW};
+use crate::settings::{Item, COLUMN, ITEMS, LINKS_SORT, RANGE, SERVICES_SORT, VIEW};
 use crate::source::Shown;
 use crate::startup::records;
 use crate::theme::color;
@@ -22,6 +22,8 @@ impl Shell {
             .take(COLUMN)
             .map(|(n, item)| self.item(n, item, cx))
             .collect();
+        let of_links = general.split_off(LINKS_SORT);
+        let of_services = general.split_off(SERVICES_SORT);
         let of_performance = general.split_off(RANGE);
         let of_processes = general.split_off(VIEW);
         let locked = self.settings.is_locked();
@@ -47,6 +49,16 @@ impl Shell {
                 self.card()
                     .child(self.heading("performance-title", words::PERFORMANCE_PAGE.text()))
                     .children(of_performance),
+            )
+            .child(
+                self.card()
+                    .child(self.heading("services-title", words::SERVICES_PAGE.text()))
+                    .children(of_services),
+            )
+            .child(
+                self.card()
+                    .child(self.heading("links-title", words::LINKS_PAGE.text()))
+                    .children(of_links),
             )
             .child(self.log_card(cx))
             .child(self.kept_card(cx))
@@ -328,6 +340,7 @@ impl Shell {
                     words::PRIVACY_KEPT.with(&[&kept]),
                     words::PRIVACY_RUNNING.with(&[&running]),
                     words::PRIVACY_CURVES.text(),
+                    words::PRIVACY_LINKS.text(),
                 ],
             ))
             .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))

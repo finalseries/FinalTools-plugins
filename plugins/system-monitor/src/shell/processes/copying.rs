@@ -109,9 +109,10 @@ impl Shell {
             page => return on_pane!(page, P => self.copy_in::<P>(window, cx), _ => {}),
         }
         let at = self.controls.get_mut().focused(window);
-        match at.is_some_and(|at| at == super::closer::FIELDS) {
-            true => self.copy_field(cx),
-            false => self.copy_row(cx),
+        match at.as_deref() {
+            Some(super::closer::FIELDS) => self.copy_field(cx),
+            Some(super::hosting::SERVICES) => self.copy_service(),
+            _ => self.copy_row(cx),
         }
     }
 
@@ -215,9 +216,14 @@ impl Shell {
     }
 
     pub(in super::super) fn copy_command_line(&self, text: Vec<u16>) {
+        self.copy_private(text, Letter::CommandCopied);
+    }
+
+    /// As it is, and kept from the history and from other devices (SM-REQ-433, 839).
+    pub(in super::super) fn copy_private(&self, text: Vec<u16>, done: fn(bool) -> Letter) {
         let (mail, clipboard) = (self.mail.clone(), self.processes.clipboard.clone());
         self.processes.copying.add(move || {
-            mail.send(Letter::CommandCopied(clipboard(&text, true)));
+            mail.send(done(clipboard(&text, true)));
         });
     }
 

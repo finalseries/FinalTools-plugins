@@ -17,6 +17,7 @@ use line_field::Field as Line;
 
 use super::super::controls::{Kind, Region};
 use super::super::listed::{on_pane, Pane};
+use super::super::services::names_of;
 use super::super::steady;
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
@@ -666,7 +667,10 @@ impl Shell {
                 _ => format!("{} {cell}", field.name().text()),
             });
         }
-        said.splice(1..1, beside_name(row).iter().map(|w| w.to_string()));
+        let services = self.processes.services_of_row(row);
+        let services = services.map(|all| names_of(all));
+        let beside = beside_name(row).into_iter().map(|w| w.to_string());
+        said.splice(1..1, beside.chain(services));
         if table.how().view != View::List {
             let level = (row.level + 1).to_string();
             said.push(words::LEVEL_IS.with(&[&level]).to_string());
@@ -853,6 +857,12 @@ impl Shell {
                 cx.stop_propagation();
             })
         };
+        let is_right = field_is_right(field);
+        let mut inside = self.in_line(&cell, field.is_of_others(), colors);
+        // The number is the last, so that all of them end below each other.
+        if is_right {
+            inside.reverse();
+        }
         let shown = div()
             .flex_1()
             .min_w_0()
@@ -860,11 +870,20 @@ impl Shell {
             .items_center()
             .gap_1()
             .overflow_hidden()
-            .when(field_is_right(field), |d| d.justify_end())
-            .children(self.in_line(&cell, field.is_of_others(), colors));
+            .when(is_right, |d| d.justify_end())
+            .children(inside);
         let is_name = field == Field::Name;
         let is_group = matches!(row.of, Of::Group(_));
         let tip = self.tip_of(cell, (is_name && is_group).then_some(words::GROUPS_WHAT));
+        let services = self.processes.services_of_row(row).filter(|_| is_name);
+        let has_services = services.is_some();
+        let services = services.map(|all| self.services_tag(format!("services-{n}"), all, colors));
+        let shown = shown.id(format!("value-{n}-{}", field.key()));
+        // The services have a tip of their own beside it.
+        let (shown, tip) = match has_services {
+            true => (shown.tooltip(tip), None),
+            false => (shown, Some(tip)),
+        };
         div()
             .id(format!("cell-{n}-{}", field.key()))
             .h_full()
@@ -873,12 +892,13 @@ impl Shell {
             .items_center()
             .gap_1()
             .on_mouse_down(MouseButton::Right, menu)
-            .tooltip(tip)
+            .when_some(tip, |d, tip| d.tooltip(tip))
             .map(|d| match is_name {
                 true => {
                     let beside = beside_name(row).into_iter().map(|word| tag(word, colors));
                     d.children(self.before_name(row, colors, cx))
                         .child(shown.flex_initial())
+                        .children(services)
                         .children(beside.collect::<Vec<_>>())
                 }
                 false => d.child(shown),
@@ -1126,6 +1146,13 @@ impl Shell {
         let missing = table.row_at().filter(|_| is_focused);
         if let Some(missing) = missing.and_then(|row| self.missing(row)) {
             note("processes-missing", words::MISSING_WHY.with(&[&missing]));
+        }
+        let at = table.row_at().filter(|_| is_focused);
+        if let Some(all) = at.and_then(|row| processes.services_of_row(row)) {
+            note("processes-services", names_of(all).into());
+        }
+        if let Some(word) = self.why_no_services(&processes.hosted) {
+            note("processes-services-lack", word);
         }
         let refused = table.snapshot().map_or(0, |s| s.refused);
         // One for all of them, and not one for each (SM-REQ-408).

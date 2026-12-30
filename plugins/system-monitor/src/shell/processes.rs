@@ -4,6 +4,7 @@
 pub(super) mod closer;
 mod copying;
 mod ends;
+mod hosting;
 pub(super) mod list;
 pub(super) mod popup;
 #[cfg(test)]
@@ -23,7 +24,9 @@ use gpui::{
 use line_field::{Colors, Field as Line, Left, Said};
 
 use super::controls::Region;
+use super::links::{order_of_links, OfLinks};
 use super::listed::{on_pane, Pane};
+use super::services::{order_of_services, OfServices};
 use super::startup::OfStartup;
 use super::steady::Steady;
 use super::{Letter, Page, Shell};
@@ -34,6 +37,7 @@ use crate::processes::field::{Field, State};
 use crate::processes::search::{self, Query};
 use crate::processes::table::{Go, How, Key, Lost, Of, Table};
 use crate::processes::{Entry, Found, Snapshot};
+use crate::services::Hosted;
 use crate::settings::{Settings, ORDER, SORT, VIEW};
 use crate::source::{Shown, LIMIT};
 use crate::stop::Stopper;
@@ -98,6 +102,8 @@ pub struct Processes {
     pub(super) clipboard: Clipboard,
     pub(super) copying: Copying,
     pub(super) ends: Ends,
+    /// Which services run in which process, as of what is shown.
+    pub(super) hosted: Shown<Arc<Hosted>>,
     /// What was chosen when there was a list the last time, to say what it was if it is gone in the next.
     last_chosen: Option<Of>,
 }
@@ -204,6 +210,7 @@ impl Processes {
             }),
             copying: Copying::default(),
             ends: Ends::new(stopper),
+            hosted: Shown::Reading,
             last_chosen: None,
         }
     }
@@ -245,6 +252,8 @@ impl Shell {
         let field = self.processes.search.focus_handle(cx);
         self.controls.get_mut().adopt(SEARCH, field);
         self.adopt_search::<OfStartup>(cx);
+        self.adopt_search::<OfServices>(cx);
+        self.adopt_search::<OfLinks>(cx);
         self.begin_or_end_looking(window, cx);
     }
 
@@ -252,7 +261,8 @@ impl Shell {
     /// and what is old by then is not shown again (SM-REQ-325).
     pub(super) fn begin_or_end_looking(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if !matches!(self.page, Page::Processes | Page::Startup) || self.minimized {
+        let has_popups = on_pane!(self.page, _P => true, _ => self.page == Page::Processes);
+        if !has_popups || self.minimized {
             self.close_popup(window, cx);
         } else if self.page == Page::Processes {
             let longest = self.interval() + LIMIT;
@@ -271,6 +281,8 @@ impl Shell {
         }
         self.read(window, cx);
         self.begin_or_end_startup(window, cx);
+        self.begin_or_end_services(window, cx);
+        self.begin_or_end_links(window, cx);
         if self.is_looking_at_computer() {
             // What was noted meanwhile is there at once.
             self.show_computer(now, cx);
@@ -353,6 +365,11 @@ impl Shell {
     pub(super) fn list_as_set(&mut self, cx: &mut Context<Self>) {
         let how = self.settings.how();
         self.list_by(how, cx);
+        let now = Instant::now();
+        let (by, falling) = order_of_services(&self.settings);
+        self.services.page.table.sort(by, falling, now);
+        let (by, falling) = order_of_links(&self.settings);
+        self.links.page.table.sort(by, falling, now);
     }
 
     fn list_by(&mut self, how: How, cx: &mut Context<Self>) {
@@ -464,6 +481,7 @@ impl Shell {
             (Page::Processes, [true, _]) => match &*at()? {
                 LIST => self.row_place(self.processes.table.at(), window),
                 closer::FIELDS => self.processes.closer.as_ref()?.place()?,
+                hosting::SERVICES => self.service_place()?,
                 _ => return None,
             },
             _ => return None,
@@ -720,7 +738,12 @@ impl Shell {
     pub(super) fn fit_search(&mut self, window: &Window, cx: &mut Context<Self>) {
         let size = f32::from(window.rem_size()) * 0.875;
         if std::mem::replace(&mut self.processes.size, size) != size {
-            for search in [&self.processes.search, &self.startup.page.search] {
+            for search in [
+                &self.processes.search,
+                &self.startup.page.search,
+                &self.services.page.search,
+                &self.links.page.search,
+            ] {
                 search.update(cx, |search, cx| search.resize(size, cx));
             }
         }

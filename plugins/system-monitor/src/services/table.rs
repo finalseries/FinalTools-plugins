@@ -1,6 +1,7 @@
 //! The rows of the page of services: what is in their cells, and where that puts them in the order.
 
 use std::cmp::Ordering;
+use std::sync::Arc;
 
 use super::hub::Row;
 use super::{Config, Is, Key, Start};
@@ -58,7 +59,7 @@ pub const ALL: [Field; 15] = [
 ];
 
 impl Field {
-    pub fn name(self) -> Word {
+    pub const fn name(self) -> Word {
         match self {
             Display => words::SERVICE_DISPLAY,
             Name => words::SERVICE_NAME,
@@ -155,7 +156,8 @@ fn config<T>(
     })]
 }
 
-fn claim(row: &Row, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
+/// What the file says of itself, which is only looked at of the one that is looked at closer.
+fn claim(row: &Row, about: &Shown<Arc<About>>, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
     let is_known = |config: &Config| match &config.program {
         Ok(Program::Unsure) => Some(vec![Part::Own(words::UNSURE.text())]),
         Err(lack) => Some(vec![Part::State(Lacking::Unavailable(*lack))]),
@@ -164,7 +166,7 @@ fn claim(row: &Row, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
     let about = match &row.config {
         Shown::Value(config) => match is_known(config) {
             Some(cell) => return cell,
-            None => &row.about,
+            None => about,
         },
         Shown::Reading => return vec![Part::State(Lacking::Reading)],
         Shown::Unavailable(lack) => return vec![Part::State(Lacking::Unavailable(*lack))],
@@ -184,8 +186,13 @@ fn claim(row: &Row, part: fn(&Claims) -> &Shown<Outside>) -> Cell {
     }]
 }
 
-/// `is_closer`: with what there is only room for where one is looked at closer.
-pub fn cell(row: &Row, field: Field, is_closer: bool) -> Cell {
+/// `closer`: what its file says, of one that is looked at closer. Then there is room for more, too.
+pub fn cell(row: &Row, field: Field, closer: Option<&Shown<Arc<About>>>) -> Cell {
+    let is_closer = closer.is_some();
+    let claim = |part| match closer {
+        Some(about) => claim(row, about, part),
+        None => vec![Part::State(Lacking::Reading)],
+    };
     let own = |word: Word| vec![Part::Own(word.text())];
     let text = |of: &Outside| vec![Part::Outside(of.clone())];
     match field {
@@ -235,9 +242,9 @@ pub fn cell(row: &Row, field: Field, is_closer: bool) -> Cell {
             0x20 => words::KIND_SHARED,
             _ => words::KIND_EITHER,
         }),
-        Description => claim(row, |c| &c.description),
-        Company => claim(row, |c| &c.company),
-        Version => claim(row, |c| &c.version),
+        Description => claim(|c| &c.description),
+        Company => claim(|c| &c.company),
+        Version => claim(|c| &c.version),
     }
 }
 

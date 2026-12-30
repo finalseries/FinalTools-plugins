@@ -80,6 +80,14 @@ impl Host {
         }]
     }
 
+    /// Why it cannot be told which process that is, although Windows gave a number.
+    pub fn doubt(&self) -> Option<SharedString> {
+        match self {
+            Host::Unsure(_, doubt) => Some(doubt.why().text()),
+            _ => None,
+        }
+    }
+
     /// Why nobody can go to its process.
     pub fn why_not(&self) -> Option<SharedString> {
         match self {

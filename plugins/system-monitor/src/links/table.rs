@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use super::{reach, End, Key, Link, Reach};
+use super::{reach, End, Key, Kind, Link, Reach};
 use crate::hosts::Host;
 use crate::listing::{self, Listable};
 use crate::metrics::identity::{Identity, Sequence};
@@ -29,6 +29,7 @@ pub enum Field {
     RemotePort,
     Created,
     Owner,
+    Services,
 }
 
 use Field::*;
@@ -36,7 +37,7 @@ use Field::*;
 pub const COLUMNS: [Field; 6] = [Process, Pid, Protocol, Local, Remote, State];
 
 /// All, in the order in which they are read of one (SM-REQ-823).
-pub const ALL: [Field; 11] = [
+pub const ALL: [Field; 12] = [
     Protocol,
     LocalAddress,
     LocalPort,
@@ -47,11 +48,12 @@ pub const ALL: [Field; 11] = [
     Created,
     Pid,
     Process,
+    Services,
     Owner,
 ];
 
 impl Field {
-    pub fn name(self) -> Word {
+    pub const fn name(self) -> Word {
         match self {
             Process => words::OF_HOST,
             Pid => words::OF_PID,
@@ -66,6 +68,7 @@ impl Field {
             RemotePort => words::LINK_REMOTE_PORT,
             Created => words::LINK_CREATED,
             Owner => words::LINK_OWNER,
+            Services => words::LINK_SERVICES,
         }
     }
 
@@ -85,6 +88,7 @@ impl Field {
             RemotePort => "remote-port",
             Created => "created",
             Owner => "owner",
+            Services => "services",
         }
     }
 
@@ -130,7 +134,8 @@ pub fn has_reach(of: &Link) -> bool {
     of.key.is_udp || of.listens()
 }
 
-/// `is_closer`: with what there is only room for where one is looked at closer.
+/// `is_closer`: with what there is only room for where one is looked at closer. The services of its process are not of the
+/// connection, and are asked for elsewhere.
 pub fn cell(of: &Link, field: Field, is_closer: bool) -> Cell {
     let own = |text: String| vec![Part::Own(text.into())];
     let not = || vec![Part::State(Lacking::NotApplicable)];
@@ -138,15 +143,7 @@ pub fn cell(of: &Link, field: Field, is_closer: bool) -> Cell {
     match field {
         Process => of.host.name_cell(),
         Pid => of.host.pid_cell(),
-        Protocol => {
-            let protocol = if of.key.is_udp { "UDP" } else { "TCP" };
-            let family = if of.key.local.address.is_ipv4() {
-                "IPv4"
-            } else {
-                "IPv6"
-            };
-            own(format!("{protocol} {family}"))
-        }
+        Protocol => own(Kind::of(&of.key).name().to_owned()),
         Local => own(of.key.local.beside_port()),
         LocalAddress => own(of.key.local.text()),
         LocalPort => own(of.key.local.port.to_string()),
@@ -177,6 +174,7 @@ pub fn cell(of: &Link, field: Field, is_closer: bool) -> Cell {
                 _ => vec![Part::State(Lacking::Unavailable(Lack::Unknown))],
             }
         }
+        Services => vec![Part::State(Lacking::Reading)],
         Owner => vec![Part::Own(match &of.host {
             Host::Of(..) => words::OWNER_BY_TIME.text(),
             other => other.why_not().unwrap_or_default(),

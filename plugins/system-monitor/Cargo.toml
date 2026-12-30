@@ -47,6 +47,14 @@ required-features = ["trial"]
 name = "startup"
 required-features = ["trial"]
 
+[[test]]
+name = "services"
+required-features = ["trial"]
+
+[[test]]
+name = "hosted"
+required-features = ["trial"]
+
 # With what is recorded outside meanwhile.
 [[test]]
 name = "whole"

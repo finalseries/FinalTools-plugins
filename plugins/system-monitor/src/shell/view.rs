@@ -8,6 +8,8 @@ use gpui::prelude::*;
 use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedString, Window};
 
 use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::links::OfLinks;
+use super::services::OfServices;
 use super::startup::OfStartup;
 use super::*;
 use crate::startup::change::Ask;
@@ -261,7 +263,7 @@ impl Shell {
             .map(|d| match page {
                 Page::Performance if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
-                Page::Processes | Page::Startup => d
+                Page::Processes | Page::Startup | Page::Services | Page::Links => d
                     .p_2()
                     .child(div().min_h_full().flex().flex_col().child(made)),
                 _ => d
@@ -279,6 +281,8 @@ impl Shell {
             Page::Processes => self.processes_page(window, cx),
             Page::Performance => self.performance_page(window, cx),
             Page::Startup => self.listed_page::<OfStartup>(window, cx),
+            Page::Services => self.listed_page::<OfServices>(window, cx),
+            Page::Links => self.listed_page::<OfLinks>(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),

@@ -20,6 +20,7 @@ use crate::metrics::outside::{mark, Outside};
 use crate::processes::field::{cell, Cell, Field, Part, State, ALL};
 use crate::processes::table::Of;
 use crate::processes::{Entry, Found, Snapshot};
+use crate::services::Key;
 use crate::source::{Lack, Shown};
 use crate::theme::color;
 use crate::words::{self, Word};
@@ -44,6 +45,9 @@ pub struct Closer {
     /// The field the keyboard is at.
     pub at: usize,
     scroll: ScrollHandle,
+    /// The one of its services the keyboard is at.
+    pub service: Option<Key>,
+    pub services: ScrollHandle,
 }
 
 impl Closer {
@@ -53,6 +57,8 @@ impl Closer {
             fate: Fate::Here,
             at: 0,
             scroll: ScrollHandle::new(),
+            service: None,
+            services: ScrollHandle::new(),
         }
     }
 
@@ -98,18 +104,28 @@ impl Closer {
     }
 }
 
+/// How high all that is known of one thing is at least.
+pub const ROOM: f32 = 12.;
+
+/// What Enter does with one of them.
+type Enter = fn(&mut Shell, usize, &mut Window, &mut Context<Shell>);
+
 /// A list of fields, whatever they are of.
 #[derive(Clone, Copy)]
 pub struct FieldList {
+    /// How high it is at least, in lengths of the text.
+    pub least: f32,
     /// Among the controls.
     pub name: &'static str,
+    /// What a screen reader calls it.
+    pub title: Word,
     pub count: fn(&Shell) -> usize,
     /// Which one the keyboard is at, and how they are scrolled. None when there are none.
     pub at: fn(&Shell) -> Option<(usize, &ScrollHandle)>,
     /// The keyboard goes to that one.
     pub go: fn(&mut Shell, usize),
     /// What Enter does at that one. Without this it does nothing.
-    pub enter: Option<fn(&mut Shell, usize, &mut Window, &mut Context<Shell>)>,
+    pub enter: Option<Enter>,
 }
 
 /// One of them.
@@ -123,7 +139,9 @@ pub struct OneField {
 }
 
 const LISTED: FieldList = FieldList {
+    least: ROOM,
     name: FIELDS,
+    title: words::DETAILS,
     count: |_| ALL.len(),
     at: |this| {
         let closer = this.processes.closer.as_ref()?;
@@ -272,6 +290,7 @@ impl Shell {
                 .children(fate)
                 .child(self.closer_buttons(cx))
                 .children(self.fields_view(window, cx))
+                .children(self.services_view(window, cx))
                 .into_any_element(),
         )
     }
@@ -397,12 +416,12 @@ impl Shell {
             // However much is in it, it is no longer than the room there is, and makes the page no longer.
             div()
                 .flex_1()
-                .min_h(rems(12.))
+                .min_h(rems(of.least))
                 .relative()
                 .child(mark)
                 .child(
                     list.role(Role::ListBox)
-                        .aria_label(words::DETAILS.text())
+                        .aria_label(of.title.text())
                         .aria_size_of_set((of.count)(self))
                         .track_focus(&handle)
                         .absolute()

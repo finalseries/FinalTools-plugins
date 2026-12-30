@@ -83,7 +83,7 @@ impl Pane for OfStartup {
         name(row)
     }
 
-    fn cell(row: &Row, field: Field, fate: Fate) -> Cell {
+    fn cell(_: &Shell, row: &Row, field: Field, fate: Fate) -> Cell {
         match fate {
             Fate::Unknown(why) if field != Field::Name => vec![Part::State(why)],
             _ => cell(row, field),

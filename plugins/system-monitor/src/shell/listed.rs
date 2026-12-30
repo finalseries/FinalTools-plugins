@@ -6,6 +6,7 @@ mod view;
 
 use std::cell::Cell as Flag;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -22,6 +23,7 @@ use crate::listing::{Listable, Lost, Table};
 use crate::processes::copy;
 use crate::processes::field::{Cell, State};
 use crate::processes::table::Go;
+use crate::services::Service;
 use crate::theme::Palette;
 use crate::words::{self, Word};
 
@@ -86,6 +88,8 @@ pub type QueryOf<P> = <<P as Pane>::Row as Listable>::Query;
 #[derive(Clone)]
 pub enum Beside {
     Own(SharedString),
+    /// The services that run in that process (SM-REQ-810).
+    Services(Arc<Vec<Arc<Service>>>),
 }
 
 /// Does something with the page of that kind, or else what is not one of them.
@@ -94,6 +98,14 @@ macro_rules! on_pane {
         match $page {
             $crate::shell::Page::Startup => {
                 type $p = $crate::shell::startup::OfStartup;
+                $does
+            }
+            $crate::shell::Page::Services => {
+                type $p = $crate::shell::services::OfServices;
+                $does
+            }
+            $crate::shell::Page::Links => {
+                type $p = $crate::shell::links::OfLinks;
                 $does
             }
             _ => $or,
@@ -131,7 +143,7 @@ pub trait Pane: Sized + 'static {
 
     /// What a row is called, wherever it is spoken of.
     fn name(row: &Self::Row) -> String;
-    fn cell(row: &Self::Row, field: Self::Field, fate: Fate) -> Cell;
+    fn cell(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell;
     fn beside(shell: &Shell, row: &Self::Row, field: Self::Field) -> Vec<Beside>;
     fn wide(of: Div, field: Self::Field) -> Div;
 
@@ -160,6 +172,8 @@ pub trait Pane: Sized + 'static {
     fn notes(shell: &Shell, row: &Self::Row, fate: Fate) -> Vec<SharedString>;
     fn buttons(shell: &Shell, prefix: &str, cx: &mut Context<Shell>) -> Vec<AnyElement>;
     fn menu(shell: &Shell, row: &Self::Row) -> Vec<Item>;
+    /// Another one is looked at closer, or none.
+    fn looked(_: &Shell) {}
 }
 
 pub struct Closer<R> {
@@ -340,6 +354,7 @@ impl Shell {
             list.closer = None;
         }
         list.follow();
+        P::looked(self);
         cx.notify();
         done
     }
@@ -363,6 +378,7 @@ impl Shell {
             fate: Fate::Here,
         });
         list.fields.set_offset(gpui::Point::default());
+        P::looked(self);
         if by_keyboard {
             self.focus_on(P::FIELDS, window, cx);
         }
@@ -381,6 +397,7 @@ impl Shell {
             }
             list.follow();
             list.show_row();
+            P::looked(self);
             cx.notify();
         }
     }
@@ -540,16 +557,30 @@ impl Shell {
         })
     }
 
+    /// The one that can be done something with: the one that is looked at closer, which may not be there any more, or else
+    /// the row that is chosen.
+    pub(super) fn meant_in<P: Pane>(&self, is_closer: bool) -> Result<&P::Row, SharedString> {
+        let closer = P::of(self).closer.as_ref().filter(|_| is_closer);
+        match closer.map(|closer| (closer.fate, &closer.row)) {
+            Some((Fate::Here, row)) => Ok(row),
+            Some((Fate::Unknown(why), _)) => Err(why.whole()),
+            Some((Fate::Gone(_), _)) => Err(P::WORDS.gone.text()),
+            None => self.chosen_in::<P>(),
+        }
+    }
+
     /// All of its columns as they are shown.
     pub(super) fn copy_cells<P: Pane>(&self, row: &P::Row) {
         let titles: Vec<Word> = P::COLUMNS.iter().map(|f| f.name()).collect();
-        let cells = P::COLUMNS.iter().map(|f| P::cell(row, *f, Fate::Here));
+        let cells = P::COLUMNS
+            .iter()
+            .map(|f| P::cell(self, row, *f, Fate::Here));
         let cells: Vec<Cell> = cells.collect();
         self.copy(move |names| copy::table(&titles, &cells, names));
     }
 
     pub(super) fn copy_one<P: Pane>(&self, row: &P::Row, field: P::Field, fate: Fate) {
-        let cell = P::cell(row, field, fate);
+        let cell = P::cell(self, row, field, fate);
         self.copy(move |names| copy::cell(&cell, names));
     }
 

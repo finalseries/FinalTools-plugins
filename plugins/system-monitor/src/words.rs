@@ -236,7 +236,7 @@ words! {
     SERVICES_NONE = "Windows 没有回报任何服务";
     SERVICES_NONE_READ = "没有读到任何服务，原因在下面";
     SERVICES_NONE_FOUND = "没有符合条件的服务";
-    SERVICES_CLEAR = "清除搜索和筛选";
+    SEARCH_AND_FILTER_CLEAR = "清除搜索和筛选";
     SERVICES_WHAT = "这里列出 Windows 的服务，只供查看。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要管理服务，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
     SERVICES_LACK = "服务清单{}";
     SERVICE_CONFIGS_LACK = "启动类型、说明、命令行和账号{}";
@@ -278,6 +278,7 @@ words! {
     GO_TO_PROCESS = "前往进程";
     GO_TO_PROCESS_NOT = "不能前往进程：{}";
     GOING_TO_PROCESS = "正在核对进程…";
+    PROCESS_NOT_ITS = "没有前往进程：它已经不在原本显示的那个进程里，请看更新后的清单";
     PROCESS_NOT_SAME = "没有前往进程：它已经结束，或编号换给了别的进程";
     PROCESS_NOT_SURE = "没有前往进程：无法确认现在是不是同一个进程";
     PROCESS_NOT_LISTED = "没有选取进程：进程页已暂停，暂停时的清单里没有它。继续更新后再试一次";
@@ -292,6 +293,11 @@ words! {
     SERVICES_OF_LACK = "服务标示{}";
     SERVICE_GO = "按 Enter 或“前往服务”，在服务页查看它";
     GO_TO_SERVICE = "前往服务";
+    GO_TO_SERVICE_NOT = "没有选取服务：服务清单{}";
+    SERVICE_NTH = "服务 {}";
+    SERVICE_NAME_IS = "，服务名称 ";
+    SERVICE_STATE_IS = "，{}";
+    NO_SERVICES = "没有";
 
     LINKS = "连接";
     LINKS_SEARCH = "搜索进程名称或 IP 地址，数字也比对进程编号和端口；最多 256 个字";
@@ -315,6 +321,7 @@ words! {
     LINK_REMOTE_ADDRESS = "远程地址";
     LINK_REMOTE_PORT = "远程端口";
     LINK_CREATED = "开始时间";
+    LINK_SERVICES = "这个进程的服务";
     LINK_OWNER = "进程对应";
     LINK_NAME = "{} {}";
     LINK_NAME_BOTH = "{} {} 到 {}";
@@ -674,6 +681,14 @@ words! {
     ORDER_WHAT = "没有值的一律排在最后。";
     FALLING = "由大到小";
     RISING = "由小到大";
+    SERVICES_PAGE = "服务页";
+    SERVICES_SORT = "服务页排序的栏位";
+    SERVICES_SORT_WHAT = "服务页依哪一栏排序。";
+    SERVICES_ORDER = "服务页排序的方向";
+    LINKS_PAGE = "连接页";
+    LINKS_SORT = "连接页排序的栏位";
+    LINKS_SORT_WHAT = "连接页依哪一栏排序。";
+    LINKS_ORDER = "连接页排序的方向";
     PROCESSES_PAGE = "进程页";
     COLUMNS = "进程页的栏位";
     COLUMNS_WHAT = "名称一定会显示。命令行只在详细资料里显示。";
@@ -805,10 +820,11 @@ words! {
     PRIVACY_KEPT = "保留的原件：无法辨认的设置和停用记录，各最多 3 份（{}）。可以在设置页全部清除。";
     PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
+    PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
     PRIVACY_CLIPBOARD = "复制与记录";
-    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”，它不进入 Windows 的剪贴板历史记录，也不同步到其他设备。";
+    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”；要复制连接的远程地址，只能用详细资料里的“复制远程地址”。这两种都不进入 Windows 的剪贴板历史记录，也不同步到其他设备。服务的命令行和执行账号不能复制。";
 
     // As the plug-in is removed.
     REMOVE_TITLE = "移除系统监控";

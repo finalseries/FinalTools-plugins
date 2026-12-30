@@ -4,11 +4,14 @@
 
 mod controls;
 pub mod farewell;
+mod going;
+mod links;
 mod listed;
 mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod services;
 mod startup;
 mod steady;
 #[cfg(feature = "trial")]
@@ -30,10 +33,14 @@ use crate::diagnostics::{self, note, End as Ended, Event, Summary};
 use crate::ending::Ending;
 use crate::frame::{Area as Place, Frame};
 use crate::mail::Mail;
+use crate::metrics::identity::Identity;
 use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
-use crate::settings::{Settings, Tell, APPEARANCE, COLUMN, ITEMS};
+use crate::settings::{
+    Settings, Tell, APPEARANCE, COLUMN, ITEMS, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER,
+    SERVICES_SORT,
+};
 use crate::source::{Lack, Shown};
 use crate::stop::guard::Ours;
 use crate::stop::{self, Stopper};
@@ -41,9 +48,12 @@ use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
 use controls::{Controls, Region};
+use going::Going;
+use links::{order_of_links, Links};
 use performance::Performance;
 use processes::{CommandLine, Copied, NotCopied, Processes};
 use reading::Reader;
+use services::{order_of_services, Services};
 
 actions!(
     system_monitor,
@@ -69,6 +79,12 @@ pub enum Letter {
     Read,
     /// The same of what is started when the person signs in.
     Startup,
+    /// The same of the services, and of the connections.
+    Services,
+    Links,
+    /// Whether the process somebody wants to go to is still the one that was shown.
+    Checked(u64, Result<Identity, Word>),
+    RemoteCopied(bool),
     /// Which originals of its records there are, and whether they were removed.
     RecordsKept(u64, Option<Vec<String>>),
     RecordsCleared(Result<(), NotCleared>),
@@ -113,6 +129,8 @@ pub enum Page {
     Processes,
     Performance,
     Startup,
+    Services,
+    Links,
     Settings,
     Privacy,
     About,
@@ -127,6 +145,8 @@ pub const PAGES: &[Page] = &[
     Page::Processes,
     Page::Performance,
     Page::Startup,
+    Page::Services,
+    Page::Links,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -142,6 +162,8 @@ impl Page {
             Page::Processes => words::PROCESSES,
             Page::Performance => words::PERFORMANCE,
             Page::Startup => words::STARTUP,
+            Page::Services => words::SERVICES,
+            Page::Links => words::LINKS,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -158,6 +180,8 @@ impl Page {
             Page::Processes => "page-processes",
             Page::Performance => "page-performance",
             Page::Startup => "page-startup",
+            Page::Services => "page-services",
+            Page::Links => "page-links",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -300,6 +324,9 @@ pub struct Shell {
     processes: Processes,
     performance: Performance,
     startup: startup::Startup,
+    services: Services,
+    links: Links,
+    going: Going,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -409,6 +436,10 @@ impl Shell {
         let processes = Processes::new(&start.settings, widths, colors, stopper, window, cx);
 
         let startup = startup::Startup::new(&processes.colors, window, cx);
+        let order = order_of_services(&start.settings);
+        let services = Services::new(order, &processes.colors, window, cx);
+        let order = order_of_links(&start.settings);
+        let links = Links::new(order, &processes.colors, window, cx);
 
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
@@ -428,6 +459,9 @@ impl Shell {
             processes,
             performance: Performance::default(),
             startup,
+            services,
+            links,
+            going: Going::default(),
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -497,6 +531,7 @@ impl Shell {
     fn go(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         if self.page != page {
             self.page = page;
+            self.went_elsewhere();
             self.page_scroll.set_offset(gpui::Point::default());
             self.done = None;
             self.performance.word = SharedString::default();
@@ -539,6 +574,10 @@ impl Shell {
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
             Letter::Startup => return self.read_startup(window, cx),
+            Letter::Services => return self.read_services(window, cx),
+            Letter::Links => return self.read_links(window, cx),
+            Letter::Checked(number, result) => self.checked(number, result, window, cx),
+            Letter::RemoteCopied(done) => self.remote_copied(done, cx),
             Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),
             Letter::RecordsCleared(result) => self.startup_kept_cleared(result),
             Letter::Copied(page, result) => self.copied(page, result, cx),

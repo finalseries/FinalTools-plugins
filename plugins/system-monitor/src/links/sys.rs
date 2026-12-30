@@ -40,7 +40,8 @@ fn v4(address: u32, of: u32) -> End {
 fn v6(address: [u8; 16], zone: u32, of: u32) -> End {
     End {
         address: Ipv6Addr::from(address).into(),
-        zone: u32::from_be(zone),
+        // Unlike the port, and unlike what is written of it, this is as any number of this computer.
+        zone,
         port: port(of),
     }
 }
@@ -208,6 +209,6 @@ mod tests {
             "10.1.2.3"
         );
         let six = Ipv6Addr::LOCALHOST.octets();
-        assert_eq!(v6(six, 12u32.to_be(), 0).zone, 12);
+        assert_eq!(v6(six, 12, 0).zone, 12);
     }
 }

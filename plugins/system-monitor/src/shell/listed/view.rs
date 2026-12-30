@@ -12,8 +12,9 @@ use gpui::{
 };
 
 use super::super::controls::Region;
-use super::super::processes::closer::{FieldList, OneField};
+use super::super::processes::closer::{FieldList, OneField, ROOM};
 use super::super::processes::list::{tag, BAR, WIDE};
+use super::super::services::names_of;
 use super::super::steady;
 use super::super::values::{named_quietly, spoken};
 use super::super::view::{words_of, NARROW};
@@ -35,7 +36,9 @@ pub fn of_closer<P: Pane>() -> String {
 
 fn fields_of<P: Pane>() -> FieldList {
     FieldList {
+        least: ROOM,
         name: P::FIELDS,
+        title: words::DETAILS,
         count: |_| P::ALL.len(),
         at: |this| {
             let list = P::of(this);
@@ -70,6 +73,7 @@ impl Beside {
     fn spoken(&self) -> String {
         match self {
             Beside::Own(word) => word.to_string(),
+            Beside::Services(all) => names_of(all),
         }
     }
 }
@@ -88,9 +92,10 @@ impl Shell {
             .child(words_of(id, word))
     }
 
-    pub(super) fn beside_view(&self, of: &Beside, colors: Palette) -> AnyElement {
+    pub(super) fn beside_view(&self, id: String, of: &Beside, colors: Palette) -> AnyElement {
         match of {
             Beside::Own(word) => tag(word.clone(), colors).into_any_element(),
+            Beside::Services(all) => self.services_tag(id, all, colors),
         }
     }
 
@@ -410,7 +415,7 @@ impl Shell {
     fn said_in<P: Pane>(&self, of: &Listed<P::Row>) -> String {
         let mut all = Vec::new();
         for (n, field) in P::COLUMNS.iter().enumerate() {
-            let value = spoken(&P::cell(&of.row, *field, fate(of)));
+            let value = spoken(&P::cell(self, &of.row, *field, fate(of)));
             all.push(match n {
                 0 => value,
                 _ => format!("{} {value}", field.name().text()),
@@ -557,18 +562,25 @@ impl Shell {
         field: P::Field,
         colors: Palette,
     ) -> gpui::Stateful<Div> {
-        let value = P::cell(&row.row, field, fate(row));
+        let value = P::cell(self, &row.row, field, fate(row));
         let is_first = field == P::COLUMNS[0];
+        // Beside it may be something with a tip of its own.
         let shown = div()
+            .id(format!("{}-value-{n}-{}", P::KEY, field.key()))
             .min_w_0()
             .flex()
             .items_center()
             .gap_1()
             .overflow_hidden()
-            .children(self.in_line(&value, field.is_of_others(), colors));
+            .children(self.in_line(&value, field.is_of_others(), colors))
+            .tooltip(self.tip_of(value, None));
         let gone = (is_first && row.is_gone).then(|| Beside::Own(P::WORDS.gone.text()));
         let tags = gone.into_iter().chain(P::beside(self, &row.row, field));
-        let tags: Vec<_> = tags.map(|of| self.beside_view(&of, colors)).collect();
+        let beside = |(at, of): (usize, Beside)| {
+            let id = format!("{}-beside-{n}-{}-{at}", P::KEY, field.key());
+            self.beside_view(id, &of, colors)
+        };
+        let tags: Vec<_> = tags.enumerate().map(beside).collect();
         div()
             .id(format!("{}-cell-{n}-{}", P::KEY, field.key()))
             .w_full()
@@ -581,7 +593,6 @@ impl Shell {
             .overflow_hidden()
             .child(shown)
             .children(tags)
-            .tooltip(self.tip_of(value, None))
     }
 
     fn below_in<P: Pane>(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -631,7 +642,7 @@ impl Shell {
             .aria_level(1)
             .aria_label(P::name(row))
             .child(
-                self.in_full(&P::cell(row, P::ALL[0], Fate::Here))
+                self.in_full(&P::cell(self, row, P::ALL[0], Fate::Here))
                     .text_base()
                     .font_weight(FontWeight::SEMIBOLD),
             );
@@ -688,7 +699,7 @@ impl Shell {
             key: field.key().into(),
             name: field.name().text(),
             what: field.what(),
-            value: P::cell(row, *field, fate),
+            value: P::cell(self, row, *field, fate),
             is_long: field.is_long(),
         });
         let fields = self.fields_of(fields_of::<P>(), fields.collect(), window, cx);

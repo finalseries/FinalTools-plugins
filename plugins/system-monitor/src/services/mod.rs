@@ -217,6 +217,42 @@ fn list(manager: &sys::Manager) -> Result<Vec<RawService>, Lack> {
     Ok(all)
 }
 
+/// Which services run in which process, by its number: only those of which that is certain (SM-REQ-810, 812).
+#[derive(Clone, Debug, Default)]
+pub struct Hosted(HashMap<u32, Arc<Vec<Arc<Service>>>>);
+
+impl Hosted {
+    pub fn new(states: &States) -> Hosted {
+        let mut all: HashMap<u32, Vec<Arc<Service>>> = HashMap::new();
+        for of in &states.all {
+            if let Host::Of(id, _) = &of.host {
+                all.entry(id.pid).or_default().push(of.clone());
+            }
+        }
+        let each = all.into_iter().map(|(pid, mut of)| {
+            of.sort_by_cached_key(|s| (table::name_of(s).shown().to_lowercase(), s.key.clone()));
+            (pid, Arc::new(of))
+        });
+        Hosted(each.collect())
+    }
+
+    /// Never those of another that has or had its number (SM-REQ-813).
+    pub fn of(&self, id: &Identity) -> Option<&Arc<Vec<Arc<Service>>>> {
+        let all = self.0.get(&id.pid)?;
+        let is_its = |of: &Arc<Service>| of.host.id().is_some_and(|host| host.is(id));
+        all.first().is_some_and(is_its).then_some(all)
+    }
+}
+
+/// In which process it is now, before the person is taken there (SM-REQ-815).
+pub fn host_now(key: &Key) -> Host {
+    let all = states(&mut None);
+    let of = all
+        .ok()
+        .and_then(|all| all.all.into_iter().find(|s| s.key == *key));
+    of.map_or(Host::Unsure(0, Doubt::Unread), |of| of.host.clone())
+}
+
 /// What is written of each that is there now.
 pub type Configs = HashMap<Key, Arc<Config>>;
 
@@ -264,6 +300,7 @@ pub(crate) fn of_raw(raw: sys::RawConfig) -> Config {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::source::Shown;
 
     fn raw(pid: u32, created: u64) -> (Raw, Sequence) {
         let raw = Raw {
@@ -283,6 +320,27 @@ pub(crate) mod tests {
             state,
             pid,
         }
+    }
+
+    /// One as the page has it, in that process or in none.
+    pub fn row(name: &str, state: u32, of: Option<Identity>) -> hub::Row {
+        let raw = service(name, state, 0);
+        let mut states = together(vec![], Ok(vec![]), vec![raw], 0);
+        let mut one = Arc::unwrap_or_clone(states.all.remove(0));
+        if let Some(id) = of {
+            let name = format!("{}.exe", id.pid);
+            one.host = Host::Of(id, Arc::new(Outside::of(&name, LONG)));
+        }
+        let command = format!(r"C:\Apps\{name}.exe --secret");
+        hub::Row {
+            of: Arc::new(one),
+            config: Shown::Value(Arc::new(config(2, Ok(false), &command))),
+        }
+    }
+
+    pub fn hosted(rows: &[hub::Row]) -> Shown<Arc<Hosted>> {
+        let all = rows.iter().map(|row| row.of.clone()).collect();
+        Shown::Value(Arc::new(Hosted::new(&States { all, clock: 0 })))
     }
 
     fn one(before: (u32, u32), after: (u32, u32), processes: Result<Running, Lack>) -> Host {
