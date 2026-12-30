@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::sheet::{plain, under, with_rests, Pieces, Sheet, Site, Verse};
+use super::sheet::{plain, roman, under, with_rests, Pieces, Sheet, Site, Verse};
 use super::{shorn, Get, Song, NEAR};
 use crate::chinese;
 
@@ -337,8 +337,12 @@ enum Is<'a> {
     Behind,
     /// What it means, in that language.
     Meant(&'a str),
-    /// How the words before it are said: only when they are.
+    /// The line in Latin letters.
+    Roman,
+    /// How the letters before it are read, and when they are sung.
     Said,
+    /// What the letters and how they are read are in.
+    Pair,
     Not,
 }
 
@@ -346,8 +350,10 @@ fn is(all: &str) -> Is<'_> {
     match (attribute(all, "ttm:role"), attribute(all, "tts:ruby")) {
         (Some("x-bg"), _) => Is::Behind,
         (Some("x-translation"), _) => Is::Meant(attribute(all, "xml:lang").unwrap_or_default()),
+        (Some("x-roman"), _) => Is::Roman,
         (Some(_), _) => Is::Not,
         (_, Some("text")) => Is::Said,
+        (_, Some("container" | "textContainer")) => Is::Pair,
         _ => Is::Sung,
     }
 }
@@ -379,12 +385,26 @@ fn chinese(all: &Meanings, traditional: bool) -> String {
     chinese::in_script(best, traditional)
 }
 
+/// A line in Latin letters that is told in pieces: some files leave out every blank between them.
+fn joined(pieces: &[String]) -> String {
+    let all = pieces.concat();
+    match all.trim().contains(char::is_whitespace) {
+        true => all,
+        false => pieces.join(" "),
+    }
+}
+
 /// The lines of a file. None when it has none.
 fn read(text: &str, traditional: bool) -> Option<Sheet> {
     let parts = parts(text);
     // What lines mean may be told before them, by their keys.
     let mut told: Vec<(&str, Meanings)> = Vec::new();
     let (mut language, mut key) = (None, None);
+    // So may be how they are said.
+    let (mut romans, mut pieces): (Vec<(&str, String)>, Vec<String>) = (vec![], vec![]);
+    let mut is_roman = false;
+    // Who is at the left: the first singer, and all of them together.
+    let (mut left, mut first): (Vec<&str>, Option<&str>) = (vec![], None);
     let mut verses: Vec<(Verse, u32)> = Vec::new();
     struct Line<'a> {
         time: (u32, u32),
@@ -392,6 +412,9 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
         sung: Pieces,
         behind: Pieces,
         meant: Meanings<'a>,
+        /// Of what is sung, and of what is behind it.
+        roman: [String; 2],
+        right: bool,
         spans: Vec<(Is<'a>, Option<(u32, u32)>)>,
     }
     let mut line: Option<Line> = None;
@@ -403,8 +426,28 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                     language = (attribute(all, "type") != Some("replacement")).then_some(of);
                 }
                 Part::End("translation") => language = None,
-                Part::Begin("text", all) if language.is_some() => key = attribute(all, "for"),
-                Part::End("text") => key = None,
+                Part::Begin("transliteration", _) => is_roman = true,
+                Part::End("transliteration") => is_roman = false,
+                Part::Begin("text", all) if is_roman || language.is_some() => {
+                    key = attribute(all, "for");
+                }
+                Part::End("text") => {
+                    let pieces = std::mem::take(&mut pieces);
+                    let new = key.filter(|k| is_roman && romans.iter().all(|r| r.0 != *k));
+                    romans.extend(new.map(|key| (key, joined(&pieces))));
+                    key = None;
+                }
+                Part::Text(text) if is_roman && key.is_some() => pieces.push(unescaped(text)),
+                Part::Begin("ttm:agent", all) => {
+                    let id = attribute(all, "xml:id");
+                    let kind = attribute(all, "type");
+                    if kind == Some("group") {
+                        left.extend(id);
+                    } else if kind == Some("person") && first.is_none() {
+                        first = id;
+                        left.extend(id);
+                    }
+                }
                 Part::Text(text) => {
                     if let (Some(language), Some(key)) = (language, key) {
                         let at = told.iter().position(|t| t.0 == key).unwrap_or_else(|| {
@@ -415,12 +458,16 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                     }
                 }
                 Part::Begin("p", all) => {
+                    let by = attribute(all, "ttm:agent").filter(|by| !by.is_empty());
+                    let right = first.is_some() && by.is_some_and(|by| !left.contains(&by));
                     line = times(all).map(|time| Line {
                         time,
                         key: attribute(all, "itunes:key"),
                         sung: Pieces::default(),
                         behind: Pieces::default(),
                         meant: vec![],
+                        roman: Default::default(),
+                        right,
                         spans: vec![],
                     });
                 }
@@ -446,6 +493,9 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                         tell(&mut own.meant, language, " ");
                     }
                 }
+                if is == Is::Roman {
+                    own.roman[usize::from(behind)].push(' ');
+                }
                 own.spans.push((is, time));
             }
             Part::End("span") => {
@@ -453,11 +503,23 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                     own.behind.time_all(from, to);
                 }
             }
+            // How the file is laid out, not a blank between two words.
+            Part::Text(text)
+                if text.trim().is_empty() && own.spans.last().is_some_and(|s| s.0 == Is::Pair) => {}
             Part::Text(text) => {
                 let mut spans = own.spans.iter().rev();
-                let other = spans.find(|s| !matches!(s.0, Is::Sung | Is::Behind));
+                let other = spans.find(|s| !matches!(s.0, Is::Sung | Is::Behind | Is::Pair));
                 match other.map(|s| s.0) {
                     Some(Is::Meant(language)) => tell(&mut own.meant, language, text),
+                    Some(Is::Roman) => own.roman[usize::from(behind)] += &unescaped(text),
+                    Some(Is::Said) => {
+                        let to = if behind {
+                            &mut own.behind
+                        } else {
+                            &mut own.sung
+                        };
+                        to.read_last(&unescaped(text));
+                    }
                     Some(_) => {}
                     None => {
                         let text = unescaped(text);
@@ -484,10 +546,21 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                 let mut meant = meant.map(|m| chinese(m, traditional));
                 let meant = meant.find(|m| !m.is_empty()).unwrap_or_default();
                 verse.under = under(&meant, &verse.text);
+                let own_roman = roman(&own.roman.join(" "), &verse.text);
+                let told = romans.iter().find(|r| Some(r.0) == own.key);
+                verse.roman = match told.filter(|_| own_roman.is_empty()) {
+                    Some(told) => roman(&told.1, &verse.text),
+                    None => own_roman,
+                };
+                verse.right = own.right;
                 verses.push((verse, own.time.1));
             }
             _ => {}
         }
+    }
+    // One who sings alone has nobody to be opposite to.
+    if verses.iter().all(|v| v.0.right) {
+        verses.iter_mut().for_each(|v| v.0.right = false);
     }
     verses.sort_by_key(|v| v.0.at);
     let sheet = Sheet::new(with_rests(verses), Site::Amll);
@@ -498,6 +571,7 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
 #[cfg(test)]
 pub fn read_all(folder: &Path) {
     let (mut files, mut none, mut meant, mut by_word, mut unlike) = (0, 0, 0, 0, 0);
+    let (mut ruby, mut romans, mut right) = (0, 0, 0);
     for file in std::fs::read_dir(folder).unwrap().flatten() {
         let path = file.path();
         if path.extension().is_none_or(|e| e != "ttml") {
@@ -511,6 +585,10 @@ pub fn read_all(folder: &Path) {
         };
         meant += usize::from(sheet.meant.is_some());
         by_word += usize::from(sheet.is_by_word());
+        let any = |is: fn(&Verse) -> bool| usize::from(sheet.verses.iter().any(is));
+        ruby += any(|v| !v.ruby.is_empty());
+        romans += any(|v| !v.roman.is_empty());
+        right += any(|v| v.right);
         for v in &sheet.verses {
             let count = v.text.chars().count();
             let good = v
@@ -518,10 +596,17 @@ pub fn read_all(folder: &Path) {
                 .windows(2)
                 .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1);
             let last = v.sung.last().is_none_or(|l| usize::from(l.1) == count);
-            unlike += usize::from(!good || !last || v.text.contains(['<', '&']));
+            let mut before = 0;
+            let apart = v.ruby.iter().all(|(from, to, _)| {
+                let good = before <= *from && from < to && usize::from(*to) <= count;
+                before = *to;
+                good
+            });
+            unlike += usize::from(!good || !last || !apart || v.text.contains(['<', '&']));
         }
     }
     println!("{files} files, {none} without lines, {meant} meant, {by_word} by word, {unlike} lines unlike");
+    println!("{ruby} with readings, {romans} in Latin letters, {right} with two sides");
 }
 
 #[cfg(test)]
@@ -532,12 +617,14 @@ mod tests {
 
     // All of it is made up.
     const FILE: &str = r#"<?xml version="1.0"?><!-- <p> --><tt xmlns="http://www.w3.org/ns/ttml"><head><metadata>
+        <ttm:agent type="group" xml:id="v1000"/><ttm:agent type="person" xml:id="v1"><ttm:name>x</ttm:name></ttm:agent><ttm:agent type="other" xml:id="v2"/>
         <iTunesMetadata><translations><translation type="subtitle" xml:lang="zh-Hans"><text for="L3">我们数着灯</text></translation></translations>
-        <transliterations><transliteration><text for="L3">no</text></transliteration></transliterations></iTunesMetadata></metadata></head>
+        <transliterations><transliteration><text for="L1">no</text><text for="L3"><span begin="14.500" end="15.000">ka</span><span begin="15.000" end="16.000">zoe</span></text></transliteration></transliterations></iTunesMetadata></metadata></head>
         <body><div begin="1.000" end="59.0">
-        <p begin="1.000" end="3.000" ttm:agent="v1" itunes:key="L1"><span begin="1.000" end="1.400">We&apos;re</span> <span begin="1.500" end="3.000">here</span><span ttm:role="x-bg" begin="2.000" end="3.200"><span begin="2.000" end="3.200">(oh)</span><span ttm:role="x-translation" xml:lang="zh-CN">（喔）</span></span><span ttm:role="x-translation" xml:lang="en">no</span><span ttm:role="x-translation" xml:lang="zh-CN">我们在这里</span><span ttm:role="x-roman">no</span></p>
-        <p begin="00:12.000" end="00:14.000" itunes:key="L2"><span tts:ruby="container"><span tts:ruby="base">灯</span><span tts:ruby="textContainer"><span tts:ruby="text" begin="12.000" end="12.500">あ</span><span tts:ruby="text" begin="12.500" end="13.000">かり</span></span></span><span begin="13.000" end="14.000">を</span></p>
-        <p begin="14.500" end="16.000" itunes:key="L3"><span begin="14.500" end="15.000">count </span><span begin="15.000" end="16.000">lights</span></p>
+        <p begin="1.000" end="3.000" ttm:agent="v1" itunes:key="L1"><span begin="1.000" end="1.400">We&apos;re</span> <span begin="1.500" end="3.000">here</span><span ttm:role="x-bg" begin="2.000" end="3.200"><span begin="2.000" end="3.200">(oh)</span><span ttm:role="x-translation" xml:lang="zh-CN">（喔）</span><span ttm:role="x-roman">oo</span></span><span ttm:role="x-translation" xml:lang="en">no</span><span ttm:role="x-translation" xml:lang="zh-CN">我们在这里</span><span ttm:role="x-roman">wi a  hia</span></p>
+        <p begin="00:12.000" end="00:14.000" ttm:agent="v2" itunes:key="L2"><span tts:ruby="container">
+          <span tts:ruby="base">灯</span><span tts:ruby="textContainer"><span tts:ruby="text" begin="12.000" end="12.500">あ</span><span tts:ruby="text" begin="12.500" end="13.000">かり</span></span></span><span begin="13.000" end="14.000">を</span></p>
+        <p begin="14.500" end="16.000" ttm:agent="v1000" itunes:key="L3"><span begin="14.500" end="15.000">count </span><span begin="15.000" end="16.000">lights</span></p>
         <p begin="16.000" end="17.000"/></div></body></tt>"#;
 
     #[test]
@@ -560,6 +647,13 @@ mod tests {
             ]
         );
         assert_eq!(sheet.verses[2].sung, [(0, 0), (1_000, 1), (2_000, 2)]);
+        let ruby: Vec<_> = sheet.verses.iter().map(|v| v.ruby.len()).collect();
+        assert_eq!(ruby, [0, 0, 1, 0, 0]);
+        assert_eq!(sheet.verses[2].ruby, [(0, 1, "あかり".into())]);
+        let romans: Vec<_> = sheet.verses.iter().map(|v| v.roman.as_str()).collect();
+        assert_eq!(romans, ["wi a hia oo", "", "", "ka zoe", ""]);
+        let right: Vec<_> = sheet.verses.iter().map(|v| v.right).collect();
+        assert_eq!(right, [false, false, true, false, false]);
         assert_eq!(read(FILE, true).unwrap().verses[3].under, "我們數著燈");
         for none in [
             "",
@@ -569,6 +663,19 @@ mod tests {
         ] {
             assert_eq!(read(none, false), None, "{none}");
         }
+    }
+
+    #[test]
+    fn how_letters_are_read_needs_no_time_and_who_sings_alone_is_at_the_left() {
+        let pair = r#"<span tts:ruby="container"><span tts:ruby="base">海</span><span tts:ruby="textContainer"><span tts:ruby="text">うみ</span></span></span>"#;
+        let file = format!(
+            r#"<ttm:agent type="person" xml:id="v1"/><ttm:agent type="person" xml:id="v2"/>
+            <p begin="1" end="2" ttm:agent="v2">の{pair}<span ttm:role="x-bg" begin="1" end="2">({pair})</span></p>"#
+        );
+        let verse = read(&file, false).unwrap().verses.remove(0);
+        assert_eq!((verse.text.as_str(), verse.right), ("の海 (海)", false));
+        let ruby = [(1, 2, "うみ".to_string()), (4, 5, "うみ".into())];
+        assert_eq!(verse.ruby, ruby);
     }
 
     #[test]

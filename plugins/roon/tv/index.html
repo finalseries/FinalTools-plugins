@@ -61,7 +61,15 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 .line b { font-weight: 700; font-size: 76px; line-height: 1.14; letter-spacing: -.018em; }
 .line b.han { font-size: 80px; line-height: 1.24; letter-spacing: 0; }
 .line em { font-weight: 600; font-size: 38px; line-height: 1.35; margin-top: 12px; opacity: .74; }
+.line em + em { margin-top: 4px; }
 .line em.large { font-size: 42px; opacity: .92; }
+/* Who sings opposite. */
+.line.right { text-align: right; }
+.right .in { transform-origin: 100% 40%; }
+/* Letters with how they are read over them, which are lit together. */
+.k { display: inline-block; text-align: center; }
+.k i { display: block; font-style: normal; font-weight: 600; font-size: .36em; line-height: 1.2; margin-bottom: -.2em; letter-spacing: 0; white-space: nowrap; }
+.large .k i { font-size: .46em; }
 .part { display: inline-block; }
 .w { display: inline-block; white-space: pre; padding-bottom: .12em; margin-bottom: -.12em; transition: transform .7s cubic-bezier(.2, .7, .2, 1); }
 .sharp .w { color: rgba(255, 255, 255, .36); }
@@ -252,20 +260,32 @@ const isHan = (text) => { const all = [...text.replace(/\s/g, "")]; return all.f
 const MARK = /\p{P}/u, OPENS = /^[\p{Ps}\p{Pi}]+$/u;
 
 /** What is lit one after another: a word, or a letter where there are no spaces, with the marks that are written close to it.
-    Each with how many letters of the line are before it, and are over with it. */
-function pieces(text) {
+    Each with how many letters of the line are before it, and are over with it. Letters that are read as one stay together, with
+    the marks before and after them. */
+function pieces(text, ruby = []) {
   const all = [];
   let n = 0, apart = true;
   for (const c of text) {
-    const last = all.at(-1);
+    const last = all.at(-1), own = ruby.find((r) => r[0] <= n && n < r[1]);
     n += 1;
+    if (own) {
+      if (last?.read === own[2] && last.start === own[0]) [last.text, last.to] = [last.text + c, n];
+      else {
+        const opens = last && !apart && !last.read && OPENS.test(last.text) ? all.pop() : null;
+        all.push({ text: c, from: opens ? opens.from : n - 1, to: n, space: false, read: own[2], start: own[0], before: opens?.text ?? "", after: "" });
+      }
+      apart = false;
+      continue;
+    }
     if (/\s/.test(c)) {
       apart = true;
       if (last) last.space = true;
       continue;
     }
-    const joins = last && !apart && (OPENS.test(last.text) || (MARK.test(c) && !OPENS.test(c)) || !(HAN.test(c) || HAN.test(last.text)));
-    if (joins) [last.text, last.to] = [last.text + c, n];
+    const mark = MARK.test(c) && !OPENS.test(c);
+    const joins = last && !apart && (mark || !last.read && (OPENS.test(last.text) || !(HAN.test(c) || HAN.test(last.text))));
+    if (joins && last.read) [last.after, last.to] = [last.after + c, n];
+    else if (joins) [last.text, last.to] = [last.text + c, n];
     else all.push({ text: c, from: n - 1, to: n, space: false });
     apart = false;
   }
@@ -285,18 +305,22 @@ function when(marks, letters) {
   return before[0];
 }
 
-function text(into, text, marks) {
-  const all = pieces(text), lit = [];
+function text(into, text, marks, ruby) {
+  const all = pieces(text, ruby), lit = [];
   let part = null;
   for (const one of all) {
     if (!part) into.append(part = Object.assign(document.createElement("span"), { className: isHan(text) ? "part" : "" }));
     const w = document.createElement("span");
     w.className = "w";
-    w.textContent = one.text;
+    if (one.read) {
+      const k = Object.assign(document.createElement("span"), { className: "k" });
+      k.append(Object.assign(document.createElement("i"), { textContent: one.read }), one.text);
+      w.append(one.before, k, one.after);
+    } else w.textContent = one.text;
     part.append(w);
     if (one.space) part.append(" ");
     // A line of them ends rather after a comma than anywhere.
-    if (/[，。！？、；]$/.test(one.text)) part = null;
+    if (/[，。！？、；]$/.test(one.after || one.text)) part = null;
     if (marks) lit.push({ w, from: when(marks, one.from), to: when(marks, one.to) });
     else w.classList.add("done");
   }
@@ -322,23 +346,27 @@ function build() {
   });
   for (const row of rows) {
     const e = row.e = document.createElement("div");
-    e.className = "line";
+    e.className = row.line?.right ? "line right" : "line";
     const into = document.createElement("div");
     into.className = "in";
     e.append(into);
     if (row.dots) into.innerHTML = '<div class="dots"><i></i><i></i><i></i></div>';
     else {
-      const { text: own, under, sung } = row.line, first = big && under;
+      const { text: own, under, roman, ruby, sung } = row.line, first = big && under;
       for (const kind of ["sharp", "soft"]) {
         const side = document.createElement("div"), b = document.createElement("b"), em = document.createElement("em");
         side.className = kind;
         b.className = isHan(first ? under : own) ? "han" : "";
         const marks = kind === "sharp" && sung?.length ? sung : null;
-        const lit = text(first ? em : b, own, marks);
+        const lit = text(first ? em : b, own, marks, ruby);
         if (marks) row.lit = lit;
         side.append(b);
+        // It is under the words, wherever they are.
+        const latin = roman ? Object.assign(document.createElement("em"), { textContent: roman }) : "";
+        if (!first) side.append(latin);
         if (first) { em.className = "large"; text(b, under, null); } else if (under) em.textContent = under;
         if (under) side.append(em);
+        if (first) side.append(latin);
         into.append(side);
       }
     }

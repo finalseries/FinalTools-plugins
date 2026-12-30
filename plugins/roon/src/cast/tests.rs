@@ -379,6 +379,9 @@ fn the_page_is_told_the_words_and_what_they_mean() {
         text: "Slower".into(),
         sung: vec![(500, 6)],
         under: "慢一点".into(),
+        roman: "su ro".into(),
+        ruby: vec![(0, 1, "す".into())],
+        right: true,
     };
     let sheet = Sheet {
         verses: vec![verse],
@@ -386,7 +389,20 @@ fn the_page_is_told_the_words_and_what_they_mean() {
     };
     let song = player.sung().unwrap();
     player.learn(song.clone(), Words::Timed(Arc::new(sheet)));
-    let line = json!({"at": 1200, "text": "Slower", "sung": [[500, 6]], "under": "慢一点"});
+    let mut line = json!({
+        "at": 1200, "text": "Slower", "sung": [[500, 6]], "under": "慢一点", "ruby": [[0, 1, "す"]], "right": true,
+    });
+    let words = told(&mut teller, &player, now);
+    assert_eq!(words, [json!({"t": "words", "lines": [line]})]);
+    player.set_look(Look {
+        roman: true,
+        ruby: false,
+        duet: false,
+        ..Look::default()
+    });
+    line["roman"] = json!("su ro");
+    let had = line.as_object_mut().unwrap();
+    assert!(had.remove("ruby").is_some() && had.remove("right").is_some());
     let words = told(&mut teller, &player, now);
     assert_eq!(words, [json!({"t": "words", "lines": [line]})]);
     player.set_look(Look {

@@ -1,6 +1,6 @@
 //! The window with a Roon Server that is part of this program, for work on it and for the pictures in the store. Nothing
 //! is played: `cargo run -p roon --example demo -- [light|dark|light-panel|dark-panel] [state] [search]`. The state is one of
-//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `plain`, `youtube` (a wide picture),
+//! `playing`, `paused`, `nothing`, `group`, `radio`, `choose`, `waiting`, `words`, `foreign`, `foreign-alone`, `duet` (two sing in Japanese), `plain`, `youtube` (a wide picture),
 //! `youtube-song` (a square one), `youtube-nobody` (nobody is signed in), `youtube-lists` (the lists a song can go to, once the button for that was pressed in the first eight seconds), `youtube-tv` (heard on a TV), `youtube-ad` (an ad before the song), `youtube-ad-waits` (which cannot be skipped yet), `youtube-wrong` (it could not be played), `here-silent`, `here-known`, `here-on` (this computer as a speaker). With `-panel` it is as it is in FinalTools'
 //! panel, on a ground of its own. Nothing is asked on the internet: the words are made up too. Only with `real` and
 //! `real-compat` YouTube is the real one, without a sound, with what it keeps in the folder after the search.
@@ -69,6 +69,19 @@ const FOREIGN: [(&str, &str); 8] = [
         "And only the horn of the next ferry is coming slowly through the fog to where we stand",
         "只有下一班渡轮的汽笛声，隔着雾慢慢靠近我们的岸边",
     ),
+];
+
+/// Two who sing: how it is read, in Latin letters, and what it means. In the text `[灯|あか]` is read so, and `>` is who
+/// sings opposite.
+const DUET: [(&str, &str, &str); 8] = [
+    ("[夜|よる]の[波止場|はとば]に[灯|あか]りがともる", "yoru no hatoba ni akari ga tomoru", "夜里的码头亮起了灯"),
+    ("[船|ふね]を[数|かぞ]える[声|こえ]がする", "fune o kazoeru koe ga suru", "听得见数船的声音"),
+    (">[私|わたし][達|たち]はまだ[帰|かえ]らない", "watashitachi wa mada kaeranai", "我们还不回去"),
+    (">[潮風|しおかぜ]に、「[待|ま]って」と[言|い]う", "shiokaze ni matte to iu", "对着海风说「等一等」"),
+    ("", "", ""),
+    ("ゆっくり、もう[少|すこ]しゆっくり (Slowly)", "yukkuri mou sukoshi yukkuri", "慢一点，再慢一点"),
+    ("[霧|きり]の[向|む]こうから[次|つぎ]の[船|ふね]の[汽笛|きてき]が[近|ちか]づいてくるのを[二人|ふたり]で[聞|き]いていた", "kiri no mukou kara tsugi no fune no kiteki ga chikazuite kuru no o futari de kiite ita", "两个人听着下一班船的汽笛，从雾的那一边慢慢靠近"),
+    (">Let this song walk until the [朝|あさ]", "", "让这首歌走到早晨"),
 ];
 
 const SONGS: [Song; 10] = [
@@ -327,22 +340,57 @@ fn sing(player: &Mutex<roon::player::Player>, words: &Words) {
     }
 }
 
+/// A line of [`DUET`].
+fn read(line: &str) -> Verse {
+    let mut verse = Verse {
+        right: line.starts_with('>'),
+        ..Verse::default()
+    };
+    let mut rest = line.trim_start_matches('>');
+    let count = |text: &str| text.chars().count() as u16;
+    while let Some((before, (inside, after))) = rest
+        .split_once('[')
+        .and_then(|(before, more)| Some((before, more.split_once(']')?)))
+    {
+        let (own, how) = inside.split_once('|').unwrap_or((inside, ""));
+        verse.text += before;
+        let from = count(&verse.text);
+        verse.text += own;
+        verse.ruby.push((from, count(&verse.text), how.into()));
+        rest = after;
+    }
+    verse.text += rest;
+    verse
+}
+
 /// The words of a state, each letter sung after the one before it.
 fn timed(state: &str) -> Words {
-    let lines: Vec<(&str, &str)> = match state.contains("foreign") {
-        true => FOREIGN.to_vec(),
-        false => WORDS.iter().map(|w| (*w, "")).collect(),
+    let plain = |text: &str, under: &str| Verse {
+        text: text.into(),
+        under: under.into(),
+        ..Verse::default()
     };
-    let verse = |(n, (text, under)): (usize, (&str, &str))| {
-        let all = text.chars().count() as u32;
-        let sung = |k: u32| (300 + k * 4_600 / all, k as u16);
+    let lines: Vec<Verse> = match state {
+        "duet" => {
+            let line = |(text, roman, under): &(&str, &str, &str)| Verse {
+                roman: roman.to_string(),
+                under: under.to_string(),
+                ..read(text)
+            };
+            DUET.iter().map(line).collect()
+        }
         // Nobody has said what it means.
-        let known = !state.contains("alone");
+        "foreign-alone" => FOREIGN.iter().map(|w| plain(w.0, "")).collect(),
+        "foreign" => FOREIGN.iter().map(|w| plain(w.0, w.1)).collect(),
+        _ => WORDS.iter().map(|w| plain(w, "")).collect(),
+    };
+    let verse = |(n, verse): (usize, Verse)| {
+        let all = verse.text.chars().count() as u32;
+        let sung = |k: u32| (300 + k * 4_600 / all, k as u16);
         Verse {
             at: n as u32 * 6000 + 60_000,
-            text: text.into(),
             sung: (0..=all).filter(|_| all > 0).map(sung).collect(),
-            under: if known { under.into() } else { String::new() },
+            ..verse
         }
     };
     let lines = lines.into_iter().enumerate().map(verse).collect();
@@ -511,9 +559,8 @@ fn main() {
     }
     let words = match state.as_str() {
         "words" | "youtube" | "youtube-tv" | "youtube-ad" | "youtube-ad-waits"
-        | "youtube-wrong" | "youtube-song" | "youtube-nobody" | "foreign" | "foreign-alone" => {
-            Some(timed(&state))
-        }
+        | "youtube-wrong" | "youtube-song" | "youtube-nobody" | "foreign" | "foreign-alone"
+        | "duet" => Some(timed(&state)),
         "plain" => {
             let lines = WORDS.iter().map(|l| l.to_string());
             Some(Words::Plain(lines.collect::<Vec<_>>().into()))
@@ -521,6 +568,7 @@ fn main() {
         _ => None,
     };
     kept.look.lyrics = words.is_some();
+    kept.look.roman = state == "duet";
     let here = match state.as_str() {
         "here-silent" => Some(Here::Silent),
         "here-known" => Some(Here::Known),

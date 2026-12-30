@@ -39,6 +39,12 @@ pub struct Verse {
     pub sung: Vec<(u32, u16)>,
     /// What it means in Chinese, or nothing.
     pub under: String,
+    /// The whole line in Latin letters, as it is said, or nothing.
+    pub roman: String,
+    /// From which of its characters to before which, and how they are read: the small letters over Japanese ones.
+    pub ruby: Vec<(u16, u16, String)>,
+    /// Somebody else sings it than the first singer: it is at the right.
+    pub right: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -191,10 +197,17 @@ impl Sheet {
         self
     }
 
-    /// With what the lines both have mean there.
+    /// With what is known there of the lines both have: what they mean, how they are said and who sings them.
     pub fn meaning(mut self, other: &Sheet) -> Sheet {
         for (n, m) in self.shared(other) {
-            self.verses[n].under = other.verses[m].under.clone();
+            let (own, their) = (&mut self.verses[n], &other.verses[m]);
+            own.under = their.under.clone();
+            own.roman = their.roman.clone();
+            own.right = their.right;
+            // Of which characters it is, is counted: they have to be the same ones.
+            if own.text == their.text {
+                own.ruby = their.ruby.clone();
+            }
         }
         let meant = self.verses.iter().any(|v| !v.under.is_empty());
         self.meant = other.meant.filter(|_| meant);
@@ -227,33 +240,71 @@ pub fn plain(text: &str) -> String {
         .collect()
 }
 
+#[derive(Default)]
+struct Piece {
+    text: String,
+    sung: Option<(u32, u32)>,
+    /// As in a [`Verse`], counted from the piece's start.
+    ruby: Vec<(usize, usize, String)>,
+}
+
 /// A line made of its pieces, each with when it is sung.
 #[derive(Default)]
-pub struct Pieces(Vec<(String, Option<(u32, u32)>)>);
+pub struct Pieces(Vec<Piece>);
 
 impl Pieces {
     pub fn add(&mut self, text: &str, sung: Option<(u32, u32)>) {
-        self.0.push((text.into(), sung));
+        self.0.push(Piece {
+            text: text.into(),
+            sung,
+            ruby: vec![],
+        });
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.iter().all(|p| p.0.trim().is_empty())
+        self.0.iter().all(|p| p.text.trim().is_empty())
     }
 
     /// The last piece without a time is sung then, or for longer.
     pub fn time_last(&mut self, from: u32, to: u32) {
-        if let Some((text, sung)) = self.0.last_mut() {
-            if !text.trim().is_empty() {
-                *sung = Some((sung.map_or(from, |s| s.0), to));
+        if let Some(piece) = self.0.last_mut() {
+            if !piece.text.trim().is_empty() {
+                piece.sung = Some((piece.sung.map_or(from, |s| s.0), to));
             }
+        }
+    }
+
+    /// The last piece is read so, after what is known of that.
+    pub fn read_last(&mut self, reading: &str) {
+        let Some(piece) = self.0.last_mut() else {
+            return;
+        };
+        let count = |text: &str| text.chars().count();
+        let from = count(&piece.text) - count(piece.text.trim_start());
+        let to = count(piece.text.trim_end());
+        match piece.ruby.last_mut() {
+            Some(known) => known.2 += reading.trim(),
+            None if from < to => piece.ruby.push((from, to, reading.trim().into())),
+            None => {}
         }
     }
 
     /// All of it is sung then, if nothing is known of its pieces.
     pub fn time_all(&mut self, from: u32, to: u32) {
-        if self.0.iter().all(|p| p.1.is_none()) {
-            let text = self.0.drain(..).map(|p| p.0).collect();
-            self.0.push((text, Some((from, to))));
+        if self.0.iter().all(|p| p.sung.is_none()) {
+            let mut all = Piece {
+                sung: Some((from, to)),
+                ..Piece::default()
+            };
+            let mut before = 0;
+            for piece in self.0.drain(..) {
+                let ruby = piece.ruby.into_iter();
+                all.ruby
+                    .extend(ruby.map(|(from, to, how)| (from + before, to + before, how)));
+                before += piece.text.chars().count();
+                all.text += &piece.text;
+            }
+            self.0.push(all);
         }
     }
 
@@ -271,9 +322,13 @@ impl Pieces {
         let mut text = String::new();
         let mut count = 0u16;
         let mut sung: Vec<(u32, u16)> = Vec::new();
-        for (piece, time) in self.0 {
+        let mut ruby = Vec::new();
+        for piece in self.0 {
             let before = count;
-            for letter in piece.chars() {
+            // Where each of its letters is in the line, and where the last one ends.
+            let mut places = Vec::with_capacity(piece.text.len() + 1);
+            for letter in piece.text.chars() {
+                places.push(count);
                 // One blank is enough, and none before the first letter.
                 let blank = letter.is_whitespace();
                 if letter.is_control() && !blank
@@ -286,7 +341,19 @@ impl Pieces {
                     count += 1;
                 }
             }
-            if let Some((from, to)) = time.filter(|_| count > before) {
+            places.push(count);
+            for (from, to, how) in piece.ruby {
+                let (start, end) = (places[from], places[to]);
+                let of: String = piece.text.chars().skip(from).take(to - from).collect();
+                // Not of what was cut off, nor where it says the same.
+                if usize::from(end - start) == to - from
+                    && !how.is_empty()
+                    && plain(&how) != plain(&of)
+                {
+                    ruby.push((start, end, how.chars().take(LONG).collect()));
+                }
+            }
+            if let Some((from, to)) = piece.sung.filter(|_| count > before) {
                 let last = sung.last().map_or(0, |m| m.0);
                 let from = from.saturating_sub(at).clamp(last, MAX_LENGTH);
                 let to = to.saturating_sub(at).clamp(from, MAX_LENGTH);
@@ -314,7 +381,8 @@ impl Pieces {
             at,
             text,
             sung,
-            under: String::new(),
+            ruby,
+            ..Verse::default()
         }
     }
 }
@@ -352,6 +420,17 @@ pub fn under(text: &str, of: &str) -> String {
         return String::new();
     }
     under
+}
+
+/// How a line is said in Latin letters, with one blank between two words; nothing where it is written in them already.
+pub fn roman(text: &str, of: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let roman = line(&words.join(" "));
+    // Of what is sung behind it nothing may be told.
+    if plain(of).starts_with(&plain(&roman)) {
+        return String::new();
+    }
+    roman
 }
 
 #[cfg(test)]
@@ -417,6 +496,56 @@ mod tests {
             (long.text.chars().count(), long.sung.last().unwrap().1),
             (LONG, LONG as u16)
         );
+    }
+
+    #[test]
+    fn how_letters_are_read_stays_with_them() {
+        let read = |all: &mut Pieces, text: &str, how: &[&str]| {
+            all.add(text, None);
+            how.iter().for_each(|how| all.read_last(how));
+        };
+        let mut words = Pieces::default();
+        read(&mut words, "  the  ", &[]);
+        read(&mut words, " 灯火 ", &["とも", "しび"]);
+        read(&mut words, "と", &["と"]);
+        let mut behind = Pieces::default();
+        read(&mut behind, "(", &[]);
+        read(&mut behind, "海", &["うみ"]);
+        read(&mut behind, ")", &[]);
+        behind.time_all(1_000, 2_000);
+        assert_eq!(behind.0.len(), 1);
+        words.join(behind);
+        let verse = words.verse(0);
+        assert_eq!(verse.text, "the 灯火 と (海)");
+        let ruby = [(4, 6, "ともしび".to_string()), (10, 11, "うみ".into())];
+        assert_eq!(verse.ruby, ruby);
+        // One of which not all is there is not read, nor is a blank.
+        let mut long = Pieces::default();
+        read(&mut long, " ", &["x"]);
+        read(&mut long, &"长".repeat(LONG - 1), &[]);
+        read(&mut long, "灯火", &["ともしび"]);
+        assert_eq!(long.verse(0).ruby, []);
+        assert_eq!(roman(" ma  chi\n no ", "町の"), "ma chi no");
+        assert_eq!(roman("Oh my", "Oh, my (ah)"), "");
+    }
+
+    #[test]
+    fn what_is_known_of_a_line_comes_with_what_it_means() {
+        let ruby = vec![(0, 1, "ひ".to_string())];
+        let there = |text: &str| Verse {
+            text: text.into(),
+            under: "灯".into(),
+            roman: "hi".into(),
+            ruby: ruby.clone(),
+            right: true,
+            ..Verse::default()
+        };
+        let there = Sheet::new(vec![there("灯"), there("灯、二つ")], Site::Amll);
+        let own = sheet(&[(0, "灯"), (5_000, "灯 二つ")]).meaning(&there);
+        for (verse, ruby) in own.verses.iter().zip([&ruby[..], &[]]) {
+            assert_eq!((verse.roman.as_str(), verse.right), ("hi", true));
+            assert_eq!(verse.ruby, ruby, "{}", verse.text);
+        }
     }
 
     #[test]

@@ -419,6 +419,7 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
         text: "the lights".into(),
         sung: vec![(0, 0), (400, 4), (2_000, 10)],
         under: under.into(),
+        ..Verse::default()
     };
     let own = |under| Sheet::new(vec![verse(0, under), verse(29_000, under)], Site::Amll);
     sings(&t, Words::Timed(own("").into()), &board, cx);
@@ -488,6 +489,36 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     click("instead", cx);
     assert!(cx.debug_bounds("row-0").is_some(), "what plays next");
     assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn how_lines_are_read_and_who_sings_them_can_be_switched_off(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    let verse = |at, right| Verse {
+        at,
+        text: "灯りがともる".into(),
+        sung: vec![(0, 0), (400, 1), (2_000, 6)],
+        under: "灯亮了".into(),
+        roman: "akari ga tomoru".into(),
+        ruby: vec![(0, 1, "あか".into())],
+        right,
+    };
+    let own = Sheet::new(vec![verse(0, false), verse(29_000, true)], Site::Lrclib);
+    sings(&t, Words::Timed(own.into()), &board, cx);
+    let is = |id, cx: &mut VisualTestContext| cx.debug_bounds(id).is_some();
+    assert!(is("ruby-0", cx) && is("ruby-1", cx) && !is("roman-0", cx));
+    let line = at("line-0", cx);
+    click("more", cx);
+    click("sites", cx);
+    click("roman", cx);
+    let (words, roman, under) = (at("ruby-0", cx), at("roman-0", cx), at("under-0", cx));
+    assert!(words.bottom() <= roman.top() && roman.bottom() <= under.top());
+    assert!(at("line-0", cx).size.height > line.size.height);
+    click("ruby", cx);
+    click("duet", cx);
+    assert!(!is("ruby-0", cx) && !is("ruby-1", cx) && is("roman-1", cx));
+    let look = lock(&t.player).look();
+    assert!(look.roman && look.meaning && !look.ruby && !look.duet);
 }
 
 #[gpui::test]

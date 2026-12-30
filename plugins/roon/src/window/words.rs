@@ -1,6 +1,7 @@
 //! The words of what plays, in the panel: large, the line that is sung in sight and the others fainter the further they are
 //! from it. They go on by themselves until the person scrolls.
 
+use std::ops::Range;
 use std::time::Instant;
 
 use gpui::{point, AnyElement, ClickEvent, FontWeight, HighlightStyle, ScrollEvent, StyledText};
@@ -9,7 +10,8 @@ use super::icons::{self, icon};
 use super::list::faint;
 use super::panel::Tab;
 use super::*;
-use crate::lyrics::sheet::{Meant, Sheet, Verse};
+use crate::kept::Look;
+use crate::lyrics::sheet::{Meant, Sheet, Site, Verse};
 use crate::lyrics::translate::Asked;
 use crate::lyrics::Words;
 use crate::zones::State;
@@ -147,6 +149,84 @@ fn coloured(text: &str, letters: Option<f32>, full: f32) -> StyledText {
     ];
     let parts = parts.into_iter().filter(|p| !p.0.is_empty());
     StyledText::new(text.to_string()).with_highlights(parts)
+}
+
+/// Some letters of a line, and how they are read.
+type Part<'a> = (Range<usize>, Option<&'a str>);
+
+/// A line in what stays together when it is broken: a word, or a letter where there are no spaces between them, with the marks
+/// that are written close to it, and all the letters that are read as one.
+fn blocks<'a>(text: &str, ruby: &'a [(u16, u16, String)]) -> Vec<Vec<Part<'a>>> {
+    let spaced = |c: char| {
+        c.is_alphanumeric()
+            && !matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
+    };
+    let opens = |c: char| "([{（［｛「『【〔〈《“‘".contains(c);
+    let mut blocks: Vec<Vec<Part>> = Vec::new();
+    let mut ruby = ruby.iter().peekable();
+    let mut last = None;
+    for (n, letter) in text.chars().enumerate() {
+        while ruby.next_if(|r| usize::from(r.1) <= n).is_some() {}
+        let own = ruby.peek().filter(|r| usize::from(r.0) <= n);
+        let first = own.is_none_or(|r| usize::from(r.0) == n);
+        let with = match (last, own) {
+            (None, _) => false,
+            _ if !first => true,
+            (Some(last), Some(_)) => opens(last),
+            (Some(last), None) => {
+                let mark = !letter.is_alphanumeric() && !opens(letter);
+                mark || opens(last) || spaced(last) && spaced(letter)
+            }
+        };
+        if !with {
+            blocks.push(vec![]);
+        }
+        let block = blocks.last_mut().expect("the first letter began one");
+        match block
+            .last_mut()
+            .filter(|p| !first || own.is_none() && p.1.is_none())
+        {
+            Some(part) => part.0.end = n + 1,
+            None => block.push((n..n + 1, own.map(|r| r.2.as_str()))),
+        }
+        last = Some(letter);
+    }
+    blocks
+}
+
+/// A line with how some of its letters are read over them.
+fn annotated(verse: &Verse, letters: Option<f32>, full: f32) -> gpui::Div {
+    let text: Vec<char> = verse.text.chars().collect();
+    let part = |(of, how): Part| {
+        let count = of.len() as f32;
+        let gone = letters.map(|l| (l - of.start as f32).clamp(0., count));
+        let own: String = text[of].iter().collect();
+        let own = coloured(&own, gone, full);
+        let Some(how) = how else {
+            return own.into_any_element();
+        };
+        // It is read as far as they are sung.
+        let gone = gone.map(|g| g / count * how.chars().count() as f32);
+        let how = div()
+            .text_size(px(11.5))
+            .line_height(px(14.))
+            .mb(px(-4.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(coloured(how, gone, full));
+        let both = div().flex().flex_col().items_center();
+        both.child(how).child(own).into_any_element()
+    };
+    let block = |mut parts: Vec<Part>| {
+        // Most are one letter, and all of a song are laid out many times a second.
+        if parts.len() == 1 {
+            return part(parts.remove(0));
+        }
+        let block = div().flex().flex_none().max_w_full().items_end();
+        let parts = parts.into_iter().map(part);
+        block.children(parts).into_any_element()
+    };
+    let blocks = blocks(&verse.text, &verse.ruby).into_iter().map(block);
+    div().flex().flex_wrap().items_end().children(blocks)
 }
 
 /// The milliseconds from `at` until the line of `next`, if that comes before the server has to tell the next position.
@@ -333,16 +413,25 @@ impl Board {
                         true => "· · ·",
                         false => verse.text.as_str(),
                     };
-                    let under = Some(&verse.under).filter(|u| look.meaning && !u.is_empty());
-                    let under = under.map(|under| {
-                        div()
-                            .debug_selector(|| format!("under-{n}"))
-                            .text_size(px(16.))
-                            .line_height(px(24.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text().opacity(shades[n] * 0.72))
-                            .child(under.clone())
-                    });
+                    let small = |id: &'static str, text: &String, shown: bool, size: f32| {
+                        (shown && !text.is_empty()).then(|| {
+                            div()
+                                .debug_selector(|| format!("{id}-{n}"))
+                                .text_size(px(size))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text().opacity(shades[n] * 0.72))
+                                .child(text.clone())
+                        })
+                    };
+                    let right = look.duet && verse.right;
+                    let words = match look.ruby && !verse.ruby.is_empty() {
+                        true => annotated(verse, letters(n), shades[n])
+                            .debug_selector(|| format!("ruby-{n}"))
+                            .when(right, |d| d.justify_end())
+                            .into_any_element(),
+                        false => coloured(words, letters(n), shades[n]).into_any_element(),
+                    };
                     div()
                         .id(("line", n))
                         .debug_selector(|| format!("line-{n}"))
@@ -359,8 +448,10 @@ impl Board {
                                 .hover(|s| s.bg(theme::fill()))
                                 .on_click(go)
                         })
-                        .child(coloured(words, letters(n), shades[n]))
-                        .children(under)
+                        .when(right, |d| d.text_right())
+                        .child(words)
+                        .children(small("roman", &verse.roman, look.roman, 15.))
+                        .children(small("under", &verse.under, look.meaning, 16.))
                 };
                 let lines: Vec<_> = lines.iter().enumerate().map(one).collect();
                 let scrolled = cx.listener(|board, _: &ScrollEvent, _, cx| {
@@ -423,7 +514,7 @@ impl Board {
                     .flex()
                     .flex_col()
                     .child(list.children(back))
-                    .child(self.whose(&sheet, look.meaning, asked, cx))
+                    .child(self.whose(&sheet, look, asked, cx))
                     .into_any_element()
             }
         }
@@ -433,19 +524,26 @@ impl Board {
     fn whose(
         &self,
         sheet: &Sheet,
-        means: bool,
+        look: Look,
         asked: Option<Asked>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut told = format!("歌词来自 {}", sheet.from.name());
-        match sheet.meant.filter(|_| means) {
-            Some(Meant::Amll) if sheet.from == crate::lyrics::sheet::Site::Lrclib => {
-                told += "，翻译来自 AMLL"
-            }
-            Some(Meant::Claude) => told += "，翻译来自你的 Claude",
-            _ => {}
+        let meant = sheet.meant.filter(|_| look.meaning);
+        let any = |is: fn(&Verse) -> bool| sheet.verses.iter().any(is);
+        let others = [
+            ("翻译", meant == Some(Meant::Amll)),
+            ("注音", look.ruby && any(|v| !v.ruby.is_empty())),
+            ("罗马拼音", look.roman && any(|v| !v.roman.is_empty())),
+        ];
+        let others: Vec<_> = others.iter().filter(|o| o.1).map(|o| o.0).collect();
+        if sheet.from == Site::Lrclib && !others.is_empty() {
+            told += &format!("，{}来自 AMLL", others.join("、"));
         }
-        let may = means && sheet.meant.is_none() && !sheet.is_chinese();
+        if meant == Some(Meant::Claude) {
+            told += "，翻译来自你的 Claude";
+        }
+        let may = look.meaning && sheet.meant.is_none() && !sheet.is_chinese();
         let asked = asked.filter(|_| may);
         let how = asked.map(|asked| match asked {
             Asked::Waits => "正在翻译…",
@@ -578,6 +676,35 @@ mod tests {
         assert_eq!(line_at(&lines, 1000), (Some(0), Some(5000)));
         assert_eq!(line_at(&lines, 5000), (Some(2), None));
         assert_eq!(line_at(&[], 5), (None, None));
+    }
+
+    #[test]
+    fn a_line_is_broken_where_it_may_be_and_no_reading_is_torn() {
+        let ruby = [(4, 6, "ともしび".to_string()), (9, 10, "うみ".into())];
+        let told = |text: &str, ruby| {
+            let letters: Vec<char> = text.chars().collect();
+            let part = |(of, how): Part| {
+                let own: String = letters[of].iter().collect();
+                how.map_or(own.clone(), |how| format!("<{own}|{how}>"))
+            };
+            let blocks = blocks(text, ruby).into_iter();
+            let blocks = blocks.map(|b| b.into_iter().map(part).collect::<String>());
+            blocks.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            told("the 灯火、と「海」。Oh my", &ruby),
+            [
+                "the ",
+                "<灯火|ともしび>、",
+                "と",
+                "「<海|うみ>」。",
+                "Oh ",
+                "my"
+            ]
+        );
+        let near = [(0, 1, "わたし".to_string()), (1, 2, "たち".into())];
+        assert_eq!(told("私達", &near), ["<私|わたし>", "<達|たち>"]);
+        assert_eq!(told("", &[]), [""; 0]);
     }
 
     #[test]
