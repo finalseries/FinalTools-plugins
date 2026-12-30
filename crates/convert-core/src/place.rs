@@ -16,23 +16,21 @@ const ZONE: &str = ":Zone.Identifier";
 /// As many names are tried.
 const NAMES: u32 = 10_000;
 
-/// One file, made by `make` at the path it is given.
+/// One file, made by `make` at the path it is given, where there is an empty one. It is beside the first of those it is made of
+/// and has its name.
 pub fn file(
-    from: &Path,
+    all: &[&Path],
     extension: &str,
     go: &Go,
     make: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
+    let from = *all.first().ok_or(Failed::Unknown)?;
     let folder = from.parent().unwrap_or(Path::new("."));
     let stem = from.file_stem().unwrap_or_default().to_string_lossy();
-    let part = Part(folder.join(format!(
-        "~{stem}.{}-{:?}.part",
-        std::process::id(),
-        std::thread::current().id()
-    )));
+    let part = Part::new(folder, &stem)?;
     make(&part.0)?;
     go.on()?;
-    mark(from, &part.0);
+    mark(all, &part.0);
     for n in 0..NAMES {
         let to = folder.join(name(&stem, n, Some(extension)));
         match rename(&part.0, &to) {
@@ -56,7 +54,7 @@ pub fn several(
         return Err(Failed::Damaged);
     }
     if count == 1 {
-        return file(from, extension, go, |to| make(0, to));
+        return file(&[from], extension, go, |to| make(0, to));
     }
     let stem = from.file_stem().unwrap_or_default().to_string_lossy();
     let mut folder = Folder::new(from.parent().unwrap_or(Path::new(".")), &stem)?;
@@ -68,8 +66,9 @@ pub fn several(
             .join(format!("{stem}-{:0digits$}.{extension}", n + 1));
         folder.made.push(to.clone());
         make(n, &to)?;
-        mark(from, &to);
+        mark(&[from], &to);
     }
+    go.on()?;
     folder.keep = true;
     Ok(std::mem::take(&mut folder.path))
 }
@@ -99,20 +98,45 @@ fn rename(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Not on every drive there is a place for it, and nothing is lost without.
-fn mark(from: &Path, to: &Path) {
+/// Of several the one that Windows trusts least. Not on every drive there is a place for it, and nothing is lost without.
+fn mark(from: &[&Path], to: &Path) {
     let zone = |p: &Path| {
         let mut p = p.as_os_str().to_owned();
         p.push(ZONE);
         p
     };
-    if let Ok(said) = fs::read(zone(from)) {
+    let said = from.iter().filter_map(|from| fs::read(zone(from)).ok());
+    if let Some(said) = said.max_by_key(|said| number(said)) {
         let _ = fs::write(zone(to), said);
     }
 }
 
+/// The higher, the farther away: 3 is the internet, 4 what is known to be bad.
+fn number(said: &[u8]) -> Option<u32> {
+    let said = String::from_utf8_lossy(said);
+    let mut lines = said.lines().filter_map(|l| l.split_once('='));
+    let (_, number) = lines.find(|(name, _)| name.trim().eq_ignore_ascii_case("ZoneId"))?;
+    number.trim().parse().ok()
+}
+
 /// A file that is gone with this, unless it got another name.
 struct Part(PathBuf);
+
+impl Part {
+    /// It is there from now on, so that nobody else has this name and nothing of others is written over or taken away.
+    fn new(folder: &Path, stem: &str) -> Result<Part> {
+        let process = std::process::id();
+        for n in 0..NAMES {
+            let path = folder.join(format!("~{stem}.{process}-{n}.part"));
+            match fs::File::create_new(&path) {
+                Ok(_) => return Ok(Part(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::AlreadyExists).into())
+    }
+}
 
 impl Drop for Part {
     fn drop(&mut self) {

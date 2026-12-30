@@ -256,6 +256,26 @@ fn what_is_from_the_internet_stays_so() {
     }
     let result = made(&file, To::Jpg);
     assert_eq!(fs::read_to_string(zone(&result)).unwrap(), said);
+    // Of many it is enough that one is.
+    let own = room.put("0.png", make::png(&Dots::corners(SIZE), Png::default()));
+    let near = room.put("1.png", make::png(&Dots::corners(SIZE), Png::default()));
+    fs::write(zone(&near), "[ZoneTransfer]\r\nZoneId=1\r\n").unwrap();
+    let done = all(&[own, near, file], To::OnePdf);
+    let result = done[0].1.as_ref().unwrap();
+    assert_eq!(fs::read_to_string(zone(result)).unwrap(), said);
+}
+
+#[test]
+fn what_has_the_name_of_an_unfinished_one_stays() {
+    let room = Room::new();
+    let file = room.put("a.png", make::png(&Dots::corners(SIZE), Png::default()));
+    let old = format!("~a.{}-0.part", std::process::id());
+    room.put(&old, "mine");
+    assert_eq!(made(&file, To::Jpg), room.0.join("a.jpg"));
+    let bad = room.put("a.webp", "RIFF");
+    failed(&bad, To::Jpg);
+    assert_eq!(room.names(), ["a.jpg", "a.png", "a.webp", &old]);
+    assert_eq!(fs::read(room.0.join(&old)).unwrap(), b"mine");
 }
 
 #[test]
@@ -366,6 +386,20 @@ fn a_photo_keeps_its_day_and_a_pdf_does_not_tell_where_it_was() {
     // All that is seen is as it was.
     let start = photo.windows(2).position(|w| w == [0xFF, 0xDB]).unwrap();
     assert!(has(&pdf, &photo[start..]));
+
+    // One for print is made anew, and tells no more.
+    let mut photo = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut photo, 90);
+    let exif = [b"Exif\0\0", &notes()[..]].concat();
+    encoder.add_app_segment(1, exif).unwrap();
+    let inks = [40_u8, 90, 200, 10].repeat(64 * 64);
+    encoder
+        .encode(&inks, 64, 64, jpeg_encoder::ColorType::Cmyk)
+        .unwrap();
+    let file = room.put("print.jpg", &photo);
+    assert!(has(&made(&file, To::Jpg), b"Kamera1"));
+    let pdf = made(&file, To::Pdf);
+    assert!(has(&pdf, b"DCTDecode") && !has(&pdf, b"Kamera1") && !has(&pdf, b"2026:12:30"));
 }
 
 #[test]
@@ -671,6 +705,89 @@ fn each_page_becomes_a_file() {
         all.filter(|d| d.has_type(kind)).count()
     };
     assert_eq!((of_kind(b"Page"), of_kind(b"Pages")), (1, 1));
+}
+
+/// Two pages with one field each, both below one that has no place of its own.
+fn form(name: &str) -> Document {
+    let mut doc = paper(name, 2);
+    let pages: Vec<_> = doc.page_iter().collect();
+    let above = doc.new_object_id();
+    let kids: Vec<Object> = (0..2)
+        .map(|n| {
+            let field = dictionary! {
+                "Type" => "Annot", "Subtype" => "Widget", "FT" => "Tx", "Parent" => above,
+                "T" => Object::string_literal(format!("part{n}")),
+                "V" => Object::string_literal(format!("secret{n}")),
+                "Rect" => vec![10.into(), 10.into(), 90.into(), 30.into()], "P" => pages[n],
+            };
+            let id = doc.add_object(field);
+            let page = doc.get_dictionary_mut(pages[n]).unwrap();
+            let notes = page.get_mut(b"Annots").unwrap().as_array_mut().unwrap();
+            notes.push(id.into());
+            id.into()
+        })
+        .collect();
+    doc.set_object(
+        above,
+        dictionary! { "T" => Object::string_literal("2-Name"), "Kids" => kids },
+    );
+    // A font may be called anything.
+    let root = doc.catalog().unwrap().get(b"Pages").unwrap();
+    let root = root.as_reference().unwrap();
+    let tree = doc.get_dictionary_mut(root).unwrap();
+    let fonts = tree.get_mut(b"Resources").unwrap().as_dict_mut().unwrap();
+    let fonts = fonts.get_mut(b"Font").unwrap().as_dict_mut().unwrap();
+    let font = fonts.get(b"F").unwrap().clone();
+    fonts.set("Dest", font);
+    doc
+}
+
+#[test]
+fn a_page_does_not_tell_what_was_filled_in_on_others() {
+    let room = Room::new();
+    let folder = made(&save(&room, "Form.pdf", form("Form")), To::Pages);
+    for (n, other) in [(0, 1), (1, 0)] {
+        let doc = Document::load(folder.join(format!("Form-{}.pdf", n + 1))).unwrap();
+        is_sound(&doc);
+        let has = |what: String| {
+            let mut all = doc.objects.values().filter_map(|o| o.as_dict().ok());
+            all.any(|d| {
+                d.get(b"V")
+                    .is_ok_and(|v| v.as_str().is_ok_and(|v| v == what.as_bytes()))
+            })
+        };
+        assert!(has(format!("secret{n}")) && !has(format!("secret{other}")));
+        let mut above = doc.objects.values().filter_map(|o| o.as_dict().ok());
+        let above = above.find(|d| d.has(b"T") && d.has(b"Kids")).unwrap();
+        assert_eq!(above.get(b"Kids").unwrap().as_array().unwrap().len(), 1);
+        let page = doc.page_iter().next().unwrap();
+        let fonts = doc.get_page_fonts(page).unwrap();
+        assert!(fonts[&b"Dest"[..]].has(b"BaseFont"));
+    }
+}
+
+#[test]
+fn no_two_fields_have_one_name() {
+    let room = Room::new();
+    let files = ["a.pdf", "b.pdf"].map(|name| save(&room, name, form(name)));
+    let done = all(&files, To::OnePdf);
+    let doc = Document::load(done[0].1.as_ref().unwrap()).unwrap();
+    is_sound(&doc);
+    let form = doc.catalog().unwrap().get_deref(b"AcroForm", &doc).unwrap();
+    let fields = form.as_dict().unwrap().get(b"Fields").unwrap();
+    let mut names: Vec<_> = fields
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let field = doc.get_dictionary(f.as_reference().unwrap()).unwrap();
+            lopdf::decode_text_string(field.get(b"T").unwrap()).unwrap()
+        })
+        .collect();
+    assert_eq!(names.len(), 6);
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 6, "{names:?}");
 }
 
 #[test]

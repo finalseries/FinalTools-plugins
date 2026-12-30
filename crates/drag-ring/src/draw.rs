@@ -243,6 +243,9 @@ impl On<'_> {
         let from = |at: f32| (at - far - 1.0).max(0.0) as usize;
         let to = |at: f32| ((at + far + 2.0).max(0.0) as usize).min(side);
         let (left, right) = (from(x), to(x));
+        if left >= right {
+            return;
+        }
         for row in from(y)..to(y) {
             let start = row * side;
             let dots = self.map.data_mut().as_chunks_mut::<4>().0;
@@ -642,6 +645,37 @@ mod tests {
         assert!(long[1].ends_with('…'));
         for words in ["ABCDEFGHIJKLMNOPQRSTUVWXYZ", "图 ABCDEFGHIJKLMNOPQRSTU"] {
             assert_eq!(lines(words).len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_long_name_ends_where_the_window_does() {
+        for (way, name) in [
+            (90, "HHHHHHHHHHHHHHHH"),
+            (270, "很长很长很长很长很长的名字"),
+        ] {
+            let parts = [Part {
+                id: 0,
+                name: name.into(),
+                note: name.into(),
+                way,
+            }];
+            let mut motion = crate::motion::Motion::opens();
+            motion.chooses(Some((0, way)));
+            for _ in 0..60 {
+                motion.step(1.0 / 60.0);
+            }
+            let map = Painter::default().paint(&Scene {
+                parts: &parts,
+                files: 1_000_000_000,
+                now: motion.now(),
+                say: None,
+                time: 0.0,
+                said: 0.0,
+                dark: false,
+                scale: 1.0,
+            });
+            assert!(map.is_some());
         }
     }
 

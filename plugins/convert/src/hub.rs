@@ -52,7 +52,6 @@ pub struct Job {
     pub files: Vec<PathBuf>,
     /// Of each file. Of one PDF of all there is one, at the first or at the one it failed at.
     pub results: Vec<Option<Result<PathBuf, String>>>,
-    from_ring: bool,
     ended: bool,
     pub cancelled: bool,
 }
@@ -81,6 +80,17 @@ impl Job {
             1 => format!("正在转成 {}", work::result(self.to)),
             all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
             all => format!("正在转换 {done} / {all}"),
+        }
+    }
+
+    /// For the same reason all of it that nothing was heard of. Of one PDF of all there is one result.
+    fn fails(&mut self, why: &str) {
+        let is_one = self.to == To::OnePdf;
+        for n in 0..self.results.len() {
+            if is_one && self.results.iter().any(Option::is_some) {
+                return;
+            }
+            self.results[n].get_or_insert_with(|| Err(why.into()));
         }
     }
 
@@ -138,6 +148,9 @@ struct Hub {
     job: Option<Job>,
     running: Option<Running>,
     waiting: VecDeque<Job>,
+    /// The number of what was dropped on the ring last: only of that anything is said there. And what became of it.
+    on_ring: Option<u64>,
+    ring_made: Option<PathBuf>,
     /// Counts them.
     jobs: u64,
 }
@@ -182,6 +195,8 @@ impl Hub {
             job: None,
             running: None,
             waiting: VecDeque::new(),
+            on_ring: None,
+            ring_made: None,
             jobs: 0,
         }
     }
@@ -248,7 +263,7 @@ impl Hub {
                 }
             }
             Word::Clicked => {
-                if let Some(made) = self.job.as_ref().and_then(Job::made) {
+                if let Some(made) = &self.ring_made {
                     reveal(made);
                 }
             }
@@ -336,10 +351,18 @@ impl Hub {
             to,
             results: files.iter().map(|_| None).collect(),
             files,
-            from_ring,
             ended: false,
             cancelled: false,
         });
+        if from_ring {
+            (self.on_ring, self.ring_made) = (Some(self.jobs), None);
+            if let (Some(ring), true) = (&self.ring, self.running.is_some()) {
+                ring.say(Say::Going {
+                    count: None,
+                    what: "等前一批转完".into(),
+                });
+            }
+        }
         self.next();
     }
 
@@ -356,7 +379,7 @@ impl Hub {
             match started {
                 Ok(running) => self.running = Some(running),
                 Err(e) => {
-                    job.results[0] = Some(Err(format!("没有开始：{}", work::say(&e))));
+                    job.fails(&format!("没有开始：{}", work::say(&e)));
                     job.ended = true;
                 }
             }
@@ -376,18 +399,12 @@ impl Hub {
             return self.say();
         }
         // It ended, and whatever it said nothing of did not come about.
-        let is_one = job.to == To::OnePdf;
-        let is_told = job.results.iter().any(Option::is_some);
         let why = if job.cancelled {
             "已取消"
         } else {
             "转换时意外中断"
         };
-        for result in &mut job.results {
-            if result.is_none() && !(is_one && is_told) {
-                *result = Some(Err(why.into()));
-            }
-        }
+        job.fails(why);
         job.ended = true;
         self.running = None;
         self.say();
@@ -395,7 +412,16 @@ impl Hub {
     }
 
     fn cancel(&mut self) {
-        self.waiting.clear();
+        let was_waiting = self
+            .waiting
+            .drain(..)
+            .any(|j| Some(j.number) == self.on_ring);
+        if let (Some(ring), true) = (&self.ring, was_waiting) {
+            ring.say(Say::Failed {
+                what: "已取消".into(),
+                then: String::new(),
+            });
+        }
         if let (Some(job), Some(running)) = (&mut self.job, self.running.as_mut()) {
             job.cancelled = true;
             running.stop();
@@ -403,14 +429,16 @@ impl Hub {
     }
 
     /// Says where the ring was how it goes.
-    fn say(&self) {
-        let (Some(ring), Some(job)) = (&self.ring, &self.job) else {
+    fn say(&mut self) {
+        let Some(job) = self.job.as_ref().filter(|j| Some(j.number) == self.on_ring) else {
             return;
         };
-        if !job.from_ring {
-            return;
+        if job.ended {
+            self.ring_made = job.made().map(Path::to_owned);
         }
-        ring.say(job.on_ring());
+        if let Some(ring) = &self.ring {
+            ring.say(job.on_ring());
+        }
     }
 
     fn draw(&mut self) {
@@ -434,17 +462,23 @@ impl Hub {
 }
 
 /// By this, names are in the order people have them in: 2 before 10.
-fn in_order(name: &str) -> Vec<(u128, String)> {
-    let mut all = vec![(0_u128, String::new())];
+fn in_order(name: &str) -> Vec<((usize, String), String)> {
+    // A number with more digits is larger, however many there are.
+    let mut all = vec![((0, String::new()), String::new())];
     let mut in_number = false;
     for c in name.to_lowercase().chars() {
         let last = all.last_mut().expect("there is one from the start");
-        match c.to_digit(10) {
-            Some(digit) if in_number => {
-                last.0 = last.0.saturating_mul(10).saturating_add(digit.into());
+        if c.is_ascii_digit() {
+            if !in_number {
+                all.push(((0, String::new()), String::new()));
             }
-            Some(digit) => all.push((digit.into(), String::new())),
-            None => last.1.push(c),
+            let (digits, number) = &mut all.last_mut().expect("one was there").0;
+            if c != '0' || !number.is_empty() {
+                number.push(c);
+                *digits = number.len();
+            }
+        } else {
+            last.1.push(c);
         }
         in_number = c.is_ascii_digit();
     }

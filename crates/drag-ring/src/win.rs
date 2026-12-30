@@ -734,13 +734,16 @@ fn answer(effect: *mut DROPEFFECT, takes: bool) {
     }
 }
 
-/// Which part the pointer is on.
-fn under() -> Option<usize> {
-    let at = pointer();
+/// Which part is there. The pointer may be elsewhere by now.
+fn under(at: &POINTL) -> Option<usize> {
     with(|s| {
         let disc = s.discs[RING].as_ref()?;
-        let x = (at.x - disc.at.0) as f32 / disc.scale;
-        let y = (at.y - disc.at.1) as f32 / disc.scale;
+        let (x, y) = ((at.x - disc.at.0) as f32, (at.y - disc.at.1) as f32);
+        // The shadow is a part of the window, but not of the ring.
+        if x.hypot(y) > disc.reach? {
+            return None;
+        }
+        let (x, y) = (x / disc.scale, y / disc.scale);
         shape::at(x, y, disc.parts.iter().map(|p| p.way))
     })
 }
@@ -803,11 +806,11 @@ impl IDropTarget_Impl for Target_Impl {
         Ok(())
     }
 
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let takes = with(|s| s.phase == Phase::Seen);
         answer(effect, takes);
         if takes {
-            chooses(under());
+            chooses(under(at));
         }
         Ok(())
     }
@@ -821,10 +824,10 @@ impl IDropTarget_Impl for Target_Impl {
         &self,
         _: Ref<IDataObject>,
         _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        at: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        let under = under();
+        let under = under(at);
         chooses(under);
         let chosen = with(|s| {
             let id = s.discs[RING].as_ref()?.parts.get(under?)?.id;

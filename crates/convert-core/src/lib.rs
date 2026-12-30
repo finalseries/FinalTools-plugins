@@ -25,7 +25,6 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
 
 /// More of a file than this is not taken into memory.
 const MAX_BYTES: u64 = 1 << 30;
@@ -197,7 +196,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
         (Kind::Picture, _) => {
             let mut book = book::Book::new();
             picture::read(path)?.each(go, |one| book.picture(one))?;
-            place::file(path, "pdf", go, |to| book.save(to))
+            place::file(&[path], "pdf", go, |to| book.save(to))
         }
         (Kind::Pdf, To::Png | To::Jpg) => pages(path, to, go),
         (Kind::Pdf, _) => {
@@ -253,10 +252,8 @@ fn one(files: &[PathBuf], go: &Go) -> std::result::Result<PathBuf, (usize, Faile
         };
         add().map_err(|why| (n, why))?;
     }
-    let first = files.first().ok_or((0, Failed::Unknown))?;
-    let book = Mutex::new(book);
-    let save = |to: &Path| book.lock().map_err(|_| Failed::Damaged)?.save(to);
-    place::file(first, "pdf", go, save).map_err(|why| (0, why))
+    let all: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+    place::file(&all, "pdf", go, |to| book.save(to)).map_err(|why| (0, why))
 }
 
 /// All of a file, if it is not too large.

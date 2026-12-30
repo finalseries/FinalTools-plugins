@@ -653,10 +653,19 @@ impl Picture {
             _ => Write::Colours,
         };
         // SAFETY: only calls to Windows.
-        unsafe { self.write(&stream.cast().map_err(file)?, to == To::Jpg, how, go) }
+        unsafe {
+            self.write(
+                &stream.cast().map_err(file)?,
+                to == To::Jpg,
+                how,
+                self.notes.as_ref(),
+                go,
+            )
+        }
     }
 
-    /// As a PNG or a JPEG in memory, for a PDF: its colours, or how much can be seen through.
+    /// As a PNG or a JPEG in memory, for a PDF: its colours, or how much can be seen through. Not where and with what it was
+    /// taken.
     pub fn held(&self, jpeg: bool, only_clear: bool) -> Result<Vec<u8>> {
         let how = match (only_clear, self.gray, self.clear) {
             (true, ..) => Write::OnlyClear,
@@ -668,7 +677,7 @@ impl Picture {
         // SAFETY: the memory is the stream's own, and no more is read than there is room for.
         unsafe {
             let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(file)?;
-            self.write(&stream, jpeg, how, &Go(&never))?;
+            self.write(&stream, jpeg, how, None, &Go(&never))?;
             let mut length = 0;
             stream
                 .Seek(0, STREAM_SEEK_END, Some(&mut length))
@@ -687,7 +696,14 @@ impl Picture {
 
     /// # Safety
     /// Only calls to Windows.
-    unsafe fn write(&self, to: &IStream, jpeg: bool, how: Write, go: &Go) -> Result<()> {
+    unsafe fn write(
+        &self,
+        to: &IStream,
+        jpeg: bool,
+        how: Write,
+        notes: Option<&IWICMetadataQueryReader>,
+        go: &Go,
+    ) -> Result<()> {
         let (width, height) = self.size;
         if jpeg && width.max(height) > MAX_JPEG {
             return Err(Failed::TooLarge);
@@ -738,7 +754,7 @@ impl Picture {
                     let _ = frame.SetColorContexts(&[Some(context)]);
                 }
             }
-            if let (true, Some(notes)) = (jpeg, &self.notes) {
+            if let (true, Some(notes)) = (jpeg, notes) {
                 if let Ok(to) = frame.GetMetadataQueryWriter() {
                     note(notes, &to);
                 }

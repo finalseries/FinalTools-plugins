@@ -143,9 +143,8 @@ fn files_on_the_panel_become_what_was_asked_for() {
     run.quit();
 }
 
-#[test]
-fn ending_in_the_middle_leaves_nothing_half_done() {
-    let folder = Folder::new("ended");
+/// As many are being made into PNGs.
+fn sixty(folder: &Folder) -> (Run, Vec<Action>) {
     let files: Vec<_> = (0..60)
         .map(|n| folder.copy("photo.jpg", &format!("{n:02}.jpg")))
         .collect();
@@ -153,6 +152,13 @@ fn ending_in_the_middle_leaves_nothing_half_done() {
     let seen = run.tell(|h| h.drop_files("files", files));
     tree(&mut run, seen, |t| t.find("make1").is_some());
     let seen = click(&mut run, "make1");
+    (run, seen)
+}
+
+#[test]
+fn ending_in_the_middle_leaves_nothing_half_done() {
+    let folder = Folder::new("ended");
+    let (mut run, seen) = sixty(&folder);
     tree(&mut run, seen, |t| {
         rows(t).iter().any(|r| r.subtitle.starts_with('→'))
     });
@@ -170,13 +176,7 @@ fn ending_in_the_middle_leaves_nothing_half_done() {
 #[test]
 fn cancelled_from_the_panel() {
     let folder = Folder::new("cancelled");
-    let files: Vec<_> = (0..60)
-        .map(|n| folder.copy("photo.jpg", &format!("{n:02}.jpg")))
-        .collect();
-    let mut run = Run::open(program(), Record::Empty).0;
-    let seen = run.tell(|h| h.drop_files("files", files));
-    tree(&mut run, seen, |t| t.find("make1").is_some());
-    let seen = click(&mut run, "make1");
+    let (mut run, seen) = sixty(&folder);
     tree(&mut run, seen, |t| t.find("cancel").is_some());
     let seen = click(&mut run, "cancel");
     let done = tree(&mut run, seen, |t| t.find("part").is_none());

@@ -129,7 +129,7 @@ pub struct Book {
     marks: Vec<Mark>,
     /// Fields that can be filled in, and what all of them share.
     fields: Vec<Object>,
-    field_names: HashSet<Vec<u8>>,
+    field_names: HashSet<String>,
     form: Dictionary,
     layers: Layers,
     files: usize,
@@ -264,6 +264,12 @@ impl Book {
             ids: from.pages.iter().map(|id| (*id, None)).collect(),
             next: Vec::new(),
         };
+        let roots = fields(&from.doc, old);
+        if old.len() < from.pages.len() {
+            // What was filled in on the other pages is nobody's business who gets this one.
+            let others = others(&from.doc, old, &roots);
+            copy.ids.extend(others.into_iter().map(|id| (id, None)));
+        }
         // One that is there twice is meant where it is first.
         for (old, new) in old.iter().zip(&new).rev() {
             copy.ids.insert(*old, Some(*new));
@@ -282,7 +288,6 @@ impl Book {
             mark.below = root.map_or(Vec::new(), |root| copy.marks(root, &mut seen, 0));
         }
         self.layers.add(&mut copy);
-        let roots = fields(&from.doc, old);
         let form = dict(&from.doc, from.doc.catalog()?.get(b"AcroForm").ok());
         let mut added = Vec::new();
         if let (Some(form), false) = (form, roots.is_empty()) {
@@ -314,16 +319,18 @@ impl Book {
     fn field(&mut self, id: ObjectId) {
         let (files, names) = (self.files, &mut self.field_names);
         if let Ok(field) = self.doc.get_dictionary_mut(id) {
-            let name = field.get(b"T").and_then(|t| t.as_str().map(<[u8]>::to_vec));
-            if let Ok(mut name) = name {
-                if names.contains(&name) {
-                    let say = lopdf::decode_text_string(&Object::string_literal(name.clone()));
+            if let Ok(old) = field.get(b"T") {
+                let old = lopdf::decode_text_string(old).unwrap_or_default();
+                let mut name = old.clone();
+                let mut n = files;
+                while !names.insert(name.clone()) {
                     // A point would be a field in a field.
-                    let new = text_string(&format!("{files}-{}", say.unwrap_or_default()));
-                    name = new.as_str().unwrap_or_default().to_vec();
-                    field.set("T", new);
+                    name = format!("{n}-{old}");
+                    n += 1;
                 }
-                names.insert(name);
+                if name != old {
+                    field.set("T", text_string(&name));
+                }
             }
             self.fields.push(id.into());
         }
@@ -488,6 +495,42 @@ fn fields(doc: &Document, pages: &[ObjectId]) -> Vec<ObjectId> {
     all
 }
 
+/// Fields below these that none of these pages shows.
+fn others(doc: &Document, pages: &[ObjectId], roots: &[ObjectId]) -> HashSet<ObjectId> {
+    let mut shown = HashSet::new();
+    for page in pages {
+        let page = doc.get_dictionary(*page).ok();
+        for note in list(doc, page.and_then(|p| p.get(b"Annots").ok())) {
+            let mut next = Some(note);
+            while let Some(Object::Reference(id)) = next {
+                if !shown.insert(*id) {
+                    break;
+                }
+                let field = doc.get_dictionary(*id).ok();
+                next = field.and_then(|f| f.get(b"Parent").ok());
+            }
+        }
+    }
+    let mut others = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut next = roots.to_vec();
+    while let Some(id) = next.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        if !shown.contains(&id) {
+            others.insert(id);
+        }
+        let kids = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|f| f.get(b"Kids").ok());
+        let kids = list(doc, kids).iter();
+        next.extend(kids.filter_map(|kid| kid.as_reference().ok()));
+    }
+    others
+}
+
 /// Takes things from one to the other, each once, with all they lead to.
 struct Copy<'a> {
     from: &'a Source,
@@ -544,19 +587,31 @@ impl Copy<'_> {
             value.is_ok_and(|value| value == name)
         };
         let leads = is(b"S", b"GoTo");
+        let is_link = is(b"Subtype", b"Link");
         let signs = is(b"FT", b"Sig");
         let mut new = Dictionary::new();
         for (key, value) in old {
             let value = match key.as_slice() {
                 b"V" if signs => continue,
-                // The names are of the whole.
-                b"Dest" => self.place(value, depth),
+                // The names are of the whole. Elsewhere it may be what a font is called.
+                b"Dest" if is_link => self.place(value, depth),
+                b"Kids" => self.kids(value, depth),
                 b"D" if leads => self.place(value, depth),
                 _ => self.object(value, depth + 1),
             };
             new.set(key.clone(), value);
         }
         new
+    }
+
+    /// Without those that do not go along.
+    fn kids(&mut self, kids: &Object, depth: usize) -> Object {
+        let from = self.from;
+        let Some(Object::Array(all)) = follow(&from.doc, kids) else {
+            return self.object(kids, depth + 1);
+        };
+        let all = all.iter().map(|kid| self.object(kid, depth + 1));
+        Object::Array(all.filter(|kid| !kid.is_null()).collect())
     }
 
     fn place(&mut self, to: &Object, depth: usize) -> Object {
@@ -604,13 +659,17 @@ impl Copy<'_> {
                 break;
             };
             let mut says = Dictionary::new();
-            for key in ["Title", "Dest", "A", "C", "F"] {
+            for key in ["Title", "A", "C", "F"] {
                 if let Ok(value) = old.get(key.as_bytes()) {
                     says.set(key, value.clone());
                 }
             }
+            let mut says = self.dict(&says, 0);
+            if let Ok(to) = old.get(b"Dest") {
+                says.set("Dest", self.place(to, 0));
+            }
             all.push(Mark {
-                says: self.dict(&says, 0),
+                says,
                 below: self.marks(old, seen, depth + 1),
             });
             next = old.get(b"Next").ok();

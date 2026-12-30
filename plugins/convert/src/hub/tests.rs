@@ -13,7 +13,6 @@ fn job(to: To, results: Vec<Option<Result<PathBuf, String>>>, ended: bool) -> Jo
             .map(|n| format!("C:/a/{n}.heic").into())
             .collect(),
         results,
-        from_ring: true,
         ended,
         cancelled: false,
     }
@@ -204,6 +203,8 @@ fn work_that_breaks_off_is_said_to() {
     while hub.running.is_some() {
         hub.hear(heard.recv_timeout(Duration::from_secs(20)).unwrap());
     }
+    // The ring tells of what was dropped on it last.
+    assert_eq!(hub.on_ring, Some(2));
     let job = hub.job.as_ref().unwrap();
     assert_eq!((job.to, job.ended, job.failed()), (To::Png, true, 1));
     assert_eq!(job.results[0], Some(Err("转换时意外中断".into())));
@@ -227,4 +228,36 @@ fn pages_are_in_the_order_of_their_names() {
     let mut names = ["页10", "B", "页2", "a10", "页2 (1)", "1", "a9"];
     names.sort_by_cached_key(|n| in_order(n));
     assert_eq!(names, ["1", "a9", "a10", "B", "页2", "页2 (1)", "页10"]);
+    let (large, small) = ("9".repeat(40), format!("00{}", "8".repeat(40)));
+    let mut names = [large.as_str(), &small, "0", "10"];
+    names.sort_by_cached_key(|n| in_order(n));
+    assert_eq!(names, ["0", "10", &small, &large]);
+}
+
+#[test]
+fn what_never_began_failed_for_all_of_it() {
+    let mut each = job(To::Jpg, vec![made(), None, None], false);
+    each.fails("没有开始");
+    assert_eq!((each.failed(), each.made().is_some()), (2, true));
+    let mut one = job(To::OnePdf, vec![None, None, None], false);
+    one.fails("没有开始");
+    one.fails("转换时意外中断");
+    assert_eq!(one.results, [Some(Err("没有开始".into())), None, None]);
+}
+
+#[test]
+fn the_ring_shows_what_was_made_of_what_was_dropped_on_it() {
+    let (mut hub, _heard) = hub();
+    let mut first = job(To::Jpg, vec![made()], true);
+    hub.on_ring = Some(1);
+    hub.job = Some(first);
+    hub.say();
+    assert_eq!(hub.ring_made, Some("C:/a/x.jpg".into()));
+    // Another piece of work, from the panel, changes nothing of it, nor does closing the panel.
+    first = job(To::Jpg, vec![Some(Ok("C:/b/y.jpg".into()))], true);
+    first.number = 2;
+    hub.job = Some(first);
+    hub.say();
+    hub.hear(Word::Close);
+    assert_eq!(hub.ring_made, Some("C:/a/x.jpg".into()));
 }
