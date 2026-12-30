@@ -1494,7 +1494,7 @@ fn what_plays_goes_on_on_the_tv_that_shows_it_and_is_as_loud_as_that() {
     tv_said(&run, 0.28, false);
     tv_said(&run, 0.25, false);
     let all: Vec<_> = std::iter::from_fn(|| {
-        let shown = loud(&run.zone(|_| true))?;
+        let shown = loud(&run.zone(|_| true)).expect("it is known");
         (shown != 25.0).then_some(shown)
     })
     .collect();
