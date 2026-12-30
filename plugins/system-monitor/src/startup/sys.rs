@@ -539,16 +539,24 @@ impl Roots {
         }
     }
 
-    /// Windows has 2 there when it is left to each person, and nobody is asked with 0 for off and 1 for on.
+    /// Windows has 2 for the first of a kind when it is left to each person, and nobody is asked with 0 for off and 1 for on.
+    /// With 0 for the second all of them are off too.
     pub fn ruled(&self) -> Ruled {
-        let of = |name| match rule(self.machine, RULES, name) {
-            Ok(None | Some(Some(2))) => Rule::None,
-            Ok(Some(Some(0 | 1))) => Rule::Settles,
-            _ => Rule::Unsure,
+        let of = |enable, support| {
+            let enable = rule(self.machine, RULES, enable);
+            let support = rule(self.machine, RULES, support);
+            match (enable, support) {
+                (Ok(Some(Some(0 | 1))), _) | (_, Ok(Some(Some(0)))) => Rule::Settles,
+                (Ok(None | Some(Some(2))), Ok(None | Some(Some(1)))) => Rule::None,
+                _ => Rule::Unsure,
+            }
         };
         Ruled {
-            full: of("EnableFullTrustStartupTasks"),
-            other: of("EnableUwpStartupTasks"),
+            full: of(
+                "EnableFullTrustStartupTasks",
+                "SupportFullTrustStartupTasks",
+            ),
+            other: of("EnableUwpStartupTasks", "SupportUwpStartupTasks"),
         }
     }
 
@@ -986,6 +994,12 @@ mod tests {
         for (kind, bytes, full) in all {
             let name = units("EnableFullTrustStartupTasks");
             roots.write(Origin::MachineRun, RULES, &name, Some((kind, bytes)));
+            assert_eq!(roots.ruled(), Ruled { full, other });
+        }
+        for (number, full) in [(0, Rule::Settles), (2, Rule::Unsure), (1, Rule::None)] {
+            let name = units("SupportFullTrustStartupTasks");
+            let of = Some((kind, &[number, 0, 0, 0][..]));
+            roots.write(Origin::MachineRun, RULES, &name, of);
             assert_eq!(roots.ruled(), Ruled { full, other });
         }
         let name = units("EnableUwpStartupTasks");
