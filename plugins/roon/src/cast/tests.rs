@@ -109,8 +109,17 @@ impl Test {
         far.status(&[]);
         far.status(&[(APP, "p1")]);
         assert_eq!(far.next(CONNECTION)["type"], "CONNECT");
-        assert_eq!(far.next(SPACE)["t"], "hello");
+        assert_eq!(far.next(SPACE), json!({"t": "hello", "keys": 1}));
         far
+    }
+
+    /// What was asked for since, of what plays.
+    fn pressed(&self) -> Vec<Order> {
+        let one = |input| match input {
+            Input::Order(order @ (Order::Control { .. } | Order::Seek { .. })) => Some(order),
+            _ => None,
+        };
+        self.orders.try_iter().filter_map(one).collect()
     }
 
     fn how(&self) -> How {
@@ -188,6 +197,7 @@ fn a_tv_opens_the_page_is_told_and_goes_back_when_it_is_over() {
         (&told[1]["title"], &told[1]["of"]),
         (&json!("歌"), &json!(200_000))
     );
+    assert_eq!(told[1]["id"], lock(&test.player).song());
     test.becomes(How::Shows);
     // It said so twice, and then began anew.
     far.listens(1);
@@ -201,7 +211,7 @@ fn a_tv_opens_the_page_is_told_and_goes_back_when_it_is_over() {
     );
     far.1 = false;
     for _ in 0..2 {
-        assert_eq!(far.next(SPACE)["t"], "hello");
+        assert_eq!(far.next(SPACE), json!({"t": "hello", "keys": 1}));
         far.say("p1", SPACE, json!({"t": "hello", "id": 2}));
     }
     test.show(false);
@@ -597,4 +607,139 @@ fn a_tv_that_can_is_given_what_is_to_be_heard_and_tells_how_far_it_is() {
     drop(far);
     until(&|| sound.heard(id).is_none());
     assert!(lock(&test.player).screens().is_heard());
+}
+
+fn control(what: &'static str) -> Order {
+    let zone = "z1".into();
+    Order::Control { zone, what }
+}
+
+fn seek(to: i32) -> Order {
+    let zone = "z1".into();
+    Order::Seek { zone, to }
+}
+
+/// One that allows these only.
+fn may(state: &str, song: &str, all: &[&str]) -> Value {
+    let mut zone = at(state, song, 65.);
+    for name in ["play", "pause", "previous", "next", "seek"] {
+        zone[format!("is_{name}_allowed")] = json!(all.contains(&name));
+    }
+    json!([zone])
+}
+
+#[test]
+fn a_key_of_the_remote_does_what_can_be_done_with_what_the_tv_shows() {
+    let test = test();
+    let mut player = lock(&test.player);
+    let all = ["play", "pause", "next", "prev"];
+    let press = |player: &Player| {
+        for what in all {
+            key(player, &json!({"t": "key", "do": what}));
+        }
+        test.pressed()
+    };
+    tell(
+        &mut player,
+        may("playing", "歌", &["pause", "next", "previous"]),
+    );
+    let three = ["pause", "next", "previous"].map(control);
+    assert_eq!(press(&player), three, "it plays already");
+    tell(&mut player, may("paused", "歌", &["play", "next"]));
+    assert_eq!(press(&player), ["play", "next"].map(control));
+    // A stream can only be stopped.
+    tell(&mut player, may("playing", "歌", &[]));
+    assert_eq!(press(&player), [control("stop")]);
+    tell(&mut player, may("stopped", "歌", &[]));
+    assert_eq!(press(&player), []);
+    let to = json!({"t": "key", "do": "seek", "song": player.song(), "to": 9000});
+    key(&player, &to);
+    assert_eq!(test.pressed(), [], "it cannot be put anywhere");
+    tell(&mut player, may("playing", "歌", &["seek", "next"]));
+    key(&player, &to);
+    assert_eq!(test.pressed(), [seek(9)]);
+    player.news(News::Lost);
+    key(&player, &to);
+    assert_eq!(press(&player), []);
+}
+
+#[test]
+fn the_remote_puts_the_song_it_was_pressed_for_to_a_place_within_it() {
+    let test = test();
+    let mut player = lock(&test.player);
+    tell(&mut player, may("playing", "歌", &["seek"]));
+    let song = player.song();
+    let to = |player: &Player, song: Value, to: Value| {
+        key(
+            player,
+            &json!({"t": "key", "do": "seek", "song": song, "to": to}),
+        );
+        test.pressed()
+    };
+    for (ms, seconds) in [
+        (json!(70_499), 70),
+        (json!(70_500), 71),
+        (json!(1499.6), 1),
+        (json!(-5000), 0),
+        (json!(200_400), 200),
+        (json!(1e300), 200),
+    ] {
+        assert_eq!(
+            to(&player, json!(song), ms.clone()),
+            [seek(seconds)],
+            "{ms}"
+        );
+    }
+    for (of, ms) in [
+        (json!(song), json!(null)),
+        (json!(song), json!("9000")),
+        (json!(null), json!(9000)),
+        (json!(-1), json!(9000)),
+        (json!([song]), json!({"ms": 9000})),
+    ] {
+        assert_eq!(to(&player, of, ms), []);
+    }
+    for what in [json!({"t": "key"}), json!({"do": 3}), json!({"do": "stop"})] {
+        key(&player, &what);
+        assert_eq!(test.pressed(), [], "{what}");
+    }
+    // The next one began before it came.
+    tell(&mut player, may("playing", "另一首", &["seek"]));
+    assert_eq!(to(&player, json!(song), json!(9000)), []);
+    let song = json!(player.song());
+    assert_eq!(to(&player, song.clone(), json!(9000)), [seek(9)]);
+    // A stream has no end, and no places.
+    let mut stream = may("playing", "另一首", &["seek"]);
+    stream[0]["now_playing"]["length"] = Value::Null;
+    tell(&mut player, stream);
+    assert_eq!(to(&player, json!(player.song()), json!(9000)), []);
+}
+
+#[test]
+fn only_the_page_that_listens_has_keys() {
+    let test = test();
+    test.show(true);
+    let mut far = test.opened();
+    let press = |far: &mut Far, from: &str, space: &str, what: &str| {
+        far.say(from, space, json!({"t": "key", "do": what}));
+    };
+    // It did not say yet that it listens.
+    press(&mut far, "p1", SPACE, "pause");
+    far.listens(1);
+    test.becomes(How::Shows);
+    press(&mut far, "p2", SPACE, "pause");
+    press(&mut far, TV, SPACE, "pause");
+    press(&mut far, "p1", RECEIVER, "pause");
+    // Only to be looked at.
+    let pressed = json!({"t": "pressed", "by": "key", "what": "MediaPause", "code": 19});
+    far.say("p1", SPACE, pressed);
+    press(&mut far, "p1", SPACE, "prev");
+    let by = Instant::now() + Duration::from_secs(3);
+    let mut all = Vec::new();
+    while all.is_empty() {
+        assert!(Instant::now() < by);
+        std::thread::sleep(Duration::from_millis(10));
+        all = test.pressed();
+    }
+    assert_eq!(all, [control("previous")]);
 }
