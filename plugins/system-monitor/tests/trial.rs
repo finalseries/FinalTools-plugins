@@ -7,7 +7,7 @@
 mod person;
 mod sample;
 
-use ft_plugin_run::host::Record;
+use ft_plugin_run::host::{End, Record};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -931,7 +931,8 @@ fn there_is_one_window_however_often_it_is_started() {
             }
         });
         begun.recv().unwrap();
-        other.tell_last(|h| h.open(Some(Record::Empty)), LONG);
+        let ended = other.tell_last(|h| h.open(Some(Record::Empty)), LONG);
+        assert_eq!(ended, (End::Exited, Some(0)));
         drop(stop);
         looks.join().unwrap();
     }

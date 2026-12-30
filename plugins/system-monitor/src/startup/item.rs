@@ -157,7 +157,11 @@ fn known(path: Vec<u16>) -> Program {
 fn is_doubtful(of: Origin, written: &[u16], path: &[u16], names: &Names) -> bool {
     let units = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
     let small = |text: &[u16]| String::from_utf16_lossy(&sys::caseless(text)).to_lowercase();
-    let system = small(&names.put_into(&units(r"%SystemRoot%\System32\")));
+    let system = small(
+        &names
+            .put_into(&units(r"%SystemRoot%\System32\"))
+            .unwrap_or_default(),
+    );
     let written = small(written);
     let is_named = ["%programfiles%", "%commonprogramfiles%"]
         .iter()
@@ -168,9 +172,11 @@ fn is_doubtful(of: Origin, written: &[u16], path: &[u16], names: &Names) -> bool
 fn of_value(of: Origin, value: Value, saved: Result<Saved, i32>, names: &Names) -> Item {
     let is_text = matches!(value.kind, TEXT | TEXT_WITH_NAMES);
     let written = value.bytes.as_deref().filter(|_| is_text).map(text);
-    let is_empty = written
-        .as_ref()
-        .is_some_and(|w| w.iter().all(|u| matches!(u, 0 | 9 | 32)));
+    // Windows reads it up to the first 0.
+    let is_empty = written.as_ref().is_some_and(|w| {
+        let mut units = w.iter().take_while(|u| **u != 0);
+        units.all(|u| matches!(u, 9 | 32))
+    });
     let bad = if value.name.is_empty() {
         Some(Bad::NoName)
     } else if !is_text {
@@ -182,7 +188,7 @@ fn of_value(of: Origin, value: Value, saved: Result<Saved, i32>, names: &Names) 
         .as_ref()
         .filter(|_| bad.is_none())
         .and_then(|written| {
-            let path = command::program(&names.put_into(written))?;
+            let path = command::program(&names.put_into(written)?)?;
             (!is_doubtful(of, written, &path, names)).then(|| known(path))
         });
     Item {
@@ -281,7 +287,7 @@ fn of_file(
     own.extend(name);
     let (command, program) = match &seen.link {
         Some(Ok(link)) => {
-            let target = link.target.as_ref().map(|t| names.put_into(t));
+            let target = link.target.as_ref().and_then(|t| names.put_into(t));
             let target = target.filter(|t| plug::is_whole(t));
             // Without a target the arguments alone are no command.
             let command = link.target.clone().map(|mut command| {
@@ -496,6 +502,7 @@ mod tests {
         roots.plant(&run("a"), Some((TEXT, &command)));
         roots.plant(&run("b"), Some((4, &[1, 0, 0, 0])));
         roots.plant(&run("c"), Some((TEXT, &[0, 0])));
+        roots.plant(&run("f"), Some((TEXT, &bytes("\0C:\\a.exe"))));
         roots.plant(&run(""), Some((TEXT, &command)));
         roots.plant(&run("d\0e"), Some((TEXT, &command)));
         roots.plant(&run("e"), Some((TEXT, &bytes(r"C:\My App\a.exe"))));
@@ -503,13 +510,18 @@ mod tests {
         roots.turn(&run("e"), Some((3, &[9])));
         let all = read(Origin::UserRun, &roots);
         let of = |name: &str| all.iter().find(|i| i.key == run(name)).unwrap();
-        assert_eq!(all.len(), 6);
+        assert_eq!(all.len(), 7);
         assert_eq!((of("a").state, of("a").locked()), (State::Off, None));
         let written = r#""%SystemRoot%\explorer.exe" /x"#;
         assert_eq!(of("a").command.as_ref().unwrap().shown(), written);
         let path = shown(&of("a").program).unwrap().to_lowercase();
         assert!(path.ends_with(r":\windows\explorer.exe"), "{path}");
-        for (name, bad) in [("b", Bad::NotText), ("c", Bad::Empty), ("", Bad::NoName)] {
+        for (name, bad) in [
+            ("b", Bad::NotText),
+            ("c", Bad::Empty),
+            ("f", Bad::Empty),
+            ("", Bad::NoName),
+        ] {
             assert_eq!(of(name).bad, Some(bad));
             assert_eq!(of(name).locked(), Some(Locked::Bad));
         }

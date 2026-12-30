@@ -375,6 +375,12 @@ fn records_nobody_can_read_are_kept_and_begun_anew(cx: &mut TestAppContext) {
     until(&shell, cx, |s| s.startup.records == KNOWN);
     assert_eq!(records(&with.folder), 0);
 
+    // An answer from before the last question comes late.
+    shell.update(cx, |s, _| {
+        s.read_startup_kept();
+        s.startup_kept_read(1, Some(vec!["old".into(); 7]));
+        assert!(matches!(&s.startup.kept, Shown::Value(kept) if kept.len() == 1));
+    });
     press(&shell, cx, "page-settings");
     press(&shell, cx, "records-clear");
     assert_eq!(asks(&shell, cx), Some(Question::ClearRecords));

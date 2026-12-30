@@ -434,7 +434,7 @@ impl Shell {
         );
         // A key that was down before the question came up is no answer to it, not even this one (SM-REQ-515).
         let cancel = cancel.capture_key_down(|event, window, _| {
-            if event.is_held && matches!(&*event.keystroke.key, "enter" | "space") {
+            if event.is_held && is_press_key(event) {
                 window.prevent_default();
             }
         });
@@ -454,9 +454,13 @@ impl Shell {
             );
             // The press counts by when it began: one that was held down as the question came up is not an answer to it.
             button
-                .capture_any_mouse_down(cx.listener(|this, _, _, _| this.arm()))
-                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
-                    if !event.is_held {
+                .capture_any_mouse_down(cx.listener(|this, event, _, _| {
+                    if is_press(event) {
+                        this.arm();
+                    }
+                }))
+                .capture_key_down(cx.listener(|this, event, _, _| {
+                    if is_press_key(event) && !event.is_held {
                         this.arm();
                     }
                 }))

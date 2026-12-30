@@ -108,6 +108,26 @@ fn enter_keeps_the_data_and_removes(cx: &mut TestAppContext) {
     assert!(folder.path().join("settings.json").exists());
 }
 
+/// A press that began too early does not count later, whatever else goes down meanwhile.
+#[gpui::test]
+fn another_key_does_not_make_an_early_press_count(cx: &mut TestAppContext) {
+    let temp = Temp::new();
+    let folder = Folder::new(temp.0.join("data"));
+    let (this, cx, said) = open(folder, Some(All::default()), cx);
+    this.update(cx, |t, _| t.is_drawn());
+    cx.simulate_keystrokes("enter");
+    std::thread::sleep(READY + Duration::from_millis(20));
+    cx.simulate_keystrokes("a");
+    let up = |name| gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse(name).unwrap(),
+    };
+    cx.simulate_event(up("enter"));
+    cx.run_until_parked();
+    assert_eq!(said.get(), None);
+    key(cx, "enter");
+    assert_eq!(said.get(), Some(true));
+}
+
 #[gpui::test]
 fn whoever_thinks_better_of_it_finds_all_as_it_was(cx: &mut TestAppContext) {
     let temp = Temp::new();

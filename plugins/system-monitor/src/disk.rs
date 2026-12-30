@@ -241,11 +241,20 @@ fn staged_for(name: &str) -> Option<&str> {
 
 impl Staged {
     /// In the place of the file, in one step.
-    pub fn put(mut self) -> io::Result<()> {
+    pub fn put(self) -> io::Result<()> {
+        self.put_by(|from, to| fs::rename(from, to))
+    }
+
+    /// The same where there is no file yet. One that is there stays as it is, and this fails.
+    pub fn put_new(self) -> io::Result<()> {
+        self.put_by(held::rename_to_new)
+    }
+
+    fn put_by(mut self, rename: impl Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
         // A virus scanner has a file for a moment after it was written.
         const TRIES: u32 = 8;
         for n in 1.. {
-            match fs::rename(&self.from, &self.to) {
+            match rename(&self.from, &self.to) {
                 Err(e) if n < TRIES && matches!(e.raw_os_error(), Some(5 | 32 | 33)) => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
@@ -323,6 +332,21 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
         folder.stage("a", b"new").unwrap().put().unwrap();
         assert_eq!(folder.read("a", 9).unwrap(), Content::Bytes(b"new".into()));
+    }
+
+    #[test]
+    fn what_is_to_be_new_takes_nobodys_place() {
+        let temp = Temp::new();
+        let folder = Folder::new(&temp.0);
+        folder.write("A", b"theirs").unwrap();
+        let e = folder.stage("a", b"own").unwrap().put_new().unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(
+            folder.read("a", 9).unwrap(),
+            Content::Bytes(b"theirs".into())
+        );
+        folder.stage("b", b"own").unwrap().put_new().unwrap();
+        assert_eq!(folder.names().unwrap(), ["A", "b"]);
     }
 
     #[test]

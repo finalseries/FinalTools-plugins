@@ -29,7 +29,7 @@ use crate::processes::copy;
 use crate::processes::field::State as Lacking;
 use crate::processes::search::Query;
 use crate::processes::table::Go;
-use crate::source::Shown;
+use crate::source::{Lack, Shown};
 use crate::startup::change::{Ask, Outcome, Seen, Why};
 use crate::startup::hub::{Did, Do, Hub, Row, Snapshot, Told, With};
 use crate::startup::item::{Program, State};
@@ -84,6 +84,8 @@ pub struct Startup {
     pub word: SharedString,
     /// The originals of records, for the page of settings.
     pub kept: Shown<Vec<String>>,
+    /// How often they were asked for: only the last answer counts, whichever comes last.
+    kept_asked: Cell<u64>,
     /// Tests say what it is read from. Without that they give the page what it shows.
     #[cfg(test)]
     pub with: Option<With>,
@@ -113,6 +115,7 @@ impl Startup {
             changed: RefCell::default(),
             word: SharedString::default(),
             kept: Shown::Reading,
+            kept_asked: Cell::default(),
             #[cfg(test)]
             with: None,
         }
@@ -630,11 +633,19 @@ impl Shell {
 
     /// Which originals of records there are.
     pub(super) fn read_startup_kept(&self) {
+        let number = self.startup.kept_asked.get() + 1;
+        self.startup.kept_asked.set(number);
         let (mail, folder) = (self.mail.clone(), self.ending.folder.clone());
         std::thread::spawn(move || {
             let kept = records::originals(&folder).all().ok();
-            mail.send(Letter::RecordsKept(kept));
+            mail.send(Letter::RecordsKept(number, kept));
         });
+    }
+
+    pub(super) fn startup_kept_read(&mut self, number: u64, kept: Option<Vec<String>>) {
+        if number == self.startup.kept_asked.get() {
+            self.startup.kept = kept.ok_or(Lack::Unknown).into();
+        }
     }
 
     pub(super) fn clear_startup_kept(&self) {

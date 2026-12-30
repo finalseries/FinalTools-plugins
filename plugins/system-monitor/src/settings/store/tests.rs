@@ -314,6 +314,42 @@ fn at_the_start_nothing_goes_by_a_way_that_leads_elsewhere() {
     fs::remove_dir(own.join(KEPT)).unwrap();
 }
 
+/// More than are kept would go.
+#[test]
+fn too_many_are_nobodys_where_the_folder_leads_elsewhere() {
+    let temp = Temp::new();
+    let (own, other) = (temp.0.join("own"), temp.0.join("other"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    for n in 1..=5 {
+        fs::write(other.join(format!("startup-{n:06}.json")), "x").unwrap();
+    }
+    let folder = Folder::new(&own);
+    let originals = crate::startup::records::originals(&folder);
+    leads(&own.join(KEPT), &other);
+    originals.drop_oldest();
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 5);
+    fs::remove_dir(own.join(KEPT)).unwrap();
+    fs::rename(&other, own.join(KEPT)).unwrap();
+    originals.drop_oldest();
+    assert_eq!(originals.all().unwrap().len(), 3);
+}
+
+/// Windows takes both names for the same.
+#[test]
+fn a_copy_takes_no_place_of_one_that_is_called_almost_so() {
+    let temp = Temp::new();
+    let kept = temp.0.join(KEPT);
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("STARTUP-000001.json"), "theirs").unwrap();
+    fs::write(temp.0.join(crate::startup::records::FILE), "own").unwrap();
+    let folder = Folder::new(&temp.0);
+    let name = crate::startup::records::originals(&folder).keep().unwrap();
+    assert_eq!(name, "startup-000002.json");
+    let theirs = fs::read(kept.join("STARTUP-000001.json")).unwrap();
+    assert_eq!(theirs, b"theirs");
+}
+
 /// One of the same number would be lost, and nothing is said to be cleared.
 #[test]
 fn nothing_is_kept_or_cleared_while_it_is_not_known_what_is_there() {

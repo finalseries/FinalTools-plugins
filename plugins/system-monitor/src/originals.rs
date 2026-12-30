@@ -2,7 +2,7 @@
 //! file there are no more than three, and which is the oldest is told by their number, whatever the clock said.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, ErrorKind, Read};
 
 use crate::disk::Folder;
 use crate::words::{self, Word};
@@ -128,21 +128,32 @@ impl<'a> Originals<'a> {
         if let Some(name) = self.same(&kept)? {
             return Ok(name);
         }
-        let last = kept.last().and_then(|n| self.number(n)).unwrap_or(0);
-        let name = self.name(last + 1);
-        let mut from = File::open(self.folder.path().join(self.file))?;
-        self.folder
-            .inner(KEPT)
-            .stage_from(&name, &mut from)?
-            .put()?;
-        Ok(name)
+        let mut number = kept.last().and_then(|n| self.number(n)).unwrap_or(0) + 1;
+        loop {
+            let name = self.name(number);
+            let mut from = File::open(self.folder.path().join(self.file))?;
+            let staged = self.folder.inner(KEPT).stage_from(&name, &mut from)?;
+            match staged.put_new() {
+                Ok(()) => return Ok(name),
+                // Somebody else's, whose name is only almost the same.
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
-    /// Those that are too many go. Only once what came of the last one is safe.
+    /// Those that are too many go. Only once what came of the last one is safe, and nothing where a folder is a way to
+    /// another.
     pub fn drop_oldest(&self) {
+        let Ok(Some(_own)) = self.folder.held() else {
+            return;
+        };
+        let Ok(Some(kept)) = self.folder.inner(KEPT).held() else {
+            return;
+        };
         let all = self.all().unwrap_or_default();
         for name in &all[..all.len().saturating_sub(MOST)] {
-            let _ = self.folder.inner(KEPT).remove(name);
+            let _ = kept.remove(name);
         }
     }
 

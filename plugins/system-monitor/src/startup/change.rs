@@ -230,7 +230,8 @@ pub fn switch_on(world: &mut impl World, seen: &Seen, answered: Option<Ask>) -> 
     if let (Outcome::Done, Some(book)) = (outcome, records.book()) {
         world.at(Moment::Settled);
         if book.find(&seen.key).is_some() {
-            forget(world, &seen.key, book);
+            // The switch is on the disk already, or it would not be done. A record that cannot go does no harm.
+            let _ = world.save(&book.without(&seen.key));
         }
     }
     outcome
@@ -251,14 +252,15 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
         Err(code) => return Outcome::Unsure(Why::Refused(code)),
     };
     let is_same = match &what {
-        Ok(Some(what)) => *what == seen.what,
-        Ok(None) => false,
-        Err(why) => {
+        // That it cannot be read is not that it is another.
+        Ok(Some(What::File(Err(why)))) | Err(why) => {
             return match saved == seen.saved {
                 true => Outcome::Unchanged(not_done),
                 false => Outcome::Unsure(Why::NotRead(*why)),
             }
         }
+        Ok(Some(what)) => *what == seen.what,
+        Ok(None) => false,
     };
     if saved == *to && is_same {
         // Windows would have it there in a while. Until then what the person is about to be told would not outlast the power.
@@ -282,9 +284,13 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
         return Outcome::Unsure(Why::Switched);
     }
     let _ = world.set(key, &seen.saved);
-    match world.saved(key).as_ref() == Ok(&seen.saved) {
+    if world.saved(key).as_ref() != Ok(&seen.saved) {
+        return Outcome::Unsure(replaced);
+    }
+    // What was written before may be on the disk already, and this not yet.
+    match world.flush(key) {
         true => Outcome::Unchanged(replaced),
-        false => Outcome::Unsure(replaced),
+        false => Outcome::Unsure(Why::NotOnDisk),
     }
 }
 
@@ -400,6 +406,7 @@ mod tests {
     use super::super::switch::{off, LONG, ON};
     use super::*;
     use crate::settings::file::Unreadable;
+    use crate::source::Lack;
 
     /// What stays when the program is ended. The switches on the disk may be older than those that are read.
     #[derive(Clone, Default, Debug)]
@@ -665,6 +672,38 @@ mod tests {
         assert_eq!(fake.of.switches, off.switches);
         assert_eq!(fake.of.book, off.book);
         check_every_step(&fake);
+    }
+
+    /// What was written for the other one may be on the disk already.
+    #[test]
+    fn one_that_is_replaced_is_as_before_on_the_disk_too() {
+        let mut fake = with(Saved::None);
+        turn_off(&mut fake);
+        let off = fake.of.clone();
+        meddled(&mut fake, Moment::Written, |of| {
+            replace(of);
+            of.on_disk = of.switches.clone();
+        });
+        assert_eq!(turn_on(&mut fake, None), Outcome::Unchanged(Why::Other));
+        assert_eq!(fake.of.on_disk, off.switches);
+
+        fake.of = off;
+        fake.stuck = true;
+        assert_eq!(turn_on(&mut fake, None), Outcome::Unsure(Why::NotOnDisk));
+        assert_eq!(fake.of.book.entries().count(), 1);
+    }
+
+    #[test]
+    fn one_that_cannot_be_read_afterwards_is_not_taken_for_another() {
+        let mut fake = with(Saved::None);
+        let why = NotRead::Lack(Lack::Unknown);
+        meddled(&mut fake, Moment::Written, move |of| {
+            of.items.insert(key("a"), What::File(Err(why)));
+        });
+        let unsure = Outcome::Unsure(Why::NotRead(why));
+        assert_eq!(turn_off(&mut fake), unsure);
+        assert!(is_off(&fake.of.switches));
+        assert_eq!((fake.writes, fake.of.book.entries().count()), (1, 1));
     }
 
     #[test]

@@ -104,9 +104,8 @@ impl Task {
     pub fn of(state: Option<u32>, is_waiting: Option<Option<u32>>) -> Task {
         match (state, is_waiting) {
             (Some(0 | 1), _) => Task::Off,
-            (Some(2), Some(None)) => Task::Unsure,
+            (Some(2), None | Some(Some(0))) => Task::On,
             (Some(2), Some(Some(1))) => Task::Off,
-            (Some(2), _) => Task::On,
             (Some(3 | 4), _) => Task::Managed,
             _ => Task::Unsure,
         }
@@ -171,6 +170,7 @@ mod tests {
         assert_eq!(Task::of(Some(2), Some(Some(0))), Task::On);
         assert_eq!(Task::of(Some(2), waits), Task::Off);
         assert_eq!(Task::of(Some(2), no_number), Task::Unsure);
+        assert_eq!(Task::of(Some(2), Some(Some(2))), Task::Unsure);
         assert_eq!(Task::of(Some(4), waits), Task::Managed);
         assert_eq!(Task::of(Some(5), none), Task::Unsure);
         assert_eq!(Task::of(None, none), Task::Unsure);

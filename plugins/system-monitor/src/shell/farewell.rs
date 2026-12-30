@@ -21,7 +21,7 @@ use gpui::{
 use super::controls::{as_chosen, faced, Kind};
 use super::values::full;
 use super::view::words_of;
-use super::{scroll_by, Down, Next, PageDown, PageUp, Previous, Up, READY};
+use super::{is_press, is_press_key, scroll_by, Down, Next, PageDown, PageUp, Previous, Up, READY};
 use super::{Dismiss, End, Home};
 use crate::disk::Folder;
 use crate::frame::{middle, Screen};
@@ -325,12 +325,16 @@ impl Farewell {
             .focus(|d| d.border_color(color(colors.focus)))
             .cursor_pointer()
             // The press counts by when it began, and a key that is held down is not one.
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| this.armed = this.is_ready()))
-            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
-                if !event.is_held {
+            .capture_any_mouse_down(cx.listener(|this, event, _, _| {
+                if is_press(event) {
                     this.armed = this.is_ready();
-                } else if matches!(&*event.keystroke.key, "enter" | "space") {
-                    window.prevent_default();
+                }
+            }))
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, _| {
+                match event.is_held {
+                    _ if !is_press_key(event) => {}
+                    true => window.prevent_default(),
+                    false => this.armed = this.is_ready(),
                 }
             }))
             .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))

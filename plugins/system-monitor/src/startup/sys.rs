@@ -715,6 +715,9 @@ pub fn letters(bytes: &[u8]) -> Vec<u16> {
     out
 }
 
+/// The most units of a command: what Windows takes for one.
+const MOST_PUT: usize = 32_767;
+
 /// What the names between `%` stand for when the person signs in.
 #[derive(Default)]
 pub struct Names(HashMap<Arc<[u16]>, Vec<u16>>);
@@ -756,12 +759,16 @@ impl Names {
         Names(all.collect())
     }
 
-    /// The text with what they stand for. A name nobody has given stays as it is.
-    pub fn put_into(&self, text: &[u16]) -> Vec<u16> {
+    /// The text with what they stand for. A name nobody has given stays as it is. None for one that would be longer than
+    /// Windows takes for a command: a short name may stand for much, as often as somebody likes.
+    pub fn put_into(&self, text: &[u16]) -> Option<Vec<u16>> {
         const PERCENT: u16 = b'%' as u16;
-        let mut out = Vec::with_capacity(text.len());
+        let mut out = Vec::new();
         let mut rest = text;
         while let Some(at) = rest.iter().position(|u| *u == PERCENT) {
+            if out.len() + at > MOST_PUT {
+                return None;
+            }
             out.extend(&rest[..at]);
             rest = &rest[at..];
             let end = rest[1..].iter().position(|u| *u == PERCENT);
@@ -777,8 +784,11 @@ impl Names {
                 None => break,
             }
         }
+        if out.len() + rest.len() > MOST_PUT {
+            return None;
+        }
         out.extend(rest);
-        out
+        Some(out)
     }
 }
 
@@ -917,14 +927,19 @@ mod tests {
     #[test]
     fn names_stand_for_what_they_are_given() {
         let names = Names::of(&[("ProgramFiles", r"C:\Program Files"), ("a", "1")]);
-        let of = |text: &str| String::from_utf16(&names.put_into(&units(text))).unwrap();
+        let of = |text: &str| String::from_utf16(&names.put_into(&units(text)).unwrap()).unwrap();
         assert_eq!(of(r"%programfiles%\x"), r"C:\Program Files\x");
         assert_eq!(of("%none%A%a%%"), "%none1a%%");
         assert_eq!(of("50% %A%"), "50% 1");
         assert_eq!(of("100%"), "100%");
         assert_eq!(of("%%a%"), "%1");
+        let long = "x".repeat(1000);
+        let names_of_long = Names::of(&[("long", &long)]);
+        let times = |n: usize| names_of_long.put_into(&units(&"%long%".repeat(n)));
+        assert_eq!(times(32).unwrap().len(), 32_000);
+        assert_eq!((times(33), times(100_000)), (None, None));
         let now = Names::now();
-        let windows = String::from_utf16(&now.put_into(&units("%SystemRoot%"))).unwrap();
+        let windows = String::from_utf16(&now.put_into(&units("%SystemRoot%")).unwrap()).unwrap();
         assert_eq!(
             windows.to_lowercase(),
             std::env::var("SystemRoot").unwrap().to_lowercase()

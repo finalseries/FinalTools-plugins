@@ -65,7 +65,7 @@ pub enum Letter {
     /// The same of what is started when the person signs in.
     Startup,
     /// Which originals of its records there are, and whether they were removed.
-    RecordsKept(Option<Vec<String>>),
+    RecordsKept(u64, Option<Vec<String>>),
     RecordsCleared(Result<(), NotCleared>),
     /// From the page it was asked for on.
     Copied(Page, Result<Copied, NotCopied>),
@@ -188,6 +188,15 @@ struct Asking {
     armed: bool,
     /// The control that brought it up.
     back: Option<SharedString>,
+}
+
+/// Whether a button is pressed by it. Any other one that goes down meanwhile says nothing of when the press began.
+fn is_press(event: &gpui::MouseDownEvent) -> bool {
+    event.button == gpui::MouseButton::Left
+}
+
+fn is_press_key(event: &gpui::KeyDownEvent) -> bool {
+    matches!(&*event.keystroke.key, "enter" | "space")
 }
 
 impl Asking {
@@ -471,7 +480,7 @@ impl Shell {
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
             Letter::Startup => return self.read_startup(window, cx),
-            Letter::RecordsKept(kept) => self.startup.kept = kept.ok_or(Lack::Unknown).into(),
+            Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),
             Letter::RecordsCleared(result) => self.startup_kept_cleared(result),
             Letter::Copied(page, result) => self.copied(page, result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),

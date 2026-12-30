@@ -10,15 +10,25 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{ERROR_REPARSE_POINT_ENCOUNTERED, HANDLE};
 use windows::Win32::Storage::FileSystem::{
-    FileDispositionInfoEx, GetFinalPathNameByHandleW, SetFileInformationByHandle, DELETE,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
+    FileDispositionInfoEx, GetFinalPathNameByHandleW, MoveFileExW, SetFileInformationByHandle,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
+
+/// Gives a file another name, and never takes one that a file has already: Windows makes no difference between large and
+/// small letters, which a list of names does.
+pub fn rename_to_new(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (HSTRING::from(from), HSTRING::from(to));
+    // SAFETY: both names outlive the call.
+    let done = unsafe { MoveFileExW(&from, &to, Default::default()) };
+    done.map_err(|_| io::Error::last_os_error())
+}
 
 pub struct Held {
     path: PathBuf,

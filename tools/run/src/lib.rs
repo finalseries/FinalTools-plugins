@@ -162,15 +162,21 @@ impl Run {
         }
     }
 
-    /// The same with one that then ends by itself, as when there is another already: how it did. Panics after `limit`.
-    pub fn tell_last(&mut self, message: impl FnOnce(&mut Host), limit: Duration) -> End {
+    /// The same with one that then ends by itself, as when there is another already: how it did, and with which code.
+    /// Panics after `limit`.
+    pub fn tell_last(
+        &mut self,
+        message: impl FnOnce(&mut Host),
+        limit: Duration,
+    ) -> (End, Option<u32>) {
+        let ender = self.host.ender();
         message(&mut self.host);
         let until = Instant::now() + limit;
         loop {
             match self.next_by(until) {
-                Some(Step::Ended(end)) => return end,
-                Some(_) => {}
-                None => panic!("it did not end in {limit:?}"),
+                Some(Step::Ended(end)) => return (end, ender.exit_code()),
+                Some(_) if Instant::now() < until => {}
+                _ => panic!("it did not end in {limit:?}"),
             }
         }
     }

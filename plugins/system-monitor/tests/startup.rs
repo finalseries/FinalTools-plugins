@@ -1,7 +1,7 @@
 //! The acceptance of 07 that needs a process and a window, with the program as it is built for tests:
 //!
 //!   cargo test -p system-monitor --features trial --test startup
-//!   cargo test -p system-monitor --features trial --test startup -- --ignored   what takes minutes
+//!   cargo test -p system-monitor --features trial --test startup -- --ignored a_hundred_switches_change_nothing_else   takes minutes
 //!
 //! In a virtual machine that can be set back, with Windows' own places:
 //!

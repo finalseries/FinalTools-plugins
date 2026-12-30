@@ -27,6 +27,8 @@ const ARGUMENTS: u32 = 1 << 5;
 const IS_WIDE: u32 = 1 << 7;
 const WITHOUT_INFO: u32 = 1 << 8;
 const HAS_NAMES: u32 = 1 << 9;
+/// The block with them does not count.
+const WITHOUT_NAMES: u32 = 1 << 20;
 /// Windows' installer says where it is, and may install it first.
 const HAS_INSTALLER: u32 = 1 << 12;
 /// The block with a target that has names between `%`.
@@ -103,7 +105,7 @@ pub fn read(bytes: &[u8], letters: impl Fn(&[u8]) -> Vec<u16>) -> Result<Link, D
         }
     }
     // What follows may be cut off without harm to what came before.
-    while has(HAS_NAMES) {
+    while has(HAS_NAMES) && !has(WITHOUT_NAMES) {
         let Ok(long @ 8..) = rest.long().map(|l| l as usize) else {
             break;
         };
@@ -306,6 +308,9 @@ pub mod tests {
         of.extend(names);
         of.extend([0; 4]);
         assert_eq!(read(&of), link(r"%ProgramFiles%\a.exe", ""));
+        let mut without = of.clone();
+        set(&mut without, WITHOUT_NAMES);
+        assert_eq!(read(&without), link(r"C:\old.exe", ""));
         set(&mut of, HAS_INSTALLER);
         assert_eq!(read(&of), Ok(Link::default()));
         // To something that is no file: only a list that Windows alone can read.

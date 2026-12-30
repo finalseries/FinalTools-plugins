@@ -91,6 +91,8 @@ impl Reader {
         let mut without = std::mem::take(&mut self.without);
         if self.reads.is_multiple_of(TRUSTED) {
             without.clear();
+            // A package keeps its name when the person moves it to another disk.
+            before.clear();
         }
         self.reads += 1;
         let ruled = roots.ruled();

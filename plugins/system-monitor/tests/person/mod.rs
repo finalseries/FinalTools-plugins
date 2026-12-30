@@ -662,13 +662,15 @@ impl Person {
     }
 
     fn presses_one(&self, name: &str, last: bool) {
-        // The page may have been drawn anew between the two. Then nobody was told, and it is looked for once more.
+        // The page may have been drawn anew between the two, or the button may wait for something for a moment. Then nobody
+        // was told, and it is looked for once more.
+        const NOT_ENABLED: HRESULT = HRESULT(0x8004_0200_u32 as i32);
         const GONE: HRESULT = HRESULT(0x8004_0201_u32 as i32);
         until(&format!("“{name}” to press"), LONG, || {
             let button = self.reads(|all| Self::to_press(all, name, last))?;
             match Self::press(&button) {
                 Ok(()) => Some(()),
-                Err(e) if e.code() == GONE => None,
+                Err(e) if [GONE, NOT_ENABLED].contains(&e.code()) => None,
                 Err(e) => panic!("{name}: {e}"),
             }
         });
