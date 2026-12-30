@@ -544,13 +544,15 @@ impl Roots {
             let number = |name: &str| {
                 let name: Vec<u16> = name.encode_utf16().collect();
                 let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
-                let of = of.filter(|v| v.kind == REG_DWORD.0).and_then(|v| v.bytes);
-                Ok(of.and_then(|bytes| bytes.first_chunk().map(|b| u32::from_le_bytes(*b))))
+                // None where there is nothing, and Some(None) where something is that is no number.
+                Ok(of.map(|of| {
+                    let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
+                    Some(u32::from_le_bytes(bytes.try_into().ok()?))
+                }))
             };
-            // Other keys are there too, and only those of tasks have such a number.
+            // Other keys are there too, and only those of tasks have this.
             if let Some(state) = number("State")? {
-                let is_waiting = number("ShowNotification")? == Some(1);
-                out.push((task, Task::of(state, is_waiting)));
+                out.push((task, Task::of(state, number("ShowNotification")?)));
             }
         }
         Ok(out)
@@ -829,6 +831,41 @@ mod tests {
         roots.set(&a, &Saved::None).unwrap();
         assert_eq!(roots.saved(&a), Ok(Saved::None));
         assert_eq!(roots.saved(&b).unwrap(), Saved::of(&ON));
+    }
+
+    /// One that is saved in a way nobody knows is not taken for one that is not saved (SM-REQ-704).
+    #[test]
+    fn a_task_whose_state_is_no_number_is_not_left_out() {
+        let temp = Temp::new();
+        let roots = Roots::apart(&temp.0);
+        const NUMBER: u32 = REG_DWORD.0;
+        let two = [2, 0, 0, 0];
+        let all: [(&str, &str, u32, &[u8]); 8] = [
+            ("Fine", "State", NUMBER, &two),
+            ("Long", "State", NUMBER, &[2, 0, 0, 0, 0]),
+            ("None", "Other", NUMBER, &two),
+            ("Short", "State", NUMBER, &[2]),
+            ("Text", "State", TEXT, &two),
+            ("Vast", "State", 3, &[2; 100]),
+            ("Waits", "State", NUMBER, &two),
+            ("Waits", "ShowNotification", TEXT, &two),
+        ];
+        for (task, name, kind, bytes) in all {
+            let path = format!(r"{TASKS}\Family\{task}");
+            roots.write(Origin::Tasks, &path, &units(name), Some((kind, bytes)));
+        }
+        let mut found = roots.tasks(&units("Family")).unwrap();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        let found: Vec<_> = found.iter().map(|(id, task)| (&id[..], *task)).collect();
+        let expected = [
+            ("Fine", Task::On),
+            ("Long", Task::Unsure),
+            ("Short", Task::Unsure),
+            ("Text", Task::Unsure),
+            ("Vast", Task::Unsure),
+            ("Waits", Task::Unsure),
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]

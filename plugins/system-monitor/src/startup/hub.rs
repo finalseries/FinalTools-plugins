@@ -127,8 +127,8 @@ pub struct Hub {
     done: Receiver<Did>,
     /// What was asked for and is not done, and since when.
     busy: Option<Instant>,
-    /// What was switched last, and when that was over, until it has been read again.
-    switched: Option<(Key, Instant)>,
+    /// What was switched, and when that was over, until it has been read again.
+    switched: Vec<(Key, Instant)>,
     next: Option<Instant>,
     updates: u64,
     tidied: Option<Instant>,
@@ -180,7 +180,7 @@ impl Hub {
             asks,
             done,
             busy: None,
-            switched: None,
+            switched: Vec::new(),
             next: None,
             updates: 0,
             tidied: None,
@@ -221,7 +221,8 @@ impl Hub {
         }
         for did in &all {
             if let Did::Switched { seen, .. } = did {
-                self.switched = Some((seen.key.clone(), Instant::now()));
+                self.switched.retain(|(of, _)| *of != seen.key);
+                self.switched.push((seen.key.clone(), Instant::now()));
             }
         }
         all
@@ -229,18 +230,17 @@ impl Hub {
 
     /// What is shown of that one is still from before it was switched.
     pub fn is_behind(&self, key: &Key) -> bool {
-        self.switched.as_ref().is_some_and(|(of, _)| of == key)
+        self.switched.iter().any(|(of, _)| of == key)
     }
 
-    /// Has it read once more when the reading that was under way had begun before.
+    /// Has them read once more when the reading that was under way had begun before.
     fn catch_up(&mut self, now: Instant) {
-        let Some((key, at)) = &self.switched else {
-            return;
-        };
-        let place = self.places.iter_mut().find(|(of, _)| *of == key.origin);
-        match place {
-            Some((_, source)) if source.read_at() <= *at => source.ask(now, EVERY),
-            _ => self.switched = None,
+        for (of, source) in &mut self.places {
+            self.switched
+                .retain(|(key, at)| key.origin != *of || source.read_at() <= *at);
+            if self.switched.iter().any(|(key, _)| key.origin == *of) {
+                source.ask(now, EVERY);
+            }
         }
     }
 
@@ -551,6 +551,41 @@ mod tests {
             with.roots.saved(&key("a")),
             Ok(super::super::switch::Saved::None)
         );
+    }
+
+    #[test]
+    fn of_two_switched_one_after_the_other_both_are_behind() {
+        let temp = Temp::new();
+        let with = with(&temp);
+        std::fs::create_dir(temp.0.join("data")).unwrap();
+        for name in ["a", "b"] {
+            with.roots.plant(&key(name), Some((TEXT, &[b'x', 0, 0, 0])));
+        }
+        let mut hub = Hub::new(with, || ());
+        let seen = until(&mut hub, |h| {
+            let rows = h.snapshot(Instant::now()).rows;
+            let of = |name| rows.iter().find(|r| r.item.key == key(name))?.seen();
+            Some([of("a")?, of("b")?])
+        });
+        // Nothing is taken in between the two, so that what is shown stays from before both.
+        for seen in seen {
+            assert!(hub.ask(Do::Off(seen), Instant::now()));
+            let begin = Instant::now();
+            while hub.done().is_empty() {
+                assert!(begin.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(hub.is_behind(&key("a")) && hub.is_behind(&key("b")));
+        until(&mut hub, |h| {
+            let rows = h.snapshot(Instant::now()).rows;
+            for row in &rows {
+                let is_new = row.item.state == State::Off && row.by_us.is_some();
+                assert!(is_new || h.is_behind(&row.item.key));
+            }
+            let is_over = !h.is_behind(&key("a")) && !h.is_behind(&key("b"));
+            is_over.then_some(())
+        });
     }
 
     #[test]

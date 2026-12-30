@@ -99,13 +99,15 @@ pub enum Task {
 
 impl Task {
     /// One that is to be on by its package `is_waiting` for the person to open the program for the first time, or to switch
-    /// it on in Windows' settings. Until then those show it as off.
-    pub fn of(state: u32, is_waiting: bool) -> Task {
-        match state {
-            0 | 1 => Task::Off,
-            2 if is_waiting => Task::Off,
-            2 => Task::On,
-            3 | 4 => Task::Managed,
+    /// it on in Windows' settings. Until then those show it as off. What is there but is no number is `None`, and
+    /// `is_waiting` is `None` too where there is nothing.
+    pub fn of(state: Option<u32>, is_waiting: Option<Option<u32>>) -> Task {
+        match (state, is_waiting) {
+            (Some(0 | 1), _) => Task::Off,
+            (Some(2), Some(None)) => Task::Unsure,
+            (Some(2), Some(Some(1))) => Task::Off,
+            (Some(2), _) => Task::On,
+            (Some(3 | 4), _) => Task::Managed,
             _ => Task::Unsure,
         }
     }
@@ -163,10 +165,14 @@ mod tests {
 
     #[test]
     fn a_state_no_one_knows_is_not_guessed() {
-        assert_eq!(Task::of(1, false), Task::Off);
-        assert_eq!(Task::of(2, false), Task::On);
-        assert_eq!(Task::of(2, true), Task::Off);
-        assert_eq!(Task::of(4, true), Task::Managed);
-        assert_eq!(Task::of(5, false), Task::Unsure);
+        let (none, waits, no_number) = (None, Some(Some(1)), Some(None));
+        assert_eq!(Task::of(Some(1), none), Task::Off);
+        assert_eq!(Task::of(Some(2), none), Task::On);
+        assert_eq!(Task::of(Some(2), Some(Some(0))), Task::On);
+        assert_eq!(Task::of(Some(2), waits), Task::Off);
+        assert_eq!(Task::of(Some(2), no_number), Task::Unsure);
+        assert_eq!(Task::of(Some(4), waits), Task::Managed);
+        assert_eq!(Task::of(Some(5), none), Task::Unsure);
+        assert_eq!(Task::of(None, none), Task::Unsure);
     }
 }
