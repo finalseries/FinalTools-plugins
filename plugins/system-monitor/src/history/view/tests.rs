@@ -91,12 +91,6 @@ fn all_that_is_there_is_read_and_only_what_is_new_again() {
 
     // One more, and the first two gone, and what is between is not read again.
     test.put(&segment(300, 8));
-    test.put(&{
-        let mut rest = segment(0, 60).without(2);
-        rest.about.first = 2;
-        rest
-    });
-    std::fs::remove_file(test.path.join(name(2))).unwrap_or_default();
     std::fs::write(test.path.join(name(0)), segment(0, 60).without(2).bytes()).unwrap();
     std::fs::write(test.path.join(name(120)), b"other").unwrap();
     let next = test.index(&index);
@@ -109,6 +103,22 @@ fn all_that_is_there_is_read_and_only_what_is_new_again() {
     let again = Strips::read(&test.folder, &next, PROCESSORS, Some(&known));
     let expected: Vec<_> = (2..308).map(|n| Some(n as f32 / 256.)).collect();
     assert_eq!(averages(&next, &again), expected);
+}
+
+/// It was not full when it was read, and since then there are two more after it.
+#[test]
+fn the_last_one_of_before_is_read_again_wherever_it_is_now() {
+    let test = Test::new("last");
+    test.put(&segment(0, 60));
+    test.put(&segment(60, 10));
+    let before = test.index(&Index::default());
+    assert_eq!(before.range(), (0, 70));
+    for (at, count) in [(60, 60), (120, 60), (180, 60), (240, 5)] {
+        test.put(&segment(at, count));
+    }
+    let now = test.index(&before);
+    assert_eq!(now.hours[1].count, 60);
+    assert!((0..245).all(|n| now.time(n).is_some()));
 }
 
 #[test]

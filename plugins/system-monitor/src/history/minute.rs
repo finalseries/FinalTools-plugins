@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use super::{Busy, Cell, Charging, Gap, Key, Minute, Name, Part, Program, Time, Top, BUSIEST};
 use super::{Kind, MEASURES};
-use crate::metrics::computer::Battery;
+use crate::metrics::computer::{Battery, Charge};
 use crate::metrics::outside::Outside;
 use crate::metrics::processes::Process;
 use crate::metrics::sys::plug::Plugged;
@@ -116,7 +116,8 @@ struct Open {
     at: i64,
     items: BTreeMap<Key, Item>,
     programs: HashMap<(u32, u64), Used>,
-    /// Every number a process had, and by which measures there was a value of it.
+    /// Every number a process had, and by which measures there was a value of it. Those that are not counted are told by
+    /// their numbers alone, and one that had a value for any that had it is none of them (SM-REQ-1008).
     seen: HashMap<u32, [bool; MEASURES]>,
 }
 
@@ -127,7 +128,8 @@ pub struct Recorder {
     boot: u64,
     /// The last reading of each.
     last: HashMap<Source, Read>,
-    charge: Option<Charging>,
+    /// How the battery was last, and in which minute that was.
+    charge: Option<(u32, Option<Charge>)>,
     /// Those that are not done, one after the other.
     open: VecDeque<Open>,
     /// Those before it are done.
@@ -264,13 +266,11 @@ impl Recorder {
         let key = Key::only(Kind::Battery);
         self.item(covered, key, None, &[percent], |more| more);
         let charge = battery.and_then(|b| b.charge).value();
-        let before = self.charge.replace(Charging {
-            charge,
-            changed: false,
-        });
-        let open = self.open.iter_mut().find(|o| Some(o.number) == covered.at);
+        let Some(number) = covered.at else { return };
+        let before = self.charge.replace((number, charge));
+        let open = self.open.iter_mut().find(|o| o.number == number);
         if let Some(item) = open.and_then(|o| o.items.get_mut(&key)) {
-            let is_other = before.is_some_and(|b| b.charge != charge);
+            let is_other = before.is_some_and(|(of, was)| of == number && was != charge);
             let changed = is_other || Charging::of(item.more).changed;
             item.more = Charging { charge, changed }.number();
         }
@@ -414,7 +414,6 @@ impl Recorder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metrics::computer::Charge;
     use crate::metrics::identity::{Identity, Sequence};
     use crate::source::Lack;
 
@@ -602,6 +601,19 @@ mod tests {
             changed,
         };
         assert_eq!(told(test.take(120.).unwrap()), of(true));
+        assert_eq!(told(test.take(120.).unwrap()), of(false));
+        // One that was another in the minute before, and never in this one.
+        let mut test = Test::new();
+        for n in 0..=12_u32 {
+            let covered = test.read(Source::Battery, f64::from(n * 10));
+            let charge = [Charge::Charging, Charge::OnBattery][usize::from(n > 6)];
+            let battery = Battery {
+                percent: Shown::Value(50),
+                charge: Shown::Value(charge),
+            };
+            test.recorder.battery(&covered, Shown::Value(battery));
+        }
+        assert!(!told(test.take(120.).unwrap()).changed);
         assert_eq!(told(test.take(120.).unwrap()), of(false));
     }
 

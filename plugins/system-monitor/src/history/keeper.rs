@@ -45,6 +45,8 @@ pub struct Keeper {
     /// Why the last could not be written. None when it was, or there was none yet.
     trouble: Option<Trouble>,
     held: Option<(u64, Held)>,
+    /// One of those that were listed for that has gone since, and the places of the others are not what they were.
+    has_moved: bool,
     run: Option<u32>,
     last: Option<Last>,
     /// From which minute on there was nothing, because of what, and for how many seconds.
@@ -95,6 +97,7 @@ impl Keeper {
             waiting: VecDeque::new(),
             trouble: None,
             held: None,
+            has_moved: false,
             run: None,
             last: None,
             lost: Vec::new(),
@@ -299,17 +302,21 @@ impl Keeper {
         minute.programs.iter_mut().for_each(|p| of(&mut p.name));
         self.newest = minute.time.minute;
         self.waiting.push_back(minute);
+        self.write(may_write, at);
         if self.waiting.len() > WAITING {
+            self.is_one_less();
             if let Some(oldest) = self.waiting.pop_front() {
-                self.miss(
-                    oldest.time.minute,
-                    Gap::NotSaved,
-                    oldest.time.seconds.into(),
-                );
+                let long = oldest.time.seconds.into();
+                self.miss(oldest.time.minute, Gap::NotSaved, long);
             }
         }
-        self.write(may_write, at);
         self.is_told(at);
+    }
+
+    /// The next of those that wait is lost.
+    fn is_one_less(&mut self) {
+        let next = self.shelf.as_ref().map_or(0, Shelf::next);
+        self.has_moved |= self.held.is_some_and(|(_, h)| h.stretch.end > next);
     }
 
     /// Between two minutes, for what waits.
@@ -337,6 +344,7 @@ impl Keeper {
                 self.trouble = None;
                 continue;
             };
+            self.is_one_less();
             self.trouble = Some(why);
             let mut gap = Gap::NotSaved;
             match why {
@@ -378,12 +386,22 @@ impl Keeper {
         minute.time.before = match self.last {
             // The first there is, and what was before it was never to be recorded or was deleted.
             _ if shelf.count() == 0 => None,
-            None => Some(shelf.after().unwrap_or(Gap::NotRunning)),
             Some(last) if last.is_whole && last.minute + 1 == minute.time.minute => None,
-            Some(_) => {
+            last => {
                 let mut by: BTreeMap<Gap, u64> = BTreeMap::new();
-                for (_, gap, long) in &self.lost {
+                // What began in this one or later is not before it.
+                let lost = self.lost.iter().filter(|l| l.0 < minute.time.minute);
+                for (_, gap, long) in lost {
                     *by.entry(*gap).or_default() += long;
+                }
+                if let (None, Some(before)) = (last, shelf.last()) {
+                    // The rest of it was before this run. When the clock was set back it cannot be told how long that was.
+                    let ended = before.at + i64::from(before.seconds) * 1000;
+                    let all = u64::try_from(minute.time.at - ended).map_or(u64::MAX, |l| l / 1000);
+                    let own: u64 = by.values().sum();
+                    let why = shelf.after().unwrap_or(Gap::NotRunning);
+                    let rest = all.saturating_sub(own).max(u64::from(by.is_empty()));
+                    *by.entry(why).or_default() += rest;
                 }
                 let longest = by.into_iter().max_by_key(|(_, long)| *long);
                 Some(longest.map_or(Gap::Unknown, |(gap, _)| gap))
@@ -430,7 +448,7 @@ impl Keeper {
         may_write: bool,
         at: Instant,
     ) -> Result<Option<Held>, Fault> {
-        self.held = None;
+        (self.held, self.has_moved) = (None, false);
         self.write(may_write, at);
         self.open(at);
         let Some(shelf) = &mut self.shelf else {
@@ -476,7 +494,7 @@ impl Keeper {
         let written = stretch.end.min(next) - stretch.first.min(next);
         let is_same = shelf.all().map_or(next, |all| all.first) == stretch.first;
         let waiting = stretch.end.saturating_sub(next);
-        if !is_same || waiting > self.waiting.len() as u64 {
+        if self.has_moved || !is_same || waiting > self.waiting.len() as u64 {
             return Err(Fault::Changed);
         }
         let dropped = shelf.drop(written);
@@ -816,18 +834,60 @@ mod tests {
         assert_eq!(test.written().len(), 1);
         test.may_write = true;
         test.put(1);
-        // The oldest two had no place to wait any more.
+        // The oldest had no place to wait any more, and the next one takes none from those that are written with it.
         assert_eq!(
             test.times()[..2],
-            [(0, 0, None), (0, 3, Some(Gap::NotSaved))]
+            [(0, 0, None), (0, 2, Some(Gap::NotSaved))]
         );
-        assert_eq!((test.written().len(), test.now().waiting), (61, 0));
+        assert_eq!((test.written().len(), test.now().waiting), (62, 0));
         // Or before there is a next one, and that is told as well.
         test.may_write = false;
         test.put(2);
         assert_eq!(test.now().waiting, 2);
         test.keeper.save(true, test.at);
-        assert_eq!((test.written().len(), test.now().waiting), (63, 0));
+        assert_eq!((test.written().len(), test.now().waiting), (64, 0));
+    }
+
+    /// Why there is nothing before one that waited has nothing to do with what came after it.
+    #[test]
+    fn what_came_later_is_no_reason_for_what_was_before() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(1);
+        test.may_write = false;
+        test.put(61);
+        test.ask(Ask::Plan(OFF));
+        test.at += Duration::from_secs(120);
+        test.next += 2;
+        test.ask(Ask::Plan(ON));
+        test.may_write = true;
+        test.put(1);
+        let times = test.times();
+        assert_eq!(times[1], (0, 2, Some(Gap::NotSaved)));
+        assert_eq!(times[times.len() - 1], (0, 64, Some(Gap::Off)));
+    }
+
+    /// The list has 60 that wait, and as another comes the first of them is lost: as many wait then, and are not the same.
+    #[test]
+    fn those_that_were_not_listed_do_not_go_for_one_that_was_lost() {
+        for is_written in [false, true] {
+            let mut test = Test::new();
+            test.ask(Ask::Plan(ON));
+            test.put(1);
+            test.may_write = false;
+            test.put(60);
+            assert_eq!(test.hold(What::All).stretch.count(), 61);
+            test.put(1);
+            test.keeper.save(is_written, test.at);
+            test.ask(Ask::Delete(7, None));
+            assert_eq!(test.done(), Told::Done(7, Err(Fault::Changed)));
+            assert_eq!(test.written().len(), if is_written { 61 } else { 1 });
+            // Asked again it is as it is now.
+            assert_eq!(test.hold(What::All).stretch.count(), 61);
+            test.ask(Ask::Delete(7, None));
+            let deleted = Done::Deleted { gone: 61, stay: 0 };
+            assert_eq!(test.done(), Told::Done(7, Ok(deleted)));
+        }
     }
 
     #[test]
@@ -979,6 +1039,7 @@ mod tests {
             .open(first)
             .unwrap();
         let mut test = test.again();
+        test.next = LONG as u32;
         test.ask(Ask::Plan(ON));
         assert_eq!(test.now().place, Place::Busy(Failure::InUse));
         test.put(2);
@@ -987,7 +1048,7 @@ mod tests {
         test.put(1);
         assert_eq!((test.now().place, test.now().stop), (Place::Ready, None));
         let after = test.times().split_off(LONG);
-        assert_eq!(after, [(1, 2, Some(Gap::NotRunning))]);
+        assert_eq!(after, [(1, LONG as u32 + 2, Some(Gap::NotSaved))]);
     }
 
     #[test]

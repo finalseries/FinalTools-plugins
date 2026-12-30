@@ -332,9 +332,10 @@ impl Shelf {
         let long = long.next_multiple_of(CLUSTER);
         let is_new = self.last.as_ref().is_none_or(|l| l.len() >= LONG);
         let rewritten = self.files.last().filter(|_| !is_new).map_or(0, |f| f.size);
-        let Some(mut over) = (self.bytes() - rewritten + long).checked_sub(self.space) else {
+        let mut over = (self.bytes() - rewritten + long).saturating_sub(self.space);
+        if over == 0 {
             return Ok(Some(0));
-        };
+        }
         let mut count = 0;
         // The one that is written now does not go.
         let others = self.files.len() - usize::from(!is_new);
@@ -911,6 +912,22 @@ mod tests {
         assert!(asked.count() > 60);
         shelf.drop(asked.count()).unwrap();
         assert_eq!(shelf.add(minute(n), far), Ok(0));
+    }
+
+    /// What there is with one more is exactly as much as there may be.
+    #[test]
+    fn nothing_goes_for_what_just_fits() {
+        let (temp, mut shelf) = filled(90);
+        let far = Rule {
+            keep: Some(1000),
+            may_go: true,
+        };
+        let next = shelf.with(minute(90)).bytes().len() as u64;
+        let last = shelf.files.last().unwrap().size;
+        shelf.space = shelf.bytes() - last + next.next_multiple_of(CLUSTER);
+        assert_eq!(shelf.add(minute(90), far), Ok(0));
+        assert_eq!(shelf.bytes(), shelf.space);
+        assert_eq!(told(&temp), minutes(0, 91));
     }
 
     #[test]

@@ -523,7 +523,8 @@ fn a_full_disk_stops_it_and_takes_nothing() {
     }
     let before = places.each_ref().map(|p| told(&history(p)));
     let full = PathBuf::from(std::env::var_os("SM_PLACE").unwrap()).join("full");
-    let _ = std::fs::create_dir_all(&full);
+    // All of it is deleted at the end, so it has to be of this test alone.
+    std::fs::create_dir(&full).unwrap();
     let fills = || {
         // The large ones have no bytes on the disk of the host: they are only said to be there.
         for (n, size) in [30_u32, 26, 22, 18, 15, 13, 12].into_iter().enumerate() {
@@ -779,17 +780,24 @@ fn two_sticks_of_the_same_name_are_two() {
     };
     let puts_in = |port| {
         asks(port);
+        let number = if port == 9995 {
+            "SMTEST0001"
+        } else {
+            "SMTEST0002"
+        };
         // The first time there is nothing on it yet.
-        powershell(
-            "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; \
+        let what = "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; \
              $d = Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' } }; Start-Sleep 3; \
              $p = $d | Get-Partition -ErrorAction SilentlyContinue; \
              $v = $p | Get-Volume -ErrorAction SilentlyContinue; \
              if ($v.FileSystemType -ne 'NTFS') { \
              Set-Content C:\\smtest\\stick.txt \"select disk $($d.Number)`nclean`ncreate partition primary`nformat fs=ntfs quick label=SAME`nassign letter=T\"; \
              diskpart /s C:\\smtest\\stick.txt } \
-             elseif ($p.DriveLetter -ne 'T') { $p | Set-Partition -NewDriveLetter T }",
-        );
+             elseif ($p.DriveLetter -ne 'T') { $p | Set-Partition -NewDriveLetter T }";
+        // Nothing is written to another disk that has the letter.
+        powershell(&format!(
+            "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if ($of -notlike '{number}*') {{ throw $of }}"
+        ));
         there(true);
     };
     puts_in(9995);

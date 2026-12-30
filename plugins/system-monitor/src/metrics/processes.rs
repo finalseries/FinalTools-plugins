@@ -320,8 +320,9 @@ impl Default for Reader {
 impl Reader {
     pub fn without_titles() -> Reader {
         Reader {
+            table: Table::default(),
             titles: None,
-            ..Reader::default()
+            own_session: None,
         }
     }
 

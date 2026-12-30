@@ -63,6 +63,7 @@ pub fn long(seconds: u64) -> SharedString {
 pub fn about(seconds: Option<u64>) -> SharedString {
     match seconds {
         None => "?".into(),
+        Some(s) if s < 60 => long(s),
         Some(s) if s < 3600 => long(s / 60 * 60),
         Some(s) if s < 48 * 3600 => words::HOURS.with(&[&((s + 1800) / 3600).to_string()]),
         Some(s) => words::DAYS.with(&[&grouped((s + 43_200) / 86400)]),
@@ -386,8 +387,16 @@ mod tests {
             "3,650 天",
         ];
         assert_eq!(all, expected);
-        let all = [None, Some(3601), Some(90_000), Some(180_000)].map(about);
-        assert_eq!(all, ["?", "1 小时", "25 小时", "2 天"]);
+        let all = [
+            None,
+            Some(30),
+            Some(119),
+            Some(3601),
+            Some(90_000),
+            Some(180_000),
+        ];
+        let expected = ["?", "30 秒", "1 分钟", "1 小时", "25 小时", "2 天"];
+        assert_eq!(all.map(about), expected);
     }
 
     #[test]

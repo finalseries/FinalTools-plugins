@@ -134,19 +134,32 @@ impl Track {
         let mut pieces: Vec<Piece> = Vec::new();
         let mut before: Option<Time> = None;
         let of = |h: &&Hour| h.end() > first && h.first < end;
+        // Before which place all is known, or known to be lost.
+        let mut next = first.max(index.range().0);
+        let lost = |from: u64, to: u64| {
+            let (from, to) = (from.max(first), to.min(end));
+            (from < to).then_some(Piece {
+                first: from,
+                count: to.saturating_sub(from),
+                what: What::Lost,
+            })
+        };
         for hour in index.hours.iter().filter(of) {
+            // A file is not there at all.
+            if let Some(piece) = lost(next, hour.first) {
+                pieces.push(piece);
+                before = None;
+            }
+            let from = next.max(hour.first);
+            next = next.max(hour.end());
             let Ok(head) = &hour.head else {
-                pieces.push(Piece {
-                    first: hour.first,
-                    count: hour.count,
-                    what: What::Lost,
-                });
+                pieces.extend(lost(from, hour.end()));
                 before = None;
                 continue;
             };
             for (n, time) in head.times.iter().enumerate() {
                 let place = hour.first + n as u64;
-                if place < first || place >= end {
+                if place < from || place >= end {
                     continue;
                 }
                 let mut is = before.map(|b| between(&b, time)).unwrap_or_default();
@@ -238,17 +251,19 @@ impl Track {
             return Some(piece.spot());
         }
         let each = (to - from) / piece.count as f32;
-        let number = |x: f32| (((x - from) / each).max(0.) as u64).min(piece.count - 1);
-        let (one, other) = (number(x.floor()), number(x.floor() + 1.));
-        let mut best = piece.first + number(x);
-        if other > one + 1 {
-            for place in piece.first + one..piece.first + other {
-                if most(place) > most(best) {
-                    best = place;
+        let mut best = (((x - from) / each).max(0.) as u64).min(piece.count - 1);
+        // Those that are drawn in this pixel, each by its middle.
+        let drawn = |x: f32| (((x - from) / each - 0.5).ceil().max(0.) as u64).min(piece.count);
+        let within = drawn(x.floor())..drawn(x.floor() + 1.);
+        if within.end > within.start + 1 {
+            best = best.clamp(within.start, within.end - 1);
+            for n in within {
+                if most(piece.first + n) > most(piece.first + best) {
+                    best = n;
                 }
             }
         }
-        Some(Spot::Minute(best))
+        Some(Spot::Minute(piece.first + best))
     }
 
     /// The next one to the left or right. None at the end.

@@ -183,10 +183,15 @@ fn all_that_was_asked_about_goes_and_nothing_else() {
     person.presses(&t(words::HISTORY_CLEAR));
     is_asked(&person, words::HISTORY_CLEAR_ASK);
     let asked = told(&history(&place));
+    let newest = |all: &All| {
+        let last = all.iter().rev().take(3);
+        last.map(|(p, m)| (*p, m.clone())).collect::<Vec<_>>()
+    };
     until("three more", seconds(200), || {
         pause(500);
         (told(&history(&place)).len() == asked.len() + 3).then_some(())
     });
+    let came = newest(&told(&history(&place)));
     // One of the files cannot go, because another program has it.
     let files = made::files(&history(&place));
     let held = std::fs::File::open(&files[200]).unwrap();
@@ -203,15 +208,11 @@ fn all_that_was_asked_about_goes_and_nothing_else() {
     let still = left.keys().filter(|p| asked.contains_key(p)).count() as u64;
     println!("{said}: {still} are left");
     assert!(still > 0 && said.contains(&*system_monitor::history::said::hours(still)));
-    let newest = |all: &All| {
-        all.iter()
-            .rev()
-            .take(3)
-            .map(|(p, m)| (*p, m.clone()))
-            .collect::<Vec<_>>()
-    };
-    assert!(left.len() as u64 >= still + 3);
-    let three = newest(&left);
+    // What came while it was asked is as it was.
+    assert_eq!(came.len(), 3);
+    for (at, minute) in &came {
+        assert!(!asked.contains_key(at) && left.get(at) == Some(minute));
+    }
     drop(held);
 
     person.presses(&t(words::HISTORY_CLEAR));
@@ -226,7 +227,6 @@ fn all_that_was_asked_about_goes_and_nothing_else() {
     );
     assert!(began.elapsed() < seconds(5));
     assert!(told(&history(&place)).is_empty());
-    assert_eq!(three.len(), 3);
     assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 1);
     assert_eq!(hours_kept(&place), 720);
     // It goes on.

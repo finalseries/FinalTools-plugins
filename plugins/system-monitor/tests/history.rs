@@ -59,11 +59,14 @@ fn many() -> impl Drop {
     use std::os::windows::process::CommandExt;
     let there = system_monitor::metrics::sys::list::processes().map_or(0, |(all, _)| all.len());
     let own = std::env::current_exe().unwrap();
-    let one = |_| {
+    // Those that are there already go too when one cannot be begun.
+    let mut all = Many(Vec::new());
+    for _ in there..2000 {
         let mut one = std::process::Command::new(&own);
-        one.creation_flags(CREATE_SUSPENDED.0).spawn().unwrap()
-    };
-    Many((there..2000).map(one).collect())
+        let one = one.creation_flags(CREATE_SUSPENDED.0).spawn();
+        all.0.push(one.unwrap());
+    }
+    all
 }
 
 /// SM-REQ-1016, 1017, 1025 and SM-EDGE-1011: the most there can be of it, of a usual computer and of one with as many devices
@@ -96,6 +99,7 @@ fn all_of_it_is_looked_at(name: &str, computer: Computer) {
         is_read || person.finds(&t(words::HISTORY_READING))
     };
     while !is_there() {
+        assert!(began.elapsed() < LONG, "the page does not come");
         pause(5);
     }
     took("the page".into(), began.elapsed(), 1000);
@@ -320,6 +324,39 @@ fn it_is_switched_off_and_on() {
         person.waits_without(&t(words::STOP_OFF), LONG);
     }
     is_all_there(&before, &place);
+    person.closes();
+}
+
+/// SM-EDGE-1006: as long as the disk sleeps nothing is read of it before the person says so, and then all that they had chosen.
+#[test]
+fn a_disk_that_sleeps_is_read_when_the_person_says_so() {
+    let place = Place::new("sleeps");
+    settings(&place, false, Some(720));
+    made::record(&data(&place), 2 * HOUR, USUAL, Some(720 * 60));
+    let asleep = t(words::HISTORY_ASLEEP);
+    place.wish("history-asleep");
+    let person = opened(&place);
+    person.presses(&t(words::HISTORY_PAGE));
+    person.waits_for(&asleep, LONG);
+    pause(1000);
+    assert!(curves(&person).is_empty());
+    person.presses(&t(words::HISTORY_WAKE));
+    let (first, _) = changes(&person, "", Instant::now());
+    assert!(!person.finds(&asleep));
+    // It falls asleep while the page is there, and then another item is chosen.
+    person.presses(&t(words::SETTINGS));
+    person.waits_for(&t(words::KEEP_7), LONG);
+    place.unwish("history-asleep");
+    page(&person);
+    place.wish("history-asleep");
+    let memory = t(words::MEMORY);
+    let is = |x: &&person::Thing| x.chosen == Some(false) && x.name.starts_with(&memory);
+    let all = person.things();
+    person.presses_last(&all.iter().find(is).unwrap().name);
+    person.waits_for(&asleep, LONG);
+    person.presses(&t(words::HISTORY_WAKE));
+    let (second, _) = changes(&person, "", Instant::now());
+    assert!(second != first && second.contains(&memory), "{second}");
     person.closes();
 }
 
@@ -901,7 +938,6 @@ fn nothing_of_the_person_is_recorded() {
     }
     // One is put aside, so that there is an original to be searched as well.
     let files = made::files(&history(&place));
-    let whole = std::fs::read(&files[0]).unwrap();
     person.presses(&t(words::ABOUT));
     person.presses(&t(words::INFO_COPY));
     person.waits_for(&t(words::INFO_ASK), LONG);
@@ -914,6 +950,8 @@ fn nothing_of_the_person_is_recorded() {
     assert!(info.contains(&t(words::PRIVACY_HISTORY)[..12]), "{info}");
     person.key(0x1b);
     person.closes();
+    // With what was written as it ended.
+    let whole = std::fs::read(&files[0]).unwrap();
     std::fs::write(&files[0], &whole[..whole.len() - 1]).unwrap();
     let person = opened(&place);
     person.presses(&t(words::HISTORY_PAGE));

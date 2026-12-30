@@ -190,6 +190,10 @@ fn every_one_is_come_to_from_both_ends() {
     let laid = track.lay(6., 60.);
     let most = |place| if place == 234 { 9. } else { 1. };
     assert_eq!(track.at(&laid, 2.9, most), Some(Spot::Minute(234)));
+    // The last of them as well, and never one that is drawn in the pixel beside it.
+    let most = |place| place as f32;
+    assert_eq!(track.at(&laid, 5.1, most), Some(Spot::Minute(599)));
+    assert_eq!(track.at(&laid, 2.1, most), Some(Spot::Minute(299)));
 }
 
 fn of_processors(cells: &[Cell]) -> (Index, Strips) {
@@ -245,6 +249,26 @@ fn a_file_that_cannot_be_read_is_a_gap_of_its_own() {
         (plot.average.len(), &plot.gaps[..]),
         (2, &[(60., 120.)][..])
     );
+    // Only as much of it as is within what is shown.
+    let some = told(&Track::new(&index, 90, 150));
+    assert_eq!(some, [(90, 30, What::Lost), (120, 30, ON)]);
+    let some = told(&Track::new(&index, 30, 90));
+    assert_eq!(some, [(30, 30, ON), (60, 30, What::Lost)]);
+}
+
+#[test]
+fn a_file_that_is_not_there_is_as_one_that_cannot_be_read() {
+    let (mut index, strips) = of_processors(&[value(0.5, 0.5, 60); 180]);
+    index.hours.remove(1);
+    let track = Track::new(&index, 0, 180);
+    assert_eq!(
+        told(&track),
+        [(0, 60, ON), (60, 60, What::Lost), (120, 60, ON)]
+    );
+    let mut places = Vec::new();
+    track.each(&index, &strips, 0, |_, place, _, _| places.push(place));
+    let expected: Vec<u64> = (0..60).chain(120..180).collect();
+    assert_eq!(places, expected);
 }
 
 #[test]

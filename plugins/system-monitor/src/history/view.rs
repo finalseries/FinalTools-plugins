@@ -111,10 +111,11 @@ impl Index {
             numbers => numbers?,
         };
         let known: HashMap<u64, &Hour> = before.hours.iter().map(|h| (h.number, h)).collect();
-        let is_end = |n: usize| n == 0 || n + 2 >= numbers.len();
-        // Only those at the ends are ever written again.
+        let last = before.hours.last().map(|h| h.number);
+        // Only those at the ends are ever written again, and the last one of before may have been as well.
+        let is_end = |n: usize, of: u64| n == 0 || n + 2 >= numbers.len() || Some(of) == last;
         let read = |(n, number): (usize, u64)| match known.get(&number) {
-            Some(hour) if hour.head.is_ok() && !is_end(n) => Some(hour.head.clone()),
+            Some(hour) if hour.head.is_ok() && !is_end(n, number) => Some(hour.head.clone()),
             _ => head_of(folder, number),
         };
         let all: Vec<_> = numbers.iter().copied().enumerate().collect();

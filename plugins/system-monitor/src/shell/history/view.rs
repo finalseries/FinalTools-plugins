@@ -397,7 +397,11 @@ impl Shell {
     /// The setting itself, where it is.
     fn go_to_history_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.go(Page::Settings, window, cx);
-        let name = format!("{}-{}", ITEMS[HISTORY].key, self.settings.value(HISTORY));
+        let name = match self.settings.is_locked() {
+            // There is no control of the setting itself then.
+            true => "history-go".to_owned(),
+            false => format!("{}-{}", ITEMS[HISTORY].key, self.settings.value(HISTORY)),
+        };
         let controls = self.controls.get_mut();
         controls.brings();
         let handle = controls.handle(name, cx);

@@ -148,6 +148,16 @@ impl History {
         track::shown(self.index.range(), SPANS[self.span], self.end)
     }
 
+    /// Whether it was read already which were the busiest of a minute, or that this cannot be read.
+    fn has_busiest(&self, place: u64) -> bool {
+        match &self.busiest {
+            // Of the hour that is written now there may be more than when it was read.
+            Some((_, Ok(all))) => (all.first..all.first + all.tops.len() as u64).contains(&place),
+            Some((of, Err(_))) => self.index.hour(*of) == self.index.hour(place),
+            None => false,
+        }
+    }
+
     fn strips(&self) -> Option<&Arc<Strips>> {
         self.strips.as_ref().filter(|s| s.key == self.key)
     }
@@ -230,8 +240,8 @@ impl Shell {
         if !self.shows_history() {
             return;
         }
-        if !self.may_read_history() {
-            self.history.waits = true;
+        self.history.waits = !self.may_read_history();
+        if self.history.waits {
             return cx.notify();
         }
         self.asks_history(Ask::Look { again: false });
@@ -243,6 +253,9 @@ impl Shell {
         self.history.is_let = true;
         self.history.waits = false;
         self.begin_or_end_history(cx);
+        // What was chosen while it slept.
+        self.want_of_history(Want::Item(self.history.key));
+        self.wants_busiest();
         cx.notify();
     }
 
@@ -292,6 +305,17 @@ impl Shell {
         }
     }
 
+    /// Of the minute that is chosen, where that is not there.
+    fn wants_busiest(&mut self) {
+        let history = &mut self.history;
+        if let Some(Spot::Minute(place)) = history.chosen.filter(|_| history.is_read) {
+            if !history.has_busiest(place) {
+                history.busiest = None;
+                self.want_of_history(Want::Busiest(place));
+            }
+        }
+    }
+
     pub(super) fn heard_history(
         &mut self,
         told: Told,
@@ -336,6 +360,7 @@ impl Shell {
                 (history.index, history.is_read, history.failed) = (index, true, None);
                 history.strips = strips;
                 self.chosen_is_there(is_another);
+                self.wants_busiest();
                 self.history.look_along();
                 self.which_are_there();
                 let history = &mut self.history;
@@ -464,17 +489,7 @@ impl Shell {
             history.parts.scroll_to_item(row, strategy);
             history.moved.set(true);
         }
-        if let Spot::Minute(place) = spot {
-            let hour = history.index.hour(place);
-            let known = history
-                .busiest
-                .as_ref()
-                .map(|(at, _)| history.index.hour(*at));
-            if known != Some(hour) || hour.is_none() {
-                history.busiest = None;
-                self.want_of_history(Want::Busiest(place));
-            }
-        }
+        self.wants_busiest();
         cx.notify();
     }
 

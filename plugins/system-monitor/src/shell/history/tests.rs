@@ -253,6 +253,27 @@ fn each_minute_is_found_and_told_with_what_was_busiest(cx: &mut TestAppContext) 
     // The other page has nothing of it.
     both.press("page-performance");
     assert!(both.see(|s| s.history.viewer.is_none() && s.history.seen.is_none()));
+    // Back there the minute is chosen still, and what was busiest is read again.
+    both.press("page-history");
+    both.until(|s| matches!(&s.history.busiest, Some((70, Ok(_)))));
+    assert_eq!(both.see(|s| s.history.chosen), Some(Spot::Minute(70)));
+}
+
+/// The hour that is written now has more minutes than when it was read which were the busiest.
+#[gpui::test]
+fn the_busiest_of_a_minute_that_came_since_are_read(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    record(&stage.folder(), 65);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    let shell = both.shell.clone();
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(64), cx));
+    both.until(|s| matches!(&s.history.busiest, Some((64, Ok(_)))));
+    both.put(one(65));
+    both.until(|s| s.history.index.range().1 == 66);
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(65), cx));
+    both.until(|s| matches!(&s.history.busiest, Some((65, Ok(all))) if all.tops.len() == 6));
 }
 
 #[gpui::test]

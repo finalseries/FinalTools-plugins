@@ -330,9 +330,11 @@ impl Place {
         self.folder().join(name)
     }
 
-    /// Of the data. `SM_DATA` puts it on another disk than what only a test has.
+    /// Of the data. `SM_DATA` puts those of all places on another disk than what only a test has.
     fn folder(&self) -> PathBuf {
-        std::env::var_os("SM_DATA").map_or_else(|| self.0.join("data"), PathBuf::from)
+        let own = self.0.file_name().unwrap();
+        let other = std::env::var_os("SM_DATA").map(|data| PathBuf::from(data).join(own));
+        other.unwrap_or_else(|| self.0.join("data"))
     }
 
     /// What stands for the places Windows starts programs from.
