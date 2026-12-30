@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use crate::desktop::Picks;
 use crate::hub::{Cargo, Device, Hub, Item, Stage, State, Transfer};
-use crate::proto::{clean, MAX_FILES, PORT};
+use crate::proto::{clean, Offer, MAX_FILES, PORT};
 use crate::scene::{
     Act, Answer, Board, Card, Face, Friend, Look, Meeting, Peer, PeerState, Pick, Scene,
 };
@@ -107,11 +107,25 @@ pub enum About {
     Text(Arc<str>),
 }
 
-/// What another device wants to send.
+/// The first few names on the card, with the totals for the whole offer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Question {
-    pub names: Vec<String>,
-    pub size: u64,
+    names: Vec<String>,
+    count: usize,
+    size: u64,
+}
+
+impl Question {
+    pub fn new(offer: &Offer) -> Self {
+        let files = &offer.files;
+        let names = files.values().take(NAMED).map(|f| f.file_name.clone());
+        let sizes = files.values().map(|f| f.size);
+        Self {
+            names: names.collect(),
+            count: files.len(),
+            size: sizes.fold(0, u64::saturating_add),
+        }
+    }
 }
 
 /// A path as a person reads it, its end rather than its beginning.
@@ -323,15 +337,15 @@ impl State {
         }
         let face = match &note.about {
             About::Question(q, None) => Face::Ask {
-                names: q.names.iter().take(NAMED).map(|n| clean(n, 40)).collect(),
-                count: q.names.len(),
+                names: q.names.iter().map(|n| clean(n, 40)).collect(),
+                count: q.count,
                 size: q.size,
             },
             About::Question(_, Some(Answer::No)) => return None,
             // It is about to become a transfer.
             About::Question(q, Some(_)) => Face::Coming {
                 transfer: 0,
-                what: format!("{} 个文件", q.names.len()),
+                what: format!("{} 个文件", q.count),
                 part: 0.,
             },
             About::Text(text) => Face::Text(text.to_string()),
