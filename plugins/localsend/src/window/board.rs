@@ -67,6 +67,44 @@ pub enum Page {
 /// The chosen files, held by the pointer.
 struct Carried;
 
+/// The search arrow starts at its usual angle each time it appears.
+#[derive(IntoElement)]
+struct Searching;
+
+impl RenderOnce for Searching {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        const TURN: Duration = Duration::from_millis(1100);
+        let sign = glyph(AGAIN, 16., theme::ink2());
+        let now = cx.background_executor().now();
+        let state = window.use_state(cx, |_, _| (now, Rc::new(Cell::new(None))));
+        let (start, spin) = state.read(cx);
+        if cx.reduce_motion() {
+            return sign.into_any_element();
+        }
+        if let Some(spin) = spin.get() {
+            return sign.with_timed_transformation(spin).into_any_element();
+        }
+
+        // Sample GPUI's shared clock once, offset by how far this search has turned
+        // (zero unless motion was reduced). From the next frame the scene turns
+        // the arrow without asking the whole board to render again.
+        let part = ((now - *start).as_secs_f32() / TURN.as_secs_f32()).fract();
+        let spin = spin.clone();
+        sign.with_animation(
+            "looking",
+            Animation::new(TURN).repeat_synced(),
+            move |g, phase| {
+                let from = gpui::Transformation::rotate(gpui::radians(
+                    (part - phase) * std::f32::consts::TAU,
+                ));
+                spin.set(Some(gpui::TimedTransformation::rotation(TURN, from)));
+                g.with_transformation(gpui::Transformation::rotate(gpui::percentage(part)))
+            },
+        )
+        .into_any_element()
+    }
+}
+
 /// The row of devices on its way.
 struct Glide {
     from: f32,
@@ -547,13 +585,8 @@ impl BoardView {
     fn tools(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
         let again = match self.board.looking {
             true => {
-                let around = Animation::new(Duration::from_millis(1100)).repeat();
-                let sign = glyph(AGAIN, 16., theme::ink2());
-                let sign = sign.with_animation("looking", around, |g, part| {
-                    g.with_transformation(gpui::Transformation::rotate(gpui::percentage(part)))
-                });
                 let place = div().size(px(32.)).flex().items_center().justify_center();
-                place.child(sign).into_any_element()
+                place.child(Searching).into_any_element()
             }
             false => self
                 .icon("look", AGAIN, "重新搜索")
