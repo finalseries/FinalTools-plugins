@@ -1,3 +1,7 @@
 FinalTools plug-ins
 Copyright (c) 2026 yohaneowo and the FinalTools contributors
 https://github.com/finalseries/FinalTools-plugins
+
+The idea of plugins/convert, a ring around the pointer that files are dragged to, is
+from Filee (https://github.com/KnifeLemon/Filee), Copyright (c) KnifeLemon, MIT
+License. None of its code or pictures is used.
