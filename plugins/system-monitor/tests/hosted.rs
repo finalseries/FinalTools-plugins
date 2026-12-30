@@ -315,20 +315,27 @@ fn is_there(name: &str) -> bool {
 /// Whether it was put there by [`New::put`]: only that runs this program with names for it. It is asked of the registry, as
 /// some of them do not say what they run.
 fn is_own(name: &str) -> bool {
-    let key = format!(r"SYSTEM\CurrentControlSet\Services\{name}");
-    let mut path = [0_u16; 1024];
-    let mut bytes = size_of_val(&path) as u32;
-    // SAFETY: the place is of the length said, and all outlive the call.
-    let read = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            &HSTRING::from(key),
-            w!("ImagePath"),
-            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
-            None,
-            Some(path.as_mut_ptr().cast()),
-            Some(&mut bytes),
-        )
+    let key = HSTRING::from(format!(r"SYSTEM\CurrentControlSet\Services\{name}"));
+    let mut path = vec![0_u16; 1024];
+    let read = loop {
+        let mut bytes = size_of_val(&path[..]) as u32;
+        // SAFETY: the place is of the length said, and all outlive the call.
+        let read = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                &key,
+                w!("ImagePath"),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                None,
+                Some(path.as_mut_ptr().cast()),
+                Some(&mut bytes),
+            )
+        };
+        if read != ERROR_MORE_DATA || path.len() > 1 << 16 {
+            break read;
+        }
+        // At least twice as long, whatever it says: it may be another by the next time.
+        path.resize((path.len() * 2).max(bytes as usize / 2 + 1), 0);
     };
     let path = String::from_utf16_lossy(&path);
     read.is_ok() && path.contains("hosted") && path.contains(" names=Sm")
