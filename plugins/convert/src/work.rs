@@ -17,7 +17,7 @@ pub const WORK: &str = "--work";
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be made, on the ring and in the panel, and what they are called there and after "已转成".
-const ALL: [(To, &str, &str); 12] = [
+const ALL: [(To, &str, &str); 16] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -30,6 +30,10 @@ const ALL: [(To, &str, &str); 12] = [
     (To::M4a, "M4A", "M4A"),
     (To::Wav, "WAV", "WAV"),
     (To::Flac, "FLAC", "FLAC"),
+    (To::Word, "Word", "Word"),
+    (To::Markdown, "Markdown", "Markdown"),
+    (To::Html, "网页", "网页"),
+    (To::Text, "TXT", "TXT"),
 ];
 
 pub fn number(to: To) -> u8 {
@@ -44,8 +48,16 @@ pub fn label(to: To) -> &'static str {
     ALL[usize::from(number(to))].1
 }
 
-pub fn result(to: To) -> &'static str {
+fn result(to: To) -> &'static str {
     ALL[usize::from(number(to))].2
+}
+
+/// "转成" and what it is made into.
+pub fn into(to: To) -> String {
+    let made = result(to);
+    // Between Chinese words there is no space.
+    let space = if made.is_ascii() { " " } else { "" };
+    format!("转成{space}{made}")
 }
 
 /// On the ring: its name, a few words more if there is something to tell apart, and where it is, in degrees from the top. Each
@@ -70,6 +82,10 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Wav => ("WAV", "", 90),
         To::Flac => ("FLAC", "", 180),
         To::M4a => ("M4A", "", 270),
+        To::Word => ("Word", "", 0),
+        To::Markdown => ("MD", "Markdown", 0),
+        To::Html => ("HTML", "网页", 90),
+        To::Text => ("TXT", "", 180),
         To::Jpg => ("JPG", each, 0),
         To::Png => ("PNG", each, 90),
         To::OnePdf => ("PDF", "合成 1 份", 180),
@@ -256,6 +272,7 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
             _ if matches!(file.and_then(|f| kind(f)), Some(Kind::Video | Kind::Sound)) => {
                 "内容不是能认出的视频或音频"
             }
+            "txt" | "md" | "markdown" | "mdown" | "mkd" => "内容不是文字",
             _ => "内容不是能认出的图片或 PDF",
         }
         .into(),
@@ -269,6 +286,7 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         Failed::NoFfmpeg => "还缺 FFmpeg".into(),
         Failed::Offline => "FFmpeg 没下载成，检查网络后再试".into(),
         Failed::Said(_) => "转不了，文件可能已损坏".into(),
+        Failed::Told(why) => why.clone(),
         Failed::File(e) => say(e),
     }
 }

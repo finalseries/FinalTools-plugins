@@ -5,12 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "Makes a file into another kind: pictures and PDFs into each other, many into one, a PDF into its pages, and, with FFmpeg, sound and moving pictures. The original is never changed."
+description = "Makes a file into another kind: pictures and PDFs into each other, many into one, a PDF into its pages, Word, Markdown and text into each other, and, with FFmpeg, sound and moving pictures. The original is never changed."
 
 [lib]
 doctest = false
 
 [target.'cfg(windows)'.dependencies]
+documents = { path = "../documents", version = "0.1.0" }
 # FFmpeg comes packed. The one lopdf has.
 flate2 = "1"
 gif = "0.14"

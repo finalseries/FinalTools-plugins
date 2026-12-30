@@ -7,6 +7,7 @@
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
+//! - `words`: Word, Markdown and text files;
 //! - [`kit`]: where FFmpeg is, or is fetched from;
 //! - `place`: where a result goes. No file that is there is ever replaced, and one that is not whole never has its name.
 //!
@@ -27,6 +28,7 @@ mod picture;
 mod place;
 #[allow(unsafe_code)]
 mod render;
+mod words;
 
 use std::fmt;
 use std::io;
@@ -45,6 +47,9 @@ pub enum Kind {
     /// With pictures that move, and mostly sound.
     Video,
     Sound,
+    Word,
+    Markdown,
+    Text,
 }
 
 /// What a file is, by its name.
@@ -71,6 +76,9 @@ pub fn kind(path: &Path) -> Option<Kind> {
         (&PICTURES[..], Kind::Picture),
         (&VIDEOS, Kind::Video),
         (&SOUNDS, Kind::Sound),
+        (&["docx", "docm", "dotx"], Kind::Word),
+        (&["md", "markdown", "mdown", "mkd"], Kind::Markdown),
+        (&["txt"], Kind::Text),
     ];
     let of = |k: &(&[&str], Kind)| k.0.contains(&extension.as_str());
     kinds.into_iter().find(of).map(|k| k.1)
@@ -95,6 +103,11 @@ pub enum To {
     M4a,
     Wav,
     Flac,
+    Word,
+    Markdown,
+    /// A web page that is one file.
+    Html,
+    Text,
 }
 
 impl To {
@@ -116,6 +129,10 @@ impl To {
             To::M4a => "m4a",
             To::Wav => "wav",
             To::Flac => "flac",
+            To::Word => "docx",
+            To::Markdown => "md",
+            To::Html => "html",
+            To::Text => "txt",
         }
     }
 }
@@ -148,6 +165,22 @@ pub fn offers(files: &[PathBuf]) -> Vec<To> {
             };
             let is_new = |t: &&To| !all_named(&[t.extension()]);
             to.extend(more.iter().filter(is_new));
+        }
+        return to;
+    }
+    let is_words = |k: &Kind| matches!(k, Kind::Word | Kind::Markdown | Kind::Text);
+    if kinds.iter().any(is_words) {
+        if kinds.iter().all(is_words) {
+            if !kinds.contains(&Kind::Word) {
+                to.push(To::Word);
+            }
+            if kinds.iter().all(|k| *k == Kind::Word) {
+                to.push(To::Markdown);
+            }
+            to.push(To::Html);
+            if !kinds.contains(&Kind::Text) {
+                to.push(To::Text);
+            }
         }
         return to;
     }
@@ -191,6 +224,8 @@ pub enum Failed {
     Offline,
     /// What FFmpeg said when it did not do it: mostly that something is wrong with the file.
     Said(String),
+    /// What is wrong with a document, in words for a person.
+    Told(String),
     /// It cannot be read, or the result not be written.
     File(io::Error),
     Cancelled,
@@ -209,6 +244,7 @@ impl fmt::Display for Failed {
             Failed::NoFfmpeg => write!(f, "no FFmpeg"),
             Failed::Offline => write!(f, "FFmpeg could not be fetched"),
             Failed::Said(said) => write!(f, "FFmpeg: {}", said.trim()),
+            Failed::Told(why) => write!(f, "{why}"),
             Failed::File(e) => write!(f, "{e}"),
             Failed::Cancelled => write!(f, "cancelled"),
         }
@@ -317,6 +353,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
             place::file(&[path], "pdf", go, |to| book.save(to))
         }
         (Kind::Pdf, To::Png | To::Jpg) => pages(path, to, go),
+        (kind @ (Kind::Word | Kind::Markdown | Kind::Text), _) => words::make(path, kind, to, go),
         (Kind::Video | Kind::Sound, _) => Err(Failed::Unknown),
         (Kind::Pdf, _) => {
             let from = book::Source::read(path)?;
@@ -359,7 +396,7 @@ fn one(files: &[PathBuf], go: &Go) -> std::result::Result<PathBuf, (usize, Faile
                     let from = book::Source::read(path)?;
                     book.pages(&from, 0..from.count(), Some(path))
                 }
-                Kind::Video | Kind::Sound => Err(Failed::Unknown),
+                _ => Err(Failed::Unknown),
             }
         };
         add().map_err(|why| (n, why))?;
@@ -403,6 +440,13 @@ mod tests {
         assert_eq!(of(&["a.mp3"]), [To::Wav, To::Flac, To::M4a]);
         assert_eq!(of(&["a.mp3", "b.mkv"]), [To::Mp3, To::M4a]);
         assert_eq!(of(&["a.mp4", "b.png"]), []);
+        assert_eq!(of(&["a.md"]), [To::Word, To::Html, To::Text]);
+        assert_eq!(of(&["a.docx"]), [To::Markdown, To::Html, To::Text]);
+        assert_eq!(of(&["a.TXT"]), [To::Word, To::Html]);
+        assert_eq!(of(&["a.txt", "b.md"]), [To::Word, To::Html]);
+        assert_eq!(of(&["a.docx", "b.md"]), [To::Html, To::Text]);
+        assert_eq!(of(&["a.docx", "b.txt"]), [To::Html]);
+        assert_eq!(of(&["a.docx", "b.pdf"]), []);
         assert_eq!(of(&[]), []);
     }
 }
