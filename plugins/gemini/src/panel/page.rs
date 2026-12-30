@@ -105,7 +105,7 @@ impl Panel {
             ways.push((PROGRAM, name));
         }
         ways.push((HERE, "在面板里，用 API 密钥".into()));
-        ways.push((APP, format!("到 {} 里问", self.place(who))));
+        ways.push((APP, format!("到 {}里问", self.place(who))));
         let chosen = match self.way(who) {
             Way::App => APP,
             Way::Program => PROGRAM,
