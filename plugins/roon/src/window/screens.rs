@@ -35,7 +35,7 @@ fn silent(why: Silent, here: Option<Standing>) -> String {
         Silent::Compat => "正在显示。兼容模式的声音不能转到电视".into(),
         Silent::Linked => "正在显示，声音由连接的电视上的 YouTube 播放".into(),
         Silent::Refused => "画面有了，但 Roon 没有把声音转过来。停止后再选一次，或在音箱清单里选这台电脑".into(),
-        Silent::Elsewhere => "正在显示，声音留在你选的音箱。要从电视出来，就在音箱清单里选这台电脑".into(),
+        Silent::Elsewhere => "正在显示，只有画面。要让声音从电视出来，就在音箱清单里选这台电脑".into(),
         Silent::Speaker => match here {
             Some(Standing::Silent) => "画面有了，声音还差一步：在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」".into(),
             Some(Standing::Known | Standing::On) => format!("画面有了，声音还差一步：在 Roon 的「设置 → 音频」里启用「{own}」，名字不要改"),
