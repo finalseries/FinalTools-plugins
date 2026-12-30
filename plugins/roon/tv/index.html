@@ -1089,16 +1089,16 @@ function press(does, by, { repeat = false, to } = {}) {
   if (last.kind === kind && !last.ways.includes(by) && t - last.t < TWICE) {
     last.ways.push(by);
     // It is told when this one is let go of.
-    if (by === "key" && same) down.by = by;
+    if (by === "key" && same) Object.assign(down, { by, does });
     if (seek?.sent === null) later();
     return;
   }
   // The other way is late with one that is still held.
   if (by !== "key" && same && down.by === "key" && t - down.t < AGAIN) return;
   last = { kind, ways: [by], t };
-  const long = by !== "key" ? REPEATS : kind === "turn" ? FIRST_AGAIN : AGAIN, held = repeat || same && t - down.t < long;
+  const long = by !== "key" ? REPEATS : kind === "turn" ? FIRST_AGAIN : AGAIN, held = repeat || down?.by === by && down.does === does && t - down.t < long;
   if (!held || !same) down = { kind, steps: 0, stepped: -Infinity };
-  Object.assign(down, { by, t });
+  Object.assign(down, { by, does, t });
   if (!seeks(does)) {
     // By what is seen, so that it is never the opposite of what was meant.
     if (!held) tell({ t: "key", do: does === "turn" ? (!song || rested() ? "play" : "pause") : does });
