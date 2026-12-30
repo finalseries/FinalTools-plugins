@@ -122,12 +122,22 @@ impl Run {
     /// Starts `exe` as FinalTools starts one that runs in the background, without a panel. `before` finds the plug-in's
     /// folder as an earlier process would have left it.
     pub fn start(exe: &Path, before: impl FnOnce(&Path)) -> Run {
+        Run::start_under(exe, true, before)
+    }
+
+    /// As [`Run::start`], under a FinalTools from before a plug-in's settings had a page in it.
+    pub fn start_before_settings(exe: &Path, before: impl FnOnce(&Path)) -> Run {
+        Run::start_under(exe, false, before)
+    }
+
+    fn start_under(exe: &Path, settings: bool, before: impl FnOnce(&Path)) -> Run {
         let folder = Folder::new();
         before(&folder.0);
         let launch = Launch {
             exe: exe.into(),
             data_dir: folder.0.clone(),
             dark: false,
+            settings,
         };
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());

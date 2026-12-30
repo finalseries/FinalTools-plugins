@@ -38,7 +38,25 @@ pub struct Kept {
 pub struct Remind {
     /// One of [`DAYS`] before it is over, or 0 for not at all.
     pub days: u8,
+    /// What that was before it was turned off, and is when it is turned on again. Not 0.
+    pub last: u8,
     pub look: GlowLook,
+}
+
+impl Remind {
+    pub fn on(self) -> bool {
+        self.days > 0
+    }
+
+    /// So many days before from now on, 0 for not at all.
+    pub fn at(self, days: u8) -> Remind {
+        let last = if days > 0 { days } else { self.last };
+        Remind { days, last, ..self }
+    }
+
+    pub fn turned(self, on: bool) -> Remind {
+        self.at(if on { self.last } else { 0 })
+    }
 }
 
 /// The days there are to choose from.
@@ -48,6 +66,7 @@ impl Default for Remind {
     fn default() -> Remind {
         Remind {
             days: 3,
+            last: 3,
             look: GlowLook::Stripes,
         }
     }
@@ -109,6 +128,14 @@ impl Store {
         if !DAYS.contains(&kept.remind.days) {
             kept.remind.days = Remind::default().days;
         }
+        // It is not in a file from before there was a switch.
+        let Remind { days, last, .. } = kept.remind;
+        kept.remind.last = match (days, last) {
+            (1.., _) => days,
+            (_, 0) => Remind::default().last,
+            _ if !DAYS.contains(&last) => Remind::default().last,
+            _ => last,
+        };
         Some(kept)
     }
 

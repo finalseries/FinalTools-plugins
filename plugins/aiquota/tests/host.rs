@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+use ft_plugin_guest::core::settings::{Kind as Row, Page, Value};
 use ft_plugin_guest::core::ui::{Dial, Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
@@ -139,6 +140,60 @@ fn it_asks_when_the_person_looks_and_is_small_while_it_waits() {
     assert_eq!((used, heard.contains(r#""creditId":"c""#)), (1, true));
     run.quit();
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// The last page of the settings that was sent.
+fn page(seen: &[Action]) -> Option<&Page> {
+    seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    })
+}
+
+fn has(seen: &[Action], id: &str) -> bool {
+    let tree = seen.iter().rev().find_map(|a| match a {
+        Action::Ui(tree) => Some(tree),
+        _ => None,
+    });
+    tree.is_some_and(|t| t.find(id).is_some())
+}
+
+/// As 0.6.0 left it: all that can be looked at without asking anybody.
+fn kept(own: &Path) {
+    let kept = r#"{"off":["claude","codex","grok","agy"],"remind":{"days":0,"look":"dust"}}"#;
+    std::fs::write(own.join("kept.json"), kept).unwrap();
+}
+
+#[test]
+fn its_settings_are_in_one_place_with_either_finaltools() {
+    let _alone = ALONE.lock().unwrap();
+    let edit = |id: &str| Event::Clicked { id: id.into() };
+    // One that has a page for them, in a process that has no panel.
+    let mut run = Run::start(program(), kept);
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    let first = page(&seen).expect("a page");
+    assert_eq!(first.row("remind").unwrap().kind, Row::Switch { on: false });
+    assert!(!seen.iter().any(|a| matches!(a, Action::Ui(_))));
+    let seen = run.tell(|h| assert_eq!(h.set("remind", Value::On(true)), None));
+    let on = page(&seen).unwrap();
+    assert!(on.trouble.is_none() && !on.row("days").unwrap().off);
+    let seen = run.tell(|h| h.open(Some(Record::Empty)));
+    assert!(has(&seen, "edit"));
+    let seen = run.tell(|h| h.event(edit("edit")));
+    assert!(!has(&seen, "remind") && !has(&seen, "add"));
+    run.tell(|h| h.close_settings());
+    run.quit_and(|own| {
+        let kept = std::fs::read_to_string(own.join("kept.json")).unwrap();
+        assert!(kept.contains(r#""days": 3"#), "{kept}");
+    });
+    // One from before: they are where they were.
+    let mut run = Run::start_before_settings(program(), kept);
+    run.tell(|h| h.open(Some(Record::Empty)));
+    let seen = run.tell(|h| h.event(edit("edit")));
+    assert!(has(&seen, "remind") && has(&seen, "add"));
+    let seen = run.tell(|h| h.event(edit("remind")));
+    assert!(has(&seen, "days") && has(&seen, "none"));
+    run.quit();
 }
 
 /// The person's own programs and plans, of which it prints how much is left. `AIQUOTA_SKIP=claude,grok` leaves some out.

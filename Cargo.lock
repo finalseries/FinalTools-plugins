@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "aiquota"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

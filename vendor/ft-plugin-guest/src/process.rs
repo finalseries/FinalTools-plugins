@@ -14,7 +14,7 @@ use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
-use crate::{Host, Plugin, Remote, Way};
+use crate::{hand, Host, Plugin, Remote, Way};
 
 /// The process's side of the two pipes, and what the host said about it.
 #[derive(Debug)]
@@ -27,6 +27,8 @@ pub(crate) struct Link {
     blocks: bool,
     stacks: bool,
     six: bool,
+    settings: bool,
+    moving: bool,
     hosted: bool,
     /// The host's process.
     host: u32,
@@ -86,6 +88,14 @@ impl Link {
 
     pub(crate) fn takes_six(&self) -> bool {
         self.six
+    }
+
+    pub(crate) fn takes_settings(&self) -> bool {
+        self.settings
+    }
+
+    pub(crate) fn takes_moving(&self) -> bool {
+        self.moving
     }
 
     pub(crate) fn takes_strip(&self) -> bool {
@@ -154,9 +164,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, host: of_host, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host: of_host, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, hosted, host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, hosted, host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -174,7 +184,7 @@ pub fn run<P: Plugin>() -> ! {
         exit(0);
     });
     let mut plugin = P::default();
-    let mut host = Host { remote: Remote { way: Way::Process(link.clone()) } };
+    let mut host = Host { remote: Remote { way: Way::Process(link.clone()), settings: Arc::default() } };
     let say = |message: FromProcess| link.send(&wire::encode(&message, &[]), &[]);
     say(FromProcess::Ready { api: API });
     plugin.started(&mut host);
@@ -190,6 +200,7 @@ pub fn run<P: Plugin>() -> ! {
             }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
+            Ok((ToProcess::Removing, _)) => plugin.removing(&mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);
                 // `exit` drops nothing, and what the plug-in holds may write on its way out.
@@ -200,7 +211,7 @@ pub fn run<P: Plugin>() -> ! {
             // A message this SDK does not know is passed over, and still `Done`: the host waits for it.
             Err(_) => {
                 if let Ok((message, payload)) = wire::decode::<ToPlugin>(&frame) {
-                    plugin.handle(message, payload, &mut host);
+                    hand(&mut plugin, message, payload, &mut host);
                 }
             }
         }
