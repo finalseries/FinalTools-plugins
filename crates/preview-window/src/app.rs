@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::body::{self, Address, Did, Go, Hand, Make, Menu, Motion, Slide, OWN};
 use crate::canvas::Tools;
 use crate::card::brief;
-use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, FIRST, MOST};
+use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, BESIDE, FIRST, MOST};
 use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
 use crate::look::Look;
@@ -71,6 +71,14 @@ pub enum Order {
     Total(u32),
     /// Closes the preview that follows the selection.
     Close,
+    /// Shows this in the window beside the results of FinalTools, which is made at the first of these. It has nothing to do with
+    /// the preview that follows the selection, nor with those that are pinned.
+    Beside {
+        number: u32,
+        subject: Subject,
+    },
+    /// Nothing is to be seen there any more. The window itself may stay for the next.
+    BesideOver,
 }
 
 /// From them.
@@ -82,6 +90,11 @@ pub enum Said {
     Empty(u64),
     /// The person likes this of a format so from now on.
     Like(String, i64),
+    /// The window beside the results shows something of the subject with this number. Once for each, when it is drawn; not of
+    /// those after which another was asked for.
+    Beside { number: u32, window: isize },
+    /// There is no window for it, and why.
+    NotBeside { number: u32, trouble: String },
 }
 
 pub struct Setup {
@@ -486,6 +499,25 @@ struct Open {
     led: u64,
 }
 
+impl Open {
+    fn new(pane: Rc<Pane>) -> Open {
+        Open {
+            pane,
+            stands: false,
+            seen: false,
+            made: None,
+            load: 0,
+            kept: None,
+            word: None,
+            aloud: None,
+            was: String::new(),
+            read: None,
+            quick: None,
+            led: 0,
+        }
+    }
+}
+
 /// An address was opened from this window, which stays for that.
 struct Led {
     from: Id,
@@ -544,6 +576,10 @@ struct App {
     away: Vec<Away>,
     /// Whether there was a window when all was done last: a key may close one before the rest is.
     had: bool,
+    /// The window beside the results while there is nothing in it.
+    spare: Option<Rc<Pane>>,
+    /// The number of what it was last said to show.
+    told: Option<u32>,
 }
 
 impl App {
@@ -586,6 +622,8 @@ impl App {
             plays: None,
             away: Vec::new(),
             had: false,
+            spare: None,
+            told: None,
         })
     }
 
@@ -610,6 +648,7 @@ impl App {
         if !self.away.is_empty() {
             self.hush();
         }
+        self.tell_beside();
         let has = self.desk.windows().next().is_some();
         // Also when there was none before: whoever ends this process may have waited for this order.
         if !has && (had || self.orders != before) {
@@ -623,12 +662,19 @@ impl App {
         // Of several files on the way, only the last one is looked at.
         let is_other = |w: &Word| matches!(w, Word::Order(Order::Show { .. } | Order::Close));
         let last = words.iter().rposition(is_other);
+        let is_beside =
+            |w: &Word| matches!(w, Word::Order(Order::Beside { .. } | Order::BesideOver));
+        let beside = words.iter().rposition(is_beside);
         for (n, word) in words.into_iter().enumerate() {
             match word {
                 Word::Order(order) => {
                     self.orders += 1;
-                    let passes = matches!(order, Order::Show { pressed: None, .. });
-                    if !passes || last.is_none_or(|last| n >= last) {
+                    let last = match order {
+                        Order::Show { pressed: None, .. } => last,
+                        Order::Beside { .. } => beside,
+                        _ => None,
+                    };
+                    if last.is_none_or(|last| n >= last) {
                         self.order(order);
                     }
                 }
@@ -680,6 +726,20 @@ impl App {
             }
             Order::Total(total) => self.desk.total(total),
             Order::Close => self.desk.close_active(),
+            Order::Beside { number, subject } => {
+                self.told = None;
+                // What is seen stays until there is something else, but nothing of it is heard any more.
+                self.body(BESIDE, |body| body.hush());
+                let effects = self.desk.beside(number, subject, now);
+                self.act(effects);
+                if self.desk.window(BESIDE).is_some() {
+                    if let Err(trouble) = self.make_beside() {
+                        self.not_beside(format!("无法显示预览：{}", trouble.message()));
+                    }
+                }
+                return;
+            }
+            Order::BesideOver => self.desk.beside_over(),
         };
         self.act(effects);
     }
@@ -689,15 +749,17 @@ impl App {
             match effect {
                 Effect::Start(load, chosen) => {
                     // It takes the place of what is seen now.
-                    if let Some(id) = self.desk.active() {
-                        self.dismiss(id);
-                    }
+                    let id = self.desk.waits(load);
+                    id.into_iter().for_each(|id| self.dismiss(id));
                     let to = self.remote.clone();
                     let show = move |view| to.send(Word::View(load, view));
                     match Previewer::start(self.setup.config.clone(), show) {
                         Ok(previewer) => {
                             let choice = previewer.select(chosen);
                             self.loads.insert(load, (previewer, choice));
+                        }
+                        Err(e) if id == Some(BESIDE) => {
+                            self.not_beside(format!("无法读取文件：{e}"));
                         }
                         // No thread can be made, so there is nothing to be done here.
                         // SAFETY: only asks.
@@ -736,6 +798,11 @@ impl App {
         let Some(open) = self.open.remove(&id) else {
             return;
         };
+        if id == BESIDE {
+            open.pane.clear();
+            self.spare = Some(open.pane);
+            return;
+        }
         let opening = self.opening.as_ref().filter(|o| o.from == id);
         // What was opened is to have the focus, even if it has not come yet.
         let opened = opening.is_some_and(|o| o.done.is_some());
@@ -779,25 +846,67 @@ impl App {
         let tools = self.tools.insert(tools);
         if let Some(pane) = pane {
             let lost = pane.prepare(tools).is_err();
-            let open = Open {
-                pane,
-                stands: false,
-                seen: false,
-                made: None,
-                load: 0,
-                kept: None,
-                word: None,
-                aloud: None,
-                was: String::new(),
-                read: None,
-                quick: None,
-                led: 0,
-            };
-            self.open.insert(id, open);
+            self.open.insert(id, Open::new(pane));
             if lost {
                 self.event(Event::Lost);
             }
         }
+    }
+
+    /// The same for the one beside the results, which FinalTools puts in its place and shows.
+    fn make_beside(&mut self) -> windows::core::Result<()> {
+        if self.open.contains_key(&BESIDE) {
+            return Ok(());
+        }
+        let tools = match &self.tools {
+            Some(tools) => tools.clone(),
+            None => Tools::new()?,
+        };
+        let pane = match self.spare.take() {
+            Some(pane) => {
+                pane.set_look(self.look);
+                pane
+            }
+            None => Pane::new(BESIDE, self.look, self.here())?,
+        };
+        // Kept also if nothing can be drawn in it now.
+        let pane = self.spare.insert(pane);
+        let tools = if pane.prepare(&tools).is_err() {
+            // As in any other window: the device may be gone, and another one is there.
+            let tools = Tools::new()?;
+            pane.prepare(&tools)?;
+            tools
+        } else {
+            tools
+        };
+        self.tools = Some(tools);
+        let open = self.spare.take().map(|pane| Open {
+            stands: true,
+            ..Open::new(pane)
+        });
+        self.open.extend(open.map(|open| (BESIDE, open)));
+        Ok(())
+    }
+
+    /// What was asked for last cannot be seen there.
+    fn not_beside(&mut self, trouble: String) {
+        let number = self.desk.window(BESIDE).map_or(0, |w| w.number);
+        let effects = self.desk.beside_over();
+        self.act(effects);
+        (self.setup.said)(Said::NotBeside { number, trouble });
+    }
+
+    /// Says what the window beside the results shows by now, if that is news.
+    fn tell_beside(&mut self) {
+        let number = self.desk.beside_seen();
+        let number = number.filter(|number| self.told != Some(*number));
+        let (Some(number), Some(open)) = (number, self.open.get(&BESIDE)) else {
+            return;
+        };
+        self.told = Some(number);
+        open.pane.be_drawn();
+        let window = open.pane.window();
+        (self.setup.said)(Said::Beside { number, window });
     }
 
     /// Has the windows that nobody sees yet stand with the word that the file is read in them. Once the time for that has
@@ -813,7 +922,8 @@ impl App {
             else {
                 continue;
             };
-            let body = body::of(&view, subject, &self.setup.make, &window.likings, None);
+            let make = &self.setup.make;
+            let body = body::of(&view, subject, make, &window.likings, None, false);
             let around = text(window, subject, &view, self.desk.is_full());
             open.pane.like(&window.likings);
             open.pane.show(around, Some(body));
@@ -827,7 +937,10 @@ impl App {
     }
 
     fn draw(&mut self, id: Id) {
-        self.make(id);
+        // That one is there since it was asked for.
+        if id != BESIDE {
+            self.make(id);
+        }
         let Some(window) = self.desk.window(id) else {
             return;
         };
@@ -871,8 +984,8 @@ impl App {
         let make = &self.setup.make;
         let before = open.kept.as_ref();
         let before = before.map(|(load, kept)| (kept.as_ref(), *load == front.load));
-        let body =
-            (!kept).then(|| body::of(&front.view, &front.subject, make, &window.likings, before));
+        let (of, likings) = (&front.subject, &window.likings);
+        let body = (!kept).then(|| body::of(&front.view, of, make, likings, before, id == BESIDE));
         if open.made.as_ref().is_some_and(|(run, _)| *run != front.run) {
             // What was said was about what was seen then.
             open.word = None;
@@ -888,6 +1001,10 @@ impl App {
         }
         // How far a count is, is not read aloud all the time: what it comes to is.
         let is_complete = pane.with_body(|b| b.is_complete()).unwrap_or(true);
+        if id == BESIDE {
+            // Its size, its place and whether it is seen are not up to it. Whoever goes through the results hears these.
+            return;
+        }
         if !(kept && is_card) || is_complete && !was_complete {
             open.aloud = Some(Instant::now() + ALOUD);
         }
@@ -937,6 +1054,9 @@ impl App {
     /// Something on the last line, for a while.
     fn say(&mut self, id: Id, says: &str) {
         if let Some(open) = self.open.get_mut(&id) {
+            // Beside the results no key is for this window.
+            let without = (id == BESIDE).then(|| says.replace("（F5）", ""));
+            let says = without.as_deref().unwrap_or(says);
             open.word = Some(Instant::now() + WORD);
             open.pane.say(Some(says.into()));
             open.pane.announce(says);
@@ -1177,7 +1297,13 @@ impl App {
         let Some(open) = self.open.get_mut(&id) else {
             return false;
         };
-        let did = open.pane.with_body(how).unwrap_or(Did::Nothing);
+        let mut did = open.pane.with_body(how).unwrap_or(Did::Nothing);
+        if let (Did::Menu(menu), BESIDE) = (&did, id) {
+            // Windows closes a menu only if its window has the focus. So the next one is chosen each time.
+            let next = menu.now.map_or(0, |now| now + 1) % menu.choices.len().max(1);
+            let chosen = open.pane.with_body(|body| body.chose(next));
+            did = chosen.unwrap_or(Did::Nothing);
+        }
         if did == Did::Nothing {
             return false;
         }
@@ -1221,6 +1347,8 @@ impl App {
                     self.say(id, NOT_COPIED);
                 }
             }
+            // Nobody can write there.
+            Did::Field if id == BESIDE => {}
             Did::Field => open.pane.focus_field(),
             Did::Aloud(says) => {
                 open.pane.name_content();
@@ -1701,7 +1829,7 @@ impl App {
         self.opens(now);
         if self.screens.is_some_and(|at| now >= at) {
             self.screens = None;
-            for open in self.open.values() {
+            for (_, open) in self.open.iter().filter(|(id, _)| **id != BESIDE) {
                 let pane = &open.pane;
                 if pane.is_full() && pane.rect() != pane.screen().all {
                     pane.set_full(false);
@@ -1749,7 +1877,7 @@ impl App {
         for id in ticks {
             if self.body(id, |body| body.tick(now)) {
                 // What it says may be something else now, and is read aloud then.
-                if let Some(open) = self.open.get_mut(&id) {
+                if let Some(open) = self.open.get_mut(&id).filter(|_| id != BESIDE) {
                     open.aloud.get_or_insert(now + ALOUD);
                 }
             }
@@ -1817,8 +1945,8 @@ impl App {
 impl Drop for App {
     /// All at once, and none is given the focus.
     fn drop(&mut self) {
-        for open in self.open.values() {
-            open.pane.end();
+        for pane in self.open.values().map(|open| &open.pane).chain(&self.spare) {
+            pane.end();
         }
     }
 }
@@ -1925,6 +2053,110 @@ fn following_before_the_first_draw_replaces_the_prepared_name() {
                 "{text}"
             );
         }
+    });
+}
+
+#[test]
+fn beside_the_results_the_last_one_is_read_and_a_window_that_cannot_be_is_told() {
+    use std::cell::Cell;
+
+    /// Has three things to choose from, and something to write.
+    struct Chooses(Rc<Cell<usize>>);
+
+    impl body::Body for Chooses {
+        fn draw(&self, _: &crate::Painter, _: body::Area) {}
+
+        fn says(&self) -> String {
+            "chooses".into()
+        }
+
+        fn press(&mut self, button: usize) -> Did {
+            if button > 0 {
+                return Did::Field;
+            }
+            Did::Menu(Menu {
+                button,
+                choices: ["a", "b", "c"].map(String::from).into(),
+                now: Some(self.0.get()),
+            })
+        }
+
+        fn chose(&mut self, choice: usize) -> Did {
+            self.0.set(choice);
+            Did::Redraw
+        }
+    }
+
+    let (chosen, said) = (Rc::new(Cell::new(1)), Rc::new(RefCell::new(Vec::new())));
+    let (chooses, says) = (chosen.clone(), said.clone());
+    let setup = Setup {
+        config: Config::new("unused"),
+        make: Box::new(move |new| {
+            assert!(new.beside);
+            Box::new(Chooses(chooses.clone()))
+        }),
+        opener: PathBuf::new(),
+        open: "",
+        said: Box::new(move |s| says.borrow_mut().push(s)),
+    };
+    let _windows = Windows::new(setup).unwrap().0;
+    let asks = |number| {
+        Word::Order(Order::Beside {
+            number,
+            subject: Subject {
+                what: crate::desk::What::File,
+                path: Some(r"C:\a.txt".into()),
+                name: "a.txt".into(),
+                title: "a.txt".into(),
+                size: None,
+                modified: None,
+                id: Vec::new(),
+            },
+        })
+    };
+    APP.with(|slot| {
+        let mut app = slot.borrow_mut();
+        let app = app.as_mut().unwrap();
+        // Each counts, and one is read.
+        app.words(vec![asks(1), asks(2), asks(3)]);
+        assert_eq!((app.orders, app.loads.len()), (3, 1));
+        app.tell_beside();
+        assert_eq!(*said.borrow(), [], "nothing is seen yet");
+        let load = *app.loads.keys().next().unwrap();
+        let view = View {
+            choice: 1,
+            name: "a.txt".into(),
+            state: State::Content(Default::default()),
+            actual: None,
+            changed: false,
+            gone: false,
+        };
+        app.words(vec![Word::View(load, view)]);
+        app.tell_beside();
+        app.tell_beside();
+        let window = app.open[&BESIDE].pane.window();
+        assert_eq!(said.take(), [Said::Beside { number: 3, window }]);
+
+        for next in [2, 0, 1] {
+            app.press(BESIDE, Button::Own(0));
+            assert_eq!(chosen.get(), next);
+            assert!(app.menu.is_none(), "no menu opens");
+        }
+        app.press(BESIDE, Button::Own(1));
+
+        app.words(vec![asks(4), Word::Order(Order::BesideOver)]);
+        assert!(app.loads.is_empty() && !app.open.contains_key(&BESIDE));
+        assert_eq!(app.spare.as_ref().unwrap().window(), window);
+        // The device is gone, and there is no other.
+        pane::FAIL_CANVASES.set(2);
+        app.words(vec![asks(5)]);
+        assert!(app.loads.is_empty() && app.open.is_empty());
+        assert!(matches!(
+            said.take()[..],
+            [Said::NotBeside { number: 5, .. }]
+        ));
+        app.words(vec![asks(6)]);
+        assert_eq!(app.open[&BESIDE].pane.window(), window, "but the next time");
     });
 }
 

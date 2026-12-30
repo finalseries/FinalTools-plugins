@@ -248,7 +248,24 @@ fn noted(notes: i32, action: bool, dpi: u32) -> i32 {
 }
 
 pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dpi: u32) -> Layout {
-    let (name, tools, status) = (units(NAME, dpi), units(TOOLS, dpi), units(STATUS, dpi));
+    let around = [NAME, TOOLS, STATUS].map(|n| units(n, dpi));
+    within_these(around, inside, notes, action, own, field, dpi)
+}
+
+/// The same without a name, buttons and a last line, as it is beside the results.
+pub fn bare(inside: Size, notes: i32, action: bool, own: bool, dpi: u32) -> Layout {
+    within_these([0; 3], inside, notes, action, own, false, dpi)
+}
+
+fn within_these(
+    [name, tools, status]: [i32; 3],
+    inside: Size,
+    notes: i32,
+    action: bool,
+    own: bool,
+    field: bool,
+    dpi: u32,
+) -> Layout {
     let bar = if own { units(BAR, dpi) } else { 0 };
     // The content has some room however much there is to say.
     let field = if field { units(FIELD, dpi) } else { 0 };
@@ -276,6 +293,16 @@ pub fn layout(inside: Size, notes: i32, action: bool, own: bool, field: bool, dp
     }
 }
 
+/// Whether there is room for a list of that width beside the content of a window that is so wide.
+pub fn has_beside(width: i32, list: i32, dpi: u32) -> bool {
+    width - units(list, dpi) >= units(LEFT, dpi)
+}
+
+/// How wide each of so many buttons of the content's own is: less where there is no room for all.
+pub fn own(width: i32, buttons: i32, dpi: u32) -> i32 {
+    units(OWN, dpi).min((width - 2 * units(4, dpi)).max(0) / buttons.max(1))
+}
+
 /// How wide the address may be that is asked about, in a window that is so wide.
 pub fn asked_width(width: i32, dpi: u32) -> i32 {
     (width - 2 * units(PAD + INSIDE, dpi)).max(1)
@@ -295,10 +322,10 @@ impl Layout {
 
     /// Has a list of that width, in units, at the left of the content. False if there is no room for both.
     pub fn beside(&mut self, width: i32, dpi: u32) -> bool {
-        let width = units(width, dpi);
-        if self.content.w - width < units(LEFT, dpi) {
+        if !has_beside(self.content.w, width, dpi) {
             return false;
         }
+        let width = units(width, dpi);
         self.side = Rect {
             w: width,
             ..self.content
@@ -683,6 +710,43 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn beside_the_results_all_of_it_is_the_content_and_what_belongs_to_that() {
+        for dpi in [96, 120, 144, 192] {
+            for (w, h) in [(460, 500), (300, 200), (120, 60), (40, 20), (0, 0)] {
+                let inside = at(units(w, dpi), units(h, dpi));
+                for n in 0..12 {
+                    let (notes, action, bar) = (n / 4, n % 2 == 0, n / 2 % 2 == 0);
+                    let mut all = bare(inside, notes, action, bar, dpi);
+                    if bar {
+                        all.slide(dpi);
+                    }
+                    let rows = [all.name, all.tools, all.notes, all.field, all.content];
+                    let mut y = 0;
+                    for row in rows.into_iter().chain([all.slide, all.own, all.status]) {
+                        assert!(row.h >= 0 && row.w <= inside.w, "{all:?}");
+                        if row.h > 0 {
+                            assert_eq!(row.y, y, "{all:?}");
+                            y += row.h;
+                        }
+                    }
+                    assert_eq!((all.name.h, all.tools.h, all.status.h), (0, 0, 0));
+                    if h >= 200 {
+                        assert_eq!(y, inside.h);
+                        assert!(all.content.h >= units(8, dpi), "{all:?}");
+                    }
+                }
+                // All the buttons there may be are in it.
+                for buttons in 1..=10 {
+                    let each = own(inside.w, buttons, dpi);
+                    assert!((0..=units(OWN, dpi)).contains(&each));
+                    assert!(each * buttons <= inside.w);
+                }
+            }
+            assert_eq!(own(units(460, dpi), 8, dpi), units(OWN, dpi));
         }
     }
 

@@ -112,9 +112,13 @@ impl Pane {
 
     /// Has all of it be written beside the last line if there is no room for it there, always at the same place.
     pub(super) fn tell_link(&self) {
-        let status = self.layout().status;
-        let dpi = self.dpi.get();
-        let room = status.w - 2 * units(12, dpi);
+        let (layout, dpi) = (self.layout(), self.dpi.get());
+        let status = if self.bare { layout.own } else { layout.status };
+        let room = if self.bare {
+            self.line_of_own(&layout).w
+        } else {
+            status.w - 2 * units(12, dpi)
+        };
         let is_long = |to: &String| {
             let fonts = self.fonts.borrow();
             let font = fonts.as_ref().map(|fonts| *fonts.text);

@@ -161,6 +161,10 @@ impl Stage {
         self.remote.tell(Order::Rules(rules));
     }
 
+    pub fn order(&self, order: Order) {
+        self.remote.tell(order);
+    }
+
     fn tell(&self, path: &Path, total: u32, pressed: Option<u32>) {
         self.remote.tell(Order::Show {
             subject: Subject {

@@ -66,6 +66,8 @@ impl Rules {
 
 /// The number of a window.
 pub type Id = u64;
+/// The one beside the results of FinalTools. Those that are counted begin at 1.
+pub const BESIDE: Id = 0;
 /// The number of a file that is read, once for each time it was chosen.
 pub type Load = u64;
 
@@ -116,6 +118,8 @@ pub struct Window {
     pub likings: Likings,
     /// Whether what is seen now may give the window its size. Not when the same is only read again.
     pub sizes: bool,
+    /// Of what was asked for last, in the one beside the results.
+    pub number: u32,
 }
 
 #[derive(Debug, Default)]
@@ -164,6 +168,32 @@ impl Desk {
     fn number(&mut self) -> u64 {
         self.numbers += 1;
         self.numbers
+    }
+
+    /// Shows this beside the results, whatever the other windows do. What is seen there stays until there is something of it.
+    pub fn beside(&mut self, number: u32, subject: Subject, now: Instant) -> Vec<Effect> {
+        self.windows.entry(BESIDE).or_default().number = number;
+        self.begin(BESIDE, subject, now)
+    }
+
+    /// Nothing is to be seen there any more.
+    pub fn beside_over(&mut self) -> Vec<Effect> {
+        self.remove(BESIDE)
+    }
+
+    /// The number of what is seen there, once that is what was asked for last. Not as long as there is only the word that it is
+    /// read.
+    pub fn beside_seen(&self) -> Option<u32> {
+        let window = self.windows.get(&BESIDE).filter(|w| w.next.is_none())?;
+        let front = window.front.as_ref()?;
+        (front.view.state != State::Loading).then_some(window.number)
+    }
+
+    /// The window that waits for this file.
+    pub fn waits(&self, load: Load) -> Option<Id> {
+        let is_it = |w: &Window| w.next.as_ref().is_some_and(|n| n.load == load);
+        let found = self.windows.iter().find(|(_, w)| is_it(w));
+        found.map(|(id, _)| *id)
     }
 
     /// What is set counts at once for the preview that follows. A pinned one keeps what it has.
@@ -395,7 +425,9 @@ impl Desk {
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         for (&id, window) in &mut self.windows {
-            if let Some(next) = window.next.take_if(|n| now > n.since + PATIENCE) {
+            // Beside the results FinalTools itself says that it is read.
+            let is_late = |n: &mut Next| id != BESIDE && now > n.since + PATIENCE;
+            if let Some(next) = window.next.take_if(is_late) {
                 let view = loading(&next.subject);
                 effects.extend(turn(id, window, next, view, &self.rules.likings));
             }
@@ -416,9 +448,9 @@ impl Desk {
     }
 
     pub fn due(&self) -> Option<Instant> {
-        let since = self.windows.values().flat_map(|w| {
-            let held = || w.front.as_ref().and_then(|f| f.held);
-            w.next.as_ref().map(|n| n.since).or_else(held)
+        let since = self.windows.iter().filter_map(|(&id, w)| match &w.next {
+            Some(next) => (id != BESIDE).then_some(next.since),
+            None => w.front.as_ref().and_then(|f| f.held),
         });
         let first = since.min();
         first.map(|since| since + PATIENCE + Duration::from_millis(1))

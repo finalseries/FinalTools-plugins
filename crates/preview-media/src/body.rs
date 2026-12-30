@@ -1,5 +1,5 @@
 //! What a window shows of what plays: its picture, or the one that goes with a song and who that is by, and all it can be told.
-//! It plays from the first moment on. How it goes is asked of [`Play`]; nothing here waits for it.
+//! It plays from the first moment on, but beside the results of FinalTools only once the person says so. How it goes is asked of [`Play`]; nothing here waits for it.
 
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
@@ -58,7 +58,11 @@ pub fn make(new: &New) -> Box<dyn body::Body> {
         Some(play) => {
             let cover = new.content.parts.first().and_then(Held::new);
             let name = visible(&new.name.to_string_lossy());
-            Box::new(Body::new(play.clone(), cover, name, new.likings))
+            let mut body = Body::new(play.clone(), cover, name, new.likings);
+            if !new.beside {
+                body.tell(Command::Play);
+            }
+            Box::new(body)
         }
         None => Box::new(body::Words::default()),
     }
@@ -132,7 +136,6 @@ impl Body {
             Command::Volume(body.volume),
             Command::Mute(body.mutes),
             Command::Repeat(body.loops),
-            Command::Play,
         ] {
             body.tell(command);
         }
@@ -699,7 +702,9 @@ mod tests {
         let to = told.clone();
         let play = Play::by_hand(media, move |c| to.lock().unwrap().push(c));
         let likings = likings.iter().map(|(k, n)| ((*k).to_owned(), *n)).collect();
-        (Body::new(play, None, "歌.mp3".into(), &likings), told)
+        let mut body = Body::new(play, None, "歌.mp3".into(), &likings);
+        body.tell(Command::Play);
+        (body, told)
     }
 
     /// All it was told is done, and it is there.
@@ -733,6 +738,42 @@ mod tests {
         let (volume, repeat) = (Command::Volume(100), Command::Repeat(true));
         assert_eq!(all, [volume, Command::Mute(true), repeat, Command::Play]);
         assert_eq!(body(song(), &[(VOLUME, i64::MIN)]).0.volume, 0);
+    }
+
+    #[test]
+    fn beside_the_results_it_waits_for_the_person() {
+        for beside in [true, false] {
+            for again in [true, false] {
+                let told = Told::default();
+                let to = told.clone();
+                let play = Play::by_hand(film(), move |c| to.lock().unwrap().push(c));
+                let content = Content {
+                    play: Some(play.clone()),
+                    ..Content::default()
+                };
+                let mut body = make(&New {
+                    content: &content,
+                    name: "a.mp4".as_ref(),
+                    likings: &Likings::default(),
+                    kept: None,
+                    again,
+                    beside,
+                });
+                assert_eq!(body.plays(), !beside);
+                let all = std::mem::take(&mut *told.lock().unwrap());
+                assert_eq!(all.contains(&Command::Play), !beside);
+                assert!(all.contains(&Command::Volume(FIRST)));
+                if beside {
+                    // As the player has it once it is loaded.
+                    assert!(play.heard(Now::default(), all.len() as u32));
+                    assert!(!body.plays() && body.buttons()[0].name.starts_with("播放"));
+                    assert_eq!(body.hush(), Did::Nothing);
+                    body.press(0);
+                    assert!(body.plays());
+                    assert_eq!(*told.lock().unwrap(), [Command::Play]);
+                }
+            }
+        }
     }
 
     #[test]

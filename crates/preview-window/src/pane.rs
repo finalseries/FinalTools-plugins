@@ -42,6 +42,7 @@ use crate::reader::Reader;
 use crate::system::{self, Screen};
 
 mod ask;
+mod bare;
 mod film;
 mod link;
 mod lock;
@@ -211,6 +212,8 @@ struct Fonts {
 /// What the window's procedure and the rest share.
 pub(crate) struct Pane {
     id: Id,
+    /// It is the one beside the results: only the content and what belongs to that, and it never has the focus.
+    bare: bool,
     window: Cell<HWND>,
     content: Cell<HWND>,
     tip: Cell<HWND>,
@@ -227,6 +230,8 @@ pub(crate) struct Pane {
     body: RefCell<Option<Box<dyn Body>>>,
     /// The buttons that has, and what is written beside them.
     own: RefCell<(Vec<Own>, String)>,
+    /// Those of them that are not there because nobody can write here, a bit for each.
+    mute: Cell<u32>,
     /// Where the person writes, if the content has something like that, and what is around it.
     edit: Cell<HWND>,
     field: RefCell<Option<Field>>,
@@ -260,6 +265,8 @@ pub(crate) struct Pane {
     top: Cell<bool>,
     /// While it fills the screen: how it was before.
     before: Cell<Option<(Rect, WINDOW_STYLE)>>,
+    /// Nobody is to see it before it is drawn, though it is shown.
+    hides: Cell<bool>,
 }
 
 /// What two fingers do, and one or more: go up and down, to the sides, and on for a while. But not in one direction alone,
@@ -312,8 +319,10 @@ pub(crate) fn register() -> windows::core::Result<()> {
 impl Pane {
     /// Makes the window. Nobody sees it yet.
     pub fn new(id: Id, look: Look, screen: Screen) -> windows::core::Result<Rc<Pane>> {
+        let bare = id == crate::desk::BESIDE;
         let pane = Rc::new(Pane {
             id,
+            bare,
             window: Cell::default(),
             content: Cell::default(),
             tip: Cell::default(),
@@ -327,6 +336,7 @@ impl Pane {
             message: RefCell::default(),
             body: RefCell::default(),
             own: RefCell::default(),
+            mute: Cell::default(),
             edit: Cell::default(),
             field: RefCell::default(),
             secret: Cell::default(),
@@ -350,21 +360,27 @@ impl Pane {
             put: Cell::default(),
             top: Cell::default(),
             before: Cell::default(),
+            hides: Cell::default(),
         });
         // SAFETY: the windows are this thread's. The procedures find what is shared with them until the window is gone, for
         // which they hold a count of it.
         unsafe {
             let module = GetModuleHandleW(None)?;
             let (x, y) = screen.work.middle();
+            let (extra, style, size) = if bare {
+                (bare::EXTRA, bare::STYLE, bare::SIZE)
+            } else {
+                (WS_EX_APPWINDOW, STYLE, Size { w: 960, h: 640 })
+            };
             let window = CreateWindowExW(
-                WS_EX_APPWINDOW,
+                extra,
                 CLASS,
                 None,
-                STYLE,
+                style,
                 x,
                 y,
-                units(960, screen.dpi),
-                units(640, screen.dpi),
+                units(size.w, screen.dpi),
+                units(size.h, screen.dpi),
                 None,
                 None,
                 Some(module.into()),
@@ -381,6 +397,9 @@ impl Pane {
             pane.dpi.set(GetDpiForWindow(window));
             // Nothing here moves for show.
             set(window, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+            if bare {
+                set(window, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+            }
             // Not `WS_TABSTOP`: which is next is told here, for some of them come and go.
             let child = |class, style: u32| {
                 let style = WINDOW_STYLE(WS_CHILD.0 | WS_CLIPSIBLINGS.0 | style);
@@ -416,6 +435,11 @@ impl Pane {
                 let _ = ImmAssociateContext(field, HIMC::default());
             }
             pane.asked.fields.set(fields);
+            if bare {
+                for field in [pane.edit.get(), fields[0], fields[1]] {
+                    let _ = SetWindowSubclass(field, Some(bare::field_procedure), 0, 0);
+                }
+            }
             pane.side.window.set(child(side::SIDE, 0)?);
             pane.slides
                 .windows
@@ -580,9 +604,14 @@ impl Pane {
     pub fn renew(&self) -> bool {
         let own = self.with_body(|body| {
             let own = (body.buttons(), body.line());
-            (own, body.notes(), body.field())
+            // What is written goes to whoever has the focus.
+            let field = (!self.bare).then(|| body.field()).flatten();
+            let is_mute = |n: &usize| self.bare && body.writes_for(*n);
+            let mute = (0..OWN).filter(is_mute).map(|n| 1 << n).sum();
+            (own, body.notes(), field, mute)
         });
-        let (own, notes, field) = own.unwrap_or_default();
+        let (own, notes, field, mute) = own.unwrap_or_default();
+        let is_mute = self.mute.replace(mute) != mute;
         let notes = [self.notes.borrow().clone(), notes].concat();
         let is_noted = self.text.borrow().notes != notes;
         if is_noted {
@@ -595,7 +624,7 @@ impl Pane {
         if now.1 != before.1 {
             self.redraw_part(self.layout().own);
         }
-        let changed = now.0 != before.0;
+        let changed = now.0 != before.0 || is_mute;
         drop(now);
         let before = std::mem::replace(&mut *self.field.borrow_mut(), field);
         let field = self.field.borrow();
@@ -625,7 +654,43 @@ impl Pane {
 
     fn has_own(&self) -> bool {
         let own = self.own.borrow();
-        !own.0.is_empty() || !own.1.is_empty() || self.has_side()
+        let is_said = self.bare && self.message.borrow().is_some();
+        !own.0.is_empty() || !own.1.is_empty() || is_said || self.has_side()
+    }
+
+    /// Whether this one of the content's own buttons is there.
+    fn has_button(&self, n: usize) -> bool {
+        n < self.own.borrow().0.len() && self.mute.get() & 1 << n == 0
+    }
+
+    /// How many of them there are, with the one for the list beside it, and how wide each is.
+    fn own_buttons(&self, layout: &Layout) -> (i32, i32) {
+        let count = (0..OWN).filter(|n| self.has_button(*n)).count();
+        let (count, dpi) = (count as i32 + i32::from(self.has_side()), self.dpi.get());
+        let width = if self.bare {
+            place::own(layout.own.w, count, dpi)
+        } else {
+            units(place::OWN, dpi)
+        };
+        (count, width)
+    }
+
+    /// Where it is written what the content says beside its buttons.
+    fn line_of_own(&self, layout: &Layout) -> Rect {
+        let (gap, dpi) = (units(12, self.dpi.get()), self.dpi.get());
+        let (buttons, wide) = self.own_buttons(layout);
+        let mut taken = buttons * wide + units(4, dpi);
+        if layout.slide.h > 0 {
+            taken -= wide;
+            if self.slides.now.borrow().len() > 1 {
+                taken += units(place::SHORT + 4, dpi);
+            }
+        }
+        Rect {
+            x: gap,
+            w: (layout.own.w - 2 * gap - taken).max(0),
+            ..layout.own
+        }
     }
 
     /// What the content is called for who does not see it: all that is written there.
@@ -655,14 +720,20 @@ impl Pane {
     /// In place of where the file is, until it is something else or None.
     pub fn say(&self, message: Option<String>) {
         if *self.message.borrow() != message {
+            let had = self.has_own();
             *self.message.borrow_mut() = message;
+            if had != self.has_own() {
+                self.arrange();
+                self.redraw();
+            }
             self.redraw_status();
             self.tell_link();
         }
     }
 
     fn redraw_status(&self) {
-        self.redraw_part(self.layout().status);
+        let layout = self.layout();
+        self.redraw_part(if self.bare { layout.own } else { layout.status });
     }
 
     fn redraw_part(&self, part: Rect) {
@@ -684,7 +755,6 @@ impl Pane {
     /// Which buttons there are, what they are called, and what the window is called on the taskbar.
     fn label(&self) {
         let text = self.text.borrow().clone();
-        let own = self.own.borrow().0.len();
         let beside = self
             .field
             .borrow()
@@ -700,9 +770,11 @@ impl Pane {
                 Button::Follow => self.can_follow(),
                 Button::Address | Button::Cancel => self.is_asking(),
                 Button::Side => self.has_side(),
-                Button::Own(n) => usize::from(n) < own,
+                Button::Own(n) => self.has_button(n.into()),
                 Button::Beside(n) => beside.is_some_and(|count| usize::from(n) < count),
                 Button::Act => text.act.is_some(),
+                // The rest is of a window that somebody opened.
+                _ if self.bare => false,
                 Button::Pin => !text.pinned,
                 Button::Least => text.pinned,
                 Button::Reload => text.reload,
@@ -768,10 +840,16 @@ impl Pane {
     pub fn focus_field(&self) {
         let field = [self.edit.get(), self.secret.get()];
         let edit = field[usize::from(self.is_locked())];
+        self.give_focus(edit);
         // SAFETY: the window is this thread's.
-        unsafe {
-            let _ = SetFocus(Some(edit));
-            SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+        unsafe { SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1))) };
+    }
+
+    /// To a part of this window. The one beside the results never takes it from where the person writes.
+    fn give_focus(&self, to: HWND) {
+        if !self.bare {
+            // SAFETY: the window is this thread's.
+            let _ = unsafe { SetFocus(Some(to)) };
         }
     }
 
@@ -807,8 +885,17 @@ impl Pane {
         [frame, edit, says]
     }
 
-    /// What a button does, how it is now, and its key.
+    /// What a button does, how it is now, and its key, if keys come here.
     fn name_of(&self, button: Button) -> String {
+        let name = self.name_with_key(button);
+        if self.bare {
+            bare::without_keys(&name)
+        } else {
+            name
+        }
+    }
+
+    fn name_with_key(&self, button: Button) -> String {
         let text = self.text.borrow();
         let full = self.before.get().is_some();
         // SAFETY: only asks.
@@ -861,21 +948,24 @@ impl Pane {
         layout
     }
 
-    /// As if nothing were beside the content or below it.
-    fn layout_without(&self) -> Layout {
+    /// How large the window is without its frame.
+    fn inside(&self) -> Size {
         let mut inside = RECT::default();
         // SAFETY: the window is this thread's.
         let _ = unsafe { GetClientRect(self.window.get(), &mut inside) };
-        let text = self.text.borrow();
-        let inside = system::rect(inside).size();
-        let mut layout = place::layout(
-            inside,
-            text.notes.len() as i32,
-            text.act.is_some(),
-            self.has_own(),
-            self.field.borrow().is_some(),
-            self.dpi.get(),
-        );
+        system::rect(inside).size()
+    }
+
+    /// As if nothing were beside the content or below it.
+    fn layout_without(&self) -> Layout {
+        let (inside, text) = (self.inside(), self.text.borrow());
+        let (notes, act, dpi) = (text.notes.len() as i32, text.act.is_some(), self.dpi.get());
+        let mut layout = if self.bare {
+            place::bare(inside, notes, act, self.has_own(), dpi)
+        } else {
+            let field = self.field.borrow().is_some();
+            place::layout(inside, notes, act, self.has_own(), field, dpi)
+        };
         if self.has_slides() {
             layout.slide(self.dpi.get());
         }
@@ -890,7 +980,7 @@ impl Pane {
         let most = self.before.get().is_none();
         let mut right = layout.name.w;
         let mut left = gap;
-        let own = units(place::OWN, dpi);
+        let (_, own) = self.own_buttons(&layout);
         let mut own_right = layout.own.w - gap;
         let mut beside = own_right;
         for (button, window) in self.buttons.borrow().iter().rev().copied() {
@@ -949,10 +1039,12 @@ impl Pane {
                 }
                 Button::Act => {
                     let label = text_of(window);
-                    let w = self.width(&label) + units(24, dpi);
+                    // Beside the results there may be less room than for that.
+                    let room = (layout.notes.w - gap * 2).max(0);
+                    let w = (self.width(&label) + units(24, dpi)).min(room);
                     let h = units(32, dpi).min(layout.notes.h);
                     Rect {
-                        x: layout.notes.w - w - gap * 2,
+                        x: room - w,
                         y: layout.notes.y + (layout.notes.h - h) / 2,
                         w,
                         h,
@@ -1018,6 +1110,11 @@ impl Pane {
         }
         if layout.slide.h > 0 {
             self.put_slides(&layout, own_right - gap);
+        } else {
+            // Not over what took their place.
+            for slider in self.slides.windows.get() {
+                put(slider, Rect::default());
+            }
         }
         put(self.content.get(), layout.content);
         self.tell_tip();
@@ -1072,8 +1169,7 @@ impl Pane {
         } else {
             self.content.get()
         };
-        // SAFETY: the window is this thread's.
-        let _ = unsafe { SetFocus(Some(to)) };
+        self.give_focus(to);
     }
 
     /// From the content through all the buttons there are and back.
@@ -1104,7 +1200,7 @@ impl Pane {
             }
             let at = ring.iter().position(|h| *h == GetFocus()).unwrap_or(0);
             let step = if back { ring.len() - 1 } else { 1 };
-            let _ = SetFocus(Some(ring[(at + step) % ring.len()]));
+            self.give_focus(ring[(at + step) % ring.len()]);
         }
         self.redraw_content();
         self.redraw_status();
@@ -1458,7 +1554,8 @@ impl Pane {
             h: layout.field.y,
             ..layout.name
         };
-        paint(to, above, look.back, |dc| {
+        // Beside the results the name is seen in these.
+        let name = |dc| {
             let mut x = gap;
             if text.pinned {
                 let sign = Rect {
@@ -1487,6 +1584,11 @@ impl Pane {
             };
             let name = measured(*fonts.strong, |width| shorten(&text.name, at.w, width));
             write(dc, &name, at, *fonts.strong, look.text);
+        };
+        paint(to, above, look.back, |dc| {
+            if !self.bare {
+                name(dc);
+            }
             let mut y = layout.notes.y + units(4, dpi);
             let act = self.button(Button::Act);
             let taken = if text.act.is_some() {
@@ -1537,23 +1639,16 @@ impl Pane {
             line(dc, layout.slide.y, layout.slide.w, look.line);
         });
         paint(to, layout.own, look.back, |dc| {
-            let own = self.own.borrow();
-            let buttons = own.0.len() as i32 + i32::from(self.has_side());
-            let mut taken = buttons * units(place::OWN, dpi) + units(4, dpi);
             if layout.slide.h == 0 {
                 line(dc, layout.own.y, layout.own.w, look.line);
-            } else {
-                taken -= units(place::OWN, dpi);
-                if self.slides.now.borrow().len() > 1 {
-                    taken += units(place::SHORT + 4, dpi);
-                }
             }
-            let at = Rect {
-                x: gap,
-                w: (layout.own.w - 2 * gap - taken).max(0),
-                ..layout.own
-            };
-            let says = measured(*fonts.text, |width| shorten(&own.1, at.w, width));
+            let at = self.line_of_own(&layout);
+            // There is no other line where the window has only the content.
+            let (own, message) = (self.own.borrow(), self.message.borrow());
+            let link = self.link().filter(|_| self.bare);
+            let other = message.as_ref().filter(|_| self.bare).or(link.as_ref());
+            let says = other.unwrap_or(&own.1);
+            let says = measured(*fonts.text, |width| shorten(says, at.w, width));
             write(dc, &says, at, *fonts.text, look.text);
         });
         paint(to, layout.status, look.back, |dc| {
@@ -1787,6 +1882,11 @@ impl Pane {
     fn hear(&self, message: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         const DONE: Option<LRESULT> = Some(LRESULT(0));
         let window = self.window.get();
+        if self.bare {
+            if let Some(heard) = self.hear_bare(message, w, l) {
+                return heard;
+            }
+        }
         match message {
             WM_NCCALCSIZE if w.0 != 0 => {
                 // SAFETY: for this message it points to such a structure.
@@ -1926,6 +2026,10 @@ impl Pane {
                 }
                 if !least {
                     title(self.button(Button::Most), &self.name_of(Button::Most));
+                    if self.bare {
+                        // Its list has a button only if there is room for that.
+                        self.label();
+                    }
                     self.arrange();
                     self.redraw();
                 }
@@ -2594,7 +2698,7 @@ extern "system" fn content_procedure(window: HWND, message: u32, w: WPARAM, l: L
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 pane.keyboard.set(false);
-                let _ = SetFocus(Some(window));
+                pane.give_focus(window);
                 pane.redraw_content();
                 let (x, y) = pane.in_units(point(l));
                 if message == WM_LBUTTONDOWN {
@@ -2700,6 +2804,11 @@ extern "system" fn button_procedure(
         let (Some(pane), Some(button)) = (pane, button) else {
             return DefSubclassProc(window, message, w, l);
         };
+        if pane.bare {
+            if let Some(done) = pane.hear_button(window, button, message, l) {
+                return done;
+            }
+        }
         match message {
             // Windows shows where the window can go when the mouse is there.
             WM_NCHITTEST if button == Button::Most => return LRESULT(HTTRANSPARENT as isize),
@@ -2716,7 +2825,7 @@ extern "system" fn button_procedure(
             // The keys are for the content again: the next Space is not to press it once more.
             WM_LBUTTONUP if GetFocus() == window => {
                 if matches!(button, Button::Beside(_)) {
-                    let _ = SetFocus(Some(pane.edit.get()));
+                    pane.give_focus(pane.edit.get());
                 } else {
                     pane.focus_content();
                 }

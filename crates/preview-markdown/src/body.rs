@@ -642,6 +642,14 @@ impl body::Body for Body {
         std::iter::once(turns).chain(rest).collect()
     }
 
+    fn writes_for(&self, button: usize) -> bool {
+        if self.shows_raw() {
+            button > 0 && self.raw.writes_for(button - 1)
+        } else {
+            button == SEARCH
+        }
+    }
+
     fn press(&mut self, button: usize) -> Did {
         match button {
             0 => self.turn(),
@@ -892,6 +900,7 @@ mod tests {
                 likings: &Likings::default(),
                 kept,
                 again,
+                beside: false,
             };
             let mut body = Body::new(&new);
             // Its lines are known, and it still waits for the rest.
@@ -999,6 +1008,19 @@ mod tests {
     }
 
     #[test]
+    fn only_what_is_looked_for_has_to_be_written() {
+        let mut test = Test::set(&long());
+        for is_raw in [false, true] {
+            assert_eq!(test.body.shows_raw(), is_raw);
+            let all = test.body.buttons().into_iter().enumerate();
+            let writes = all.filter(|(n, _)| test.body.writes_for(*n));
+            let writes: Vec<_> = writes.map(|(_, own)| own.name).collect();
+            assert_eq!(writes, ["搜索（Ctrl+F）"]);
+            test.body.typed('R', false);
+        }
+    }
+
+    #[test]
     fn a_file_read_again_is_as_it_was_and_another_is_typeset() {
         let mut test = Test::set(&long());
         test.body.view.as_mut().unwrap().go_to(300);
@@ -1072,6 +1094,7 @@ mod tests {
                 likings: &likings,
                 kept: None,
                 again: false,
+                beside: false,
             })
         };
         let body = make(&content(b"# a", None));
@@ -1221,6 +1244,7 @@ mod tests {
                 likings: &likings,
                 kept: None,
                 again: false,
+                beside: false,
             };
             assert_eq!(is_markdown(&new), is, "{name}");
         }
