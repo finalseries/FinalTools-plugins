@@ -73,11 +73,14 @@ pub struct Open {
     pub why: String,
 }
 
+fn turn_size(turn: &Turn) -> usize {
+    turn.question.len() + turn.answer.len()
+}
+
 impl Past {
     fn size(&self) -> usize {
-        let sizes = self.turns.iter().map(|t| t.question.len() + t.answer.len());
         let open = self.open.as_ref().map_or(0, |o| o.question.len());
-        sizes.sum::<usize>() + open
+        self.turns.iter().map(turn_size).sum::<usize>() + open
     }
 
     /// What it began with.
@@ -193,24 +196,31 @@ impl Kept {
     pub fn remember(&mut self, mut past: Past) {
         // One alone is not to take the place of all. The open question is the last thing said in it.
         let last = usize::from(past.open.is_none());
-        while past.turns.len() > last && past.size() > WORDS / 2 {
-            past.turns.remove(0);
+        let mut size = past.size();
+        let mut skip = 0;
+        while size > WORDS / 2 && past.turns.len() - skip > last {
+            size -= turn_size(&past.turns[skip]);
+            skip += 1;
         }
         // Nor one question and its answer.
-        if past.size() > WORDS {
+        if size > WORDS {
             return;
         }
+        past.turns.drain(..skip);
+
         self.talks.retain(|t| t.id != past.id);
-        self.talks.insert(0, past);
-        self.talks.truncate(TALKS);
-        let mut left = WORDS;
-        let fits = self.talks.iter().take_while(|talk| {
-            let fits = talk.size() <= left;
-            left = left.saturating_sub(talk.size());
-            fits
-        });
-        let fits = fits.count();
+        let mut left = WORDS - size;
+        let mut fits = 0;
+        for talk in self.talks.iter().take(TALKS - 1) {
+            let size = talk.size();
+            if size > left {
+                break;
+            }
+            left -= size;
+            fits += 1;
+        }
         self.talks.truncate(fits);
+        self.talks.insert(0, past);
     }
 
     pub fn of(&self, who: Who) -> &Own {
@@ -299,6 +309,40 @@ mod tests {
         }
         kept.first_model = None;
         assert_eq!(read, Some(kept));
+    }
+
+    #[test]
+    fn trimming_keeps_the_latest_turns_in_order_up_to_the_byte_limit() {
+        let mut kept = Kept::new(Who::Claude);
+        let mut past = Past {
+            id: 1,
+            who: Who::Claude,
+            at: 1,
+            turns: vec![
+                Turn::plain("old".into(), "answer".into(), String::new()),
+                Turn::plain("a".into(), String::new(), String::new()),
+                Turn::plain("問".into(), "答".into(), String::new()),
+                Turn::plain("b".into(), "x".repeat(WORDS / 2 - 7), String::new()),
+            ],
+            open: None,
+        };
+        kept.remember(past.clone());
+        assert_eq!(kept.talks[0].turns, past.turns[2..]);
+
+        // Two such talks fit exactly, even though both had to be trimmed.
+        past.id = 2;
+        kept.remember(past.clone());
+        assert_eq!(kept.talks.len(), 2);
+        assert_eq!(kept.talks[1].id, 1);
+
+        past.open = Some(Open {
+            question: "c".into(),
+            why: "offline".into(),
+        });
+        kept.remember(past.clone());
+        assert_eq!(kept.talks.len(), 2);
+        assert_eq!(kept.talks[0].turns, past.turns[3..]);
+        assert_eq!(kept.talks[0].open, past.open);
     }
 
     #[test]
