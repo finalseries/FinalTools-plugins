@@ -1242,11 +1242,13 @@ impl PdfView {
             (self.here, 0),
             |(a, b)| if on { a.max(b) } else { a.min(b) },
         );
+        // look_for keeps page order. Within a page, Index::find returns both
+        // starts and ends in order, with ties when a letter holds several matches.
         let nth = if on {
-            hits.iter().position(|h| (h.0, h.1) >= from).unwrap_or(0)
+            hits.partition_point(|h| (h.0, h.1) < from) % hits.len()
         } else {
-            hits.iter()
-                .rposition(|h| (h.0, h.2) <= from)
+            hits.partition_point(|h| (h.0, h.2) <= from)
+                .checked_sub(1)
                 .unwrap_or(hits.len() - 1)
         };
         let (page, a, b) = hits[nth];
@@ -1948,6 +1950,48 @@ mod search_tests {
             }
         }
         assert_eq!(*v.hits, expected);
+        assert!(v.hits.is_sorted_by_key(|h| (h.0, h.1)));
+        assert!(v.hits.is_sorted_by_key(|h| (h.0, h.2)));
+    }
+
+    #[gpui::test]
+    fn jumps_use_the_first_matching_start_and_last_matching_end(cx: &mut TestAppContext) {
+        open(cx).update(cx, |v, cx| {
+            v.finding = "hello".into();
+            for page in [3, 0, 1] {
+                let done = delivery(v, page);
+                v.came(done, cx);
+            }
+            check(v, cx);
+            v.here = 2;
+            assert_eq!(v.find(true, cx), None);
+
+            // The late page has three matches starting at the same letter.
+            let mut text = Text::of(&v.paper.file().pages()[2]);
+            text.letters[0].text = "hellohelloH".into();
+            let index = text.index();
+            let rev = v.paper.leaves()[2].rev;
+            v.came(Done::Read(rev, text, index), cx);
+            assert_eq!(v.sel, Some(((2, 0), (2, 1))));
+            check(v, cx);
+            assert_eq!(&v.hits[1..4], &[(2, 0, 1), (2, 0, 1), (2, 0, 5)]);
+
+            for (start, end, next, previous) in [
+                ((2, 0), (2, 0), 2, 1),
+                ((2, 1), (2, 1), 5, 3),
+                ((2, 2), (2, 4), 5, 3),
+                ((3, 0), (2, 1), 5, 3),
+                ((0, 0), (3, 5), 1, 5),
+            ] {
+                v.sel = Some((start, end));
+                assert_eq!(v.find(true, cx), Some(Some((next, 5))));
+                v.sel = Some((start, end));
+                assert_eq!(v.find(false, cx), Some(Some((previous, 5))));
+            }
+            v.finding.clear();
+            assert_eq!(v.find(true, cx), Some(None));
+            assert_eq!(v.find(false, cx), Some(None));
+        });
     }
 
     #[gpui::test]
