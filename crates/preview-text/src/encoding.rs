@@ -167,10 +167,15 @@ fn without_half(bytes: &[u8]) -> &[u8] {
 /// Such as a log somebody wrote a few other bytes into: at least ten characters that nothing but UTF-8 has, and ten for each
 /// place that is broken.
 fn is_mostly_utf8(bytes: &[u8]) -> bool {
+    // Each broken place costs at least one byte and needs ten good characters of at least two bytes each.
+    let max_bad = bytes.len() / 21;
     let (mut good, mut bad) = (0, 0);
     for chunk in bytes.utf8_chunks() {
         good += chunk.valid().bytes().filter(|b| *b >= 0xC0).count();
         bad += usize::from(!chunk.invalid().is_empty());
+        if bad > max_bad {
+            return false;
+        }
     }
     good >= 10 && good >= 10 * bad
 }
@@ -298,6 +303,36 @@ mod tests {
         bytes.extend(b"\xFF\xE4\xB8");
         let chosen = Chosen::of(&bytes, true, Encoding::BIG5);
         assert_eq!((chosen.encoding, chosen.guessed), (Encoding::UTF_8, true));
+    }
+
+    #[test]
+    fn damage_at_the_start_can_still_leave_just_enough_utf_8() {
+        let mut bytes = vec![0xFF, 0xFF];
+        bytes.extend("é".repeat(20).as_bytes());
+        // Exactly 21 bytes per broken place, with all the good characters still to come.
+        assert!(is_mostly_utf8(&bytes));
+        bytes.extend(b"\xF0\x9F\x98");
+        assert!(is_mostly_utf8(without_half(&bytes)));
+        assert!(!is_mostly_utf8(&bytes));
+    }
+
+    #[test]
+    fn mostly_utf8_agrees_with_counting_the_whole_text() {
+        for damage in [&b"\xFF"[..], b"\xE4\xB8", b"\xF0\x9F\x98"] {
+            let mut bytes = damage.to_vec();
+            bytes.extend("é中😀a".repeat(4).as_bytes());
+            bytes.extend(damage);
+            bytes.extend("é".repeat(10).as_bytes());
+            for end in 0..=bytes.len() {
+                let prefix = &bytes[..end];
+                let (mut good, mut bad) = (0, 0);
+                for chunk in prefix.utf8_chunks() {
+                    good += chunk.valid().chars().filter(|c| !c.is_ascii()).count();
+                    bad += usize::from(!chunk.invalid().is_empty());
+                }
+                assert_eq!(is_mostly_utf8(prefix), good >= 10 && good >= 10 * bad);
+            }
+        }
     }
 
     #[test]
