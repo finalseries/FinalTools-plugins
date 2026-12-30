@@ -288,7 +288,8 @@ struct Entry {
     id: u32,
     origin: Origin,
     file: Option<String>,
-    thumb: Option<Vec<u8>>,
+    /// One JPEG shared with Pictures, also when used as a reference.
+    thumb: Option<Arc<[u8]>>,
     icon: Option<PictureId>,
     /// The file's bytes, while they are held.
     bytes: Option<Rc<Vec<u8>>>,
@@ -378,7 +379,7 @@ impl ImageGen {
         (0..PICTURES).find(|n| !used(*n)).map(PictureId)
     }
 
-    fn put_picture(&mut self, thumb: Option<Vec<u8>>, host: &Host) -> Option<PictureId> {
+    fn put_picture(&mut self, thumb: Option<Arc<[u8]>>, host: &Host) -> Option<PictureId> {
         let (thumb, picture) = (thumb?, self.picture_number()?);
         self.pictures.put(host, picture, thumb);
         Some(picture)
@@ -678,7 +679,15 @@ impl ImageGen {
             }
             "clear" if self.clearing => {
                 self.clearing = false;
-                self.entries.retain(|e| e.unsaved() || e.writing.is_some());
+                self.entries.retain(|e| {
+                    if e.unsaved() || e.writing.is_some() {
+                        return true;
+                    }
+                    if let Some(icon) = e.icon {
+                        self.pictures.remove(icon);
+                    }
+                    false
+                });
             }
             "clear" => self.clearing = true,
             "replace_record" if self.foreign => (self.keeps, self.foreign) = (true, false),
@@ -719,13 +728,20 @@ impl ImageGen {
             }
             "save" if self.entries[i].writing.is_none() => self.write(i, host),
             "remove" if self.entries[i].writing.is_none() => {
-                let next = self.beside(id);
-                self.entries.remove(i);
-                self.changed = true;
-                self.go_on_from(id, next, host);
+                self.remove_entry(i, host);
             }
             _ => {}
         }
+    }
+
+    fn remove_entry(&mut self, at: usize, host: &mut Host) {
+        let id = self.entries[at].id;
+        let next = self.beside(id);
+        if let Some(icon) = self.entries.remove(at).icon {
+            self.pictures.remove(icon);
+        }
+        self.changed = true;
+        self.go_on_from(id, next, host);
     }
 
     /// The pictures and those being made as the gallery shows them: the one asked for last first.
@@ -863,7 +879,9 @@ impl ImageGen {
         };
         match button {
             "remove" => {
-                self.references.remove(i);
+                if let Some(Picture::Sent { picture }) = self.references.remove(i).icon {
+                    self.pictures.remove(picture);
+                }
             }
             "first" => {
                 let reference = self.references.remove(i);
@@ -1517,7 +1535,7 @@ impl ImageGen {
         let (thumb, bytes) = match format {
             Format::Webp => (None, made.bytes),
             Format::Png | Format::Jpeg => (
-                picture::small(&made.bytes, picture::THUMB_SIDE),
+                picture::small(&made.bytes, picture::THUMB_SIDE).map(Arc::from),
                 picture::with_origin(made.bytes, &origin),
             ),
         };
@@ -1618,11 +1636,7 @@ impl ImageGen {
                 .iter()
                 .rposition(|e| !e.unsaved() && e.writing.is_none())
             {
-                let gone = self.entries[at].id;
-                let next = self.beside(gone);
-                self.entries.remove(at);
-                self.go_on_from(gone, next, host);
-                self.changed = true;
+                self.remove_entry(at, host);
             }
         }
         self.let_go();

@@ -33,6 +33,12 @@ impl Pictures {
         }
     }
 
+    /// Drop the bytes for a retired number. The last tree still counts as showing it so a replacement
+    /// under the same number before the next tree is sent at once.
+    pub fn remove(&mut self, id: PictureId) {
+        self.kept.remove(&id.0);
+    }
+
     /// Sends `tree`, and ahead of it the pictures it shows that are not there.
     pub fn show(&mut self, remote: &Remote, tree: Tree) {
         let next = shown(&tree);
@@ -217,6 +223,9 @@ mod tests {
         }
         pictures.show(&remote, tree(&[1]));
         assert_eq!(told(), (vec![], true), "the replacement was already sent");
+        pictures.remove(PictureId(1));
+        pictures.put(&remote, PictureId(1), *b"next");
+        assert_eq!(told(), (vec![1], false), "still shown under this number");
         pictures.show(&remote, tree(&[]));
         pictures.put(&remote, PictureId(1), *b"now");
         pictures.show(&remote, tree(&[1]));
