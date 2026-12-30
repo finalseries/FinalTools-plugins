@@ -38,10 +38,15 @@ fn service(folder: &Folder) -> (Ways, Receiver<Asked>) {
 }
 
 fn open<'a>(ways: &Ways, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    open_with(ways, false, cx)
+}
+
+/// `apart`: FinalTools has a page for who pays.
+fn open_with<'a>(ways: &Ways, apart: bool, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
     cx.executor().allow_parking();
     cx.update(|cx| cx.set_reduce_motion(true));
     let ways = ways.clone();
-    let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(ways, window, cx));
+    let (desk, cx) = cx.add_window_view(|window, cx| Desk::new(ways, apart, window, cx));
     cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
@@ -866,4 +871,64 @@ fn whoever_is_signed_in_to_codex_draws_at_once(cx: &mut TestAppContext) {
         assert!(d.wallet.session.is_none() && d.wallet.by_codex());
     });
     assert!(home.0.join("auth.json").is_file());
+}
+
+#[gpui::test]
+fn where_there_is_a_page_the_card_is_for_who_cannot_pay_yet(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, asked) = service(&folder);
+    ways.safe.change(|w| *w = Wallet::default()).unwrap();
+    let (desk, cx) = open_with(&ways, true, cx);
+    cx.simulate_input("猫");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    see(&desk, cx, |d| {
+        assert!(d.sheet.is_some() && d.queue.is_empty());
+        assert_eq!(d.lanes(), [Lane::Account, Lane::Key, Lane::Gemini]);
+    });
+    // They fill in another one than was to draw, on the page: it is seen before it costs something.
+    ways.safe
+        .change(|w| w.gemini_key = "AIza12345678".into())
+        .unwrap();
+    desk.update(cx, |d, cx| {
+        d.wallet_changed(cx);
+        assert!(d.sheet.is_some());
+        d.can_pay_now(Lane::Gemini, cx);
+        assert!(d.sheet.is_none() && d.queue.is_empty());
+        assert_eq!(
+            (picks(d, 1).0, d.usual().lane),
+            (Lane::Gemini, Lane::Gemini)
+        );
+        // For another one there is still the card, without what is there.
+        d.open_sheet_to(Lane::Key, cx);
+        assert_eq!(d.lanes(), [Lane::Account, Lane::Key]);
+    });
+    cx.write_to_clipboard(ClipboardItem::new_string(
+        "sk-0123456789012345678901234567890".into(),
+    ));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    assert!(see(&desk, cx, |d| d.can_pay(Lane::Key) && d.sheet.is_none()));
+
+    // What was to be drawn is, once the one it was to be drawn by can pay.
+    desk.update(cx, |d, cx| {
+        if let Some(draw) = d.board.graph.draw_mut(1) {
+            draw.pay_with(Lane::Account);
+        }
+        d.draw(1, cx);
+        assert!(d.sheet.is_some() && d.queue.is_empty());
+    });
+    let own = Some(crate::wallet::tests::session(1));
+    ways.safe.change(|w| w.session = own).unwrap();
+    desk.update(cx, |d, cx| {
+        d.wallet_changed(cx);
+        d.can_pay_now(Lane::Account, cx);
+        assert!(d.sheet.is_none() && !d.queue.is_empty());
+        d.open_sheet(cx);
+        assert!(d.sheet.is_none(), "there is nothing it could be for");
+    });
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+    answer.send(Some(drawn(&png(8, 8, [3; 3])))).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
 }

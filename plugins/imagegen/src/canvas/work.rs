@@ -299,7 +299,7 @@ fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
         let new = ways.safe.codex().read();
         let new = new.filter(|new| new.account == account && new.access != access);
         return new.ok_or_else(|| {
-            "Codex 的登录过期了，没能续上：打开 Codex 看看要不要重新登录，或在「登录和密钥」里换一种".into()
+            "Codex 的登录过期了，没能续上：打开 Codex 看看要不要重新登录，或改用登录码、密钥".into()
         });
     }
     let body = chatgpt::ask_renewal(&old);

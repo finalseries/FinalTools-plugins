@@ -1,15 +1,12 @@
-//! Who pays: the card where one signs in to ChatGPT and fills in keys.
-
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+//! Who pays: the card where one signs in to ChatGPT and fills in keys. Where FinalTools has a page for that
+//! ([`crate::canvas::page`]) it is only there for who cannot pay yet, and what is there is changed on that page.
 
 use gpui::{div, px, AnyElement, CursorStyle, FontWeight, MouseButton, Stateful};
 
 use super::parts::{colored, panel, tip};
 use super::*;
-use crate::canvas::graph::OFFERED;
 use crate::canvas::icons;
-use crate::canvas::sign_in;
+use crate::canvas::page::AT;
 use crate::{chatgpt, wallet};
 
 const WIDE: f32 = 460.;
@@ -27,35 +24,6 @@ pub(super) struct Sheet {
     sure: Option<Lane>,
     /// What was to be drawn when it turned out that nobody pays for it, on which canvas, and who was to.
     then: Option<(PathBuf, Vec<Id>, Lane)>,
-}
-
-/// How far signing in to ChatGPT is.
-#[derive(Default)]
-pub(super) enum SignIn {
-    #[default]
-    Idle,
-    /// The code comes, or was typed in the browser.
-    Goes {
-        number: u64,
-        stop: Arc<AtomicBool>,
-        code: Option<String>,
-    },
-    Failed(&'static str),
-}
-
-/// Where a key is had.
-fn page(lane: Lane) -> &'static str {
-    match lane {
-        Lane::Gemini => "https://aistudio.google.com/apikey",
-        Lane::Account | Lane::Key => "https://platform.openai.com/api-keys",
-    }
-}
-
-/// The plan as people know it.
-fn plan(name: &str) -> String {
-    let mut all = name.chars().take(24);
-    let first = all.next().map(|c| c.to_ascii_uppercase());
-    first.into_iter().chain(all).collect()
 }
 
 fn button(id: &'static str, name: &'static str) -> Stateful<gpui::Div> {
@@ -92,7 +60,7 @@ fn small(text: impl Into<SharedString>) -> gpui::Div {
 impl Desk {
     pub(super) fn open_sheet(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        if self.sheet.is_none() {
+        if self.sheet.is_none() && !self.lanes().is_empty() {
             let field = cx.new(|cx| Field::new("把密钥贴在这里", 13., None, cx));
             cx.subscribe(&field, |desk, _, said, cx| desk.key_typed(said, cx))
                 .detach();
@@ -232,19 +200,28 @@ impl Desk {
         );
     }
 
+    /// What there is to pay with was changed elsewhere.
+    pub fn wallet_changed(&mut self, cx: &mut Context<Self>) {
+        self.wallet = self.ways.safe.load();
+        cx.notify();
+    }
+
     /// `lane` pays from now on, unless what paid before still can.
-    fn can_pay_now(&mut self, lane: Lane, cx: &mut Context<Self>) {
-        let other = |draw: &mut Draw| {
-            let model = OFFERED.iter().find(|o| o.0 == lane).map_or("", |o| o.1);
-            draw.take_model(lane, model);
-        };
+    pub fn can_pay_now(&mut self, lane: Lane, cx: &mut Context<Self>) {
         let mut usual = self.usual();
         if !self.can_pay(usual.lane) {
-            other(&mut usual);
+            usual.pay_with(lane);
             self.remember(&usual);
+        }
+        if lane == Lane::Account {
+            self.sign_in.stop();
         }
         cx.notify();
         let Some((path, plan, wanted)) = self.sheet.as_mut().and_then(|s| s.then.take()) else {
+            if self.apart {
+                // It was there for this alone.
+                self.sheet = None;
+            }
             return;
         };
         self.sheet = None;
@@ -263,7 +240,7 @@ impl Desk {
                 .draw(id)
                 .is_some_and(|d| self.can_pay(d.lane));
             if let Some(draw) = self.board.graph.draw_mut(id).filter(|_| !pays) {
-                other(draw);
+                draw.pay_with(lane);
             }
         }
         self.changed(cx);
@@ -272,42 +249,16 @@ impl Desk {
     // Signing in.
 
     pub(super) fn begin_sign_in(&mut self, cx: &mut Context<Self>) {
-        self.stop_sign_in(cx);
         self.numbers += 1;
-        let (number, stop) = (self.numbers, Arc::new(AtomicBool::new(false)));
-        self.sign_in = SignIn::Goes {
-            number,
-            stop: stop.clone(),
-            code: None,
-        };
-        let (ways, mail) = (self.ways.clone(), self.mail.clone());
-        std::thread::spawn(move || {
-            let code = |code| mail.send(News::Code(number, code));
-            let done = sign_in::run(&ways, &stop, code).and_then(|session| {
-                // Where there is Codex's as well, this one was made to be used instead.
-                let own = ways.safe.load().codex.is_some();
-                let kept = ways
-                    .safe
-                    .change(|w| (w.session, w.own) = (Some(session), own));
-                kept.map_err(|_| "登录了，但没存下来：看看磁盘是不是满了")
-            });
-            mail.send(News::Signed(number, done));
-        });
+        let mail = self.mail.clone();
+        let tell = move |news| mail.send(news);
+        self.sign_in.begin(self.numbers, &self.ways, tell);
         cx.notify();
     }
 
     fn stop_sign_in(&mut self, cx: &mut Context<Self>) {
-        if let SignIn::Goes { stop, .. } = std::mem::take(&mut self.sign_in) {
-            stop.store(true, Ordering::Relaxed);
-        }
+        self.sign_in.stop();
         cx.notify();
-    }
-
-    pub(super) fn code_came(&mut self, of: u64, came: String) {
-        match &mut self.sign_in {
-            SignIn::Goes { number, code, .. } if *number == of => *code = Some(came),
-            _ => {}
-        }
     }
 
     pub(super) fn signed(
@@ -318,21 +269,18 @@ impl Desk {
     ) {
         // Whoever pressed too late to stop it is signed in, and sees that.
         self.wallet = self.ways.safe.load();
-        if !matches!(&self.sign_in, SignIn::Goes { number, .. } if *number == of) {
+        if !self.sign_in.over(of, done) {
             return;
         }
-        self.sign_in = SignIn::Idle;
         match done {
             Ok(()) => {
                 self.say("已登录 ChatGPT", cx);
                 self.can_pay_now(Lane::Account, cx);
             }
-            Err(why) => {
-                self.sign_in = SignIn::Failed(why);
-                if self.sheet.is_none() {
-                    self.say_with(why, Some(After::Account), cx);
-                }
+            Err(why) if self.sheet.is_none() => {
+                self.say_with(why, Some(After::Account), cx);
             }
+            Err(_) => {}
         }
     }
 
@@ -350,7 +298,11 @@ impl Desk {
                 div()
                     .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("登录和密钥"),
+                    .child(if self.apart {
+                        "登录或填密钥"
+                    } else {
+                        "登录和密钥"
+                    }),
             )
             .child(
                 colored(
@@ -377,13 +329,17 @@ impl Desk {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(head)
             .child(small("有一个就能画。用哪个画，在输入框的设置里换。").mb(px(8.)))
-            .child(self.account_row(cx))
-            .child(split())
-            .child(self.key_row(Lane::Key, cx))
-            .child(split())
-            .child(self.key_row(Lane::Gemini, cx))
-            .child(split())
-            .child(small("加密存在这台电脑里，只发给它自己那一家。").mt(px(12.)));
+            .children(self.lanes().into_iter().flat_map(|lane| {
+                let row = match lane {
+                    Lane::Account => self.account_row(cx),
+                    Lane::Key | Lane::Gemini => self.key_row(lane, cx),
+                };
+                [row, split()]
+            }))
+            .child(small("加密存在这台电脑里，只发给它自己那一家。").mt(px(12.)))
+            .when(self.apart, |card| {
+                card.child(small(format!("以后要更换、删掉或退出：{AT}")))
+            });
         let all = div()
             .id("sheet_behind")
             .absolute()
@@ -403,6 +359,13 @@ impl Desk {
             )
             .child(card);
         Some(all.into_any_element())
+    }
+
+    /// Whose rows the card has.
+    pub(super) fn lanes(&self) -> Vec<Lane> {
+        let all = [Lane::Account, Lane::Key, Lane::Gemini];
+        let shown = |lane: &Lane| !self.apart || !self.can_pay(*lane);
+        all.into_iter().filter(shown).collect()
     }
 
     /// One who can pay: what it is, and beside it what can be done.
@@ -514,7 +477,7 @@ impl Desk {
         let Some(session) = self.wallet.account() else {
             return "用订阅额度，不另收费；在 Codex 登录过就直接用它的".into();
         };
-        let plan = session.plan.as_deref().map(|p| format!(" · {}", plan(p)));
+        let plan = session.plan_name().map(|p| format!(" · {p}"));
         let who = if self.wallet.by_codex() {
             "正在用 Codex 的登录"
         } else {
@@ -603,7 +566,7 @@ impl Desk {
             .text_color(theme::accent())
             .cursor(CursorStyle::PointingHand)
             .hover(|s| s.opacity(0.8))
-            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(page(lane))))
+            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(lane.keys())))
             .child("去建立一个密钥");
         let wrong = sheet
             .wrong

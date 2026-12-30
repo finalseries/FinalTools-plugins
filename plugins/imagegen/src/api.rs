@@ -42,6 +42,14 @@ pub enum Lane {
 }
 
 impl Lane {
+    /// Where a key is had.
+    pub fn keys(self) -> &'static str {
+        match self {
+            Lane::Gemini => "https://aistudio.google.com/apikey",
+            Lane::Account | Lane::Key => "https://platform.openai.com/api-keys",
+        }
+    }
+
     /// Who the pictures are asked of, as it is said here.
     pub fn service(self) -> &'static str {
         match self {
