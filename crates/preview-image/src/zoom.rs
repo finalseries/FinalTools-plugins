@@ -36,6 +36,11 @@ impl Zoom {
         self.scale
     }
 
+    /// The same picture and window dimensions, possibly at a different corner.
+    pub fn same_size(&self, other: Zoom) -> bool {
+        self.size == other.size && self.room == other.room && self.scale == other.scale
+    }
+
     /// The least there is: all of it is seen. One that is smaller than the window is not made larger for that.
     fn least(&self) -> f64 {
         let by = (self.room.0 / self.size.0).min(self.room.1 / self.size.1);
