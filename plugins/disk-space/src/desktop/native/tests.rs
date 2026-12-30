@@ -238,7 +238,7 @@ fn what_the_guard_forbids_is_refused_by_its_real_path() {
     assert!(fs::exists(&long).unwrap() && own.0.join("box").exists());
 }
 
-/// Read only.
+/// Nothing of Windows is changed.
 #[test]
 fn windows_own_links_and_folders_are_never() {
     let root = std::env::var_os("SystemRoot").unwrap();
@@ -262,10 +262,9 @@ fn windows_own_links_and_folders_are_never() {
     // Nobody may look at this one, and the reason is still the right one.
     let hidden = drive.join("System Volume Information");
     assert_ne!(Windows.verdict(&hidden), Verdict::Never(UNSURE));
-    assert_eq!(
-        Windows.verdict(&std::env::temp_dir().join("disk-space-none")),
-        Verdict::Never(UNSURE)
-    );
+    // By its long name: what is not there is judged by its name alone.
+    let own = Own::new();
+    assert_eq!(Windows.verdict(&own.0.join("none")), Verdict::Never(UNSURE));
 }
 
 #[test]
