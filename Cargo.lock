@@ -702,6 +702,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "convert-core"
+version = "0.1.0"
+dependencies = [
+ "gif",
+ "image",
+ "image-webp",
+ "jpeg-encoder",
+ "lopdf",
+ "png 0.18.1",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "convert_case"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
