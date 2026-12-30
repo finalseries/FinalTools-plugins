@@ -219,19 +219,35 @@ impl Drop for Words {
 }
 
 /// A window nobody sees, for the clipboard: held by none, it is not kept from others by every Windows.
-fn owner() -> HWND {
-    let (class, at) = (windows::core::w!("STATIC"), WINDOW_EX_STYLE(0));
-    let (none, over) = (WINDOW_STYLE(0), Some(HWND_MESSAGE));
-    // SAFETY: it goes with this thread.
-    unsafe { CreateWindowExW(at, class, None, none, 0, 0, 0, 0, over, None, None, None) }.unwrap()
+struct Owner(HWND);
+
+impl Owner {
+    fn new() -> Owner {
+        let (class, at) = (windows::core::w!("STATIC"), WINDOW_EX_STYLE(0));
+        let (none, over) = (WINDOW_STYLE(0), Some(HWND_MESSAGE));
+        // SAFETY: it is destroyed again.
+        let made =
+            unsafe { CreateWindowExW(at, class, None, none, 0, 0, 0, 0, over, None, None, None) };
+        Owner(made.unwrap())
+    }
 }
 
-/// Has the clipboard until it is dropped.
-pub struct Held;
+impl Drop for Owner {
+    fn drop(&mut self) {
+        // SAFETY: this thread made it.
+        let _ = unsafe { DestroyWindow(self.0) };
+    }
+}
+
+/// Has the clipboard until it is dropped. A window made for that goes after the clipboard is closed.
+pub struct Held(Option<Owner>);
 
 impl Held {
     pub fn new() -> Held {
-        Held::by(Some(owner())).expect("another program has the clipboard")
+        let owner = Owner::new();
+        let mut held = Held::by(Some(owner.0)).expect("another program has the clipboard");
+        held.0 = Some(owner);
+        held
     }
 
     /// Whoever writes to it needs a window.
@@ -239,7 +255,7 @@ impl Held {
         for _ in 0..50 {
             // SAFETY: it is closed again.
             if unsafe { OpenClipboard(window) }.is_ok() {
-                return Some(Held);
+                return Some(Held(None));
             }
             nap(20);
         }

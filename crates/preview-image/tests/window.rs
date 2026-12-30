@@ -506,11 +506,10 @@ fn a_large_one_is_clear_soon_after_it_stands_still() {
         nap(450);
         is_clear(&shown.look())
     });
-    for n in 1..=3 {
+    for n in 1..=2 {
         shown.wheel(1, 300, 200);
         nap(450);
-        assert!(is_clear(&shown.look()) || n == 3, "{n}");
-        nap(100);
+        assert!(is_clear(&shown.look()), "{n}");
     }
 }
 
