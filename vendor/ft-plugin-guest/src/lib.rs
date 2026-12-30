@@ -245,6 +245,7 @@ impl Remote {
     }
 
     /// Whether FinalTools draws [`ft_plugin_core::ui::Kind::Rings`]. One that does not would show a line in their place.
+    /// It also takes an action whose shortcut is [`ft_plugin_core::ui::ESC`], for which an older one would end the plug-in.
     pub fn takes_rings(&self) -> bool {
         #[cfg(windows)]
         return self.link().is_none_or(|l| l.takes_rings());

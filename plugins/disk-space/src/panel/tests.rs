@@ -298,7 +298,7 @@ impl Shown {
         for (message, _) in sent() {
             match message {
                 FromPlugin::Ui { tree } => {
-                    assert_eq!(check(&tree), Ok(()), "{tree:#?}");
+                    assert_eq!(tree.check(), Ok(()), "{tree:#?}");
                     self.tree = tree;
                 }
                 other => panic!("{other:?}"),
@@ -421,26 +421,6 @@ impl Shown {
     }
 }
 
-/// As FinalTools asks it of a tree. One from before the rings does not know Esc for an action, which it gets none of.
-fn check(tree: &Tree) -> Result<(), ft_plugin_guest::core::ui::Fault> {
-    let mut tree = tree.clone();
-    plain(&mut tree.root);
-    tree.check()
-}
-
-fn plain(node: &mut ft_plugin_guest::core::ui::Node) {
-    match &mut node.kind {
-        Part::Column { children } | Part::Row { children } => {
-            children.iter_mut().for_each(plain);
-        }
-        Part::Actions { actions } => {
-            let esc = actions.iter_mut().filter(|a| a.shortcut == "esc");
-            esc.for_each(|a| a.shortcut.clear());
-        }
-        _ => {}
-    }
-}
-
 fn rows(tree: &Tree) -> &[ListRow] {
     match tree.find("list").map(|n| &n.kind) {
         Some(Part::List { rows }) => rows,
@@ -540,20 +520,20 @@ fn a_computer_with_no_drives_or_with_many() {
     let mut state = State::new(desktop, "C:".into(), true, true);
     let first = tree::tree(&mut state);
     assert_eq!(says(&first, "hint"), "正在看有哪些盘…");
-    assert_eq!(check(&first), Ok(()));
+    assert_eq!(first.check(), Ok(()));
     state.did(Done::Drives(Vec::new()));
     let none = tree::tree(&mut state);
     assert_eq!(says(&none, "hint"), "没有找到硬盘，可以选一个文件夹");
-    assert_eq!(check(&none), Ok(()));
+    assert_eq!(none.check(), Ok(()));
     let many: Vec<_> = ('C'..='Z').map(|c| drive(c, "", 100, 200)).collect();
     state.did(Done::Drives(many));
     let all = tree::tree(&mut state);
-    assert_eq!(check(&all), Ok(()));
+    assert_eq!(all.check(), Ok(()));
     assert_eq!(dials(&all).0.len() + dials(&all).1.len(), 24);
     // An older FinalTools has no small cards: the others are rows.
     state.stacks = false;
     let all = tree::tree(&mut state);
-    assert_eq!(check(&all), Ok(()));
+    assert_eq!(all.check(), Ok(()));
     assert_eq!(dials(&all).1.len(), 0);
     let Some(Part::List { rows }) = all.find("more").map(|n| &n.kind) else {
         panic!("{all:#?}")
@@ -589,7 +569,7 @@ fn what_is_typed_names_a_drive_or_a_folder() {
     ] {
         state.typed(text);
         assert_eq!(state.meant(), meant, "{text}");
-        assert_eq!(check(&tree::tree(&mut state)), Ok(()));
+        assert_eq!(tree::tree(&mut state).check(), Ok(()));
     }
 }
 
@@ -996,7 +976,7 @@ fn one_thing_is_moved_at_a_time() {
     }
     assert_eq!(state.event(clicked("yes")), Some(work));
     let moving = tree::tree(&mut state);
-    assert_eq!(check(&moving), Ok(()));
+    assert_eq!(moving.check(), Ok(()));
     assert!(says(&moving, "question").starts_with("正在把“films”"));
     for event in [
         clicked("yes"),
@@ -1054,13 +1034,13 @@ fn an_older_finaltools_has_the_list_and_the_words() {
     state.typed(r"D:\stuff");
     state.act_go();
     let opening = tree::tree(&mut state);
-    assert_eq!(check(&opening), Ok(()));
+    assert_eq!(opening.check(), Ok(()));
     state.did(Done::Started(1, Ok(f.scan.clone())));
     let row = format!("n{}", f.films.0);
     let list = "list".into();
     state.event(Event::RowClicked { list, row });
     let tree = tree::tree(&mut state);
-    assert_eq!(check(&tree), Ok(()));
+    assert_eq!(tree.check(), Ok(()));
     assert!(!format!("{tree:?}").contains("Rings"));
     assert_eq!(says(&tree, "title"), "films");
     assert_eq!(says(&tree, "amount"), "80 GB · 2 个文件");

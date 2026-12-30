@@ -532,7 +532,8 @@ pub struct Action {
     /// Unique among the actions.
     pub id: String,
     pub label: String,
-    /// The keys that do it wherever the focus is: `ctrl+` or `ctrl+shift+` and a letter or a digit ([`shortcut`]), or empty.
+    /// The keys that do it wherever the focus is: `ctrl+` or `ctrl+shift+` and a letter or a digit ([`shortcut`]), or empty. For one of them
+    /// it may be [`ESC`].
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub shortcut: String,
     #[serde(default = "yes")]
@@ -551,6 +552,11 @@ pub fn shortcut(keys: &str) -> Option<(bool, char)> {
     let (Some(c), None) = (chars.next(), chars.next()) else { return None };
     ((c.is_ascii_lowercase() || c.is_ascii_digit()) && !TAKEN.contains(&(shift, c))).then_some((shift, c))
 }
+
+/// The shortcut of the action that Esc does in place of closing the panel, while it is enabled ([`Tree::esc_action`]). It is on the bar with that
+/// key, neither the first action nor in the menu ([`Tree::listed_actions`]). Only to a host whose `Hello` said `rings`: for one from
+/// before it this is no shortcut, and the tree a fault.
+pub const ESC: &str = "esc";
 
 /// Select all, copy, cut, paste, undo and redo; the actions' menu, and the window's.
 pub const TAKEN: [(bool, char); 9] = [(false, 'a'), (false, 'c'), (false, 'x'), (false, 'v'), (false, 'z'), (false, 'y'), (true, 'z'), (false, 'k'), (false, 'm')];
@@ -867,6 +873,19 @@ impl Tree {
         self.root.actions()
     }
 
+    /// The panel's actions but the one for Esc, enabled or not: the first is the main one, and all are in the menu. None without any.
+    pub fn listed_actions(&self) -> Option<(&str, Vec<&Action>)> {
+        let (id, all) = self.actions()?;
+        let listed: Vec<&Action> = all.iter().filter(|a| a.shortcut != ESC).collect();
+        (!listed.is_empty()).then_some((id, listed))
+    }
+
+    /// What Esc does in place of closing the panel, with the id of the panel's actions. None while it is not enabled.
+    pub fn esc_action(&self) -> Option<(&str, &Action)> {
+        let (id, all) = self.actions()?;
+        all.iter().find(|a| a.shortcut == ESC && a.enabled).map(|a| (id, a))
+    }
+
     /// Whether `id` is the panel's actions and has `action`, enabled.
     pub fn acts(&self, id: &str, action: &str) -> bool {
         self.actions().is_some_and(|(at, actions)| at == id && actions.iter().any(|a| a.id == action && a.enabled))
@@ -1150,7 +1169,7 @@ impl Node {
                 unique(actions.iter().map(|a| a.id.as_str()))?;
                 actions.iter().try_for_each(|a| text(&a.label, MAX_TEXT))?;
                 let keys: Vec<&str> = actions.iter().map(|a| a.shortcut.as_str()).filter(|k| !k.is_empty()).collect();
-                if keys.iter().enumerate().any(|(i, k)| shortcut(k).is_none() || keys[..i].contains(k)) {
+                if keys.iter().enumerate().any(|(i, k)| *k != ESC && shortcut(k).is_none() || keys[..i].contains(k)) {
                     return Err(Fault::Actions(self.id.clone()));
                 }
             }
@@ -1592,6 +1611,21 @@ mod tests {
             assert_eq!(alone(actions).check(), Err(Fault::Actions("do".into())));
         }
         assert_eq!(alone(vec![action("a", "", true), action("a", "", true)]).check(), Err(Fault::Duplicate("a".into())));
+    }
+
+    #[test]
+    fn one_action_may_have_esc_and_is_apart_from_the_others() {
+        let action = |id: &str, shortcut: &str, enabled| Action { id: id.into(), label: id.into(), shortcut: shortcut.into(), enabled, danger: false };
+        let of = |actions| Tree { root: node("do", Kind::Actions { actions }) };
+        let listed = |t: &Tree| t.listed_actions().map(|(id, all)| (id.to_string(), all.iter().map(|a| a.id.clone()).collect::<Vec<_>>()));
+        let t = of(vec![action("out", ESC, true), action("send", "", true), action("drop", "ctrl+d", false)]);
+        assert_eq!((t.check(), t.esc_action().map(|(id, a)| (id, a.id.as_str()))), (Ok(()), Some(("do", "out"))));
+        assert_eq!(listed(&t), Some(("do".into(), vec!["send".into(), "drop".into()])));
+        assert!(t.acts("do", "out"));
+        let off = of(vec![action("out", ESC, false)]);
+        assert_eq!((off.check(), off.esc_action(), off.listed_actions()), (Ok(()), None, None));
+        assert_eq!(of(vec![action("a", ESC, true), action("b", ESC, false)]).check(), Err(Fault::Actions("do".into())), "one at most");
+        assert_eq!((of(vec![action("a", "ctrl+esc", true)]).check(), shortcut(ESC)), (Err(Fault::Actions("do".into())), None));
     }
 
     #[test]
