@@ -233,7 +233,11 @@ impl Shared {
             Job::Cloud(key) => return self.change(|s| s.upload(file, key, &bytes)),
             Job::Local(options) => options,
         };
-        let room = self.room(pixels(probe));
+        let Some(room) = self.room_while(pixels(probe), |s| {
+            s.entry(file).is_some_and(|e| e.phase == Phase::Working)
+        }) else {
+            return;
+        };
         let made = match tinyimg_core::compress(&bytes, options) {
             Ok(Outcome::Shrunk {
                 format,
@@ -376,17 +380,27 @@ impl Shared {
 
     /// Waits until there is room for the picture's pixels, which it takes until the answer is dropped.
     fn room(&self, pixels: u64) -> Room<'_> {
-        let state = self.lock();
-        let full = |s: &mut State| s.pixels > 0 && s.pixels + pixels > MAX_PIXELS_AT_ONCE;
-        let mut state = self
-            .changed
-            .wait_while(state, full)
-            .unwrap_or_else(PoisonError::into_inner);
-        state.pixels += pixels;
-        Room {
-            shared: self,
-            pixels,
+        self.room_while(pixels, |_| true)
+            .expect("an unconditional wait cannot be cancelled")
+    }
+
+    /// Check under the same lock as the reservation, even when removal and room arrive together.
+    fn room_while(&self, pixels: u64, wanted: impl Fn(&mut State) -> bool) -> Option<Room<'_>> {
+        let mut state = self.lock();
+        while wanted(&mut state) {
+            if state.pixels == 0 || state.pixels + pixels <= MAX_PIXELS_AT_ONCE {
+                state.pixels += pixels;
+                return Some(Room {
+                    shared: self,
+                    pixels,
+                });
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
         }
+        None
     }
 }
 
@@ -439,6 +453,48 @@ impl Drop for Room<'_> {
     fn drop(&mut self) {
         self.shared.lock().pixels -= self.pixels;
         self.shared.changed.notify_all();
+    }
+}
+
+#[test]
+fn a_picture_taken_out_of_the_list_stops_waiting_for_pixels() {
+    let dir = crate::tests::Folder::new();
+    let path = dir.file("a.png", include_bytes!("../../../testdata/icon.png"));
+    let cancel: [fn(&mut State); 3] = [
+        State::clear,
+        |s| s.remove(s.files[0].id),
+        |s| s.opened(None, &[]),
+    ];
+    for cancel in cancel {
+        let shared = crate::TinyImg::default().shared;
+        shared.lock().opened(None, &[]);
+        let order = shared.lock().order();
+        crate::take_in(&shared, vec![path.clone()], order);
+        let full = shared.room(MAX_PIXELS_AT_ONCE);
+        let task = shared.lock().next().unwrap();
+        let worker = shared.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            worker.run(task);
+            done.send(()).unwrap();
+        });
+
+        // Past seen(), but still unable to reserve even one pixel.
+        let timeout = Duration::from_secs(5);
+        let (mut state, _) = shared
+            .changed
+            .wait_timeout_while(shared.lock(), timeout, |s| s.files[0].probe.is_none())
+            .unwrap();
+        assert!(state.files[0].probe.is_some());
+        cancel(&mut state);
+        drop(state);
+        shared.wake();
+        finished.recv_timeout(timeout).unwrap();
+        thread.join().unwrap();
+        assert_eq!(shared.lock().pixels, MAX_PIXELS_AT_ONCE);
+        drop(full);
+        assert_eq!(shared.lock().pixels, 0);
+        assert_eq!(dir.names(), ["a.png"]);
     }
 }
 
