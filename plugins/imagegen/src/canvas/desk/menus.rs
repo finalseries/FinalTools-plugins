@@ -387,7 +387,7 @@ impl Desk {
                 *name,
                 move |d, cx| {
                     if !d.can_pay(lane) {
-                        return d.go_to_panel(cx);
+                        return d.open_sheet_to(lane, cx);
                     }
                     d.set(|own| own.take_model(lane, model), cx);
                     d.menu = Some(Menu::Set);
@@ -397,7 +397,16 @@ impl Desk {
             one.note = note.into();
             one
         });
-        self.rows(rows.collect(), cx)
+        let mut all = self.rows(rows.collect(), cx);
+        all.push(split());
+        let last = vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)];
+        all.push(
+            div()
+                .id("account")
+                .children(self.rows(last, cx))
+                .into_any_element(),
+        );
+        all
     }
 
     /// The better words of the picture that is seen.
@@ -490,6 +499,10 @@ impl Desk {
         let rest = div()
             .id("boards_rest")
             .children(self.rows(vec![row(icons::ADD, "新画布", Desk::new_board)], cx));
+        // An empty canvas has no models to choose from, where this is otherwise.
+        let sign_in = div()
+            .id("boards_account")
+            .children(self.rows(vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)], cx));
         let away = div()
             .id("boards_away")
             .h(px(34.))
@@ -535,7 +548,9 @@ impl Desk {
             .child(list)
             .child(split())
             .child(rest)
-            .child(away);
+            .child(away)
+            .child(split())
+            .child(sign_in);
         Some(menu.into_any_element())
     }
 }

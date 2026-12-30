@@ -1,0 +1,234 @@
+//! What pays for the pictures: the ChatGPT sign-in and the keys. They are in a file in the plug-in's own folder, encrypted
+//! for the person's Windows account.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use serde::{Deserialize, Serialize};
+use windows::Win32::Security::Cryptography::{
+    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN,
+};
+
+use crate::api::{Auth, Lane};
+use crate::chatgpt::Session;
+
+#[path = "../../../shared/dpapi.rs"]
+mod dpapi;
+
+/// Far more than the keys and a sign-in take.
+const MOST: u64 = 1 << 20;
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wallet {
+    pub session: Option<Session>,
+    pub key: String,
+    pub gemini_key: String,
+}
+
+impl Wallet {
+    /// What a picture paid with `lane` is sent with, or why there is nothing.
+    pub fn auth(&self, lane: Lane) -> Result<Auth, &'static str> {
+        match lane {
+            Lane::Account => {
+                let s = self.session.as_ref().ok_or("还没登录 ChatGPT")?;
+                Ok(Auth::Account {
+                    access: s.access.clone(),
+                    account: s.account.clone(),
+                })
+            }
+            Lane::Key if key_for(lane, &self.key) => Ok(Auth::Key(self.key.clone())),
+            Lane::Gemini if key_for(lane, &self.gemini_key) => {
+                Ok(Auth::Gemini(self.gemini_key.clone()))
+            }
+            Lane::Key => Err("还没填 OpenAI 密钥"),
+            Lane::Gemini => Err("还没填 Gemini 密钥"),
+        }
+    }
+
+    /// The key of the service `lane` pays. The subscription has none.
+    pub fn key_mut(&mut self, lane: Lane) -> Option<&mut String> {
+        match lane {
+            Lane::Account => None,
+            Lane::Key => Some(&mut self.key),
+            Lane::Gemini => Some(&mut self.gemini_key),
+        }
+    }
+}
+
+/// A key goes into an HTTP header, so it is printable ASCII without spaces, or it is nothing.
+fn key_ok(key: &str) -> bool {
+    (8..=512).contains(&key.len()) && key.bytes().all(|b| (0x21..0x7f).contains(&b))
+}
+
+/// A key that is plainly the other service's, which it must not be sent to.
+fn other_service(lane: Lane, key: &str) -> bool {
+    match lane {
+        Lane::Gemini => key.starts_with("sk-"),
+        Lane::Account | Lane::Key => key.starts_with("AIza"),
+    }
+}
+
+fn key_for(lane: Lane, key: &str) -> bool {
+    key_ok(key) && !other_service(lane, key)
+}
+
+/// Why what was typed is no key for `lane`.
+pub fn wrong_key(lane: Lane, key: &str) -> Option<&'static str> {
+    if other_service(lane, key) {
+        Some(match lane {
+            Lane::Gemini => "这像是 OpenAI 的密钥，这里要填 Gemini 的",
+            Lane::Account | Lane::Key => "这像是 Google 的密钥，这里要填 OpenAI 的",
+        })
+    } else if !key_ok(key) {
+        Some("这不像密钥：只有英文字母、数字和符号，中间没有空格")
+    } else {
+        None
+    }
+}
+
+/// The file. Several threads have it: a picture that finds the sign-in run out renews it.
+#[derive(Clone)]
+pub struct Safe {
+    path: PathBuf,
+    writing: Arc<Mutex<()>>,
+    renewing: Arc<Mutex<()>>,
+}
+
+impl Safe {
+    pub fn new(folder: &Path) -> Safe {
+        Safe {
+            path: folder.join("wallet.bin"),
+            writing: Arc::default(),
+            renewing: Arc::default(),
+        }
+    }
+
+    pub fn load(&self) -> Wallet {
+        self.read().unwrap_or_default()
+    }
+
+    /// None when there is none, or it is another Windows account's or damaged.
+    fn read(&self) -> Option<Wallet> {
+        let small = fs::metadata(&self.path).ok()?.len() <= MOST;
+        let bytes = small.then(|| fs::read(&self.path).ok()).flatten()?;
+        let plain = dpapi::crypt(&bytes, |from, to| {
+            // SAFETY: `from` is valid through the call, and `to` is let go by `crypt`.
+            unsafe {
+                CryptUnprotectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to)
+            }
+        })?;
+        serde_json::from_slice(&plain).ok()
+    }
+
+    /// Changes what is there now, which another thread may have changed. Whole or not at all.
+    pub fn change<T>(&self, how: impl FnOnce(&mut Wallet) -> T) -> io::Result<T> {
+        let _one = held(&self.writing);
+        let before = self.read();
+        let mut wallet = before.clone().unwrap_or_default();
+        let out = how(&mut wallet);
+        if before.as_ref() == Some(&wallet) {
+            return Ok(out);
+        }
+        let plain = serde_json::to_vec(&wallet)?;
+        let bytes = dpapi::crypt(&plain, |from, to| {
+            // SAFETY: as above.
+            unsafe { CryptProtectData(from, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, to) }
+        });
+        let bytes = bytes.ok_or_else(|| io::Error::other("not encrypted"))?;
+        let new = self.path.with_extension("new");
+        fs::write(&new, bytes)?;
+        fs::rename(&new, &self.path)?;
+        Ok(out)
+    }
+
+    /// A token renews a sign-in once, so one thread at a time does that.
+    pub fn renew(&self) -> MutexGuard<'_, ()> {
+        held(&self.renewing)
+    }
+}
+
+/// Nothing is behind the lock that a panic could leave half done.
+fn held(lock: &Mutex<()>) -> MutexGuard<'_, ()> {
+    lock.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// A folder that is gone with this.
+    pub struct Folder(pub PathBuf);
+
+    impl Folder {
+        pub fn new() -> Folder {
+            use std::sync::atomic::{AtomicU32, Ordering};
+            static NEXT: AtomicU32 = AtomicU32::new(0);
+            let next = NEXT.fetch_add(1, Ordering::Relaxed);
+            let name = format!("ft-imagegen-{}-{next}", std::process::id());
+            let folder = std::env::temp_dir().join(name);
+            let _ = fs::remove_dir_all(&folder);
+            fs::create_dir_all(&folder).unwrap();
+            Folder(folder)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    pub fn session(n: u32) -> Session {
+        Session {
+            access: format!("access-{n}"),
+            refresh: format!("refresh-{n}"),
+            account: "acc".into(),
+            plan: None,
+        }
+    }
+
+    #[test]
+    fn what_is_kept_comes_back_and_is_not_readable() {
+        let folder = Folder::new();
+        let safe = Safe::new(&folder.0);
+        assert!(safe.load() == Wallet::default());
+        safe.change(|w| w.session = Some(session(1))).unwrap();
+        safe.change(|w| *w.key_mut(Lane::Gemini).unwrap() = "AIza-secret".into())
+            .unwrap();
+        let wallet = safe.load();
+        assert_eq!(wallet.session, Some(session(1)));
+        assert!(matches!(wallet.auth(Lane::Gemini), Ok(Auth::Gemini(k)) if k == "AIza-secret"));
+        assert!(wallet.auth(Lane::Key).is_err());
+        assert!(
+            matches!(wallet.auth(Lane::Account), Ok(Auth::Account { access, .. }) if access == "access-1")
+        );
+        let bytes = fs::read(&safe.path).unwrap();
+        let has = |part: &str| bytes.windows(part.len()).any(|w| w == part.as_bytes());
+        assert!(!has("AIza-secret") && !has("refresh"));
+        fs::write(&safe.path, b"damaged").unwrap();
+        assert!(safe.load() == Wallet::default());
+        drop(folder);
+        assert!(safe.change(|w| w.session = None).is_err());
+    }
+
+    #[test]
+    fn a_key_of_the_other_service_is_told_and_never_sent() {
+        for (lane, key, right) in [
+            (Lane::Key, "sk-12345678", true),
+            (Lane::Key, "AIza12345678", false),
+            (Lane::Gemini, "AIza12345678", true),
+            (Lane::Gemini, "sk-12345678", false),
+            (Lane::Key, "sk-1", false),
+            (Lane::Key, "sk-1234 5678", false),
+            (Lane::Gemini, "密钥密钥密钥", false),
+        ] {
+            assert_eq!(wrong_key(lane, key).is_none(), right, "{key}");
+            let mut wallet = Wallet::default();
+            *wallet.key_mut(lane).unwrap() = key.into();
+            assert_eq!(wallet.auth(lane).is_ok(), right, "{key}");
+        }
+    }
+}

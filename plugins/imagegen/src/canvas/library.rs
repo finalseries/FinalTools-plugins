@@ -1,4 +1,4 @@
-//! Every picture the plug-in made that is still in the Downloads folder, whether the panel or the canvas asked for it. Each
+//! Every picture the plug-in made that is still in the Downloads folder. Each
 //! file says in itself what it was made of, so nothing has to be kept about them: what the person moves away or deletes in
 //! Explorer is gone here as well, and what was made before there was a canvas is here.
 
@@ -152,7 +152,7 @@ pub fn put_back(gone: Vec<Gone>) -> usize {
 pub mod tests {
     use super::*;
     use crate::canvas::book::tests::png;
-    use crate::shared::tests::Folder;
+    use crate::wallet::tests::Folder;
 
     pub fn made(folder: &Path, name: &str, prompt: &str, created: Option<u64>) -> PathBuf {
         let origin = Origin {

@@ -1,10 +1,10 @@
 //! One picture, on a thread of its own: it is asked for, waited for, asked for again where that costs nothing, and saved. What
-//! is sent and what an answer means is the panel's ([`crate::api`]).
+//! is sent and what an answer means is [`crate::api`]'s.
 
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -17,13 +17,10 @@ use super::rewrite::{self, Wish};
 use crate::api::{self, Auth, Format, Lane, More, Params, Refusal};
 use crate::chatgpt::{self, Session};
 use crate::picture::{self, Origin};
-use crate::shared::Shared;
+use crate::wallet::Safe;
 use crate::{name, MAX_AT_ONCE, MAX_GEMINI_BYTES, MAX_REFERENCES_BYTES};
 
-/// How long the other process may take to renew the sign-in.
-const RENEWAL: Duration = Duration::from_secs(60);
-
-/// How long better words may take. They are a help, not what was asked for.
+/// How long an answer may take that is no picture.
 const PATIENCE: Duration = Duration::from_secs(25);
 
 /// What is said of one that was not asked for again.
@@ -35,7 +32,7 @@ type Post = dyn Fn(&str, &[Header], &[u8]) -> Result<Answer, Lost> + Send + Sync
 #[derive(Clone)]
 pub struct Ways {
     pub post: Arc<Post>,
-    pub shared: Shared,
+    pub safe: Safe,
     pub book: Book,
     /// Where pictures go for the person.
     pub downloads: Option<PathBuf>,
@@ -76,6 +73,10 @@ pub enum News {
     Words(u64),
     /// It is asked for, after any of those.
     Goes(u64),
+    /// To be typed on OpenAI's page, for the sign-in with this number.
+    Code(u64, String),
+    /// That sign-in is over, and kept if there is one.
+    Signed(u64, Result<(), &'static str>),
     /// The picture, or why there is none. It may be made, and not be where the person looks for it.
     Done(u64, Box<Result<(Made, Option<String>), String>>),
 }
@@ -88,8 +89,7 @@ pub fn run(ways: &Ways, order: &Order, tell: &dyn Fn(News)) {
 
 fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option<String>), String> {
     let lane = order.lane;
-    let handed = ways.shared.load().unwrap_or_default();
-    let mut auth = handed.auth(lane)?;
+    let mut auth = ways.safe.load().auth(lane)?;
     let mut references = Vec::new();
     for name in &order.references {
         let bytes = fs::read(ways.book.picture(name)).map_err(|_| "有一张参考图不见了，换一张")?;
@@ -247,18 +247,8 @@ fn better(
     }
     loop {
         let asked = rewrite::ask(auth, prompt, wish);
-        let (tell, hear) = channel();
-        let post = ways.post.clone();
-        // Left alone when it takes too long.
-        let ask = move || {
-            let _ = tell.send(post(asked.url, &asked.headers, &asked.body));
-        };
-        std::thread::spawn(ask);
-        let answer = match hear.recv_timeout(PATIENCE) {
-            Ok(Ok(answer)) => answer,
-            Ok(Err(_)) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
-                return Ok(None)
-            }
+        let Ok(answer) = patiently(ways, asked.url, asked.headers, asked.body) else {
+            return Ok(None);
         };
         match answer.status {
             200 => return Ok(rewrite::read(auth.lane(), &answer.body)),
@@ -271,33 +261,56 @@ fn better(
     }
 }
 
-/// The sign-in ran out: the one there is now, which the panel or another picture may have renewed already, or a new one.
+/// Asks for something that comes soon or is left alone.
+pub fn patiently(
+    ways: &Ways,
+    url: &'static str,
+    headers: Vec<Header>,
+    body: Vec<u8>,
+) -> Result<Answer, Lost> {
+    let (tell, hear) = channel();
+    let post = ways.post.clone();
+    std::thread::spawn(move || {
+        let _ = tell.send(post(url, &headers, &body));
+    });
+    hear.recv_timeout(PATIENCE).unwrap_or(Err(Lost::Silent))
+}
+
+/// The sign-in ran out: the one there is now, which another picture may have renewed already, or a new one.
 fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
     const CHANGED: &str = "ChatGPT 登录已经换过或退出，再试一次";
     const LATER: &str = "ChatGPT 登录过期了，续期没有成功；检查网络后再试";
-    let lock = ways.shared.lock(RENEWAL).ok_or(LATER)?;
-    let mut handed = ways.shared.load().ok_or(LATER)?;
-    let session = handed.session.clone().ok_or(CHANGED)?;
-    if session.account != account {
+    let _one = ways.safe.renew();
+    let old = ways.safe.load().session.ok_or(CHANGED)?;
+    if old.account != account {
         return Err(CHANGED.into());
     }
-    if session.access != access {
-        return Ok(session);
+    if old.access != access {
+        return Ok(old);
     }
-    let body = chatgpt::ask_renewal(&session);
+    let body = chatgpt::ask_renewal(&old);
     let answer = (ways.post)(chatgpt::TOKEN, &chatgpt::json_headers(), &body);
     let answer = answer.map_err(|_| LATER)?;
     let new = match answer.status {
-        200 => Some(chatgpt::session(&answer.body, Some(&session)).ok_or(LATER)?),
+        200 => Some(chatgpt::session(&answer.body, Some(&old)).ok_or(LATER)?),
         400 | 401 => None,
         _ => return Err(LATER.into()),
     };
-    handed.sign(new.clone(), true);
-    // The one before is used up, so this picture goes on with the new one even if it is not kept.
-    if ways.shared.write(&lock, &handed).is_none() {
-        eprintln!("the new sign-in was not kept");
+    // Who signed out meanwhile stays signed out.
+    let kept = ways.safe.change(|w| {
+        let same = w.session.as_ref() == Some(&old);
+        if same {
+            w.session.clone_from(&new);
+        }
+        same
+    });
+    match kept {
+        Ok(true) => {}
+        Ok(false) => return Err(CHANGED.into()),
+        // The one before is used up, so this picture goes on with the new one even if it is not kept.
+        Err(why) => eprintln!("the new sign-in was not kept: {why}"),
     }
-    new.ok_or_else(|| "ChatGPT 登录已失效，在 AI 生图面板里重新登录后再试".into())
+    new.ok_or_else(|| "ChatGPT 登录已失效，重新登录后再试".into())
 }
 
 fn keep(
@@ -358,8 +371,7 @@ pub mod tests {
 
     use crate::canvas::book::tests::png;
     use crate::canvas::graph::Draw;
-    use crate::shared::tests::{session, Folder};
-    use crate::shared::Handed;
+    use crate::wallet::tests::{session, Folder};
 
     /// An answer as OpenAI's with this picture in it.
     pub fn drawn(bytes: &[u8]) -> Answer {
@@ -383,20 +395,17 @@ pub mod tests {
         folder: &Folder,
         post: impl Fn(&str, &[Header], &[u8]) -> Result<Answer, Lost> + Send + Sync + 'static,
     ) -> Ways {
-        let shared = Shared::new(&folder.0).unwrap();
-        let mut handed = Handed {
-            key: "sk-12345678".into(),
-            ..Handed::default()
-        };
-        handed.sign(Some(session(1)), false);
-        shared
-            .write(&shared.lock(Duration::ZERO).unwrap(), &handed)
-            .unwrap();
+        let safe = Safe::new(&folder.0);
+        let kept = safe.change(|w| {
+            w.key = "sk-12345678".into();
+            w.session = Some(session(1));
+        });
+        kept.unwrap();
         let downloads = folder.0.join("downloads");
         fs::create_dir_all(&downloads).unwrap();
         Ways {
             post: Arc::new(post),
-            shared,
+            safe,
             book: Book::new(&folder.0),
             downloads: Some(downloads),
             second: Duration::ZERO,
@@ -460,7 +469,7 @@ pub mod tests {
     }
 
     #[test]
-    fn a_sign_in_that_ran_out_is_renewed_once_and_kept_for_the_panel() {
+    fn a_sign_in_that_ran_out_is_renewed_once_and_kept() {
         let folder = Folder::new();
         let asked = Arc::new(Mutex::new(0));
         let count = asked.clone();
@@ -491,14 +500,10 @@ pub mod tests {
             }
         });
         assert_eq!(*asked.lock().unwrap(), 1);
-        let kept = ways.shared.load().unwrap().session.unwrap();
+        let kept = ways.safe.load().session.unwrap();
         assert_eq!(
             (kept.access.as_str(), kept.refresh.as_str()),
             ("access-2", "refresh-2")
-        );
-        assert!(
-            ways.shared.load().unwrap().follows(&session(1)),
-            "the panel is to take it"
         );
     }
 
@@ -632,11 +637,31 @@ pub mod tests {
             .0
             .unwrap_err()
             .contains("重新登录"));
-        assert_eq!(ways.shared.load().unwrap().session, None);
+        assert_eq!(ways.safe.load().session, None);
         assert!(go(&ways, &order(vec![]))
             .0
             .unwrap_err()
             .contains("还没登录"));
+    }
+
+    #[test]
+    fn who_signs_out_while_it_is_renewed_stays_signed_out() {
+        let folder = Folder::new();
+        let there = Safe::new(&folder.0);
+        let ways = ways(&folder, move |url, _, _| {
+            if url != chatgpt::TOKEN {
+                return Ok(say(401, json!({})));
+            }
+            there.change(|w| w.session = None).unwrap();
+            let body = chatgpt::tests::tokens("acc", "access-2", "refresh-2");
+            Ok(Answer {
+                body,
+                ..say(200, json!({}))
+            })
+        });
+        let why = go(&ways, &order(vec![])).0.unwrap_err();
+        assert!(why.contains("退出"), "{why}");
+        assert_eq!(ways.safe.load().session, None);
     }
 
     #[test]

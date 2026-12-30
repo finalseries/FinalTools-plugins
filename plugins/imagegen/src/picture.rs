@@ -1,5 +1,5 @@
-//! What is done with a picture's own bytes: its size, a small JPEG of it for the panel, and the prompt written into a
-//! PNG or JPEG and read back, so a picture dropped on the panel later can be gone on with.
+//! What is done with a picture's own bytes: its size, and the prompt written into a PNG or JPEG and read back, so the
+//! library knows what it was made of.
 //!
 //! The prompt goes in as an XMP packet holding one JSON object. The packet's building and reading are ported from
 //! ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b),
@@ -11,7 +11,7 @@
 use std::io::Cursor;
 use std::ops::Range;
 
-use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
+use image::codecs::jpeg::JpegDecoder;
 use image::metadata::Orientation;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
@@ -25,14 +25,6 @@ const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const NAMESPACE: &str = "https://github.com/finalseries/FinalTools-plugins/ns/imagegen/1.0/";
 /// The packet's JSON at most, in bytes; more is not read either.
 const MAX_JSON: usize = 256 * 1024;
-
-/// The longer side of the panel's small picture.
-pub const THUMB_SIDE: u32 = 320;
-/// The longer side of the picture shown large.
-pub const LARGE_SIDE: u32 = 1024;
-const SMALL_QUALITY: u8 = 70;
-/// Pixels of a JPEG decoded at most: a 4K picture's and some more.
-const MAX_PIXELS: u64 = 64 << 20;
 
 /// What made a picture.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -488,145 +480,12 @@ pub fn origin(picture: &[u8]) -> Option<Origin> {
     })
 }
 
-/// A small JPEG of a PNG or JPEG, at most `side` on its longer side and the way up it is to be seen. None for one that does not decode.
-pub fn small(picture: &[u8], side: u32) -> Option<Vec<u8>> {
-    if !picture.starts_with(&[0xff, 0xd8]) {
-        return small_png(picture, side);
-    }
-    let mut decoder = JpegDecoder::new(Cursor::new(picture)).ok()?;
-    let turned = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > MAX_PIXELS {
-        return None;
-    }
-    let whole = image::DynamicImage::from_decoder(decoder).ok()?;
-    let mut fitted = if width.max(height) > side {
-        whole.thumbnail(side, side)
-    } else {
-        whole
-    };
-    fitted.apply_orientation(turned);
-    let rgb = fitted.into_rgb8();
-    jpeg(&rgb, rgb.width(), rgb.height())
-}
-
-fn jpeg(rgb: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    JpegEncoder::new_with_quality(&mut out, SMALL_QUALITY)
-        .encode(rgb, width, height, image::ExtendedColorType::Rgb8)
-        .ok()?;
-    Some(out)
-}
-
-/// A PNG's small JPEG, on white where the picture is transparent. The picture is read a row at a time, so a large one
-/// takes no more memory than a small one. None for one that is interlaced, which the services' are not.
-fn small_png(png: &[u8], longest: u32) -> Option<Vec<u8>> {
-    let mut decoder = png::Decoder::new(Cursor::new(png));
-    decoder.set_transformations(png::Transformations::normalize_to_color8());
-    let mut reader = decoder.read_info().ok()?;
-    let (width, height, interlaced) = {
-        let info = reader.info();
-        (info.width, info.height, info.interlaced)
-    };
-    if interlaced {
-        return None;
-    }
-    let channels = reader.output_color_type().0.samples();
-    let longer = width.max(height);
-    let fit = |side: u32| {
-        if longer <= longest {
-            side
-        } else {
-            ((u64::from(side) * u64::from(longest) / u64::from(longer)) as u32).max(1)
-        }
-    };
-    let (tw, th) = (fit(width), fit(height));
-    let mut out = Vec::with_capacity(tw as usize * th as usize * 3);
-    if longer <= longest {
-        for _ in 0..height {
-            let row = reader.next_row().ok()??;
-            if channels == 3 {
-                out.extend_from_slice(row.data());
-            } else {
-                for pixel in row.data().chunks_exact(channels) {
-                    out.extend(on_white(pixel)?.map(|v| v as u8));
-                }
-            }
-        }
-        return jpeg(&out, tw, th);
-    }
-
-    let columns: Vec<_> = spans(width, tw).collect();
-    let mut sums = vec![[0u32; 3]; tw as usize];
-    for rows in spans(height, th) {
-        for _ in 0..rows {
-            let row = reader.next_row().ok()??;
-            let data = row.data();
-            match channels {
-                1 => add_png_row(data.as_chunks::<1>().0, &columns, &mut sums),
-                2 => add_png_row(data.as_chunks::<2>().0, &columns, &mut sums),
-                3 => add_png_row(data.as_chunks::<3>().0, &columns, &mut sums),
-                4 => add_png_row(data.as_chunks::<4>().0, &columns, &mut sums),
-                _ => return None,
-            }?;
-        }
-        for (&cols, sum) in columns.iter().zip(&mut sums) {
-            let count = (cols * rows).max(1);
-            out.extend(sum.map(|v| (v / count) as u8));
-            *sum = [0; 3];
-        }
-    }
-    jpeg(&out, tw, th)
-}
-
-/// The number of source pixels along one axis for each output pixel. Mapping x to floor(x * target / source)
-/// puts the first pixel of group i at ceil(i * source / target).
-fn spans(source: u32, target: u32) -> impl Iterator<Item = u32> {
-    let start = move |i: u32| (u64::from(i) * u64::from(source)).div_ceil(u64::from(target)) as u32;
-    (0..target).map(move |i| start(i + 1) - start(i))
-}
-
-fn add_png_row<const N: usize>(
-    mut pixels: &[[u8; N]],
-    columns: &[u32],
-    sums: &mut [[u32; 3]],
-) -> Option<()> {
-    for (&cols, sum) in columns.iter().zip(sums) {
-        let (run, rest) = pixels.split_at_checked(cols as usize)?;
-        pixels = rest;
-        for pixel in run {
-            let [r, g, b] = on_white(pixel)?;
-            sum[0] += r;
-            sum[1] += g;
-            sum[2] += b;
-        }
-    }
-    Some(())
-}
-
-fn on_white(pixel: &[u8]) -> Option<[u32; 3]> {
-    let (rgb, a) = match *pixel {
-        [v] => ([v; 3], 255),
-        [v, a] => ([v; 3], a),
-        [r, g, b] => ([r, g, b], 255),
-        [r, g, b, a] => ([r, g, b], a),
-        _ => return None,
-    };
-    Some(rgb.map(|v| {
-        if a == 255 {
-            u32::from(v)
-        } else {
-            (u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255
-        }
-    }))
-}
-
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
 
     /// A picture whose left half is red and whose right half is see-through black.
-    pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
+    fn png(width: u32, height: u32) -> Vec<u8> {
         let mut out = Vec::new();
         let mut e = png::Encoder::new(&mut out, width, height);
         e.set_color(png::ColorType::Rgba);
@@ -675,17 +534,16 @@ pub(crate) mod tests {
         let text = &reader.info().utf8_text[0];
         assert_eq!(text.keyword, "XML:com.adobe.xmp");
         assert!(text.get_text().unwrap().contains("ftig:Generation"));
-        assert!(small(&written, THUMB_SIDE).is_some());
     }
 
     /// A JPEG as an encoder writes one: JFIF's segment first.
-    pub(crate) fn jpg(width: u32, height: u32) -> Vec<u8> {
-        jpeg(
-            &[200, 0, 0].repeat((width * height) as usize),
-            width,
-            height,
-        )
-        .unwrap()
+    fn jpg(width: u32, height: u32) -> Vec<u8> {
+        let picture = image::RgbImage::from_pixel(width, height, image::Rgb([200, 0, 0]));
+        let mut out = Cursor::new(Vec::new());
+        picture
+            .write_to(&mut out, image::ImageFormat::Jpeg)
+            .unwrap();
+        out.into_inner()
     }
 
     #[test]
@@ -712,10 +570,6 @@ pub(crate) mod tests {
             plain
         );
         assert_eq!(size(&written), Some((1200, 600)));
-        for (side, fitted) in [(THUMB_SIDE, (320, 160)), (LARGE_SIDE, (1024, 512))] {
-            assert_eq!(size(&small(&written, side).unwrap()), Some(fitted));
-        }
-        assert_eq!(size(&small(&jpg(10, 4), 320).unwrap()), Some((10, 4)));
         let long = Origin {
             prompt: "长".repeat(30_000),
             ..made()
@@ -759,7 +613,6 @@ pub(crate) mod tests {
         let markers: Vec<u8> = segments(&written).map(|(marker, ..)| marker).collect();
         assert_eq!(markers[..3], [0xe0, 0xe1, 0xe1], "after JFIF's and Exif's");
         assert!(segments(&written).nth(1).unwrap().1.starts_with(b"Exif"));
-        assert!(small(&written, THUMB_SIDE).is_some());
         let again = jpg_with(&[
             &[0xff, 0xff, 0xff],
             &app1(
@@ -807,7 +660,6 @@ pub(crate) mod tests {
             let all = packets(&written);
             assert_eq!(all.len(), 1);
             assert_eq!(all[0].matches("ftig:Generation").count(), 1);
-            assert!(small(&written, THUMB_SIDE).is_some());
         }
         assert!(packets(&once)[0].contains("<rdf:Description about=\"\"/>"));
         // Another program put more around it, in another order and on other lines, or under another name, or declared it
@@ -936,7 +788,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_picture_that_is_turned_is_shown_the_way_up_it_is() {
+    fn a_picture_that_is_turned_has_the_size_it_is_seen_in() {
         for (turned, shown) in [
             (1, (120, 60)),
             (3, (120, 60)),
@@ -945,8 +797,7 @@ pub(crate) mod tests {
             (8, (60, 120)),
         ] {
             let picture = jpg_with(&[&exif(turned)]);
-            assert_eq!(size(&small(&picture, THUMB_SIDE).unwrap()), Some(shown));
-            assert_eq!(size(&picture), Some(shown), "and its file is named so");
+            assert_eq!(size(&picture), Some(shown));
         }
     }
 
@@ -967,73 +818,9 @@ pub(crate) mod tests {
         other[at] = b'x';
         assert_eq!(origin(&other), None, "another program's packet");
         for cut in 0..other.len() {
-            let _ = (
-                origin(&other[..cut]),
-                size(&other[..cut]),
-                small(&other[..cut], THUMB_SIDE),
-            );
+            let _ = (origin(&other[..cut]), size(&other[..cut]));
         }
         assert_eq!(size(&other), Some((8, 8)));
         assert_eq!(size(b""), None);
-    }
-
-    #[test]
-    fn png_spans_group_the_same_pixels_as_scaling_each_coordinate() {
-        for source in 1..=64 {
-            for target in 1..=source {
-                let mut counts = vec![0; target as usize];
-                for x in 0..source {
-                    counts[(x * target / source) as usize] += 1;
-                }
-                assert_eq!(spans(source, target).collect::<Vec<_>>(), counts);
-            }
-        }
-    }
-
-    #[test]
-    fn an_indexed_png_is_put_on_white_before_averaging() {
-        let mut bytes = Vec::new();
-        let mut e = png::Encoder::new(&mut bytes, 3, 3);
-        e.set_color(png::ColorType::Indexed);
-        e.set_palette(&[0, 127, 255, 8, 9, 10, 1, 2, 3][..]);
-        e.set_trns(&[128, 0, 255][..]);
-        e.write_header()
-            .unwrap()
-            .write_image_data(&[0, 1, 2, 2, 0, 1, 0, 1, 2])
-            .unwrap();
-
-        let (a, b, c) = ([127, 190, 255], [255; 3], [1, 2, 3]);
-        let full = [a, b, c, c, a, b, a, b, c];
-        assert_eq!(small(&bytes, 3), jpeg(full.as_flattened(), 3, 3));
-        // Groups of 2 and 1 on each axis, with the mean rounded down.
-        let fitted = [[127, 159, 192], [128, 128, 129], [191, 222, 255], c];
-        assert_eq!(small(&bytes, 2), jpeg(fitted.as_flattened(), 2, 2));
-    }
-
-    #[test]
-    fn a_thumbnail_keeps_the_shape_and_shows_transparency_as_white() {
-        let jpeg = small(&png(1536, 1024), THUMB_SIDE).unwrap();
-        assert!(jpeg.len() < 20_000, "{}", jpeg.len());
-        let little = image::load_from_memory_with_format(&jpeg, image::ImageFormat::Jpeg)
-            .unwrap()
-            .to_rgb8();
-        assert_eq!(little.dimensions(), (320, 213));
-        let near = |p: &image::Rgb<u8>, want: [u8; 3]| {
-            p.0.iter().zip(want).all(|(a, b)| a.abs_diff(b) < 12)
-        };
-        assert!(
-            near(little.get_pixel(20, 100), [200, 0, 0])
-                && near(little.get_pixel(300, 100), [255, 255, 255])
-        );
-        let tiny = image::load_from_memory_with_format(
-            &small(&png(10, 4), THUMB_SIDE).unwrap(),
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
-        assert_eq!((tiny.width(), tiny.height()), (10, 4), "never enlarged");
-        assert!(
-            small(&png(4000, 2), THUMB_SIDE).is_some(),
-            "a side that would shrink to nothing"
-        );
     }
 }

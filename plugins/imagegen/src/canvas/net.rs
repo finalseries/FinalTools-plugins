@@ -1,5 +1,4 @@
-//! One request over HTTPS, by Windows' own WinHTTP: it has the person's proxy and certificates. The panel's go through
-//! FinalTools, which has nothing to do with this window.
+//! One request over HTTPS, by Windows' own WinHTTP: it has the person's proxy and certificates.
 
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -13,7 +12,7 @@ use windows::Win32::Networking::WinHttp::*;
 const CONNECT: i32 = 20_000;
 /// For the next bytes to go.
 const SEND: i32 = 60_000;
-/// For the answer: it comes when the picture is drawn. As long as the panel's.
+/// For the answer: it comes when the picture is drawn.
 const ANSWER: i32 = MAX_WAIT as i32 * 1000;
 /// Bytes of an answer: the largest picture as base64, and more.
 const MOST: usize = 128 << 20;

@@ -305,8 +305,13 @@ impl Desk {
         }
     }
 
+    /// Something lies over all of the canvas.
+    fn covered(&self) -> bool {
+        self.large.is_some() || self.sheet.is_some() || self.asks
+    }
+
     pub(super) fn wheel(&mut self, e: &ScrollEvent, cx: &mut Context<Self>) {
-        if self.large.is_some() || self.asks || self.board.graph.nodes.is_empty() {
+        if self.covered() || self.board.graph.nodes.is_empty() {
             return;
         }
         self.menu = None;
@@ -343,7 +348,7 @@ impl Desk {
         at: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        if self.large.is_some() || self.asks {
+        if self.covered() {
             return;
         }
         let at = self.world(at);
@@ -398,10 +403,12 @@ impl Desk {
         }
         let key = k.key.as_str();
         let paints = self.large.as_ref().is_some_and(Large::paints);
-        if self.asks || self.large.is_some() {
+        if self.covered() {
             match (m.control, key) {
                 (_, "escape") if self.asks => self.asks = false,
                 _ if self.asks => return,
+                (_, "escape") if self.sheet.is_some() => self.leave_sheet(cx),
+                _ if self.sheet.is_some() => return,
                 (_, "escape") => self.step_out(cx),
                 (true, "z") if paints => self.paint_back(cx),
                 _ if paints => return,

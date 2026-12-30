@@ -2,14 +2,14 @@
 
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui::{AnyWindowHandle, Application, AsyncApp, QuitMode, WindowHandle};
 
 use super::*;
 use crate::canvas::book::tests::made;
 use crate::canvas::work::tests::ways;
-use crate::shared::tests::Folder;
+use crate::wallet::tests::Folder;
 
 struct Look {
     window: WindowHandle<Desk>,
@@ -141,20 +141,39 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
     });
     filled(&ways, &folder.join("lib"));
     let book = ways.book.clone();
-    let place = app::place(&kept.0);
     let window = cx.update(|cx| {
         cx.set_reduce_motion(true);
         let mut options = app::options(cx);
         (options.show, options.focus) = (false, false);
         cx.open_window(options, |window, cx| {
             window.resize(gpui::size(gpui::px(1240.), gpui::px(775.)));
-            cx.new(|cx| Desk::new(ways, place, PathBuf::new(), window, cx))
+            cx.new(|cx| Desk::new(ways, window, cx))
         })
     });
     let window = window.await.unwrap();
     let look = Look { window, folder };
     look.wait(400, cx).await;
-    look.shows("empty", |_, _, _| (), cx).await;
+    let set = |d: &mut Desk, _: &mut Window, cx: &mut Context<Desk>| {
+        d.open_sheet(cx);
+    };
+    look.shows("account", set, cx).await;
+    look.shows("key", |d, _, cx| d.open_sheet_to(Lane::Gemini, cx), cx)
+        .await;
+    let code = |d: &mut Desk, _: &mut Window, cx: &mut Context<Desk>| {
+        d.wallet = Wallet::default();
+        d.sign_in = SignIn::Goes {
+            number: 0,
+            stop: Default::default(),
+            code: Some("ABCD-12345".into()),
+        };
+        d.leave_sheet(cx);
+    };
+    look.shows("code", code, cx).await;
+    look.shows("unpaid", |d, _, cx| d.leave_sheet(cx), cx).await;
+    let back = |d: &mut Desk, _: &mut Window, _: &mut Context<Desk>| {
+        (d.wallet, d.sign_in) = (d.ways.safe.load(), SignIn::Idle);
+    };
+    look.shows("empty", back, cx).await;
     let board = furnished(&book, &look.folder);
     let own = |d: &mut Desk| {
         (d.menu, d.large, d.hold) = (None, None, None);

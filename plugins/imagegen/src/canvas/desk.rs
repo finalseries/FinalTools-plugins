@@ -1,5 +1,6 @@
 //! The canvas in its window: what is there, what is done with it, and what comes of it.
 
+mod account;
 mod bars;
 mod fan;
 mod hands;
@@ -19,14 +20,13 @@ mod words;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
     ClipboardEntry, ClipboardItem, Context, Entity, FocusHandle, Focusable, PathPromptOptions,
     Pixels, Point, SharedString, Task, Window,
 };
-use own_window::beside::{self, Place};
 
 use super::app;
 use super::book::{self, Board, Book, Closed, Kept, Listed, Results, View};
@@ -38,7 +38,8 @@ use super::queue::{Busy, Queue, State};
 use super::theme;
 use super::work::{self, News, Ways, STOPPED};
 use crate::api::Lane;
-use crate::shared::Handed;
+use crate::wallet::Wallet;
+use account::{Sheet, SignIn};
 use large::Large;
 use motion::Moves;
 use shelf::Shelf;
@@ -48,8 +49,6 @@ use words::{Field, Said};
 
 /// How long after a change it is saved.
 const SAVE: Duration = Duration::from_millis(700);
-/// How often it is looked whether the panel has something new, and whether the plug-in is still there.
-const LOOK: Duration = Duration::from_secs(3);
 const STEPS: usize = 100;
 
 /// What the mouse has hold of.
@@ -128,6 +127,7 @@ enum Key {
     Say,
     Menu,
     Large,
+    Sheet,
     /// A box as it comes, its ring, the pictures behind it, and how far it is lifted.
     Born(Id),
     Ring(Id),
@@ -143,18 +143,20 @@ enum Key {
 enum After {
     Undo,
     PutBack(Vec<Gone>),
-    Panel,
+    Account,
 }
 
 pub struct Desk {
     focus: FocusHandle,
     ways: Ways,
-    place: Place,
-    host: PathBuf,
-    /// What the panel wrote for this window, and when.
-    handed: Handed,
-    seen: Option<SystemTime>,
+    /// What there is to pay with.
+    wallet: Wallet,
     kept: Kept,
+    /// Where that is seen to, while it is open.
+    sheet: Option<Sheet>,
+    sign_in: SignIn,
+    /// Sign-ins that were begun so far.
+    numbers: u64,
 
     path: PathBuf,
     board: Board,
@@ -225,13 +227,7 @@ impl Focusable for Desk {
 type Read = (String, Option<PathBuf>, Result<Vec<u8>, String>);
 
 impl Desk {
-    pub fn new(
-        ways: Ways,
-        place: Place,
-        host: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Desk {
+    pub fn new(ways: Ways, window: &mut Window, cx: &mut Context<Self>) -> Desk {
         app::dress(window);
         let mail: Mail<News> = Mail::default();
         let letters = mail.clone();
@@ -242,18 +238,10 @@ impl Desk {
             }
         })
         .detach();
-        cx.spawn_in(window, async move |desk, cx| loop {
-            cx.background_executor().timer(LOOK).await;
-            if desk.update_in(cx, |d, w, cx| d.look(w, cx)).is_err() {
-                return;
-            }
-        })
-        .detach();
         cx.observe_window_activation(window, |d, w, cx| {
             if w.is_window_active() {
                 // Whoever comes back to it is not to have it closed under their hands.
                 d.leaves = false;
-                d.look(w, cx);
                 d.read_shelf(cx);
             }
         })
@@ -263,7 +251,7 @@ impl Desk {
             me.update(cx, |d, cx| d.may_close(cx)).unwrap_or(true)
         });
 
-        let handed = ways.shared.load().unwrap_or_default();
+        let wallet = ways.safe.load();
         // What no canvas has any more goes before one is open: nothing can be taken back into it then.
         ways.book.sweep();
         let field = cx.new(|cx| Field::new("想画什么？", 15., Some(22.5), cx).sends());
@@ -281,12 +269,12 @@ impl Desk {
         let mut desk = Desk {
             focus: cx.focus_handle(),
             path: ways.book.fresh(),
-            seen: ways.shared.changed(),
             ways,
-            place,
-            host,
-            handed,
+            wallet,
             kept,
+            sheet: None,
+            sign_in: SignIn::Idle,
+            numbers: 0,
             board: Board::default(),
             before: Vec::new(),
             after: Vec::new(),
@@ -343,23 +331,9 @@ impl Desk {
         &self.ways.book
     }
 
-    /// How a new drawing is set: as the last one here, or else as the panel is.
+    /// How a new drawing is set: as the last one was.
     fn usual(&self) -> Draw {
-        let h = &self.handed;
-        if let Some(draw) = self.kept.draw.as_ref().filter(|d| self.can_pay(d.lane)) {
-            return draw.clone();
-        }
-        let mut draw = Draw::default();
-        if let Some(last) = &self.kept.draw {
-            (draw.rewrite, draw.clear) = (last.rewrite, last.clear);
-        }
-        if !h.model.is_empty() {
-            draw.lane = h.lane;
-            draw.quality.clone_from(&h.quality);
-            draw.take_model(h.lane, &h.model);
-            draw.shape.clone_from(&h.shape);
-        }
-        draw
+        self.kept.draw.clone().unwrap_or_default()
     }
 
     /// The next one is to be set like this one.
@@ -376,34 +350,34 @@ impl Desk {
         }
     }
 
-    /// The panel, or the person, wants it.
+    /// The person wants it.
     pub fn front(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         (self.leaves, self.asks) = (false, false);
-        self.look(window, cx);
         window.activate_window();
         cx.notify();
     }
 
-    /// Whether there is something new from the panel, and whether the plug-in is still there.
-    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.place.folder.is_dir() {
-            // It was removed, with all that was here.
-            self.dirty = false;
-            return window.remove_window();
-        }
-        let seen = self.ways.shared.changed();
-        if seen == self.seen {
+    /// What was typed before the window was there is of a new drawing. What stands there already stays.
+    pub fn write(&mut self, text: &str, cx: &mut Context<Self>) {
+        let text = text.trim();
+        if text.is_empty() {
             return;
         }
-        self.seen = seen;
-        if let Some(handed) = self.ways.shared.load() {
-            if handed.dark != theme::dark() {
-                theme::set_dark(handed.dark);
-                app::dress(window);
-            }
-            self.handed = handed;
-            cx.notify();
+        self.end_typing(cx);
+        self.pick_none();
+        (self.menu, self.large) = (None, None);
+        if !self.draft.is_empty() {
+            self.draft.push('\n');
         }
+        self.draft.push_str(text);
+        self.refill(cx);
+        cx.notify();
+    }
+
+    /// Before the program ends. Whether all is saved.
+    pub fn keep_latest(&mut self, cx: &mut Context<Self>) -> bool {
+        self.end_typing(cx);
+        self.save(cx)
     }
 
     fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -436,7 +410,7 @@ impl Desk {
         match self.then.take() {
             Some(After::Undo) => self.step(true, cx),
             Some(After::PutBack(gone)) => self.put_back(gone, cx),
-            Some(After::Panel) => return self.go_to_panel(cx),
+            Some(After::Account) => self.open_sheet(cx),
             None => {}
         }
         self.hush(cx);
@@ -522,8 +496,7 @@ impl Desk {
         }
         self.board.view = (!self.fit).then_some(self.view);
         let kept = self.book().save(&self.path, &self.board).is_ok();
-        // Without its folder the plug-in is gone, which `look` sees.
-        if !kept && !self.warned && self.place.folder.is_dir() {
+        if !kept && !self.warned {
             self.warned = true;
             self.say("画布没存下来：看看磁盘是不是满了", cx);
         }
@@ -1038,16 +1011,13 @@ impl Desk {
     fn start(&mut self, plan: &[Id], cx: &mut Context<Self>) {
         self.end_typing(cx);
         // It may have changed since the last look.
-        if let Some(handed) = self.ways.shared.load() {
-            self.handed = handed;
-        }
+        self.wallet = self.ways.safe.load();
         for id in plan {
             let Some(draw) = self.board.graph.draw(*id) else {
                 continue;
             };
-            if let Err(why) = self.handed.auth(draw.lane) {
-                let why = format!("{why}，先在 AI 生图面板里设置");
-                return self.say_with(why, Some(After::Panel), cx);
+            if self.wallet.auth(draw.lane).is_err() {
+                return self.open_sheet_for(plan, draw.lane, cx);
             }
         }
         for id in plan {
@@ -1136,8 +1106,16 @@ impl Desk {
             News::Waits(job, seconds) => self.queue.goes(job, State::Waits(seconds)),
             News::Words(job) => self.queue.goes(job, State::Words),
             News::Goes(job) => self.queue.goes(job, State::Asked),
+            News::Code(number, code) => self.code_came(number, code),
+            News::Signed(number, done) => self.signed(number, done, cx),
             News::Done(job, done) => {
                 let done = *done;
+                // The sign-in may have been renewed for it, or found to be over.
+                let signed_in = self.wallet.session.is_some();
+                self.wallet = self.ways.safe.load();
+                if signed_in && self.wallet.session.is_none() {
+                    self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
+                }
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());
                 if let Some(over) = self.queue.over(job, file.as_deref()) {
                     let key = |id| (over.board.clone(), id);
@@ -1259,17 +1237,8 @@ impl Desk {
 
     // Leaving.
 
-    /// The panel is where one signs in.
-    fn go_to_panel(&mut self, cx: &mut Context<Self>) {
-        if beside::summon(&self.host, &self.place) {
-            self.say("在 FinalTools 里打开「AI 生图」，在那里登录或填密钥", cx);
-        } else {
-            self.say("打开 FinalTools 的「AI 生图」，在那里登录或填密钥", cx);
-        }
-    }
-
     fn can_pay(&self, lane: Lane) -> bool {
-        self.handed.auth(lane).is_ok()
+        self.wallet.auth(lane).is_ok()
     }
 
     /// Whether the window may go now. If pictures are on their way it asks.
@@ -1283,7 +1252,7 @@ impl Desk {
         }
         // Once it was said that it cannot be saved, it may be closed all the same.
         let known = self.warned;
-        self.save(cx) || known || !self.place.folder.is_dir()
+        self.save(cx) || known
     }
 
     fn leave_later(&mut self, window: &mut Window, cx: &mut Context<Self>) {

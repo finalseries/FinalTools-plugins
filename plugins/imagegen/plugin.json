@@ -4,9 +4,9 @@
   "name": "AI 生图",
   "version": "0.4.0",
   "author": "FinalTools",
-  "description": "用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）生图：打一句话，按一次画一张，存进「下载」文件夹；可以拖入参考图，也可以拿生成的图继续改。「节点画布」是一个独立窗口：点图接着改，每一步都留着；有图库、自动改写提示词、只改一处和透明背景。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。",
+  "description": "打一句话就画一张，点图接着改，每一步都留在画布上。用你的 ChatGPT 订阅、OpenAI 密钥或 Gemini 密钥（Nano Banana）。有图库、自动改写提示词、只改一处和透明背景；画好的图存进「下载」文件夹。它是一个独立窗口。提示词和参考图会发给你选的那一家；用订阅时算进订阅用量，用密钥时按那一家的价格计费。",
   "keywords": ["生图", "imagegen", "画图", "banana", "节点"],
   "entry": "imagegen.exe",
   "icon": "icon.png",
-  "large": true
+  "panel": false
 }

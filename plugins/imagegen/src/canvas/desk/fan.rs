@@ -132,7 +132,7 @@ impl Desk {
         let pays = self.can_pay(draw.lane);
         let line = match (pays, draw.lane, count) {
             (false, Lane::Account, _) => "先登录 ChatGPT，或填一个密钥，就能画了".to_string(),
-            (false, ..) => "先在 AI 生图面板里填好密钥，就能画了".to_string(),
+            (false, ..) => "先填好密钥，或登录 ChatGPT，就能画了".to_string(),
             (true, Lane::Account, 0) => "用 ChatGPT 订阅画，不另收费。".to_string(),
             (true, Lane::Account, _) => {
                 "用 ChatGPT 订阅画，不另收费。也可以把上面的图拖下来接着改。".to_string()
@@ -141,7 +141,7 @@ impl Desk {
         };
         let button = (!pays).then(|| {
             div()
-                .id("go_to_panel")
+                .id("go_to_account")
                 .mt(px(10.))
                 .px(px(14.))
                 .h(px(32.))
@@ -152,8 +152,8 @@ impl Desk {
                 .text_color(theme::text())
                 .cursor(gpui::CursorStyle::PointingHand)
                 .hover(|s| s.opacity(0.8))
-                .on_click(cx.listener(|d, _, _, cx| d.go_to_panel(cx)))
-                .child("去登录或填密钥")
+                .on_click(cx.listener(|d, _, _, cx| d.open_sheet(cx)))
+                .child("登录或填密钥")
         });
         let title = div()
             .absolute()

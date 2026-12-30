@@ -405,7 +405,7 @@ pub mod tests {
     use super::*;
     use crate::canvas::graph::tests::draw;
     use crate::canvas::graph::Given;
-    use crate::shared::tests::Folder;
+    use crate::wallet::tests::Folder;
 
     pub fn png(width: u32, height: u32, color: [u8; 3]) -> Vec<u8> {
         let mut out = Vec::new();

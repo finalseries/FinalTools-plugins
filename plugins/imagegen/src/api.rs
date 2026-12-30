@@ -42,7 +42,7 @@ pub enum Lane {
 }
 
 impl Lane {
-    /// Who the pictures are asked of, as the panel says it.
+    /// Who the pictures are asked of, as it is said here.
     pub fn service(self) -> &'static str {
         match self {
             Lane::Account => "ChatGPT",
@@ -78,7 +78,7 @@ pub const MOVED: &str = "OpenAI 改了订阅生图的接口。等插件更新，
 /// Characters in a prompt, by OpenAI's reference.
 pub const MAX_PROMPT: usize = 32_000;
 
-/// The models a key draws with, by the service's name and by what the panel calls them. The first is the default.
+/// The models a key draws with, by the service's name and by what they are called here. The first is the default.
 pub const MODELS: [(&str, &str); 2] = [
     ("gpt-image-2.6-flare", "快速"),
     ("gpt-image-2.6-sunburst", "精细"),
@@ -96,7 +96,7 @@ pub const QUALITIES: [(&str, &str); 4] = [
 /// Gemini's quality is how many pixels it draws.
 pub const RESOLUTIONS: [(&str, &str); 3] = [("1K", "1K"), ("2K", "2K"), ("4K", "4K")];
 
-/// A picture's shape: Gemini's name for it, what the panel calls it, and the size OpenAI is asked for.
+/// A picture's shape: Gemini's name for it, what it is called here, and the size OpenAI is asked for.
 pub struct Shape {
     pub ratio: &'static str,
     pub label: &'static str,
@@ -128,19 +128,6 @@ pub fn shapes(lane: Lane) -> &'static [Shape] {
     match lane {
         Lane::Gemini => &SHAPES,
         Lane::Account | Lane::Key => &SHAPES[..6],
-    }
-}
-
-/// What the panel calls the model a picture was made with.
-pub fn model_name(model: &str) -> &str {
-    match model {
-        "gpt-image-2.6-flare" => "GPT 快速",
-        "gpt-image-2.6-sunburst" => "GPT 精细",
-        ACCOUNT_MODEL => "ChatGPT",
-        _ => GEMINI_MODELS
-            .iter()
-            .find(|(id, _)| *id == model)
-            .map_or(model, |(_, name)| name),
     }
 }
 

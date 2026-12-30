@@ -6,7 +6,7 @@ rust-version.workspace = true
 # Parts are ported from ima2-gen under the MIT licence alone (`LICENSE-ima2`; the files that hold them say so).
 license = "Apache-2.0 AND MIT"
 publish = false
-description = "AI pictures, the FinalTools plug-in: type what to draw, get up to eight pictures at once from OpenAI or Gemini with your own subscription or key, saved in the Downloads folder."
+description = "AI pictures, the FinalTools plug-in: a canvas where a sentence becomes a picture and a picture the next one, drawn by OpenAI or Gemini with your own subscription or key."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `imagegen.exe`.
 [[bin]]
@@ -15,16 +15,12 @@ path = "src/main.rs"
 
 [dependencies]
 ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
-shown-pictures = { path = "../../crates/shown-pictures", version = "0.1.0" }
-# The request, the answer and the kept record are JSON.
+# The request, the answer and what is kept are JSON.
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-# Reads a PNG made, a row at a time, for its small copy.
-png = "0.18"
-# Reads a JPEG made, and writes the small copy as one. The canvas shows the person's PNG and WebP pictures as well,
-# and Windows copies pictures as BMP.
+# Shows pictures. Windows copies them as BMP.
 image = { version = "0.25", default-features = false, features = ["bmp", "jpeg", "png", "webp"] }
-# The canvas, which is a window of its own.
+# The window.
 gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
 
@@ -51,11 +47,18 @@ program-about = { path = "../../crates/program-about", version = "0.1.0" }
 [dev-dependencies]
 # FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
 ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
-# Windows that are not on the screen, for the canvas' tests.
+# Reads a PNG with the prompt in it as other programs do.
+png = "0.18"
+# Windows that are not on the screen.
 gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11", "test-support"] }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.101"
-# A desktop of its own for the window in `tests/canvas.rs`.
-features = ["Win32_Graphics_Gdi", "Win32_System_StationsAndDesktops", "Win32_System_Threading"]
+# A desktop of its own for the window in `tests/host.rs`.
+features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+]

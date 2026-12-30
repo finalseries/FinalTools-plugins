@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use gpui::{
     div, linear_color_stop, linear_gradient, px, AnyElement, CursorStyle, FontWeight, MouseButton,

@@ -196,7 +196,7 @@ impl Desk {
         let does = self.then.as_ref().map(|then| {
             let name = match then {
                 After::Undo | After::PutBack(_) => "撤销",
-                After::Panel => "去设置",
+                After::Account => "去登录",
             };
             div()
                 .id("say_does")
@@ -351,7 +351,11 @@ impl Desk {
             self.refill(cx);
         }
         let looks = self.large.as_ref().is_some_and(|l| !l.paints());
-        let focus = if self.asks || looks {
+        let focus = if self.asks {
+            self.focus.clone()
+        } else if let Some(focus) = self.sheet_focus(cx) {
+            focus
+        } else if looks {
             self.focus.clone()
         } else if self.shelf.open && self.shelf.find.focus_handle(cx).is_focused(window) {
             return;
@@ -427,6 +431,7 @@ impl Render for Desk {
         let due = self.due_button(cx);
         let large = self.show_large_one(cx);
         let paints = self.large.as_ref().is_some_and(Large::paints);
+        let sheet = self.show_sheet(cx);
         let message = self.message(left, place, cx);
         let ghost = self.ghost(cx);
         self.let_go(window, cx);
@@ -475,6 +480,7 @@ impl Render for Desk {
             .children(boards)
             .children(large)
             .children(over)
+            .children(sheet)
             .children(message)
             .children(ghost)
             .children(self.question(cx));

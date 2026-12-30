@@ -21,9 +21,7 @@ const REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
 /// Where the person types the code.
 pub const PAGE: &str = "https://auth.openai.com/codex/device";
 /// Seconds a code is good for.
-pub const CODE_LIFE: u32 = 15 * 60;
-/// Seconds OpenAI may be silent when it is asked after a code.
-pub const POLL_WAIT: u32 = 10;
+pub const CODE_LIFE: u64 = 15 * 60;
 
 /// A sign-in: what the requests carry, and what renews it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +41,6 @@ pub struct Device {
     pub code: String,
     /// Seconds between two askings whether it was typed.
     pub interval: u32,
-    /// When it was given, by OpenAI's clock.
-    pub given: Option<u64>,
 }
 
 /// What asking after a code came to.
@@ -105,8 +101,8 @@ pub fn sent_at(headers: &[Header]) -> Option<u64> {
     Some((days - 719_468) * 86_400 + h * 3_600 + m * 60 + s)
 }
 
-/// The code in a 200 answer to [`ask_code`], which was sent at `given`.
-pub fn device(body: &[u8], given: Option<u64>) -> Option<Device> {
+/// The code in a 200 answer to [`ask_code`].
+pub fn device(body: &[u8]) -> Option<Device> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let code = some_text(&v["user_code"]).or_else(|| some_text(&v["usercode"]))?;
     // A number, or one in a string; anything else must not become asking without a pause.
@@ -119,7 +115,6 @@ pub fn device(body: &[u8], given: Option<u64>) -> Option<Device> {
         id: some_text(&v["device_auth_id"])?,
         code,
         interval,
-        given,
     })
 }
 
@@ -250,7 +245,7 @@ pub mod tests {
         let read = |interval: Value| {
             let body =
                 json!({"device_auth_id": "d", "user_code": "ABCD-1234", "interval": interval});
-            device(body.to_string().as_bytes(), None).unwrap().interval
+            device(body.to_string().as_bytes()).unwrap().interval
         };
         for (interval, seconds) in [
             (json!("5"), 5),
@@ -269,9 +264,9 @@ pub mod tests {
             json!({"device_auth_id": "d", "user_code": "two\nlines"}),
             json!({"device_auth_id": "d", "user_code": "A".repeat(33)}),
         ] {
-            assert_eq!(device(bad.to_string().as_bytes(), None), None, "{bad}");
+            assert_eq!(device(bad.to_string().as_bytes()), None, "{bad}");
         }
-        assert_eq!(device(b"<html>", None), None);
+        assert_eq!(device(b"<html>"), None);
     }
 
     #[test]

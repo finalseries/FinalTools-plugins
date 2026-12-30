@@ -721,9 +721,10 @@ impl Desk {
     pub(super) fn painted_for_look(&mut self, cx: &mut Context<Self>) {
         if let Some(large) = &mut self.large {
             let points = (0..40).map(|n| n as f32 / 40.);
-            let points = points.map(|t| (0.35 + 0.3 * t, 0.3 + 0.1 * (t * 9.).sin()));
+            let points =
+                points.map(|t| (0.62 + 0.1 * t, 0.384 - 0.108 * t + 0.006 * (t * 9.).sin()));
             let stroke = Stroke {
-                r: 0.06,
+                r: 0.045,
                 points: points.collect(),
             };
             large.painting = Some(Painting::new(large.size, vec![stroke], None));
