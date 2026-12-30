@@ -137,11 +137,12 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
                 };
                 (retries, waited) = (retries + 1, waited + wait);
                 tell(News::Waits(order.job, wait));
+                // Looked at after each rest, so also after the last one: what was stopped is not sent again.
                 for _ in 0..wait * 4 {
+                    std::thread::sleep(ways.second / 4);
                     if order.stop.load(Ordering::Relaxed) {
                         return Err(STOPPED.into());
                     }
-                    std::thread::sleep(ways.second / 4);
                 }
                 tell(News::Goes(order.job));
             }

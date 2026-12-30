@@ -52,10 +52,12 @@ impl Desk {
         cx.spawn(async move |desk, cx| {
             let shown = read.await.map_or(Shown::Bad, Shown::There);
             let _ = desk.update(cx, |d, cx| {
-                if let Some(place) = d.pictures.all.get_mut(&which) {
-                    place.0 = shown;
+                // It may have been let go and read again meanwhile. One that was shown is not put aside for the same
+                // one: the window would hold on to it.
+                if let Some((place @ Shown::Reading, _)) = d.pictures.all.get_mut(&which) {
+                    *place = shown;
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();

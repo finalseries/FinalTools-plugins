@@ -228,6 +228,37 @@ fn a_press_draws_what_goes_into_it_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn the_example_gets_its_picture_even_if_nothing_was_changed(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, asked) = service(&folder);
+    let (desk, cx) = open(&ways, &folder, cx);
+    see(&desk, cx, |d| d.pick(2));
+    cx.simulate_keystrokes("ctrl-enter");
+    let (_, _, answer) = asked.recv_timeout(LONG).unwrap();
+    // At once, before it is saved by itself.
+    let path = see(&desk, cx, |d| d.path.clone());
+    desk.update(cx, |d, cx| d.new_board(cx));
+    answer.send(Some(drawn(&png(30, 20, [9; 3])))).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    desk.update(cx, |d, cx| d.open(&path, cx));
+    assert!(see(&desk, cx, |d| d.path == path && d.made(2).is_some()));
+}
+
+#[gpui::test]
+fn who_comes_back_keeps_the_window(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = open(&ways, &folder, cx);
+    see(&desk, cx, |d| d.leaves = true);
+    cx.deactivate_window();
+    cx.run_until_parked();
+    assert!(see(&desk, cx, |d| d.leaves), "it is out of sight");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(!see(&desk, cx, |d| d.leaves));
+}
+
+#[gpui::test]
 fn a_failure_is_said_where_it_is_and_what_is_lacking_before(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, asked) = service(&folder);

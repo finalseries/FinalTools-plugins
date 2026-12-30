@@ -27,8 +27,18 @@ struct Task {
     run: u64,
     node: Id,
     state: State,
-    /// The drawings whose pictures it is still to get.
-    needs: BTreeSet<Id>,
+    /// The drawings whose pictures it is still to get. One that is made in the same run is taken from that run only: an
+    /// older one that is still on its way is not what was asked for. Else it is None, and any one will do.
+    needs: BTreeMap<Id, Option<u64>>,
+}
+
+impl Task {
+    /// Whether it waits for a picture of `node` that `run` makes.
+    fn waits_for(&self, node: Id, run: u64) -> bool {
+        self.needs
+            .get(&node)
+            .is_some_and(|of| of.is_none_or(|of| of == run))
+    }
 }
 
 #[derive(Debug)]
@@ -89,7 +99,8 @@ impl Queue {
             let references = board.graph.references(*node).into_iter();
             let missing =
                 |r: &Id| nodes.contains(r) || (made.contains(r) && !pictures.contains_key(r));
-            let needs: BTreeSet<Id> = references.filter(missing).collect();
+            let of = |r: Id| (r, nodes.contains(&r).then_some(run));
+            let needs: BTreeMap<Id, Option<u64>> = references.filter(missing).map(of).collect();
             for _ in 0..draw.count {
                 self.next += 1;
                 self.tasks.push(Task {
@@ -146,14 +157,15 @@ impl Queue {
     /// One is over: `file` is its picture, if there is one.
     pub fn over(&mut self, job: u64, file: Option<&str>) -> Option<Over> {
         let at = self.tasks.iter().position(|t| t.job == job)?;
-        let Task { run, node, .. } = self.tasks.remove(at);
-        let board = self.runs[&run].board.clone();
-        let first = file.is_some() && self.runs.get_mut(&run)?.had.insert(node);
+        let Task { run: of, node, .. } = self.tasks.remove(at);
+        let board = self.runs[&of].board.clone();
+        let first = file.is_some() && self.runs.get_mut(&of)?.had.insert(node);
         let mut lost = Vec::new();
         if let Some(file) = file {
             for t in &mut self.tasks {
                 let run = self.runs.get_mut(&t.run)?;
-                if t.job > job && run.board == board && t.needs.remove(&node) {
+                if t.job > job && run.board == board && t.waits_for(node, of) {
+                    t.needs.remove(&node);
                     run.pictures.insert(node, file.into());
                 }
             }
@@ -177,8 +189,8 @@ impl Queue {
         let mut kept = Vec::new();
         for t in std::mem::take(&mut self.tasks) {
             // Those are in the order they were asked for, so what it could wait for is before it.
-            let hope = |k: &Task| k.node == node && here(k);
-            if here(&t) && t.needs.contains(&node) && !kept.iter().any(hope) {
+            let hope = |k: &Task| k.node == node && here(k) && t.waits_for(node, k.run);
+            if here(&t) && t.needs.contains_key(&node) && !kept.iter().any(hope) {
                 gone.insert(t.node);
             } else {
                 kept.push(t);
@@ -343,6 +355,36 @@ mod tests {
         q.over(first.job, Some("a.png"));
         assert_eq!(q.next().unwrap().references, ["a.png"]);
         assert!(q.has(Path::new("other")) && q.has(&path()));
+    }
+
+    #[test]
+    fn one_of_an_older_press_is_not_taken_for_one_of_this() {
+        let (board, [a, b, c]) = row();
+        let mut q = Queue::default();
+        q.add(&path(), &board, &[b]);
+        let old = q.next().unwrap();
+        // What goes into it was changed, so it is made once more.
+        q.add(&path(), &board, &[a, b, c]);
+        let first = q.next().unwrap();
+        assert_eq!(first.prompt, "一");
+        assert!(q.over(old.job, Some("old.png")).unwrap().first);
+        assert!(q.next().is_none(), "both wait for the new ones");
+        q.over(first.job, Some("a.png"));
+        let second = q.next().unwrap();
+        assert_eq!(second.references, ["a.png"]);
+        q.over(second.job, Some("new.png"));
+        assert_eq!(q.next().unwrap().references, ["new.png"]);
+
+        // Nor is there hope in the older one when the new one fails.
+        let mut q = Queue::default();
+        q.add(&path(), &board, &[b]);
+        let old = q.next().unwrap();
+        q.add(&path(), &board, &[a, b, c]);
+        let first = q.next().unwrap();
+        assert_eq!(q.over(first.job, None).unwrap().lost, [b, c]);
+        assert_eq!(q.len(), 1);
+        assert!(q.over(old.job, Some("old.png")).unwrap().first);
+        assert!(q.is_empty());
     }
 
     #[test]

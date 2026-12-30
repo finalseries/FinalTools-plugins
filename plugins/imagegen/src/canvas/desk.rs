@@ -182,6 +182,8 @@ impl Desk {
         .detach();
         cx.observe_window_activation(window, |d, w, cx| {
             if w.is_window_active() {
+                // Whoever comes back to it is not to have it closed under their hands.
+                d.leaves = false;
                 d.look(w, cx);
             }
         })
@@ -907,6 +909,9 @@ impl Desk {
         for id in plan {
             self.failed.remove(&(self.path.clone(), *id));
         }
+        // The pictures come back to this file if another canvas is open by then, and the example has none yet.
+        self.dirty |= !self.path.exists();
+        self.save(cx);
         self.queue.add(&self.path, &self.board, plan);
         self.pump(cx);
     }
