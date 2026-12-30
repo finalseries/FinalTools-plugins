@@ -555,6 +555,7 @@ pub(crate) fn sum(items: &Items, reading: &Reading) -> Sum {
     };
     // Where each goes on that is in more folders, and the ones it is in.
     let mut left: Vec<(u32, u32, u64)> = Vec::new();
+    let mut last_parent = None;
     for n in 0..items.len() as u32 {
         let item = items.get(n);
         let is_folder = reading.is_folder(&item.name, item.kind);
@@ -572,14 +573,35 @@ pub(crate) fn sum(items: &Items, reading: &Reading) -> Sum {
                 None => sum.unknown += u64::from(item.kind == Kind::File),
             }
         }
-        if reading.is_odd(&item.name) {
+        let name = &item.name;
+        if reading.is_odd(name) {
             sum.folders += u64::from(is_folder);
-            sum.broken |= is_broken(reading, &item.name, 0..item.name.bytes.len());
-        } else if reading.step(&item.name, 0).is_none() {
-            sum.folders += u64::from(is_folder && !is_root(reading, &item));
-        } else {
-            left.push((n, 0, 0));
+            sum.broken |= is_broken(reading, name, 0..name.bytes.len());
+            continue;
         }
+        // Only implicit folders remain for these files. Neither slash can be part of
+        // a letter, and reading the name cannot set broken.
+        if item.kind == Kind::File
+            && !is_folder
+            && name.end.is_none()
+            && (name.sure || name.bytes.is_ascii())
+        {
+            let Some(at) = name.bytes.iter().rposition(|b| matches!(b, b'/' | b'\\')) else {
+                continue;
+            };
+            let (parent, leaf) = name.bytes.split_at(at + 1);
+            // A trailing dot is ignored by step, so it need not put anything in this parent.
+            if leaf != b"." {
+                if last_parent == Some(parent) {
+                    continue;
+                }
+                last_parent = Some(parent);
+            }
+        } else if reading.step(name, 0).is_none() {
+            sum.folders += u64::from(is_folder && !is_root(reading, &item));
+            continue;
+        }
+        left.push((n, 0, 0));
     }
     // Folder by folder, so that no more than one for each item is remembered at a time.
     let (mut all, mut own) = (HashSet::new(), HashSet::new());
@@ -955,6 +977,52 @@ pub(crate) mod tests {
         assert_eq!(all.seen()[2], " e");
         let sum = sum(&all.items, &all.reading);
         assert_eq!((sum.files, sum.folders), (8, 4));
+    }
+
+    #[test]
+    fn files_in_the_same_folder_still_count_in_full() {
+        let mut duplicate = item(b"a/b/file");
+        duplicate.size = None;
+        duplicate.locked = true;
+        duplicate.name.sure = true;
+        let reading = Reading::new(Encoding::BIG5, Some(Code::UTF_8));
+        let count = |more: &[Item]| {
+            let mut items = Items::default();
+            let first = [item(b"a/b/."), item(b"a/b/file")];
+            items.add(&part(&first), |_| (), |_| ());
+            items.add(&part(more), |_| (), |_| ());
+            sum(&items, &reading)
+        };
+        let other = item(b"a/c/file");
+        let folder = item(b"a/c/");
+        let grouped = count(&[duplicate, other, folder, folder]);
+        assert_eq!(grouped, count(&[other, duplicate, folder, folder]));
+        assert_eq!(
+            grouped,
+            Sum {
+                files: 4,
+                folders: 4,
+                size: Some(3),
+                unknown: 1,
+                locked: true,
+                ..Sum::default()
+            }
+        );
+    }
+
+    #[test]
+    fn the_same_bytes_can_be_different_folders() {
+        let mut sure = item(b"\xA5\\d/x");
+        sure.name.sure = true;
+        let mut items = Items::default();
+        items.add(&part(&[sure, item(b"\xA5\\d/y")]), |_| (), |_| ());
+        // In Big5 the first two bytes together are 功.
+        let big5 = Reading::new(Encoding::BIG5, Some(Code::Of(Encoding::BIG5)));
+        let utf8 = Reading::new(Encoding::BIG5, Some(Code::UTF_8));
+        let one = sum(&items, &big5);
+        let other = sum(&items, &utf8);
+        assert_eq!((one.folders, one.broken), (3, false));
+        assert_eq!((other.folders, other.broken), (2, true));
     }
 
     #[test]
