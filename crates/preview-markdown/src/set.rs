@@ -265,12 +265,12 @@ impl Words {
         self.set.rows.len()
     }
 
-    /// In which row that place of the reading is, and how far to the right.
-    fn spot(&self, at: usize) -> (usize, f32) {
+    /// In which row that place of the reading is. Only ask Windows how far to the right if needed.
+    fn spot(&self, at: usize, with_x: bool) -> (usize, f32) {
         let shown = self.shown(at);
         let row = self.set.rows.partition_point(|start| *start <= shown);
         let place = |laid: &preview_window::Laid| laid.place(&self.text, shown).0;
-        let x = self.set.laid.as_ref().map_or(0.0, place);
+        let x = self.set.laid.as_ref().filter(|_| with_x).map_or(0.0, place);
         (row.saturating_sub(1), x)
     }
 
@@ -560,13 +560,17 @@ impl Stack {
     }
 
     pub fn spot(&self, at: usize) -> Within {
+        self.locate(at, true)
+    }
+
+    fn locate(&self, at: usize, with_x: bool) -> Within {
         let after = self.pieces.partition_point(|piece| piece.at().start <= at);
         let Some(piece) = self.pieces.get(after.saturating_sub(1)) else {
             return Within::default();
         };
         match &piece.what {
             Thing::Words(words) => {
-                let (row, x) = words.spot(at);
+                let (row, x) = words.spot(at, with_x);
                 Within {
                     row: piece.row + row,
                     x: piece.x + x,
@@ -615,8 +619,8 @@ impl Stack {
             }
         }
         for (picture, at, room) in &self.waits {
-            let spot = self.spot(*at);
-            // It may be as wide as there is room for.
+            // It may take the whole width, so only the row matters.
+            let spot = self.locate(*at, false);
             let x = 0.0..*room as f32 / scale;
             each(*picture, *room, x, spot.y..spot.y + spot.high);
         }
@@ -1480,6 +1484,34 @@ mod tests {
             .map(|(at, _)| &words.text[at.clone()])
             .collect();
         assert_eq!(quiet, ["[图片：b c]", "[图片]"]);
+    }
+
+    #[test]
+    fn waiting_pictures_use_their_text_row_and_the_whole_width() {
+        let flow = flow("שלום\u{200B}![一](a.png) ![二](b.png)");
+        let leaf = flow.leaf(&flow.items[0]).unwrap();
+        let mut words = Words::of(&flow, leaf, &leaf.text, how());
+        words.high = 20.0;
+        // The sign is written out before the first picture. Both pictures begin new rows.
+        words.set.rows = vec![
+            0,
+            words.text.find("[图片").unwrap(),
+            words.text.rfind('[').unwrap(),
+        ];
+        let mut stack = Stack::default();
+        stack.words(words, 0.0);
+        for (n, picture) in flow.pictures.iter().enumerate() {
+            stack.waits.push((n as u32, picture.at.start as usize, 180));
+        }
+        let mut needs = Vec::new();
+        stack.needs(1.5, |n, room, x, y| needs.push((n, room, x, y)));
+        assert_eq!(
+            needs,
+            [
+                (0, 180, 0.0..120.0, 20.0..40.0),
+                (1, 180, 0.0..120.0, 40.0..60.0)
+            ]
+        );
     }
 
     #[test]
