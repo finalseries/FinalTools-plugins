@@ -217,8 +217,18 @@ impl Buffer {
             numbers,
             when: Instant::now(),
         });
-        while self.held > MEMORY && self.done.len() > 1 {
-            self.held -= self.done.remove(0).bytes();
+        self.trim_history(MEMORY);
+    }
+
+    fn trim_history(&mut self, limit: usize) {
+        // Keep at least the newest change and shift the remaining history only once.
+        let mut remove = 0;
+        while self.held > limit && remove + 1 < self.done.len() {
+            self.held -= self.done[remove].bytes();
+            remove += 1;
+        }
+        if remove != 0 {
+            self.done.drain(..remove);
         }
     }
 
@@ -573,6 +583,41 @@ mod tests {
             check(&b);
         }
         assert_eq!(b.text(), "old");
+    }
+
+    #[test]
+    fn trimming_history_keeps_the_newest_changes_that_fit() {
+        let mut b = Buffer::new("");
+        for text in ["\n", "a", "b", "\n", "字"] {
+            b.insert(text);
+        }
+        b.trim_history(7);
+        assert_eq!((b.done.len(), b.held), (4, 7));
+        b.trim_history(4);
+        assert_eq!((b.done.len(), b.held), (2, 4));
+        assert!(b.undo());
+        assert_eq!((b.revision(), b.held), (4, 1));
+        assert!(b.undo());
+        assert_eq!((b.revision(), b.held), (3, 0));
+        assert_eq!(b.text(), "\nab");
+        assert!(!b.undo());
+        assert!(b.redo());
+        assert!(b.redo());
+        assert_eq!((b.revision(), b.held), (5, 4));
+        assert_eq!(b.text(), "\nab\n字");
+    }
+
+    #[test]
+    fn trimming_history_keeps_an_oversized_change() {
+        let mut b = Buffer::new("old");
+        b.insert("a");
+        b.select_all();
+        b.insert("b");
+        b.trim_history(2);
+        assert_eq!((b.done.len(), b.held), (1, 5));
+        assert!(b.undo());
+        assert_eq!(b.text(), "aold");
+        assert!(!b.undo());
     }
 
     #[test]
