@@ -1,5 +1,5 @@
 //! Signing in with a ChatGPT account: the device sign-in (a code the person types on OpenAI's page), the tokens it
-//! gives, and their renewal. The plug-in has a sign-in of its own and never touches the Codex CLI's: a refresh token
+//! gives, and their renewal. The sign-in of the Codex CLI is only read, and never renewed from here: a refresh token
 //! is good for one use, so two programs with the same one sign each other out.
 //!
 //! Ported from ima2-gen (<https://github.com/lidge-ai/ima2-gen>, commit 37592256f03469cb8ee1065ebca2764ef20a125b):
@@ -21,9 +21,7 @@ const REDIRECT: &str = "https://auth.openai.com/deviceauth/callback";
 /// Where the person types the code.
 pub const PAGE: &str = "https://auth.openai.com/codex/device";
 /// Seconds a code is good for.
-pub const CODE_LIFE: u32 = 15 * 60;
-/// Seconds OpenAI may be silent when it is asked after a code.
-pub const POLL_WAIT: u32 = 10;
+pub const CODE_LIFE: u64 = 15 * 60;
 
 /// A sign-in: what the requests carry, and what renews it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,8 +41,6 @@ pub struct Device {
     pub code: String,
     /// Seconds between two askings whether it was typed.
     pub interval: u32,
-    /// When it was given, by OpenAI's clock.
-    pub given: Option<u64>,
 }
 
 /// What asking after a code came to.
@@ -105,8 +101,8 @@ pub fn sent_at(headers: &[Header]) -> Option<u64> {
     Some((days - 719_468) * 86_400 + h * 3_600 + m * 60 + s)
 }
 
-/// The code in a 200 answer to [`ask_code`], which was sent at `given`.
-pub fn device(body: &[u8], given: Option<u64>) -> Option<Device> {
+/// The code in a 200 answer to [`ask_code`].
+pub fn device(body: &[u8]) -> Option<Device> {
     let v: Value = serde_json::from_slice(body).ok()?;
     let code = some_text(&v["user_code"]).or_else(|| some_text(&v["usercode"]))?;
     // A number, or one in a string; anything else must not become asking without a pause.
@@ -119,7 +115,6 @@ pub fn device(body: &[u8], given: Option<u64>) -> Option<Device> {
         id: some_text(&v["device_auth_id"])?,
         code,
         interval,
-        given,
     })
 }
 
@@ -193,6 +188,28 @@ pub fn session(body: &[u8], before: Option<&Session>) -> Option<Session> {
     })
 }
 
+/// The ChatGPT sign-in in Codex's `auth.json`, without what renews it: that is Codex's alone. None for a key.
+pub fn of_codex(file: &[u8]) -> Option<Session> {
+    let v: Value = serde_json::from_slice(file).ok()?;
+    if v["auth_mode"]
+        .as_str()
+        .is_some_and(|mode| mode != "chatgpt")
+    {
+        return None;
+    }
+    let own = &v["tokens"];
+    let access = some_text(&own["access_token"]).filter(|t| sendable(t))?;
+    let tokens = [claims(own["id_token"].as_str()), claims(Some(&access))];
+    Some(Session {
+        refresh: String::new(),
+        account: some_text(&own["account_id"])
+            .or_else(|| tokens.iter().find_map(account))
+            .filter(|a| sendable(a))?,
+        plan: tokens.iter().find_map(|c| claim(c, "chatgpt_plan_type")),
+        access,
+    })
+}
+
 fn some_text(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(String::from)
 }
@@ -250,7 +267,7 @@ pub mod tests {
         let read = |interval: Value| {
             let body =
                 json!({"device_auth_id": "d", "user_code": "ABCD-1234", "interval": interval});
-            device(body.to_string().as_bytes(), None).unwrap().interval
+            device(body.to_string().as_bytes()).unwrap().interval
         };
         for (interval, seconds) in [
             (json!("5"), 5),
@@ -269,9 +286,9 @@ pub mod tests {
             json!({"device_auth_id": "d", "user_code": "two\nlines"}),
             json!({"device_auth_id": "d", "user_code": "A".repeat(33)}),
         ] {
-            assert_eq!(device(bad.to_string().as_bytes(), None), None, "{bad}");
+            assert_eq!(device(bad.to_string().as_bytes()), None, "{bad}");
         }
-        assert_eq!(device(b"<html>", None), None);
+        assert_eq!(device(b"<html>"), None);
     }
 
     #[test]
@@ -326,6 +343,36 @@ pub mod tests {
             "grant_type=authorization_code&client_id=app_EMoamEEZ73f0CkXaXp7hrann&code=a%2Bb%2Fc%26d\
              &code_verifier=v~1&redirect_uri=https%3A%2F%2Fauth.openai.com%2Fdeviceauth%2Fcallback"
         );
+    }
+
+    #[test]
+    fn codex_s_file_is_read_but_not_what_renews_it() {
+        let auth = "https://api.openai.com/auth";
+        let id = token(
+            &json!({ auth: {"chatgpt_plan_type": "plus", "chatgpt_account_id": "in-token"} }),
+        );
+        let file = |mode: Value, account: Value| {
+            let own = json!({"id_token": id, "access_token": "a", "refresh_token": "r", "account_id": account});
+            json!({"auth_mode": mode, "OPENAI_API_KEY": "sk-1", "tokens": own}).to_string()
+        };
+        let read = |file: String| of_codex(file.as_bytes());
+        let session = read(file(json!("chatgpt"), json!("acc"))).unwrap();
+        assert_eq!((&*session.access, &*session.account), ("a", "acc"));
+        assert_eq!(
+            (&*session.refresh, session.plan.as_deref()),
+            ("", Some("plus"))
+        );
+        // As older ones wrote it.
+        assert_eq!(
+            read(file(Value::Null, Value::Null)).unwrap().account,
+            "in-token"
+        );
+        assert_eq!(read(file(json!("apikey"), json!("acc"))), None);
+        assert_eq!(
+            read(json!({"auth_mode": "chatgpt", "tokens": null}).to_string()),
+            None
+        );
+        assert_eq!(read("nothing".into()), None);
     }
 
     #[test]
