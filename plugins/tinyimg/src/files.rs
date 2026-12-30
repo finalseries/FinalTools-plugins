@@ -21,27 +21,6 @@ pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// How much of an original's name is kept in the result's, in the UTF-16 units a file system counts, which takes 255.
 const MAX_STEM: usize = 200;
 
-/// Leave room to check for EOF without doubling the buffer. The length may already be out of date.
-fn read_bytes(file: impl Read, len: u64, most: u64) -> io::Result<Vec<u8>> {
-    let hint = len.min(most).min(crate::state::MAX_FILE_BYTES);
-    let capacity = usize::try_from(hint + 1).map_err(|_| ErrorKind::OutOfMemory)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(capacity)?;
-    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > most {
-        return Err(ErrorKind::FileTooLarge.into());
-    }
-    // A much smaller picture needn't keep the original allocation while waiting for compression.
-    if bytes.len() < capacity / 2 {
-        let mut smaller = Vec::new();
-        if smaller.try_reserve_exact(bytes.len()).is_ok() {
-            smaller.extend_from_slice(&bytes);
-            return Ok(smaller);
-        }
-    }
-    Ok(bytes)
-}
-
 /// A file as it was when this plug-in wrote or read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
@@ -115,6 +94,27 @@ impl Known {
         }
         put_back(&aside, &self.path).map(|()| None)
     }
+}
+
+/// Leave room to check for EOF without doubling the buffer. The length may already be out of date.
+fn read_bytes(file: impl Read, len: u64, most: u64) -> io::Result<Vec<u8>> {
+    let hint = len.min(most).min(crate::state::MAX_FILE_BYTES);
+    let capacity = usize::try_from(hint + 1).map_err(|_| ErrorKind::OutOfMemory)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity)?;
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    // A much smaller picture needn't keep the original allocation while waiting for compression.
+    if bytes.len() < capacity / 2 {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(bytes.len()).is_ok() {
+            smaller.extend_from_slice(&bytes);
+            return Ok(smaller);
+        }
+    }
+    Ok(bytes)
 }
 
 /// The old name is free even if Windows refuses to delete the file under its temporary name.
