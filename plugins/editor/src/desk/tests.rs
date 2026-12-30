@@ -501,6 +501,45 @@ fn finding_and_links(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn single_replacements_advance_once_and_emit_one_change(cx: &mut TestAppContext) {
+    let folder = Folder::new("plain-replace-next");
+    let source = format!("One one\n{}ONE", "\n".repeat(64));
+    let (desk, cx) = folder.open(Begin::File(folder.file("log.txt", &source)), cx);
+    let changes = std::rc::Rc::new(std::cell::Cell::new(0));
+    let view = desk.update(cx, |d, cx| {
+        let Page::Plain(view) = &d.page else { panic!() };
+        let count = changes.clone();
+        cx.subscribe(view, move |_, _, _: &Changed, _| count.set(count.get() + 1))
+            .detach();
+        view.clone()
+    });
+    let check = |cx: &mut VisualTestContext, n, nth, chosen| {
+        assert_eq!(changes.get(), n);
+        desk.update(cx, |d, cx| {
+            assert_eq!(d.entry.as_ref().unwrap().nth, nth);
+            assert_eq!(d.chosen(cx), chosen);
+        });
+    };
+    cx.simulate_keystrokes("ctrl-h tab enter");
+    check(cx, 0, None, "");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("ONE");
+    cx.simulate_keystrokes("tab enter");
+    check(cx, 0, Some((1, 3)), "One");
+    view.update(cx, |v, _| v.locked = true);
+    cx.simulate_keystrokes("enter");
+    check(cx, 0, Some((1, 3)), "One");
+    view.update(cx, |v, _| v.locked = false);
+    cx.simulate_keystrokes("enter");
+    check(cx, 1, Some((1, 2)), "one");
+    cx.simulate_keystrokes("enter");
+    check(cx, 2, Some((1, 1)), "ONE");
+    cx.simulate_keystrokes("enter");
+    check(cx, 3, Some((0, 0)), "");
+    assert_eq!(text(&desk, cx), format!(" \n{}", "\n".repeat(64)));
+}
+
+#[gpui::test]
 fn plain_find_counts_across_files_and_replacements(cx: &mut TestAppContext) {
     let folder = Folder::new("plain-find");
     let a = folder.file("a.txt", "One one ONE");
