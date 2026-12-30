@@ -4,7 +4,7 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::browsers::Source;
 use crate::read::Visit;
@@ -15,6 +15,14 @@ pub struct Pages {
     /// Those of the `sources` that could not be read.
     pub failed: Vec<usize>,
     pages: Vec<Page>,
+    recent: OnceLock<Recent>,
+}
+
+/// Without words or filters the order never ages. Keep just the visible groups' latest
+/// addresses and the count before truncation, for the lifetime of these histories.
+struct Recent {
+    latest: Vec<usize>,
+    total: usize,
 }
 
 pub struct Page {
@@ -144,6 +152,30 @@ impl Pages {
             .filter(|w| !w.is_empty())
             .collect();
         let counts: Vec<bool> = self.sources.iter().map(counts).collect();
+        let hit = |index: usize| {
+            let page = &self.pages[index];
+            let (last, title) = page.current(&counts, since).unwrap();
+            Hit {
+                page,
+                title: title.map_or("", |t| &t.shown),
+                source: last.source,
+                time: last.time,
+            }
+        };
+        // The panel asks for 200 rows. Bound the indices to 2 KiB on 64-bit, even for other callers.
+        let remember = (1..=256).contains(&limit)
+            && words.is_empty()
+            && since == i64::MIN
+            && counts.iter().all(|&yes| yes);
+        if remember {
+            if let Some(recent) = self.recent.get() {
+                let n = limit.min(recent.total);
+                if let Some(indices) = recent.latest.get(..n) {
+                    *previous = None;
+                    return (indices.iter().copied().map(hit).collect(), recent.total);
+                }
+            }
+        }
         let keep = limit != usize::MAX && !words.is_empty() && text.len() <= 4096;
         let mut groups = self.rank(words, &counts, since, now, keep, previous);
         // The first matching address breaks ties just as in a stable sort of the groups.
@@ -160,19 +192,13 @@ impl Pages {
             groups.truncate(limit);
         }
         groups.sort_unstable_by(order);
-        let hits = groups
-            .into_iter()
-            .map(|group| {
-                let page = &self.pages[group.latest];
-                let (last, title) = page.current(&counts, since).unwrap();
-                Hit {
-                    page,
-                    title: title.map_or("", |t| &t.shown),
-                    source: last.source,
-                    time: last.time,
-                }
-            })
-            .collect();
+        if remember {
+            self.recent.get_or_init(|| Recent {
+                latest: groups.iter().map(|group| group.latest).collect(),
+                total,
+            });
+        }
+        let hits = groups.into_iter().map(|group| hit(group.latest)).collect();
         (hits, total)
     }
 
@@ -514,6 +540,80 @@ pub mod tests {
     fn found<'a>(pages: &'a Pages, text: &str) -> Vec<&'a str> {
         let hits = pages.find(text, 0, 0, |_| true);
         hits.iter().map(|h| h.page.url.as_str()).collect()
+    }
+
+    #[test]
+    fn clearing_a_search_restores_recent_groups_and_their_exact_total() {
+        let latest = "https://a/?utm_source=new";
+        let pages = Pages::new(vec![
+            (
+                source("Chrome", "work"),
+                Some(vec![
+                    visit("https://a/", "Report", 10),
+                    visit("https://b/", "Tied", 30),
+                    visit(latest, "Report", 20),
+                    visit("https://c/", "", 5),
+                ]),
+            ),
+            (source("Edge", ""), None),
+            (source("Chrome", "home"), Some(vec![visit(latest, "", 30)])),
+        ]);
+        let mut previous = None;
+        let all = |_: &Source| true;
+        let recent = |text, now, limit, previous: &mut Option<Candidates>| {
+            pages.first(text, i64::MIN, now, all, limit, previous)
+        };
+        assert!(pages.recent.get().is_none());
+        let (first, total) = recent("", 30, 2, &mut previous);
+        assert_eq!((first.len(), total), (2, 3));
+        assert_eq!(pages.recent.get().unwrap().latest.len(), 2);
+        let (_, matches) = recent("tied", 31, 2, &mut previous);
+        assert_eq!(matches, 1);
+        assert!(previous.is_some());
+        let (again, total) = recent("  ", 60, 2, &mut previous);
+        assert!(previous.is_none());
+        assert_eq!((again.len(), total), (2, 3));
+        for hits in [first, again] {
+            assert_eq!(hits[0].page.url, latest);
+            assert_eq!(
+                (hits[0].title, hits[0].source, hits[0].time),
+                ("Report", 2, 30)
+            );
+            assert_eq!(hits[1].page.url, "https://b/");
+        }
+        let (short, total) = recent("", 60, 1, &mut previous);
+        assert_eq!((short.len(), total), (1, 3));
+        let (long, total) = recent("", 60, 3, &mut previous);
+        assert_eq!((long.len(), total), (3, 3));
+        assert_eq!(long[2].page.url, "https://c/");
+    }
+
+    #[test]
+    fn recent_pages_are_local_to_one_unfiltered_history() {
+        let work = source("Chrome", "work");
+        let pages = Pages::new(vec![
+            (work.clone(), Some(vec![visit("https://a/", "Work", 10)])),
+            (
+                source("Chrome", "home"),
+                Some(vec![visit("https://b/", "Home", 20)]),
+            ),
+        ]);
+        let all = |_: &Source| true;
+        let filtered = || {
+            let work = |s: &Source| s.profile == "work";
+            let (hits, total) = pages.first("", i64::MIN, 30, work, 200, &mut None);
+            assert_eq!((hits[0].title, total), ("Work", 1));
+            let (hits, total) = pages.first("", 15, 30, all, 200, &mut None);
+            assert_eq!((hits[0].title, total), ("Home", 1));
+        };
+        filtered();
+        assert_eq!(pages.find("", i64::MIN, 30, all).len(), 2);
+        assert!(pages.recent.get().is_none());
+        assert_eq!(pages.first("", i64::MIN, 30, all, 200, &mut None).1, 2);
+        filtered();
+        let fresh = Pages::new(vec![(work, Some(vec![visit("https://c/", "New", 40)]))]);
+        let (hits, total) = fresh.first("", i64::MIN, 50, all, 200, &mut None);
+        assert_eq!((hits[0].title, total), ("New", 1));
     }
 
     #[test]
