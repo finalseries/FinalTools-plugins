@@ -253,6 +253,8 @@ fn write(world: &mut impl World, seen: &Seen, to: &Saved) -> Outcome {
         }
     };
     if saved == *to && is_same {
+        // Windows would have it there in a while. Until then what the person is about to be told would not outlast the power.
+        world.flush(key);
         return Outcome::Done;
     }
     let replaced = match what {
@@ -539,6 +541,8 @@ mod tests {
             let first = fake.of.clone();
             assert_eq!(turn_off(&mut fake), Outcome::Done);
             assert!(is_off(&fake.of.switches));
+            // What it says is done outlasts the power.
+            assert_eq!(fake.of.on_disk, fake.of.switches);
             let own = fake.of.switches[&key("a")].clone();
             assert!(fake.of.book.by_us(&key("a"), &own).is_some());
             assert_eq!(turn_on(&mut fake, None), Outcome::Done);
@@ -555,6 +559,7 @@ mod tests {
         let mut fake = with(Saved::of(&off(5)));
         assert_eq!(turn_on(&mut fake, None), Outcome::Done);
         assert_eq!(fake.of.switches[&key("a")], Saved::of(&ON));
+        assert_eq!(fake.of.on_disk, fake.of.switches);
         assert_eq!(fake.of.book, Book::default());
     }
 
