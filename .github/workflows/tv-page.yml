@@ -1,0 +1,47 @@
+name: TV page
+
+# The page a TV opens to show what the music plug-in plays, by Google Cast: plugins/roon/tv, and nothing else of this
+# repository. It is at https://finalseries.github.io/FinalTools-plugins/tv/, where Google has it as the page of the app
+# whose number the plug-in asks a TV for. Every TV gets the new one the next time it opens it, also with an older plug-in.
+
+on:
+  push:
+    branches: [main]
+    paths: [plugins/roon/tv/**, .github/workflows/tv-page.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tv-page
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}tv/
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: plugins/roon/tv
+      - name: Only the page
+        run: mkdir site && cp -r plugins/roon/tv site/tv && test -s site/tv/index.html && find site -type f
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+      - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        id: deploy
