@@ -625,11 +625,12 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
     if (e.data.t === "drop") from = e.senderId;
     if (e.data.t === "hello") hello(e.senderId); else hear(e.data);
   });
-  let from = null, ran = 0;
+  let from = null, last = null, ran = 0;
   setInterval(() => {
     const { id, held, wrong, context: plays } = sound;
+    // Each one has its own time to begin.
+    if (plays !== last || !plays || held || plays.state === "running") [last, ran] = [plays, performance.now()];
     if (id === null || !from) return;
-    if (!plays || held || plays.state === "running") ran = performance.now();
     const mute = wrong || performance.now() - ran > WAKES;
     context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute });
   }, TELLS);
