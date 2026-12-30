@@ -1062,8 +1062,9 @@ const means = ({ key, keyCode }) => NAMES[key] ?? CODES[keyCode] ?? (!key || key
 /** One press takes no longer than this to come by its second way. */
 const TWICE = 150;
 /** Without a sign that it was let go of, a key that comes again so soon is still held. One that is held takes longer to come the
- *  first time, and is not to turn the music on again. */
-const AGAIN = 300, FIRST_AGAIN = 700;
+ *  first time, and is not to turn the music on again. The other ways never tell that it was let go of: nobody presses twice as
+ *  soon as a key that is held repeats. */
+const AGAIN = 300, FIRST_AGAIN = 700, REPEATS = 120;
 /** A held key goes on a step at a time, and its steps grow. */
 const STEP = 5000, EVERY = 200;
 /** The computer is told so long after the last press; and that is believed for so long, if nothing comes of it. */
@@ -1075,22 +1076,42 @@ const STAYS = 1500;
 let seek = null;
 /** When the bar was last of use to the remote. None when it is not shown for it. */
 let seen = null;
-/** The key that is held, and the last press with the way it came. */
-let down = null, last = {}, waiting = 0;
+/** The key that is held, and the last press with the ways it came. */
+let down = null, last = { ways: [] }, waiting = 0;
 
 const seeks = (does) => does === "back" || does === "on";
 /** One way may tell to pause what another one calls the key for both. */
 const kinds = (does) => (does === "play" || does === "pause" ? "turn" : does);
 
-/** Does what was pressed, unless it was done already when it came another way. A seek may say how far, or to where. */
-function press(does, by, far = { by: does === "on" ? STEP : -STEP }) {
-  const t = performance.now(), kind = kinds(does);
-  if (last.kind === kind && last.by !== by && t - last.t < TWICE) return;
-  if (by !== "key" && down?.kind === kind && t - down.t < AGAIN) return;
-  last = { kind, by, t };
-  if (seeks(does)) return slide(far);
-  // By what is seen, so that it is never the opposite of what was meant.
-  tell({ t: "key", do: does === "turn" ? (!song || rested() ? "play" : "pause") : does });
+/** Does what was pressed, unless it was done already when it came another way. A seek may say to where. */
+function press(does, by, { repeat = false, to } = {}) {
+  const t = performance.now(), kind = kinds(does), same = down?.kind === kind;
+  if (last.kind === kind && !last.ways.includes(by) && t - last.t < TWICE) {
+    last.ways.push(by);
+    // It is told when this one is let go of.
+    if (by === "key" && same) down.by = by;
+    if (seek?.sent === null) later();
+    return;
+  }
+  // The other way is late with one that is still held.
+  if (by !== "key" && same && down.by === "key" && t - down.t < AGAIN) return;
+  last = { kind, ways: [by], t };
+  const long = by !== "key" ? REPEATS : kind === "turn" ? FIRST_AGAIN : AGAIN, held = repeat || same && t - down.t < long;
+  if (!held || !same) down = { kind, steps: 0, stepped: -Infinity };
+  Object.assign(down, { by, t });
+  if (!seeks(does)) {
+    // By what is seen, so that it is never the opposite of what was meant.
+    if (!held) tell({ t: "key", do: does === "turn" ? (!song || rested() ? "play" : "pause") : does });
+    return;
+  }
+  if (down.over) return;
+  if (to !== undefined) slide({ to });
+  else if (!held || t - down.stepped >= EVERY) {
+    down.stepped = t;
+    const much = ++down.steps > 12 ? 4 : down.steps > 4 ? 2 : 1;
+    slide({ by: (does === "on" ? STEP : -STEP) * much });
+  }
+  if (seek?.sent === null) later();
 }
 
 /** Only the bar goes there. What is heard goes on until the key was let go of. */
@@ -1100,7 +1121,6 @@ function slide({ by, to }) {
   seek = { to: Math.round(Math.max(0, Math.min(song.of - 1000, goes))), sent: null };
   [seen, barred] = [performance.now(), 0];
   stage.classList.add("seeks");
-  later();
 }
 
 /** A key that is still held may take a while to come again. */
@@ -1110,7 +1130,7 @@ function later() {
     if (!seek || seek.sent !== null) return;
     seek.sent = performance.now();
     tell?.({ t: "key", do: "seek", song: song.id, to: seek.to });
-  }, down ? FIRST_AGAIN : LETS_GO);
+  }, down?.by === "key" ? FIRST_AGAIN : LETS_GO);
 }
 
 /** Goes on with what is shown of it, while the song is at `own`. */
@@ -1154,22 +1174,12 @@ function pressed(by, what, code, again) {
 
 function keyed(e) {
   if (!tell) return;
-  const t = performance.now(), does = means(e), kind = kinds(does);
+  const does = means(e);
   pressed("key", e.key || "", e.keyCode || 0, e.repeat);
   // All others are the TV's own.
   if (!does) return;
   e.preventDefault();
-  const held = e.repeat || down?.kind === kind && t - down.t < (kind === "turn" ? FIRST_AGAIN : AGAIN);
-  if (!held || down?.kind !== kind) down = { kind, steps: 0, stepped: -Infinity };
-  down.t = t;
-  if (!seeks(does)) { if (!held) press(does, "key"); return; }
-  if (down.over) return;
-  if (!held || t - down.stepped >= EVERY) {
-    down.stepped = t;
-    const much = ++down.steps > 12 ? 4 : down.steps > 4 ? 2 : 1;
-    press(does, "key", { by: (does === "on" ? STEP : -STEP) * much });
-  } else if (last.by === "key") last.t = t;
-  if (seek?.sent === null) later();
+  press(does, "key", { repeat: e.repeat });
 }
 
 function freed(e) {
@@ -1178,24 +1188,29 @@ function freed(e) {
   if (seek?.sent === null) later();
 }
 
-/** Listens to all the ways. Chrome would stop the player by itself if nobody did. */
+/** One that came by another way than as a key. */
+function came(by, what, does, far) {
+  if (!tell) return;
+  pressed(by, what, 0);
+  if (does) press(does, by, far);
+}
+/** To a place in the song, in seconds. */
+const goes = (by, what, s) => came(by, what, Number.isFinite(s) ? (s * 1000 < at() ? "back" : "on") : null, { to: s * 1000 });
+
+/** The keys that Chrome gives to who plays something. It would stop the player by itself if nobody took them. */
+function session(on) {
+  const ways = { play: "play", pause: "pause", previoustrack: "prev", nexttrack: "next", seekbackward: "back", seekforward: "on", seekto: null };
+  for (const [what, does] of Object.entries(ways)) {
+    const act = (e) => (does ? came("session", what, does) : goes("session", what, e.seekTime));
+    // Not every Chrome knows all of them.
+    try { navigator.mediaSession.setActionHandler(what, on ? act : null); } catch (e) { console.warn(what, e); }
+  }
+}
+
+/** Listens to the other ways, from the first time that somebody takes keys. */
 function listens(manager) {
   addEventListener("keydown", keyed, true);
   addEventListener("keyup", freed, true);
-  const came = (by, what, does, far) => {
-    if (!tell) return;
-    pressed(by, what, 0);
-    if (does) press(does, by, far);
-  };
-  /** To a place in the song, in seconds. */
-  const goes = (by, what, s) => came(by, what, Number.isFinite(s) ? (s * 1000 < at() ? "back" : "on") : null, { to: s * 1000 });
-  const ways = { play: "play", pause: "pause", previoustrack: "prev", nexttrack: "next", seekbackward: "back", seekforward: "on", seekto: null };
-  for (const [what, does] of Object.entries(ways)) {
-    // Not every Chrome knows all of them.
-    try {
-      navigator.mediaSession.setActionHandler(what, (e) => (does ? came("session", what, does) : goes("session", what, e.seekTime)));
-    } catch (e) { console.warn(what, e); }
-  }
   const asks = {
     // The framework hands these on only for what it loaded itself, unless a TV does it another way.
     PLAY: () => came("cast", "PLAY", "play"),
@@ -1205,7 +1220,8 @@ function listens(manager) {
   };
   for (const [what, does] of Object.entries(asks)) {
     // With nothing given back it does nothing about it itself.
-    try { manager().setMessageInterceptor(what, (asked) => { does(asked); return null; }); } catch (e) { console.warn(what, e); }
+    const takes = (asked) => { if (!tell) return asked; does(asked); return null; };
+    try { manager().setMessageInterceptor(what, takes); } catch (e) { console.warn(what, e); }
   }
 }
 
@@ -1301,8 +1317,15 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   let taker = null, listening = false;
   const takes = (one, keys) => {
     if (!keys && one !== taker) return;
+    // What is on its way was meant for the one before.
+    if (taker !== null && taker !== one) {
+      drops();
+      [down, last] = [null, { ways: [] }];
+    }
+    const was = taker !== null;
     taker = keys ? one : null;
     tell = keys ? (told) => context.sendCustomMessage(SPACE, one, told) : null;
+    if (was !== !!keys) session(!!keys);
     if (!keys) return drops();
     if (!listening) listens(() => context.getPlayerManager());
     listening = true;
