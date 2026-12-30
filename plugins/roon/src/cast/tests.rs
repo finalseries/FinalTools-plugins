@@ -528,7 +528,7 @@ fn a_tv_that_can_is_given_what_is_to_be_heard_and_tells_how_far_it_is() {
     far.say("p1", SPACE, json!({"t": "hello", "id": 1, "sound": 1}));
     test.becomes(How::Shows);
     assert!(lock(&test.player).screens().is_heard());
-    let id = sound.begin().unwrap();
+    let id = sound.begin(None).unwrap();
     sound.give(id, 48000, &[[0.1; 2]; 20_000]);
     // What else there is to say comes in between.
     let next = |far: &mut Far, kinds: &[&str]| loop {

@@ -272,10 +272,10 @@ impl Work {
 
     fn begin(&mut self) -> Result<bool, i32> {
         let wrong = MF_MEDIA_ENGINE_EVENT_ERROR.0;
-        let Some(id) = self.far.begin() else {
+        let from = lock(&self.place).from;
+        let Some(id) = self.far.begin(Some(from)) else {
             return Ok(false);
         };
-        let from = lock(&self.place).from;
         if self.decoder.seek(from).is_err() {
             return Err(wrong);
         }
@@ -322,6 +322,8 @@ mod tests {
         own: Aired,
         events: Receiver<i32>,
         id: u64,
+        /// Where in the song that begins, in milliseconds.
+        from: Option<u64>,
         given: u64,
         rate: u32,
         held: Option<bool>,
@@ -341,6 +343,7 @@ mod tests {
                 own,
                 events,
                 id: 0,
+                from: None,
                 given: 0,
                 rate: 0,
                 held: None,
@@ -355,7 +358,10 @@ mod tests {
         fn take(&mut self) {
             for told in self.far.take() {
                 match told["t"].as_str().unwrap() {
-                    "drop" => (self.id, self.given) = (told["id"].as_u64().unwrap(), 0),
+                    "drop" => {
+                        (self.id, self.given) = (told["id"].as_u64().unwrap(), 0);
+                        self.from = told["at"].as_u64();
+                    }
                     "pcm" => {
                         let data = told["data"].as_str().unwrap();
                         let filled = data.trim_end_matches('=').len();
@@ -398,6 +404,7 @@ mod tests {
         std::thread::sleep(TURN * 2);
         t.take();
         assert!(t.given <= ahead(&t) && t.at() == 0.0);
+        assert_eq!(t.from, Some(0));
         // From the middle there is as much less of it.
         let middle = of / 2.0;
         let before = t.id;
@@ -405,6 +412,7 @@ mod tests {
         assert_eq!(t.event(), MF_MEDIA_ENGINE_EVENT_SEEKED.0);
         t.until("it is begun anew", |t| t.id != before && t.given > 0);
         assert!((t.at() - middle).abs() < 0.01);
+        assert_eq!(t.from, Some((middle * 1000.0).round() as u64));
         while t.ends == 0 {
             let given = t.given;
             t.far.tells(t.id, given);

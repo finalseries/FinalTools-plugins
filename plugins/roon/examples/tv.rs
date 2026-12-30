@@ -1,5 +1,5 @@
 //! A song from YouTube on the TV at an address, without the plug-in around it: `cargo run -p roon --example tv --
-//! <address:8009> <id of the song> [seconds]`. It is heard there, rests, goes on, is put to another place, and goes on here
+//! <address:8009> <id of the song> [seconds [title artist]]`. With its title and artist there are its words too. It is heard there, rests, goes on, is put to another place, and goes on here
 //! without a sound. An address of this computer is a TV that is made up, and not encrypted.
 
 use std::net::{SocketAddr, TcpStream};
@@ -12,6 +12,7 @@ use roon::cast::{self, find::Tv, Dial, How};
 use roon::kept::{Kept, Source};
 use roon::keys::{Keys, Press};
 use roon::link::{Desk, Input, News, Order, Way};
+use roon::lyrics;
 use roon::player::Player;
 use roon::sood::Server;
 use roon::tube::{deck::Track, Heard, Tools, OUTPUT};
@@ -51,15 +52,18 @@ fn main() {
         .expect("an address");
     let id = args.next().expect("the id of a song");
     let long = args.next().and_then(|a| a.parse().ok()).unwrap_or(12);
+    let title = args.next().unwrap_or("试听".into());
+    let artist = args.next().unwrap_or("FinalTools".into());
     let folder = std::env::temp_dir().join("roon-tv-example");
     std::fs::create_dir_all(&folder).expect("a folder");
 
     let (orders, inputs) = channel();
     let (ring, rings) = channel();
-    let mut player = Player::new(
-        orders.clone(),
-        Arc::new(move || ring.send(()).unwrap_or(())),
-    );
+    let (ring_too, rings_too) = channel();
+    let bell = move || {
+        let _ = (ring.send(()), ring_too.send(()));
+    };
+    let mut player = Player::new(orders.clone(), Arc::new(bell));
     player.from(Source::YouTube);
     let far = player.far();
     let player = Arc::new(Mutex::new(player));
@@ -70,6 +74,8 @@ fn main() {
     (kept.tube.muted, kept.tube.radio) = (true, false);
     let mut desk = Desk::new(Out(player.clone()), kept);
     desk.far = far;
+    let site = lyrics::internet();
+    lyrics::follow(player.clone(), site, folder.clone(), rings_too);
     let back = orders.clone();
     std::thread::spawn(move || roon::source::work(desk, &back, inputs, || Tools::new(&folder)));
     let dial: Dial = match at.ip().is_loopback() {
@@ -92,13 +98,14 @@ fn main() {
             let zone = player.live();
             let playing = zone.and_then(|z| z.playing.as_ref());
             eprintln!(
-                "{:5.1} s: {:?} at {:?}, the TV {:?}, silent {:?}, volume {:?}",
+                "{:5.1} s: {:?} at {:?}, the TV {:?}, silent {:?}, volume {:?}, words {}",
                 began.elapsed().as_secs_f32(),
                 zone.map(|z| z.state),
                 playing.and_then(|p| p.position),
                 player.screens().how,
                 player.silent(),
                 zone.and_then(|z| z.outputs[0].volume.as_ref()?.value),
+                player.words().is_some_and(|w| *w != lyrics::Words::None),
             );
         }
     };
@@ -107,9 +114,10 @@ fn main() {
         lock(&player).order(Order::Control { zone, what });
     };
     let track = Track {
+        image: Some(format!("https://i.ytimg.com/vi/{id}")),
         id,
-        title: "试听".into(),
-        artist: "FinalTools".into(),
+        title,
+        artist,
         ..Track::default()
     };
     let song = Heard::Do(Act::Now, Arc::new(vec![track]));

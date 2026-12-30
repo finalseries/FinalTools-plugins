@@ -119,7 +119,7 @@ impl Far {
     pub fn place(&self, on: bool) {
         let mut own = lock(&self.own);
         if own.wanted != on {
-            self.silence(&mut own);
+            self.silence(&mut own, None);
             own.wanted = on;
         }
         self.bell.notify_all();
@@ -134,23 +134,27 @@ impl Far {
         }
     }
 
-    fn silence(&self, own: &mut Own) {
+    fn silence(&self, own: &mut Own, from: Option<f64>) {
         own.anew();
         if own.there {
-            let drop = json!({"t": "drop", "id": own.id});
+            let mut drop = json!({"t": "drop", "id": own.id});
+            if let Some(from) = from {
+                drop["at"] = json!((from * 1000.0).round() as u64);
+            }
             own.says.push(drop);
         }
     }
 
     // For the one who has the music.
 
-    /// Nothing of what was put here before is wanted any more. The number for what comes now; none while there is no TV.
-    pub fn begin(&self) -> Option<u64> {
+    /// Nothing of what was put here before is wanted any more. The number for what comes now; none while there is no TV. With
+    /// `from`, where in the song that begins, the words there go by what is heard.
+    pub fn begin(&self, from: Option<f64>) -> Option<u64> {
         let mut own = lock(&self.own);
         if !own.wanted || !own.there {
             return None;
         }
-        self.silence(&mut own);
+        self.silence(&mut own, from);
         self.bell.notify_all();
         Some(own.id)
     }
@@ -159,7 +163,7 @@ impl Far {
     pub fn over(&self, id: u64) {
         let mut own = lock(&self.own);
         if own.is(id) {
-            self.silence(&mut own);
+            self.silence(&mut own, None);
         }
     }
 
@@ -232,7 +236,7 @@ impl Far {
     pub fn comes(&self) {
         let mut own = lock(&self.own);
         own.there = true;
-        self.silence(&mut own);
+        self.silence(&mut own, None);
         self.bell.notify_all();
     }
 
@@ -288,19 +292,19 @@ pub mod tests {
     #[test]
     fn it_is_for_a_tv_that_is_there_and_for_nobody_else_meanwhile() {
         let far = Far::default();
-        assert_eq!((far.at(), far.begin()), (At::Here, None));
+        assert_eq!((far.at(), far.begin(None)), (At::Here, None));
         far.place(true);
-        assert_eq!((far.at(), far.begin()), (At::Nowhere, None));
+        assert_eq!((far.at(), far.begin(None)), (At::Nowhere, None));
         far.comes();
         assert_eq!((far.at(), told(&far)), (At::There, vec!["drop".into()]));
-        let id = far.begin().unwrap();
+        let id = far.begin(Some(12.3456)).unwrap();
         far.give(id, 48000, &[[0.5, -1.0], [2.0, 0.0]]);
         far.hold(id, false);
         far.hold(id, false);
         far.loud(id, 0.5);
         far.end(id);
         let all = far.take();
-        assert_eq!(all[0], json!({"t": "drop", "id": id}));
+        assert_eq!(all[0], json!({"t": "drop", "id": id, "at": 12346}));
         // 0x4000, -0x8000, no more than there is, and nothing.
         let data = base64(&[0, 0x40, 0, 0x80, 0xff, 0x7f, 0, 0]);
         assert_eq!(
@@ -318,7 +322,7 @@ pub mod tests {
         far.tells(id, 2);
         assert_eq!(far.heard(id).unwrap().frames, 2);
         // What is late is of nothing that is wanted.
-        let next = far.begin().unwrap();
+        let next = far.begin(None).unwrap();
         far.tells(id, 9);
         far.give(id, 48000, &[[0.0; 2]]);
         assert!(far.heard(id).is_none() && far.heard(next).unwrap().frames == 0);
@@ -335,7 +339,7 @@ pub mod tests {
         let far = Far::default();
         far.place(true);
         far.comes();
-        let id = far.begin().unwrap();
+        let id = far.begin(None).unwrap();
         far.take();
         far.give(id, 192_000, &vec![[0.1; 2]; PIECE * 2 + 1]);
         let all = far.take();

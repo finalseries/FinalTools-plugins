@@ -5,7 +5,9 @@ use crate::air::{Far, AHEAD, PIECE, TURN};
 
 /// Plays as long as the rate stays the same and the TV is there. What that did not say it heard is heard once more by the next.
 pub fn song(desk: &Shared, far: &Far, rate: u32) {
-    let Some(mut id) = far.begin() else { return };
+    let Some(mut id) = far.begin(None) else {
+        return;
+    };
     desk.is_far(true);
     let most = u64::from(rate) * AHEAD.as_millis() as u64 / 1000;
     let mut to = vec![[0.0; 2]; PIECE];
@@ -45,7 +47,7 @@ pub fn song(desk: &Shared, far: &Far, rate: u32) {
                 continue;
             }
             Fill::Drop => {
-                let Some(next) = far.begin() else { return };
+                let Some(next) = far.begin(None) else { return };
                 (id, given, heard, ended) = (next, 0, 0, false);
                 desk.dropped();
                 continue;
