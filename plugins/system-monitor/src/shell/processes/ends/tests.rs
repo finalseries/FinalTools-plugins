@@ -2,7 +2,7 @@
 
 use gpui::{Entity, KeyDownEvent, Keystroke, Modifiers, TestAppContext, VisualTestContext};
 
-use super::super::super::tests::{asks, at, key, press, tab_to, wait, Stage};
+use super::super::super::tests::{asks, at, key, press, tab_to, until, wait, Stage};
 use super::super::super::{controls, Duration, Letter, READY};
 use super::super::tests::{few, give, in_order, open, word};
 use super::super::{LIST, SEARCH, VIEW};
@@ -554,7 +554,8 @@ fn another_question_or_an_old_answer_ends_nothing(cx: &mut TestAppContext) {
     });
     assert_eq!(asks(&shell, cx), None);
     planned(&shell, cx, Ok(one(1, "top.exe")));
-    // The window closes: as if it was cancelled.
+    // The window closes: as if it was cancelled. It would wait for the order of the list to be written down.
+    until(&shell, cx, |s| !s.settings.has_changes());
     assert!(shell.update_in(cx, |s, window, cx| s.may_close(window, cx)));
     assert_eq!(confirmed(&shell, cx), 0);
 }
