@@ -6,6 +6,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::{implement, w, Ref, Result};
@@ -39,7 +40,8 @@ use windows::Win32::UI::Input::{
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::draw::{self, Colours};
+use crate::draw::{self, Painter, Scene};
+use crate::motion::Motion;
 use crate::{shape, Hears, Part, Say, MOST};
 
 const CLASS: windows::core::PCWSTR = w!("FinalToolsDragRing");
@@ -47,14 +49,13 @@ const CLASS: windows::core::PCWSTR = w!("FinalToolsDragRing");
 const TOLD: u32 = WM_APP;
 /// The ring is of no use for what is dragged.
 const AWAY: u32 = WM_APP + 1;
-/// Timers of the two windows.
-const COMES: usize = 1;
-const GOES: usize = 2;
-/// Milliseconds: from hardly seen to all of it in five of these.
-const STEP: u32 = 15;
-const STEPS: u8 = 5;
-const DONE: u32 = 3_500;
-const FAILED: u32 = 8_000;
+/// The timer, as often as Windows has one: about 64 times a second.
+const MOVES: usize = 1;
+const STEP: u32 = 10;
+/// How long it is there after the last that was said, when that was the end of it, and when nothing more comes.
+const DONE: Duration = Duration::from_millis(3_500);
+const FAILED: Duration = Duration::from_millis(8_000);
+const SILENT: Duration = Duration::from_millis(10_000);
 
 pub enum Do {
     Say(Say),
@@ -94,7 +95,7 @@ pub fn start(hears: Box<dyn Hears>) -> io::Result<Link> {
         // SAFETY: the thread is new and has nothing of its own yet.
         match unsafe { open(hears, heard) } {
             Ok(target) => {
-                let window = with(|s| s.ring);
+                let window = with(|s| s.windows[RING]);
                 let _ = ready.send(Ok(window.0 as isize));
                 // SAFETY: as above.
                 unsafe { run(window, target) };
@@ -122,25 +123,49 @@ enum Phase {
     Seen,
 }
 
+/// A ring that is seen, or what is left of one.
+struct Disc {
+    parts: Vec<Part>,
+    /// How many files there are.
+    files: usize,
+    motion: Motion,
+    say: Option<Say>,
+    opened: Instant,
+    /// When that was said, or it was dropped.
+    said: Instant,
+    /// The middle.
+    at: (i32, i32),
+    scale: f32,
+    /// Files are over it as far as this.
+    reach: Option<f32>,
+    /// There is a picture of it as it is now.
+    is_drawn: bool,
+}
+
 struct State {
     hears: Box<dyn Hears>,
     heard: Receiver<Do>,
-    ring: HWND,
-    /// What is said.
-    pill: HWND,
+    painter: Painter,
     dark: bool,
     /// Where the button went down, with Ctrl.
     down: Option<POINT>,
     phase: Phase,
-    /// The middle of the ring, and that of what is said after.
+    /// The window files are dragged to, and that of what is said after.
+    windows: [HWND; 2],
+    discs: [Option<Disc>; 2],
+    /// Of the ring that waits.
     middle: (i32, i32),
     scale: f32,
+    reach: f32,
     files: Vec<PathBuf>,
-    parts: Vec<Part>,
     chosen: Option<usize>,
-    /// Of [`STEPS`].
-    seen: u8,
+    /// When everything moved last.
+    moved: Instant,
 }
+
+/// Which of the two.
+const RING: usize = 0;
+const AFTER: usize = 1;
 
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
@@ -173,21 +198,23 @@ unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget
                 how, CLASS, None, WS_POPUP, 0, 0, 1, 1, None, None, module, None,
             )
         };
-        let (ring, pill) = (make()?, make()?);
+        let windows = [make()?, make()?];
+        let ring = windows[RING];
         STATE.set(Some(State {
             hears,
             heard,
-            ring,
-            pill,
+            painter: Painter::default(),
             dark: false,
             down: None,
             phase: Phase::Hidden,
+            windows,
+            discs: [None, None],
             middle: (0, 0),
             scale: 1.0,
+            reach: 0.0,
             files: Vec::new(),
-            parts: Vec::new(),
             chosen: None,
-            seen: 0,
+            moved: Instant::now(),
         }));
         let target: IDropTarget = Target.into();
         RegisterDragDrop(ring, &target)?;
@@ -222,9 +249,9 @@ unsafe fn run(ring: HWND, target: IDropTarget) {
         let _ = listen(RIDEV_REMOVE, HWND::default());
         let _ = RevokeDragDrop(ring);
         drop(target);
-        let pill = with(|s| s.pill);
-        let _ = DestroyWindow(pill);
-        let _ = DestroyWindow(ring);
+        for window in with(|s| s.windows) {
+            let _ = DestroyWindow(window);
+        }
         STATE.set(None);
         OleUninitialize();
     }
@@ -240,7 +267,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         TOLD => {
             while let Ok(what) = with(|s| s.heard.try_recv()) {
                 match what {
-                    Do::Say(say) => tell(&say),
+                    Do::Say(say) => tell(say),
                     Do::Dark(dark) => with(|s| s.dark = dark),
                     // SAFETY: ends the loop of this thread.
                     Do::End => unsafe { PostQuitMessage(0) },
@@ -249,21 +276,27 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             return LRESULT(0);
         }
         AWAY => {
-            hide();
+            // Another drag may have begun since.
+            if with(|s| s.phase != Phase::Seen) {
+                hide();
+            }
             return LRESULT(0);
         }
-        WM_TIMER if w.0 == COMES => {
-            comes();
-            return LRESULT(0);
-        }
-        WM_TIMER if w.0 == GOES => {
-            quiet(window);
+        WM_TIMER if w.0 == MOVES => {
+            moves();
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONUP if with(|s| s.pill) == window => {
-            quiet(window);
-            with(|s| s.hears.clicked());
+        WM_LBUTTONUP if with(|s| s.windows[AFTER]) == window => {
+            with(|s| {
+                let Some(disc) = &mut s.discs[AFTER] else {
+                    return;
+                };
+                if matches!(disc.say, Some(Say::Done { .. } | Say::Failed { .. })) {
+                    disc.motion.goes();
+                    s.hears.clicked();
+                }
+            });
             return LRESULT(0);
         }
         _ => {}
@@ -327,10 +360,10 @@ fn moved(buttons: u32) {
         return;
     }
     if phase == Phase::Waits {
-        let (middle, scale) = with(|s| (s.middle, s.scale));
+        let (middle, reach) = with(|s| (s.middle, s.reach));
         let at = pointer();
         let far = ((at.x - middle.0) as f32).hypot((at.y - middle.1) as f32);
-        if far > shape::OUTER * scale {
+        if far > reach {
             hide();
         }
         return;
@@ -350,20 +383,34 @@ fn moved(buttons: u32) {
 /// The ring is there from now on, though nobody sees it.
 fn wait_at(at: POINT) {
     let (screen, scale) = screen(at);
-    let side = draw::side(scale);
-    let middle = shape::middle((at.x, at.y), side as i32 / 2, screen);
+    let middle = shape::middle((at.x, at.y), scale, screen);
+    let reach = shape::reach((at.x, at.y), middle, scale);
     let ring = with(|s| {
-        (s.phase, s.middle, s.scale) = (Phase::Waits, middle, scale);
-        s.ring
+        (s.phase, s.middle, s.scale, s.reach) = (Phase::Waits, middle, scale, reach);
+        s.discs[RING] = None;
+        s.windows[RING]
     });
+    let side = draw::side(scale);
     let Some(mut all) = Pixmap::new(side, side) else {
         return;
     };
-    // Where there is nothing at all, a window is not hit.
-    for dot in all.data_mut().as_chunks_mut::<4>().0 {
-        dot[3] = 1;
+    draw::reaches(&mut all, reach);
+    is_there(ring, true);
+    show(ring, &all, middle);
+    raise(ring);
+}
+
+/// Whether the mouse finds this window.
+fn is_there(window: HWND, there: bool) {
+    // SAFETY: a window of this thread.
+    unsafe {
+        let old = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        let through = WS_EX_TRANSPARENT.0 as isize;
+        let new = if there { old & !through } else { old | through };
+        if new != old {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, new);
+        }
     }
-    show(ring, &all, middle, 255);
 }
 
 /// The part of a screen programs may use, and how large things are on it.
@@ -388,75 +435,140 @@ fn screen(at: POINT) -> ((i32, i32, i32, i32), f32) {
     ((left, top, right, bottom), x as f32 / 96.0)
 }
 
+/// There is no ring any more. One that is seen fades, and is no place for files while it does.
 fn hide() {
-    let ring = with(|s| {
+    let (ring, fades) = with(|s| {
         s.phase = Phase::Hidden;
         s.files = Vec::new();
-        s.parts = Vec::new();
         s.chosen = None;
-        s.ring
+        let disc = &mut s.discs[RING];
+        if let Some(disc) = disc {
+            disc.motion.goes();
+            disc.reach = None;
+        }
+        (s.windows[RING], disc.is_some())
     });
-    // SAFETY: a window of this thread.
-    unsafe {
-        let _ = KillTimer(Some(ring), COMES);
-        let _ = ShowWindow(ring, SW_HIDE);
+    is_there(ring, false);
+    if !fades {
+        // SAFETY: a window of this thread.
+        let _ = unsafe { ShowWindow(ring, SW_HIDE) };
     }
 }
 
-/// Draws the ring as it is now.
-fn draw_ring() {
-    let drawn = with(|s| {
-        let labels: Vec<&str> = s.parts.iter().map(|p| p.label.as_str()).collect();
-        let middle = format!("{} 个文件", s.files.len());
-        let colours = Colours::of(s.dark);
-        let map = draw::ring(&labels, s.chosen, &middle, colours, s.scale)?;
-        Some((map, s.ring, s.middle, covers(s.seen)))
+/// Has everything move from now on, until there is nothing left.
+fn go() {
+    let ring = with(|s| {
+        s.moved = Instant::now();
+        s.windows[RING]
     });
-    if let Some((map, ring, middle, covers)) = drawn {
-        show(ring, &map, middle, covers);
-    }
+    // SAFETY: a window of this thread. One that is there already is set anew.
+    unsafe { SetTimer(Some(ring), MOVES, STEP, None) };
 }
 
-fn covers(seen: u8) -> u8 {
-    (255 * u32::from(seen) / u32::from(STEPS)) as u8
+/// What becomes of a window.
+enum Turn {
+    Shows(Pixmap, (i32, i32)),
+    Goes,
 }
 
-fn comes() {
-    let (ring, seen) = with(|s| {
-        s.seen = (s.seen + 1).min(STEPS);
-        (s.ring, s.seen)
+fn moves() {
+    let turns = with(|s| {
+        let now = Instant::now();
+        let seconds = now.duration_since(s.moved).as_secs_f32();
+        s.moved = now;
+        [RING, AFTER].map(|n| s.turn(n, now, seconds))
     });
-    let blend = blend(covers(seen));
-    // SAFETY: a window of this thread; only how much of it is seen changes.
-    unsafe {
-        let _ = UpdateLayeredWindow(
-            ring,
-            None,
-            None,
-            None,
-            None,
-            None,
-            COLORREF(0),
-            Some(&blend),
-            ULW_ALPHA,
-        );
-        if seen == STEPS {
-            let _ = KillTimer(Some(ring), COMES);
+    let windows = with(|s| s.windows);
+    for (window, turn) in windows.into_iter().zip(turns) {
+        match turn {
+            Some(Turn::Shows(map, at)) => show(window, &map, at),
+            // SAFETY: a window of this thread.
+            Some(Turn::Goes) => unsafe {
+                let _ = ShowWindow(window, SW_HIDE);
+            },
+            None => {}
         }
     }
+    let is_over = with(|s| {
+        let is_over = s.discs.iter().all(Option::is_none);
+        if is_over {
+            s.painter.forget();
+        }
+        is_over
+    });
+    if is_over {
+        // SAFETY: a window of this thread.
+        let _ = unsafe { KillTimer(Some(windows[RING]), MOVES) };
+    }
 }
 
-fn blend(covers: u8) -> BLENDFUNCTION {
+impl State {
+    fn turn(&mut self, n: usize, now: Instant, seconds: f32) -> Option<Turn> {
+        let disc = self.discs[n].as_mut()?;
+        disc.motion.step(seconds);
+        if n == AFTER {
+            let stays = match disc.say {
+                None => SILENT,
+                // The work says when it ends, however long it takes.
+                Some(Say::Going { .. }) => Duration::MAX,
+                Some(Say::Done { .. }) => DONE,
+                Some(Say::Failed { .. }) => FAILED,
+            };
+            if now.duration_since(disc.said) > stays {
+                disc.motion.goes();
+            }
+        }
+        if disc.motion.is_gone() {
+            self.discs[n] = None;
+            return Some(Turn::Goes);
+        }
+        self.picture(n, now)
+    }
+
+    /// None if the last one is still right.
+    fn picture(&mut self, n: usize, now: Instant) -> Option<Turn> {
+        let disc = self.discs[n].as_mut()?;
+        let since = |then: Instant| now.duration_since(then).as_secs_f32();
+        let said = since(disc.said);
+        // The arrow shimmers, the lamps run, and a tick is drawn.
+        let is_still = match disc.say {
+            None if n == RING => self.chosen.is_none(),
+            None | Some(Say::Going { count: None, .. }) => false,
+            Some(_) => said > 0.5,
+        };
+        let rests = is_still && disc.motion.rests();
+        if rests && disc.is_drawn {
+            return None;
+        }
+        disc.is_drawn = rests;
+        let mut map = self.painter.paint(&Scene {
+            parts: &disc.parts,
+            files: disc.files,
+            now: disc.motion.now(),
+            say: disc.say.as_ref(),
+            time: since(disc.opened),
+            said,
+            dark: self.dark,
+            scale: disc.scale,
+        })?;
+        if let Some(reach) = disc.reach {
+            draw::reaches(&mut map, reach);
+        }
+        Some(Turn::Shows(map, disc.at))
+    }
+}
+
+fn blend() -> BLENDFUNCTION {
     BLENDFUNCTION {
         BlendOp: AC_SRC_OVER as u8,
-        SourceConstantAlpha: covers,
+        SourceConstantAlpha: 255,
         AlphaFormat: AC_SRC_ALPHA as u8,
         ..BLENDFUNCTION::default()
     }
 }
 
-/// Puts the picture into the window, with its middle there, over all others.
-fn show(window: HWND, map: &Pixmap, middle: (i32, i32), covers: u8) {
+/// Puts the picture into the window, with its middle there.
+fn show(window: HWND, map: &Pixmap, middle: (i32, i32)) {
     let (width, height) = (map.width() as i32, map.height() as i32);
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
@@ -496,54 +608,83 @@ fn show(window: HWND, map: &Pixmap, middle: (i32, i32), covers: u8) {
                 Some(dc),
                 Some(&POINT::default()),
                 COLORREF(0),
-                Some(&blend(covers)),
+                Some(&blend()),
                 ULW_ALPHA,
             );
             SelectObject(dc, old);
             let _ = DeleteObject(picture.into());
         }
         let _ = DeleteDC(dc);
+    }
+}
+
+/// To be seen, over all others.
+fn raise(window: HWND) {
+    // SAFETY: a window of this thread.
+    unsafe {
         let how = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW;
         let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, how);
     }
 }
 
-fn tell(say: &Say) {
-    let (pill, middle, scale, dark) = with(|s| (s.pill, s.middle, s.scale, s.dark));
-    if let Some(map) = draw::pill(say, Colours::of(dark), scale) {
-        let at = POINT {
-            x: middle.0,
-            y: middle.1,
-        };
-        let (left, top, right, bottom) = screen(at).0;
-        let half = (map.width() as i32 / 2, map.height() as i32 / 2);
-        let fit = |at: i32, from: i32, to: i32| at.min(to).max(from);
-        let at = (
-            fit(at.x, left + half.0, right - half.0),
-            fit(at.y, top + half.1, bottom - half.1),
-        );
-        show(pill, &map, at, 255);
-    }
-    let stays = match say {
-        Say::Going(..) => None,
-        Say::Done(_) => Some(DONE),
-        Say::Failed(_) => Some(FAILED),
-    };
-    // SAFETY: a window of this thread.
-    unsafe {
-        let _ = KillTimer(Some(pill), GOES);
-        if let Some(stays) = stays {
-            SetTimer(Some(pill), GOES, stays, None);
-        }
+/// Said by the last ring, or where it was if nothing is left of it.
+fn tell(say: Say) {
+    let opens = with(|s| {
+        let now = Instant::now();
+        let opens = s.discs[AFTER].is_none();
+        let disc = s.discs[AFTER].get_or_insert_with(|| Disc {
+            parts: Vec::new(),
+            files: 0,
+            motion: Motion::opens_small(),
+            say: None,
+            opened: now,
+            said: now,
+            at: s.middle,
+            scale: s.scale,
+            reach: None,
+            is_drawn: false,
+        });
+        // It may just have been going away.
+        disc.motion.comes();
+        disc.motion.done(match &say {
+            Say::Going { count: None, .. } => 0.0,
+            Say::Going {
+                count: Some((done, all)),
+                ..
+            } => *done as f32 / (*all).max(1) as f32,
+            Say::Done { .. } | Say::Failed { .. } => 1.0,
+        });
+        (disc.say, disc.said, disc.is_drawn) = (Some(say), now, false);
+        opens.then_some(s.windows[AFTER])
+    });
+    if let Some(after) = opens {
+        go();
+        moves();
+        is_there(after, true);
+        raise(after);
     }
 }
 
-fn quiet(pill: HWND) {
+/// What the ring was goes on as the other one, so that files can be dragged again while the work goes on.
+fn drops() {
+    let after = with(|s| {
+        let mut disc = s.discs[RING].take()?;
+        disc.motion.drops();
+        (disc.said, disc.reach, disc.is_drawn) = (Instant::now(), None, false);
+        s.discs[AFTER] = Some(disc);
+        s.phase = Phase::Hidden;
+        s.chosen = None;
+        Some(s.windows)
+    });
+    let Some([ring, after]) = after else {
+        return;
+    };
+    moves();
+    is_there(after, true);
+    raise(after);
+    is_there(ring, false);
     // SAFETY: a window of this thread.
-    unsafe {
-        let _ = KillTimer(Some(pill), GOES);
-        let _ = ShowWindow(pill, SW_HIDE);
-    }
+    let _ = unsafe { ShowWindow(ring, SW_HIDE) };
 }
 
 #[implement(IDropTarget)]
@@ -597,10 +738,23 @@ fn answer(effect: *mut DROPEFFECT, takes: bool) {
 fn under() -> Option<usize> {
     let at = pointer();
     with(|s| {
-        let x = (at.x - s.middle.0) as f32 / s.scale;
-        let y = (at.y - s.middle.1) as f32 / s.scale;
-        shape::at(x, y, s.parts.len())
+        let disc = s.discs[RING].as_ref()?;
+        let x = (at.x - disc.at.0) as f32 / disc.scale;
+        let y = (at.y - disc.at.1) as f32 / disc.scale;
+        shape::at(x, y, disc.parts.iter().map(|p| p.way))
     })
+}
+
+fn chooses(part: Option<usize>) {
+    with(|s| {
+        if std::mem::replace(&mut s.chosen, part) == part {
+            return;
+        }
+        if let Some(disc) = &mut s.discs[RING] {
+            let part = part.map(|n| (n, disc.parts[n].way));
+            disc.motion.chooses(part);
+        }
+    });
 }
 
 #[allow(non_snake_case)]
@@ -613,31 +767,38 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let files = files(data.ok()?);
-        let ring = with(|s| {
-            s.parts = match files.is_empty() {
+        let (ring, takes) = with(|s| {
+            let mut parts = match files.is_empty() {
                 true => Vec::new(),
                 false => s.hears.offers(&files),
             };
-            s.parts.truncate(MOST);
-            s.files = files;
-            s.chosen = None;
-            s.seen = 1;
-            if !s.parts.is_empty() {
-                s.phase = Phase::Seen;
-            }
-            s.ring
-        });
-        let takes = with(|s| s.phase == Phase::Seen);
-        answer(effect, takes);
-        // SAFETY: a window of this thread.
-        unsafe {
+            parts.truncate(MOST);
+            let takes = !parts.is_empty();
             if takes {
-                draw_ring();
-                SetTimer(Some(ring), COMES, STEP, None);
-            } else {
-                // Not at once: it is asked right now.
-                let _ = PostMessageW(Some(ring), AWAY, WPARAM(0), LPARAM(0));
+                let now = Instant::now();
+                s.discs[RING] = Some(Disc {
+                    parts,
+                    files: files.len(),
+                    motion: Motion::opens(),
+                    say: None,
+                    opened: now,
+                    said: now,
+                    at: s.middle,
+                    scale: s.scale,
+                    reach: Some(s.reach),
+                    is_drawn: false,
+                });
+                (s.files, s.phase, s.chosen) = (files, Phase::Seen, None);
             }
+            (s.windows[RING], takes)
+        });
+        answer(effect, takes);
+        if takes {
+            go();
+        } else {
+            // Not at once: it is asked right now.
+            // SAFETY: a window of this thread.
+            let _ = unsafe { PostMessageW(Some(ring), AWAY, WPARAM(0), LPARAM(0)) };
         }
         Ok(())
     }
@@ -645,9 +806,8 @@ impl IDropTarget_Impl for Target_Impl {
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let takes = with(|s| s.phase == Phase::Seen);
         answer(effect, takes);
-        let under = under();
-        if takes && with(|s| std::mem::replace(&mut s.chosen, under) != under) {
-            draw_ring();
+        if takes {
+            chooses(under());
         }
         Ok(())
     }
@@ -665,15 +825,18 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let under = under();
+        chooses(under);
         let chosen = with(|s| {
-            let id = s.parts.get(under?)?.id;
+            let id = s.discs[RING].as_ref()?.parts.get(under?)?.id;
             Some((std::mem::take(&mut s.files), id))
         });
         answer(effect, chosen.is_some());
-        hide();
-        if let Some((files, id)) = chosen {
-            with(|s| s.hears.chosen(files, id));
-        }
+        let Some((files, id)) = chosen else {
+            hide();
+            return Ok(());
+        };
+        drops();
+        with(|s| s.hears.chosen(files, id));
         Ok(())
     }
 }

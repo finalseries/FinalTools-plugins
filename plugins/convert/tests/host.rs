@@ -124,11 +124,12 @@ fn files_on_the_panel_become_what_was_asked_for() {
         folder.names(),
         [
             "broken.png",
+            // One of all has the name of the first in their order, whichever was dropped first.
+            "icon.pdf",
             "icon.png",
             "other.jpg",
             "other.pdf",
             "photo.jpg",
-            "photo.pdf",
             "照片 1.jpg",
             "照片 1.webp",
         ]

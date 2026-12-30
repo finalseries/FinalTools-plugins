@@ -12,6 +12,8 @@
 #![deny(unsafe_code)]
 
 mod draw;
+mod letters;
+mod motion;
 mod shape;
 #[allow(unsafe_code)]
 mod text;
@@ -20,16 +22,21 @@ mod win;
 
 use std::path::PathBuf;
 
-/// More would be too narrow to hit.
+/// More would be too near to one another.
 pub const MOST: usize = 6;
 
-/// One part of the ring.
+/// One thing to do with the files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
     /// What [`Hears::chosen`] is told.
     pub id: u8,
-    /// Two words at most.
-    pub label: String,
+    /// Capital letters and digits are of lamps; one with others is written.
+    pub name: String,
+    /// A few words below it, or none.
+    pub note: String,
+    /// Where it is: degrees from the top on, to the right. No two within 45, and best always the same for the same thing, so
+    /// that a hand learns the way.
+    pub way: u16,
 }
 
 /// Asked and told on the ring's own thread. Neither may take long: the drag waits for it.
@@ -37,17 +44,27 @@ pub trait Hears: Send + 'static {
     /// What can be done with these files, at most [`MOST`]. With nothing there is no ring, and the drag goes on as without.
     fn offers(&self, files: &[PathBuf]) -> Vec<Part>;
     fn chosen(&self, files: Vec<PathBuf>, id: u8);
-    /// The person clicked on what [`Ring::say`] last said.
+    /// The person clicked on what [`Ring::say`] last said, when that was not [`Say::Going`].
     fn clicked(&self) {}
 }
 
 /// What is said where the ring was, once something was chosen.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Say {
-    /// How much of it is done, from 0 to 1.
-    Going(f32, String),
-    Done(String),
-    Failed(String),
+    /// So many of all are done, when there is something to count.
+    Going {
+        count: Option<(usize, usize)>,
+        what: String,
+    },
+    Done {
+        what: String,
+        then: String,
+    },
+    /// Of `then` two short lines are seen.
+    Failed {
+        what: String,
+        then: String,
+    },
 }
 
 /// As long as there is this, there is the ring.
@@ -63,7 +80,7 @@ impl Ring {
         self.0.tell(win::Do::Say(say));
     }
 
-    /// Light until this is said.
+    /// Whether Windows is dark. Not until this is said.
     pub fn dark(&self, dark: bool) {
         self.0.tell(win::Do::Dark(dark));
     }
@@ -72,6 +89,7 @@ impl Ring {
 /// Pictures of it, for those who decide how it looks.
 #[doc(hidden)]
 pub mod look {
-    pub use crate::draw::{pill, ring, Colours};
+    pub use crate::draw::{Painter, Scene};
+    pub use crate::motion::Motion;
     pub use tiny_skia::Pixmap;
 }

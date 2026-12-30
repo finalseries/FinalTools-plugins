@@ -84,6 +84,40 @@ impl Job {
         }
     }
 
+    /// The same where the ring was, where there is less room.
+    fn on_ring(&self) -> Say {
+        let all = self.files.len();
+        if !self.ended {
+            let what = if self.to == To::OnePdf {
+                "合成 PDF".into()
+            } else {
+                format!("转成 {}", work::result(self.to))
+            };
+            // Of one there is nothing to count.
+            let is_one = all == 1 || self.to == To::OnePdf;
+            let done = self.results.iter().flatten().count();
+            let count = (!is_one).then_some((done, all));
+            return Say::Going { count, what };
+        }
+        let failed = self.failed();
+        if failed == 0 {
+            return Say::Done {
+                what: self.says(),
+                then: "打开文件夹".into(),
+            };
+        }
+        let mut why = self
+            .results
+            .iter()
+            .flatten()
+            .filter_map(|r| r.as_ref().err());
+        let (what, then) = match (why.next(), self.made()) {
+            (Some(why), None) if failed == 1 || self.cancelled => work::briefly(why),
+            _ => (format!("{failed} 个没转成"), "打开面板查看".into()),
+        };
+        Say::Failed { what, then }
+    }
+
     /// What was made first.
     fn made(&self) -> Option<&Path> {
         let mut results = self.results.iter().flatten();
@@ -113,9 +147,14 @@ struct Ear(Sender<Word>);
 
 impl Hears for Ear {
     fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
-        let part = |to: To| Part {
-            id: work::number(to),
-            label: work::label(to).into(),
+        let part = |to: To| {
+            let (name, note, way) = work::on_ring(to, files);
+            Part {
+                id: work::number(to),
+                name: name.into(),
+                note: note.into(),
+                way,
+            }
         };
         offers(files).into_iter().map(part).collect()
     }
@@ -371,22 +410,7 @@ impl Hub {
         if !job.from_ring {
             return;
         }
-        let says = job.says();
-        ring.say(match (job.ended, job.failed()) {
-            (false, _) => Say::Going(job.part(), says),
-            (true, 0) => Say::Done(format!("{says}，点这里查看")),
-            (true, _) => {
-                let mut why = job
-                    .results
-                    .iter()
-                    .flatten()
-                    .filter_map(|r| r.as_ref().err());
-                match (why.next(), why.next()) {
-                    (Some(why), None) if job.made().is_none() => Say::Failed(why.clone()),
-                    _ => Say::Failed(format!("{says}，打开面板查看")),
-                }
-            }
-        });
+        ring.say(job.on_ring());
     }
 
     fn draw(&mut self) {

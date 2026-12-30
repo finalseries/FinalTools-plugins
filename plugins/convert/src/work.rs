@@ -40,6 +40,37 @@ pub fn result(to: To) -> &'static str {
     ALL[usize::from(number(to))].2
 }
 
+/// On the ring: its name, a few words more if there is something to tell apart, and where it is, in degrees from the top. Each
+/// is always at the same place, so that a hand learns the way.
+pub fn on_ring(to: To, files: &[PathBuf]) -> (&'static str, &'static str, u16) {
+    let is_pdf = |f: &PathBuf| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    let each = if files.iter().any(is_pdf) {
+        "每页 1 张"
+    } else {
+        ""
+    };
+    match to {
+        To::Jpg => ("JPG", each, 0),
+        To::Png => ("PNG", each, 90),
+        To::OnePdf => ("PDF", "合成 1 份", 180),
+        To::Pdf if files.len() > 1 => ("PDF", "各 1 份", 270),
+        To::Pdf => ("PDF", "", 270),
+        To::Pages => ("PDF", "拆成单页", 270),
+    }
+}
+
+/// A reason in two parts that fit on the ring: what it is, and more of it.
+pub fn briefly(why: &str) -> (String, String) {
+    const WHAT: usize = 8;
+    let (what, then) = why.split_once(['，', '：', '（']).unwrap_or((why, ""));
+    let what = what.trim_end_matches('）');
+    if what.chars().count() > WHAT {
+        return ("没有转成".into(), what.into());
+    }
+    let then = then.trim_end_matches('）');
+    (what.into(), then.into())
+}
+
 #[derive(Serialize, Deserialize)]
 struct Order {
     to: u8,

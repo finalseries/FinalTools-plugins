@@ -80,6 +80,76 @@ fn it_says_what_came_of_it() {
 }
 
 #[test]
+fn it_says_it_shorter_on_the_ring() {
+    let says = |to, results, ended| job(to, results, ended).on_ring();
+    let going = |count, what: &str| Say::Going {
+        count,
+        what: what.into(),
+    };
+    let failed = |what: &str, then: &str| Say::Failed {
+        what: what.into(),
+        then: then.into(),
+    };
+    let because = |why: &str| Some(Err(why.into()));
+    assert_eq!(
+        says(To::Jpg, vec![made(), None], false),
+        going(Some((1, 2)), "转成 JPG")
+    );
+    assert_eq!(says(To::Png, vec![None], false), going(None, "转成 PNG"));
+    assert_eq!(
+        says(To::OnePdf, vec![None, None], false),
+        going(None, "合成 PDF")
+    );
+    assert_eq!(
+        says(To::Jpg, vec![made()], true),
+        Say::Done {
+            what: "已转成 JPG".into(),
+            then: "打开文件夹".into()
+        }
+    );
+    assert_eq!(
+        says(To::Jpg, vec![because("PDF 有密码，先去掉密码再转")], true),
+        failed("PDF 有密码", "先去掉密码再转")
+    );
+    let long = "这台电脑还不能解码 HEIC：在微软商店安装「HEIF 图像扩展」后再试";
+    assert_eq!(
+        says(To::Jpg, vec![because(long)], true),
+        failed("没有转成", "这台电脑还不能解码 HEIC")
+    );
+    assert_eq!(
+        says(To::Jpg, vec![because("读写失败（错误 5）")], true),
+        failed("读写失败", "错误 5")
+    );
+    assert_eq!(
+        says(To::Jpg, vec![made(), self::failed()], true),
+        failed("1 个没转成", "打开面板查看")
+    );
+}
+
+#[test]
+fn everything_has_its_own_place_on_the_ring() {
+    let some: [&[&str]; 6] = [
+        &["a.heic"],
+        &["a.heic", "b.png"],
+        &["a.pdf"],
+        &["a.pdf", "b.pdf"],
+        &["a.pdf", "b.jpg"],
+        &["a.jpg", "b.jpg"],
+    ];
+    for files in some {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        let offered = offers(&files);
+        let mut ways: Vec<u16> = offered
+            .iter()
+            .map(|to| work::on_ring(*to, &files).2)
+            .collect();
+        ways.sort_unstable();
+        ways.dedup();
+        assert_eq!(ways.len(), offered.len(), "{files:?}");
+    }
+}
+
+#[test]
 fn the_manifest_is_one_the_host_takes() {
     let manifest = include_str!("../../plugin.json");
     let plugin = ft_plugin_guest::core::manifest::decode(manifest).unwrap();
