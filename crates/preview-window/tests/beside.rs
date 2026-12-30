@@ -51,7 +51,7 @@ fn place(window: HWND, w: i32, h: i32) {
 #[test]
 fn it_says_what_it_shows_and_nothing_is_left_of_it() {
     let stage = Stage::new();
-    stage.file("slow.txt", "slow wait=400");
+    stage.file("slow.txt", "slow wait=2000");
     stage.file("first.txt", "first");
     stage.file("last.txt", "last");
     asks(&stage, 1, "first.txt");
@@ -65,7 +65,7 @@ fn it_says_what_it_shows_and_nothing_is_left_of_it() {
 
     // Only the last of many is told, and what is seen stays until then.
     asks(&stage, 2, "slow.txt");
-    asks(&stage, 3, "first.txt");
+    asks(&stage, 3, "slow.txt");
     asks(&stage, 4, "slow.txt");
     nap(300);
     assert!(says(window).contains("first.txt"), "{}", says(window));

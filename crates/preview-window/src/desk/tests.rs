@@ -567,10 +567,9 @@ fn beside_the_results_only_what_was_asked_for_last_is_told() {
     assert_eq!(test.desk.beside_seen(), None, "but it is not the second");
     test.beside(3, "c");
     assert_eq!(test.said(b, view("b", content("b"))), NONE);
-    assert_eq!(test.loads.values().collect::<Vec<_>>(), ["a", "c"]);
-    assert_eq!(test.desk.beside_seen(), None);
-    // The first one may be read again meanwhile.
-    test.reads("a");
+    // Nobody has the first one open any more, though it is still seen.
+    assert_eq!(test.loads.values().collect::<Vec<_>>(), ["c"]);
+    assert_eq!(test.front(BESIDE), ("a", &content("a")));
     assert_eq!(test.desk.beside_seen(), None);
     test.said(test.load("c"), view("c", card()));
     assert_eq!(test.desk.beside_seen(), Some(3));

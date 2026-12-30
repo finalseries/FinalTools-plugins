@@ -98,6 +98,14 @@ pub struct Front {
     pub run: u64,
     /// Since when a word that it is being read is held back.
     held: Option<Instant>,
+    /// It is not read any more: only what there is of it is still seen.
+    ended: bool,
+}
+
+impl Front {
+    fn end(&mut self) -> Option<Effect> {
+        (!std::mem::replace(&mut self.ended, true)).then_some(Effect::End(self.load))
+    }
 }
 
 #[derive(Debug)]
@@ -170,10 +178,15 @@ impl Desk {
         self.numbers
     }
 
-    /// Shows this beside the results, whatever the other windows do. What is seen there stays until there is something of it.
+    /// Shows this beside the results, whatever the other windows do. What is seen there stays until there is something of it, but
+    /// that file is let go of at once: it is not selected any more, and this one may take long.
     pub fn beside(&mut self, number: u32, subject: Subject, now: Instant) -> Vec<Effect> {
-        self.windows.entry(BESIDE).or_default().number = number;
-        self.begin(BESIDE, subject, now)
+        let window = self.windows.entry(BESIDE).or_default();
+        window.number = number;
+        let ends = window.front.as_mut().and_then(Front::end);
+        let mut effects: Vec<_> = ends.into_iter().collect();
+        effects.extend(self.begin(BESIDE, subject, now));
+        effects
     }
 
     /// Nothing is to be seen there any more.
@@ -298,11 +311,10 @@ impl Desk {
         if self.active == Some(id) {
             self.active = None;
         }
-        let loads = window.next.map(|n| n.load).into_iter();
-        let loads = loads.chain(window.front.map(|f| f.load));
         // What is seen goes first, whatever the rest takes.
         let mut effects = vec![Effect::Gone(id)];
-        effects.extend(loads.map(Effect::End));
+        effects.extend(window.next.map(|n| Effect::End(n.load)));
+        effects.extend(window.front.and_then(|mut f| f.end()));
         if self.windows.is_empty() {
             effects.push(Effect::Empty);
         }
@@ -472,11 +484,12 @@ fn turn(id: Id, window: &mut Window, next: Next, view: View, likings: &Likings) 
         skipped: next.skipped,
         run,
         held: None,
+        ended: false,
     };
     window.sizes |= !same;
     let before = window.front.replace(front);
     let mut effects = vec![Effect::Draw(id)];
-    effects.extend(before.map(|f| Effect::End(f.load)));
+    effects.extend(before.and_then(|mut f| f.end()));
     effects
 }
 

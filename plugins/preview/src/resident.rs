@@ -432,8 +432,10 @@ impl Resident {
         }
         let running = self.running.as_mut();
         if running.is_some_and(|r| r.tell(&Order::BesideOver)) {
-            // It is to let go of the file. If it is empty it says so.
-            self.late.get_or_insert_with(soon);
+            // It is to let go of the file. If it is empty it says so. What it was asked before that says nothing of it.
+            if self.late.is_none_or(|(_, was_asked)| was_asked) {
+                self.late = Some(soon());
+            }
         } else {
             self.broke(SILENT);
         }
@@ -1087,6 +1089,23 @@ mod tests {
         assert_eq!(test.resident.process, process);
         test.said(Some(Said::Empty(5)));
         assert!(test.resident.running.is_none());
+    }
+
+    /// The answer to what was asked before the preview was over says nothing of how it lets go of the file.
+    #[test]
+    fn one_that_hangs_once_the_preview_is_over_is_found_out() {
+        let mut test = Test::new();
+        test.beside(Some(file(1, r"C:\a.txt")));
+        test.orders.next();
+        test.resident.is_late();
+        assert!(matches!(test.orders.next(), Some(Order::Ask)));
+        test.beside(None);
+        test.said(Some(Said::Here));
+        assert!(matches!(test.resident.late, Some((_, false))));
+        assert!(matches!(test.orders.next(), Some(Order::BesideOver)));
+        test.resident.is_late();
+        test.resident.is_late();
+        assert!(test.resident.running.is_none(), "it says nothing more");
     }
 
     #[test]

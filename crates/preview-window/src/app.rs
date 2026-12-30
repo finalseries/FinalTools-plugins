@@ -748,7 +748,7 @@ impl App {
                     }
                 }
                 // What is seen stays until there is something else, but nothing of it is heard any more.
-                self.body(BESIDE, |body| body.hush());
+                self.tell_body(BESIDE, |body| body.hush());
                 let effects = self.desk.beside(number, subject, now);
                 self.act(effects);
                 if self.desk.window(BESIDE).is_some() {
@@ -1320,8 +1320,16 @@ impl App {
         self.act(effects);
     }
 
-    /// Whether anything came of it.
+    /// What the person does to it. Whether anything came of it. Nothing does beside the results while another file is on its way
+    /// there: what is still seen is not selected any more, and would play on where nobody sees it.
     fn body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) -> bool {
+        if id == BESIDE && self.desk.awaited(BESIDE).is_some() {
+            return false;
+        }
+        self.tell_body(id, how)
+    }
+
+    fn tell_body(&mut self, id: Id, how: impl FnOnce(&mut dyn body::Body) -> Did) -> bool {
         let Some(open) = self.open.get_mut(&id) else {
             return false;
         };
@@ -1903,7 +1911,7 @@ impl App {
         }
         self.quiet();
         for id in ticks {
-            if self.body(id, |body| body.tick(now)) {
+            if self.tell_body(id, |body| body.tick(now)) {
                 // What it says may be something else now, and is read aloud then.
                 if let Some(open) = self.open.get_mut(&id).filter(|_| id != BESIDE) {
                     open.aloud.get_or_insert(now + ALOUD);
@@ -1916,7 +1924,7 @@ impl App {
     fn hush(&mut self) {
         let all: Vec<Id> = self.open.keys().copied().collect();
         for id in all {
-            self.body(id, |body| body.hush());
+            self.tell_body(id, |body| body.hush());
         }
     }
 
@@ -1935,7 +1943,7 @@ impl App {
         };
         self.plays = Some(one);
         for id in all.into_iter().filter(|id| *id != one) {
-            self.body(id, |body| body.hush());
+            self.tell_body(id, |body| body.hush());
         }
     }
 
@@ -2173,7 +2181,12 @@ fn beside_the_results_the_last_one_is_read_and_a_window_that_cannot_be_is_told()
         }
         app.press(BESIDE, Button::Own(1));
 
-        app.words(vec![asks(4), Word::Order(Order::BesideOver)]);
+        app.words(vec![asks(4)]);
+        app.press(BESIDE, Button::Own(0));
+        assert_eq!(chosen.get(), 1, "another file is on its way");
+        assert_eq!(app.loads.len(), 1, "and the one before is let go of");
+
+        app.words(vec![Word::Order(Order::BesideOver)]);
         assert!(app.loads.is_empty() && !app.open.contains_key(&BESIDE));
         assert_eq!(app.spare.as_ref().unwrap().window(), window);
         // The device is gone, and there is no other.

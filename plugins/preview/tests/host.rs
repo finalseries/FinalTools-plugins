@@ -7,6 +7,7 @@ mod common;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use common::{is_seen, press, process_of, shows, switch, tree, until, windows, SOON};
@@ -22,6 +23,9 @@ use windows::Win32::System::Threading::{
 };
 
 const NAME: &str = "preview-plugin.exe";
+
+/// The plug-in is found by its name among all that this process started, so one test at a time has one.
+static ONE: Mutex<()> = Mutex::new(());
 
 /// When a process began.
 ///
@@ -180,6 +184,7 @@ fn pdf() -> Vec<u8> {
 
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let exe = build("preview");
     let here = (std::process::id(), birth(std::process::id()).unwrap());
     // One that is not there yet: it is removed with what is in it.
@@ -442,6 +447,7 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
 /// All of it without a window that anybody sees: FinalTools would show the one it is told of.
 #[test]
 fn it_shows_a_file_beside_the_results() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let exe = build("preview");
     let here = (std::process::id(), birth(std::process::id()).unwrap());
     let folder = common::folder::create("beside");

@@ -1,12 +1,12 @@
 //! The process the windows are in: what is said to it and what it says back, from both sides.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
@@ -288,33 +288,90 @@ fn listen(from: &mut impl Read, remote: &Remote) {
     remote.end();
 }
 
-/// The last order about what is beside the results, until it is written.
-type Newest = Arc<Mutex<Option<Vec<u8>>>>;
-
 /// The orders on their way to the process.
-struct Waiting {
-    /// None stands for the one in `newest`.
-    orders: Receiver<Option<Vec<u8>>>,
-    newest: Newest,
+#[derive(Default)]
+struct Line {
+    /// Each with whether it is about what is beside the results. There is only one that is.
+    orders: VecDeque<(bool, Vec<u8>)>,
+    /// There will be no more.
+    ended: bool,
+    /// Nobody takes them any more.
+    closed: bool,
 }
 
-impl Waiting {
-    fn frame(&self, order: Option<Vec<u8>>) -> Option<Vec<u8>> {
-        order.or_else(|| last(&self.newest).take())
-    }
+#[derive(Default)]
+struct Orders {
+    line: Mutex<Line>,
+    more: Condvar,
+}
 
+impl Orders {
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The end of the line where they are taken.
+struct Waiting(Arc<Orders>);
+
+impl Waiting {
     /// Until there will be no more.
     fn each(self, mut to: impl FnMut(Vec<u8>) -> bool) {
-        while let Ok(order) = self.orders.recv() {
-            if self.frame(order).is_some_and(|frame| !to(frame)) {
+        loop {
+            let line = self.0.line();
+            let wait = |line: &mut Line| line.orders.is_empty() && !line.ended;
+            let waited = self.0.more.wait_while(line, wait);
+            let next = waited
+                .unwrap_or_else(PoisonError::into_inner)
+                .orders
+                .pop_front();
+            let Some((_, frame)) = next else { return };
+            if !to(frame) {
                 return;
             }
         }
     }
 }
 
-fn last(newest: &Newest) -> std::sync::MutexGuard<'_, Option<Vec<u8>>> {
-    newest.lock().unwrap_or_else(PoisonError::into_inner)
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut line = self.0.line();
+        line.closed = true;
+        line.orders.clear();
+    }
+}
+
+/// The end where they are given. The process has heard all of them when its input ends.
+struct Input {
+    orders: Arc<Orders>,
+    room: usize,
+}
+
+impl Input {
+    /// Whether it is on its way, and whether it is one more: of what is to be beside the results only the last counts, and one
+    /// that was not written yet is not written any more. It comes after all that was said before it, as the others do.
+    fn give(&self, is_beside: bool, frame: Vec<u8>) -> (bool, bool) {
+        let mut line = self.orders.line();
+        if line.closed {
+            return (false, false);
+        }
+        let before = line.orders.iter().position(|(is, _)| is_beside && *is);
+        if let Some(at) = before {
+            line.orders.remove(at);
+        } else if line.orders.len() >= self.room {
+            return (false, false);
+        }
+        line.orders.push_back((is_beside, frame));
+        self.orders.more.notify_one();
+        (true, before.is_none())
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.orders.line().ended = true;
+        self.orders.more.notify_one();
+    }
 }
 
 /// The process, from the plug-in's side.
@@ -322,8 +379,7 @@ pub(crate) struct Running {
     process: Child,
     /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
     /// when this is dropped.
-    input: SyncSender<Option<Vec<u8>>>,
-    newest: Newest,
+    input: Input,
     /// How many orders it was given.
     orders: u64,
 }
@@ -331,15 +387,16 @@ pub(crate) struct Running {
 impl Running {
     /// With room for so many orders.
     fn new(process: Child, room: usize) -> (Running, Waiting) {
-        let (input, orders) = sync_channel(room);
-        let newest = Newest::default();
+        let orders = Arc::new(Orders::default());
         let running = Running {
             process,
-            input,
-            newest: newest.clone(),
+            input: Input {
+                orders: orders.clone(),
+                room,
+            },
             orders: 0,
         };
-        (running, Waiting { orders, newest })
+        (running, Waiting(orders))
     }
 
     /// `heard` is told what it says, on a thread of its own, and nothing when it is gone.
@@ -380,24 +437,11 @@ impl Running {
         Ok(running)
     }
 
-    /// False if the process does not listen. Of what is to be beside the results only the last counts: one that was not written
-    /// yet is not written any more.
+    /// False if the process does not listen.
     pub fn tell(&mut self, order: &Order) -> bool {
-        let frame = encode(order);
-        let told = if matches!(order, Order::Beside { .. } | Order::BesideOver) {
-            if last(&self.newest).replace(frame).is_some() {
-                // It goes in the place of the one before, which is counted.
-                return true;
-            }
-            let told = self.input.try_send(None).is_ok();
-            if !told {
-                last(&self.newest).take();
-            }
-            told
-        } else {
-            self.input.try_send(Some(frame)).is_ok()
-        };
-        self.orders += u64::from(told);
+        let is_beside = matches!(order, Order::Beside { .. } | Order::BesideOver);
+        let (told, is_more) = self.input.give(is_beside, encode(order));
+        self.orders += u64::from(is_more);
         told
     }
 
@@ -480,7 +524,8 @@ pub(crate) struct Deaf(Waiting);
 #[cfg(test)]
 impl Deaf {
     pub fn next(&self) -> Option<Order> {
-        decode(&self.0.frame(self.0.orders.try_recv().ok()?)?)
+        let (_, frame) = self.0 .0.line().orders.pop_front()?;
+        decode(&frame)
     }
 }
 
@@ -667,7 +712,35 @@ mod tests {
         assert!(matches!(orders.next(), Some(Order::Close)));
         assert!(running.tell(&Order::BesideOver) && running.is_done(4));
         assert!(matches!(orders.next(), Some(Order::BesideOver)));
+
+        // Nobody takes them any more: no order gets there, not even in the place of one that waits.
+        assert!(running.tell(&beside(102)));
+        drop(orders);
+        assert!(!running.tell(&beside(103)) && !running.tell(&Order::Close));
+        assert!(running.is_done(5));
         running.dismiss().wait();
+    }
+
+    #[test]
+    fn the_last_that_is_beside_the_results_comes_after_all_that_was_said_before_it() {
+        let process = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let (mut running, waiting) = Running::new(process, WAITING);
+        let rules = Order::Rules(Rules::default());
+        for order in [Order::BesideOver, rules, Order::BesideOver, Order::Ask] {
+            assert!(running.tell(&order));
+        }
+        assert!(running.is_done(3));
+        running.dismiss().wait();
+        // What was said before the end is still written.
+        let mut all = Vec::new();
+        waiting.each(|frame| {
+            all.push(decode(&frame).unwrap());
+            true
+        });
+        assert!(matches!(
+            all[..],
+            [Order::Rules(_), Order::BesideOver, Order::Ask]
+        ));
     }
 
     #[test]
