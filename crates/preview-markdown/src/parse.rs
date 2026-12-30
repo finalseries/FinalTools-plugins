@@ -526,13 +526,19 @@ impl<'a> Builder<'a> {
     }
 
     fn link(&mut self, dest: String, title: String) -> u32 {
-        let next = number(self.document.links.len());
-        let (to, goes) = judge(&dest);
-        let known = *self.links.entry((dest, title.clone())).or_insert(next);
-        if known == next {
-            self.document.links.push(Link { to, title, goes });
-        }
-        known
+        *self
+            .links
+            .entry((dest, title))
+            .or_insert_with_key(|(dest, title)| {
+                let next = number(self.document.links.len());
+                let (to, goes) = judge(dest);
+                self.document.links.push(Link {
+                    to,
+                    title: title.clone(),
+                    goes,
+                });
+                next
+            })
     }
 
     /// Something with blocks in it.
@@ -671,6 +677,30 @@ impl<'a> Builder<'a> {
             self.finish(end);
         }
     }
+}
+
+#[test]
+fn links_are_shared_only_by_original_destination_and_title() {
+    use crate::link::{Goes, Nowhere};
+
+    let body = Body::new("", 0, 0);
+    let mut builder = Builder::new(&body, vec![]);
+    // A line separator and its escaped form look the same once written.
+    let raw = "https://example.invalid/\u{2028}";
+    let escaped = "https://example.invalid/%E2%80%A8";
+    assert_eq!(builder.link(raw.into(), "one".into()), 0);
+    assert_eq!(builder.link(escaped.into(), "one".into()), 1);
+    assert_eq!(builder.link(escaped.into(), "two".into()), 2);
+    assert_eq!(builder.link(raw.into(), "one".into()), 0);
+    assert_eq!(builder.link(escaped.into(), "one".into()), 1);
+
+    let links = &builder.document.links;
+    assert_eq!(links.len(), 3);
+    assert_eq!(links[0].to, links[1].to);
+    assert_eq!(links[0].goes, Goes::Nowhere(Nowhere::Malformed));
+    assert!(matches!(links[1].goes, Goes::Web(_)));
+    assert_eq!(links[1].title, "one");
+    assert_eq!(links[2].title, "two");
 }
 
 fn is_reference(link: LinkType) -> bool {
