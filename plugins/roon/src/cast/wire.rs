@@ -114,9 +114,15 @@ pub type Dial = Arc<dyn Fn(SocketAddr) -> io::Result<Box<dyn Line>> + Send + Syn
 
 pub fn dial() -> Dial {
     Arc::new(|at| {
-        let socket = plain(at)?;
+        let mut socket = plain(at)?;
         let wrong = |e| io::Error::new(ErrorKind::InvalidData, e);
-        let tls = client(at).map_err(wrong)?;
+        let mut tls = client(at).map_err(wrong)?;
+        // A slow TV takes longer than a turn for its part of this.
+        socket.set_read_timeout(Some(CONNECTS))?;
+        while tls.is_handshaking() {
+            tls.complete_io(&mut socket)?;
+        }
+        socket.set_read_timeout(Some(TURN))?;
         Ok(Box::new(StreamOwned::new(tls, socket)))
     })
 }
@@ -255,6 +261,25 @@ impl Wire {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn a_slow_tv_has_longer_than_a_turn_to_begin() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let tv = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let read = socket.read(&mut [0; 4096]).unwrap();
+            std::thread::sleep(TURN * 4);
+            read
+        });
+        // It is waited for until it says that it goes, and not given up before.
+        let wrong = dial()(at).err().unwrap().kind();
+        assert!(!matches!(
+            wrong,
+            ErrorKind::TimedOut | ErrorKind::WouldBlock
+        ));
+        assert!(tv.join().unwrap() > 0);
+    }
 
     fn message(text: &str) -> Message {
         Message {

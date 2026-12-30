@@ -441,6 +441,39 @@ fn the_cover_comes_large_in_parts_and_only_for_a_tv() {
     let next = told(&mut teller, &player, now);
     assert_eq!(kinds(&next), ["song", "words", "cover", "at"]);
     assert_eq!(next[2]["data"], Value::Null);
+    // It is over before the next one came, which is not taken for one that is asked for later.
+    tell(&mut player, json!([at("playing", "歌", 0.)]));
+    let (key, side, ask) = asked().unwrap();
     player.screen(|s| s.show(None));
     assert!(player.poster().is_none());
+    player.screen(|s| s.wanted = Some(test.tv.clone()));
+    let later = asked().unwrap().2;
+    let mut came = |ask, picture: &[u8]| {
+        let (key, picture) = (key.clone(), Some(picture.to_vec()));
+        player.news(News::Picture {
+            key,
+            side,
+            ask,
+            picture,
+        });
+        player.poster().map(|p| p.map(|p| p.to_vec()))
+    };
+    assert_eq!(came(ask, b"old"), None);
+    assert_eq!(came(later, b"new"), Some(Some(b"new".to_vec())));
+}
+
+#[test]
+fn one_that_is_not_wanted_any_more_does_not_say_that_the_other_shows_it() {
+    let tv = |id: &str| Tv {
+        id: id.into(),
+        name: id.into(),
+        at: ([192, 0, 2, 7], 8009).into(),
+    };
+    let mut screens = Screens::default();
+    screens.show(Some(tv("one")));
+    screens.show(Some(tv("other")));
+    screens.shows(&tv("one"));
+    assert_eq!(screens.how, How::Opens);
+    screens.shows(&tv("other"));
+    assert_eq!(screens.how, How::Shows);
 }

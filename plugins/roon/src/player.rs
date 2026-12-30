@@ -76,6 +76,8 @@ pub struct Player {
     cover: Option<Cover>,
     /// And the one for a TV, while there is one that shows what plays.
     poster: Option<Cover>,
+    /// How many were asked for, for all the TVs before.
+    posters: u64,
     /// The TVs, and the one that is to show it.
     screens: Screens,
     /// The words of this song, as [`crate::lyrics::follow`] found them.
@@ -236,6 +238,7 @@ impl Player {
             watched: false,
             cover: None,
             poster: None,
+            posters: 0,
             screens: Screens::default(),
             words: None,
             asked: None,
@@ -342,9 +345,16 @@ impl Player {
         change(&mut self.screens);
         // From now on its cover is there as well, or is not needed any more.
         if self.screens.wanted.is_none() {
-            self.poster = None;
+            // One that is still on its way is not taken for the next.
+            if let Some(poster) = self.poster.take() {
+                self.posters = poster.asks;
+            }
         } else if self.poster.is_none() {
-            self.poster = Some(Cover::default());
+            let asks = self.posters;
+            self.poster = Some(Cover {
+                asks,
+                ..Cover::default()
+            });
             self.follow_covers();
         }
         (self.bell)();

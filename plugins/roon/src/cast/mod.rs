@@ -118,6 +118,13 @@ impl Screens {
         self.wanted = tv;
     }
 
+    /// This one shows it now. The person may have chosen another one meanwhile.
+    fn shows(&mut self, tv: &Tv) {
+        if self.wanted.as_ref() == Some(tv) {
+            self.how = How::Shows;
+        }
+    }
+
     /// It does not show it, for this reason. The person may have chosen another one meanwhile.
     fn ended(&mut self, tv: &Tv, why: Why) {
         if self.wanted.as_ref() == Some(tv) {
@@ -305,7 +312,7 @@ impl Visit<'_> {
             {
                 self.listens = Some(what["id"].clone());
                 self.teller = Teller::default();
-                lock(self.player).screen(|s| s.how = How::Shows);
+                lock(self.player).screen(|s| s.shows(self.tv));
             }
             _ => {}
         }
