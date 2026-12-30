@@ -398,8 +398,9 @@ function sung(t) {
   if (sound.base === null || !sound.rate) return null;
   const frames = hears(), is = sound.base + frames / sound.rate * 1000, told = place.at + (moves() ? t - place.since : 0);
   if (!frames || Math.abs(is - told) > FAR) return null;
-  const goes = clock.at + (sound.held ? 0 : t - clock.t), off = is - goes;
-  clock = { at: Math.abs(off) > 500 ? is : goes + off * .04, t };
+  const { media, held, runs } = sound, plays = !held && (media ? media.plays() : runs.length > 0);
+  const goes = clock.at + t - clock.t, off = is - goes;
+  clock = { at: !plays || Math.abs(off) > 500 ? is : goes + off * .04, t };
   return clock.at;
 }
 
@@ -466,8 +467,8 @@ const FIRST = .6;
 const TELLS = 250;
 /** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. A player needs longer. */
 const WAKES = 1500, STARTS = 5000;
-/** So many samples in one frame, and no player takes them faster than this. */
-const BLOCK = 4500, FASTEST = 96000;
+/** So many samples in one frame at most, and at least, but for the last; and no player takes them faster than this. */
+const BLOCK = 4500, LEAST = 16, FASTEST = 96000;
 const sound = {
   /** Goes up each time that what was handed over before is not wanted any more. */
   id: null, context: null, gain: null, loud: 1, held: false,
@@ -534,7 +535,7 @@ function headed(rate) {
   // What there is of a higher one is told in the FLAC part.
   let told = rate;
   while (told > 0xffff) told /= 2;
-  const info = [...u16(16, BLOCK), ...zeros(6), ...u32((rate << 12 | 1 << 9 | 15 << 4) >>> 0), ...zeros(4 + 16)];
+  const info = [...u16(LEAST, BLOCK), ...zeros(6), ...u32((rate << 12 | 1 << 9 | 15 << 4) >>> 0), ...zeros(4 + 16)];
   const entry = boxed("fLaC", [...zeros(6), ...u16(1), ...zeros(8), ...u16(2, 16, 0, 0), ...u32(told * 0x10000)],
     boxed("dfLa", [...zeros(4), 0x80, 0, 0, info.length, ...info]));
   const none = (kind, n) => boxed(kind, zeros(n));
@@ -560,7 +561,7 @@ function pieced(number, at, frames, counts) {
 class Media {
   /** For what comes from this frame on. */
   constructor(rate, from) {
-    Object.assign(this, { rate, from, made: 0, number: 0, queue: headed(rate), kept: [], ends: false, over: null, buffer: null, moved: [0, performance.now()] });
+    Object.assign(this, { rate, from, came: 0, made: 0, rest: new Int16Array(0), number: 0, queue: headed(rate), kept: [], ends: false, over: null, buffer: null, moved: [0, performance.now()] });
     const own = this.player = new Audio(), source = this.source = new MediaSource();
     own.volume = sound.loud;
     source.addEventListener("sourceopen", () => {
@@ -580,22 +581,44 @@ class Media {
   }
 
   push(data) {
-    this.kept.push({ from: this.from + this.made, data });
+    this.kept.push({ from: this.from + this.came, data });
+    this.came += data.length / 2;
     this.ends = false;
-    const all = data.length / 2, frames = [], counts = [], at = this.made;
-    for (let from = 0; from < all; from += BLOCK) {
-      const count = Math.min(BLOCK, all - from);
-      frames.push(framed(data, from, count, at + from));
-      counts.push(count);
-    }
-    this.made += all;
-    this.queue.push(...pieced(++this.number, at, frames, counts));
+    const all = new Int16Array(this.rest.length + data.length);
+    all.set(this.rest);
+    all.set(data, this.rest.length);
+    // Enough stays for a frame, should nothing more come.
+    this.rest = all.subarray(this.puts(all, Math.max(0, all.length / 2 - LEAST)) * 2);
     this.goes();
   }
 
   end() {
+    this.puts(this.rest, this.rest.length / 2);
+    this.rest = new Int16Array(0);
     this.ends = true;
     this.goes();
+  }
+
+  /** Puts so many of these samples on their way, or a few less where they are too few for a frame. Gives back how many. */
+  puts(data, all) {
+    const frames = [], counts = [], least = all < data.length / 2 ? LEAST : 1;
+    let from = 0;
+    while (all - from >= least) {
+      let count = Math.min(BLOCK, all - from);
+      // None is left over that is too few.
+      if (all - from > count && all - from - count < LEAST) count -= LEAST;
+      frames.push(framed(data, from, count, this.made + from));
+      counts.push(count);
+      from += count;
+    }
+    if (from) this.queue.push(...pieced(++this.number, this.made, frames, counts));
+    this.made += from;
+    return from;
+  }
+
+  plays() {
+    const { player } = this;
+    return !player.paused && !player.ended && player.readyState > 2;
   }
 
   /** How many seconds there are to be heard. */
@@ -617,8 +640,8 @@ class Media {
   }
 
   starts() {
-    const { player, queue, ends } = this, ahead = this.ahead();
-    if (sound.held || !player.paused || !(ahead >= FIRST || ends && !queue.length && ahead > .001)) return;
+    const { player, queue, ends, from, made } = this, ahead = this.ahead();
+    if (sound.held || !player.paused || !(ahead >= FIRST || ends && !queue.length && ahead > 0 && this.hears() < from + made)) return;
     this.moved[1] = performance.now();
     // More came after it was over, and it would begin at the beginning.
     if (this.over !== null) [player.currentTime, this.over] = [this.over, null];
@@ -641,7 +664,9 @@ class Media {
     this.goes();
     const t = performance.now(), at = this.hears();
     while (this.kept.length > 1 && this.kept[1].from <= at) this.kept.shift();
-    if (at !== this.moved[0] || sound.held || this.player.ended || this.ahead() < FIRST) this.moved = [at, t];
+    // By what came, not by what the player took of it: it may take nothing.
+    const left = this.from + this.came - at, waits = this.ends ? left > 0 : left > FIRST * this.rate + LEAST * 2;
+    if (at !== this.moved[0] || sound.held || !waits) this.moved = [at, t];
     else if (t - this.moved[1] > STARTS) this.fails("it does not begin");
   }
 
@@ -658,6 +683,7 @@ class Media {
     if (sound.media !== this) return;
     console.error("player", why);
     const at = this.hears(), left = this.kept.filter((k) => k.from + k.data.length / 2 > at);
+    if (left[0]?.from < at) left[0] = { from: at, data: left[0].data.subarray((at - left[0].from) * 2) };
     flac.can = false;
     this.stops();
     try {
