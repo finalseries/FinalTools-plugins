@@ -8,7 +8,7 @@ use super::*;
 use crate::core::zone;
 use crate::kept::Look;
 use crate::link::{Input, News, Order, Side};
-use crate::lyrics::sheet::{Sheet, Verse};
+use crate::lyrics::sheet::{Behind, By, Sheet, Verse};
 use crate::lyrics::Words;
 use crate::zones::Zones;
 
@@ -379,16 +379,54 @@ fn the_page_is_told_the_words_and_what_they_mean() {
         text: "Slower".into(),
         sung: vec![(500, 6)],
         under: "慢一点".into(),
+        roman: "su ro".into(),
+        ruby: vec![(0, 1, "す".into())],
+        right: true,
+        by: By::One(1),
+        behind: Some(Behind {
+            from: 5,
+            sung: vec![(200, 5), (700, 6)],
+        }),
+        lasts: 900,
+        chorus: true,
+    };
+    let other = Verse {
+        at: 5000,
+        by: By::All,
+        text: "All".into(),
+        ..Verse::default()
     };
     let sheet = Sheet {
-        verses: vec![verse],
+        verses: vec![verse, other],
         ..Sheet::default()
     };
     let song = player.sung().unwrap();
     player.learn(song.clone(), Words::Timed(Arc::new(sheet)));
-    let line = json!({"at": 1200, "text": "Slower", "sung": [[500, 6]], "under": "慢一点"});
+    let mut line = json!({
+        "at": 1200, "text": "Slower", "sung": [[500, 6]], "under": "慢一点", "ruby": [[0, 1, "す"]], "right": true, "by": 1,
+        "behind": {"from": 5, "sung": [[200, 5], [700, 6]]}, "lasts": 900, "chorus": true,
+    });
+    let other = json!({"at": 5000, "text": "All", "by": -1});
     let words = told(&mut teller, &player, now);
-    assert_eq!(words, [json!({"t": "words", "lines": [line]})]);
+    assert_eq!(
+        words,
+        [json!({"t": "words", "effects": true, "lines": [line, other]})]
+    );
+    player.set_look(Look {
+        roman: true,
+        ruby: false,
+        duet: false,
+        effects: false,
+        ..Look::default()
+    });
+    line["roman"] = json!("su ro");
+    let had = line.as_object_mut().unwrap();
+    for gone in ["ruby", "right", "by", "behind", "lasts", "chorus"] {
+        assert!(had.remove(gone).is_some(), "{gone}");
+    }
+    let other = json!({"at": 5000, "text": "All"});
+    let words = told(&mut teller, &player, now);
+    assert_eq!(words, [json!({"t": "words", "lines": [line, other]})]);
     player.set_look(Look {
         meaning: false,
         under_first: true,

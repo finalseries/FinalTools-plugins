@@ -1,15 +1,18 @@
 //! The words of what plays, in the panel: large, the line that is sung in sight and the others fainter the further they are
 //! from it. They go on by themselves until the person scrolls.
 
+use std::ops::Range;
 use std::time::Instant;
 
-use gpui::{point, AnyElement, ClickEvent, FontWeight, HighlightStyle, ScrollEvent, StyledText};
+use gpui::{point, AnyElement, ClickEvent, FontWeight, ScrollEvent};
 
+use super::effects::{self, coloured, dots, moves, Ink, Lights, Pen};
 use super::icons::{self, icon};
 use super::list::faint;
 use super::panel::Tab;
 use super::*;
-use crate::lyrics::sheet::{Meant, Sheet, Verse};
+use crate::kept::Look;
+use crate::lyrics::sheet::{By, Meant, Sheet, Site, Verse};
 use crate::lyrics::translate::Asked;
 use crate::lyrics::Words;
 use crate::zones::State;
@@ -26,8 +29,10 @@ const RESTS: Duration = Duration::from_secs(6);
 const COMES: Duration = Duration::from_secs(30);
 /// While a line is sung word by word it is drawn as often. The colour of a letter needs no more.
 const BEAT: u32 = 33;
-/// How dark a letter is that is not sung yet, in the line that is.
-const REST: f32 = 0.42;
+/// The dots of a rest need even less.
+const SLOW: u32 = 100;
+/// A line of two who sing comes so far from their side.
+const ASIDE: f32 = 9.;
 
 /// How far the song is.
 #[derive(Default)]
@@ -44,6 +49,7 @@ pub(super) struct Sung {
     by_hand: Option<Instant>,
     /// Since when the words are waited for.
     waits: Option<Instant>,
+    lights: Lights,
     place: ScrollHandle,
     /// Draws the next line when it is due.
     next: Option<Task<()>>,
@@ -107,6 +113,13 @@ impl Sung {
         true
     }
 
+    /// How much line `n` is the one that is sung, from 0 to 1.
+    fn is(&self, n: usize) -> f32 {
+        let from = |line: Option<usize>| if line == Some(n) { 1. } else { 0. };
+        let (was, is) = (from(self.before), from(self.line));
+        was + (is - was) * self.way()
+    }
+
     /// How dark line `n` is.
     fn shade(&self, n: usize) -> f32 {
         let from = |line: Option<usize>| match line.map(|l| l.abs_diff(n)) {
@@ -126,27 +139,106 @@ fn line_at(lines: &[Verse], at: u32) -> (Option<usize>, Option<u32>) {
     (begun.checked_sub(1), lines.get(begun).map(|l| l.at))
 }
 
-/// The line with the letters that are sung as dark as `full`, and those that are not yet no darker than they are in others.
-fn coloured(text: &str, letters: Option<f32>, full: f32) -> StyledText {
-    let rest = full.min(REST);
-    // A colour of its own would be put on the text's, which is no lighter then.
-    let dark = |by: f32| HighlightStyle {
-        fade_out: Some(1. - by),
-        ..HighlightStyle::default()
+/// Some letters of a line, and how they are read.
+type Part<'a> = (Range<usize>, Option<&'a str>);
+
+/// A line in what stays together when it is broken: a word, or a letter where there are no spaces between them, with the marks
+/// that are written close to it, and all the letters that are read as one.
+fn blocks<'a>(text: &str, ruby: &'a [(u16, u16, String)]) -> Vec<Vec<Part<'a>>> {
+    let spaced = |c: char| {
+        c.is_alphanumeric()
+            && !matches!(c, '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7af}' | '\u{f900}'..='\u{faff}' | '\u{ff66}'..='\u{ff9f}' | '\u{20000}'..='\u{3ffff}')
     };
-    let Some(letters) = letters else {
-        return StyledText::new(text.to_string()).with_highlights([(0..text.len(), dark(full))]);
+    let opens = |c: char| "([{（［｛「『【〔〈《“‘".contains(c);
+    let mut blocks: Vec<Vec<Part>> = Vec::new();
+    let mut ruby = ruby.iter().peekable();
+    let mut last = None;
+    for (n, letter) in text.chars().enumerate() {
+        while ruby.next_if(|r| usize::from(r.1) <= n).is_some() {}
+        let own = ruby.peek().filter(|r| usize::from(r.0) <= n);
+        let first = own.is_none_or(|r| usize::from(r.0) == n);
+        let with = match (last, own) {
+            (None, _) => false,
+            _ if !first => true,
+            (Some(last), Some(_)) => opens(last),
+            (Some(last), None) => {
+                let mark = !letter.is_alphanumeric() && !opens(letter);
+                mark || opens(last) || spaced(last) && spaced(letter)
+            }
+        };
+        if !with {
+            blocks.push(vec![]);
+        }
+        let block = blocks.last_mut().expect("the first letter began one");
+        match block
+            .last_mut()
+            .filter(|p| !first || own.is_none() && p.1.is_none())
+        {
+            Some(part) => part.0.end = n + 1,
+            None => block.push((n..n + 1, own.map(|r| r.2.as_str()))),
+        }
+        last = Some(letter);
+    }
+    blocks
+}
+
+/// Some of a line, with how its letters are read over them. `start` of the line's letters are before it.
+fn annotated(text: &str, start: usize, ruby: &[(u16, u16, String)], ink: &Ink) -> gpui::Div {
+    let letters: Vec<char> = text.chars().collect();
+    let part = |(of, how): Part| {
+        let own: String = letters[of.clone()].iter().collect();
+        let of = start + of.start..start + of.end;
+        let own = coloured(&own, of.start, ink);
+        let Some(how) = how else {
+            return own;
+        };
+        // It is read as far as they are sung, and goes up with them.
+        let count = how.chars().count();
+        let gone = |l: f32| (l - of.start as f32) / of.len() as f32 * count as f32;
+        let ink_ = Ink {
+            letters: ink.letters.map(gone),
+            pen: ink.pen.only(of.start, ink.of),
+            moves: &[],
+            ..*ink
+        };
+        let lift = ink.lift(&of);
+        let how = div()
+            .when(lift > 0., |d| d.relative().top(px(-lift)))
+            .text_size(px(11.5))
+            .line_height(px(14.))
+            .mb(px(-4.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(coloured(how, 0, &ink_));
+        let both = div().flex().flex_col().items_center();
+        both.child(how).child(own).into_any_element()
     };
-    let place = |n: usize| text.char_indices().nth(n).map_or(text.len(), |c| c.0);
-    let whole = letters as usize;
-    let (from, to) = (place(whole), place(whole + 1));
-    let parts = [
-        (0..from, dark(full)),
-        (from..to, dark(rest + (full - rest) * letters.fract())),
-        (to..text.len(), dark(rest)),
-    ];
-    let parts = parts.into_iter().filter(|p| !p.0.is_empty());
-    StyledText::new(text.to_string()).with_highlights(parts)
+    let block = |mut parts: Vec<Part>| {
+        // Most are one letter, and all of a song are laid out many times a second.
+        if parts.len() == 1 {
+            return part(parts.remove(0));
+        }
+        let block = div().flex().flex_none().max_w_full().items_end();
+        let parts = parts.into_iter().map(part);
+        block.children(parts).into_any_element()
+    };
+    let blocks = blocks(text, ruby).into_iter().map(block);
+    div().flex().flex_wrap().items_end().children(blocks)
+}
+
+/// What is sung behind a line, by itself: the letters, the first of them in the line, and how they are read.
+type Rest<'a> = (&'a str, usize, Vec<(u16, u16, String)>);
+
+/// A line without what others sing behind it, and that.
+fn split(verse: &Verse) -> (&str, Option<Rest<'_>>) {
+    let Some(behind) = &verse.behind else {
+        return (&verse.text, None);
+    };
+    let from = usize::from(behind.from);
+    let at = verse.text.char_indices().nth(from);
+    let (own, rest) = verse.text.split_at(at.map_or(verse.text.len(), |c| c.0));
+    let ruby = verse.ruby.iter().filter(|r| r.0 >= behind.from);
+    let ruby = ruby.map(|r| (r.0 - behind.from, r.1 - behind.from, r.2.clone()));
+    (own.trim_end(), Some((rest, from, ruby.collect())))
 }
 
 /// The milliseconds from `at` until the line of `next`, if that comes before the server has to tell the next position.
@@ -234,6 +326,7 @@ impl Board {
                 cx,
             );
         }
+        let (singers, tint) = (self.singers(), self.tint().color);
         let Some(panel) = &mut self.panel else {
             return div().into_any_element();
         };
@@ -301,15 +394,77 @@ impl Board {
                 }
                 // The position comes each second, and all is drawn then.
                 let due = next.filter(|_| plays).and_then(|n| due(n, at, position));
-                let letters = |n: usize| {
-                    let verse = lines.get(n).filter(|_| line == Some(n))?;
-                    verse.letters(at.saturating_sub(verse.at))
+                // With the effects all of who sing now are lit, and each has a colour where they are several.
+                let effects = look.effects;
+                let still = !own_window::hosted::moves();
+                let first = line.filter(|_| effects);
+                let first = first.map_or(line, |n| Some(effects::first_of(lines, n, at)));
+                let is_sung = |n: usize| first.is_some_and(|f| f <= n) && line >= Some(n);
+                let left = |n: usize| match line {
+                    Some(line) if effects && n < line && n + 2 >= line => {
+                        effects::left_of(lines, n, at)
+                    }
+                    _ => 0.,
                 };
-                let more = line.filter(|n| {
-                    let all = lines[*n].sung.last().map_or(0, |m| m.1);
-                    plays && letters(*n).is_some_and(|l| l < all.into())
+                let shared = effects && sheet.is_shared();
+                let sides = shared && look.duet && lines.iter().any(|v| v.right);
+                let gone = |n: usize| at.saturating_sub(lines[n].at);
+                let letters = |n: usize| {
+                    let lit = is_sung(n) || left(n) > 0.;
+                    lines.get(n).filter(|_| lit)?.letters(gone(n))
+                };
+                let moved = |n: usize| match effects && !still && is_sung(n) {
+                    // What is behind it has times of its own.
+                    true => {
+                        let verse = &lines[n];
+                        let own = verse.behind.as_ref().map_or(u16::MAX, |b| b.from);
+                        let own = verse.sung.partition_point(|m| m.1 <= own);
+                        let mut all = moves(&verse.text, &verse.sung[..own], gone(n));
+                        if let Some(behind) = &verse.behind {
+                            all.extend(moves(&verse.text, &behind.sung, gone(n)));
+                        }
+                        all
+                    }
+                    false => vec![],
+                };
+                let lit = first
+                    .into_iter()
+                    .flat_map(|first| first..=line.unwrap_or(first));
+                let more = lit.clone().any(|n| {
+                    let all = lines[n].sung.last().map_or(0, |m| m.1);
+                    let behind = lines[n].behind.as_ref().filter(|_| effects);
+                    let out = behind.and_then(|b| b.time());
+                    letters(n).is_some_and(|l| l < all.into())
+                        || !moved(n).is_empty()
+                        || out.is_some_and(|(_, to)| gone(n) < to + 800)
+                        || n < line.unwrap_or(0)
                 });
-                let due = more.map_or(due, |_| Some(due.unwrap_or(BEAT).min(BEAT)));
+                let more =
+                    more || line.is_some_and(|l| (l.saturating_sub(2)..l).any(|n| left(n) > 0.));
+                let mut lights = [None; 5];
+                for n in lit
+                    .clone()
+                    .filter(|n| effects && !lines[*n].text.is_empty())
+                {
+                    let verse = &lines[n];
+                    let side = if sides && verse.right { 0.92 } else { 0.08 };
+                    match verse.by {
+                        _ if !shared => {}
+                        By::One(n) => lights[effects::tone(n)] = Some(side),
+                        By::All => (lights[0], lights[1]) = (Some(0.05), Some(0.95)),
+                    }
+                    if verse.chorus {
+                        lights[4] = Some(0.5);
+                    }
+                }
+                let changes = sung.lights.go(lights, still);
+                let rests = effects && line.is_some_and(|n| lines[n].text.is_empty());
+                let beat = match (more && plays || changes, rests && plays && next.is_some()) {
+                    (true, _) => Some(BEAT),
+                    (false, true) => Some(SLOW),
+                    _ => None,
+                };
+                let due = beat.map_or(due, |beat| Some(due.unwrap_or(beat).min(beat)));
                 sung.next = due.map(|due| {
                     cx.spawn(async move |board, cx| {
                         let wait = Duration::from_millis(u64::from(due) + 5);
@@ -319,7 +474,18 @@ impl Board {
                 });
                 let by_hand = sung.by_hand.is_some();
                 let place = sung.place.clone();
-                let shades: Vec<f32> = (0..lines.len()).map(|n| sung.shade(n)).collect();
+                let shade = |n: usize| {
+                    let (shade, left) = (sung.shade(n), left(n));
+                    match is_sung(n) && line != Some(n) {
+                        true => 1.,
+                        false => shade.max(shade + (1. - shade) * left),
+                    }
+                };
+                let shades: Vec<f32> = (0..lines.len()).map(shade).collect();
+                let aside = |n: usize| match (is_sung(n) && line != Some(n), sides && !still) {
+                    (_, false) | (true, _) => 0.,
+                    _ => ASIDE * (1. - sung.is(n).max(left(n))),
+                };
                 let one = |(n, verse): (usize, &Verse)| {
                     let to = (verse.at / 1000) as i32;
                     let go = cx.listener(move |board, _: &ClickEvent, _, cx| {
@@ -329,20 +495,78 @@ impl Board {
                         }
                         cx.notify();
                     });
-                    let words = match verse.text.is_empty() {
-                        true => "· · ·",
-                        false => verse.text.as_str(),
+                    let moves = moved(n);
+                    let ink = Ink {
+                        letters: letters(n),
+                        full: shades[n],
+                        pen: Pen::of(verse.by, shared.then_some(&singers)),
+                        moves: &moves,
+                        of: verse.text.chars().count(),
                     };
-                    let under = Some(&verse.under).filter(|u| look.meaning && !u.is_empty());
-                    let under = under.map(|under| {
+                    let small = |id: &'static str, text: &String, shown: bool, size: f32| {
+                        (shown && !text.is_empty()).then(|| {
+                            div()
+                                .debug_selector(|| format!("{id}-{n}"))
+                                .text_size(px(size))
+                                .line_height(px(24.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text().opacity(shades[n] * 0.72))
+                                .child(text.clone())
+                        })
+                    };
+                    let right = look.duet && verse.right;
+                    let middle = sides && verse.by == By::All;
+                    let some = |text: &str, start, ruby: &[(u16, u16, String)], ink: &Ink| {
+                        if !look.ruby || ruby.is_empty() {
+                            return coloured(text, start, ink);
+                        }
+                        annotated(text, start, ruby, ink)
+                            .debug_selector(|| {
+                                format!("{}-{n}", if start == 0 { "ruby" } else { "ruby-behind" })
+                            })
+                            .when(right, |d| d.justify_end())
+                            .when(middle, |d| d.justify_center())
+                            .into_any_element()
+                    };
+                    let (own, behind) = match effects {
+                        true => split(verse),
+                        false => (verse.text.as_str(), None),
+                    };
+                    let words = match verse.text.is_empty() {
+                        true if effects => {
+                            let gone = if line == Some(n) { gone(n) } else { 0 };
+                            dots(effects::rest(lines, n, gone), shades[n])
+                        }
+                        true => coloured("· · ·", 0, &ink),
+                        false => some(own, 0, &verse.ruby, &ink),
+                    };
+                    let behind = behind.map(|(text, start, ruby)| {
+                        let own = verse.behind.as_ref();
+                        let out = match is_sung(n) {
+                            true => effects::out(own.and_then(|b| b.time()), gone(n)),
+                            false => 0.,
+                        };
+                        let faint = shades[n].min(0.42) * 0.8;
+                        let ink = Ink {
+                            letters: ink.letters.and(own.and_then(|b| b.letters(gone(n)))),
+                            full: faint + (shades[n] - faint) * out,
+                            ..ink
+                        };
                         div()
-                            .debug_selector(|| format!("under-{n}"))
-                            .text_size(px(16.))
-                            .line_height(px(24.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::text().opacity(shades[n] * 0.72))
-                            .child(under.clone())
+                            .debug_selector(|| format!("behind-{n}"))
+                            .relative()
+                            .top(px(if still { 0. } else { -5. * (1. - out) }))
+                            .text_size(px(18.))
+                            .line_height(px(26.))
+                            .child(some(text, start, &ruby, &ink))
                     });
+                    let aside = if right { aside(n) } else { -aside(n) };
+                    let all = div()
+                        .when(sides && !middle, |d| d.relative().left(px(aside)))
+                        .child(words)
+                        .children(behind)
+                        .children(small("roman", &verse.roman, look.roman, 15.))
+                        .children(small("under", &verse.under, look.meaning, 16.));
                     div()
                         .id(("line", n))
                         .debug_selector(|| format!("line-{n}"))
@@ -359,8 +583,9 @@ impl Board {
                                 .hover(|s| s.bg(theme::fill()))
                                 .on_click(go)
                         })
-                        .child(coloured(words, letters(n), shades[n]))
-                        .children(under)
+                        .when(right, |d| d.text_right())
+                        .when(middle, |d| d.text_center())
+                        .child(all)
                 };
                 let lines: Vec<_> = lines.iter().enumerate().map(one).collect();
                 let scrolled = cx.listener(|board, _: &ScrollEvent, _, cx| {
@@ -416,14 +641,20 @@ impl Board {
                         .child(icon(icons::down, 14., theme::text()))
                         .child("回到正在唱的")
                 });
-                let list = div().relative().flex_1().min_h_0().child(list);
+                let lights = effects.then(|| panel.sung.lights.draw(&singers, tint));
+                let list = div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .children(lights)
+                    .child(list);
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .flex_col()
                     .child(list.children(back))
-                    .child(self.whose(&sheet, look.meaning, asked, cx))
+                    .child(self.whose(&sheet, look, asked, cx))
                     .into_any_element()
             }
         }
@@ -433,19 +664,26 @@ impl Board {
     fn whose(
         &self,
         sheet: &Sheet,
-        means: bool,
+        look: Look,
         asked: Option<Asked>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut told = format!("歌词来自 {}", sheet.from.name());
-        match sheet.meant.filter(|_| means) {
-            Some(Meant::Amll) if sheet.from == crate::lyrics::sheet::Site::Lrclib => {
-                told += "，翻译来自 AMLL"
-            }
-            Some(Meant::Claude) => told += "，翻译来自你的 Claude",
-            _ => {}
+        let meant = sheet.meant.filter(|_| look.meaning);
+        let any = |is: fn(&Verse) -> bool| sheet.verses.iter().any(is);
+        let others = [
+            ("翻译", meant == Some(Meant::Amll)),
+            ("注音", look.ruby && any(|v| !v.ruby.is_empty())),
+            ("罗马拼音", look.roman && any(|v| !v.roman.is_empty())),
+        ];
+        let others: Vec<_> = others.iter().filter(|o| o.1).map(|o| o.0).collect();
+        if sheet.from == Site::Lrclib && !others.is_empty() {
+            told += &format!("，{}来自 AMLL", others.join("、"));
         }
-        let may = means && sheet.meant.is_none() && !sheet.is_chinese();
+        if meant == Some(Meant::Claude) {
+            told += "，翻译来自你的 Claude";
+        }
+        let may = look.meaning && sheet.meant.is_none() && !sheet.is_chinese();
         let asked = asked.filter(|_| may);
         let how = asked.map(|asked| match asked {
             Asked::Waits => "正在翻译…",
@@ -566,6 +804,7 @@ impl Board {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lyrics::sheet::Behind;
 
     #[test]
     fn a_line_is_sung_from_its_time_to_the_next_one_s() {
@@ -578,6 +817,51 @@ mod tests {
         assert_eq!(line_at(&lines, 1000), (Some(0), Some(5000)));
         assert_eq!(line_at(&lines, 5000), (Some(2), None));
         assert_eq!(line_at(&[], 5), (None, None));
+    }
+
+    #[test]
+    fn a_line_is_broken_where_it_may_be_and_no_reading_is_torn() {
+        let ruby = [(4, 6, "ともしび".to_string()), (9, 10, "うみ".into())];
+        let told = |text: &str, ruby| {
+            let letters: Vec<char> = text.chars().collect();
+            let part = |(of, how): Part| {
+                let own: String = letters[of].iter().collect();
+                how.map_or(own.clone(), |how| format!("<{own}|{how}>"))
+            };
+            let blocks = blocks(text, ruby).into_iter();
+            let blocks = blocks.map(|b| b.into_iter().map(part).collect::<String>());
+            blocks.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            told("the 灯火、と「海」。Oh my", &ruby),
+            [
+                "the ",
+                "<灯火|ともしび>、",
+                "と",
+                "「<海|うみ>」。",
+                "Oh ",
+                "my"
+            ]
+        );
+        let near = [(0, 1, "わたし".to_string()), (1, 2, "たち".into())];
+        assert_eq!(told("私達", &near), ["<私|わたし>", "<達|たち>"]);
+        assert_eq!(told("", &[]), [""; 0]);
+    }
+
+    #[test]
+    fn what_is_sung_behind_a_line_is_told_apart() {
+        let mut verse = Verse {
+            text: "海 (海)".into(),
+            ruby: vec![(0, 1, "うみ".into()), (3, 4, "うみ".into())],
+            ..Verse::default()
+        };
+        assert_eq!(split(&verse), ("海 (海)", None));
+        verse.behind = Some(Behind {
+            from: 2,
+            sung: vec![],
+        });
+        let ruby = vec![(1, 2, "うみ".to_string())];
+        assert_eq!(split(&verse), ("海", Some(("(海)", 2, ruby))));
     }
 
     #[test]

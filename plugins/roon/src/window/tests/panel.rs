@@ -8,7 +8,7 @@ use own_window::hosted::LARGE;
 
 use super::*;
 use crate::kept::Look;
-use crate::lyrics::sheet::{Sheet, Site, Verse};
+use crate::lyrics::sheet::{Behind, By, Sheet, Site, Verse};
 use crate::lyrics::translate::Asked;
 use crate::lyrics::Words;
 
@@ -419,6 +419,7 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
         text: "the lights".into(),
         sung: vec![(0, 0), (400, 4), (2_000, 10)],
         under: under.into(),
+        ..Verse::default()
     };
     let own = |under| Sheet::new(vec![verse(0, under), verse(29_000, under)], Site::Amll);
     sings(&t, Words::Timed(own("").into()), &board, cx);
@@ -488,6 +489,79 @@ fn lyrics_are_beside_what_plays(cx: &mut TestAppContext) {
     click("instead", cx);
     assert!(cx.debug_bounds("row-0").is_some(), "what plays next");
     assert_eq!(t.ordered(), []);
+}
+
+#[gpui::test]
+fn how_lines_are_read_and_who_sings_them_can_be_switched_off(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    let verse = |at, right| Verse {
+        at,
+        text: "灯りがともる".into(),
+        sung: vec![(0, 0), (400, 1), (2_000, 6)],
+        under: "灯亮了".into(),
+        roman: "akari ga tomoru".into(),
+        ruby: vec![(0, 1, "あか".into())],
+        right,
+        ..Verse::default()
+    };
+    let own = Sheet::new(vec![verse(0, false), verse(29_000, true)], Site::Lrclib);
+    sings(&t, Words::Timed(own.into()), &board, cx);
+    let is = |id, cx: &mut VisualTestContext| cx.debug_bounds(id).is_some();
+    assert!(is("ruby-0", cx) && is("ruby-1", cx) && !is("roman-0", cx));
+    let line = at("line-0", cx);
+    click("more", cx);
+    click("sites", cx);
+    click("roman", cx);
+    let (words, roman, under) = (at("ruby-0", cx), at("roman-0", cx), at("under-0", cx));
+    assert!(words.bottom() <= roman.top() && roman.bottom() <= under.top());
+    assert!(at("line-0", cx).size.height > line.size.height);
+    click("ruby", cx);
+    click("duet", cx);
+    assert!(!is("ruby-0", cx) && !is("ruby-1", cx) && is("roman-1", cx));
+    let look = lock(&t.player).look();
+    assert!(look.roman && look.meaning && !look.ruby && !look.duet);
+}
+
+#[gpui::test]
+fn who_sings_behind_and_who_sings_opposite_have_their_places(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    let verse = |at, by| Verse {
+        at,
+        text: "Slower now (slower)".into(),
+        sung: vec![(0, 0), (400, 6), (3_000, 10), (5_000, 19)],
+        behind: Some(Behind {
+            from: 11,
+            sung: vec![(1_000, 11), (5_000, 19)],
+        }),
+        right: by == By::One(1),
+        by,
+        lasts: 5_000,
+        chorus: true,
+        ..Verse::default()
+    };
+    let rest = Verse {
+        at: 40_000,
+        ..Verse::default()
+    };
+    let all = [By::One(0), By::One(1), By::All];
+    let mut own: Vec<_> = [0, 29_000, 32_000]
+        .into_iter()
+        .zip(all)
+        .map(|(at, by)| verse(at, by))
+        .collect();
+    own.push(rest);
+    let own = Sheet::new(own, Site::Amll);
+    sings(&t, Words::Timed(own.into()), &board, cx);
+    let is = |id, cx: &mut VisualTestContext| cx.debug_bounds(id).is_some();
+    let line = at("line-1", cx);
+    for n in ["behind-0", "behind-1", "behind-2"] {
+        assert!(is(n, cx), "{n}");
+    }
+    assert!(at("behind-1", cx).bottom() <= line.bottom() && is("line-3", cx));
+    click("more", cx);
+    click("sites", cx);
+    click("effects", cx);
+    assert!(!lock(&t.player).look().effects && !is("behind-1", cx) && is("line-3", cx));
 }
 
 #[gpui::test]

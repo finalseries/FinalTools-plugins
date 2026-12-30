@@ -624,6 +624,15 @@ impl Board {
         let lines = vec![
             turn("meaning", "显示翻译", look.meaning, |l| &mut l.meaning),
             says("told-meaning", "中文意思放在歌词下面"),
+            turn("ruby", "显示注音", look.ruby, |l| &mut l.ruby),
+            turn("roman", "显示罗马拼音", look.roman, |l| &mut l.roman),
+            turn("duet", "对唱分左右", look.duet, |l| &mut l.duet),
+            says("told-extra", "只有部分 AMLL 歌词有。长条上不显示"),
+            turn("effects", "歌词特效", look.effects, |l| &mut l.effects),
+            says(
+                "told-effects",
+                "长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来",
+            ),
             rule().id("rule-sites"),
             turn("site-amll", "AMLL", look.amll, |l| &mut l.amll),
             says(

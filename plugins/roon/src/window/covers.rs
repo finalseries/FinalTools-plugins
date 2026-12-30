@@ -25,6 +25,8 @@ pub struct Large {
     pub sides: Option<Arc<RenderImage>>,
     /// See [`super::theme::tint`].
     pub hue: Option<(f32, f32)>,
+    /// The hue there is most of far from that one, if there is enough of any.
+    pub other: Option<f32>,
 }
 
 enum Small {
@@ -172,11 +174,13 @@ pub fn large(key: String, bytes: &[u8]) -> Option<Large> {
         true => picture,
         false => square(picture),
     };
+    let (hue, other) = hues(&picture);
     Some(Large {
         key,
         glow: drawn(glow(&picture)),
         sides: sides(&picture).map(drawn),
-        hue: hue(&picture),
+        hue,
+        other,
         picture: drawn(picture),
     })
 }
@@ -247,8 +251,9 @@ fn rgb(Rgba([r, g, b, _]): Rgba<u8>) -> gpui::Rgba {
     }
 }
 
-/// The hue there is most of, and how strong it is; from 0 to 1. None when there is hardly any colour.
-fn hue(picture: &RgbaImage) -> Option<(f32, f32)> {
+/// The hue there is most of, and how strong it is; from 0 to 1. None when there is hardly any colour. And another one that is
+/// far from it, if the cover has one.
+fn hues(picture: &RgbaImage) -> (Option<(f32, f32)>, Option<f32>) {
     const PARTS: usize = 24;
     let few = imageops::thumbnail(picture, 32, 32);
     // By hue: how much of it, and the sums of the hues and saturations so weighted.
@@ -267,14 +272,32 @@ fn hue(picture: &RgbaImage) -> Option<(f32, f32)> {
         part.1 += weight * color.h;
         part.2 += weight * color.s;
     }
-    let most = parts.into_iter().max_by(|a, b| a.0.total_cmp(&b.0))?;
+    let all: f32 = parts.iter().map(|p| p.0).sum();
+    let most = |parts: &mut dyn Iterator<Item = (f32, f32, f32)>| {
+        let most = parts.max_by(|a, b| a.0.total_cmp(&b.0));
+        most.map_or((0., 0., 0.), |m| (m.0, m.1 / m.0, m.2 / m.0))
+    };
+    let first = most(&mut parts.into_iter());
     let pixels = (few.width() * few.height()) as f32;
-    (most.0 / pixels > 0.02).then(|| (most.1 / most.0, most.2 / most.0))
+    if first.0 / pixels <= 0.02 {
+        return (None, None);
+    }
+    let far = |p: &(f32, f32, f32)| {
+        let apart = (p.1 / p.0 - first.1).abs();
+        apart.min(1. - apart) >= 0.19
+    };
+    let second = most(&mut parts.into_iter().filter(far));
+    let other = (second.0 > all * 0.08).then_some(second.1);
+    (Some((first.1, first.2)), other)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hue(picture: &RgbaImage) -> Option<(f32, f32)> {
+        hues(picture).0
+    }
 
     fn plain(color: [u8; 3]) -> RgbaImage {
         RgbaImage::from_pixel(64, 64, Rgba([color[0], color[1], color[2], 255]))
@@ -295,6 +318,12 @@ mod tests {
             *p = Rgba([220, 20, 20, 255]);
         }
         assert!(hue(&spot).is_some());
+        assert_eq!(hues(&spot).1, None);
+        for (_, _, p) in spot.enumerate_pixels_mut().filter(|p| p.0 > 58) {
+            *p = Rgba([20, 40, 220, 255]);
+        }
+        let blue = hues(&spot).1.unwrap();
+        assert!((0.6..0.7).contains(&blue), "{blue}");
         let glow = glow(&spot);
         assert_eq!((glow.get_pixel(0, 0).0[3], glow.dimensions()), (0, GLOW));
         assert!(glow.get_pixel(55, 55).0[3] > 240);

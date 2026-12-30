@@ -73,6 +73,25 @@ pub fn tint(of: Option<(f32, f32)>) -> Tint {
     Tint { color, on }
 }
 
+/// A colour for each of four who sing: the two hues there are most of in the cover, and two between them.
+pub fn singers(first: Option<f32>, second: Option<f32>) -> [Hsla; 4] {
+    let hues = match first {
+        None => [0.08, 0.57, 0.36, 0.86],
+        Some(first) => {
+            let second = second.unwrap_or(first + 0.42).rem_euclid(1.);
+            let on = (second - first).rem_euclid(1.);
+            let between = [first + on / 2., second + (1. - on) / 2.];
+            // The one that has more room comes first.
+            let [third, last] = match on > 0.5 {
+                true => between,
+                false => [between[1], between[0]],
+            };
+            [first, second, third, last]
+        }
+    };
+    hues.map(|hue| tint(Some((hue.rem_euclid(1.), 1.))).color)
+}
+
 /// As WCAG has it.
 fn contrast(a: Hsla, b: Hsla) -> f32 {
     let light = |c: Hsla| {
@@ -98,6 +117,15 @@ mod tests {
                 let tint = tint(Some((hue as f32 / 36., saturation)));
                 let contrast = contrast(tint.color, tint.on);
                 assert!(contrast >= 4.5, "{hue} {saturation}: {contrast}");
+            }
+        }
+        for (first, second) in [(None, None), (Some(0.9), None), (Some(0.1), Some(0.6))] {
+            let singers = singers(first, second);
+            for (n, one) in singers.iter().enumerate() {
+                for other in &singers[n + 1..] {
+                    let apart = (one.h - other.h).abs();
+                    assert!(apart.min(1. - apart) > 0.15, "{singers:?}");
+                }
             }
         }
         let none = tint(None);

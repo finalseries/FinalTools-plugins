@@ -26,6 +26,12 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 .sky canvas:nth-child(2) { width: 1700px; height: 1700px; margin: -1500px 0 0 -100px; animation-duration: 97s; animation-direction: reverse; opacity: .75; }
 .sky canvas:nth-child(3) { width: 1800px; height: 1800px; margin: -300px 0 0 -1500px; animation-duration: 121s; opacity: .8; }
 @keyframes turn { to { transform: rotate(360deg); } }
+/* In the chorus all is lighter; and who sings has a light on their side, in their colour. Both are painted once a song. */
+#lift { position: absolute; inset: 0; opacity: 0; will-change: opacity; transition: opacity 1.8s ease; }
+.chorus #lift { opacity: 1; }
+#lamps { position: absolute; inset: 0; transition: opacity 1s ease; }
+#lamps i { position: absolute; left: -800px; top: -110px; width: 1600px; height: 1160px; opacity: 0; will-change: transform, opacity; transform: translateX(1370px) scale(.8); transition: transform 1.5s var(--spring), opacity 1s ease; }
+.held #lamps { opacity: .4; }
 #grain { position: absolute; inset: 0; opacity: .028; }
 #night { position: absolute; inset: 0; background: #000; opacity: 0; transition: opacity 2.4s ease; }
 
@@ -55,19 +61,47 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 .in { position: relative; transform-origin: 0 40%; transform: scale(.94); transition: transform 1s var(--spring); }
 .now .in { transform: none; }
 .sharp, .soft { transition: opacity .55s ease; }
-.sharp { opacity: 0; } .soft { position: absolute; inset: 0; color: transparent; text-shadow: 0 0 7px rgba(255, 255, 255, .95); }
+.sharp { opacity: 0; } .soft { position: absolute; inset: 0; color: transparent; text-shadow: 0 0 7px var(--c, rgba(255, 255, 255, .95)); }
 .now .sharp { opacity: 1; } .now .soft { opacity: 0; }
 .line b, .line em { display: block; font-style: normal; text-wrap: balance; overflow-wrap: anywhere; }
 .line b { font-weight: 700; font-size: 76px; line-height: 1.14; letter-spacing: -.018em; }
 .line b.han { font-size: 80px; line-height: 1.24; letter-spacing: 0; }
 .line em { font-weight: 600; font-size: 38px; line-height: 1.35; margin-top: 12px; opacity: .74; }
+.line em + em { margin-top: 4px; }
 .line em.large { font-size: 42px; opacity: .92; }
+/* Who sings opposite. */
+.line.right { text-align: right; }
+.right .in { transform-origin: 100% 40%; }
+/* Letters with how they are read over them, which are lit together. */
+.k { display: inline-block; text-align: center; }
+.k i { display: block; font-style: normal; font-weight: 600; font-size: .36em; line-height: 1.2; margin-bottom: -.2em; letter-spacing: 0; white-space: nowrap; }
+.large .k i { font-size: .46em; }
 .part { display: inline-block; }
 .w { display: inline-block; white-space: pre; padding-bottom: .12em; margin-bottom: -.12em; transition: transform .7s cubic-bezier(.2, .7, .2, 1); }
-.sharp .w { color: rgba(255, 255, 255, .36); }
-.sharp .w.on { color: transparent; -webkit-background-clip: text; background-clip: text; background-image: linear-gradient(90deg, #fff calc(var(--p) - 14%), rgba(255, 255, 255, .36) calc(var(--p) + 14%)); }
-.sharp .w.done { color: #fff; }
-.sharp .w.on, .sharp .w.done { transform: translateY(-3px); }
+.sung .w { color: rgba(255, 255, 255, .36); }
+.sung .w.on { color: transparent; -webkit-background-clip: text; background-clip: text; background-image: linear-gradient(90deg, var(--c, #fff) calc(var(--p) - 14%), rgba(255, 255, 255, .36) calc(var(--p) + 14%)); }
+.sung .w.done { color: var(--c, #fff); }
+.sung .w.on, .sung .w.done { transform: translateY(-3px); }
+/* A word that is sung quickly jumps. One that is held grows and shines, which is a copy of it that is only its light. */
+.sung .w.hop { animation: hop .44s cubic-bezier(.3, .6, .4, 1); }
+@keyframes hop { 0% { transform: none; } 38% { transform: translateY(-13px); } 100% { transform: translateY(-3px); } }
+.sung .w.long { position: relative; transform-origin: 50% 78%; animation: swell var(--d) ease-in-out; }
+@keyframes swell { 0% { transform: none; } 60% { transform: translateY(-7px) scale(var(--s)); } 100% { transform: translateY(-3px); } }
+.g { position: absolute; left: 0; top: 0; opacity: 0; color: transparent; text-shadow: 0 0 14px var(--c, #fff), 0 0 38px var(--c, #fff); }
+.long .g { animation: glow var(--d) ease-in-out; }
+@keyframes glow { 0%, 100% { opacity: 0; } 62% { opacity: .95; } }
+/* What others sing meanwhile comes out from behind the line, and goes on out of sight. */
+.line .back { position: absolute; left: 0; right: 0; top: 100%; z-index: -1; margin-top: 14px; font-size: 48px; line-height: 1.24; opacity: 0; transform-origin: 0 0; transform: translateY(-46px) scale(.8); transition: opacity .5s ease, transform .9s var(--spring); }
+.right .back { transform-origin: 100% 0; }
+.both .back { transform-origin: 50% 0; }
+.line .back.out { opacity: .96; transform: none; }
+.line .back.over { opacity: 0; transform: translateY(16px); }
+/* Each comes from their side, and all of them from the middle. */
+.duet .line.left .in { transform: translateX(-36px) scale(.94); }
+.duet .line.right .in { transform: translateX(36px) scale(.94); }
+.duet .line.both { text-align: center; }
+.duet .line.both .in { transform-origin: 50% 40%; transform: scale(.84); }
+.duet .line.now .in { transform: none; }
 .dots { display: flex; gap: 20px; padding: 14px 0 18px; transform-origin: 0 50%; }
 .dots i { width: 24px; height: 24px; border-radius: 50%; background: #fff; opacity: .28; }
 .jump, .jump * { transition: none !important; }
@@ -92,7 +126,7 @@ html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
 </head>
 <body>
 <div id="screen"><div id="stage" class="night empty" style="--x: 60px; --y: 200px">
-  <div class="sky"></div><div id="grain"></div>
+  <div class="sky"></div><div id="lift"></div><div id="lamps"><i></i><i></i><i></i><i></i></div><div id="grain"></div>
   <div id="words"></div><div id="bar"><i></i></div>
   <div id="side" class="who"><h1></h1><p></p></div>
   <div id="mid" class="who"><h1></h1><p></p></div>
@@ -124,6 +158,8 @@ fit();
 
 /** What was told: the song, where it was and when that was, and its words. */
 let song = null, place = { at: 0, since: 0, state: "stopped" }, words = null, big = false;
+/** The words move and shine as they are sung. */
+let effects = false;
 /** Since when words are waited for, and since when nothing moves. */
 let waits = 0, still = performance.now();
 
@@ -167,6 +203,7 @@ function colours(img) {
     for (let k = 0; k < 3; k++) hue[k] += (p[o + k] / 255 - y) * much;
   }
   const lead = hues.reduce((a, b) => (b[3] > a[3] ? b : a));
+  tones = singers(hues, lead, N);
   let apart = 0;
   for (const y of light) apart += (y - mean) ** 2 / N;
   // A pale cover has little of a colour: it is brought out, but a grey one stays grey.
@@ -182,6 +219,60 @@ function colours(img) {
   }
   x.putImageData(d, 0, 0);
   return [c, mean];
+}
+
+/** The hues, in degrees, of four who sing: the two there are most of in the cover, and two between them. */
+const PLAIN = [28, 205, 130, 310];
+let tones = PLAIN;
+function singers(hues, lead, points) {
+  if (lead[3] / points < .02) return PLAIN;
+  const angle = ([r, g, b]) => (Math.atan2((g - b) * .866, r - (g + b) / 2) * 180 / Math.PI + 360) % 360;
+  const apart = (a, b) => Math.abs((a - b + 540) % 360 - 180);
+  const first = angle(lead), all = hues.reduce((sum, h) => sum + h[3], 0);
+  const far = hues.filter((h) => h[3] > all * .08 && apart(angle(h), first) >= 70).sort((a, b) => b[3] - a[3])[0];
+  const second = far ? angle(far) : (first + 150) % 360, on = (second - first + 360) % 360;
+  const between = [first + on / 2, second + (360 - on) / 2];
+  return [first, second, ...(on > 180 ? between : between.reverse())].map((h) => h % 360);
+}
+
+/** Of a hue, a light one to write with or a strong one to shine with, as red, green and blue. */
+function rgb(hue, much, light) {
+  const wide = much * Math.min(light, 1 - light);
+  return [0, 8, 4].map((n) => {
+    const k = (n + hue / 30) % 12;
+    return Math.round(255 * (light - wide * Math.max(-1, Math.min(k - 3, 9 - k, 1))));
+  });
+}
+const pen = (n) => rgb(tones[n], 1, .82);
+/** Green is lighter than blue: none is so light that what is not sung yet cannot be read on it. */
+function lamp(n) {
+  for (let light = .54; ; light -= .02) {
+    const c = rgb(tones[n], .8, light);
+    if (light < .2 || .3 * c[0] + .59 * c[1] + .11 * c[2] < 100) return c;
+  }
+}
+/** More than four begin anew after the first. */
+const tone = (by) => (by < 4 ? by : 1 + (by - 1) % 3);
+
+/** Every light and every line in the colours of this cover. */
+function paint() {
+  const fades = [[0, .62], [.25, .47], [.5, .24], [.75, .07], [1, 0]];
+  const round = (c) => `radial-gradient(closest-side, ${fades.map(([at, a]) => `rgba(${c}, ${a}) ${at * 100}%`)})`;
+  document.querySelectorAll("#lamps i").forEach((e, n) => { e.style.background = round(lamp(n)); });
+  $("#lift").style.background = `radial-gradient(1500px 1100px at 62% 42%, rgba(${rgb(tones[0], .7, .66)}, .4), rgba(${lamp(0)}, .1))`;
+  for (const { e, line } of rows) {
+    if (line?.by === undefined) continue;
+    if (line.by >= 0) { e.style.setProperty("--c", `rgb(${pen(tone(line.by))})`); continue; }
+    // From the one's to the other's, a word at a time.
+    const [from, to] = [pen(0), pen(1)];
+    for (const own of e.querySelectorAll("b, .large, .back")) {
+      const all = own.querySelectorAll(".w");
+      all.forEach((w, i) => {
+        const part = all.length > 1 ? i / (all.length - 1) : .5;
+        w.style.setProperty("--c", `rgb(${from.map((v, k) => Math.round(v + (to[k] - v) * part))})`);
+      });
+    }
+  }
 }
 
 /** One that is whole, and two that end nowhere. */
@@ -222,6 +313,7 @@ function cover(data) {
       [from, mean] = colours(img);
     } else {
       one.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 17.5V6.200a1 1 0 0 1 .78-.98l8-1.780A1 1 0 0 1 19 4.420V15.500a2.900 2.900 0 1 1-1.800-2.680V8.200L10.800 9.600v7.900A2.900 2.900 0 1 1 9 14.820z"/></svg>';
+      tones = PLAIN;
       from = document.createElement("canvas");
       from.width = from.height = 48;
       const x = from.getContext("2d"), down = x.createLinearGradient(0, 0, 48, 48);
@@ -233,6 +325,8 @@ function cover(data) {
     const before = [...art.children].slice(1), skies = [...document.querySelectorAll(".sky")], light = sky(from);
     skies.at(-1).after(light);
     art.append(one);
+    paint();
+    run();
     over(light, skies, 1600);
     over(one, before, 700);
   };
@@ -252,20 +346,32 @@ const isHan = (text) => { const all = [...text.replace(/\s/g, "")]; return all.f
 const MARK = /\p{P}/u, OPENS = /^[\p{Ps}\p{Pi}]+$/u;
 
 /** What is lit one after another: a word, or a letter where there are no spaces, with the marks that are written close to it.
-    Each with how many letters of the line are before it, and are over with it. */
-function pieces(text) {
+    Each with how many letters of the line are before it, and are over with it. Letters that are read as one stay together, with
+    the marks before and after them. */
+function pieces(text, ruby = []) {
   const all = [];
   let n = 0, apart = true;
   for (const c of text) {
-    const last = all.at(-1);
+    const last = all.at(-1), own = ruby.find((r) => r[0] <= n && n < r[1]);
     n += 1;
+    if (own) {
+      if (last?.read === own[2] && last.start === own[0]) [last.text, last.to] = [last.text + c, n];
+      else {
+        const opens = last && !apart && !last.read && OPENS.test(last.text) ? all.pop() : null;
+        all.push({ text: c, from: opens ? opens.from : n - 1, to: n, space: false, read: own[2], start: own[0], before: opens?.text ?? "", after: "" });
+      }
+      apart = false;
+      continue;
+    }
     if (/\s/.test(c)) {
       apart = true;
       if (last) last.space = true;
       continue;
     }
-    const joins = last && !apart && (OPENS.test(last.text) || (MARK.test(c) && !OPENS.test(c)) || !(HAN.test(c) || HAN.test(last.text)));
-    if (joins) [last.text, last.to] = [last.text + c, n];
+    const mark = MARK.test(c) && !OPENS.test(c);
+    const joins = last && !apart && (mark || !last.read && (OPENS.test(last.text) || !(HAN.test(c) || HAN.test(last.text))));
+    if (joins && last.read) [last.after, last.to] = [last.after + c, n];
+    else if (joins) [last.text, last.to] = [last.text + c, n];
     else all.push({ text: c, from: n - 1, to: n, space: false });
     apart = false;
   }
@@ -285,30 +391,69 @@ function when(marks, letters) {
   return before[0];
 }
 
-function text(into, text, marks) {
-  const all = pieces(text), lit = [];
+function text(into, text, marks, ruby) {
+  const all = pieces(text, ruby), lit = [];
   let part = null;
   for (const one of all) {
     if (!part) into.append(part = Object.assign(document.createElement("span"), { className: isHan(text) ? "part" : "" }));
     const w = document.createElement("span");
     w.className = "w";
-    w.textContent = one.text;
+    if (one.read) {
+      const k = Object.assign(document.createElement("span"), { className: "k" });
+      k.append(Object.assign(document.createElement("i"), { textContent: one.read }), one.text);
+      w.append(one.before, k, one.after);
+    } else w.textContent = one.text;
     part.append(w);
     if (one.space) part.append(" ");
     // A line of them ends rather after a comma than anywhere.
-    if (/[，。！？、；]$/.test(one.text)) part = null;
-    if (marks) lit.push({ w, from: when(marks, one.from), to: when(marks, one.to) });
+    if (/[，。！？、；]$/.test(one.after || one.text)) part = null;
+    if (marks) lit.push(sungAs({ w, from: when(marks, one.from), to: when(marks, one.to) }));
     else w.classList.add("done");
   }
   return lit;
 }
 
+/** With how it moves, by how long it is sung: one that is held as long as this, or longer when it has many letters. */
+const HELD = 1000, QUICK = 240;
+function sungAs(one) {
+  const long = one.to - one.from;
+  if (!effects) return one;
+  let much = 0;
+  for (const c of one.w.textContent) if (/[\p{L}\p{N}]/u.test(c)) much += HAN.test(c) ? 3 : 1;
+  if (much && long >= Math.max(HELD, much * 150)) {
+    one.moves = " long";
+    const light = one.w.cloneNode(true);
+    light.className = "g";
+    one.w.append(light);
+    // A long one has no room to grow as much before it touches the one before it.
+    one.w.style.setProperty("--s", 1 + Math.min(.1, .4 / much));
+    one.w.style.setProperty("--d", `${Math.min(long * 1.15 + 200, 9000)}ms`);
+  } else if (long > 0 && long < QUICK) one.moves = " hop";
+  return one;
+}
+
+/** The line without what others sing behind it, and that alone. */
+function split({ text, ruby = [], sung = [], behind }) {
+  const all = [...text], from = behind?.from;
+  if (!from) return [{ text, ruby, sung }];
+  return [
+    { text: all.slice(0, from).join("").trimEnd(), ruby: ruby.filter((r) => r[1] <= from), sung: sung.filter((m) => m[1] <= from) },
+    {
+      text: all.slice(from).join(""), sung: behind.sung.map(([at, n]) => [at, n - from]),
+      ruby: ruby.filter((r) => r[0] >= from).map(([a, b, how]) => [a - from, b - from, how]),
+    },
+  ];
+}
+
 /** The lines and the breaks between them, each from when to when. */
 let rows = [], now = -1;
+/** Those that are sung now, the first of them first. */
+let sings = [];
 function build() {
   box.classList.add("jump");
   box.replaceChildren();
-  [rows, now] = [[], -1];
+  [rows, now, sings] = [[], -1, []];
+  mood();
   const lines = (words || []).filter((l) => l.text || l.text === "");
   if (!lines.some((l) => l.text)) return;
   const rest = (from, to) => { if (to - from > BREAK) rows.push({ at: from, to, dots: true }); };
@@ -320,42 +465,96 @@ function build() {
     const ends = l.sung?.length ? l.at + l.sung.at(-1)[0] : null;
     if (ends && lines[i + 1]?.text && next - ends > BREAK + 1500) rest(ends + 700, next);
   });
+  const duet = effects && lines.some((l) => l.right);
+  stage.classList.toggle("duet", duet);
   for (const row of rows) {
     const e = row.e = document.createElement("div");
-    e.className = "line";
+    e.className = `line ${row.line?.right ? "right" : duet && row.line?.by < 0 ? "both" : "left"}`;
     const into = document.createElement("div");
     into.className = "in";
     e.append(into);
     if (row.dots) into.innerHTML = '<div class="dots"><i></i><i></i><i></i></div>';
     else {
-      const { text: own, under, sung } = row.line, first = big && under;
+      const { under, roman } = row.line, first = big && under;
+      const [{ text: own, ruby, sung }, back] = first ? [row.line] : split(row.line);
       for (const kind of ["sharp", "soft"]) {
         const side = document.createElement("div"), b = document.createElement("b"), em = document.createElement("em");
-        side.className = kind;
+        side.className = kind === "sharp" ? "sharp sung" : kind;
         b.className = isHan(first ? under : own) ? "han" : "";
         const marks = kind === "sharp" && sung?.length ? sung : null;
-        const lit = text(first ? em : b, own, marks);
+        const lit = text(first ? em : b, own, marks, ruby);
         if (marks) row.lit = lit;
         side.append(b);
+        // It is under the words, wherever they are.
+        const latin = roman ? Object.assign(document.createElement("em"), { textContent: roman }) : "";
+        if (!first) side.append(latin);
         if (first) { em.className = "large"; text(b, under, null); } else if (under) em.textContent = under;
         if (under) side.append(em);
+        if (first) side.append(latin);
         into.append(side);
+      }
+      if (back) {
+        row.back = Object.assign(document.createElement("em"), { className: "back sung" });
+        row.behind = text(row.back, back.text, back.sung.length ? back.sung : null, back.ruby);
+        const sung = back.sung;
+        row.over = sung.length ? [sung[0][0], sung.at(-1)[0]] : [0, Infinity];
+        into.append(row.back);
       }
     }
     box.append(e);
     row.high = e.offsetHeight;
+    row.more = row.back ? row.back.offsetHeight + 14 : 0;
   }
+  paint();
 }
 
-/** Every line to where it is when this one is sung. */
-function go(to) {
-  const jump = now < 0 || Math.abs(to - now) > 3;
+/** The rows that are sung at `t`, of which `to` began last: two may sing at once, each their own line. */
+function together(to, t) {
+  const all = [to];
+  let high = rows[to].high + rows[to].more;
+  for (let i = to - 1; effects && i >= Math.max(0, to - 2); i--) {
+    const row = rows[i], ends = row.at + (row.line?.lasts ?? 0);
+    high += row.high + row.more + GAP;
+    // One that is over in a moment is let go of at once, and there has to be room for all.
+    if (ends <= t || ends - rows[i + 1].at < 300 || high > BOTTOM - HERE) break;
+    all.unshift(i);
+  }
+  return all;
+}
+
+/** The light goes to who sings, and is brighter and quicker in the chorus. */
+function mood() {
+  const own = sings.map((i) => rows[i].line).filter((l) => l), by = own.filter((l) => l.by !== undefined);
+  const chorus = !!own.at(-1)?.chorus;
+  if (stage.classList.contains("chorus") !== chorus) {
+    stage.classList.toggle("chorus", chorus);
+    run();
+  }
+  document.querySelectorAll("#lamps i").forEach((e, n) => {
+    const line = by.find((l) => (l.by < 0 ? n < 2 : tone(l.by) === n)), all = line?.by < 0;
+    const x = all ? [900, 1840][n] : line?.right ? 1800 : 960;
+    e.style.opacity = line ? 1 : 0;
+    e.style.transform = line ? `translateX(${x}px)` : "";
+  });
+}
+function run() {
+  const rate = stage.classList.contains("chorus") ? 2.6 : 1;
+  document.querySelectorAll(".sky canvas").forEach((c) => c.getAnimations().forEach((a) => a.updatePlaybackRate(rate)));
+}
+
+/** Every line to where it is when these are sung. */
+function go(all) {
+  const first = all[0], to = all.at(-1), jump = now < 0 || Math.abs(to - now) > 3, before = jump ? [] : sings;
   box.classList.toggle("jump", jump);
-  now = to;
+  [now, sings] = [to, all];
   let y = 0;
-  const at = rows.map((row, i) => { const own = y; if (!row.dots || i === to) y += row.high + GAP; return own; });
+  const at = rows.map((row, i) => {
+    const own = y, sung = i >= first && i <= to;
+    if (!row.dots || i === to) y += row.high + GAP + (sung ? row.more : 0);
+    return own;
+  });
   rows.forEach((row, i) => {
-    const d = i - to, top = HERE + at[i] - at[Math.max(to, 0)], e = row.e;
+    const d = i < first ? i - first : Math.max(0, i - to), top = HERE + at[i] - at[first], e = row.e;
     const out = top < TOP - (d === -1 ? 60 : 0) || top + row.high > BOTTOM || row.dots && d;
     // What was not there and is not to be is not drawn.
     e.classList.toggle("far", Math.abs(d) > 6 && !e.classList.contains("near"));
@@ -364,8 +563,12 @@ function go(to) {
     e.style.transitionDelay = jump ? "0s" : `${Math.max(0, Math.min(6, d + 1)) * .045}s`;
     e.style.transform = `translate3d(0, ${top}px, 0)`;
     e.style.opacity = !d ? 1 : out ? 0 : d < 0 ? .4 : Math.max(.26, .62 - .12 * d);
-    row.lit?.forEach((one) => { one.w.className = "w"; one.is = 0; });
+    // One that goes on is not begun anew.
+    if (!d && before.includes(i)) return;
+    [...row.lit ?? [], ...row.back ? row.behind : []].forEach((one) => { one.w.className = "w"; one.is = 0; });
+    row.back?.classList.remove("out", "over");
   });
+  mood();
   if (jump) requestAnimationFrame(() => requestAnimationFrame(() => box.classList.remove("jump")));
 }
 
@@ -377,10 +580,19 @@ function sing(row, t) {
     return;
   }
   const gone = t - row.at;
-  for (const one of row.lit || []) {
+  if (row.back) {
+    row.back.classList.toggle("out", gone > row.over[0] - 250 && gone < row.over[1] + 350);
+    row.back.classList.toggle("over", gone >= row.over[1] + 350);
+  }
+  for (const one of [...row.lit ?? [], ...row.behind ?? []]) {
     const is = gone >= one.to ? 2 : gone >= one.from ? 1 : 0;
     if (is === 1) one.w.style.setProperty("--p", `${-16 + 134 * (gone - one.from) / Math.max(1, one.to - one.from)}%`);
-    if (is !== one.is) { one.is = is; one.w.className = ["w", "w on", "w done"][is]; }
+    if (is !== one.is) {
+      // One that was over before anybody looked does not move any more.
+      if (!is || !one.is) one.how = is === 1 || is && gone - one.to < 120 ? one.moves ?? "" : "";
+      one.is = is;
+      one.w.className = ["w", "w on", "w done"][is] + (is ? one.how : "");
+    }
   }
 }
 
@@ -421,8 +633,9 @@ function draw(t) {
     if (rows[to]?.dots && own > rows[to].to) to = Math.min(to + 1, rows.length - 1);
     // Before the first one it is that which comes.
     to = Math.max(0, to);
-    if (to !== now) go(to);
-    sing(rows[to], own);
+    const all = together(to, own);
+    if (all.join() !== sings.join()) go(all);
+    all.forEach((i) => sing(rows[i], own));
   }
   if (t - barred > 200) {
     barred = t;
@@ -591,7 +804,7 @@ function hear(told) {
       break;
     case "words":
       if (told.lines === null) waits = t;
-      words = told.lines;
+      [words, effects] = [told.lines, !!told.effects];
       build();
       break;
     case "cover":

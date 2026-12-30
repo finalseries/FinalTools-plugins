@@ -80,6 +80,12 @@ pub struct Look {
     pub lrclib: bool,
     /// What they mean, under them.
     pub meaning: bool,
+    /// How Japanese letters are read, over them; the line in Latin letters, under it; and who sings opposite at the right.
+    pub ruby: bool,
+    pub roman: bool,
+    pub duet: bool,
+    /// The words move and shine as they are sung, and each singer has a colour.
+    pub effects: bool,
     /// The strip over the input box as it was up to 0.7: one line of the words, and all the places in a list under it.
     pub classic: bool,
     /// The media keys are also for what a Roon Server plays elsewhere.
@@ -97,6 +103,11 @@ impl Default for Look {
             amll: true,
             lrclib: true,
             meaning: true,
+            ruby: true,
+            // With what it means as well a line would be four.
+            roman: false,
+            duet: true,
+            effects: true,
             classic: false,
             afar: false,
             under_first: false,
@@ -263,6 +274,10 @@ mod tests {
                 amll: false,
                 lrclib: true,
                 meaning: false,
+                ruby: false,
+                roman: true,
+                duet: false,
+                effects: false,
                 classic: true,
                 afar: true,
                 under_first: true,
