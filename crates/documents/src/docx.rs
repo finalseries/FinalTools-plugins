@@ -1,12 +1,12 @@
 //! Blocks as a Word file, in the styles a new one has.
 
-use super::blocks::flat;
-use super::Images;
+use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, Marks, What};
 use crate::photo;
 use crate::word::edit::drawing;
 use crate::word::pack::{self, Now, Pack, Parts};
 use crate::word::xml::escape;
+use crate::Images;
 
 const NUMBERING: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
@@ -428,7 +428,7 @@ mod tests {
         let mut editor = Editor::open(bytes.into()).unwrap();
         assert!(editor.set_link("https://example.org/?x=1&y=2"));
         let editor = Editor::open(editor.write().unwrap().into()).unwrap();
-        let blocks = super::super::blocks::of_word(&editor);
+        let blocks = crate::blocks::of_word(&editor);
         let Kind::Paragraph(runs) = &blocks[0].kind else {
             panic!()
         };

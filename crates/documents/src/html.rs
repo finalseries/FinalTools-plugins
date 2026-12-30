@@ -2,11 +2,11 @@
 //!
 //! Source that is shown here as it is, such as HTML in Markdown, is shown so on the page as well. It is never run.
 
-use super::blocks::flat;
-use super::Images;
+use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, What};
 use crate::photo;
 use crate::word::xml::escape;
+use crate::Images;
 
 const STYLE: &str = "body{max-width:46em;margin:2.5em auto;padding:0 1.25em;font:16px/1.75 \"Microsoft YaHei\",\"PingFang SC\",\"Noto Sans SC\",sans-serif;color:#1f1f1f;background:#fff}\
 h1,h2,h3,h4,h5,h6{line-height:1.35;margin:1.6em 0 .6em}\

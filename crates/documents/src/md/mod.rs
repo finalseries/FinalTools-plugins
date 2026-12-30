@@ -13,4 +13,6 @@ pub use parse::{parse, Source};
 pub use write::{write, Written};
 
 #[cfg(test)]
+mod any;
+#[cfg(test)]
 mod tests;

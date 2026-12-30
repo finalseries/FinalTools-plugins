@@ -703,7 +703,7 @@ dependencies = [
 
 [[package]]
 name = "convert"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "convert-core",
  "drag-ring",
@@ -718,6 +718,7 @@ dependencies = [
 name = "convert-core"
 version = "0.1.0"
 dependencies = [
+ "documents",
  "flate2",
  "gif",
  "image",
@@ -992,6 +993,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "documents"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "image",
+ "pulldown-cmark",
+ "windows 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "drag-ring"
 version = "0.1.0"
 dependencies = [
@@ -1026,6 +1038,7 @@ dependencies = [
 name = "editor"
 version = "0.3.3"
 dependencies = [
+ "documents",
  "encoding_rs",
  "flate2",
  "ft-plugin-guest",
@@ -1054,14 +1067,12 @@ dependencies = [
  "lopdf",
  "own-window",
  "program-about",
- "pulldown-cmark",
  "raw-window-handle",
  "serde_json",
  "skrifa 0.50.0",
  "subsetter",
  "unicode-segmentation",
  "windows 0.101.0",
- "zip",
 ]
 
 [[package]]

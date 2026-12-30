@@ -8,14 +8,13 @@ pub mod file;
 mod icons;
 #[path = "../../../shared/mail.rs"]
 mod mail;
-pub mod md;
 pub mod nodes;
 pub mod pdf;
-mod photo;
 pub mod pictures;
 pub mod plain;
 pub mod rich;
 pub mod store;
-pub mod text;
 pub mod theme;
 pub mod word;
+
+pub use documents::{md, photo, text};

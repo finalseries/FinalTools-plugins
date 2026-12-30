@@ -48,7 +48,7 @@ pub struct Editor {
     /// Where typing would go on in the same step.
     typing: Option<(Pos, Instant)>,
     revisions: u64,
-    pub(super) part_failed: bool,
+    pub part_failed: bool,
 }
 
 /// What was copied, to put it in again with all it had.

@@ -117,7 +117,6 @@ impl Pack {
         decode(self.part(name)?)
     }
 
-    #[cfg(test)]
     pub fn has(&self, name: &str) -> bool {
         archive(&self.bytes).is_some_and(|z| z.index_for_name(name).is_some())
     }

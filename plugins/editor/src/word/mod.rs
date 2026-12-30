@@ -1,17 +1,10 @@
-//! Word files: reading, editing and writing them. What is not understood stays as it is in the file.
+//! Word files in a window: how they are laid out, shown and printed. Reading, editing and writing them is in `documents`.
 
-pub mod breaks;
-pub mod cut;
-pub mod edit;
 pub mod layout;
-pub mod model;
-pub mod pack;
 pub mod print;
-pub mod styles;
 #[cfg(test)]
 mod tests;
 pub mod view;
-pub mod xml;
 
-pub use edit::Editor;
+pub use documents::word::{breaks, cut, edit, model, pack, styles, xml, Editor};
 pub use view::{Moved, WordView, SIZES};

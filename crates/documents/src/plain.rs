@@ -1,6 +1,6 @@
 //! Blocks as plain text: what they say, with the marks of lists and none of the rest.
 
-use super::blocks::flat;
+use crate::blocks::flat;
 use crate::md::{Block, Inline, Kind, List, What};
 
 pub fn make(blocks: &[Block]) -> String {
