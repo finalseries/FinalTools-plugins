@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::cast::Screens;
 use crate::finder::Told;
 use crate::here;
 use crate::kept::{Look, Source};
@@ -73,6 +74,12 @@ pub struct Player {
     pub watched: bool,
     /// The cover for the strip over FinalTools' input box, while there is to be one.
     cover: Option<Cover>,
+    /// And the one for a TV, while there is one that shows what plays.
+    poster: Option<Cover>,
+    /// How many were asked for, for all the TVs before.
+    posters: u64,
+    /// The TVs, and the one that is to show it.
+    screens: Screens,
     /// The words of this song, as [`crate::lyrics::follow`] found them.
     words: Option<(Sung, Words)>,
     /// What the person wants to be told the meaning of, how that goes, and whether it is still to be asked for.
@@ -80,8 +87,9 @@ pub struct Player {
     closed: bool,
 }
 
-/// The requests for the strip's covers begin here: the window counts its own from 1.
+/// The requests for the strip's covers begin here, and those for the TV's: the window counts its own from 1.
 const COVERS: u64 = 1 << 63;
+const POSTERS: u64 = COVERS | 1 << 62;
 
 #[derive(Default)]
 struct Cover {
@@ -91,6 +99,38 @@ struct Cover {
     key: Option<String>,
     ask: Option<u64>,
     asks: u64,
+}
+
+impl Cover {
+    /// It is to be the one of `key`, which is asked for with a number from `first` on, once.
+    fn follow(&mut self, live: bool, key: &Option<String>, first: u64) -> Option<(u64, String)> {
+        if !live {
+            // What was on its way does not come.
+            if self.ask.take().is_some() {
+                self.key = None;
+                self.here = None;
+            }
+            return None;
+        }
+        if self.key == *key {
+            return None;
+        }
+        (self.key, self.ask) = (key.clone(), None);
+        let Some(key) = key else {
+            self.here = None;
+            return None;
+        };
+        let ask = first + self.asks;
+        (self.asks, self.ask) = (self.asks + 1, Some(ask));
+        Some((ask, key.clone()))
+    }
+
+    /// It came, or there is none.
+    fn came(&mut self, ask: u64, picture: Option<Vec<u8>>) {
+        if self.ask == Some(ask) {
+            (self.ask, self.here) = (None, picture.map(Arc::new));
+        }
+    }
 }
 
 type Song = (String, Lines, Option<f64>);
@@ -197,6 +237,9 @@ impl Player {
             told: Vec::new(),
             watched: false,
             cover: None,
+            poster: None,
+            posters: 0,
+            screens: Screens::default(),
             words: None,
             asked: None,
             closed: false,
@@ -292,6 +335,37 @@ impl Player {
         self.cover.is_some()
     }
 
+    /// The TVs, and the one that is to show what plays.
+    pub fn screens(&self) -> &Screens {
+        &self.screens
+    }
+
+    /// Something was heard of the TVs, or is wanted of them.
+    pub fn screen(&mut self, change: impl FnOnce(&mut Screens)) {
+        change(&mut self.screens);
+        // From now on its cover is there as well, or is not needed any more.
+        if self.screens.wanted.is_none() {
+            // One that is still on its way is not taken for the next.
+            if let Some(poster) = self.poster.take() {
+                self.posters = poster.asks;
+            }
+        } else if self.poster.is_none() {
+            let asks = self.posters;
+            self.poster = Some(Cover {
+                asks,
+                ..Cover::default()
+            });
+            self.follow_covers();
+        }
+        (self.bell)();
+    }
+
+    /// The cover for a TV, as the server sent it. None while it is not known what it is.
+    pub fn poster(&self) -> Option<Option<Arc<Vec<u8>>>> {
+        let poster = self.poster.as_ref()?;
+        poster.ask.is_none().then(|| poster.here.clone())
+    }
+
     /// The strip's, as the server sent it.
     pub fn cover(&self) -> Option<Arc<Vec<u8>>> {
         self.cover.as_ref()?.here.clone()
@@ -364,32 +438,18 @@ impl Player {
         (self.bell)();
     }
 
-    fn follow_cover(&mut self) {
-        if self.cover.is_none() {
-            return;
-        }
+    fn follow_covers(&mut self) {
         let playing = self.live().and_then(|z| z.playing.as_ref());
         let (live, key) = (self.live().is_some(), playing.and_then(|p| p.image.clone()));
-        let Some(cover) = &mut self.cover else { return };
-        if !live {
-            // What was on its way does not come.
-            if cover.ask.take().is_some() {
-                cover.key = None;
-                cover.here = None;
-            }
-        } else if cover.key != key {
-            cover.key = key.clone();
-            cover.ask = None;
-            match key {
-                Some(key) => {
-                    let ask = COVERS + cover.asks;
-                    (cover.asks, cover.ask) = (cover.asks + 1, Some(ask));
-                    let side = Side::Small;
-                    self.order(Order::Picture { key, side, ask });
-                }
-                None => cover.here = None,
-            }
-        }
+        let follow = |cover: &mut Option<Cover>, first, side| {
+            let (ask, key) = cover.as_mut()?.follow(live, &key, first)?;
+            Some(Order::Picture { key, side, ask })
+        };
+        let asks = [
+            follow(&mut self.cover, COVERS, Side::Small),
+            follow(&mut self.poster, POSTERS, Side::Screen),
+        ];
+        asks.into_iter().flatten().for_each(|o| self.order(o));
     }
 
     pub fn news(&mut self, news: News) {
@@ -459,11 +519,12 @@ impl Player {
                 ask,
                 picture,
             } => match &mut self.cover {
-                Some(cover) if ask >= COVERS => {
-                    if cover.ask == Some(ask) {
-                        (cover.ask, cover.here) = (None, picture.map(Arc::new));
+                _ if ask >= POSTERS => {
+                    if let Some(poster) = &mut self.poster {
+                        poster.came(ask, picture);
                     }
                 }
+                Some(cover) if ask >= COVERS => cover.came(ask, picture),
                 // Nobody would take it.
                 Some(_) if !self.watched => {}
                 _ => self.pictures.push((key, side, ask, picture)),
@@ -524,7 +585,7 @@ impl Player {
             }
         }
         self.count_songs();
-        self.follow_cover();
+        self.follow_covers();
         (self.bell)();
     }
 

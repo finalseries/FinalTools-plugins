@@ -10,7 +10,7 @@ const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 90, 90);
 /// What a Roon Server calls the service it answers for.
 const SERVICE: &str = "00720724-5143-4a9b-abac-0e50cba674bb";
 /// How long one socket is listened to before the next one's turn.
-const TURN: Duration = Duration::from_millis(20);
+pub(crate) const TURN: Duration = Duration::from_millis(20);
 
 /// A server that answered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ fn server(packet: &[u8], from: IpAddr) -> Option<Server> {
 
 /// A socket on each of the computer's addresses: with a VPN or a virtual machine's network beside the real one, Windows
 /// would send from one of them only, and not always from the right one.
-fn sockets() -> Vec<UdpSocket> {
+pub(crate) fn sockets() -> Vec<UdpSocket> {
     let name = std::env::var("COMPUTERNAME").unwrap_or_default();
     let of_name = (name.as_str(), 0).to_socket_addrs();
     let mut at: Vec<SocketAddr> = of_name.into_iter().flatten().collect();

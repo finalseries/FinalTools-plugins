@@ -36,6 +36,8 @@ const TRIES: u32 = 20;
 /// How large a cover is wanted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Side {
+    /// What plays, on a TV.
+    Screen,
     /// What plays.
     Large,
     /// One of the covers of the person's own lists.
@@ -45,9 +47,10 @@ pub enum Side {
 }
 
 impl Side {
-    /// In pixels: twice what the window draws it with, for a screen at 200 %.
+    /// In pixels: twice what the window draws it with, for a screen at 200 %; and what a TV draws it with.
     pub(crate) fn pixels(self) -> u32 {
         match self {
+            Side::Screen => 800,
             Side::Large => 512,
             Side::Middle => 224,
             Side::Small => 144,

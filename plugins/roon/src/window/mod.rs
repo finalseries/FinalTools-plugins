@@ -16,6 +16,7 @@ mod over;
 mod panel;
 mod parts;
 mod save;
+mod screens;
 mod shine;
 mod source;
 pub mod theme;
@@ -119,6 +120,8 @@ enum Over {
     More,
     /// Whom the words are asked of.
     Sites,
+    /// The TV that is to show what plays.
+    Screens,
     /// Who signed in.
     Who,
     /// The lists that a song can go into.
@@ -550,6 +553,8 @@ impl Board {
         };
         let requested = match side {
             Side::Large => self.covers.wanted(&key, ask),
+            // It is for a TV, and does not come here.
+            Side::Screen => false,
             Side::Middle | Side::Small => self.covers.asked(&key, ask),
         };
         if !requested {
@@ -557,7 +562,7 @@ impl Board {
         }
         let executor = cx.background_executor().clone();
         cx.spawn_in(window, async move |board, cx| match side {
-            Side::Large => {
+            Side::Screen | Side::Large => {
                 let of = key.clone();
                 let large = async move { covers::large(of, &picture?) };
                 let large = executor.spawn(large).await;

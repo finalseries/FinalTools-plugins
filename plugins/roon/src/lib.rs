@@ -27,6 +27,7 @@ pub mod app;
 pub mod away;
 pub mod blocks;
 pub mod browse;
+pub mod cast;
 mod chinese;
 mod claude;
 pub mod finder;
@@ -316,9 +317,11 @@ impl Engine {
         let bell: Arc<Mutex<Option<Bell>>> = Arc::default();
         let ((ring, rings), (ring_too, rings_too)) = (channel(), channel());
         let (ring_keys, rings_keys) = channel();
+        let (ring_screen, rings_screen) = channel();
         let window = bell.clone();
         let rung: Bell = Arc::new(move || {
-            let _ = (ring.send(()), ring_too.send(()), ring_keys.send(()));
+            let _ = (ring.send(()), ring_too.send(()));
+            let _ = (ring_keys.send(()), ring_screen.send(()));
             let window = lock(&window).clone();
             if let Some(window) = window {
                 window();
@@ -338,6 +341,15 @@ impl Engine {
             let folder = self.store.folder().to_path_buf();
             lyrics::follow(player.clone(), lyrics::internet(), folder, rings_too);
         }
+        // The end waits for a TV that shows it to be told.
+        let told = alive.0.clone();
+        cast::follow(
+            player.clone(),
+            cast::dial(),
+            cast::Times::default(),
+            rings_screen,
+            told,
+        );
         let latest = Arc::new(AtomicU32::new(0));
         let out = Out {
             player: player.clone(),

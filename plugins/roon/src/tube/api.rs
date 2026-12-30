@@ -1364,7 +1364,7 @@ fn picture(key: &str, side: Side) -> Vec<String> {
     if host == "i.ytimg.com" {
         // The others have black bars. Not every film has the large one.
         let sizes = match side {
-            Side::Large => &["hq720.jpg", "mqdefault.jpg"][..],
+            Side::Screen | Side::Large => &["hq720.jpg", "mqdefault.jpg"][..],
             Side::Middle | Side::Small => &["mqdefault.jpg"],
         };
         return sizes.iter().map(|s| format!("{key}/{s}")).collect();

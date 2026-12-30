@@ -971,3 +971,42 @@ fn it_unfolds_fast_at_first() {
     assert_eq!(between(SMALL, WIDE, 0.5), 540.);
     assert_eq!(between(WIDE, SMALL, 1.), SMALL);
 }
+
+#[gpui::test]
+fn a_tv_is_chosen_to_show_it_and_told_about(cx: &mut TestAppContext) {
+    use crate::cast::{find::Tv, How, Why};
+    let (_t, board, cx) = playing(cx);
+    click("more", cx);
+    click("screens", cx);
+    assert!(cx.debug_bounds("told-looks").is_some());
+    let tv = Tv {
+        id: "abc".into(),
+        name: "客厅".into(),
+        at: ([192, 0, 2, 7], 8009).into(),
+    };
+    let screen = |change: &dyn Fn(&mut crate::cast::Screens), cx: &mut VisualTestContext| {
+        board.update(cx, |b, cx| {
+            b.player().screen(change);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    screen(&|s| (s.looks, s.found) = (false, vec![tv.clone()]), cx);
+    assert!(cx.debug_bounds("told-looks").is_none() && cx.debug_bounds("told-none").is_none());
+    let wanted =
+        |cx: &mut VisualTestContext| board.update(cx, |b, _| b.player().screens().wanted.is_some());
+    click("screen-0", cx);
+    assert!(wanted(cx) && cx.debug_bounds("told-screen").is_some());
+    // It is there also when it did not answer this time.
+    screen(&|s| (s.how, s.found) = (How::Shows, vec![]), cx);
+    click("screen-0", cx);
+    assert!(!wanted(cx));
+    screen(
+        &|s| (s.how, s.last) = (How::Not(Why::Silent), Some(tv.clone())),
+        cx,
+    );
+    assert!(cx.debug_bounds("told-screen").is_some());
+    click("under-first", cx);
+    assert!(board.update(cx, |b, _| b.player().look().under_first));
+    assert!(cx.debug_bounds("under-first").is_some(), "it stays open");
+}
