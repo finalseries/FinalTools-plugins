@@ -932,3 +932,61 @@ fn where_there_is_a_page_the_card_is_for_who_cannot_pay_yet(cx: &mut TestAppCont
     answer.send(Some(drawn(&png(8, 8, [3; 3])))).unwrap();
     until(&desk, cx, |d| d.queue.is_empty());
 }
+
+#[gpui::test]
+fn that_the_sign_in_is_over_is_said_though_the_wallet_told_it_first(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (told, tells) = channel();
+    let told = Mutex::new(told);
+    let mut ways = ways(&folder, |url, _, _| {
+        let status = if url == crate::chatgpt::TOKEN {
+            400
+        } else {
+            401
+        };
+        Ok(say(status, json!({})))
+    });
+    ways.safe = ways.safe.telling(move || {
+        let _ = told.lock().unwrap().send(());
+    });
+    let (desk, cx) = begin(&ways, cx);
+    desk.update(cx, |d, cx| d.draw(2, cx));
+    tells.recv_timeout(LONG).unwrap();
+    // As it comes from the program, before the picture is heard of.
+    desk.update(cx, |d, cx| d.wallet_changed(cx));
+    until(&desk, cx, |d| d.queue.is_empty());
+    see(&desk, cx, |d| {
+        assert!(!d.can_pay(Lane::Account) && d.said.contains("登录已失效"));
+        assert!(matches!(d.then, Some(After::Account)));
+    });
+}
+
+#[gpui::test]
+fn what_waits_for_codex_goes_on_when_they_come_back(cx: &mut TestAppContext) {
+    use crate::codex::{tests::sign_in, Codex};
+    let (folder, home) = (Folder::new(), Folder::new());
+    let (mut ways, asked) = service(&folder);
+    ways.safe
+        .change(|w| (w.session, w.gemini_key) = (None, "AIza12345678".into()))
+        .unwrap();
+    ways.safe = ways.safe.with(Codex::of(Some(home.0.clone()), || ()));
+    // The other two can pay: the card is about the subscription alone.
+    let (desk, cx) = open_with(&ways, true, cx);
+    cx.simulate_input("猫");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(see(&desk, cx, |d| d.lanes()), [Lane::Account]);
+    let back = |cx: Cx| {
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+    };
+    back(cx);
+    assert!(see(&desk, cx, |d| d.sheet.is_some()), "nothing came of it");
+    sign_in(&home.0, "codex-1", "acc");
+    back(cx);
+    assert!(see(&desk, cx, |d| d.sheet.is_none() && !d.queue.is_empty()));
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+    answer.send(Some(drawn(&png(8, 8, [3; 3])))).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+}

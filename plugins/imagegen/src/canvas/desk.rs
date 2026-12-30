@@ -37,7 +37,7 @@ use super::mail::Mail;
 use super::queue::{Busy, Queue, State};
 use super::sign_in::SignIn;
 use super::theme;
-use super::work::{self, News, Ways, STOPPED};
+use super::work::{self, News, Ways, SIGNED_OUT, STOPPED};
 use crate::api::Lane;
 use crate::wallet::Wallet;
 use account::Sheet;
@@ -246,10 +246,7 @@ impl Desk {
                 // Whoever comes back to it is not to have it closed under their hands.
                 d.leaves = false;
                 // They may have been to Codex to sign in.
-                d.wallet = d.ways.safe.load();
-                if d.lanes().is_empty() {
-                    d.close_sheet(cx);
-                }
+                d.came_back(cx);
                 d.read_shelf(cx);
                 cx.notify();
             }
@@ -1129,10 +1126,9 @@ impl Desk {
             News::Done(job, done) => {
                 let done = *done;
                 // The sign-in may have been renewed for it, or found to be over.
-                let signed_in = self.wallet.account().is_some();
-                self.wallet = self.ways.safe.load();
-                if signed_in && self.wallet.account().is_none() {
-                    self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
+                self.wallet_changed(cx);
+                if done.as_ref().is_err_and(|why| why == SIGNED_OUT) {
+                    self.signed_out(cx);
                 }
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());
                 if let Some(over) = self.queue.over(job, file.as_deref()) {

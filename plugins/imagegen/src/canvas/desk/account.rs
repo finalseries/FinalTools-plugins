@@ -206,6 +206,24 @@ impl Desk {
         cx.notify();
     }
 
+    /// Whoever comes back to the window may have signed in elsewhere: what waits for that goes on.
+    pub(super) fn came_back(&mut self, cx: &mut Context<Self>) {
+        self.wallet_changed(cx);
+        let waits = self.sheet.as_ref().and_then(|s| s.then.as_ref());
+        match waits.map(|(_, _, lane)| *lane) {
+            Some(lane) if self.can_pay(lane) => self.can_pay_now(lane, cx),
+            _ if self.lanes().is_empty() => self.close_sheet(cx),
+            _ => {}
+        }
+    }
+
+    /// A picture found the sign-in over, which the wallet may have told before. Another may have been made since.
+    pub(super) fn signed_out(&mut self, cx: &mut Context<Self>) {
+        if !self.can_pay(Lane::Account) {
+            self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
+        }
+    }
+
     /// `lane` pays from now on, unless what paid before still can.
     pub fn can_pay_now(&mut self, lane: Lane, cx: &mut Context<Self>) {
         let mut usual = self.usual();

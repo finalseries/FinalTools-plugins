@@ -25,6 +25,8 @@ const PATIENCE: Duration = Duration::from_secs(25);
 
 /// What is said of one that was not asked for again.
 pub const STOPPED: &str = "已停止，没有画";
+/// What is said of one that found the sign-in over.
+pub const SIGNED_OUT: &str = "ChatGPT 登录已失效，重新登录后再试";
 
 type Post = dyn Fn(&str, &[Header], &[u8]) -> Result<Answer, Lost> + Send + Sync;
 
@@ -324,7 +326,7 @@ fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
         // The one before is used up, so this picture goes on with the new one even if it is not kept.
         Err(why) => eprintln!("the new sign-in was not kept: {why}"),
     }
-    new.ok_or_else(|| "ChatGPT 登录已失效，重新登录后再试".into())
+    new.ok_or_else(|| SIGNED_OUT.into())
 }
 
 fn keep(
