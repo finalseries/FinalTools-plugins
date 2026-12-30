@@ -387,7 +387,21 @@ function sing(row, t) {
 // How it is.
 
 const moves = () => place.state === "playing";
-const at = () => place.at + (moves() ? performance.now() - place.since : 0);
+const at = () => sung(performance.now()) ?? place.at + (moves() ? performance.now() - place.since : 0);
+
+/** So far off from where the computer says the song is, it is not this song that is heard. */
+const FAR = 3e3;
+let clock = { at: 0, t: 0 };
+/** Where the song is by what is heard of it here, once it is, and known with which place of the song it began. The clock of the
+ *  sound may go in steps, and the words are not to. */
+function sung(t) {
+  if (sound.base === null || !sound.rate) return null;
+  const frames = hears(), is = sound.base + frames / sound.rate * 1000, told = place.at + (moves() ? t - place.since : 0);
+  if (!frames || Math.abs(is - told) > FAR) return null;
+  const goes = clock.at + (sound.held ? 0 : t - clock.t), off = is - goes;
+  clock = { at: Math.abs(off) > 500 ? is : goes + off * .04, t };
+  return clock.at;
+}
 
 function settle() {
   const t = performance.now(), has = rows.length > 0, rests = !moves() && place.state !== "loading";
@@ -411,14 +425,19 @@ function wander(t) {
   stage.style.setProperty("--y", `${Math.random() * 520 - 100}px`);
 }
 
-let barred = 0;
+/** A line comes so much before it is sung, as it takes a moment to be there, if the one before is over. */
+const EARLY = 250;
+let barred = 0, drawn = 0;
 function draw(t) {
   requestAnimationFrame(draw);
+  drawn++;
   if (!song || stage.classList.contains("night")) return;
   const own = at();
   if (rows.length) {
     let to = rows.findLastIndex((r) => r.at <= own);
     if (rows[to]?.dots && own > rows[to].to) to = Math.min(to + 1, rows.length - 1);
+    const is = rows[to], next = rows[to + 1];
+    if (next && !next.dots && next.at - own < EARLY && !(is?.lit?.length && is.at + is.lit.at(-1).to > own)) to++;
     // Before the first one it is that which comes.
     to = Math.max(0, to);
     if (to !== now) go(to);
@@ -434,12 +453,21 @@ setInterval(settle, 1000);
 
 // The sound, when it is to be heard here: samples as they are, 16 bits, left and right, some seconds ahead.
 
+//
+// The TV's own player has it, as one that plays films: that has a store of its own, and goes on evenly whatever is drawn meanwhile. It
+// takes no plain samples, so they are put in FLAC frames as they are. Without such a player, or when it fails, the page plays them.
+
+const FLAC = 'audio/mp4; codecs="flac"';
+const flac = { can: !!window.MediaSource?.isTypeSupported(FLAC) };
+
 /** So much is there before it begins, or goes on after nothing came in time: a network stops for a moment now and then. */
 const FIRST = .6;
 /** How often the computer is told how far it was heard, by which it knows how much more to hand over. */
 const TELLS = 250;
-/** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. */
-const WAKES = 1500;
+/** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. A player needs longer. */
+const WAKES = 1500, STARTS = 5000;
+/** So many samples in one frame, and no player takes them faster than this. */
+const BLOCK = 4500, FASTEST = 96000;
 const sound = {
   /** Goes up each time that what was handed over before is not wanted any more. */
   id: null, context: null, gain: null, loud: 1, held: false,
@@ -448,7 +476,198 @@ const sound = {
   /** Came, and is not on its way yet; how many frames that is; the frame that comes next, and when. */
   waits: [], frames: 0, next: 0, when: -1,
   heard: 0, wrong: false,
+  /** It is to be played by the page in any case. */
+  plain: false,
+  /** The player that has it, if one does. */
+  media: null, rate: 0,
+  /** Where in the song it began, and when that was told. None when it is not known. */
+  base: null, told: 0,
 };
+
+const sums = (bits, by) => Uint16Array.from({ length: 256 }, (_, n) => {
+  let sum = n << bits - 8;
+  for (let i = 0; i < 8; i++) sum = sum & 1 << bits - 1 ? sum << 1 ^ by : sum << 1;
+  return sum;
+});
+const SUM8 = sums(8, 0x07), SUM16 = sums(16, 0x8005);
+
+/** `count` frames of `data` as they are. `n` is the number of the first. */
+function framed(data, from, count, n) {
+  const more = [0x80, 0x800, 0x10000, 0x200000, 0x4000000, 0x80000000, Infinity].findIndex((m) => n < m);
+  const digit = (i) => Math.floor(n / 64 ** i);
+  const number = more ? [0xff00 >> more + 1 & 0xff | digit(more), ...Array.from({ length: more }, (_, i) => 0x80 | digit(more - 1 - i) % 64)] : [n];
+  // Frames of any length, its length in 16 bits, the rate as in the head, left and right, 16 bits.
+  const head = [0xff, 0xf9, 0x70, 0x18, ...number, count - 1 >> 8, count - 1 & 0xff];
+  const all = new Uint8Array(head.length + 1 + 2 * (1 + count * 2) + 2);
+  all.set(head);
+  let at = head.length, sum = 0;
+  all[at++] = head.reduce((sum, b) => SUM8[(sum ^ b) & 0xff] & 0xff, 0);
+  for (const side of [0, 1]) {
+    all[at++] = 0x02;
+    for (let i = 0; i < count; i++) {
+      const v = data[(from + i) * 2 + side];
+      all[at++] = v >> 8;
+      all[at++] = v;
+    }
+  }
+  for (let i = 0; i < at; i++) sum = (sum << 8 ^ SUM16[sum >> 8 ^ all[i]]) & 0xffff;
+  all[at++] = sum >> 8;
+  all[at] = sum;
+  return all;
+}
+
+const u16 = (...all) => all.flatMap((n) => [n >> 8 & 0xff, n & 0xff]);
+const u32 = (...all) => all.flatMap((n) => [n >>> 24, n >>> 16 & 0xff, n >>> 8 & 0xff, n & 0xff]);
+const zeros = (n) => new Array(n).fill(0);
+/** One box of an MP4 file, of bytes and of others. */
+function boxed(kind, ...all) {
+  const size = all.reduce((sum, a) => sum + a.length, 8), whole = new Uint8Array(size);
+  whole.set([...u32(size), ...[...kind].map((c) => c.charCodeAt(0))]);
+  let at = 8;
+  for (const a of all) { whole.set(a, at); at += a.length; }
+  return whole;
+}
+
+/** The beginning of a file of this rate. */
+function headed(rate) {
+  const same = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
+  // What there is of a higher one is told in the FLAC part.
+  let told = rate;
+  while (told > 0xffff) told /= 2;
+  const info = [...u16(16, BLOCK), ...zeros(6), ...u32((rate << 12 | 1 << 9 | 15 << 4) >>> 0), ...zeros(4 + 16)];
+  const entry = boxed("fLaC", [...zeros(6), ...u16(1), ...zeros(8), ...u16(2, 16, 0, 0), ...u32(told * 0x10000)],
+    boxed("dfLa", [...zeros(4), 0x80, 0, 0, info.length, ...info]));
+  const none = (kind, n) => boxed(kind, zeros(n));
+  const table = boxed("stbl", boxed("stsd", u32(0, 1), entry), none("stts", 8), none("stsc", 8), none("stsz", 12), none("stco", 8));
+  const media = boxed("minf", none("smhd", 8), boxed("dinf", boxed("dref", u32(0, 1), boxed("url ", u32(1)))), table);
+  const track = boxed("trak",
+    boxed("tkhd", u32(3, 0, 0, 1, 0, 0, 0, 0), u16(0, 0, 0x100, 0), u32(...same, 0, 0)),
+    boxed("mdia", boxed("mdhd", u32(0, 0, 0, rate, 0), u16(0x55c4, 0)), boxed("hdlr", u32(0, 0), [0x73, 0x6f, 0x75, 0x6e], zeros(13)), media));
+  const movie = boxed("mvhd", u32(0, 0, 0, 1000, 0, 0x10000), u16(0x100, 0), u32(0, 0, ...same), zeros(24), u32(2));
+  return [boxed("ftyp", [..."iso6\0\0\0\0iso6mp41"].map((c) => c.charCodeAt(0))),
+    boxed("moov", movie, track, boxed("mvex", boxed("trex", u32(0, 1, 1, 0, 0, 0))))];
+}
+
+/** These frames, of so many samples each, as a piece of that file that begins at `at`. */
+function pieced(number, at, frames, counts) {
+  const made = (offset) => boxed("moof", boxed("mfhd", u32(0, number)), boxed("traf",
+    boxed("tfhd", u32(0x20000, 1)),
+    boxed("tfdt", u32(0x1000000, Math.floor(at / 2 ** 32), at % 2 ** 32)),
+    boxed("trun", u32(0x301, frames.length, offset, ...frames.flatMap((f, i) => [counts[i], f.length])))));
+  return [made(made(0).length + 8), boxed("mdat", ...frames)];
+}
+
+class Media {
+  /** For what comes from this frame on. */
+  constructor(rate, from) {
+    Object.assign(this, { rate, from, made: 0, number: 0, queue: headed(rate), kept: [], ends: false, over: null, buffer: null, moved: [0, performance.now()] });
+    const own = this.player = new Audio(), source = this.source = new MediaSource();
+    own.volume = sound.loud;
+    source.addEventListener("sourceopen", () => {
+      if (this.buffer || sound.media !== this) return;
+      URL.revokeObjectURL(own.src);
+      try {
+        this.buffer = source.addSourceBuffer(FLAC);
+        this.buffer.addEventListener("updateend", () => this.goes());
+        this.goes();
+      } catch (e) { this.fails(e); }
+    });
+    own.addEventListener("error", () => this.fails(own.error?.message));
+    // It has nothing any more: it goes on when there is enough again, and not with each little that comes.
+    own.addEventListener("waiting", () => { if (!this.ends && this.ahead() < .1) own.pause(); });
+    own.addEventListener("ended", () => { this.over = own.currentTime; });
+    own.src = URL.createObjectURL(source);
+  }
+
+  push(data) {
+    this.kept.push({ from: this.from + this.made, data });
+    this.ends = false;
+    const all = data.length / 2, frames = [], counts = [], at = this.made;
+    for (let from = 0; from < all; from += BLOCK) {
+      const count = Math.min(BLOCK, all - from);
+      frames.push(framed(data, from, count, at + from));
+      counts.push(count);
+    }
+    this.made += all;
+    this.queue.push(...pieced(++this.number, at, frames, counts));
+    this.goes();
+  }
+
+  end() {
+    this.ends = true;
+    this.goes();
+  }
+
+  /** How many seconds there are to be heard. */
+  ahead() {
+    const has = this.buffer?.buffered;
+    return has?.length ? has.end(has.length - 1) - this.player.currentTime : 0;
+  }
+
+  /** The next step, if there is one now. */
+  goes() {
+    const { buffer, source, player, queue } = this;
+    if (sound.media !== this || !buffer || buffer.updating) return;
+    try {
+      if (queue.length) buffer.appendBuffer(queue.shift());
+      else if (this.ends && source.readyState === "open" && this.made) source.endOfStream();
+      else if (source.readyState === "open" && player.currentTime > 20 && buffer.buffered.start(0) < player.currentTime - 15) buffer.remove(0, player.currentTime - 5);
+      this.starts();
+    } catch (e) { this.fails(e); }
+  }
+
+  starts() {
+    const { player, queue, ends } = this, ahead = this.ahead();
+    if (sound.held || !player.paused || !(ahead >= FIRST || ends && !queue.length && ahead > .001)) return;
+    this.moved[1] = performance.now();
+    // More came after it was over, and it would begin at the beginning.
+    if (this.over !== null) [player.currentTime, this.over] = [this.over, null];
+    // One that is stopped again before it began is no failure.
+    player.play().catch((e) => { if (e.name !== "AbortError") this.fails(e); });
+  }
+
+  hold(on) {
+    this.moved[1] = performance.now();
+    if (on) this.player.pause(); else this.starts();
+  }
+
+  hears() {
+    const { player, rate, from, made } = this;
+    return from + (player.ended ? made : Math.min(made, Math.floor(player.currentTime * rate + .01)));
+  }
+
+  /** Now and then: whether it goes on as it should. */
+  looks() {
+    this.goes();
+    const t = performance.now(), at = this.hears();
+    while (this.kept.length > 1 && this.kept[1].from <= at) this.kept.shift();
+    if (at !== this.moved[0] || sound.held || this.player.ended || this.ahead() < FIRST) this.moved = [at, t];
+    else if (t - this.moved[1] > STARTS) this.fails("it does not begin");
+  }
+
+  stops() {
+    const { player } = this;
+    if (sound.media === this) sound.media = null;
+    player.pause();
+    player.removeAttribute("src");
+    player.load();
+  }
+
+  /** The page plays what was not heard, and all that comes. */
+  fails(why) {
+    if (sound.media !== this) return;
+    console.error("player", why);
+    const at = this.hears(), left = this.kept.filter((k) => k.from + k.data.length / 2 > at);
+    flac.can = false;
+    this.stops();
+    try {
+      opens(this.rate);
+      const frames = left.reduce((sum, k) => sum + k.data.length / 2, 0);
+      Object.assign(sound, { waits: left, frames, when: -1, heard: at });
+      flow(this.ends);
+    } catch (e) { sound.wrong = true; console.error(e); }
+  }
+}
 
 /** What comes from here on goes through one of its own, so that what was before it can fade: a sound that is cut clicks. */
 function gains() {
@@ -472,13 +691,14 @@ function opens(rate) {
 
 /** Nothing of what there is is heard any more. What comes next has this number. */
 function drop(id) {
-  const { context, gain, runs } = sound;
+  const { context, gain, runs, media } = sound;
+  media?.stops();
   if (context && runs.length) {
     gain.gain.setTargetAtTime(0, context.currentTime, .01);
     runs.forEach((r) => r.node.stop(context.currentTime + .06));
     gains();
   }
-  Object.assign(sound, { id, runs: [], waits: [], frames: 0, next: 0, when: -1, heard: 0, wrong: false });
+  Object.assign(sound, { id, runs: [], waits: [], frames: 0, next: 0, when: -1, heard: 0, wrong: false, rate: 0 });
 }
 
 /** Puts what waits on its way, once there is enough, or no more comes (`all`). */
@@ -507,7 +727,8 @@ function flow(all) {
 
 /** How many frames were heard. */
 function hears() {
-  const { context, runs } = sound;
+  const { context, runs, media } = sound;
+  if (media) return sound.heard = Math.max(sound.heard, media.hears());
   if (!context) return 0;
   const now = context.currentTime - (context.outputLatency || context.baseLatency || 0);
   while (runs.length) {
@@ -528,13 +749,25 @@ function play(told) {
   switch (told.t) {
     case "drop":
       drop(told.id);
+      Object.assign(sound, { base: told.at ?? null, told: performance.now(), plain: told.by === "page" });
       break;
     case "pcm": {
       if (told.id !== sound.id || sound.wrong) return;
       const bytes = Uint8Array.from(atob(told.data), (c) => c.charCodeAt(0));
-      // Of another rate it is another song, and the one before was heard.
-      if (told.rate !== sound.context?.sampleRate) opens(told.rate);
       const data = new Int16Array(bytes.buffer);
+      sound.rate = told.rate;
+      if (flac.can && !sound.plain && told.rate <= FASTEST) {
+        // Of another rate it is another song, and the one before was heard.
+        if (sound.media?.rate !== told.rate) {
+          sound.media?.stops();
+          sound.media = new Media(told.rate, sound.next);
+        }
+        sound.next += data.length / 2;
+        sound.media.push(data);
+        break;
+      }
+      sound.media?.stops();
+      if (told.rate !== sound.context?.sampleRate) opens(told.rate);
       sound.waits.push({ from: sound.next, data });
       sound.next += data.length / 2;
       sound.frames += data.length / 2;
@@ -542,14 +775,16 @@ function play(told) {
       break;
     }
     case "end":
-      if (told.id === sound.id) flow(true);
+      if (told.id === sound.id) { if (sound.media) sound.media.end(); else flow(true); }
       break;
     case "hold":
       sound.held = told.on;
+      sound.media?.hold(told.on);
       if (sound.context) sound.context[told.on ? "suspend" : "resume"]();
       break;
     case "loud":
       sound.loud = told.to;
+      if (sound.media) sound.media.player.volume = told.to;
       sound.gain?.gain.setTargetAtTime(told.to, sound.context.currentTime, .02);
       break;
   }
@@ -584,6 +819,8 @@ function hear(told) {
       break;
     case "song":
       [song, words, waits] = [told, null, t];
+      // What is heard still may be of the one before.
+      if (t - sound.told > 1500) sound.base = null;
       place = { at: 0, since: t, state: "loading" };
       build();
       name(told.title, told.artist || "", told.album || "");
@@ -618,7 +855,7 @@ name("正在连接", "");
 if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   const context = cast.framework.CastReceiverContext.getInstance(), id = Math.random();
   leave = () => context.stop();
-  const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id, sound: 1 });
+  const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id, sound: 1, flac: flac.can });
   let heard = performance.now();
   context.addCustomMessageListener(SPACE, (e) => {
     heard = performance.now();
@@ -627,12 +864,15 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   });
   let from = null, last = null, ran = 0;
   setInterval(() => {
-    const { id, held, wrong, context: plays } = sound;
+    const { id, held, wrong, media, context: plays } = sound;
+    media?.looks();
     // Each one has its own time to begin.
-    if (plays !== last || !plays || held || plays.state === "running") [last, ran] = [plays, performance.now()];
+    if (plays !== last || !plays || held || media || plays.state === "running") [last, ran] = [plays, performance.now()];
     if (id === null || !from) return;
     const mute = wrong || performance.now() - ran > WAKES;
-    context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute });
+    // Who plays it, and how often the picture was drawn since: only to be looked at when something is wrong.
+    context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute, by: sound.media ? "player" : "page", drawn });
+    drawn = 0;
   }, TELLS);
   // The computer says hello every few seconds. Some TVs do not tell that it is gone; it may be back in a moment.
   setInterval(() => { if (performance.now() - heard > MINUTE) leave(); }, 5000);
