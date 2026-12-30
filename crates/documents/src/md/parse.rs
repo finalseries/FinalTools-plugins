@@ -168,13 +168,30 @@ fn front(text: &str) -> usize {
         return 0;
     }
     let mut at = 4;
+    let mut has_name = false;
     for line in rest.split_inclusive('\n') {
         at += line.len();
-        if matches!(line.trim_end(), "---" | "...") {
-            return at;
+        let line = line.trim_end();
+        if matches!(line, "---" | "...") {
+            return if has_name { at } else { 0 };
+        }
+        // Without a name it may be empty, more of the setting above, or a comment. Anything else is a text between two lines.
+        let more = line.is_empty() || line.starts_with([' ', '\t', '#', ']', '}']);
+        if !more && line != "-" && !line.starts_with("- ") {
+            if !is_setting(line) {
+                return 0;
+            }
+            has_name = true;
         }
     }
     0
+}
+
+/// `name: value`, or a name with its value below.
+fn is_setting(line: &str) -> bool {
+    line.split_once(':').is_some_and(|(name, value)| {
+        !name.is_empty() && (value.is_empty() || value.starts_with(' '))
+    })
 }
 
 fn definitions(text: &str) -> Links {
@@ -865,12 +882,18 @@ impl<'a> Reader<'a> {
                         let mut alt = String::new();
                         let mut plain = true;
                         for (event, _) in &self.events[inner] {
+                            plain &= matches!(event, Event::Text(_));
                             match event {
-                                Event::Text(text) => alt.push_str(text),
-                                _ => plain = false,
+                                Event::Text(text) | Event::Code(text) => alt.push_str(text),
+                                Event::SoftBreak | Event::HardBreak => alt.push(' '),
+                                Event::InlineMath(text) => alt += &format!("${text}$"),
+                                Event::DisplayMath(text) => alt += &format!("$${text}$$"),
+                                Event::FootnoteReference(name) => alt += &format!("[^{name}]"),
+                                // How the words look: a picture has them without that.
+                                _ => {}
                             }
                         }
-                        if !plain || dest_url.is_empty() {
+                        if dest_url.is_empty() {
                             if source.contains('\n') {
                                 return Err(Unfit);
                             }
@@ -881,7 +904,7 @@ impl<'a> Reader<'a> {
                                 alt,
                                 title: title.to_string(),
                             };
-                            if link_type != LinkType::Inline && !source.contains('\n') {
+                            if (link_type != LinkType::Inline || !plain) && !source.contains('\n') {
                                 let run = Inline {
                                     what: what.clone(),
                                     marks: Marks::default(),

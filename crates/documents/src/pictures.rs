@@ -48,6 +48,8 @@ fn percent(text: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let code = text.get(i + 1..i + 3).filter(|_| bytes[i] == b'%');
+        // A sign before a number is no part of a code.
+        let code = code.filter(|c| c.bytes().all(|b| b.is_ascii_hexdigit()));
         if let Some(byte) = code.and_then(|c| u8::from_str_radix(c, 16).ok()) {
             out.push(byte);
             i += 3;
@@ -99,6 +101,8 @@ mod tests {
         fs::create_dir_all(folder.join("图 片")).unwrap();
         fs::write(folder.join("图 片/a.png"), b"x").unwrap();
         fs::write(folder.join("a.txt"), b"x").unwrap();
+        fs::write(folder.join("100%+a.png"), b"x").unwrap();
+        assert!(name(&folder, "100%+a.png").is_some());
         let found = name(&folder, "图%20片/a.png?raw=true").unwrap();
         assert!(!found.contains(':'));
         assert_eq!(load(&found).unwrap().as_deref(), Some(&b"x"[..]));

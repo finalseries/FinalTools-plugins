@@ -1,6 +1,6 @@
 //! The open document: the caret, what may be done to the text, and undo.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -248,7 +248,7 @@ impl Editor {
 
     /// A file inside the document, such as a picture, by the relation that leads to it.
     pub fn media(&self, rel: &str) -> Option<(String, Rc<[u8]>)> {
-        let name = pack::target(&self.pack, &self.now.parts, rel)?;
+        let name = pack::inside(&self.pack, &self.now.parts, rel)?;
         let bytes = pack::bytes(&self.pack, &self.now.parts, &name)?;
         Some((name, bytes))
     }
@@ -865,8 +865,9 @@ impl Editor {
             }
             let lead = |parts: &Parts| {
                 let to = pack::target(&self.pack, parts, &rel)?;
-                let bytes = picture.then(|| pack::bytes(&self.pack, parts, &to));
-                Some((to, bytes.flatten()))
+                let part = pack::inside(&self.pack, parts, &rel).filter(|_| picture);
+                let bytes = part.and_then(|part| pack::bytes(&self.pack, parts, &part));
+                Some((to, bytes))
             };
             let (old, new) = (lead(&clip.parts), lead(&self.now.parts));
             let to = if old == new {
@@ -877,16 +878,19 @@ impl Editor {
                         let end = to.rsplit('.').next()?.to_owned();
                         self.parts(|_| {}, |now| now.picture(&bytes, &end))
                     }
-                    None => self.parts(|_| {}, |now| now.relate("hyperlink", &to, true)),
+                    None => {
+                        let kind = if picture { "image" } else { "hyperlink" };
+                        self.parts(|_| {}, |now| now.relate(kind, &to, true))
+                    }
                 })
             };
             moved.insert(rel, to);
         }
         let drawn = |i: &Item| matches!(&i.what, What::Object(o) if o.xml.contains("docPr"));
         let mut free = if items.iter().any(drawn) {
-            self.free_id()
+            self.free_ids()
         } else {
-            0
+            Ids::default()
         };
         let mut wraps: HashMap<*const Wrap, Option<Rc<Wrap>>> = HashMap::new();
         let (styles, lists) = (self.styles.clone(), self.lists.clone());
@@ -1523,11 +1527,31 @@ impl Editor {
         Some(((from, b), to.unwrap_or_default()))
     }
 
+    /// Whether a link is in what is selected of one paragraph.
+    fn has_link(&self) -> bool {
+        let (a, b) = self.selection();
+        let Some(par) = self.par(&a.path) else {
+            return false;
+        };
+        let mut seen = 0;
+        par.items.iter().any(|item| {
+            let from = seen;
+            seen += item.what.len();
+            let is_in = from < b.at && seen > a.at;
+            is_in
+                && item
+                    .within
+                    .iter()
+                    .any(|w| matches!(w.kind, Within::Link { .. }))
+        })
+    }
+
     /// Makes the selection a link, or puts the address in as one. No address takes the link away.
     pub fn set_link(&mut self, to: &str) -> bool {
         let to = to.trim();
         let known = ["http://", "https://", "mailto:", "ftp://", "file:"];
-        let to = if to.is_empty() || known.iter().any(|k| to.starts_with(k)) {
+        let is = |k: &&str| to.get(..k.len()).is_some_and(|t| t.eq_ignore_ascii_case(k));
+        let to = if to.is_empty() || known.iter().any(is) {
             to.to_owned()
         } else if to.contains('@') && !to.contains('/') {
             format!("mailto:{to}")
@@ -1540,7 +1564,7 @@ impl Editor {
             return false;
         }
         let old = self.link();
-        if to.is_empty() && old.is_none() {
+        if to.is_empty() && old.is_none() && !self.has_link() {
             return true;
         }
         let rel = if to.is_empty() {
@@ -1587,8 +1611,13 @@ impl Editor {
             let from = par.split(a.at);
             let end = par.split(b.at);
             for item in &mut par.items[from..end] {
+                let before = item.within.len();
                 item.within
                     .retain(|w| !matches!(w.kind, Within::Link { .. }));
+                if wrap.is_none() && item.within.len() == before {
+                    // It was in no link, so its colour is its own.
+                    continue;
+                }
                 let mut look = (*item.look).clone();
                 match &wrap {
                     Some(wrap) => {
@@ -1617,7 +1646,7 @@ impl Editor {
         let Some(rel) = self.parts(Self::step, |now| now.picture(bytes, end)) else {
             return false;
         };
-        let id = self.free_id();
+        let id = self.free_ids().take();
         let what = What::Object(Rc::new(Object {
             xml: drawing(&rel, id, size),
             run: true,
@@ -1628,17 +1657,18 @@ impl Editor {
         true
     }
 
-    /// A number for a drawing that no other one has.
-    fn free_id(&self) -> u32 {
-        let mut most = 0;
+    /// The numbers for drawings that no other one has.
+    fn free_ids(&self) -> Ids {
+        let mut used = HashSet::new();
         let mut text = String::new();
         self.now.blocks.iter().for_each(|b| b.write(&mut text));
         for (at, _) in text.match_indices("docPr ") {
             let tag = &text[at..text[at..].find('>').map_or(text.len(), |e| at + e)];
             let id = tag.split(" id=\"").nth(1).and_then(|r| r.split('"').next());
-            most = most.max(id.and_then(|i| i.parse().ok()).unwrap_or(0));
+            used.extend(id.and_then(|i| i.parse::<u32>().ok()));
         }
-        most.min(u32::MAX / 2) + 1
+        let last = used.iter().max().copied().unwrap_or(0);
+        Ids { used, last }
     }
 
     /// The picture at a place, to show it as selected.
@@ -1825,8 +1855,23 @@ impl Editor {
                     let on = below.is_some_and(|b| merge(b) == Merge::On);
                     *cell = Rc::new(blank(cell, on));
                 }
+                let is_on = |c: &usize| merge(&row.cells[*c]) == Merge::On;
+                // One that is of the cell above is not seen.
+                let seen = (0..row.cells.len())
+                    .filter(|c| !is_on(c))
+                    .min_by_key(|n| n.abs_diff(c));
                 table.rows.insert(to, Rc::new(row));
-                (to, c)
+                match seen {
+                    Some(c) => (to, c),
+                    // The cell all of the row goes on with.
+                    None => {
+                        let begins = |r: &usize| {
+                            let k = place[*r].iter().position(|p| p.0 == first)?;
+                            (merge(&table.rows[*r].cells[k]) == Merge::Begins).then_some((*r, k))
+                        };
+                        (0..to).rev().find_map(|r| begins(&r)).unwrap_or((to, c))
+                    }
+                }
             }
             Line::Left | Line::Right => {
                 let edge = if line == Line::Right {
@@ -1978,6 +2023,17 @@ impl Editor {
                             }
                             Some(_) => {}
                             None => row.tail.insert_str(0, &lead),
+                        }
+                    } else if over == *n {
+                        // A row has a cell: an empty one, in a column that it left out until now.
+                        row.cells[k] = Rc::new(blank(&row.cells[k], false));
+                        set_span(Rc::make_mut(&mut row.cells[k]), 1);
+                        for name in [AFTER, BEFORE] {
+                            let n = pad(row, name);
+                            if n > 0 {
+                                set_pad(row, name, n - 1);
+                                break;
+                            }
                         }
                     } else if over > 0 {
                         set_span(Rc::make_mut(&mut row.cells[k]), (n - over).max(1));
@@ -2509,11 +2565,31 @@ pub fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
     )
 }
 
+/// Numbers of drawings.
+#[derive(Default)]
+struct Ids {
+    used: HashSet<u32>,
+    /// The highest that was seen, and later the last that was given.
+    last: u32,
+}
+
+impl Ids {
+    /// One that no other drawing has, and that Word takes: it reads them with a sign.
+    fn take(&mut self) -> u32 {
+        const MOST: u32 = i32::MAX as u32;
+        loop {
+            self.last = if self.last >= MOST { 1 } else { self.last + 1 };
+            if self.used.insert(self.last) {
+                return self.last;
+            }
+        }
+    }
+}
+
 /// Gives the drawings in an element numbers of their own, and the picture in it another relation.
-fn renumber(el: &mut El, free: &mut u32, rel: Option<&(String, String)>) {
+fn renumber(el: &mut El, free: &mut Ids, rel: Option<&(String, String)>) {
     if el.name == "wp:docPr" {
-        el.set("id", &free.to_string());
-        *free += 1;
+        el.set("id", &free.take().to_string());
     }
     if let Some((old, new)) = rel {
         for name in ["r:embed", "r:id"] {

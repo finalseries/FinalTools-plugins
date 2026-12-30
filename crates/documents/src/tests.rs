@@ -1,7 +1,7 @@
 //! What a document says, as files of other kinds.
 
 use crate::blocks::{self, of_text, of_word};
-use crate::md::{self, Block, Source};
+use crate::md::{self, Block, Inline, Kind, Marks, Source, What};
 use crate::word::pack::{self, Now, Pack, Parts};
 use crate::word::xml::escape;
 use crate::word::Editor;
@@ -358,4 +358,98 @@ fn a_picture_in_a_cell_is_no_wider_than_it() {
     );
     let cell = wide(&table) / 635;
     assert!((1..=8306 / 30 - 216).contains(&cell), "{cell}");
+}
+
+#[test]
+fn numbers_word_does_not_have_are_text() {
+    let all = |text: &str| {
+        plain::make(&of_word(
+            &Editor::open(docx::make(&blocks(text), &red).unwrap().into()).unwrap(),
+        ))
+    };
+    let said = all("40000. 甲\n40001. 乙\n\n    里面\n");
+    for part in ["40000.\t甲", "40001.\t乙", "里面"] {
+        assert!(said.contains(part), "{said}");
+    }
+    assert!(all("32767. 甲\n").starts_with("32767. 甲"));
+    assert!(all("32767. 甲\n32768. 乙\n").contains("32768.\t乙"));
+    let mut ticked = list(Some(40000), vec![blocks("甲\n")]);
+    let Kind::List(items) = &mut ticked.kind else {
+        panic!()
+    };
+    items.items[0].checked = Some(true);
+    let bytes = docx::make(&[ticked], &red).unwrap();
+    let said = plain::make(&of_word(&Editor::open(bytes.into()).unwrap()));
+    assert_eq!(said, "40000.\t☑ 甲\n");
+}
+
+#[test]
+fn a_text_between_two_lines_is_no_setting() {
+    let said = |text: &str| plain::make(&crate::blocks::shown(blocks(text)));
+    let whole = said("---\n# 标题\n\n正文\n\n---\n\n结尾\n");
+    assert!(whole.contains("标题") && whole.contains("正文") && whole.contains("结尾"));
+    for settings in [
+        "title: x",
+        "# 注释\ntitle: \"a: b\"\ntags:\n- a\n- b\n\nmore: [\n  1\n]",
+        "text: |\n  一行\n  # 二行",
+    ] {
+        assert_eq!(
+            said(&format!("---\n{settings}\n---\n\n结尾\n")),
+            "结尾\n",
+            "{settings}"
+        );
+    }
+}
+
+#[test]
+fn what_is_for_programs_is_shown_nowhere() {
+    let text = "> <!-- 备注 -->\n>\n> 正文\n\n- 甲\n\n  <!-- 备注 -->\n\n  [a]: https://b.c\n\n> <!-- 备注 -->\n\n尾\n";
+    let shown = crate::blocks::shown(blocks(text));
+    assert_eq!(shown.len(), 3);
+    let said = plain::make(&shown);
+    assert!(!said.contains("备注") && !said.contains("b.c"), "{said}");
+    assert!(said.contains("正文") && said.contains("- 甲") && said.contains("尾"));
+}
+
+#[test]
+fn a_picture_whose_words_are_bold_is_a_picture() {
+    let source = Source::new("![**示意** `图`\n二](a.png \"t\") 完\n");
+    let Kind::Paragraph(runs) = &source.blocks[0].kind else {
+        panic!()
+    };
+    let picture = What::Image {
+        src: "a.png".into(),
+        alt: "示意 图 二".into(),
+        title: "t".into(),
+    };
+    assert_eq!(runs[0].what, picture);
+    // Changed beside it, it is written as it was.
+    let source = Source::new("![**示意**](a.png) 完\n");
+    let mut new = source.blocks.clone();
+    let Kind::Paragraph(runs) = &mut new[0].kind else {
+        panic!()
+    };
+    runs[1] = Inline::text(" 好", runs[1].marks.clone());
+    assert_eq!(
+        md::write(&source, new).unwrap().text,
+        "![**示意**](a.png) 好\n"
+    );
+}
+
+#[test]
+fn many_spaces_in_a_mark_are_one_step() {
+    let bold = Marks {
+        bold: true,
+        ..Marks::default()
+    };
+    let spaces = " ".repeat(200_000);
+    let runs = vec![
+        Inline::text("前", Marks::default()),
+        Inline::text(format!("{spaces}粗{spaces}"), bold),
+        Inline::text("后", Marks::default()),
+    ];
+    let begun = std::time::Instant::now();
+    let done = crate::markdown(vec![Block::new(Kind::Paragraph(runs))], "", &|_| None).unwrap();
+    assert!(done.text.contains("**粗**"));
+    assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
 }

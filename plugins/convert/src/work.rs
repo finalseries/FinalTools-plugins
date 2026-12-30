@@ -272,7 +272,13 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
             _ if matches!(file.and_then(|f| kind(f)), Some(Kind::Video | Kind::Sound)) => {
                 "内容不是能认出的视频或音频"
             }
-            "txt" | "md" | "markdown" | "mdown" | "mkd" => "内容不是文字",
+            _ if matches!(
+                file.and_then(|f| kind(f)),
+                Some(Kind::Text | Kind::Markdown)
+            ) =>
+            {
+                "内容不是文字"
+            }
             _ => "内容不是能认出的图片或 PDF",
         }
         .into(),

@@ -20,6 +20,8 @@ mod tests;
 pub mod text;
 pub mod word;
 
+use std::collections::HashMap;
+
 use md::{Block, Source};
 
 /// The bytes of a picture, by its address in the document.
@@ -49,9 +51,9 @@ pub fn markdown(mut blocks: Vec<Block>, folder: &str, images: Images) -> Result<
         }
     }
     let mut pictures: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut known: Vec<(String, String)> = Vec::new();
+    let mut known: HashMap<String, String> = HashMap::new();
     blocks::pictures(&mut blocks, &mut |src| {
-        if let Some((_, name)) = known.iter().find(|k| k.0 == *src) {
+        if let Some(name) = known.get(src) {
             *src = format!("{address}/{name}");
             return true;
         }
@@ -62,8 +64,8 @@ pub fn markdown(mut blocks: Vec<Block>, folder: &str, images: Images) -> Result<
         let end = if end == "jpeg" { "jpg" } else { end };
         let name = format!("{}.{end}", pictures.len() + 1);
         pictures.push((name.clone(), bytes));
-        known.push((std::mem::take(src), name.clone()));
-        *src = format!("{address}/{name}");
+        let new = format!("{address}/{name}");
+        known.insert(std::mem::replace(src, new), name);
         true
     });
     let done = md::write(&Source::new(""), blocks);

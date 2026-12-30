@@ -58,23 +58,42 @@ pub fn flat(runs: &[Inline]) -> Vec<Inline> {
 
 /// Without what is there for programs and not for a reader: the settings at the beginning, comments, and the addresses
 /// of links, which the links have themselves.
-pub fn shown(blocks: Vec<Block>) -> Vec<Block> {
-    let mut first = true;
-    let reader = |block: &Block| {
-        let first = std::mem::take(&mut first);
-        let Kind::Raw(text) = &block.kind else {
-            return true;
+pub fn shown(mut blocks: Vec<Block>) -> Vec<Block> {
+    let settings = blocks.first().is_some_and(|b| match &b.kind {
+        Kind::Raw(text) => text.trim().starts_with("---") || text.trim().starts_with("+++"),
+        _ => false,
+    });
+    if settings {
+        blocks.remove(0);
+    }
+    for_reader(&mut blocks);
+    blocks
+}
+
+fn for_reader(blocks: &mut Vec<Block>) {
+    blocks.retain_mut(|block| {
+        let text = match &mut block.kind {
+            Kind::Raw(text) => text.trim(),
+            Kind::Quote(inner) => {
+                let had = !inner.is_empty();
+                for_reader(inner);
+                return !(had && inner.is_empty());
+            }
+            Kind::List(list) => {
+                list.items
+                    .iter_mut()
+                    .for_each(|i| for_reader(&mut i.blocks));
+                return true;
+            }
+            _ => return true,
         };
-        let text = text.trim();
-        let settings = first && (text.starts_with("---") || text.starts_with("+++"));
         let comment = text.starts_with("<!--") && text.find("-->") == Some(text.len().max(3) - 3);
         let address = |l: &str| {
             let l = l.trim_start();
             l.starts_with('[') && !l.starts_with("[^") && l.contains("]:")
         };
-        !(settings || comment || text.lines().all(address))
-    };
-    blocks.into_iter().filter(reader).collect()
+        !(comment || text.lines().all(address))
+    });
 }
 
 /// Calls `change` with the address of every picture. One it says no to becomes its words.

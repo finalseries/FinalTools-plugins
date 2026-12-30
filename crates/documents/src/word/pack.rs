@@ -217,7 +217,7 @@ pub fn media_reader<'a>(
     let mut zip = None;
     move |rel| {
         let targets = targets.get_or_insert_with(|| Targets::new(pack, parts));
-        let name = targets.get(rel)?;
+        let name = targets.inside(rel)?;
         if let Some(bytes) = parts.get(&name) {
             return Some(bytes.to_vec());
         }
@@ -248,6 +248,18 @@ fn destination(main: &str, e: &El) -> Option<String> {
 fn find_target(main: &str, rels: &El, rel: &str) -> Option<String> {
     let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
     destination(main, e)
+}
+
+/// The part a relation of the document leads to. An address outside is none, whatever its name.
+pub fn inside(pack: &Pack, parts: &Parts, rel: &str) -> Option<String> {
+    let rels = relations(pack, parts)?;
+    let e = rels.els().find(|e| e.attr("Id").as_deref() == Some(rel))?;
+    part_of(&pack.main, e)
+}
+
+fn part_of(main: &str, e: &El) -> Option<String> {
+    let is_outside = e.attr("TargetMode").as_deref() == Some("External");
+    destination(main, e).filter(|_| !is_outside)
 }
 
 /// Where a relation of the document leads: the name of a part, or an address outside.
@@ -281,6 +293,15 @@ impl<'a> Targets<'a> {
         if first == rel {
             return target.clone();
         }
+        destination(self.main, self.find(rel)?)
+    }
+
+    /// As [`inside`].
+    pub fn inside(&self, rel: &str) -> Option<String> {
+        part_of(self.main, self.find(rel)?)
+    }
+
+    fn find(&self, rel: &str) -> Option<&El> {
         let by_id = self.by_id.get_or_init(|| {
             let mut by_id = std::collections::HashMap::new();
             for (i, child) in self.rels.kids.iter().enumerate() {
@@ -292,10 +313,10 @@ impl<'a> Targets<'a> {
             }
             by_id
         });
-        let Node::El(e) = &self.rels.kids[*by_id.get(rel)?] else {
-            return None;
-        };
-        destination(self.main, e)
+        match &self.rels.kids[*by_id.get(rel)?] {
+            Node::El(e) => Some(e),
+            _ => None,
+        }
     }
 }
 
@@ -460,7 +481,8 @@ fn relation(id: &str, kind: &str, target: &str, outside: bool) -> El {
 /// Only for a new document. Links and pictures share the numbers after styles (rId1).
 #[derive(Default)]
 pub struct NewRelations {
-    ids: BTreeMap<String, String>,
+    /// By whether it is outside, and where it leads.
+    ids: BTreeMap<(bool, String), String>,
     entries: Vec<Node>,
 }
 
@@ -475,15 +497,14 @@ impl NewRelations {
     }
 
     fn add(&mut self, kind: &str, target: &str, outside: bool) -> String {
-        // Picture names start with media/ and cannot be external addresses.
-        if let Some(id) = self.ids.get(target) {
+        if let Some(id) = self.ids.get(&(outside, target.to_owned())) {
             return id.clone();
         }
         let id = format!("rId{}", self.entries.len() + 2);
         let rel = relation(&id, &format!("{RELS}/{kind}"), target, outside);
         // As in Now::relate, match the target as it was written (XML drops some characters).
         self.ids
-            .entry(rel.attr("Target").unwrap())
+            .entry((outside, rel.attr("Target").unwrap()))
             .or_insert_with(|| id.clone());
         self.entries.push(Node::El(rel));
         id
@@ -655,6 +676,37 @@ mod tests {
         }
         parts.insert(rels_of(&pack.main), b"\x80".as_slice().into());
         assert_eq!(media_reader(&pack, &parts)("good"), None);
+    }
+
+    #[test]
+    fn a_link_to_the_name_of_a_picture_is_another_relation() {
+        for link_first in [true, false] {
+            let pack = Pack::open(new().into()).unwrap();
+            let mut parts = Parts::new();
+            let mut now = Now {
+                pack: &pack,
+                parts: &mut parts,
+            };
+            let mut relations = NewRelations::default();
+            let before = link_first.then(|| relations.hyperlink("media/image1.png"));
+            let picture = relations.picture(&mut now, b"png", "png").unwrap();
+            let link = before.unwrap_or_else(|| relations.hyperlink("media/image1.png"));
+            assert_ne!(link, picture);
+            relations.write(&mut now).unwrap();
+            assert_eq!(inside(&pack, &parts, &link), None);
+            let part = inside(&pack, &parts, &picture);
+            assert_eq!(part.as_deref(), Some("word/media/image1.png"));
+        }
+    }
+
+    #[test]
+    fn an_address_outside_is_no_part_of_the_same_name() {
+        let pack = Pack::open(new().into()).unwrap();
+        let mut parts = Parts::new();
+        let rels = r#"<Relationships><Relationship Id="a" Target="word/media/image1.png" TargetMode="External"/></Relationships>"#;
+        parts.insert(rels_of(&pack.main), rels.as_bytes().into());
+        parts.insert("word/media/image1.png".into(), b"png".as_slice().into());
+        assert_eq!(media_reader(&pack, &parts)("a"), None);
     }
 
     #[test]

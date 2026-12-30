@@ -337,6 +337,10 @@ impl<'a> Writer<'a> {
                 ];
             }
             if top {
+                if anew {
+                    // The first two are one then.
+                    ways.remove(0);
+                }
                 self.plainly = anew;
             }
             let mut done = None;

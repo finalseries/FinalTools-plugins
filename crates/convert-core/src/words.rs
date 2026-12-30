@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use documents::blocks::{self, of_text, of_word};
@@ -30,10 +31,14 @@ fn read(path: &Path, kind: Kind, to: To, go: &Go) -> Result<PathBuf> {
         Kind::Word => MAX_WORD,
         _ => MAX_TEXT,
     };
-    if fs::metadata(path)?.len() > most {
+    // It may grow while it is read.
+    let mut bytes = Vec::new();
+    let read = fs::File::open(path)?
+        .take(most + 1)
+        .read_to_end(&mut bytes)?;
+    if read as u64 > most {
         return Err(Failed::TooLarge);
     }
-    let bytes = fs::read(path)?;
     go.on()?;
     if kind == Kind::Word {
         let editor = Editor::open(bytes.into()).map_err(Failed::Told)?;

@@ -1273,3 +1273,81 @@ fn a_picture_beside_what_is_found_is_not_replaced() {
     assert!(editor.replace("abc", "d"));
     assert!(body(&editor).contains("<w:drawing>"));
 }
+
+#[test]
+fn an_address_is_known_in_capitals_too() {
+    let mut editor = open(&p("去看看"));
+    at(&mut editor, &[0], 0, 3);
+    assert!(editor.set_link("HTTPS://Example.com"));
+    editor.go(Pos::new(&[0], 1), false);
+    assert_eq!(editor.link().unwrap().1, "HTTPS://Example.com");
+}
+
+#[test]
+fn links_go_from_a_selection_that_begins_before_them() {
+    let blue = "<w:r><w:rPr><w:color w:val=\"FF0000\"/></w:rPr><w:t>先</w:t></w:r>";
+    let old = format!("<w:p>{blue}{}</w:p>", run("看看这里"));
+    let mut editor = open(&old);
+    let revision = editor.revision();
+    at(&mut editor, &[0], 0, 5);
+    assert!(editor.set_link(""));
+    assert_eq!(editor.revision(), revision);
+    at(&mut editor, &[0], 3, 5);
+    assert!(editor.set_link("a.example"));
+    at(&mut editor, &[0], 0, 5);
+    assert!(editor.set_link(""));
+    // What was in no link keeps its colour.
+    assert_eq!(body(&editor), old);
+}
+
+#[test]
+fn drawings_get_numbers_that_are_free() {
+    let mut editor = open(&p("图"));
+    let png = b"none";
+    for _ in 0..2 {
+        assert!(editor.picture(png, "png", (9525, 9525)));
+    }
+    let high = body(&editor).replacen("docPr id=\"2\"", "docPr id=\"2147483647\"", 1);
+    let mut editor = open(&high);
+    assert!(editor.picture(png, "png", (9525, 9525)));
+    assert!(editor.picture(png, "png", (9525, 9525)));
+    let text = body(&editor);
+    let mut ids: Vec<&str> = text
+        .split("docPr id=\"")
+        .skip(1)
+        .map(|t| t.split('"').next().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(ids, ["1", "2", "2147483647", "3"]);
+}
+
+#[test]
+fn a_new_row_puts_the_caret_where_it_is_seen() {
+    let (begin, on) = ("<w:vMerge w:val=\"restart\"/>|", "<w:vMerge/>|");
+    let mut editor = open(&table(&[&[&format!("{begin}a"), "b"], &[on, "c"]]));
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.add_line(Line::Below);
+    assert_eq!(shape(&editor, 0), "a,b/^,/^,c");
+    assert_eq!(editor.caret.path, [0, 1, 1, 0]);
+    // All of the new row is of the cells above.
+    let mut editor = open(&table(&[&[&format!("{begin}a")], &[on]]));
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.add_line(Line::Below);
+    assert_eq!(shape(&editor, 0), "a/^/^");
+    assert_eq!(editor.caret.path, [0, 0, 0, 0]);
+}
+
+#[test]
+fn a_column_goes_with_the_only_cell_of_a_row() {
+    let row = "<w:tr><w:trPr><w:gridAfter w:val=\"1\"/></w:trPr>";
+    let whole = table(&[&["a", "b"], &["c"]]) + &p("后");
+    let at = whole.rfind("<w:tr>").unwrap();
+    let old = format!("{}{row}{}", &whole[..at], &whole[at + 6..]);
+    let mut editor = open(&old);
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.remove_line(false);
+    assert_eq!(shape(&editor, 0), "b/");
+    assert!(!body(&editor).contains("gridAfter"), "{}", body(&editor));
+    editor.back(false);
+    assert_eq!(body(&editor), old);
+}
