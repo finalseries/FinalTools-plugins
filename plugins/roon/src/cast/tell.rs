@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::kept::Look;
-use crate::lyrics::sheet::{Sheet, Verse};
+use crate::lyrics::sheet::{By, Sheet, Verse};
 use crate::lyrics::Words;
 use crate::player::Player;
 use crate::socket::base64;
@@ -46,6 +46,7 @@ struct Shows {
     ruby: bool,
     roman: bool,
     duet: bool,
+    effects: bool,
 }
 
 impl From<Look> for Shows {
@@ -55,6 +56,7 @@ impl From<Look> for Shows {
             ruby: look.ruby,
             roman: look.roman,
             duet: look.duet,
+            effects: look.effects,
         }
     }
 }
@@ -112,7 +114,34 @@ fn verse(v: &Verse, shows: Shows) -> Value {
     if shows.duet && v.right {
         line["right"] = json!(true);
     }
+    if shows.effects {
+        if v.lasts > 0 {
+            line["lasts"] = json!(v.lasts);
+        }
+        if let Some(behind) = &v.behind {
+            line["behind"] = json!({"from": behind.from, "sung": behind.sung});
+        }
+        if v.chorus {
+            line["chorus"] = json!(true);
+        }
+    }
     line
+}
+
+/// The lines of a song. Who sings each is told where that is not always the same: by a number, or -1 for all of them.
+fn lines(sheet: &Sheet, shows: Shows) -> Value {
+    let shared = shows.effects && sheet.is_shared();
+    let line = |v: &Verse| {
+        let mut line = verse(v, shows);
+        if shared {
+            line["by"] = match v.by {
+                By::One(n) => json!(n),
+                By::All => json!(-1),
+            };
+        }
+        line
+    };
+    sheet.verses.iter().map(line).collect()
 }
 
 /// As the page shows a picture. None when it is none.
@@ -187,10 +216,14 @@ impl Teller {
         let lines = match &sung {
             Sung::Waits => Value::Null,
             Sung::None => json!([]),
-            Sung::There(sheet, shows) => sheet.verses.iter().map(|v| verse(v, *shows)).collect(),
+            Sung::There(sheet, shows) => self::lines(sheet, *shows),
         };
+        let mut told = json!({"t": "words", "lines": lines});
+        if matches!(sung, Sung::There(_, Shows { effects: true, .. })) {
+            told["effects"] = json!(true);
+        }
         self.sung = Some(sung);
-        Some(json!({"t": "words", "lines": lines}))
+        Some(told)
     }
 
     /// The one from before stays until it is known what comes.

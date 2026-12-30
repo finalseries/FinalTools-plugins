@@ -84,6 +84,8 @@ pub struct Look {
     pub ruby: bool,
     pub roman: bool,
     pub duet: bool,
+    /// The words move and shine as they are sung, and each singer has a colour.
+    pub effects: bool,
     /// The strip over the input box as it was up to 0.7: one line of the words, and all the places in a list under it.
     pub classic: bool,
     /// The media keys are also for what a Roon Server plays elsewhere.
@@ -105,6 +107,7 @@ impl Default for Look {
             // With what it means as well a line would be four.
             roman: false,
             duet: true,
+            effects: true,
             classic: false,
             afar: false,
             under_first: false,
@@ -274,6 +277,7 @@ mod tests {
                 ruby: false,
                 roman: true,
                 duet: false,
+                effects: false,
                 classic: true,
                 afar: true,
                 under_first: true,

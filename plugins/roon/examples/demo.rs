@@ -21,7 +21,7 @@ use roon::away::Times;
 use roon::here::Standing as Here;
 use roon::kept::{Kept, Source};
 use roon::link::News;
-use roon::lyrics::sheet::{Sheet, Site, Verse};
+use roon::lyrics::sheet::{Behind, By, Sheet, Site, Verse};
 use roon::lyrics::Words;
 use roon::moo::Message;
 use roon::tube::{Ad, Added, Lists, Own, Plan, Saving, Standing, Went, Who, OUTPUT};
@@ -71,15 +71,15 @@ const FOREIGN: [(&str, &str); 8] = [
     ),
 ];
 
-/// Two who sing: how it is read, in Latin letters, and what it means. In the text `[灯|あか]` is read so, and `>` is who
-/// sings opposite.
+/// Two who sing: how it is read, in Latin letters, and what it means. In the text `[灯|あか]` is read so, `>` is who
+/// sings opposite, `*` is sung by both, and what is in brackets by others behind it.
 const DUET: [(&str, &str, &str); 8] = [
     ("[夜|よる]の[波止場|はとば]に[灯|あか]りがともる", "yoru no hatoba ni akari ga tomoru", "夜里的码头亮起了灯"),
     ("[船|ふね]を[数|かぞ]える[声|こえ]がする", "fune o kazoeru koe ga suru", "听得见数船的声音"),
     (">[私|わたし][達|たち]はまだ[帰|かえ]らない", "watashitachi wa mada kaeranai", "我们还不回去"),
     (">[潮風|しおかぜ]に、「[待|ま]って」と[言|い]う", "shiokaze ni matte to iu", "对着海风说「等一等」"),
     ("", "", ""),
-    ("ゆっくり、もう[少|すこ]しゆっくり (Slowly)", "yukkuri mou sukoshi yukkuri", "慢一点，再慢一点"),
+    ("*ゆっくり、もう[少|すこ]しゆっくり (Slowly)", "yukkuri mou sukoshi yukkuri", "慢一点，再慢一点"),
     ("[霧|きり]の[向|む]こうから[次|つぎ]の[船|ふね]の[汽笛|きてき]が[近|ちか]づいてくるのを[二人|ふたり]で[聞|き]いていた", "kiri no mukou kara tsugi no fune no kiteki ga chikazuite kuru no o futari de kiite ita", "两个人听着下一班船的汽笛，从雾的那一边慢慢靠近"),
     (">Let this song walk until the [朝|あさ]", "", "让这首歌走到早晨"),
 ];
@@ -344,9 +344,15 @@ fn sing(player: &Mutex<roon::player::Player>, words: &Words) {
 fn read(line: &str) -> Verse {
     let mut verse = Verse {
         right: line.starts_with('>'),
+        by: match line.chars().next() {
+            Some('>') => By::One(1),
+            Some('*') => By::All,
+            _ => By::One(0),
+        },
+        chorus: line.starts_with('*'),
         ..Verse::default()
     };
-    let mut rest = line.trim_start_matches('>');
+    let mut rest = line.trim_start_matches(['>', '*']);
     let count = |text: &str| text.chars().count() as u16;
     while let Some((before, (inside, after))) = rest
         .split_once('[')
@@ -387,9 +393,16 @@ fn timed(state: &str) -> Words {
     let verse = |(n, verse): (usize, Verse)| {
         let all = verse.text.chars().count() as u32;
         let sung = |k: u32| (300 + k * 4_600 / all, k as u16);
+        let from = verse.text.chars().position(|c| c == '(');
+        let behind = from.filter(|_| state == "duet").map(|from| Behind {
+            from: from as u16,
+            sung: vec![(2_000, from as u16), (4_600, all as u16)],
+        });
         Verse {
             at: n as u32 * 6000 + 60_000,
             sung: (0..=all).filter(|_| all > 0).map(sung).collect(),
+            behind,
+            lasts: if all > 0 { 4_900 } else { 0 },
             ..verse
         }
     };

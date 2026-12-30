@@ -6,6 +6,7 @@
 //! comes as [`Board::changed`].
 
 mod covers;
+mod effects;
 mod foot;
 mod guess;
 pub mod icons;
@@ -597,6 +598,15 @@ impl Board {
             // It is told by the colour too where the music is to come from.
             None => self.panel.as_ref().map(|_| source::hue(self.source)),
         })
+    }
+
+    /// A colour for each who sings.
+    fn singers(&self) -> [gpui::Hsla; 4] {
+        let large = self.covers.large();
+        theme::singers(
+            large.and_then(|l| l.hue).map(|h| h.0),
+            large.and_then(|l| l.other),
+        )
     }
 
     /// The name of a song and who it is by: pressed, both are on the clipboard. `song` is what is copied, None while

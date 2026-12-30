@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
-use super::sheet::{plain, roman, under, with_rests, Pieces, Sheet, Site, Verse};
+use super::sheet::{plain, roman, under, with_rests, By, Pieces, Sheet, Site, Verse};
 use super::{shorn, Get, Song, NEAR};
 use crate::chinese;
 
@@ -394,6 +394,14 @@ fn joined(pieces: &[String]) -> String {
     }
 }
 
+/// Of the song's parts, those that come again and again.
+fn is_chorus(all: &str) -> bool {
+    let part = ["itunes:song-part", "itunes:songPart"];
+    let part = part.iter().find_map(|name| attribute(all, name));
+    let again = ["chorus", "refrain", "hook"];
+    part.is_some_and(|part| again.iter().any(|a| part.eq_ignore_ascii_case(a)))
+}
+
 /// The lines of a file. None when it has none.
 fn read(text: &str, traditional: bool) -> Option<Sheet> {
     let parts = parts(text);
@@ -405,6 +413,9 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
     let mut is_roman = false;
     // Who is at the left: the first singer, and all of them together.
     let (mut left, mut first): (Vec<&str>, Option<&str>) = (vec![], None);
+    // Who else there is, and whether what comes is of the chorus.
+    let (mut groups, mut others): (Vec<&str>, Vec<&str>) = (vec![], vec![]);
+    let mut chorus = false;
     let mut verses: Vec<(Verse, u32)> = Vec::new();
     struct Line<'a> {
         time: (u32, u32),
@@ -415,6 +426,8 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
         /// Of what is sung, and of what is behind it.
         roman: [String; 2],
         right: bool,
+        by: By,
+        chorus: bool,
         spans: Vec<(Is<'a>, Option<(u32, u32)>)>,
     }
     let mut line: Option<Line> = None;
@@ -443,9 +456,12 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                     let kind = attribute(all, "type");
                     if kind == Some("group") {
                         left.extend(id);
+                        groups.extend(id);
                     } else if kind == Some("person") && first.is_none() {
                         first = id;
                         left.extend(id);
+                    } else {
+                        others.extend(id);
                     }
                 }
                 Part::Text(text) => {
@@ -457,9 +473,16 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                         tell(&mut told[at].1, language, text);
                     }
                 }
+                Part::Begin("div", all) => chorus = is_chorus(all),
                 Part::Begin("p", all) => {
                     let by = attribute(all, "ttm:agent").filter(|by| !by.is_empty());
                     let right = first.is_some() && by.is_some_and(|by| !left.contains(&by));
+                    let place = |by| others.iter().position(|o| *o == by).unwrap_or(0);
+                    let by = match by {
+                        Some(by) if groups.contains(&by) => By::All,
+                        Some(by) if right => By::One(1 + place(by).min(200) as u8),
+                        _ => By::default(),
+                    };
                     line = times(all).map(|time| Line {
                         time,
                         key: attribute(all, "itunes:key"),
@@ -468,6 +491,8 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                         meant: vec![],
                         roman: Default::default(),
                         right,
+                        by,
+                        chorus,
                         spans: vec![],
                     });
                 }
@@ -552,7 +577,7 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
                     Some(told) => roman(&told.1, &verse.text),
                     None => own_roman,
                 };
-                verse.right = own.right;
+                (verse.right, verse.by, verse.chorus) = (own.right, own.by, own.chorus);
                 verses.push((verse, own.time.1));
             }
             _ => {}
@@ -572,6 +597,7 @@ fn read(text: &str, traditional: bool) -> Option<Sheet> {
 pub fn read_all(folder: &Path) {
     let (mut files, mut none, mut meant, mut by_word, mut unlike) = (0, 0, 0, 0, 0);
     let (mut ruby, mut romans, mut right) = (0, 0, 0);
+    let (mut shared, mut behind, mut chorus, mut at_once) = (0, 0, 0, 0);
     for file in std::fs::read_dir(folder).unwrap().flatten() {
         let path = file.path();
         if path.extension().is_none_or(|e| e != "ttml") {
@@ -589,6 +615,11 @@ pub fn read_all(folder: &Path) {
         ruby += any(|v| !v.ruby.is_empty());
         romans += any(|v| !v.roman.is_empty());
         right += any(|v| v.right);
+        shared += usize::from(sheet.is_shared());
+        behind += any(|v| v.behind.is_some());
+        chorus += any(|v| v.chorus);
+        let over = |w: &[Verse]| !w[1].text.is_empty() && w[0].at + w[0].lasts > w[1].at + 300;
+        at_once += usize::from(sheet.verses.windows(2).any(over));
         for v in &sheet.verses {
             let count = v.text.chars().count();
             let good = v
@@ -602,11 +633,22 @@ pub fn read_all(folder: &Path) {
                 before = *to;
                 good
             });
-            unlike += usize::from(!good || !last || !apart || v.text.contains(['<', '&']));
+            let behind = v.behind.as_ref().is_none_or(|b| {
+                let mut before = (0, b.from);
+                let good = b.sung.iter().all(|m| {
+                    let good = before.0 <= m.0 && before.1 <= m.1 && usize::from(m.1) <= count;
+                    before = *m;
+                    good
+                });
+                good && b.from > 0 && usize::from(b.from) < count
+            });
+            unlike +=
+                usize::from(!behind || !good || !last || !apart || v.text.contains(['<', '&']));
         }
     }
     println!("{files} files, {none} without lines, {meant} meant, {by_word} by word, {unlike} lines unlike");
     println!("{ruby} with readings, {romans} in Latin letters, {right} with two sides");
+    println!("{shared} by several, {behind} with others behind, {chorus} with a chorus, {at_once} with lines at once");
 }
 
 #[cfg(test)]
@@ -655,6 +697,19 @@ mod tests {
         let right: Vec<_> = sheet.verses.iter().map(|v| v.right).collect();
         assert_eq!(right, [false, false, true, false, false]);
         assert_eq!(read(FILE, true).unwrap().verses[3].under, "我們數著燈");
+        let by: Vec<_> = sheet.verses.iter().map(|v| v.by).collect();
+        let first = By::default();
+        assert_eq!(by, [first, first, By::One(1), By::All, first]);
+        assert!(sheet.is_shared());
+        // "(oh)" begins before "here" is over.
+        let behind = sheet.verses[0].behind.as_ref().unwrap();
+        assert_eq!(behind.sung, [(1_000, 11), (2_200, 15)]);
+        assert_eq!((behind.from, behind.time()), (11, Some((1_000, 2_200))));
+        assert_eq!(behind.letters(0), Some(11.));
+        assert_eq!(behind.letters(1_600), Some(13.));
+        assert!(sheet.verses[1..].iter().all(|v| v.behind.is_none()));
+        let lasts: Vec<_> = sheet.verses.iter().map(|v| v.lasts).collect();
+        assert_eq!(lasts, [2_000, 0, 2_000, 1_500, 0]);
         for none in [
             "",
             "<p",
@@ -676,6 +731,26 @@ mod tests {
         assert_eq!((verse.text.as_str(), verse.right), ("の海 (海)", false));
         let ruby = [(1, 2, "うみ".to_string()), (4, 5, "うみ".into())];
         assert_eq!(verse.ruby, ruby);
+    }
+
+    #[test]
+    fn it_is_known_which_part_a_line_is_of() {
+        let part = |name: &str, part: &str| {
+            format!(r#"<div {name}="{part}"><p begin="1" end="2">a</p></div>"#)
+        };
+        let file = [
+            part("itunes:song-part", "Verse"),
+            part("itunes:song-part", "PreChorus"),
+            part("itunes:song-part", "Chorus"),
+            part("begin", "1"),
+            part("itunes:songPart", "Hook"),
+            part("itunes:songPart", "refrain"),
+        ];
+        let sheet = read(&file.concat(), false).unwrap();
+        let chorus: Vec<_> = sheet.verses.iter().map(|v| v.chorus).collect();
+        // The last one is the rest after them.
+        assert_eq!(chorus, [false, false, true, false, true, true, false]);
+        assert!(!sheet.is_shared());
     }
 
     #[test]

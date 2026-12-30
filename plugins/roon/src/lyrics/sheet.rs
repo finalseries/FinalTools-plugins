@@ -30,6 +30,23 @@ pub enum Meant {
     Claude,
 }
 
+/// Who sings a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    /// The first singer, or so many after.
+    One(u8),
+    All,
+}
+
+/// What others sing meanwhile: the end of a line's text.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Behind {
+    /// The first of its characters, counted in the whole line as those of `sung` are.
+    pub from: u16,
+    /// As in a [`Verse`], but not after what is before it: both may be sung at once.
+    pub sung: Vec<(u32, u16)>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Verse {
     /// The milliseconds from the song's start.
@@ -45,6 +62,12 @@ pub struct Verse {
     pub ruby: Vec<(u16, u16, String)>,
     /// Somebody else sings it than the first singer: it is at the right.
     pub right: bool,
+    pub by: By,
+    pub behind: Option<Behind>,
+    /// So many milliseconds after its time it is over, which may be after the next one began. 0 when nobody wrote that down.
+    pub lasts: u32,
+    /// It is of the part that comes again and again.
+    pub chorus: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -54,20 +77,42 @@ pub struct Sheet {
     pub meant: Option<Meant>,
 }
 
+impl Default for By {
+    fn default() -> By {
+        By::One(0)
+    }
+}
+
+/// How many characters are sung so many milliseconds after the line's time, evenly from mark to mark. None without marks.
+fn letters(sung: &[(u32, u16)], gone: u32) -> Option<f32> {
+    let last = sung.last()?;
+    let next = sung.partition_point(|m| m.0 <= gone);
+    let Some(to) = sung.get(next) else {
+        return Some(last.1.into());
+    };
+    let Some(from) = next.checked_sub(1).map(|n| sung[n]) else {
+        return Some(0.);
+    };
+    let part = (gone - from.0) as f32 / (to.0 - from.0) as f32;
+    Some(f32::from(from.1) + f32::from(to.1 - from.1) * part)
+}
+
 impl Verse {
-    /// How many of its characters are sung so many milliseconds after its time, evenly from mark to mark. None when nobody
-    /// wrote that down.
+    /// How many of its characters are sung so many milliseconds after its time. None when nobody wrote that down.
     pub fn letters(&self, gone: u32) -> Option<f32> {
-        let last = self.sung.last()?;
-        let next = self.sung.partition_point(|m| m.0 <= gone);
-        let Some(to) = self.sung.get(next) else {
-            return Some(last.1.into());
-        };
-        let Some(from) = next.checked_sub(1).map(|n| self.sung[n]) else {
-            return Some(0.);
-        };
-        let part = (gone - from.0) as f32 / (to.0 - from.0) as f32;
-        Some(f32::from(from.1) + f32::from(to.1 - from.1) * part)
+        letters(&self.sung, gone)
+    }
+}
+
+impl Behind {
+    /// The same of what is sung behind it, counted in the whole line.
+    pub fn letters(&self, gone: u32) -> Option<f32> {
+        letters(&self.sung, gone).map(|l| l.max(self.from.into()))
+    }
+
+    /// From when to when it is sung, after the line's time. None when nobody wrote that down.
+    pub fn time(&self) -> Option<(u32, u32)> {
+        Some((self.sung.first()?.0, self.sung.last()?.0))
     }
 }
 
@@ -103,6 +148,9 @@ impl Sheet {
             marks += verse.sung.len();
             if marks > MAX_SUNG {
                 verse.sung.clear();
+                if let Some(behind) = &mut verse.behind {
+                    behind.sung.clear();
+                }
             }
         }
         let meant = verses.iter().any(|v| !v.under.is_empty());
@@ -118,6 +166,13 @@ impl Sheet {
         let lines = self.verses.iter().filter(|v| !v.text.is_empty());
         let known = lines.clone().filter(|v| !v.sung.is_empty()).count();
         known > 0 && known * 2 >= lines.count()
+    }
+
+    /// Not all of it is sung by the same.
+    pub fn is_shared(&self) -> bool {
+        let mut by = self.verses.iter().filter(|v| !v.text.is_empty());
+        let first = by.next().map(|v| v.by);
+        by.any(|v| Some(v.by) != first)
     }
 
     /// Nobody who reads Chinese has to be told what it means.
@@ -203,10 +258,15 @@ impl Sheet {
             let (own, their) = (&mut self.verses[n], &other.verses[m]);
             own.under = their.under.clone();
             own.roman = their.roman.clone();
-            own.right = their.right;
+            (own.right, own.by, own.chorus) = (their.right, their.by, their.chorus);
             // Of which characters it is, is counted: they have to be the same ones.
             if own.text == their.text {
                 own.ruby = their.ruby.clone();
+                // Not when: that is of the other recording.
+                own.behind = their.behind.as_ref().map(|b| Behind {
+                    from: b.from,
+                    sung: vec![],
+                });
             }
         }
         let meant = self.verses.iter().any(|v| !v.under.is_empty());
@@ -248,9 +308,21 @@ struct Piece {
     ruby: Vec<(usize, usize, String)>,
 }
 
-/// A line made of its pieces, each with when it is sung.
+/// A line made of its pieces, each with when it is sung, and from which of them on others sing behind it.
 #[derive(Default)]
-pub struct Pieces(Vec<Piece>);
+pub struct Pieces(Vec<Piece>, Option<usize>);
+
+/// All before `before` was sung before, and all before `to` is by the end of `time`, which is counted from the song's start.
+fn mark(marks: &mut Vec<(u32, u16)>, at: u32, time: (u32, u32), before: u16, to: u16) {
+    let last = marks.last().map_or(0, |m| m.0);
+    let from = time.0.saturating_sub(at).clamp(last, MAX_LENGTH);
+    let until = time.1.saturating_sub(at).clamp(from, MAX_LENGTH);
+    for mark in [(from, before), (until, to)] {
+        if marks.last() != Some(&mark) {
+            marks.push(mark);
+        }
+    }
+}
 
 impl Pieces {
     pub fn add(&mut self, text: &str, sung: Option<(u32, u32)>) {
@@ -312,6 +384,7 @@ impl Pieces {
         if !other.is_empty() {
             if !self.is_empty() {
                 self.add(" ", None);
+                self.1 = Some(self.0.len());
             }
             self.0.extend(other.0);
         }
@@ -323,7 +396,8 @@ impl Pieces {
         let mut count = 0u16;
         let mut sung: Vec<(u32, u16)> = Vec::new();
         let mut ruby = Vec::new();
-        for piece in self.0 {
+        let mut behind: Option<Behind> = None;
+        for (n, piece) in self.0.into_iter().enumerate() {
             let before = count;
             // Where each of its letters is in the line, and where the last one ends.
             let mut places = Vec::with_capacity(piece.text.len() + 1);
@@ -353,20 +427,29 @@ impl Pieces {
                     ruby.push((start, end, how.chars().take(LONG).collect()));
                 }
             }
-            if let Some((from, to)) = piece.sung.filter(|_| count > before) {
-                let last = sung.last().map_or(0, |m| m.0);
-                let from = from.saturating_sub(at).clamp(last, MAX_LENGTH);
-                let to = to.saturating_sub(at).clamp(from, MAX_LENGTH);
-                for mark in [(from, before), (to, count)] {
-                    if sung.last() != Some(&mark) {
-                        sung.push(mark);
-                    }
+            if count > before && self.1.is_some_and(|first| n >= first) {
+                let behind = behind.get_or_insert(Behind {
+                    from: before,
+                    sung: vec![],
+                });
+                if let Some(time) = piece.sung {
+                    mark(&mut behind.sung, at, time, before, count);
                 }
+            }
+            if let Some(time) = piece.sung.filter(|_| count > before) {
+                mark(&mut sung, at, time, before, count);
             }
         }
         if text.ends_with(' ') {
             text.pop();
             count -= 1;
+        }
+        let mut behind = behind.filter(|b| b.from < count);
+        if let Some(behind) = &mut behind {
+            behind.sung.iter_mut().for_each(|m| m.1 = m.1.min(count));
+            if let Some(last) = behind.sung.last_mut() {
+                last.1 = count;
+            }
         }
         sung.iter_mut().for_each(|m| m.1 = m.1.min(count));
         // One mark for the whole line tells nothing that the line's own time does not.
@@ -382,6 +465,7 @@ impl Pieces {
             text,
             sung,
             ruby,
+            behind,
             ..Verse::default()
         }
     }
@@ -394,7 +478,7 @@ const REST: u32 = 6_000;
 pub fn with_rests(verses: Vec<(Verse, u32)>) -> Vec<Verse> {
     let mut out: Vec<Verse> = Vec::with_capacity(verses.len());
     let mut over = None;
-    for (verse, end) in verses {
+    for (mut verse, end) in verses {
         if let Some(over) = over.filter(|o| verse.at.saturating_sub(*o) >= REST) {
             out.push(Verse {
                 at: over,
@@ -402,6 +486,7 @@ pub fn with_rests(verses: Vec<(Verse, u32)>) -> Vec<Verse> {
             });
         }
         over = Some(over.unwrap_or(0).max(end).max(verse.at));
+        verse.lasts = end.saturating_sub(verse.at).min(MAX_LENGTH);
         out.push(verse);
     }
     if let Some(at) = over.filter(|_| !out.is_empty()) {
