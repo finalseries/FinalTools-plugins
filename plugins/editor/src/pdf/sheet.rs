@@ -286,7 +286,8 @@ impl PdfView {
             }
         }
         if !self.finding.is_empty() && self.press.can_search(self.paper.leaves()) {
-            let rest = self.paper.leaves().iter();
+            let from = self.first_unread();
+            let rest = self.paper.leaves()[from..].iter();
             let rest = rest.filter(|l| !self.indexes.contains_key(&l.rev));
             jobs.extend(rest.take(16).map(|l| Job::Read(l.rev, l.source())));
         }
