@@ -865,8 +865,10 @@ impl Editor {
             }
             let lead = |parts: &Parts| {
                 let to = pack::target(&self.pack, parts, &rel)?;
-                let part = pack::inside(&self.pack, parts, &rel).filter(|_| picture);
-                let bytes = part.and_then(|part| pack::bytes(&self.pack, parts, &part));
+                let bytes = picture
+                    .then(|| pack::inside(&self.pack, parts, &rel))
+                    .flatten()
+                    .and_then(|part| pack::bytes(&self.pack, parts, &part));
                 Some((to, bytes))
             };
             let (old, new) = (lead(&clip.parts), lead(&self.now.parts));

@@ -388,10 +388,21 @@ fn a_text_between_two_lines_is_no_setting() {
     let said = |text: &str| plain::make(&crate::blocks::shown(blocks(text)));
     let whole = said("---\n# 标题\n\n正文\n\n---\n\n结尾\n");
     assert!(whole.contains("标题") && whole.contains("正文") && whole.contains("结尾"));
+    for text in [
+        "https://a.b/c 正文",
+        "\"甲: 乙\" 正文: 丙",
+        ": 正文",
+        "\"正文: 甲",
+    ] {
+        let said = said(&format!("---\n{text}\n---\n\n结尾\n"));
+        assert!(said.contains("正文") && said.contains("结尾"), "{said}");
+    }
     for settings in [
         "title: x",
         "# 注释\ntitle: \"a: b\"\ntags:\n- a\n- b\n\nmore: [\n  1\n]",
         "text: |\n  一行\n  # 二行",
+        "title: 标题\n\"internal:id\": 42",
+        "'it''s: a': 1\n\"a\\\": b\" : 2\ndc:title:\t3",
     ] {
         assert_eq!(
             said(&format!("---\n{settings}\n---\n\n结尾\n")),

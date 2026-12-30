@@ -187,11 +187,32 @@ fn front(text: &str) -> usize {
     0
 }
 
-/// `name: value`, or a name with its value below.
+/// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
 fn is_setting(line: &str) -> bool {
-    line.split_once(':').is_some_and(|(name, value)| {
-        !name.is_empty() && (value.is_empty() || value.starts_with(' '))
-    })
+    let quoted = line.starts_with(['"', '\'']);
+    let name = if quoted { quoted_len(line) } else { 0 };
+    let ends_name = |at: usize| {
+        let named = at > 0 && (!quoted || line[name..at].trim().is_empty());
+        named && (at + 1 == line.len() || line[at + 1..].starts_with([' ', '\t']))
+    };
+    let mut colons = line[name..].match_indices(':');
+    colons.any(|(at, _)| ends_name(name + at))
+}
+
+/// The length of the quoted text a line begins with.
+fn quoted_len(line: &str) -> usize {
+    let mut all = line.char_indices().peekable();
+    let Some((_, quote)) = all.next() else {
+        return 0;
+    };
+    while let Some((at, c)) = all.next() {
+        if c == '\\' && quote == '"' {
+            all.next();
+        } else if c == quote && (quote == '"' || all.next_if(|&(_, c)| c == quote).is_none()) {
+            return at + 1;
+        }
+    }
+    line.len()
 }
 
 fn definitions(text: &str) -> Links {
