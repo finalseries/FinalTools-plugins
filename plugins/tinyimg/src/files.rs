@@ -21,6 +21,27 @@ pub const EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 /// How much of an original's name is kept in the result's, in the UTF-16 units a file system counts, which takes 255.
 const MAX_STEM: usize = 200;
 
+/// Leave room to check for EOF without doubling the buffer. The length may already be out of date.
+fn read_bytes(file: impl Read, len: u64, most: u64) -> io::Result<Vec<u8>> {
+    let hint = len.min(most).min(crate::state::MAX_FILE_BYTES);
+    let capacity = usize::try_from(hint + 1).map_err(|_| ErrorKind::OutOfMemory)?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(capacity)?;
+    file.take(most.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    // A much smaller picture needn't keep the original allocation while waiting for compression.
+    if bytes.len() < capacity / 2 {
+        let mut smaller = Vec::new();
+        if smaller.try_reserve_exact(bytes.len()).is_ok() {
+            smaller.extend_from_slice(&bytes);
+            return Ok(smaller);
+        }
+    }
+    Ok(bytes)
+}
+
 /// A file as it was when this plug-in wrote or read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
@@ -45,12 +66,9 @@ impl Known {
     /// Reads a file of `most` bytes at most; a longer one is [`ErrorKind::FileTooLarge`], also one that grows meanwhile.
     pub fn read(path: &Path, most: u64) -> io::Result<(Known, Vec<u8>)> {
         let file = File::open(path)?;
-        let modified = file.metadata()?.modified()?;
-        let mut bytes = Vec::new();
-        file.take(most + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > most {
-            return Err(ErrorKind::FileTooLarge.into());
-        }
+        let metadata = file.metadata()?;
+        let modified = metadata.modified()?;
+        let bytes = read_bytes(file, metadata.len(), most)?;
         Ok((Known::new(path, &bytes, modified), bytes))
     }
 
@@ -584,6 +602,26 @@ mod tests {
         assert_eq!(Known::read(&path, 5).unwrap().1, b"12345");
         let long = Known::read(&path, 4).unwrap_err();
         assert_eq!(long.kind(), ErrorKind::FileTooLarge);
+    }
+
+    #[test]
+    fn read_checks_the_limit_even_when_the_file_grows() {
+        let mut input = &b"123456"[..];
+        let err = read_bytes(&mut input, 2, 4).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::FileTooLarge);
+        assert_eq!(input, b"6");
+        assert_eq!(read_bytes(input, 0, 1).unwrap(), b"6");
+    }
+
+    #[test]
+    fn read_uses_the_actual_size_when_the_file_shrinks() {
+        let bytes = read_bytes(&b"abc"[..], u64::MAX, 65_536).unwrap();
+        assert_eq!(bytes, b"abc");
+        assert!(bytes.capacity() < 65_536);
+        let dir = Folder::new();
+        let path = dir.file("empty.png", b"");
+        assert!(Known::read(&path, 0).unwrap().1.is_empty());
+        assert!(Known::read(&path, u64::MAX).unwrap().1.is_empty());
     }
 
     #[test]
