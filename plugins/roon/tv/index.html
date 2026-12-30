@@ -492,15 +492,13 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   const context = cast.framework.CastReceiverContext.getInstance(), id = Math.random();
   leave = () => context.stop();
   const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id });
-  context.addCustomMessageListener(SPACE, (e) => (e.data.t === "hello" ? hello(e.senderId) : hear(e.data)));
-  let alone;
-  const { SENDER_CONNECTED, SENDER_DISCONNECTED } = cast.framework.system.EventType;
-  context.addEventListener(SENDER_CONNECTED, () => clearTimeout(alone));
-  // The computer may be back in a moment.
-  context.addEventListener(SENDER_DISCONNECTED, () => {
-    clearTimeout(alone);
-    if (!context.getSenders().length) alone = setTimeout(leave, MINUTE);
+  let heard = performance.now();
+  context.addCustomMessageListener(SPACE, (e) => {
+    heard = performance.now();
+    if (e.data.t === "hello") hello(e.senderId); else hear(e.data);
   });
+  // The computer says hello every few seconds. Some TVs do not tell that it is gone; it may be back in a moment.
+  setInterval(() => { if (performance.now() - heard > MINUTE) leave(); }, 5000);
   const options = new cast.framework.CastReceiverOptions();
   options.disableIdleTimeout = true;
   options.skipPlayersLoad = true;
