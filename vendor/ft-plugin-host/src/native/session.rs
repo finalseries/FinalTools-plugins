@@ -5,19 +5,24 @@
 //! **The panel.** It is open to the plug-in from the moment `Open` is handed to it until the panel closes, whichever side
 //! closes it. Outside of that a tree or a picture is dropped and a request is answered at once with the outcome that says
 //! nothing came of it. The process may go on, and be opened again: file numbers are never used twice in its life.
+//!
+//! **The settings.** They open and close beside the panel, on the same terms, and neither knows of the other: closing one takes
+//! nothing from the other. A `Save` counts as asked for by whichever of the two is open.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
 use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PassOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
+use ft_plugin_core::settings::{Page, Value};
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
 use super::{Fault, MAX_EVENTS, MAX_REQUESTS};
-use crate::{Action, Dropped, Limits, Record};
+use crate::{Action, Dropped, GaugePictures, Limits, Record};
 
 /// Pictures a panel may have at once (their bytes together are bounded by [`Limits::picture_bytes`]).
 pub const MAX_PICTURES: usize = 64;
@@ -33,6 +38,7 @@ pub(crate) enum Outgoing {
     Theme(bool),
     Shown,
     Strip(Act),
+    Removing,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,6 +86,17 @@ impl Pending {
     }
 }
 
+/// The plug-in's settings while the person looks at them.
+struct Settings {
+    session: u32,
+    /// As with the panel's: it has taken up the `SettingsOpen`.
+    told: bool,
+    opening: bool,
+    saves: bool,
+    /// The page it sent last, with its pictures.
+    page: Option<(Arc<Page>, Arc<[u8]>)>,
+}
+
 pub(crate) struct Session {
     limits: Limits,
     /// The program opened the panel and neither side has closed it.
@@ -107,6 +124,7 @@ pub(crate) struct Session {
     picture_bytes: usize,
     /// Whether a `Save` goes to the program; otherwise it is answered with `Failed`.
     saves: bool,
+    settings: Option<Settings>,
     /// How the plug-in's service stands; none for a plug-in that is no app, whose tools are refused.
     app: Option<AppState>,
     /// How the person's account stands for the plug-in; none for one that does not use it, whose passes are refused.
@@ -121,6 +139,8 @@ pub(crate) struct Session {
     unheard: Vec<Typed>,
     /// The person is yet to be told that something was not.
     untold: bool,
+    /// It was asked about its removal, and has not answered.
+    removing: bool,
     queue: VecDeque<Outgoing>,
 }
 
@@ -142,12 +162,14 @@ impl Session {
             pictures: HashMap::new(),
             picture_bytes: 0,
             saves: false,
+            settings: None,
             app: None,
             account: None,
             may_show: false,
             answered: None,
             unheard: Vec::new(),
             untold: false,
+            removing: false,
             queue: VecDeque::new(),
         }
     }
@@ -203,6 +225,9 @@ impl Session {
         self.may_show = matches!(next, Outgoing::Message(ToPlugin::Event { .. }, _));
         self.answered = if let Outgoing::Message(message, _) | Outgoing::Own(message) = &next { answers(message) } else { None };
         self.opening = matches!(next, Outgoing::Message(ToPlugin::Open { .. }, _));
+        if let Some(s) = &mut self.settings {
+            s.opening = matches!(next, Outgoing::Message(ToPlugin::SettingsOpen { .. }, _));
+        }
         self.taken = false;
         Some(next)
     }
@@ -210,6 +235,9 @@ impl Session {
     /// The plug-in takes up what it was handed last. False when it had already.
     pub(crate) fn take_up(&mut self) -> bool {
         self.told |= std::mem::take(&mut self.opening);
+        if let Some(s) = &mut self.settings {
+            s.told |= std::mem::take(&mut s.opening);
+        }
         !std::mem::replace(&mut self.taken, true)
     }
 
@@ -238,11 +266,18 @@ impl Session {
             return;
         }
         self.open = true;
+        let (record, bytes, saves) = self.told_record(record);
+        self.saves = saves;
+        self.send(ToPlugin::Open { api: API, record, app: self.app, account: self.account }, bytes);
+    }
+
+    /// What the plug-in is told of its record, with the payload, and whether what it saves then is kept.
+    fn told_record(&self, record: Option<Record>) -> (Option<RecordOutcome>, Vec<u8>, bool) {
         // Nor is one that is longer than what this host hands over.
         let record = record.map(|r| if matches!(&r, Record::Data(bytes) if bytes.len() > self.payload_limit()) { Record::Failed } else { r });
         // A record that could not be read just now is not written over: the plug-in never saw what is in it. One that
         // can never be opened again (`Unreadable`) is: the next save replaces it, as `RecordOutcome` says.
-        self.saves = !matches!(record, None | Some(Record::Failed));
+        let saves = !matches!(record, None | Some(Record::Failed));
         let (record, bytes) = match record {
             Some(Record::Data(bytes)) => (Some(RecordOutcome::Data { size: bytes.len() as u64 }), bytes),
             Some(Record::Empty) => (Some(RecordOutcome::Empty), Vec::new()),
@@ -250,7 +285,48 @@ impl Session {
             Some(Record::Failed) => (Some(RecordOutcome::Failed), Vec::new()),
             None => (None, Vec::new()),
         };
-        self.send(ToPlugin::Open { api: API, record, app: self.app, account: self.account }, bytes);
+        (record, bytes, saves)
+    }
+
+    /// The person looks at the plug-in's settings. `session` is another each time. In place of those that are open.
+    pub(crate) fn open_settings(&mut self, session: u32, record: Option<Record>) {
+        self.close_settings();
+        let (record, bytes, saves) = self.told_record(record);
+        self.settings = Some(Settings { session, told: false, opening: false, saves, page: None });
+        self.send(ToPlugin::SettingsOpen { session, record }, bytes);
+    }
+
+    /// They look at them no more. What waited for them is not handed over, an open that waits still is taken back.
+    pub(crate) fn close_settings(&mut self) {
+        let Some(Settings { session, .. }) = self.settings.take() else { return };
+        let waiting = self.queue.iter().any(|o| matches!(o, Outgoing::Message(ToPlugin::SettingsOpen { .. }, _)));
+        self.queue.retain(|o| !matches!(o, Outgoing::Message(ToPlugin::SettingsOpen { .. } | ToPlugin::Set { .. }, _)));
+        if !waiting {
+            self.send(ToPlugin::SettingsClose { session }, Vec::new());
+        }
+    }
+
+    pub(crate) fn has_settings_open(&self) -> bool {
+        self.settings.is_some()
+    }
+
+    /// The person set row `id`. When the page has no such row any more, or does not take that, or too much waits already, the
+    /// page as it is comes back at once: what is shown is to be what holds.
+    pub(crate) fn set(&mut self, id: &str, value: Value) -> Option<Action> {
+        let room = self.queue.iter().filter(|o| matches!(o, Outgoing::Message(ToPlugin::Set { .. }, _))).count() < MAX_EVENTS;
+        let s = self.settings.as_ref()?;
+        let (page, pictures) = s.page.as_ref()?;
+        if room && page.takes(id, &value) {
+            let session = s.session;
+            self.send(ToPlugin::Set { session, id: id.to_string(), value }, Vec::new());
+            return None;
+        }
+        Some(Action::Settings { session: s.session, page: page.clone(), pictures: pictures.clone() })
+    }
+
+    /// Whether what the plug-in saves is kept: it saw what was there before.
+    fn may_save(&self) -> bool {
+        self.told && self.saves || self.settings.as_ref().is_some_and(|s| s.told && s.saves)
     }
 
     /// How the plug-in's service stands, told with the next `Open` and, when it is another while the panel is open, at
@@ -299,7 +375,7 @@ impl Session {
             // Its field went meanwhile, and the text with it: there is nothing left to mend.
             return;
         }
-        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. });
+        self.untold |= matches!(message, ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Set { .. });
         self.unheard.extend(typed);
         self.forget_files(&Outgoing::Message(message, Vec::new()));
     }
@@ -338,7 +414,8 @@ impl Session {
             self.send(ToPlugin::Close, Vec::new());
         }
         // The plug-in still waits for these. In the order they were made.
-        let mut left: Vec<_> = self.requests.drain().collect();
+        let saving = self.settings.is_some();
+        let mut left: Vec<_> = self.requests.extract_if(|_, (_, pending)| !(saving && *pending == Pending::Save)).collect();
         left.sort_unstable_by_key(|(own, _)| *own);
         for (_, (request, pending)) in left {
             self.send(pending.failed(request), Vec::new());
@@ -359,6 +436,12 @@ impl Session {
     pub(crate) fn strip(&mut self, act: Act) {
         self.queue.retain(|o| !matches!(o, Outgoing::Strip(was) if was.gives_way(&act)));
         self.queue.push_back(Outgoing::Strip(act));
+    }
+
+    pub(crate) fn removing(&mut self) {
+        if !std::mem::replace(&mut self.removing, true) {
+            self.queue.push_back(Outgoing::Removing);
+        }
     }
 
     pub(crate) fn input(&mut self, text: &str) {
@@ -583,17 +666,34 @@ impl Session {
             return Err(Fault::Request(request));
         }
         if let FromPlugin::Gauges { gauges } = message {
-            // `check` saw that the icons are the payload.
+            // `check` saw that they are the payload.
             let mut rest = payload;
-            let taken = gauges.into_iter().filter_map(|g| {
-                let (icon, after) = rest.split_at_checked(g.icon as usize)?;
+            let mut next = |len: u32| {
+                let (part, after) = rest.split_at_checked(len as usize)?;
                 rest = after;
-                Some((g, icon.to_vec()))
+                Some(part.to_vec())
+            };
+            let taken = gauges.into_iter().filter_map(|g| {
+                let (light, dark) = g.moving.map_or((0, 0), |m| (m.light, m.dark));
+                let pictures = GaugePictures { icon: next(g.icon)?, light: next(light)?, dark: next(dark)? };
+                Some((g, pictures))
             });
             return Ok(Some(Action::Gauges(taken.collect())));
         }
         if let FromPlugin::Strip { strip } = message {
             return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
+        }
+        if let FromPlugin::Settings { session, page } = message {
+            let Some(s) = self.settings.as_mut().filter(|s| s.told && s.session == session) else { return Ok(None) };
+            let (page, pictures) = (Arc::from(page), Arc::from(payload));
+            s.page = Some((Arc::clone(&page), Arc::clone(&pictures)));
+            return Ok(Some(Action::Settings { session, page, pictures }));
+        }
+        if let FromPlugin::Removal { go } = message {
+            // No answer to a question that is still on its way.
+            let asked = self.removing && !self.queue.contains(&Outgoing::Removing);
+            self.removing &= !asked;
+            return Ok(asked.then_some(Action::Removal { go }));
         }
         if let FromPlugin::Pass { request } = message {
             // With a panel or not: a plug-in that goes on without one may be sending a file still.
@@ -604,15 +704,23 @@ impl Session {
             let ask = self.told && self.taken && self.account == Some(AccountState::Ask) && std::mem::take(&mut self.may_show);
             return Ok(Some(Action::Pass { request: self.begin(request, Pending::Pass)?, ask }));
         }
+        if let FromPlugin::Save { request } = message {
+            return if !self.may_save() {
+                self.answer(Pending::Save.failed(request))
+            } else if payload.len() > protocol::MAX_RECORD {
+                self.answer(ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge })
+            } else {
+                Ok(Some(Action::Save { request: self.begin(request, Pending::Save)?, bytes: payload.to_vec() }))
+            };
+        }
         if !self.told {
             return match message {
                 FromPlugin::Notify { text, level } => Ok(Some(Action::Notify { text, level })),
                 FromPlugin::Read { request, .. } => self.answer(Pending::Read.failed(request)),
                 FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
-                FromPlugin::Save { request } => self.answer(Pending::Save.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -638,11 +746,6 @@ impl Session {
                 let after = Duration::from_secs(u64::from(after.unwrap_or(0)));
                 Action::Http { request: self.begin(request, Pending::Http)?, method, url, target, headers, body: payload.to_vec(), wait, after }
             }
-            FromPlugin::Save { request } if !self.saves => return self.answer(Pending::Save.failed(request)),
-            FromPlugin::Save { request } if payload.len() > protocol::MAX_RECORD => {
-                return self.answer(ToPlugin::Saved { request, outcome: SaveOutcome::TooLarge });
-            }
-            FromPlugin::Save { request } => Action::Save { request: self.begin(request, Pending::Save)?, bytes: payload.to_vec() },
             FromPlugin::Picture { picture } => {
                 let before = self.pictures.get(&picture).map_or(0, Vec::len);
                 let after = self.picture_bytes - before + payload.len();
@@ -678,9 +781,9 @@ impl Session {
             FromPlugin::SignIn if self.account.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
             FromPlugin::SignIn => Action::SignIn,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
-            FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } => return Ok(None),
+            FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } => return Ok(None),
             FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
-            FromPlugin::Front => return Ok(None),
+            FromPlugin::Front | FromPlugin::Removal { .. } => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -699,7 +802,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } | FromPlugin::Pass { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Front | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -707,7 +810,7 @@ fn asks(message: &FromPlugin) -> Option<RequestId> {
 fn answers(message: &ToPlugin) -> Option<RequestId> {
     match message {
         ToPlugin::File { request, .. } | ToPlugin::Written { request, .. } | ToPlugin::Http { request, .. } | ToPlugin::Saved { request, .. } | ToPlugin::Tool { request, .. } | ToPlugin::Pass { request, .. } => Some(*request),
-        ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Account { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::Close => None,
+        ToPlugin::Open { .. } | ToPlugin::App { .. } | ToPlugin::Account { .. } | ToPlugin::Input { .. } | ToPlugin::Event { .. } | ToPlugin::SettingsOpen { .. } | ToPlugin::Set { .. } | ToPlugin::SettingsClose { .. } | ToPlugin::Close => None,
     }
 }
 
@@ -754,6 +857,71 @@ mod tests {
         assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(tree())));
         s.done();
         s
+    }
+
+    fn settings(s: &mut Session, session: u32, on: bool) -> Option<Action> {
+        let page = Page::new().group(ft_plugin_core::settings::Group::new().toggle("a", "A", on));
+        s.receive(FromPlugin::Settings { session, page: Box::new(page) }, &[]).unwrap()
+    }
+
+    fn save(s: &mut Session, request: u32) -> Option<Action> {
+        s.receive(FromPlugin::Save { request: RequestId(request) }, b"x").unwrap()
+    }
+
+    #[test]
+    fn the_settings_open_without_a_panel_and_what_they_save_is_kept() {
+        let mut s = Session::new(Limits::default());
+        s.open_settings(3, Some(Record::Data(b"kept".to_vec())));
+        assert_eq!(settings(&mut s, 3, true), None, "sent before it knew of them");
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::SettingsOpen { session: 3, record: Some(RecordOutcome::Data { size: 4 }) }, b"kept".to_vec())));
+        assert!(s.set("a", Value::On(false)).is_none() && !s.has_work(), "no page yet");
+        assert!(s.take_up());
+        assert_eq!(settings(&mut s, 2, true), None, "those of another time");
+        assert!(matches!(settings(&mut s, 3, true), Some(Action::Settings { session: 3, .. })));
+        assert_eq!(s.set("a", Value::On(false)), None);
+        assert_eq!(handed(&mut s), ToPlugin::Set { session: 3, id: "a".into(), value: Value::On(false) });
+        assert!(matches!(s.set("gone", Value::On(false)), Some(Action::Settings { session: 3, .. })), "the page as it is comes back");
+        assert!(!s.has_work(), "and the plug-in is told nothing");
+        let Some(Action::Save { request, bytes }) = save(&mut s, 1) else { panic!() };
+        assert_eq!(bytes, b"x");
+        s.saved(request, SaveOutcome::Saved);
+        assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(1), outcome: SaveOutcome::Saved });
+        assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), None, "there is no panel");
+        for _ in 0..=MAX_EVENTS {
+            s.set("a", Value::On(true));
+        }
+        assert!(s.set("a", Value::On(true)).is_some(), "so many wait");
+        s.close_settings();
+        assert_eq!(handed(&mut s), ToPlugin::SettingsClose { session: 3 }, "before what waited for it");
+        assert_eq!(settings(&mut s, 3, true), None);
+        assert_eq!(save(&mut s, 2), None);
+        assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::Failed });
+        s.open_settings(4, None);
+        s.close_settings();
+        assert!(!s.has_work() && !s.has_settings_open(), "an open that waited is taken back");
+    }
+
+    #[test]
+    fn the_settings_and_the_panel_take_nothing_from_each_other() {
+        let mut s = opened();
+        s.open_settings(1, Some(Record::Failed));
+        assert_eq!(handed(&mut s), ToPlugin::SettingsOpen { session: 1, record: Some(RecordOutcome::Failed) });
+        settings(&mut s, 1, true);
+        s.event(Event::Clicked { id: "x".into() });
+        s.set("a", Value::On(false));
+        assert!(matches!(save(&mut s, 1), Some(Action::Save { .. })), "the panel saw the record");
+        s.close();
+        assert_eq!(handed(&mut s), ToPlugin::Set { session: 1, id: "a".into(), value: Value::On(false) }, "the click was the panel's");
+        assert_eq!(handed(&mut s), ToPlugin::Close);
+        assert!(!s.queue.iter().any(|o| matches!(o, Outgoing::Message(ToPlugin::Saved { .. }, _))), "the save is still on its way");
+        assert_eq!(save(&mut s, 2), None);
+        assert_eq!(handed(&mut s), ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::Failed }, "neither open one saw it");
+        let mut s = opened();
+        s.open_settings(1, Some(Record::Empty));
+        handed(&mut s);
+        s.close_settings();
+        assert_eq!(handed(&mut s), ToPlugin::SettingsClose { session: 1 });
+        assert!(s.is_open() && matches!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(_))));
     }
 
     fn dropped(name: &str) -> Dropped {
@@ -1069,8 +1237,13 @@ mod tests {
         let mut s = Session::new(Limits::default());
         let gauge = |icon: u32, text: &str| ft_plugin_core::protocol::Gauge { icon, text: text.into(), ..Default::default() };
         let sent = || FromPlugin::Gauges { gauges: vec![gauge(1, "a"), gauge(2, "b")] };
-        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), vec![7]), (gauge(2, "b"), vec![8, 9])]));
+        let icon = |icon: &[u8]| GaugePictures { icon: icon.to_vec(), ..GaugePictures::default() };
+        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), icon(&[7])), (gauge(2, "b"), icon(&[8, 9]))]));
         assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown.clone()));
+        let frames = ft_plugin_core::moving::Frames { count: 24, fps: 12 };
+        let moves = ft_plugin_core::protocol::Gauge { moving: Some(ft_plugin_core::moving::Around { light: 2, dark: 1, frames }), ..gauge(1, "c") };
+        let around = Action::Gauges(vec![(moves.clone(), GaugePictures { icon: vec![1], light: vec![2, 3], dark: vec![4] }), (gauge(1, "d"), icon(&[5]))]);
+        assert_eq!(s.receive(FromPlugin::Gauges { gauges: vec![moves, gauge(1, "d")] }, &[1, 2, 3, 4, 5]), Ok(Some(around)));
         s.open(None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown));
@@ -1100,6 +1273,22 @@ mod tests {
         }
         let told: Vec<_> = std::iter::from_fn(|| s.hand_over()).collect();
         assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
+    }
+
+    /// Its answer to the question about its removal counts once it was handed that, and once. A panel is not needed.
+    #[test]
+    fn a_removal_is_answered_once_and_only_when_it_was_asked_for() {
+        let mut s = Session::new(Limits::default());
+        let answer = |s: &mut Session, go| s.receive(FromPlugin::Removal { go }, &[]);
+        assert_eq!(answer(&mut s, true), Ok(None), "nobody asked");
+        s.removing();
+        s.removing();
+        assert_eq!(answer(&mut s, true), Ok(None), "sent before it knew of the question");
+        assert_eq!(s.hand_over(), Some(Outgoing::Removing));
+        assert_eq!(s.hand_over(), None, "asked once");
+        s.done();
+        assert_eq!(answer(&mut s, false), Ok(Some(Action::Removal { go: false })), "however late");
+        assert_eq!(answer(&mut s, true), Ok(None));
     }
 
     /// The input window comes to the front for the plug-in's window in the panel, and for nothing else of its.

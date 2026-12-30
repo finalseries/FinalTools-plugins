@@ -19,6 +19,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::moving::Around;
+use crate::settings::{self, Page, Value};
 use crate::strip::Strip;
 use crate::ui::{Event, Tree};
 
@@ -81,6 +83,19 @@ pub enum ToPlugin {
     Account { account: AccountState },
     /// The answer to a `Pass`: with `Granted`, the frame's payload is the pass.
     Pass { request: RequestId, outcome: PassOutcome },
+    /// The person looks at the plug-in's settings in 我的扩展, with a panel open or not. The plug-in answers with its page
+    /// ([`FromPlugin::Settings`]) under the same `session`. `record` is as in `Open`, and the payload with it: a plug-in that
+    /// was started for this knows nothing yet. Only for one whose manifest says `settings`.
+    SettingsOpen {
+        session: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<RecordOutcome>,
+    },
+    /// The person set row `id` of that page. The plug-in answers with the page as it is now, with `trouble` where it did not
+    /// come about.
+    Set { session: u32, id: String, value: Value },
+    /// They look at it no more. A process that ran for this alone is told to end after it.
+    SettingsClose { session: u32 },
     /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
@@ -274,7 +289,7 @@ pub enum FromPlugin {
     /// Keep the frame's payload as this plug-in's record, replacing the one before; an empty payload forgets it.
     /// Answered by `Saved`, and handed back with the next `Open`. The host encrypts it for the person's Windows
     /// account and removes it with the plug-in. For settings, a key the person typed and a short list of what was
-    /// done, not for files. Only when `Open` carried `record`.
+    /// done, not for files. Only when `Open` or `SettingsOpen` carried `record`.
     Save { request: RequestId },
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
@@ -309,7 +324,7 @@ pub enum FromPlugin {
     },
     /// What the plug-in shows at the end of the input row while the box is empty, replacing what it showed before; none
     /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
-    /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
+    /// gauge says, and after each what moves around that gauge. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
     Gauges { gauges: Vec<Gauge> },
     /// What the plug-in shows over the input window, replacing what it showed before; none takes it away. With a panel open or
     /// not. The payload is its picture or, with `blocks`, the pictures of the layout in order. Only to a host whose `Hello` said that it takes one, from a plug-in whose
@@ -318,10 +333,17 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         strip: Option<Box<Strip>>,
     },
+    /// The plug-in's settings, whole, in place of the page before, with its pictures one after the other in the payload. The
+    /// answer to `SettingsOpen` and to each `Set`, and sent unasked when something else changed them. One of a `session` that is
+    /// over is passed over. Only to a host whose `Hello` said that it takes them.
+    Settings { session: u32, page: Box<Page> },
     /// The person pressed the plug-in's own window in the panel ([`crate::ui::Kind::Window`]) while another program was in front:
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
     Front,
+    /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
+    /// removed. The host ends it. Passed over where nothing was asked.
+    Removal { go: bool },
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
@@ -352,6 +374,12 @@ pub struct Gauge {
     /// host whose `Hello` said `stacks`: one from before it does not show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<GaugeOther>,
+    /// A picture of the plug-in's own that moves around the rings, in place of the glow and the halo: over the middle of the gauge
+    /// and 48 units wide, so with something to spare for a 200 % screen its frames are 96 pixels wide and high. The glow is still what
+    /// colours its words, and stands there under high contrast and where the picture cannot be read. Only to a host whose
+    /// `Hello` said `moving`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Around>,
 }
 
 /// One that stands over a [`Gauge`] while the pointer is on that: its rings around the same icon, and beside them what it is.
@@ -374,6 +402,24 @@ pub struct GaugeOther {
 /// What a gauge and one that stands over it have in common, within its limits.
 fn rings_fit(rings: &[Ring], badge: &str, glow: Option<Glow>) -> bool {
     rings.len() <= MAX_RINGS && rings.iter().all(Ring::fits) && badge.chars().count() <= MAX_BADGE && !badge.chars().any(char::is_control) && glow.is_none_or(|g| g.fits())
+}
+
+impl Gauge {
+    /// Within the limits, whatever its icon is.
+    pub(crate) fn looks_right(&self) -> bool {
+        rings_fit(&self.rings, &self.badge, self.glow)
+            && self.text.chars().count() <= MAX_GAUGE_TEXT
+            && !self.text.chars().any(char::is_control)
+            && self.card.as_ref().is_none_or(GaugeCard::fits)
+            && self.others.len() <= MAX_GAUGE_OTHERS
+            && self.others.iter().all(GaugeOther::fits)
+            && (self.others.is_empty() || self.card.is_some())
+    }
+
+    /// How many bytes of the payload are its own.
+    fn bytes(&self) -> usize {
+        self.icon as usize + self.moving.as_ref().map_or(0, Around::bytes)
+    }
 }
 
 impl GaugeOther {
@@ -539,6 +585,8 @@ pub enum Fault {
     Gauges,
     /// Not a strip the host takes ([`Strip::fits`]).
     Strip,
+    /// Not a page of settings the host takes ([`Page::check`]).
+    Settings(settings::Fault),
     /// Not a tool's name ([`crate::manifest::is_tool`]).
     Tool,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
@@ -589,13 +637,13 @@ impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -625,20 +673,12 @@ impl FromPlugin {
                 ok.then_some(()).ok_or(Fault::Notice)
             }
             FromPlugin::Gauges { gauges } => {
-                let ok = |g: &Gauge| {
-                    (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
-                        && rings_fit(&g.rings, &g.badge, g.glow)
-                        && g.text.chars().count() <= MAX_GAUGE_TEXT
-                        && g.card.as_ref().is_none_or(GaugeCard::fits)
-                        && !g.text.chars().any(char::is_control)
-                        && g.others.len() <= MAX_GAUGE_OTHERS
-                        && g.others.iter().all(GaugeOther::fits)
-                        && (g.others.is_empty() || g.card.is_some())
-                };
-                let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
-                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
+                let ok = |g: &Gauge| (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize)) && g.looks_right() && g.moving.as_ref().is_none_or(Around::fits);
+                let bytes = || gauges.iter().map(Gauge::bytes).sum::<usize>();
+                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && bytes() == payload_len).then_some(()).ok_or(Fault::Gauges)
             }
             FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
+            FromPlugin::Settings { page, .. } => page.check(payload_len).map_err(Fault::Settings),
         }
     }
 }
@@ -683,6 +723,12 @@ mod tests {
         let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
         assert_eq!(check(vec![], 0), Ok(()));
         assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
+        let frames = |count, fps| crate::moving::Frames { count, fps };
+        let moves = |light, dark, frames| Gauge { moving: Some(Around { light, dark, frames }), ..gauge.clone() };
+        assert_eq!(check(vec![moves(5, 0, frames(24, 12)), moves(5, 7, frames(2, 30))], 3 + 5 + 3 + 5 + 7), Ok(()));
+        for (light, dark, frames, payload) in [(5, 0, frames(24, 12), 3), (0, 5, frames(24, 12), 8), (5, 0, frames(1, 12), 8), (5, 0, frames(24, 31), 8), (crate::moving::MAX_MOVING as u32 + 1, 0, frames(24, 12), 4 + crate::moving::MAX_MOVING)] {
+            assert_eq!(check(vec![moves(light, dark, frames)], payload), Err(Fault::Gauges), "{light} {dark} {frames:?}");
+        }
         assert_eq!(check(vec![Gauge { rings: vec![], text: String::new(), ..gauge.clone() }], 3), Ok(()));
         assert_eq!(check(vec![gauge.clone(); MAX_GAUGES + 1], 3 * (MAX_GAUGES + 1)), Err(Fault::Gauges));
         let bad = [
@@ -752,6 +798,7 @@ mod tests {
             FromPlugin::SignIn,
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Front,
+            FromPlugin::Removal { go: true },
             FromPlugin::Close,
         ];
         for m in msgs {

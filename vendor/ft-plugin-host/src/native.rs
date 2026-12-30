@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 use ft_common::lang::Text;
 use ft_plugin_core::process::{self, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
@@ -62,6 +63,8 @@ pub struct Launch {
     /// The plug-in's own folder, there already. The process works in it.
     pub data_dir: PathBuf,
     pub dark: bool,
+    /// Whether the program shows what the plug-in sends for its settings ([`Host::open_settings`]).
+    pub settings: bool,
 }
 
 /// What [`Host::next`] gives.
@@ -199,7 +202,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: std::process::id() }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, host: std::process::id() }, &[]));
         Ok(host)
     }
 
@@ -269,6 +272,29 @@ impl Host {
         self.tell(Session::close);
     }
 
+    /// The person looks at the plug-in's settings, with its panel open or not, with what is kept for it. `session` is another
+    /// each time; [`Action::Settings`] names it.
+    pub fn open_settings(&mut self, session: u32, record: Option<Record>) {
+        self.tell(|s| s.open_settings(session, record));
+    }
+
+    /// The person set row `id` of them. The page as it is, when that is not to be had any more: the plug-in is not told then.
+    pub fn set(&mut self, id: &str, value: Value) -> Option<Action> {
+        let mut back = None;
+        self.tell(|s| back = s.set(id, value));
+        back
+    }
+
+    /// They look at them no more.
+    pub fn close_settings(&mut self) {
+        self.tell(Session::close_settings);
+    }
+
+    /// Whether they are open, to the program.
+    pub fn has_settings_open(&self) -> bool {
+        self.session.has_settings_open()
+    }
+
     pub fn theme(&mut self, dark: bool) {
         self.tell(|s| s.theme(dark));
     }
@@ -281,6 +307,11 @@ impl Host {
     /// The person did this on the plug-in's strip.
     pub fn strip(&mut self, act: Act) {
         self.tell(|s| s.strip(act));
+    }
+
+    /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
+    pub fn removing(&mut self) {
+        self.tell(Session::removing);
     }
 
     /// What was typed after the keyword, whole.
@@ -336,7 +367,9 @@ impl Host {
         if !matches!(self.state, State::Starting(_) | State::Running) {
             return;
         }
+        // The panel's first: one that is not at work takes up one of the two before the end.
         self.session.close();
+        self.session.close_settings();
         self.hand_over();
         self.session.drop_waiting();
         // The writer's queue holds the few frames that may be on their way.
@@ -474,6 +507,7 @@ impl Host {
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
             let frame = wire::to_plugin(&message, &[]);
@@ -878,7 +912,7 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
     }
@@ -1053,7 +1087,7 @@ mod tests {
         assert!(!host.busy());
         // Not even ready, with `Open` waiting.
         let exe = host_program();
-        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false }, Limits::default(), || {}).unwrap();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
         host.open(None);
         assert!(host.busy());
         host.quit();

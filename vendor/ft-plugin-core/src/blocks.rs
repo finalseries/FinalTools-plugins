@@ -1,4 +1,5 @@
 //! A small flex tree. It describes content and local choices, never a window or a script.
+use crate::moving::Moving;
 use crate::ui::is_id;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -114,6 +115,8 @@ pub enum Kind {
     Image {
         index: usize,
     },
+    /// One of the pictures that moves, all of it in sight. A host from before it leaves it out, and says so in its `Hello`.
+    Moving(Moving),
     Text {
         text: String,
         #[serde(default)]
@@ -228,15 +231,41 @@ fn says(s: &str) -> bool {
     s.chars().count() <= MAX_TEXT && !s.chars().any(char::is_control)
 }
 
+fn check<'a>(n: &'a Node, images: &[u32], depth: usize, count: &mut usize, ids: &mut HashSet<&'a str>) -> bool {
+    *count += 1;
+    if *count > MAX_NODES || depth > MAX_DEPTH || n.high > 128 || matches!(n.width, Width::Fixed(0 | 641..)) {
+        return false;
+    }
+    if let Some(Click::Toggle(s) | Click::Press(s)) = &n.click {
+        if !is_id(s) {
+            return false;
+        }
+    }
+    let ok = match &n.kind {
+        Kind::Row(s) | Kind::Column(s) => s.gap <= 128 && s.pad.iter().all(|&x| x <= 128),
+        Kind::Scroll { id, .. } => is_id(id) && ids.insert(id),
+        Kind::Slider { id, value, wheel, .. } => is_id(id) && ids.insert(id) && *value <= STEPS && *wheel <= STEPS,
+        Kind::Image { index } => *index < images.len(),
+        Kind::Moving(m) => m.fits(images.len()),
+        Kind::Icon { mask, .. } => mask.is_none_or(|i| i < images.len() && images[i] <= 65536),
+        Kind::Capsule { text } | Kind::Text { text, .. } => says(text),
+        Kind::View { key, .. } => is_id(key) && ids.insert(key),
+        _ => true,
+    };
+    ok && n.children().all(|child| check(child, images, depth + 1, count, ids))
+}
+
 impl Layout {
     pub fn new(height: i32, root: Node) -> Self {
         Self { height, root, progress: None, lines: vec![], images: vec![], edge: false }
     }
     pub fn fits(&self, len: usize) -> bool {
-        if len > MAX_PICTURE
-            || self.images.len() > MAX_IMAGES
-            || self.images.iter().copied().map(u64::from).sum::<u64>() != len as u64
-            || !lines_fit(&self.lines)
+        len <= MAX_PICTURE && self.images.len() <= MAX_IMAGES && self.images.iter().copied().map(u64::from).sum::<u64>() == len as u64 && self.fits_among(&self.images)
+    }
+
+    /// As [`Layout::fits`], where the pictures it shows are these of something it is a part of.
+    pub(crate) fn fits_among(&self, images: &[u32]) -> bool {
+        if !lines_fit(&self.lines)
             || self.lines.last().is_some_and(|l| l.at > MAX_LENGTH)
             || self.progress.is_some_and(|p| p.at > MAX_LENGTH || p.of > MAX_LENGTH)
         {
@@ -244,31 +273,14 @@ impl Layout {
         }
         let mut ids = HashSet::new();
         let mut count = 0;
-        self.check(&self.root, 1, &mut count, &mut ids)
+        check(&self.root, images, 1, &mut count, &mut ids)
     }
-    fn check<'a>(&self, n: &'a Node, depth: usize, count: &mut usize, ids: &mut HashSet<&'a str>) -> bool {
-        *count += 1;
-        if *count > MAX_NODES || depth > MAX_DEPTH || n.high > 128 || matches!(n.width, Width::Fixed(0 | 641..)) {
-            return false;
-        }
-        if let Some(Click::Toggle(s) | Click::Press(s)) = &n.click {
-            if !is_id(s) {
-                return false;
-            }
-        }
-        let ok = match &n.kind {
-            Kind::Row(s) | Kind::Column(s) => s.gap <= 128 && s.pad.iter().all(|&x| x <= 128),
-            Kind::Scroll { id, .. } => is_id(id) && ids.insert(id),
-            Kind::Slider { id, value, wheel, .. } => is_id(id) && ids.insert(id) && *value <= STEPS && *wheel <= STEPS,
-            Kind::Image { index } => *index < self.images.len(),
-            Kind::Icon { mask, .. } => mask.is_none_or(|i| i < self.images.len() && self.images[i] <= 65536),
-            Kind::Capsule { text } | Kind::Text { text, .. } => says(text),
-            Kind::View { key, .. } => is_id(key) && ids.insert(key),
-            _ => true,
-        };
-        ok && n.children().all(|child| self.check(child, depth + 1, count, ids))
+    /// What of it moves.
+    pub fn moving(&self) -> Vec<Moving> {
+        let mut found = Vec::new();
+        self.root.visit(&mut |n| if let Kind::Moving(m) = n.kind { found.push(m) });
+        found
     }
-
     pub fn offers_press(&self, id: &str) -> bool {
         let mut found = false;
         self.root.visit(&mut |n| {

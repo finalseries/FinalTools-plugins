@@ -40,8 +40,8 @@ pub fn analyse(chars: &[char]) -> Vec<Option<HanReadings>> {
     let mut i = 0;
     while i < chars.len() {
         let hit = WORDS.iter().find(|(w, _)| {
-            let wc: Vec<char> = w.chars().collect();
-            chars[i..].starts_with(&wc)
+            let mut tail = chars[i..].iter();
+            w.chars().all(|c| tail.next() == Some(&c))
         });
         match hit {
             Some((w, syl)) => {
@@ -59,4 +59,23 @@ pub fn analyse(chars: &[char]) -> Vec<Option<HanReadings>> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_complete_words_override_readings() {
+        for text in ["A🪶银银行音音乐银", "A🪶银银行音音乐音"] {
+            let result = analyse(&text.chars().collect::<Vec<_>>());
+            let common = |i: usize| {
+                let r = result[i].as_ref().unwrap();
+                r.syllables[r.common]
+            };
+            assert_eq!(common(4), "hang");
+            assert_eq!(common(7), "yue");
+            assert_eq!(result[8].as_ref().unwrap().common, 0);
+        }
+    }
 }
