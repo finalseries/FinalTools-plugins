@@ -8,6 +8,11 @@ use gpui::SharedString;
 pub struct Word(&'static str);
 
 impl Word {
+    /// The names of keys, which are the same in every language ([`crate::keys`]).
+    pub(crate) const fn of_keys(text: &'static str) -> Word {
+        Word(text)
+    }
+
     pub fn text(self) -> SharedString {
         #[cfg(feature = "trial")]
         if crate::trial::is_pseudo() {
@@ -49,6 +54,8 @@ words! {
     TITLE_ADMINISTRATOR = "系统监控（管理员）";
     ADMINISTRATOR = "管理员";
     ADMINISTRATOR_WHY = "权限来自以管理员身份运行的 FinalTools，关闭这个窗口后就结束。";
+    /// Beside the mark, when the program would stay otherwise (SM-REQ-924).
+    ADMINISTRATOR_ENDS = "关闭后会完全结束，不会留在后台。";
     PAGES = "页面";
     NOTICES = "提醒";
 
@@ -712,10 +719,56 @@ words! {
     IS_NOW = "{}，目前是{}";
     LIST = "、";
 
+    // The background, the start with Windows, and the keys (09).
+    MENU_OPEN = "打开";
+    MENU_BACKGROUND = "后台运行设置";
+    MENU_END = "完全结束";
+    TRAY_OPEN = "系统监控：主窗口已开启";
+    TRAY_BACKGROUND = "系统监控：后台运行中";
+    THREE = "后台运行、开机启动与快捷键";
+    ON = "开启";
+    OFF = "关闭";
+    NOW_IS = "目前：{}";
+    BACKGROUND = "后台运行";
+    BACKGROUND_WHAT = "开启后，关闭主窗口时系统监控不结束，只在任务栏的通知区域留下图标；Windows 可能把它收在“显示隐藏的图标”里。FinalTools 启动时，系统监控也会直接在后台启动，不打开窗口。在后台时不读取进程、效能、服务和连接的数据。要完全结束，请在图标上按右键，选“完全结束”；这里的开关不会因此改变，下次 FinalTools 启动时还是会启动。";
+    BACKGROUND_NONE = "不可用：这个版本的 FinalTools 还不能让插件留在后台，请先更新 FinalTools";
+    BACKGROUND_ASKED = "正在等 FinalTools 回应";
+    BACKGROUND_COMING = "已开启，正在等 Windows 建立图标";
+    BACKGROUND_FAILED = "已开启，但现在无法使用：Windows 一直没能在通知区域建立图标。关闭主窗口后，系统监控就会结束；下次启动时会再试";
+    BACKGROUND_ADMINISTRATOR = "已开启，但以管理员身份运行时没有作用：没有图标，关闭主窗口后就完全结束。从开始菜单以一般权限重新启动 FinalTools，再打开系统监控，就会恢复";
+    BACKGROUND_NOT_DONE = "FinalTools 没有照做，后台运行维持原样，请再试一次";
+    BACKGROUND_NOTICE = "现在无法使用后台运行：Windows 一直没能在通知区域建立图标。关闭主窗口后，系统监控就会结束。设置没有改变，下次启动时会再试。";
+    AUTOSTART = "开机启动";
+    AUTOSTART_NONE = "不可用";
+    AUTOSTART_WHAT = "插件版没有自己的开机启动项：插件的程序文件放在一般权限可以修改的位置，登记成登录时执行并不安全，要由安装的版本提供。如果 FinalTools 设为随登录启动，而且上面的后台运行已开启，系统监控会随着它在后台运行。那时如果读不到设置，或 FinalTools 以管理员身份运行，系统监控就不会启动，也不会打开窗口。";
+    SHORTCUT = "快捷键";
+    SHORTCUT_WHAT = "不论正在使用哪个程序，按下这组按键就叫出系统监控的主窗口，不做其他事。系统监控运行期间，其他程序收不到这组按键；系统监控没有运行时，它没有作用。系统监控只向 Windows 登记这一组按键，不监看键盘。";
+    SHORTCUT_UNUSABLE = "{}，目前无法使用：{}";
+    SHORTCUT_CHANGE = "改选";
+    SHORTCUT_ANOTHER = "选择一组按键";
+    SHORTCUT_HOW = "要有 Ctrl、Alt、Shift 其中至少两个，再加上一个英文字母、数字或 F1～F11。可以在栏位里直接按下，也可以从清单选择。已被其他程序登记的组合可能不会送到栏位，这时请改用清单。";
+    SHORTCUT_FIELD = "按下想用的组合";
+    SHORTCUT_FIELD_WHAT = "只有停在这个栏位时才接收按键。按 Tab、Shift+Tab 或 Esc 离开。";
+    SHORTCUT_LIST = "从清单选择";
+    SHORTCUT_WITH = "先选 Ctrl、Alt、Shift";
+    SHORTCUT_KEY = "再选另一个按键，选了就登记";
+    SHORTCUT_DONE = "快捷键已改为 {}";
+    SHORTCUT_USABLE = "{} 现在可以使用了";
+    SHORTCUT_OFF = "快捷键已关闭";
+    KEYS_NOT_THESE = "没有采用刚才的组合：{}。原来的设置不变。";
+    KEYS_NOT = "没有采用 {}：{}。原来的设置不变。";
+    KEYS_WRITE = "在目前安装的键盘布局里，它会输入“{}”，用了就打不出来，请改选";
+    KEYS_TOO_FEW = "要有 Ctrl、Alt、Shift 其中至少两个";
+    KEYS_OTHER = "另一个按键要是英文字母、数字或 F1～F11";
+    KEYS_F12 = "F12 由 Windows 保留";
+    KEYS_WINDOWS = "含有 Windows 标志键的组合由 Windows 保留";
+    KEYS_TAKEN = "这组按键已被 Windows 或其他程序使用，无法得知是哪一个，请改选";
+    KEYS_REFUSED = "Windows 没有登记这组按键，原因不明";
+
     RESET = "重置所有设置";
-    RESET_WHAT = "让所有设置回到默认值。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
+    RESET_WHAT = "让所有设置回到默认值，后台运行和快捷键也会关闭；开机启动目前不可用，不会改变。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
     RESET_ASK = "重置所有设置？";
-    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
+    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。后台运行和快捷键也会关闭，快捷键的组合不保留；开机启动目前不可用，不会改变。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
     RESET_DONE = "所有设置都已回到默认值";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
 
@@ -820,9 +873,11 @@ words! {
     PRIVACY_STARTUP = "停用记录：由系统监控停用的启动项的原名、来源、停用时间、停用前后 Windows 保存的启用状态，以及一个用来核对内容有没有改变的摘要（{}）。原名会照样保留，即使里面刚好有账号名称或命令；不含启动命令、路径和文件内容，也不能从摘要还原出来。重新启用后就删除。";
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
     PRIVACY_KEPT = "保留的原件：无法辨认的设置和停用记录，各最多 3 份（{}）。可以在设置页全部清除。";
-    PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
+    PRIVACY_RUNNING = "运行标记：这次运行的两个进程（图标和主窗口）的编号和开始时间，以及打开它们的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
     PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
     PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
+    PRIVACY_BACKGROUND = "在后台时：只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。";
+    PRIVACY_KEYS = "键盘：系统监控不监看键盘，也不记录按键。快捷键只向 Windows 登记你选的那一组，由 Windows 在它被按下时通知。选的组合保存在设置里，不写进诊断记录，也不放进诊断信息。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
     PRIVACY_CLIPBOARD = "复制与记录";

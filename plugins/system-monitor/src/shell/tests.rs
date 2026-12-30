@@ -1,10 +1,12 @@
 //! A person with a keyboard at a window that is not on the screen.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
 use super::*;
+use crate::between::ToResident;
 use crate::disk::tests::Temp;
 use crate::disk::{Folder, Step};
 use crate::running::Process;
@@ -15,6 +17,8 @@ use crate::settings::{Changes, INTERVAL};
 pub struct Stage {
     temp: Temp,
     is_full: Arc<AtomicBool>,
+    /// What the window said to the other process.
+    said: Arc<Mutex<Vec<ToResident>>>,
 }
 
 const OWN: Process = Process { id: 7, began: 7 };
@@ -24,6 +28,7 @@ impl Stage {
         Stage {
             temp: Temp::new(),
             is_full: Arc::default(),
+            said: Arc::default(),
         }
     }
 
@@ -33,6 +38,15 @@ impl Stage {
             (step == Step::Write && name == FILE && is_full.load(Ordering::Relaxed))
                 .then(|| std::io::Error::from_raw_os_error(112))
         })
+    }
+
+    pub fn is_full(&self, is: bool) {
+        self.is_full.store(is, Ordering::Relaxed);
+    }
+
+    /// What it said to the other process since this was last asked.
+    pub fn said(&self) -> Vec<ToResident> {
+        std::mem::take(&mut *self.said.lock().unwrap())
     }
 
     /// The settings as the next start has them.
@@ -67,6 +81,7 @@ impl Stage {
         );
         let ending = Arc::new(Ending::new(self.folder(), keeper, OWN, None));
         ending.mark();
+        let said = self.said.clone();
         let mut start = Start {
             settings: Settings::new(&ITEMS, state),
             ending,
@@ -81,13 +96,15 @@ impl Stage {
             build: 26100,
             shown_as: "data".into(),
             private: true,
-            ours: Arc::new(Ours::new(None)),
+            ours: Arc::new(Ours::new(None, None, None)),
             frame: Some(Frame {
                 area: Place::default(),
                 maximized: false,
                 page: Page::Settings.key().into(),
                 columns: Default::default(),
             }),
+            way: Way::new(move |what| said.lock().unwrap().push(what)),
+            hello: Hello::default(),
         };
         other(&mut start);
         let (shell, cx) = cx.add_window_view(|window, cx| Shell::new(start, window, cx));
@@ -116,7 +133,7 @@ pub fn at(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
 
 /// Goes there with the keyboard alone.
 pub fn tab_to(shell: &Entity<Shell>, cx: &mut VisualTestContext, name: &str) {
-    for _ in 0..90 {
+    for _ in 0..160 {
         if at(shell, cx) == name {
             return;
         }
@@ -234,7 +251,7 @@ fn the_keyboard_stays_in_the_question_and_an_early_yes_does_not_count(cx: &mut T
     assert_eq!(asks(&shell, cx), Some(Question::Reset), "too early");
     wait(&shell, cx);
     // Brought to the front again it is as if it had just come up.
-    shell.update_in(cx, |s, window, cx| s.take(Letter::Show, window, cx));
+    shell.update_in(cx, |s, window, _| s.comes_forward(window));
     key(cx, "enter");
     assert_eq!(
         asks(&shell, cx),

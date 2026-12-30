@@ -196,7 +196,7 @@ fn a_yes_that_is_too_early_or_was_held_down_is_none(cx: &mut TestAppContext) {
         up(cx, name);
         assert_eq!(asks(&shell, cx), Some(Question::End), "{name}");
     }
-    shell.update_in(cx, |s, window, cx| s.take(Letter::Show, window, cx));
+    shell.update_in(cx, |s, window, _| s.comes_forward(window));
     // Chosen again in FinalTools, it is as if it had just come up (C8).
     tab_to(&shell, cx, controls::CONFIRM);
     key(cx, "enter");
@@ -435,8 +435,8 @@ fn a_question_nobody_has_seen_yet_has_no_answer(cx: &mut TestAppContext) {
     let before = shell.update(cx, |s, _| s.asked - 1);
     std::thread::sleep(READY + Duration::from_millis(20));
     // Chosen again meanwhile, which only ever makes it later, as does one before it that is drawn only now.
-    shell.update_in(cx, |s, window, cx| {
-        s.take(Letter::Show, window, cx);
+    shell.update_in(cx, |s, window, _| {
+        s.comes_forward(window);
         s.is_drawn(before);
     });
     std::thread::sleep(READY + Duration::from_millis(20));

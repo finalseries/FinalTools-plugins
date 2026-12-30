@@ -36,6 +36,7 @@ impl Render for Shell {
         let popup = self.popup_view(window, cx);
         let question = self.question_view(window, cx);
 
+        self.hears_keys(window);
         let focused = self.controls.get_mut().focused(window);
         let controls = self.controls.borrow();
         let instead = controls.instead(focused.as_ref(), |region| self.is_reached(region));
@@ -132,6 +133,10 @@ impl Shell {
                     "administrator-why",
                     words::ADMINISTRATOR_WHY.text(),
                 ))
+                .children(self.ends_although().then(|| {
+                    let ends = words::ADMINISTRATOR_ENDS.text();
+                    div().child(words_of("administrator-ends", ends))
+                }))
         });
         div()
             .flex_none()
@@ -433,9 +438,7 @@ impl Shell {
             cancel.text(),
             Region::Question,
             cx,
-            |this, window, cx| {
-                this.settle(window, cx);
-            },
+            |this, window, cx| this.cancel(window, cx),
         );
         // A key that was down before the question came up is no answer to it, not even this one (SM-REQ-515).
         let cancel = cancel.capture_key_down(|event, window, _| {

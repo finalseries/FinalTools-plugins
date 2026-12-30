@@ -2,6 +2,7 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod background;
 mod controls;
 pub mod farewell;
 mod going;
@@ -29,17 +30,19 @@ use gpui::{
     MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
+use crate::between::{Hello, ToWindow, Way};
 use crate::diagnostics::{self, note, End as Ended, Event, Summary};
 use crate::ending::Ending;
 use crate::frame::{Area as Place, Frame};
+use crate::keys::With;
 use crate::mail::Mail;
 use crate::metrics::identity::Identity;
 use crate::running::Before;
 use crate::settings::keeper::{Answer, Ask as Keep};
 use crate::settings::store::{ChoiceFailure, Failure, NotCleared, Offer, Pick, State, Why};
 use crate::settings::{
-    Settings, Tell, APPEARANCE, COLUMN, ITEMS, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER,
-    SERVICES_SORT,
+    Settings, Tell, APPEARANCE, ITEMS, LINKS_ORDER, LINKS_SORT, SERVICES_ORDER, SERVICES_SORT,
+    SHORTCUT,
 };
 use crate::source::{Lack, Shown};
 use crate::stop::guard::Ours;
@@ -47,6 +50,7 @@ use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
+use background::Background;
 use controls::{Controls, Region};
 use going::Going;
 use links::{order_of_links, Links};
@@ -67,8 +71,10 @@ const SAID_AT_ONCE: usize = 600;
 
 pub enum Letter {
     Keeper(Answer),
-    /// Chosen again in FinalTools.
-    Show,
+    /// From the process that has the icon.
+    Resident(ToWindow),
+    /// Pressed in the field for a combination: the key, what was held with it, and whether that was the key of Windows, too.
+    Pressed(u16, With, bool),
     News(News),
     /// How much there is in the log.
     Log(Option<Summary>),
@@ -117,6 +123,9 @@ pub struct Start {
     /// What is never ended because it is this program's own.
     pub ours: Arc<Ours>,
     pub frame: Option<Frame>,
+    /// To the process that has the icon, and what that said first.
+    pub way: Way,
+    pub hello: Hello,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -327,6 +336,7 @@ pub struct Shell {
     services: Services,
     links: Links,
     going: Going,
+    background: Background,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -386,7 +396,16 @@ fn scroll_by(handle: &ScrollHandle, by: impl Fn(Pixels) -> Pixels) {
 impl Shell {
     pub fn new(start: Start, window: &mut Window, cx: &mut Context<Self>) -> Shell {
         let mail = start.mail;
+        let background = Background::new(start.way, start.hello.now);
         if let Some(own) = system::handle(window) {
+            let to = mail.clone();
+            system::listen_to_keys(
+                own,
+                background.listens.clone(),
+                move |key, with, windows| {
+                    to.send(Letter::Pressed(key, with, windows));
+                },
+            );
             let to = mail.clone();
             let ending = start.ending.clone();
             let was_minimized = std::cell::Cell::new(false);
@@ -462,6 +481,7 @@ impl Shell {
             services,
             links,
             going: Going::default(),
+            background,
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -490,6 +510,10 @@ impl Shell {
         let first = shell.controls.get_mut().handle(shell.page.key(), cx);
         window.focus(&first, cx);
         shell.processes_opened(window, cx);
+        shell.sync_keys();
+        if start.hello.to_background {
+            shell.go_to_background(window, cx);
+        }
         #[cfg(feature = "trial")]
         trial::opened(&mut shell, window, cx);
         shell
@@ -561,16 +585,13 @@ impl Shell {
                 self.tell(tell);
                 self.dress(window);
                 self.list_as_set(cx);
+                self.sync_keys();
                 if self.leaves_after_all(window) {
                     return;
                 }
             }
-            Letter::Show => {
-                self.wait_again();
-                if let Some(own) = system::handle(window) {
-                    system::bring_forward(own);
-                }
-            }
+            Letter::Resident(what) => self.heard_resident(what, window, cx),
+            Letter::Pressed(key, with, windows) => self.try_keys(with, key, windows, cx),
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
             Letter::Startup => return self.read_startup(window, cx),
@@ -645,7 +666,10 @@ impl Shell {
             Tell::Chosen(Err(ChoiceFailure::NotSaved(e))) => {
                 words::CHOICE_NOT_SAVED.with(&[&e.why()])
             }
-            Tell::Reset(Ok(())) => words::RESET_DONE.text(),
+            Tell::Reset(Ok(())) => {
+                self.reset_background();
+                words::RESET_DONE.text()
+            }
             Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
             Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
             Tell::KeptCleared(Err((Some(left), e))) => {
@@ -706,6 +730,9 @@ impl Shell {
             let names = names(&mut self.settings.unsaved().into_iter());
             let text = words::NOT_SAVED.with(&[&failure.why(), &names]);
             add("unsaved", text, &[Does::Retry]);
+        }
+        if let Some(text) = self.notice_of_background() {
+            add("tray", text, &[Does::Dismiss]);
         }
         match self.before {
             Before::Well => {}
@@ -890,6 +917,7 @@ impl Shell {
             Some(Question::CopyCommand(of)) => self.copy_command_line(of.units(is_other)),
             Some(Question::End) => {}
             Some(Question::Leave(_)) => {
+                self.answered_before_the_end(true);
                 let ask = self.settings.drop_changes();
                 self.keep(Some(ask));
                 self.close(window);
@@ -907,9 +935,12 @@ impl Shell {
         let build = self.build.to_string();
         let version = env!("CARGO_PKG_VERSION");
         let mut lines = vec![words::INFO_PROGRAM.with(&[version, &build, &rights.text()])];
-        for (n, item) in ITEMS.iter().enumerate().take(COLUMN) {
+        for (n, item) in ITEMS.iter().enumerate().take(SHORTCUT) {
             let choice = item.choices[self.settings.value(n)].name.text();
             lines.push(words::INFO_SETTING.with(&[&item.name.text(), &choice]));
+        }
+        for (name, is) in self.info_of_background() {
+            lines.push(words::INFO_SETTING.with(&[&name.text(), &is.text()]));
         }
         let columns = self.settings.columns();
         let columns: Vec<_> = columns
@@ -963,7 +994,7 @@ impl Shell {
             self.ending.finish(Ended::Window);
             return true;
         }
-        if matches!(&self.asking, Some(a) if matches!(a.question, Question::Leave(_))) {
+        if self.asks_to_leave() {
             return false;
         }
         if !std::mem::replace(&mut self.closing, true) {
@@ -989,6 +1020,7 @@ impl Shell {
                 self.settings.failure = Some(failure);
                 self.settle(window, cx);
                 self.ask(Question::Leave(failure), window, cx);
+                self.asks_before_the_end(window);
             }
         }
     }
@@ -1052,10 +1084,17 @@ impl Shell {
         cx.notify();
     }
 
+    /// The answer that changes nothing.
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(Question::Leave(_)) = self.settle(window, cx) {
+            self.answered_before_the_end(false);
+        }
+    }
+
     /// What is over all else goes first.
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.asking.is_some() {
-            self.settle(window, cx);
+            self.cancel(window, cx);
         } else if !self.close_popup(window, cx) {
             self.dismiss_in_page(window, cx);
         }

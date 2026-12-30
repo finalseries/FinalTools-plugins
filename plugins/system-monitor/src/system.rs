@@ -1,11 +1,15 @@
 //! What is asked of Windows itself.
 
+use std::cell::Cell;
 use std::ffi::{c_void, OsString};
+use std::fs::File;
 use std::mem::size_of;
 use std::os::windows::ffi::OsStringExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 
 use gpui::Window;
@@ -19,7 +23,7 @@ use windows::Win32::Security::Authorization::*;
 use windows::Win32::Security::*;
 use windows::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+use windows::Win32::System::Console::{GetStdHandle, SetStdHandle, STD_HANDLE, STD_INPUT_HANDLE};
 use windows::Win32::System::Pipes::PeekNamedPipe;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::SystemInformation::{
@@ -31,6 +35,7 @@ use windows::Win32::System::Time::{
 };
 use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -278,6 +283,10 @@ fn process(id: u32) -> Option<(Owned, Process)> {
     Some((handle, Process { id, began }))
 }
 
+pub fn process_of(id: u32) -> Option<Process> {
+    Some(process(id)?.1)
+}
+
 pub fn own_process() -> Process {
     // SAFETY: the handle stands for this process and needs no closing.
     let began = began(unsafe { GetCurrentProcess() });
@@ -319,6 +328,36 @@ pub fn waiting_input(most: usize) -> Option<Vec<u8>> {
     }
     out.truncate(read as usize);
     Some(out)
+}
+
+/// One of the two pipes the other process of this program is spoken to by. It is taken out of its place, so that nothing else
+/// writes into it, and no program started from here holds it open.
+pub fn take_pipe(of: STD_HANDLE) -> Option<File> {
+    // SAFETY: the handle is the process's own, taken out of its place before the one `File` that closes it is made.
+    unsafe {
+        let pipe = GetStdHandle(of).ok().filter(|h| !h.is_invalid())?;
+        SetStdHandle(of, HANDLE::default()).ok()?;
+        SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).ok()?;
+        Some(File::from_raw_handle(pipe.0))
+    }
+}
+
+/// Until that process is gone.
+pub fn wait_for(process: &OwnedHandle) {
+    // SAFETY: the handle lives, and is one that may be waited for.
+    unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), INFINITE) };
+}
+
+/// Passes on what this process has: that it may bring a window to the front, for the person did something here last.
+pub fn let_come_forward(process: u32) {
+    // SAFETY: a call by value. When this process may not, neither may that one, and its button in the taskbar flashes.
+    let _ = unsafe { AllowSetForegroundWindow(process) };
+}
+
+/// Has the window come up in the taskbar only, and takes the keyboard from nobody.
+pub fn show_minimized(window: HWND) {
+    // SAFETY: the window may be gone by now, and then nothing happens.
+    let _ = unsafe { ShowWindow(window, SW_SHOWMINNOACTIVE) };
 }
 
 /// Whether this very process still runs.
@@ -374,14 +413,14 @@ pub fn hear_of_the_end_first() {
 pub enum Instance {
     /// This one. It is told when it is chosen again from another FinalTools.
     First(Receiver<()>),
-    /// There is one, and it was told.
+    /// There is one, and it was told if it was to be.
     Told,
     /// There is one, and it cannot be told.
     NotTold,
 }
 
-/// `name` tells the ones for tests apart.
-pub fn claim(name: &str) -> Instance {
+/// `name` tells the ones for tests apart. `tells` is whether the one that is there comes forward because of this one.
+pub fn claim(name: &str, tells: bool) -> Instance {
     let Ok(sid) = account() else {
         return Instance::First(channel().1);
     };
@@ -412,7 +451,9 @@ pub fn claim(name: &str) -> Instance {
             Ok(_) => GetLastError() == ERROR_ALREADY_EXISTS,
             Err(_) => false,
         };
-        let instance = if taken {
+        let instance = if taken && !tells {
+            Instance::Told
+        } else if taken {
             // The person has just chosen this one, so it may pass on the right to come forward.
             let _ = AllowSetForegroundWindow(ASFW_ANY);
             match event.and_then(|e| SetEvent(e)) {
@@ -572,7 +613,21 @@ fn number(key: PCWSTR, name: PCWSTR) -> Option<u32> {
     (asked == ERROR_SUCCESS).then_some(value)
 }
 
+/// Whether the taskbar is light, which is chosen apart from the rest.
+pub fn is_taskbar_light() -> bool {
+    let light = number(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("SystemUsesLightTheme"),
+    );
+    light == Some(1)
+}
+
 impl Look {
+    /// A menu of Windows' own has the colours of a contrast theme, and otherwise is light.
+    pub fn is_dark_menu(&self) -> bool {
+        self.dark && self.contrast.is_none()
+    }
+
     pub fn now() -> Look {
         let light = number(
             w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
@@ -672,6 +727,70 @@ pub fn listen(window: HWND, listener: impl Fn(News) + 'static) {
     let listener: Box<Listener> = Box::new(Box::new(listener));
     // SAFETY: the window is this thread's.
     let _ = unsafe { SetWindowSubclass(window, Some(heard), 1, Box::into_raw(listener) as usize) };
+}
+
+/// Tells `heard` of each key that is pressed in the window as long as `listens`: which it is, whether Ctrl, Alt and Shift are
+/// held, and whether that of Windows is. They go nowhere else then, but for those that lead away from there (SM-REQ-940).
+/// GPUI has another letter for some, by what they would write.
+pub fn listen_to_keys(
+    window: HWND,
+    listens: Rc<Cell<bool>>,
+    heard: impl Fn(u16, [bool; 3], bool) + 'static,
+) {
+    type To = (Rc<Cell<bool>>, Box<dyn Fn(u16, [bool; 3], bool)>);
+    unsafe extern "system" fn hear(
+        window: HWND,
+        message: u32,
+        w: WPARAM,
+        l: LPARAM,
+        _: usize,
+        to: usize,
+    ) -> LRESULT {
+        // SAFETY: the box made below, which is never let go: there is one window for as long as the process.
+        let (listens, heard) = unsafe { &*(to as *const To) };
+        if listens.get() {
+            match message {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    if let Some((key, with, windows)) = pressed(w, l) {
+                        // Held down it is one.
+                        if l.0 & 1 << 30 == 0 {
+                            heard(key, with, windows);
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                // What the same would write.
+                WM_CHAR | WM_SYSCHAR | WM_DEADCHAR | WM_SYSDEADCHAR => return LRESULT(0),
+                _ => {}
+            }
+        }
+        // SAFETY: passed on as it came.
+        unsafe { DefSubclassProc(window, message, w, l) }
+    }
+    let to: Box<To> = Box::new((listens, Box::new(heard)));
+    // SAFETY: the window is this thread's.
+    let _ = unsafe { SetWindowSubclass(window, Some(hear), 2, Box::into_raw(to) as usize) };
+}
+
+/// None for one that is for something else: that goes away from the field, closes the window, or is only held with others.
+fn pressed(w: WPARAM, l: LPARAM) -> Option<(u16, [bool; 3], bool)> {
+    let mut key = VIRTUAL_KEY(w.0 as u16);
+    if key == VK_PROCESSKEY {
+        // One that writes in another language had it first.
+        let place = (l.0 >> 16) as u32 & 0xff;
+        // SAFETY: a call by value.
+        key = VIRTUAL_KEY(unsafe { MapVirtualKeyW(place, MAPVK_VSC_TO_VK) } as u16);
+    }
+    // SAFETY: a call by value. It says how things were at this message, and not how they are now.
+    let is_held = |of: VIRTUAL_KEY| unsafe { GetKeyState(of.0.into()) } < 0;
+    let with = [VK_CONTROL, VK_MENU, VK_SHIFT].map(is_held);
+    let [ctrl, alt, _] = with;
+    match key {
+        VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN | VK_CAPITAL => None,
+        VK_TAB | VK_ESCAPE if !ctrl && !alt => None,
+        VK_F4 | VK_SPACE if alt && !ctrl => None,
+        _ => Some((key.0, with, is_held(VK_LWIN) || is_held(VK_RWIN))),
+    }
 }
 
 /// GPUI has a window painted at every refresh of the screen, a minimized one too, which costs as much as an open one.
@@ -795,12 +914,15 @@ mod tests {
     #[test]
     fn the_second_one_tells_the_first() {
         let name = format!("sm-test-{}", std::process::id());
-        let Instance::First(shown) = claim(&name) else {
+        let Instance::First(shown) = claim(&name, true) else {
             panic!()
         };
-        assert!(matches!(claim(&name), Instance::Told));
-        shown
-            .recv_timeout(std::time::Duration::from_secs(10))
-            .unwrap();
+        assert!(matches!(claim(&name, true), Instance::Told));
+        let long = std::time::Duration::from_secs(10);
+        shown.recv_timeout(long).unwrap();
+        // One that comes without the person says nothing.
+        assert!(matches!(claim(&name, false), Instance::Told));
+        let short = std::time::Duration::from_millis(300);
+        assert!(shown.recv_timeout(short).is_err());
     }
 }

@@ -113,6 +113,11 @@ impl Controls {
         (self.handle(name, cx), mark.absolute().inset_0())
     }
 
+    /// The keyboard is brought somewhere next, and that is to be scrolled into sight whatever it was done with.
+    pub fn brings(&mut self) {
+        self.read = true;
+    }
+
     pub fn begin(&mut self) {
         self.before = std::mem::take(&mut self.now);
     }

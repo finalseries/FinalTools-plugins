@@ -7,7 +7,7 @@ use super::controls::{Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
-use crate::settings::{Item, COLUMN, ITEMS, LINKS_SORT, RANGE, SERVICES_SORT, VIEW};
+use crate::settings::{Item, COLUMN, ITEMS, LINKS_SORT, RANGE, SERVICES_SORT, SHORTCUT, VIEW};
 use crate::source::Shown;
 use crate::startup::records;
 use crate::theme::color;
@@ -19,7 +19,7 @@ impl Shell {
         let mut general: Vec<_> = ITEMS
             .iter()
             .enumerate()
-            .take(COLUMN)
+            .take(SHORTCUT)
             .map(|(n, item)| self.item(n, item, cx))
             .collect();
         let of_links = general.split_off(LINKS_SORT);
@@ -39,6 +39,7 @@ impl Shell {
                     })
                     .children(general),
             )
+            .child(self.background_card(cx))
             .child(
                 self.card()
                     .child(self.heading("processes-title", words::PROCESSES_PAGE.text()))
@@ -341,6 +342,8 @@ impl Shell {
                     words::PRIVACY_RUNNING.with(&[&running]),
                     words::PRIVACY_CURVES.text(),
                     words::PRIVACY_LINKS.text(),
+                    words::PRIVACY_BACKGROUND.text(),
+                    words::PRIVACY_KEYS.text(),
                 ],
             ))
             .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))

@@ -9,6 +9,7 @@ pub mod store;
 
 use std::collections::BTreeMap;
 
+use crate::keys::CHOICES;
 use crate::links::table as links;
 use crate::processes::field::{Field, COLUMNS};
 use crate::processes::table::{How, View};
@@ -48,12 +49,14 @@ pub const SERVICES_SORT: usize = 7;
 pub const SERVICES_ORDER: usize = 8;
 pub const LINKS_SORT: usize = 9;
 pub const LINKS_ORDER: usize = 10;
+/// The combination of keys that brings the window up, or that there is none.
+pub const SHORTCUT: usize = 11;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 11;
+pub const COLUMN: usize = 12;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 25] = [
+pub static ITEMS: [Item; 26] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -253,6 +256,13 @@ pub static ITEMS: [Item; 25] = [
         what: words::ORDER_WHAT,
         choices: &ORDERS,
         default: 1,
+    },
+    Item {
+        key: "shortcut",
+        name: words::SHORTCUT,
+        what: words::SHORTCUT_WHAT,
+        choices: &CHOICES,
+        default: 0,
     },
     column("processes_show_pid", Field::Pid, true),
     column("processes_show_processor", Field::Processor, true),

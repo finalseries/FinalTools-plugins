@@ -1,0 +1,339 @@
+use gpui::{Entity, TestAppContext, VisualTestContext};
+
+use super::*;
+use crate::between::Hello;
+use crate::settings::store::{State, Store};
+use crate::settings::{Changes, ITEMS};
+use crate::shell::tests::{asks, at, key, press, tab_to, until, wait, Stage};
+use crate::shell::{Letter, Start};
+
+const BOTH: With = [true, true, false];
+
+fn m() -> Keys {
+    Keys::of(BOTH, u16::from(b'M')).unwrap()
+}
+
+fn start<'a>(
+    stage: &Stage,
+    cx: &'a mut TestAppContext,
+    now: Now,
+) -> (Entity<Shell>, &'a mut VisualTestContext) {
+    stage.start_with(cx, |start: &mut Start| {
+        start.hello = Hello {
+            now,
+            ..Hello::default()
+        }
+    })
+}
+
+fn hears(shell: &Entity<Shell>, cx: &mut VisualTestContext, what: ToWindow) {
+    shell.update_in(cx, |s, window, cx| {
+        s.take(Letter::Resident(what), window, cx)
+    });
+    cx.run_until_parked();
+}
+
+fn pressed(shell: &Entity<Shell>, cx: &mut VisualTestContext, with: With, key: u8) {
+    let letter = Letter::Pressed(key.into(), with, false);
+    shell.update_in(cx, |s, window, cx| s.take(letter, window, cx));
+    cx.run_until_parked();
+}
+
+fn kept(stage: &Stage) -> usize {
+    match Store::open(stage.folder(), &ITEMS, false).state() {
+        State::Ready(ready) => ready.values[SHORTCUT],
+        other => panic!("{other:?}"),
+    }
+}
+
+fn word(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> String {
+    shell.update(cx, |s, _| s.background.of_keys.to_string())
+}
+
+fn stays(on: bool) -> Now {
+    Now {
+        stays: Some(on),
+        ..Now::default()
+    }
+}
+
+#[gpui::test]
+fn the_switch_shows_what_there_is_and_not_what_was_pressed(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, SWITCH);
+    assert_eq!(stage.said(), [ToResident::Stay(true)]);
+    // Pressed again before there is an answer it is the other way round.
+    press(&shell, cx, SWITCH);
+    assert_eq!(stage.said(), [ToResident::Stay(false)]);
+    press(&shell, cx, SWITCH);
+    let asked = Now {
+        asked: Some(true),
+        ..stays(false)
+    };
+    hears(&shell, cx, ToWindow::Now(asked));
+    hears(&shell, cx, ToWindow::Now(stays(true)));
+    assert!(shell.update(cx, |s, _| s.background.stays()));
+    assert!(shell.update(cx, |s, _| s.background.of_stay.is_empty()));
+    // FinalTools could not keep it.
+    press(&shell, cx, SWITCH);
+    hears(&shell, cx, ToWindow::Now(stays(true)));
+    let said = shell.update(cx, |s, _| s.background.of_stay.clone());
+    assert_eq!(said, words::BACKGROUND_NOT_DONE.text());
+}
+
+#[gpui::test]
+fn a_finaltools_that_cannot_has_no_switch(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, Now::default());
+    let names = shell.update(cx, |s, _| s.controls.borrow().names());
+    assert!(!names.iter().any(|n| n == SWITCH));
+    assert!(names.iter().any(|n| n == KEYS_SWITCH));
+}
+
+#[gpui::test]
+fn a_combination_is_chosen_when_windows_gives_it(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, KEYS_SWITCH);
+    assert_eq!(at(&shell, cx), FIELD, "nothing is filled in");
+    assert!(shell.update(cx, |s, _| s.background.listens.get()));
+    assert!(stage.said().is_empty());
+    for (with, key, no) in [
+        ([false; 3], b'M', No::TooFew),
+        ([true, false, false], b'C', No::TooFew),
+        ([false, false, true], b'A', No::TooFew),
+        (BOTH, 0x7b, No::F12),
+        (BOTH, 0x1b, No::Other),
+    ] {
+        pressed(&shell, cx, with, key);
+        let why = words::KEYS_NOT_THESE.with(&[&no.word().text()]);
+        assert_eq!(word(&shell, cx), *why);
+    }
+    assert!(stage.said().is_empty(), "nobody is asked for those");
+
+    pressed(&shell, cx, BOTH, b'M');
+    let ask = |number, keys, anyway| ToResident::Keys {
+        number,
+        keys,
+        anyway,
+    };
+    assert_eq!(stage.said(), [ask(1, Some(m()), false)]);
+    hears(&shell, cx, ToWindow::Keys(1, Err(NotKeys::Taken)));
+    assert!(word(&shell, cx).contains(&*words::KEYS_TAKEN.text()));
+    assert_eq!(kept(&stage), 0);
+
+    pressed(&shell, cx, BOTH, b'M');
+    hears(&shell, cx, ToWindow::Keys(2, Ok(())));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert_eq!(kept(&stage), m().choice());
+    assert!(
+        !at(&shell, cx).is_empty(),
+        "the field is gone, and the keyboard is somewhere"
+    );
+    stage.said();
+
+    // Off, which leaves nothing of it.
+    press(&shell, cx, KEYS_SWITCH);
+    assert_eq!(stage.said(), [ask(3, None, false)]);
+    hears(&shell, cx, ToWindow::Keys(3, Ok(())));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert_eq!(kept(&stage), 0);
+}
+
+#[gpui::test]
+fn the_list_does_the_same_and_the_field_lets_go(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, KEYS_SWITCH);
+    for leave in ["tab", "shift-tab"] {
+        tab_to(&shell, cx, FIELD);
+        cx.simulate_keystrokes(leave);
+        cx.run_until_parked();
+        assert_ne!(at(&shell, cx), FIELD);
+        assert!(!shell.update(cx, |s, _| s.background.listens.get()));
+    }
+    press(&shell, cx, "shortcut-key-12");
+    assert!(word(&shell, cx).contains(&*words::KEYS_TOO_FEW.text()));
+    press(&shell, cx, "shortcut-with-0");
+    press(&shell, cx, "shortcut-with-1");
+    press(&shell, cx, "shortcut-key-12");
+    assert!(matches!(
+        stage.said()[..],
+        [ToResident::Keys { keys: Some(keys), anyway: false, .. }] if keys == m()
+    ));
+}
+
+#[gpui::test]
+fn the_kept_combination_is_asked_for_at_the_start(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(SHORTCUT, m().choice())]), 0)
+        .unwrap();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    assert!(matches!(
+        stage.said()[..],
+        [ToResident::Keys { keys: Some(keys), anyway: true, .. }] if keys == m()
+    ));
+    // It cannot be had, and nothing comes up for that (SM-REQ-933).
+    let unusable = Now {
+        keys: KeysNow {
+            wanted: Some(m()),
+            why: Some(NotKeys::Taken),
+        },
+        ..stays(false)
+    };
+    hears(&shell, cx, ToWindow::Keys(1, Err(NotKeys::Taken)));
+    hears(&shell, cx, ToWindow::Now(unusable));
+    assert!(shell.update(cx, |s, _| s.notices().is_empty()));
+    press(&shell, cx, "shortcut-retry");
+    let said = stage.said();
+    let [ToResident::Keys {
+        number,
+        anyway: true,
+        ..
+    }] = said[..]
+    else {
+        panic!("{said:?}")
+    };
+    hears(&shell, cx, ToWindow::Keys(number, Ok(())));
+    assert!(word(&shell, cx).contains(&*m().word().text()));
+    assert_eq!(kept(&stage), m().choice());
+}
+
+#[gpui::test]
+fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(SHORTCUT, m().choice())]), 0)
+        .unwrap();
+    let now = Now {
+        keys: KeysNow {
+            wanted: Some(m()),
+            why: None,
+        },
+        ..stays(true)
+    };
+    let (shell, cx) = start(&stage, cx, now);
+    assert!(stage.said().is_empty(), "the other process has them");
+    let reset = |cx: &mut VisualTestContext| {
+        press(&shell, cx, "reset");
+        wait(&shell, cx);
+        key(cx, "tab");
+        key(cx, "enter");
+    };
+    // What cannot be kept changes none of the three (SM-REQ-904).
+    stage.is_full(true);
+    reset(cx);
+    until(&shell, cx, |s| s.done.is_some());
+    assert!(stage.said().is_empty());
+    stage.is_full(false);
+    shell.update(cx, |s, _| s.done = None);
+    reset(cx);
+    until(&shell, cx, |s| s.done.is_some());
+    let said = stage.said();
+    assert!(said.contains(&ToResident::Stay(false)), "{said:?}");
+    assert!(
+        said.iter()
+            .any(|s| matches!(s, ToResident::Keys { keys: None, .. })),
+        "{said:?}"
+    );
+}
+
+#[gpui::test]
+fn the_menu_leads_to_the_settings_and_not_away_from_a_question(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(true));
+    press(&shell, cx, Page::About.key());
+    let show = |number| ToWindow::Show {
+        number,
+        to_background: true,
+    };
+    hears(&shell, cx, show(1));
+    assert_eq!(shell.update(cx, |s, _| s.page), Page::Settings);
+    assert_eq!(at(&shell, cx), SWITCH);
+    press(&shell, cx, Page::Settings.key());
+    press(&shell, cx, "reset");
+    hears(&shell, cx, show(2));
+    assert_eq!(asks(&shell, cx), Some(Question::Reset));
+    assert_eq!(at(&shell, cx), crate::shell::controls::CANCEL);
+    assert_eq!(stage.said(), [ToResident::Shown(1), ToResident::Shown(2)]);
+}
+
+#[gpui::test]
+fn the_end_of_all_asks_about_changes_and_takes_no_for_an_answer(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(true));
+    stage.is_full(true);
+    press(&shell, cx, "appearance-2");
+    until(&shell, cx, |s| s.settings.failure.is_some());
+    hears(&shell, cx, ToWindow::End);
+    until(&shell, cx, |s| s.asking.is_some());
+    assert_eq!(stage.said(), [ToResident::Asks]);
+    key(cx, "enter");
+    assert_eq!(asks(&shell, cx), None);
+    assert_eq!(stage.said(), [ToResident::Declined]);
+    // Closed later, that is all it is.
+    shell.update_in(cx, |s, window, cx| s.may_close(window, cx));
+    until(&shell, cx, |s| s.asking.is_some());
+    assert!(stage.said().is_empty());
+    // Asked already as the end comes.
+    hears(&shell, cx, ToWindow::End);
+    assert_eq!(stage.said(), [ToResident::Asks]);
+    wait(&shell, cx);
+    key(cx, "tab");
+    key(cx, "enter");
+    assert_eq!(stage.said(), [ToResident::Goes]);
+    assert!(cx.cx.windows().is_empty());
+}
+
+#[gpui::test]
+fn without_changes_the_end_of_all_asks_nothing(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(true));
+    shell.update_in(cx, |s, window, cx| {
+        s.take(Letter::Resident(ToWindow::End), window, cx)
+    });
+    cx.run_until_parked();
+    assert!(cx.cx.windows().is_empty() && stage.said().is_empty());
+}
+
+#[gpui::test]
+fn an_icon_that_cannot_be_had_is_told_at_the_top(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let failed = Now {
+        tray: Tray::Failed,
+        ..stays(true)
+    };
+    let (shell, cx) = start(&stage, cx, failed);
+    let is_told = |cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| s.notices().iter().any(|n| n.key == "tray"))
+    };
+    assert!(is_told(cx));
+    press(&shell, cx, "tray-dismiss");
+    assert!(!is_told(cx));
+}
+
+#[gpui::test]
+fn the_information_says_that_there_are_keys_and_not_which(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(SHORTCUT, m().choice())]), 0)
+        .unwrap();
+    let now = Now {
+        keys: KeysNow {
+            wanted: Some(m()),
+            why: None,
+        },
+        ..stays(true)
+    };
+    let (shell, cx) = start(&stage, cx, now);
+    shell.update(cx, |s, _| s.collect_info());
+    until(&shell, cx, |s| s.asking.is_some());
+    let Some(Question::CopyInfo(text)) = asks(&shell, cx) else {
+        panic!()
+    };
+    let is = words::INFO_SETTING.with(&[&words::SHORTCUT.text(), &words::ON.text()]);
+    assert!(text.contains(&*is), "{text}");
+    assert!(!text.contains(&*m().word().text()), "{text}");
+}
