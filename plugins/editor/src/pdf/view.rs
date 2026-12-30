@@ -128,6 +128,9 @@ pub struct PdfView {
     pub(super) near: std::ops::Range<usize>,
     pub(super) texts: HashMap<u64, Rc<Text>>,
     pub(super) indexes: HashMap<u64, Index>,
+    /// Paper revision and number of consecutive indexed pages from the start.
+    /// Indexes are never evicted, even when the page text is dropped.
+    index_prefix: (u64, usize),
     pub(super) notes: HashMap<u64, Rc<Vec<Note>>>,
     pub tool: Tool,
     /// The text that is chosen: where that began and where it ends.
@@ -205,6 +208,7 @@ impl PdfView {
             near: 0..0,
             texts: HashMap::new(),
             indexes: HashMap::new(),
+            index_prefix: (0, 0),
             notes: HashMap::new(),
             tool: Tool::Look,
             sel: None,
@@ -1150,12 +1154,22 @@ impl PdfView {
 
     // ---- finding ----
 
-    /// Whether all pages were read for what is looked for.
-    fn all_read(&self) -> bool {
-        self.paper
-            .leaves()
-            .iter()
-            .all(|l| self.indexes.contains_key(&l.rev))
+    pub(super) fn first_unread(&mut self) -> usize {
+        let revision = self.paper.revision();
+        let (known, mut first) = self.index_prefix;
+        if known != revision {
+            first = 0;
+        }
+        let pages = self.paper.leaves();
+        while first < pages.len() && self.indexes.contains_key(&pages[first].rev) {
+            first += 1;
+        }
+        self.index_prefix = (revision, first);
+        first
+    }
+
+    fn all_read(&mut self) -> bool {
+        self.first_unread() == self.paper.leaves().len()
     }
 
     pub(super) fn indexed(&mut self, rev: u64, index: Index, page: Option<usize>) {
@@ -1260,13 +1274,13 @@ impl PdfView {
     /// After an index arrives or the set of pages changes.
     pub(super) fn resume_find(&mut self, cx: &mut Context<Self>) {
         self.cancel_changed_search(cx);
-        let Some((_, on)) = &self.waiting else {
+        let Some((_, on)) = self.waiting else {
             return;
         };
         if !self.all_read() {
             return;
         }
-        if let Some(found) = self.find(*on, cx) {
+        if let Some(found) = self.find(on, cx) {
             cx.emit(Found(found));
         }
     }
@@ -1940,14 +1954,48 @@ mod search_tests {
     fn check(v: &mut PdfView, cx: &mut Context<PdfView>) {
         v.look_for(cx);
         let mut expected = Vec::new();
+        let mut first = v.paper.leaves().len();
         for (page, leaf) in v.paper.leaves().iter().enumerate() {
             if let Some(index) = v.indexes.get(&leaf.rev) {
                 for (a, b) in index.find(&v.finding) {
                     expected.push((page, a, b));
                 }
+            } else {
+                first = first.min(page);
             }
         }
+        assert_eq!(v.first_unread(), first);
         assert_eq!(*v.hits, expected);
+    }
+
+    #[gpui::test]
+    fn unread_page_moves_ahead_of_the_indexed_pages(cx: &mut TestAppContext) {
+        open(cx).update(cx, |v, cx| {
+            v.finding = "hello".into();
+            assert_eq!(v.find(true, cx), None);
+            for (page, first) in [(2, 0), (1, 0), (1, 0), (0, 3)] {
+                let done = delivery(v, page);
+                v.came(done, cx);
+                assert_eq!(v.first_unread(), first);
+            }
+            let late = delivery(v, 3);
+            v.paper.shift(3, 0).unwrap();
+            assert_eq!(v.first_unread(), 0);
+            v.paper.turn(0, 1).unwrap();
+            v.came(late, cx);
+            assert!(v.waiting.is_some());
+            assert_eq!(v.first_unread(), 0);
+            v.paper.back(false).unwrap();
+            v.resume_find(cx);
+            assert!(v.waiting.is_none());
+            assert_eq!(v.sel, Some(((0, 0), (0, 5))));
+            v.paper.back(true).unwrap();
+            assert_eq!(v.first_unread(), 0);
+            v.paper.back(false).unwrap();
+            assert!(v.all_read());
+            v.paper.insert(1, &sample(&[HELLO], 0)).unwrap();
+            assert_eq!(v.first_unread(), 1);
+        });
     }
 
     #[gpui::test]
