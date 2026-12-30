@@ -1,0 +1,37 @@
+[package]
+name = "drag-ring"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "A ring around the pointer while files are dragged with Ctrl held: each part of it is something to do with them. It knows nothing of what that is."
+
+[lib]
+doctest = false
+
+[target.'cfg(windows)'.dependencies]
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+# What `implement` writes is of this.
+windows-core = "0.101"
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[target.'cfg(windows)'.dev-dependencies]
+png = "0.18"

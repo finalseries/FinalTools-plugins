@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-archive：预览里的压缩文件：只读目录，列出里面有什么；preview-image：预览里的图片：解码、缩放与复制；preview-markdown：预览里的 Markdown：在读文件的进程里拆成标题、段落、表格等，判断链接与图片指向哪里，在窗口里排版；preview-media：预览里的影片与声音，用系统自己的解码器播放；preview-pdf：预览里的 PDF：找出每一页，请 Windows 画，上下连着显示；preview-text：预览里的文本与代码：判断编码、分行、上色；convert-core：图片与 PDF 互转，多个文件合成一个 PDF，把 PDF 拆成单页；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；drag-ring：按住 Ctrl 拖文件时在鼠标旁出现的圆环；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-archive：预览里的压缩文件：只读目录，列出里面有什么；preview-image：预览里的图片：解码、缩放与复制；preview-markdown：预览里的 Markdown：在读文件的进程里拆成标题、段落、表格等，判断链接与图片指向哪里，在窗口里排版；preview-media：预览里的影片与声音，用系统自己的解码器播放；preview-pdf：预览里的 PDF：找出每一页，请 Windows 画，上下连着显示；preview-text：预览里的文本与代码：判断编码、分行、上色；convert-core：图片与 PDF 互转，多个文件合成一个 PDF，把 PDF 拆成单页；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
@@ -41,6 +41,7 @@ testdata/            生成的测试图片与生成脚本
 | [Home Assistant](plugins/homeassistant/) | 打「ha 客厅灯」按 Enter 就开关你家的设备；按区域看全家的设备和传感器，都在面板里；在浏览器里登录，只连接你自己的 Home Assistant |
 | [键鼠手柄检测](plugins/input-check/) | 碰一下就知道键盘、鼠标、手柄有没有毛病：按键没反应、按一次出两次、滚轮往回跳、摇杆漂移，还有回报率、扳机、震动和电量；就在面板里，打开就锁定，按住 Esc 两秒解锁；只在锁定时检测，不记录内容，不联网 |
 | [分镜速写板](plugins/storyboard/) | 用数位笔画分镜，一次画一格；写好秒数就能播放，可以录对白、加音效和配乐；存成 PDF、打印，或把线稿和提示词交给 AI |
+| [格式转换](plugins/convert/)（还没上架） | 图片和 PDF 互转，HEIC、WebP、RAW 转 JPG，多个文件合成一个 PDF；按住 Ctrl 拖文件，在鼠标旁的圆环上选格式；不联网 |
 | [发链接](plugins/sendlink/)（还没上架） | 把文件变成一条链接，对方用浏览器就能下载；用 FinalTools 账号发，断线后自动接着传，关掉面板也会传完 |
 
 ## 上架要求

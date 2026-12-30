@@ -1,0 +1,160 @@
+use std::time::Duration;
+
+use ft_plugin_guest::core::ui::{DroppedFile, Kind};
+
+use super::*;
+use crate::panel::{of, page, MAKE};
+
+fn job(to: To, results: Vec<Option<Result<PathBuf, String>>>, ended: bool) -> Job {
+    Job {
+        number: 1,
+        to,
+        files: (0..results.len())
+            .map(|n| format!("C:/a/{n}.heic").into())
+            .collect(),
+        results,
+        from_ring: true,
+        ended,
+        cancelled: false,
+    }
+}
+
+fn made() -> Option<Result<PathBuf, String>> {
+    Some(Ok("C:/a/x.jpg".into()))
+}
+
+fn failed() -> Option<Result<PathBuf, String>> {
+    Some(Err("坏了".into()))
+}
+
+#[test]
+fn every_panel_is_one_the_host_takes() {
+    let picked: Vec<PathBuf> = (0..2000).map(|n| format!("C:/{n}长.png").into()).collect();
+    let many = job(
+        To::Jpg,
+        (0..2000)
+            .map(|n| if n % 2 == 0 { made() } else { failed() })
+            .collect(),
+        false,
+    );
+    let jobs = [
+        None,
+        Some(many),
+        Some(job(To::OnePdf, vec![made(), None, None], true)),
+        Some(job(To::Pages, vec![failed()], true)),
+    ];
+    for job in &jobs {
+        for picked in [&picked[..], &picked[..1], &[]] {
+            for has_page in [true, false] {
+                let tree = of(&Look {
+                    picked,
+                    offers: &offers(picked),
+                    job: job.as_ref(),
+                    waiting: 2,
+                    settings: Settings::default(),
+                    has_page,
+                    trouble: Some("x"),
+                });
+                assert_eq!(tree.check(), Ok(()));
+                assert_eq!(tree.find(panel::RING).is_some(), !has_page);
+            }
+        }
+    }
+    assert_eq!(page(Settings::default()).check(0), Ok(()));
+}
+
+#[test]
+fn it_says_what_came_of_it() {
+    let says = |to, results| job(to, results, true).says();
+    assert_eq!(says(To::Jpg, vec![made(), made()]), "已转成 JPG");
+    assert_eq!(says(To::OnePdf, vec![made(), None]), "已转成一个 PDF");
+    assert_eq!(
+        says(To::Jpg, vec![made(), failed(), failed()]),
+        "有 2 个没有转成"
+    );
+    assert_eq!(says(To::Jpg, vec![failed()]), "没有转成");
+    assert_eq!(
+        job(To::Jpg, vec![made(), None], false).says(),
+        "正在转换 1 / 2"
+    );
+}
+
+#[test]
+fn the_manifest_is_one_the_host_takes() {
+    let manifest = include_str!("../../plugin.json");
+    let plugin = ft_plugin_guest::core::manifest::decode(manifest).unwrap();
+    assert_eq!(plugin.version.to_string(), env!("CARGO_PKG_VERSION"));
+}
+
+/// Without a ring: that is for a desktop.
+fn hub() -> (Hub, Receiver<Word>) {
+    let (words, heard) = channel();
+    let nowhere = std::env::temp_dir().join("convert-none");
+    (Hub::new(&nowhere, words), heard)
+}
+
+#[test]
+fn what_was_dropped_waits_until_it_is_said_what_it_becomes() {
+    let (mut hub, _heard) = hub();
+    let file = |name: &str| DroppedFile {
+        file: ft_plugin_guest::core::protocol::FileId(0),
+        name: name.into(),
+        size: 1,
+        path: Some(format!("C:/none/{name}")),
+    };
+    for names in [["a.png", "b.png"], ["b.png", "c.heic"]] {
+        let files = names.map(file).to_vec();
+        hub.hear(Word::Event(Event::Dropped {
+            id: panel::FILES.into(),
+            files,
+        }));
+    }
+    assert_eq!(hub.picked.len(), 3);
+    assert!(hub.job.is_none());
+    hub.hear(Word::Event(Event::Clicked {
+        id: panel::CLEAR.into(),
+    }));
+    assert!(hub.picked.is_empty());
+    hub.hear(Word::Event(Event::Clicked {
+        id: format!("{MAKE}0"),
+    }));
+    assert!(hub.job.is_none(), "there is nothing to do");
+}
+
+/// The test's own program answers nothing that makes sense and ends, as one that crashed.
+#[test]
+fn work_that_breaks_off_is_said_to() {
+    let (mut hub, heard) = hub();
+    hub.hear(Word::Chosen(
+        vec!["C:/none/a.png".into(), "C:/none/b.png".into()],
+        0,
+    ));
+    hub.hear(Word::Chosen(vec!["C:/none/c.png".into()], 1));
+    assert_eq!(hub.waiting.len(), 1);
+    while hub.running.is_some() {
+        hub.hear(heard.recv_timeout(Duration::from_secs(20)).unwrap());
+    }
+    let job = hub.job.as_ref().unwrap();
+    assert_eq!((job.to, job.ended, job.failed()), (To::Png, true, 1));
+    assert_eq!(job.results[0], Some(Err("转换时意外中断".into())));
+    let tree = of(&Look {
+        picked: &[],
+        offers: &[],
+        job: Some(job),
+        waiting: 0,
+        settings: Settings::default(),
+        has_page: true,
+        trouble: None,
+    });
+    assert!(matches!(
+        tree.find(panel::DONE).unwrap().kind,
+        Kind::List { .. }
+    ));
+}
+
+#[test]
+fn pages_are_in_the_order_of_their_names() {
+    let mut names = ["页10", "B", "页2", "a10", "页2 (1)", "1", "a9"];
+    names.sort_by_cached_key(|n| in_order(n));
+    assert_eq!(names, ["1", "a9", "a10", "B", "页2", "页2 (1)", "页10"]);
+}
