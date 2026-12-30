@@ -324,7 +324,9 @@ pub fn cards() -> Result<Vec<Card>, Lack> {
         let Some((number, _)) = if_there(property::<1>(&node, &CARD_NUMBER))? else {
             return Ok(None);
         };
-        let name = property::<64>(&node, &DEVPKEY_Device_DeviceDesc);
+        // The same as the description of the device, which is only a pointer into a list of Windows' own: to look it up there
+        // has Windows write a copy of that list into its folder when the program is elevated.
+        let name = property::<64>(&node, &DEVPKEY_Device_DriverDesc);
         let units = name.map_or_else(
             |_| Vec::new(),
             |(name, size)| {

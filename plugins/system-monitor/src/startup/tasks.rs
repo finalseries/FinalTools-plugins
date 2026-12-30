@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 
-use windows::core::{Interface, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, Interface, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Data::Xml::XmlLite::{
     CreateXmlReader, IXmlReader, XmlNodeType, XmlNodeType_Element, XmlNodeType_None,
 };
@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{SHCreateMemStream, SHLoadIndirectString};
 
 use super::item::{inside, may_read, of_task, Awake, Item};
 use super::switch::Task;
-use super::sys::Roots;
+use super::sys::{Roots, Ruled};
 use super::{Key, Origin};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::sys::{file, plug};
@@ -27,12 +27,23 @@ use crate::source::Lack;
 const MOST: u64 = 8 << 20;
 const MOST_TASKS: usize = 256;
 
+/// Where the newer way to say how a program is to be started belongs.
+const NEWER: PCWSTR = w!("http://schemas.microsoft.com/appx/manifest/uap/windows10/10");
+
 /// A task as a package has it in its list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Declared {
     id: String,
     name: String,
     program: Option<String>,
+    trust: Trust,
+}
+
+/// Which of the two kinds a task is of, for which Windows has rules of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Trust {
+    Full,
+    Other,
 }
 
 /// A task by the name it has in the person's language, and the whole path of what it starts.
@@ -41,6 +52,23 @@ struct Named {
     id: String,
     name: Outside,
     program: Option<Vec<u16>>,
+    trust: Trust,
+}
+
+/// Whatever the person has chosen, a rule of an organization goes before it. It is not known of every task of which kind it
+/// is.
+fn under(ruled: Ruled, trust: Option<Trust>, state: Task) -> Task {
+    let is_ruled = match trust {
+        Some(Trust::Full) => ruled.full,
+        Some(Trust::Other) => ruled.other,
+        None if ruled.full != ruled.other => return Task::Unsure,
+        None => ruled.full,
+    };
+    if is_ruled {
+        Task::Managed
+    } else {
+        state
+    }
 }
 
 #[derive(Default)]
@@ -65,6 +93,7 @@ impl Reader {
             without.clear();
         }
         self.reads += 1;
+        let ruled = roots.ruled();
         for family in roots.families()? {
             let states = roots.tasks(&family)?;
             let family = String::from_utf16_lossy(&family);
@@ -86,6 +115,7 @@ impl Reader {
             let Some(named) = named else {
                 // Then all that is known is of which there is a state.
                 out.extend(states.into_iter().map(|(id, state)| {
+                    let state = under(ruled, None, state);
                     of_task(key(&id), Outside::of(&family, SHORT), state, None)
                 }));
                 continue;
@@ -103,7 +133,7 @@ impl Reader {
                 out.push(of_task(
                     key(&of.id),
                     of.name.clone(),
-                    state,
+                    under(ruled, Some(of.trust), state),
                     of.program.clone(),
                 ));
             }
@@ -188,6 +218,7 @@ fn named(package: &str, awake: &Awake) -> Option<Vec<Named>> {
             inside(&folder, &program)
         }),
         id: task.id,
+        trust: task.trust,
     };
     Some(declared(&bytes)?.into_iter().map(of).collect())
 }
@@ -237,6 +268,7 @@ fn declared(xml: &[u8]) -> Option<Vec<Declared>> {
     let mut out = Vec::new();
     // What the program starts by itself, and what the part of the list that is read starts instead.
     let (mut own, mut instead, mut is_task) = (None, None, false);
+    let (mut of_own, mut of_instead) = (None, None);
     loop {
         let mut kind = XmlNodeType::default();
         // SAFETY: the place outlives the call.
@@ -253,11 +285,13 @@ fn declared(xml: &[u8]) -> Option<Vec<Declared>> {
         match &*local(&reader)? {
             "Application" => {
                 own = attribute(&reader, "Executable");
+                of_own = trust(&reader);
                 is_task = false;
             }
             "Extension" => {
                 is_task = attribute(&reader, "Category").as_deref() == Some("windows.startupTask");
                 instead = attribute(&reader, "Executable");
+                of_instead = trust(&reader);
             }
             // Whoever has more is not said to have so many.
             "StartupTask" if is_task && out.len() == MOST_TASKS => return None,
@@ -266,12 +300,24 @@ fn declared(xml: &[u8]) -> Option<Vec<Declared>> {
                 out.extend(id.map(|id| Declared {
                     name: attribute(&reader, "DisplayName").unwrap_or_else(|| id.clone()),
                     program: instead.clone().or_else(|| own.clone()),
+                    trust: of_instead.or(of_own).unwrap_or(Trust::Other),
                     id,
                 }));
             }
             _ => {}
         }
     }
+}
+
+/// As the program says how it is to be started, in the older way or the newer. None when it does not say.
+fn trust(reader: &IXmlReader) -> Option<Trust> {
+    let is_full = match attribute_in(reader, NEWER, "TrustLevel") {
+        Some(level) => level == "mediumIL",
+        None => {
+            attribute(reader, "EntryPoint")?.eq_ignore_ascii_case("Windows.FullTrustApplication")
+        }
+    };
+    Some(if is_full { Trust::Full } else { Trust::Other })
 }
 
 fn local(reader: &IXmlReader) -> Option<String> {
@@ -287,10 +333,15 @@ fn local(reader: &IXmlReader) -> Option<String> {
 }
 
 fn attribute(reader: &IXmlReader, name: &str) -> Option<String> {
+    attribute_in(reader, PCWSTR::null(), name)
+}
+
+/// The same of one with a prefix, by what that stands for.
+fn attribute_in(reader: &IXmlReader, space: PCWSTR, name: &str) -> Option<String> {
     let (mut value, mut long) = (PCWSTR::null(), 0);
     // SAFETY: as above. It goes back to where it was.
     unsafe {
-        if reader.MoveToAttributeByName(&HSTRING::from(name), PCWSTR::null()) != S_OK {
+        if reader.MoveToAttributeByName(&HSTRING::from(name), space) != S_OK {
             return None;
         }
         let asked = reader.GetValue(&mut value, Some(&mut long));
@@ -309,8 +360,8 @@ mod tests {
     #[test]
     fn tasks_are_found_in_the_list_of_a_package() {
         let list = r#"<?xml version="1.0" encoding="utf-8"?>
-<Package xmlns="http://a" xmlns:desktop="http://b" xmlns:uap5="http://c"><Applications>
-<Application Id="App" Executable="App.exe"><Extensions>
+<Package xmlns="http://a" xmlns:desktop="http://b" xmlns:uap5="http://c" xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"><Applications>
+<Application Id="App" Executable="App.exe" EntryPoint="Windows.FullTrustApplication"><Extensions>
   <uap5:Extension Category="windows.startupTask">
     <uap5:StartupTask TaskId="One" Enabled="false" DisplayName="ms-resource:Name"/>
   </uap5:Extension>
@@ -318,19 +369,37 @@ mod tests {
     <desktop:StartupTask TaskId="Two" DisplayName="A &amp; B"/>
   </desktop:Extension>
   <Extension Category="windows.other"><StartupTask TaskId="None"/></Extension>
+</Extensions></Application>
+<Application Id="New" Executable="New.exe" uap10:TrustLevel="mediumIL"><Extensions>
+  <uap5:Extension Category="windows.startupTask"><uap5:StartupTask TaskId="Three"/></uap5:Extension>
 </Extensions></Application></Applications></Package>"#;
-        let of = |id: &str, name: &str, program: &str| Declared {
+        let of = |id: &str, name: &str, program: &str, trust: Trust| Declared {
             id: id.into(),
             name: name.into(),
             program: Some(program.into()),
+            trust,
         };
         let expected = vec![
-            of("One", "ms-resource:Name", "App.exe"),
-            of("Two", "A & B", r"in\other.exe"),
+            of("One", "ms-resource:Name", "App.exe", Trust::Full),
+            of("Two", "A & B", r"in\other.exe", Trust::Other),
+            of("Three", "Three", "New.exe", Trust::Full),
         ];
         assert_eq!(declared(list.as_bytes()), Some(expected));
         assert_eq!(declared(&list.as_bytes()[..400]), None);
         assert_eq!(declared(b"no list"), None);
+    }
+
+    #[test]
+    fn a_rule_goes_before_what_the_person_chose() {
+        let (full, other) = (true, true);
+        let none = Ruled::default();
+        let one = Ruled { full, ..none };
+        assert_eq!(under(none, Some(Trust::Full), Task::On), Task::On);
+        assert_eq!(under(none, None, Task::Off), Task::Off);
+        assert_eq!(under(one, Some(Trust::Full), Task::On), Task::Managed);
+        assert_eq!(under(one, Some(Trust::Other), Task::On), Task::On);
+        assert_eq!(under(one, None, Task::On), Task::Unsure);
+        assert_eq!(under(Ruled { full, other }, None, Task::On), Task::Managed);
     }
 
     #[test]

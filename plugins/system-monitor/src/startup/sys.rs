@@ -36,6 +36,7 @@ const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_32: &str = r"Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run";
 const SWITCHES: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved";
 const POLICIES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\Explorer";
+const RULES: &str = r"Software\Microsoft\Windows\CurrentVersion\Policies\System";
 const TASKS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\SystemAppData";
 
 /// How the names of the locks begin.
@@ -321,6 +322,23 @@ fn switches(of: Origin) -> Option<String> {
     Some(format!(r"{SWITCHES}\{name}"))
 }
 
+/// The number of a rule. None when there is none.
+fn rule(root: HKEY, path: &str, name: &str) -> Option<u32> {
+    let key = open(root, path, KEY_QUERY_VALUE).ok()??;
+    let name: Vec<u16> = name.encode_utf16().collect();
+    let of = value(&key, &name, 8).ok()??;
+    let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
+    bytes.first_chunk().map(|b| u32::from_le_bytes(*b))
+}
+
+/// Of which kinds of tasks of packages the rules of an organization settle whether they are on (SM-REQ-727).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Ruled {
+    /// Those of programs that may do whatever the person may.
+    pub full: bool,
+    pub other: bool,
+}
+
 /// What the rules of an organization have Windows pass over (SM-REQ-730).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Passed {
@@ -497,16 +515,19 @@ impl Roots {
     }
 
     pub fn passed(&self) -> Passed {
-        let is_set = |root, name: &str| {
-            let key = open(root, POLICIES, KEY_QUERY_VALUE).ok()??;
-            let name: Vec<u16> = name.encode_utf16().collect();
-            let of = value(&key, &name, 8).ok()??;
-            let number = of.bytes?.first_chunk().map(|b| u32::from_le_bytes(*b))?;
-            Some(of.kind == REG_DWORD.0 && number != 0)
-        };
+        let is_set = |root, name| rule(root, POLICIES, name).is_some_and(|number| number != 0);
         Passed {
-            user_run: is_set(self.user, "DisableCurrentUserRun").unwrap_or(false),
-            machine_run: is_set(self.machine, "DisableLocalMachineRun").unwrap_or(false),
+            user_run: is_set(self.user, "DisableCurrentUserRun"),
+            machine_run: is_set(self.machine, "DisableLocalMachineRun"),
+        }
+    }
+
+    /// Windows has 2 there when it is left to each person, and nobody is asked with 0 for off and 1 for on.
+    pub fn ruled(&self) -> Ruled {
+        let is_set = |name| matches!(rule(self.machine, RULES, name), Some(0 | 1));
+        Ruled {
+            full: is_set("EnableFullTrustStartupTasks"),
+            other: is_set("EnableUwpStartupTasks"),
         }
     }
 
@@ -931,5 +952,17 @@ mod tests {
             machine_run: true,
         };
         assert_eq!(roots.passed(), expected);
+        assert_eq!(roots.ruled(), Ruled::default());
+        for (number, full) in [(0, true), (1, true), (2, false)] {
+            let of = Some((REG_DWORD.0, &[number, 0, 0, 0][..]));
+            let name = units("EnableFullTrustStartupTasks");
+            roots.write(Origin::MachineRun, RULES, &name, of);
+            assert_eq!(roots.ruled(), Ruled { full, other: false });
+        }
+        let name = units("EnableUwpStartupTasks");
+        let of = Some((REG_DWORD.0, &[0, 0, 0, 0][..]));
+        roots.write(Origin::MachineRun, RULES, &name, of);
+        let other = true;
+        assert_eq!(roots.ruled(), Ruled { full: false, other });
     }
 }
