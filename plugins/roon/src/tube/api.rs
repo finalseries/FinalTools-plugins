@@ -550,10 +550,14 @@ impl Client {
 
     /// What is in a list, and what it is called. Of an artist it is the songs heard most, and the albums.
     pub fn list(&self, id: &str) -> Result<Content, Wrong> {
-        self.keeps(format!("list {id}"), || self.read_list(id))
+        self.list_while(id, &|| true)
     }
 
-    fn read_list(&self, id: &str) -> Result<(Content, bool), Wrong> {
+    pub fn list_while(&self, id: &str, wanted: &dyn Fn() -> bool) -> Result<Content, Wrong> {
+        self.keeps(format!("list {id}"), || self.read_list(id, wanted))
+    }
+
+    fn read_list(&self, id: &str, wanted: &dyn Fn() -> bool) -> Result<(Content, bool), Wrong> {
         // One that is not shown to who asks is a page without anything, and no error. An empty one has its name at least.
         let blank = |answer: &Value| {
             let has = |name| !first(answer, name).is_null();
@@ -582,7 +586,7 @@ impl Client {
             found.extend(albums.filter(|f| matches!(f, Found::List(l) if l.kind == Kind::Album)));
             return Ok(((title, found), true));
         }
-        let whole = self.read_on(on(shelf), &mut found, &|| true)?;
+        let whole = self.read_on(on(shelf), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::Track(_)));
         if found.is_empty() && !whole {
             return Err(Wrong::Silent);
