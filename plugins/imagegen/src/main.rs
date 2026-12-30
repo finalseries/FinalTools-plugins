@@ -1,9 +1,16 @@
-//! The plug-in's program, which FinalTools starts.
+//! The plug-in's program, which FinalTools starts. For work on it: `--data <folder> [--dark]` opens it alone.
 #![windows_subsystem = "windows"]
 
 #[cfg(windows)]
 fn main() {
-    ft_plugin_guest::run::<imagegen::ImageGen>()
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    match args.split_first() {
+        Some((flag, rest)) if flag == "--data" && !rest.is_empty() => {
+            let dark = rest.get(1).is_some_and(|a| a == "--dark");
+            imagegen::canvas::app::run_alone(rest[0].clone().into(), dark);
+        }
+        _ => imagegen::canvas::app::run(),
+    }
 }
 
 #[cfg(not(windows))]

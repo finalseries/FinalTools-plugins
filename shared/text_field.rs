@@ -31,7 +31,7 @@ const BACK: usize = 100;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
     Changed,
-    /// Of one line.
+    /// Of one line, or of a field that [`Field::sends`].
     Enter,
     /// Files were pasted.
     Files(Vec<PathBuf>),
@@ -47,6 +47,8 @@ pub struct Field {
     size: f32,
     /// The height of a line, when there may be more than one.
     lines: Option<f32>,
+    /// Enter does something with the text, and a new line is made with Shift.
+    sends: bool,
     /// Where the selection began and where the caret is, in bytes. The same when nothing is selected.
     anchor: usize,
     caret: usize,
@@ -77,6 +79,7 @@ impl Field {
             hint: hint.into(),
             size,
             lines,
+            sends: false,
             anchor: 0,
             caret: 0,
             composing: String::new(),
@@ -101,6 +104,34 @@ impl Field {
         self.composing.clear();
         self.before.clear();
         self.go(self.text.len(), false, cx);
+    }
+
+    /// Larger or smaller letters, for a box that is seen from nearer or farther. `lines` only of a field with many.
+    #[allow(dead_code)]
+    pub fn scale(&mut self, size: f32, lines: f32) {
+        if self.size != size {
+            self.size = size;
+            self.lines = self.lines.map(|_| lines);
+            self.follow = true;
+        }
+    }
+
+    /// For a field with many lines whose text is sent with Enter.
+    #[allow(dead_code)]
+    pub fn sends(mut self) -> Field {
+        self.sends = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn hint(&mut self, hint: &'static str) {
+        self.hint = hint.into();
+    }
+
+    /// The input method is in the middle of a word.
+    #[allow(dead_code)]
+    pub fn composes(&self) -> bool {
+        !self.composing.is_empty()
     }
 
     /// What was typed so far cannot be taken back any more.
@@ -230,7 +261,9 @@ impl Field {
         let selection = self.selection();
         let end = self.text.len();
         match (ctrl, k.key.as_str()) {
-            (false, "enter") if self.lines.is_some() => self.put("\n", cx),
+            (false, "enter") if self.lines.is_some() && (shift || !self.sends) => {
+                self.put("\n", cx);
+            }
             (false, "enter") => cx.emit(Said::Enter),
             (false, "up") if self.lines.is_some() => self.go(self.beside(-1.), shift, cx),
             (false, "down") if self.lines.is_some() => self.go(self.beside(1.), shift, cx),

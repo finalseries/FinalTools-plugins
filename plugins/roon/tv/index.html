@@ -1,7 +1,7 @@
 <!doctype html>
-<!-- What a TV shows while 音乐, the FinalTools plug-in, plays something elsewhere. The TV opens this page by Google Cast; the
-     computer that plays tells it the song, its cover and its words (`src/cast/tell.rs`). It asks nobody for anything itself, and
-     keeps nothing. A TV is slow: what moves only changes its place and how clear it is, and what is blurred is painted once. -->
+<!-- What a TV shows while 音乐, the FinalTools plug-in, plays something: there, or elsewhere. The TV opens this page by Google Cast; the
+     computer that plays tells it the song, its cover and its words (`src/cast/tell.rs`), and may hand it the sound as well. It asks
+     nobody for anything itself, and keeps nothing. A TV is slow: what moves only changes its place and how clear it is, and what is blurred is painted once. -->
 <html lang="zh">
 <head>
 <meta charset="utf-8">
@@ -460,6 +460,129 @@ function draw(t) {
 requestAnimationFrame(draw);
 setInterval(settle, 1000);
 
+// The sound, when it is to be heard here: samples as they are, 16 bits, left and right, some seconds ahead.
+
+/** So much is there before it begins, or goes on after nothing came in time: a network stops for a moment now and then. */
+const FIRST = .6;
+/** How often the computer is told how far it was heard, by which it knows how much more to hand over. */
+const TELLS = 250;
+/** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. */
+const WAKES = 1500;
+const sound = {
+  /** Goes up each time that what was handed over before is not wanted any more. */
+  id: null, context: null, gain: null, loud: 1, held: false,
+  /** What is on its way to be heard: from which frame, how many, and when by the clock of `context`. */
+  runs: [],
+  /** Came, and is not on its way yet; how many frames that is; the frame that comes next, and when. */
+  waits: [], frames: 0, next: 0, when: -1,
+  heard: 0, wrong: false,
+};
+
+/** What comes from here on goes through one of its own, so that what was before it can fade: a sound that is cut clicks. */
+function gains() {
+  const gain = sound.gain = sound.context.createGain();
+  gain.gain.value = sound.loud;
+  gain.connect(sound.context.destination);
+}
+
+/** A context of the song's own rate: one that is made to fit piece by piece clicks between them. */
+function opens(rate) {
+  if (sound.context?.sampleRate === rate) return;
+  sound.context?.close();
+  // It stays none when the TV has none for this rate.
+  Object.assign(sound, { context: null, gain: null, runs: [] });
+  sound.context = new AudioContext({ sampleRate: rate, latencyHint: "playback" });
+  gains();
+  // The computer waits with it until all before it was heard.
+  Object.assign(sound, { runs: [], when: -1, heard: sound.next });
+  if (sound.held) sound.context.suspend();
+}
+
+/** Nothing of what there is is heard any more. What comes next has this number. */
+function drop(id) {
+  const { context, gain, runs } = sound;
+  if (context && runs.length) {
+    gain.gain.setTargetAtTime(0, context.currentTime, .01);
+    runs.forEach((r) => r.node.stop(context.currentTime + .06));
+    gains();
+  }
+  Object.assign(sound, { id, runs: [], waits: [], frames: 0, next: 0, when: -1, heard: 0, wrong: false });
+}
+
+/** Puts what waits on its way, once there is enough, or no more comes (`all`). */
+function flow(all) {
+  const { context, gain } = sound, rate = context?.sampleRate, now = context?.currentTime;
+  if (!context || !sound.waits.length) return;
+  if (sound.when < now) {
+    if (!all && sound.frames < FIRST * rate) return;
+    // On a whole frame, or each piece would be put between two of them.
+    sound.when = Math.ceil((now + .05) * rate) / rate;
+  }
+  for (const { from, data } of sound.waits.splice(0)) {
+    const frames = data.length / 2, buffer = context.createBuffer(2, frames, rate), node = context.createBufferSource();
+    for (const side of [0, 1]) {
+      const to = buffer.getChannelData(side);
+      for (let i = 0; i < frames; i++) to[i] = data[i * 2 + side] / 32768;
+    }
+    node.buffer = buffer;
+    node.connect(gain);
+    node.start(sound.when);
+    sound.runs.push({ node, from, frames, at: sound.when });
+    sound.when = Math.round(sound.when * rate + frames) / rate;
+  }
+  sound.frames = 0;
+}
+
+/** How many frames were heard. */
+function hears() {
+  const { context, runs } = sound;
+  if (!context) return 0;
+  const now = context.currentTime - (context.outputLatency || context.baseLatency || 0);
+  while (runs.length) {
+    const { node, from, frames, at } = runs[0], gone = Math.floor((now - at) * context.sampleRate);
+    if (gone < frames) {
+      sound.heard = Math.max(sound.heard, from + Math.max(0, gone));
+      break;
+    }
+    sound.heard = from + frames;
+    node.disconnect();
+    runs.shift();
+  }
+  return sound.heard;
+}
+
+/** Goes on with what the computer says of the sound. */
+function play(told) {
+  switch (told.t) {
+    case "drop":
+      drop(told.id);
+      break;
+    case "pcm": {
+      if (told.id !== sound.id || sound.wrong) return;
+      const bytes = Uint8Array.from(atob(told.data), (c) => c.charCodeAt(0));
+      // Of another rate it is another song, and the one before was heard.
+      if (told.rate !== sound.context?.sampleRate) opens(told.rate);
+      const data = new Int16Array(bytes.buffer);
+      sound.waits.push({ from: sound.next, data });
+      sound.next += data.length / 2;
+      sound.frames += data.length / 2;
+      flow(false);
+      break;
+    }
+    case "end":
+      if (told.id === sound.id) flow(true);
+      break;
+    case "hold":
+      sound.held = told.on;
+      if (sound.context) sound.context[told.on ? "suspend" : "resume"]();
+      break;
+    case "loud":
+      sound.loud = told.to;
+      sound.gain?.gain.setTargetAtTime(told.to, sound.context.currentTime, .02);
+      break;
+  }
+}
+
 // What the computer says.
 
 const parts = new Map();
@@ -475,6 +598,10 @@ function hear(told) {
       if (all.filter((p) => p !== undefined).length === told.of) { parts.clear(); hear(JSON.parse(all.join(""))); }
       return;
     }
+    case "drop": case "pcm": case "end": case "hold": case "loud":
+      // One the TV cannot play is told, and the picture stays.
+      try { play(told); } catch (e) { sound.wrong = true; console.error(e); }
+      return;
     case "look":
       if (big !== told.big) { big = told.big; build(); }
       break;
@@ -519,12 +646,22 @@ name("正在连接", "");
 if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   const context = cast.framework.CastReceiverContext.getInstance(), id = Math.random();
   leave = () => context.stop();
-  const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id });
+  const hello = (to) => context.sendCustomMessage(SPACE, to, { t: "hello", id, sound: 1 });
   let heard = performance.now();
   context.addCustomMessageListener(SPACE, (e) => {
     heard = performance.now();
+    if (e.data.t === "drop") from = e.senderId;
     if (e.data.t === "hello") hello(e.senderId); else hear(e.data);
   });
+  let from = null, last = null, ran = 0;
+  setInterval(() => {
+    const { id, held, wrong, context: plays } = sound;
+    // Each one has its own time to begin.
+    if (plays !== last || !plays || held || plays.state === "running") [last, ran] = [plays, performance.now()];
+    if (id === null || !from) return;
+    const mute = wrong || performance.now() - ran > WAKES;
+    context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute });
+  }, TELLS);
   // The computer says hello every few seconds. Some TVs do not tell that it is gone; it may be back in a moment.
   setInterval(() => { if (performance.now() - heard > MINUTE) leave(); }, 5000);
   const options = new cast.framework.CastReceiverOptions();
