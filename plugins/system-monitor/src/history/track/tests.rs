@@ -194,6 +194,10 @@ fn every_one_is_come_to_from_both_ends() {
     let most = |place| place as f32;
     assert_eq!(track.at(&laid, 5.1, most), Some(Spot::Minute(599)));
     assert_eq!(track.at(&laid, 2.1, most), Some(Spot::Minute(299)));
+    // One alone in its pixel, which is not the one that is there by its length.
+    let track = Track::new(&index(&all), 0, 5);
+    let laid = track.lay(3., 60.);
+    assert_eq!(track.at(&laid, 1.1, |_| 0.), Some(Spot::Minute(2)));
 }
 
 fn of_processors(cells: &[Cell]) -> (Index, Strips) {
@@ -269,6 +273,11 @@ fn a_file_that_is_not_there_is_as_one_that_cannot_be_read() {
     track.each(&index, &strips, 0, |_, place, _, _| places.push(place));
     let expected: Vec<u64> = (0..60).chain(120..180).collect();
     assert_eq!(places, expected);
+    // Where it is the last of what is shown, and all of it.
+    let some = told(&Track::new(&index, 30, 90));
+    assert_eq!(some, [(30, 30, ON), (60, 30, What::Lost)]);
+    let all = told(&Track::new(&index, 70, 110));
+    assert_eq!(all, [(70, 40, What::Lost)]);
 }
 
 #[test]

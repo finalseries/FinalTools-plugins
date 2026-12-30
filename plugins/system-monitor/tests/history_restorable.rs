@@ -9,7 +9,7 @@ mod person;
 
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -742,6 +742,8 @@ fn two_sticks_of_the_same_name_are_two() {
     let place = kept("sticks");
     settings(&place, true, Some(720));
     let gone = t(words::IS_NOT_THERE);
+    /// Only a stick of this test has it.
+    const OURS: &str = r"T:\sm-history-test";
     // The disks in the list of the history.
     let disks = |person: &Person| -> Vec<String> {
         let names = person.things().into_iter().map(|x| x.name);
@@ -761,7 +763,8 @@ fn two_sticks_of_the_same_name_are_two() {
         let had = told(&history(place)).len();
         until("so many more", seconds(200), || {
             for n in 0..20 {
-                let _ = std::fs::write(format!("T:\\{n}"), vec![n; 400_000]);
+                // Never made here: it is only where the number of the disk was looked at.
+                let _ = std::fs::write(format!("{OURS}\\{n}"), vec![n; 400_000]);
             }
             pause(700);
             (told(&history(place)).len() >= had + more).then_some(())
@@ -792,13 +795,15 @@ fn two_sticks_of_the_same_name_are_two() {
              $v = $p | Get-Volume -ErrorAction SilentlyContinue; \
              if ($v.FileSystemType -ne 'NTFS') { \
              Set-Content C:\\smtest\\stick.txt \"select disk $($d.Number)`nclean`ncreate partition primary`nformat fs=ntfs quick label=SAME`nassign letter=T\"; \
-             diskpart /s C:\\smtest\\stick.txt } \
+             diskpart /s C:\\smtest\\stick.txt; if ($LASTEXITCODE) { throw 'diskpart' } } \
              elseif ($p.DriveLetter -ne 'T') { $p | Set-Partition -NewDriveLetter T }";
         // Nothing is written to another disk that has the letter.
         powershell(&format!(
-            "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if ($of -notlike '{number}*') {{ throw $of }}"
+            "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if ($of -notlike '{number}*') {{ throw $of }}; \
+             New-Item -ItemType Directory -Force {OURS}"
         ));
         there(true);
+        assert!(Path::new(OURS).exists(), "it is not the stick of the test");
     };
     puts_in(9995);
     let person = opened(&place);

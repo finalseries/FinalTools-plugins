@@ -188,6 +188,8 @@ impl Track {
                 before = Some(*time);
             }
         }
+        // The one that is not there may be the last that is shown.
+        pieces.extend(lost(next, index.range().1));
         Track { first, end, pieces }
     }
 
@@ -255,7 +257,8 @@ impl Track {
         // Those that are drawn in this pixel, each by its middle.
         let drawn = |x: f32| (((x - from) / each - 0.5).ceil().max(0.) as u64).min(piece.count);
         let within = drawn(x.floor())..drawn(x.floor() + 1.);
-        if within.end > within.start + 1 {
+        // Where each has a pixel or more of its own, it is the one at `x`.
+        if each < 1. && !within.is_empty() {
             best = best.clamp(within.start, within.end - 1);
             for n in within {
                 if most(piece.first + n) > most(piece.first + best) {
