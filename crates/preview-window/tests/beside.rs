@@ -21,7 +21,11 @@ fn asks(stage: &Stage, number: u32, name: &str) {
         modified: None,
         id: Vec::new(),
     };
-    stage.order(Order::Beside { number, subject });
+    stage.order(Order::Beside {
+        number,
+        dark: false,
+        subject,
+    });
 }
 
 /// The window that is said to show this.

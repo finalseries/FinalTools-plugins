@@ -45,7 +45,7 @@ use crate::card::brief;
 use crate::desk::{Desk, Effect, Id, Load, Rules, Subject, Window, BESIDE, FIRST, MOST};
 use crate::keys::{self, Does, Focus, Key, Layers};
 use crate::kinds::Kind;
-use crate::look::Look;
+use crate::look::{Look, DARK, LIGHT};
 use crate::open::{self, Came, How};
 use crate::pane::{self, Away, Button, Event, Pane, Text, Turn, WAKE};
 use crate::place;
@@ -77,6 +77,8 @@ pub enum Order {
     /// the preview that follows the selection, nor with those that are pinned.
     Beside {
         number: u32,
+        /// Whether FinalTools is dark, which need not be as Windows is.
+        dark: bool,
         subject: Subject,
     },
     /// Nothing is to be seen there any more. The window itself may stay for the next.
@@ -549,6 +551,8 @@ struct App {
     /// Not before there is something to be seen.
     tools: Option<Rc<Tools>>,
     look: Look,
+    /// Whether what is beside the results is dark.
+    dark: bool,
     open: BTreeMap<Id, Open>,
     loads: HashMap<Load, (Previewer, u64)>,
     /// Waits for the readers to end, so that nobody else does.
@@ -606,6 +610,7 @@ impl App {
             desk: Desk::default(),
             tools: None,
             look: system::look(),
+            dark: false,
             open: BTreeMap::new(),
             loads: HashMap::new(),
             ends,
@@ -731,8 +736,17 @@ impl App {
             }
             Order::Total(total) => self.desk.total(total),
             Order::Close => self.desk.close_active(),
-            Order::Beside { number, subject } => {
+            Order::Beside {
+                number,
+                dark,
+                subject,
+            } => {
                 self.told = None;
+                if std::mem::replace(&mut self.dark, dark) != dark {
+                    if let Some(open) = self.open.get(&BESIDE) {
+                        open.pane.set_look(self.look_of(BESIDE));
+                    }
+                }
                 // What is seen stays until there is something else, but nothing of it is heard any more.
                 self.body(BESIDE, |body| body.hush());
                 let effects = self.desk.beside(number, subject, now);
@@ -859,6 +873,15 @@ impl App {
     }
 
     /// The same for the one beside the results, which FinalTools puts in its place and shows.
+    /// Beside the results it is as FinalTools is, but for the colours a person picked for contrast.
+    fn look_of(&self, id: Id) -> Look {
+        match self.dark {
+            _ if id != BESIDE || self.look.contrast => self.look,
+            true => DARK,
+            false => LIGHT,
+        }
+    }
+
     fn make_beside(&mut self) -> windows::core::Result<()> {
         if self.open.contains_key(&BESIDE) {
             return Ok(());
@@ -869,10 +892,10 @@ impl App {
         };
         let pane = match self.spare.take() {
             Some(pane) => {
-                pane.set_look(self.look);
+                pane.set_look(self.look_of(BESIDE));
                 pane
             }
-            None => Pane::new(BESIDE, self.look, self.here())?,
+            None => Pane::new(BESIDE, self.look_of(BESIDE), self.here())?,
         };
         // Kept also if nothing can be drawn in it now.
         let pane = self.spare.insert(pane);
@@ -1256,8 +1279,8 @@ impl App {
             Event::Look => {
                 let look = system::look();
                 if std::mem::replace(&mut self.look, look) != look {
-                    for open in self.open.values() {
-                        open.pane.set_look(look);
+                    for (id, open) in &self.open {
+                        open.pane.set_look(self.look_of(*id));
                     }
                 }
                 self.rewrite();
@@ -2108,6 +2131,7 @@ fn beside_the_results_the_last_one_is_read_and_a_window_that_cannot_be_is_told()
     let asks = |number| {
         Word::Order(Order::Beside {
             number,
+            dark: number % 2 == 0,
             subject: Subject {
                 what: crate::desk::What::File,
                 path: Some(r"C:\a.txt".into()),
@@ -2162,6 +2186,13 @@ fn beside_the_results_the_last_one_is_read_and_a_window_that_cannot_be_is_told()
         ));
         app.words(vec![asks(6)]);
         assert_eq!(app.open[&BESIDE].pane.window(), window, "but the next time");
+        if !app.look.contrast {
+            for (number, look) in [(7, LIGHT), (8, DARK)] {
+                app.words(vec![asks(number)]);
+                assert_eq!(app.look_of(BESIDE), look, "as FinalTools is");
+                assert_eq!(app.look_of(1), app.look, "as Windows is");
+            }
+        }
     });
 }
 

@@ -97,7 +97,7 @@ impl Plugin for Preview {
 
     /// Only sent on, whatever the windows are at: FinalTools waits for this to return.
     fn preview(&mut self, file: Option<Shown>, host: &mut Host) {
-        self.tell(Word::Beside(host.remote(), file));
+        self.tell(Word::Beside(host.remote(), host.dark(), file));
     }
 
     fn quit(&mut self, _: &mut Host) {

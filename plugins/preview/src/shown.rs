@@ -107,6 +107,7 @@ enum Told {
     Close,
     Beside {
         number: u32,
+        dark: bool,
         about: About,
     },
     BesideOver,
@@ -166,8 +167,13 @@ fn encode(order: &Order) -> Vec<u8> {
         },
         Order::Total(total) => Told::Total(*total),
         Order::Close => Told::Close,
-        Order::Beside { number, subject } => Told::Beside {
+        Order::Beside {
+            number,
+            dark,
+            subject,
+        } => Told::Beside {
             number: *number,
+            dark: *dark,
             about: About::of(subject, &mut units),
         },
         Order::BesideOver => Told::BesideOver,
@@ -207,8 +213,13 @@ fn decode(frame: &[u8]) -> Option<Order> {
         },
         Told::Total(total) => Order::Total(total),
         Told::Close => Order::Close,
-        Told::Beside { number, about } => Order::Beside {
+        Told::Beside {
             number,
+            dark,
+            about,
+        } => Order::Beside {
+            number,
+            dark,
             subject: about.subject(&units)?,
         },
         Told::BesideOver => Order::BesideOver,
@@ -534,10 +545,12 @@ mod tests {
             assert_eq!(same, subject);
             let order = Order::Beside {
                 number: u32::MAX,
+                dark: true,
                 subject: subject.clone(),
             };
             let Order::Beside {
                 number: u32::MAX,
+                dark: true,
                 subject: same,
             } = there(&order)
             else {
@@ -623,6 +636,7 @@ mod tests {
     fn of_what_is_beside_the_results_only_the_last_is_written() {
         let beside = |number| Order::Beside {
             number,
+            dark: false,
             subject: Subject {
                 what: What::File,
                 path: Some(r"C:\a".into()),
@@ -668,6 +682,7 @@ mod tests {
         };
         let beside = Told::Beside {
             number: 1,
+            dark: false,
             about: about.clone(),
         };
         let short = Told::Show {

@@ -36,8 +36,8 @@ pub(crate) enum Word {
     Open(Remote, Sender<()>),
     Event(Event),
     Close,
-    /// The file that is wanted beside FinalTools' results now, or none any more.
-    Beside(Remote, Option<Shown>),
+    /// Whether FinalTools is dark, and the file that is wanted beside its results now, or none any more.
+    Beside(Remote, bool, Option<Shown>),
     /// What the process of this number with the windows says; None when it is gone.
     Said(u64, Option<Said>),
     Act(Act),
@@ -169,10 +169,10 @@ impl Resident {
             // The windows have nothing to do with the panel.
             Word::Close => self.panel = None,
             Word::Event(event) => self.event(event),
-            Word::Beside(remote, file) => {
+            Word::Beside(remote, dark, file) => {
                 self.warn(&remote);
                 match file {
-                    Some(file) => self.beside(remote, file),
+                    Some(file) => self.beside(remote, dark, file),
                     None => self.over(),
                 }
             }
@@ -400,12 +400,16 @@ impl Resident {
     }
 
     /// In the process there is, or in one that is started for it. What File Explorer shows there stays as it is.
-    fn beside(&mut self, remote: Remote, file: Shown) {
+    fn beside(&mut self, remote: Remote, dark: bool, file: Shown) {
         let number = file.number;
         self.asked = true;
         self.beside = Some(Beside { remote, number });
         let subject = found(file.folder, &file.path);
-        let order = Order::Beside { number, subject };
+        let order = Order::Beside {
+            number,
+            dark,
+            subject,
+        };
         // One that has just gone and is not heard of yet is not to take this file with it.
         let is_told = |r: &mut Running| r.is_there() && r.tell(&order);
         if self.running.as_mut().is_some_and(is_told) {
@@ -696,7 +700,8 @@ mod tests {
         }
 
         fn beside(&mut self, file: Option<Shown>) {
-            self.resident.hear(Word::Beside(Remote::default(), file));
+            self.resident
+                .hear(Word::Beside(Remote::default(), true, file));
         }
 
         fn said(&mut self, said: Option<Said>) {
@@ -987,7 +992,12 @@ mod tests {
     fn what_the_windows_say_of_a_file_beside_the_results_is_passed_on() {
         let mut test = Test::new();
         test.beside(Some(file(4, r"C:\a.txt")));
-        let Some(Order::Beside { number: 4, subject }) = test.orders.next() else {
+        let Some(Order::Beside {
+            number: 4,
+            dark: true,
+            subject,
+        }) = test.orders.next()
+        else {
             panic!("the file");
         };
         assert_eq!(subject.name, "a.txt");
