@@ -340,11 +340,20 @@ fn about(state: &State, look: &Look, aimed: bool) -> String {
             format!("没有名字里有{}的", quoted(typed))
         }
         Some(Verdict::Never(why)) if aimed => why.into(),
-        _ if entry.is_some_and(|e| e.denied) => "没有权限查看".into(),
+        _ if entry.is_some_and(|e| e.denied) => denied(entry.is_some_and(|e| e.files > 0)).into(),
         _ if entry.is_some_and(|e| e.files == 0 && e.size == 0) && !look.scanning() => {
             "里面没有文件".into()
         }
         _ => String::new(),
+    }
+}
+
+/// Of a folder that could not be read, or not all of it.
+fn denied(some: bool) -> &'static str {
+    if some {
+        "有些内容没能查看"
+    } else {
+        "没有权限查看"
     }
 }
 
@@ -462,7 +471,7 @@ fn rows(state: &State, look: &Look) -> Vec<ListRow> {
 fn row(state: &State, look: &Look, entry: &Entry, marked: bool) -> ListRow {
     let share = words::share(entry.size, look.shot.whole);
     let subtitle = match entry.kind {
-        _ if entry.denied => "没有权限查看".into(),
+        _ if entry.denied => denied(entry.files > 0).into(),
         Kind::Folder => format!("{share} · {}", count(entry.files, "个文件")),
         _ if marked => format!("已选中 · {share}"),
         _ => share,

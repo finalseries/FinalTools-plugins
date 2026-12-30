@@ -56,6 +56,8 @@ struct Folder {
     id: Id,
     within: Option<u32>,
     share: u32,
+    /// What it is altogether.
+    size: u64,
     hue: u8,
     depth: usize,
 }
@@ -87,6 +89,7 @@ pub fn slices(
         id: open.id,
         within: None,
         share: WHOLE,
+        size: open.reading.entry(open.id).map_or(0, |e| e.size),
         hue: 0,
         depth: 1,
     }]);
@@ -132,6 +135,11 @@ pub fn slices(
                 opens: (entry.kind == Kind::Folder).then_some(entry.id),
             });
         }
+        if inside.more {
+            // Those that were not even asked for as well.
+            let shown = pieces.iter().map(|p: &Piece| p.size).sum();
+            rest = rest.max(folder.size.saturating_sub(shown));
+        }
         let mut grey = |id: String, label: String, size: u64| {
             let share = part(size).min(left);
             left -= share;
@@ -156,12 +164,13 @@ pub fn slices(
         if !first && slices.len() + pieces.len() > MOST {
             continue;
         }
-        for Piece { slice, opens, .. } in pieces {
+        for Piece { slice, opens, size } in pieces {
             if let Some(id) = opens.filter(|_| folder.depth < DEEP) {
                 next.push_back(Folder {
                     id,
                     within: Some(slices.len() as u32),
                     share: slice.share,
+                    size,
                     hue: slice.hue,
                     depth: folder.depth + 1,
                 });

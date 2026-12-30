@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, ToPlugin};
 use ft_plugin_guest::core::ui::{
@@ -101,6 +102,15 @@ impl Made {
         }
     }
 
+    fn at(&self, path: &Path) -> Option<Entry> {
+        let many = self.all.lock().unwrap().len() as u32;
+        let id = (0..many).map(Id).find(|id| {
+            let is = self.path(*id);
+            is.is_some_and(|p| p == path)
+        });
+        self.entry(id?)
+    }
+
     fn deny(&self, id: Id) {
         self.all.lock().unwrap()[id.0 as usize].entry.denied = true;
     }
@@ -187,6 +197,10 @@ struct Fake {
     chosen: Option<PathBuf>,
     /// There is something at each path.
     there: Mutex<bool>,
+    /// Whether what is there is a folder, and how large a file is, where that is not what the scan found.
+    now: Mutex<Option<(bool, u64)>>,
+    /// How long a move takes.
+    takes: Duration,
     scan: Mutex<Option<Arc<Made>>>,
     seen: Mutex<Vec<String>>,
 }
@@ -215,11 +229,20 @@ impl Desktop for Fake {
         *self.verdict.lock().unwrap()
     }
 
-    fn seen(&self, _: &Path) -> Option<Seen> {
-        self.there.lock().unwrap().then(Seen::default)
+    fn seen(&self, path: &Path) -> Option<Seen> {
+        let scan = self.scan.lock().unwrap().clone();
+        let found = scan.and_then(|s| s.at(path));
+        let found = found.map_or((true, 0), |e| (e.kind == Kind::Folder, e.size));
+        let (folder, size) = self.now.lock().unwrap().unwrap_or(found);
+        let there = *self.there.lock().unwrap();
+        there.then(|| Seen::made(folder, size))
     }
 
-    fn recycle(&self, path: &Path, _: &Seen) -> Binned {
+    fn recycle(&self, path: &Path, _: &Seen, told: Option<&'static str>) -> Binned {
+        std::thread::sleep(self.takes);
+        if let Verdict::Careful(why) = *self.verdict.lock().unwrap() {
+            assert_eq!(told, Some(why));
+        }
         let scan = self.scan.lock().unwrap().clone();
         let paused = scan.is_none_or(|s| s.paused.load(Ordering::Relaxed));
         assert!(paused, "the scan would have it open");
@@ -255,6 +278,8 @@ fn fake(scan: Option<Arc<Made>>) -> Arc<Fake> {
         binned: Mutex::new(Binned::Done),
         chosen: Some(r"E:\picked".into()),
         there: Mutex::new(true),
+        now: Mutex::default(),
+        takes: Duration::ZERO,
         scan: Mutex::new(scan),
         seen: Mutex::default(),
     })
@@ -877,6 +902,84 @@ fn only_what_may_be_moved_can_be() {
 }
 
 #[test]
+fn a_question_is_about_what_is_there_now() {
+    let f = films(r"D:\stuff");
+    f.scan.end();
+    let mut shown = looking(&f, r"D:\stuff");
+    shown.beat();
+    shown.row(f.note);
+    // A folder has the file's name by now.
+    *shown.fake.now.lock().unwrap() = Some((true, 0));
+    shown.click("move");
+    assert_eq!(shown.says("question"), "");
+    assert!(shown.says("about").starts_with("没有移走：它和扫描时"));
+    // It has grown since.
+    *shown.fake.now.lock().unwrap() = Some((false, 16 * GB));
+    shown.click("move");
+    assert_eq!(shown.says("facts"), "16 GB");
+    shown.answer("yes");
+    assert!(shown.says("about").ends_with("清空后腾出 16 GB"));
+    assert_eq!(shown.rings().value, "85 GB", "what the scan had of it went");
+}
+
+/// The program is told to end right after the person said yes, before any thread had its turn.
+#[test]
+fn the_end_waits_for_what_is_to_be_moved() {
+    let f = films(r"D:\stuff");
+    let mut fake = fake(Some(f.scan.clone()));
+    Arc::get_mut(&mut fake).unwrap().takes = Duration::from_millis(300);
+    let mut plugin = DiskSpace::with(fake.clone(), fake.clone(), true);
+    let open = ToPlugin::Open {
+        api: 2,
+        record: None,
+        app: None,
+        account: None,
+    };
+    deliver(&mut plugin, open, &[]);
+    let mut looking = State::new(fake.clone(), "C:".into(), true, true);
+    looking.typed(r"D:\stuff");
+    looking.act_go();
+    looking.did(Done::Started(1, Ok(f.scan.clone())));
+    let row = format!("n{}", f.films.0);
+    let list = "list".into();
+    looking.event(Event::RowClicked { list, row });
+    looking.event(Event::Clicked { id: "move".into() });
+    if let View::Look(look) = &mut looking.view {
+        look.asked = None;
+    }
+    super::lock(plugin.panel.as_ref().unwrap()).state = looking;
+    let yes = ToPlugin::Event {
+        event: Event::Clicked { id: "yes".into() },
+    };
+    deliver(&mut plugin, yes, &[]);
+    assert_eq!(plugin.crew.waits.load(Ordering::Acquire), 1);
+    let began = Instant::now();
+    plugin.wait_for_moves();
+    assert!(began.elapsed() < Duration::from_secs(1));
+    let line = r"recycle D:\stuff\films".to_string();
+    assert!(fake.seen.lock().unwrap().contains(&line));
+}
+
+/// How full the drives were at the end of a scan comes when another one is looked at.
+#[test]
+fn what_an_earlier_scan_asked_for_is_not_taken() {
+    let f = films(r"D:\");
+    let mut state = State::new(fake(None), "C:".into(), true, true);
+    let drives = |free| vec![drive('D', "", 1000 * GB, free)];
+    state.did(Done::Drives(drives(900 * GB)));
+    state.typed("d");
+    state.act_go();
+    state.did(Done::Settled(0, drives(1)));
+    state.did(Done::Started(1, Ok(f.scan.clone())));
+    f.scan.end();
+    assert_eq!(state.beat(), Some(Work::Settle { turn: 1 }));
+    state.did(Done::Settled(1, drives(800 * GB)));
+    state.did(Done::Settled(0, drives(1)));
+    assert_eq!(state.drives, Some(drives(800 * GB)));
+    assert!(!state.is_live());
+}
+
+#[test]
 fn each_end_of_a_move_has_its_words() {
     for (binned, begins, gone) in [
         (Binned::Done, "“Note.txt”已移到回收站", true),
@@ -885,6 +988,7 @@ fn each_end_of_a_move_has_its_words() {
         (Binned::WouldDelete, "没有移走：回收站放不下", false),
         (Binned::Changed, "没有移走：它和扫描时", false),
         (Binned::Refused, "没有移走：它正在使用", false),
+        (Binned::Warned, "没有移走：现在有了新的提醒", false),
     ] {
         let f = films(r"D:\");
         f.scan.end();
@@ -963,7 +1067,8 @@ fn one_thing_is_moved_at_a_time() {
         turn: 1,
         id: f.films,
         path: r"D:\stuff\films".into(),
-        seen: Seen::default(),
+        seen: Seen::made(true, 0),
+        told: None,
     };
     // The second click of a double click.
     let asked = tree::tree(&mut state);
@@ -1044,7 +1149,13 @@ fn an_older_finaltools_has_the_list_and_the_words() {
     assert!(!format!("{tree:?}").contains("Rings"));
     assert_eq!(says(&tree, "title"), "films");
     assert_eq!(says(&tree, "amount"), "80 GB · 2 个文件");
-    assert_eq!(tree.check(), Ok(()), "Esc is its own");
+    let no_esc = |tree: &Tree| {
+        tree.actions().is_none_or(|(_, all)| {
+            all.iter()
+                .all(|a| a.shortcut != ft_plugin_guest::core::ui::ESC)
+        })
+    };
+    assert!(no_esc(&tree) && tree.actions().is_some(), "Esc is its own");
     assert_eq!(rows(&tree).len(), 2);
     state.event(Event::Clicked { id: "up".into() });
     assert_eq!(says(&tree::tree(&mut state), "title"), "stuff");
@@ -1101,22 +1212,22 @@ fn the_threads_end_with_the_scan() {
     };
     deliver(&mut plugin, act("go"), &[]);
     f.scan.end();
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let until = Instant::now() + Duration::from_secs(20);
     let settled = |plugin: &DiskSpace| {
         let panel = super::lock(plugin.panel.as_ref().unwrap());
         matches!(&panel.state.view, View::Look(look) if look.settled)
     };
     while !settled(&plugin) {
-        assert!(std::time::Instant::now() < until);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
     }
     let trees = sent();
     assert!(trees.len() >= 3, "the drives, the opening and the end");
     let panel = Arc::downgrade(plugin.panel.as_ref().unwrap());
     deliver(&mut plugin, ToPlugin::Close, &[]);
     while panel.strong_count() > 0 {
-        assert!(std::time::Instant::now() < until);
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -1130,13 +1241,17 @@ fn what_cannot_be_read_and_what_is_empty_says_so() {
     scan.file(ROOT, "a\nb\u{202e}gpj", 5);
     scan.file(ROOT, &"长".repeat(300), 5);
     scan.end();
-    let mut shown = Shown::new(Some(scan));
+    let mut shown = Shown::new(Some(scan.clone()));
     shown.typed(r"D:\stuff");
     shown.act("go");
     let row = shown.rows().iter().find(|r| r.title == "shut").unwrap();
     assert_eq!(row.subtitle, "没有权限查看");
     shown.row(shut);
     assert_eq!(shown.says("about"), "没有权限查看");
+    shown.click("rings");
+    scan.grow(shut, 5, 1);
+    shown.row(shut);
+    assert_eq!(shown.says("about"), "有些内容没能查看");
     shown.click("rings");
     shown.row(empty);
     assert_eq!(shown.says("about"), "里面没有文件");
@@ -1161,6 +1276,8 @@ fn a_list_is_as_long_as_one_can_use() {
     assert_eq!(shown.titles()[110], "file 7");
     assert_eq!(shown.rings().slices.len(), 1);
     assert_eq!(shown.rings().slices[0].label, "其余较小的");
+    let all = WHOLE - shown.rings().slices[0].share;
+    assert_eq!(all, 0, "those that were not asked for too");
 }
 
 /// The slices of the root, after everything FinalTools asks of them and the panel promises was looked at.

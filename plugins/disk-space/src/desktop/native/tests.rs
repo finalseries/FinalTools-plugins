@@ -65,13 +65,13 @@ fn is_whole(folder: &Path) -> bool {
 
 fn put(path: &Path) -> (Binned, Option<PathBuf>) {
     let seen = Windows.seen(path).unwrap();
-    let (how, bin) = on_a_thread(|| put_in_bin(path, &seen)).unwrap();
+    let (how, bin) = on_a_thread(|| put_in_bin(path, &seen, None)).unwrap();
     (how, bin.map(|at| at.path()))
 }
 
 /// As the panel does it for what is there now. Only for what stays.
 fn try_to_put(path: &Path) -> Binned {
-    Windows.recycle(path, &Windows.seen(path).unwrap_or_default())
+    Windows.recycle(path, &Windows.seen(path).unwrap_or_default(), None)
 }
 
 /// Takes one thing out of the bin: the place is what [`put`] said, and its name there is one of the bin's.
@@ -152,6 +152,26 @@ fn a_thing_in_use_for_a_moment_is_waited_for() {
     other.join().unwrap();
     assert_eq!(how, Binned::Done);
     take_out(&bin.unwrap());
+}
+
+/// Somebody has it open and writes to it while it is waited for.
+#[test]
+fn what_is_written_to_meanwhile_stays() {
+    let own = Own::new();
+    let file = own.folder("moment").join("a.txt");
+    let seen = Windows.seen(&file).unwrap();
+    let mut used = OpenOptions::new()
+        .append(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&file)
+        .unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        std::io::Write::write_all(&mut used, b" new").unwrap();
+    });
+    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
+    other.join().unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"a new");
 }
 
 /// The one Windows deletes for good when `IFileOperation` is asked to recycle it. The file is empty and says that it is
@@ -258,18 +278,21 @@ fn a_thing_that_was_replaced_is_noticed() {
     assert!(is_still(&file, &at));
     fs::rename(&folder, own.0.join("moved")).unwrap();
     assert!(!is_still(&file, &at));
-    assert_eq!(Windows.recycle(&folder, &seen), Binned::Gone);
+    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Gone);
     own.folder("one");
     assert!(!is_still(&file, &at));
-    assert_eq!(Windows.recycle(&folder, &seen), Binned::Changed);
-    let sent = on_a_thread(|| send(&file, &at)).unwrap();
+    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Changed);
+    let sent = on_a_thread(|| send(&seen, &at)).unwrap();
     assert_eq!(sent.unwrap_err().code(), E_CHANGED_STATE);
     // A link where the folder was.
     fs::rename(&folder, own.0.join("two")).unwrap();
     own.junction("one", &own.0.join("two"));
-    assert_eq!(Windows.recycle(&folder, &seen), Binned::Changed);
+    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Changed);
     assert!(is_whole(&own.0.join("two")));
-    assert_eq!(Windows.recycle(&folder, &Seen::default()), Binned::Changed);
+    assert_eq!(
+        Windows.recycle(&folder, &Seen::default(), None),
+        Binned::Changed
+    );
 }
 
 #[test]
@@ -280,14 +303,14 @@ fn a_file_is_another_when_it_was_written_to_and_a_folder_is_not() {
     let (whole, seen) = (Windows.seen(&folder), Windows.seen(&file).unwrap());
     assert_eq!(Windows.seen(&file), Some(seen.clone()));
     fs::write(&file, "longer").unwrap();
-    assert_eq!(Windows.recycle(&file, &seen), Binned::Changed);
+    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
     // As long as it was, and written later.
     fs::write(&file, "b").unwrap();
     let time = std::time::SystemTime::now() + Duration::from_secs(5);
     let written = OpenOptions::new().write(true).open(&file).unwrap();
     written.set_modified(time).unwrap();
     drop(written);
-    assert_eq!(Windows.recycle(&file, &seen), Binned::Changed);
+    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
     fs::write(folder.join("new"), "").unwrap();
     assert!(whole.is_some() && Windows.seen(&folder) == whole);
     assert_eq!(Windows.seen(&own.0.join("none")), None);
@@ -330,6 +353,13 @@ fn what_was_deleted_for_good_is_told_so() {
     let (held, at) = opened(&empty);
     fs::remove_dir(&empty).unwrap();
     assert_eq!(what_became(&held, &at, Ok(())).0, Binned::Deleted);
+    // A folder of somebody's own that has the bin's name is none.
+    fs::write(&file, "a").unwrap();
+    let (held, at) = opened(&file);
+    let own_bin = own.0.join(r"$Recycle.Bin\S-1-5-21");
+    fs::create_dir_all(&own_bin).unwrap();
+    fs::rename(&file, own_bin.join("$R1.txt")).unwrap();
+    assert_eq!(what_became(&held, &at, changed()).0, Binned::Changed);
     // Moved away is not deleted.
     let (held, at) = opened(&folder);
     fs::rename(&folder, own.0.join("away")).unwrap();
@@ -423,6 +453,13 @@ fn what_a_provider_syncs_is_told_by_windows() {
     assert_eq!(Windows.verdict(&folder.join("a.txt")), cloud);
     assert_eq!(Windows.verdict(&folder.join(r"sub\b.txt")), cloud);
     assert_eq!(Windows.verdict(&folder.join("sub")), cloud);
+    // The question was put before that.
+    let (file, other) = (folder.join("a.txt"), Some("another reason"));
+    let seen = Windows.seen(&file).unwrap();
+    for told in [None, other] {
+        assert_eq!(Windows.recycle(&file, &seen, told), Binned::Warned);
+    }
+    assert!(is_whole(&folder));
     // A link is where it is, not where it leads.
     let into = own.junction("into", &folder);
     assert_eq!(Windows.verdict(&into), Verdict::Allowed);
@@ -447,11 +484,18 @@ fn the_shell_s_answers_are_told_apart() {
 
 #[test]
 fn only_a_place_in_a_bin_is_one() {
-    let is = |path: &str| is_binned(&Parts::of(Path::new(path)).unwrap());
-    assert!(is(r"C:\$RECYCLE.BIN\S-1-5-21\$R1.txt"));
-    assert!(is(r"C:\mount\$Recycle.Bin\S-1-5-21\$R1"));
-    assert!(!is(r"C:\a\$R1.txt"));
-    assert!(!is(r"C:\a\$Recycle.Bin"));
+    let is = |path: &str, volume: &str| {
+        let at = Parts::of(Path::new(path)).unwrap();
+        is_binned(&at, Path::new(volume))
+    };
+    assert!(is(r"C:\$RECYCLE.BIN\S-1-5-21\$R1.txt", r"C:\"));
+    assert!(is(r"C:\mount\$Recycle.Bin\S-1-5-21\$R1", r"C:\mount"));
+    assert!(!is(r"C:\mount\$Recycle.Bin\S-1-5-21\$R1", r"C:\"));
+    assert!(!is(r"C:\$Recycle.Bin\S-1-5-21\mine.txt", r"C:\"));
+    assert!(!is(r"C:\a\$R1.txt", r"C:\"));
+    assert!(!is(r"C:\a\$Recycle.Bin", r"C:\"));
+    let here = Parts::of(&std::env::temp_dir()).unwrap();
+    assert_eq!(volume(&here), PathBuf::from(format!(r"{}:\", here.drive)));
 }
 
 #[test]

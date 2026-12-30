@@ -184,6 +184,10 @@ impl Tree {
             if self.add(folder, text, item).is_some() {
                 self.folders += u64::from(item.flags & FOLDER != 0);
                 more |= item.flags & TODO != 0;
+            } else if item.flags & TODO != 0 {
+                // It will not be read, so what is known of this one is not all.
+                self.denied += 1;
+                self.node_mut(folder).flags |= DENIED;
             }
         }
         self.each_upwards(folder, |n| {
@@ -364,6 +368,8 @@ const LATELY: usize = 1 << 16;
 /// The names, one after another, in pages.
 struct Names {
     pages: Vec<Vec<u8>>,
+    /// Where the last one may begin.
+    most: u32,
     /// Where names were put lately, by what is in them: on a drive with programs the same few come
     /// again and again.
     lately: Vec<(u32, u16)>,
@@ -373,6 +379,7 @@ impl Names {
     fn new() -> Names {
         Names {
             pages: Vec::new(),
+            most: u32::MAX,
             lately: vec![(0, 0); LATELY],
         }
     }
@@ -403,7 +410,8 @@ impl Names {
             self.pages.push(Vec::with_capacity(PAGE));
         }
         let page = self.pages.len() - 1;
-        let at = u32::try_from(page * PAGE + self.pages[page].len()).ok()?;
+        let at = u32::try_from(page * PAGE + self.pages[page].len());
+        let at = at.ok().filter(|at| *at <= self.most)?;
         self.pages[page].extend(name);
         self.lately[slot] = (at, name.len() as u16);
         Some(at)
@@ -454,6 +462,18 @@ mod tests {
     #[test]
     fn an_entry_is_as_small_as_said() {
         assert_eq!(size_of::<Node>(), 32);
+    }
+
+    #[test]
+    fn a_folder_there_is_no_room_for_is_said_not_to_be_read() {
+        let mut tree = Tree::new();
+        tree.take(&mut Vec::new());
+        tree.names.most = 0;
+        put(&mut tree, 0, found(&["first", "second"], &[("f", 1 << 30)]));
+        tree.finish(0, false);
+        assert_eq!(tree.counts(), (1, 1));
+        let root = tree.about(0).unwrap();
+        assert_eq!((root.size, root.is_denied()), (1 << 30, true));
     }
 
     #[test]

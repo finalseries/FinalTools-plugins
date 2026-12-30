@@ -139,7 +139,10 @@ pub fn path(path: &Path) -> String {
         Some(share) => format!(r"\\{share}"),
         None => path.strip_prefix(r"\\?\").unwrap_or(&path).into(),
     };
-    shorten(&clean(&plain), PATH)
+    // The name is whole, however long: another one there may differ from it in one letter only.
+    let name = plain.rfind('\\').map_or(0, |n| n + 1);
+    let (folder, name) = plain.split_at(name);
+    format!("{}{}", shorten(&clean(folder), PATH), clean(name))
 }
 
 #[cfg(test)]
@@ -204,6 +207,17 @@ mod tests {
         ] {
             assert_eq!(path(Path::new(is)), said);
         }
+    }
+
+    #[test]
+    fn a_path_has_the_whole_name_and_as_much_of_the_folders_as_there_is_room_for() {
+        let named = |c: &str| format!("{}{c}{}", "甲".repeat(105), "乙".repeat(105));
+        let folder = format!(r"C:\{}", format!(r"{}\", "f".repeat(200)).repeat(5));
+        let of = |c: &str| path(Path::new(&format!("{folder}{}", named(c))));
+        assert_ne!(of("丙"), of("丁"));
+        assert!(of("丙").ends_with(&format!(r"\{}", named("丙"))));
+        assert!(of("丙").starts_with(r"C:\f") && of("丙").contains('…'));
+        assert!(of("丙").chars().count() <= PATH + 211);
     }
 
     #[test]

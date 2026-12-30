@@ -169,17 +169,20 @@ fn how_long_it_takes_here() {
             .find(|s| s.id == "other")
             .map(|s| &s.value)
     );
-    let folder = last.slices.iter().find(|s| !s.rest).unwrap().id.clone();
-    let began = Instant::now();
-    let (id, slice) = ("rings".into(), folder);
-    let seen = run.tell(|h| h.event(Event::SliceClicked { id, slice }));
-    let open = tree(&mut run, seen, |t| rings(t).is_some_and(|r| r.back));
-    let slices = rings(&open).unwrap().slices.len();
-    println!(
-        "opened after {} ms: {} rows, {slices} slices",
-        began.elapsed().as_millis(),
-        rows(&open).len()
-    );
+    // What has something in it is a folder, and the first ring comes first.
+    let within = last.slices.iter().filter_map(|s| s.within).min();
+    if let Some(folder) = within.map(|n| last.slices[n as usize].id.clone()) {
+        let began = Instant::now();
+        let (id, slice) = ("rings".into(), folder);
+        let seen = run.tell(|h| h.event(Event::SliceClicked { id, slice }));
+        let open = tree(&mut run, seen, |t| rings(t).is_some_and(|r| r.back));
+        let slices = rings(&open).unwrap().slices.len();
+        println!(
+            "opened after {} ms: {} rows, {slices} slices",
+            began.elapsed().as_millis(),
+            rows(&open).len()
+        );
+    }
     println!("{} MB", run.memory() >> 20);
     run.quit();
 }

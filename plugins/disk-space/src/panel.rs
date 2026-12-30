@@ -13,7 +13,7 @@ mod tree;
 mod words;
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
@@ -45,8 +45,26 @@ struct Crew {
     reader: Arc<dyn Reader>,
     /// Something is on its way to the recycle bin, for whichever panel.
     moving: Arc<AtomicBool>,
+    /// So many moves the person said yes to are not over, or have not begun.
+    waits: Arc<AtomicUsize>,
     /// Off in tests, which do it step by step.
     threads: bool,
+}
+
+/// One of [`Crew::waits`].
+struct Waits(Arc<AtomicUsize>);
+
+impl Waits {
+    fn new(count: &Arc<AtomicUsize>) -> Waits {
+        count.fetch_add(1, Ordering::AcqRel);
+        Waits(count.clone())
+    }
+}
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct Panel {
@@ -77,6 +95,7 @@ impl DiskSpace {
                 desktop,
                 reader,
                 moving: Arc::default(),
+                waits: Arc::default(),
                 threads,
             },
             panel: None,
@@ -121,6 +140,13 @@ impl DiskSpace {
         }
     }
 
+    fn wait_for_moves(&self) {
+        let until = Instant::now() + LAST;
+        while self.crew.waits.load(Ordering::Acquire) > 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn change(&self, change: impl FnOnce(&mut State) -> Option<Work>) {
         let Some(panel) = &self.panel else { return };
         let mut shown = lock(panel);
@@ -130,7 +156,12 @@ impl DiskSpace {
         drop(shown);
         if let Some(work) = work {
             let (crew, panel) = (self.crew.clone(), Arc::downgrade(panel));
-            self.crew.aside(move || crew.carry(&panel, work));
+            // From here on: the end may come before the thread does.
+            let waits = matches!(work, Work::Recycle { .. }).then(|| Waits::new(&crew.waits));
+            self.crew.aside(move || {
+                crew.carry(&panel, work);
+                drop(waits);
+            });
         }
     }
 }
@@ -151,10 +182,7 @@ impl Plugin for DiskSpace {
 
     fn quit(&mut self, _: &mut Host) {
         self.close();
-        let until = Instant::now() + LAST;
-        while self.crew.moving.load(Ordering::Acquire) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+        self.wait_for_moves();
     }
 }
 
@@ -213,11 +241,12 @@ impl Crew {
                 id,
                 path,
                 seen,
+                told,
             } => {
                 if self.moving.swap(true, Ordering::AcqRel) {
                     return Done::Recycled(turn, id, None);
                 }
-                let binned = self.desktop.recycle(&path, &seen);
+                let binned = self.desktop.recycle(&path, &seen, told);
                 self.moving.store(false, Ordering::Release);
                 Done::Recycled(turn, id, Some(binned))
             }

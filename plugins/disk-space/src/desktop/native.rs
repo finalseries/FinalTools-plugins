@@ -25,7 +25,7 @@ use windows::Win32::Storage::CloudFilters::{
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileStandardInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
-    GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW, QueryDosDeviceW,
+    GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW, GetVolumePathNameW, QueryDosDeviceW,
     SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM,
     FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -119,8 +119,8 @@ impl Desktop for Windows {
         see(&open(&at, FILE_READ_ATTRIBUTES.0, ITSELF).ok()?)
     }
 
-    fn recycle(&self, path: &Path, seen: &Seen) -> Binned {
-        on_a_thread(|| put_in_bin(path, seen).0).unwrap_or(Binned::Refused)
+    fn recycle(&self, path: &Path, seen: &Seen, told: Option<&'static str>) -> Binned {
+        on_a_thread(|| put_in_bin(path, seen, told).0).unwrap_or(Binned::Refused)
     }
 }
 
@@ -237,7 +237,7 @@ fn sync_root(at: &Parts) -> Option<u64> {
 }
 
 /// Moves the thing itself, never what a link leads to, and says where in the bin it is. Needs a thread with an apartment.
-fn put_in_bin(path: &Path, seen: &Seen) -> (Binned, Option<Parts>) {
+fn put_in_bin(path: &Path, seen: &Seen, told: Option<&'static str>) -> (Binned, Option<Parts>) {
     let stays = |why| (why, None);
     let Ok(asked) = Parts::of(path) else {
         return stays(Binned::Refused);
@@ -259,18 +259,20 @@ fn put_in_bin(path: &Path, seen: &Seen) -> (Binned, Option<Parts>) {
     if long(&asked).unwrap_or(asked) != real || see(&file).as_ref() != Some(seen) {
         return stays(Binned::Changed);
     }
-    if let Verdict::Never(_) = judge(&file, &real, &Places::of_this_computer()) {
-        return stays(Binned::Refused);
+    match judge(&file, &real, &Places::of_this_computer()) {
+        Verdict::Never(_) => return stays(Binned::Refused),
+        Verdict::Careful(why) if told != Some(why) => return stays(Binned::Warned),
+        Verdict::Careful(_) | Verdict::Allowed => {}
     }
 
-    let mut sent = send(&file, &real);
+    let mut sent = send(seen, &real);
     // A virus scanner, or the plug-in's own scan that is just ending, lets go of it in a moment.
     for _ in 0..4 {
         if !sent.as_ref().is_err_and(|e| is_in_use(e.code())) {
             break;
         }
         std::thread::sleep(Duration::from_millis(250));
-        sent = send(&file, &real);
+        sent = send(seen, &real);
     }
     what_became(&file, &real, sent)
 }
@@ -284,7 +286,7 @@ fn what_became(file: &File, real: &Parts, sent: Result<()>) -> (Binned, Option<P
         keep(file);
     }
     let now = place(file);
-    if let Some(now) = now.filter(is_binned) {
+    if let Some(now) = now.filter(|at| is_binned(at, &volume(at))) {
         return (Binned::Done, Some(now));
     }
     let changed = |e: &Error| e.code() == E_CHANGED_STATE;
@@ -307,8 +309,8 @@ fn what_became(file: &File, real: &Parts, sent: Result<()>) -> (Binned, Option<P
     (how, None)
 }
 
-/// One move into the bin of its drive. Needs a thread with an apartment.
-fn send(file: &File, real: &Parts) -> Result<()> {
+/// One move into the bin of its drive, of what was `seen` and nothing else. Needs a thread with an apartment.
+fn send(seen: &Seen, real: &Parts) -> Result<()> {
     let path = HSTRING::from(real.path().as_path());
     // SAFETY: COM is there on this thread, and every string given lives through its call.
     unsafe {
@@ -327,8 +329,10 @@ fn send(file: &File, real: &Parts) -> Result<()> {
                 E_CHANGED_STATE.into()
             });
         }
-        // The shell goes by the name again: at the last moment, that is still what was looked at.
-        if !is_still(file, real) {
+        // The shell goes by the name again: at the last moment, that is still what was looked at, and as it was then. Somebody may have
+        // written to it while it was waited for.
+        let there = open(real, FILE_READ_ATTRIBUTES.0, ITSELF);
+        if there.ok().and_then(|there| see(&there)).as_ref() != Some(seen) {
             return Err(E_CHANGED_STATE.into());
         }
         source.RecycleItem(&item, &bin, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)?;
@@ -362,15 +366,19 @@ fn is_in_use(code: HRESULT) -> bool {
     .contains(&code)
 }
 
-/// The thing was deleted, or is as soon as nobody has it open.
-fn is_doomed(file: &File) -> bool {
+fn standard(file: &File) -> Option<FILE_STANDARD_INFO> {
     let mut about = FILE_STANDARD_INFO::default();
     // SAFETY: the file is open through the call, and this is given as long as it is.
     let told = unsafe {
         let (to, size) = ((&raw mut about).cast(), size_of_val(&about) as u32);
         GetFileInformationByHandleEx(handle(file), FileStandardInfo, to, size)
     };
-    told.is_err() || about.DeletePending != 0 || about.NumberOfLinks == 0
+    told.is_ok().then_some(about)
+}
+
+/// The thing was deleted, or is as soon as nobody has it open.
+fn is_doomed(file: &File) -> bool {
+    standard(file).is_none_or(|about| about.DeletePending != 0 || about.NumberOfLinks == 0)
 }
 
 /// Calls a deletion off that waits for the last one to close the file. Needs the right to delete.
@@ -395,11 +403,16 @@ fn see(file: &File) -> Option<Seen> {
         _ => Kind::File,
     };
     let time = about.ftLastWriteTime;
+    let is_file = kind == Kind::File;
     Some(Seen {
         volume: about.dwVolumeSerialNumber,
         number: whole(about.nFileIndexHigh, about.nFileIndexLow),
         kind,
-        written: (kind == Kind::File).then(|| {
+        takes: is_file
+            .then(|| standard(file))
+            .flatten()
+            .map(|a| a.AllocationSize as u64),
+        written: is_file.then(|| {
             (
                 whole(about.nFileSizeHigh, about.nFileSizeLow),
                 whole(time.dwHighDateTime, time.dwLowDateTime),
@@ -416,11 +429,27 @@ fn is_still(file: &File, at: &Parts) -> bool {
     there.is_some_and(|there| Some(which(there)) == see(file).map(which))
 }
 
-/// The path is in a recycle bin: `C:\$Recycle.Bin\<account>\$R…`, and of a drive in a folder, that folder's.
-fn is_binned(at: &Parts) -> bool {
+/// The path is a thing in the recycle bin of its drive, which begins at `volume`: `C:\$Recycle.Bin\<account>\$R…`. Anybody may
+/// call a folder of their own the same.
+fn is_binned(at: &Parts, volume: &Path) -> bool {
     let path = at.path();
-    let folder = path.parent();
-    folder.is_some_and(|f| f.iter().any(|n| n.eq_ignore_ascii_case("$Recycle.Bin")))
+    let names: Option<Vec<_>> = path.strip_prefix(volume).ok().map(|below| {
+        let names = below.iter();
+        names.map(|n| n.to_string_lossy().to_uppercase()).collect()
+    });
+    let names = names.unwrap_or_default();
+    matches!(&names[..], [bin, account, name] if bin == "$RECYCLE.BIN" && account.starts_with("S-1-") && name.starts_with("$R"))
+}
+
+/// Where the drive that has it begins, which may be in a folder. The letter's where Windows does not say.
+fn volume(at: &Parts) -> PathBuf {
+    let path = HSTRING::from(at.verbatim().as_path());
+    let mut root = vec![0; LONGEST];
+    // SAFETY: both live through the call.
+    let told = unsafe { GetVolumePathNameW(&path, &mut root) };
+    let length = root.iter().position(|c| *c == 0).unwrap_or(0);
+    let found = told.ok().and_then(|()| parts(&root, length as u32));
+    found.map_or_else(|| format!(r"{}:\", at.drive).into(), |root| root.path())
 }
 
 /// Takes the shell's string over.

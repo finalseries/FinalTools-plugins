@@ -553,6 +553,16 @@ fn folders_that_were_moved_are_protected_where_they_are_now() {
     ] {
         assert_eq!(told(path), Verdict::Careful(why), "{path}");
     }
+    // One in another: what is there belongs to the one that is nearer.
+    moved.roaming.push(r"D:\L\Roam".into());
+    let told = |path: &str| verdict(Path::new(path), &moved);
+    for (why, path) in [
+        (ALL_DATA, r"D:\L\Roam"),
+        (KEYS, r"D:\L\Roam\Microsoft\Protect"),
+        (KEYS, r"D:\L\Microsoft\Vault"),
+    ] {
+        assert_eq!(told(path), Verdict::Never(why), "{path}");
+    }
     for path in [r"D:\L\Temp\a", r"D:\L\CrashDumps", r"D:\T\a", r"D:\Ta"] {
         assert_eq!(told(path), Verdict::Allowed, "{path}");
     }

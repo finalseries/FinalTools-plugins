@@ -40,6 +40,8 @@ pub enum Work {
         id: Id,
         path: PathBuf,
         seen: Seen,
+        /// Why it had better stay, as the question said.
+        told: Option<&'static str>,
     },
 }
 
@@ -328,6 +330,7 @@ impl State {
                     id: target.id,
                     path: target.path.clone(),
                     seen: target.seen.clone(),
+                    told: target.careful,
                 };
                 look.step = Step::Moving(target.clone());
                 Some(work)
@@ -501,6 +504,15 @@ impl State {
             let name = words::quoted(&target.name);
             return self.say(format!("找不到{name}了，请重新扫描后再看"), Level::Warning);
         };
+        // Something else has its name by now, and what the question would say is of the one before.
+        if seen.is_folder() != target.folder {
+            let (said, level) = moved(&target.name, 0, Some(Binned::Changed));
+            return self.say(said, level);
+        }
+        // Of a file as it is now. What the scan has as nothing is a further name of one that it has counted.
+        if let Some(takes) = seen.takes().filter(|_| target.size > 0) {
+            target.size = takes;
+        }
         target.seen = seen;
         look.asked = Some(Instant::now());
         look.step = Step::Ask(target);
@@ -520,16 +532,17 @@ impl State {
                 }
             }
             Done::Started(turn, result) => return self.started(turn, result),
-            Done::Settled(turn, drives) => {
-                self.drives = Some(drives);
+            // One of a scan before this may come late, with what the drives had then.
+            Done::Settled(turn, drives) if turn == self.turn => {
                 if let View::Look(look) = &mut self.view {
-                    look.settled |= turn == self.turn;
+                    look.settled = true;
+                    self.drives = Some(drives);
                 }
             }
             Done::Recycled(turn, id, binned) if turn == self.turn => {
                 return self.recycled(id, binned)
             }
-            Done::Recycled(..) | Done::Revealed => {}
+            Done::Settled(..) | Done::Recycled(..) | Done::Revealed => {}
         }
         None
     }
@@ -576,7 +589,8 @@ impl State {
         // It may have grown while it was being read.
         let size = reading.entry(id).map_or(target.size, |e| e.size);
         let settled = look.settled;
-        let (said, level) = moved(&target.name, size, binned);
+        let was = if target.folder { size } else { target.size };
+        let (said, level) = moved(&target.name, was, binned);
         self.say(said, level);
         if !matches!(binned, Some(Binned::Done | Binned::Gone | Binned::Deleted)) {
             self.aim();
@@ -762,6 +776,7 @@ fn moved(name: &str, size: u64, binned: Option<Binned>) -> (String, Level) {
             not("回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删")
         }
         Some(Binned::Changed) => not("它和扫描时不一样了，请重新扫描后再看"),
+        Some(Binned::Warned) => not("现在有了新的提醒，请再按一次，看过再决定"),
         Some(Binned::Refused) => not("它正在使用，或没有权限。关掉用到它的程序再试一次"),
         None => ("上一次还没移完，请等一会儿再试".into(), Level::Warning),
     }

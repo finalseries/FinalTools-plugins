@@ -33,6 +33,8 @@ pub enum Binned {
     Gone,
     /// It is another thing than the one asked about: a link now, replaced, or a file that was written to.
     Changed,
+    /// There is a reason to think twice by now that the question did not have: nothing was touched.
+    Warned,
     /// It is in use, or the person may not.
     Refused,
     /// It is gone and is not in the bin.
@@ -48,6 +50,29 @@ pub struct Seen {
     kind: Kind,
     /// Size and time, of a file only: those of a folder change with what is in it.
     written: Option<(u64, u64)>,
+    /// What it takes up, of a file only.
+    takes: Option<u64>,
+}
+
+impl Seen {
+    pub fn is_folder(&self) -> bool {
+        self.kind == Kind::Folder
+    }
+
+    /// What a file takes up on the drive.
+    pub fn takes(&self) -> Option<u64> {
+        self.takes
+    }
+
+    #[cfg(test)]
+    pub fn made(folder: bool, size: u64) -> Seen {
+        let kind = if folder { Kind::Folder } else { Kind::File };
+        Seen {
+            kind,
+            takes: (!folder).then_some(size),
+            ..Seen::default()
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -69,8 +94,9 @@ pub trait Desktop: Send + Sync {
     fn verdict(&self, path: &Path) -> crate::guard::Verdict;
     /// What is there now, asked when the question is put. `None`: nothing, or Windows does not say.
     fn seen(&self, path: &Path) -> Option<Seen>;
-    /// Asks [`crate::guard`] again, then moves it, if it is still what was `seen`. Blocks: for a thread.
-    fn recycle(&self, path: &Path, seen: &Seen) -> Binned;
+    /// Asks [`crate::guard`] again, then moves it, if it is still what was `seen` and there is no other reason to think twice
+    /// than the one the person was `told`. Blocks: for a thread.
+    fn recycle(&self, path: &Path, seen: &Seen, told: Option<&'static str>) -> Binned;
 }
 
 pub struct Windows;

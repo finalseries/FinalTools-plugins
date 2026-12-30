@@ -290,11 +290,14 @@ impl Known {
             ("LOCALLOW", &self.local_low),
             ("ROAMING", &self.roaming),
         ];
-        for (name, places) in moved {
-            if let Some(below) = places.iter().find_map(|place| at.below(place)) {
-                let first = [name.to_owned()];
-                return Some(first.iter().chain(below).cloned().collect());
-            }
+        // One of them may have been moved into another: the one that is nearest is meant.
+        let all = moved.iter().flat_map(|(name, places)| {
+            let below = places.iter().filter_map(|place| at.below(place));
+            below.map(move |below| (*name, below))
+        });
+        if let Some((name, below)) = all.min_by_key(|(_, below)| below.len()) {
+            let first = [name.to_owned()];
+            return Some(first.iter().chain(below).cloned().collect());
         }
         match self.in_profile(at)?.split_first()? {
             (first, rest) if first == "APPDATA" => Some(rest.to_vec()),
