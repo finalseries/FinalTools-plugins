@@ -64,6 +64,13 @@ pub const MAX_DIAL_LINES: usize = 3;
 pub const MAX_DIAL_BUTTONS: usize = 2;
 /// Names over the rows of a talk's list.
 pub const MAX_GROUPS: usize = 32;
+/// Slices of one [`Kind::Rings`], and how many rings they may make around its middle.
+pub const MAX_SLICES: usize = 600;
+pub const MAX_RINGS_DEEP: usize = 6;
+/// The whole way round, which [`Slice::share`] is a part of.
+pub const WHOLE: u32 = 1_000_000;
+/// The colours [`Slice::hue`] counts.
+pub const HUES: u8 = 8;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Tree {
@@ -253,6 +260,10 @@ pub enum Kind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         muted: bool,
     },
+    /// What one thing is made of, and those parts again: rings around a middle, as for what takes up a drive ([`Rings`]). In a
+    /// `large` panel it is as high as there is room. A press on a slice is [`Event::SliceClicked`], one on the middle, where it
+    /// leads `back`, [`Event::Clicked`] with this component's id. Only to a host whose `Hello` said `rings`.
+    Rings(Box<Rings>),
     /// A picture the plug-in sent ([`crate::protocol::FromPlugin::Picture`]) or a file the person dropped, scaled to
     /// fit; `caption` under it, if any. `large` is for a picture that is what the panel is about. A press on one of its
     /// `spots` is [`Event::SpotClicked`]; where two lie over each other, the later one is pressed.
@@ -558,6 +569,80 @@ pub struct Tile {
     pub state: TileState,
 }
 
+/// Rings that show a whole and its parts ([`Kind::Rings`]). A slice that has the same `id` in the next tree goes from where it was
+/// to where it is, so opening one, and a whole that is still being counted, need nothing but the next tree. While the pointer is on
+/// a slice the middle says that slice's `label` and `value` in place of its own; the plug-in is not told.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Rings {
+    /// In the middle: what the whole is, how much, and a small line under it. Each may be empty.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub note: String,
+    /// Each after the one it is in. Those in one stand in their order, from the top and clockwise for the first ring.
+    #[serde(default)]
+    pub slices: Vec<Slice>,
+    /// The slice that is marked, or empty.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub chosen: String,
+    /// The middle is a button that leads out to what this whole is in.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub back: bool,
+    /// It is still being counted.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub busy: bool,
+    /// The [`Kind::List`] of the tree whose rows are the same things by the same ids, or empty: the pointer on one of the two lights the
+    /// other as well.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub list: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slice {
+    /// Unique in its rings.
+    pub id: String,
+    /// The place in `slices` of the one it is in, which is before it; none for one of the first ring.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<u32>,
+    /// How much of the whole way round, of [`WHOLE`]. Those in one are together no more than it; what is left stays empty.
+    pub share: u32,
+    pub label: String,
+    #[serde(default)]
+    pub value: String,
+    /// One of [`HUES`] colours, which the host has. Those further out are paler.
+    #[serde(default)]
+    pub hue: u8,
+    /// Many small things together: grey, and no button.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rest: bool,
+}
+
+impl Rings {
+    /// Each slice's ring, the first 1; none where the slices are not as they have to be.
+    pub fn depths(&self) -> Option<Vec<usize>> {
+        let mut depths = Vec::with_capacity(self.slices.len());
+        let mut left: Vec<u32> = Vec::with_capacity(self.slices.len());
+        let mut whole = WHOLE;
+        for (i, slice) in self.slices.iter().enumerate() {
+            let within = slice.within.map(|w| w as usize);
+            let (depth, room) = match within {
+                Some(w) if w < i => (depths[w] + 1, &mut left[w]),
+                Some(_) => return None,
+                None => (1, &mut whole),
+            };
+            *room = room.checked_sub(slice.share)?;
+            if depth > MAX_RINGS_DEEP || slice.hue >= HUES {
+                return None;
+            }
+            depths.push(depth);
+            left.push(slice.share);
+        }
+        Some(depths)
+    }
+}
+
 /// A place on a picture that is a button. The plug-in draws what is there; the host shows where the pointer and the keyboard
 /// are. Its place is in parts of the picture's own width and height, from its top left corner, so it is the same however
 /// large the picture is drawn.
@@ -625,6 +710,8 @@ pub enum Event {
     TileClicked { id: String, tile: String },
     /// Spot `spot` of picture `id`.
     SpotClicked { id: String, spot: String },
+    /// Slice `slice` of rings `id`.
+    SliceClicked { id: String, slice: String },
     /// Enter in the input box, with the text there; and the Enter or click that opened the panel, when text followed the
     /// keyword. The same text was told as [`crate::protocol::ToPlugin::Input`] before.
     Entered { text: String },
@@ -691,6 +778,9 @@ pub enum Fault {
     Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
+    /// More slices than [`MAX_SLICES`] or rings than [`MAX_RINGS_DEEP`], one that is in a later one, more in one than there is of it, a
+    /// colour there is not, or a `chosen` or a `list` that is not there.
+    Rings(String),
     /// No dials or more than [`MAX_DIALS`]; more than [`MAX_SMALL_DIALS`] small ones, or one with a button; one with more rings, lines or buttons than it may have, a ring over 100, or a
     /// button with a glow that does not fit ([`Glow::fits`]).
     Dials(String),
@@ -807,11 +897,22 @@ impl Tree {
         matches!(self.find(id).map(|n| &n.kind), Some(Kind::Picture { spots, .. }) if spots.iter().any(|s| s.id == spot))
     }
 
+    /// Whether rings `id` are there and `slice` of them can be pressed.
+    pub fn has_slice(&self, id: &str, slice: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Rings(r)) if r.slices.iter().any(|s| s.id == slice && !s.rest))
+    }
+
+    /// Whether `id` are rings whose middle leads back.
+    pub fn leads_back(&self, id: &str) -> bool {
+        matches!(self.find(id).map(|n| &n.kind), Some(Kind::Rings(r)) if r.back)
+    }
+
     /// The shape check: counts, depth, ids and texts within their limits. Nothing about meaning.
     pub fn check(&self) -> Result<(), Fault> {
         let mut seen = Vec::new();
         let mut count = 0usize;
         self.root.check(1, &mut seen, &mut count)?;
+        self.rings_name_lists(&self.root)?;
         let mut bars = Vec::new();
         self.root.bars(&mut bars);
         if let Some(second) = bars.get(1) {
@@ -830,6 +931,14 @@ impl Tree {
             [] => Ok(()),
             [(_, ticket)] if chats.is_empty() && self.is_ticket(ticket) => Ok(()),
             [(id, _), ..] => Err(Fault::Ticket(id.into())),
+        }
+    }
+
+    fn rings_name_lists(&self, node: &Node) -> Result<(), Fault> {
+        match &node.kind {
+            Kind::Column { children } | Kind::Row { children } => children.iter().try_for_each(|c| self.rings_name_lists(c)),
+            Kind::Rings(r) if !r.list.is_empty() && !matches!(self.find(&r.list).map(|n| &n.kind), Some(Kind::List { .. })) => Err(Fault::Rings(node.id.clone())),
+            _ => Ok(()),
         }
     }
 
@@ -1001,6 +1110,25 @@ impl Node {
                 }
             }
             Kind::Toggle { label, .. } => text(label, MAX_TEXT)?,
+            Kind::Rings(r) => {
+                for t in [&r.title, &r.value, &r.note] {
+                    text(t, MAX_TEXT)?;
+                }
+                let mut ids = std::collections::HashSet::new();
+                for slice in &r.slices {
+                    if !is_id(&slice.id) {
+                        return Err(Fault::Id(slice.id.clone()));
+                    }
+                    if !ids.insert(slice.id.as_str()) {
+                        return Err(Fault::Duplicate(slice.id.clone()));
+                    }
+                    text(&slice.label, MAX_TEXT)?;
+                    text(&slice.value, MAX_TEXT)?;
+                }
+                if r.slices.len() > MAX_SLICES || r.depths().is_none() || !(r.chosen.is_empty() || ids.contains(r.chosen.as_str())) {
+                    return Err(Fault::Rings(self.id.clone()));
+                }
+            }
             Kind::TextArea { value, placeholder, lines } => {
                 text(value, MAX_VALUE)?;
                 text(placeholder, MAX_TEXT)?;
@@ -1675,5 +1803,34 @@ mod tests {
         let d: Event = serde_json::from_str(r#"{"kind":"dropped","id":"drop","files":[{"file":4,"name":"a.png","size":1200}]}"#).unwrap();
         assert_eq!(d, Event::Dropped { id: "drop".into(), files: vec![DroppedFile { file: FileId(4), name: "a.png".into(), size: 1200, path: None }] });
         assert_eq!(serde_json::to_string(&d).unwrap(), r#"{"kind":"dropped","id":"drop","files":[{"file":4,"name":"a.png","size":1200}]}"#);
+    }
+
+    #[test]
+    fn rings_have_every_slice_after_the_one_it_is_in_and_no_more_in_one_than_there_is() {
+        let slice = |id: &str, within: Option<u32>, share: u32| Slice { id: id.into(), within, share, label: "x".into(), ..Slice::default() };
+        let of = |slices: Vec<Slice>| Tree { root: Node { id: "r".into(), kind: Kind::Rings(Box::new(Rings { slices, ..Rings::default() })) } };
+        assert_eq!(of(Vec::new()).check(), Ok(()));
+        assert_eq!(of(vec![slice("a", None, WHOLE), slice("b", Some(0), WHOLE)]).check(), Ok(()));
+        let bad = Err(Fault::Rings("r".into()));
+        assert_eq!(of(vec![slice("a", None, WHOLE), slice("b", None, 1)]).check(), bad);
+        assert_eq!(of(vec![slice("a", None, 5), slice("b", Some(0), 6)]).check(), bad);
+        assert_eq!(of(vec![slice("a", Some(0), 5)]).check(), bad);
+        assert_eq!(of((0..=MAX_RINGS_DEEP as u32).map(|i| slice(&format!("s{i}"), i.checked_sub(1), 5)).collect()).check(), bad);
+        assert_eq!(of(vec![Slice { hue: HUES, ..slice("a", None, 5) }]).check(), bad);
+        assert_eq!(of((0..=MAX_SLICES).map(|i| slice(&format!("s{i}"), None, 1)).collect()).check(), bad);
+        assert_eq!(of(vec![slice("a", None, 5), slice("a", None, 5)]).check(), Err(Fault::Duplicate("a".into())));
+        let named = |chosen: &str, list: &str| Tree { root: Node { id: "r".into(), kind: Kind::Rings(Box::new(Rings { slices: vec![slice("a", None, 5)], chosen: chosen.into(), list: list.into(), ..Rings::default() })) } };
+        assert_eq!(named("a", "").check(), Ok(()));
+        assert_eq!(named("b", "").check(), bad);
+        assert_eq!(named("a", "l").check(), bad);
+    }
+
+    #[test]
+    fn a_slice_is_pressed_unless_it_is_many_together() {
+        let rest = Slice { id: "b".into(), share: 1, rest: true, ..Slice::default() };
+        let rings = Rings { slices: vec![Slice { id: "a".into(), share: 1, ..Slice::default() }, rest], back: true, ..Rings::default() };
+        let tree = Tree { root: Node { id: "r".into(), kind: Kind::Rings(Box::new(rings)) } };
+        assert!(tree.has_slice("r", "a") && !tree.has_slice("r", "b") && !tree.has_slice("x", "a"));
+        assert!(tree.leads_back("r") && !tree.leads_back("x"));
     }
 }

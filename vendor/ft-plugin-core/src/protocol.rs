@@ -344,6 +344,13 @@ pub enum FromPlugin {
     /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
     /// removed. The host ends it. Passed over where nothing was asked.
     Removal { go: bool },
+    /// The person turned running in the background on or off in the plug-in's own window. Of several in a row the last counts, and
+    /// one [`crate::process::ToProcess::Stays`] may answer them all. Only to a host whose `Hello` said `stays`, from a plug-in whose manifest says
+    /// `may_stay`.
+    Stay { on: bool },
+    /// A window of the plug-in's is up that no `Open` asked for, as after a click on its icon in the taskbar: the person may be at
+    /// work there until its `Close`. On the same terms as `Stay`.
+    Opened,
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
 }
@@ -643,7 +650,7 @@ impl FromPlugin {
         }
         match self {
             FromPlugin::Ui { tree } => tree.check().map_err(Fault::Tree),
-            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(()),
+            FromPlugin::Read { .. } | FromPlugin::Reveal { .. } | FromPlugin::Save { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Close => Ok(()),
             FromPlugin::Write { name, .. } => {
                 if !is_write_name(name) {
                     return Err(Fault::WriteName);
@@ -799,6 +806,8 @@ mod tests {
             FromPlugin::Notify { text: "done".into(), level: Level::Warning },
             FromPlugin::Front,
             FromPlugin::Removal { go: true },
+            FromPlugin::Stay { on: true },
+            FromPlugin::Opened,
             FromPlugin::Close,
         ];
         for m in msgs {
