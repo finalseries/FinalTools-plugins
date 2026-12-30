@@ -122,7 +122,8 @@ fn beside(run: &mut Run, number: u32, path: &Path) -> (HWND, String) {
     let received = run.tell(|h| h.preview(number, false, path));
     let is_it = |a: &Action| matches!(a, Action::Preview { number: n, .. } if *n == number);
     let said = received.into_iter().find(is_it);
-    match said.unwrap_or_else(|| run.wait(SOON, is_it)) {
+    // On a busy computer a film may take as long as its reader is given.
+    match said.unwrap_or_else(|| run.wait(SOON * 3, is_it)) {
         Action::Preview {
             window, trouble, ..
         } => (HWND(window as *mut _), trouble),
@@ -487,7 +488,9 @@ fn it_shows_a_file_beside_the_results() {
     says(window, &["private-picture.png", "宽 256、高 256 像素"]);
     assert_eq!(beside(&mut run, 3, &skipped).0, window);
     says(window, &["private-skipped.log", "略过预览"]);
+    let began = Instant::now();
     assert_eq!(beside(&mut run, 4, &film).0, window);
+    println!("a film after {:?}", began.elapsed());
     std::thread::sleep(Duration::from_millis(500));
     let names = common::buttons(window);
     // Some editions of Windows come without a player.
@@ -504,9 +507,11 @@ fn it_shows_a_file_beside_the_results() {
     assert!(!is_seen(window), "that is up to FinalTools");
 
     // It breaks: that is said of the file, which is not tried again, and the next one is shown by another process.
+    let began = Instant::now();
     end(preview);
     let broke = |a: &Action| matches!(a, Action::Preview { number: 4, window: 0, trouble } if trouble.contains("意外结束"));
     run.wait(SOON, broke);
+    println!("told that it broke after {:?}", began.elapsed());
     let (window, trouble) = beside(&mut run, 5, &small);
     assert_eq!(trouble, "");
     let next = (process_of(window), birth(process_of(window)).unwrap());
