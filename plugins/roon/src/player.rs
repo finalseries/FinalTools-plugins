@@ -547,6 +547,7 @@ impl Player {
                 if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask).filter(|_| done) {
                     self.order(Order::Keep(output.clone()));
                     self.chosen = Some(output);
+                    self.moved_on();
                 }
             }
             News::Keys { keys, taken, kept } => {

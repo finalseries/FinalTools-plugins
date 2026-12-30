@@ -64,7 +64,7 @@ enum Say {
     Film(u64, Option<Song>),
     /// There comes no more of one that was still coming.
     Over,
-    /// What the sound of the song with this number tells of itself, and what the film with this one does.
+    /// What the player of the sound with this number tells of itself, and what the film with this one does.
     Event(u64, i32),
     Seen(u64, i32),
 }
@@ -187,8 +187,11 @@ struct Work {
     /// Go before what they are made with.
     sound: Option<Player>,
     film: Option<Film>,
-    /// Counts films.
+    /// Counts players of a sound, and films. What one says that is gone by then is of nothing.
+    sounds: u64,
     films: u64,
+    /// The player is not where it is to begin yet, and does not know of that.
+    early: bool,
     /// None on a Windows that has none.
     media: Option<Media>,
     kit: Arc<Kit>,
@@ -299,7 +302,9 @@ impl Work {
             fetches: 0,
             sound: None,
             film: None,
+            sounds: 0,
             films: 0,
+            early: false,
             broke: None,
             tore: None,
             seen: false,
@@ -379,7 +384,7 @@ impl Work {
                 }
                 Ok(Say::Came(number, song)) => self.came(number, song),
                 Ok(Say::Over) => self.over(),
-                Ok(Say::Event(run, event)) if run == self.run => self.event(event),
+                Ok(Say::Event(sound, event)) if sound == self.sounds => self.event(event),
                 Ok(Say::Film(number, film)) => self.film_came(number, film),
                 Ok(Say::Seen(film, event)) if film == self.films => self.see(event),
                 Ok(Say::Event(..) | Say::Seen(..)) => {}
@@ -560,8 +565,9 @@ impl Work {
         let Some(song) = own.and_then(|l| l.song.as_ref()) else {
             return;
         };
-        let (run, say) = (self.run, self.say.clone());
-        let hears = Box::new(move |event| drop(say.send(Say::Event(run, event))));
+        self.sounds += 1;
+        let (number, say) = (self.sounds, self.say.clone());
+        let hears = Box::new(move |event| drop(say.send(Say::Event(number, event))));
         let media = self.media.as_ref();
         let machine = match &self.far {
             Some(far) => Some(Player::Far(Aired::new(song, far.clone(), hears))),
@@ -573,7 +579,7 @@ impl Work {
                 if self.plays {
                     machine.pause(false);
                 }
-                self.sound = Some(machine);
+                (self.sound, self.early) = (Some(machine), true);
                 self.roll();
             }
             None => self.tell(Sound::Wrong(Why::Unplayable)),
@@ -643,6 +649,7 @@ impl Work {
             if self.from > 0.0 {
                 sound.seek(self.from);
             }
+            self.early = false;
         } else if event == MF_MEDIA_ENGINE_EVENT_ENDED.0 {
             self.sound = None;
             self.tell(Sound::Over);
@@ -681,7 +688,8 @@ impl Work {
                 self.tell(Sound::Volume { part, muted });
             }
         }
-        if let Some((at, of, plays)) = self.sound.as_ref().and_then(Player::place) {
+        let sound = self.sound.as_ref().filter(|_| !self.early);
+        if let Some((at, of, plays)) = sound.and_then(Player::place) {
             // Where to go on, should it break.
             self.from = at;
             if let Some(film) = &mut self.film {
@@ -1483,6 +1491,92 @@ mod tests {
         assert!(matches!(told[..], [Say::Came(4, _)]));
     }
 
+    /// Two seconds of a song that was made for another plug-in's tests.
+    const SHORT: &[u8] = include_bytes!("../../../../crates/preview-media/samples/song.m4a");
+
+    /// That song is heard on a TV, which has one more to go to.
+    fn aired(does: impl FnOnce(&Sender<Say>, &Receiver<Input>, &[Arc<Far>; 2])) {
+        let ((back, heard), (say, said)) = (channel(), channel());
+        let both = [(); 2].map(|_| {
+            let far = Arc::new(Far::default());
+            far.place(true);
+            far.comes();
+            far
+        });
+        let (own_say, far) = (say.clone(), both[0].clone());
+        let own = std::thread::spawn(move || {
+            let mut work = Work::new(kit(), none(), back, own_say, None);
+            (work.run, work.of, work.far) = (3, wanted("a", false), Some(far));
+            let mut load = load(&work.of, 1);
+            load.song = Some(Tape::whole(SHORT.to_vec()));
+            work.loads.push(load);
+            work.begin();
+            work.work(&said);
+        });
+        does(&say, &heard, &both);
+        drop(Native(say));
+        own.join().unwrap();
+    }
+
+    /// The next that is told of the song but how loud it is, within a while.
+    fn tells(heard: &Receiver<Input>, long: u64) -> Option<Sound> {
+        loop {
+            match heard.recv_timeout(Duration::from_millis(long)).ok()? {
+                Input::Tube(Heard::Sound(3, Sound::Volume { .. })) => {}
+                Input::Tube(Heard::Sound(3, sound)) => return Some(sound),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_player_says_that_is_gone_is_of_nothing() {
+        aired(|say, heard, [_, other]| {
+            say.send(Say::Air(Some(other.clone()))).unwrap();
+            for event in [MF_MEDIA_ENGINE_EVENT_ENDED, MF_MEDIA_ENGINE_EVENT_ERROR] {
+                say.send(Say::Event(1, event.0)).unwrap();
+            }
+            // It goes on being told where it is.
+            let by = Instant::now() + Duration::from_millis(1500);
+            let mut told = 0;
+            while Instant::now() < by {
+                match tells(heard, 100) {
+                    Some(Sound::At { .. }) => told += 1,
+                    Some(Sound::Over | Sound::Wrong(_)) => panic!(),
+                    _ => {}
+                }
+            }
+            assert!(told > 0);
+            say.send(Say::Event(2, MF_MEDIA_ENGINE_EVENT_ENDED.0))
+                .unwrap();
+            let mut all = std::iter::from_fn(|| tells(heard, 1000));
+            assert!(all.any(|s| matches!(s, Sound::Over)));
+        });
+    }
+
+    #[test]
+    fn one_that_was_just_put_somewhere_goes_on_there_elsewhere() {
+        aired(|say, heard, [_, other]| {
+            // It plays, and is where it began.
+            while !matches!(tells(heard, 5000).unwrap(), Sound::At { .. }) {}
+            say.send(Say::Seek(1.25)).unwrap();
+            say.send(Say::Air(Some(other.clone()))).unwrap();
+            let by = Instant::now() + Duration::from_secs(5);
+            let from = loop {
+                let told = other.take().into_iter().rev();
+                let from = told
+                    .filter(|t| t["t"] == "drop")
+                    .find_map(|t| t["at"].as_u64());
+                if let Some(from) = from.filter(|f| *f > 0) {
+                    break from;
+                }
+                assert!(Instant::now() < by, "it began elsewhere");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(from, 1250);
+        });
+    }
+
     #[test]
     fn what_is_no_song_is_said_to_be_none() {
         let (back, heard) = channel();
@@ -1577,6 +1671,7 @@ mod tests {
         let mut last = 0.0;
         let mut turn = |native: &mut Native, on: bool, long: Duration| {
             native.air(on.then(|| far.clone()));
+            let before = id;
             let by = Instant::now() + long;
             while Instant::now() < by {
                 for told in far.take() {
@@ -1609,6 +1704,8 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             eprintln!("on {on}: {last:.2} s, {given} frames of {rate}");
+            // What is there is of this time, and nothing is after that.
+            assert!(id != before && (given > rate) == on && (given > 0) == on);
             last
         };
         let there = turn(&mut native, true, Duration::from_secs(8));

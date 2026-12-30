@@ -16,12 +16,12 @@ pub(super) enum Air {
     Waits,
     /// What plays is moved here, with the transfer of this number, from the zone of this output.
     Comes(u64, String),
-    /// It is played here, and was there before, if elsewhere. What was moved may not be seen here at once.
+    /// It is played here, and was there before, if elsewhere. What was moved may not be seen here at once, nor that it left.
     Here { before: Option<String>, seen: bool },
-    /// It was not moved. It is not tried again by itself, only once this computer is chosen.
-    Refused,
-    /// It is moved back.
-    Leaves(u64),
+    /// It is not played here, for this reason. It is not tried again by itself, only once this computer is chosen.
+    Refused(Silent),
+    /// It is moved back. With true since another zone was chosen: the TV still shows what plays, and is silent.
+    Leaves(u64, bool),
 }
 
 /// Why what plays is only seen on the TV, or how it comes to be heard there.
@@ -40,6 +40,8 @@ pub enum Silent {
     Speaker,
     /// It did not move it here.
     Refused,
+    /// The person chose another zone since, or this computer plays something else.
+    Elsewhere,
 }
 
 fn has(zone: &Zone, output: &str) -> bool {
@@ -61,7 +63,8 @@ impl Player {
             _ if tube.is_some_and(|t| t.tv.is_some()) => Silent::Linked,
             _ if tube.is_some_and(|t| t.compat) => Silent::Compat,
             Air::Waits | Air::Comes(..) => Silent::Speaker,
-            Air::Refused => Silent::Refused,
+            Air::Refused(why) => *why,
+            Air::Leaves(_, true) => Silent::Elsewhere,
             _ if self.screens.mute => Silent::Mute,
             _ => return None,
         })
@@ -79,6 +82,29 @@ impl Player {
             Some(output.id.clone())
         };
         zones.all.iter().find_map(|z| Some((own(z)?, z)))
+    }
+
+    /// This computer plays something that is not of the zone that is chosen, where nothing is that could be moved here. That
+    /// stays as it is.
+    fn is_taken(&self) -> bool {
+        let own = self.own_speaker().filter(|(_, z)| z.playing.is_some());
+        let own = own.filter(|(_, z)| self.chosen.as_ref().is_none_or(|c| !has(z, c)));
+        own.is_some() && self.live().is_none_or(|z| z.playing.is_none())
+    }
+
+    /// Another zone than this computer's is chosen.
+    fn is_elsewhere(&self) -> bool {
+        let (Some((_, own)), Some(zone)) = (self.own_speaker(), self.live()) else {
+            return false;
+        };
+        own.id != zone.id
+    }
+
+    /// What plays was moved by the person, and there is nothing to be brought back.
+    pub(super) fn moved_on(&mut self) {
+        if let Air::Here { before, seen } = &mut self.air {
+            (*before, *seen) = (None, false);
+        }
     }
 
     fn air_to(&self, on: bool, hush: bool) {
@@ -109,12 +135,14 @@ impl Player {
 
     /// The next step for Roon, if there is one now.
     fn step(&mut self, wanted: bool, lost: bool) -> Option<Air> {
-        let moving = self.moving.as_ref().map(|m| m.0);
         let there = matches!(self.view, View::Zones(_));
         match self.air.clone() {
             Air::No | Air::Tube => {
                 if !wanted || !there {
                     return None;
+                }
+                if self.is_taken() {
+                    return Some(Air::Refused(Silent::Elsewhere));
                 }
                 // Before anything of it plays here, or it would be heard here first.
                 self.air_to(true, false);
@@ -126,6 +154,10 @@ impl Player {
             Air::Waits if !wanted => {
                 self.air_to(false, lost);
                 Some(Air::No)
+            }
+            Air::Waits if self.is_taken() => {
+                self.air_to(false, false);
+                Some(Air::Refused(Silent::Elsewhere))
             }
             Air::Waits => {
                 let (own, zone) = self.own_speaker()?;
@@ -155,21 +187,21 @@ impl Player {
                 Some((_, false)) => {
                     // What this computer played before is not of this, and is heard here again.
                     self.air_to(false, lost);
-                    Some(Air::Refused)
+                    Some(Air::Refused(Silent::Refused))
                 }
                 // Nobody answers that any more. Where it is by then is looked at once there is a server again.
                 None if !there => Some(Air::Waits),
                 None => None,
             },
-            Air::Refused if !wanted => Some(Air::No),
-            Air::Refused => {
+            Air::Refused(_) if !wanted => Some(Air::No),
+            Air::Refused(_) => {
                 let (_, zone) = self.own_speaker()?;
                 self.chosen.as_ref().filter(|c| has(zone, c))?;
                 self.air_to(true, false);
                 let (before, seen) = (None, true);
                 Some(Air::Here { before, seen })
             }
-            Air::Here { before, seen } if wanted => {
+            Air::Here { before, seen } if wanted && !self.is_elsewhere() => {
                 let (_, zone) = self.own_speaker()?;
                 let seen_now = !seen && zone.playing.is_some();
                 seen_now.then_some(Air::Here { before, seen: true })
@@ -194,30 +226,41 @@ impl Player {
                 };
                 let before =
                     before.filter(|b| zones.all.iter().any(|z| has(z, b)) && !has(&zone, b));
+                // Another zone was chosen, which stays so.
+                let next = match wanted {
+                    true => Air::Refused(Silent::Elsewhere),
+                    false => Air::No,
+                };
                 let Some(to) = before else {
-                    self.air_to(false, false);
-                    return Some(Air::No);
+                    self.air_to(false, !seen);
+                    return Some(next);
                 };
                 if zone.playing.is_some() || !seen {
                     // It stays with the TV, which is silent by now, until it is there.
                     self.asks += 1;
                     let (from, ask) = (own, self.asks);
-                    self.moving = Some((ask, to.clone()));
+                    if !self.is_elsewhere() {
+                        self.moving = Some((ask, to.clone()));
+                    }
                     self.order(Order::Transfer { from, to, ask });
-                    return Some(Air::Leaves(ask));
+                    return Some(Air::Leaves(ask, wanted));
                 }
                 if self.chosen.as_ref().is_some_and(|c| has(&zone, c)) {
                     self.order(Order::Keep(to.clone()));
                     self.chosen = Some(to);
                 }
                 self.air_to(false, false);
-                Some(Air::No)
+                Some(next)
             }
-            Air::Leaves(ask) if moving == Some(ask) => None,
-            Air::Leaves(_) => {
+            Air::Leaves(ask, true) if !wanted => Some(Air::Leaves(ask, false)),
+            Air::Leaves(ask, _) if there && self.moved.is_none_or(|m| m.0 != ask) => None,
+            Air::Leaves(_, rests) => {
                 // What was not moved, or is not yet, is not heard here by itself.
                 self.air_to(false, true);
-                Some(Air::No)
+                Some(match rests {
+                    true => Air::Refused(Silent::Elsewhere),
+                    false => Air::No,
+                })
             }
         }
     }
@@ -414,6 +457,98 @@ mod tests {
         t.player.screen(|s| s.show(None));
         assert_eq!(t.ordered(), [Order::Keep("o1".into()), air(false, false)]);
         assert_eq!(t.player.shown().map(|z| z.id.as_str()), Some("z1"));
+    }
+
+    #[test]
+    fn what_this_computer_plays_of_another_is_left_alone() {
+        // It is a speaker already, or becomes one only now.
+        for late in [false, true] {
+            let mut t = Test::new(Source::Roon);
+            if !late {
+                t.player.news(News::Here(Some(here::Standing::On)));
+            }
+            t.zones("stopped", (!late).then_some("playing"));
+            // With two of them, and later one, the first is the one that is chosen.
+            t.player.choose_zone("z1");
+            t.shows(true);
+            if late {
+                t.player.news(News::Here(Some(here::Standing::On)));
+                t.zones("stopped", Some("playing"));
+            }
+            let mut all = t.ordered();
+            all.retain(|o| !matches!(o, Order::Keep(_) | Order::Shown(_) | Order::Here(_)));
+            let orders = [air(true, false), air(false, false)];
+            assert_eq!(all, orders[..if late { 2 } else { 0 }]);
+            assert_eq!(t.player.silent(), Some(Silent::Elsewhere));
+            assert_eq!(t.player.shown().map(|z| z.id.as_str()), Some("z1"));
+            t.player.screen(|s| s.show(None));
+            assert_eq!(t.ordered(), [], "it was never of this");
+        }
+    }
+
+    #[test]
+    fn another_zone_that_is_chosen_stays_chosen() {
+        // What plays goes back, and is no more heard on the TV.
+        let mut t = Test::heard();
+        t.player.choose_zone("z1");
+        let ask = t.player.asks;
+        let (keep, back) = (Order::Keep("o1".into()), transfer("o2", "o1", ask - 1));
+        assert_eq!(t.ordered(), [keep.clone(), back]);
+        assert_eq!(t.player.silent(), Some(Silent::Elsewhere));
+        t.moved(ask - 1, true);
+        t.zones("playing", Some("stopped"));
+        assert_eq!(t.ordered(), [air(false, true)]);
+        assert_eq!(t.player.silent(), Some(Silent::Elsewhere));
+        t.player.screen(|s| s.show(None));
+        assert_eq!(t.ordered(), []);
+        assert_eq!(t.player.shown().map(|z| z.id.as_str()), Some("z1"));
+        // Once more it is heard there again.
+        t.shows(true);
+        let ask = t.player.asks_of_transfer();
+        assert_eq!(t.ordered(), [air(true, false), transfer("o1", "o2", ask)]);
+
+        // The same while it is on its way there, and this computer chosen again after.
+        let mut t = Test::new(Source::Roon);
+        t.player.news(News::Here(Some(here::Standing::On)));
+        t.zones("playing", Some("stopped"));
+        t.shows(true);
+        let there = t.player.asks_of_transfer();
+        t.player.choose_zone("z1");
+        t.ordered();
+        t.moved(there, true);
+        let back = t.player.asks;
+        assert_eq!(t.ordered(), [transfer("o2", "o1", back)]);
+        t.moved(back, true);
+        assert_eq!(t.ordered(), [air(false, true)]);
+        t.player.choose_zone("z2");
+        assert_eq!(t.ordered(), [Order::Keep("o2".into()), air(true, false)]);
+        assert_eq!(t.player.silent(), None);
+
+        // The TV is stopped, and shown again, before that is back.
+        let mut t = Test::heard();
+        t.player.choose_zone("z1");
+        let back = t.player.asks - 1;
+        t.player.screen(|s| s.show(None));
+        t.shows(true);
+        t.zones("playing", Some("stopped"));
+        t.ordered();
+        t.moved(back, true);
+        assert_eq!(t.ordered()[..2], [air(false, true), air(true, false)]);
+    }
+
+    #[test]
+    fn what_the_person_moves_on_is_not_brought_back() {
+        let mut t = Test::heard();
+        t.player.transfer("z1");
+        let ask = t.player.asks_of_transfer();
+        t.ordered();
+        // This computer is said to play it for a moment still.
+        t.moved(ask, true);
+        assert_eq!(t.ordered(), [Order::Keep("o1".into()), air(false, true)]);
+        assert_eq!(t.player.silent(), Some(Silent::Elsewhere));
+        t.zones("playing", Some("stopped"));
+        t.player.screen(|s| s.show(None));
+        assert_eq!(t.ordered(), []);
     }
 
     #[test]
