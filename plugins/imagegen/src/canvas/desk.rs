@@ -242,7 +242,10 @@ impl Desk {
             if w.is_window_active() {
                 // Whoever comes back to it is not to have it closed under their hands.
                 d.leaves = false;
+                // They may have been to Codex to sign in.
+                d.wallet = d.ways.safe.load();
                 d.read_shelf(cx);
+                cx.notify();
             }
         })
         .detach();
@@ -1113,9 +1116,9 @@ impl Desk {
             News::Done(job, done) => {
                 let done = *done;
                 // The sign-in may have been renewed for it, or found to be over.
-                let signed_in = self.wallet.session.is_some();
+                let signed_in = self.wallet.account().is_some();
                 self.wallet = self.ways.safe.load();
-                if signed_in && self.wallet.session.is_none() {
+                if signed_in && self.wallet.account().is_none() {
                     self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
                 }
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());

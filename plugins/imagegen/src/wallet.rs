@@ -13,6 +13,7 @@ use windows::Win32::Security::Cryptography::{
 
 use crate::api::{Auth, Lane};
 use crate::chatgpt::Session;
+use crate::codex::Codex;
 
 #[path = "../../../shared/dpapi.rs"]
 mod dpapi;
@@ -26,14 +27,33 @@ pub struct Wallet {
     pub session: Option<Session>,
     pub key: String,
     pub gemini_key: String,
+    /// The person wants `session` where there is Codex's as well.
+    pub own: bool,
+    /// Codex's, as it is there now.
+    #[serde(skip)]
+    pub codex: Option<Session>,
 }
 
 impl Wallet {
+    /// The ChatGPT sign-in that pays: Codex's, unless the person chose the one they made here.
+    pub fn account(&self) -> Option<&Session> {
+        let own = self.session.as_ref();
+        if self.by_codex() {
+            self.codex.as_ref()
+        } else {
+            own
+        }
+    }
+
+    pub fn by_codex(&self) -> bool {
+        self.codex.is_some() && !(self.own && self.session.is_some())
+    }
+
     /// What a picture paid with `lane` is sent with, or why there is nothing.
     pub fn auth(&self, lane: Lane) -> Result<Auth, &'static str> {
         match lane {
             Lane::Account => {
-                let s = self.session.as_ref().ok_or("还没登录 ChatGPT")?;
+                let s = self.account().ok_or("还没登录 ChatGPT")?;
                 Ok(Auth::Account {
                     access: s.access.clone(),
                     account: s.account.clone(),
@@ -95,6 +115,7 @@ pub struct Safe {
     path: PathBuf,
     writing: Arc<Mutex<()>>,
     renewing: Arc<Mutex<()>>,
+    codex: Codex,
 }
 
 impl Safe {
@@ -103,13 +124,26 @@ impl Safe {
             path: folder.join("wallet.bin"),
             writing: Arc::default(),
             renewing: Arc::default(),
+            codex: Codex::default(),
         }
+    }
+
+    /// With the sign-in of this Codex beside what is kept here.
+    pub fn with(self, codex: Codex) -> Safe {
+        Safe { codex, ..self }
+    }
+
+    pub fn codex(&self) -> &Codex {
+        &self.codex
     }
 
     pub fn load(&self) -> Wallet {
         // Windows does not replace a file that is being read.
         let _one = held(&self.writing);
-        self.read().unwrap_or_default()
+        Wallet {
+            codex: self.codex.read(),
+            ..self.read().unwrap_or_default()
+        }
     }
 
     /// None when there is none, or it is another Windows account's or damaged.
@@ -214,6 +248,25 @@ pub mod tests {
         assert!(safe.load() == Wallet::default());
         drop(folder);
         assert!(safe.change(|w| w.session = None).is_err());
+    }
+
+    #[test]
+    fn codex_pays_unless_the_person_chose_their_own() {
+        let (folder, home) = (Folder::new(), Folder::new());
+        let codex = Codex::of(Some(home.0.clone()), || ());
+        let safe = Safe::new(&folder.0).with(codex);
+        let pays = || safe.load().account().map(|s| s.access.clone());
+        assert_eq!(pays(), None);
+        safe.change(|w| w.session = Some(session(1))).unwrap();
+        assert_eq!(pays().unwrap(), "access-1");
+        crate::codex::tests::sign_in(&home.0, "codex-1", "acc");
+        assert_eq!(pays().unwrap(), "codex-1");
+        safe.change(|w| w.own = true).unwrap();
+        assert_eq!(pays().unwrap(), "access-1");
+        safe.change(|w| w.session = None).unwrap();
+        assert_eq!(pays().unwrap(), "codex-1");
+        // It is not copied into the plug-in's own file.
+        assert!(Safe::new(&folder.0).load().account().is_none());
     }
 
     #[test]

@@ -13,6 +13,8 @@ mod base64;
 mod before;
 pub mod canvas;
 mod chatgpt;
+#[allow(unsafe_code)]
+mod codex;
 mod name;
 mod picture;
 #[allow(unsafe_code)]

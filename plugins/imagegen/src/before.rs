@@ -62,6 +62,7 @@ impl Before {
                 session: head.session,
                 key: head.key,
                 gemini_key: head.gemini_key,
+                ..Wallet::default()
             },
             lane: head.lane,
             settings,

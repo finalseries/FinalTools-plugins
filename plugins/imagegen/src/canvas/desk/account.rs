@@ -201,7 +201,11 @@ impl Desk {
         }
     }
 
-    fn change_wallet(&mut self, how: impl FnOnce(&mut Wallet), cx: &mut Context<Self>) -> bool {
+    pub(super) fn change_wallet(
+        &mut self,
+        how: impl FnOnce(&mut Wallet),
+        cx: &mut Context<Self>,
+    ) -> bool {
         let kept = self.ways.safe.change(how).is_ok();
         self.wallet = self.ways.safe.load();
         if !kept {
@@ -222,7 +226,7 @@ impl Desk {
         self.change_wallet(
             |w| match w.key_mut(lane) {
                 Some(key) => key.clear(),
-                None => w.session = None,
+                None => (w.session, w.own) = (None, false),
             },
             cx,
         );
@@ -280,7 +284,11 @@ impl Desk {
         std::thread::spawn(move || {
             let code = |code| mail.send(News::Code(number, code));
             let done = sign_in::run(&ways, &stop, code).and_then(|session| {
-                let kept = ways.safe.change(|w| w.session = Some(session));
+                // Where there is Codex's as well, this one was made to be used instead.
+                let own = ways.safe.load().codex.is_some();
+                let kept = ways
+                    .safe
+                    .change(|w| (w.session, w.own) = (Some(session), own));
                 kept.map_err(|_| "登录了，但没存下来：看看磁盘是不是满了")
             });
             mail.send(News::Signed(number, done));
@@ -441,12 +449,6 @@ impl Desk {
 
     fn account_row(&self, cx: &mut Context<Self>) -> gpui::Div {
         const NAME: &str = "ChatGPT 订阅";
-        if let Some(session) = &self.wallet.session {
-            let plan = session.plan.as_deref().map(|p| format!(" · {}", plan(p)));
-            let note = format!("已登录{}", plan.unwrap_or_default());
-            let out = self.away_button(Lane::Account, "sign_out", "退出", cx);
-            return self.row_of(NAME, note, vec![out]);
-        }
         let stop = button("sign_in_stop", "取消")
             .on_click(cx.listener(|d, _, _, cx| d.stop_sign_in(cx)))
             .into_any_element();
@@ -499,16 +501,56 @@ impl Desk {
             }
             SignIn::Goes { .. } => self.row_of(NAME, "正在向 OpenAI 要登录码…", vec![stop]),
             other => {
-                let begin = strong("sign_in", "登录")
-                    .on_click(cx.listener(|d, _, _, cx| d.begin_sign_in(cx)))
-                    .into_any_element();
-                let row = self.row_of(NAME, "用订阅额度，不另收费", vec![begin]);
+                let row = self.row_of(NAME, self.account_note(), self.account_does(cx));
                 match other {
                     SignIn::Failed(why) => row.child(small(*why).text_color(theme::danger())),
                     _ => row,
                 }
             }
         }
+    }
+
+    fn account_note(&self) -> String {
+        let Some(session) = self.wallet.account() else {
+            return "用订阅额度，不另收费；在 Codex 登录过就直接用它的".into();
+        };
+        let plan = session.plan.as_deref().map(|p| format!(" · {}", plan(p)));
+        let who = if self.wallet.by_codex() {
+            "正在用 Codex 的登录"
+        } else {
+            "已登录"
+        };
+        format!("{who}{}", plan.unwrap_or_default())
+    }
+
+    fn account_does(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let wallet = &self.wallet;
+        let choose = |id, name, own: bool, cx: &mut Context<Self>| {
+            button(id, name)
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.change_wallet(|w| w.own = own, cx);
+                }))
+                .into_any_element()
+        };
+        let begin = |button: Stateful<gpui::Div>, cx: &mut Context<Self>| {
+            button
+                .on_click(cx.listener(|d, _, _, cx| d.begin_sign_in(cx)))
+                .into_any_element()
+        };
+        if wallet.by_codex() {
+            // One made here before is there to be chosen, and only then to be taken away.
+            return vec![match wallet.session {
+                Some(_) => choose("use_own", "改用登录码登的", true, cx),
+                None => begin(button("sign_in", "换账号"), cx),
+            }];
+        }
+        if wallet.session.is_none() {
+            return vec![begin(strong("sign_in", "登录"), cx)];
+        }
+        let out = self.away_button(Lane::Account, "sign_out", "退出", cx);
+        let codex = wallet.codex.is_some();
+        let codex = codex.then(|| choose("use_codex", "改用 Codex 的", false, cx));
+        [out].into_iter().chain(codex).collect()
     }
 
     fn key_row(&self, lane: Lane, cx: &mut Context<Self>) -> gpui::Div {

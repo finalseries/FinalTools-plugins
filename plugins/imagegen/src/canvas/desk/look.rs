@@ -157,6 +157,25 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
         d.open_sheet(cx);
     };
     look.shows("account", set, cx).await;
+    let codex = |d: &mut Desk, _: &mut Window, _: &mut Context<Desk>| {
+        let session = crate::wallet::tests::session(1);
+        let plan = Some("plus".into());
+        d.wallet.codex = Some(crate::chatgpt::Session { plan, ..session });
+    };
+    look.shows("codex", codex, cx).await;
+    look.shows("own", |d, _, _| d.wallet.own = true, cx).await;
+    let alone = |d: &mut Desk, _: &mut Window, _: &mut Context<Desk>| {
+        (d.wallet.own, d.wallet.session) = (false, None);
+    };
+    look.shows("codex-alone", alone, cx).await;
+    let before = |d: &mut Desk, _: &mut Window, cx: &mut Context<Desk>| {
+        d.close_sheet(cx);
+    };
+    look.shows("codex-empty", before, cx).await;
+    let back = |d: &mut Desk, _: &mut Window, _: &mut Context<Desk>| {
+        d.wallet = d.ways.safe.load();
+    };
+    look.shows("empty", back, cx).await;
     look.shows("key", |d, _, cx| d.open_sheet_to(Lane::Gemini, cx), cx)
         .await;
     let code = |d: &mut Desk, _: &mut Window, cx: &mut Context<Desk>| {

@@ -30,8 +30,8 @@ fn service(folder: &Folder) -> (Ways, Receiver<Asked>) {
         let pictures = body["images"].as_array().map_or(0, Vec::len);
         let (answer, answered) = channel();
         let tx = tx.lock().unwrap().clone();
-        tx.send((prompt, pictures, body["mask"].is_object(), answer))
-            .unwrap();
+        let painted = prompt.contains("magenta");
+        tx.send((prompt, pictures, painted, answer)).unwrap();
         answered.recv().ok().flatten().ok_or(Lost::Silent)
     });
     (ways, rx)
@@ -328,7 +328,7 @@ fn only_what_is_painted_over_becomes_another_one(cx: &mut TestAppContext) {
     drag(at(640.), at(760.), cx);
     cx.simulate_keystrokes("enter");
     let (prompt, pictures, painted, answer) = asked.recv_timeout(LONG).unwrap();
-    assert!(prompt.starts_with("一只鸟") && pictures == 1 && painted);
+    assert!(prompt.starts_with("一只鸟") && pictures == 2 && painted);
     answer
         .send(Some(drawn(&png(400, 400, [10, 10, 200]))))
         .unwrap();
@@ -828,4 +828,42 @@ fn a_box_is_lifted_while_the_mouse_has_it(cx: &mut TestAppContext) {
     });
     assert!(see(&desk, cx, lift) > 0.5);
     cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+}
+
+#[gpui::test]
+fn whoever_is_signed_in_to_codex_draws_at_once(cx: &mut TestAppContext) {
+    use crate::codex::{tests::sign_in, Codex};
+    let (folder, home) = (Folder::new(), Folder::new());
+    let (mut ways, asked) = service(&folder);
+    ways.safe
+        .change(|w| *w = crate::wallet::Wallet::default())
+        .unwrap();
+    ways.safe = ways.safe.with(Codex::of(Some(home.0.clone()), || ()));
+    let (desk, cx) = open(&ways, cx);
+    assert!(!see(&desk, cx, |d| d.can_pay(Lane::Account)));
+    // They sign in there, and come back.
+    sign_in(&home.0, "codex-1", "acc");
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    assert!(see(&desk, cx, |d| d.can_pay(Lane::Account)));
+    cx.simulate_input("猫");
+    cx.simulate_keystrokes("enter");
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+    assert!(see(&desk, cx, |d| d.sheet.is_none()));
+    answer.send(Some(drawn(&png(8, 8, [3; 3])))).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+
+    // An own sign-in is chosen and left, and signing out leaves Codex's.
+    ways.safe
+        .change(|w| w.session = Some(crate::wallet::tests::session(1)))
+        .unwrap();
+    desk.update(cx, |d, cx| {
+        d.open_sheet(cx);
+        assert!(d.change_wallet(|w| w.own = true, cx) && !d.wallet.by_codex());
+        d.take_away(Lane::Account, cx);
+        d.take_away(Lane::Account, cx);
+        assert!(d.wallet.session.is_none() && d.wallet.by_codex());
+    });
+    assert!(home.0.join("auth.json").is_file());
 }

@@ -20,6 +20,7 @@ use super::mail::Mail;
 use super::work::Ways;
 use super::{net, theme};
 use crate::before::Before;
+use crate::codex::Codex;
 use crate::wallet::Safe;
 
 /// What another thread asks of the one with the window.
@@ -198,7 +199,7 @@ async fn answer(ask: Ask, own: &mut Option<WindowHandle<Desk>>, cx: &mut AsyncAp
 fn ways(folder: &Path) -> Ways {
     Ways {
         post: Arc::new(net::post),
-        safe: Safe::new(folder),
+        safe: Safe::new(folder).with(Codex::here(folder)),
         book: Book::new(folder),
         downloads: book::downloads(),
         second: Duration::from_secs(1),

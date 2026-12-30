@@ -285,9 +285,16 @@ impl Format {
 pub struct More<'a> {
     /// Nothing behind it.
     pub clear: bool,
-    /// A PNG as large as the first reference picture, with what is to be changed of that.
-    pub mask: Option<&'a [u8]>,
+    /// As large as the first reference picture, with what is to be changed of that. See [`crate::canvas::paint::Sent`].
+    pub mask: Option<(Format, &'a [u8])>,
 }
+
+/// The subscription's side has no field for a mask, and says nothing when it gets one: Codex's own `ImageEditRequest` has none. So
+/// it is shown where the change goes. That picture is the last one, so that the person's own keep their numbers.
+const COVERED: &str = "\n\nThe last image is only a guide: it is the first image with one area covered in flat magenta. Make the \
+     change in that area of the first image and nowhere else. If only a thing is named above, it takes the place of what is in \
+     that area now and fits inside it. Everything outside the area stays exactly as it is in the first image. No magenta is left \
+     in the result.";
 
 /// The address and the JSON body for one picture. OpenAI's is `generations` without reference pictures and `edits` with
 /// them, each as a data URL; the first is the one edited.
@@ -312,7 +319,9 @@ pub fn request(
         ),
         // Only what is known to be taken there; what is "auto" is left out.
         Lane::Account => {
-            let mut fields = json!({"model": ACCOUNT_MODEL, "prompt": sized(prompt, &params.size)});
+            let told = more.mask.map(|_| format!("{prompt}{COVERED}"));
+            let prompt = sized(told.as_deref().unwrap_or(prompt), &params.size);
+            let mut fields = json!({"model": ACCOUNT_MODEL, "prompt": prompt});
             for (name, value) in [("size", &params.size), ("quality", &params.quality)] {
                 if value != "auto" {
                     fields[name] = json!(value);
@@ -334,8 +343,12 @@ pub fn request(
         return (generations, body.into_bytes());
     }
     // The pictures are appended by hand, so each is encoded once, straight into the body.
-    let mask = more.mask.map(|m| (Format::Png, m));
-    let all = references.iter().copied().chain(mask);
+    let (mask, covered) = match lane {
+        Lane::Account => (None, more.mask),
+        _ => (more.mask, None),
+    };
+    let pictures = references.iter().copied().chain(covered);
+    let all = pictures.clone().chain(mask);
     body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 64).sum());
     body.pop();
     let picture = |body: &mut String, (format, bytes): (Format, &[u8])| {
@@ -350,11 +363,11 @@ pub fn request(
         picture(&mut body, mask);
     }
     body.push_str(",\"images\":[");
-    for (i, reference) in references.iter().enumerate() {
+    for (i, reference) in pictures.enumerate() {
         if i > 0 {
             body.push(',');
         }
-        picture(&mut body, *reference);
+        picture(&mut body, reference);
     }
     body.push_str("]}");
     (edits, body.into_bytes())
@@ -385,7 +398,7 @@ fn interaction(
     // Google keeps the exchange for weeks unless it is told not to.
     let fields = json!({"model": params.model, "response_format": wanted, "store": false});
     let mut body = fields.to_string();
-    let mask = more.mask.map(|m| (Format::Png, m));
+    let mask = more.mask;
     let all = references.iter().copied().chain(mask);
     body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 160).sum());
     body.pop();
@@ -1027,7 +1040,7 @@ mod tests {
     fn what_is_painted_and_a_clear_background_are_asked_for_in_each_service_s_way() {
         let more = More {
             clear: true,
-            mask: Some(b"abc"),
+            mask: Some((Format::Png, b"abc")),
         };
         let two: [(Format, &[u8]); 2] = [(Format::Png, b"de"), (Format::Jpeg, b"de")];
         let ask = |lane, p: &Params| {
@@ -1038,8 +1051,17 @@ mod tests {
             let body = ask(lane, &Settings::default().params(lane));
             assert_eq!(body["background"], "transparent");
             assert_eq!(body["output_format"], "png");
-            assert_eq!(body["mask"]["image_url"], "data:image/png;base64,YWJj");
-            assert_eq!(body["images"].as_array().unwrap().len(), 2);
+            let mask = "data:image/png;base64,YWJj";
+            let pictures = body["images"].as_array().unwrap();
+            let told = body["prompt"].as_str().unwrap().contains("magenta");
+            if lane == Lane::Key {
+                assert_eq!(body["mask"]["image_url"], mask);
+                assert_eq!((pictures.len(), told), (2, false));
+            } else {
+                assert!(body["mask"].is_null(), "it is not looked at there");
+                assert_eq!((pictures.len(), told), (3, true));
+                assert_eq!(pictures[2]["image_url"], mask);
+            }
         }
         let p = gemini("auto", "4K");
         assert!(p.can());

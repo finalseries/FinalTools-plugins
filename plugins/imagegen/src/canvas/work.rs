@@ -148,7 +148,7 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
     let borrowed: Vec<(Format, &[u8])> = references.iter().map(|r| (r.0, &r.1[..])).collect();
     let more = More {
         clear: order.clear,
-        mask: mask.as_deref(),
+        mask: mask.as_ref().map(|m| (m.0, &m.1[..])),
     };
     let prompt = said.as_deref().unwrap_or(&order.prompt);
     let (url, body) = api::request(lane, prompt, &params, &borrowed, more);
@@ -285,12 +285,22 @@ fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
     const CHANGED: &str = "ChatGPT 登录已经换过或退出，再试一次";
     const LATER: &str = "ChatGPT 登录过期了，续期没有成功；检查网络后再试";
     let _one = ways.safe.renew();
-    let old = ways.safe.load().session.ok_or(CHANGED)?;
+    let wallet = ways.safe.load();
+    let by_codex = wallet.by_codex();
+    let old = wallet.account().ok_or(CHANGED)?.clone();
     if old.account != account {
         return Err(CHANGED.into());
     }
     if old.access != access {
         return Ok(old);
+    }
+    if by_codex {
+        ways.safe.codex().renew();
+        let new = ways.safe.codex().read();
+        let new = new.filter(|new| new.account == account && new.access != access);
+        return new.ok_or_else(|| {
+            "Codex 的登录过期了，没能续上：打开 Codex 看看要不要重新登录，或在「登录和密钥」里换一种".into()
+        });
     }
     let body = chatgpt::ask_renewal(&old);
     let answer = (ways.post)(chatgpt::TOKEN, &chatgpt::json_headers(), &body);
@@ -593,7 +603,9 @@ pub mod tests {
                 return Ok(say(500, json!({})));
             }
             let body: Value = serde_json::from_slice(body).unwrap();
-            assert!(body["mask"]["image_url"].is_string());
+            // The picture, and where on it.
+            assert_eq!(body["images"].as_array().unwrap().len(), 2);
+            assert!(body["prompt"].as_str().unwrap().contains("magenta"));
             assert_eq!(body["size"], "1152x576");
             assert_eq!(body["background"], "transparent");
             let wide = body["prompt"].as_str().unwrap().starts_with('猫');
@@ -637,6 +649,32 @@ pub mod tests {
         let mut old = order;
         old.paint.as_mut().unwrap().of = "old.png".into();
         assert!(go(&ways, &old).0.unwrap_err().contains("重新涂"));
+    }
+
+    #[test]
+    fn codex_renews_its_own_sign_in() {
+        use crate::codex::{tests::sign_in, Codex};
+        let (folder, home) = (Folder::new(), Folder::new());
+        sign_in(&home.0, "codex-1", "acc");
+        let mut ways = ways(&folder, |url, headers, _| {
+            assert_ne!(url, chatgpt::TOKEN, "that is for Codex to do");
+            let new = api::header(headers, "authorization").unwrap() == "Bearer codex-2";
+            Ok(if new {
+                drawn(&png(3, 3, [5; 3]))
+            } else {
+                say(401, json!({}))
+            })
+        });
+        let with = |ways: &mut Ways, codex| ways.safe = ways.safe.clone().with(codex);
+        // It could not.
+        with(&mut ways, Codex::of(Some(home.0.clone()), || ()));
+        let why = go(&ways, &order(vec![])).0.unwrap_err();
+        assert!(why.contains("打开 Codex"), "{why}");
+        let own = home.0.clone();
+        let renew = move || sign_in(&own, "codex-2", "acc");
+        with(&mut ways, Codex::of(Some(home.0.clone()), renew));
+        assert_eq!(go(&ways, &order(vec![])).0.unwrap().0.size, (3, 3));
+        assert_eq!(ways.safe.load().session, Some(session(1)), "left alone");
     }
 
     #[test]

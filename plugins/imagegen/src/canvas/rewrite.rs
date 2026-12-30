@@ -65,8 +65,12 @@ fn rules(wish: Wish) -> String {
     }
     if wish.painted {
         rules.push_str(
-            "- Only an area that the person painted over is changed. Say that the change is made in the marked area, and that it \
-             fits the light and the perspective around it.\n",
+            "- The person painted over an area, and only that is changed. Call it the marked area, and say that the change fits the \
+             light and the perspective around it.\n\
+             - A bare thing without a verb is wanted instead of what is in the marked area: write that all that is there now is \
+             replaced by it, never that it is added.\n\
+             - With a verb, such as add, put on, wear, remove or turn into, write that very action on what is in the marked area, \
+             and nothing of replacing: what is there stays unless the action takes it away.\n",
         );
     }
     if wish.clear {
@@ -255,6 +259,7 @@ mod tests {
         assert!(!change.contains("90 words"));
         assert!(change.contains("2 picture(s)") && change.contains("marked area"));
         assert!(change.contains("transparent"));
+        assert!(change.contains("never that it is added"));
         assert!(worth("猫") && !worth(&"长".repeat(LONG + 1)));
     }
 

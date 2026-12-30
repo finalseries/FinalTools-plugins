@@ -133,9 +133,18 @@ impl Desk {
         let line = match (pays, draw.lane, count) {
             (false, Lane::Account, _) => "先登录 ChatGPT，或填一个密钥，就能画了".to_string(),
             (false, ..) => "先填好密钥，或登录 ChatGPT，就能画了".to_string(),
-            (true, Lane::Account, 0) => "用 ChatGPT 订阅画，不另收费。".to_string(),
             (true, Lane::Account, _) => {
-                "用 ChatGPT 订阅画，不另收费。也可以把上面的图拖下来接着改。".to_string()
+                let who = if self.wallet.by_codex() {
+                    "用 Codex 登录的 ChatGPT 订阅画，不另收费。"
+                } else {
+                    "用 ChatGPT 订阅画，不另收费。"
+                };
+                let more = if count > 0 {
+                    "也可以把上面的图拖下来接着改。"
+                } else {
+                    ""
+                };
+                format!("{who}{more}")
             }
             (true, ..) => format!("用 {} 画，从你的密钥扣。", draw.model_name()),
         };

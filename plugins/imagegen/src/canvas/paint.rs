@@ -3,12 +3,13 @@
 
 use std::io::Cursor;
 
+use image::codecs::jpeg::JpegEncoder;
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, GrayImage, ImageFormat, Luma, RgbaImage};
+use image::{DynamicImage, GrayImage, ImageFormat, Luma, Rgb, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 
 use super::book;
-use crate::api::Lane;
+use crate::api::{Format, Lane};
 
 /// One stroke of the brush. All in widths of the picture, so that it fits whatever size that is seen in.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -52,6 +53,8 @@ const FINE: u32 = 1024;
 const SENT: u32 = 2048;
 /// Google takes no smaller side than this.
 const LEAST: u32 = 512;
+/// What covers the paint where a service is shown it. The prompt names it.
+const MAGENTA: [u8; 3] = [255, 0, 255];
 /// OpenAI's limits for a picture's size: in steps, in all, and how long to how wide.
 const STEP: u32 = 16;
 const LEAST_PIXELS: f32 = 655_360.;
@@ -112,8 +115,9 @@ pub struct Painted {
 /// What a service gets of it.
 pub struct Sent {
     pub picture: Vec<u8>,
-    /// As large as the picture. OpenAI wants the paint to be clear, and Google wants it white on black.
-    pub mask: Vec<u8>,
+    /// As large as the picture. OpenAI wants the paint to be clear, and Google wants it white on black. The subscription has no
+    /// place for either, and gets the picture with the paint on it.
+    pub mask: (Format, Vec<u8>),
     /// The size to ask OpenAI for, if it draws one of this shape.
     pub size: Option<String>,
 }
@@ -141,30 +145,44 @@ impl Painted {
         let of = |side: u32| ((side as f32 * scale).round() as u32).max(1);
         let size = (of(w), of(h));
         let picture = if size == (w, h) {
-            png(self.picture.clone())
+            self.picture.clone()
         } else {
-            let filter = FilterType::CatmullRom;
-            png(imageops::resize(&self.picture, size.0, size.1, filter))
-        }?;
+            imageops::resize(&self.picture, size.0, size.1, FilterType::CatmullRom)
+        };
         let area = imageops::resize(&self.area, size.0, size.1, FilterType::Triangle);
-        let mask = if lane == Lane::Gemini {
-            let mask = GrayImage::from_fn(size.0, size.1, |x, y| {
-                Luma([if area.get_pixel(x, y).0[0] > 127 {
-                    255
-                } else {
-                    0
-                }])
-            });
-            write(&DynamicImage::ImageLuma8(mask))
-        } else {
-            let mask = RgbaImage::from_fn(size.0, size.1, |x, y| {
-                let there = area.get_pixel(x, y).0[0] > 127;
-                image::Rgba([0, 0, 0, if there { 0 } else { 255 }])
-            });
-            write(&DynamicImage::ImageRgba8(mask))
-        }?;
+        let there = |x, y| area.get_pixel(x, y).0[0] > 127;
+        let mask = match lane {
+            Lane::Gemini => {
+                let mask = GrayImage::from_fn(size.0, size.1, |x, y| {
+                    Luma([if there(x, y) { 255 } else { 0 }])
+                });
+                (Format::Png, write(&DynamicImage::ImageLuma8(mask))?)
+            }
+            Lane::Key => {
+                let mask = RgbaImage::from_fn(size.0, size.1, |x, y| {
+                    image::Rgba([0, 0, 0, if there(x, y) { 0 } else { 255 }])
+                });
+                (Format::Png, write(&DynamicImage::ImageRgba8(mask))?)
+            }
+            Lane::Account => {
+                // What is clear would be black in a JPEG.
+                let covered = RgbImage::from_fn(size.0, size.1, |x, y| {
+                    let [r, g, b, a] = picture.get_pixel(x, y).0;
+                    let on_white = |c: u8| 255 - ((255 - u32::from(c)) * u32::from(a) / 255) as u8;
+                    Rgb(if there(x, y) {
+                        MAGENTA
+                    } else {
+                        [r, g, b].map(on_white)
+                    })
+                });
+                let mut out = Vec::new();
+                let to = JpegEncoder::new_with_quality(&mut out, 90);
+                covered.write_with_encoder(to).ok()?;
+                (Format::Jpeg, out)
+            }
+        };
         Some(Sent {
-            picture,
+            picture: png(picture)?,
             mask,
             size: asked(size),
         })
@@ -304,7 +322,7 @@ mod tests {
     fn each_service_gets_the_mask_it_wants() {
         let painted = Painted::new(&flat(400, 200, [7; 3]), &stroke()).unwrap();
         let sent = painted.send(Lane::Key).unwrap();
-        let (picture, mask) = (open(&sent.picture), open(&sent.mask));
+        let (picture, mask) = (open(&sent.picture), open(&sent.mask.1));
         assert_eq!(
             (picture.dimensions(), mask.dimensions()),
             ((400, 200), (400, 200))
@@ -312,8 +330,19 @@ mod tests {
         assert_eq!(mask.get_pixel(140, 80).0[3], 0);
         assert_eq!(mask.get_pixel(300, 80).0[3], 255);
         assert_eq!(sent.size.unwrap(), "1152x576");
+        let sent = painted.send(Lane::Account).unwrap();
+        let (picture, covered) = (open(&sent.picture), open(&sent.mask.1));
+        assert_eq!(sent.mask.0, Format::Jpeg);
+        assert_eq!(picture.get_pixel(140, 80).0, [7, 7, 7, 255]);
+        assert_eq!(covered.dimensions(), (400, 200));
+        let near = |x, y, c: [u8; 3]| {
+            let is = covered.get_pixel(x, y).0;
+            assert!((0..3).all(|i| is[i].abs_diff(c[i]) < 6), "{is:?}");
+        };
+        near(140, 80, MAGENTA);
+        near(300, 80, [7; 3]);
         let sent = painted.send(Lane::Gemini).unwrap();
-        let (picture, mask) = (open(&sent.picture), open(&sent.mask));
+        let (picture, mask) = (open(&sent.picture), open(&sent.mask.1));
         assert_eq!(
             (picture.dimensions(), mask.dimensions()),
             ((1024, 512), (1024, 512))
