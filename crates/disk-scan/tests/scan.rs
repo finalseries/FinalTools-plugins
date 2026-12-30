@@ -10,6 +10,12 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use disk_scan::{Entry, Id, Kind, Scan, ROOT};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_BACKUP_NAME, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 const KB: usize = 1 << 10;
 const MB: usize = 1 << 20;
@@ -466,11 +472,33 @@ fn a_pause_holds_up_no_end() {
     assert_eq!(scan.progress().files, 400);
 }
 
+/// Whoever has this right on may read every folder. An administrator's Git Bash has it on for all that it starts.
+fn without_the_right_to_back_up() {
+    unsafe {
+        let mut token = HANDLE::default();
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+        .unwrap();
+        // Without attributes it is off. A token that has no such right is left as it is.
+        let mut off = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            ..Default::default()
+        };
+        LookupPrivilegeValueW(None, SE_BACKUP_NAME, &mut off.Privileges[0].Luid).unwrap();
+        AdjustTokenPrivileges(token, false, Some(&off), 0, None, None).unwrap();
+        CloseHandle(token).unwrap();
+    }
+}
+
 /// Takes this test's own right to read a folder, and gives it back at the end.
 struct Closed(PathBuf);
 
 impl Closed {
     fn new(folder: PathBuf) -> Closed {
+        without_the_right_to_back_up();
         // Everyone, by number: the name is another in each language.
         Closed::icacls(&folder, &["/deny", "*S-1-1-0:(RD)"]);
         Closed(folder)
