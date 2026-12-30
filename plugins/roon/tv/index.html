@@ -587,23 +587,24 @@ class Media {
     const all = new Int16Array(this.rest.length + data.length);
     all.set(this.rest);
     all.set(data, this.rest.length);
-    // Enough stays for a frame, should nothing more come.
-    this.rest = all.subarray(this.puts(all, Math.max(0, all.length / 2 - LEAST)) * 2);
+    // What is too little for a frame waits for more, or for the end.
+    const few = all.length / 2 < LEAST;
+    this.rest = few ? all : new Int16Array(0);
+    if (!few) this.puts(all);
     this.goes();
   }
 
   end() {
-    this.puts(this.rest, this.rest.length / 2);
+    if (this.rest.length) this.puts(this.rest);
     this.rest = new Int16Array(0);
     this.ends = true;
     this.goes();
   }
 
-  /** Puts so many of these samples on their way, or a few less where they are too few for a frame. Gives back how many. */
-  puts(data, all) {
-    const frames = [], counts = [], least = all < data.length / 2 ? LEAST : 1;
-    let from = 0;
-    while (all - from >= least) {
+  /** Puts these samples on their way. */
+  puts(data) {
+    const all = data.length / 2, frames = [], counts = [];
+    for (let from = 0; from < all;) {
       let count = Math.min(BLOCK, all - from);
       // None is left over that is too few.
       if (all - from > count && all - from - count < LEAST) count -= LEAST;
@@ -611,9 +612,8 @@ class Media {
       counts.push(count);
       from += count;
     }
-    if (from) this.queue.push(...pieced(++this.number, this.made, frames, counts));
-    this.made += from;
-    return from;
+    this.queue.push(...pieced(++this.number, this.made, frames, counts));
+    this.made += all;
   }
 
   plays() {
@@ -641,7 +641,7 @@ class Media {
 
   starts() {
     const { player, queue, ends, from, made } = this, ahead = this.ahead();
-    if (sound.held || !player.paused || !(ahead >= FIRST || ends && !queue.length && ahead > 0 && this.hears() < from + made)) return;
+    if (sound.held || !player.paused || !(ahead >= FIRST - 1e-4 || ends && !queue.length && ahead > 0 && this.hears() < from + made)) return;
     this.moved[1] = performance.now();
     // More came after it was over, and it would begin at the beginning.
     if (this.over !== null) [player.currentTime, this.over] = [this.over, null];
@@ -664,8 +664,8 @@ class Media {
     this.goes();
     const t = performance.now(), at = this.hears();
     while (this.kept.length > 1 && this.kept[1].from <= at) this.kept.shift();
-    // By what came, not by what the player took of it: it may take nothing.
-    const left = this.from + this.came - at, waits = this.ends ? left > 0 : left > FIRST * this.rate + LEAST * 2;
+    // By what came, and not by what the player took of it: it may never open, or take nothing. With so much it is to go on.
+    const left = this.from + this.came - at, waits = this.ends ? left > 0 : left >= FIRST * this.rate;
     if (at !== this.moved[0] || sound.held || !waits) this.moved = [at, t];
     else if (t - this.moved[1] > STARTS) this.fails("it does not begin");
   }
