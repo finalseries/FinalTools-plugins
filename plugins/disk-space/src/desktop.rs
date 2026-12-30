@@ -2,6 +2,17 @@
 
 use std::path::{Path, PathBuf};
 
+pub(crate) use native::real_path;
+
+/// Only its thread for the shell's objects. Its `recycle` is for small files: Windows deletes a file that is too large for
+/// the bin through it, without a word. [`native`] has what cannot do that.
+#[allow(unsafe_code, dead_code)]
+#[path = "../../../shared/recycle.rs"]
+mod recycle;
+
+#[allow(unsafe_code)]
+mod native;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Drive {
     /// `C:\`

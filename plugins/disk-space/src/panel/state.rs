@@ -1,0 +1,681 @@
+//! What the panel is about and what happens to it. It does nothing that takes long: that is a [`Work`], which its caller has done
+//! on a thread, and what came of it comes back as a [`Done`].
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use ft_plugin_guest::core::protocol::Level;
+use ft_plugin_guest::core::ui::Event;
+
+use super::rings::{parse, Extra};
+use super::source::{Entry, Id, Kind, Reading, ROOT};
+use super::words;
+use crate::desktop::{Binned, Desktop, Drive};
+use crate::guard::Verdict;
+
+/// Rows of the list. Who looks for a smaller one opens its folder or types its name.
+pub const ROWS: usize = 200;
+/// Entries of a folder a name is looked for in.
+const SEARCHED: usize = 50_000;
+
+/// What may take long.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Work {
+    Drives,
+    Choose,
+    Start {
+        turn: u32,
+        root: PathBuf,
+    },
+    /// The scan has ended: how full the drives are now.
+    Settle {
+        turn: u32,
+    },
+    Reveal(PathBuf),
+    Recycle {
+        turn: u32,
+        id: Id,
+        path: PathBuf,
+    },
+}
+
+pub enum Done {
+    Drives(Vec<Drive>),
+    Chosen(Option<PathBuf>),
+    Started(u32, io::Result<Arc<dyn Reading>>),
+    Settled(u32, Vec<Drive>),
+    /// None when another one was still being moved, of a panel before this one.
+    Recycled(u32, Id, Option<Binned>),
+    Revealed,
+}
+
+pub enum View {
+    Start,
+    Look(Box<Look>),
+}
+
+/// A drive or a folder that is looked at.
+pub struct Look {
+    pub root: PathBuf,
+    /// None until it is open.
+    pub reading: Option<Arc<dyn Reading>>,
+    pub open: Id,
+    /// The file that was pressed last.
+    pub marked: Option<Id>,
+    pub hues: HashMap<Id, u8>,
+    /// The person ended the scan, so not all was read.
+    pub stopped: bool,
+    /// The scan has ended, and how full the drives were then is known.
+    pub settled: bool,
+    /// What went to the recycle bin after that, and still is on the drive.
+    pub binned: u64,
+    pub verdict: Option<Verdict>,
+    pub step: Step,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Look,
+    /// Whether this is to go to the recycle bin.
+    Ask(Target),
+    Moving(Target),
+}
+
+/// What the actions are about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub id: Id,
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+    pub files: u64,
+    pub folder: bool,
+    /// Why it had better stay.
+    pub careful: Option<&'static str>,
+}
+
+/// What was typed before a scan.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Meant {
+    Nothing,
+    Place(PathBuf),
+    NoDrive(char),
+    Unknown,
+}
+
+pub struct State {
+    desktop: Arc<dyn Desktop>,
+    /// The drive Windows is on, such as `C:`.
+    system: String,
+    /// FinalTools draws rings.
+    pub rings: bool,
+    /// It draws small cards of dials.
+    pub stacks: bool,
+    pub drives: Option<Vec<Drive>>,
+    pub view: View,
+    pub choosing: bool,
+    text: String,
+    /// What is still in the box of what was done already. It says nothing until it is another text.
+    spent: Option<String>,
+    /// Which scan of this panel this is.
+    turn: u32,
+    notices: Vec<(String, Level)>,
+    /// The scans nobody looks at any more.
+    over: Vec<Arc<dyn Reading>>,
+}
+
+impl State {
+    pub fn new(desktop: Arc<dyn Desktop>, system: String, rings: bool, stacks: bool) -> State {
+        State {
+            desktop,
+            system,
+            rings,
+            stacks,
+            drives: None,
+            view: View::Start,
+            choosing: false,
+            text: String::new(),
+            spent: None,
+            turn: 0,
+            notices: Vec::new(),
+            over: Vec::new(),
+        }
+    }
+
+    /// The scans that are over. Letting go of one waits for its threads, which a drive may hold up: for a thread.
+    pub fn over(&mut self) -> Vec<Arc<dyn Reading>> {
+        std::mem::take(&mut self.over)
+    }
+
+    pub fn notices(&mut self) -> Vec<(String, Level)> {
+        std::mem::take(&mut self.notices)
+    }
+
+    fn say(&mut self, text: impl Into<String>, level: Level) {
+        self.notices.push((text.into(), level));
+    }
+
+    pub fn turn(&self) -> u32 {
+        self.turn
+    }
+
+    pub fn typed(&mut self, text: &str) {
+        self.text = text.into();
+        if self.spent.as_deref() != Some(text) {
+            self.spent = None;
+        }
+    }
+
+    /// What is typed, unless it was used already.
+    pub fn text(&self) -> &str {
+        match self.spent {
+            Some(_) => "",
+            None => self.text.trim(),
+        }
+    }
+
+    pub fn meant(&self) -> Meant {
+        let text = self.text().trim_matches('"').trim();
+        if text.is_empty() {
+            return Meant::Nothing;
+        }
+        let letter = text.trim_end_matches(['\\', '/']).trim_end_matches(':');
+        if let (1, Some(c)) = (letter.len(), letter.chars().next()) {
+            if !c.is_ascii_alphabetic() {
+                return Meant::Unknown;
+            }
+            let root = PathBuf::from(format!("{}:\\", c.to_ascii_uppercase()));
+            let known = self.drives.is_none() || self.drive(&root).is_some();
+            return if known {
+                Meant::Place(root)
+            } else {
+                Meant::NoDrive(c.to_ascii_uppercase())
+            };
+        }
+        // Whether it is there is found out when it is opened: a server that does not answer would hold up what is typed.
+        match std::path::absolute(text) {
+            Ok(path) if Path::new(text).is_absolute() => Meant::Place(path.components().collect()),
+            _ => Meant::Unknown,
+        }
+    }
+
+    pub fn drive(&self, root: &Path) -> Option<&Drive> {
+        let same = |d: &&Drive| {
+            let (a, b) = (d.root.to_string_lossy(), root.to_string_lossy());
+            a.eq_ignore_ascii_case(&b)
+        };
+        self.drives.iter().flatten().find(same)
+    }
+
+    pub fn system_drive(&self) -> Option<&Drive> {
+        let all = self.drives.iter().flatten();
+        all.clone()
+            .find(|d| self.is_system(&d.root))
+            .or_else(|| all.clone().next())
+    }
+
+    fn is_system(&self, root: &Path) -> bool {
+        letter(root).eq_ignore_ascii_case(&self.system)
+    }
+
+    /// What a drive or a folder that is looked at is called.
+    pub fn title(&self, root: &Path) -> String {
+        if !is_drive(root) {
+            let name = root.file_name().unwrap_or(root.as_os_str());
+            return words::title(&name.to_string_lossy());
+        }
+        let label = self.drive(root).map_or("", |d| d.label.trim());
+        let name = match label {
+            _ if self.is_system(root) => "系统盘",
+            "" => "本地磁盘",
+            label => label,
+        };
+        format!("{} ({})", words::title(name), letter(root))
+    }
+
+    pub fn event(&mut self, event: Event) -> Option<Work> {
+        match event {
+            Event::Clicked { id } => match id.as_str() {
+                "rings" => self.act("up"),
+                id => self.act(id),
+            },
+            Event::Acted { action, .. } => self.act(&action),
+            Event::RowButton { list, row, .. } if list == "drives" => self.look_at(&row),
+            Event::RowClicked { list, row } if list == "drives" || list == "more" => {
+                self.look_at(&row)
+            }
+            Event::RowClicked { row, .. } => self.press(&row),
+            Event::SliceClicked { slice, .. } => self.press(&slice),
+            // Told only where no action takes Enter: with the text the panel was opened with, and at a question.
+            Event::Entered { .. } => match &self.view {
+                View::Start if self.meant() != Meant::Nothing => self.act("go"),
+                View::Look(look) if matches!(look.step, Step::Ask(_)) => self.act("no"),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn act(&mut self, action: &str) -> Option<Work> {
+        let View::Look(look) = &mut self.view else {
+            return match action {
+                "go" => match self.meant() {
+                    Meant::Place(root) => Some(self.begin(root)),
+                    Meant::Nothing => {
+                        let root = self.system_drive()?.root.clone();
+                        Some(self.begin(root))
+                    }
+                    Meant::NoDrive(_) | Meant::Unknown => None,
+                },
+                "choose" if !self.choosing => {
+                    self.choosing = true;
+                    Some(Work::Choose)
+                }
+                "again" => Some(Work::Drives),
+                _ => None,
+            };
+        };
+        match (&look.step, action) {
+            (Step::Moving(_), _) => None,
+            (Step::Ask(target), "yes") => {
+                let work = Work::Recycle {
+                    turn: self.turn,
+                    id: target.id,
+                    path: target.path.clone(),
+                };
+                look.step = Step::Moving(target.clone());
+                Some(work)
+            }
+            (Step::Ask(_), "no") => {
+                look.step = Step::Look;
+                None
+            }
+            (Step::Ask(_), _) => None,
+            (Step::Look, "first") => {
+                let first = self.first()?;
+                self.press_entry(&first)
+            }
+            (Step::Look, "where") => look.target().map(|t| Work::Reveal(t.path)),
+            (Step::Look, "move") => {
+                self.ask();
+                None
+            }
+            (Step::Look, "up") => {
+                let up = look.reading.as_ref()?.parent(look.open)?;
+                self.open(up);
+                None
+            }
+            (Step::Look, "stop") if look.scanning() => {
+                look.reading.as_ref()?.stop();
+                look.stopped = true;
+                None
+            }
+            (Step::Look, "rescan") => {
+                let root = look.root.clone();
+                Some(self.begin(root))
+            }
+            (Step::Look, "drives") => Some(self.leave()),
+            _ => None,
+        }
+    }
+
+    /// To the drives, and how full they are by now.
+    fn leave(&mut self) -> Work {
+        self.end();
+        self.spend();
+        self.view = View::Start;
+        Work::Drives
+    }
+
+    /// Nobody waits for the scan any more.
+    pub fn end(&mut self) {
+        if let View::Look(look) = &mut self.view {
+            if let Some(reading) = look.reading.take() {
+                reading.stop();
+                self.over.push(reading);
+            }
+        }
+    }
+
+    fn spend(&mut self) {
+        self.spent = Some(self.text.clone());
+    }
+
+    fn look_at(&mut self, row: &str) -> Option<Work> {
+        let View::Start = self.view else { return None };
+        let mut drives = self.drives.iter().flatten().enumerate();
+        let root = drives
+            .find(|(n, d)| drive_key(*n, d) == row)?
+            .1
+            .root
+            .clone();
+        Some(self.begin(root))
+    }
+
+    fn begin(&mut self, root: PathBuf) -> Work {
+        self.end();
+        self.spend();
+        self.turn += 1;
+        self.view = View::Look(Box::new(Look {
+            root: root.clone(),
+            reading: None,
+            open: ROOT,
+            marked: None,
+            hues: HashMap::new(),
+            stopped: false,
+            settled: false,
+            binned: 0,
+            verdict: None,
+            step: Step::Look,
+        }));
+        Work::Start {
+            turn: self.turn,
+            root,
+        }
+    }
+
+    /// A row or a slice was pressed: a folder is opened, a file marked.
+    fn press(&mut self, key: &str) -> Option<Work> {
+        let View::Look(look) = &mut self.view else {
+            return None;
+        };
+        let entry = look.reading.as_ref()?.entry(parse(key)?)?;
+        match look.step {
+            Step::Moving(_) => return None,
+            // Something else is looked at, so the question is over.
+            Step::Ask(_) => look.step = Step::Look,
+            Step::Look => {}
+        }
+        self.press_entry(&entry)
+    }
+
+    fn press_entry(&mut self, entry: &Entry) -> Option<Work> {
+        let View::Look(look) = &mut self.view else {
+            return None;
+        };
+        match entry.kind {
+            Kind::Folder => self.open(entry.id),
+            Kind::File => {
+                look.marked = (look.marked != Some(entry.id)).then_some(entry.id);
+                self.aim();
+            }
+            Kind::Small => {}
+        }
+        None
+    }
+
+    fn open(&mut self, id: Id) {
+        self.spend();
+        if let View::Look(look) = &mut self.view {
+            (look.open, look.marked, look.step) = (id, None, Step::Look);
+        }
+        self.aim();
+    }
+
+    /// Whether what the actions are about may be moved. Kept, for the panel is drawn often.
+    fn aim(&mut self) {
+        if let View::Look(look) = &mut self.view {
+            let target = look.target().filter(|t| !is_drive(&t.path));
+            look.verdict = target.map(|t| self.desktop.verdict(&t.path));
+        }
+    }
+
+    fn ask(&mut self) {
+        self.aim();
+        let View::Look(look) = &mut self.view else {
+            return;
+        };
+        let (Some(mut target), Some(verdict)) = (look.target(), look.verdict) else {
+            return;
+        };
+        target.careful = match verdict {
+            Verdict::Allowed => None,
+            Verdict::Careful(why) => Some(why),
+            Verdict::Never(why) => return self.say(why, Level::Warning),
+        };
+        look.step = Step::Ask(target);
+    }
+
+    pub fn did(&mut self, done: Done) -> Option<Work> {
+        match done {
+            Done::Drives(drives) => self.drives = Some(drives),
+            Done::Chosen(folder) => {
+                self.choosing = false;
+                // They may have gone on without it.
+                if let (View::Start, Some(folder)) = (&self.view, folder) {
+                    return Some(self.begin(folder));
+                }
+            }
+            Done::Started(turn, result) => return self.started(turn, result),
+            Done::Settled(turn, drives) => {
+                self.drives = Some(drives);
+                if let View::Look(look) = &mut self.view {
+                    look.settled |= turn == self.turn;
+                }
+            }
+            Done::Recycled(turn, id, binned) if turn == self.turn => {
+                return self.recycled(id, binned)
+            }
+            Done::Recycled(..) | Done::Revealed => {}
+        }
+        None
+    }
+
+    fn started(&mut self, turn: u32, result: io::Result<Arc<dyn Reading>>) -> Option<Work> {
+        let View::Look(look) = &mut self.view else {
+            self.over.extend(result);
+            return None;
+        };
+        if turn != self.turn || look.reading.is_some() {
+            self.over.extend(result);
+            return None;
+        }
+        match result {
+            Ok(reading) => {
+                look.reading = Some(reading);
+                self.aim();
+                None
+            }
+            Err(_) => {
+                let root = look.root.clone();
+                let title = self.title(&root);
+                self.view = View::Start;
+                // What was typed is still there to be put right.
+                self.spent = None;
+                let what = words::quoted(&title);
+                self.say(
+                    format!("打不开{what}，它可能不在了，或没有权限"),
+                    Level::Warning,
+                );
+                Some(Work::Drives)
+            }
+        }
+    }
+
+    fn recycled(&mut self, id: Id, binned: Option<Binned>) -> Option<Work> {
+        let View::Look(look) = &mut self.view else {
+            return None;
+        };
+        let Step::Moving(target) = std::mem::replace(&mut look.step, Step::Look) else {
+            return None;
+        };
+        let reading = look.reading.clone()?;
+        // It may have grown while it was being read.
+        let size = reading.entry(id).map_or(target.size, |e| e.size);
+        let (said, level) = match binned {
+            Some(Binned::Done) => (
+                format!("已移到回收站，清空回收站后才会腾出 {}", words::size(size)),
+                Level::Info,
+            ),
+            Some(Binned::WouldDelete) => (
+                "没有移走：回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删".into(),
+                Level::Warning,
+            ),
+            Some(Binned::Gone) => ("它已经不在了，已从这里去掉".into(), Level::Info),
+            Some(Binned::Changed) => (
+                "没有移走：它和扫描时不一样了，请重新扫描后再看".into(),
+                Level::Warning,
+            ),
+            Some(Binned::Refused) => (
+                "没有移走：它正在使用，或没有权限。关掉用到它的程序再试一次".into(),
+                Level::Warning,
+            ),
+            None => ("上一次还没移完，请等一会儿再试".into(), Level::Warning),
+        };
+        self.say(said, level);
+        if !matches!(binned, Some(Binned::Done | Binned::Gone)) {
+            self.aim();
+            return None;
+        }
+        if id == ROOT {
+            return Some(self.leave());
+        }
+        let View::Look(look) = &mut self.view else {
+            return None;
+        };
+        // Before that the scan may still come to the recycle bin and count it there.
+        if binned == Some(Binned::Done) && look.settled {
+            look.binned += size;
+        }
+        let mut above = Some(look.open);
+        while let Some(at) = above.filter(|at| *at != id) {
+            above = reading.parent(at);
+        }
+        if above.is_some() {
+            look.open = reading.parent(id).unwrap_or(ROOT);
+        }
+        reading.remove(id);
+        look.marked = look.marked.filter(|m| reading.entry(*m).is_some());
+        self.aim();
+        None
+    }
+
+    /// A moment has passed. What is to be done for the scan that has ended, if it has.
+    pub fn beat(&mut self) -> Option<Work> {
+        let View::Look(look) = &self.view else {
+            return None;
+        };
+        let ended = look.reading.is_some() && !look.scanning();
+        (ended && !look.settled).then_some(Work::Settle { turn: self.turn })
+    }
+
+    /// Whether what is shown may change by itself.
+    pub fn is_live(&self) -> bool {
+        matches!(&self.view, View::Look(look) if look.reading.is_some() && !look.settled)
+    }
+
+    /// What is in the open folder and has the name that is typed, the largest first.
+    pub fn listed(&self) -> Vec<Entry> {
+        let View::Look(look) = &self.view else {
+            return Vec::new();
+        };
+        let Some(reading) = &look.reading else {
+            return Vec::new();
+        };
+        let text = self.text().to_lowercase();
+        if text.is_empty() {
+            return reading.children(look.open, ROWS + 1);
+        }
+        let mut all = reading.children(look.open, SEARCHED);
+        all.retain(|e| e.kind != Kind::Small && self.name(look, e).to_lowercase().contains(&text));
+        all
+    }
+
+    /// What Enter opens or marks while a name is typed.
+    pub fn first(&self) -> Option<Entry> {
+        let View::Look(look) = &self.view else {
+            return None;
+        };
+        let first = (!self.text().is_empty()).then(|| self.listed().into_iter().next())??;
+        (look.marked != Some(first.id)).then_some(first)
+    }
+
+    pub fn name(&self, look: &Look, entry: &Entry) -> String {
+        if entry.id == ROOT {
+            self.title(&look.root)
+        } else if is_drive(&look.root) && entry.name.eq_ignore_ascii_case("$Recycle.Bin") {
+            "回收站".into()
+        } else {
+            words::title(&entry.name)
+        }
+    }
+
+    /// What takes up the drive besides what was found, once that is known.
+    pub fn extras(&self, look: &Look) -> Vec<Extra> {
+        let Some(reading) = look.reading.as_ref().filter(|_| look.open == ROOT) else {
+            return Vec::new();
+        };
+        let mut extras = Vec::new();
+        if let Some(drive) = self
+            .drive(&look.root)
+            .filter(|_| look.settled && !look.stopped)
+        {
+            let used = drive.total.saturating_sub(drive.free);
+            let found = reading.entry(ROOT).map_or(0, |e| e.size);
+            let other = used.saturating_sub(found).saturating_sub(look.binned);
+            if other > used / 100 {
+                extras.push(Extra {
+                    id: "other",
+                    label: "其他占用",
+                    about: "系统保留或没有权限查看",
+                    size: other,
+                });
+            }
+        }
+        if look.binned > 0 && is_drive(&look.root) {
+            extras.push(Extra {
+                id: "binned",
+                label: "刚移到回收站的",
+                about: "清空后才会腾出空间",
+                size: look.binned,
+            });
+        }
+        extras
+    }
+}
+
+impl Look {
+    pub fn scanning(&self) -> bool {
+        self.reading.as_ref().is_some_and(|r| !r.progress().done)
+    }
+
+    /// The marked file, or the open folder.
+    pub fn target(&self) -> Option<Target> {
+        let reading = self.reading.as_ref()?;
+        let id = self.marked.unwrap_or(self.open);
+        let entry = reading.entry(id)?;
+        let path = reading.path(id)?;
+        // The scan's own name of its root is a path where that is a drive.
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        Some(Target {
+            id,
+            name: name.unwrap_or(entry.name),
+            path,
+            size: entry.size,
+            files: entry.files,
+            folder: entry.kind == Kind::Folder,
+            careful: None,
+        })
+    }
+}
+
+/// The top of a drive or of a share, which never goes anywhere.
+pub fn is_drive(path: &Path) -> bool {
+    path.parent().is_none()
+}
+
+/// `C:` of `C:\`.
+fn letter(root: &Path) -> String {
+    let root = root.to_string_lossy();
+    root.trim_end_matches('\\').into()
+}
+
+/// The same for a drive however many others come and go.
+pub fn drive_key(n: usize, drive: &Drive) -> String {
+    match drive.root.to_string_lossy().chars().next() {
+        Some(c) if c.is_ascii_alphabetic() => format!("drive-{c}"),
+        _ => format!("drive-{n}"),
+    }
+}
