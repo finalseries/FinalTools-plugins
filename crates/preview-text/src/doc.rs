@@ -130,7 +130,7 @@ impl Doc {
                 } else {
                     let mut rest = Characters(line);
                     rest.nth(longest - 1);
-                    (end - rest.0.len(), rest.count())
+                    (end - rest.0.len(), hidden_count(rest))
                 };
                 if left > 0 {
                     doc.long.push(Long {
@@ -314,6 +314,26 @@ impl Doc {
     }
 }
 
+/// The rest of one line, starting at a character boundary and excluding CR and LF.
+fn hidden_count(mut rest: Characters<'_>) -> usize {
+    const BLOCK: usize = 256;
+    let mut count = 0;
+    let mut misses = 0;
+    // Stop looking for ASCII runs in dense text.
+    while misses < 8 && rest.0.len() >= BLOCK {
+        if rest.0.as_bytes()[..BLOCK].is_ascii() {
+            // Two ASCII bytes here are always separate. The last may join a mark after the block.
+            rest.0 = &rest.0[BLOCK - 1..];
+            count += BLOCK - 1;
+            misses = 0;
+        } else {
+            count += rest.by_ref().take(64).count();
+            misses += 1;
+        }
+    }
+    count + rest.count()
+}
+
 fn line_end(bytes: &[u8], start: usize) -> usize {
     memchr2(b'\r', b'\n', &bytes[start..]).map_or(bytes.len(), |n| start + n)
 }
@@ -410,6 +430,18 @@ mod tests {
         let (range, left) = doc.line(1);
         assert_eq!(doc.text(range), shown);
         assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn hidden_ascii_runs_end_on_character_boundaries() {
+        let shown = "a".repeat(LONGEST) + "\u{301}";
+        for n in [255, 256, 257, 510, 511, 512] {
+            let run = "x".repeat(n);
+            let tail = format!("{run}\u{301}👩‍🚀\t\0{run}\u{fe0f}中");
+            let doc = Doc::new(format!("{shown}{tail}\r\nnext"));
+            assert_eq!(doc.line(0), (0..shown.len(), 2 * n + 4));
+            assert_eq!(doc.text(doc.line(1).0), "next");
+        }
     }
 
     #[test]
