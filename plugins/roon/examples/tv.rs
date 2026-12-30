@@ -1,7 +1,11 @@
 //! A song from YouTube on the TV at an address, without the plug-in around it: `cargo run -p roon --example tv --
 //! <address:8009> <id of the song> [seconds [title artist]]`. With its title and artist there are its words too. It is heard there, rests, goes on, is put to another place, and goes on here
 //! without a sound. An address of this computer is a TV that is made up, and not encrypted.
+//!
+//! With `KEYS=1` it is the remote's: it only plays there for these seconds, twice in a row so that there is a next one, and tells
+//! each key the page says was `pressed`, and each `key` it makes of them.
 
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::channel;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,6 +20,7 @@ use roon::lyrics;
 use roon::player::Player;
 use roon::sood::Server;
 use roon::tube::{deck::Track, Heard, Tools, OUTPUT};
+use serde_json::{Deserializer, Value};
 
 struct Out(Arc<Mutex<Player>>);
 
@@ -44,7 +49,51 @@ impl Way for Out {
     }
 }
 
+/// A connection to the TV, of which it is told which keys came.
+struct Tap<L> {
+    line: L,
+    came: Vec<u8>,
+    began: Instant,
+}
+
+impl<L: Read> Read for Tap<L> {
+    fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
+        let length = self.line.read(to)?;
+        self.came.extend(&to[..length]);
+        // Each message has its length before it, and one text in it.
+        while let Some((long, rest)) = self.came.split_first_chunk::<4>() {
+            let long = u32::from_be_bytes(*long) as usize;
+            let Some(body) = rest.get(..long) else {
+                break;
+            };
+            let text = body.windows(2).position(|w| w == b"{\"");
+            let what = text.and_then(|at| {
+                let mut all = Deserializer::from_slice(&body[at..]).into_iter::<Value>();
+                all.next()?.ok()
+            });
+            if let Some(what) = what.filter(|w| w["t"] == "pressed" || w["t"] == "key") {
+                let at = self.began.elapsed().as_secs_f32();
+                eprintln!("{at:7.2} s: the remote {what}");
+            }
+            self.came.drain(..4 + long);
+        }
+        Ok(length)
+    }
+}
+
+impl<L: Write> Write for Tap<L> {
+    fn write(&mut self, all: &[u8]) -> io::Result<usize> {
+        self.line.write(all)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.line.flush()
+    }
+}
+
 fn main() {
+    let began = Instant::now();
+    let keys = std::env::var("KEYS").is_ok_and(|k| k == "1");
     let mut args = std::env::args().skip(1);
     let at: SocketAddr = args
         .next()
@@ -86,10 +135,16 @@ fn main() {
         }),
         false => cast::dial(),
     };
+    let dial: Dial = match keys {
+        true => Arc::new(move |at| {
+            let (line, came) = (dial(at)?, Vec::new());
+            Ok(Box::new(Tap { line, came, began }))
+        }),
+        false => dial,
+    };
     let (alive, over) = channel();
     cast::follow(player.clone(), dial, cast::Times::default(), rings, alive);
 
-    let began = Instant::now();
     let look = |what: &str, long: u64| {
         eprintln!("-- {what}");
         for _ in 0..long {
@@ -120,7 +175,7 @@ fn main() {
         artist,
         ..Track::default()
     };
-    let song = Heard::Do(Act::Now, Arc::new(vec![track]));
+    let song = Heard::Do(Act::Now, Arc::new(vec![track; if keys { 2 } else { 1 }]));
     let _ = orders.send(Input::Tube(song));
     look("here", 3);
     let tv = Tv {
@@ -134,15 +189,17 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
     }
     look("on the TV", long);
-    control("pause");
-    look("it rests", 3);
-    control("play");
-    look("it goes on", 3);
-    let (zone, to) = (OUTPUT.into(), 60);
-    lock(&player).order(Order::Seek { zone, to });
-    look("from 60 s", 6);
-    lock(&player).screen(|s| s.show(None));
-    look("here again", 4);
+    if !keys {
+        control("pause");
+        look("it rests", 3);
+        control("play");
+        look("it goes on", 3);
+        let (zone, to) = (OUTPUT.into(), 60);
+        lock(&player).order(Order::Seek { zone, to });
+        look("from 60 s", 6);
+        lock(&player).screen(|s| s.show(None));
+        look("here again", 4);
+    }
     lock(&player).close();
     let _ = orders.send(Input::Order(Order::Stop));
     let _ = over.recv_timeout(Duration::from_secs(5));

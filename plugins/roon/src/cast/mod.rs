@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 use crate::air::Far;
 use crate::lock;
 use crate::player::Player;
+use crate::session::called;
+use crate::smtc::Key;
 use find::Tv;
 use tell::Teller;
 pub use wire::{dial, Dial};
@@ -193,6 +195,32 @@ fn volume(status: &Value) -> Option<(f64, bool)> {
     Some((level, own["muted"].as_bool().unwrap_or_default()))
 }
 
+/// A key of the TV's remote, as the page tells it. It is for what the TV shows, which may have changed on the way here.
+fn key(player: &Player, what: &Value) {
+    let Some(zone) = player.live() else {
+        return;
+    };
+    let key = match what["do"].as_str() {
+        Some("play") => Key::Play,
+        Some("pause") => Key::Pause,
+        Some("prev") => Key::Previous,
+        Some("next") => Key::Next,
+        Some("seek") => {
+            let length = zone.playing.as_ref().and_then(|p| p.length);
+            let told = (what["song"].as_u64(), what["to"].as_f64(), length);
+            if let (Some(song), Some(to), Some(length)) = told {
+                let to = (to / 1000.).round().min(length).max(0.);
+                player.seek(song, to as i32);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(what) = called(zone, key) {
+        player.control(what);
+    }
+}
+
 struct Visit<'a> {
     player: &'a Arc<Mutex<Player>>,
     /// The sound for it, and whether the page said that it does not play that.
@@ -303,12 +331,12 @@ impl Visit<'_> {
         Ok(())
     }
 
-    /// The page answers that.
+    /// The page answers that, and is told that the keys of the remote are heard here.
     fn greet(&mut self) -> io::Result<()> {
         let Some(page) = &self.page else {
             return Ok(());
         };
-        let hello = json!({"t": "hello"}).to_string();
+        let hello = json!({"t": "hello", "keys": 1}).to_string();
         self.wire.send(&page.transport, SPACE, hello)
     }
 
@@ -390,6 +418,9 @@ impl Visit<'_> {
                 if std::mem::replace(&mut self.mute, mute) != mute {
                     lock(self.player).screen(|s| s.mute = mute);
                 }
+            }
+            (SPACE, _) if from_page && self.listens.is_some() && what["t"] == "key" => {
+                key(&lock(self.player), &what);
             }
             _ => {}
         }
