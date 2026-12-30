@@ -92,6 +92,8 @@ pub struct Look {
     pub afar: bool,
     /// On a TV that shows what plays ([`crate::cast`]), what the words mean is the large line and they are the small one.
     pub under_first: bool,
+    /// And it only shows it: what plays is heard where it was.
+    pub tv_silent: bool,
 }
 
 impl Default for Look {
@@ -111,6 +113,7 @@ impl Default for Look {
             classic: false,
             afar: false,
             under_first: false,
+            tv_silent: false,
         }
     }
 }
@@ -281,6 +284,7 @@ mod tests {
                 classic: true,
                 afar: true,
                 under_first: true,
+                tv_silent: true,
             },
             source: Source::YouTube,
             tube: Tube {

@@ -25,6 +25,8 @@ enum Told {
     Forget,
     /// The voice that comes is for the TV of this name.
     Tv(String),
+    /// It is heard on the TV that shows it.
+    Air(bool),
 }
 
 /// Says what it was told, and that it is the web's.
@@ -63,6 +65,10 @@ impl Voice for Fake {
 
     fn skip(&mut self) {
         self.say(Told::Skip);
+    }
+
+    fn air(&mut self, far: Option<Arc<crate::air::Far>>) {
+        self.say(Told::Air(far.is_some()));
     }
 }
 
@@ -1462,4 +1468,63 @@ fn claude_is_asked_once_and_what_it_chose_is_the_persons() {
         .news
         .try_iter()
         .any(|n| matches!(n, News::Tube(s) if is_there(&s))));
+}
+
+#[test]
+fn what_plays_goes_on_on_the_tv_that_shows_it_and_is_as_loud_as_that() {
+    let mut run = Run::plain();
+    run.does(Act::Now, &["a"]);
+    run.started();
+    run.at(40.0, true);
+    let air = |on, hush| Order::Air { on, hush };
+    run.order(air(true, false));
+    // The song is not begun anew by this one: the voice has it.
+    run.told(Told::Air(true));
+    run.stands(|s| s.airs);
+    assert_eq!(loud(&run.zone(|z| z.state == State::Playing)), None);
+    tv_said(&run, 0.2, false);
+    run.zone(|z| loud(z) == Some(20.0));
+    run.order(Order::Volume {
+        output: OUTPUT.into(),
+        to: 30.0,
+        ask: 1,
+    });
+    run.told(Told::Volume(0.3, false));
+    // It takes only some steps, and what it is in the end is shown once it is let go of.
+    tv_said(&run, 0.28, false);
+    tv_said(&run, 0.25, false);
+    let all: Vec<_> = std::iter::from_fn(|| {
+        let shown = loud(&run.zone(|_| true)).expect("it is known");
+        (shown != 25.0).then_some(shown)
+    })
+    .collect();
+    assert!(all.iter().all(|shown| *shown == 30.0), "{all:?}");
+    // The next song is not told how loud it is here.
+    run.does(Act::Now, &["b"]);
+    let all: Vec<Told> = std::iter::from_fn(|| match run.voice.recv_timeout(SOON).unwrap().1 {
+        Told::Start(..) => None,
+        told => Some(told),
+    })
+    .collect();
+    assert!(
+        !all.iter().any(|t| matches!(t, Told::Volume(..))),
+        "{all:?}"
+    );
+    // It went by itself.
+    run.order(air(false, true));
+    run.told(Told::Pause(true));
+    run.told(Told::Air(false));
+    let own = Kept::default().tube.volume;
+    run.told(Told::Volume((own / 100.0).powi(3), false));
+    let zone = run.zone(|z| loud(z) == Some(own));
+    assert_eq!(zone.state, State::Paused);
+    // A browser cannot, and with one it is heard here at once.
+    run.order(air(true, false));
+    run.stands(|s| s.airs);
+    run.order(Order::Compat(true));
+    run.stands(|s| s.compat && !s.airs);
+    run.order(air(true, false));
+    run.order(Order::Compat(false));
+    run.stands(|s| !s.compat && !s.airs);
+    run.end();
 }

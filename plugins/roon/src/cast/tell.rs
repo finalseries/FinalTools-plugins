@@ -179,6 +179,7 @@ impl Teller {
                 all.push(match &song {
                     Some(song) => json!({
                         "t": "song",
+                        "id": song.number,
                         "title": song.lines.line1.as_deref().unwrap_or("未知曲目"),
                         "artist": song.lines.line2,
                         "album": song.lines.line3,

@@ -96,20 +96,26 @@ impl Hold {
     }
 }
 
-/// A key was pressed. What it is for may have changed on the way here.
-fn press(player: &Player, key: Key) {
-    let Seen::Here(zone, _) = seen(player) else {
-        return;
-    };
-    let what = match (key, zone.main()) {
+/// What the server calls that which a key is for. None when it cannot be done now, or is so already.
+pub(crate) fn called(zone: &Zone, key: Key) -> Option<&'static str> {
+    Some(match (key, zone.main()) {
         (Key::Play, Some("play")) => "play",
         // A stream can only be stopped.
         (Key::Pause, Some(what @ ("pause" | "stop"))) => what,
         (Key::Previous, _) if zone.previous => "previous",
         (Key::Next, _) if zone.next => "next",
-        _ => return,
+        _ => return None,
+    })
+}
+
+/// A key was pressed. What it is for may have changed on the way here.
+fn press(player: &Player, key: Key) {
+    let Seen::Here(zone, _) = seen(player) else {
+        return;
     };
-    player.control(what);
+    if let Some(what) = called(zone, key) {
+        player.control(what);
+    }
 }
 
 /// Tells Windows what `player` has, each time it `rings`, until it is closed.

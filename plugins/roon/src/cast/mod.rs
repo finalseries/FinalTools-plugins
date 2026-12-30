@@ -1,5 +1,5 @@
-//! A TV that shows what plays: its cover, and its words as they are sung. It is no speaker, and what plays goes on where it
-//! does. The TV opens a page of FinalTools' own (`tv/` in this plug-in's folder), by Google Cast, and is told by this computer
+//! A TV that shows what plays: its cover, and its words as they are sung. It is heard there too, unless the person wants only
+//! to see it: what this computer plays goes there as [`crate::air`] has it. The TV opens a page of FinalTools' own (`tv/` in this plug-in's folder), by Google Cast, and is told by this computer
 //! what is on it ([`tell`]). It is found in the local network ([`find`]) and spoken with there ([`wire`]).
 //!
 //! One TV shows it at a time, the one the person chose, and only since then: it is not remembered. Who opens something else on
@@ -17,8 +17,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::air::Far;
 use crate::lock;
 use crate::player::Player;
+use crate::session::called;
+use crate::smtc::Key;
 use find::Tv;
 use tell::Teller;
 pub use wire::{dial, Dial};
@@ -98,6 +101,9 @@ pub struct Screens {
     /// And how that is, or how it ended with the one that was `last`.
     pub how: How,
     pub last: Option<Tv>,
+    /// What shows it can be heard as well, and is not although it should be.
+    pub sounds: bool,
+    pub mute: bool,
 }
 
 impl Screens {
@@ -116,12 +122,18 @@ impl Screens {
         };
         self.last = tv.clone();
         self.wanted = tv;
+        (self.sounds, self.mute) = (false, false);
+    }
+
+    /// It could be heard there.
+    pub fn is_heard(&self) -> bool {
+        self.wanted.is_some() && self.how == How::Shows && self.sounds
     }
 
     /// This one shows it now. The person may have chosen another one meanwhile.
-    fn shows(&mut self, tv: &Tv) {
+    fn shows(&mut self, tv: &Tv, sounds: bool) {
         if self.wanted.as_ref() == Some(tv) {
-            self.how = How::Shows;
+            (self.how, self.sounds) = (How::Shows, sounds);
         }
     }
 
@@ -129,6 +141,7 @@ impl Screens {
     fn ended(&mut self, tv: &Tv, why: Why) {
         if self.wanted.as_ref() == Some(tv) {
             (self.wanted, self.how) = (None, How::Not(why));
+            (self.sounds, self.mute) = (false, false);
         }
     }
 
@@ -174,8 +187,49 @@ fn page(status: &Value) -> Option<Page> {
     })
 }
 
+/// How loud the TV is, of one, and whether muted. None for one that is not made louder from here.
+fn volume(status: &Value) -> Option<(f64, bool)> {
+    let own = &status["status"]["volume"];
+    let fixed = own["controlType"] == "fixed";
+    let level = own["level"].as_f64().filter(|_| !fixed)?;
+    Some((level, own["muted"].as_bool().unwrap_or_default()))
+}
+
+/// A key of the TV's remote, as the page tells it. It is for what the TV shows, which may have changed on the way here.
+fn key(player: &Player, what: &Value) {
+    let Some(zone) = player.live() else {
+        return;
+    };
+    let key = match what["do"].as_str() {
+        Some("play") => Key::Play,
+        Some("pause") => Key::Pause,
+        Some("prev") => Key::Previous,
+        Some("next") => Key::Next,
+        Some("seek") => {
+            let length = zone.playing.as_ref().and_then(|p| p.length);
+            let told = (what["song"].as_u64(), what["to"].as_f64(), length);
+            if let (Some(song), Some(to), Some(length)) = told {
+                let to = (to / 1000.).round().min(length).max(0.);
+                player.seek(song, to as i32);
+            }
+            return;
+        }
+        _ => return,
+    };
+    if let Some(what) = called(zone, key) {
+        player.control(what);
+    }
+}
+
 struct Visit<'a> {
     player: &'a Arc<Mutex<Player>>,
+    /// The sound for it, and whether the page said that it does not play that.
+    far: &'a Far,
+    mute: bool,
+    /// How loud the TV was last.
+    volume: Option<(f64, bool)>,
+    /// What it was asked to be the last time.
+    turned: Option<(f64, bool)>,
     tv: &'a Tv,
     times: Times,
     looked: &'a Cell<u64>,
@@ -214,6 +268,7 @@ impl Visit<'_> {
         let (mut heard, mut asked, mut greeted) = (begun, begun, begun);
         while self.wanted() {
             look(self.player, self.looked);
+            self.air()?;
             if let Some(message) = self.wire.hear()? {
                 heard = Instant::now();
                 self.hear(&message, was)?;
@@ -250,12 +305,38 @@ impl Visit<'_> {
         Ok(())
     }
 
-    /// The page answers that.
+    /// Hands over the sound there is for it, and has the TV be as loud as is wanted.
+    fn air(&mut self) -> io::Result<()> {
+        let Some(page) = &self.page else {
+            return Ok(());
+        };
+        for one in self.far.take() {
+            self.wire.send(&page.transport, SPACE, one.to_string())?;
+        }
+        if let Some((level, muted)) = self.far.turns() {
+            // Each by itself: a TV takes only one of them at a time. What it was asked for last may not have been told yet, so
+            // both have to be that already.
+            let known = [self.volume, self.turned.replace((level, muted))];
+            let is = |same: &dyn Fn((f64, bool)) -> bool| match known {
+                [None, None] => false,
+                known => known.into_iter().flatten().all(same),
+            };
+            if !is(&|(was, _)| (level - was).abs() <= 1e-3) {
+                self.ask(json!({"type": "SET_VOLUME", "volume": {"level": level}}))?;
+            }
+            if !is(&|(_, mute)| muted == mute) {
+                self.ask(json!({"type": "SET_VOLUME", "volume": {"muted": muted}}))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The page answers that, and is told that the keys of the remote are heard here.
     fn greet(&mut self) -> io::Result<()> {
         let Some(page) = &self.page else {
             return Ok(());
         };
-        let hello = json!({"t": "hello"}).to_string();
+        let hello = json!({"t": "hello", "keys": 1}).to_string();
         self.wire.send(&page.transport, SPACE, hello)
     }
 
@@ -277,6 +358,10 @@ impl Visit<'_> {
             .page
             .as_ref()
             .is_some_and(|p| p.transport == message.from);
+        if (message.space.as_str(), kind) == (RECEIVER, "RECEIVER_STATUS") {
+            self.volume = volume(&what);
+            self.far.is_loud(self.volume);
+        }
         match (message.space.as_str(), kind) {
             (HEARTBEAT, "PING") => {
                 let pong = json!({"type": "PONG"}).to_string();
@@ -312,7 +397,30 @@ impl Visit<'_> {
             {
                 self.listens = Some(what["id"].clone());
                 self.teller = Teller::default();
-                lock(self.player).screen(|s| s.shows(self.tv));
+                // One from before it could be heard says nothing of that.
+                let sounds = what["sound"].as_u64().is_some_and(|s| s > 0);
+                match sounds {
+                    true => self.far.comes(),
+                    false => self.far.goes(),
+                }
+                self.mute = false;
+                lock(self.player).screen(|s| {
+                    s.shows(self.tv, sounds);
+                    s.mute = false;
+                });
+            }
+            (SPACE, _) if from_page && what["t"] == "heard" => {
+                let (id, at) = (what["id"].as_u64(), what["at"].as_f64());
+                if let (Some(id), Some(at)) = (id, at) {
+                    self.far.tells(id, at as u64);
+                }
+                let mute = what["mute"].as_bool().unwrap_or_default();
+                if std::mem::replace(&mut self.mute, mute) != mute {
+                    lock(self.player).screen(|s| s.mute = mute);
+                }
+            }
+            (SPACE, _) if from_page && self.listens.is_some() && what["t"] == "key" => {
+                key(&lock(self.player), &what);
             }
             _ => {}
         }
@@ -344,10 +452,15 @@ fn show(
     looked: &Cell<u64>,
     rings: &Receiver<()>,
 ) -> End {
+    let far = lock(player).far();
     let visit = |was: bool| -> Result<(), End> {
         let line = dial(tv.at)?;
         let mut visit = Visit {
             player,
+            far: &far,
+            mute: false,
+            volume: None,
+            turned: None,
             tv,
             times,
             looked,
@@ -358,7 +471,10 @@ fn show(
             listens: None,
             teller: Teller::default(),
         };
-        match visit.work(was, rings) {
+        let end = visit.work(was, rings);
+        // Whatever comes now, it hears nothing any more. What it did not is heard once it is back.
+        far.goes();
+        match end {
             Ok(()) => {
                 visit.leave();
                 Ok(())

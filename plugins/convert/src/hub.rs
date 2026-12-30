@@ -1,0 +1,497 @@
+//! The part that stays: hears the ring, the panel and the work, one after another on a thread of its own.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+use convert_core::{offers, To};
+use drag_ring::{Hears, Part, Ring, Say};
+use ft_plugin_guest::core::settings::{Page, Value};
+use ft_plugin_guest::core::ui::{Event, Tree};
+use ft_plugin_guest::Remote;
+
+use crate::panel::{self, Look};
+use crate::settings::{Settings, Store};
+use crate::work::{self, Done, Running};
+
+pub enum Word {
+    /// Answered when the panel has something on it.
+    Open(Remote, Sender<()>),
+    Event(Event),
+    Close,
+    Dark(bool),
+    Page(Sender<Page>),
+    Set(String, Value, Sender<Result<(), String>>),
+    /// Dropped on the ring.
+    Chosen(Vec<PathBuf>, u8),
+    /// The person wants to see what the ring said is done.
+    Clicked,
+    /// Of the piece of work of this number; None when it ended.
+    Worked(u64, Option<Done>),
+    /// Everything is to end.
+    End(Sender<()>),
+}
+
+/// The words are taken until [`Word::End`].
+pub fn start(data: PathBuf) -> Sender<Word> {
+    let (words, heard) = channel();
+    let to = words.clone();
+    std::thread::spawn(move || {
+        let mut hub = Hub::new(&data, to);
+        hub.apply();
+        hub.run(&heard);
+    });
+    words
+}
+
+/// Files that become something, all at once.
+pub struct Job {
+    number: u64,
+    pub to: To,
+    pub files: Vec<PathBuf>,
+    /// Of each file. Of one PDF of all there is one, at the first or at the one it failed at.
+    pub results: Vec<Option<Result<PathBuf, String>>>,
+    ended: bool,
+    pub cancelled: bool,
+}
+
+impl Job {
+    pub fn is_going(&self) -> bool {
+        !self.ended
+    }
+
+    pub fn failed(&self) -> usize {
+        let results = self.results.iter().flatten();
+        results.filter(|r| r.is_err()).count()
+    }
+
+    pub fn part(&self) -> f32 {
+        let done = self.results.iter().flatten().count();
+        done as f32 / self.files.len().max(1) as f32
+    }
+
+    pub fn says(&self) -> String {
+        if self.ended {
+            return panel::finished(self);
+        }
+        let done = self.results.iter().flatten().count();
+        match self.files.len() {
+            1 => format!("正在转成 {}", work::result(self.to)),
+            all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
+            all => format!("正在转换 {done} / {all}"),
+        }
+    }
+
+    /// For the same reason all of it that nothing was heard of. Of one PDF of all there is one result.
+    fn fails(&mut self, why: &str) {
+        let is_one = self.to == To::OnePdf;
+        for n in 0..self.results.len() {
+            if is_one && self.results.iter().any(Option::is_some) {
+                return;
+            }
+            self.results[n].get_or_insert_with(|| Err(why.into()));
+        }
+    }
+
+    /// The same where the ring was, where there is less room.
+    fn on_ring(&self) -> Say {
+        let all = self.files.len();
+        if !self.ended {
+            let what = if self.to == To::OnePdf {
+                "合成 PDF".into()
+            } else {
+                format!("转成 {}", work::result(self.to))
+            };
+            // Of one there is nothing to count.
+            let is_one = all == 1 || self.to == To::OnePdf;
+            let done = self.results.iter().flatten().count();
+            let count = (!is_one).then_some((done, all));
+            return Say::Going { count, what };
+        }
+        let failed = self.failed();
+        if failed == 0 {
+            return Say::Done {
+                what: self.says(),
+                then: "打开文件夹".into(),
+            };
+        }
+        let mut why = self
+            .results
+            .iter()
+            .flatten()
+            .filter_map(|r| r.as_ref().err());
+        let (what, then) = match (why.next(), self.made()) {
+            (Some(why), None) if failed == 1 || self.cancelled => work::briefly(why),
+            _ => (format!("{failed} 个没转成"), "打开面板查看".into()),
+        };
+        Say::Failed { what, then }
+    }
+
+    /// What was made first.
+    fn made(&self) -> Option<&Path> {
+        let mut results = self.results.iter().flatten();
+        results.find_map(|r| r.as_deref().ok())
+    }
+}
+
+struct Hub {
+    words: Sender<Word>,
+    store: Store,
+    ring: Option<Ring>,
+    dark: bool,
+    panel: Option<Remote>,
+    drawn: Option<Tree>,
+    picked: Vec<PathBuf>,
+    trouble: Option<String>,
+    /// The last one, going or done.
+    job: Option<Job>,
+    running: Option<Running>,
+    waiting: VecDeque<Job>,
+    /// The number of what was dropped on the ring last: only of that anything is said there. And what became of it.
+    on_ring: Option<u64>,
+    ring_made: Option<PathBuf>,
+    /// Counts them.
+    jobs: u64,
+}
+
+/// The ring's thread only asks for what names say, and leaves the rest to the hub.
+struct Ear(Sender<Word>);
+
+impl Hears for Ear {
+    fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
+        let part = |to: To| {
+            let (name, note, way) = work::on_ring(to, files);
+            Part {
+                id: work::number(to),
+                name: name.into(),
+                note: note.into(),
+                way,
+            }
+        };
+        offers(files).into_iter().map(part).collect()
+    }
+
+    fn chosen(&self, files: Vec<PathBuf>, id: u8) {
+        let _ = self.0.send(Word::Chosen(files, id));
+    }
+
+    fn clicked(&self) {
+        let _ = self.0.send(Word::Clicked);
+    }
+}
+
+impl Hub {
+    fn new(data: &Path, words: Sender<Word>) -> Hub {
+        Hub {
+            words,
+            store: Store::open(data),
+            ring: None,
+            dark: false,
+            panel: None,
+            drawn: None,
+            picked: Vec::new(),
+            trouble: None,
+            job: None,
+            running: None,
+            waiting: VecDeque::new(),
+            on_ring: None,
+            ring_made: None,
+            jobs: 0,
+        }
+    }
+
+    fn run(mut self, heard: &Receiver<Word>) {
+        while let Ok(word) = heard.recv() {
+            if let Word::End(done) = word {
+                self.end(heard);
+                let _ = done.send(());
+                return;
+            }
+            self.hear(word);
+            self.draw();
+        }
+    }
+
+    /// The work hears that it is over, and is waited for: it takes away what is not finished.
+    fn end(&mut self, heard: &Receiver<Word>) {
+        self.ring = None;
+        self.waiting.clear();
+        let Some(number) = self.running.take().and(self.job.as_ref()).map(|j| j.number) else {
+            return;
+        };
+        while let Ok(word) = heard.recv_timeout(crate::LAST) {
+            if matches!(word, Word::Worked(n, None) if n == number) {
+                return;
+            }
+        }
+    }
+
+    fn hear(&mut self, word: Word) {
+        match word {
+            Word::Open(remote, done) => {
+                (self.panel, self.drawn) = (Some(remote), None);
+                self.draw();
+                let _ = done.send(());
+            }
+            Word::Close => {
+                self.panel = None;
+                self.picked.clear();
+                // What is done was seen.
+                self.job.take_if(|j| j.ended);
+            }
+            Word::Event(event) => self.event(event),
+            Word::Dark(dark) => {
+                self.dark = dark;
+                if let Some(ring) = &self.ring {
+                    ring.dark(dark);
+                }
+            }
+            Word::Page(answer) => {
+                let _ = answer.send(panel::page(self.store.now));
+            }
+            Word::Set(id, value, answer) => {
+                let set = match (id.as_str(), value.on()) {
+                    (panel::RING, Some(on)) => self.set(on),
+                    _ => Ok(()),
+                };
+                let _ = answer.send(set);
+            }
+            Word::Chosen(files, number) => {
+                if let Some(to) = work::numbered(number) {
+                    self.add(files, to, true);
+                }
+            }
+            Word::Clicked => {
+                if let Some(made) = &self.ring_made {
+                    reveal(made);
+                }
+            }
+            Word::Worked(number, done) => self.worked(number, done),
+            Word::End(_) => {}
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        match event {
+            Event::Dropped { files, .. } => {
+                for file in files.into_iter().filter_map(|f| f.path) {
+                    let file = PathBuf::from(file);
+                    if !self.picked.contains(&file) {
+                        self.picked.push(file);
+                    }
+                }
+            }
+            Event::Clicked { id } => match id.as_str() {
+                panel::CLEAR => self.picked.clear(),
+                panel::CANCEL => self.cancel(),
+                _ => {
+                    let number = id.strip_prefix(panel::MAKE).and_then(|n| n.parse().ok());
+                    if let Some(to) = number.and_then(work::numbered) {
+                        let files = std::mem::take(&mut self.picked);
+                        self.add(files, to, false);
+                    }
+                }
+            },
+            Event::Switched { id, on } if id == panel::RING => {
+                self.trouble = self.set(on).err();
+            }
+            Event::RowButton { list, row, .. } if list == panel::DONE => {
+                let number: Option<usize> = row.strip_prefix('r').and_then(|n| n.parse().ok());
+                let job = self.job.as_ref();
+                let made = job.and_then(|j| j.results.get(number?)?.as_ref()?.as_ref().ok());
+                if let Some(made) = made {
+                    reveal(made);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set(&mut self, ring: bool) -> Result<(), String> {
+        self.store.change(Settings { ring })?;
+        self.apply();
+        match &self.trouble {
+            Some(why) if ring => Err(why.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// There is a ring, or none, as it is set.
+    fn apply(&mut self) {
+        self.trouble = None;
+        if !self.store.now.ring {
+            self.ring = None;
+        } else if self.ring.is_none() {
+            match Ring::start(Ear(self.words.clone())) {
+                Ok(ring) => {
+                    ring.dark(self.dark);
+                    self.ring = Some(ring);
+                }
+                Err(e) => {
+                    self.trouble = Some(format!("现在没有圆环：{}", work::say(&e)));
+                }
+            }
+        }
+    }
+
+    fn add(&mut self, mut files: Vec<PathBuf>, to: To, from_ring: bool) {
+        if files.is_empty() {
+            return;
+        }
+        if to == To::OnePdf {
+            // File Explorer has the one that was grabbed first, whatever is seen there.
+            files.sort_by_cached_key(|f| {
+                in_order(&f.file_stem().unwrap_or_default().to_string_lossy())
+            });
+        }
+        self.jobs += 1;
+        self.waiting.push_back(Job {
+            number: self.jobs,
+            to,
+            results: files.iter().map(|_| None).collect(),
+            files,
+            ended: false,
+            cancelled: false,
+        });
+        if from_ring {
+            (self.on_ring, self.ring_made) = (Some(self.jobs), None);
+            if let (Some(ring), true) = (&self.ring, self.running.is_some()) {
+                ring.say(Say::Going {
+                    count: None,
+                    what: "等前一批转完".into(),
+                });
+            }
+        }
+        self.next();
+    }
+
+    /// Starts the next one, if none is going.
+    fn next(&mut self) {
+        while self.running.is_none() {
+            let Some(mut job) = self.waiting.pop_front() else {
+                return;
+            };
+            let (words, number) = (self.words.clone(), job.number);
+            let started = work::start(job.files.clone(), job.to, move |done| {
+                let _ = words.send(Word::Worked(number, done));
+            });
+            match started {
+                Ok(running) => self.running = Some(running),
+                Err(e) => {
+                    job.fails(&format!("没有开始：{}", work::say(&e)));
+                    job.ended = true;
+                }
+            }
+            self.job = Some(job);
+            self.say();
+        }
+    }
+
+    fn worked(&mut self, number: u64, done: Option<Done>) {
+        let Some(job) = self.job.as_mut().filter(|j| j.number == number) else {
+            return;
+        };
+        if let Some(Done { file, result }) = done {
+            if let Some(place) = job.results.get_mut(file) {
+                *place = Some(result);
+            }
+            return self.say();
+        }
+        // It ended, and whatever it said nothing of did not come about.
+        let why = if job.cancelled {
+            "已取消"
+        } else {
+            "转换时意外中断"
+        };
+        job.fails(why);
+        job.ended = true;
+        self.running = None;
+        self.say();
+        self.next();
+    }
+
+    fn cancel(&mut self) {
+        let was_waiting = self
+            .waiting
+            .drain(..)
+            .any(|j| Some(j.number) == self.on_ring);
+        if let (Some(ring), true) = (&self.ring, was_waiting) {
+            ring.say(Say::Failed {
+                what: "已取消".into(),
+                then: String::new(),
+            });
+        }
+        if let (Some(job), Some(running)) = (&mut self.job, self.running.as_mut()) {
+            job.cancelled = true;
+            running.stop();
+        }
+    }
+
+    /// Says where the ring was how it goes.
+    fn say(&mut self) {
+        let Some(job) = self.job.as_ref().filter(|j| Some(j.number) == self.on_ring) else {
+            return;
+        };
+        if job.ended {
+            self.ring_made = job.made().map(Path::to_owned);
+        }
+        if let Some(ring) = &self.ring {
+            ring.say(job.on_ring());
+        }
+    }
+
+    fn draw(&mut self) {
+        let Some(remote) = &self.panel else {
+            return;
+        };
+        let tree = panel::of(&Look {
+            picked: &self.picked,
+            offers: &offers(&self.picked),
+            job: self.job.as_ref(),
+            waiting: self.waiting.len(),
+            settings: self.store.now,
+            has_page: remote.takes_settings(),
+            trouble: self.trouble.as_deref(),
+        });
+        if self.drawn.as_ref() != Some(&tree) {
+            remote.ui(tree.clone());
+            self.drawn = Some(tree);
+        }
+    }
+}
+
+/// By this, names are in the order people have them in: 2 before 10.
+fn in_order(name: &str) -> Vec<((usize, String), String)> {
+    // A number with more digits is larger, however many there are.
+    let mut all = vec![((0, String::new()), String::new())];
+    let mut in_number = false;
+    for c in name.to_lowercase().chars() {
+        let last = all.last_mut().expect("there is one from the start");
+        if c.is_ascii_digit() {
+            if !in_number {
+                all.push(((0, String::new()), String::new()));
+            }
+            let (digits, number) = &mut all.last_mut().expect("one was there").0;
+            if c != '0' || !number.is_empty() {
+                number.push(c);
+                *digits = number.len();
+            }
+        } else {
+            last.1.push(c);
+        }
+        in_number = c.is_ascii_digit();
+    }
+    all
+}
+
+/// Opens the folder with it selected.
+fn reveal(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    // A path has no quotes in it.
+    let what = format!("/select,\"{}\"", path.display());
+    let _ = Command::new("explorer.exe").raw_arg(what).spawn();
+}
+
+#[cfg(test)]
+mod tests;
