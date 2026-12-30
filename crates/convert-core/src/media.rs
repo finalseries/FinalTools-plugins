@@ -128,7 +128,7 @@ pub fn make(
     let mut about = about(program, from, go)?;
     // What was written as it was recorded does not say how long it is.
     if let (To::Gif, None, Some(pictures)) = (to, about.seconds, &about.pictures) {
-        about.seconds = measured(program, from, pictures, go)?;
+        about.seconds = Some(measured(program, from, pictures, go)?);
     }
     let palette = match to {
         To::Gif => Palette::new()?,
@@ -139,7 +139,7 @@ pub fn make(
         let mut all = before(from);
         all.extend(args.words.iter().map(OsString::from));
         all.push(if last { file(out) } else { file(&palette.0) });
-        let whole = about.seconds.filter(|_| last);
+        let whole = about.seconds.filter(|s| last && *s > 0.0);
         // Sound and pictures are not as far as each other, and it says now the one, now the other.
         let most = Cell::new(0.0);
         run(program, &all, go, &|at| {
@@ -167,18 +167,19 @@ fn is_short_enough(to: To, seconds: f64) -> Result<()> {
 }
 
 /// How long it is, by going through it. It is left as soon as it is too long for a GIF.
-fn measured(program: &Path, from: &Path, pictures: &Stream, go: &Go) -> Result<Option<f64>> {
+fn measured(program: &Path, from: &Path, pictures: &Stream, go: &Go) -> Result<f64> {
     let mut words = Words::default();
     words.map(pictures);
     words.say("-c copy -f null -");
     let mut all = before(from);
     all.extend(words.0.iter().map(OsString::from));
-    let seconds = Cell::new(0.0);
+    let seconds = Cell::new(None);
     run(program, &all, go, &|at| {
-        seconds.set(at.max(seconds.get()));
+        seconds.set(Some(at.max(seconds.get().unwrap_or(0.0))));
         is_short_enough(To::Gif, at)
     })?;
-    Ok(Some(seconds.get()).filter(|s| *s > 0.0))
+    // Nothing was seen of it.
+    seconds.get().ok_or(Failed::Damaged)
 }
 
 /// Before anything of what to do.
@@ -290,7 +291,8 @@ fn steps(about: &About, to: To, palette: &Path) -> Result<Vec<Step>> {
         }
         To::Gif => {
             let from = pictures()?;
-            if about.seconds.is_some_and(|s| s > GIF_SECONDS) {
+            // One of which that is not known is not begun: `make` measures it before.
+            if about.seconds.is_none_or(|s| s > GIF_SECONDS) {
                 return Err(Failed::TooLong);
             }
             let looks = format!(
@@ -621,6 +623,8 @@ At least one output file must be specified";
                 .unwrap_or_default()
         };
         assert_eq!(failed(PHONE, To::Gif), Failed::TooLong.to_string());
+        let live = PHONE.replace("00:01:04.50", "N/A");
+        assert_eq!(failed(&live, To::Gif), Failed::TooLong.to_string());
         assert_eq!(failed(SONG, To::Mp4), Failed::NoPictures.to_string());
         let silent = "Input #0, avi, from 'a':\n Stream #0:0: Video: mpeg4, yuv420p, 640x360";
         assert_eq!(failed(silent, To::Mp3), Failed::NoSound.to_string());

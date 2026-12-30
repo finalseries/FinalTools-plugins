@@ -154,6 +154,10 @@ fn old_and_odd_ones_become_what_everything_plays() {
         &room.made(&bright, To::Webm),
         &["Video: vp9", "yuv420p(", "bt709"],
     );
+    let live = "-map 0:v -c:v libvpx -deadline realtime -cpu-used 8 -f webm -live 1";
+    let live = room.put("e.webm", 1.0, live);
+    has(&room.about(&live), &["Duration: N/A"]);
+    has(&room.made(&live, To::Gif), &["Input #0, gif", "00:00:0"]);
     let turned = format!("{PLAIN} -metadata:s:v rotate=90");
     let turned = room.put("c.mov", 1.0, &turned);
     has(&room.made(&turned, To::Mp4), &["Video: h264"]);
