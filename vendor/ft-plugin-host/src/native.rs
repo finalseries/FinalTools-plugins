@@ -65,6 +65,8 @@ pub struct Launch {
     pub dark: bool,
     /// Whether the program shows what the plug-in sends for its settings ([`Host::open_settings`]).
     pub settings: bool,
+    /// Whether it is kept running, for a plug-in that may be ([`Host::stays`]). `None` for any other.
+    pub stays: Option<bool>,
 }
 
 /// What [`Host::next`] gives.
@@ -202,7 +204,7 @@ impl Host {
             writer.stop();
         })?;
         let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, host: std::process::id() }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 
@@ -307,6 +309,27 @@ impl Host {
     /// The person did this on the plug-in's strip.
     pub fn strip(&mut self, act: Act) {
         self.tell(|s| s.strip(act));
+    }
+
+    /// Show the file, or the folder, at `path`, in UTF-16 as Windows has it, beside the results. `number` is another one each time;
+    /// [`Action::Preview`] names it. What was wanted before is not any more.
+    pub fn preview(&mut self, number: u32, folder: bool, path: Vec<u16>) {
+        self.tell(|s| s.preview(Some((number, folder, path))));
+    }
+
+    /// Nothing is to be seen there any more.
+    pub fn preview_over(&mut self) {
+        self.tell(|s| s.preview(None));
+    }
+
+    /// Whether process `pid` is one the plug-in runs in: its own, or one it started.
+    pub fn has_process(&self, pid: u32) -> bool {
+        pid != 0 && (pid == self.process.id() || self.job.has(pid))
+    }
+
+    /// Whether it is kept running from now on, for a plug-in that was told so at its start ([`Launch::stays`]).
+    pub fn stays(&mut self, on: bool) {
+        self.tell(|s| s.stays(on));
     }
 
     /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
@@ -507,6 +530,9 @@ impl Host {
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Preview(Some((number, folder, path)))) => break (wire::encode(&ToProcess::Preview { number, folder }, &[]), ft_plugin_core::preview::payload(&path)),
+                Some(Outgoing::Preview(None)) => break (wire::encode(&ToProcess::PreviewOver, &[]), Vec::new()),
+                Some(Outgoing::Stays(on)) => break (wire::encode(&ToProcess::Stays { on }, &[]), Vec::new()),
                 Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
@@ -912,7 +938,7 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
     }
@@ -1087,7 +1113,7 @@ mod tests {
         assert!(!host.busy());
         // Not even ready, with `Open` waiting.
         let exe = host_program();
-        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
         host.open(None);
         assert!(host.busy());
         host.quit();

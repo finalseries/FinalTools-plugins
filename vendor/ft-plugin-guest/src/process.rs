@@ -7,14 +7,17 @@ use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
 use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
-use crate::{hand, Host, Plugin, Remote, Way};
+use crate::{core, hand, Host, Plugin, Remote, Shown, Way};
+
+/// [`Link::stays`] where the host never said.
+const NOT_ASKED: u8 = 2;
 
 /// The process's side of the two pipes, and what the host said about it.
 #[derive(Debug)]
@@ -29,7 +32,10 @@ pub(crate) struct Link {
     six: bool,
     settings: bool,
     moving: bool,
+    previews: bool,
     hosted: bool,
+    /// Whether it is kept running: [`NOT_ASKED`], or 0 or 1.
+    stays: AtomicU8,
     /// The host's process.
     host: u32,
     quitting: Arc<AtomicBool>,
@@ -98,12 +104,21 @@ impl Link {
         self.moving
     }
 
+    pub(crate) fn takes_previews(&self) -> bool {
+        self.previews
+    }
+
     pub(crate) fn takes_strip(&self) -> bool {
         self.strip
     }
 
     pub(crate) fn is_hosted(&self) -> bool {
         self.hosted
+    }
+
+    pub(crate) fn stays(&self) -> Option<bool> {
+        let stays = self.stays.load(Ordering::Relaxed);
+        (stays != NOT_ASKED).then_some(stays == 1)
     }
 
     /// The one that is in front, or was pressed last, has this to give, here to the host alone. Until the person does something else.
@@ -164,9 +179,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host: of_host, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, hosted, host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, previews, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -198,8 +213,14 @@ pub fn run<P: Plugin>() -> ! {
                 link.dark.store(dark, Ordering::Relaxed);
                 plugin.theme(dark, &mut host);
             }
+            Ok((ToProcess::Stays { on }, _)) => {
+                link.stays.store(on.into(), Ordering::Relaxed);
+                plugin.stays(on, &mut host);
+            }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
+            Ok((ToProcess::Preview { number, folder }, path)) => plugin.preview(Some(Shown { number, folder, path: core::preview::path(path) }), &mut host),
+            Ok((ToProcess::PreviewOver, _)) => plugin.preview(None, &mut host),
             Ok((ToProcess::Removing, _)) => plugin.removing(&mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);

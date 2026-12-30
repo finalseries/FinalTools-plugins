@@ -44,12 +44,22 @@ pub trait Plugin: Default {
     /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
     fn strip(&mut self, _act: Act, _host: &mut Host) {}
 
+    /// The person has this file selected among the results of the input window, and [`Remote::preview`] says when a window of the
+    /// plug-in's shows it. None: nothing is to be seen there any more, and what was is stopped and let go of. They type on
+    /// meanwhile: the window never takes the keyboard, and nothing in it makes a sound by itself. Returns at once; what takes
+    /// time is a thread's. For a plug-in whose manifest says `previews`.
+    fn preview(&mut self, _file: Option<Shown>, _host: &mut Host) {}
+
     /// The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this and no panel
     /// opens: a window of the plug-in's own says what stays behind and asks what there is to ask, and [`Remote::removal`] tells
     /// what came of it. Returns once that window is on its way: it lives on a thread of its own, and nobody hurries the person.
     fn removing(&mut self, host: &mut Host) {
         host.removal(true);
     }
+
+    /// Whether the plug-in, whose manifest has `may_stay`, is kept running from now on ([`Remote::stays`]): the person said so in
+    /// 我的扩展, or this is what came of [`Remote::stay`]. One that is not kept, and has no window up, is told to end as well.
+    fn stays(&mut self, _on: bool, _host: &mut Host) {}
 
     /// The plug-in's settings as they are now, for 我的扩展. Asked for when the person opens them and after each
     /// [`Plugin::changed`]. For a plug-in whose manifest says `settings`.
@@ -73,6 +83,23 @@ pub trait Plugin: Default {
 
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
+}
+
+/// A file, or a folder, to show beside the results ([`Plugin::preview`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// What [`Remote::preview`] is to name.
+    pub number: u32,
+    pub folder: bool,
+    /// The full path in UTF-16, as Windows has it: a name need not be text.
+    pub path: Vec<u16>,
+}
+
+/// Without the path, which no log is to have.
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shown({}, {}, {} units)", self.number, self.folder, self.path.len())
+    }
 }
 
 /// The plug-in's way back to the host while it handles a message: everything a [`Remote`] does.
@@ -279,6 +306,30 @@ impl Remote {
         self.send(&FromPlugin::Strip { strip }, picture);
     }
 
+    /// Whether this FinalTools has a place for a preview beside its results ([`Plugin::preview`]).
+    pub fn takes_previews(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_previews());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Window `window` of the plug-in's, or of a program it started, shows something of the file with this number: its content, or
+    /// why there is none. FinalTools puts it in its place, gives it its size and shows it. Once for each file, and again when
+    /// it is another window.
+    pub fn preview(&self, number: u32, window: u64) {
+        if self.takes_previews() {
+            self.send(&FromPlugin::Preview { number, window, trouble: String::new() }, &[]);
+        }
+    }
+
+    /// There is no window that could show the file with this number, for this reason: a sentence for the person.
+    pub fn no_preview(&self, number: u32, trouble: &str) {
+        if self.takes_previews() {
+            self.send(&FromPlugin::Preview { number, window: 0, trouble: trouble.to_string() }, &[]);
+        }
+    }
+
     /// Whether this FinalTools has a place in its panel for a window of the plug-in's own ([`ft_plugin_core::ui::Kind::Window`]).
     /// One from before it has not, and there the window is one like any other.
     pub fn is_hosted(&self) -> bool {
@@ -329,6 +380,33 @@ impl Remote {
     /// deleted is and the person has seen what could not be: the host ends the process.
     pub fn removal(&self, go: bool) {
         self.send(&FromPlugin::Removal { go }, &[]);
+    }
+
+    /// Whether the plug-in, whose manifest has `may_stay`, is kept running when its last window is gone and started with FinalTools:
+    /// the person's choice, off until they make it. None where that cannot be had: with another manifest, and in a FinalTools
+    /// from before there was such a choice.
+    pub fn stays(&self) -> Option<bool> {
+        #[cfg(windows)]
+        return self.link().map_or(Some(false), |l| l.stays());
+        #[cfg(not(windows))]
+        Some(false)
+    }
+
+    /// Asks for the plug-in to be kept running, or not to be any more: what the person set in a window of its own.
+    /// [`Plugin::stays`] says what came of it, once for several asked in a row. Does nothing where [`Remote::stays`] is none.
+    pub fn stay(&self, on: bool) {
+        if self.stays().is_some() {
+            self.send(&FromPlugin::Stay { on }, &[]);
+        }
+    }
+
+    /// Tells the host of a window that comes up without an `Open`, as from the plug-in's icon in the taskbar, so that FinalTools does
+    /// not end the plug-in for an update meanwhile. [`Remote::close`] when it is gone. Does nothing where [`Remote::stays`] is
+    /// none.
+    pub fn opened(&self) {
+        if self.stays().is_some() {
+            self.send(&FromPlugin::Opened, &[]);
+        }
     }
 
     pub fn close(&self) {

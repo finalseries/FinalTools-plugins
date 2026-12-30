@@ -61,10 +61,17 @@ pub enum Action {
     /// Show these settings with the bytes of their pictures, in place of those before: with a panel open or not, while the
     /// person looks at them ([`crate::Host::open_settings`]).
     Settings { session: u32, page: Arc<Page>, pictures: Arc<[u8]> },
+    /// Window `window` of the plug-in's shows the file it was given with this `number` ([`crate::Host::preview`]); 0 for none, and
+    /// then `trouble` says why. Never of one that is not wanted any more.
+    Preview { number: u32, window: u64, trouble: String },
     /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
     Front,
     /// What came of [`crate::Host::removing`]: whether the plug-in is to be removed. Once.
     Removal { go: bool },
+    /// The person wants it kept running, or not: [`crate::Host::stays`] tells it how it is then.
+    Stay { on: bool },
+    /// It put up a window of its own, without having been opened. [`Action::Close`] comes when that is done.
+    Opened,
     /// The plug-in is done with its panel: close it.
     Close,
 }

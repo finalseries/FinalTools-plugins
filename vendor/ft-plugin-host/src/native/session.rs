@@ -38,6 +38,9 @@ pub(crate) enum Outgoing {
     Theme(bool),
     Shown,
     Strip(Act),
+    /// A file by its path in UTF-16, and its number; none: nothing is to be seen any more.
+    Preview(Option<(u32, bool, Vec<u16>)>),
+    Stays(bool),
     Removing,
 }
 
@@ -141,6 +144,10 @@ pub(crate) struct Session {
     untold: bool,
     /// It was asked about its removal, and has not answered.
     removing: bool,
+    /// The number of the file wanted beside the results.
+    preview: Option<u32>,
+    /// It has a window up that the program did not open.
+    own_window: bool,
     queue: VecDeque<Outgoing>,
 }
 
@@ -170,6 +177,8 @@ impl Session {
             unheard: Vec::new(),
             untold: false,
             removing: false,
+            preview: None,
+            own_window: false,
             queue: VecDeque::new(),
         }
     }
@@ -438,6 +447,18 @@ impl Session {
         self.queue.push_back(Outgoing::Strip(act));
     }
 
+    /// The one wanted last is all that counts: what waits before it is not told.
+    pub(crate) fn preview(&mut self, file: Option<(u32, bool, Vec<u16>)>) {
+        self.queue.retain(|o| !matches!(o, Outgoing::Preview(_)));
+        self.preview = file.as_ref().map(|(number, ..)| *number);
+        self.queue.push_back(Outgoing::Preview(file));
+    }
+
+    pub(crate) fn stays(&mut self, on: bool) {
+        self.queue.retain(|o| !matches!(o, Outgoing::Stays(_)));
+        self.queue.push_back(Outgoing::Stays(on));
+    }
+
     pub(crate) fn removing(&mut self) {
         if !std::mem::replace(&mut self.removing, true) {
             self.queue.push_back(Outgoing::Removing);
@@ -683,6 +704,9 @@ impl Session {
         if let FromPlugin::Strip { strip } = message {
             return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
         }
+        if let FromPlugin::Preview { number, window, trouble } = message {
+            return Ok((self.preview == Some(number)).then_some(Action::Preview { number, window, trouble }));
+        }
         if let FromPlugin::Settings { session, page } = message {
             let Some(s) = self.settings.as_mut().filter(|s| s.told && s.session == session) else { return Ok(None) };
             let (page, pictures) = (Arc::from(page), Arc::from(payload));
@@ -694,6 +718,16 @@ impl Session {
             let asked = self.removing && !self.queue.contains(&Outgoing::Removing);
             self.removing &= !asked;
             return Ok(asked.then_some(Action::Removal { go }));
+        }
+        if let FromPlugin::Stay { on } = message {
+            return Ok(Some(Action::Stay { on }));
+        }
+        if message == FromPlugin::Opened {
+            self.own_window = true;
+            return Ok(Some(Action::Opened));
+        }
+        if message == FromPlugin::Close && std::mem::take(&mut self.own_window) && !self.told {
+            return Ok(Some(Action::Close));
         }
         if let FromPlugin::Pass { request } = message {
             // With a panel or not: a plug-in that goes on without one may be sending a file still.
@@ -720,7 +754,7 @@ impl Session {
                 FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Preview { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -781,9 +815,9 @@ impl Session {
             FromPlugin::SignIn if self.account.is_none() || !self.taken || !std::mem::take(&mut self.may_show) => return Ok(None),
             FromPlugin::SignIn => Action::SignIn,
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
-            FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } => return Ok(None),
+            FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Preview { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } => return Ok(None),
             FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
-            FromPlugin::Front | FromPlugin::Removal { .. } => return Ok(None),
+            FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -802,7 +836,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } | FromPlugin::Pass { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Preview { .. } | FromPlugin::Settings { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -1275,6 +1309,26 @@ mod tests {
         assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
     }
 
+    /// Only the file wanted last is told, and only of that one is heard that it shows. A panel is not needed.
+    #[test]
+    fn a_preview_is_of_the_file_that_is_wanted_last() {
+        let mut s = Session::new(Limits::default());
+        let shows = |number| FromPlugin::Preview { number, window: 9, trouble: String::new() };
+        assert_eq!(s.receive(shows(1), &[]), Ok(None), "none was wanted");
+        for number in [1, 2] {
+            s.preview(Some((number, false, vec![0x61])));
+        }
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Preview(Some((2, false, vec![0x61])))), None));
+        assert_eq!(s.receive(shows(1), &[]), Ok(None), "of the one before");
+        assert_eq!(s.receive(shows(2), &[]), Ok(Some(Action::Preview { number: 2, window: 9, trouble: String::new() })));
+        s.preview(Some((3, true, Vec::new())));
+        s.preview(None);
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Preview(None)), None));
+        assert_eq!(s.receive(shows(2), &[]), Ok(None), "it is over");
+        let long = "x".repeat(protocol::MAX_NOTICE + 1);
+        assert!(s.receive(FromPlugin::Preview { number: 3, window: 0, trouble: long }, &[]).is_err());
+    }
+
     /// Its answer to the question about its removal counts once it was handed that, and once. A panel is not needed.
     #[test]
     fn a_removal_is_answered_once_and_only_when_it_was_asked_for() {
@@ -1289,6 +1343,26 @@ mod tests {
         s.done();
         assert_eq!(answer(&mut s, false), Ok(Some(Action::Removal { go: false })), "however late");
         assert_eq!(answer(&mut s, true), Ok(None));
+    }
+
+    /// A window that came up without an `Open` is closed once, and an `Open` before that takes it over.
+    #[test]
+    fn a_window_that_no_open_asked_for_is_told_of_and_closed_once() {
+        let mut s = Session::new(Limits::default());
+        assert_eq!(ask(&mut s, FromPlugin::Close), None, "there is none");
+        assert_eq!(ask(&mut s, FromPlugin::Opened), Some(Action::Opened));
+        assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
+        assert_eq!(ask(&mut s, FromPlugin::Opened), Some(Action::Opened));
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
+        assert!(!s.is_open());
+        // Whether it is kept running has nothing to do with a panel, and only the last of it is news.
+        assert_eq!(ask(&mut s, FromPlugin::Stay { on: true }), Some(Action::Stay { on: true }));
+        s.done();
+        s.stays(true);
+        s.stays(false);
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Stays(false)), None));
     }
 
     /// The input window comes to the front for the plug-in's window in the panel, and for nothing else of its.
