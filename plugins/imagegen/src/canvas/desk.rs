@@ -275,7 +275,7 @@ impl Desk {
             sheet: None,
             sign_in: SignIn::Idle,
             numbers: 0,
-            board: Board::default(),
+            board: Board::new(Graph::default()),
             before: Vec::new(),
             after: Vec::new(),
             typing: None,
@@ -462,10 +462,10 @@ impl Desk {
         if self.queue.has(&self.path) {
             return self.say("这张画布还有图在画，画完或停止后再删", cx);
         }
-        self.dirty = false;
         if self.path.exists() && std::fs::remove_file(&self.path).is_err() {
             return self.say("没删掉，稍后再试", cx);
         }
+        self.dirty = false;
         let all = self.book().list();
         let next = all
             .iter()
@@ -841,6 +841,8 @@ impl Desk {
         at: Option<(f32, f32)>,
         cx: &mut Context<Self>,
     ) {
+        // It may have been taken away while they were read.
+        let to = to.filter(|to| self.board.graph.node(*to).is_some());
         let (good, bad): (Vec<_>, Vec<_>) = all.into_iter().partition(Result::is_ok);
         let mut why = bad.into_iter().filter_map(Result::err).next();
         let mut good = good.into_iter().filter_map(Result::ok).peekable();

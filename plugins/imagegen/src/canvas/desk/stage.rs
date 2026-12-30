@@ -61,14 +61,19 @@ pub(super) fn clock(since: Option<&Instant>) -> String {
 }
 
 impl Desk {
+    /// The mouse moves it.
+    pub(super) fn held(&self, id: Id) -> bool {
+        matches!(&self.hold, Some(Hold::Boxes { was, moved: true, .. })
+            if was.iter().any(|w| w.0 == id))
+    }
+
     /// Where a box is in the window. One that has just come is smaller.
     pub(super) fn place(&mut self, id: Id) -> Option<Area> {
         let a = layout::area(&self.board, self.board.graph.node(id)?);
         let (x, y) = self.eye.screen((a.x, a.y));
         let from = if self.born.contains(&id) { 0.72 } else { 1. };
         let born = self.moves.from(Key::Born(id), from, 1.);
-        let held = matches!(&self.hold, Some(Hold::Boxes { was, moved: true, .. })
-            if was.iter().any(|w| w.0 == id));
+        let held = self.held(id);
         let lift = self.moves.to(Key::Lift(id), f32::from(u8::from(held)));
         let k = self.eye.k;
         let scale = born * (1. + 0.025 * lift);
@@ -127,8 +132,8 @@ impl Desk {
         let aimed = self.aimed() == Some(id);
         let ring = f32::from(u8::from(picked || aimed));
         let ring = self.moves.to(Key::Ring(id), ring);
-        let held = self.moves.to(Key::Lift(id), 0.) > 0.02
-            || matches!(&self.hold, Some(Hold::Boxes { moved: true, .. })) && picked;
+        let held = self.held(id);
+        let held = self.moves.to(Key::Lift(id), f32::from(u8::from(held))) > 0.02 || held;
         let busy = self.busy(id);
         let node = self.board.graph.node(id)?.clone();
         let face = div()

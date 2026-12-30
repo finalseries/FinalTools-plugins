@@ -126,12 +126,17 @@ impl Painted {
         any.then_some(Painted { picture, area })
     }
 
+    /// None for a picture too narrow for the service.
     pub fn send(&self, lane: Lane) -> Option<Sent> {
         let (w, h) = self.picture.dimensions();
         let (long, short) = (w.max(h) as f32, w.min(h) as f32);
         let mut scale = (SENT as f32 / long).min(1.);
         if lane == Lane::Gemini && short * scale < LEAST as f32 {
             scale = LEAST as f32 / short;
+            // A narrow strip would become a huge picture.
+            if long * scale > 2. * SENT as f32 {
+                return None;
+            }
         }
         let of = |side: u32| ((side as f32 * scale).round() as u32).max(1);
         let size = (of(w), of(h));
@@ -248,6 +253,13 @@ mod tests {
         }]
     }
 
+    fn stroke_at(y: f32) -> Vec<Stroke> {
+        vec![Stroke {
+            r: 0.1,
+            points: vec![(0.2, y)],
+        }]
+    }
+
     fn open(bytes: &[u8]) -> RgbaImage {
         image::load_from_memory(bytes).unwrap().into_rgba8()
     }
@@ -308,6 +320,15 @@ mod tests {
         );
         assert_eq!(mask.get_pixel(358, 205).0, [255; 4]);
         assert_eq!(mask.get_pixel(800, 205).0, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_strip_does_not_become_a_huge_picture() {
+        let strip = |w| Painted::new(&flat(w, 4, [7; 3]), &stroke_at(0.001)).unwrap();
+        assert!(strip(2000).send(Lane::Gemini).is_none());
+        assert!(strip(2000).send(Lane::Key).is_some());
+        let sent = strip(32).send(Lane::Gemini).unwrap();
+        assert_eq!(open(&sent.picture).dimensions(), (4096, 512));
     }
 
     #[test]

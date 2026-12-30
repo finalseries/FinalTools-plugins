@@ -183,6 +183,9 @@ fn pieces(body: &str) -> String {
                 so_far.push_str(event["delta"].as_str().unwrap_or_default());
             }
             Some("response.completed" | "response.done") => {
+                if event["response"]["status"] == "incomplete" {
+                    return String::new();
+                }
                 whole = openai(&event["response"]);
                 if whole.is_empty() {
                     whole = std::mem::take(&mut so_far);
@@ -272,6 +275,8 @@ mod tests {
         let delta = |t: &str| json!({"type": "response.output_text.delta", "delta": t});
         let parts = format!("data: {}\r\n\r\ndata: {}\r\n\r\n", delta("橘"), delta("猫"));
         assert_eq!(read(Lane::Account, &parts), None, "it was cut off");
+        let short = json!({"status": "incomplete", "output": []});
+        assert_eq!(read(Lane::Account, &(parts.clone() + &done(&short))), None);
         let ended = parts + &done(&json!({"output": []}));
         is(read(Lane::Account, &ended), "橘猫");
         let google = json!({"steps": [

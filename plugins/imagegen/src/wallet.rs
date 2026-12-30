@@ -107,6 +107,8 @@ impl Safe {
     }
 
     pub fn load(&self) -> Wallet {
+        // Windows does not replace a file that is being read.
+        let _one = held(&self.writing);
         self.read().unwrap_or_default()
     }
 

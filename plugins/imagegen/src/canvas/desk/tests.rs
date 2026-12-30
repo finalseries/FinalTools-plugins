@@ -672,3 +672,160 @@ fn it_is_saved_at_the_end_and_closed_all_the_same_when_it_cannot_be(cx: &mut Tes
     });
     assert!(!folder.0.exists(), "nothing makes it again");
 }
+
+#[gpui::test]
+fn what_lies_over_the_canvas_keeps_the_mouse(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    in_library(&ways.downloads.clone().unwrap(), "a.png", "猫", Some(1_000));
+    let (desk, cx) = begin(&ways, cx);
+    until(&desk, cx, |d| d.shelf.all.len() == 1);
+    let none = Modifiers::default();
+    let wheel = |at, cx: Cx| {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., 3.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    let zoom = |d: &mut Desk| d.view.k;
+    // The line at the bottom.
+    let line = gpui::point(gpui::px(700.), gpui::px(855.));
+    let k = see(&desk, cx, zoom);
+    wheel(line, cx);
+    assert_eq!(see(&desk, cx, zoom), k);
+    cx.simulate_mouse_down(line, MouseButton::Right, none);
+    cx.simulate_mouse_down(line, MouseButton::Middle, none);
+    assert!(see(&desk, cx, |d| d.menu.is_none() && d.hold.is_none()));
+    // Beside it they are the canvas's.
+    cx.simulate_mouse_down(NOWHERE, MouseButton::Right, none);
+    assert!(see(&desk, cx, |d| d.menu.take().is_some()));
+    wheel(NOWHERE, cx);
+    assert_ne!(see(&desk, cx, zoom), k);
+
+    // So it is with a menu and the library.
+    desk.update(cx, |d, cx| {
+        d.open_shelf(true, false, cx);
+        d.menu = Some(Menu::Boards {
+            all: d.book().list(),
+            sure: false,
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let k = see(&desk, cx, zoom);
+    let menu = gpui::point(gpui::px(330.), gpui::px(80.));
+    for at in [menu, gpui::point(gpui::px(100.), gpui::px(600.))] {
+        wheel(at, cx);
+        cx.simulate_mouse_down(at, MouseButton::Right, none);
+        cx.simulate_mouse_down(at, MouseButton::Middle, none);
+        see(&desk, cx, |d| {
+            assert!(matches!(d.menu, Some(Menu::Boards { .. })) && d.hold.is_none());
+            assert_eq!(d.view.k, k);
+        });
+    }
+
+    // Some lie over all of it.
+    type Over = fn(&mut Desk, &mut Context<Desk>);
+    let all: [Over; 3] = [
+        |d, cx| d.open_sheet(cx),
+        |d, _| d.asks = true,
+        |d, cx| d.look_at_file(d.shelf.all[0].path.clone(), cx),
+    ];
+    for over in all {
+        desk.update(cx, |d, cx| {
+            d.open_shelf(false, false, cx);
+            (d.sheet, d.asks) = (None, false);
+            d.pick(2);
+            over(d, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for at in [NOWHERE, gpui::point(gpui::px(700.), gpui::px(450.))] {
+            wheel(at, cx);
+            cx.simulate_mouse_down(at, MouseButton::Right, none);
+            cx.simulate_mouse_down(at, MouseButton::Middle, none);
+            see(&desk, cx, |d| {
+                assert!(d.menu.is_none() && d.hold.is_none());
+                assert_eq!((&d.picked[..], d.view.k), (&[2][..], k));
+            });
+        }
+    }
+    assert!(see(&desk, cx, |d| d.large.is_some()));
+}
+
+#[gpui::test]
+fn what_comes_late_is_for_nobody_who_is_gone(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = begin(&ways, cx);
+    let file = folder.0.join("a.png");
+    std::fs::write(&file, png(8, 6, [1; 3])).unwrap();
+    desk.update(cx, |d, cx| {
+        d.add_files(vec![file], Some(2), None, cx);
+        d.board.graph.remove(&[2]);
+    });
+    until(&desk, cx, |d| d.board.graph.nodes.len() == 3);
+    see(&desk, cx, |d| {
+        let one = d.one().expect("only the new one is picked");
+        assert!(d.board.picture(one).is_some());
+    });
+}
+
+#[gpui::test]
+fn a_canvas_that_cannot_be_deleted_is_still_to_be_saved(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = begin(&ways, cx);
+    desk.update(cx, |d, cx| {
+        d.changed(cx);
+        // Not a file, so it is not removed as one.
+        std::fs::create_dir_all(&d.path).unwrap();
+        d.delete_board(cx);
+        assert!(d.dirty && d.said.contains("没删掉"));
+        assert_eq!(d.board.graph.nodes.len(), 3);
+    });
+}
+
+#[gpui::test]
+fn on_an_empty_canvas_a_press_with_ctrl_looks_at_the_picture(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let downloads = ways.downloads.clone().unwrap();
+    let file = in_library(&downloads, "a.png", "猫", Some(1_000));
+    let (desk, cx) = open(&ways, cx);
+    until(&desk, cx, |d| d.shelf.all.len() == 1);
+    desk.update(cx, |d, cx| {
+        d.press_on_shelf(file, true, cx);
+        assert!(d.large.is_some() && !d.shelf.picking && d.shelf.picks.is_empty());
+    });
+}
+
+#[gpui::test]
+fn a_box_is_lifted_while_the_mouse_has_it(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = begin(&ways, cx);
+    let from = middle(&desk, 2, cx);
+    let lift = |d: &mut Desk| {
+        let up = d.held(2);
+        d.moves.to(Key::Lift(2), f32::from(u8::from(up)))
+    };
+    cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    let to = gpui::point(from.x + gpui::px(40.), from.y);
+    cx.simulate_mouse_move(to, MouseButton::Left, Modifiers::default());
+    see(&desk, cx, |d| {
+        d.moves.still = false;
+        d.moves.now += Duration::from_secs(1);
+    });
+    // Drawn twice, it is as high as before.
+    desk.update(cx, |d, cx| {
+        for _ in 0..2 {
+            d.show_box(2, cx);
+            d.moves.now += Duration::from_millis(200);
+        }
+    });
+    assert!(see(&desk, cx, lift) > 0.5);
+    cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+}

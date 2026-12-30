@@ -141,8 +141,9 @@ impl Desk {
                     let there: HashSet<&Path> = all.iter().map(|i| i.path.as_path()).collect();
                     d.shelf.picks.retain(|p| there.contains(p.as_path()));
                     d.shelf.all = all;
-                    cx.notify();
                 }
+                // What it says when it is empty depends on whether it is still read.
+                cx.notify();
                 if std::mem::take(&mut d.shelf.again) {
                     d.read_shelf(cx);
                 }
@@ -214,15 +215,16 @@ impl Desk {
     }
 
     pub(super) fn put_back(&mut self, gone: Vec<Gone>, cx: &mut Context<Self>) {
-        for one in &gone {
-            self.read_again(&one.0);
-        }
+        let files: Vec<PathBuf> = gone.iter().map(|g| g.0.clone()).collect();
         let work = cx
             .background_executor()
             .spawn(async move { library::put_back(gone) });
         cx.spawn(async move |desk, cx| {
             let left = work.await;
             let _ = desk.update(cx, |d, cx| {
+                for file in &files {
+                    d.read_again(file);
+                }
                 d.read_shelf(cx);
                 if left > 0 {
                     d.say(format!("{left} 张没放回来，在回收站里可以自己还原"), cx);
@@ -260,7 +262,8 @@ impl Desk {
     /// It was let go where it was pressed.
     pub(super) fn press_on_shelf(&mut self, path: PathBuf, more: bool, cx: &mut Context<Self>) {
         let shelf = &mut self.shelf;
-        if shelf.picking || more {
+        // Those on an empty canvas are pressed while it is closed, where nobody would see what is picked.
+        if shelf.open && (shelf.picking || more) {
             shelf.picking = true;
             if !shelf.picks.remove(&path) {
                 shelf.picks.insert(path);

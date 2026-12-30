@@ -111,7 +111,9 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
         }
         const LOST: &str = "涂抹的地方用不了，重新涂一次";
         let on = Painted::new(&references[0].1, &paint.strokes).ok_or(LOST)?;
-        let sent = on.send(lane).ok_or(LOST)?;
+        let sent = on
+            .send(lane)
+            .ok_or("这张图太细长，没法只改一处：裁短一点，或去掉涂抹")?;
         params.size = sent.size.unwrap_or_else(|| "auto".into());
         if lane == Lane::Gemini {
             params.size = "auto".into();
@@ -182,7 +184,9 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
                         note = Some("画回来的比例和原图不同，没法只换涂过的地方，这张整张都变了")
                     }
                 }
-            } else if order.words.is_some() && said.is_none() && rewrite::worth(&order.prompt) {
+            }
+            let plain = order.words.is_some() && said.is_none() && rewrite::worth(&order.prompt);
+            if note.is_none() && plain {
                 note = Some("这次没改写成，是照你的原话画的");
             }
             let (made, trouble) = keep(ways, order, made, said)?;
@@ -584,7 +588,10 @@ pub mod tests {
     #[test]
     fn what_is_not_painted_stays_and_paint_is_for_one_picture() {
         let folder = Folder::new();
-        let ways = ways(&folder, |_, _, body| {
+        let ways = ways(&folder, |url, _, body| {
+            if url.ends_with("/responses") {
+                return Ok(say(500, json!({})));
+            }
             let body: Value = serde_json::from_slice(body).unwrap();
             assert!(body["mask"]["image_url"].is_string());
             assert_eq!(body["size"], "1152x576");
@@ -619,6 +626,14 @@ pub mod tests {
         let (made, said) = go(&ways, &other).0.unwrap();
         assert_eq!(made.size, (30, 30));
         assert!(said.unwrap().contains("整张"));
+        // The rewriting fails, which is said with paint as well.
+        let words = Order {
+            words: Some(Arc::default()),
+            ..order.clone()
+        };
+        let (made, said) = go(&ways, &words).0.unwrap();
+        assert_eq!((made.size, made.said), ((40, 20), None));
+        assert!(said.unwrap().contains("原话"));
         let mut old = order;
         old.paint.as_mut().unwrap().of = "old.png".into();
         assert!(go(&ways, &old).0.unwrap_err().contains("重新涂"));
