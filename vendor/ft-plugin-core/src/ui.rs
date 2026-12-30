@@ -64,7 +64,7 @@ pub const MAX_DIAL_LINES: usize = 3;
 pub const MAX_DIAL_BUTTONS: usize = 2;
 /// Names over the rows of a talk's list.
 pub const MAX_GROUPS: usize = 32;
-/// Slices of one [`Kind::Rings`], and how many rings they may make around its middle.
+/// Slices of all [`Kind::Rings`] of a tree together, and how many rings they may make around its middle.
 pub const MAX_SLICES: usize = 600;
 pub const MAX_RINGS_DEEP: usize = 6;
 /// The whole way round, which [`Slice::share`] is a part of.
@@ -784,7 +784,7 @@ pub enum Fault {
     Window(String),
     /// More spots than [`MAX_SPOTS`], or one that has no size or is not wholly on its picture.
     Spots(String),
-    /// More slices than [`MAX_SLICES`] or rings than [`MAX_RINGS_DEEP`], one that is in a later one, more in one than there is of it, a
+    /// More slices than [`MAX_SLICES`] in it and those before it, or more rings than [`MAX_RINGS_DEEP`], one that is in a later one, more in one than there is of it, a
     /// colour there is not, or a `chosen` or a `list` that is not there.
     Rings(String),
     /// No dials or more than [`MAX_DIALS`]; more than [`MAX_SMALL_DIALS`] small ones, or one with a button; one with more rings, lines or buttons than it may have, a ring over 100, or a
@@ -931,7 +931,7 @@ impl Tree {
         let mut seen = Vec::new();
         let mut count = 0usize;
         self.root.check(1, &mut seen, &mut count)?;
-        self.rings_name_lists(&self.root)?;
+        self.rings_fit(&self.root, &mut 0)?;
         let mut bars = Vec::new();
         self.root.bars(&mut bars);
         if let Some(second) = bars.get(1) {
@@ -953,10 +953,15 @@ impl Tree {
         }
     }
 
-    fn rings_name_lists(&self, node: &Node) -> Result<(), Fault> {
+    /// Each names a list there is, and all of them together have no more slices than one may.
+    fn rings_fit(&self, node: &Node, slices: &mut usize) -> Result<(), Fault> {
         match &node.kind {
-            Kind::Column { children } | Kind::Row { children } => children.iter().try_for_each(|c| self.rings_name_lists(c)),
-            Kind::Rings(r) if !r.list.is_empty() && !matches!(self.find(&r.list).map(|n| &n.kind), Some(Kind::List { .. })) => Err(Fault::Rings(node.id.clone())),
+            Kind::Column { children } | Kind::Row { children } => children.iter().try_for_each(|c| self.rings_fit(c, slices)),
+            Kind::Rings(r) => {
+                *slices += r.slices.len();
+                let named = r.list.is_empty() || matches!(self.find(&r.list).map(|n| &n.kind), Some(Kind::List { .. }));
+                (named && *slices <= MAX_SLICES).then_some(()).ok_or_else(|| Fault::Rings(node.id.clone()))
+            }
             _ => Ok(()),
         }
     }
@@ -1853,6 +1858,9 @@ mod tests {
         assert_eq!(of(vec![Slice { hue: HUES, ..slice("a", None, 5) }]).check(), bad);
         assert_eq!(of((0..=MAX_SLICES).map(|i| slice(&format!("s{i}"), None, 1)).collect()).check(), bad);
         assert_eq!(of(vec![slice("a", None, 5), slice("a", None, 5)]).check(), Err(Fault::Duplicate("a".into())));
+        let half = |id: &str, n: usize| node(id, Kind::Rings(Box::new(Rings { slices: (0..n).map(|i| slice(&format!("s{i}"), None, 1)).collect(), ..Rings::default() })));
+        let two = |n: usize| Tree { root: column("c", vec![half("q", MAX_SLICES / 2), column("d", vec![half("r", n)])]) };
+        assert_eq!((two(MAX_SLICES / 2).check(), two(MAX_SLICES / 2 + 1).check()), (Ok(()), bad.clone()), "all of a tree");
         let named = |chosen: &str, list: &str| Tree { root: Node { id: "r".into(), kind: Kind::Rings(Box::new(Rings { slices: vec![slice("a", None, 5)], chosen: chosen.into(), list: list.into(), ..Rings::default() })) } };
         assert_eq!(named("a", "").check(), Ok(()));
         assert_eq!(named("b", "").check(), bad);
