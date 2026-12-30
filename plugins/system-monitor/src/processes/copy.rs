@@ -174,11 +174,7 @@ fn found(text: &Letters, names: &Names) -> Vec<Replaced> {
             others.extend(at.filter(|at| is_whole(text, at)).map(|at| (at, instead)));
         }
     }
-    others.extend(
-        addresses(text)
-            .into_iter()
-            .map(|at| (at, Instead::Address)),
-    );
+    others.extend(addresses(text).into_iter().map(|at| (at, Instead::Address)));
     // The longest, then by kind, then the first of them.
     others.sort_by_key(|(at, instead)| (std::cmp::Reverse(at.len()), *instead, at.start));
     for (at, instead) in others {

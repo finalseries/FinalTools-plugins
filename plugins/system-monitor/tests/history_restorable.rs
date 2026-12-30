@@ -639,7 +639,7 @@ fn a_sleep_is_a_gap() {
     }
 }
 
-/// SM-EDGE-1006: `SM_PLACE` is on another disk than Windows. Nothing is written there for this alone, and what waits goes
+/// SM-EDGE-1006: `SM_DATA` is on another disk than Windows, and `SM_PLACE` is not. Nothing is written there for this alone, and what waits goes
 /// there once another program uses it. What waits at the end is not kept.
 #[test]
 #[ignore = "only in a virtual machine, takes six minutes"]
@@ -697,21 +697,22 @@ fn another_disk_is_written_to_with_others_only() {
     });
     println!("{came} came after {:?}", used.elapsed());
     assert!(came >= 3);
-    person.waits_for(&t(words::RECORDS), LONG);
+    until("it to be said", LONG, || (waiting() == 0).then_some(()));
     let after = grown("used", &before, &place, None);
     assert!(after.range(2 * HOUR + 1..).all(|(_, m)| m.before == 0));
-    // From then on it is left alone again, and what waits at the end is not kept.
+    // From then on it is left alone again, and what waits at the end is not kept. Nothing is read of it before the end, which
+    // would be a use of it as well.
     until("it to wait again", seconds(900), || {
         pause(2000);
         (waiting() > 0).then_some(())
     });
-    let last = told(&history(&place)).len();
+    let (left, bytes) = (SystemTime::now(), moved());
+    println!("{:?}: {} wait", began.elapsed(), waiting());
     person.closes();
-    assert_eq!(
-        told(&history(&place)).len(),
-        last,
-        "it was used for the end"
-    );
+    println!("the end: {} bytes", moved() - bytes);
+    let written = std::fs::read_dir(history(&place)).unwrap();
+    let written = written.map(|f| f.unwrap().metadata().unwrap().modified().unwrap());
+    assert!(written.max().unwrap() < left, "it was used for the end");
 }
 
 /// SM-REQ-1037: `SM_PLACE` is where every account may read, and the folder of the data is made by the program itself. Another

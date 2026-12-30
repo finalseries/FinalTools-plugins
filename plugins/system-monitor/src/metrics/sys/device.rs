@@ -171,7 +171,10 @@ impl Device {
     pub fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
         let (out, long) = self.ask(Query::Name, &[])?;
         let of = bytes(&out, long);
-        let number = text_in(of, offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset));
+        let number = text_in(
+            of,
+            offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset),
+        );
         let number = number.unwrap_or_default().iter().map(|b| u16::from(*b));
         let name = name_in(of).ok_or(Lack::Unreasonable)?;
         Ok((name, number.collect()))
@@ -252,7 +255,10 @@ fn text_in(bytes: &[u8], field: usize) -> Option<&[u8]> {
 fn name_in(bytes: &[u8]) -> Option<Vec<u16>> {
     let parts = [
         text_in(bytes, offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset))?,
-        text_in(bytes, offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset))?,
+        text_in(
+            bytes,
+            offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset),
+        )?,
     ];
     let parts = parts.iter().filter(|p| !p.is_empty());
     // ASCII by the standards; anything else is kept as the character of that number.

@@ -27,7 +27,9 @@ pub enum What {
 pub enum Ask {
     Plan(Plan),
     /// Somebody looks at it. `again`: also when it is known already how it is.
-    Look { again: bool },
+    Look {
+        again: bool,
+    },
     /// Which would go. None goes by itself until that is answered (SM-REQ-1028).
     Hold(u64, What),
     /// They do not go.

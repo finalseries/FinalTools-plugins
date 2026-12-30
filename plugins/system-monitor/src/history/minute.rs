@@ -567,7 +567,10 @@ mod tests {
         let mut test = Test::new();
         (0..=8).for_each(|n| test.processor(f64::from(n * 10), Shown::Value(1.)));
         let all = test.recorder.cut(test.at(85.));
-        let told: Vec<_> = all.iter().map(|m| (m.time.minute, m.time.seconds)).collect();
+        let told: Vec<_> = all
+            .iter()
+            .map(|m| (m.time.minute, m.time.seconds))
+            .collect();
         assert_eq!(told, [(0, 60), (1, 25)]);
         assert_eq!(first(&all[1]), value(1., 1., 20));
         // It goes on in the same minute, and then in the next.
@@ -651,7 +654,13 @@ mod tests {
             top.all.iter().map(of).collect::<Vec<_>>()
         };
         let [processor, memory, moved] = &minute.tops;
-        let expected = [(6, 60, 30), (6, 61, 30), (7, 71, 60), (8, 80, 60), (9, 90, 60)];
+        let expected = [
+            (6, 60, 30),
+            (6, 61, 30),
+            (7, 71, 60),
+            (8, 80, 60),
+            (9, 90, 60),
+        ];
         assert_eq!(told(processor), expected);
         assert!((processor.all[4].average - 1. / 6.).abs() < 1e-6);
         assert_eq!(told(memory)[0], (9, 90, 60));

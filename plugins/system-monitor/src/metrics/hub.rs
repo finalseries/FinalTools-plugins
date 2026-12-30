@@ -524,7 +524,10 @@ impl Hub {
     }
 
     /// The disks with a number each that says which they are.
-    pub fn disks_by(&self, now: Instant) -> impl Iterator<Item = (&plug::Disk, Row<'_, Plugged, Disk>)> {
+    pub fn disks_by(
+        &self,
+        now: Instant,
+    ) -> impl Iterator<Item = (&plug::Disk, Row<'_, Plugged, Disk>)> {
         let there = match self.devices.shown(now) {
             Shown::Value(devices) => devices.disks.as_deref().unwrap_or_default(),
             _ => &[],
@@ -537,7 +540,10 @@ impl Hub {
 
     /// The volume with the letter.
     pub fn volume(&self, letter: char) -> Option<&Volume> {
-        self.volumes.keys().map(|(v, _)| v).find(|v| v.letter == letter)
+        self.volumes
+            .keys()
+            .map(|(v, _)| v)
+            .find(|v| v.letter == letter)
     }
 
     /// The list of a kind of device, or why there is none.

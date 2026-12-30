@@ -327,7 +327,12 @@ impl Place {
     }
 
     pub fn data(&self, name: &str) -> PathBuf {
-        self.0.join("data").join(name)
+        self.folder().join(name)
+    }
+
+    /// Of the data. `SM_DATA` puts it on another disk than what only a test has.
+    fn folder(&self) -> PathBuf {
+        std::env::var_os("SM_DATA").map_or_else(|| self.0.join("data"), PathBuf::from)
     }
 
     /// What stands for the places Windows starts programs from.
@@ -342,7 +347,7 @@ impl Place {
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) {
-        std::fs::create_dir_all(self.0.join("data")).unwrap();
+        std::fs::create_dir_all(self.folder()).unwrap();
         std::fs::write(self.data(name), bytes).unwrap();
     }
 
@@ -351,14 +356,14 @@ impl Place {
     }
 
     pub fn names(&self) -> Vec<String> {
-        let all = std::fs::read_dir(self.0.join("data")).unwrap();
+        let all = std::fs::read_dir(self.folder()).unwrap();
         all.map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
     }
 
     /// All that is kept, in the folders below as well.
     pub fn all_files(&self) -> Vec<PathBuf> {
-        let mut folders = vec![self.0.join("data")];
+        let mut folders = vec![self.folder()];
         let mut all = Vec::new();
         while let Some(folder) = folders.pop() {
             for entry in std::fs::read_dir(folder).unwrap() {
@@ -414,7 +419,7 @@ impl Place {
         let _held = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
         // The words are in the language they are first asked for in, which is not to be the one of another test's wish.
         let _ = system_monitor::words::NAME.text();
-        let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.0.join("data"));
+        let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.folder());
         let _trial = Variable::set("SYSTEM_MONITOR_TRIAL", &self.0.join("wishes"));
         // Never what this computer starts at sign-in.
         let startup = self.startup();

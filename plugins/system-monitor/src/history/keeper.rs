@@ -203,7 +203,7 @@ impl Keeper {
                 self.stopped = Some((Gap::Off, at));
                 self.trouble = None;
                 // What was recorded until now was given before this.
-                self.save(may_write, at);
+                self.write(may_write, at);
                 if may_write {
                     self.says_off();
                 }
@@ -308,12 +308,20 @@ impl Keeper {
                 );
             }
         }
-        self.save(may_write, at);
+        self.write(may_write, at);
         self.is_told(at);
     }
 
-    /// Writes what waits, if it may: the disk is awake, and is not kept so by this.
+    /// Between two minutes, for what waits.
     pub fn save(&mut self, may_write: bool, at: Instant) {
+        if may_write && self.has_waiting() {
+            self.write(true, at);
+            self.is_told(at);
+        }
+    }
+
+    /// Writes what waits, if it may: the disk is awake, and is not kept so by this.
+    fn write(&mut self, may_write: bool, at: Instant) {
         if self.waiting.is_empty() || !may_write {
             return;
         }
@@ -423,7 +431,7 @@ impl Keeper {
         at: Instant,
     ) -> Result<Option<Held>, Fault> {
         self.held = None;
-        self.save(may_write, at);
+        self.write(may_write, at);
         self.open(at);
         let Some(shelf) = &mut self.shelf else {
             return Err(self.shut.map_or(Fault::Busy(Failure::Late), fault));
@@ -530,7 +538,7 @@ impl Keeper {
 
     /// Nothing comes after this.
     pub fn finish(&mut self, may_write: bool, at: Instant) {
-        self.save(may_write, at);
+        self.write(may_write, at);
     }
 
     /// Tells the window how it is, if that is something else than before.
@@ -814,6 +822,12 @@ mod tests {
             [(0, 0, None), (0, 3, Some(Gap::NotSaved))]
         );
         assert_eq!((test.written().len(), test.now().waiting), (61, 0));
+        // Or before there is a next one, and that is told as well.
+        test.may_write = false;
+        test.put(2);
+        assert_eq!(test.now().waiting, 2);
+        test.keeper.save(true, test.at);
+        assert_eq!((test.written().len(), test.now().waiting), (63, 0));
     }
 
     #[test]
