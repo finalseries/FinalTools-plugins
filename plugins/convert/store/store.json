@@ -24,6 +24,7 @@
   "shots": [
     { "file": "ring.png", "title": "按住 Ctrl 拖，选一个格式" },
     { "file": "done.png", "title": "放开就转好" },
+    { "file": "film.png", "title": "视频转 MP4、GIF，或只留声音" },
     { "file": "files.png", "title": "也可以拖进面板" },
     { "file": "made.png", "title": "每个文件都看得到结果" }
   ]

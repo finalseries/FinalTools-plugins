@@ -75,7 +75,7 @@ pub fn of(look: &Look) -> Tree {
     }
     if look.asks > 0 {
         let what = format!(
-            "视频和音频由 FFmpeg 来转，它是免费的开源程序。从 GitHub 下载 {SIZE}，装好占 106 MB，只要一次。"
+            "这是免费的开源程序，视频和音频由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
         );
         let children = vec![
             button(FETCH, "下载并开始转", true),
@@ -108,7 +108,10 @@ pub fn of(look: &Look) -> Tree {
         true => HOW,
         false => "圆环已关闭，可以在「管理中心 › 我的扩展」里打开。",
     };
-    all.push(text("how", how, TextStyle::Hint));
+    // A question is not to be scrolled to.
+    if look.asks == 0 {
+        all.push(text("how", how, TextStyle::Hint));
+    }
     Tree {
         root: node("all", Kind::Column { children: all }),
     }
