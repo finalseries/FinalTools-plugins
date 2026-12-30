@@ -261,3 +261,36 @@ fn the_ring_shows_what_was_made_of_what_was_dropped_on_it() {
     hub.hear(Word::Close);
     assert_eq!(hub.ring_made, Some("C:/a/x.jpg".into()));
 }
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    use ft_plugin_guest::core::protocol::FromPlugin;
+    let Some(mut shots) = ft_plugin_run::shots::Shots::of("convert") else {
+        return;
+    };
+    let files = |names: &[&str]| -> Vec<PathBuf> {
+        let file = |n: &&str| Path::new("C:/素材").join(n);
+        names.iter().map(file).collect()
+    };
+    let mut shoot = |name, picked: &[PathBuf], job: Option<&Job>| {
+        let tree = of(&Look {
+            picked,
+            offers: &offers(picked),
+            job,
+            waiting: 0,
+            settings: Settings::default(),
+            has_page: true,
+            trouble: None,
+        });
+        shots.take([(FromPlugin::Ui { tree }, vec![])]);
+        shots.save(name, "");
+    };
+    let picked = files(&["合同.pdf", "签名页.heic", "附件 1.png", "附件 2.png"]);
+    shoot("files", &picked, None);
+    let mut done = job(To::Jpg, vec![], true);
+    done.files = files(&["海边.heic", "日落.webp", "夜色.dng", "海报.tiff"]);
+    let made = |f: &PathBuf| Some(Ok(f.with_extension("jpg")));
+    done.results = done.files.iter().map(made).collect();
+    shoot("made", &[], Some(&done));
+}

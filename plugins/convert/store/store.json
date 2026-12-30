@@ -1,0 +1,27 @@
+{
+  "version": "0.1.0",
+  "released": "2026-12-31",
+  "summary": "按住 Ctrl 拖文件，在圆环上选格式就转好",
+  "features": [
+    "先按住 Ctrl 再拖文件，鼠标旁出现圆环，拖到要的格式上放开就开始转",
+    "HEIC、WebP、AVIF、TIFF、相机 RAW 等图片转成 JPG、PNG 或 PDF",
+    "多个图片和 PDF 按文件名的顺序合成一个 PDF，保留链接、批注和书签",
+    "PDF 拆成单页，或每页转成一张图片",
+    "结果存在原文件旁边，不改原文件，也不覆盖任何文件",
+    "不想用圆环，也可以把文件拖进面板"
+  ],
+  "changes": [
+    "第一个版本"
+  ],
+  "needs": "HEIC、AVIF 和相机 RAW 要装微软商店里对应的扩展，没装时会说明",
+  "network": "不联网",
+  "running": "在后台等你按住 Ctrl 拖文件；可以在「管理中心 › 我的扩展」里关掉",
+  "cost": "免费",
+  "note": "以管理员身份运行的窗口里没有圆环",
+  "shots": [
+    { "file": "ring.png", "title": "按住 Ctrl 拖，选一个格式" },
+    { "file": "done.png", "title": "放开就转好" },
+    { "file": "files.png", "title": "也可以拖进面板" },
+    { "file": "made.png", "title": "每个文件都看得到结果" }
+  ]
+}
