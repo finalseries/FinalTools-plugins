@@ -1,4 +1,5 @@
-//! Windows' sound: what is on the desk goes to the output that Windows has chosen, and follows when another one is.
+//! Windows' sound: what is on the desk goes to the output that Windows has chosen, and follows when another one is; or to a TV,
+//! while it is to be heard there.
 
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,10 @@ use windows::Win32::System::Threading::{
     AvSetMmThreadCharacteristicsW, CreateEventW, WaitForSingleObject,
 };
 
+use super::air;
 use super::desk::{Fill, Shared};
 use super::tape::Frame;
+use crate::air::{At, Far};
 
 /// Samples as numbers from -1 to 1.
 const FLOAT: u16 = 3;
@@ -138,7 +141,7 @@ impl Out {
 }
 
 /// Plays until the desk is closed.
-pub fn play(desk: &Shared) {
+pub fn play(desk: &Shared, far: &Far) {
     // SAFETY: the first call of a thread of its own, which uses COM until it ends.
     let all: Result<IMMDeviceEnumerator> = unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -149,19 +152,24 @@ pub fn play(desk: &Shared) {
     };
     let Ok(all) = all else { return };
     while let Some(rate) = desk.wanted() {
-        // No output, or it went away: the next try may find another one.
-        if song(desk, &all, rate).is_err() {
-            desk.rest(LOOK);
+        match far.at() {
+            // No output, or it went away: the next try may find another one.
+            At::Here if song(desk, &all, rate, far).is_err() => desk.rest(LOOK),
+            At::Here => {}
+            At::There => air::song(desk, far, rate),
+            At::Nowhere => far.rest(LOOK),
         }
     }
 }
 
-/// Plays as long as the rate stays the same and the output is the one Windows has chosen. What that has in hand is always
+/// Plays as long as the rate stays the same, it is to be heard here, and the output is the one Windows has chosen. What that has in hand is always
 /// heard to its end; when the output goes away before that, by the next one.
-fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32) -> Result<()> {
+fn song(desk: &Shared, all: &IMMDeviceEnumerator, rate: u32, far: &Far) -> Result<()> {
     let mut out = Out::open(all, rate)?;
+    desk.is_far(false);
     let (mut looked, mut leaves) = (Instant::now(), false);
     loop {
+        leaves |= far.at() != At::Here;
         let waiting = out.waiting()?;
         desk.holds(waiting);
         let mut fill = Fill::Nothing;

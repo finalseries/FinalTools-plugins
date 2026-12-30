@@ -1,6 +1,8 @@
 //! What there is to show of the server, and what the person can ask of it: what plays in the zone that is shown, its queue,
 //! its outputs. The window draws it, and a hotkey does what it is for.
 
+mod air;
+
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
@@ -9,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::air::Far;
 use crate::cast::Screens;
 use crate::finder::Told;
 use crate::here;
@@ -24,6 +27,7 @@ use crate::stage::Nest;
 use crate::tube::{Linking, Standing};
 use crate::zones::{near, Lines, Output, Playing, Volume, Zone, Zones};
 use crate::Bell;
+pub use air::Silent;
 
 /// How long to wait for the server to tell a volume that was sent. It may never: when the output does not obey, or when
 /// somebody else was quicker.
@@ -44,6 +48,8 @@ pub struct Player {
     /// The transfer that is on its way, and the output to show once it is done. None when the person went on to
     /// something else in the meantime.
     moving: Option<(u64, String)>,
+    /// The last answer to that, and whether it is so.
+    moved: Option<(u64, bool)>,
     queue: Option<Queue>,
     /// The hotkeys, and those of them that another program has. None until they are told.
     keys: Option<(Keys, Vec<Press>)>,
@@ -80,6 +86,9 @@ pub struct Player {
     posters: u64,
     /// The TVs, and the one that is to show it.
     screens: Screens,
+    /// The way of the sound there, and how far it is with that.
+    far: Arc<Far>,
+    air: air::Air,
     /// The words of this song, as [`crate::lyrics::follow`] found them.
     words: Option<(Sung, Words)>,
     /// What the person wants to be told the meaning of, how that goes, and whether it is still to be asked for.
@@ -220,6 +229,7 @@ impl Player {
             held: None,
             asks: 0,
             moving: None,
+            moved: None,
             queue: None,
             keys: None,
             sets: 0,
@@ -240,6 +250,8 @@ impl Player {
             poster: None,
             posters: 0,
             screens: Screens::default(),
+            far: Arc::default(),
+            air: air::Air::default(),
             words: None,
             asked: None,
             closed: false,
@@ -357,7 +369,7 @@ impl Player {
             });
             self.follow_covers();
         }
-        (self.bell)();
+        self.settle();
     }
 
     /// The cover for a TV, as the server sent it. None while it is not known what it is.
@@ -462,6 +474,7 @@ impl Player {
                 (self.source, self.chosen) = (source, output);
                 (self.tube, self.page) = (Standing::default(), None);
                 (self.words, self.here) = (None, None);
+                self.air = air::Air::default();
             }
             News::Here(standing) => self.here = standing,
             News::Tube(standing) => self.stands(standing),
@@ -529,10 +542,12 @@ impl Player {
                 Some(_) if !self.watched => {}
                 _ => self.pictures.push((key, side, ask, picture)),
             },
-            News::Moved { ask } => {
-                if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask) {
+            News::Moved { ask, done } => {
+                self.moved = Some((ask, done));
+                if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask).filter(|_| done) {
                     self.order(Order::Keep(output.clone()));
                     self.chosen = Some(output);
+                    self.moved_on();
                 }
             }
             News::Keys { keys, taken, kept } => {
@@ -558,6 +573,7 @@ impl Player {
 
     /// Whatever changed, the rest is made to fit, and the window hears of it.
     fn settle(&mut self) {
+        self.settle_air();
         if !matches!(self.view, View::Zones(_)) {
             self.aims.clear();
             (self.held, self.moving) = (None, None);
@@ -673,7 +689,7 @@ impl Player {
                 self.words = None;
             }
             self.order(Order::Look(look));
-            (self.bell)();
+            self.settle();
         }
     }
 
@@ -1520,12 +1536,12 @@ mod tests {
         t.player.transfer("z3");
         let (from, to, ask) = ("o2".into(), "o3".into(), 3);
         assert_eq!(t.ordered(), [Order::Transfer { from, to, ask }]);
-        t.player.news(News::Moved { ask });
+        t.player.news(News::Moved { ask, done: true });
         assert_eq!(t.shown(), Some("z3"));
         // Something else was chosen in the meantime.
         t.player.transfer("z4");
         t.player.choose_zone("z3");
-        t.player.news(News::Moved { ask: 5 });
+        t.player.news(News::Moved { ask: 5, done: true });
         assert_eq!(t.shown(), Some("z3"));
     }
 

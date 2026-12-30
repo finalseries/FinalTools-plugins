@@ -1,6 +1,7 @@
 //! This computer as one of Roon's speakers, without Roon's own program or Roon Bridge: a Squeezebox player, which a Roon
 //! Server plays to once the person switched that on there (「设置 → Setup → Enable Squeezebox Support」).
 
+mod air;
 mod decode;
 mod desk;
 #[allow(unsafe_code)]
@@ -17,6 +18,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::air::Far;
 use desk::{Of, Puts, Shared};
 use wire::{Said, Stream};
 
@@ -73,6 +75,14 @@ pub fn new_id() -> [u8; 6] {
 pub struct Here {
     says: Sender<Heard>,
     ends: Arc<AtomicBool>,
+    desk: Arc<Shared>,
+}
+
+impl Here {
+    /// What plays rests, before the server is told to have it rest.
+    pub fn hush(&self) {
+        self.desk.pause(0);
+    }
 }
 
 impl Drop for Here {
@@ -82,15 +92,17 @@ impl Drop for Here {
     }
 }
 
-/// `id` is to be the same each time, or the server takes it for another speaker.
+/// `id` is to be the same each time, or the server takes it for another speaker. It is heard on the TV of `far` while that is to
+/// be so.
 pub fn start(
     server: IpAddr,
     id: [u8; 6],
     name: String,
+    far: Arc<Far>,
     on: impl Fn(Standing) + Send + 'static,
 ) -> Here {
     let at = SocketAddr::new(server, wire::PORT);
-    start_at(at, id, name, sound::play, on)
+    start_at(at, id, name, move |desk| sound::play(desk, &far), on)
 }
 
 /// `plays` hands what is on the desk to an output, on a thread of its own.
@@ -103,12 +115,13 @@ fn start_at(
 ) -> Here {
     let (says, heard) = channel();
     let ends = Arc::new(AtomicBool::new(false));
+    let desk = Arc::new(Shared::new(says.clone()));
     let here = Here {
         says: says.clone(),
         ends: ends.clone(),
+        desk: desk.clone(),
     };
     std::thread::spawn(move || {
-        let desk = Arc::new(Shared::new(says.clone()));
         let own = desk.clone();
         std::thread::spawn(move || plays(&own));
         let mut work = Work {

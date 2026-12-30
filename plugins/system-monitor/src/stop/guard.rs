@@ -271,8 +271,10 @@ mod tests {
             stacks: true,
             six: true,
             moving: true,
+            rings: true,
             settings: true,
             host: 4321,
+            stays: None,
         };
         let framed = |message: &ToProcess| {
             let frame = wire::encode(message, &[]);

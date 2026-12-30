@@ -23,6 +23,7 @@ extern crate self as roon;
 #[path = "../tests/core/mod.rs"]
 mod core;
 
+pub mod air;
 pub mod app;
 pub mod away;
 pub mod blocks;
@@ -334,6 +335,7 @@ impl Engine {
         if self.strips.is_some() {
             player.want_covers();
         }
+        let far = player.far();
         let player = Arc::new(Mutex::new(player));
         session::follow(player.clone(), rings_keys);
         if let Some(remote) = self.strips.clone() {
@@ -370,7 +372,9 @@ impl Engine {
             let _ = freed.recv();
             let kept = newest(&store, kept);
             let folder = store.folder().to_path_buf();
-            source::work(Desk::new(out, kept), &back, inputs, || Tools::new(&folder));
+            let mut desk = Desk::new(out, kept);
+            desk.far = far;
+            source::work(desk, &back, inputs, || Tools::new(&folder));
         });
         let running = Running { player, orders };
         self.open = Some(Open {

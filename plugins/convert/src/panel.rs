@@ -21,8 +21,8 @@ pub const MAKE: &str = "make";
 const ROWS: usize = 100;
 const NAMES: usize = 3;
 
-const HOW: &str = "先按住 Ctrl 再拖文件，鼠标旁会出现圆环，拖到要的格式上放开。拖到一半才按 Ctrl，还是原来的复制。\
-    以管理员身份运行的窗口里没有作用。";
+/// One line of the panel.
+const HOW: &str = "也可以先按住 Ctrl 再拖文件，鼠标旁会出现圆环，拖到要的格式上放开";
 
 pub struct Look<'a> {
     pub picked: &'a [std::path::PathBuf],
@@ -49,11 +49,12 @@ pub fn of(look: &Look) -> Tree {
         },
     ));
     if !look.picked.is_empty() {
-        let mut names: Vec<_> = look.picked.iter().take(NAMES).map(|f| name(f)).collect();
+        let names: Vec<_> = look.picked.iter().take(NAMES).map(|f| name(f)).collect();
+        let mut names = names.join("、");
         if look.picked.len() > NAMES {
-            names.push(format!("等 {} 个文件", look.picked.len()));
+            names += &format!(" 等 {} 个文件", look.picked.len());
         }
-        all.push(text("picked", &names.join("、"), TextStyle::Body));
+        all.push(text("picked", &names, TextStyle::Body));
         if look.offers.is_empty() {
             let none = "这些文件里有不能转的。能转的是图片（JPG、PNG、HEIC、WebP、GIF、BMP、TIFF、AVIF、相机 RAW）和 PDF。";
             all.push(text("none", none, TextStyle::Hint));
@@ -156,7 +157,10 @@ pub fn page(settings: Settings) -> Page {
             off: false,
             kind: Set::Switch { on: settings.ring },
         }],
-        note: "在关闭面板后也要用，请保持「在后台运行」开启。只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不联网。".into(),
+        note: "在关闭面板后也要用，请保持「在后台运行」开启。\
+            拖到一半才按 Ctrl，还是原来的复制；以管理员身份运行的窗口里没有作用。\
+            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不联网。"
+            .into(),
         ..Group::default()
     });
     page
