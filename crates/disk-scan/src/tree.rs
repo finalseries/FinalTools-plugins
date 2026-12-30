@@ -52,6 +52,8 @@ pub struct Tree {
     looked: u32,
     /// Folders being read.
     busy: usize,
+    /// So many ask that no other folder is read for now.
+    pauses: usize,
     stopped: bool,
     /// Those below the root.
     folders: u64,
@@ -87,6 +89,7 @@ impl Tree {
             names: Names::new(),
             looked: 0,
             busy: 0,
+            pauses: 0,
             stopped: false,
             folders: 0,
             denied: 0,
@@ -201,7 +204,7 @@ impl Tree {
 
     /// The next folder to read. `path`, a long one, gets the names from the root to it.
     pub fn take(&mut self, path: &mut Vec<u16>) -> Option<Job> {
-        while !self.stopped && self.looked < self.len() {
+        while !self.stopped && self.pauses == 0 && self.looked < self.len() {
             let id = self.looked;
             self.looked += 1;
             if self.node(id).flags & TODO != 0 && self.is_there(id) {
@@ -247,6 +250,20 @@ impl Tree {
     /// Whether nothing is or will be read.
     pub fn is_done(&self) -> bool {
         self.stopped || (self.busy == 0 && self.looked == self.len())
+    }
+
+    pub fn pause(&mut self) {
+        self.pauses += 1;
+    }
+
+    /// The other end of [`Tree::pause`].
+    pub fn go_on(&mut self) {
+        self.pauses -= 1;
+    }
+
+    /// Whether a folder is being read just now.
+    pub fn is_reading(&self) -> bool {
+        self.busy > 0
     }
 
     pub fn stop(&mut self) {

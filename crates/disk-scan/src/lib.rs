@@ -80,6 +80,16 @@ pub struct Scan {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// As long as there is one, no folder is read; see [`Scan::pause`]. It may outlive the scan.
+#[must_use = "the scan goes on once it is dropped"]
+pub struct Pause {
+    shared: Arc<Shared>,
+}
+
+/// A pause waits so long for the folders being read. A drive that does not answer is no reason to wait
+/// for ever.
+const QUIET: Duration = Duration::from_secs(2);
+
 /// More threads than this gain nothing: the drive's table is what they all wait for. They have the usual
 /// priority, since the person looks on and waits: a lower one takes many times as long on a busy
 /// computer. Half of its cores are left to everything else instead.
@@ -95,6 +105,8 @@ struct Shared {
     tree: Mutex<Tree>,
     /// There is more to read, or it is over.
     more: Condvar,
+    /// No folder is being read, for who waits in [`Scan::pause`].
+    quiet: Condvar,
     /// The same as in the tree, for who reads a long folder and has no lock.
     stopped: AtomicBool,
     links: Links,
@@ -114,6 +126,7 @@ impl Scan {
             links: Links::new(win::records(&open(&long, 0)?).unwrap_or(0)),
             tree: Mutex::new(Tree::new()),
             more: Condvar::new(),
+            quiet: Condvar::new(),
             stopped: AtomicBool::new(false),
             root: long,
         };
@@ -159,6 +172,26 @@ impl Scan {
         self.shared.stopped.store(true, Ordering::Relaxed);
         self.shared.tree().stop();
         self.shared.more.notify_all();
+    }
+
+    /// Lets go of the disk until the [`Pause`] is dropped. Windows does not move or rename a folder while
+    /// one anywhere below it is open, and says it is in use. The scan has some open all the time, so
+    /// who moves something to the recycle bin meanwhile has to pause it first.
+    ///
+    /// Returns once no folder is open any more: at once mostly, and after two seconds in any case. What
+    /// was moved is best taken out with [`Scan::remove`] before the pause ends.
+    pub fn pause(&self) -> Pause {
+        let mut tree = self.shared.tree();
+        tree.pause();
+        // Also after a stop: a folder may be open for another moment then.
+        let quiet = self
+            .shared
+            .quiet
+            .wait_timeout_while(tree, QUIET, |t| t.is_reading());
+        drop(quiet);
+        Pause {
+            shared: self.shared.clone(),
+        }
     }
 
     pub fn entry(&self, id: Id) -> Option<Entry> {
@@ -250,6 +283,13 @@ impl Drop for Scan {
     }
 }
 
+impl Drop for Pause {
+    fn drop(&mut self) {
+        self.shared.tree().go_on();
+        self.shared.more.notify_all();
+    }
+}
+
 /// A drive has one at the end of its path, and others may.
 fn without_separator(path: &mut Vec<u16>) {
     while path.last() == Some(&b'\\'.into()) {
@@ -299,7 +339,11 @@ impl Shared {
                     self.more.notify_all();
                 }
             }
+            // The folder itself was closed at the end of `read`.
             tree.finish(job.id, denied);
+            if !tree.is_reading() {
+                self.quiet.notify_all();
+            }
         }
         path.clear();
         path.extend(&self.root);

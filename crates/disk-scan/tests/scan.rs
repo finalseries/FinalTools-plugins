@@ -362,6 +362,110 @@ fn stopping_keeps_what_is_known() {
     );
 }
 
+/// The reason for a pause: with a folder open as the scan has it, the one over it stays where it is.
+#[test]
+fn an_open_folder_holds_the_one_over_it() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let temp = Temp::new("held");
+    fs::create_dir_all(temp.0.join(r"over\below")).unwrap();
+    // To list it, with everything shared, and a folder may be opened.
+    let mut how = fs::OpenOptions::new();
+    how.access_mode(1).share_mode(7).custom_flags(0x0200_0000);
+    let below = how.open(temp.0.join(r"over\below")).unwrap();
+    assert!(fs::rename(temp.0.join("over"), temp.0.join("moved")).is_err());
+    drop(below);
+    fs::rename(temp.0.join("over"), temp.0.join("moved")).unwrap();
+}
+#[test]
+fn a_folder_can_be_moved_during_a_pause() {
+    let temp = Temp::new("pause");
+    many(&temp);
+    fs::create_dir(temp.0.join("scanned")).unwrap();
+    let there = |name| temp.0.join("scanned").join(name);
+    // Also shows that nothing else, a virus scanner for one, has the new files open.
+    for name in ["gone", "stays"] {
+        let began = Instant::now();
+        while let Err(e) = fs::rename(temp.0.join(name), there(name)) {
+            assert!(began.elapsed() < Duration::from_secs(20), "{e}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let alone = whole(&there("stays")).progress();
+    let mut in_time = 0;
+    for n in 0..20 {
+        let scan = Scan::start(&temp.0.join("scanned")).unwrap();
+        let gone = loop {
+            if let Some(e) = scan
+                .children(ROOT, 9)
+                .into_iter()
+                .find(|e| e.name == "gone")
+            {
+                break e.id;
+            }
+        };
+        std::thread::sleep(Duration::from_micros(n * 100));
+        let (pause, second) = (scan.pause(), scan.pause());
+        let then = scan.progress();
+        fs::rename(there("gone"), temp.0.join("gone")).unwrap();
+        drop(second);
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(scan.progress(), then);
+        in_time += u32::from(!then.done);
+        scan.remove(gone);
+        drop(pause);
+        wait(&scan);
+        let p = scan.progress();
+        assert_eq!((p.files, p.bytes, p.denied), (200, alone.bytes, 0));
+        fs::rename(temp.0.join("gone"), there("gone")).unwrap();
+    }
+    assert!(in_time > 0, "every scan was over before its pause");
+}
+
+#[test]
+fn a_pause_holds_up_no_end() {
+    fn is_send<T: Send>(t: T) -> T {
+        t
+    }
+    let temp = Temp::new("paused-end");
+    many(&temp);
+    let quick = |what: &dyn Fn()| {
+        let began = Instant::now();
+        what();
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+    };
+    // Stopped, and the pause after or before the scan.
+    quick(&|| {
+        let scan = Scan::start(&temp.0).unwrap();
+        let pause = scan.pause();
+        scan.stop();
+        assert!(scan.progress().done);
+        drop(scan);
+        drop(pause);
+    });
+    quick(&|| {
+        let scan = Scan::start(&temp.0).unwrap();
+        let pause = is_send(scan.pause());
+        drop(scan);
+        std::thread::spawn(move || drop(pause)).join().unwrap();
+    });
+    quick(&|| {
+        let scan = Scan::start(&temp.0).unwrap();
+        drop(scan.pause());
+        drop(scan);
+    });
+    // One that is over has nothing to wait for, and stays so.
+    let scan = whole(&temp.0);
+    quick(&|| {
+        let _pause = scan.pause();
+        assert!(scan.progress().done);
+    });
+    assert_eq!(scan.progress().files, 400);
+}
+
 /// Takes this test's own right to read a folder, and gives it back at the end.
 struct Closed(PathBuf);
 
