@@ -93,9 +93,15 @@ struct Desk {
     now: Frame,
     /// Frames the output has in hand, or had when it went away.
     waiting: u32,
-    /// These, and how many of the last of them are to be given to another output first.
+    /// These as they came, and how many of the last of them are to be given to another output first.
     hand: VecDeque<Frame>,
     again: usize,
+    /// How many were given to be heard, and which of them songs begin with that the server is not told of yet: an output that
+    /// has much in hand is far from having them heard.
+    gave: u64,
+    firsts: VecDeque<u64>,
+    /// The output is a TV, which makes it as loud as it is to be by itself.
+    far: bool,
     /// The rate of the last output.
     rate: u32,
     cut: bool,
@@ -132,6 +138,9 @@ impl Shared {
                 waiting: 0,
                 hand: VecDeque::new(),
                 again: 0,
+                gave: 0,
+                firsts: VecDeque::new(),
+                far: false,
                 rate: 0,
                 cut: false,
                 late: false,
@@ -206,6 +215,7 @@ impl Shared {
         (desk.begins, desk.at) = (None, None);
         (desk.silence, desk.skip, desk.waiting) = Default::default();
         desk.hand.clear();
+        desk.firsts.clear();
         desk.again = 0;
         (desk.runs, desk.paused, desk.cut) = (false, false, true);
         desk.stops += 1;
@@ -235,6 +245,21 @@ impl Shared {
 
     pub fn loud(&self, loud: Frame) {
         lock(&self.desk).loud = loud;
+    }
+
+    /// How loud it is to be, for an output that makes it so by itself: the louder side.
+    pub fn is_loud(&self) -> f32 {
+        let desk = lock(&self.desk);
+        desk.loud[0].max(desk.loud[1]).clamp(0.0, 1.0)
+    }
+
+    /// The output is a TV from here on, or this computer's.
+    pub fn is_far(&self, far: bool) {
+        let mut desk = lock(&self.desk);
+        if std::mem::replace(&mut desk.far, far) != far {
+            // From nothing, so that it does not click.
+            desk.now = [0.0; 2];
+        }
     }
 
     pub fn close(&self) {
@@ -367,7 +392,29 @@ impl Shared {
 
     /// An output has `waiting` frames in hand still: what it had before them was heard, also when it goes away right now.
     pub fn holds(&self, waiting: u32) {
-        lock(&self.desk).holds(waiting);
+        self.held(&mut lock(&self.desk), waiting);
+    }
+
+    fn held(&self, desk: &mut Desk, waiting: u32) {
+        desk.holds(waiting);
+        let heard = desk.gave - u64::from(desk.waiting);
+        while desk.firsts.pop_front_if(|first| *first < heard).is_some() {
+            self.say(desk, b"STMs");
+        }
+    }
+
+    /// A song begins `after` so many frames of what is given just now.
+    fn first(&self, desk: &mut Desk, after: usize) {
+        match desk.far {
+            true => desk.firsts.push_back(desk.gave + after as u64),
+            false => self.say(desk, b"STMs"),
+        }
+    }
+
+    /// Whether all that there is was given to be heard, and nothing comes after it for now.
+    pub fn is_given(&self) -> bool {
+        let mut desk = lock(&self.desk);
+        desk.again == 0 && desk.next() == Next::Over
     }
 
     /// Fills the room of an output for this rate, which has `waiting` frames in hand; and how much of it. Without room it
@@ -376,20 +423,26 @@ impl Shared {
         let mut desk = lock(&self.desk);
         let desk = &mut *desk;
         desk.rate = rate;
-        desk.holds(waiting);
-        if desk.again > 0 && desk.runs && !desk.cut && !desk.closed {
+        self.held(desk, waiting);
+        let given = if desk.again > 0 && desk.runs && !desk.cut && !desk.closed {
             let from = desk.hand.len() - desk.again;
             let count = desk.again.min(to.len());
             for (to, frame) in to.iter_mut().zip(desk.hand.range(from..)) {
                 *to = *frame;
             }
             desk.again -= count;
-            return (Fill::Music, count);
+            (Fill::Music, count)
+        } else {
+            let (fill, count) = self.next(desk, rate, waiting, to);
+            desk.hand.extend(&to[..count]);
+            desk.waiting += count as u32;
+            desk.gave += count as u64;
+            (fill, count)
+        };
+        if !desk.far {
+            desk.swell(to, given.1);
         }
-        let (fill, count) = self.next(desk, rate, waiting, to);
-        desk.hand.extend(&to[..count]);
-        desk.waiting += count as u32;
-        (fill, count)
+        given
     }
 
     fn next(&self, desk: &mut Desk, rate: u32, waiting: u32, to: &mut [Frame]) -> (Fill, usize) {
@@ -432,30 +485,21 @@ impl Shared {
                         let (skipped, first) = desk.tape.take(*skip, &mut |_| {});
                         *skip -= skipped;
                         if first {
-                            self.say(desk, b"STMs");
+                            self.first(desk, count);
                         }
                         continue;
                     }
-                    let room = &mut to[count..];
-                    let step = 1.0 / room.len() as f32;
-                    let from = desk.now;
-                    let loud = desk.loud;
-                    let mut n = 0;
-                    let (_, first) = desk.tape.take(room.len(), &mut |frame| {
-                        let part = (n + 1) as f32 * step;
-                        for side in 0..2 {
-                            let now = from[side] + (loud[side] - from[side]) * part;
-                            room[n][side] = frame[side] * now;
+                    let mut room = to[count..].iter_mut();
+                    let (came, first) = desk.tape.take(room.len(), &mut |frame| {
+                        if let Some(to) = room.next() {
+                            *to = frame;
                         }
-                        n += 1;
                     });
-                    let part = n as f32 * step;
-                    desk.now = [0, 1].map(|s| from[s] + (loud[s] - from[s]) * part);
-                    count += n;
                     desk.late = false;
                     if first {
-                        self.say(desk, b"STMs");
+                        self.first(desk, count);
                     }
+                    count += came;
                 }
                 // The output for the next song is another one.
                 Next::Some(_) if waiting == 0 && count == 0 => return (Fill::Close, 0),
@@ -486,6 +530,18 @@ impl Desk {
         let kept = waiting as usize + self.again;
         self.hand.drain(..self.hand.len().saturating_sub(kept));
         self.waiting = kept as u32;
+    }
+
+    /// Makes so many of these as loud as they are to be. What it was before is left little by little, with all the room.
+    fn swell(&mut self, to: &mut [Frame], count: usize) {
+        let step = 1.0 / to.len().max(1) as f32;
+        let (from, loud) = (self.now, self.loud);
+        let at = |n: usize| [0, 1].map(|s| from[s] + (loud[s] - from[s]) * n as f32 * step);
+        for (n, frame) in to[..count].iter_mut().enumerate() {
+            let now = at(n + 1);
+            *frame = [frame[0] * now[0], frame[1] * now[1]];
+        }
+        self.now = at(count);
     }
 
     /// As the tape has it; but it is not over when another song is on its way.
