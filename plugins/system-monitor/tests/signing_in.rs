@@ -142,7 +142,7 @@ fn cut() -> Key {
 }
 
 /// SM-EDGE-701 where it is the power that goes: it is cut from outside while this switches one off and on by the very steps
-/// the page takes, so that it is always in the middle of them. `Cut` is made before.
+/// the page takes, so that it is in the middle of them, or has just said that it is done. `Cut` is made before.
 #[test]
 #[ignore = "only in a virtual machine"]
 fn it_is_switched_until_the_power_goes() {
@@ -174,12 +174,16 @@ fn it_is_switched_until_the_power_goes() {
             false => switch_on(&mut world, &seen, None),
         };
         assert_eq!(outcome, Outcome::Done);
+        // From here on it is as the person was told.
+        writeln!(log, "{count} {}", if goes_off { "is off" } else { "is on" }).unwrap();
+        log.sync_all().unwrap();
+        pause(count * 7 % 40);
         count += 1;
     }
     panic!("the power is still there after {count}");
 }
 
-/// Then it is one of the two, and the page says the same.
+/// Then it is one of the two, and the page says the same. What was said to be done before the power went is.
 #[test]
 #[ignore = "only in a virtual machine"]
 fn it_is_one_of_two_after_the_power_went() {
@@ -200,6 +204,13 @@ fn it_is_one_of_two_after_the_power_went() {
     );
     println!("off {is_off}, a record {is_there}, which counts {counts}");
     assert_eq!(is_off, counts);
+    let log = std::fs::read(std::env::var_os("SM_LOG").unwrap()).unwrap();
+    let log = String::from_utf8_lossy(&log);
+    let last = log.trim_matches(['\0', '\n']).lines().last().unwrap();
+    println!("last: {last}");
+    if last.contains(" is ") {
+        assert_eq!(is_off, last.ends_with(" off"));
+    }
     let person = place.open(exe());
     person.stays_back();
     person.presses(&t(words::STARTUP));
