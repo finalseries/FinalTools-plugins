@@ -251,7 +251,7 @@ def merged(found, anywhere=False):
     out = []
     for part, text in found:
         at = next((i for i, s in enumerate(out) if s[0] == part and (part or i == len(out) - 1)), None)
-        if at is None or not (anywhere or at == len(out) - 1) or " 的" in out[at][1] and not part:
+        if at is None or not (anywhere or at == len(out) - 1) or not part and (" 的" in out[at][1] or " 的" in text):
             out.append((part, text))
             continue
         its = items(out[at][1])

@@ -556,7 +556,7 @@ mod tests {
     #[test]
     fn everything_in_the_file_reads_well() {
         let mut before = String::new();
-        let mut count = 0;
+        let (mut count, mut forms) = (0, 0);
         let sound = |s: &str| {
             s.chars()
                 .all(|c| "abdefhijklmnoprstuvwxyzæðŋəɚɛɜɝɑɒɔɡɪʃʊʌʒθˈˌː(), ".contains(c))
@@ -590,12 +590,29 @@ mod tests {
                             && !text.ends_with('：'),
                         "{key}: {text}"
                     );
+                    // The word it is a form of is found by what is before this (`base`).
+                    // As `from_word` of `build.py` writes it.
+                    let kinds = [
+                        "过去式",
+                        "过去分词",
+                        "现在分词",
+                        "第三人称单数",
+                        "比较级",
+                        "最高级",
+                        "复数",
+                    ];
+                    let ours = |how: &str| how.split('、').all(|kind| kinds.contains(&kind));
+                    let form = text.split_once(" 的").filter(|(_, how)| {
+                        s.part.is_empty() && how.split_once('：').is_some_and(|(how, _)| ours(how))
+                    });
+                    forms += usize::from(form.is_some());
+                    assert!(form.is_none_or(|(of, _)| of.is_ascii()), "{key}: {text}");
                 }
                 before = key;
                 count += 1;
             }
         }
-        assert!(count > 170_000, "{count}");
+        assert!(count > 170_000 && forms > 100, "{count} {forms}");
         assert!(DATA.len() <= 4_000_000);
     }
 

@@ -959,6 +959,17 @@ fn a_record_that_is_not_understood_is_written_over_only_when_that_is_pressed() {
     assert_eq!(desk.kept(), Kept::default());
     assert!(desk.page.as_ref().unwrap().row("online").is_some());
 
+    // Pressed after the panel is gone, it does not bring back what was on show there.
+    let mut desk = Desk::away(&Kept::default());
+    desk.record = b"?".to_vec();
+    desk.open();
+    desk.text("love");
+    desk.tell(ToPlugin::Close);
+    desk.settings();
+    desk.set("restart", Value::Pressed);
+    desk.wait(5000);
+    assert_eq!(desk.kept(), Kept::default());
+
     // It could not be read just now: it is left alone.
     let mut desk = Desk::away(&Kept::default());
     desk.open_as(Some(RecordOutcome::Failed));

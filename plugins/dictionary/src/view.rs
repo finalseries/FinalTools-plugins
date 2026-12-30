@@ -12,6 +12,7 @@ use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyl
 use crate::kept::{self, Kept, Note};
 use crate::kinds::{Accent, Entry, Found, Word};
 use crate::panel::{gist, Keeps, Page, Trouble};
+use crate::youdao::encoded;
 
 /// What the settings open the panel with to write the file: a program may only do that with its panel open.
 pub(crate) const EXPORT: &str = "导出收藏";
@@ -64,15 +65,7 @@ pub(crate) const SITES: [Site; 3] = [
 
 impl Site {
     pub fn url(&self, word: &str) -> String {
-        let mut url = String::from(self.before);
-        for b in word.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                url.push(char::from(b));
-            } else {
-                url += &format!("%{b:02X}");
-            }
-        }
-        url
+        format!("{}{}", self.before, encoded(word))
     }
 }
 

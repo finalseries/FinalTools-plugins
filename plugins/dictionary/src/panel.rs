@@ -260,6 +260,9 @@ impl Panel {
 
     fn closed(&mut self) {
         self.open = false;
+        // What was on show is not looked up again by what the settings do.
+        self.text.clear();
+        (self.page, self.over) = (Page::Empty, None);
         self.desktop.hush();
         (self.first, self.due, self.since, self.say) = (None, None, None, None);
         self.drawn = None;
