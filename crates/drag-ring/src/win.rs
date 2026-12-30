@@ -55,6 +55,7 @@ const STEP: u32 = 10;
 /// How long it is there after the last that was said, when that was the end of it, and when nothing more comes.
 const DONE: Duration = Duration::from_millis(3_500);
 const FAILED: Duration = Duration::from_millis(8_000);
+const ASK: Duration = Duration::from_millis(20_000);
 const SILENT: Duration = Duration::from_millis(10_000);
 
 pub enum Do {
@@ -159,6 +160,8 @@ struct State {
     reach: f32,
     files: Vec<PathBuf>,
     chosen: Option<usize>,
+    /// How it goes on is not to be seen, only how it ends.
+    is_quiet: bool,
     /// When everything moved last.
     moved: Instant,
 }
@@ -214,6 +217,7 @@ unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget
             reach: 0.0,
             files: Vec::new(),
             chosen: None,
+            is_quiet: false,
             moved: Instant::now(),
         }));
         let target: IDropTarget = Target.into();
@@ -292,10 +296,13 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                 let Some(disc) = &mut s.discs[AFTER] else {
                     return;
                 };
-                if matches!(disc.say, Some(Say::Done { .. } | Say::Failed { .. })) {
-                    disc.motion.goes();
-                    s.hears.clicked();
+                match disc.say {
+                    None => return,
+                    // It may take long, and is in the way.
+                    Some(Say::Going { .. }) => s.is_quiet = true,
+                    Some(_) => s.hears.clicked(),
                 }
+                disc.motion.goes();
             });
             return LRESULT(0);
         }
@@ -513,6 +520,7 @@ impl State {
                 Some(Say::Going { .. }) => Duration::MAX,
                 Some(Say::Done { .. }) => DONE,
                 Some(Say::Failed { .. }) => FAILED,
+                Some(Say::Ask { .. }) => ASK,
             };
             if now.duration_since(disc.said) > stays {
                 disc.motion.goes();
@@ -533,7 +541,12 @@ impl State {
         // The arrow shimmers, the lamps run, and a tick is drawn.
         let is_still = match disc.say {
             None if n == RING => self.chosen.is_none(),
-            None | Some(Say::Going { count: None, .. }) => false,
+            None => false,
+            Some(Say::Going {
+                count: None,
+                part: 0.0,
+                ..
+            }) => false,
             Some(_) => said > 0.5,
         };
         let rests = is_still && disc.motion.rests();
@@ -629,6 +642,13 @@ fn raise(window: HWND) {
 
 /// Said by the last ring, or where it was if nothing is left of it.
 fn tell(say: Say) {
+    let is_going = matches!(say, Say::Going { .. });
+    if with(|s| {
+        s.is_quiet &= is_going;
+        s.is_quiet
+    }) {
+        return;
+    }
     let opens = with(|s| {
         let now = Instant::now();
         let opens = s.discs[AFTER].is_none();
@@ -647,12 +667,8 @@ fn tell(say: Say) {
         // It may just have been going away.
         disc.motion.comes();
         disc.motion.done(match &say {
-            Say::Going { count: None, .. } => 0.0,
-            Say::Going {
-                count: Some((done, all)),
-                ..
-            } => *done as f32 / (*all).max(1) as f32,
-            Say::Done { .. } | Say::Failed { .. } => 1.0,
+            Say::Going { part, .. } => *part,
+            Say::Done { .. } | Say::Failed { .. } | Say::Ask { .. } => 1.0,
         });
         (disc.say, disc.said, disc.is_drawn) = (Some(say), now, false);
         opens.then_some(s.windows[AFTER])
@@ -674,6 +690,7 @@ fn drops() {
         s.discs[AFTER] = Some(disc);
         s.phase = Phase::Hidden;
         s.chosen = None;
+        s.is_quiet = false;
         Some(s.windows)
     });
     let Some([ring, after]) = after else {

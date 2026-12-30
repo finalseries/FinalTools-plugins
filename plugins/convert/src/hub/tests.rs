@@ -12,6 +12,9 @@ fn job(to: To, results: Vec<Option<Result<PathBuf, String>>>, ended: bool) -> Jo
         files: (0..results.len())
             .map(|n| format!("C:/a/{n}.heic").into())
             .collect(),
+        parts: vec![0.0; results.len()],
+        fetched: None,
+        lacks: false,
         results,
         ended,
         cancelled: false,
@@ -50,6 +53,7 @@ fn every_panel_is_one_the_host_takes() {
                     offers: &offers(picked),
                     job: job.as_ref(),
                     waiting: 2,
+                    asks: picked.len().min(2),
                     settings: Settings::default(),
                     has_page,
                     trouble: Some("x"),
@@ -81,8 +85,9 @@ fn it_says_what_came_of_it() {
 #[test]
 fn it_says_it_shorter_on_the_ring() {
     let says = |to, results, ended| job(to, results, ended).on_ring();
-    let going = |count, what: &str| Say::Going {
+    let going = |count: Option<(usize, usize)>, what: &str| Say::Going {
         count,
+        part: count.map_or(0.0, |(done, all)| done as f32 / all as f32),
         what: what.into(),
     };
     let failed = |what: &str, then: &str| Say::Failed {
@@ -127,24 +132,28 @@ fn it_says_it_shorter_on_the_ring() {
 
 #[test]
 fn everything_has_its_own_place_on_the_ring() {
-    let some: [&[&str]; 6] = [
+    let some: [&[&str]; 10] = [
         &["a.heic"],
         &["a.heic", "b.png"],
         &["a.pdf"],
         &["a.pdf", "b.pdf"],
         &["a.pdf", "b.jpg"],
         &["a.jpg", "b.jpg"],
+        &["a.mkv"],
+        &["a.mp4", "b.mov"],
+        &["a.ogg"],
+        &["a.mp4", "b.wav"],
     ];
     for files in some {
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
         let offered = offers(&files);
-        let mut ways: Vec<u16> = offered
-            .iter()
-            .map(|to| work::on_ring(*to, &files).2)
-            .collect();
+        let parts = offered.iter().filter_map(|to| work::on_ring(*to, &files));
+        let mut ways: Vec<u16> = parts.map(|p| p.2).collect();
+        let all = ways.len();
         ways.sort_unstable();
         ways.dedup();
-        assert_eq!(ways.len(), offered.len(), "{files:?}");
+        assert_eq!(ways.len(), all, "{files:?}");
+        assert!(all + 1 >= offered.len() && all > 1, "{files:?}");
     }
 }
 
@@ -213,6 +222,7 @@ fn work_that_breaks_off_is_said_to() {
         offers: &[],
         job: Some(job),
         waiting: 0,
+        asks: 0,
         settings: Settings::default(),
         has_page: true,
         trouble: None,
@@ -221,6 +231,83 @@ fn work_that_breaks_off_is_said_to() {
         tree.find(panel::DONE).unwrap().kind,
         Kind::List { .. }
     ));
+}
+
+#[test]
+fn how_much_of_it_is_done_is_said() {
+    let mut film = job(To::Mp4, vec![None], false);
+    film.parts[0] = 0.376;
+    assert_eq!(film.says(), "正在转成 MP4 37%");
+    film.fetched = Some(0.5);
+    assert_eq!(film.says(), "正在下载 FFmpeg 50%");
+    let going = Say::Going {
+        count: None,
+        part: 0.5,
+        what: "下载 FFmpeg".into(),
+    };
+    assert_eq!(film.on_ring(), going);
+    let mut two = job(To::Mp3, vec![made(), None], false);
+    two.parts = vec![0.9, 0.5];
+    assert_eq!(two.part(), 0.75);
+}
+
+/// The process here is this test's own program, which says nothing: what the real one says is put in.
+#[test]
+fn it_is_asked_before_ffmpeg_is_fetched() {
+    let (mut hub, _heard) = hub();
+    let film = || vec![PathBuf::from("C:/none/a.mkv")];
+    hub.hear(Word::Chosen(film(), work::number(To::Mp4)));
+    hub.add(vec!["C:/none/b.wav".into()], To::Mp3, false);
+    hub.hear(Word::Worked(1, Some(News::NoFfmpeg)));
+    // Its end is still to come, and would be taken for that of the next one of this number.
+    assert!(hub.asks.is_empty() && hub.running.is_some());
+    hub.hear(Word::Worked(1, None));
+    // The next one goes on meanwhile.
+    assert_eq!((hub.asks.len(), hub.job.as_ref().unwrap().number), (1, 2));
+    hub.hear(Word::Worked(2, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(2, None));
+    assert_eq!((hub.asks.len(), hub.running.is_some()), (2, false));
+    // Without the panel, only what the ring asks can still be answered.
+    hub.hear(Word::Close);
+    assert_eq!((hub.asks.len(), hub.may_fetch), (1, false));
+    hub.hear(Word::Clicked);
+    assert_eq!((hub.asks.len(), hub.may_fetch), (0, true));
+    assert_eq!(hub.job.as_ref().unwrap().number, 1);
+    hub.hear(Word::Worked(1, Some(News::Fetched(0.5))));
+    assert_eq!(hub.job.as_ref().unwrap().fetched, Some(0.5));
+    hub.hear(Word::Worked(1, Some(News::Part(0, 0.25))));
+    assert_eq!(hub.job.as_ref().unwrap().part(), 0.25);
+}
+
+#[test]
+fn a_yes_is_for_what_is_still_looking_too() {
+    let (mut hub, _heard) = hub();
+    hub.add(vec!["C:/none/a.wav".into()], To::Mp3, false);
+    hub.add(vec!["C:/none/b.wav".into()], To::Mp3, false);
+    hub.hear(Word::Worked(1, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(1, None));
+    hub.hear(Word::Event(Event::Clicked {
+        id: panel::FETCH.into(),
+    }));
+    hub.hear(Word::Worked(2, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(2, None));
+    assert!(hub.asks.is_empty() && hub.running.is_some());
+    // It is its turn again, and then the first one's.
+    assert_eq!(hub.job.as_ref().unwrap().number, 2);
+    assert_eq!(hub.waiting.len(), 1);
+}
+
+#[test]
+fn no_is_an_answer() {
+    let (mut hub, _heard) = hub();
+    hub.add(vec!["C:/none/b.wav".into()], To::Mp3, false);
+    hub.hear(Word::Worked(1, Some(News::NoFfmpeg)));
+    hub.hear(Word::Worked(1, None));
+    assert_eq!(hub.asks.len(), 1);
+    hub.hear(Word::Event(Event::Clicked {
+        id: panel::NOT.into(),
+    }));
+    assert!(hub.asks.is_empty() && hub.running.is_none() && !hub.may_fetch);
 }
 
 #[test]
@@ -279,6 +366,7 @@ fn store_shots() {
             offers: &offers(picked),
             job,
             waiting: 0,
+            asks: 0,
             settings: Settings::default(),
             has_page: true,
             trouble: None,

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use convert_core::{convert, Failed, To};
+use convert_core::{convert, Failed, To, Told};
 use lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 use make::{Dots, Png, BLUE, GREEN, RED, YELLOW};
 
@@ -54,8 +54,10 @@ fn names(folder: &Path) -> Vec<String> {
 
 fn all(files: &[PathBuf], to: To) -> Vec<(usize, Result<PathBuf, Failed>)> {
     let done = Mutex::new(Vec::new());
-    convert(files, to, &AtomicBool::new(false), &|d| {
-        done.lock().unwrap().push((d.file, d.result));
+    convert(files, to, None, &AtomicBool::new(false), &|told| {
+        if let Told::Done(d) = told {
+            done.lock().unwrap().push((d.file, d.result));
+        }
     });
     let mut done = done.into_inner().unwrap();
     done.sort_by_key(|d| d.0);
@@ -328,7 +330,11 @@ fn cancelled_in_the_middle_leaves_nothing() {
     let done = Mutex::new(Vec::new());
     std::thread::scope(|all| {
         all.spawn(|| {
-            convert(&[file], To::Png, &cancel, &|d| done.lock().unwrap().push(d));
+            convert(&[file], To::Png, None, &cancel, &|told| {
+                if let Told::Done(d) = told {
+                    done.lock().unwrap().push(d);
+                }
+            });
         });
         let folder = room.0.join("scan");
         while !folder.join("scan-02.png").exists() {

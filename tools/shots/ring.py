@@ -83,8 +83,12 @@ def main() -> None:
     drawn = sys.argv[1]
     os.makedirs(STORE, exist_ok=True)
     middle = (WIDE // 2, HIGH // 2 + 39)
-    for name, ring, tip in [("ring", "2-light-01.png", (38, -138)), ("done", "2-light-09.png", None)]:
-        page = files("heic")
+    for name, kind, ring, tip in [
+        ("ring", "heic", "2-light-01.png", (38, -138)),
+        ("done", "heic", "2-light-09.png", None),
+        ("film", "mov", "2-light-12.png", (38, -138)),
+    ]:
+        page = files(kind)
         picture = Image.open(os.path.join(drawn, ring)).convert("RGBA")
         page.paste(picture, (middle[0] - picture.width // 2, middle[1] - picture.height // 2), picture)
         if tip:

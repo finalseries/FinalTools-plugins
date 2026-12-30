@@ -165,7 +165,21 @@ impl Part {
 impl Drop for Part {
     fn drop(&mut self) {
         if !self.is_whole {
-            let _ = fs::remove_file(&self.path);
+            take_away(&self.path);
+        }
+    }
+}
+
+/// A program that was stopped can still have it open for a moment, as one that looks for viruses can.
+pub(crate) fn take_away(file: &Path) {
+    const TRIES: u32 = 40;
+    for _ in 0..TRIES {
+        match fs::remove_file(file) {
+            // It is in use, by one that does not share it.
+            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            _ => return,
         }
     }
 }
@@ -201,7 +215,7 @@ impl Drop for Folder {
     fn drop(&mut self) {
         if !self.keep {
             for file in &self.made {
-                let _ = fs::remove_file(file);
+                take_away(file);
             }
             let _ = fs::remove_dir(&self.path);
         }
