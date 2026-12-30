@@ -120,7 +120,8 @@ mod tests {
                 form: Form::Flac,
                 starts: true,
                 waits: false,
-                enough: 1,
+                // Once all of it is there: then each piece is a whole one.
+                enough: usize::MAX,
                 host: None,
                 port: 9000,
                 request: vec![],
@@ -179,7 +180,7 @@ mod tests {
                 if is(self) {
                     return;
                 }
-                assert!(Instant::now() < by, "{what}");
+                assert!(Instant::now() < by, "{what}: {}", self.given);
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -245,8 +246,8 @@ mod tests {
         // 14 400 frames of it.
         tv.desk.pause(300);
         tv.far.tells(tv.id, 30_000);
-        tv.until("there is more", |t| t.given == 117_000);
-        assert_eq!(tv.firsts[9..], [81, 0, 0, 93]);
+        tv.until("there is more", |t| t.given == 126_000);
+        assert_eq!(tv.firsts[9..], [81, 0, 0, 93, 102]);
     }
 
     #[test]
