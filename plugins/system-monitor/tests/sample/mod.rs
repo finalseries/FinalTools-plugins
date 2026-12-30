@@ -83,6 +83,12 @@ impl Sample {
         self.said = String::from_utf8_lossy(&all).into_owned();
     }
 
+    /// The port it listens at.
+    pub fn port(&self) -> u16 {
+        let port = self.said.split("port ").nth(1).unwrap();
+        port.split(' ').next().unwrap().parse().unwrap()
+    }
+
     pub fn tell(&mut self, word: &str) {
         let to = self.to.as_mut().unwrap();
         writeln!(to, "{word}").unwrap();
@@ -177,6 +183,19 @@ pub fn does() {
             ready();
             waits();
         }
+        // Its door is another's from the moment it hears whose: it ends then, and the door stays open.
+        "listens" => {
+            let door = std::net::TcpListener::bind(with).unwrap();
+            println!("port {} ready", door.local_addr().unwrap().port());
+            std::io::stdout().flush().unwrap();
+            let mut line = String::new();
+            std::io::stdin().read_line(&mut line).unwrap();
+            if let Ok(to) = line.trim().parse() {
+                hands_over(&door, to);
+                ready();
+                waits();
+            }
+        }
         "sleeps" => std::thread::sleep(Duration::from_secs(120)),
         "windows" => windows(with),
         "memory" => {
@@ -232,6 +251,26 @@ pub fn does() {
     }
     // Without the summary of the tests, and at once.
     std::process::exit(0);
+}
+
+/// Gives that process a handle of the same.
+fn hands_over(of: &std::net::TcpListener, to: u32) {
+    use std::os::windows::io::AsRawSocket;
+    let mut other = HANDLE::default();
+    // SAFETY: the handles are open, and that of the process is closed when this process ends.
+    unsafe {
+        let to = OpenProcess(PROCESS_DUP_HANDLE, false, to).unwrap();
+        DuplicateHandle(
+            GetCurrentProcess(),
+            HANDLE(of.as_raw_socket() as *mut _),
+            to,
+            &mut other,
+            0,
+            false,
+            DUPLICATE_SAME_ACCESS,
+        )
+        .unwrap();
+    }
 }
 
 /// 128 MB to a port, in blocks of so many bytes.

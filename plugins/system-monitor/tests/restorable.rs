@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use asks::*;
-use person::{only_where_it_can_be_set_back, pause, until, Person, Place, LONG};
+use person::{history, only_where_it_can_be_set_back, pause, until, Person, Place, LONG};
 use sample::Made;
 use serde_json::{json, Value};
 use system_monitor::metrics::identity::{Identity, Sequence};
@@ -1053,29 +1053,6 @@ fn looks_closer(person: &Person, pid: u32) {
     chooses(person, pid);
     person.key(ENTER);
     person.waits_for(&format!("（{pid}）"), LONG);
-}
-
-/// What the person sees on Windows key + V, as Windows has it.
-fn history() -> Vec<String> {
-    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
-        Add-Type -AssemblyName System.Runtime.WindowsRuntime
-        $board = [Windows.ApplicationModel.DataTransfer.Clipboard,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]
-        $all = [System.WindowsRuntimeSystemExtensions].GetMethods()
-        $wait = @($all | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
-            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
-        function Wait-For($of, $what) {
-            $task = $wait.MakeGenericMethod($what).Invoke($null, @($of)); $task.Wait(); $task.Result }
-        if (-not $board::IsHistoryEnabled()) { throw 'there is no history' }
-        $said = Wait-For ($board::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime])
-        if ($said.Status -ne 'Success') { throw $said.Status }
-        foreach ($item in $said.Items) { Wait-For ($item.Content.GetTextAsync()) ([string]) }";
-    let done = Command::new("powershell")
-        .args(["-NoProfile", "-STA", "-Command", ask])
-        .output()
-        .unwrap();
-    assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
-    let said = String::from_utf8_lossy(&done.stdout).into_owned();
-    said.lines().map(str::to_owned).collect()
 }
 
 /// SM-REQ-433: with the history on, and the clipboard of the person signed in.

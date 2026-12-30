@@ -174,6 +174,29 @@ pub fn only_where_it_can_be_set_back() {
     assert!(is_virtual && is_meant, "not a computer to be set back");
 }
 
+/// What the person sees on Windows key + V, as Windows has it.
+pub fn history() -> Vec<String> {
+    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $board = [Windows.ApplicationModel.DataTransfer.Clipboard,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]
+        $all = [System.WindowsRuntimeSystemExtensions].GetMethods()
+        $wait = @($all | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+        function Wait-For($of, $what) {
+            $task = $wait.MakeGenericMethod($what).Invoke($null, @($of)); $task.Wait(); $task.Result }
+        if (-not $board::IsHistoryEnabled()) { throw 'there is no history' }
+        $said = Wait-For ($board::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime])
+        if ($said.Status -ne 'Success') { throw $said.Status }
+        foreach ($item in $said.Items) { Wait-For ($item.Content.GetTextAsync()) ([string]) }";
+    let done = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", ask])
+        .output()
+        .unwrap();
+    assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    said.lines().map(str::to_owned).collect()
+}
+
 /// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
 pub struct Place(PathBuf);
 
@@ -612,6 +635,8 @@ impl Person {
                     UIA_ExpandCollapsePatternId,
                 )
                 .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .is_ok()
         }
     }
 
@@ -650,6 +675,11 @@ impl Person {
                     opens.Expand()
                 };
             }
+            if let Ok(turns) =
+                button.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                return turns.Toggle();
+            }
             match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
@@ -657,6 +687,20 @@ impl Person {
                         UIA_SelectionItemPatternId,
                     )?
                     .Select(),
+            }
+        }
+    }
+
+    /// To choose what is chosen is nothing to Windows, and then the keyboard is brought there.
+    fn choose(row: &IUIAutomationElement) -> windows_core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            let of = row.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            );
+            match of.and_then(|of| of.CurrentIsSelected()) {
+                Ok(is) if is.as_bool() => row.SetFocus(),
+                _ => Self::press(row),
             }
         }
     }
@@ -714,7 +758,7 @@ impl Person {
                 }
                 Ok(None)
             });
-            one.and_then(|e| Self::press(&e).ok())
+            one.and_then(|e| Self::choose(&e).ok())
         });
     }
 
