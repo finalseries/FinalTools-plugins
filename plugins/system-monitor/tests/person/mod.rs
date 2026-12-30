@@ -187,12 +187,24 @@ pub fn history() -> Vec<String> {
         if (-not $board::IsHistoryEnabled()) { throw 'there is no history' }
         $said = Wait-For ($board::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime])
         if ($said.Status -ne 'Success') { throw $said.Status }
-        foreach ($item in $said.Items) { Wait-For ($item.Content.GetTextAsync()) ([string]) }";
+        $text = [Windows.ApplicationModel.DataTransfer.StandardDataFormats,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]::Text
+        foreach ($item in $said.Items) {
+            if ($item.Content.Contains($text)) { Wait-For ($item.Content.GetTextAsync()) ([string]) } }";
     let done = std::process::Command::new("powershell")
         .args(["-NoProfile", "-STA", "-Command", ask])
         .output()
         .unwrap();
-    assert!(done.status.success() && done.stderr.is_empty(), "{done:?}");
+    // What was read until then may be anything the person has copied, and is not told.
+    let why = String::from_utf8_lossy(&done.stderr);
+    let why: String = why
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    let is_done = done.status.success() && done.stderr.is_empty();
+    assert!(is_done, "{}: {why}", done.status);
     let said = String::from_utf8_lossy(&done.stdout).into_owned();
     said.lines().map(str::to_owned).collect()
 }

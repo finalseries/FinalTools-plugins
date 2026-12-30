@@ -3,7 +3,7 @@
 
 use gpui::{Entity, TestAppContext, VisualTestContext};
 
-use super::super::listed::{Fate, Pane};
+use super::super::listed::{fate, Fate, Pane};
 use super::super::processes::tests::{few, open as open_processes, Taken};
 use super::super::tests::{at, key, press, until, Stage};
 use super::*;
@@ -257,11 +257,60 @@ fn one_that_is_over_keeps_the_services_it_had(cx: &mut TestAppContext) {
     give(&shell, cx, three());
     look(&shell, cx, 2);
     host(&shell, cx, &["alpha", "beta"]);
+    give(&shell, cx, three());
     let (had, _) = cell(&shell, cx);
     assert!(had.contains("alpha") && had.contains("beta"), "{had}");
     give(&shell, cx, three().split_off(1));
     host(&shell, cx, &["gamma"]);
     assert_eq!(cell(&shell, cx), (had, 1));
+
+    // It is looked at once more, when others run there, and is over before anything else is read.
+    give(&shell, cx, three());
+    look(&shell, cx, 2);
+    host(&shell, cx, &["alpha"]);
+    give(&shell, cx, three());
+    host(&shell, cx, &["gamma"]);
+    look(&shell, cx, 2);
+    give(&shell, cx, three().split_off(1));
+    let (had, _) = cell(&shell, cx);
+    assert!(had.contains("gamma") && !had.contains("alpha"), "{had}");
+    // Nothing of it is left once it is closed.
+    press(&shell, cx, "links-closer-close");
+    assert!(shell.update(cx, |s, _| s.links.before.is_none()));
+}
+
+/// The rows stay while somebody is at them, also those that are over: whoever runs in that process now is not theirs.
+#[gpui::test]
+fn one_that_is_over_and_still_in_the_list_has_no_services_of_now(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    let host = |shell: &Entity<Shell>, cx: &mut VisualTestContext, names: &[&str]| {
+        let rows: Vec<_> = names.iter().map(|n| row(n, 4, Some(id(2)))).collect();
+        let hosted = hosted(&rows);
+        shell.update(cx, |s, cx| s.show_hosted(hosted, cx));
+    };
+    let said = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        settle(cx);
+        shell.update(cx, |s, cx| {
+            let rows = s.links.page.table.rows().clone();
+            let of = rows.iter().find(|r| r.row.key.owner == 2).unwrap();
+            let beside = OfLinks::beside(s, &of.row, Field::Process, fate(of));
+            // What else is below the list is there in any case.
+            (of.is_gone, beside.len(), OfLinks::below(s, cx).len())
+        })
+    };
+    give(&shell, cx, three());
+    host(&shell, cx, &["alpha"]);
+    shell.update(cx, |s, _| {
+        let key = s.links.page.table.rows()[0].row.key.clone();
+        assert_eq!(key.owner, 2);
+        s.links.page.table.press(&key);
+        s.links.page.still = Some(Instant::now() + Duration::from_secs(60));
+    });
+    assert_eq!(said(&shell, cx), (false, 1, 2));
+    give(&shell, cx, three().split_off(1));
+    host(&shell, cx, &["beta"]);
+    assert_eq!(said(&shell, cx), (true, 0, 1));
 }
 
 #[test]

@@ -7,7 +7,7 @@ use gpui::{div, relative, rems, AnyElement, Context, Div, SharedString, Window};
 
 use super::super::controls::{Kind as Of, Region};
 use super::super::going::HasHost;
-use super::super::listed::{Beside, Column, Fate, Item, List, Pane, Words};
+use super::super::listed::{fate, Beside, Column, Fate, Item, List, Pane, Words};
 use super::super::services::{lacking, names_of};
 use super::super::view::words_of;
 use super::super::{Page, Shell, LINKS_ORDER, LINKS_SORT};
@@ -165,12 +165,12 @@ impl Pane for OfLinks {
         }
     }
 
-    fn beside(shell: &Shell, row: &Arc<Link>, field: Field) -> Vec<Beside> {
+    fn beside(shell: &Shell, row: &Arc<Link>, field: Field, fate: Fate) -> Vec<Beside> {
         if field != Field::Process {
             return Vec::new();
         }
         let times = (row.times > 1).then(|| times(row));
-        let services = shell.links.services_of(row).cloned();
+        let services = shell.links.services_known(row, fate).cloned();
         let services = services.map(Beside::Services);
         services.into_iter().chain(times.map(Beside::Own)).collect()
     }
@@ -277,7 +277,7 @@ impl Pane for OfLinks {
             ("links-services-lack".into(), word)
         }));
         let at = shell.links.page.table.row_at();
-        if let Some(all) = at.and_then(|at| shell.links.services_of(&at.row)) {
+        if let Some(all) = at.and_then(|at| shell.links.services_known(&at.row, fate(at))) {
             let mut word = names_of(all);
             if all.len() > 1 {
                 word += &words::BESIDE.with(&[&words::LINK_OF_SEVERAL.text()]);
@@ -310,10 +310,7 @@ impl Pane for OfLinks {
         if let Fate::Unknown(why) = fate {
             return vec![why.whole()];
         }
-        let services = match fate {
-            Fate::Gone(_) => shell.links.services_before(row).and_then(Option::as_ref),
-            _ => shell.links.services_of(row),
-        };
+        let services = shell.links.services_known(row, fate);
         let is_several = services.is_some_and(|all| all.len() > 1);
         let several = is_several.then(|| words::LINK_OF_SEVERAL.text());
         several.into_iter().collect()
@@ -332,6 +329,12 @@ impl Pane for OfLinks {
             shell.go_button::<OfLinks>(prefix, true, cx),
             remote.into_any_element(),
         ]
+    }
+
+    /// What was known of the last one is not of this one, even if it has the same ports.
+    fn opened_or_closed(shell: &mut Shell) {
+        shell.links.before = None;
+        shell.links.note_services();
     }
 
     fn menu(shell: &Shell, _: &Arc<Link>) -> Vec<Item> {

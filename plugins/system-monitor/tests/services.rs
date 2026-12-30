@@ -110,10 +110,15 @@ fn row(person: &Person, words: &str) -> Option<String> {
 }
 
 fn waits_for_row(person: &Person, words: &str, also: &str) -> String {
-    let what = format!("“{words}” with “{also}”");
-    until(&what, LONG, || {
-        row(person, words).filter(|row| row.contains(also))
-    })
+    let end = Instant::now() + LONG;
+    loop {
+        let is = row(person, words);
+        if let Some(is) = is.as_ref().filter(|row| row.contains(also)) {
+            return is.clone();
+        }
+        assert!(Instant::now() < end, "“{words}” with “{also}”: {is:?}");
+        pause(20);
+    }
 }
 
 fn is_chosen(person: &Person, words: &str) -> bool {
@@ -150,11 +155,6 @@ fn copies(place: &Place, act: impl FnOnce()) -> (bool, String) {
     })
 }
 
-fn output(line: &[&str]) -> String {
-    let done = Command::new(line[0]).args(&line[1..]).output().unwrap();
-    String::from_utf8_lossy(&done.stdout).into_owned()
-}
-
 // --- 1. what Windows' own tools say ---
 
 type Told = BTreeMap<String, (u32, u32)>;
@@ -167,15 +167,26 @@ fn letters(bytes: &[u8]) -> String {
     String::from_utf16(&out[..long as usize]).unwrap()
 }
 
-/// Each by its name: its state, and the number of its process. `bufsize=` is only how much it asks for at a time: it asks
-/// again until it has them all, and with 1,000 it tells of as many as with 200,000.
+/// Each by its name: its state, and the number of its process. With ever more room, until that makes no difference.
 fn told_by_sc() -> Told {
+    let mut last = told_by_sc_in(1 << 14);
+    for n in 15..=18 {
+        let told = told_by_sc_in(1 << n);
+        if told.keys().eq(last.keys()) {
+            return told;
+        }
+        last = told;
+    }
+    panic!("it tells of others each time");
+}
+
+fn told_by_sc_in(room: u32) -> Told {
     let done = Command::new("sc.exe")
         .args(["queryex", "type=", "service", "state=", "all"])
-        .args(["bufsize=", "200000"])
+        .args(["bufsize=", &room.to_string()])
         .output()
         .unwrap();
-    assert!(done.status.success(), "{done:?}");
+    assert!(done.status.success(), "{}", done.status);
     let all = letters(&done.stdout);
     let mut told = Told::new();
     let mut name = String::new();
@@ -191,26 +202,22 @@ fn told_by_sc() -> Told {
             _ => {}
         }
     }
-    assert!(told.len() > 50, "{all}");
+    assert!(told.len() > 50, "only {} were understood", told.len());
     told
 }
 
-/// SM-REQ-801 to 803: the same names, states and numbers, with no driver among them.
-#[test]
-fn the_services_are_those_of_windows_own_tool() {
+fn told_by_us() -> Told {
     let mut hub = services::hub::Hub::new(std::sync::Arc::new(|_| unreachable!()), || ());
     let pace = services::hub::Pace {
         interval: seconds(1),
         with_configs: false,
     };
-    let before = told_by_sc();
     let rows = until("the services", LONG, || {
         hub.tick(pace, Instant::now());
         let snapshot = hub.snapshot(Instant::now());
         matches!(snapshot.states, Shown::Value(())).then_some(snapshot.rows)
     });
-    let after = told_by_sc();
-    let own: Told = rows
+    let told: Told = rows
         .iter()
         .map(|row| {
             use services::Is;
@@ -228,7 +235,17 @@ fn the_services_are_those_of_windows_own_tool() {
             (name, (state, row.of.host.pid().unwrap_or(0)))
         })
         .collect();
-    assert_eq!(own.len(), rows.len());
+    assert_eq!(told.len(), rows.len());
+    told
+}
+
+/// SM-REQ-801 to 803: the same names, states and numbers, with no driver among them.
+#[test]
+fn the_services_are_those_of_windows_own_tool() {
+    let before = told_by_sc();
+    let own = told_by_us();
+    let after = told_by_sc();
+    let later = told_by_us();
     let steady: Told = before
         .iter()
         .filter(|(name, is)| after.get(*name) == Some(is))
@@ -237,9 +254,9 @@ fn the_services_are_those_of_windows_own_tool() {
     for (name, is) in &steady {
         assert_eq!(own.get(name), Some(is), "{name}");
     }
-    // One may have gone or come between.
-    let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
-    let more: Vec<_> = own.keys().filter(|name| !known.contains(name)).collect();
+    // One may have come and gone between: what is there before and after the other was asked is there.
+    let is_more = |name: &&String| later.contains_key(*name) && !after.contains_key(*name);
+    let more: Vec<_> = own.keys().filter(is_more).collect();
     println!(
         "{} are the same, and {more:?} are not told of",
         steady.len()
@@ -260,9 +277,10 @@ fn told_by_netstat() -> BTreeSet<Row> {
             port.parse().ok()?,
         ))
     };
-    let all = output(&["netstat.exe", "-ano"]);
-    let told: BTreeSet<Row> = all
-        .lines()
+    let done = Command::new("netstat.exe").arg("-ano").output().unwrap();
+    assert!(done.status.success(), "{}", done.status);
+    let all = String::from_utf8_lossy(&done.stdout);
+    all.lines()
         .filter_map(|line| {
             let parts: Vec<_> = line.split_whitespace().collect();
             let owner = parts.last()?.parse().ok()?;
@@ -276,9 +294,7 @@ fn told_by_netstat() -> BTreeSet<Row> {
                 _ => None,
             }
         })
-        .collect();
-    assert!(told.len() > 20, "{all}");
-    told
+        .collect()
 }
 
 /// SM-REQ-816, 817.
@@ -294,8 +310,8 @@ fn the_connections_are_those_of_windows_own_tool() {
     let mut at: Vec<SocketAddr> = vec!["127.0.0.1:0".parse().unwrap(), "[::1]:0".parse().unwrap()];
     at.extend(near);
     let mut doors: Vec<_> = at.iter().map(|at| TcpListener::bind(at).unwrap()).collect();
-    let _udp: Vec<_> = at.iter().map(|at| UdpSocket::bind(at).unwrap()).collect();
-    let _both: Vec<_> = doors
+    let udp: Vec<_> = at.iter().map(|at| UdpSocket::bind(at).unwrap()).collect();
+    let both: Vec<_> = doors
         .iter()
         .map(|door| {
             let to = TcpStream::connect(door.local_addr().unwrap()).unwrap();
@@ -327,6 +343,23 @@ fn the_connections_are_those_of_windows_own_tool() {
         })
     };
     let first = told_by_netstat();
+    let me = std::process::id();
+    let end = |of: SocketAddr| {
+        let zone = match of {
+            SocketAddr::V6(of) => of.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        (of.ip(), zone, of.port())
+    };
+    // What it says is understood: all that this test has opened is in it.
+    let listens = doors.iter().map(|x| (false, x.local_addr().unwrap(), None));
+    let waits = udp.iter().map(|x| (true, x.local_addr().unwrap(), None));
+    let ends = both.iter().flat_map(|(one, (other, _))| [one, other]);
+    let ends = ends.map(|x| (false, x.local_addr().unwrap(), Some(x.peer_addr().unwrap())));
+    for (is_udp, local, remote) in listens.chain(waits).chain(ends) {
+        let row = (is_udp, end(local), remote.map(end), me);
+        assert!(first.contains(&row), "one of the test's own is not told of");
+    }
     let one = own();
     let second = told_by_netstat();
     let two = own();
@@ -338,9 +371,14 @@ fn the_connections_are_those_of_windows_own_tool() {
         .intersection(&two)
         .filter(|of| !second.contains(of))
         .collect();
-    println!("{} and {}: {missing:?} {more:?}", one.len(), second.len());
-    assert!(missing.is_empty() && more.is_empty());
-    let me = std::process::id();
+    // Where this computer is connected to is not told.
+    let count = |all: &[&Row]| {
+        let udp = all.iter().filter(|of| of.0).count();
+        format!("{} of TCP and {udp} of UDP", all.len() - udp)
+    };
+    println!("{} and {}", one.len(), second.len());
+    assert!(missing.is_empty(), "missing: {}", count(&missing));
+    assert!(more.is_empty(), "more: {}", count(&more));
     assert!(one.iter().filter(|of| of.3 == me).count() > at.len() * 4);
 }
 
@@ -409,6 +447,11 @@ const TIMES: usize = 10;
 #[test]
 fn whoever_gets_the_number_of_a_service_next_is_not_its_process_ten_times() {
     let place = Place::new("services-again");
+    // By the process, the last first: any that is said to run in `where.exe` comes before those of this program, and those
+    // that run in none come last. So it is seen without going through all of them.
+    let items = json!({"services_sort": "process", "services_order": "falling"});
+    let all = json!({"format": 1, "saved": 1, "items": items});
+    place.put("settings.json", all.to_string().as_bytes());
     let person = open(&place);
     let first: Vec<_> = (0..MANY).map(|_| Sample::new("waits")).collect();
     let numbers: Vec<_> = first.iter().map(Sample::id).collect();
@@ -425,7 +468,16 @@ fn whoever_gets_the_number_of_a_service_next_is_not_its_process_ten_times() {
         let of = format!("进程编号 {pid}，进程名称 {}", own_name());
         waits_for_row(&person, &format!("Shown {}", name(n)), &of);
     }
+    // All of them are looked for now, and not only the last.
     person.searches(&t(words::SERVICES_SEARCH), "SmGone");
+    let found = words::SERVICES_FOUND.text();
+    let found = found.split("，").next().unwrap();
+    person.waits_for(&found.replace("{}", &MANY.to_string()), LONG);
+    until("the first of them", LONG, || {
+        let rows = person.rows();
+        let row = rows.iter().find(|row| row.name.contains("SmGone"));
+        row.filter(|row| row.name.contains(&own_name())).map(drop)
+    });
     let before = place.said("services.txt").len();
     place.wish("service-waits");
     until("the numbers were read", LONG, || {
@@ -439,12 +491,15 @@ fn whoever_gets_the_number_of_a_service_next_is_not_its_process_ten_times() {
     let after = after.map(|(n, pid)| format!("{} 1 {}\n", name(n), pid * (n as u32 % 2)));
     place.wish_with("service-states", &after.collect::<String>());
     place.unwish("service-waits");
+    let mut is_seen = false;
     let end = Instant::now() + seconds(5);
     while Instant::now() < end {
         for row in person.rows() {
+            is_seen |= row.name.contains("SmGone");
             assert!(!row.name.contains("where.exe"), "{row:?}");
         }
     }
+    assert!(is_seen);
     let of = |pid: u32| numbers.iter().position(|n| *n == pid).unwrap();
     for made in &second {
         let name = name(of(made.id()));
@@ -834,6 +889,8 @@ fn nobody_is_taken_to_another_process() {
 
     // The page of processes rests, and its list is older than this process.
     person.presses(&t(words::PROCESSES));
+    // There is one to press on each of these pages.
+    person.waits_for(&t(words::SEARCH), LONG);
     person.presses(&t(words::PAUSE));
     let late = Sample::new("listens=127.0.0.1:0");
     person.presses(&t(words::LINKS));
@@ -854,8 +911,14 @@ fn the_services_of_a_process_are_all_there_and_lead_to_themselves() {
     let place = Place::new("hundred");
     let (many, one) = (Sample::new("waits"), Sample::new("waits"));
     // Nothing is of a service only because of how it is called.
-    let named = std::env::temp_dir().join(format!("sm-svchost-{}", std::process::id()));
-    std::fs::create_dir_all(&named).unwrap();
+    let named = (0..100)
+        .map(|n| std::env::temp_dir().join(format!("sm-svchost-{}-{n}", std::process::id())))
+        .find(|named| match std::fs::create_dir(named) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+            Err(e) => panic!("{e}"),
+        })
+        .expect("a folder of the test's own");
     let program = named.join("svchost.exe");
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     let none = Sample::of(&program, "waits");
@@ -1260,7 +1323,8 @@ fn ten_thousand_do_not_hold_the_person_up() {
     let chosen = |person: &Person| {
         let all = person.rows().into_iter();
         let mut all = all.filter(|row| row.chosen == Some(true));
-        all.next().map(|row| row.name)
+        // Its place, and of how many.
+        all.next().map(|row| row.place)
     };
     for (page, count, search, first) in [
         (
@@ -1287,12 +1351,12 @@ fn ten_thousand_do_not_hold_the_person_up() {
             does(
                 "to the last",
                 &|| person.post(WM_KEYDOWN, END.into(), 1),
-                &|| chosen(&person).is_some_and(|row| !row.starts_with(one)),
+                &|| chosen(&person).is_some_and(|(at, all)| at == all),
             );
             does(
                 "to the first",
                 &|| person.post(WM_KEYDOWN, HOME.into(), 1),
-                &|| chosen(&person).is_some(),
+                &|| chosen(&person).is_some_and(|(at, _)| at == 1),
             );
             let title = match page == words::LINKS {
                 true => words::LINK_LOCAL,
@@ -1376,7 +1440,8 @@ fn nothing_is_read_elsewhere_and_only_the_order_is_kept() {
 #[test]
 #[ignore = "takes ten minutes"]
 fn nothing_is_read_in_ten_minutes_elsewhere() {
-    unseen(seconds(300));
+    // There are four times of rest.
+    unseen(seconds(150));
 }
 
 fn unseen(long: Duration) {

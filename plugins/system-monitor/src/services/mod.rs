@@ -7,7 +7,7 @@ pub mod hub;
 mod sys;
 pub mod table;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::hosts::{Doubt, Host};
@@ -84,6 +84,8 @@ pub struct Service {
 #[derive(Clone, Debug)]
 pub struct States {
     pub all: Vec<Arc<Service>>,
+    /// Those that were not there yet when it began to be read.
+    pub came: HashSet<Key>,
     /// When that was, in milliseconds since 1970.
     pub clock: i64,
 }
@@ -193,8 +195,10 @@ fn together(
             host,
         })
     };
+    let new = after.iter().filter(|s| !before.contains_key(&*s.name));
     States {
         all: after.iter().map(service).collect(),
+        came: new.map(|s| key(&s.name)).collect(),
         clock,
     }
 }
@@ -341,8 +345,12 @@ pub(crate) mod tests {
     }
 
     pub fn hosted(rows: &[hub::Row]) -> Shown<Arc<Hosted>> {
-        let all = rows.iter().map(|row| row.of.clone()).collect();
-        Shown::Value(Arc::new(Hosted::new(&States { all, clock: 0 })))
+        let states = States {
+            all: rows.iter().map(|row| row.of.clone()).collect(),
+            came: HashSet::new(),
+            clock: 0,
+        };
+        Shown::Value(Arc::new(Hosted::new(&states)))
     }
 
     fn one(before: (u32, u32), after: (u32, u32), processes: Result<Running, Lack>) -> Host {

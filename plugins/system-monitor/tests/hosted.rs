@@ -12,6 +12,7 @@ mod sample;
 
 use std::collections::BTreeSet;
 use std::io::Write as _;
+use std::net::Ipv6Addr;
 use std::path::Path;
 use std::process::Command;
 use std::sync::OnceLock;
@@ -324,8 +325,17 @@ fn stops(name: &str) {
     });
 }
 
+/// None when there is no such service. Whatever else is wrong is not taken for that.
+fn of_any(name: &str, rights: u32) -> Option<Closed> {
+    match of(name, rights) {
+        Ok(of) => Some(of),
+        Err(e) if e.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => None,
+        Err(e) => panic!("{name}: {e}"),
+    }
+}
+
 fn is_there(name: &str) -> bool {
-    of(name, SERVICE_START).is_ok()
+    of_any(name, SERVICE_START).is_some()
 }
 
 /// Whether it was put there by [`New::put`]: it runs this very program, with the very words this test gives one of that name.
@@ -361,7 +371,7 @@ fn is_own(name: &str) -> bool {
 fn removes(name: &str) {
     only_where_it_can_be_set_back();
     let rights = SERVICE_STOP | SERVICE_START | windows::Win32::Storage::FileSystem::DELETE.0;
-    if let Ok(of) = of(name, rights) {
+    if let Some(of) = of_any(name, rights) {
         assert!(is_own(name), "{name} is not of this test");
         let mut is = SERVICE_STATUS::default();
         // SAFETY: the place outlives the calls.
@@ -765,14 +775,15 @@ fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
     assert!(second.len() >= TIMES);
     place.unwish("service-waits");
     let names: Vec<_> = gone().collect();
+    let mut is_seen = false;
     let end = Instant::now() + seconds(5);
     while Instant::now() < end {
-        let rows = person.rows();
-        assert!(rows.iter().any(|row| row.name.contains("SmGone")));
-        for row in rows {
+        for row in person.rows() {
+            is_seen |= row.name.contains("SmGone");
             assert!(!row.name.contains("where.exe"), "{row:?}");
         }
     }
+    assert!(is_seen);
     for made in &second {
         let at = numbers.iter().position(|n| *n == made.id()).unwrap();
         let row = finds(&person, &names[at], &t(words::SERVICE_STOPPED));
@@ -849,7 +860,13 @@ fn a_hundred_are_in_one_process() {
 #[ignore = "only in a virtual machine"]
 fn the_other_address_is_not_in_the_history() {
     let place = Place::new("hosted-history");
-    let link = json!([{"only": true, "local": ["10.1.2.3", 0, 61001], "remote": ["fe80::7:52", 7, 443],
+    // Another one each time: one of an earlier run may still be in the history.
+    let since = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis();
+    let part = |n: u32| (since >> (16 * n)) as u16;
+    let address = Ipv6Addr::new(0xfe80, 0, 0, 0, 7, part(2), part(1), part(0)).to_string();
+    let is_in = |all: &[String]| all.iter().any(|x| x.contains(&address));
+    assert!(!is_in(&history()), "it was there before");
+    let link = json!([{"only": true, "local": ["10.1.2.3", 0, 61001], "remote": [address, 7, 443],
         "state": 5, "owner": std::process::id(), "created": 1}]);
     place.wish_with("links.json", &link.to_string());
     let person = open(&place);
@@ -873,15 +890,15 @@ fn the_other_address_is_not_in_the_history() {
         ])
     };
     until("the address", LONG, || {
-        (paste().trim() == "fe80::7:52%7").then_some(())
+        (paste().trim() == format!("{address}%7")).then_some(())
     });
     pause(1500);
     let all = history();
     // What else is in it is nobody's business: only how many there are is told.
     let count = all.len();
-    let is_there = |text: &str| all.iter().any(|x| x.contains(text));
-    assert!(is_there(&known), "the known one is not among {count}");
-    assert!(!is_there("fe80::7:52"), "the address is among {count}");
+    let is_known = all.iter().any(|x| x.contains(&known));
+    assert!(is_known, "the known one is not among {count}");
+    assert!(!is_in(&all), "the address is among {count}");
     person.quits();
 }
 
@@ -1085,15 +1102,31 @@ fn everything_is_pressed() {
         pause(2500);
         person.presses(&t(page));
         // Whatever is wrong with what is asked.
-        let sources: &[&str] = match is_services {
-            true => &["services", "service-configs"],
-            false => &["links-tcp4", "links-tcp6", "links-udp4", "links-udp6"],
+        let why = t(words::UNAVAILABLE);
+        let of_link = |kind: &str| words::IS.with(&[kind, &why]).to_string();
+        let sources = match is_services {
+            true => vec![
+                ("services", words::SERVICES_LACK.with(&[&why]).to_string()),
+                (
+                    "service-configs",
+                    words::SERVICE_CONFIGS_LACK.with(&[&why]).to_string(),
+                ),
+            ],
+            false => vec![
+                ("links-tcp4", of_link("TCP IPv4")),
+                ("links-tcp6", of_link("TCP IPv6")),
+                ("links-udp4", of_link("UDP IPv4")),
+                ("links-udp6", of_link("UDP IPv6")),
+            ],
         };
-        for source in sources {
+        // Each is told of by itself, and is over before the next.
+        for (source, word) in sources {
             let wish = format!("{source}-fails");
+            assert!(!person.finds(&word), "{word}");
             place.wish(&wish);
-            person.waits_for(&t(words::UNAVAILABLE), LONG);
+            person.waits_for(&word, seconds(60));
             place.unwish(&wish);
+            person.waits_without(&word, seconds(60));
         }
     }
     // From a process to its service.

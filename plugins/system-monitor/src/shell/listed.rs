@@ -19,7 +19,7 @@ use super::processes::popup::What;
 use super::processes::{closer, search_box, Pause};
 use super::steady::Steady;
 use super::{Page, Shell};
-use crate::listing::{Listable, Lost, Table};
+use crate::listing::{Listable, Listed, Lost, Table};
 use crate::processes::copy;
 use crate::processes::field::{Cell, State};
 use crate::processes::table::Go;
@@ -60,6 +60,14 @@ pub enum Fate {
     Unknown(State),
     /// It is not in the list any more, and when that was found, in milliseconds since 1970.
     Gone(i64),
+}
+
+/// How one is that is in the list. When it went is not kept there.
+pub(super) fn fate<R>(of: &Listed<R>) -> Fate {
+    match of.is_gone {
+        true => Fate::Gone(0),
+        false => Fate::Here,
+    }
 }
 
 /// The words of one page.
@@ -144,7 +152,7 @@ pub trait Pane: Sized + 'static {
     /// What a row is called, wherever it is spoken of.
     fn name(row: &Self::Row) -> String;
     fn cell(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Cell;
-    fn beside(shell: &Shell, row: &Self::Row, field: Self::Field) -> Vec<Beside>;
+    fn beside(shell: &Shell, row: &Self::Row, field: Self::Field, fate: Fate) -> Vec<Beside>;
     fn wide(of: Div, field: Self::Field) -> Div;
 
     fn query(shell: &Shell, cx: &gpui::App) -> Option<QueryOf<Self>>;
@@ -174,6 +182,8 @@ pub trait Pane: Sized + 'static {
     fn menu(shell: &Shell, row: &Self::Row) -> Vec<Item>;
     /// Another one is looked at closer, or none.
     fn looked(_: &Shell) {}
+    /// One was opened to be looked at closer, be it the same again, or that was closed.
+    fn opened_or_closed(_: &mut Shell) {}
 }
 
 pub struct Closer<R> {
@@ -378,6 +388,7 @@ impl Shell {
             fate: Fate::Here,
         });
         list.fields.set_offset(gpui::Point::default());
+        P::opened_or_closed(self);
         P::looked(self);
         if by_keyboard {
             self.focus_on(P::FIELDS, window, cx);
@@ -386,6 +397,7 @@ impl Shell {
 
     fn close_listed<P: Pane>(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         P::of_mut(self).closer = None;
+        P::opened_or_closed(self);
         self.focus_on(P::LIST, window, cx);
     }
 

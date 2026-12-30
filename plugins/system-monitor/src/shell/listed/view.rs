@@ -19,7 +19,7 @@ use super::super::steady;
 use super::super::values::{named_quietly, spoken};
 use super::super::view::{words_of, NARROW};
 use super::super::{Down, End, Home, PageDown, PageUp, Shell, Up};
-use super::{Beside, Column, Fate, Item, KeyOf, Pane};
+use super::{fate, Beside, Column, Fate, Item, KeyOf, Pane};
 use crate::listing::{Listable, Listed};
 use crate::processes::table::Go;
 use crate::theme::{color, Palette};
@@ -60,13 +60,6 @@ fn id_of<P: Pane>(key: &KeyOf<P>) -> String {
     let mut hasher = DefaultHasher::new();
     key.hash(&mut hasher);
     format!("{}-{:x}", P::KEY, hasher.finish())
-}
-
-fn fate<R>(of: &Listed<R>) -> Fate {
-    match of.is_gone {
-        true => Fate::Gone(0),
-        false => Fate::Here,
-    }
 }
 
 impl Beside {
@@ -423,7 +416,7 @@ impl Shell {
             if n == 0 && of.is_gone {
                 all.push(P::WORDS.gone.text().to_string());
             }
-            let beside = P::beside(self, &of.row, *field);
+            let beside = P::beside(self, &of.row, *field, fate(of));
             all.extend(beside.iter().map(Beside::spoken));
         }
         all.join(&words::AND.text())
@@ -575,7 +568,9 @@ impl Shell {
             .children(self.in_line(&value, field.is_of_others(), colors))
             .tooltip(self.tip_of(value, None));
         let gone = (is_first && row.is_gone).then(|| Beside::Own(P::WORDS.gone.text()));
-        let tags = gone.into_iter().chain(P::beside(self, &row.row, field));
+        let tags = gone
+            .into_iter()
+            .chain(P::beside(self, &row.row, field, fate(row)));
         let beside = |(at, of): (usize, Beside)| {
             let id = format!("{}-beside-{n}-{}-{at}", P::KEY, field.key());
             self.beside_view(id, &of, colors)

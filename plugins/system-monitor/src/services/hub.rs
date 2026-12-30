@@ -174,11 +174,14 @@ impl Hub {
         };
         let all: HashSet<Key> = states.all.iter().map(|s| s.key.clone()).collect();
         self.came.retain(|key, _| all.contains(key));
-        if let Some(last) = &self.last {
-            let is_broken = std::mem::take(&mut self.is_broken);
-            let new = all.iter().filter(|key| is_broken || !last.contains(*key));
-            self.came.extend(new.map(|key| (key.clone(), now)));
-        }
+        let is_broken = std::mem::take(&mut self.is_broken);
+        let last = self.last.as_ref();
+        let is_new = |key: &&Key| {
+            let is_other = last.is_some_and(|last| !last.contains(*key));
+            is_broken || is_other || states.came.contains(*key)
+        };
+        let new: Vec<Key> = all.iter().filter(is_new).cloned().collect();
+        self.came.extend(new.into_iter().map(|key| (key, now)));
         self.last = Some(all);
     }
 
@@ -327,6 +330,43 @@ mod tests {
         hub.begin_again(at(13));
         give(&mut hub, Ok(&["a", "b"]), 14);
         assert_eq!(description(&hub, "a", at(15)), None);
+    }
+
+    /// What was written of them may have been read while they could not be.
+    #[test]
+    fn what_was_read_before_the_first_of_them_could_be_is_not_theirs() {
+        let mut hub = Hub::new(awake(), || ());
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_millis(n * 100);
+        let gap = Duration::from_secs(30);
+        hub.states.give(Err(Lack::Unknown), at(0), gap);
+        hub.compare(at(0));
+        hub.configs.give(Ok(configs(&["a"], "old")), at(1), gap);
+        hub.states.give(Ok(states(&["a"])), at(2), gap);
+        hub.compare(at(2));
+        assert_eq!(description(&hub, "a", at(3)), None);
+        hub.configs.give(Ok(configs(&["a"], "new")), at(4), gap);
+        assert_eq!(description(&hub, "a", at(5)).as_deref(), Some("new"));
+    }
+
+    /// It was there the last time and is there now, but not when they were first asked for this time.
+    #[test]
+    fn one_that_was_made_anew_within_one_reading_has_nothing_of_the_old_one() {
+        let mut hub = Hub::new(awake(), || ());
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_millis(n * 100);
+        let gap = Duration::from_secs(30);
+        hub.states.give(Ok(states(&["a", "b"])), at(0), gap);
+        hub.compare(at(0));
+        hub.configs
+            .give(Ok(configs(&["a", "b"], "old")), at(1), gap);
+        let service = |n: &str| super::super::tests::service(n, 1, 0);
+        let (before, after) = (vec![service("b")], vec![service("a"), service("b")]);
+        let states = together(before, Ok(vec![]), after, 0);
+        hub.states.give(Ok(states), at(2), gap);
+        hub.compare(at(2));
+        assert_eq!(description(&hub, "a", at(3)), None);
+        assert_eq!(description(&hub, "b", at(3)).as_deref(), Some("old"));
     }
 
     /// Whoever waits for something to do is not woken again and again because of a question that is not answered yet.

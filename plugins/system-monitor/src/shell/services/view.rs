@@ -12,7 +12,7 @@ use super::super::processes::Pause;
 use super::super::values::whole_of;
 use super::super::view::words_of;
 use super::super::{Letter, Page, Shell, SERVICES_ORDER, SERVICES_SORT};
-use super::{is_removed, lacking, OfServices};
+use super::{lacking, OfServices};
 use crate::processes::field::{Cell, Part, State as Lacking};
 use crate::services::hub::Row;
 use crate::services::table::{cell, has_trigger, name_of, state, Field, Only, Query, ALL, COLUMNS};
@@ -105,16 +105,16 @@ impl Pane for OfServices {
     }
 
     fn cell(shell: &Shell, row: &Row, field: Field, fate: Fate) -> Cell {
+        // Of one that is not in the list any more only its names are left (SM-EDGE-806).
+        let is_name = matches!(field, Field::Display | Field::Name);
         match fate {
-            _ if is_removed(field, fate) => vec![Part::State(Lacking::Removed)],
-            Fate::Unknown(why) if !matches!(field, Field::Display | Field::Name) => {
-                vec![Part::State(why)]
-            }
+            Fate::Gone(_) if !is_name => vec![Part::State(Lacking::Removed)],
+            Fate::Unknown(why) if !is_name => vec![Part::State(why)],
             _ => cell(row, field, Some(&shell.services.about)),
         }
     }
 
-    fn beside(_: &Shell, row: &Row, field: Field) -> Vec<Beside> {
+    fn beside(_: &Shell, row: &Row, field: Field, _: Fate) -> Vec<Beside> {
         let is_marked = field == Field::Start && has_trigger(row);
         let mark = is_marked.then(|| Beside::Own(words::HAS_TRIGGER.text()));
         mark.into_iter().collect()

@@ -226,7 +226,13 @@ impl<R: Listable> Table<R> {
     }
 
     fn move_to(&mut self, rows: Vec<Listed<R>>, now: Instant) {
+        let keys = |rows: &[Listed<R>]| rows.iter().map(|r| r.key().clone()).collect::<Vec<_>>();
+        let is_moved = keys(&rows) != keys(&self.rows);
         let before = std::mem::replace(&mut self.rows, Arc::new(rows));
+        if !is_moved {
+            // What was there before they last moved is still what the person may have seen.
+            return self.put_keyboard_back();
+        }
         let until = now + LATE;
         if self.before.as_ref().is_none_or(|b| b.until != until) {
             self.before = Some(Before {
@@ -431,6 +437,22 @@ mod tests {
         let mut more = four();
         more.push(One("aa", None, 1));
         table.take(more, |_| false, false, now);
+        table.go(Go::By(1), now + LATE / 2);
+        assert_eq!(table.chosen(), Some(&"b"));
+    }
+
+    #[test]
+    fn rows_that_stay_where_they_are_do_not_hide_that_they_moved_a_moment_ago() {
+        let start = Instant::now();
+        let mut table = table(four(), start);
+        let now = start + LATE * 2;
+        assert_eq!(table.go(Go::First, now), Some(true));
+        let mut more = four();
+        more.push(One("aa", None, 1));
+        table.take(more.clone(), |_| false, false, now);
+        more[1].1 = Some(9);
+        table.take(more, |_| false, false, now + LATE / 4);
+        assert_eq!(table.find(&"b").unwrap().1, Some(9));
         table.go(Go::By(1), now + LATE / 2);
         assert_eq!(table.chosen(), Some(&"b"));
     }

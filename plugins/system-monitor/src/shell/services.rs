@@ -280,8 +280,3 @@ impl Shell {
         }
     }
 }
-
-/// Of one that is not in the list any more only its names are left (SM-EDGE-806).
-fn is_removed(field: Field, fate: Fate) -> bool {
-    matches!(fate, Fate::Gone(_)) && !matches!(field, Field::Display | Field::Name)
-}

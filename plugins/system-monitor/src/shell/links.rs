@@ -79,6 +79,15 @@ impl Links {
         before.map(|(_, all)| all)
     }
 
+    /// Those it is certain of: of one that is over never those that run there now.
+    fn services_known(&self, of: &Link, fate: Fate) -> Option<&Arc<Vec<Arc<Service>>>> {
+        match fate {
+            Fate::Here => self.services_of(of),
+            Fate::Gone(_) => self.services_before(of)?.as_ref(),
+            Fate::Unknown(_) => None,
+        }
+    }
+
     fn note_services(&mut self) {
         let closer = self.page.closer.as_ref();
         let Some(of) = closer.filter(|closer| closer.fate == Fate::Here) else {

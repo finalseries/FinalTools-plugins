@@ -90,7 +90,7 @@ impl Pane for OfStartup {
         }
     }
 
-    fn beside(_: &Shell, row: &Row, field: Field) -> Vec<Beside> {
+    fn beside(_: &Shell, row: &Row, field: Field, _: Fate) -> Vec<Beside> {
         if field != Field::Name {
             return Vec::new();
         }
