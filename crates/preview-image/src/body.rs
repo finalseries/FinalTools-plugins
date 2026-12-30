@@ -1,7 +1,7 @@
 //! A picture as it is seen in a window: any part of it at any size.
 //!
 //! While a large picture moves each dot is only the nearest one there is. Once it stands still it is made clear.
-//! Keep at most one expensive, single-piece result of a still picture across the windows for redraws such as a change of focus.
+//! Keep at most one single-piece result across the windows for redraws and small pans of a still picture.
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -243,6 +243,60 @@ struct Snapshot {
     dots: Vec<u8>,
 }
 
+impl Snapshot {
+    /// Move the overlap in place. The picture is opaque and fills the room.
+    fn pan(&mut self, held: &Held, now: Drawn, columns: Range<u32>, rows: Range<u32>) -> bool {
+        let (old, count, number) = self.view;
+        let (zoom, ..) = now;
+        if !old.same_size(zoom) || (count, number) != (now.1, now.2) {
+            return false;
+        }
+        let (w, h) = (columns.len(), rows.len());
+        let (x, y) = zoom.corner();
+        let (left, top) = old.corner();
+        let (dx, dy) = (x.abs_diff(left) as usize, y.abs_diff(top) as usize);
+        if dx > w / 3 || dy > h / 3 {
+            return false;
+        }
+
+        // Copy from the first overlapping dot through the last. The extra dots between rows
+        // are all in the vertical strip that will be replaced below.
+        let (to_x, from_x) = if x > left { (dx, 0) } else { (0, dx) };
+        let (to_y, from_y) = if y > top { (dy, 0) } else { (0, dy) };
+        let from = (from_y * w + from_x) * 4;
+        let to = (to_y * w + to_x) * 4;
+        let bytes = ((h - dy) * w - dx) * 4;
+        self.dots.copy_within(from..from + bytes, to);
+
+        let whole = zoom.whole();
+        if dy > 0 {
+            let start = if y > top { 0 } else { h - dy };
+            let first = rows.start + start as u32;
+            let band = &mut self.dots[start * w * 4..(start + dy) * w * 4];
+            held.draw_shown(
+                whole,
+                (columns.clone(), first..first + dy as u32),
+                false,
+                band,
+            );
+        }
+        if dx > 0 {
+            let start = if x > left { 0 } else { w - dx };
+            let first = columns.start + start as u32;
+            let across = first..first + dx as u32;
+            let down = rows.start + to_y as u32..rows.end - from_y as u32;
+            let mut strip = vec![0; dx * down.len() * 4];
+            held.draw_shown(whole, (across, down), false, &mut strip);
+            let into = self.dots.chunks_exact_mut(w * 4).skip(to_y);
+            for (row, part) in into.zip(strip.chunks_exact(dx * 4)) {
+                row[start * 4..(start + dx) * 4].copy_from_slice(part);
+            }
+        }
+        self.view = now;
+        true
+    }
+}
+
 impl Body {
     /// `animates`: what moves does so without being asked to.
     pub fn new(content: &Content, copier: Rc<Copier>, animates: bool) -> Body {
@@ -312,8 +366,9 @@ impl Body {
         if self.drawn.get().is_none() || !how(&mut zoom) {
             return Did::Nothing;
         }
-        self.zoom.set(zoom);
-        self.snapshot.take();
+        if !self.zoom.replace(zoom).same_size(zoom) {
+            self.snapshot.take();
+        }
         Did::Redraw
     }
 
@@ -384,19 +439,30 @@ impl Body {
         let square = dots(SQUARE);
         let most = (PIECE / 4 / columns.len()).max(1);
         // A film can arrive after its first picture. Never keep it, even while paused.
-        let keep = expensive
-            && is_clear
+        let complete = is_clear
             && !held.sheet.moves
             && self.play.is_none()
             && !self.coming
             && !self.partial
             && held.has_all()
             && rows.len() <= PIECE / 4 / columns.len();
-        if let Some(saved) = previous.filter(|s| keep && s.view == now && s.square == square) {
-            let at = (on(corner.0, columns.start), on(corner.1, rows.start));
-            put(at, columns.len() as u32, &saved.dots);
-            self.remember(saved);
-            return;
+        // Plain copies are cheap. The checkerboard stays fixed when the picture moves.
+        let pan = complete
+            && !expensive
+            && whole != own
+            && zoom.scale() < 2.0
+            && whole.0 > room.0
+            && whole.1 > room.1
+            && !held.is_less()
+            && !held.is_clear();
+        let keep = (complete && expensive) || pan;
+        if let Some(mut saved) = previous.filter(|s| keep && s.square == square) {
+            if saved.view == now || (pan && saved.pan(held, now, columns.clone(), rows.clone())) {
+                let at = (on(corner.0, columns.start), on(corner.1, rows.start));
+                put(at, columns.len() as u32, &saved.dots);
+                self.remember(saved);
+                return;
+            }
         }
         let mut made = vec![0; columns.len() * most.min(rows.len()) * 4];
         for y in rows.clone().step_by(most) {
@@ -735,6 +801,131 @@ mod tests {
             pixels.extend_from_slice(dots);
         });
         pixels
+    }
+
+    fn pattern(turn: u32, seed: u8, clear: bool) -> Content {
+        let size = (211, 173);
+        let sheet = Sheet {
+            size,
+            held: size,
+            turn: Turn::of(turn),
+            ..sheet()
+        };
+        let len = size.0 as usize * size.1 as usize * crate::part::bytes_of(clear);
+        let dots: Vec<_> = (0..len)
+            .map(|i| (i as u8).wrapping_mul(71) ^ seed)
+            .collect();
+        Content {
+            parts: vec![whole(&sheet, 0, clear, &dots).into()],
+            ..Content::default()
+        }
+    }
+
+    fn enlarged(content: &Content) -> Body {
+        let mut b = body(content);
+        paint(&b, 63, 1.0);
+        b.press(3);
+        b.press(1);
+        paint(&b, 63, 1.0);
+        b
+    }
+
+    /// A second draw without the snapshot must give exactly the same bytes.
+    fn check_pan(b: &Body, side: u32, scale: f32) -> Vec<u8> {
+        let moved = paint(b, side, scale);
+        let saved = b.snapshot.take().unwrap();
+        assert_eq!(saved.dots.capacity(), moved.len());
+        assert_eq!(saved.view, b.drawn.get().unwrap());
+        assert_eq!(saved.dots, moved);
+        assert_eq!(moved, paint(b, side, scale));
+        moved
+    }
+
+    #[test]
+    fn moving_the_snapshot_matches_drawing_from_scratch() {
+        for turn in 1..=8 {
+            let mut b = enlarged(&pattern(turn, 7, false));
+            for (x, y) in [
+                (0.25, -0.5),
+                (-3., 5.),
+                (7., -4.),
+                (-2., -3.),
+                (21., 21.),
+                (-22., 0.),
+                (0., 9.),
+                (800., -800.),
+                (-1., 1.),
+                (-800., 800.),
+                (1., -1.),
+            ] {
+                b.hand(Hand::Pan(x, y));
+                check_pan(&b, 63, 1.0);
+            }
+            b.hand(Hand::Down(1., 2.));
+            b.hand(Hand::Move(5., 1.));
+            b.hand(Hand::Move(8., 0.));
+            b.hand(Hand::Up);
+            let before = b.snapshot.take().unwrap();
+            let buffer = before.dots.as_ptr();
+            b.snapshot.set(Some(before));
+            paint(&b, 63, 1.0);
+            let after = b.snapshot.take().unwrap();
+            assert_eq!(buffer, after.dots.as_ptr());
+            assert_eq!(after.dots, paint(&b, 63, 1.0));
+            check_pan(&b, 67, 1.5);
+            b.press(1);
+            assert!(b.snapshot.take().is_none());
+            check_pan(&b, 67, 1.5);
+            b.press(3);
+            paint(&b, 67, 1.5);
+            assert!(b.snapshot.take().is_none());
+        }
+    }
+
+    #[test]
+    fn panning_another_window_evicts_the_first_without_mixing_pictures() {
+        let mut a = enlarged(&pattern(1, 3, false));
+        a.hand(Hand::Pan(-5., 3.));
+        let mut b = enlarged(&pattern(1, 232, false));
+        assert!(a.snapshot.take().is_none());
+        b.hand(Hand::Pan(-5., 3.));
+        let second = check_pan(&b, 63, 1.0);
+        let first = check_pan(&a, 63, 1.0);
+        assert_ne!(first, second);
+        assert!(b.snapshot.take().is_none());
+        assert_eq!(second, check_pan(&b, 63, 1.0));
+        assert!(a.snapshot.take().is_none());
+        let last = Rc::downgrade(&b.snapshot);
+        drop(b);
+        assert!(last.upgrade().is_none());
+    }
+
+    #[test]
+    fn incomplete_and_transparent_pictures_do_not_slide() {
+        let mut content = pattern(1, 3, false);
+        let mut b = enlarged(&content);
+        content.coming = true;
+        b.more(&content);
+        assert!(b.snapshot.take().is_none());
+        b.hand(Hand::Pan(1., -1.));
+        paint(&b, 63, 1.0);
+        assert!(b.snapshot.take().is_none());
+        content.coming = false;
+        content.partial = Some(safe_read::Partial {
+            shown: 1,
+            total: None,
+            unit: safe_read::Unit::Things,
+            why: None,
+        });
+        b.more(&content);
+        paint(&b, 63, 1.0);
+        assert!(b.snapshot.take().is_none());
+
+        let mut retry = enlarged(&pattern(1, 3, true));
+        assert!(retry.snapshot.take().is_none());
+        retry.hand(Hand::Pan(1., -1.));
+        paint(&retry, 63, 1.0);
+        assert!(retry.snapshot.take().is_none());
     }
 
     #[test]
