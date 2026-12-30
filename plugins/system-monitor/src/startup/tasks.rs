@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::{SHCreateMemStream, SHLoadIndirectString};
 
 use super::item::{inside, may_read, of_task, Awake, Item};
 use super::switch::Task;
-use super::sys::{Roots, Ruled};
+use super::sys::{Roots, Rule, Ruled};
 use super::{Key, Origin};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::sys::{file, plug};
@@ -58,16 +58,16 @@ struct Named {
 /// Whatever the person has chosen, a rule of an organization goes before it. It is not known of every task of which kind it
 /// is.
 fn under(ruled: Ruled, trust: Option<Trust>, state: Task) -> Task {
-    let is_ruled = match trust {
+    let rule = match trust {
         Some(Trust::Full) => ruled.full,
         Some(Trust::Other) => ruled.other,
-        None if ruled.full != ruled.other => return Task::Unsure,
-        None => ruled.full,
+        None if ruled.full == ruled.other => ruled.full,
+        None => Rule::Unsure,
     };
-    if is_ruled {
-        Task::Managed
-    } else {
-        state
+    match rule {
+        Rule::None => state,
+        Rule::Settles => Task::Managed,
+        Rule::Unsure => Task::Unsure,
     }
 }
 
@@ -391,15 +391,27 @@ mod tests {
 
     #[test]
     fn a_rule_goes_before_what_the_person_chose() {
-        let (full, other) = (true, true);
         let none = Ruled::default();
-        let one = Ruled { full, ..none };
+        let one = Ruled {
+            full: Rule::Settles,
+            ..none
+        };
+        let both = Ruled {
+            other: Rule::Settles,
+            ..one
+        };
+        let unsure = Ruled {
+            full: Rule::Unsure,
+            ..none
+        };
         assert_eq!(under(none, Some(Trust::Full), Task::On), Task::On);
         assert_eq!(under(none, None, Task::Off), Task::Off);
         assert_eq!(under(one, Some(Trust::Full), Task::On), Task::Managed);
         assert_eq!(under(one, Some(Trust::Other), Task::On), Task::On);
         assert_eq!(under(one, None, Task::On), Task::Unsure);
-        assert_eq!(under(Ruled { full, other }, None, Task::On), Task::Managed);
+        assert_eq!(under(both, None, Task::On), Task::Managed);
+        assert_eq!(under(unsure, Some(Trust::Full), Task::On), Task::Unsure);
+        assert_eq!(under(unsure, Some(Trust::Other), Task::On), Task::On);
     }
 
     #[test]

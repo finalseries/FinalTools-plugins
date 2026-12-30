@@ -322,21 +322,35 @@ fn switches(of: Origin) -> Option<String> {
     Some(format!(r"{SWITCHES}\{name}"))
 }
 
-/// The number of a rule. None when there is none.
-fn rule(root: HKEY, path: &str, name: &str) -> Option<u32> {
-    let key = open(root, path, KEY_QUERY_VALUE).ok()??;
+/// The number of a rule. None when there is none, and Some(None) when what is there is no number.
+fn rule(root: HKEY, path: &str, name: &str) -> Result<Option<Option<u32>>, Lack> {
+    let Some(key) = open(root, path, KEY_QUERY_VALUE).map_err(why)? else {
+        return Ok(None);
+    };
     let name: Vec<u16> = name.encode_utf16().collect();
-    let of = value(&key, &name, 8).ok()??;
-    let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
-    bytes.first_chunk().map(|b| u32::from_le_bytes(*b))
+    let of = value(&key, &name, 8).map_err(|_| Lack::Unknown)?;
+    Ok(of.map(|of| {
+        let bytes = of.bytes.filter(|_| of.kind == REG_DWORD.0)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    }))
 }
 
-/// Of which kinds of tasks of packages the rules of an organization settle whether they are on (SM-REQ-727).
+/// Whether a rule of an organization settles something in place of the person.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rule {
+    #[default]
+    None,
+    Settles,
+    /// It cannot be read, or says something nobody knows.
+    Unsure,
+}
+
+/// The rules for each kind of tasks of packages (SM-REQ-727).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ruled {
     /// Those of programs that may do whatever the person may.
-    pub full: bool,
-    pub other: bool,
+    pub full: Rule,
+    pub other: Rule,
 }
 
 /// What the rules of an organization have Windows pass over (SM-REQ-730).
@@ -515,7 +529,10 @@ impl Roots {
     }
 
     pub fn passed(&self) -> Passed {
-        let is_set = |root, name| rule(root, POLICIES, name).is_some_and(|number| number != 0);
+        let is_set = |root, name| match rule(root, POLICIES, name) {
+            Ok(Some(Some(number))) => number != 0,
+            _ => false,
+        };
         Passed {
             user_run: is_set(self.user, "DisableCurrentUserRun"),
             machine_run: is_set(self.machine, "DisableLocalMachineRun"),
@@ -524,10 +541,14 @@ impl Roots {
 
     /// Windows has 2 there when it is left to each person, and nobody is asked with 0 for off and 1 for on.
     pub fn ruled(&self) -> Ruled {
-        let is_set = |name| matches!(rule(self.machine, RULES, name), Some(0 | 1));
+        let of = |name| match rule(self.machine, RULES, name) {
+            Ok(None | Some(Some(2))) => Rule::None,
+            Ok(Some(Some(0 | 1))) => Rule::Settles,
+            _ => Rule::Unsure,
+        };
         Ruled {
-            full: is_set("EnableFullTrustStartupTasks"),
-            other: is_set("EnableUwpStartupTasks"),
+            full: of("EnableFullTrustStartupTasks"),
+            other: of("EnableUwpStartupTasks"),
         }
     }
 
@@ -953,16 +974,24 @@ mod tests {
         };
         assert_eq!(roots.passed(), expected);
         assert_eq!(roots.ruled(), Ruled::default());
-        for (number, full) in [(0, true), (1, true), (2, false)] {
-            let of = Some((REG_DWORD.0, &[number, 0, 0, 0][..]));
+        let (kind, other) = (REG_DWORD.0, Rule::None);
+        let all: [(u32, &[u8], Rule); 6] = [
+            (kind, &[0; 4], Rule::Settles),
+            (kind, &[1, 0, 0, 0], Rule::Settles),
+            (kind, &[3, 0, 0, 0], Rule::Unsure),
+            (kind, &[0], Rule::Unsure),
+            (TEXT, &[0; 4], Rule::Unsure),
+            (kind, &[2, 0, 0, 0], Rule::None),
+        ];
+        for (kind, bytes, full) in all {
             let name = units("EnableFullTrustStartupTasks");
-            roots.write(Origin::MachineRun, RULES, &name, of);
-            assert_eq!(roots.ruled(), Ruled { full, other: false });
+            roots.write(Origin::MachineRun, RULES, &name, Some((kind, bytes)));
+            assert_eq!(roots.ruled(), Ruled { full, other });
         }
         let name = units("EnableUwpStartupTasks");
         let of = Some((REG_DWORD.0, &[0, 0, 0, 0][..]));
         roots.write(Origin::MachineRun, RULES, &name, of);
-        let other = true;
-        assert_eq!(roots.ruled(), Ruled { full: false, other });
+        let (full, other) = (Rule::None, Rule::Settles);
+        assert_eq!(roots.ruled(), Ruled { full, other });
     }
 }
