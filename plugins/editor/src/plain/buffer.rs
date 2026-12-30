@@ -161,6 +161,17 @@ impl Buffer {
                 ..from
             };
         }
+        // Adding or removing a blank line leaves the following string intact.
+        if from.at == 0 && to.at == 0 {
+            if from == to && text == "\n" {
+                self.lines.insert(from.line, String::new());
+                return after(from, text);
+            }
+            if to.line == from.line + 1 && text.is_empty() && self.lines[from.line].is_empty() {
+                self.lines.remove(from.line);
+                return from;
+            }
+        }
         let tail = self.lines[to.line].split_off(to.at);
         self.lines[from.line].truncate(from.at);
         let mut new = text.split('\n');
@@ -630,6 +641,41 @@ mod tests {
         assert!(b.redo());
         assert_eq!(b.text(), "x\n左e\u{301}右");
         assert_eq!(b.caret, end);
+    }
+
+    #[test]
+    fn line_start_break_keeps_the_following_string_through_undo_and_redo() {
+        let mut b = Buffer::new("a\n字🙂\nz");
+        let original = b.lines()[1].as_ptr();
+        assert_eq!(b.find_and_select("字", true), Some((1, 1)));
+        b.select(at(1, 0), false);
+        b.insert("\r\n");
+        assert!(b.search.is_none());
+        assert_eq!(b.lines(), ["a", "", "字🙂", "z"]);
+        assert_eq!(b.lines()[2].as_ptr(), original);
+        assert_eq!((b.anchor, b.caret), (at(2, 0), at(2, 0)));
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["a", "字🙂", "z"]);
+        assert_eq!(b.lines()[1].as_ptr(), original);
+        assert_eq!((b.anchor, b.caret), (at(1, 0), at(1, 0)));
+        assert!(b.redo());
+        assert_eq!(b.lines()[2].as_ptr(), original);
+        assert_eq!((b.anchor, b.caret), (at(2, 0), at(2, 0)));
+    }
+
+    #[test]
+    fn deleting_an_empty_line_restores_the_backward_selection_on_undo() {
+        let mut b = Buffer::new("\n\n");
+        b.select(at(2, 0), false);
+        b.select(at(1, 0), true);
+        b.delete(false, false);
+        assert_eq!(b.lines(), ["", ""]);
+        assert_eq!((b.anchor, b.caret), (at(1, 0), at(1, 0)));
+        assert!(b.undo());
+        assert_eq!(b.lines(), ["", "", ""]);
+        assert_eq!((b.anchor, b.caret), (at(2, 0), at(1, 0)));
+        assert!(b.redo());
+        assert_eq!(b.text(), "\n");
     }
 
     #[test]
