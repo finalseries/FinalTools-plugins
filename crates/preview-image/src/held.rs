@@ -147,6 +147,30 @@ impl Held {
         self.make(self.sheet.held, to, at, rough, into);
     }
 
+    /// Whole rows of a still at the size held. Upright strips need only the missing alpha bytes.
+    pub(crate) fn draw_rows(&self, rows: Range<u32>, into: &mut [u8]) {
+        let size = self.held();
+        if self.sheet.turn != crate::turn::Turn::NONE || !self.has_all() {
+            return self.draw(size, (0..size.0, rows), false, into);
+        }
+        let stride = size.0 as usize * 4;
+        assert_eq!(into.len(), rows.len() * stride);
+        for (y, to) in rows.zip(into.chunks_exact_mut(stride)) {
+            let Some((from, clear)) = self.row(y) else {
+                to.fill(0);
+                continue;
+            };
+            if clear {
+                to.copy_from_slice(from);
+            } else {
+                let pixels = from.as_chunks::<3>().0;
+                for (&[b, g, r], dot) in pixels.iter().zip(to.as_chunks_mut::<4>().0) {
+                    *dot = [b, g, r, 255];
+                }
+            }
+        }
+    }
+
     /// The same as it is shown: no more is seen than of one with sides of [`SIDE`].
     pub fn draw_shown(
         &self,
@@ -376,6 +400,23 @@ mod tests {
     }
 
     #[test]
+    fn still_rows_match_drawing_across_strips_and_turns() {
+        for turn in 1..=8 {
+            let held = numbered((257, 259), turn, 113);
+            let (w, h) = held.held();
+            let most = crate::still::rows(w);
+            let mut drawn = Vec::new();
+            for y in (0..h).step_by(most) {
+                let rows = y..h.min(y + most as u32);
+                let mut part = vec![0; w as usize * rows.len() * 4];
+                held.draw_rows(rows, &mut part);
+                drawn.extend_from_slice(part.as_chunks::<4>().0);
+            }
+            assert_eq!(drawn, all(&held, (w, h)), "{turn}");
+        }
+    }
+
+    #[test]
     fn what_is_seen_through_does_not_colour_the_rest() {
         let sheet = sheet((2, 1), 1);
         // One that is not seen has any colour.
@@ -384,6 +425,9 @@ mod tests {
         assert!(held.is_clear());
         assert_eq!(all(&held, (1, 1)), [[0, 0, 200, 128]]);
         assert_eq!(all(&held, (2, 1)), [[255, 0, 0, 0], [0, 0, 200, 255]]);
+        let mut row = [0; 8];
+        held.draw_rows(0..1, &mut row);
+        assert_eq!(row, dots);
     }
 
     #[test]
@@ -392,6 +436,9 @@ mod tests {
         let mut held = Held::new(&part::whole(&sheet, 0, false, &[9; 12]).into()).unwrap();
         assert!(!held.has_all());
         let dots = all(&held, (2, 4));
+        let mut rows = [1; 32];
+        held.draw_rows(0..4, &mut rows);
+        assert_eq!(rows.as_chunks::<4>().0, dots);
         assert!(dots[..4].iter().all(|d| *d == [9, 9, 9, 255]));
         assert!(dots[4..].iter().all(|d| *d == [0; 4]));
         // Not the next one, or not of this picture.
@@ -405,6 +452,8 @@ mod tests {
         assert!(!held.add(&part::whole(&other, 2, false, &[9; 6]).into()));
         assert!(held.add(&part::whole(&sheet, 2, false, &[9; 12]).into()));
         assert!(held.has_all());
+        held.draw_rows(0..4, &mut rows);
+        assert_eq!(rows.as_chunks::<4>().0, all(&held, (2, 4)));
     }
 
     #[test]
