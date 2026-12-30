@@ -1,0 +1,446 @@
+//! What is connected, listens, or waits for data (08), without its page. It is only looked at: nothing is sent, closed or
+//! kept anywhere, and an address stays an address (SM-REQ-819, 831).
+
+pub mod hub;
+#[allow(unsafe_code)]
+mod sys;
+pub mod table;
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use crate::hosts::{Doubt, Host};
+use crate::metrics::identity::Identity;
+use crate::metrics::outside::{Outside, LONG};
+use crate::metrics::processes::{self, identity};
+use crate::source::Lack;
+pub use sys::Raw;
+
+/// The four tables, each read by itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Tcp4,
+    Tcp6,
+    Udp4,
+    Udp6,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 4] = [Kind::Tcp4, Kind::Tcp6, Kind::Udp4, Kind::Udp6];
+
+    pub fn is_tcp(self) -> bool {
+        matches!(self, Kind::Tcp4 | Kind::Tcp6)
+    }
+
+    /// For a test to have it fail.
+    fn key(self) -> &'static str {
+        match self {
+            Kind::Tcp4 => "links-tcp4",
+            Kind::Tcp6 => "links-tcp6",
+            Kind::Udp4 => "links-udp4",
+            Kind::Udp6 => "links-udp6",
+        }
+    }
+}
+
+/// One of the two ends. IPv4 is before IPv6, and each by its number (SM-REQ-827).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct End {
+    pub address: IpAddr,
+    /// Which of its networks an address is of that there may be in several.
+    pub zone: u32,
+    pub port: u16,
+}
+
+impl End {
+    /// As short as it is usually written, with the number of its network (SM-REQ-818).
+    pub fn text(&self) -> String {
+        match self.zone {
+            0 => self.address.to_string(),
+            zone => format!("{}%{zone}", self.address),
+        }
+    }
+
+    pub fn beside_port(&self) -> String {
+        format!("{}:{}", self.within(&self.text()), self.port)
+    }
+
+    /// The same with another word for the address, for what is copied.
+    pub fn without_address(&self, instead: &str) -> String {
+        format!("{}:{}", self.within(instead), self.port)
+    }
+
+    fn within(&self, address: &str) -> String {
+        match self.address {
+            IpAddr::V4(_) => address.to_owned(),
+            IpAddr::V6(_) => format!("[{address}]"),
+        }
+    }
+}
+
+/// From where one is reached (SM-REQ-822).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    All,
+    Own,
+    One,
+}
+
+pub fn reach(of: &End) -> Reach {
+    // One of IPv4 in an address of IPv6 is that one here too.
+    match of.address {
+        address if address.is_unspecified() => Reach::All,
+        address if address.is_loopback() => Reach::Own,
+        _ => Reach::One,
+    }
+}
+
+pub const LISTENS: u32 = 2;
+pub const CONNECTED: u32 = 5;
+
+/// By which one is known (SM-REQ-828). What state it is in is not among these.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Key {
+    pub is_udp: bool,
+    pub local: End,
+    pub remote: Option<End>,
+    pub owner: u32,
+    pub created: Option<u64>,
+    /// Of several that are the same in all of this and are in different states.
+    nth: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub key: Key,
+    pub state: Option<u32>,
+    pub host: Host,
+    /// So many are the same in everything (SM-EDGE-809).
+    pub times: usize,
+}
+
+impl Link {
+    pub fn listens(&self) -> bool {
+        self.state == Some(LISTENS)
+    }
+
+    /// Where the other end is, if it has one.
+    pub fn remote(&self) -> Option<&End> {
+        self.key.remote.as_ref()
+    }
+}
+
+/// Who runs, by number.
+type Running = HashMap<u32, (Identity, Arc<Outside>)>;
+
+/// Those who run, read once for all tables that were read just before.
+#[derive(Clone, Default)]
+struct Shared(Arc<Mutex<Option<(Instant, Result<Arc<Running>, Lack>)>>>);
+
+impl Shared {
+    /// Never from before `since`: one that came to an end meanwhile and gave its number away would be taken for the owner.
+    fn after(&self, since: Instant) -> Result<Arc<Running>, Lack> {
+        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, all)) = last.as_ref().filter(|(began, _)| *began >= since) {
+            return all.clone();
+        }
+        let began = Instant::now();
+        let all = processes::now().map(|all| {
+            let each = all.into_iter().map(|(raw, sequence)| {
+                let name = Arc::new(Outside::new(&raw.name, LONG));
+                (raw.pid, (identity(&raw, sequence), name))
+            });
+            Arc::new(each.collect())
+        });
+        *last = Some((began, all.clone()));
+        all
+    }
+}
+
+/// Which process each was found to be of, as long as this window is there (SM-REQ-824).
+type Confirmed = HashMap<Key, Identity>;
+
+/// Whose it is. The number alone does not say it: the one that opened it may have ended, and another have its number. So
+/// that one must have been there when it began, or be the one that was found before, whatever became of the clock.
+fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
+    if key.owner == 0 {
+        return Host::None;
+    }
+    let unsure = |doubt| Host::Unsure(key.owner, doubt);
+    let Some(running) = running else {
+        return unsure(Doubt::Unread);
+    };
+    let Some((id, name)) = running.get(&key.owner) else {
+        return unsure(Doubt::Gone);
+    };
+    if let Some(before) = before.get(key) {
+        return match id.is(before) {
+            true => Host::Of(*id, name.clone()),
+            false if id.is_other(before) => unsure(Doubt::Another),
+            false => unsure(Doubt::Unread),
+        };
+    }
+    match id.created.zip(key.created) {
+        None => unsure(Doubt::Unread),
+        Some((began, own)) if began > own => unsure(Doubt::Later),
+        Some(_) => Host::Of(*id, name.clone()),
+    }
+}
+
+/// Puts those together that are the same in everything, and gives each of the others a key of its own.
+fn together(is_udp: bool, all: Vec<Raw>) -> Vec<Link> {
+    let mut times: HashMap<(Key, Option<u32>), usize> = HashMap::with_capacity(all.len());
+    for raw in all {
+        let is_listening = raw.state == Some(LISTENS);
+        let key = Key {
+            is_udp,
+            local: raw.local,
+            remote: raw.remote.filter(|_| !is_listening),
+            owner: raw.owner,
+            created: u64::try_from(raw.created).ok().filter(|at| *at > 0),
+            nth: 0,
+        };
+        *times.entry((key, raw.state)).or_default() += 1;
+    }
+    let mut all: Vec<_> = times.into_iter().collect();
+    all.sort();
+    let mut links: Vec<Link> = Vec::with_capacity(all.len());
+    for ((mut key, state), times) in all {
+        if let Some(last) = links.last() {
+            let nth = last.key.nth;
+            let is_same = Key {
+                nth: 0,
+                ..last.key.clone()
+            } == key;
+            key.nth = if is_same { nth + 1 } else { 0 };
+        }
+        links.push(Link {
+            host: Host::None,
+            key,
+            state,
+            times,
+        });
+    }
+    links
+}
+
+/// Reads one table, with who has what in it.
+struct Reader {
+    kind: Kind,
+    shared: Shared,
+    confirmed: Confirmed,
+}
+
+impl Reader {
+    fn read(&mut self) -> Result<Vec<Arc<Link>>, Lack> {
+        let all = sys::read(self.kind)?;
+        #[cfg(feature = "trial")]
+        let all = crate::trial::links::made_up(self.kind, all);
+        let links = together(!self.kind.is_tcp(), all);
+        let running = self.shared.after(Instant::now()).ok();
+        Ok(self.join(links, running.as_deref()))
+    }
+
+    fn join(&mut self, links: Vec<Link>, running: Option<&Running>) -> Vec<Arc<Link>> {
+        let mut confirmed = Confirmed::with_capacity(links.len());
+        let links = links.into_iter().map(|mut link| {
+            link.host = host(&link.key, running, &self.confirmed);
+            let before = self.confirmed.get(&link.key);
+            if let Some(id) = link.host.id().or(before) {
+                confirmed.insert(link.key.clone(), *id);
+            }
+            Arc::new(link)
+        });
+        let links = links.collect();
+        self.confirmed = confirmed;
+        links
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::metrics::identity::Sequence;
+
+    pub fn end(address: &str, port: u16) -> End {
+        End {
+            address: address.parse().unwrap(),
+            zone: 0,
+            port,
+        }
+    }
+
+    pub fn raw(local: &str, state: Option<u32>, owner: u32, created: i64) -> Raw {
+        Raw {
+            local: end(local, 80),
+            remote: state.map(|_| end("192.0.2.1", 443)),
+            state,
+            owner,
+            created,
+        }
+    }
+
+    fn running(all: &[(u32, u64, u64)]) -> Running {
+        let each = all.iter().map(|(pid, created, sequence)| {
+            let id = Identity {
+                pid: *pid,
+                created: (*created > 0).then_some(*created),
+                sequence: Sequence::Known(*sequence),
+            };
+            let name = format!("{pid}-{sequence}.exe");
+            (*pid, (id, Arc::new(Outside::of(&name, LONG))))
+        });
+        each.collect()
+    }
+
+    fn reader() -> Reader {
+        Reader {
+            kind: Kind::Tcp4,
+            shared: Shared::default(),
+            confirmed: Confirmed::new(),
+        }
+    }
+
+    fn one(reader: &mut Reader, created: i64, all: Option<&Running>) -> Host {
+        let links = together(false, vec![raw("10.0.0.1", Some(2), 7, created)]);
+        reader.join(links, all)[0].host.clone()
+    }
+
+    #[test]
+    fn it_is_of_a_process_that_was_there_when_it_began() {
+        let mut new = reader();
+        let host = one(&mut new, 100, Some(&running(&[(7, 100, 1)])));
+        assert_eq!(host.name().unwrap().shown(), "7-1.exe");
+        for (began, created, doubt) in [
+            (101, 100, Doubt::Later),
+            (0, 100, Doubt::Unread),
+            (50, 0, Doubt::Unread),
+        ] {
+            let host = one(&mut reader(), created, Some(&running(&[(7, began, 1)])));
+            assert!(matches!(host, Host::Unsure(7, d) if d == doubt), "{host:?}");
+        }
+        let host = one(&mut reader(), 100, Some(&running(&[(8, 1, 1)])));
+        assert!(matches!(host, Host::Unsure(7, Doubt::Gone)));
+        let host = one(&mut reader(), 100, None);
+        assert!(matches!(host, Host::Unsure(7, Doubt::Unread)));
+    }
+
+    /// Also when the clock was put back, and the other one seems to have been there before (SM-EDGE-805).
+    #[test]
+    fn whoever_has_the_number_next_is_never_taken_for_the_owner() {
+        let mut own = reader();
+        assert!(one(&mut own, 100, Some(&running(&[(7, 90, 1)])))
+            .id()
+            .is_some());
+        // It has ended, and then its number is another's.
+        assert!(one(&mut own, 100, Some(&running(&[]))).id().is_none());
+        for _ in 0..2 {
+            let host = one(&mut own, 100, Some(&running(&[(7, 10, 2)])));
+            assert!(matches!(host, Host::Unsure(7, Doubt::Another)), "{host:?}");
+        }
+        // Nor when it could not be read for a while.
+        assert!(one(&mut own, 100, None).id().is_none());
+        let host = one(&mut own, 100, Some(&running(&[(7, 10, 2)])));
+        assert!(matches!(host, Host::Unsure(7, Doubt::Another)));
+        let host = one(&mut own, 100, Some(&running(&[(7, 90, 1)])));
+        assert_eq!(host.name().unwrap().shown(), "7-1.exe", "it is the first");
+        // Of another one of the same ends nothing is known.
+        assert!(one(&mut own, 200, Some(&running(&[(7, 190, 2)])))
+            .id()
+            .is_some());
+    }
+
+    #[test]
+    fn what_has_no_owner_is_of_nobody() {
+        let links = together(false, vec![raw("10.0.0.1", Some(11), 0, 0)]);
+        let links = reader().join(links, Some(&running(&[(0, 1, 1)])));
+        assert!(matches!(links[0].host, Host::None));
+    }
+
+    #[test]
+    fn those_that_are_the_same_in_everything_are_one() {
+        let all = vec![
+            raw("10.0.0.1", Some(5), 7, 100),
+            raw("10.0.0.1", Some(5), 7, 100),
+            raw("10.0.0.1", Some(11), 7, 100),
+            raw("10.0.0.1", Some(5), 8, 100),
+            raw("10.0.0.1", Some(5), 7, 0),
+            raw("10.0.0.1", Some(5), 7, 0),
+            raw("10.0.0.1", Some(5), 7, 101),
+        ];
+        let links = together(false, all);
+        let times: usize = links.iter().map(|l| l.times).sum();
+        assert_eq!((links.len(), times), (5, 7));
+        let keys: std::collections::HashSet<_> = links.iter().map(|l| &l.key).collect();
+        assert_eq!(keys.len(), 5);
+        assert_eq!(links.iter().filter(|l| l.times == 2).count(), 2);
+    }
+
+    #[test]
+    fn only_the_state_may_change() {
+        let key = |state| {
+            together(false, vec![raw("10.0.0.1", Some(state), 7, 100)])[0]
+                .key
+                .clone()
+        };
+        assert_eq!(key(5), key(8));
+        let listens = &together(false, vec![raw("10.0.0.1", Some(2), 7, 100)])[0];
+        assert_eq!(listens.remote(), None);
+    }
+
+    #[test]
+    fn addresses_are_written_as_they_usually_are() {
+        let text = |address: &str, zone, port| {
+            End {
+                zone,
+                ..end(address, port)
+            }
+            .beside_port()
+        };
+        assert_eq!(text("127.0.0.1", 0, 1), "127.0.0.1:1");
+        assert_eq!(text("2001:0db8:0:0:0:0:0:1", 0, 443), "[2001:db8::1]:443");
+        assert_eq!(
+            text("2001:db8:0:1:1:1:1:1", 0, 443),
+            "[2001:db8:0:1:1:1:1:1]:443"
+        );
+        assert_eq!(text("2001:0:0:1:0:0:0:1", 0, 443), "[2001:0:0:1::1]:443");
+        assert_eq!(text("fe80::1", 12, 65535), "[fe80::1%12]:65535");
+        assert_eq!(text("::ffff:192.0.2.1", 0, 80), "[::ffff:192.0.2.1]:80");
+        let end = End {
+            zone: 12,
+            ..end("fe80::1", 80)
+        };
+        assert_eq!(end.without_address("<x>"), "[<x>]:80");
+    }
+
+    #[test]
+    fn from_where_it_is_reached() {
+        for (address, is) in [
+            ("0.0.0.0", Reach::All),
+            ("::", Reach::All),
+            ("127.0.0.1", Reach::Own),
+            ("127.255.0.9", Reach::Own),
+            ("::1", Reach::Own),
+            ("10.0.0.1", Reach::One),
+            ("::ffff:127.0.0.1", Reach::One),
+            ("::2", Reach::One),
+        ] {
+            assert_eq!(reach(&end(address, 1)), is, "{address}");
+        }
+    }
+
+    #[test]
+    fn one_of_four_numbers_is_before_one_of_six() {
+        let mut all = [
+            end("::1", 1),
+            end("10.0.0.2", 1),
+            end("9.9.9.9", 9),
+            end("10.0.0.2", 0),
+        ];
+        all.sort();
+        let all: Vec<_> = all.iter().map(End::beside_port).collect();
+        assert_eq!(all, ["9.9.9.9:9", "10.0.0.2:0", "10.0.0.2:1", "[::1]:1"]);
+    }
+}

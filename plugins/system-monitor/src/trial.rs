@@ -61,11 +61,13 @@
 //!   made-up.json   a computer that is made up (see [`fake`])
 //!   draws          what is painted of each curve is noted in drawn.txt
 //!
-//! For what is started when the person signs in: [`startup`].
+//! For what is started when the person signs in: [`startup`]. For services and connections: [`services`] and [`links`].
 //!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
 pub(crate) mod fake;
+pub mod links;
+pub mod services;
 pub mod startup;
 
 use std::cell::RefCell;
@@ -229,6 +231,14 @@ pub(crate) fn ended(pid: u32, asked: Asked) -> Asked {
     match is_of("end-late", pid) {
         true => Asked::Refused(refused()),
         false => asked,
+    }
+}
+
+/// It says that it is there, and waits as long as that file is.
+fn wait_there(name: &str, to: &str) {
+    if wants(name) {
+        say(to, name);
+        waits_while(name);
     }
 }
 
