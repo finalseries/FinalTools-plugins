@@ -112,8 +112,7 @@ impl Still {
         for y in (0..high).step_by(most as usize) {
             let some = y..high.min(y + most);
             made.resize(wide as usize * some.len() * 4, 0);
-            self.held
-                .draw((wide, high), (0..wide, some.clone()), false, &mut made);
+            self.held.draw_rows(some.clone(), &mut made);
             if is_clear {
                 back(&mut made, wide as usize, (0, y), square.max(1));
             }
