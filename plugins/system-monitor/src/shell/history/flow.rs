@@ -32,6 +32,8 @@ pub enum Asked {
         sets: Option<usize>,
         /// Another one was listed before.
         is_again: bool,
+        /// So many originals stay, whatever goes.
+        originals: usize,
     },
     /// The oldest original goes.
     Restart {
@@ -81,12 +83,17 @@ impl Asked {
                 why: Why::All,
                 held,
                 is_again,
+                originals,
                 ..
             } => {
                 let [from, to, long, large] = said::stretch(&held.stretch);
                 let mut what = vec![words::HISTORY_CLEAR_WHAT.with(&[&from, &to, &long, &large])];
                 if *is_again {
                     what.insert(0, words::HISTORY_CHANGED_AGAIN.text());
+                }
+                if *originals > 0 {
+                    let count = originals.to_string();
+                    what.push(words::HISTORY_CLEAR_NOT_ORIGINALS.with(&[&count]));
                 }
                 [
                     words::HISTORY_CLEAR_ASK.text(),
@@ -296,7 +303,9 @@ impl Shell {
                     }
                     _ => None,
                 };
+                let originals = self.history.now.as_ref().and_then(|n| n.originals.as_ref());
                 let asked = Asked::Delete {
+                    originals: originals.map_or(0, Vec::len),
                     number,
                     why,
                     held,

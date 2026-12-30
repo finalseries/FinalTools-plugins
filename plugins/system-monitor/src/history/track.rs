@@ -344,8 +344,8 @@ pub fn summary(track: &Track, index: &Index, strips: &Strips, line: usize) -> Su
     for piece in &track.pieces {
         match piece.what {
             What::Gap(Some(long), _) => all.gaps += long,
-            What::Gap(None, _) => all.unsure += 1,
-            What::Lost => all.gaps += piece.count * 60,
+            // How much was in what cannot be read is only guessed from its neighbours.
+            What::Gap(None, _) | What::Lost => all.unsure += 1,
             What::Minutes { .. } => {}
         }
     }

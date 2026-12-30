@@ -296,6 +296,8 @@ impl Recording {
         }
         // Read anew each time: there may be another account by now.
         let names = names::read();
+        #[cfg(feature = "trial")]
+        let names = names.map(crate::trial::names);
         for minute in all {
             let may_write = self.may_write(now);
             self.keeper.put(minute, names.as_ref(), may_write, now);

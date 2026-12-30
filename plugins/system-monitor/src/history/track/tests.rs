@@ -236,7 +236,9 @@ fn a_file_that_cannot_be_read_is_a_gap_of_its_own() {
     );
     assert_eq!(track.next(Spot::Minute(59), true), Some(Spot::Lost(60)));
     assert_eq!(track.next(Spot::Lost(60), true), Some(Spot::Minute(120)));
-    assert_eq!(summary(&track, &index, &strips, 0).gaps, 3600);
+    // How long it was cannot be told.
+    let is = summary(&track, &index, &strips, 0);
+    assert_eq!((is.gaps, is.unsure), (0, 1));
     let laid = track.lay(180., 50.);
     let plot = plot((&track, &laid), &index, &strips, 0, 1.);
     assert_eq!(

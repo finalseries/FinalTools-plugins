@@ -6,6 +6,9 @@
 //!   save-fails     the settings cannot be written: the disk is full
 //!   keep-fails     what cannot be read cannot be kept elsewhere: the disk is full
 //!   records-busy, records-full     the records of what was switched off cannot be read, or not be written
+//!   history-fails  nothing of the history can be written or deleted: the disk is full
+//!   history-space  so many bytes and no more may the history take, as a number in the file at the start
+//!   history-asleep the disk with the history sleeps
 //!   delete-fails   where the window was cannot be deleted
 //!   page-fails     the page for tests breaks down as it is drawn
 //!   source-hangs   the source for tests does not answer
@@ -145,6 +148,7 @@ pub fn folder() -> Option<Folder> {
                 Some(Error::from_raw_os_error(5))
             }
             Step::Write if name == FILE && wants("save-fails") => Some(full()),
+            Step::Write if name.starts_with("minutes-") && wants("history-fails") => Some(full()),
             Step::Write if name.starts_with("settings-") && wants("keep-fails") => Some(full()),
             _ => None,
         }

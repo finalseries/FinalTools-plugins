@@ -901,7 +901,7 @@ words! {
     STOP_FAILED = "无法保存，{}。每分钟会再试一次，已有的记录不变";
     STOP_BUSY = "暂时读不到历史记录，{}。会自动再试，已有的记录不变";
     HISTORY_IS = "最早 {}，最新 {}；共记录 {}，占用 {}";
-    HISTORY_STAYS = "已有的 {} 都还在，仍然可以查看，也可以在这里清除。";
+    HISTORY_STAYS = "已有的 {}都还在，仍然可以查看，也可以在这里清除。";
     HISTORY_SHORT = "空间上限先到：在 200 MB 之内，目前只能保留约 {}，比选择的保留范围少。";
     HISTORY_READING = "正在读取历史记录…";
     HISTORY_BUSY = "暂时读不到历史记录：{}。会自动再试，已有的记录不变。";
@@ -909,6 +909,7 @@ words! {
     HISTORY_NEWER = "历史记录可能来自较新的版本，已经锁定：不写入、不删除，也不修改原件。仍能辨认的部分可以查看。可以先不处理，其他功能照常。";
     HISTORY_LOCKED_NOTICE = "历史记录已锁定，没有在记录。原来的内容没有改变，可以在历史页处理。";
     HISTORY_STOPPED_NOTICE = "历史记录没有在记录：{}。";
+    HISTORY_GOES_ON = "历史记录已恢复记录";
 
     OVER_RANGE = "有较旧的记录超出保留范围，尚未删除。";
     OVER_SPACE = "有较旧的记录超出空间上限，尚未删除。";
@@ -918,8 +919,6 @@ words! {
     OVER_WIDEN_NONE = "改为较大的保留范围";
     OVER_IS_LARGEST = "已经是最大的保留范围";
     OVER_SETTINGS_LOCKED = "设置已锁定，要先在上方的提醒里选择怎么恢复设置";
-    OVER_HISTORY_LOCKED = "历史记录已锁定，不能删除";
-    OVER_HISTORY_BUSY = "暂时读不到历史记录";
 
     HISTORY_CLEAR = "清除所有历史记录";
     HISTORY_CLEAR_LOCKED = "历史记录已锁定，不能清除；可以改用“保留原件并重新开始记录”";
@@ -1014,6 +1013,7 @@ words! {
     HISTORY_AT = "{}，过去的记录";
     HISTORY_VALUE = "平均 {}，最大 {}";
     HISTORY_SECONDS = "只有 {} 秒有数值";
+    HISTORY_ALL_SECONDS = "{} 秒都有数值";
     HISTORY_ONLY = "这一笔只有 {} 秒";
     HISTORY_OF = "总量 {}";
     HISTORY_PARTIAL = "有接口的数值没有计入";
@@ -1040,7 +1040,7 @@ words! {
     BUSIEST_MOVED = "读写";
     BUSIEST_NONE = "没有可以列出的进程";
     BUSIEST_UNCOUNTED = "有 {} 个进程没有计入";
-    BUSY_ONE = "{}（编号 {}，建立于 {}，{}）";
+    BUSY_ONE = "编号 {}，建立于 {}，{}";
     BUSY_BOOT = "第 {} 次开机";
     BUSY_BOOTS = "开机次序从现有记录里最早的一次算起；这一笔的那次开机始于 {}。";
     NO_NAME = "名称没有保存";

@@ -213,7 +213,9 @@ pub fn point(line: Line, of: Point) -> SharedString {
             let [average, most] = [average, most].map(|v| line.text(v.into()));
             let text = words::HISTORY_VALUE.with(&[&average, &most]);
             match seconds {
-                60.. => text,
+                60.. => {
+                    words::SAID_WITH_MARK.with(&[&text, &words::HISTORY_ALL_SECONDS.with(&["60"])])
+                }
                 few => words::SAID_WITH_MARK
                     .with(&[&text, &words::HISTORY_SECONDS.with(&[&few.to_string()])]),
             }
@@ -295,8 +297,8 @@ pub fn most_memory(strips: &Strips, index: &Index, (first, end): (u64, u64)) -> 
     all.max().unwrap_or(0) as f64
 }
 
-/// What one of the busiest is, but for how much it used.
-pub fn program(of: &Program, index: &Index) -> Cell {
+/// What one of the busiest is called, and which one it is.
+pub fn program(of: &Program, index: &Index) -> (Part, SharedString) {
     let boot = index.boots.iter().position(|b| *b == of.boot);
     let boot = boot.map_or(words::WHY_UNKNOWN.text(), |n| {
         words::BUSY_BOOT.with(&[&(n + 1).to_string()])
@@ -307,10 +309,7 @@ pub fn program(of: &Program, index: &Index) -> Cell {
     };
     let rest = [of.pid.to_string().into(), created(of.created), boot];
     let rest: Vec<&str> = rest.iter().map(SharedString::as_str).collect();
-    vec![
-        name,
-        Part::Own(words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]])),
-    ]
+    (name, words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]]))
 }
 
 /// From when to when, how much, and how large.
@@ -337,6 +336,8 @@ pub fn size(bytes: u64) -> SharedString {
 pub fn part(what: What, first: u64, count: u64, index: &Index) -> SharedString {
     match what {
         What::Gap(long, why) => gap(long, why),
+        // Of the newest nothing says how much it was.
+        What::Lost if count <= 1 => words::TIMELINE_LOST_ALL.text(),
         What::Lost => words::TIMELINE_LOST.with(&[&grouped(count)]),
         What::Minutes { restarted, set } => {
             let from = index.time(first).map(|t| minute(t.at));

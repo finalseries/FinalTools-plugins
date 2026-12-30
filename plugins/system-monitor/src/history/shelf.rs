@@ -419,14 +419,17 @@ impl Shelf {
         let next = last.minute(last.len() - 1);
         let long = self.with(next).bytes().len() as u64;
         let space = self.for_space(long)?;
+        let keep = rule.keep.filter(|_| !is_over);
+        // What goes for one leaves room for a few more, so that it is said all the while, there is as much as an hour takes.
+        let hour = self.bytes() / self.files.len().max(1) as u64;
+        let is_near = space != Some(0) || self.bytes() + hour > self.space;
+        weighed.is_short = is_near && keep.is_some_and(|keep| count < u64::from(keep));
         if space != Some(0) {
             let by_itself = space.is_some_and(|n| n <= BY_ITSELF);
-            let keep = rule.keep.filter(|_| !is_over);
             weighed.is_full = !(by_itself && keep.is_some());
             if !by_itself && !is_over {
                 weighed.waits = Some(Waits::Space);
             }
-            weighed.is_short = keep.is_some_and(|keep| count < u64::from(keep));
         }
         Ok(weighed)
     }
@@ -883,10 +886,10 @@ mod tests {
             all += 1;
             gone += went as u32;
             assert!(shelf.bytes() <= shelf.space && went <= 60);
+            assert!(shelf.weigh(far, 1).unwrap().is_short);
         }
         assert!(gone > 0);
         assert_eq!(told(&temp), minutes(gone, all));
-        assert!(shelf.weigh(far, 1).unwrap().is_short);
         // Nobody may take any away now: it stops, and all stays.
         let before = told(&temp);
         let held = Rule {

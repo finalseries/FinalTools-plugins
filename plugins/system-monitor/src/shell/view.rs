@@ -274,7 +274,15 @@ impl Shell {
                     .child(div().min_h_full().flex().flex_col().child(made)),
                 _ => d
                     .p_4()
-                    .child(div().max_w(rems(48.)).flex().flex_col().gap_4().child(made)),
+                    // The history has its items beside what is shown of one.
+                    .child(
+                        div()
+                            .max_w(rems(if page == Page::History { 76. } else { 48. }))
+                            .flex()
+                            .flex_col()
+                            .gap_4()
+                            .child(made),
+                    ),
             })
     }
 

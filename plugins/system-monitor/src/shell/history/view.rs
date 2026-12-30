@@ -13,7 +13,7 @@ use super::super::controls::{Kind as Look, Region};
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Notice, Page, Shell, Up};
-use super::{Move, PARTS};
+use super::{Busier, Move, PARTS};
 use crate::history::said::{self, size};
 use crate::history::shelf::Waits;
 use crate::history::talk::{Place, Stop};
@@ -32,8 +32,12 @@ const SPAN_NAMES: [Word; SPANS.len()] = [
     words::SPAN_ALL,
 ];
 
+/// From this width on, in lengths of the text, what is shown of an item is beside the list of them.
+const WIDE: f32 = 54.;
 /// So high is a row of the list of parts, in lengths of the text.
 const ROW: f32 = 1.75;
+/// The same where there is no room for its text in one line.
+const TWO: f32 = 3.5;
 /// So many of them are to be seen at once.
 const ROWS: f32 = 8.;
 
@@ -127,6 +131,14 @@ impl Shell {
     /// The same on both pages: how it is, what waits for the person, and what they can do. `on` sets the controls of one
     /// apart from those of the other.
     fn history_state(&self, on: &'static str, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let to_settings = |cx: &mut Context<Self>| {
+            let does = |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.go_to_history_settings(window, cx);
+            };
+            let label = words::HISTORY_TO_SETTINGS.text();
+            (self.page == Page::History)
+                .then(|| self.button("history-settings", label, Region::Page, cx, does))
+        };
         let named = |name: &str| SharedString::from(format!("{on}-{name}"));
         let line = |n: usize, text: SharedString| {
             div()
@@ -145,7 +157,13 @@ impl Shell {
             );
             return vec![
                 line(0, words::HISTORY_ASLEEP.text()),
-                div().flex().child(wake).into_any_element(),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(wake)
+                    .children(to_settings(cx))
+                    .into_any_element(),
             ];
         }
         let mut all: Vec<_> = self
@@ -154,8 +172,11 @@ impl Shell {
             .enumerate()
             .map(|(n, text)| line(n, text))
             .collect();
-        let Some(now) = &history.now else { return all };
         let mut buttons = Vec::new();
+        let Some(now) = &history.now else {
+            all.extend(to_settings(cx).map(|b| div().flex().child(b).into_any_element()));
+            return all;
+        };
         if now.place.is_locked() {
             buttons.push(self.button(
                 named("restart"),
@@ -238,6 +259,7 @@ impl Shell {
                 },
             ));
         }
+        buttons.extend(to_settings(cx));
         if !buttons.is_empty() {
             let row = div().flex().flex_wrap().gap_1().children(buttons);
             all.push(row.into_any_element());
@@ -327,21 +349,13 @@ impl Shell {
     ) -> AnyElement {
         let history = &self.history;
         let is_on = self.settings.plan().on == Some(true);
-        let to_settings = self.button(
-            "history-settings",
-            words::HISTORY_TO_SETTINGS.text(),
-            Region::Page,
-            cx,
-            |this, window, cx| this.go_to_history_settings(window, cx),
-        );
         let state = self
             .card()
             .child(self.heading("history-state", words::HISTORY.text()))
             .when(!is_on, |d| {
                 d.child(self.faint("history-about", words::HISTORY_ABOUT.text()))
             })
-            .children(self.history_state("history", cx))
-            .child(div().flex().child(to_settings));
+            .children(self.history_state("history", cx));
         let page = div().flex().flex_col().gap_4().child(state);
         if history.waits {
             return page.into_any_element();
@@ -359,10 +373,24 @@ impl Shell {
         if history.index.is_empty() {
             return page.into_any_element();
         }
-        page.child(self.history_items(cx))
+        let is_wide = window.viewport_size().width / window.rem_size() >= WIDE;
+        let items = self.history_items(is_wide, cx);
+        let shown = div()
+            .flex()
+            .flex_col()
+            .gap_4()
             .child(self.history_curves(window, cx))
-            .child(self.history_chosen())
-            .child(self.history_parts(window, cx))
+            .child(self.history_chosen());
+        if !is_wide {
+            let page = page.child(items).child(shown);
+            return page.child(self.history_parts(false, cx)).into_any_element();
+        }
+        let items = div().flex_none().w(rems(18.)).child(items);
+        let both = div().flex().items_start().gap_4();
+        let both = both.child(items).child(shown.flex_1().min_w_0());
+        // Its lines are too long to be beside anything.
+        page.child(both)
+            .child(self.history_parts(true, cx))
             .into_any_element()
     }
 
@@ -376,7 +404,8 @@ impl Shell {
         window.focus(&handle, cx);
     }
 
-    fn history_items(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// One below the other when `is_list`, beside what is shown of the one that is chosen.
+    fn history_items(&self, is_list: bool, cx: &mut Context<Self>) -> AnyElement {
         let history = &self.history;
         let items = &history.index.items;
         let labels: Vec<String> = items
@@ -420,7 +449,8 @@ impl Shell {
                     .aria_label(words::HISTORY_ITEMS.text())
                     .aria_size_of_set(count)
                     .flex()
-                    .flex_wrap()
+                    .when(is_list, |d| d.flex_col())
+                    .when(!is_list, |d| d.flex_wrap())
                     .gap_1()
                     .children(items),
             )
@@ -550,7 +580,7 @@ impl Shell {
                 let is_none = rows.is_empty();
                 let rows = rows.iter().enumerate();
                 let rows: Vec<_> = rows
-                    .map(|(row, cell)| told(format!("history-busy-{n}-{row}"), cell))
+                    .map(|(row, one)| self.busy_row(format!("history-busy-{n}-{row}"), one))
                     .collect();
                 let none = is_none.then(|| {
                     let word = words::BUSIEST_NONE.text();
@@ -580,9 +610,29 @@ impl Shell {
         card.children(parts).children(boot).into_any_element()
     }
 
+    fn busy_row(&self, name: String, one: &Busier) -> AnyElement {
+        let first = div()
+            .flex()
+            .gap_4()
+            .child(div().flex_1().min_w_0().child(self.in_full(&one.name)))
+            .child(div().flex_none().child(one.used.clone()));
+        let which = div()
+            .text_xs()
+            .text_color(color(self.colors().faint))
+            .child(one.which.clone());
+        div()
+            .id(SharedString::from(name))
+            .role(Role::Label)
+            .aria_value(spoken(&one.said()))
+            .py_0p5()
+            .child(first)
+            .child(which)
+            .into_any_element()
+    }
+
     /// Every part of what is shown, and every gap in it, one below the other: here all of it is told however little room
     /// the curves have (SM-REQ-1018).
-    fn history_parts(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn history_parts(&self, is_wide: bool, cx: &mut Context<Self>) -> AnyElement {
         let colors = self.colors();
         let history = &self.history;
         let Some(seen) = &history.seen else {
@@ -595,18 +645,18 @@ impl Shell {
             .part(PARTS, Region::Page, row, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Page)));
         let count = seen.track.pieces.len();
-        let rows = cx.processor(|this: &mut Shell, range: Range<usize>, window, cx| {
+        let row_high = if is_wide { ROW } else { TWO };
+        let rows = cx.processor(move |this: &mut Shell, range: Range<usize>, window, cx| {
             let handle = this.controls.borrow_mut().handle(PARTS, cx);
             let is_focused = handle.is_focused(window);
             range
-                .filter_map(|n| this.history_part(n, is_focused, cx))
+                .filter_map(|n| this.history_part(n, row_high, is_focused, cx))
                 .collect::<Vec<_>>()
         });
-        let high = ROW * ROWS.min(count as f32) + 0.5;
+        let high = row_high * ROWS.min(count as f32) + 0.75;
         let list = uniform_list("history-part-rows", count, rows)
             .track_scroll(&history.parts)
             .size_full();
-        let _ = window;
         self.card()
             .child(self.heading("history-parts-title", words::TIMELINE.text()))
             .child(self.faint("history-parts-what", words::TIMELINE_WHAT.text()))
@@ -641,6 +691,7 @@ impl Shell {
     fn history_part(
         &self,
         n: usize,
+        high: f32,
         is_focused: bool,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -684,7 +735,7 @@ impl Shell {
                 )
                 .relative()
                 .w_full()
-                .h(rems(ROW))
+                .h(rems(high))
                 .px_2()
                 .flex()
                 .items_center()
@@ -703,7 +754,10 @@ impl Shell {
                     false => d.hover(|d| d.bg(color(colors.hover))),
                 })
                 .children(mark)
-                .child(div().min_w_0().truncate().child(text))
+                .child(match high == ROW {
+                    true => div().min_w_0().truncate().child(text),
+                    false => div().min_w_0().line_clamp(2).child(text),
+                })
                 .into_any_element(),
         )
     }

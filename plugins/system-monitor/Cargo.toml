@@ -52,6 +52,19 @@ name = "services"
 required-features = ["trial"]
 
 [[test]]
+name = "history"
+required-features = ["trial"]
+
+[[test]]
+name = "history_asked"
+required-features = ["trial"]
+
+# Only for a virtual machine that can be set back.
+[[test]]
+name = "history_restorable"
+required-features = ["trial"]
+
+[[test]]
 name = "hosted"
 required-features = ["trial"]
 

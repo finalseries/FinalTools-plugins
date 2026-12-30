@@ -21,7 +21,7 @@ use super::{Letter, Page, Shell};
 use crate::between::ToResident;
 use crate::history::recording::{letter, system};
 use crate::history::said;
-use crate::history::talk::{Ask, Now, Place, Plan, Told};
+use crate::history::talk::{Ask, Now, Place, Plan, Stop, Told};
 use crate::history::track::{self, summary, Spot, Summary, Track, What, SPANS};
 use crate::history::view::{Bad, Busiest, Got, Hour, Index, Point, Strips, Viewer, Want};
 use crate::history::{Charging, Key, Kind};
@@ -49,7 +49,25 @@ pub struct Seen {
 }
 
 /// The busiest by one measure: what they are called and their averages, and how many were not counted.
-type Measured = (words::Word, Vec<Said>, u16);
+type Measured = (words::Word, Vec<Busier>, u16);
+
+/// One of them.
+struct Busier {
+    name: Said,
+    used: SharedString,
+    /// Which one it is: its number, when it was made, and in which start of Windows.
+    which: SharedString,
+}
+
+impl Busier {
+    /// All of it in one line.
+    fn said(&self) -> Said {
+        let rest = words::WITH_SHARE.with(&[&self.used, &self.which]);
+        let mut all = self.name.clone();
+        all.push(Part::Own(words::IS.with(&["", &rest])));
+        all
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Move {
@@ -286,7 +304,13 @@ impl Shell {
                 if now.place.is_locked() {
                     self.history_was_locked(window, cx);
                 }
-                self.history.now = Some(*now);
+                let is_well = now.stop.is_none();
+                let was = self.history.now.replace(*now).and_then(|n| n.stop);
+                let had_trouble =
+                    |stop| matches!(stop, Stop::Full | Stop::Busy(_) | Stop::Failed(_));
+                if is_well && was.is_some_and(had_trouble) {
+                    self.read_aloud(&words::HISTORY_GOES_ON.text());
+                }
                 if is_new && self.history.viewer.is_some() {
                     self.history.version = self.history.now.as_ref().map(|n| n.version);
                     // It was just written to, and is awake.
@@ -616,20 +640,24 @@ impl Shell {
         ];
         let all = tops.iter().zip(measures).map(|(top, (name, line))| {
             let row = |busy: &crate::history::Busy| {
-                let mut row = busiest
-                    .programs
-                    .get(usize::from(busy.program))
-                    .map(|p| said::program(p, &history.index))
-                    .unwrap_or_default();
+                let program = busiest.programs.get(usize::from(busy.program))?;
+                let (name, which) = said::program(program, &history.index);
                 let mut value = line.text(busy.average.into());
                 if busy.seconds < 60 {
                     let few = words::HISTORY_SECONDS.with(&[&busy.seconds.to_string()]);
                     value = words::SAID_WITH_MARK.with(&[&value, &few]);
                 }
-                row.push(Part::Own(words::IS.with(&["", &value])));
-                row
+                Some(Busier {
+                    name: vec![name],
+                    used: value,
+                    which,
+                })
             };
-            (name, top.all.iter().map(row).collect(), top.uncounted)
+            (
+                name,
+                top.all.iter().filter_map(row).collect(),
+                top.uncounted,
+            )
         });
         Some(Ok(all.collect()))
     }
@@ -664,7 +692,7 @@ impl Shell {
                 if rows.is_empty() {
                     all.push(own(words::BUSIEST_NONE.text()));
                 }
-                all.extend(rows);
+                all.extend(rows.iter().map(Busier::said));
                 if uncounted > 0 {
                     let text = words::BUSIEST_UNCOUNTED.with(&[&uncounted.to_string()]);
                     all.push(own(text));

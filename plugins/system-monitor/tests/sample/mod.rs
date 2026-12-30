@@ -222,7 +222,9 @@ pub fn does() {
             waits();
         }
         "busy" => {
-            let many: usize = with.parse().unwrap();
+            // The title of a window may come after the number.
+            let (many, title) = with.split_once('|').unwrap_or((with, ""));
+            let many: usize = many.parse().unwrap();
             // Windows would keep one without a window to a few slow processors.
             let fast = PROCESS_POWER_THROTTLING_STATE {
                 Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
@@ -243,6 +245,9 @@ pub fn does() {
                 std::thread::spawn(|| loop {
                     std::hint::spin_loop();
                 });
+            }
+            if !title.is_empty() {
+                return windows(title);
             }
             ready();
             waits();
