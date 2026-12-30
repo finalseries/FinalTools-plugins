@@ -1565,7 +1565,13 @@ impl Desk {
         if self.chosen(cx).to_lowercase() == what {
             match &self.page {
                 Page::Plain(view) => {
-                    view.update(cx, |v, cx| v.edit(cx, |b| b.insert(&with)));
+                    let mut nth = None;
+                    view.update(cx, |v, cx| {
+                        v.edit(cx, |b| nth = b.replace_next(&what, &with));
+                        v.finding = what;
+                    });
+                    self.found(nth);
+                    return cx.notify();
                 }
                 Page::Word(view) => {
                     view.update(cx, |v, cx| v.edit(cx, |e| e.replace(&what, &with)));

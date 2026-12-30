@@ -323,6 +323,53 @@ impl Buffer {
         self.replace(range, "");
     }
 
+    /// Replace the selected match, then advance once as the find bar does.
+    pub(crate) fn replace_next(&mut self, what: &str, with: &str) -> Option<(usize, usize)> {
+        let selected = self.selection();
+        let line = selected.start.line;
+        // Keep the extra line scan small even if most other lines are empty.
+        let cached = self
+            .search
+            .as_ref()
+            .filter(|s| &*s.what == what)
+            .and_then(|s| s.last.as_ref())
+            .filter(|(hit, _, _)| {
+                *hit == selected
+                    && self.lines.len() >= 64
+                    && self.lines[line].len() + with.len() <= self.lines.len().min(4096)
+                    && !with.contains(['\r', '\n'])
+            });
+        let Some((_, nth, all)) = cached else {
+            self.insert(with);
+            return self.find_and_select(what, true);
+        };
+
+        // Only this line can gain or lose matches, including overlaps at either end.
+        let old = found(&self.lines[line], what);
+        let before = nth - old.partition_point(|r| r.start <= selected.start.at);
+        let elsewhere = all - old.len();
+        drop(old);
+        self.insert(with);
+        let new = found(&self.lines[line], what);
+        let total = elsewhere + new.len();
+        // find skips starts before the caret, wrapping if it skipped every match.
+        let last = if total == 0 {
+            None
+        } else {
+            let skipped = before + new.partition_point(|r| r.start < self.caret.at);
+            drop(new);
+            let next = self.find(what, true)?;
+            (self.anchor, self.caret) = (next.start, next.end);
+            Some((next, skipped % total + 1, total))
+        };
+        let position = last.as_ref().map(|(_, nth, all)| (*nth, *all));
+        self.search = Some(Box::new(Search {
+            what: what.into(),
+            last,
+        }));
+        position
+    }
+
     /// Select a match and report its position and the total for the find bar.
     pub(super) fn find_and_select(&mut self, what: &str, forward: bool) -> Option<(usize, usize)> {
         let mut previous = self.search.take().filter(|s| &*s.what == what);
@@ -824,6 +871,64 @@ mod tests {
         assert_eq!(b.find_and_select("aa", true), Some((3, 3)));
         assert_eq!(b.anchor, at(1, 0));
         assert_eq!(b.find_and_select("a", false), Some((5, 7)));
+    }
+
+    #[test]
+    fn replacing_a_match_agrees_with_counting_the_whole_document() {
+        for (line, what, with) in [
+            ("aaaaaaa", "aa", "a"),
+            ("ababa aba", "aba", "ababa"),
+            ("Aa aa", "aa", ""),
+            ("İ i\u{307} İ", "i\u{307}", "İİ"),
+            ("Σ σ ς", "σ", "σ"),
+            ("🙂字🙂", "🙂", "字🙂"),
+            ("aa aa", "aa", "aa\r\naa"),
+            ("aa aa", "aa", "\r"),
+        ] {
+            let text = format!("{line}\n{}{line}\n{line}", "\n".repeat(64));
+            let mut b = Buffer::new(&text);
+            let mut reference = Buffer::new(&text);
+            for forward in [false, true, true, false, true, true] {
+                assert_eq!(
+                    b.find_and_select(what, forward),
+                    reference.find_and_select(what, forward)
+                );
+                if reference.selected().to_lowercase() != what {
+                    continue;
+                }
+                reference.insert(with);
+                let expected = reference.find_and_select(what, true);
+                assert_eq!(b.replace_next(what, with), expected);
+                assert_eq!(b.lines(), reference.lines());
+                assert_eq!((b.anchor, b.caret), (reference.anchor, reference.caret));
+                assert_eq!(b.revision(), reference.revision());
+            }
+            while reference.undo() {
+                assert!(b.undo());
+                assert_eq!(b.lines(), reference.lines());
+                assert_eq!((b.anchor, b.caret), (reference.anchor, reference.caret));
+                assert!(b.search.is_none());
+            }
+            while reference.redo() {
+                assert!(b.redo());
+                assert_eq!(b.lines(), reference.lines());
+                assert!(b.search.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_manual_selection_uses_the_new_position_and_query() {
+        let mut b = Buffer::new(&format!("one two one\n{}one two", "\n".repeat(64)));
+        assert_eq!(b.find_and_select("one", true), Some((1, 3)));
+        b.select(at(0, 11), false);
+        b.select(at(0, 8), true);
+        assert_eq!(b.replace_next("one", ""), Some((2, 2)));
+        assert_eq!(b.anchor, at(65, 0));
+        b.select(at(0, 4), false);
+        b.select(at(0, 7), true);
+        assert_eq!(b.replace_next("two", "two two"), Some((3, 3)));
+        assert_eq!(b.anchor, at(65, 4));
     }
 
     #[test]
