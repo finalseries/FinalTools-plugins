@@ -58,7 +58,14 @@ pub(super) fn is_same(shown: &Identity, now: &Host) -> Result<(), Word> {
 impl Shell {
     /// Whoever has gone somewhere else is not taken away from there.
     pub(super) fn went_elsewhere(&mut self) {
-        self.going.checking = None;
+        if self.going.checking.take().is_some() {
+            // Nothing is looked at any more, so the page that is left does not say so.
+            for word in [&mut self.services.page.word, &mut self.links.page.word] {
+                if *word == words::GOING_TO_PROCESS.text() {
+                    *word = SharedString::default();
+                }
+            }
+        }
         self.going.process = None;
         self.going.service = None;
     }

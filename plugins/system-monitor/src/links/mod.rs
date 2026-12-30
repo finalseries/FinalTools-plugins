@@ -127,7 +127,7 @@ pub struct Key {
     pub remote: Option<End>,
     pub owner: u32,
     pub created: Option<u64>,
-    /// Of several that are the same in all of this and are in different states.
+    /// Of several that are the same in all of this and are in different states: see [`Numbers`].
     nth: usize,
 }
 
@@ -181,11 +181,22 @@ impl Shared {
     }
 }
 
-/// Which process each was found to be of, as long as this window is there (SM-REQ-824).
-type Confirmed = HashMap<Key, Identity>;
+/// What was found of the process of one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
+    Is(Identity),
+    /// It had ended before anybody could say which it was. So it is nobody that is there.
+    Gone,
+    /// Whoever had the number began after the connection, and one that seems older later is no more certain.
+    Later,
+}
+
+/// That of each, as long as this window is there (SM-REQ-824).
+type Confirmed = HashMap<Key, Owner>;
 
 /// Whose it is. The number alone does not say it: the one that opened it may have ended, and another have its number. So
-/// that one must have been there when it began, or be the one that was found before, whatever became of the clock.
+/// that one must have been there when it began, or be the one that was found before, whatever became of the clock. Once it
+/// was seen that this is not so, it stays unsure as long as the connection is there.
 fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
     if key.owner == 0 {
         return Host::None;
@@ -197,12 +208,17 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
     let Some((id, name)) = running.get(&key.owner) else {
         return unsure(Doubt::Gone);
     };
-    if let Some(before) = before.get(key) {
-        return match id.is(before) {
-            true => Host::Of(*id, name.clone()),
-            false if id.is_other(before) => unsure(Doubt::Another),
-            false => unsure(Doubt::Unread),
-        };
+    match before.get(key) {
+        Some(Owner::Is(before)) => {
+            return match id.is(before) {
+                true => Host::Of(*id, name.clone()),
+                false if id.is_other(before) => unsure(Doubt::Another),
+                false => unsure(Doubt::Unread),
+            }
+        }
+        Some(Owner::Gone) => return unsure(Doubt::Another),
+        Some(Owner::Later) => return unsure(Doubt::Later),
+        None => {}
     }
     match id.created.zip(key.created) {
         None => unsure(Doubt::Unread),
@@ -215,12 +231,42 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
 /// unless it is the very same (SM-REQ-815).
 pub fn host_now(key: &Key, before: &Identity) -> Host {
     let running = Shared::default().after(Instant::now());
-    let before = Confirmed::from([(key.clone(), *before)]);
+    let before = Confirmed::from([(key.clone(), Owner::Is(*before))]);
     host(key, running.ok().as_deref(), &before)
 }
 
+/// The numbers of those that are only different in their states, from one time to the next: by the key of all of them.
+type Numbers = HashMap<Key, Numbered>;
+
+struct Numbered {
+    each: Vec<(Option<u32>, usize)>,
+    /// Which was never given to one of these.
+    next: usize,
+}
+
+impl Numbered {
+    /// Those that are in these states now. Whoever is in the state that one was in before is taken for that one. A state may
+    /// change, but when there were several, or are now, nobody can say which became which: then it is a new one, and what
+    /// was chosen is chosen no more rather than another in its place (SM-REQ-828).
+    fn go_on(&mut self, states: &[Option<u32>]) {
+        let before = std::mem::take(&mut self.each);
+        self.each = match (&before[..], states) {
+            ([(_, nth)], [state]) => vec![(*state, *nth)],
+            _ => {
+                let number = |state: &Option<u32>| {
+                    let same = before.iter().find(|(before, _)| before == state);
+                    let nth = same.map_or(self.next, |(_, nth)| *nth);
+                    self.next = self.next.max(nth + 1);
+                    (*state, nth)
+                };
+                states.iter().map(number).collect()
+            }
+        };
+    }
+}
+
 /// Puts those together that are the same in everything, and gives each of the others a key of its own.
-fn together(is_udp: bool, all: Vec<Raw>) -> Vec<Link> {
+fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
     let mut times: HashMap<(Key, Option<u32>), usize> = HashMap::with_capacity(all.len());
     for raw in all {
         let is_listening = raw.state == Some(LISTENS);
@@ -236,22 +282,29 @@ fn together(is_udp: bool, all: Vec<Raw>) -> Vec<Link> {
     }
     let mut all: Vec<_> = times.into_iter().collect();
     all.sort();
+    let mut before = std::mem::take(numbers);
     let mut links: Vec<Link> = Vec::with_capacity(all.len());
-    for ((mut key, state), times) in all {
-        if let Some(last) = links.last() {
-            let nth = last.key.nth;
-            let is_same = Key {
-                nth: 0,
-                ..last.key.clone()
-            } == key;
-            key.nth = if is_same { nth + 1 } else { 0 };
+    for of in all.chunk_by(|((a, _), _), ((b, _), _)| a == b) {
+        let key = &of[0].0 .0;
+        let states: Vec<_> = of.iter().map(|((_, state), _)| *state).collect();
+        let none = Numbered {
+            each: Vec::new(),
+            next: 0,
+        };
+        let mut numbered = before.remove(key).unwrap_or(none);
+        numbered.go_on(&states);
+        for ((state, nth), (_, times)) in numbered.each.iter().zip(of) {
+            links.push(Link {
+                host: Host::None,
+                key: Key {
+                    nth: *nth,
+                    ..key.clone()
+                },
+                state: *state,
+                times: *times,
+            });
         }
-        links.push(Link {
-            host: Host::None,
-            key,
-            state,
-            times,
-        });
+        numbers.insert(key.clone(), numbered);
     }
     links
 }
@@ -261,14 +314,24 @@ struct Reader {
     kind: Kind,
     shared: Shared,
     confirmed: Confirmed,
+    numbers: Numbers,
 }
 
 impl Reader {
+    fn new(kind: Kind, shared: Shared) -> Reader {
+        Reader {
+            kind,
+            shared,
+            confirmed: Confirmed::new(),
+            numbers: Numbers::new(),
+        }
+    }
+
     fn read(&mut self) -> Result<Vec<Arc<Link>>, Lack> {
         let all = sys::read(self.kind)?;
         #[cfg(feature = "trial")]
         let all = crate::trial::links::made_up(self.kind, all);
-        let links = together(!self.kind.is_tcp(), all);
+        let links = together(!self.kind.is_tcp(), all, &mut self.numbers);
         let running = self.shared.after(Instant::now()).ok();
         Ok(self.join(links, running.as_deref()))
     }
@@ -277,9 +340,15 @@ impl Reader {
         let mut confirmed = Confirmed::with_capacity(links.len());
         let links = links.into_iter().map(|mut link| {
             link.host = host(&link.key, running, &self.confirmed);
-            let before = self.confirmed.get(&link.key);
-            if let Some(id) = link.host.id().or(before) {
-                confirmed.insert(link.key.clone(), *id);
+            // What was found first stays so.
+            let owner = self.confirmed.get(&link.key).copied().or(match &link.host {
+                Host::Of(id, _) => Some(Owner::Is(*id)),
+                Host::Unsure(_, Doubt::Gone) => Some(Owner::Gone),
+                Host::Unsure(_, Doubt::Later) => Some(Owner::Later),
+                _ => None,
+            });
+            if let Some(owner) = owner {
+                confirmed.insert(link.key.clone(), owner);
             }
             Arc::new(link)
         });
@@ -335,11 +404,11 @@ pub(crate) mod tests {
     }
 
     fn reader() -> Reader {
-        Reader {
-            kind: Kind::Tcp4,
-            shared: Shared::default(),
-            confirmed: Confirmed::new(),
-        }
+        Reader::new(Kind::Tcp4, Shared::default())
+    }
+
+    pub fn together(is_udp: bool, all: Vec<Raw>) -> Vec<Link> {
+        super::together(is_udp, all, &mut Numbers::new())
     }
 
     fn one(reader: &mut Reader, created: i64, all: Option<&Running>) -> Host {
@@ -389,6 +458,44 @@ pub(crate) mod tests {
         assert!(one(&mut own, 200, Some(&running(&[(7, 190, 2)])))
             .id()
             .is_some());
+    }
+
+    /// SM-SAFE-05: it had ended before this tool looked for the first time, and then the clock was put back.
+    #[test]
+    fn whoever_was_not_there_at_first_is_not_the_owner_later() {
+        let mut own = reader();
+        let host = one(&mut own, 100, Some(&running(&[])));
+        assert!(matches!(host, Host::Unsure(7, Doubt::Gone)));
+        for _ in 0..2 {
+            let host = one(&mut own, 100, Some(&running(&[(7, 10, 2)])));
+            assert!(matches!(host, Host::Unsure(7, Doubt::Another)), "{host:?}");
+        }
+        let mut own = reader();
+        for began in [101, 10] {
+            let host = one(&mut own, 100, Some(&running(&[(7, began, 2)])));
+            assert!(matches!(host, Host::Unsure(7, Doubt::Later)), "{host:?}");
+        }
+    }
+
+    /// SM-REQ-828: what is chosen is never another one, whichever of them goes or changes.
+    #[test]
+    fn those_with_one_key_keep_their_numbers() {
+        let mut numbers = Numbers::new();
+        let mut read = |states: &[u32]| -> Vec<(u32, usize)> {
+            let raw = |state: &u32| raw("10.0.0.1", Some(*state), 7, 100);
+            let all = states.iter().map(raw).collect();
+            let links = super::together(false, all, &mut numbers);
+            let each = links.iter().map(|l| (l.state.unwrap(), l.key.nth));
+            each.collect()
+        };
+        assert_eq!(read(&[5, 8, 11]), [(5, 0), (8, 1), (11, 2)]);
+        assert_eq!(read(&[8, 11]), [(8, 1), (11, 2)]);
+        assert_eq!(read(&[5, 11]), [(5, 3), (11, 2)]);
+        assert_eq!(read(&[11]), [(11, 2)]);
+        // There is only the one, so it is the state that changed.
+        assert_eq!(read(&[4]), [(4, 2)]);
+        assert_eq!(read(&[3, 4]), [(3, 4), (4, 2)]);
+        assert_eq!(read(&[6]), [(6, 5)], "it may have been either");
     }
 
     #[test]

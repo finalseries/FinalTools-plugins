@@ -111,7 +111,7 @@ impl Shell {
         let at = self.controls.get_mut().focused(window);
         match at.as_deref() {
             Some(super::closer::FIELDS) => self.copy_field(cx),
-            Some(super::hosting::SERVICES) => self.copy_service(),
+            Some(super::hosting::SERVICES) => self.copy_service(cx),
             _ => self.copy_row(cx),
         }
     }

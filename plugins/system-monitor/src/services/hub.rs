@@ -1,7 +1,7 @@
 //! Has the services read as long as somebody needs them: how they are at the interval of the settings, and what is written of
 //! them often enough for whatever another program changes to be seen within ten seconds (SM-REQ-807).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,8 @@ pub struct Hub {
     file: Option<Vec<u16>>,
     /// Those that came while somebody looked, and when: what was read of the name before is not theirs (SM-EDGE-806).
     came: HashMap<Key, Instant>,
+    /// Those there were when that could last be read, however often it could not since.
+    last: Option<HashSet<Key>>,
     asked: Option<Instant>,
     asked_configs: Option<Instant>,
     pace: Option<Pace>,
@@ -83,6 +85,7 @@ impl Hub {
             ),
             file: None,
             came: HashMap::new(),
+            last: None,
             asked: None,
             asked_configs: None,
             pace: None,
@@ -95,7 +98,6 @@ impl Hub {
         self.states.begin_again(now);
         self.configs.begin_again(now);
         self.pace = None;
-        self.came.clear();
         (self.asked, self.asked_configs) = (None, None);
     }
 
@@ -130,15 +132,9 @@ impl Hub {
         if self.pace.replace(pace) != Some(pace) {
             self.states.every(pace.interval, now);
         }
-        let before: Option<Vec<Key>> = self.keys(now);
         let mut is_new = self.states.look(now);
         if is_new {
-            if let (Some(before), Some(all)) = (before, self.keys(now)) {
-                let before: std::collections::HashSet<_> = before.into_iter().collect();
-                self.came.retain(|key, _| all.contains(key));
-                let new = all.into_iter().filter(|key| !before.contains(key));
-                self.came.extend(new.map(|key| (key, now)));
-            }
+            self.compare(now);
             silent(&self.states, 30, now);
         }
         if self.configs.look(now) {
@@ -166,9 +162,18 @@ impl Hub {
         self.new.take_if(is_time).is_some()
     }
 
-    fn keys(&self, now: Instant) -> Option<Vec<Key>> {
-        let states = self.states.shown(now).value()?;
-        Some(states.all.iter().map(|s| s.key.clone()).collect())
+    /// Notes which of them were not there the last time. One that came while they could not be read is one of these.
+    fn compare(&mut self, now: Instant) {
+        let Shown::Value(states) = self.states.shown(now) else {
+            return;
+        };
+        let all: HashSet<Key> = states.all.iter().map(|s| s.key.clone()).collect();
+        self.came.retain(|key, _| all.contains(key));
+        if let Some(last) = &self.last {
+            let new = all.iter().filter(|key| !last.contains(*key));
+            self.came.extend(new.map(|key| (key.clone(), now)));
+        }
+        self.last = Some(all);
     }
 
     /// When [`Hub::tick`] has something to do although nothing wakes it.
@@ -176,7 +181,8 @@ impl Hub {
         let pace = self.pace;
         let next = |asked: Option<Instant>, every: Duration| asked.map_or(now, |at| at + every);
         let states = pace.map(|pace| next(self.asked, pace.interval));
-        let configs = pace.filter(|pace| pace.with_configs);
+        // While that question is on its way nothing is asked, however long it takes: its answer wakes whoever waits.
+        let configs = pace.filter(|pace| pace.with_configs && !self.configs.is_asked());
         let configs = configs.map(|_| next(self.asked_configs, EVERY));
         let late = [self.states.changes_at(), self.configs.changes_at()];
         let all = late.into_iter().chain([
@@ -286,21 +292,45 @@ mod tests {
         let start = Instant::now();
         let at = |n: u64| start + Duration::from_millis(n * 100);
         let gap = Duration::from_secs(30);
-        let give = |hub: &mut Hub, names: &[&str], n: u64| {
-            let before = hub.keys(at(n));
-            hub.states.give(Ok(states(names)), at(n), gap);
-            let _ = before;
+        let give = |hub: &mut Hub, names: Result<&[&str], Lack>, n: u64| {
+            hub.states.give(names.map(states), at(n), gap);
+            hub.compare(at(n));
         };
-        give(&mut hub, &["a", "b"], 0);
+        give(&mut hub, Ok(&["a", "b"]), 0);
         hub.configs
             .give(Ok(configs(&["a", "b"], "old")), at(0), gap);
         assert_eq!(description(&hub, "a", at(1)).as_deref(), Some("old"));
-        hub.came.insert(super::super::key(&[97]), at(5));
+        // It went, the next time nothing could be read, and then there is one of that name again.
+        give(&mut hub, Ok(&["b"]), 3);
+        give(&mut hub, Err(Lack::Unknown), 4);
+        give(&mut hub, Ok(&["a", "b"]), 5);
         assert_eq!(description(&hub, "a", at(6)), None, "it is read anew");
         assert_eq!(description(&hub, "b", at(6)).as_deref(), Some("old"));
         hub.configs
             .give(Ok(configs(&["a", "b"], "new")), at(7), gap);
         assert_eq!(description(&hub, "a", at(8)).as_deref(), Some("new"));
+        // Also when nobody looked meanwhile.
+        give(&mut hub, Ok(&["b"]), 9);
+        hub.begin_again(at(10));
+        give(&mut hub, Ok(&["a", "b"]), 11);
+        assert_eq!(description(&hub, "a", at(12)), None);
+    }
+
+    /// Whoever waits for something to do is not woken again and again because of a question that is not answered yet.
+    #[test]
+    fn nothing_is_due_while_it_is_asked() {
+        let mut hub = Hub::new(awake(), || ());
+        let start = Instant::now();
+        let gap = Duration::from_secs(60);
+        hub.pace = Some(PACE);
+        hub.states.give(Ok(states(&["a"])), start, gap);
+        hub.configs.give(Ok(configs(&["a"], "")), start, gap);
+        hub.asked_configs = Some(start);
+        let now = start + EVERY + Duration::from_secs(1);
+        hub.asked = Some(now);
+        assert!(hub.due(now) <= now);
+        hub.configs.hang(now);
+        assert!(hub.due(now) > now);
     }
 
     #[test]

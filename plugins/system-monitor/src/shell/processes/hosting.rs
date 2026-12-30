@@ -33,7 +33,8 @@ const LISTED: FieldList = FieldList {
     at: |this| {
         let closer = this.processes.closer.as_ref()?;
         let all = this.services_of_closer()?;
-        Some((place_of(closer, all), &closer.services))
+        // None of them is marked when the chosen one is gone.
+        Some((place_of(closer, all).unwrap_or(all.len()), &closer.services))
     },
     go: |this, to| {
         let key = this
@@ -48,12 +49,12 @@ const LISTED: FieldList = FieldList {
     enter: Some(|this, _, window, cx| this.go_to_service_of_closer(window, cx)),
 };
 
-/// The one the keyboard was at may be somewhere else now, or gone.
-fn place_of(closer: &Closer, all: &[Arc<Service>]) -> usize {
-    let at = all
-        .iter()
-        .position(|of| Some(&of.key) == closer.service.as_ref());
-    at.unwrap_or_default()
+/// The one the keyboard was at may be somewhere else now. If it is gone, no other takes its place by itself.
+fn place_of(closer: &Closer, all: &[Arc<Service>]) -> Option<usize> {
+    match &closer.service {
+        Some(key) => all.iter().position(|of| of.key == *key),
+        None => Some(0),
+    }
 }
 
 impl Processes {
@@ -117,7 +118,7 @@ impl Shell {
 
     fn service_of_closer(&self) -> Option<&Arc<Service>> {
         let all = self.services_of_closer()?;
-        all.get(place_of(self.processes.closer.as_ref()?, all))
+        all.get(place_of(self.processes.closer.as_ref()?, all)?)
     }
 
     /// Where the one the keyboard is at is in the window.
@@ -128,17 +129,19 @@ impl Shell {
 
     fn go_to_service_of_closer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key: Option<Key> = self.service_of_closer().map(|of| of.key.clone());
-        if let Some(key) = key {
-            self.go_to_service(key, window, cx);
+        match key {
+            Some(key) => self.go_to_service(key, window, cx),
+            None => self.say(words::GO_TO_SERVICE_GONE.text(), cx),
         }
     }
 
     /// Its names, without what is the person's own in them (SM-REQ-837).
-    pub(super) fn copy_service(&self) {
-        if let Some(of) = self.service_of_closer() {
-            let cell = parts_of(of);
-            self.copy(move |names| copy::cell(&cell, names));
-        }
+    pub(super) fn copy_service(&mut self, cx: &mut Context<Self>) {
+        let Some(of) = self.service_of_closer() else {
+            return self.say(words::NOT_COPIED_SERVICE_GONE.text(), cx);
+        };
+        let cell = parts_of(of);
+        self.copy(move |names| copy::cell(&cell, names));
     }
 
     /// All services of the one that is looked at closer, as a list of its own.

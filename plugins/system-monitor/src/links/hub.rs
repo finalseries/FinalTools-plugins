@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{Confirmed, Kind, Link, Reader, Shared};
+use super::{Kind, Link, Reader, Shared};
 use crate::diagnostics::{note, Event};
 use crate::source::{Lack, Shown, Source};
 
@@ -35,11 +35,7 @@ impl Hub {
         let wake = Arc::new(wake);
         let shared = Shared::default();
         let kinds = Kind::ALL.map(|kind| {
-            let mut reader = Reader {
-                kind,
-                shared: shared.clone(),
-                confirmed: Confirmed::new(),
-            };
+            let mut reader = Reader::new(kind, shared.clone());
             let wake = wake.clone();
             let read = move |_| crate::metrics::read(kind.key(), "", || reader.read());
             (kind, Source::new(read, move || wake()))

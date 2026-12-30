@@ -30,6 +30,7 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::SystemInformation::{GetSystemTime, SetSystemTime};
+use windows::Win32::System::Time::FileTimeToSystemTime;
 
 const ENTER: u16 = 0x0d;
 const HOME: u16 = 0x24;
@@ -310,11 +311,19 @@ fn is_there(name: &str) -> bool {
     of(name, SERVICE_START).is_ok()
 }
 
+/// Whether it was put there by [`New::put`]: only that runs this program with names for it. It is asked of the registry, as
+/// some of them do not say what they run.
+fn is_own(name: &str) -> bool {
+    let key = format!(r"HKLM\SYSTEM\CurrentControlSet\Services\{name}");
+    let said = output(&["reg.exe", "query", &key, "/v", "ImagePath"]);
+    said.contains("hosted") && said.contains(" names=Sm")
+}
+
 fn removes(name: &str) {
     only_where_it_can_be_set_back();
-    assert!(name.starts_with("Sm"));
     let rights = SERVICE_STOP | SERVICE_START | windows::Win32::Storage::FileSystem::DELETE.0;
     if let Ok(of) = of(name, rights) {
+        assert!(is_own(name), "{name} is not of this test");
         let mut is = SERVICE_STATUS::default();
         // SAFETY: the place outlives the calls.
         unsafe {
@@ -683,6 +692,7 @@ fn what_is_done_elsewhere_is_seen() {
 #[test]
 #[ignore = "only in a virtual machine"]
 fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
+    only_where_it_can_be_set_back();
     gone().for_each(|name| starts(&name));
     let numbers: Vec<u32> = gone()
         .map(|name| {
@@ -833,28 +843,48 @@ fn the_other_address_is_not_in_the_history() {
 }
 
 /// The clock of the computer, which is right again when this is dropped, but for the time between.
-struct Clock(SYSTEMTIME);
+struct Clock {
+    then: SystemTime,
+    since: Instant,
+}
 
 impl Clock {
     fn ten_years_back() -> Clock {
         only_where_it_can_be_set_back();
         // SAFETY: the place outlives the calls.
         unsafe {
+            let clock = Clock {
+                then: SystemTime::now(),
+                since: Instant::now(),
+            };
             let then = GetSystemTime();
             let back = SYSTEMTIME {
                 wYear: then.wYear - 10,
+                // There is none in most years.
+                wDay: then.wDay.min(28),
                 ..then
             };
             SetSystemTime(&back).unwrap();
-            Clock(then)
+            clock
         }
     }
 }
 
 impl Drop for Clock {
     fn drop(&mut self) {
-        // SAFETY: as above.
-        unsafe { SetSystemTime(&self.0).unwrap() };
+        let now = self.then + self.since.elapsed();
+        let since = now.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+        let ticks = since.as_nanos() as u64 / 100 + 116_444_736_000_000_000;
+        let now = FILETIME {
+            dwLowDateTime: ticks as u32,
+            dwHighDateTime: (ticks >> 32) as u32,
+        };
+        let mut then = SYSTEMTIME::default();
+        // SAFETY: both places outlive the calls.
+        unsafe {
+            FileTimeToSystemTime(&now, &mut then).unwrap();
+            SetSystemTime(&then).unwrap();
+        }
     }
 }
 

@@ -66,8 +66,9 @@ pub fn states(mut all: Vec<RawService>) -> Vec<RawService> {
         }
     }
     for line in text("service-states").unwrap_or_default().lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(name), Some(state), Some(pid)) = (parts.next(), parts.next(), parts.next())
+        // There may be spaces in a name.
+        let mut parts = line.rsplitn(3, ' ');
+        let (Some(pid), Some(state), Some(name)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
@@ -86,9 +87,11 @@ pub fn config(name: &[u16]) -> Option<Config> {
     let all = made();
     let of = all.iter().find(|of| match of.count {
         1 => of.name == name,
-        _ => name
-            .strip_prefix(&of.name)
-            .is_some_and(|n| n.parse::<usize>().is_ok()),
+        // As they are numbered, and no other way.
+        _ => name.strip_prefix(&of.name).is_some_and(|n| {
+            let is_one = |at: usize| at < of.count && at.to_string() == n;
+            n.parse().is_ok_and(is_one)
+        }),
     })?;
     let description = match of.units.is_empty() {
         true => of.description.encode_utf16().collect(),

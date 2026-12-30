@@ -1,6 +1,5 @@
 //! The rows of the page of connections: what is in their cells, and where that puts them in the order.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::{reach, End, Key, Kind, Link, Reach};
@@ -244,10 +243,6 @@ impl Listable for Arc<Link> {
         })
     }
 
-    fn settle(&self, other: &Arc<Link>) -> Ordering {
-        self.key.cmp(&other.key)
-    }
-
     fn is_found(&self, query: &Query) -> bool {
         let Only { is_udp, state } = query.only;
         if is_udp.is_some_and(|is_udp| is_udp != self.key.is_udp) {
@@ -290,7 +285,7 @@ pub fn name_of(of: &Link) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::tests::raw;
-    use super::super::together;
+    use super::super::tests::together;
     use super::*;
     use crate::hosts::{Doubt, Host};
     use crate::links::{CONNECTED, LISTENS};

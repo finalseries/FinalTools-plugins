@@ -323,8 +323,13 @@ fn one_goes_to_its_process_and_nowhere_else(cx: &mut TestAppContext) {
 
     // Whoever went somewhere else meanwhile stays there.
     press(&shell, cx, "page-services");
-    let number = shell.update(cx, |s, _| s.going.expects());
+    let number = shell.update(cx, |s, _| {
+        s.services.page.word = words::GOING_TO_PROCESS.text();
+        s.going.expects()
+    });
     press(&shell, cx, "page-about");
+    let is_said = shell.update(cx, |s, _| !s.services.page.word.is_empty());
+    assert!(!is_said, "nothing is looked at any more");
     shell.update_in(cx, |s, window, cx| s.checked(number, Ok(id(3)), window, cx));
     assert!(shell.update(cx, |s, _| s.page == Page::About));
 }
@@ -426,6 +431,44 @@ fn each_of_a_hundred_leads_to_itself(cx: &mut TestAppContext) {
     assert_eq!(chosen(&shell, cx).as_deref(), Some("s98"));
     assert_eq!(names(&shell, cx).len(), 100, "nothing is left out any more");
     assert_eq!(at(&shell, cx), LIST);
+}
+
+/// Another one never takes the place of the one that was chosen: neither is copied nor gone to.
+#[gpui::test]
+fn no_other_takes_the_place_of_one_that_is_gone(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, taken) = open(&stage, cx);
+    beside(&shell, cx, &four());
+    tab_to(&shell, cx, super::super::processes::LIST);
+    key(cx, "home");
+    key(cx, "down");
+    settle(cx);
+    key(cx, "enter");
+    tab_to(&shell, cx, "closer-services");
+    key(cx, "end");
+    // The chosen one, which is beta, is not in it any more.
+    let mut left = four();
+    left.remove(1);
+    let left = hosted(&left);
+    shell.update(cx, |s, cx| s.show_hosted(left, cx));
+    settle(cx);
+    let word = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| s.processes.word.to_string())
+    };
+    key(cx, "ctrl-c");
+    assert_eq!(
+        word(&shell, cx),
+        words::NOT_COPIED_SERVICE_GONE.text().as_str()
+    );
+    assert!(taken.lock().unwrap().is_empty());
+    key(cx, "enter");
+    assert_eq!(word(&shell, cx), words::GO_TO_SERVICE_GONE.text().as_str());
+    assert!(shell.update(cx, |s, _| s.page == Page::Processes));
+    // The person chooses again.
+    key(cx, "home");
+    key(cx, "ctrl-c");
+    let (copied, _) = next_taken(&shell, cx, &taken);
+    assert!(copied.contains("alpha"), "{copied}");
 }
 
 /// SM-REQ-812: not known is not none.

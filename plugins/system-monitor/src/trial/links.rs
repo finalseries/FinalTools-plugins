@@ -25,7 +25,7 @@ struct Made {
     owner: u32,
     #[serde(default)]
     created: i64,
-    /// Nothing but these of that kind.
+    /// Nothing but these, of the same protocol and the same kind of address.
     #[serde(default)]
     only: bool,
 }
@@ -39,7 +39,7 @@ pub fn made_up(kind: Kind, mut all: Vec<Raw>) -> Vec<Raw> {
     let made: Vec<Made> = serde_json::from_str(&made).unwrap_or_default();
     let is_four = matches!(kind, Kind::Tcp4 | Kind::Udp4);
     let is_its = |of: &&Made| of.udp != kind.is_tcp() && of.local.0.is_ipv4() == is_four;
-    if made.iter().any(|of| of.only) {
+    if made.iter().filter(is_its).any(|of| of.only) {
         all.clear();
     }
     let end = |(address, zone, port): (IpAddr, u32, u16)| End {

@@ -76,7 +76,7 @@ fn service(name: &str, state: u32, pid: u32) -> Value {
     json!({"name": name, "display": format!("Shown {name}"), "state": state, "pid": pid})
 }
 
-/// Those of this computer are not among them.
+/// With it, those of this computer are not among them, of whatever kind.
 fn only(mut first: Value) -> Value {
     first["only"] = json!(true);
     first
@@ -87,7 +87,20 @@ fn with_services(place: &Place, all: &[Value]) {
 }
 
 fn with_links(place: &Place, all: &[Value]) {
-    place.wish_with("links.json", &Value::from(all.to_vec()).to_string());
+    let mut all = all.to_vec();
+    if all.iter().any(|of| of["only"] == true) {
+        for (address, udp) in [
+            ("::", false),
+            ("::", true),
+            ("0.0.0.0", false),
+            ("0.0.0.0", true),
+        ] {
+            all.push(only(
+                json!({"count": 0, "udp": udp, "local": [address, 0, 0]}),
+            ));
+        }
+    }
+    place.wish_with("links.json", &Value::from(all).to_string());
 }
 
 /// The whole row that has this in it, as it is read out.
@@ -203,13 +216,15 @@ fn the_services_are_those_of_windows_own_tool() {
         .collect();
     assert_eq!(own.len(), rows.len());
     let steady: Told = before
-        .into_iter()
-        .filter(|(name, is)| after.get(name) == Some(is))
+        .iter()
+        .filter(|(name, is)| after.get(*name) == Some(is))
+        .map(|(name, is)| (name.clone(), *is))
         .collect();
     for (name, is) in &steady {
         assert_eq!(own.get(name), Some(is), "{name}");
     }
-    let known: BTreeSet<_> = after.keys().collect();
+    // One may have gone or come between.
+    let known: BTreeSet<_> = before.keys().chain(after.keys()).collect();
     let more: Vec<_> = own.keys().filter(|name| !known.contains(name)).collect();
     println!(
         "{} are the same, and {more:?} are not told of",

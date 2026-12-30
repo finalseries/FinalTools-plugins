@@ -294,6 +294,8 @@ words! {
     SERVICE_GO = "按 Enter 或“前往服务”，在服务页查看它";
     GO_TO_SERVICE = "前往服务";
     GO_TO_SERVICE_NOT = "没有选取服务：服务清单{}";
+    GO_TO_SERVICE_GONE = "没有前往服务：选取的服务已经不在这个进程里，请先选取另一个";
+    NOT_COPIED_SERVICE_GONE = "没有复制：选取的服务已经不在这个进程里，请先选取另一个";
     SERVICE_NTH = "服务 {}";
     SERVICE_NAME_IS = "，服务名称 ";
     SERVICE_STATE_IS = "，{}";

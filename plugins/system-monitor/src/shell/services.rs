@@ -163,21 +163,22 @@ impl Shell {
         self.services.timer = None;
         let now = Instant::now();
         let pace = self.pace_of_services();
+        let hub = self.services.hub.as_mut();
+        if hub.zip(pace).is_some_and(|(hub, pace)| hub.tick(pace, now)) {
+            self.show_services(now, cx);
+            self.arrive(window, cx);
+        }
+        // After that: it may be of another file by now.
         self.look_at_file(now, cx);
-        let (Some(hub), Some(pace)) = (&mut self.services.hub, pace) else {
+        let (Some(hub), Some(_)) = (&self.services.hub, pace) else {
             return;
         };
-        let is_new = hub.tick(pace, now);
         let rest = hub.due(now).saturating_duration_since(now);
         let rest = rest.max(Duration::from_millis(20));
         self.services.timer = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(rest).await;
             let _ = this.update_in(cx, |this, window, cx| this.read_services(window, cx));
         }));
-        if is_new {
-            self.show_services(now, cx);
-            self.arrive(window, cx);
-        }
     }
 
     /// Also while the page rests: what is shown of the services stays as it was then, and this is no part of that.

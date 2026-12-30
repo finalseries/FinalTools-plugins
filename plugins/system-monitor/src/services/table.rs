@@ -1,6 +1,5 @@
 //! The rows of the page of services: what is in their cells, and where that puts them in the order.
 
-use std::cmp::Ordering;
 use std::sync::Arc;
 
 use super::hub::Row;
@@ -343,10 +342,6 @@ impl Listable for Row {
 
     fn order(&self, by: Field) -> Option<(u64, String)> {
         order(self, by)
-    }
-
-    fn settle(&self, other: &Row) -> Ordering {
-        self.of.key.cmp(&other.of.key)
     }
 
     fn is_found(&self, query: &Query) -> bool {

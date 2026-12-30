@@ -875,7 +875,8 @@ impl Shell {
         let is_name = field == Field::Name;
         let is_group = matches!(row.of, Of::Group(_));
         let tip = self.tip_of(cell, (is_name && is_group).then_some(words::GROUPS_WHAT));
-        let services = self.processes.services_of_row(row).filter(|_| is_name);
+        let services = is_name.then(|| self.processes.services_of_row(row));
+        let services = services.flatten();
         let has_services = services.is_some();
         let services = services.map(|all| self.services_tag(format!("services-{n}"), all, colors));
         let shown = shown.id(format!("value-{n}-{}", field.key()));
