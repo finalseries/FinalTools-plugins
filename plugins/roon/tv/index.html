@@ -438,6 +438,8 @@ setInterval(settle, 1000);
 const FIRST = .6;
 /** How often the computer is told how far it was heard, by which it knows how much more to hand over. */
 const TELLS = 250;
+/** A context needs a moment to begin, or to go on. One that takes longer is not let to by the TV. */
+const WAKES = 1500;
 const sound = {
   /** Goes up each time that what was handed over before is not wanted any more. */
   id: null, context: null, gain: null, loud: 1, held: false,
@@ -460,7 +462,7 @@ function opens(rate) {
   if (sound.context?.sampleRate === rate) return;
   sound.context?.close();
   // It stays none when the TV has none for this rate.
-  sound.context = null;
+  Object.assign(sound, { context: null, gain: null, runs: [] });
   sound.context = new AudioContext({ sampleRate: rate, latencyHint: "playback" });
   gains();
   // The computer waits with it until all before it was heard.
@@ -623,12 +625,12 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
     if (e.data.t === "drop") from = e.senderId;
     if (e.data.t === "hello") hello(e.senderId); else hear(e.data);
   });
-  let from = null;
+  let from = null, ran = 0;
   setInterval(() => {
     const { id, held, wrong, context: plays } = sound;
     if (id === null || !from) return;
-    // One that should go on and does not is not let to by the TV.
-    const mute = wrong || !!plays && !held && plays.state !== "running";
+    if (!plays || held || plays.state === "running") ran = performance.now();
+    const mute = wrong || performance.now() - ran > WAKES;
     context.sendCustomMessage(SPACE, from, { t: "heard", id, at: hears(), mute });
   }, TELLS);
   // The computer says hello every few seconds. Some TVs do not tell that it is gone; it may be back in a moment.
