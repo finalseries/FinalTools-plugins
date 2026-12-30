@@ -5,9 +5,10 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::{Level, PictureId, MAX_GAUGES, MAX_NOTICE, MAX_RINGS};
+use ft_plugin_guest::core::settings::{self as sheet, Value};
 use ft_plugin_guest::core::ui::{Event, MAX_SMALL_DIALS};
 use ft_plugin_guest::Remote;
 use shown_pictures::Pictures;
@@ -15,9 +16,10 @@ use shown_pictures::Pictures;
 use crate::ask::{Ask, Outcome, Said};
 use crate::draw::{self, LOOKS};
 use crate::google::{Page, Show};
-use crate::kept::{Kept, Pending, Store, DAYS};
+use crate::kept::{Kept, Pending, Remind, Store, DAYS};
 use crate::net;
 use crate::service::{Account, Card, Failure, Reading, Service, ALL};
+use crate::settings;
 use crate::urge;
 
 /// Seconds after which what a program said is asked for again when the person looks.
@@ -35,8 +37,12 @@ const PAUSE: Duration = Duration::from_millis(if cfg!(test) { 1 } else { 2_000 }
 /// Gauges, and rings around one, that every FinalTools takes. One from before it took more ends a plug-in that sends them.
 const GAUGES: usize = 5;
 const RINGS: usize = 2;
+/// A thread's page of the settings comes so long after the one that answered FinalTools at the earliest. That one is on its way
+/// without the lock, and would else come last and stand there.
+const AFTER: Duration = Duration::from_millis(50);
 /// Characters of a key: more than any has.
 const LONGEST_KEY: usize = 512;
+const BUSY: &str = "正在登录另一个账号，请先完成或取消";
 /// Where the person finds OpenCode's.
 const KEYS: &str = "https://opencode.ai/auth";
 /// Where Claude's cards are used.
@@ -59,7 +65,7 @@ pub struct Now {
 pub enum View {
     #[default]
     Dials,
-    /// `more`: which service to add an account of.
+    /// `more`: which service to add an account of. Where the settings have a page, only how a sign-in goes on and where that is.
     Edit { more: bool },
     /// Typing the key of an account, or of one to add. `away`: the person was sent to the page that has it, which closes the
     /// panel, and will be back.
@@ -100,6 +106,15 @@ impl Signing {
     }
 }
 
+/// What came of a sign-in, for the settings.
+#[derive(Clone, Debug)]
+pub struct Signed {
+    pub service: Service,
+    pub note: String,
+    /// It is not an account more, though nobody gave it up.
+    pub failed: bool,
+}
+
 #[derive(Default)]
 pub struct State {
     pub kept: Kept,
@@ -116,6 +131,15 @@ pub struct State {
     pub picked: Option<Account>,
     /// What came of the last sign-in.
     pub note: String,
+    /// The same, where the person looks at the settings and did nothing since.
+    pub signed: Option<Signed>,
+    /// This FinalTools has a page for the settings, so the panel has none.
+    pub settings: bool,
+    /// The person looks at that page.
+    looks: bool,
+    /// The page as FinalTools has it, and when it was last handed over as an answer.
+    told: Option<sheet::Page>,
+    answered: Option<Instant>,
     /// This FinalTools shows one ring for each service with the others over it, and small cards.
     stacks: bool,
     /// Its panel has a place for a window of the plug-in's own.
@@ -136,6 +160,17 @@ impl State {
         let mut all: Vec<_> = first.chain(self.kept.added.iter().copied()).collect();
         all.sort();
         all
+    }
+
+    fn account(&self, id: &str) -> Option<Account> {
+        self.accounts().into_iter().find(|a| a.to_string() == id)
+    }
+
+    /// Gives the sign-in up that goes on.
+    fn stop(&self) {
+        if let Some(signing) = &self.signing {
+            signing.stop.store(true, Ordering::Relaxed);
+        }
     }
 
     /// How many of them can be on.
@@ -165,8 +200,7 @@ impl State {
 
     /// Whether what is typed may be a key.
     pub fn has_key(&self) -> bool {
-        let key = self.typed.trim();
-        !key.is_empty() && key.len() <= LONGEST_KEY && net::plain(key)
+        may_be_key(self.typed.trim())
     }
 
     pub fn now(&self, account: Account) -> Now {
@@ -202,6 +236,10 @@ impl State {
     }
 }
 
+fn may_be_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= LONGEST_KEY && net::plain(key)
+}
+
 /// Lets so many programs run at a time: each is a whole one, and there may be many accounts.
 #[derive(Default)]
 struct Gate {
@@ -235,16 +273,23 @@ pub struct Hub {
 impl Hub {
     /// Shows what was kept. No program is asked before the person looks.
     pub fn new(store: Store, world: Box<dyn Ask>, remote: Remote) -> Arc<Hub> {
-        let stacks = remote.takes_stacks();
-        Hub::begin(store, world, remote, stacks)
+        let (stacks, settings) = (remote.takes_stacks(), remote.takes_settings());
+        Hub::begin(store, world, remote, stacks, settings)
     }
 
-    fn begin(store: Store, world: Box<dyn Ask>, remote: Remote, stacks: bool) -> Arc<Hub> {
+    fn begin(
+        store: Store,
+        world: Box<dyn Ask>,
+        remote: Remote,
+        stacks: bool,
+        settings: bool,
+    ) -> Arc<Hub> {
         let kept = store.read();
         let state = State {
             unread: kept.is_none(),
             kept: kept.unwrap_or_default(),
             stacks,
+            settings,
             hosted: remote.is_hosted(),
             six: stacks && remote.takes_six(),
             ..State::default()
@@ -326,6 +371,21 @@ impl Hub {
 
     /// Under the lock, so that what is sent last is what is known last.
     fn show(&self, state: &mut State) {
+        self.paint(state);
+        if !state.looks {
+            return;
+        }
+        let page = self.page_of(state);
+        if state.told.as_ref() != Some(&page) {
+            let since = state.answered.map_or(AFTER, |at| at.elapsed());
+            std::thread::sleep(AFTER.saturating_sub(since));
+            state.told = Some(page.clone());
+            self.remote.settings(page);
+        }
+    }
+
+    /// The rings and the panel.
+    fn paint(&self, state: &mut State) {
         let now = self.world.now();
         let clock = |unix| self.world.local(unix);
         let dark = self.remote.dark();
@@ -379,7 +439,8 @@ impl Hub {
         self.show(&mut state);
     }
 
-    fn ask(self: &Arc<Self>, state: &mut State, all: bool) {
+    /// What there is on this computer, which asks no service.
+    fn look_here(&self, state: &mut State) -> [Option<PathBuf>; ALL.len()] {
         if state.unread {
             // Another program may have had it open.
             if let Some(kept) = self.store.read() {
@@ -387,7 +448,11 @@ impl Hub {
             }
         }
         self.sweep(state);
-        let programs = self.find(state);
+        self.find(state)
+    }
+
+    fn ask(self: &Arc<Self>, state: &mut State, all: bool) {
+        let programs = self.look_here(state);
         let now = self.world.now();
         for account in state.shown() {
             let of = state.now.entry(account).or_default();
@@ -527,12 +592,152 @@ impl Hub {
         state.typed.clear();
     }
 
+    /// The person looks at the settings. No service is asked for that.
+    pub fn settings_open(&self) {
+        let mut state = self.state();
+        (state.looks, state.signed) = (true, None);
+        self.look_here(&mut state);
+        self.paint(&mut state);
+    }
+
+    pub fn settings_closed(&self) {
+        let mut state = self.state();
+        (state.looks, state.told) = (false, None);
+    }
+
+    /// The page FinalTools asks for.
+    pub fn settings(&self) -> sheet::Page {
+        let mut state = self.state();
+        let page = self.page_of(&state);
+        (state.told, state.answered) = (Some(page.clone()), Some(Instant::now()));
+        page
+    }
+
+    fn page_of(&self, state: &State) -> sheet::Page {
+        let clock = |unix| self.world.local(unix);
+        settings::page(state, self.world.now(), self.remote.dark(), &clock)
+    }
+
+    /// The person set a row of the settings. Why it did not come about, if it did not.
+    pub fn set(self: &Arc<Self>, id: &str, value: &Value) -> Result<(), String> {
+        let mut state = self.state();
+        state.signed = None;
+        let done = self.put(&mut state, id, value);
+        self.paint(&mut state);
+        done
+    }
+
+    fn put(self: &Arc<Self>, state: &mut State, id: &str, value: &Value) -> Result<(), String> {
+        if state.unread {
+            if id == "restart" {
+                let kept = self.store.restart(self.world.now());
+                state.begin(kept.ok_or("设置文件正被别的程序使用，请稍后再试")?);
+            }
+            return Ok(());
+        }
+        let remind = state.kept.remind;
+        match (id, value) {
+            ("remind", Value::On(on)) => return self.remind(state, remind.turned(*on)),
+            ("days", Value::Chosen(days)) => {
+                let days = DAYS.into_iter().find(|d| d.to_string() == *days);
+                return self.remind(state, remind.at(days.unwrap_or(remind.days)));
+            }
+            ("look", Value::Chosen(look)) => {
+                let look = LOOKS.into_iter().find(|l| l.1 == look);
+                let look = look.map_or(remind.look, |l| l.0);
+                return self.remind(state, Remind { look, ..remind });
+            }
+            ("keys", Value::Pressed) => {
+                self.world.browse(KEYS);
+                return Ok(());
+            }
+            ("stop", Value::Pressed) => {
+                state.stop();
+                return Ok(());
+            }
+            _ => {}
+        }
+        // What the panel is about is not this.
+        let view = state.view.clone();
+        if let ("key", Value::Text(key)) = (id, value) {
+            let key = key.trim();
+            if !may_be_key(key) {
+                return Err("这不像 API 密钥，请回到 opencode.ai 再复制一次".into());
+            }
+            let added = self.add(state, Service::OpenCode, Some(key.into()));
+            state.view = view;
+            return added;
+        }
+        let (what, of) = id.split_once('.').unwrap_or(("show", id));
+        if what == "new" {
+            let service = ALL.into_iter().find(|s| s.command() == of);
+            // The others need more than a press.
+            let service = service.filter(|s| state.takes_more(*s) && settings::by_press(*s));
+            let added = service.map_or(Ok(()), |s| self.add(state, s, None));
+            state.view = view;
+            return added;
+        }
+        // One that is gone has no row on the page that follows.
+        let Some(account) = state.account(of) else {
+            return Ok(());
+        };
+        match (what, value) {
+            ("show", Value::On(on)) => {
+                self.switch(state, account, *on)?;
+                if state.open {
+                    self.ask(state, false);
+                }
+            }
+            ("remove", Value::Pressed) if account.added() => {
+                // Its row is gone, and maybe the page it was on.
+                if let Some(note) = self.remove(state, account)? {
+                    self.remote.notify(note, Level::Info);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// The settings opened the panel with what is to be done in it.
+    pub fn input(self: &Arc<Self>, text: &str) {
+        let mut state = self.state();
+        if state.settings && text == settings::GEMINI && state.takes_more(Service::Gemini) {
+            // One that goes on shows itself.
+            let _ = self.add(&mut state, Service::Gemini, None);
+            self.show(&mut state);
+        }
+    }
+
+    /// Puts an account's ring in the input row or takes it out. Why not, if it is not so now.
+    fn switch(&self, state: &mut State, account: Account, on: bool) -> Result<(), String> {
+        let before = state.kept.off.clone();
+        if !on {
+            state.kept.off.insert(account);
+        } else if state.kept.off.contains(&account) {
+            if state.shown().len() >= state.room() {
+                return Err(format!("最多同时显示 {} 个，请先关掉一个", state.room()));
+            }
+            state.kept.off.remove(&account);
+        }
+        if state.kept.off != before && !self.save(state) {
+            state.kept.off = before;
+            return Err("设置保存不了，显示的账号没有改变".into());
+        }
+        Ok(())
+    }
+
+    fn remind(&self, state: &mut State, remind: Remind) -> Result<(), String> {
+        let before = std::mem::replace(&mut state.kept.remind, remind);
+        if remind != before && !self.save(state) {
+            state.kept.remind = before;
+            return Err("设置保存不了，提醒没有改变".into());
+        }
+        Ok(())
+    }
+
     pub fn event(self: &Arc<Self>, event: &Event) {
         let mut state = self.state();
-        let found = |state: &State, id: &str| {
-            let mut accounts = state.accounts().into_iter();
-            accounts.find(|a| a.to_string() == id)
-        };
         let removing = state.removing.take();
         match event {
             Event::Clicked { id } => match id.as_str() {
@@ -550,7 +755,11 @@ impl Hub {
                 "add" => state.view = View::Edit { more: true },
                 "less" => {
                     state.typed.clear();
-                    state.view = View::Edit { more: false };
+                    state.view = if state.settings {
+                        View::Dials
+                    } else {
+                        View::Edit { more: false }
+                    };
                 }
                 "keys" => {
                     if let View::Key { away, .. } = &mut state.view {
@@ -561,11 +770,7 @@ impl Hub {
                 "enter" => self.enter(&mut state),
                 "remind" => state.view = View::Remind,
                 "done" => state.view = View::Dials,
-                "stop" => {
-                    if let Some(signing) = &state.signing {
-                        signing.stop.store(true, Ordering::Relaxed);
-                    }
-                }
+                "stop" => state.stop(),
                 id => {
                     let (what, id) = id.split_once('.').unwrap_or_default();
                     match what {
@@ -578,13 +783,15 @@ impl Hub {
                                         away: false,
                                     };
                                 } else {
-                                    self.add(&mut state, service, None);
+                                    let _ = self.add(&mut state, service, None);
                                 }
                             }
                         }
-                        "remove" => match found(&state, id).filter(|a| a.added()) {
+                        "remove" => match state.account(id).filter(|a| a.added()) {
                             Some(account) if removing == Some(account) => {
-                                self.remove(&mut state, account);
+                                let removed = self.remove(&mut state, account);
+                                let note = removed.map(Option::unwrap_or_default);
+                                state.note = note.unwrap_or_else(|why| why).into();
                             }
                             account => state.removing = account,
                         },
@@ -609,29 +816,20 @@ impl Hub {
                 self.enter(&mut state);
             }
             Event::Switched { id, on } => {
-                let Some(account) = found(&state, id) else {
+                let Some(account) = state.account(id) else {
                     return;
                 };
-                let before = state.kept.off.clone();
-                if !*on {
-                    state.kept.off.insert(account);
-                } else if state.shown().len() < state.room() {
-                    state.kept.off.remove(&account);
-                }
-                if state.kept.off != before && !self.save(&state) {
-                    state.kept.off = before;
-                    self.remote
-                        .notify("设置保存不了，显示的账号没有改变", Level::Warning);
+                if let Err(why) = self.switch(&mut state, account, *on) {
+                    self.remote.notify(&why, Level::Warning);
                 }
                 self.ask(&mut state, false);
             }
             Event::Chosen { id, option } => {
-                let before = state.kept.remind;
-                let remind = &mut state.kept.remind;
+                let mut remind = state.kept.remind;
                 match id.as_str() {
                     "days" => {
                         let days = DAYS.into_iter().find(|d| d.to_string() == *option);
-                        remind.days = days.unwrap_or(remind.days);
+                        remind = remind.at(days.unwrap_or(remind.days));
                     }
                     "look" => {
                         let look = LOOKS.into_iter().find(|l| l.1 == option.as_str());
@@ -639,15 +837,13 @@ impl Hub {
                     }
                     _ => {}
                 }
-                if state.kept.remind != before && !self.save(&state) {
-                    state.kept.remind = before;
-                    self.remote
-                        .notify("设置保存不了，提醒没有改变", Level::Warning);
+                if let Err(why) = self.remind(&mut state, remind) {
+                    self.remote.notify(&why, Level::Warning);
                 }
             }
-            Event::RowClicked { row, .. } => state.picked = found(&state, row).or(state.picked),
+            Event::RowClicked { row, .. } => state.picked = state.account(row).or(state.picked),
             Event::RowButton { row, button, .. } => {
-                let Some(account) = found(&state, row) else {
+                let Some(account) = state.account(row) else {
                     return;
                 };
                 match button.as_str() {
@@ -660,7 +856,9 @@ impl Hub {
                             away: false,
                         };
                     }
-                    "sign" => self.sign_in(&mut state, account, None),
+                    "sign" => {
+                        let _ = self.sign_in(&mut state, account, None);
+                    }
                     // Not while it is being used: what came of it is to be read.
                     "back" if state.spending.is_none() => state.view = View::Dials,
                     _ => {}
@@ -837,15 +1035,24 @@ impl Hub {
             return;
         }
         let key = std::mem::take(&mut state.typed).trim().to_string();
-        match account {
+        let _ = match account {
             Some(account) => self.sign_in(state, account, Some(key)),
             None => self.add(state, Service::OpenCode, Some(key)),
-        }
+        };
     }
 
-    fn add(self: &Arc<Self>, state: &mut State, service: Service, key: Option<String>) {
-        if state.signing.is_some() || state.kept.added.len() >= MOST {
-            return;
+    /// Why not, if nothing is on its way now.
+    fn add(
+        self: &Arc<Self>,
+        state: &mut State,
+        service: Service,
+        key: Option<String>,
+    ) -> Result<(), String> {
+        if state.kept.added.len() >= MOST {
+            return Err(format!("最多添加 {MOST} 个账号"));
+        }
+        if state.signing.is_some() {
+            return Err(BUSY.into());
         }
         // Not where there is a folder: whatever it is, it is not this one's.
         let free = |account: &Account| {
@@ -855,27 +1062,29 @@ impl Hub {
                 && !self.store.of(*account).exists()
         };
         let mut all = (2..=u8::MAX).map(|number| Account { service, number });
-        let Some(account) = all.find(free) else {
-            return;
-        };
+        let account = all.find(free).ok_or("暂时不能再添加这一家的账号")?;
         // Until it is signed in, its folder is to go.
         state.kept.unwanted.insert(account);
         if !self.save(state) {
             state.kept.unwanted.remove(&account);
             state.view = View::Edit { more: false };
             state.note = "设置保存不了，暂时不能添加账号".into();
-            return;
+            return Err(state.note.clone());
         }
-        self.sign_in(state, account, key);
+        self.sign_in(state, account, key)
     }
 
     /// The person signs in in the browser, which closes the panel: this goes on without it. Or they typed the `key`.
-    fn sign_in(self: &Arc<Self>, state: &mut State, account: Account, key: Option<String>) {
-        let Some(program) = self.program(account.service) else {
-            return;
-        };
+    fn sign_in(
+        self: &Arc<Self>,
+        state: &mut State,
+        account: Account,
+        key: Option<String>,
+    ) -> Result<(), String> {
+        let missing = || Failure::Missing.words(account.service);
+        let program = self.program(account.service).ok_or_else(missing)?;
         if state.signing.is_some() || !account.added() {
-            return;
+            return Err(BUSY.into());
         }
         let stop = Arc::new(AtomicBool::new(false));
         state.signing = Some(Signing {
@@ -900,6 +1109,7 @@ impl Hub {
             let said = signed.and_then(|()| hub.world.ask(account, &program, true));
             hub.signed_in(account, said, &stop);
         });
+        Ok(())
     }
 
     /// The page to sign in with has a window, or is about to go.
@@ -968,12 +1178,19 @@ impl Hub {
             }
             Err(_) => (format!("{name} 没有登录成功"), Level::Warning),
         };
+        state.signed = Some(Signed {
+            service: account.service,
+            note: note.clone(),
+            failed: level != Level::Info,
+        });
         if !state.kept.added.contains(&account) {
             self.sweep(&mut state);
         } else if said.is_ok() {
             self.keep(&mut state, account, said);
         }
-        if !state.open {
+        // One that was begun in the settings is not what the panel is about.
+        let elsewhere = state.settings && !matches!(state.view, View::Edit { .. });
+        if !state.open || elsewhere {
             if note.chars().count() > MAX_NOTICE {
                 let brief = match level {
                     Level::Warning => "这个账号已经在列表里了，请换一个账号登录",
@@ -984,7 +1201,7 @@ impl Hub {
             } else {
                 self.remote.notify(&note, level);
             }
-            if state.kept.added.contains(&account) {
+            if !state.open && state.kept.added.contains(&account) {
                 state.view = View::Dials;
             }
         }
@@ -992,13 +1209,17 @@ impl Hub {
         self.show(&mut state);
     }
 
-    fn remove(&self, state: &mut State, account: Account) {
+    /// What there is to know of it, or why it is still there.
+    fn remove(
+        &self,
+        state: &mut State,
+        account: Account,
+    ) -> Result<Option<&'static str>, &'static str> {
         // Its program may be at work in its folder.
         let busy = state.spending == Some(account) || state.now(account).busy;
         let signing = state.signing.as_ref().map(|s| s.account);
         if busy || signing == Some(account) {
-            state.note = "正在查询这个账号，请稍后再移除".into();
-            return;
+            return Err("正在查询这个账号，请稍后再移除");
         }
         let before = state.kept.clone();
         let kept = &mut state.kept;
@@ -1009,16 +1230,12 @@ impl Hub {
         // Its sign-in goes only once nothing says that it is there.
         if !self.save(state) {
             state.kept = before;
-            state.note = "设置保存不了，没有移除".into();
-            return;
+            return Err("设置保存不了，没有移除");
         }
         state.now.remove(&account);
         self.sweep(state);
-        state.note = if state.kept.unwanted.contains(&account) {
-            "已移除，但有登录文件暂时删不掉，之后会再试".into()
-        } else {
-            String::new()
-        };
+        let left = state.kept.unwanted.contains(&account);
+        Ok(left.then_some("已移除，但有登录文件暂时删不掉，之后会再试"))
     }
 }
 
@@ -1112,13 +1329,15 @@ mod tests {
     fn hub(folder: &Folder, world: &Arc<World>) -> Arc<Hub> {
         let store = Store::new(folder.0.clone());
         // As a FinalTools that has a ring for each account.
-        Hub::begin(store, Box::new(world.clone()), Remote::default(), false)
+        let remote = Remote::default();
+        Hub::begin(store, Box::new(world.clone()), remote, false, false)
     }
 
-    /// As one that has a ring for each service.
+    /// As one that has a ring for each service, and no page for the settings.
     fn stacked(folder: &Folder, world: &Arc<World>) -> Arc<Hub> {
         let store = Store::new(folder.0.clone());
-        Hub::new(store, Box::new(world.clone()), Remote::default())
+        let remote = Remote::default();
+        Hub::begin(store, Box::new(world.clone()), remote, true, false)
     }
 
     #[derive(Default)]

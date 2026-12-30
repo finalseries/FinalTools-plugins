@@ -12,7 +12,7 @@ use ft_plugin_guest::core::ui::{
 };
 
 use crate::ask::Outcome;
-use crate::hub::{State, Using, View, MOST};
+use crate::hub::{Signing, State, Using, View, MOST};
 use crate::kept::{Remind, DAYS};
 use crate::service::{Account, Card, Failure, Limit, Reading, Service, ALL};
 use crate::urge::{self, Urge};
@@ -20,6 +20,9 @@ use crate::urge::{self, Urge};
 /// What is older than this is shown with its time.
 const OLD: u64 = 30 * 60;
 const HOUR: u64 = 60 * 60;
+
+/// Where a FinalTools that has a page for them has the plug-in's settings.
+const PLACE: &str = "「管理中心 › 我的扩展 › AI 额度」";
 
 /// Reads the clock on the wall: year, month, day, hour, minute.
 pub type Clock<'a> = &'a dyn Fn(u64) -> Option<[u16; 5]>;
@@ -109,7 +112,7 @@ fn cut(text: &str) -> String {
 }
 
 /// How a card asks to be seen in its last days, and how long it has.
-fn glow(card: &Card, remind: Remind, now: u64, clock: Clock) -> (Option<Glow>, String) {
+pub fn glow(card: &Card, remind: Remind, now: u64, clock: Clock) -> (Option<Glow>, String) {
     let Some(expires) = card.expires else {
         return (None, String::new());
     };
@@ -224,14 +227,14 @@ fn low(state: &State, account: Account, now: u64) -> String {
 }
 
 /// Whose an account is: its address, or which it is of several that have none.
-fn whose(state: &State, account: Account) -> Option<String> {
+pub fn whose(state: &State, account: Account) -> Option<String> {
     let mail = state.kept.said.get(&account).and_then(|r| r.mail.clone());
     let same = |a: &Account| a.service == account.service;
     let many = || state.accounts().iter().filter(|a| same(a)).count() > 1;
     mail.or_else(|| (account.service.asked_here() && many()).then(|| nth(account)))
 }
 
-fn nth(account: Account) -> String {
+pub fn nth(account: Account) -> String {
     format!("账号 {}", account.nth())
 }
 
@@ -468,6 +471,7 @@ pub fn panel(state: &State, now: u64, dark: bool, clock: Clock) -> Tree {
     }
     let children = match &state.view {
         View::Dials => dials(state, now, dark, clock),
+        View::Edit { .. } if state.settings => status(state),
         View::Edit { more } => edit(state, *more, dark),
         View::Key { account, .. } => key(state, *account),
         View::Remind => remind(state.kept.remind, now, dark, clock),
@@ -493,8 +497,12 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
     let mut all = Vec::new();
     if shown.is_empty() {
         let none = "没有可以显示的账号";
-        let advice =
-            "装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。Gemini 和 OpenCode 在「编辑」里添加。";
+        let place = if state.settings {
+            PLACE
+        } else {
+            "「编辑」"
+        };
+        let advice = format!("装好并登录 Claude Code、Codex、Grok CLI 或 Antigravity CLI，有哪个就显示哪个。Gemini 和 OpenCode 在{place}里添加。");
         all.push(text("none", none, TextStyle::Body));
         all.push(text("advice", advice, TextStyle::Hint));
     } else if shown.len() > MAX_DIALS {
@@ -561,7 +569,7 @@ fn dials(state: &State, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
     let mut children = vec![
         text("when", words, TextStyle::Hint),
         button("again", "更新", !busy),
-        button("edit", "编辑", true),
+        button("edit", if state.settings { "设置" } else { "编辑" }, true),
     ];
     if state.unread {
         children.insert(1, button("restart", "重新设置", true));
@@ -879,9 +887,55 @@ fn card(state: &State, using: &Using, now: u64, dark: bool, clock: Clock) -> Dia
 }
 
 /// Accounts the page has room for: a panel has so many parts. More than [`MOST`] are there only if somebody wrote them in.
-const ROWS: usize = 100;
+pub const ROWS: usize = 100;
 
-/// Which accounts have rings, and more of them.
+/// Whose an account is or how it is asked about; for one whose program is not there, what to do.
+pub fn about(state: &State, account: Account) -> String {
+    let service = account.service;
+    match whose(state, account) {
+        _ if state.now(account).missing => {
+            format!("没有找到 {}，装好并登录后就会出现", service.program())
+        }
+        Some(mail) => mail,
+        None if service.by_key() => "用你贴上的密钥查询".into(),
+        None if service == Service::Gemini => "用你在这里登录的 Google 账号查询".into(),
+        None => format!("账号由 {} 登录", service.program()),
+    }
+}
+
+/// What a sign-in waits for.
+pub fn progress(signing: &Signing) -> &'static str {
+    match signing.account.service {
+        _ if signing.stopping() => "正在取消……",
+        Service::Antigravity => "请在打开的窗口和浏览器里登录……",
+        service if service.by_key() => "正在确认密钥……",
+        _ if signing.passed => "登录好了，正在查 Gemini 的额度……",
+        Service::Gemini => "正在打开 Google 的登录页……",
+        _ => "请在浏览器里登录要添加的账号……",
+    }
+}
+
+/// How a sign-in goes on or went, and where FinalTools has the plug-in's settings.
+fn status(state: &State) -> Vec<Node> {
+    let signing = state.signing.as_ref();
+    let words = match signing {
+        Some(signing) => progress(signing).into(),
+        None if !state.note.is_empty() => state.note.clone(),
+        None => format!("显示哪些账号、添加账号和到期提醒，都在{PLACE}里"),
+    };
+    let mut children = vec![text("note", words, TextStyle::Hint)];
+    children.extend(signing.map(stop));
+    children.push(button("done", "完成", true));
+    vec![node("foot", Kind::Row { children })]
+}
+
+fn stop(signing: &Signing) -> Node {
+    let by_key = signing.account.service.by_key();
+    let label = if by_key { "取消" } else { "取消登录" };
+    button("stop", label, !signing.stopping())
+}
+
+/// The settings, for a FinalTools that has no page for them.
 fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     let mut all = Vec::new();
     let full = state.shown().len() >= state.room();
@@ -889,13 +943,7 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
         let service = account.service;
         let missing = state.now(account).missing;
         let on = !missing && !state.kept.off.contains(&account);
-        let hint = match whose(state, account) {
-            _ if missing => format!("没有找到 {}，装好并登录后就会出现", service.program()),
-            Some(mail) => mail,
-            None if service.by_key() => "用你贴上的密钥查询".into(),
-            None if service == Service::Gemini => "用你在这里登录的 Google 账号查询".into(),
-            None => format!("账号由 {} 登录", service.program()),
-        };
+        let hint = about(state, account);
         let id = |what: &str| format!("{what}.{account}");
         let words = vec![
             text(id("name"), service.name(), TextStyle::Body),
@@ -929,27 +977,14 @@ fn edit(state: &State, more: bool, dark: bool) -> Vec<Node> {
     let there: Vec<_> = ALL.into_iter().filter(|s| state.takes_more(*s)).collect();
     let signing = state.signing.as_ref();
     let words = match signing {
-        Some(signing) if signing.stopping() => "正在取消……".into(),
-        Some(signing) if signing.account.service == Service::Antigravity => {
-            "请在打开的窗口和浏览器里登录……".into()
-        }
-        Some(signing) if signing.account.service.by_key() => "正在确认密钥……".into(),
-        Some(signing) if signing.passed => "登录好了，正在查 Gemini 的额度……".into(),
-        Some(signing) if signing.account.service == Service::Gemini => {
-            "正在打开 Google 的登录页……".into()
-        }
-        Some(_) => "请在浏览器里登录要添加的账号……".into(),
+        Some(signing) => progress(signing).into(),
         None if more => "添加哪一家的账号？".into(),
         None if !state.note.is_empty() => state.note.clone(),
         None => format!("最多同时显示 {} 个", state.room()),
     };
     let mut children = vec![text("note", words, TextStyle::Hint)];
     match signing {
-        Some(signing) => {
-            let by_key = signing.account.service.by_key();
-            let label = if by_key { "取消" } else { "取消登录" };
-            children.push(button("stop", label, !signing.stopping()));
-        }
+        Some(signing) => children.push(stop(signing)),
         None if more => {
             let one = |s: &Service| button(format!("new.{}", s.command()), s.name(), true);
             children.extend(there.iter().map(one));
@@ -1007,7 +1042,7 @@ pub const LOOKS: [(GlowLook, &str, &str); 5] = [
 
 /// When a card begins to ask to be seen and how, with what that is on each of its days.
 fn remind(remind: Remind, now: u64, dark: bool, clock: Clock) -> Vec<Node> {
-    let Remind { days, look } = remind;
+    let Remind { days, look, .. } = remind;
     let choice = |id: &str, label: &str, options, chosen: String, enabled| {
         let label = label.into();
         let kind = Kind::Choice {
@@ -1196,7 +1231,16 @@ mod tests {
         let at = |days, left: u64| {
             let expires = Some(now + left);
             let card = Card { id: None, expires };
-            let (glow, words) = glow(&card, Remind { days, look }, now, &clock);
+            let (glow, words) = glow(
+                &card,
+                Remind {
+                    days,
+                    look,
+                    last: 3,
+                },
+                now,
+                &clock,
+            );
             assert!(glow.is_none_or(|g| g.fits() && g.look == look));
             (glow.map(|g| (g.step, g.left, g.of)), words)
         };
