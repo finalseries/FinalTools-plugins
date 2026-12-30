@@ -204,7 +204,8 @@ pub fn measures(window: HWND, l: LPARAM) -> LRESULT {
     LRESULT(1)
 }
 
-pub fn draws(l: LPARAM) -> LRESULT {
+/// `window` is that of the menu's owner, by which it was measured, too.
+pub fn draws(window: HWND, l: LPARAM) -> LRESULT {
     // SAFETY: as above.
     unsafe {
         let of = &*(l.0 as *const DRAWITEMSTRUCT);
@@ -218,8 +219,8 @@ pub fn draws(l: LPARAM) -> LRESULT {
         let brush = CreateSolidBrush(if is_chosen { CHOSEN } else { BEHIND });
         FillRect(of.hDC, &of.rcItem, brush);
         let _ = DeleteObject(brush.into());
-        let dpi = GetDpiForWindow(of.hwndItem).max(GetDeviceCaps(Some(of.hDC), LOGPIXELSY) as u32);
-        let font = font(dpi.max(96), is_bold(of.itemID));
+        let dpi = GetDpiForWindow(window).max(96);
+        let font = font(dpi, is_bold(of.itemID));
         let before = SelectObject(of.hDC, font.into());
         SetBkMode(of.hDC, TRANSPARENT);
         SetTextColor(of.hDC, TEXT);

@@ -62,22 +62,30 @@ fn the_switch_shows_what_there_is_and_not_what_was_pressed(cx: &mut TestAppConte
     let stage = Stage::new();
     let (shell, cx) = start(&stage, cx, stays(false));
     press(&shell, cx, SWITCH);
-    assert_eq!(stage.said(), [ToResident::Stay(true)]);
+    assert_eq!(stage.said(), [ToResident::Stay(1, true)]);
     // Pressed again before there is an answer it is the other way round.
     press(&shell, cx, SWITCH);
-    assert_eq!(stage.said(), [ToResident::Stay(false)]);
-    press(&shell, cx, SWITCH);
-    let asked = Now {
-        asked: Some(true),
+    assert_eq!(stage.said(), [ToResident::Stay(2, false)]);
+    let asked = |heard, on| Now {
+        asked: Some(on),
+        heard,
         ..stays(false)
     };
-    hears(&shell, cx, ToWindow::Now(asked));
-    hears(&shell, cx, ToWindow::Now(stays(true)));
+    // What the other process says of the first is not what was pressed last.
+    hears(&shell, cx, ToWindow::Now(asked(1, true)));
+    press(&shell, cx, SWITCH);
+    assert_eq!(stage.said(), [ToResident::Stay(3, true)]);
+    hears(&shell, cx, ToWindow::Now(asked(3, true)));
+    let heard = |heard| Now {
+        heard,
+        ..stays(true)
+    };
+    hears(&shell, cx, ToWindow::Now(heard(3)));
     assert!(shell.update(cx, |s, _| s.background.stays()));
     assert!(shell.update(cx, |s, _| s.background.of_stay.is_empty()));
     // FinalTools could not keep it.
     press(&shell, cx, SWITCH);
-    hears(&shell, cx, ToWindow::Now(stays(true)));
+    hears(&shell, cx, ToWindow::Now(heard(4)));
     let said = shell.update(cx, |s, _| s.background.of_stay.clone());
     assert_eq!(said, words::BACKGROUND_NOT_DONE.text());
 }
@@ -139,6 +147,59 @@ fn a_combination_is_chosen_when_windows_gives_it(cx: &mut TestAppContext) {
     hears(&shell, cx, ToWindow::Keys(3, Ok(())));
     until(&shell, cx, |s| !s.settings.has_changes());
     assert_eq!(kept(&stage), 0);
+}
+
+#[gpui::test]
+fn two_combinations_in_a_row_are_asked_for_one_after_the_other(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, KEYS_SWITCH);
+    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, b'K');
+    assert_eq!(stage.said().len(), 1, "the second waits");
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    assert!(matches!(
+        stage.said()[..],
+        [ToResident::Keys {
+            number: 2,
+            keys: Some(_),
+            anyway: false,
+        }]
+    ));
+    hears(&shell, cx, ToWindow::Keys(2, Err(NotKeys::Taken)));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert_eq!(
+        kept(&stage),
+        m().choice(),
+        "the one that is had is the one that is kept"
+    );
+    assert!(stage.said().is_empty());
+}
+
+#[gpui::test]
+fn a_reset_does_not_wait_for_what_was_chosen_before_it(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, KEYS_SWITCH);
+    pressed(&shell, cx, BOTH, b'M');
+    press(&shell, cx, "reset");
+    wait(&shell, cx);
+    key(cx, "tab");
+    key(cx, "enter");
+    until(&shell, cx, |s| s.done.is_some());
+    stage.said();
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    assert!(matches!(
+        stage.said()[..],
+        [ToResident::Keys {
+            number: 2,
+            keys: None,
+            anyway: true,
+        }]
+    ));
+    hears(&shell, cx, ToWindow::Keys(2, Ok(())));
+    assert_eq!(kept(&stage), 0);
+    assert!(stage.said().is_empty());
 }
 
 #[gpui::test]
@@ -232,7 +293,7 @@ fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
     reset(cx);
     until(&shell, cx, |s| s.done.is_some());
     let said = stage.said();
-    assert!(said.contains(&ToResident::Stay(false)), "{said:?}");
+    assert!(said.contains(&ToResident::Stay(1, false)), "{said:?}");
     assert!(
         said.iter()
             .any(|s| matches!(s, ToResident::Keys { keys: None, .. })),

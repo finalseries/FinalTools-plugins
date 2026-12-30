@@ -146,10 +146,12 @@ fn front() -> HWND {
     unsafe { GetForegroundWindow() }
 }
 
-/// Another program, as far as Windows is concerned: a window that notes the letters it gets.
+/// Another program, as far as Windows is concerned: a window that notes the letters it gets, and the key of
+/// [`COMBINATION`].
 struct Other {
     window: HWND,
     got: Arc<Mutex<String>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 thread_local! {
@@ -157,11 +159,17 @@ thread_local! {
 }
 
 unsafe extern "system" fn notes(at: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if message == WM_CHAR {
-        GOT.with(|g| {
-            let c = char::from_u32(w.0 as u32).unwrap_or('?');
-            g.borrow().as_ref().unwrap().lock().unwrap().push(c);
-        });
+    let got = match message {
+        WM_CHAR => Some(char::from_u32(w.0 as u32).unwrap_or('?').to_string()),
+        WM_KEYDOWN | WM_SYSKEYDOWN if w.0 == usize::from(VK_F11.0) => Some("[F11]".to_owned()),
+        _ => None,
+    };
+    if let Some(got) = got {
+        GOT.with(|g| g.borrow().as_ref().unwrap().lock().unwrap().push_str(&got));
+    }
+    if message == WM_DESTROY {
+        // SAFETY: a call by value.
+        unsafe { PostQuitMessage(0) };
     }
     // SAFETY: what came is given on.
     unsafe { DefWindowProcW(at, message, w, l) }
@@ -172,7 +180,7 @@ impl Other {
         let got = Arc::<Mutex<String>>::default();
         let (to, made) = channel();
         let own = got.clone();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             GOT.set(Some(own));
             // SAFETY: the class and the texts outlive the calls; the window is this thread's as long as that runs.
             unsafe {
@@ -207,7 +215,11 @@ impl Other {
             }
         });
         let window = HWND(made.recv().unwrap() as *mut _);
-        Other { window, got }
+        Other {
+            window,
+            got,
+            thread: Some(thread),
+        }
     }
 
     /// The person is there now, by a click into it.
@@ -224,6 +236,7 @@ impl Drop for Other {
     fn drop(&mut self) {
         // SAFETY: a message without pointers.
         let _ = unsafe { PostMessageW(Some(self.window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        let _ = self.thread.take().map(std::thread::JoinHandle::join);
     }
 }
 
@@ -611,10 +624,13 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"));
     // How bright it is, from 0 to 255.
     let bright = |c: &u32| ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10;
-    let looks = |name: &str, is_dark: bool| {
+    // `changes` is what is done to the colours, and all is as it should be two seconds after it. Where the icon is does not
+    // change by that.
+    let at = reads.icon(words::TRAY_BACKGROUND);
+    let looks = |name: &str, is_dark: bool, changes: &dyn Fn()| {
+        changes();
         let began = Instant::now();
-        let at = reads.icon(words::TRAY_BACKGROUND);
-        until("the icon to be seen", LONG, || {
+        until("the icon to be seen", TWO, || {
             let (all, _) = shot(at, &format!("icon-{name}.bmp"));
             // What is behind it is what most of it is.
             let mut each: Vec<_> = all.iter().map(bright).collect();
@@ -625,9 +641,11 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
             (is_right && each.iter().filter(far).count() >= 8).then_some(())
         });
         println!("{name}: the icon after {:?}", began.elapsed());
-        assert!(began.elapsed() < seconds(4), "with the time to find it");
+        // The menu has its colours from when it opens. Opened when the two seconds are over, it has the new ones.
+        std::thread::sleep(TWO.saturating_sub(began.elapsed()));
         clicks(middle(at), true);
         let (menu, _) = reads.menu();
+        // It comes up slowly.
         pause(500);
         let mut of = RECT::default();
         // SAFETY: a window that is there, and room for where it is.
@@ -641,24 +659,20 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
         strikes(&[VK_ESCAPE]);
         is_gone(menu);
     };
-    has_theme(false);
-    looks("dark", true);
-    has_theme(true);
-    looks("light", false);
-    has_theme(false);
-    looks("dark-again", true);
+    looks("dark", true, &|| has_theme(false));
+    looks("light", false, &|| has_theme(true));
+    looks("dark-again", true, &|| has_theme(false));
     // Windows takes some seconds to change to it and back, with a picture of its own over all of it.
     has_contrast(true);
     pause(8000);
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        looks("contrast", true);
+        looks("contrast", true, &|| {});
     }));
     strikes(&[VK_ESCAPE]);
     has_contrast(false);
     pause(8000);
     // It goes back to a theme of Windows' own.
-    has_theme(false);
-    looks("after-contrast", true);
+    looks("after-contrast", true, &|| has_theme(false));
     has_theme(was_light);
     done.unwrap();
     quits(&mut run, resident);
@@ -1092,11 +1106,11 @@ fn an_administrators_has_no_icon_and_does_not_stay() {
                 let window = person.window;
                 // SAFETY: a window that is there.
                 let _ = unsafe { SetForegroundWindow(window) };
+                // Nobody else's window is closed instead.
+                until("the window in front", TWO, || {
+                    (front() == window).then_some(())
+                });
                 strikes(&[VK_MENU, VK_F4]);
-                if windows(resident).contains(&window) && front() != window {
-                    // Nobody else's window is closed instead.
-                    person.post(WM_SYSCOMMAND, SC_CLOSE as usize, 0);
-                }
             }
         }
         is_gone_in(resident, seconds(5));
@@ -1179,6 +1193,8 @@ fn there_is_a_way_in_or_no_program() {
         // As long as it waits for an icon it has a minute for that.
         let limit = seconds(if fails { 80 } else { 15 });
         let began = Instant::now();
+        // A window that is about to close is no way in.
+        pause(1200);
         until(&format!("{n}: a way in after “{what}”"), limit, || {
             let is = !is_there(resident)
                 || !windows(resident).is_empty()
@@ -1190,7 +1206,6 @@ fn there_is_a_way_in_or_no_program() {
             "{n}: {what}, stays {stays}, icon fails {fails}: {:?}",
             began.elapsed()
         );
-        pause(1200);
         if !is_there(resident) {
             assert!(windows(resident).is_empty());
             run = None;

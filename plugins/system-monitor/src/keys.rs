@@ -86,13 +86,16 @@ pub enum NotKeys {
     Taken,
     /// For another reason, which is Windows' number.
     Refused(i32),
+    /// Windows is not even asked: with a layout this person has, this is written with it (SM-EDGE-909).
+    Writes(char),
 }
 
 impl NotKeys {
-    pub fn word(self) -> Word {
+    pub fn why(self) -> gpui::SharedString {
         match self {
-            NotKeys::Taken => words::KEYS_TAKEN,
-            NotKeys::Refused(_) => words::KEYS_REFUSED,
+            NotKeys::Taken => words::KEYS_TAKEN.text(),
+            NotKeys::Refused(_) => words::KEYS_REFUSED.text(),
+            NotKeys::Writes(what) => words::KEYS_WRITE.with(&[&what.to_string()]),
         }
     }
 }

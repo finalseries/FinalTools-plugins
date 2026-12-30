@@ -39,8 +39,8 @@ pub enum ToResident {
         keys: Option<Keys>,
         anyway: bool,
     },
-    /// Whether the program is to stay when its window is closed.
-    Stay(bool),
+    /// Whether the program is to stay when its window is closed. With a number, for [`Now::heard`].
+    Stay(u64, bool),
     /// After [`ToWindow::End`]: the person is asked about changes that cannot be kept.
     Asks,
     /// They give the changes up, and the window closes.
@@ -67,6 +67,8 @@ pub struct Now {
     pub stays: Option<bool>,
     /// What it was asked for and did not answer yet.
     pub asked: Option<bool>,
+    /// The last [`ToResident::Stay`] all of this is after.
+    pub heard: u64,
     pub tray: Tray,
     pub keys: KeysNow,
 }
@@ -133,6 +135,7 @@ mod tests {
         let now = Now {
             stays: Some(true),
             asked: Some(false),
+            heard: 2,
             tray: Tray::Failed,
             keys: KeysNow {
                 wanted: keys,

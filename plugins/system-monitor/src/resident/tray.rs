@@ -176,11 +176,12 @@ impl Tray {
     /// Makes it or changes what it says, or takes it away with None. Whether it is as it should be.
     pub fn icon(&mut self, is_open: Option<bool>) -> bool {
         let mut data = self.data();
+        // SAFETY: the structure says its length and outlives the call.
+        let deletes = |data| unsafe { Shell_NotifyIconW(NIM_DELETE, data) };
         let Some(is_open) = is_open else {
-            if self.is_open.take().is_some() {
-                // SAFETY: the structure says its length and outlives the call.
-                let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-            }
+            // Also one of which the taskbar did not say that it is there.
+            let _ = deletes(&data);
+            self.is_open = None;
             return true;
         };
         let Some(icon) = self.icon.take().or_else(Icon::now) else {
@@ -204,11 +205,14 @@ impl Tray {
         // SAFETY: the structure says its length and outlives the calls, and so does the picture.
         let done = unsafe {
             // It may be there although the taskbar was too slow to say so.
-            let is_there = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool();
-            is_there
-                || Shell_NotifyIconW(NIM_ADD, &data).as_bool()
-                    && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool()
+            let is_there = Shell_NotifyIconW(NIM_MODIFY, &data).as_bool()
+                || Shell_NotifyIconW(NIM_ADD, &data).as_bool();
+            // Without this it would say what happens in a way nobody here understands.
+            is_there && Shell_NotifyIconW(NIM_SETVERSION, &data).as_bool()
         };
+        if !done {
+            let _ = deletes(&data);
+        }
         self.is_open = done.then_some(is_open);
         self.icon = Some(icon);
         done
@@ -330,7 +334,7 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             _ => {}
         },
         WM_MEASUREITEM => return draw::measures(window, l),
-        WM_DRAWITEM => return draw::draws(l),
+        WM_DRAWITEM => return draw::draws(window, l),
         WM_SETTINGCHANGE | WM_THEMECHANGED | WM_SYSCOLORCHANGE | WM_DISPLAYCHANGE
         | WM_DPICHANGED => {
             // SAFETY: as above.

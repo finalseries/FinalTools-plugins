@@ -36,8 +36,9 @@ pub enum Event {
     Window(u64, ToResident),
     /// Its process is gone.
     Gone(u64),
-    /// The combination in the settings, as they are kept. None inside when there is none, and outside when they cannot be read.
-    Read(Option<Option<Keys>>),
+    /// The combination in the settings, as they were kept after the window of that number. None inside when there is none, and
+    /// outside when they cannot be read.
+    Read(u64, Option<Option<Keys>>),
     /// Windows made the taskbar anew, without icons.
     Taskbar,
     /// FinalTools ends the program.
@@ -65,8 +66,8 @@ pub trait Hands {
     fn has_taskbar(&self) -> bool;
     /// Asks Windows for the combination, and gives the one before back once it has it. If it does not get it, all is as before.
     fn keys(&mut self, keys: Option<Keys>) -> Result<(), NotKeys>;
-    /// Reads the settings: [`Event::Read`] follows.
-    fn reads(&mut self);
+    /// Reads the settings after the window of that number: [`Event::Read`] follows.
+    fn reads(&mut self, after: u64);
     /// Tells FinalTools.
     fn stay(&mut self, on: bool);
     fn opened(&mut self);
@@ -98,8 +99,9 @@ pub struct Life<H> {
     now: Now,
     /// What the window knows of it.
     told: Now,
-    /// Until when FinalTools is waited for.
+    /// Until when FinalTools is waited for, and what it was asked.
     answer: Option<Instant>,
+    sent: Option<bool>,
     window: Option<Open>,
     /// How many windows there were, and how often one was to come forward.
     windows: u64,
@@ -137,6 +139,7 @@ impl<H: Hands> Life<H> {
             now,
             told: now,
             answer: None,
+            sent: None,
             window: None,
             windows: 0,
             shows: 0,
@@ -174,7 +177,7 @@ impl<H: Hands> Life<H> {
 
     pub fn wait(&mut self, at: Instant) {
         if self.answer.is_some_and(|a| a <= at) {
-            (self.answer, self.now.asked) = (None, None);
+            (self.answer, self.now.asked, self.sent) = (None, None, None);
         }
         if matches!(self.end, End::By(end) if end <= at) {
             if self.quits {
@@ -199,7 +202,12 @@ impl<H: Hands> Life<H> {
             Event::Icon(Press::End) => self.end_all(at),
             Event::Stays(on) => {
                 self.now.stays = Some(on);
-                (self.answer, self.now.asked) = (None, None);
+                let sent = self.sent.take();
+                match self.now.asked {
+                    // That is the answer to an earlier question.
+                    Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
+                    _ => (self.answer, self.now.asked) = (None, None),
+                }
             }
             Event::Window(number, what) => {
                 if self.window.as_ref().is_some_and(|w| w.number == number) {
@@ -211,9 +219,10 @@ impl<H: Hands> Life<H> {
                     self.gone();
                 }
             }
-            Event::Read(keys) => {
-                // One that is open by now has said what it goes by.
-                if let (None, Some(keys)) = (&self.window, keys) {
+            Event::Read(after, keys) => {
+                // One that is open by now has said what it goes by, and after another they are read once more.
+                let keys = keys.filter(|_| self.window.is_none() && after == self.windows);
+                if let Some(keys) = keys {
                     if keys != self.now.keys.wanted || self.now.keys.why.is_some() {
                         self.chosen(keys);
                     }
@@ -251,18 +260,28 @@ impl<H: Hands> Life<H> {
                 let done = self.ask_for(keys, anyway);
                 self.hands.says(ToWindow::Keys(number, done));
             }
-            ToResident::Stay(on) => {
+            ToResident::Stay(number, on) => {
+                self.now.heard = number;
                 if self.now.stays.is_some() {
                     self.now.asked = Some(on);
-                    self.answer = Some(at + ANSWER);
-                    self.hands.stay(on);
+                    // One question after the other, so that each answer is to the one it is taken for.
+                    if self.sent.is_none() {
+                        self.ask_to_stay(on, at);
+                    }
                 }
             }
+            // FinalTools waits for nobody.
+            ToResident::Asks | ToResident::Goes if self.quits => {}
             ToResident::Asks if self.end != End::No => self.end = End::Asks,
             ToResident::Goes if self.end == End::Asks => self.end = End::By(at + CLOSES),
             ToResident::Declined if !self.quits => self.end = End::No,
             ToResident::Asks | ToResident::Goes | ToResident::Declined => {}
         }
+    }
+
+    fn ask_to_stay(&mut self, on: bool, at: Instant) {
+        (self.sent, self.answer) = (Some(on), Some(at + ANSWER));
+        self.hands.stay(on);
     }
 
     /// One the person chose earlier is the one whether it can be had or not (SM-REQ-933).
@@ -350,7 +369,7 @@ impl<H: Hands> Life<H> {
             // It was asked for as the window was closing already.
             (Some((_, to_background)), End::No) => self.start(false, to_background),
             // What was not kept is not to count either.
-            (None, End::No) => self.hands.reads(),
+            (None, End::No) => self.hands.reads(self.windows),
             _ => {}
         }
     }

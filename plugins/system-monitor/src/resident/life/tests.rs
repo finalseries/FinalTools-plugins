@@ -22,7 +22,8 @@ struct Fake {
     keys: Option<Keys>,
     /// Those another program has.
     taken: Vec<Keys>,
-    reads: u32,
+    /// After which windows the settings were read.
+    reads: Vec<u64>,
     asked: Vec<bool>,
     /// Whether FinalTools takes the window for open.
     is_open: bool,
@@ -71,8 +72,8 @@ impl Hands for Fake {
         Ok(())
     }
 
-    fn reads(&mut self) {
-        self.reads += 1;
+    fn reads(&mut self, after: u64) {
+        self.reads.push(after);
     }
 
     fn stay(&mut self, on: bool) {
@@ -197,7 +198,7 @@ fn with_it_the_icon_stays_and_the_window_comes_back() {
     case.gone();
     assert_eq!(case.life.hands.icon, Some(false));
     assert!(!case.life.hands.is_open && !case.life.is_over() && case.life.due().is_none());
-    assert_eq!(case.life.hands.reads, 1);
+    assert_eq!(case.life.hands.reads, [1]);
     for (event, to_background) in [
         (Event::Icon(Press::Open), false),
         (Event::Icon(Press::Settings), true),
@@ -218,7 +219,7 @@ fn with_it_the_icon_stays_and_the_window_comes_back() {
 #[test]
 fn it_is_turned_on_and_off_while_the_window_is_open() {
     let mut case = Case::opened(false);
-    case.says(ToResident::Stay(true));
+    case.says(ToResident::Stay(1, true));
     assert_eq!(case.life.hands.asked, [true]);
     let &ToWindow::Now(now) = case.last() else {
         panic!()
@@ -243,20 +244,20 @@ fn it_is_turned_on_and_off_while_the_window_is_open() {
 #[test]
 fn a_window_that_closes_before_the_answer_waits_for_it() {
     let mut case = Case::opened(false);
-    case.says(ToResident::Stay(true));
+    case.says(ToResident::Stay(1, true));
     case.gone();
     assert!(!case.life.is_over());
     case.take(Event::Stays(true));
     assert_eq!(case.life.hands.icon, Some(false));
     // FinalTools does not answer.
     let mut case = Case::opened(false);
-    case.says(ToResident::Stay(true));
+    case.says(ToResident::Stay(1, true));
     case.gone();
     case.after(ANSWER);
     assert!(case.life.is_over());
     // It says no.
     let mut case = Case::opened(false);
-    case.says(ToResident::Stay(true));
+    case.says(ToResident::Stay(1, true));
     case.gone();
     case.take(Event::Stays(false));
     assert!(case.life.is_over());
@@ -349,6 +350,13 @@ fn finaltools_ends_it_in_time() {
     case.take(Event::Quit);
     assert_eq!(case.last(), &ToWindow::Quit);
     case.take(Event::Icon(Press::Open));
+    case.after(QUITS);
+    assert!(case.life.is_over());
+    // The person was about to be asked something.
+    let mut case = Case::opened(true);
+    case.take(Event::Icon(Press::End));
+    case.take(Event::Quit);
+    case.says(ToResident::Asks);
     case.after(QUITS);
     assert!(case.life.is_over());
     let mut case = Case::opened(true);
@@ -468,19 +476,45 @@ fn after_changes_that_were_given_up_the_kept_keys_count() {
     });
     case.gone();
     case.life.hands.taken = vec![M];
-    case.take(Event::Read(Some(Some(M))));
+    case.take(Event::Read(1, Some(Some(M))));
     assert_eq!(case.life.hands.keys, None, "the one given up is free");
     assert_eq!(case.now().keys.wanted, Some(M));
     case.take(Event::Keys);
     let hello = case.life.hands.hellos.last().unwrap();
     assert_eq!(hello.now.keys.why, Some(NotKeys::Taken));
     // What was read late does not change what the window goes by.
-    case.take(Event::Read(Some(None)));
+    case.take(Event::Read(1, Some(None)));
     assert_eq!(case.now().keys.wanted, Some(M));
     case.gone();
-    // Not read is not that there is none.
-    case.take(Event::Read(None));
+    assert_eq!(case.life.hands.reads, [1, 2]);
+    // Nor what comes of the first reading after the second window.
+    case.take(Event::Read(1, Some(None)));
     assert_eq!(case.now().keys.wanted, Some(M));
+    // Not read is not that there is none.
+    case.take(Event::Read(2, None));
+    assert_eq!(case.now().keys.wanted, Some(M));
+    case.take(Event::Read(2, Some(None)));
+    assert_eq!(case.now().keys.wanted, None);
+}
+
+#[test]
+fn each_choice_to_stay_is_asked_after_the_answer_to_the_one_before() {
+    let mut case = Case::opened(false);
+    for (number, on) in [(1, true), (2, false), (3, true), (4, false)] {
+        case.says(ToResident::Stay(number, on));
+    }
+    assert_eq!(case.life.hands.asked, [true]);
+    assert_eq!((case.now().asked, case.now().heard), (Some(false), 4));
+    case.take(Event::Stays(true));
+    assert_eq!(case.life.hands.asked, [true, false]);
+    assert_eq!(
+        case.now().asked,
+        Some(false),
+        "the last one is not answered yet"
+    );
+    case.take(Event::Stays(false));
+    assert_eq!((case.now().stays, case.now().asked), (Some(false), None));
+    assert_eq!(case.life.hands.asked.len(), 2);
 }
 
 #[test]
@@ -519,7 +553,7 @@ fn whatever_happens_there_is_a_way_in_or_no_program() {
             match next(12) {
                 0 | 1 if is_open => {
                     let on = next(2) == 0;
-                    case.says(ToResident::Stay(on));
+                    case.says(ToResident::Stay(1, on));
                     if next(4) > 0 {
                         case.take(Event::Stays(on));
                     }

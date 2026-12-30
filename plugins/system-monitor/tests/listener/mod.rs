@@ -46,7 +46,7 @@ impl Asked {
             return false;
         };
         let flags = RAWINPUTDEVICE_FLAGS(*flags);
-        let of_all = device.0 == 1 && flags.contains(RIDEV_PAGEONLY);
+        let of_all = *device == (1, 0) && flags.contains(RIDEV_PAGEONLY);
         (of_all || KEYBOARDS.contains(device))
             && (flags.contains(RIDEV_INPUTSINK) || flags.contains(RIDEV_EXINPUTSINK))
     }

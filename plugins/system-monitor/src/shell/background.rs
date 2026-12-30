@@ -41,9 +41,13 @@ pub struct Background {
     is_choosing: bool,
     /// Of the list.
     with: With,
-    /// What was asked of the other process, by its number. That of an earlier one is not waited for any more.
+    /// What was asked of the other process, by its number, and what is to be asked when that is answered: one after the
+    /// other, so that the settings follow each.
     asked: Option<(u64, Asked)>,
+    next: Option<Asked>,
     count: u64,
+    /// How often it was asked whether it is to stay, and what for last.
+    stays_asked: (u64, bool),
     /// The word on what was done last with the keys, and with the background.
     of_keys: SharedString,
     of_stay: SharedString,
@@ -61,6 +65,8 @@ enum Asked {
     Again(Keys),
     /// What the settings have, by nobody's doing here.
     Kept(Option<Keys>),
+    /// The settings were begun anew since. Whatever comes of it, they count.
+    Void,
 }
 
 impl Background {
@@ -71,7 +77,9 @@ impl Background {
             is_choosing: false,
             with: [false; 3],
             asked: None,
+            next: None,
             count: 0,
+            stays_asked: (now.heard, false),
             of_keys: SharedString::default(),
             of_stay: SharedString::default(),
             listens: Rc::default(),
@@ -85,19 +93,31 @@ impl Background {
     }
 
     fn ask(&mut self, asked: Asked) {
-        self.count += 1;
-        let number = self.count;
-        self.asked = Some((number, asked));
         let (keys, anyway) = match asked {
             Asked::Chosen(keys) => (keys, false),
             Asked::Again(keys) => (Some(keys), true),
             Asked::Kept(keys) => (keys, true),
+            Asked::Void => return,
         };
+        if self.asked.is_some() {
+            self.next = Some(asked);
+            return;
+        }
+        self.count += 1;
+        let number = self.count;
+        self.asked = Some((number, asked));
         self.way.say(ToResident::Keys {
             number,
             keys,
             anyway,
         });
+    }
+
+    fn ask_to_stay(&mut self, on: bool) {
+        self.stays_asked = (self.stays_asked.0 + 1, on);
+        // Until the other process has said so itself.
+        self.now.asked = Some(on);
+        self.way.say(ToResident::Stay(self.stays_asked.0, on));
     }
 }
 
@@ -147,7 +167,12 @@ impl Shell {
         window.focus(&at, cx);
     }
 
-    fn is_now(&mut self, now: Now) {
+    fn is_now(&mut self, mut now: Now) {
+        let (number, on) = self.background.stays_asked;
+        if now.stays.is_some() && now.heard < number {
+            // What was pressed last is still on its way there.
+            now.asked = Some(on);
+        }
         let before = std::mem::replace(&mut self.background.now, now);
         if before.tray != now.tray {
             // It is something new when it comes again.
@@ -186,7 +211,23 @@ impl Shell {
         let asked = self.background.asked.filter(|(n, _)| *n == number);
         let Some((_, asked)) = asked else { return };
         self.background.asked = None;
-        let word = match (asked, done) {
+        if let Some(word) = self.keys_answered(asked, done, window, cx) {
+            self.say_of_keys(word);
+        }
+        match self.background.next.take() {
+            Some(next) => self.background.ask(next),
+            None => self.sync_keys(),
+        }
+    }
+
+    fn keys_answered(
+        &mut self,
+        asked: Asked,
+        done: Result<(), NotKeys>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<SharedString> {
+        Some(match (asked, done) {
             (Asked::Chosen(keys), Ok(())) => {
                 self.background.now.keys = KeysNow {
                     wanted: keys,
@@ -201,21 +242,26 @@ impl Shell {
             }
             (Asked::Again(keys), Ok(())) => words::SHORTCUT_USABLE.with(&[&keys.word().text()]),
             (Asked::Chosen(Some(keys)), Err(why)) => {
-                words::KEYS_NOT.with(&[&keys.word().text(), &why.word().text()])
+                words::KEYS_NOT.with(&[&keys.word().text(), &why.why()])
             }
             (Asked::Again(keys), Err(why)) => {
-                words::SHORTCUT_UNUSABLE.with(&[&keys.word().text(), &why.word().text()])
+                words::SHORTCUT_UNUSABLE.with(&[&keys.word().text(), &why.why()])
             }
             (Asked::Kept(keys), done) => {
                 self.background.now.keys = KeysNow {
                     wanted: keys,
                     why: done.err(),
                 };
-                return self.sync_keys();
+                return None;
             }
-            (Asked::Chosen(None), Err(_)) => return,
-        };
-        self.say_of_keys(word);
+            (Asked::Void, _) => {
+                let kept = Keys::of_choice(self.settings.value(SHORTCUT));
+                // Unless something was chosen after that.
+                self.background.next.get_or_insert(Asked::Kept(kept));
+                return None;
+            }
+            (Asked::Chosen(None), Err(_)) => return None,
+        })
     }
 
     fn say_of_keys(&mut self, word: SharedString) {
@@ -242,7 +288,7 @@ impl Shell {
             Err(no) => self.say_of_keys(words::KEYS_NOT_THESE.with(&[&no.word().text()])),
             Ok(keys) => match layouts::writes(keys) {
                 Some(what) => {
-                    let why = words::KEYS_WRITE.with(&[&what]);
+                    let why = NotKeys::Writes(what).why();
                     self.say_of_keys(words::KEYS_NOT.with(&[&keys.word().text(), &why]));
                 }
                 None => {
@@ -286,9 +332,7 @@ impl Shell {
         }
         let on = !self.background.stays();
         self.background.of_stay = SharedString::default();
-        // Until the other process has said so itself.
-        self.background.now.asked = Some(on);
-        self.background.way.say(ToResident::Stay(on));
+        self.background.ask_to_stay(on);
         cx.notify();
     }
 
@@ -296,9 +340,13 @@ impl Shell {
     pub(super) fn reset_background(&mut self) {
         self.background.is_choosing = false;
         self.background.of_keys = SharedString::default();
+        // What was chosen before is not to come back with its answer.
+        self.background.next = None;
+        if let Some((_, asked)) = &mut self.background.asked {
+            *asked = Asked::Void;
+        }
         if self.background.stays() {
-            self.background.now.asked = Some(false);
-            self.background.way.say(ToResident::Stay(false));
+            self.background.ask_to_stay(false);
         }
     }
 
@@ -422,7 +470,7 @@ impl Shell {
             (None, _) => words::OFF.text(),
             (Some(keys), None) => keys.word().text(),
             (Some(keys), Some(why)) => {
-                words::SHORTCUT_UNUSABLE.with(&[&keys.word().text(), &why.word().text()])
+                words::SHORTCUT_UNUSABLE.with(&[&keys.word().text(), &why.why()])
             }
         };
         let unsaved = self.settings.is_unsaved(SHORTCUT);

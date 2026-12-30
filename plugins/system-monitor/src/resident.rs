@@ -21,7 +21,7 @@ use ft_plugin_guest::Remote;
 use crate::between::{Hello, ToWindow};
 use crate::diagnostics::{self, note, Event as Noted};
 use crate::disk::Folder;
-use crate::keys::{Keys, NotKeys};
+use crate::keys::{layouts, Keys, NotKeys};
 use crate::running::{self, Process};
 use crate::settings::store::{Failure, State, Store};
 use crate::settings::{ITEMS, SHORTCUT};
@@ -251,20 +251,26 @@ impl Hands for Machine {
     }
 
     fn keys(&mut self, keys: Option<Keys>) -> Result<(), NotKeys> {
-        let done = self.tray.keys(keys);
+        // There may be another layout since one of the settings was chosen. It stays the one that is chosen, and is not had.
+        let written = keys.and_then(layouts::writes);
+        let done = match written {
+            Some(what) => Err(NotKeys::Writes(what)),
+            None => self.tray.keys(keys),
+        };
         // Only that it failed and why, and never which it was (SM-REQ-939).
         if let Err(why) = done {
             note(Noted::KeysNotGiven(match why {
                 NotKeys::Taken => 0,
                 NotKeys::Refused(code) => code,
+                NotKeys::Writes(_) => -1,
             }));
         }
         done
     }
 
-    fn reads(&mut self) {
+    fn reads(&mut self, after: u64) {
         let (folder, way) = (self.folder.clone(), self.way.clone());
-        std::thread::spawn(move || way.send(Event::Read(kept_keys(folder))));
+        std::thread::spawn(move || way.send(Event::Read(after, kept_keys(folder))));
     }
 
     fn stay(&mut self, on: bool) {

@@ -7,7 +7,7 @@ use super::Keys;
 
 /// What the combination writes with one of the layouts this person has. One without Ctrl writes nothing: with Alt alone it
 /// is for the menus.
-pub fn writes(keys: Keys) -> Option<String> {
+pub fn writes(keys: Keys) -> Option<char> {
     all()
         .into_iter()
         .find_map(|layout| with_layout(keys, layout))
@@ -24,7 +24,7 @@ fn all() -> Vec<HKL> {
     }
 }
 
-fn with_layout(keys: Keys, layout: HKL) -> Option<String> {
+fn with_layout(keys: Keys, layout: HKL) -> Option<char> {
     /// Leaves what was pressed before as it is, for the program that has the keyboard.
     const CHANGES_NOTHING: u32 = 1 << 2;
     let [ctrl, alt, shift] = keys.with();
@@ -57,8 +57,8 @@ fn with_layout(keys: Keys, layout: HKL) -> Option<String> {
     };
     let text = String::from_utf16_lossy(&out[..count]);
     // Ctrl with a letter is one of the old signs for a machine, which nobody writes.
-    let is_written = !text.is_empty() && !text.chars().any(char::is_control);
-    is_written.then_some(text)
+    let is_written = !text.chars().any(char::is_control);
+    text.chars().next().filter(|_| is_written)
 }
 
 #[cfg(test)]
@@ -83,8 +83,8 @@ mod tests {
         };
         let of = |with, key: u8| Keys::of(with, key.into()).unwrap();
         let both = [true, true, false];
-        assert_eq!(with_layout(of(both, b'Q'), german).as_deref(), Some("@"));
-        assert_eq!(with_layout(of(both, b'E'), german).as_deref(), Some("€"));
+        assert_eq!(with_layout(of(both, b'Q'), german), Some('@'));
+        assert_eq!(with_layout(of(both, b'E'), german), Some('€'));
         assert_eq!(with_layout(of(both, b'K'), german), None);
         assert_eq!(with_layout(of([true, false, true], b'Q'), german), None);
         assert_eq!(with_layout(of([false, true, true], b'Q'), german), None);
