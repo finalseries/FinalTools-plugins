@@ -9,6 +9,7 @@ pub mod shots;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
@@ -84,11 +85,13 @@ pub struct Run {
 struct Folder(PathBuf);
 
 impl Folder {
-    /// One that was not there: it is removed with all that is in it.
+    /// One that was not there: it is removed with all that is in it. No number comes twice in a process: Windows lets no
+    /// folder be made in the place of one that another test is removing just then.
     fn new() -> Folder {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
         let path =
             |n| std::env::temp_dir().join(format!("ft-plugin-run-{}-{n}", std::process::id()));
-        (0..)
+        std::iter::repeat_with(|| NEXT.fetch_add(1, Ordering::Relaxed))
             .map(path)
             .find_map(|path| match std::fs::create_dir(&path) {
                 Ok(()) => Some(Folder(path)),

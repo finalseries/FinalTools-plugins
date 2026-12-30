@@ -601,6 +601,10 @@ impl Panel {
 
     /// Has the program ready of the one that is chosen, as it is to answer, and ends those nobody waits for.
     pub fn tend(&mut self, wait: Duration) {
+        if !self.seen {
+            // The page of the settings asks nobody anything.
+            return;
+        }
         for who in Who::ALL {
             let wish = self.wish(who, wait);
             let talk = &self.talks[who as usize];

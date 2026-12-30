@@ -184,9 +184,7 @@ impl Panel {
             }
             _ => {}
         }
-        if self.seen {
-            self.tend(STAY);
-        }
+        self.tend(STAY);
         self.save();
         self.show();
         Ok(())

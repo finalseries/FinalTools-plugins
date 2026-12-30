@@ -1982,7 +1982,16 @@ fn the_page_sets_what_is_kept_without_a_panel_or_a_program() {
     set(&mut panel, "key.grok", Set::Text(typed)).unwrap();
     let page = serde_json::to_string(&panel.page()).unwrap();
     assert!(!page.contains(key(Who::Grok)), "a key is never shown");
-    let last = saved().pop().unwrap();
+    // Each of them is kept, which the page is told of as well.
+    let mut all = Vec::new();
+    for (message, bytes) in sent() {
+        if let FromPlugin::Save { request } = message {
+            let outcome = SaveOutcome::Saved;
+            panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+            all.push(Kept::read(&bytes).unwrap());
+        }
+    }
+    let last = all.pop().unwrap();
     assert_eq!(last.first, Some(Who::Claude));
     assert_eq!(last.first_model, Some((Who::Claude, "haiku".into())));
     assert!(last.at_once && last.of(Who::Claude).deep);

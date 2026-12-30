@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use ft_plugin_guest::core::protocol::{
     HttpOutcome, Level as Loud, PictureId, RecordOutcome, RequestId, SaveOutcome,
 };
+use ft_plugin_guest::core::settings::Page;
 use ft_plugin_guest::core::ui::Tree;
 use ft_plugin_guest::Remote;
 use tinyimg_core::{size_text, Probe};
@@ -62,9 +63,12 @@ pub struct State {
     pub keeps: bool,
     /// The key in the last record read from or acknowledged by the host.
     pub confirmed_key: String,
+    /// What the host has, or was handed last.
     saved: Vec<u8>,
-    saving: Option<(RequestId, Vec<u8>)>,
+    saving: Option<RequestId>,
     drawn: Option<Tree>,
+    /// The page of the settings that is shown.
+    pub page: Option<Page>,
     pub dirty: bool,
 }
 
@@ -230,6 +234,7 @@ impl State {
             saved: Vec::new(),
             saving: None,
             drawn: None,
+            page: None,
             dirty: false,
         }
     }
@@ -280,6 +285,7 @@ impl State {
             (self.settings, self.keeps) = (old.settings, old.keeps);
             (self.saved, self.saving) = (old.saved, old.saving);
             (self.confirmed_key, self.cloud_count) = (old.confirmed_key, old.cloud_count);
+            self.page = old.page;
         }
     }
 
@@ -352,24 +358,24 @@ impl State {
         self.key_editing = true;
     }
 
-    /// Hands the settings to the host when they changed, but not each letter of a key.
+    /// Hands the settings to the host when they changed, but not each letter of a key. At once, though the one before may not be
+    /// answered yet: the person can close them at any moment, and the host saves them in order.
     pub fn save(&mut self) {
         let typing = !self.apart && self.key_editing && !self.settings.key.is_empty();
-        if !self.keeps || self.saving.is_some() || typing {
+        if !self.keeps || typing {
             return;
         }
         let record = self.settings.encode();
         if record != self.saved {
             let request = self.request();
             self.remote.save(request, &record);
-            self.saving = Some((request, record));
+            (self.saving, self.saved) = (Some(request), record);
         }
     }
 
     pub fn on_saved(&mut self, request: RequestId, outcome: SaveOutcome) {
-        if let Some((_, record)) = self.saving.take_if(|(r, _)| *r == request) {
-            // Not tried again until something changes.
-            self.saved = record;
+        // What became of one before the last does not matter: the last has everything. It is not tried again until something changes.
+        if self.saving.take_if(|r| *r == request).is_some() {
             if outcome == SaveOutcome::Saved {
                 self.confirmed_key = Settings::decode(&self.saved).key;
             } else {

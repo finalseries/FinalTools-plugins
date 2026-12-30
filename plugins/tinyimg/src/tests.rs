@@ -1380,12 +1380,12 @@ fn the_settings_and_the_key_are_there_the_next_time() {
     panel.click("smaller");
     let (request, _) = panel.record().expect("saved");
     panel.click("cloud");
-    assert!(panel.record().is_none(), "one at a time");
-    let outcome = SaveOutcome::Saved;
-    panel.tell(ToPlugin::Saved { request, outcome }, &[]);
-    let (request, _) = panel.record().expect("then the change made meanwhile");
-    let outcome = SaveOutcome::Saved;
-    panel.tell(ToPlugin::Saved { request, outcome }, &[]);
+    let (last, _) = panel.record().expect("at once: it may be closed now");
+    for request in [request, last] {
+        let outcome = SaveOutcome::Saved;
+        panel.tell(ToPlugin::Saved { request, outcome }, &[]);
+        assert!(panel.record().is_none(), "nothing is left");
+    }
     for value in ["s", "se", "sec"] {
         let (id, value) = ("key".into(), value.into());
         panel.event(Event::Changed { id, value });
@@ -1573,18 +1573,19 @@ fn the_settings_are_kept_without_a_panel() {
     sheet.tell(saved(request), &[]);
     sheet.set("cloud", Value::On(true));
     assert!(sheet.detail("cloud").contains("不会上传"));
-    let (request, _) = sheet.panel.record().expect("saved");
     sheet.set("key", Value::Text("密钥".into()));
     assert!(sheet.page.trouble.as_ref().unwrap().text.contains("不像"));
     sheet.set("key", Value::Text(" k3y ".into()));
     let row = &sheet.page.row("key").unwrap().kind;
     assert!(matches!(row, Row::Secret { filled: true, .. }));
     assert!(!serde_json::to_string(&sheet.page).unwrap().contains("k3y"));
-    sheet.tell(saved(request), &[]);
-    let (_, record) = sheet.panel.record().expect("what came meanwhile");
-    let kept = crate::settings::Settings::decode(&record);
-    assert_eq!((kept.replace, kept.cloud, &*kept.key), (true, true, "k3y"));
+    // Closed before the host said that it has the one before.
     sheet.tell(ToPlugin::SettingsClose { session: 1 }, &[]);
+    let out = std::mem::take(&mut sheet.panel.out).into_iter();
+    let saves = out.filter(|(m, _)| matches!(m, FromPlugin::Save { .. }));
+    let mut records = saves.map(|(_, record)| crate::settings::Settings::decode(&record));
+    let kept = records.next_back().expect("saved");
+    assert_eq!((kept.replace, kept.cloud, &*kept.key), (true, true, "k3y"));
     assert!(sheet.panel.plugin.shared.lock().settings.key.is_empty());
 }
 
@@ -1603,7 +1604,12 @@ fn a_panel_beside_the_settings_does_what_they_say() {
     assert!(sheet.panel.text("place-meaning").contains("我的扩展"));
     sheet.panel.drop(&[&path]);
     sheet.panel.work();
-    assert_eq!(sheet.panel.requests().len(), 1, "to Tinify");
+    let mut requests = sheet.panel.requests();
+    assert_eq!(requests.len(), 1, "to Tinify");
+    let count = [("Compression-Count", "7")];
+    sheet.panel.answer(requests.remove(0).0, 429, &count, &[]);
+    sheet.tell(ToPlugin::Input { text: "".into() }, &[]);
+    assert!(sheet.detail("key").contains("本月已用 7 次"), "at once");
     sheet.set("cloud", Value::On(false));
     assert!(sheet.panel.tree.find("smaller").is_some());
     sheet.panel.click("lossless");

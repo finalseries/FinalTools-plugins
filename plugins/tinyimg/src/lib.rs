@@ -307,6 +307,15 @@ impl Plugin for TinyImg {
             }
         }
         self.go_on(self.shared.lock());
+        // How often Tinify was used this month is there too.
+        let mut state = self.shared.lock();
+        if state.page.is_some() {
+            let page = page::page(&state);
+            if state.page.as_ref() != Some(&page) {
+                state.remote.settings(page.clone());
+                state.page = Some(page);
+            }
+        }
     }
 
     fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {
@@ -317,7 +326,10 @@ impl Plugin for TinyImg {
     }
 
     fn settings(&mut self, _: &mut Host) -> Page {
-        page::page(&self.shared.lock())
+        let mut state = self.shared.lock();
+        let page = page::page(&state);
+        state.page = Some(page.clone());
+        page
     }
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
@@ -328,7 +340,9 @@ impl Plugin for TinyImg {
     }
 
     fn settings_closed(&mut self, _: &mut Host) {
-        self.shared.lock().settings_closed();
+        let mut state = self.shared.lock();
+        state.page = None;
+        state.settings_closed();
     }
 
     fn quit(&mut self, _: &mut Host) {
