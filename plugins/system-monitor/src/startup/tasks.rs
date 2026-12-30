@@ -94,6 +94,8 @@ impl Reader {
         }
         self.reads += 1;
         let ruled = roots.ruled();
+        // Windows starts them together with those of the person, and passes them over with those (SM-REQ-730).
+        let is_passed = roots.passed().user_run;
         for family in roots.families()? {
             let states = roots.tasks(&family)?;
             let family = String::from_utf16_lossy(&family);
@@ -116,7 +118,13 @@ impl Reader {
                 // Then all that is known is of which there is a state.
                 out.extend(states.into_iter().map(|(id, state)| {
                     let state = under(ruled, None, state);
-                    of_task(key(&id), Outside::of(&family, SHORT), state, None)
+                    of_task(
+                        key(&id),
+                        Outside::of(&family, SHORT),
+                        state,
+                        None,
+                        is_passed,
+                    )
                 }));
                 continue;
             };
@@ -135,6 +143,7 @@ impl Reader {
                     of.name.clone(),
                     under(ruled, Some(of.trust), state),
                     of.program.clone(),
+                    is_passed,
                 ));
             }
             self.known.insert(package, named);

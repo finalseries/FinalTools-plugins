@@ -425,7 +425,13 @@ pub fn now(roots: &Roots, awake: &Awake, key: &Key) -> Result<Option<What>, NotR
 }
 
 /// How a task of a package is, which is told by other numbers.
-pub fn of_task(key: Key, name: Outside, state: Task, program: Option<Vec<u16>>) -> Item {
+pub fn of_task(
+    key: Key,
+    name: Outside,
+    state: Task,
+    program: Option<Vec<u16>>,
+    is_passed: bool,
+) -> Item {
     Item {
         name,
         what: What::Unknown,
@@ -440,7 +446,7 @@ pub fn of_task(key: Key, name: Outside, state: Task, program: Option<Vec<u16>>) 
         bad: None,
         is_damaged: false,
         program: program.map_or(Program::Unsure, known),
-        is_passed: false,
+        is_passed,
         key,
     }
 }
