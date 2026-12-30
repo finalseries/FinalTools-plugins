@@ -137,6 +137,7 @@ fn host(
     before: Option<(Is, u32)>,
     after: (Is, u32),
     processes: Option<&HashMap<u32, (Identity, &Raw)>>,
+    names: &mut HashMap<u32, Arc<Outside>>,
 ) -> Host {
     let (is, pid) = after;
     if is == Is::Stopped {
@@ -156,7 +157,11 @@ fn host(
     match processes.get(&pid) {
         None => unsure(Doubt::Changing),
         Some((id, _)) if !id.is_known() => unsure(Doubt::Unread),
-        Some((id, raw)) => Host::Of(*id, Arc::new(Outside::new(&raw.name, LONG))),
+        Some((id, raw)) => {
+            let name = names.entry(pid);
+            let name = name.or_insert_with(|| Arc::new(Outside::new(&raw.name, LONG)));
+            Host::Of(*id, name.clone())
+        }
     }
 }
 
@@ -178,10 +183,7 @@ fn together(
     let mut names: HashMap<u32, Arc<Outside>> = HashMap::new();
     let service = |s: &RawService| {
         let was = before.get(&*s.name).copied();
-        let mut host = host(was, of(s), processes.as_ref());
-        if let Host::Of(id, name) = &mut host {
-            *name = names.entry(id.pid).or_insert_with(|| name.clone()).clone();
-        }
+        let host = host(was, of(s), processes.as_ref(), &mut names);
         Arc::new(Service {
             key: key(&s.name),
             name: Arc::new(Outside::new(&s.name, LONG)),

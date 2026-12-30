@@ -1,6 +1,7 @@
 //! One process looked at closer: all that is known of it, or why something is not (SM-REQ-420). The fields are one stop of
 //! the keyboard; from there each can be come to, read and copied.
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -46,7 +47,7 @@ pub struct Closer {
     pub at: usize,
     scroll: ScrollHandle,
     /// The one of its services the keyboard is at.
-    pub service: Option<Key>,
+    pub service: RefCell<Option<Key>>,
     pub services: ScrollHandle,
 }
 
@@ -57,7 +58,7 @@ impl Closer {
             fate: Fate::Here,
             at: 0,
             scroll: ScrollHandle::new(),
-            service: None,
+            service: RefCell::default(),
             services: ScrollHandle::new(),
         }
     }

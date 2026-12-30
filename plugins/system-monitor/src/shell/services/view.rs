@@ -34,6 +34,10 @@ impl Column for Field {
         self.is_of_others()
     }
 
+    fn is_number(self) -> bool {
+        self == Field::Pid
+    }
+
     fn what(self) -> Option<Word> {
         match self {
             Field::Trigger => Some(words::TRIGGER_WHAT),

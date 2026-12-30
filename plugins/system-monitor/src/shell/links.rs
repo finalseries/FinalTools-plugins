@@ -12,19 +12,22 @@ use std::time::{Duration, Instant};
 
 use gpui::{Context, SharedString, Task, Window};
 
-use super::listed::List;
+use super::listed::{Fate, List};
 use super::processes::Pause;
 use super::services::lacking;
 use super::{Letter, Page, Shell, LINKS_ORDER, LINKS_SORT};
 use crate::links::hub::{Hub, Snapshot};
 use crate::links::table::{Field, Only, COLUMNS};
-use crate::links::{Kind, Link};
+use crate::links::{Key, Kind, Link};
 use crate::processes::field::{Part, State as Lacking};
 use crate::services::{Hosted, Service};
 use crate::settings::Settings;
 use crate::source::Shown;
 use crate::theme::Palette;
 use crate::words;
+
+/// The services in one process. None when it is of none.
+type Several = Option<Arc<Vec<Arc<Service>>>>;
 
 /// What is of this page alone among those that are a list.
 pub struct OfLinks;
@@ -37,6 +40,9 @@ pub struct Links {
     kinds: Vec<(Kind, Shown<()>)>,
     /// Which services run in which process, as of what is shown.
     pub hosted: Shown<Arc<Hosted>>,
+    /// Those of the one that is looked at closer, as they were when it was last there: afterwards there may be others in the
+    /// same process.
+    before: Option<(Key, Several)>,
     /// Tests give the pages what they show, unless they want it read.
     #[cfg(test)]
     pub is_read: bool,
@@ -56,6 +62,7 @@ impl Links {
             only: Only::default(),
             kinds: Vec::new(),
             hosted: Shown::Reading,
+            before: None,
             #[cfg(test)]
             is_read: false,
         }
@@ -64,6 +71,23 @@ impl Links {
     /// The services of its process, if it is certain which that is.
     fn services_of(&self, of: &Link) -> Option<&Arc<Vec<Arc<Service>>>> {
         self.hosted.as_ref().value()?.of(of.host.id()?)
+    }
+
+    /// Those of one that is over. None when they were never known, and none inside when there were none.
+    fn services_before(&self, of: &Link) -> Option<&Several> {
+        let before = self.before.as_ref().filter(|(key, _)| *key == of.key);
+        before.map(|(_, all)| all)
+    }
+
+    fn note_services(&mut self) {
+        let closer = self.page.closer.as_ref();
+        let Some(of) = closer.filter(|closer| closer.fate == Fate::Here) else {
+            return;
+        };
+        if matches!(self.hosted, Shown::Value(_)) {
+            let all = self.services_of(&of.row).cloned();
+            self.before = Some((of.row.key.clone(), all));
+        }
     }
 }
 
@@ -151,7 +175,13 @@ impl Shell {
             let shown = kinds.iter().find(|(of, _)| *of == kind);
             lacking(&shown?.1)
         };
+        // As they are shown now, should it be over already. Later ones are of it only once it is known to be still there.
+        let closer = self.links.page.closer.as_ref();
+        if closer.is_some_and(|closer| self.links.services_before(&closer.row).is_none()) {
+            self.links.note_services();
+        }
         self.take_rows::<OfLinks>(snapshot.rows, |key| why(Kind::of(key)), snapshot.clock, cx);
+        self.links.note_services();
     }
 
     fn pause_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -195,14 +225,18 @@ impl Shell {
     }
 
     /// Those of the process of the one that is looked at closer, one after the other.
-    fn services_cell(&self, of: &Link) -> Vec<Part> {
+    fn services_now(&self, of: &Link) -> Vec<Part> {
+        match lacking(&self.links.hosted).filter(|_| of.host.id().is_some()) {
+            Some(why) => vec![Part::State(why)],
+            None => self.services_cell(of, &self.links.services_of(of).cloned()),
+        }
+    }
+
+    fn services_cell(&self, of: &Link, all: &Several) -> Vec<Part> {
         if of.host.id().is_none() {
             return of.host.name_cell();
         }
-        if let Some(why) = lacking(&self.links.hosted) {
-            return vec![Part::State(why)];
-        }
-        let Some(all) = self.links.services_of(of) else {
+        let Some(all) = all else {
             return vec![Part::Own(words::NO_SERVICES.text())];
         };
         let mut parts = Vec::with_capacity(all.len() * 2);

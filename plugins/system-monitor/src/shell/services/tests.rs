@@ -471,6 +471,29 @@ fn no_other_takes_the_place_of_one_that_is_gone(cx: &mut TestAppContext) {
     assert!(copied.contains("alpha"), "{copied}");
 }
 
+/// The first is chosen as well, although no key was pressed yet.
+#[gpui::test]
+fn no_other_takes_the_place_of_the_first_when_that_is_gone(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, taken) = open(&stage, cx);
+    beside(&shell, cx, &four());
+    tab_to(&shell, cx, super::super::processes::LIST);
+    key(cx, "home");
+    key(cx, "down");
+    settle(cx);
+    key(cx, "enter");
+    tab_to(&shell, cx, "closer-services");
+    let mut left = four();
+    left.retain(|row| row.of.name.shown() != "alpha");
+    let left = hosted(&left);
+    shell.update(cx, |s, cx| s.show_hosted(left, cx));
+    settle(cx);
+    key(cx, "ctrl-c");
+    let word = shell.update(cx, |s, _| s.processes.word.to_string());
+    assert_eq!(word, words::NOT_COPIED_SERVICE_GONE.text().as_str());
+    assert!(taken.lock().unwrap().is_empty());
+}
+
 /// SM-REQ-812: not known is not none.
 #[gpui::test]
 fn what_is_not_known_of_a_process_is_said(cx: &mut TestAppContext) {

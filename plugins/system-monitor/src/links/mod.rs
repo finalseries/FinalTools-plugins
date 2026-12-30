@@ -109,7 +109,7 @@ pub enum Reach {
 
 pub fn reach(of: &End) -> Reach {
     // One of IPv4 in an address of IPv6 is that one here too.
-    match of.address {
+    match of.address.to_canonical() {
         address if address.is_unspecified() => Reach::All,
         address if address.is_loopback() => Reach::Own,
         _ => Reach::One,
@@ -596,7 +596,8 @@ pub(crate) mod tests {
             ("127.255.0.9", Reach::Own),
             ("::1", Reach::Own),
             ("10.0.0.1", Reach::One),
-            ("::ffff:127.0.0.1", Reach::One),
+            ("::ffff:127.0.0.1", Reach::Own),
+            ("::ffff:10.0.0.1", Reach::One),
             ("::2", Reach::One),
         ] {
             assert_eq!(reach(&end(address, 1)), is, "{address}");

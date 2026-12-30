@@ -200,6 +200,22 @@ fn command(names: &str) -> String {
     format!(r#""{own}" service_host --exact --ignored --nocapture names={names}"#)
 }
 
+/// All that one of that name may be made to run, by this test alone.
+fn commands(name: &str) -> Vec<String> {
+    match name {
+        // Without the marks around it, and with a space in it.
+        "SmUnquoted" => vec![command(name)
+            .replace('"', "")
+            .replace(r"\bin\", r"\with space\")],
+        "SmNet" => vec![r"\\127.0.0.1\smshare\hosted.exe names=SmNet".to_owned()],
+        "SmSecret" => vec![format!("{} pass={SECRET}", command(name))],
+        "SmPairA" | "SmPairB" => vec![command("SmPairA,SmPairB")],
+        "SmAgain" => vec![command(name), format!("{} the-second", command(name))],
+        _ if name.starts_with("SmMany") => vec![command("SmMany*100")],
+        _ => vec![command(name)],
+    }
+}
+
 struct New<'a> {
     name: String,
     display: &'a str,
@@ -219,7 +235,7 @@ impl New<'_> {
             display: "",
             kind: SERVICE_WIN32_OWN_PROCESS,
             start: SERVICE_DEMAND_START,
-            command: command(name),
+            command: commands(name).remove(0),
             about: "",
             account: None,
             rights: None,
@@ -312,8 +328,8 @@ fn is_there(name: &str) -> bool {
     of(name, SERVICE_START).is_ok()
 }
 
-/// Whether it was put there by [`New::put`]: only that runs this program with names for it. It is asked of the registry, as
-/// some of them do not say what they run.
+/// Whether it was put there by [`New::put`]: it runs this very program, with the very words this test gives one of that name.
+/// It is asked of the registry, as some of them do not say what they run.
 fn is_own(name: &str) -> bool {
     let key = HSTRING::from(format!(r"SYSTEM\CurrentControlSet\Services\{name}"));
     let mut path = vec![0_u16; 1024];
@@ -337,8 +353,9 @@ fn is_own(name: &str) -> bool {
         // At least twice as long, whatever it says: it may be another by the next time.
         path.resize((path.len() * 2).max(bytes as usize / 2 + 1), 0);
     };
-    let path = String::from_utf16_lossy(&path);
-    read.is_ok() && path.contains("hosted") && path.contains(" names=Sm")
+    let long = path.iter().position(|unit| *unit == 0);
+    let path = String::from_utf16_lossy(&path[..long.unwrap_or(path.len())]);
+    read.is_ok() && commands(name).contains(&path)
 }
 
 fn removes(name: &str) {
@@ -441,22 +458,10 @@ fn puts_them_there() {
     .put();
     New::of("SmTrigger").put();
     output(&["sc.exe", "triggerinfo", "SmTrigger", "start/networkon"]);
-    let spaced = command("SmUnquoted")
-        .replace('"', "")
-        .replace(r"\bin\", r"\with space\");
-    New {
-        command: spaced,
-        ..New::of("SmUnquoted")
-    }
-    .put();
+    New::of("SmUnquoted").put();
     New::of("SmBare").put();
     New::of(&long_name()).put();
-    let far = r"\\127.0.0.1\smshare\hosted.exe names=SmNet".to_owned();
-    New {
-        command: far,
-        ..New::of("SmNet")
-    }
-    .put();
+    New::of("SmNet").put();
     New {
         rights: Some(format!("(D;;LC;;;{me})")),
         ..New::of("SmHidden")
@@ -470,47 +475,41 @@ fn puts_them_there() {
     New {
         display: &shown,
         about: ABOUT,
-        command: format!("{} pass={SECRET}", command("SmSecret")),
         account: Some((&account, &password)),
         ..New::of("SmSecret")
     }
     .put();
     for name in ["SmPairA", "SmPairB"] {
-        let command = command("SmPairA,SmPairB");
         New {
             kind: SERVICE_WIN32_SHARE_PROCESS,
-            command,
             ..New::of(name)
         }
         .put();
     }
     for name in many() {
-        let command = command("SmMany*100");
         New {
             kind: SERVICE_WIN32_SHARE_PROCESS,
-            command,
             ..New::of(&name)
         }
         .put();
     }
     gone().for_each(|name| New::of(&name).put());
-    for name in [
+    let few = [
         "SmPlain",
         "SmBare",
         "SmRefused",
         "SmSecret",
         "SmPairA",
         "SmPairB",
-    ] {
-        starts(name);
-    }
-    many().for_each(|name| starts(&name));
+    ];
+    let started: Vec<String> = few.into_iter().map(str::to_owned).chain(many()).collect();
+    started.iter().for_each(|name| starts(name));
     until("all of them", LONG, || {
-        many()
-            .all(|name| state(&name) == SERVICE_RUNNING)
+        started
+            .iter()
+            .all(|name| state(name) == SERVICE_RUNNING)
             .then_some(())
     });
-    assert_eq!(state("SmSecret"), SERVICE_RUNNING);
 }
 
 #[test]
@@ -696,7 +695,7 @@ fn what_is_done_elsewhere_is_seen() {
     assert!(person.row(&format!("服务名称 {name}")).is_none());
     New {
         about: "Quite other ones.",
-        command: format!("{} the-second", command(name)),
+        command: commands(name).remove(1),
         account: Some((r"NT AUTHORITY\LocalService", "")),
         ..New::of(name)
     }
@@ -731,6 +730,11 @@ fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
         })
         .collect();
     let place = Place::new("hosted-gone");
+    // By the process, the last first: any that is said to run in `where.exe` comes before those of this program, and those
+    // that run in none come last. So it is seen without going through all of them.
+    let items = json!({"services_sort": "process", "services_order": "falling"});
+    let all = json!({"format": 1, "saved": 1, "items": items});
+    place.put("settings.json", all.to_string().as_bytes());
     let person = open(&place);
     person.presses(&t(words::SERVICES));
     for (name, pid) in gone().zip(&numbers) {
@@ -740,6 +744,16 @@ fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
             &format!("进程编号 {pid}，进程名称 hosted.exe"),
         );
     }
+    // All of them are looked for now, and not only the last.
+    person.searches(&t(words::SERVICES_SEARCH), "SmGone");
+    let found = words::SERVICES_FOUND.text();
+    let found = found.split("，").next().unwrap();
+    person.waits_for(&found.replace("{}", &GONE.to_string()), LONG);
+    until("the first of them", LONG, || {
+        let rows = person.rows();
+        let row = rows.iter().find(|row| row.name.contains("SmGone"));
+        row.filter(|row| row.name.contains("hosted.exe")).map(drop)
+    });
     let before = place.said("services.txt").len();
     place.wish("service-waits");
     until("the numbers were read", LONG, || {
@@ -753,7 +767,9 @@ fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
     let names: Vec<_> = gone().collect();
     let end = Instant::now() + seconds(5);
     while Instant::now() < end {
-        for row in person.rows() {
+        let rows = person.rows();
+        assert!(rows.iter().any(|row| row.name.contains("SmGone")));
+        for row in rows {
             assert!(!row.name.contains("where.exe"), "{row:?}");
         }
     }
@@ -843,6 +859,8 @@ fn the_other_address_is_not_in_the_history() {
     system_monitor::clipboard::copy(&units).unwrap();
     pause(1500);
     person.presses(&t(words::LINKS));
+    // Those of the other kinds are there as well, and it may be further down than what is drawn.
+    person.searches(&t(words::LINKS_SEARCH), "61001");
     person.presses_row("10.1.2.3:61001");
     person.key(ENTER);
     person.presses(&t(words::COPY_REMOTE));
@@ -859,8 +877,11 @@ fn the_other_address_is_not_in_the_history() {
     });
     pause(1500);
     let all = history();
-    assert!(all.contains(&known), "{all:?}");
-    assert!(all.iter().all(|x| !x.contains("fe80::7:52")), "{all:?}");
+    // What else is in it is nobody's business: only how many there are is told.
+    let count = all.len();
+    let is_there = |text: &str| all.iter().any(|x| x.contains(text));
+    assert!(is_there(&known), "the known one is not among {count}");
+    assert!(!is_there("fe80::7:52"), "the address is among {count}");
     person.quits();
 }
 

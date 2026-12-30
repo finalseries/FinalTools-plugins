@@ -33,6 +33,10 @@ impl Column for Field {
         matches!(self, Field::Process | Field::Services)
     }
 
+    fn is_number(self) -> bool {
+        self == Field::Pid
+    }
+
     fn what(self) -> Option<Word> {
         match self {
             Field::Reach => Some(words::REACH_WHAT),
@@ -152,7 +156,11 @@ impl Pane for OfLinks {
         );
         match (fate, field) {
             (Fate::Unknown(why), _) if is_of_now => vec![Part::State(why)],
-            (_, Field::Services) => shell.services_cell(row),
+            (Fate::Gone(_), Field::Services) => match shell.links.services_before(row) {
+                Some(all) => shell.services_cell(row, all),
+                None => vec![Part::State(Lacking::Unsure)],
+            },
+            (_, Field::Services) => shell.services_now(row),
             _ => cell(row, field, true),
         }
     }
@@ -302,7 +310,10 @@ impl Pane for OfLinks {
         if let Fate::Unknown(why) = fate {
             return vec![why.whole()];
         }
-        let services = shell.links.services_of(row);
+        let services = match fate {
+            Fate::Gone(_) => shell.links.services_before(row).and_then(Option::as_ref),
+            _ => shell.links.services_of(row),
+        };
         let is_several = services.is_some_and(|all| all.len() > 1);
         let several = is_several.then(|| words::LINK_OF_SEVERAL.text());
         several.into_iter().collect()

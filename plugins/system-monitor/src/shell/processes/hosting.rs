@@ -42,19 +42,22 @@ const LISTED: FieldList = FieldList {
             .and_then(|all| all.get(to))
             .map(|of| of.key.clone());
         if let Some(closer) = &mut this.processes.closer {
-            closer.service = key;
+            closer.service.replace(key);
             this.processes.moved.set(true);
         }
     },
     enter: Some(|this, _, window, cx| this.go_to_service_of_closer(window, cx)),
 };
 
-/// The one the keyboard was at may be somewhere else now. If it is gone, no other takes its place by itself.
+/// The one the keyboard was at may be somewhere else now. If it is gone, no other takes its place by itself. It is at the
+/// first that was there as they were first shown.
 fn place_of(closer: &Closer, all: &[Arc<Service>]) -> Option<usize> {
-    match &closer.service {
-        Some(key) => all.iter().position(|of| of.key == *key),
-        None => Some(0),
-    }
+    let mut at = closer.service.borrow_mut();
+    let key = match &*at {
+        Some(key) => key,
+        None => at.insert(all.first()?.key.clone()),
+    };
+    all.iter().position(|of| of.key == *key)
 }
 
 impl Processes {

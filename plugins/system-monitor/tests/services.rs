@@ -24,6 +24,7 @@ use system_monitor::services;
 use system_monitor::source::Shown;
 use system_monitor::words::{self, Word};
 use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -158,11 +159,24 @@ fn output(line: &[&str]) -> String {
 
 type Told = BTreeMap<String, (u32, u32)>;
 
-/// Each by its name: its state, and the number of its process.
+/// Text of older programs, which is in the letters of the console of this computer.
+fn letters(bytes: &[u8]) -> String {
+    let mut out = vec![0; bytes.len()];
+    // SAFETY: both outlive the call. There are never more units than bytes.
+    let long = unsafe { MultiByteToWideChar(CP_OEMCP, Default::default(), bytes, Some(&mut out)) };
+    String::from_utf16(&out[..long as usize]).unwrap()
+}
+
+/// Each by its name: its state, and the number of its process. `bufsize=` is only how much it asks for at a time: it asks
+/// again until it has them all, and with 1,000 it tells of as many as with 200,000.
 fn told_by_sc() -> Told {
-    let all = output(&[
-        "sc.exe", "queryex", "type=", "service", "state=", "all", "bufsize=", "200000",
-    ]);
+    let done = Command::new("sc.exe")
+        .args(["queryex", "type=", "service", "state=", "all"])
+        .args(["bufsize=", "200000"])
+        .output()
+        .unwrap();
+    assert!(done.status.success(), "{done:?}");
+    let all = letters(&done.stdout);
     let mut told = Told::new();
     let mut name = String::new();
     for line in all.lines() {

@@ -141,16 +141,7 @@ pub static ITEMS: [Item; 25] = [
         key: "processes_order",
         name: words::ORDER,
         what: words::ORDER_WHAT,
-        choices: &[
-            Choice {
-                raw: "\"falling\"",
-                name: words::FALLING,
-            },
-            Choice {
-                raw: "\"rising\"",
-                name: words::RISING,
-            },
-        ],
+        choices: &ORDERS,
         default: 0,
     },
     Item {
@@ -221,16 +212,7 @@ pub static ITEMS: [Item; 25] = [
         key: "services_order",
         name: words::SERVICES_ORDER,
         what: words::ORDER_WHAT,
-        choices: &[
-            Choice {
-                raw: "\"falling\"",
-                name: words::FALLING,
-            },
-            Choice {
-                raw: "\"rising\"",
-                name: words::RISING,
-            },
-        ],
+        choices: &ORDERS,
         default: 1,
     },
     Item {
@@ -269,16 +251,7 @@ pub static ITEMS: [Item; 25] = [
         key: "links_order",
         name: words::LINKS_ORDER,
         what: words::ORDER_WHAT,
-        choices: &[
-            Choice {
-                raw: "\"falling\"",
-                name: words::FALLING,
-            },
-            Choice {
-                raw: "\"rising\"",
-                name: words::RISING,
-            },
-        ],
+        choices: &ORDERS,
         default: 1,
     },
     column("processes_show_pid", Field::Pid, true),
@@ -295,6 +268,18 @@ pub static ITEMS: [Item; 25] = [
     column("processes_show_threads", Field::Threads, false),
     column("processes_show_description", Field::Description, false),
     column("processes_show_company", Field::Company, false),
+];
+
+/// In which direction a list is: the first is that the largest comes first.
+const ORDERS: [Choice; 2] = [
+    Choice {
+        raw: "\"falling\"",
+        name: words::FALLING,
+    },
+    Choice {
+        raw: "\"rising\"",
+        name: words::RISING,
+    },
 ];
 
 const fn by(raw: &'static str, field: Field) -> Choice {

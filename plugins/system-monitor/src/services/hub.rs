@@ -52,6 +52,8 @@ pub struct Hub {
     came: HashMap<Key, Instant>,
     /// Those there were when that could last be read, however often it could not since.
     last: Option<HashSet<Key>>,
+    /// They could not be read since then: any of them may be another of the same name by now.
+    is_broken: bool,
     asked: Option<Instant>,
     asked_configs: Option<Instant>,
     pace: Option<Pace>,
@@ -86,6 +88,7 @@ impl Hub {
             file: None,
             came: HashMap::new(),
             last: None,
+            is_broken: false,
             asked: None,
             asked_configs: None,
             pace: None,
@@ -162,15 +165,18 @@ impl Hub {
         self.new.take_if(is_time).is_some()
     }
 
-    /// Notes which of them were not there the last time. One that came while they could not be read is one of these.
+    /// Notes which of them were not there the last time. When they could not be read since, that is not known of any.
     fn compare(&mut self, now: Instant) {
-        let Shown::Value(states) = self.states.shown(now) else {
-            return;
+        let states = match self.states.shown(now) {
+            Shown::Value(states) => states,
+            Shown::Unavailable(_) => return self.is_broken = true,
+            Shown::Reading => return,
         };
         let all: HashSet<Key> = states.all.iter().map(|s| s.key.clone()).collect();
         self.came.retain(|key, _| all.contains(key));
         if let Some(last) = &self.last {
-            let new = all.iter().filter(|key| !last.contains(*key));
+            let is_broken = std::mem::take(&mut self.is_broken);
+            let new = all.iter().filter(|key| is_broken || !last.contains(*key));
             self.came.extend(new.map(|key| (key.clone(), now)));
         }
         self.last = Some(all);
@@ -300,20 +306,27 @@ mod tests {
         hub.configs
             .give(Ok(configs(&["a", "b"], "old")), at(0), gap);
         assert_eq!(description(&hub, "a", at(1)).as_deref(), Some("old"));
-        // It went, the next time nothing could be read, and then there is one of that name again.
+        // It went, and then there is one of that name again.
         give(&mut hub, Ok(&["b"]), 3);
-        give(&mut hub, Err(Lack::Unknown), 4);
         give(&mut hub, Ok(&["a", "b"]), 5);
         assert_eq!(description(&hub, "a", at(6)), None, "it is read anew");
         assert_eq!(description(&hub, "b", at(6)).as_deref(), Some("old"));
         hub.configs
             .give(Ok(configs(&["a", "b"], "new")), at(7), gap);
         assert_eq!(description(&hub, "a", at(8)).as_deref(), Some("new"));
+        // It may all have been while nothing could be read.
+        give(&mut hub, Err(Lack::Unknown), 8);
+        give(&mut hub, Ok(&["a", "b"]), 9);
+        assert_eq!(description(&hub, "a", at(9)), None);
+        assert_eq!(description(&hub, "b", at(9)), None);
+        hub.configs
+            .give(Ok(configs(&["a", "b"], "newer")), at(10), gap);
+        assert_eq!(description(&hub, "b", at(11)).as_deref(), Some("newer"));
         // Also when nobody looked meanwhile.
-        give(&mut hub, Ok(&["b"]), 9);
-        hub.begin_again(at(10));
-        give(&mut hub, Ok(&["a", "b"]), 11);
-        assert_eq!(description(&hub, "a", at(12)), None);
+        give(&mut hub, Ok(&["b"]), 12);
+        hub.begin_again(at(13));
+        give(&mut hub, Ok(&["a", "b"]), 14);
+        assert_eq!(description(&hub, "a", at(15)), None);
     }
 
     /// Whoever waits for something to do is not woken again and again because of a question that is not answered yet.

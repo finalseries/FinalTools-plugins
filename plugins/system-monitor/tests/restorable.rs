@@ -1072,7 +1072,7 @@ fn a_command_line_is_not_in_the_history() {
     let place = Place::new("history");
     let person = open(&place, "list");
     copy(&known);
-    assert!(history().contains(&known), "{:?}", history());
+    assert!(history().contains(&known), "the known one is not in it");
 
     looks_closer(&person, made.id());
     person.waits_for(&t(words::COPY_COMMAND), LONG);
@@ -1087,8 +1087,8 @@ fn a_command_line_is_not_in_the_history() {
     // What comes after it is there again.
     copy(&format!("{known}-later"));
     let all = history();
-    println!("{all:?}");
-    assert!(all.iter().any(|l| *l == format!("{known}-later")));
+    println!("{} are in the history", all.len());
+    assert!(all.contains(&format!("{known}-later")));
     assert!(all.contains(&known));
     assert!(!all.iter().any(|l| l.contains(&secret)));
     person.quits();

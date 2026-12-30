@@ -157,10 +157,17 @@ impl<R: Listable> Table<R> {
                     is_gone: true,
                 }),
             });
-            self.rows = Arc::new(rows.collect());
-            self.put_keyboard_back();
+            let rows: Vec<_> = rows.collect();
+            match rows.len() == self.rows.len() {
+                true => {
+                    self.rows = Arc::new(rows);
+                    self.put_keyboard_back();
+                }
+                // Others are where some have been, as when all are put in order.
+                false => self.move_to(rows, now),
+            }
         } else {
-            self.arrange(now);
+            self.move_to(self.arranged(), now);
         }
         self.follow(is_unknown)
     }
@@ -215,7 +222,10 @@ impl<R: Listable> Table<R> {
     }
 
     fn arrange(&mut self, now: Instant) {
-        let rows = self.arranged();
+        self.move_to(self.arranged(), now);
+    }
+
+    fn move_to(&mut self, rows: Vec<Listed<R>>, now: Instant) {
         let before = std::mem::replace(&mut self.rows, Arc::new(rows));
         let until = now + LATE;
         if self.before.as_ref().is_none_or(|b| b.until != until) {
@@ -394,6 +404,22 @@ mod tests {
         assert_eq!(table.chosen(), None);
         table.take(new, |_| false, false, now);
         assert_eq!(names(&table), "0ad");
+    }
+
+    #[test]
+    fn a_key_right_after_rows_went_while_they_stay_is_for_what_was_there() {
+        let start = Instant::now();
+        let mut table = table(four(), start);
+        let now = start + LATE * 2;
+        assert_eq!(table.go(Go::First, now), Some(true));
+        // Nobody knows of b any more, so c is where it was.
+        let left = four().into_iter().filter(|o| o.0 != "b").collect();
+        table.take(left, |key| *key == "b", true, now);
+        assert_eq!(names(&table), "acd");
+        table.go(Go::By(1), now + LATE / 2);
+        assert_eq!(table.chosen(), None, "b cannot be chosen any more");
+        table.go(Go::By(1), now + LATE * 2);
+        assert_eq!(table.chosen(), Some(&"c"));
     }
 
     #[test]

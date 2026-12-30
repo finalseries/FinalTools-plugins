@@ -186,7 +186,11 @@ impl Shell {
         let is_there = self.is_at_services();
         let services = &mut self.services;
         let Some(hub) = &mut services.hub else { return };
-        let closer = services.page.closer.as_ref().filter(|_| is_there);
+        let closer = services
+            .page
+            .closer
+            .as_ref()
+            .filter(|closer| is_there && closer.fate == Fate::Here);
         let config = closer.and_then(|closer| closer.row.config.as_ref().value());
         let about = hub.look_at(config.and_then(|config| config.native()), now);
         if about != services.about {

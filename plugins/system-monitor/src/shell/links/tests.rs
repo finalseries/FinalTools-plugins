@@ -223,6 +223,55 @@ fn the_services_of_its_process_are_told(cx: &mut TestAppContext) {
     }
 }
 
+/// Afterwards others may run in the same process, or none: they are not its own.
+#[gpui::test]
+fn one_that_is_over_keeps_the_services_it_had(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx, _) = open(&stage, cx);
+    let cell = |shell: &Entity<Shell>, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, _| {
+            let closer = s.links.page.closer.as_ref().unwrap();
+            let cell = OfLinks::cell(s, &closer.row, Field::Services, closer.fate);
+            let notes = OfLinks::notes(s, &closer.row, closer.fate);
+            let said = cell.iter().map(|part| match part {
+                Part::Outside(of) => of.shown(),
+                Part::Own(word) => word.to_string(),
+                Part::State(why) => why.whole().to_string(),
+                _ => String::new(),
+            });
+            (said.collect::<String>(), notes.len())
+        })
+    };
+    let host = |shell: &Entity<Shell>, cx: &mut VisualTestContext, names: &[&str]| {
+        let rows: Vec<_> = names.iter().map(|n| row(n, 4, Some(id(2)))).collect();
+        let hosted = hosted(&rows);
+        shell.update(cx, |s, cx| s.show_hosted(hosted, cx));
+    };
+    // It is over before it was known which these are.
+    give(&shell, cx, three());
+    look(&shell, cx, 2);
+    give(&shell, cx, three().split_off(1));
+    host(&shell, cx, &["alpha"]);
+    assert_eq!(cell(&shell, cx), (Lacking::Unsure.whole().to_string(), 0));
+
+    give(&shell, cx, three());
+    look(&shell, cx, 2);
+    host(&shell, cx, &["alpha", "beta"]);
+    let (had, _) = cell(&shell, cx);
+    assert!(had.contains("alpha") && had.contains("beta"), "{had}");
+    give(&shell, cx, three().split_off(1));
+    host(&shell, cx, &["gamma"]);
+    assert_eq!(cell(&shell, cx), (had, 1));
+}
+
+#[test]
+fn numbers_are_shown_as_numbers() {
+    use crate::shell::listed::Column;
+    assert!(Field::Pid.is_number() && !Field::Process.is_number());
+    let of_services = crate::services::table::Field::Pid;
+    assert!(of_services.is_number());
+}
+
 /// Never that there are none before that is known (SM-EDGE-801, 802).
 #[gpui::test]
 fn none_are_said_to_be_there_only_when_that_is_so(cx: &mut TestAppContext) {
