@@ -234,8 +234,10 @@ impl Reader {
     /// The left end and the right end of the first of those, in the middle of the line, from the corner of the content.
     #[track_caller]
     pub fn place(&self, shown: Shown, what: &str) -> ((i32, i32), (i32, i32)) {
-        let all = self.areas(shown, what);
-        let at = all.first().unwrap_or_else(|| panic!("{what} is not seen"));
+        // What changes between finding it and asking where it is leaves none until it is drawn again.
+        let mut looks = (0..20).map(|_| self.areas(shown, what));
+        let all = looks.find(|all| !all.is_empty());
+        let at = all.unwrap_or_else(|| panic!("{what} is not seen"))[0];
         let mut from = POINT {
             x: at.left,
             y: (at.top + at.bottom) / 2,
