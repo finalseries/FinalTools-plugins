@@ -8,6 +8,9 @@ use windows::Win32::UI::Accessibility::*;
 use super::*;
 use crate::body::{Slide, Slider, SLIDERS};
 
+mod raster;
+use raster::Surface;
+
 pub(super) const SLIDE: PCWSTR = w!("FinalTools.Preview.Slide");
 
 /// In units: how thick its line is, half of what is held of it, and how much of that is around its middle.
@@ -129,25 +132,31 @@ impl Pane {
         let (from, end) = self.way_of_slide(at);
         let part = f64::from(slider.at.min(slider.most)) / f64::from(slider.most.max(1));
         let middle = from + (f64::from(end - from) * part).round() as i32;
-        let high = units(LINE, dpi);
-        let line = |x, w, with, dc| {
-            let y = (at.h - high) / 2;
-            fill(dc, to_rect(Rect { x, y, w, h: high }), with);
-        };
-        paint(to, at, look.back, |dc| {
-            line(from, end - from, look.line, dc);
+        let draw = |mut surface: Surface| {
+            let high = units(LINE, dpi);
+            let line = |until| Rect {
+                x: from,
+                y: (at.h - high) / 2,
+                w: until - from,
+                h: high,
+            };
+            surface.fill(line(end), look.line);
             if slider.can {
-                line(from, middle - from, look.on, dc);
+                surface.fill(line(middle), look.on);
                 let whole = units(KNOB, dpi);
-                let y = f64::from(at.h) / 2.0;
-                disc(dc, (f64::from(middle), y), whole, look.on);
+                let center = (f64::from(middle), f64::from(at.h) / 2.0);
+                disc(&mut surface, center, whole, look.on);
                 let inner = if look.contrast { look.back } else { WHITE };
-                disc(dc, (f64::from(middle), y), whole - units(RING, dpi), inner);
+                disc(&mut surface, center, whole - units(RING, dpi), inner);
             }
             if focused {
-                frame(dc, at, units(2, dpi), look.mark);
+                surface.frame(at, units(2, dpi), look.mark);
             }
-        });
+        };
+        // Without a knob there are no individual GDI pixels to save.
+        if !slider.can || !raster::paint_slider(to, at, look.back, draw) {
+            paint(to, at, look.back, |dc| draw(Surface::Gdi(dc)));
+        }
     }
 
     /// The mouse holds it there.
@@ -166,7 +175,7 @@ impl Pane {
 const WHITE: Color = Color(255, 255, 255);
 
 /// A round spot, with an edge as smooth as the dots allow: nothing Windows draws here by itself is.
-fn disc(dc: HDC, (x, y): (f64, f64), radius: i32, with: Color) {
+fn disc(surface: &mut Surface, (x, y): (f64, f64), radius: i32, with: Color) {
     let radius = f64::from(radius);
     let range = |middle: f64| (middle - radius - 1.0) as i32..(middle + radius + 2.0) as i32;
     for row in range(y) {
@@ -176,19 +185,7 @@ fn disc(dc: HDC, (x, y): (f64, f64), radius: i32, with: Color) {
             if part == 0.0 {
                 continue;
             }
-            // SAFETY: the context is that of what is being drawn.
-            unsafe {
-                let under = GetPixel(dc, column, row).0;
-                let mix = |to: u8, under: u32| {
-                    (f64::from(to) * part + f64::from(under & 0xFF) * (1.0 - part)).round() as u8
-                };
-                let is = Color(
-                    mix(with.0, under),
-                    mix(with.1, under >> 8),
-                    mix(with.2, under >> 16),
-                );
-                SetPixel(dc, column, row, reference(is));
-            }
+            surface.blend(column, row, with, part);
         }
     }
 }
@@ -417,6 +414,111 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_knob_at_the_edge_blends_only_inside_the_row() {
+        let bounds = Rect {
+            w: 3,
+            h: 4,
+            ..Rect::default()
+        };
+        let mut bits = [0x102030; 12];
+        let mut surface = Surface::Pixels {
+            bits: &mut bits,
+            bounds,
+        };
+        surface.blend(1, 1, Color(17, 35, 53), 0.5);
+        surface.blend(-1, 2, WHITE, 1.0);
+        surface.blend(3, 1, WHITE, 1.0);
+        assert_eq!(bits[5], 0x102030);
+        assert_eq!(bits[6], 0x102030);
+        Surface::Pixels {
+            bits: &mut bits,
+            bounds,
+        }
+        .frame(bounds, 1, Color(0, 95, 184));
+        assert_eq!(bits[4], 0x112233);
+        assert_eq!(bits[7], 0x102030);
+        for i in [0, 1, 2, 3, 5, 6, 8, 9, 10, 11] {
+            assert_eq!(bits[i], 0x005fb8);
+        }
+    }
+
+    #[test]
+    fn printing_a_clipped_slider_matches_the_compatible_bitmap() {
+        register().unwrap();
+        let pane = Pane::new(1, LIGHT, system::screen_at((0, 0))).unwrap();
+        pane.show(Text::default(), Some(Box::new(Slid(91, true))));
+        let window = pane.slides.windows.get()[0];
+        let at = Rect {
+            w: 101,
+            h: 35,
+            ..Rect::default()
+        };
+        put(window, at);
+        // SAFETY: both the window and the memory DC belong to this thread. Read the
+        // selected DIB only after flushing GDI, then deselect it before deletion.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            assert!(!dc.is_invalid());
+            let rejected = |at| !raster::paint_slider(dc, at, LIGHT.back, |_| panic!());
+            assert!(rejected(at), "the stock monochrome bitmap");
+            let mut bits = std::ptr::null_mut();
+            let bitmap = Owned::new(
+                CreateDIBSection(
+                    Some(dc),
+                    &raster::bitmap_info(at.w, at.h),
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+                .unwrap(),
+            );
+            let old = SelectObject(dc, (*bitmap).into());
+            assert!(!old.is_invalid() && !bits.is_null());
+            assert!(rejected(Rect { w: 8193, ..at }));
+            assert!(rejected(Rect { h: 257, ..at }));
+            let print = |mode| {
+                let saved = SaveDC(dc);
+                assert_ne!(saved, 0);
+                fill(dc, to_rect(at), Color(1, 2, 3));
+                IntersectClipRect(dc, 7, 2, 93, 33);
+                ExcludeClipRect(dc, 45, 13, 48, 19);
+                assert_ne!(SetGraphicsMode(dc, mode), 0);
+                if mode == GM_ADVANCED {
+                    assert!(rejected(at));
+                }
+                SendMessageW(window, WM_PRINTCLIENT, Some(WPARAM(dc.0 as usize)), None);
+                assert!(RestoreDC(dc, saved).as_bool() && GdiFlush().as_bool());
+                std::slice::from_raw_parts(bits.cast::<u32>(), (at.w * at.h) as usize).to_vec()
+            };
+            for (dpi, look) in [
+                (96, LIGHT),
+                (144, crate::look::DARK),
+                (
+                    192,
+                    Look {
+                        contrast: true,
+                        ..LIGHT
+                    },
+                ),
+            ] {
+                pane.dpi.set(dpi);
+                pane.look.set(look);
+                let _ = InvalidateRect(Some(window), None, false);
+                SendMessageW(window, WM_PAINT, None, None);
+                let pixels = print(GM_COMPATIBLE);
+                assert_eq!(pixels[0], 0x010203);
+                assert_eq!(pixels[17 * 101 + 46], 0x010203);
+                assert_ne!(pixels[17 * 101 + 49], 0x010203);
+                assert!(pixels == print(GM_ADVANCED), "at {dpi} DPI");
+            }
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+        }
+        pane.end();
     }
 
     /// Nobody sees the window, and it does not take the focus.
