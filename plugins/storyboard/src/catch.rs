@@ -164,32 +164,117 @@ fn half(width: f32, p: f32) -> f32 {
     width / 2. * (0.25 + 1.5 * p)
 }
 
-/// What takes something away as it is seen: the line of an eraser is bent as it is drawn.
-fn bends(rub: &Rub) -> Rub {
-    match rub {
-        Rub::Line(width, dots) => Rub::Line(*width, curve(dots, 0, true, STEP)),
-        area => area.clone(),
+const SEGMENTS: usize = 8;
+// At most 192 KiB of bounds live at once, shared by all erasers in things.
+const MAX_BLOCKS: usize = 8192;
+
+/// Bounds on the starts of consecutive segments and how far any one can go on either axis.
+struct Block {
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    step: f32,
+    wide: f32,
+}
+
+impl Block {
+    fn new(width: f32, dots: &[Dot]) -> Self {
+        let (mut left, mut top) = (dots[0].x, dots[0].y);
+        let (mut right, mut bottom) = (left, top);
+        let (mut step, mut pressure) = (0_f32, dots[0].p);
+        for pair in dots.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            left = left.min(a.x);
+            top = top.min(a.y);
+            right = right.max(a.x);
+            bottom = bottom.max(a.y);
+            step = step.max((b.x - a.x).abs()).max((b.y - a.y).abs());
+            // At t in [0, 1] pressure is greatest at 0 or 1. The rounded end can differ from b.p.
+            pressure = pressure.max(a.p).max(a.p + (b.p - a.p));
+        }
+        Self {
+            left,
+            top,
+            right,
+            bottom,
+            step,
+            wide: half(width, pressure),
+        }
+    }
+
+    fn far(&self, (x, y, reach): (f32, f32, f32)) -> bool {
+        // Keep the two subtractions in projection order. Even after rounding, x - right
+        // bounds x - a.x below, and step bounds (b.x - a.x) * t above. Likewise for -x and ±y.
+        let r = self.wide + reach;
+        x - self.right - self.step > r
+            || self.left - x - self.step > r
+            || y - self.bottom - self.step > r
+            || self.top - y - self.step > r
     }
 }
 
+struct Bent {
+    rub: Rub,
+    blocks: Box<[Block]>,
+}
+
+fn segments(dots: &[Dot], i: usize) -> &[Dot] {
+    let start = i * SEGMENTS;
+    &dots[start..(start + SEGMENTS + 1).min(dots.len())]
+}
+
+/// What takes something away as it is seen: the line of an eraser is bent as it is drawn.
+fn bends(rub: &Rub, remaining: &mut usize) -> Bent {
+    let rub = match rub {
+        Rub::Line(width, dots) => Rub::Line(*width, curve(dots, 0, true, STEP)),
+        area => area.clone(),
+    };
+    let mut blocks = Box::default();
+    if let Rub::Line(width, dots) = &rub {
+        let count = dots.len().saturating_sub(1).div_ceil(SEGMENTS);
+        if count > 2
+            && count <= *remaining
+            && *width >= 0.
+            && width.is_finite()
+            && dots
+                .iter()
+                .all(|d| d.x.is_finite() && d.y.is_finite() && d.p.is_finite())
+        {
+            blocks = (0..count)
+                .map(|i| Block::new(*width, segments(dots, i)))
+                .collect();
+            *remaining -= count;
+        }
+    }
+    Bent { rub, blocks }
+}
+
 /// Whether something so large at a place loses some of itself.
-fn near(rub: &Rub, (x, y, reach): (f32, f32, f32)) -> bool {
+fn near(bent: &Bent, (x, y, reach): (f32, f32, f32)) -> bool {
     let at = Dot { x, y, p: 0. };
     let edge = |area: &[Dot]| {
         let ends = area.iter().zip(area.iter().cycle().skip(1));
         ends.into_iter().any(|(a, b)| gap(at, *a, *b) < reach)
     };
-    match rub {
+    match &bent.rub {
         Rub::Line(width, dots) => {
-            let one = [dots[0], dots[0]];
-            let pairs = if dots.len() > 1 { &dots[..] } else { &one };
-            pairs.windows(2).any(|two| {
+            let hits = |two: &[Dot]| {
                 let (a, b) = (two[0], two[1]);
                 let (along, long) = ((b.x - a.x, b.y - a.y), b.far(a));
                 let t = (x - a.x) * along.0 + (y - a.y) * along.1;
                 let t = (t / (long * long).max(1e-6)).clamp(0., 1.);
                 let wide = half(*width, a.p + (b.p - a.p) * t);
                 (x - a.x - along.0 * t).hypot(y - a.y - along.1 * t) < wide + reach
+            };
+            if dots.len() == 1 {
+                return hits(&[dots[0], dots[0]]);
+            }
+            if bent.blocks.is_empty() {
+                return dots.windows(2).any(hits);
+            }
+            bent.blocks.iter().enumerate().any(|(i, block)| {
+                !block.far((x, y, reach)) && segments(dots, i).windows(2).any(hits)
             })
         }
         Rub::Inside(area) => within(area, (x, y)) || edge(area),
@@ -198,7 +283,7 @@ fn near(rub: &Rub, (x, y, reach): (f32, f32, f32)) -> bool {
 }
 
 /// Whether nothing is left of a line at a place. What is left of its edges alone is still seen.
-fn gone(rubs: &[&Rub], (x, y, reach): (f32, f32, f32)) -> bool {
+fn gone(rubs: &[&Bent], (x, y, reach): (f32, f32, f32)) -> bool {
     let round = (0..8).map(|n| {
         let (sin, cos) = (n as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
         (x + cos * reach * 0.85, y + sin * reach * 0.85, 0.)
@@ -265,13 +350,14 @@ pub fn things(picture: &Picture, show: Show, wide: impl Fn(&Note) -> f32) -> Vec
         None => show.marks,
     };
     // What takes something away, and where it is.
+    let mut remaining = MAX_BLOCKS;
     let takes = picture.marks.iter().enumerate().filter_map(|(n, mark)| {
         let (layer, rub) = match &**mark {
             Mark::Stroke(s) if s.erase => (s.layer, Rub::Line(s.width, s.dots.clone())),
             _ => return None,
         };
         let at = around(&rub);
-        Some((n, layer, bends(&rub), at, rub))
+        Some((n, layer, bends(&rub, &mut remaining), at, rub))
     });
     let takes: Vec<_> = takes.collect();
     let mut all = Vec::new();
@@ -283,8 +369,14 @@ pub fn things(picture: &Picture, show: Show, wide: impl Fn(&Note) -> f32) -> Vec
         let later = takes.iter().filter(|t| t.0 > n && Some(t.1) == layer);
         let later: Vec<_> = later.collect();
         let mut takes = vec![false; later.len()];
+        // Bounds for a mark's own rubs are freed before the next mark.
+        let mut available = remaining;
         let own: Vec<_> = match &**mark {
-            Mark::Stroke(s) => s.rubs.iter().map(bends).collect(),
+            Mark::Stroke(s) => s
+                .rubs
+                .iter()
+                .map(|rub| bends(rub, &mut available))
+                .collect(),
             _ => Vec::new(),
         };
         let mut left = along(mark, &wide);
@@ -535,6 +627,102 @@ mod tests {
         [(x, y), (x + w, y), (x + w, y + h), (x, y + h)]
             .map(|(x, y)| dot(x, y))
             .into()
+    }
+
+    #[test]
+    fn eraser_blocks_share_ends_and_leave_tangencies_to_the_exact_test() {
+        let line = Rub::Line(8., (0..20).map(|i| dot(i as f32 * 4., 0.)).collect());
+        let mut remaining = 3;
+        let bent = bends(&line, &mut remaining);
+        assert_eq!((bent.blocks.len(), remaining), (3, 0));
+        let plain = bends(&line, &mut remaining);
+        assert!(plain.blocks.is_empty());
+        let Rub::Line(_, dots) = &bent.rub else {
+            unreachable!()
+        };
+        for x in [0., dots[SEGMENTS].x, dots[2 * SEGMENTS].x, 75., 76.] {
+            for y in [6_f32.next_down(), 6., 6_f32.next_up()] {
+                for at in [(x, y, 2.), (x, -y, 2.)] {
+                    assert_eq!(near(&bent, at), y < 6.);
+                    assert_eq!(near(&bent, at), near(&plain, at));
+                }
+            }
+        }
+        let mut remaining = MAX_BLOCKS;
+        for n in [1, 2, 2 * SEGMENTS + 1] {
+            let short = Rub::Line(8., vec![dot(0., 0.); n]);
+            let bent = bends(&short, &mut remaining);
+            assert!(bent.blocks.is_empty());
+            assert!(near(&bent, (0., 0., 0.)));
+        }
+        assert_eq!(remaining, MAX_BLOCKS);
+    }
+
+    #[test]
+    fn projection_can_round_to_a_hit_beyond_the_last_dot() {
+        // On the final segment, x - a.x and b.x - a.x both round to -2^24.
+        // A box expanded around the raw endpoints would discard this hit.
+        let mut dots = vec![dot(33554432., 0.); 3];
+        dots.push(dot(0.25, 0.));
+        let line = Rub::Line(0.125, dots);
+        let mut remaining = MAX_BLOCKS;
+        let bent = bends(&line, &mut remaining);
+        assert!(!bent.blocks.is_empty());
+        let at = (-0.25, 0., 0.);
+        assert!(near(&bends(&line, &mut 0), at));
+        assert!(near(&bent, at));
+    }
+
+    #[test]
+    fn skipping_distant_segments_agrees_with_testing_every_pair() {
+        let mut seed = 7_u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            (seed >> 8) as f32 / 16777216.
+        };
+        for i in 0..64 {
+            let width = [0.01, 1., 14., 80.][i % 4];
+            let mut dots = Vec::new();
+            for j in 0..(18 + i % 17) {
+                let mut d = dot(random() * 90. - 45., random() * 90. - 45.);
+                d.p = [0., 1., random()][j % 3];
+                dots.push(d);
+                if j % 5 == 0 {
+                    dots.push(d);
+                }
+            }
+            let line = Rub::Line(width, dots);
+            let mut remaining = MAX_BLOCKS;
+            let bent = bends(&line, &mut remaining);
+            assert!(!bent.blocks.is_empty());
+            let plain = bends(&line, &mut 0);
+            for _ in 0..128 {
+                let at = (random() * 120. - 60., random() * 120. - 60., random() * 6.);
+                assert_eq!(near(&bent, at), near(&plain, at), "case {i} at {at:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_eraser_only_follows_earlier_ink_on_its_layer() {
+        let line = [(0., 0.), (200., 0.)];
+        let ink = stroke(Layer::Ink, false, 3., &line);
+        let path: Vec<_> = (-20..=20).map(|i| (100., i as f32 * 5.)).collect();
+        let (picture, things) = all(&[
+            ink.clone(),
+            stroke(Layer::Draft, false, 3., &line),
+            stroke(Layer::Ink, true, 16., &path),
+            ink,
+        ]);
+        assert_eq!(things.len(), 3);
+        assert_eq!(things[0].rubs.len(), 1);
+        assert!(things[1].rubs.is_empty() && things[2].rubs.is_empty());
+        assert!(things[0].seen.len() < things[1].seen.len());
+        assert_eq!(things[1].seen, things[2].seen);
+        let mine = loose(&picture, &things[..1], None);
+        let moved = bent(&mine[0], Turn::by(0., 200.));
+        let (_, there) = all(&[Arc::new(moved)]);
+        assert_eq!(there[0].seen.len(), things[0].seen.len());
     }
 
     #[test]
