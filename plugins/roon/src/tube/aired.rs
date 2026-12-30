@@ -352,23 +352,27 @@ mod tests {
             self.events.recv_timeout(Duration::from_secs(20)).unwrap()
         }
 
+        fn take(&mut self) {
+            for told in self.far.take() {
+                match told["t"].as_str().unwrap() {
+                    "drop" => (self.id, self.given) = (told["id"].as_u64().unwrap(), 0),
+                    "pcm" => {
+                        let data = told["data"].as_str().unwrap();
+                        let filled = data.trim_end_matches('=').len();
+                        self.given += (filled * 3 / 4 / 4) as u64;
+                        self.rate = told["rate"].as_u64().unwrap() as u32;
+                    }
+                    "hold" => self.held = told["on"].as_bool(),
+                    "end" => self.ends += 1,
+                    _ => {}
+                }
+            }
+        }
+
         fn until(&mut self, what: &str, is: impl Fn(&Test) -> bool) {
             let by = Instant::now() + Duration::from_secs(20);
             while !is(self) {
-                for told in self.far.take() {
-                    match told["t"].as_str().unwrap() {
-                        "drop" => (self.id, self.given) = (told["id"].as_u64().unwrap(), 0),
-                        "pcm" => {
-                            let data = told["data"].as_str().unwrap();
-                            let filled = data.trim_end_matches('=').len();
-                            self.given += (filled * 3 / 4 / 4) as u64;
-                            self.rate = told["rate"].as_u64().unwrap() as u32;
-                        }
-                        "hold" => self.held = told["on"].as_bool(),
-                        "end" => self.ends += 1,
-                        _ => {}
-                    }
-                }
+                self.take();
                 assert!(Instant::now() < by, "{what}");
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -392,7 +396,7 @@ mod tests {
             t.given > 0 && t.given + PIECE as u64 > ahead(t)
         });
         std::thread::sleep(TURN * 2);
-        t.until("", |_| true);
+        t.take();
         assert!(t.given <= ahead(&t) && t.at() == 0.0);
         // From the middle there is as much less of it.
         let middle = of / 2.0;

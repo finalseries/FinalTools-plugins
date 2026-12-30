@@ -584,8 +584,13 @@ fn a_tv_that_can_is_given_what_is_to_be_heard_and_tells_how_far_it_is() {
         (&louder["type"], &louder["volume"]),
         (&json!("SET_VOLUME"), &json!({"level": 0.3}))
     );
+    // As it was, before it said that it is another.
+    sound.turn(0.2, false);
+    assert_eq!(asked(&mut far)["volume"], json!({"level": 0.2}));
     sound.turn(0.2, true);
     assert_eq!(asked(&mut far)["volume"], json!({"muted": true}));
+    sound.turn(0.2, false);
+    assert_eq!(asked(&mut far)["volume"], json!({"muted": false}));
     far.say(TV, RECEIVER, status(1.0, "fixed"));
     until(&|| sound.volume().is_none());
     // It is away for a moment, and then all is as it was.

@@ -21,6 +21,8 @@ pub fn song(desk: &Shared, far: &Far, rate: u32) {
             true => 0,
             false => PIECE,
         };
+        // Where it is to be silent nothing is written, and what was here before would be heard again.
+        to[..room].fill([0.0; 2]);
         let (fill, count) = desk.fill(rate, waiting, &mut to[..room]);
         if count > 0 {
             far.give(id, rate, &to[..count]);
@@ -233,6 +235,18 @@ mod tests {
         tv.far.tells(tv.id, 200_000);
         tv.until("it is over", |t| t.held);
         assert!(tv.events().contains(&"STMu".to_string()));
+    }
+
+    #[test]
+    fn what_is_to_be_silent_is_not_what_was_heard_before() {
+        let mut tv = Tv::new();
+        tv.song(200);
+        tv.until("it is full", |t| t.given == 90_000);
+        // 14 400 frames of it.
+        tv.desk.pause(300);
+        tv.far.tells(tv.id, 30_000);
+        tv.until("there is more", |t| t.given == 117_000);
+        assert_eq!(tv.firsts[9..], [81, 0, 0, 93]);
     }
 
     #[test]

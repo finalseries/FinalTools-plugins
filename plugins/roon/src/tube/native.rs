@@ -352,7 +352,11 @@ impl Work {
                 }
                 Ok(Say::Volume(part, muted)) => match &self.far {
                     // It is the TV's own.
-                    Some(far) => far.turn(part, muted),
+                    Some(far) => {
+                        far.turn(part, muted);
+                        // What it then is is told, also when that is what it was.
+                        self.told = None;
+                    }
                     None => {
                         self.volume = (part, muted);
                         if let Some(sound) = &self.sound {

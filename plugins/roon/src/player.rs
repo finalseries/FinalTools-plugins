@@ -48,6 +48,8 @@ pub struct Player {
     /// The transfer that is on its way, and the output to show once it is done. None when the person went on to
     /// something else in the meantime.
     moving: Option<(u64, String)>,
+    /// The last answer to that, and whether it is so.
+    moved: Option<(u64, bool)>,
     queue: Option<Queue>,
     /// The hotkeys, and those of them that another program has. None until they are told.
     keys: Option<(Keys, Vec<Press>)>,
@@ -227,6 +229,7 @@ impl Player {
             held: None,
             asks: 0,
             moving: None,
+            moved: None,
             queue: None,
             keys: None,
             sets: 0,
@@ -540,6 +543,7 @@ impl Player {
                 _ => self.pictures.push((key, side, ask, picture)),
             },
             News::Moved { ask, done } => {
+                self.moved = Some((ask, done));
                 if let Some((_, output)) = self.moving.take_if(|m| m.0 == ask).filter(|_| done) {
                     self.order(Order::Keep(output.clone()));
                     self.chosen = Some(output);

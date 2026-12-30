@@ -561,9 +561,9 @@ pub struct Tube<W> {
     /// When it was said that the site is asked too much.
     busy: Option<Instant>,
     tvs: Vec<Screen>,
-    /// How loud the TV is, and whether muted, as far as it told, and when it was told to be.
+    /// How loud the TV is, and whether muted, as far as it told, and when it was asked to be another, with what it told since.
     loud: Option<(f64, bool)>,
-    louder: Option<Instant>,
+    louder: Option<(Instant, Option<(f64, bool)>)>,
     /// Counts the codes that were asked for.
     links: u64,
     /// The song that is to go into a list, by the number it was asked about with.
@@ -689,7 +689,7 @@ impl<W: Way> Tube<W> {
         // It is asked for anew.
         self.desk.far.place(false);
         let end = loop {
-            let ticks = self.waits() || self.moved.is_some();
+            let ticks = self.waits() || self.moved.is_some() || self.louder.is_some();
             let next = match ticks {
                 true => self.inputs.recv_timeout(Duration::from_secs(1)),
                 false => (self.inputs.recv()).map_err(|_| RecvTimeoutError::Disconnected),
@@ -734,6 +734,12 @@ impl<W: Way> Tube<W> {
         if self.moved.is_some_and(|at| at.elapsed() > SETTLED) {
             self.moved = None;
             self.desk.save_or_warn();
+        }
+        // How loud it became there, which may be another than was asked for.
+        let louder = self.louder.take_if(|(at, _)| at.elapsed() > OBEYS);
+        if let Some(told) = louder.and_then(|(_, last)| last) {
+            self.loud = Some(told);
+            self.tell();
         }
         let (native, web) = self.tools.patience;
         // Only to begin takes that long.
@@ -1077,7 +1083,7 @@ impl<W: Way> Tube<W> {
             if let (Some(voice), Some(own)) = (&mut self.voice, &mut self.loud) {
                 *own = (to.unwrap_or(own.0), muted.unwrap_or(own.1));
                 voice.volume(own.0 / 100.0, own.1);
-                self.louder = Some(Instant::now());
+                self.louder = Some((Instant::now(), None));
             }
             return self.tell();
         }
@@ -1770,10 +1776,16 @@ impl<W: Way> Tube<W> {
                 self.stand();
             }
             Sound::Volume { part, muted } => {
-                // It tells of each step it was led through.
-                if self.is_elsewhere() && self.louder.is_none_or(|at| at.elapsed() > OBEYS) {
-                    self.loud = Some((part * 100.0, muted));
-                    self.tell();
+                let told = Some((part * 100.0, muted));
+                let elsewhere = self.is_elsewhere();
+                match &mut self.louder {
+                    _ if !elsewhere => {}
+                    // It tells of each step it was led through.
+                    Some((at, last)) if at.elapsed() <= OBEYS => *last = told,
+                    _ => {
+                        (self.loud, self.louder) = (told, None);
+                        self.tell();
+                    }
                 }
             }
             Sound::Over => {

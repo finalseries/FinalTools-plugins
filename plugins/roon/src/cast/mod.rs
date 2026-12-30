@@ -200,6 +200,8 @@ struct Visit<'a> {
     mute: bool,
     /// How loud the TV was last.
     volume: Option<(f64, bool)>,
+    /// What it was asked to be the last time.
+    turned: Option<(f64, bool)>,
     tv: &'a Tv,
     times: Times,
     looked: &'a Cell<u64>,
@@ -284,12 +286,17 @@ impl Visit<'_> {
             self.wire.send(&page.transport, SPACE, one.to_string())?;
         }
         if let Some((level, muted)) = self.far.turns() {
-            // Each by itself: a TV takes only one of them at a time.
-            let (was, mute) = self.volume.unwrap_or((-1.0, !muted));
-            if (level - was).abs() > 1e-3 {
+            // Each by itself: a TV takes only one of them at a time. What it was asked for last may not have been told yet, so
+            // both have to be that already.
+            let known = [self.volume, self.turned.replace((level, muted))];
+            let is = |same: &dyn Fn((f64, bool)) -> bool| match known {
+                [None, None] => false,
+                known => known.into_iter().flatten().all(same),
+            };
+            if !is(&|(was, _)| (level - was).abs() <= 1e-3) {
                 self.ask(json!({"type": "SET_VOLUME", "volume": {"level": level}}))?;
             }
-            if muted != mute {
+            if !is(&|(_, mute)| muted == mute) {
                 self.ask(json!({"type": "SET_VOLUME", "volume": {"muted": muted}}))?;
             }
         }
@@ -422,6 +429,7 @@ fn show(
             far: &far,
             mute: false,
             volume: None,
+            turned: None,
             tv,
             times,
             looked,

@@ -1490,6 +1490,15 @@ fn what_plays_goes_on_on_the_tv_that_shows_it_and_is_as_loud_as_that() {
         ask: 1,
     });
     run.told(Told::Volume(0.3, false));
+    // It takes only some steps, and what it is in the end is shown once it is let go of.
+    tv_said(&run, 0.28, false);
+    tv_said(&run, 0.25, false);
+    let all: Vec<_> = std::iter::from_fn(|| {
+        let shown = loud(&run.zone(|_| true))?;
+        (shown != 25.0).then_some(shown)
+    })
+    .collect();
+    assert!(all.iter().all(|shown| *shown == 30.0), "{all:?}");
     // The next song is not told how loud it is here.
     run.does(Act::Now, &["b"]);
     let all: Vec<Told> = std::iter::from_fn(|| match run.voice.recv_timeout(SOON).unwrap().1 {
