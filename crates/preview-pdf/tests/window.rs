@@ -1029,6 +1029,11 @@ fn a_password_opens_it_and_is_nowhere_afterwards() {
             .GetCurrentPropertyValue(UIA_ValueValuePropertyId)
             .unwrap();
         assert!(!value.to_string().contains("not the"));
+        // Windows' own text input asks for it as soon as it is seen, and keeps what it gets for as long as the process lives.
+        let mut told = [0_u16; 64];
+        let (room, to) = (WPARAM(told.len()), LPARAM(told.as_mut_ptr() as isize));
+        let many = SendMessageW(field(), WM_GETTEXT, Some(room), Some(to)).0 as usize;
+        assert_eq!(told[..=many], [vec![0x25CF; wrong.len()], vec![0]].concat());
         // Nor is it to be had from there.
         let number = GetClipboardSequenceNumber();
         for (what, key) in [(WM_COPY, 0), (WM_CUT, 0), (WM_CHAR, 3), (WM_CHAR, 24)] {
@@ -1112,6 +1117,8 @@ fn a_password_opens_it_and_is_nowhere_afterwards() {
     pick(0, -1);
     shown.write(field(), &wrong);
     shown.enter();
+    // The key is posted and the letter is sent, which would overtake it.
+    nap(20);
     shown.write(field(), &hide("z"));
     nap(800);
     let at = picked();
