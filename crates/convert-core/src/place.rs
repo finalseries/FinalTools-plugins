@@ -116,7 +116,15 @@ fn mark(from: &[&Path], to: &Path) {
 
 /// The higher, the farther away: 3 is the internet, 4 what is known to be bad.
 fn number(said: &[u8]) -> Option<u32> {
-    let said = String::from_utf8_lossy(said);
+    // Windows takes it in both ways it writes text.
+    let said = match said.strip_prefix(b"\xFF\xFE") {
+        Some(wide) => {
+            let wide = wide.as_chunks::<2>().0.iter();
+            String::from_utf16_lossy(&wide.map(|two| u16::from_le_bytes(*two)).collect::<Vec<_>>())
+        }
+        None => String::from_utf8_lossy(said).into_owned(),
+    };
+    let said = said.trim_start_matches('\u{FEFF}');
     let is_start = |l: &&str| l.eq_ignore_ascii_case("[ZoneTransfer]");
     let mut lines = said.lines().map(str::trim).skip_while(|l| !is_start(l));
     lines.next()?;
@@ -211,6 +219,10 @@ mod tests {
         assert_eq!(number(other), Some(1));
         assert_eq!(number(b"[ZoneTransfer]\r\n[Other]\r\nZoneId=4\r\n"), None);
         assert_eq!(number(b"ZoneId=4"), None);
+        let marked = "\u{FEFF}[ZoneTransfer]\r\nZoneId=3\r\n";
+        assert_eq!(number(marked.as_bytes()), Some(3));
+        let wide: Vec<u8> = marked.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(number(&wide), Some(3));
     }
 
     #[test]
