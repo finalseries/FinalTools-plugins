@@ -226,8 +226,8 @@ impl<R: Listable> Table<R> {
     }
 
     fn move_to(&mut self, rows: Vec<Listed<R>>, now: Instant) {
-        let keys = |rows: &[Listed<R>]| rows.iter().map(|r| r.key().clone()).collect::<Vec<_>>();
-        let is_moved = keys(&rows) != keys(&self.rows);
+        let was = self.rows.iter().map(|r| r.key());
+        let is_moved = rows.iter().map(|r| r.key()).ne(was);
         let before = std::mem::replace(&mut self.rows, Arc::new(rows));
         if !is_moved {
             // What was there before they last moved is still what the person may have seen.

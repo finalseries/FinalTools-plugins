@@ -601,6 +601,25 @@ impl Person {
         }
     }
 
+    /// Such rows are there each time that somebody looks, for so long, and never one that has the other in it. When nothing
+    /// was read for a while there are none at first, and the time begins with them.
+    pub fn sees_all_the_while(&self, these: &str, never: &str, long: Duration) {
+        let limit = Instant::now() + LONG;
+        let mut end = None;
+        while end.is_none_or(|end| Instant::now() < end) {
+            let rows = self.rows();
+            for row in &rows {
+                assert!(!row.name.contains(never), "{row:?}");
+            }
+            if rows.iter().any(|row| row.name.contains(these)) {
+                end.get_or_insert(Instant::now() + long);
+            } else {
+                assert!(end.is_none(), "they are not there any more");
+                assert!(Instant::now() < limit, "they do not come");
+            }
+        }
+    }
+
     pub fn waits_without(&self, words: &str, limit: Duration) {
         let end = Instant::now() + limit;
         while self.finds(words) {

@@ -167,20 +167,15 @@ fn letters(bytes: &[u8]) -> String {
     String::from_utf16(&out[..long as usize]).unwrap()
 }
 
-/// Each by its name: its state, and the number of its process. With ever more room, until that makes no difference.
+/// Each by its name: its state, and the number of its process. When it does not tell of all, it says so, and where the rest
+/// begins; then it is asked again with more room.
 fn told_by_sc() -> Told {
-    let mut last = told_by_sc_in(1 << 14);
-    for n in 15..=18 {
-        let told = told_by_sc_in(1 << n);
-        if told.keys().eq(last.keys()) {
-            return told;
-        }
-        last = told;
-    }
-    panic!("it tells of others each time");
+    // Windows gives no more than 256 KB at a time.
+    let told = (14..=18).find_map(|n| told_by_sc_in(1 << n));
+    told.expect("all of them")
 }
 
-fn told_by_sc_in(room: u32) -> Told {
+fn told_by_sc_in(room: u32) -> Option<Told> {
     let done = Command::new("sc.exe")
         .args(["queryex", "type=", "service", "state=", "all"])
         .args(["bufsize=", &room.to_string()])
@@ -188,6 +183,10 @@ fn told_by_sc_in(room: u32) -> Told {
         .unwrap();
     assert!(done.status.success(), "{}", done.status);
     let all = letters(&done.stdout);
+    // What it says itself begins like this in every language, and nothing of a service does.
+    if all.lines().any(|line| line.starts_with("[SC]")) {
+        return None;
+    }
     let mut told = Told::new();
     let mut name = String::new();
     for line in all.lines() {
@@ -203,7 +202,7 @@ fn told_by_sc_in(room: u32) -> Told {
         }
     }
     assert!(told.len() > 50, "only {} were understood", told.len());
-    told
+    Some(told)
 }
 
 fn told_by_us() -> Told {
@@ -491,15 +490,7 @@ fn whoever_gets_the_number_of_a_service_next_is_not_its_process_ten_times() {
     let after = after.map(|(n, pid)| format!("{} 1 {}\n", name(n), pid * (n as u32 % 2)));
     place.wish_with("service-states", &after.collect::<String>());
     place.unwish("service-waits");
-    let mut is_seen = false;
-    let end = Instant::now() + seconds(5);
-    while Instant::now() < end {
-        for row in person.rows() {
-            is_seen |= row.name.contains("SmGone");
-            assert!(!row.name.contains("where.exe"), "{row:?}");
-        }
-    }
-    assert!(is_seen);
+    person.sees_all_the_while("SmGone", "where.exe", seconds(5));
     let of = |pid: u32| numbers.iter().position(|n| *n == pid).unwrap();
     for made in &second {
         let name = name(of(made.id()));

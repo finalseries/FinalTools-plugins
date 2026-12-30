@@ -775,15 +775,7 @@ fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
     assert!(second.len() >= TIMES);
     place.unwish("service-waits");
     let names: Vec<_> = gone().collect();
-    let mut is_seen = false;
-    let end = Instant::now() + seconds(5);
-    while Instant::now() < end {
-        for row in person.rows() {
-            is_seen |= row.name.contains("SmGone");
-            assert!(!row.name.contains("where.exe"), "{row:?}");
-        }
-    }
-    assert!(is_seen);
+    person.sees_all_the_while("SmGone", "where.exe", seconds(5));
     for made in &second {
         let at = numbers.iter().position(|n| *n == made.id()).unwrap();
         let row = finds(&person, &names[at], &t(words::SERVICE_STOPPED));
