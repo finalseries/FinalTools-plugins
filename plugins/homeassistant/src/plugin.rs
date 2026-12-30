@@ -149,6 +149,8 @@ impl HomeAssistant {
         let Some(account) = account else {
             return Ok(());
         };
+        // It is about this account from here on.
+        self.untold.store(false, Ordering::Relaxed);
         let (untold, remote) = (self.untold.clone(), host.remote());
         let (done, telling) = channel();
         std::thread::spawn(move || {

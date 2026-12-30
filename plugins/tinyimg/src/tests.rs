@@ -1622,6 +1622,21 @@ fn a_panel_beside_the_settings_does_what_they_say() {
 }
 
 #[test]
+fn a_panel_alone_has_no_settings_either_when_they_have_a_page() {
+    let mut sheet = Sheet::open(Some(RecordOutcome::Empty), &[]);
+    sheet.tell(ToPlugin::SettingsClose { session: 1 }, &[]);
+    // The second one as well, over what the first one left.
+    for _ in 0..2 {
+        sheet.open_panel(b"{}");
+        for gone in ["cloud", "local", "beside", "replace", "key", "change_key"] {
+            assert!(sheet.panel.tree.find(gone).is_none(), "{gone}");
+        }
+        assert!(sheet.panel.text("place-meaning").contains("我的扩展"));
+        sheet.tell(ToPlugin::Close, &[]);
+    }
+}
+
+#[test]
 fn settings_that_cannot_be_kept_are_not_changed() {
     let mut sheet = Sheet::open(Some(RecordOutcome::Failed), &[]);
     sheet.set("place", Value::Chosen("replace".into()));

@@ -277,11 +277,13 @@ impl State {
     pub fn closed(&mut self) {
         let old = std::mem::replace(self, State::new(self.remote.clone()));
         self.opening = old.opening + 1;
+        // Which FinalTools it is stays, and `Open` says it before the panel before is cleared away.
+        self.apart = old.apart;
         (self.next_file, self.next_request) = (old.next_file, old.next_request);
         (self.looks, self.pixels, self.writing) = (old.looks, old.pixels, old.writing);
         if old.settings_open {
             // They are still looked at, and what was saved a moment ago is still to be heard of.
-            (self.settings_open, self.apart) = (true, true);
+            self.settings_open = true;
             (self.settings, self.keeps) = (old.settings, old.keeps);
             (self.saved, self.saving) = (old.saved, old.saving);
             (self.confirmed_key, self.cloud_count) = (old.confirmed_key, old.cloud_count);

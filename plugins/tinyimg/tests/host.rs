@@ -125,6 +125,11 @@ fn its_settings_are_in_one_place_with_either_finaltools() {
     let seen = run.tell(|h| h.open(Some(Record::Empty)));
     let open = tree(&mut run, seen, |tree| tree.find("balanced").is_some());
     assert!(open.find("replace").is_none() && open.find("cloud").is_none());
+    run.tell(|h| h.close_settings());
+    run.tell(|h| h.close());
+    let seen = run.tell(|h| h.open(Some(Record::Empty)));
+    let alone = tree(&mut run, seen, |tree| tree.find("balanced").is_some());
+    assert!(alone.find("replace").is_none() && alone.find("cloud").is_none());
     run.quit();
     let mut run = Run::start_before_settings(program(), |_| ());
     let seen = run.tell(|h| h.open(Some(Record::Empty)));
