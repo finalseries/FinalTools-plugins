@@ -5,6 +5,14 @@ use std::fs;
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use windows::core::PCWSTR;
+use windows::Win32::Storage::CloudFilters::{
+    CfCreatePlaceholders, CfRegisterSyncRoot, CfUnregisterSyncRoot, CF_CREATE_FLAG_STOP_ON_ERROR,
+    CF_HYDRATION_POLICY_FULL, CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC, CF_PLACEHOLDER_CREATE_INFO,
+    CF_POPULATION_POLICY_ALWAYS_FULL, CF_REGISTER_FLAG_NONE, CF_SYNC_POLICIES,
+    CF_SYNC_REGISTRATION,
+};
+
 use super::*;
 
 /// A folder of this test's own, gone when it ends.
@@ -56,8 +64,14 @@ fn is_whole(folder: &Path) -> bool {
 }
 
 fn put(path: &Path) -> (Binned, Option<PathBuf>) {
-    let (how, bin) = on_a_thread(|| put_in_bin(path)).unwrap();
+    let seen = Windows.seen(path).unwrap();
+    let (how, bin) = on_a_thread(|| put_in_bin(path, &seen)).unwrap();
     (how, bin.map(|at| at.path()))
+}
+
+/// As the panel does it for what is there now. Only for what stays.
+fn try_to_put(path: &Path) -> Binned {
+    Windows.recycle(path, &Windows.seen(path).unwrap_or_default())
 }
 
 /// Takes one thing out of the bin: the place is what [`put`] said, and its name there is one of the bin's.
@@ -88,7 +102,7 @@ fn a_folder_goes_to_the_recycle_bin_whole() {
     let bin = bin.unwrap();
     assert!(!folder.exists() && is_whole(&bin));
     take_out(&bin);
-    assert_eq!(Windows.recycle(&folder), Binned::Gone);
+    assert_eq!(try_to_put(&folder), Binned::Gone);
 }
 
 #[test]
@@ -97,7 +111,7 @@ fn only_the_link_goes_and_not_what_it_leads_to() {
     let target = own.folder("target");
     let link = own.junction("link", &target);
     // Behind the link it is another place than the one asked about.
-    assert_eq!(Windows.recycle(&link.join("a.txt")), Binned::Changed);
+    assert_eq!(try_to_put(&link.join("a.txt")), Binned::Changed);
     let (how, bin) = put(&link);
     assert_eq!(how, Binned::Done);
     assert!(fs::symlink_metadata(&link).is_err() && is_whole(&target));
@@ -114,10 +128,30 @@ fn a_folder_in_use_stays_whole() {
         .share_mode(FILE_SHARE_READ.0)
         .open(folder.join(r"sub\b.txt"))
         .unwrap();
-    assert_eq!(Windows.recycle(&folder), Binned::Refused);
-    assert_eq!(Windows.recycle(&folder.join(r"sub\b.txt")), Binned::Refused);
+    assert_eq!(try_to_put(&folder), Binned::Refused);
+    assert_eq!(try_to_put(&folder.join(r"sub\b.txt")), Binned::Refused);
     drop(used);
     assert!(is_whole(&folder));
+}
+
+/// The answer for what another program just looks at.
+#[test]
+fn a_thing_in_use_for_a_moment_is_waited_for() {
+    let own = Own::new();
+    let file = own.folder("moment").join("a.txt");
+    let used = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&file)
+        .unwrap();
+    let other = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(used);
+    });
+    let (how, bin) = put(&file);
+    other.join().unwrap();
+    assert_eq!(how, Binned::Done);
+    take_out(&bin.unwrap());
 }
 
 /// The one Windows deletes for good when `IFileOperation` is asked to recycle it. The file is empty and says that it is
@@ -134,9 +168,9 @@ fn what_is_too_large_for_the_bin_stays() {
     let file = OpenOptions::new().write(true).open(&large).unwrap();
     file.set_len(15 << 40).unwrap();
     drop(file);
-    assert_eq!(Windows.recycle(&large), Binned::WouldDelete);
+    assert_eq!(try_to_put(&large), Binned::WouldDelete);
     assert_eq!(fs::metadata(&large).unwrap().len(), 15 << 40);
-    assert_eq!(Windows.recycle(&folder), Binned::WouldDelete);
+    assert_eq!(try_to_put(&folder), Binned::WouldDelete);
     assert!(is_whole(&folder) && large.exists());
 }
 
@@ -148,7 +182,7 @@ fn a_path_too_long_for_the_bin_stays() {
     fs::create_dir_all(&long).unwrap();
     fs::write(long.join("a.txt"), "a").unwrap();
     assert_eq!(Windows.verdict(&deep), Verdict::Allowed);
-    assert_eq!(Windows.recycle(&deep), Binned::WouldDelete);
+    assert_eq!(try_to_put(&deep), Binned::WouldDelete);
     assert_eq!(fs::read(long.join("a.txt")).unwrap(), b"a");
 }
 
@@ -180,7 +214,7 @@ fn what_the_guard_forbids_is_refused_by_its_real_path() {
     let long = format!(r"\\?\{}", dotted.display());
     fs::create_dir(&long).unwrap();
     assert!(matches!(Windows.verdict(&dotted), Verdict::Never(_)));
-    assert_eq!(Windows.recycle(&dotted), Binned::Refused);
+    assert_eq!(try_to_put(&dotted), Binned::Refused);
     assert!(fs::exists(&long).unwrap() && own.0.join("box").exists());
 }
 
@@ -220,23 +254,95 @@ fn a_thing_that_was_replaced_is_noticed() {
     let folder = own.folder("one");
     let at = Parts::of(&folder).unwrap();
     let file = open(&at, FILE_READ_ATTRIBUTES.0, 0).unwrap();
+    let seen = Windows.seen(&folder).unwrap();
     assert!(is_still(&file, &at));
     fs::rename(&folder, own.0.join("moved")).unwrap();
     assert!(!is_still(&file, &at));
+    assert_eq!(Windows.recycle(&folder, &seen), Binned::Gone);
     own.folder("one");
     assert!(!is_still(&file, &at));
+    assert_eq!(Windows.recycle(&folder, &seen), Binned::Changed);
     let sent = on_a_thread(|| send(&file, &at)).unwrap();
     assert_eq!(sent.unwrap_err().code(), E_CHANGED_STATE);
-    assert!(is_whole(&folder));
+    // A link where the folder was.
+    fs::rename(&folder, own.0.join("two")).unwrap();
+    own.junction("one", &own.0.join("two"));
+    assert_eq!(Windows.recycle(&folder, &seen), Binned::Changed);
+    assert!(is_whole(&own.0.join("two")));
+    assert_eq!(Windows.recycle(&folder, &Seen::default()), Binned::Changed);
 }
 
 #[test]
-fn a_deletion_on_the_way_is_taken_back() {
+fn a_file_is_another_when_it_was_written_to_and_a_folder_is_not() {
+    let own = Own::new();
+    let folder = own.folder("one");
+    let file = folder.join("a.txt");
+    let (whole, seen) = (Windows.seen(&folder), Windows.seen(&file).unwrap());
+    assert_eq!(Windows.seen(&file), Some(seen.clone()));
+    fs::write(&file, "longer").unwrap();
+    assert_eq!(Windows.recycle(&file, &seen), Binned::Changed);
+    // As long as it was, and written later.
+    fs::write(&file, "b").unwrap();
+    let time = std::time::SystemTime::now() + Duration::from_secs(5);
+    let written = OpenOptions::new().write(true).open(&file).unwrap();
+    written.set_modified(time).unwrap();
+    drop(written);
+    assert_eq!(Windows.recycle(&file, &seen), Binned::Changed);
+    fs::write(folder.join("new"), "").unwrap();
+    assert!(whole.is_some() && Windows.seen(&folder) == whole);
+    assert_eq!(Windows.seen(&own.0.join("none")), None);
+    assert_eq!(Windows.seen(Path::new(r"\\server\share\a")), None);
+}
+
+fn opened(path: &Path) -> (File, Parts) {
+    let at = Parts::of(path).unwrap();
+    let access = FILE_READ_ATTRIBUTES.0 | DELETE.0;
+    (open(&at, access, ITSELF).unwrap(), at)
+}
+
+/// Deleted behind the back of the shell, as `DeleteFile` and `RemoveDirectory` do it now.
+#[test]
+fn what_was_deleted_for_good_is_told_so() {
+    let own = Own::new();
+    let folder = own.folder("one");
+    let file = folder.join("a.txt");
+    let changed = || Err(E_CHANGED_STATE.into());
+    for sent in [Ok(()), Err(Error::from(ERROR_ACCESS_DENIED))] {
+        fs::write(&file, "a").unwrap();
+        let (held, at) = opened(&file);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(what_became(&held, &at, sent).0, Binned::Deleted);
+        assert!(!file.exists());
+    }
+    // Another took its place since.
+    fs::write(&file, "a").unwrap();
+    let (held, at) = opened(&file);
+    fs::remove_file(&file).unwrap();
+    fs::write(&file, "other").unwrap();
+    assert_eq!(what_became(&held, &at, Ok(())).0, Binned::Deleted);
+    // Before the shell was asked.
+    let (held, at) = opened(&file);
+    fs::remove_file(&file).unwrap();
+    assert_eq!(what_became(&held, &at, changed()).0, Binned::Gone);
+
+    let empty = own.0.join("empty");
+    fs::create_dir(&empty).unwrap();
+    let (held, at) = opened(&empty);
+    fs::remove_dir(&empty).unwrap();
+    assert_eq!(what_became(&held, &at, Ok(())).0, Binned::Deleted);
+    // Moved away is not deleted.
+    let (held, at) = opened(&folder);
+    fs::rename(&folder, own.0.join("away")).unwrap();
+    assert_eq!(what_became(&held, &at, Ok(())).0, Binned::Changed);
+}
+
+/// The older way to delete, which the shell still uses: the name stays until the last one closes the file.
+#[test]
+fn a_deletion_that_waits_is_called_off() {
     let own = Own::new();
     let path = own.folder("kept").join("a.txt");
-    let at = Parts::of(&path).unwrap();
-    let file = open(&at, FILE_READ_ATTRIBUTES.0 | DELETE.0, 0).unwrap();
-    assert_eq!(take_back(&file), None);
+    let (file, at) = opened(&path);
+    assert!(!is_doomed(&file));
     let doomed = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     // SAFETY: the file is open, and this is as long as it is.
     unsafe {
@@ -248,20 +354,95 @@ fn a_deletion_on_the_way_is_taken_back() {
         )
         .unwrap();
     }
-    assert_eq!(take_back(&file), Some(true));
+    assert!(is_doomed(&file));
+    assert_eq!(what_became(&file, &at, Ok(())).0, Binned::WouldDelete);
     drop(file);
-    assert!(path.exists());
+    assert_eq!(fs::read(&path).unwrap(), b"a");
+}
+
+/// A folder of the test's that says a provider syncs it, until this is dropped.
+struct Synced<'a>(&'a Path);
+
+impl Synced<'_> {
+    fn new(folder: &Path) -> Synced<'_> {
+        let registration = CF_SYNC_REGISTRATION {
+            StructSize: size_of::<CF_SYNC_REGISTRATION>() as u32,
+            ProviderName: w!("DiskSpaceTest"),
+            ProviderVersion: w!("1"),
+            ..Default::default()
+        };
+        let mut policies = CF_SYNC_POLICIES {
+            StructSize: size_of::<CF_SYNC_POLICIES>() as u32,
+            ..Default::default()
+        };
+        policies.Hydration.Primary = CF_HYDRATION_POLICY_FULL;
+        policies.Population.Primary = CF_POPULATION_POLICY_ALWAYS_FULL;
+        let path = HSTRING::from(folder);
+        let flags = CF_REGISTER_FLAG_NONE;
+        // SAFETY: everything given lives through the call.
+        unsafe { CfRegisterSyncRoot(&path, &registration, &policies, flags) }.unwrap();
+        Synced(folder)
+    }
+
+    /// A file that is online only.
+    fn online(&self, name: &str) -> PathBuf {
+        let wide = HSTRING::from(name);
+        let id = [1_u8];
+        let mut file = [CF_PLACEHOLDER_CREATE_INFO {
+            RelativeFileName: PCWSTR(wide.as_ptr()),
+            FileIdentity: id.as_ptr().cast(),
+            FileIdentityLength: 1,
+            Flags: CF_PLACEHOLDER_CREATE_FLAG_MARK_IN_SYNC,
+            ..Default::default()
+        }];
+        file[0].FsMetadata.FileSize = 5;
+        let path = HSTRING::from(self.0);
+        // SAFETY: everything given lives through the call.
+        unsafe { CfCreatePlaceholders(&path, &mut file, CF_CREATE_FLAG_STOP_ON_ERROR, None) }
+            .unwrap();
+        self.0.join(name)
+    }
+}
+
+impl Drop for Synced<'_> {
+    fn drop(&mut self) {
+        // SAFETY: the string lives through the call.
+        let _ = unsafe { CfUnregisterSyncRoot(&HSTRING::from(self.0)) };
+    }
+}
+
+#[test]
+fn what_a_provider_syncs_is_told_by_windows() {
+    let own = Own::new();
+    let (folder, outside) = (own.folder("cloud"), own.folder("outside"));
+    let cloud = Verdict::Careful(guard::CLOUD);
+    assert_eq!(Windows.verdict(&folder), Verdict::Allowed);
+    let synced = Synced::new(&folder);
+    assert_eq!(Windows.verdict(&folder), Verdict::Never(A_SYNC_ROOT));
+    assert_eq!(try_to_put(&folder), Binned::Refused);
+    assert_eq!(Windows.verdict(&folder.join("a.txt")), cloud);
+    assert_eq!(Windows.verdict(&folder.join(r"sub\b.txt")), cloud);
+    assert_eq!(Windows.verdict(&folder.join("sub")), cloud);
+    // A link is where it is, not where it leads.
+    let into = own.junction("into", &folder);
+    assert_eq!(Windows.verdict(&into), Verdict::Allowed);
+    let out = own.junction(r"cloud\out", &outside);
+    assert_eq!(Windows.verdict(&out), cloud);
+
+    let online = synced.online("online.bin");
+    assert_eq!(Windows.verdict(&online), Verdict::Never(ONLINE));
+    assert_eq!(try_to_put(&online), Binned::Refused);
+    assert!(online.exists() && is_whole(&folder));
 }
 
 #[test]
 fn the_shell_s_answers_are_told_apart() {
-    use windows::Win32::UI::Shell::{
-        COPYENGINE_E_ACCESS_DENIED_SRC, COPYENGINE_E_SHARING_VIOLATION_SRC,
-    };
     assert!(would_delete(COPYENGINE_E_RECYCLE_FORCE_NUKE));
     assert!(would_delete(COPYENGINE_E_RECYCLE_BIN_NOT_FOUND));
     assert!(!would_delete(COPYENGINE_E_ACCESS_DENIED_SRC));
     assert!(!would_delete(COPYENGINE_E_SHARING_VIOLATION_SRC));
+    assert!(is_in_use(COPYENGINE_E_SHARING_VIOLATION_SRC));
+    assert!(!is_in_use(COPYENGINE_E_RECYCLE_SIZE_TOO_BIG) && !is_in_use(E_CHANGED_STATE));
 }
 
 #[test]

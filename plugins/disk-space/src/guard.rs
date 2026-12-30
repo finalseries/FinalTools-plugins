@@ -28,10 +28,15 @@ pub struct Places {
     pub windows: Vec<PathBuf>,
     pub programs: Vec<PathBuf>,
     pub program_data: Vec<PathBuf>,
+    /// `AppData\Local`, `AppData\LocalLow`, `AppData\Roaming` and the folder for temporary files, wherever they are now.
+    pub local: Vec<PathBuf>,
+    pub local_low: Vec<PathBuf>,
+    pub roaming: Vec<PathBuf>,
+    pub temp: Vec<PathBuf>,
     /// The folder of all profiles, `C:\Users`.
     pub profiles: Option<PathBuf>,
     pub profile: Option<PathBuf>,
-    /// 桌面, 文档, 下载 and the like, wherever the person moved them.
+    /// 桌面, 文档, 下载 and the like, wherever the person moved them, and the folders a provider syncs.
     pub personal: Vec<PathBuf>,
     /// The folder FinalTools and this plug-in run from, and their data.
     pub own: Vec<PathBuf>,
@@ -85,11 +90,14 @@ const DATA: &str = "这是程序的数据，删掉后程序的设置、登录状
 const CACHE: &str = "这像是程序的缓存，删掉后程序可能要重新下载或变慢一阵。请先关掉那个程序。";
 const DOT: &str = "这是程序存放设置的地方，里面可能有登录信息或密钥，删掉后可能要重新设置。";
 const GIT: &str = "这是 Git 仓库的记录，删掉后提交历史和没推送的内容都会丢失。";
-const CLOUD: &str = "它在 OneDrive 里，删掉后云端和你的其他设备上也会没有。";
+/// For what a provider such as OneDrive or Dropbox syncs. Public, for the panel to tell it from the others.
+pub const CLOUD: &str =
+    "这里由网盘同步：移走后，云端和其他设备上也会删除；没有下载到这台电脑的文件可能还原不了。";
 const PUBLIC: &str = "这是这台电脑的所有用户共用的，其他人也会看不到它。";
 const OLD_WINDOWS: &str =
     "这是 Windows 升级用的文件，删掉后不能退回旧版本。建议到系统设置的“存储”里清理。";
 const BY_WINDOWS: &str = "这是 Windows 的组件建立的文件夹，删掉后有些功能可能出错。";
+const BACKUP: &str = "这是 Windows 的备份，删掉后就不能用它还原了。";
 const OTHER_USERS: &str = "这里可能有另一个 Windows 或其他用户的文件，请先确认不需要了。";
 
 /// A path taken apart: the drive, and the names below it.
@@ -157,6 +165,16 @@ impl Parts {
         format!(r"\\?\{}:\{}", self.drive, self.names.join(r"\")).into()
     }
 
+    /// The folder it is in; a drive is in itself.
+    pub(crate) fn parent(&self) -> Parts {
+        let upto = self.names.len().saturating_sub(1);
+        Parts {
+            drive: self.drive,
+            names: self.names[..upto].to_vec(),
+            folded: self.folded[..upto].to_vec(),
+        }
+    }
+
     /// It is `place` or in it.
     fn within(&self, place: &Parts) -> bool {
         self.below(place).is_some()
@@ -206,6 +224,10 @@ struct Known {
     windows: Vec<Parts>,
     programs: Vec<Parts>,
     program_data: Vec<Parts>,
+    local: Vec<Parts>,
+    local_low: Vec<Parts>,
+    roaming: Vec<Parts>,
+    temp: Vec<Parts>,
     profiles: Option<Parts>,
     profile: Option<Parts>,
     personal: Vec<Parts>,
@@ -220,6 +242,10 @@ impl Known {
             windows: all(&places.windows),
             programs: all(&places.programs),
             program_data: all(&places.program_data),
+            local: all(&places.local),
+            local_low: all(&places.local_low),
+            roaming: all(&places.roaming),
+            temp: all(&places.temp),
             profiles: places.profiles.as_ref().and_then(one),
             profile: places.profile.as_ref().and_then(one),
             personal: all(&places.personal),
@@ -232,6 +258,10 @@ impl Known {
             .iter()
             .chain(&self.programs)
             .chain(&self.program_data)
+            .chain(&self.local)
+            .chain(&self.local_low)
+            .chain(&self.roaming)
+            .chain(&self.temp)
             .chain(&self.profiles)
             .chain(&self.profile)
             .chain(&self.personal)
@@ -251,6 +281,25 @@ impl Known {
 
     fn in_program_data<'a>(&self, at: &'a Parts) -> Option<&'a [String]> {
         below_any(at, &self.program_data, &["PROGRAMDATA"])
+    }
+
+    /// The names below `AppData` as they would be in its usual place: `LOCAL`, `LOCALLOW` or `ROAMING` first.
+    fn in_app_data(&self, at: &Parts) -> Option<Vec<String>> {
+        let moved = [
+            ("LOCAL", &self.local),
+            ("LOCALLOW", &self.local_low),
+            ("ROAMING", &self.roaming),
+        ];
+        for (name, places) in moved {
+            if let Some(below) = places.iter().find_map(|place| at.below(place)) {
+                let first = [name.to_owned()];
+                return Some(first.iter().chain(below).cloned().collect());
+            }
+        }
+        match self.in_profile(at)?.split_first()? {
+            (first, rest) if first == "APPDATA" => Some(rest.to_vec()),
+            _ => None,
+        }
     }
 
     fn in_profile<'a>(&self, at: &'a Parts) -> Option<&'a [String]> {
@@ -297,6 +346,11 @@ fn never(at: &Parts, places: &Known) -> Option<&'static str> {
     if let Some(why) = never_at_a_root(first, rest) {
         return Some(why);
     }
+    // A drive may be in a folder instead of having a letter: these are at its root then.
+    let system = ["$RECYCLE.BIN", "SYSTEM VOLUME INFORMATION"];
+    if rest.iter().any(|name| system.contains(&name.as_str())) {
+        return Some(WINDOWS);
+    }
     if places.own.iter().any(|place| at.within(place)) {
         return Some(OWN);
     }
@@ -313,6 +367,13 @@ fn never(at: &Parts, places: &Known) -> Option<&'static str> {
     }
     if places.personal.contains(at) {
         return Some(PERSONAL);
+    }
+    if places.temp.contains(at) {
+        return Some(ALL_DATA);
+    }
+    let app_data = places.in_app_data(at);
+    if let Some(why) = app_data.and_then(|names| never_in_app_data(&names)) {
+        return Some(why);
     }
     if let Some(why) = places.in_programs(at).and_then(never_in_programs) {
         return Some(why);
@@ -448,41 +509,44 @@ fn never_in_others(names: &[String]) -> Option<&'static str> {
 
 /// `names` are below the person's own profile.
 fn never_in_profile(names: &[String]) -> Option<&'static str> {
-    // Themselves: what is in them is told apart.
-    const WHOLE: [&str; 14] = [
-        "APPDATA",
-        r"APPDATA\LOCAL",
-        r"APPDATA\LOCAL\MICROSOFT",
-        r"APPDATA\LOCAL\MICROSOFT\WINDOWS",
-        r"APPDATA\LOCAL\PACKAGES",
-        r"APPDATA\LOCAL\PROGRAMS",
-        r"APPDATA\LOCAL\TEMP",
-        r"APPDATA\LOCALLOW",
-        r"APPDATA\LOCALLOW\MICROSOFT",
-        r"APPDATA\ROAMING",
-        r"APPDATA\ROAMING\MICROSOFT",
-        r"APPDATA\ROAMING\MICROSOFT\WINDOWS",
-        r"APPDATA\ROAMING\MICROSOFT\WINDOWS\START MENU",
-        r"APPDATA\ROAMING\MICROSOFT\WINDOWS\START MENU\PROGRAMS",
-    ];
-    // With all in them: without these no saved password can be read again.
-    const SECRET: [&str; 9] = [
-        r"APPDATA\LOCAL\MICROSOFT\CREDENTIALS",
-        r"APPDATA\LOCAL\MICROSOFT\CRYPTO",
-        r"APPDATA\LOCAL\MICROSOFT\PROTECT",
-        r"APPDATA\LOCAL\MICROSOFT\VAULT",
-        r"APPDATA\ROAMING\MICROSOFT\CREDENTIALS",
-        r"APPDATA\ROAMING\MICROSOFT\CRYPTO",
-        r"APPDATA\ROAMING\MICROSOFT\PROTECT",
-        r"APPDATA\ROAMING\MICROSOFT\SYSTEMCERTIFICATES",
-        r"APPDATA\ROAMING\MICROSOFT\VAULT",
-    ];
     match names {
         [] => Some(A_PROFILE),
         [one] if one.starts_with("NTUSER.") => Some(ACCOUNT),
+        _ => None,
+    }
+}
+
+/// `names` are below `AppData`, as [`Known::in_app_data`] has them.
+fn never_in_app_data(names: &[String]) -> Option<&'static str> {
+    // Themselves: what is in them is told apart.
+    const WHOLE: [&str; 13] = [
+        "LOCAL",
+        r"LOCAL\MICROSOFT",
+        r"LOCAL\MICROSOFT\WINDOWS",
+        r"LOCAL\PACKAGES",
+        r"LOCAL\PROGRAMS",
+        r"LOCAL\TEMP",
+        "LOCALLOW",
+        r"LOCALLOW\MICROSOFT",
+        "ROAMING",
+        r"ROAMING\MICROSOFT",
+        r"ROAMING\MICROSOFT\WINDOWS",
+        r"ROAMING\MICROSOFT\WINDOWS\START MENU",
+        r"ROAMING\MICROSOFT\WINDOWS\START MENU\PROGRAMS",
+    ];
+    // In `Microsoft` of any of the three, with all in them: without these no saved password can be read again.
+    const SECRET: [&str; 5] = [
+        "CREDENTIALS",
+        "CRYPTO",
+        "PROTECT",
+        "SYSTEMCERTIFICATES",
+        "VAULT",
+    ];
+    match names {
+        [] => Some(ALL_DATA),
         _ if WHOLE.iter().any(|path| is(names, path)) => Some(ALL_DATA),
-        _ if SECRET.iter().any(|path| is_in(names, path)) => Some(KEYS),
-        _ if is_in(names, r"APPDATA\LOCAL\MICROSOFT\WINDOWSAPPS") => Some(STORE_APPS),
+        [_, by, what, ..] if by == "MICROSOFT" && SECRET.contains(&what.as_str()) => Some(KEYS),
+        _ if is_in(names, r"LOCAL\MICROSOFT\WINDOWSAPPS") => Some(STORE_APPS),
         _ => None,
     }
 }
@@ -492,6 +556,10 @@ fn careful(at: &Parts, places: &Known) -> Option<&'static str> {
     let has = |name: &str| at.folded.iter().any(|n| n == name);
     if has(".GIT") {
         return Some(GIT);
+    }
+    // Before OneDrive: its own program keeps its data here.
+    if let Some(names) = places.in_app_data(at) {
+        return careful_in_app_data(&names);
     }
     if places.in_programs(at).is_some() {
         return Some(PROGRAM);
@@ -504,50 +572,65 @@ fn careful(at: &Parts, places: &Known) -> Option<&'static str> {
         return Some(PUBLIC);
     }
     let first = at.folded.first()?;
-    if let Some(why) = careful_at_a_root(first, at.folded.len()) {
+    let of_windows = places.windows.iter().any(|w| w.drive == at.drive);
+    let left_behind = of_windows && places.in_profile(at).is_none();
+    if let Some(why) = careful_at_a_root(first, at.folded.len(), left_behind) {
         return Some(why);
     }
-    if has("STEAMAPPS") {
+    if has("STEAMAPPS") || has("STEAMLIBRARY") {
         return Some(GAME);
     }
-    let own = places.in_profile(at).unwrap_or_default();
-    // Before OneDrive: its own program keeps its data in `AppData`.
-    if own.first().is_some_and(|name| name == "APPDATA") {
-        return careful_in_app_data(own);
-    }
-    // Of another Windows, or moved.
+    // Of another Windows, or a copy.
     if has("APPDATA") {
         return Some(DATA);
     }
-    let cloud = |name: Option<&String>| name.is_some_and(|name| name.starts_with("ONEDRIVE"));
+    let own = places.in_profile(at).unwrap_or_default().first();
     let mut personal = places.personal.iter();
-    if cloud(own.first()) || personal.any(|p| cloud(p.folded.last()) && at.within(p)) {
+    if is_synced(first)
+        || own.is_some_and(|name| is_synced(name))
+        || personal.any(|p| p.folded.last().is_some_and(|name| is_synced(name)) && at.within(p))
+    {
         return Some(CLOUD);
     }
-    own.first()
-        .is_some_and(|name| name.starts_with('.'))
-        .then_some(DOT)
+    own.is_some_and(|name| name.starts_with('.')).then_some(DOT)
 }
 
-fn careful_at_a_root(first: &str, depth: usize) -> Option<&'static str> {
+/// The name a provider gives its folder. Windows is asked too, but not every provider tells it.
+fn is_synced(name: &str) -> bool {
+    const NAMES: [&str; 11] = [
+        "GOOGLE DRIVE",
+        "MY DRIVE",
+        "我的云端硬盘",
+        "ICLOUDDRIVE",
+        "ICLOUDPHOTOS",
+        "BOX",
+        "MEGA",
+        "NEXTCLOUD",
+        "NUTSTORE",
+        "SYNOLOGYDRIVE",
+        "坚果云",
+    ];
+    NAMES.contains(&name) || name.starts_with("ONEDRIVE") || name.starts_with("DROPBOX")
+}
+
+/// `left_behind`: it is on the drive of this Windows, and yet not in the person's profile.
+fn careful_at_a_root(first: &str, depth: usize, left_behind: bool) -> Option<&'static str> {
     match first {
         _ if is_an_upgrade(first) => Some(OLD_WINDOWS),
         "XBOXGAMES" => Some(GAME),
         "PERFLOGS" | "INETPUB" | "MSOCACHE" | "ONEDRIVETEMP" => Some(BY_WINDOWS),
-        // Not this Windows' own, which `never` knows. Whole profiles only: people also keep their files in such a folder.
-        "USERS" if depth <= 2 => Some(OTHER_USERS),
+        "WINDOWSIMAGEBACKUP" | "FILEHISTORY" => Some(BACKUP),
+        // Not this Windows' own, which `never` knows. Where that once was, what is left of it. On other drives whole
+        // profiles only: people also keep their files in such a folder.
+        "USERS" if left_behind || depth <= 2 => Some(OTHER_USERS),
         _ => None,
     }
 }
 
-/// `names` begin with `AppData`.
+/// `names` are below `AppData`, as [`Known::in_app_data`] has them.
 fn careful_in_app_data(names: &[String]) -> Option<&'static str> {
     // Made to be thrown away: what is in use there cannot be moved.
-    const SAFE: [&str; 3] = [
-        r"APPDATA\LOCAL\TEMP",
-        r"APPDATA\LOCAL\CRASHDUMPS",
-        r"APPDATA\LOCAL\D3DSCACHE",
-    ];
+    const SAFE: [&str; 3] = [r"LOCAL\TEMP", r"LOCAL\CRASHDUMPS", r"LOCAL\D3DSCACHE"];
     // Of Chromium and most others. Some programs keep what they cannot get again in a folder called so.
     const CACHES: [&str; 8] = [
         "CACHE",
@@ -562,10 +645,10 @@ fn careful_in_app_data(names: &[String]) -> Option<&'static str> {
     if SAFE.iter().any(|path| is_in(names, path)) {
         return None;
     }
-    if is_in(names, r"APPDATA\LOCAL\PROGRAMS") {
+    if is_in(names, r"LOCAL\PROGRAMS") {
         return Some(PROGRAM);
     }
-    if is_in(names, r"APPDATA\LOCAL\PACKAGE CACHE") {
+    if is_in(names, r"LOCAL\PACKAGE CACHE") {
         return Some(INSTALLERS);
     }
     let cache = names.iter().any(|name| CACHES.contains(&name.as_str()));

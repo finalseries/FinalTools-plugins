@@ -21,6 +21,8 @@ use windows::Win32::UI::Shell::{
     SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY,
 };
 
+mod synced;
+
 use super::{Parts, Places};
 use crate::desktop::real_path;
 
@@ -50,14 +52,14 @@ pub(super) fn of_this_computer() -> Places {
     let mut program_data = known(&[FOLDERID_ProgramData]);
     program_data.extend(from_env(&["ProgramData"]));
     or_usual(&mut program_data, || on_drive(&["ProgramData"]));
-    // The rules know `AppData` by its name. Moved to a folder with another one, it is programs' data all the same.
-    let app_data = known(&[
-        FOLDERID_LocalAppData,
-        FOLDERID_LocalAppDataLow,
-        FOLDERID_RoamingAppData,
-    ]);
-    let is_usual = |path: &PathBuf| path.iter().any(|name| name.eq_ignore_ascii_case("AppData"));
-    program_data.extend(app_data.into_iter().filter(|path| !is_usual(path)));
+    // Each for itself: any of them may have been moved, by Windows' settings or with a link.
+    let mut local = known(&[FOLDERID_LocalAppData]);
+    local.extend(from_env(&["LOCALAPPDATA"]));
+    let mut local_low = known(&[FOLDERID_LocalAppDataLow]);
+    let mut roaming = known(&[FOLDERID_RoamingAppData]);
+    roaming.extend(from_env(&["APPDATA"]));
+    let mut temp = from_env(&["TEMP", "TMP"]);
+    temp.extend(local.iter().map(|local| local.join("Temp")));
 
     let mut profile = known(&[FOLDERID_Profile]);
     profile.extend(from_env(&["USERPROFILE"]));
@@ -100,6 +102,7 @@ pub(super) fn of_this_computer() -> Places {
         "OneDriveConsumer",
         "OneDriveCommercial",
     ]));
+    personal.extend(synced::folders());
     if let Some(profile) = profile.first() {
         let usual = [
             "Desktop",
@@ -116,6 +119,10 @@ pub(super) fn of_this_computer() -> Places {
         &mut windows,
         &mut programs,
         &mut program_data,
+        &mut local,
+        &mut local_low,
+        &mut roaming,
+        &mut temp,
         &mut profile,
         &mut profiles,
         &mut personal,
@@ -125,12 +132,16 @@ pub(super) fn of_this_computer() -> Places {
     // There is room for one of each: the real one, which `add_real` put last. The others are at least kept themselves.
     let profile = last_of(profile, &mut personal);
     let profiles = last_of(profiles, &mut personal);
-    let mut own = own();
+    let mut own = own(&local);
     add_real(&mut own);
     Places {
         windows,
         programs,
         program_data,
+        local,
+        local_low,
+        roaming,
+        temp,
         profiles,
         profile,
         personal,
@@ -139,13 +150,11 @@ pub(super) fn of_this_computer() -> Places {
 }
 
 /// The folder this program runs from, the folder of FinalTools it is in, and where those usually are.
-fn own() -> Vec<PathBuf> {
+fn own(local: &[PathBuf]) -> Vec<PathBuf> {
     let mut own = Vec::new();
     if let Ok(program) = env::current_exe() {
         own.extend(around(&program));
     }
-    let mut local = known(&[FOLDERID_LocalAppData]);
-    local.extend(from_env(&["LOCALAPPDATA"]));
     for local in local {
         // `launcher` in it has the plug-ins and their data.
         own.push(local.join("FinalTools"));
@@ -244,9 +253,16 @@ mod tests {
         };
         never(env::var_os("SystemRoot").unwrap().into());
         let home = PathBuf::from(env::var_os("USERPROFILE").unwrap());
-        for name in ["", "AppData", r"AppData\Local", "Desktop", "Documents"] {
+        for name in ["", "AppData", "Desktop", "Documents"] {
             never(home.join(name));
         }
+        for name in ["LOCALAPPDATA", "APPDATA", "TEMP"] {
+            let at = PathBuf::from(env::var_os(name).unwrap());
+            never(real_path(&at).unwrap());
+            never(at);
+        }
+        let roaming = PathBuf::from(env::var_os("APPDATA").unwrap());
+        never(roaming.join(r"Microsoft\Protect"));
         never(home.parent().unwrap().to_owned());
         never(env::var_os("ProgramFiles").unwrap().into());
         never(env::var_os("ProgramData").unwrap().into());

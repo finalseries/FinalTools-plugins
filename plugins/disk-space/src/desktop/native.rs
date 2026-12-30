@@ -13,17 +13,24 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use windows::core::{w, Result, HRESULT, HSTRING, PWSTR};
-use windows::Win32::Foundation::{E_CHANGED_STATE, HANDLE, HWND};
+use windows::core::{w, Error, Result, HRESULT, HSTRING, PWSTR};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION, E_CHANGED_STATE, HANDLE, HWND,
+};
+use windows::Win32::Storage::CloudFilters::{
+    CfGetSyncRootInfoByPath, CF_SYNC_ROOT_BASIC_INFO, CF_SYNC_ROOT_INFO_BASIC,
+};
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileStandardInfo, GetDiskFreeSpaceExW, GetDriveTypeW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
     GetLogicalDrives, GetLongPathNameW, GetVolumeInformationW, QueryDosDeviceW,
     SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_HIDDEN,
-    FILE_ATTRIBUTE_SYSTEM, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_STANDARD_INFO, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_SYSTEM,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STANDARD_INFO,
+    GETFINALPATHNAMEBYHANDLE_FLAGS,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::Diagnostics::Debug::{
@@ -32,10 +39,11 @@ use windows::Win32::System::Diagnostics::Debug::{
 use windows::Win32::UI::Shell::{
     BHID_Transfer, FOLDERID_RecycleBinFolder, FileOpenDialog, IFileOpenDialog, ILCreateFromPathW,
     ILFree, IShellItem, ITransferSource, SHCreateItemFromParsingName, SHGetKnownFolderItem,
-    SHOpenFolderAndSelectItems, COPYENGINE_E_RECYCLE_BIN_NOT_FOUND,
-    COPYENGINE_E_RECYCLE_FORCE_NUKE, COPYENGINE_E_RECYCLE_PATH_TOO_LONG,
-    COPYENGINE_E_RECYCLE_SIZE_TOO_BIG, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, KF_FLAG_DEFAULT,
-    SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    SHOpenFolderAndSelectItems, COPYENGINE_E_ACCESS_DENIED_DEST, COPYENGINE_E_ACCESS_DENIED_SRC,
+    COPYENGINE_E_RECYCLE_BIN_NOT_FOUND, COPYENGINE_E_RECYCLE_FORCE_NUKE,
+    COPYENGINE_E_RECYCLE_PATH_TOO_LONG, COPYENGINE_E_RECYCLE_SIZE_TOO_BIG,
+    COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC, FOS_FORCEFILESYSTEM,
+    FOS_PICKFOLDERS, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH, TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, GetForegroundWindow, GetWindowRect, WS_EX_TOOLWINDOW,
@@ -43,7 +51,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::recycle::on_a_thread;
-use super::{Binned, Desktop, Drive, Windows};
+use super::{Binned, Desktop, Drive, Kind, Seen, Windows};
 use crate::guard::{self, Parts, Places, Verdict};
 
 #[cfg(test)]
@@ -52,6 +60,12 @@ mod tests;
 const UNSURE: &str = "没能确认它在磁盘上的真实位置，不能删除。";
 const A_LINK_OF_WINDOWS: &str = "这是 Windows 自己用的链接，不能删除。";
 const A_DRIVE_HERE: &str = "这里连着另一个磁盘，不能删除。";
+const A_SYNC_ROOT: &str = "这是网盘的同步文件夹，不能整个删除。要停止同步，请在网盘的设置里操作。";
+const ONLINE: &str =
+    "它只在云端，没有下载到这台电脑，移到回收站后还原不了。请先下载，或到网盘里删除。";
+
+/// Opens a link, not what it leads to.
+const ITSELF: u32 = FILE_FLAG_OPEN_REPARSE_POINT.0;
 
 /// The longest path there is, with its zero.
 const LONGEST: usize = 0x8000;
@@ -89,11 +103,7 @@ impl Desktop for Windows {
         if is_remote(&asked) {
             return Verdict::Never(guard::NETWORK);
         }
-        let found = open(
-            &asked,
-            FILE_READ_ATTRIBUTES.0,
-            FILE_FLAG_OPEN_REPARSE_POINT.0,
-        );
+        let found = open(&asked, FILE_READ_ATTRIBUTES.0, ITSELF);
         match found.ok().and_then(|file| Some((place(&file)?, file))) {
             Some((real, file)) => judge(&file, &real, &Places::of_this_computer()),
             // Windows shows some of its own to nobody, such as `pagefile.sys`: the name alone may tell why.
@@ -104,8 +114,13 @@ impl Desktop for Windows {
         }
     }
 
-    fn recycle(&self, path: &Path) -> Binned {
-        on_a_thread(|| put_in_bin(path).0).unwrap_or(Binned::Refused)
+    fn seen(&self, path: &Path) -> Option<Seen> {
+        let at = Parts::of(path).ok().filter(|at| !is_remote(at))?;
+        see(&open(&at, FILE_READ_ATTRIBUTES.0, ITSELF).ok()?)
+    }
+
+    fn recycle(&self, path: &Path, seen: &Seen) -> Binned {
+        on_a_thread(|| put_in_bin(path, seen).0).unwrap_or(Binned::Refused)
     }
 }
 
@@ -185,11 +200,44 @@ fn judge(file: &File, real: &Parts, places: &Places) -> Verdict {
             Err(_) => return Verdict::Never(UNSURE),
         }
     }
-    guard::verdict(&real.path(), places)
+    let told = guard::verdict(&real.path(), places);
+    if let Verdict::Never(_) = told {
+        return told;
+    }
+    let online = FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    if about.file_attributes() & online != 0 {
+        return Verdict::Never(ONLINE);
+    }
+    // A link belongs to where it is, not to where it leads.
+    let link = about.file_type().is_symlink();
+    let asked = if link { real.parent() } else { real.clone() };
+    match sync_root(&asked) {
+        Some(root) if !link && see(file).is_some_and(|seen| seen.number == root) => {
+            Verdict::Never(A_SYNC_ROOT)
+        }
+        Some(_) => Verdict::Careful(guard::CLOUD),
+        // It makes a drive of its own, which knows nothing of Windows' way to sync.
+        None if label(real.drive).is_some_and(|name| name.starts_with("Google Drive")) => {
+            Verdict::Careful(guard::CLOUD)
+        }
+        None => told,
+    }
+}
+
+/// The number of the folder that is synced, for what is in one. Any provider that has files online only tells Windows.
+fn sync_root(at: &Parts) -> Option<u64> {
+    let path = HSTRING::from(at.path().as_path());
+    let mut about = CF_SYNC_ROOT_BASIC_INFO::default();
+    // SAFETY: both live through the call, and this is given as long as it is.
+    unsafe {
+        let (to, size) = ((&raw mut about).cast(), size_of_val(&about) as u32);
+        CfGetSyncRootInfoByPath(&path, CF_SYNC_ROOT_INFO_BASIC, to, size, None).ok()?;
+    }
+    Some(about.SyncRootFileId as u64)
 }
 
 /// Moves the thing itself, never what a link leads to, and says where in the bin it is. Needs a thread with an apartment.
-fn put_in_bin(path: &Path) -> (Binned, Option<Parts>) {
+fn put_in_bin(path: &Path, seen: &Seen) -> (Binned, Option<Parts>) {
     let stays = |why| (why, None);
     let Ok(asked) = Parts::of(path) else {
         return stays(Binned::Refused);
@@ -197,11 +245,9 @@ fn put_in_bin(path: &Path) -> (Binned, Option<Parts>) {
     if is_remote(&asked) {
         return stays(Binned::Refused);
     }
-    let itself = FILE_FLAG_OPEN_REPARSE_POINT.0;
-    // It stays open to the end: that tells where the thing went, whatever is at its old place by then. With the right to
-    // delete, a deletion could be taken back too; without it, as with a file in use, the rest has to do.
-    let file = open(&asked, FILE_READ_ATTRIBUTES.0 | DELETE.0, itself)
-        .or_else(|_| open(&asked, FILE_READ_ATTRIBUTES.0, itself));
+    // It stays open to the end: that tells where the thing went, whatever is at its old place by then.
+    let file = open(&asked, FILE_READ_ATTRIBUTES.0 | DELETE.0, ITSELF)
+        .or_else(|_| open(&asked, FILE_READ_ATTRIBUTES.0, ITSELF));
     let file = match file {
         Ok(file) => file,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return stays(Binned::Gone),
@@ -210,31 +256,55 @@ fn put_in_bin(path: &Path) -> (Binned, Option<Parts>) {
     let Some(real) = place(&file) else {
         return stays(Binned::Refused);
     };
-    if long(&asked).unwrap_or(asked) != real {
+    if long(&asked).unwrap_or(asked) != real || see(&file).as_ref() != Some(seen) {
         return stays(Binned::Changed);
     }
     if let Verdict::Never(_) = judge(&file, &real, &Places::of_this_computer()) {
         return stays(Binned::Refused);
     }
 
-    let sent = send(&file, &real);
-    let saved = take_back(&file);
-    match place(&file) {
-        // Only the thing itself says that it is in the bin, and so not at its old place any more.
-        Some(now) if is_binned(&now) => (Binned::Done, Some(now)),
-        _ if saved == Some(true) => stays(Binned::WouldDelete),
-        _ if saved == Some(false) => stays(Binned::Gone),
-        Some(now) if now == real => stays(match sent {
-            Err(e) if would_delete(e.code()) => Binned::WouldDelete,
-            Err(e) if e.code() == E_CHANGED_STATE => Binned::Changed,
-            _ => Binned::Refused,
-        }),
-        // Another program was faster.
-        _ => match open(&real, FILE_READ_ATTRIBUTES.0, itself) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => stays(Binned::Gone),
-            _ => stays(Binned::Changed),
-        },
+    let mut sent = send(&file, &real);
+    // A virus scanner, or the plug-in's own scan that is just ending, lets go of it in a moment.
+    for _ in 0..4 {
+        if !sent.as_ref().is_err_and(|e| is_in_use(e.code())) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        sent = send(&file, &real);
     }
+    what_became(&file, &real, sent)
+}
+
+/// Asks the thing itself, after [`send`]: the shell's word alone is not enough for either answer.
+fn what_became(file: &File, real: &Parts, sent: Result<()>) -> (Binned, Option<Parts>) {
+    let doomed = is_doomed(file);
+    // Works for a deletion that waits for the last one to close the file. Most, `DeleteFile`'s too, take the name away at
+    // once, and then nothing brings it back.
+    if doomed {
+        keep(file);
+    }
+    let now = place(file);
+    if let Some(now) = now.filter(is_binned) {
+        return (Binned::Done, Some(now));
+    }
+    let changed = |e: &Error| e.code() == E_CHANGED_STATE;
+    let how = if is_still(file, real) {
+        match sent {
+            _ if doomed => Binned::WouldDelete,
+            Err(e) if would_delete(e.code()) => Binned::WouldDelete,
+            Err(e) if changed(&e) => Binned::Changed,
+            _ => Binned::Refused,
+        }
+    } else if !doomed {
+        // Another program moved it.
+        Binned::Changed
+    } else if sent.is_err_and(|e| changed(&e)) {
+        // Deleted before anything was done here.
+        Binned::Gone
+    } else {
+        Binned::Deleted
+    };
+    (how, None)
 }
 
 /// One move into the bin of its drive. Needs a thread with an apartment.
@@ -278,38 +348,72 @@ fn would_delete(code: HRESULT) -> bool {
     .contains(&code)
 }
 
-/// If the thing is about to be deleted, which nothing here asks for, stops that: it is only gone when the last one closes
-/// it. `Some(true)`: it was, and it stays. `None`: it was not.
-fn take_back(file: &File) -> Option<bool> {
+/// The shell's answers for a thing somebody has open. For a folder with an open file in it, it says "denied", as it does
+/// where the person may not: waiting a moment for nothing does no harm.
+fn is_in_use(code: HRESULT) -> bool {
+    [
+        COPYENGINE_E_SHARING_VIOLATION_SRC,
+        COPYENGINE_E_SHARING_VIOLATION_DEST,
+        COPYENGINE_E_ACCESS_DENIED_SRC,
+        COPYENGINE_E_ACCESS_DENIED_DEST,
+        ERROR_SHARING_VIOLATION.to_hresult(),
+        ERROR_ACCESS_DENIED.to_hresult(),
+    ]
+    .contains(&code)
+}
+
+/// The thing was deleted, or is as soon as nobody has it open.
+fn is_doomed(file: &File) -> bool {
     let mut about = FILE_STANDARD_INFO::default();
-    let keep = FILE_DISPOSITION_INFO { DeleteFile: 0 };
-    // SAFETY: the file is open through the calls, and both are given as long as they are.
-    unsafe {
+    // SAFETY: the file is open through the call, and this is given as long as it is.
+    let told = unsafe {
         let (to, size) = ((&raw mut about).cast(), size_of_val(&about) as u32);
-        GetFileInformationByHandleEx(handle(file), FileStandardInfo, to, size).ok()?;
-        (about.DeletePending != 0).then(|| {
-            let (from, size) = ((&raw const keep).cast(), size_of_val(&keep) as u32);
-            SetFileInformationByHandle(handle(file), FileDispositionInfo, from, size).is_ok()
-        })
-    }
+        GetFileInformationByHandleEx(handle(file), FileStandardInfo, to, size)
+    };
+    told.is_err() || about.DeletePending != 0 || about.NumberOfLinks == 0
+}
+
+/// Calls a deletion off that waits for the last one to close the file. Needs the right to delete.
+fn keep(file: &File) {
+    let keep = FILE_DISPOSITION_INFO { DeleteFile: 0 };
+    // SAFETY: the file is open through the call, and this is given as long as it is.
+    let _ = unsafe {
+        let (from, size) = ((&raw const keep).cast(), size_of_val(&keep) as u32);
+        SetFileInformationByHandle(handle(file), FileDispositionInfo, from, size)
+    };
+}
+
+/// What is open, to be compared later.
+fn see(file: &File) -> Option<Seen> {
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the file is open through the call.
+    unsafe { GetFileInformationByHandle(handle(file), &mut about) }.ok()?;
+    let whole = |high: u32, low: u32| u64::from(high) << 32 | u64::from(low);
+    let kind = match file.metadata().ok()?.file_type() {
+        kind if kind.is_symlink() => Kind::Link,
+        kind if kind.is_dir() => Kind::Folder,
+        _ => Kind::File,
+    };
+    let time = about.ftLastWriteTime;
+    Some(Seen {
+        volume: about.dwVolumeSerialNumber,
+        number: whole(about.nFileIndexHigh, about.nFileIndexLow),
+        kind,
+        written: (kind == Kind::File).then(|| {
+            (
+                whole(about.nFileSizeHigh, about.nFileSizeLow),
+                whole(time.dwHighDateTime, time.dwLowDateTime),
+            )
+        }),
+    })
 }
 
 /// The path still means the same thing.
 fn is_still(file: &File, at: &Parts) -> bool {
-    // The drive, and the number the file has there.
-    let identity = |file: &File| {
-        let mut about = BY_HANDLE_FILE_INFORMATION::default();
-        // SAFETY: the file is open through the call.
-        unsafe { GetFileInformationByHandle(handle(file), &mut about) }.ok()?;
-        Some((
-            about.dwVolumeSerialNumber,
-            about.nFileIndexHigh,
-            about.nFileIndexLow,
-        ))
-    };
-    let there = open(at, FILE_READ_ATTRIBUTES.0, FILE_FLAG_OPEN_REPARSE_POINT.0);
-    let there = there.ok().and_then(|file| identity(&file));
-    there.is_some() && there == identity(file)
+    let there = open(at, FILE_READ_ATTRIBUTES.0, ITSELF);
+    let there = there.ok().and_then(|there| see(&there));
+    let which = |seen: Seen| (seen.volume, seen.number);
+    there.is_some_and(|there| Some(which(there)) == see(file).map(which))
 }
 
 /// The path is in a recycle bin: `C:\$Recycle.Bin\<account>\$R…`, and of a drive in a folder, that folder's.
@@ -366,24 +470,32 @@ fn drive(letter: char) -> Option<Drive> {
     const FIXED: u32 = 3;
     let root = format!(r"{letter}:\");
     let name = HSTRING::from(&root);
-    let mut label = [0; 261];
-    let (mut total, mut free) = (0, 0);
-    // SAFETY: every string and number lives through its call, and is as long as its slice says.
-    unsafe {
-        if ![REMOVABLE, FIXED].contains(&GetDriveTypeW(&name)) || is_subst(letter) {
-            return None;
-        }
-        // Fails quickly for a reader without a card and a drive that is locked.
-        GetVolumeInformationW(&name, Some(&mut label), None, None, None, None).ok()?;
-        GetDiskFreeSpaceExW(&name, Some(&mut free), Some(&mut total), None).ok()?;
+    // SAFETY: the string lives through the call.
+    let kind = unsafe { GetDriveTypeW(&name) };
+    if ![REMOVABLE, FIXED].contains(&kind) || is_subst(letter) {
+        return None;
     }
-    let label = label.split(|c| *c == 0).next().unwrap_or_default();
+    // Fails quickly for a reader without a card and a drive that is locked.
+    let label = label(letter)?;
+    let (mut total, mut free) = (0, 0);
+    // SAFETY: the string and the numbers live through the call.
+    unsafe { GetDiskFreeSpaceExW(&name, Some(&mut free), Some(&mut total), None) }.ok()?;
     Some(Drive {
         root: root.into(),
-        label: String::from_utf16_lossy(label),
+        label,
         total,
         free,
     })
+}
+
+/// The name of a drive, empty when it has none. `None`: it is not ready.
+fn label(letter: char) -> Option<String> {
+    let root = HSTRING::from(format!(r"{letter}:\"));
+    let mut label = [0; 261];
+    // SAFETY: the string lives through the call, and the name is as long as its slice says.
+    unsafe { GetVolumeInformationW(&root, Some(&mut label), None, None, None, None) }.ok()?;
+    let label = label.split(|c| *c == 0).next().unwrap_or_default();
+    Some(String::from_utf16_lossy(label))
 }
 
 /// The letter was given to a folder with `subst`: what is in it is on another drive.

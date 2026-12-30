@@ -31,10 +31,31 @@ pub enum Binned {
     WouldDelete,
     /// It is not there any more.
     Gone,
-    /// It is another thing than the one asked about: a link now, or replaced.
+    /// It is another thing than the one asked about: a link now, replaced, or a file that was written to.
     Changed,
     /// It is in use, or the person may not.
     Refused,
+    /// It is gone and is not in the bin.
+    Deleted,
+}
+
+/// What an item is, to tell later whether it is still the same one: the drive, the number it has there, and whether it is
+/// a folder, a file or a link; of a file its size and when it was written, too.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    volume: u32,
+    number: u64,
+    kind: Kind,
+    /// Size and time, of a file only: those of a folder change with what is in it.
+    written: Option<(u64, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Kind {
+    #[default]
+    Folder,
+    File,
+    Link,
 }
 
 /// Behind a trait, so that the panel's tests touch no disk.
@@ -46,8 +67,10 @@ pub trait Desktop: Send + Sync {
     /// Opens the folder it is in with it selected.
     fn reveal(&self, path: &Path);
     fn verdict(&self, path: &Path) -> crate::guard::Verdict;
-    /// Asks [`crate::guard`] again, then moves it. Blocks: for a thread.
-    fn recycle(&self, path: &Path) -> Binned;
+    /// What is there now, asked when the question is put. `None`: nothing, or Windows does not say.
+    fn seen(&self, path: &Path) -> Option<Seen>;
+    /// Asks [`crate::guard`] again, then moves it, if it is still what was `seen`. Blocks: for a thread.
+    fn recycle(&self, path: &Path, seen: &Seen) -> Binned;
 }
 
 pub struct Windows;

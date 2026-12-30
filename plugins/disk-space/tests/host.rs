@@ -101,6 +101,13 @@ fn a_folder_is_read_and_looked_through() {
     });
     let said = marked.actions().unwrap().1;
     assert!(said.iter().any(|a| a.label == "把“second.mp4”移到回收站"));
+    // The question comes up over what Windows says of the file, and is answered with no.
+    let id = "move".into();
+    let seen = run.tell(|h| h.event(Event::Clicked { id }));
+    tree(&mut run, seen, |t| t.find("question").is_some());
+    let (id, action) = ("actions".into(), "no".into());
+    let seen = run.tell(|h| h.event(Event::Acted { id, action }));
+    tree(&mut run, seen, |t| t.find("question").is_none());
     let id = "rings".into();
     let seen = run.tell(|h| h.event(Event::Clicked { id }));
     tree(&mut run, seen, |t| rings(t).is_some_and(|r| !r.back));

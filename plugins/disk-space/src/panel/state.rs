@@ -1,24 +1,25 @@
 //! What the panel is about and what happens to it. It does nothing that takes long: that is a [`Work`], which its caller has done
 //! on a thread, and what came of it comes back as a [`Done`].
 
-use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::ui::Event;
 
 use super::rings::{parse, Extra};
+use super::shot::Shot;
 use super::source::{Entry, Id, Kind, Reading, ROOT};
 use super::words;
-use crate::desktop::{Binned, Desktop, Drive};
+use crate::desktop::{Binned, Desktop, Drive, Seen};
 use crate::guard::Verdict;
 
 /// Rows of the list. Who looks for a smaller one opens its folder or types its name.
 pub const ROWS: usize = 200;
-/// Entries of a folder a name is looked for in.
-const SEARCHED: usize = 50_000;
+/// How long a question is there before a click can answer it.
+const SURE: Duration = Duration::from_millis(500);
 
 /// What may take long.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +39,7 @@ pub enum Work {
         turn: u32,
         id: Id,
         path: PathBuf,
+        seen: Seen,
     },
 }
 
@@ -64,7 +66,6 @@ pub struct Look {
     pub open: Id,
     /// The file that was pressed last.
     pub marked: Option<Id>,
-    pub hues: HashMap<Id, u8>,
     /// The person ended the scan, so not all was read.
     pub stopped: bool,
     /// The scan has ended, and how full the drives were then is known.
@@ -73,6 +74,11 @@ pub struct Look {
     pub binned: u64,
     pub verdict: Option<Verdict>,
     pub step: Step,
+    /// When the question came up.
+    pub asked: Option<Instant>,
+    /// Something was moved, and nothing was opened or marked since: a second press is not to take the folder it was in.
+    pub after: bool,
+    pub shot: Shot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,6 +100,8 @@ pub struct Target {
     pub folder: bool,
     /// Why it had better stay.
     pub careful: Option<&'static str>,
+    /// What it was when the question was put.
+    pub seen: Seen,
 }
 
 /// What was typed before a scan.
@@ -117,11 +125,12 @@ pub struct State {
     pub view: View,
     pub choosing: bool,
     text: String,
-    /// What is still in the box of what was done already. It says nothing until it is another text.
+    /// What was done already of what is in the box. Only what follows it is new.
     spent: Option<String>,
     /// Which scan of this panel this is.
     turn: u32,
-    notices: Vec<(String, Level)>,
+    /// What came of the last thing the person did, until the next one.
+    said: Option<(String, Level)>,
     /// The scans nobody looks at any more.
     over: Vec<Arc<dyn Reading>>,
 }
@@ -139,7 +148,7 @@ impl State {
             text: String::new(),
             spent: None,
             turn: 0,
-            notices: Vec::new(),
+            said: None,
             over: Vec::new(),
         }
     }
@@ -149,12 +158,12 @@ impl State {
         std::mem::take(&mut self.over)
     }
 
-    pub fn notices(&mut self) -> Vec<(String, Level)> {
-        std::mem::take(&mut self.notices)
+    pub fn said(&self) -> Option<&(String, Level)> {
+        self.said.as_ref()
     }
 
     fn say(&mut self, text: impl Into<String>, level: Level) {
-        self.notices.push((text.into(), level));
+        self.said = Some((text.into(), level));
     }
 
     pub fn turn(&self) -> u32 {
@@ -162,18 +171,37 @@ impl State {
     }
 
     pub fn typed(&mut self, text: &str) {
+        let before = self.text().to_string();
         self.text = text.into();
-        if self.spent.as_deref() != Some(text) {
-            self.spent = None;
+        let looks = matches!(self.view, View::Look(_));
+        let spent = self.spent.take();
+        self.spent = spent.filter(|s| match looks {
+            true => !text.is_empty() && (text.starts_with(s.as_str()) || s.starts_with(text)),
+            false => s == text,
+        });
+        self.said = None;
+        if self.text() != before && !self.text().is_empty() {
+            self.unmark();
         }
     }
 
-    /// What is typed, unless it was used already.
-    pub fn text(&self) -> &str {
-        match self.spent {
-            Some(_) => "",
-            None => self.text.trim(),
+    /// Something else is looked for.
+    fn unmark(&mut self) {
+        if let View::Look(look) = &mut self.view {
+            if look.step == Step::Look && look.marked.take().is_some() {
+                self.aim();
+            }
         }
+    }
+
+    /// What is typed besides what was used already.
+    pub fn text(&self) -> &str {
+        let new = match &self.spent {
+            // What is left of it is on its way out of the box.
+            Some(spent) => self.text.strip_prefix(spent.as_str()).unwrap_or_default(),
+            None => &self.text,
+        };
+        new.trim()
     }
 
     pub fn meant(&self) -> Meant {
@@ -226,19 +254,26 @@ impl State {
             let name = root.file_name().unwrap_or(root.as_os_str());
             return words::title(&name.to_string_lossy());
         }
+        let place = letter(root);
+        if place.len() != 2 {
+            return words::title(&place);
+        }
         let label = self.drive(root).map_or("", |d| d.label.trim());
         let name = match label {
             _ if self.is_system(root) => "系统盘",
             "" => "本地磁盘",
             label => label,
         };
-        format!("{} ({})", words::title(name), letter(root))
+        words::title(&format!("{name} ({place})"))
     }
 
     pub fn event(&mut self, event: Event) -> Option<Work> {
+        self.said = None;
         match event {
             Event::Clicked { id } => match id.as_str() {
                 "rings" => self.act("up"),
+                // The second click of a double click on the button that asked: neither answer is meant.
+                "yes" | "no" if self.just_asked() => None,
                 id => self.act(id),
             },
             Event::Acted { action, .. } => self.act(&action),
@@ -248,7 +283,8 @@ impl State {
             }
             Event::RowClicked { row, .. } => self.press(&row),
             Event::SliceClicked { slice, .. } => self.press(&slice),
-            // Told only where no action takes Enter: with the text the panel was opened with, and at a question.
+            // Told only where no action takes Enter: with the text the panel was opened with, and at a question, whose only action is
+            // the one for Esc.
             Event::Entered { .. } => match &self.view {
                 View::Start if self.meant() != Meant::Nothing => self.act("go"),
                 View::Look(look) if matches!(look.step, Step::Ask(_)) => self.act("no"),
@@ -256,6 +292,13 @@ impl State {
             },
             _ => None,
         }
+    }
+
+    fn just_asked(&self) -> bool {
+        let View::Look(look) = &self.view else {
+            return false;
+        };
+        look.asked.is_some_and(|asked| asked.elapsed() < SURE)
     }
 
     fn act(&mut self, action: &str) -> Option<Work> {
@@ -284,6 +327,7 @@ impl State {
                     turn: self.turn,
                     id: target.id,
                     path: target.path.clone(),
+                    seen: target.seen.clone(),
                 };
                 look.step = Step::Moving(target.clone());
                 Some(work)
@@ -292,17 +336,20 @@ impl State {
                 look.step = Step::Look;
                 None
             }
-            (Step::Ask(_), _) => None,
             (Step::Look, "first") => {
-                let first = self.first()?;
-                self.press_entry(&first)
+                let first = self.first()?.clone();
+                self.press_entry(&first);
+                // Also of a file: what was looked for is found.
+                self.spend();
+                None
             }
             (Step::Look, "where") => look.target().map(|t| Work::Reveal(t.path)),
             (Step::Look, "move") => {
                 self.ask();
                 None
             }
-            (Step::Look, "up") => {
+            // At the question it is the middle of the rings: something else is looked at.
+            (Step::Look | Step::Ask(_), "up") => {
                 let up = look.reading.as_ref()?.parent(look.open)?;
                 self.open(up);
                 None
@@ -340,7 +387,7 @@ impl State {
     }
 
     fn spend(&mut self) {
-        self.spent = Some(self.text.clone());
+        self.spent = (!self.text.is_empty()).then(|| self.text.clone());
     }
 
     fn look_at(&mut self, row: &str) -> Option<Work> {
@@ -363,12 +410,14 @@ impl State {
             reading: None,
             open: ROOT,
             marked: None,
-            hues: HashMap::new(),
             stopped: false,
             settled: false,
             binned: 0,
             verdict: None,
             step: Step::Look,
+            asked: None,
+            after: false,
+            shot: Shot::default(),
         }));
         Work::Start {
             turn: self.turn,
@@ -388,28 +437,30 @@ impl State {
             Step::Ask(_) => look.step = Step::Look,
             Step::Look => {}
         }
-        self.press_entry(&entry)
+        self.press_entry(&entry);
+        None
     }
 
-    fn press_entry(&mut self, entry: &Entry) -> Option<Work> {
+    fn press_entry(&mut self, entry: &Entry) {
         let View::Look(look) = &mut self.view else {
-            return None;
+            return;
         };
         match entry.kind {
             Kind::Folder => self.open(entry.id),
             Kind::File => {
                 look.marked = (look.marked != Some(entry.id)).then_some(entry.id);
+                look.after = false;
                 self.aim();
             }
             Kind::Small => {}
         }
-        None
     }
 
     fn open(&mut self, id: Id) {
         self.spend();
         if let View::Look(look) = &mut self.view {
             (look.open, look.marked, look.step) = (id, None, Step::Look);
+            look.after = false;
         }
         self.aim();
     }
@@ -417,28 +468,48 @@ impl State {
     /// Whether what the actions are about may be moved. Kept, for the panel is drawn often.
     fn aim(&mut self) {
         if let View::Look(look) = &mut self.view {
-            let target = look.target().filter(|t| !is_drive(&t.path));
+            let target = look.target().filter(|t| t.id != ROOT);
             look.verdict = target.map(|t| self.desktop.verdict(&t.path));
         }
     }
 
+    /// What can be asked about: the marked file, else the open folder. Not where the person means something else: while they look
+    /// for a name, or right after a move.
+    pub fn aimed(&self) -> Option<Target> {
+        let View::Look(look) = &self.view else {
+            return None;
+        };
+        let folder = look.open != ROOT && !look.after && self.text().is_empty();
+        (look.marked.is_some() || folder).then(|| look.target())?
+    }
+
     fn ask(&mut self) {
         self.aim();
+        let Some(mut target) = self.aimed() else {
+            return;
+        };
         let View::Look(look) = &mut self.view else {
             return;
         };
-        let (Some(mut target), Some(verdict)) = (look.target(), look.verdict) else {
-            return;
+        target.careful = match look.verdict {
+            None => return,
+            Some(Verdict::Allowed) => None,
+            Some(Verdict::Careful(why)) => Some(why),
+            Some(Verdict::Never(why)) => return self.say(why, Level::Warning),
         };
-        target.careful = match verdict {
-            Verdict::Allowed => None,
-            Verdict::Careful(why) => Some(why),
-            Verdict::Never(why) => return self.say(why, Level::Warning),
+        let Some(seen) = self.desktop.seen(&target.path) else {
+            let name = words::quoted(&target.name);
+            return self.say(format!("找不到{name}了，请重新扫描后再看"), Level::Warning);
         };
+        target.seen = seen;
+        look.asked = Some(Instant::now());
         look.step = Step::Ask(target);
     }
 
     pub fn did(&mut self, done: Done) -> Option<Work> {
+        if let View::Look(look) = &mut self.view {
+            look.shot.forget();
+        }
         match done {
             Done::Drives(drives) => self.drives = Some(drives),
             Done::Chosen(folder) => {
@@ -504,41 +575,33 @@ impl State {
         let reading = look.reading.clone()?;
         // It may have grown while it was being read.
         let size = reading.entry(id).map_or(target.size, |e| e.size);
-        let (said, level) = match binned {
-            Some(Binned::Done) => (
-                format!("已移到回收站，清空回收站后才会腾出 {}", words::size(size)),
-                Level::Info,
-            ),
-            Some(Binned::WouldDelete) => (
-                "没有移走：回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删".into(),
-                Level::Warning,
-            ),
-            Some(Binned::Gone) => ("它已经不在了，已从这里去掉".into(), Level::Info),
-            Some(Binned::Changed) => (
-                "没有移走：它和扫描时不一样了，请重新扫描后再看".into(),
-                Level::Warning,
-            ),
-            Some(Binned::Refused) => (
-                "没有移走：它正在使用，或没有权限。关掉用到它的程序再试一次".into(),
-                Level::Warning,
-            ),
-            None => ("上一次还没移完，请等一会儿再试".into(), Level::Warning),
-        };
+        let settled = look.settled;
+        let (said, level) = moved(&target.name, size, binned);
         self.say(said, level);
-        if !matches!(binned, Some(Binned::Done | Binned::Gone)) {
+        if !matches!(binned, Some(Binned::Done | Binned::Gone | Binned::Deleted)) {
             self.aim();
             return None;
         }
-        if id == ROOT {
-            return Some(self.leave());
-        }
+        self.take_out(&*reading, id);
         let View::Look(look) = &mut self.view else {
             return None;
         };
+        if binned != Some(Binned::Done) {
+            // What it took up is free now.
+            return settled.then_some(Work::Settle { turn: self.turn });
+        }
         // Before that the scan may still come to the recycle bin and count it there.
-        if binned == Some(Binned::Done) && look.settled {
+        if settled {
             look.binned += size;
         }
+        None
+    }
+
+    /// It is not there any more. What it was in is open then.
+    fn take_out(&mut self, reading: &dyn Reading, id: Id) {
+        let View::Look(look) = &mut self.view else {
+            return;
+        };
         let mut above = Some(look.open);
         while let Some(at) = above.filter(|at| *at != id) {
             above = reading.parent(at);
@@ -548,8 +611,8 @@ impl State {
         }
         reading.remove(id);
         look.marked = look.marked.filter(|m| reading.entry(*m).is_some());
+        look.after = true;
         self.aim();
-        None
     }
 
     /// A moment has passed. What is to be done for the scan that has ended, if it has.
@@ -566,30 +629,48 @@ impl State {
         matches!(&self.view, View::Look(look) if look.reading.is_some() && !look.settled)
     }
 
-    /// What is in the open folder and has the name that is typed, the largest first.
-    pub fn listed(&self) -> Vec<Entry> {
-        let View::Look(look) = &self.view else {
-            return Vec::new();
-        };
-        let Some(reading) = &look.reading else {
-            return Vec::new();
-        };
-        let text = self.text().to_lowercase();
-        if text.is_empty() {
-            return reading.children(look.open, ROWS + 1);
+    /// The scan that is looked at.
+    pub fn reading(&self) -> Option<Arc<dyn Reading>> {
+        match &self.view {
+            View::Look(look) => look.reading.clone(),
+            View::Start => None,
         }
-        let mut all = reading.children(look.open, SEARCHED);
-        all.retain(|e| e.kind != Kind::Small && self.name(look, e).to_lowercase().contains(&text));
-        all
     }
 
-    /// What Enter opens or marks while a name is typed.
-    pub fn first(&self) -> Option<Entry> {
+    /// Asks the scan what there is to show, where that has changed.
+    pub fn refresh(&mut self) {
+        let Some(reading) = self.reading() else {
+            return;
+        };
+        let View::Look(look) = &mut self.view else {
+            return;
+        };
+        let mut shot = std::mem::take(&mut look.shot);
+        if let View::Look(look) = &self.view {
+            let name = |e: &Entry| self.name(look, e);
+            shot.take(&*reading, look.open, || self.extras(look), name);
+            shot.find(&*reading, &self.text().to_lowercase(), name);
+        }
+        if let View::Look(look) = &mut self.view {
+            look.shot = shot;
+        }
+    }
+
+    /// What is listed: what is in the open folder, or what of it has the name that is typed.
+    pub fn listed<'a>(&self, look: &'a Look) -> &'a [Entry] {
+        if self.text().is_empty() {
+            &look.shot.inside.entries
+        } else {
+            &look.shot.found
+        }
+    }
+
+    /// What Enter opens or marks: the first that is listed.
+    pub fn first(&self) -> Option<&Entry> {
         let View::Look(look) = &self.view else {
             return None;
         };
-        let first = (!self.text().is_empty()).then(|| self.listed().into_iter().next())??;
-        (look.marked != Some(first.id)).then_some(first)
+        self.listed(look).iter().find(|e| e.kind != Kind::Small)
     }
 
     pub fn name(&self, look: &Look, entry: &Entry) -> String {
@@ -603,7 +684,7 @@ impl State {
     }
 
     /// What takes up the drive besides what was found, once that is known.
-    pub fn extras(&self, look: &Look) -> Vec<Extra> {
+    fn extras(&self, look: &Look) -> Vec<Extra> {
         let Some(reading) = look.reading.as_ref().filter(|_| look.open == ROOT) else {
             return Vec::new();
         };
@@ -657,7 +738,32 @@ impl Look {
             files: entry.files,
             folder: entry.kind == Kind::Folder,
             careful: None,
+            seen: Seen::default(),
         })
+    }
+}
+
+/// What came of a move, and whether that is as it was meant.
+fn moved(name: &str, size: u64, binned: Option<Binned>) -> (String, Level) {
+    let name = words::quoted(name);
+    let not = |why: &str| (format!("没有移走：{why}"), Level::Warning);
+    match binned {
+        Some(Binned::Done) => {
+            let size = words::size(size);
+            let said = format!("{name}已移到回收站，清空后腾出 {size}");
+            (said, Level::Info)
+        }
+        Some(Binned::Gone) => (format!("{name}已经不在了，已从这里去掉"), Level::Info),
+        Some(Binned::Deleted) => {
+            let said = format!("{name}没有进回收站，已经被直接删除，不能还原");
+            (said, Level::Warning)
+        }
+        Some(Binned::WouldDelete) => {
+            not("回收站放不下它，删掉就找不回来了。真的要删，请打开所在位置自己删")
+        }
+        Some(Binned::Changed) => not("它和扫描时不一样了，请重新扫描后再看"),
+        Some(Binned::Refused) => not("它正在使用，或没有权限。关掉用到它的程序再试一次"),
+        None => ("上一次还没移完，请等一会儿再试".into(), Level::Warning),
     }
 }
 

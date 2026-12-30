@@ -1,5 +1,6 @@
 //! A scan as the panel sees it, so that the tests can make one up.
 
+use std::any::Any;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,6 +19,8 @@ pub trait Reading: Send + Sync {
     fn parent(&self, id: Id) -> Option<Id>;
     fn path(&self, id: Id) -> Option<PathBuf>;
     fn remove(&self, id: Id);
+    /// The scan has nothing open until what this gives is dropped. It may wait for that: for a thread.
+    fn pause(&self) -> Box<dyn Any>;
 }
 
 pub trait Reader: Send + Sync {
@@ -63,5 +66,9 @@ impl Reading for Scan {
 
     fn remove(&self, id: Id) {
         self.remove(id);
+    }
+
+    fn pause(&self) -> Box<dyn Any> {
+        Box::new(self.pause())
     }
 }

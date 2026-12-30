@@ -1,5 +1,6 @@
 //! What is shown. A drive or a folder is a list at the side and its rings beside that, which FinalTools has a place for in a large
-//! panel. Under the rings is one line: what may be moved, and the button for it.
+//! panel. Under the rings is one line: the button for what may be moved, and beside it only what there is to say. A question comes
+//! under the rings too, so that what it is about is still in sight.
 
 use ft_plugin_guest::core::protocol::{Level, Ring};
 use ft_plugin_guest::core::ui::{
@@ -7,30 +8,23 @@ use ft_plugin_guest::core::ui::{
     MAX_SMALL_DIALS,
 };
 
-use super::rings::{key, slices, small, Extra};
+use super::rings::{key, place, small, Extra};
 use super::source::{Entry, Kind, ROOT};
 use super::state::{drive_key, is_drive, Look, Meant, State, Step, Target, View, ROWS};
-use super::words::{self, count, quoted, size};
+use super::words::{self, count, labelled, quoted, size};
 use crate::desktop::Drive;
-use crate::guard::Verdict;
+use crate::guard::{Verdict, CLOUD};
 
-/// Characters of a drive's name on its card.
-const CARD: usize = 14;
+/// How wide a drive's name may be on its card, and one in the middle of the rings.
+const CARD: usize = 32;
+const MIDDLE: usize = 32;
 
 pub fn tree(state: &mut State) -> Tree {
-    // The colours are given as the slices are made.
-    let hues = match &mut state.view {
-        View::Start => return start(state),
-        View::Look(look) => std::mem::take(&mut look.hues),
-    };
-    let (tree, hues) = match &state.view {
-        View::Look(look) => look_at(state, look, hues),
-        View::Start => unreachable!("it was the other a moment ago"),
-    };
-    if let View::Look(look) = &mut state.view {
-        look.hues = hues;
+    state.refresh();
+    match &state.view {
+        View::Start => start(state),
+        View::Look(look) => look_at(state, look),
     }
-    tree
 }
 
 fn node(id: &str, kind: Part) -> Node {
@@ -49,7 +43,7 @@ fn hint(id: &str, says: impl Into<String>) -> Node {
     text(id, says, TextStyle::Hint)
 }
 
-fn button(id: &str, label: &str, enabled: bool) -> Node {
+fn button(id: &str, label: impl Into<String>, enabled: bool) -> Node {
     let (label, strong) = (label.into(), false);
     node(
         id,
@@ -110,35 +104,38 @@ fn start(state: &State) -> Tree {
         }
     }
     let says = match (state.meant(), &state.drives) {
+        _ if state.said().is_some() => String::new(),
         (Meant::NoDrive(letter), _) => format!("没有 {letter}: 盘"),
         (Meant::Unknown, _) => "打一个盘的字母，或文件夹的完整路径".into(),
         (_, None) => "正在看有哪些盘…".into(),
         (_, Some(drives)) if drives.is_empty() => "没有找到硬盘，可以选一个文件夹".into(),
-        _ => "看看是什么占了空间".into(),
+        // The cards say it all.
+        _ => String::new(),
+    };
+    let says = match state.said() {
+        Some(said) => said_text("hint", said),
+        None => hint("hint", says),
     };
     children.push(node(
         "foot",
         Part::Row {
-            children: vec![
-                hint("hint", says),
-                button("choose", "选择文件夹…", !state.choosing),
-            ],
+            children: vec![says, button("choose", "选择文件夹…", !state.choosing)],
         },
     ));
     let go = match state.meant() {
         Meant::Place(root) => {
             let title = state.title(&root);
-            Some(format!("看看{}", spaced(&title, is_drive(&root))))
+            Some(format!("扫描{}", spaced(&title, is_drive(&root))))
         }
         Meant::Nothing => state
             .system_drive()
-            .map(|d| format!("看看{}", spaced(&state.title(&d.root), true))),
+            .map(|d| format!("扫描{}", spaced(&state.title(&d.root), true))),
         Meant::NoDrive(_) | Meant::Unknown => None,
     };
     let actions = vec![
         action(
             "go",
-            go.clone().unwrap_or("看看占用".into()),
+            go.clone().unwrap_or("开始扫描".into()),
             "",
             go.is_some(),
         ),
@@ -172,7 +169,7 @@ fn card(state: &State, n: usize, drive: &Drive) -> Dial {
     let (value, unit) = words::parts(drive.free);
     let look = DialButton {
         id: "look".into(),
-        label: "看看占用".into(),
+        label: "开始扫描".into(),
         enabled: true,
         strong: false,
         glow: None,
@@ -207,53 +204,53 @@ fn row_of(dial: &Dial) -> ListRow {
     }
 }
 
-type Hues = std::collections::HashMap<super::source::Id, u8>;
-
-fn look_at(state: &State, look: &Look, mut hues: Hues) -> (Tree, Hues) {
-    let entry = look.reading.as_ref().and_then(|r| r.entry(look.open));
-    let extras = state.extras(look);
-    let beside: u64 = extras.iter().map(|e| e.size).sum();
-    let whole = entry.as_ref().map_or(0, |e| e.size).saturating_add(beside);
-    let (id, children) = match &look.step {
-        Step::Ask(target) => ("ask", question(look, target)),
-        Step::Moving(target) => ("moving", moving(target)),
-        Step::Look => {
-            let mut children = middle(state, look, entry.as_ref(), whole, &extras, &mut hues);
-            children.push(about(state, look, entry.as_ref()));
-            children.push(node(
-                "actions",
-                Part::Actions {
-                    actions: actions(state, look),
-                },
-            ));
-            ("look", children)
-        }
+/// What came of the last thing the person did. A warning is not to be missed.
+fn said_text(id: &str, (said, level): &(String, Level)) -> Node {
+    let style = match level {
+        Level::Info => TextStyle::Hint,
+        _ => TextStyle::Body,
     };
-    let rows = rows(state, look, whole, &extras);
+    text(id, said.clone(), style)
+}
+
+fn look_at(state: &State, look: &Look) -> Tree {
+    let mut children = Vec::new();
+    // An older FinalTools has no rings to keep in sight.
+    if state.rings || look.step == Step::Look {
+        children = middle(state, look);
+    }
+    match &look.step {
+        Step::Ask(target) => children.extend(question(state, look, target)),
+        Step::Moving(target) => children.extend(moving(target)),
+        Step::Look => {
+            let actions = actions(state, look);
+            children.push(line(state, look));
+            children.push(node("actions", Part::Actions { actions }));
+        }
+    }
+    let rows = rows(state, look);
     let children = vec![
         node("list", Part::List { rows }),
-        node(id, Part::Column { children }),
+        node("look", Part::Column { children }),
     ];
-    let root = node("root", Part::Row { children });
-    (Tree { root }, hues)
+    Tree {
+        root: node("root", Part::Row { children }),
+    }
 }
 
 /// The rings; in a FinalTools without them, what would be in the middle.
-fn middle(
-    state: &State,
-    look: &Look,
-    entry: Option<&Entry>,
-    whole: u64,
-    extras: &[Extra],
-    hues: &mut Hues,
-) -> Vec<Node> {
-    let title = match entry {
+fn middle(state: &State, look: &Look) -> Vec<Node> {
+    let shot = &look.shot;
+    let title = match &shot.entry {
         Some(entry) => state.name(look, entry),
         None => state.title(&look.root),
     };
     let busy = look.reading.is_none() || look.scanning();
-    let note = note(look, entry);
-    let value = entry.map_or(String::new(), |_| size(whole));
+    let note = note(state, look);
+    let value = shot
+        .entry
+        .as_ref()
+        .map_or(String::new(), |_| size(shot.whole));
     let back = look.open != ROOT;
     if !state.rings {
         let mut parts = vec![text("title", title, TextStyle::Title)];
@@ -269,18 +266,12 @@ fn middle(
         }
         return parts;
     }
-    let slices = look.reading.as_ref().map_or(Vec::new(), |reading| {
-        let name = |e: &Entry| state.name(look, e);
-        slices(&**reading, look.open, whole, extras, hues, name)
-    });
-    let marked = look.marked.map(key).unwrap_or_default();
-    let shown = slices.iter().any(|s| s.id == marked && !s.rest);
     let rings = Rings {
-        title: words::shorten(&title, 20),
+        title: words::shorten(&title, MIDDLE),
         value,
         note,
-        slices,
-        chosen: if shown { marked } else { String::new() },
+        slices: shot.slices.clone(),
+        chosen: chosen(state, look).unwrap_or_default(),
         back,
         busy,
         list: "list".into(),
@@ -288,139 +279,169 @@ fn middle(
     vec![node("rings", Part::Rings(Box::new(rings)))]
 }
 
-fn note(look: &Look, entry: Option<&Entry>) -> String {
-    let (Some(reading), Some(entry)) = (&look.reading, entry) else {
-        return "正在打开…".into();
-    };
-    let progress = reading.progress();
-    match (progress.done, look.stopped) {
-        (false, _) => format!("正在扫描… {} 个文件", count(progress.files)),
-        (true, true) => format!("{} 个文件 · 没有扫完", count(entry.files)),
-        (true, false) => format!("{} 个文件", count(entry.files)),
-    }
+/// The marked file's slice, if it has one. FinalTools marks its row, too.
+fn chosen(state: &State, look: &Look) -> Option<String> {
+    let marked = key(look.marked.filter(|_| state.rings)?);
+    let mut slices = look.shot.slices.iter();
+    slices.any(|s| s.id == marked && !s.rest).then_some(marked)
 }
 
-/// One line under the rings: what would be moved, or what else there is to say, and a button.
-fn about(state: &State, look: &Look, entry: Option<&Entry>) -> Node {
-    let typed = state.text();
-    let target = look.target().filter(|t| !is_drive(&t.path));
-    let nothing = entry.is_some_and(|e| e.files == 0 && e.size == 0);
-    let says = match (&target, look.verdict) {
-        _ if !typed.is_empty() && state.listed().is_empty() => {
-            format!("没有名字里有{}的", quoted(typed))
-        }
-        (Some(target), Some(Verdict::Never(why))) if look.marked.is_some() => {
-            format!("{}：{why}", quoted(&target.name))
-        }
-        (Some(_), Some(Verdict::Never(why))) => why.into(),
-        (Some(target), _) if look.marked.is_some() => {
-            format!("已选中{} · {}", quoted(&target.name), size(target.size))
-        }
-        _ if look.reading.is_none() => String::new(),
-        _ if entry.is_some_and(|e| e.denied) => "没有权限查看".into(),
-        _ if nothing && !look.scanning() => "里面没有文件".into(),
-        (Some(target), _) => format!("{} · {}", quoted(&target.name), size(target.size)),
-        (None, _) => "点一块，看看里面是什么".into(),
+/// How much was found, in few words: they are in the middle of the rings. That it goes on is seen by their light.
+fn note(state: &State, look: &Look) -> String {
+    let (Some(_), Some(entry)) = (&look.reading, &look.shot.entry) else {
+        return "正在打开…".into();
     };
-    let button = match target {
-        Some(_) => {
-            let may = !matches!(look.verdict, None | Some(Verdict::Never(_)));
-            button("move", "移到回收站", may)
+    if look.scanning() {
+        let drive = state.drive(&look.root).filter(|_| look.open == ROOT);
+        let used = drive.map_or(0, |d| d.total.saturating_sub(d.free));
+        if entry.size > 0 && entry.size <= used {
+            return format!("已扫描 {}", words::found(entry.size, used));
+        }
+    } else if look.stopped {
+        return "没有扫完".into();
+    }
+    count(entry.files, "个文件")
+}
+
+/// One line under the rings. There is always a button in it, for the rings to have the same room.
+fn line(state: &State, look: &Look) -> Node {
+    let aimed = state.aimed();
+    let says = match state.said() {
+        Some(said) => said_text("about", said),
+        None => hint("about", about(state, look, aimed.is_some())),
+    };
+    let button = match aimed {
+        Some(target) => {
+            let label = format!("把{}移到回收站", labelled(&target.name));
+            button("move", label, may_go(look))
         }
         None if look.scanning() => button("stop", "停止扫描", true),
         None => button("drives", "换一个盘", true),
     };
-    let children = vec![hint("about", says), button];
-    node("line", Part::Row { children })
+    node(
+        "line",
+        Part::Row {
+            children: vec![says, button],
+        },
+    )
 }
 
-/// The first is what Enter does. It never moves anything.
-fn actions(state: &State, look: &Look) -> Vec<Action> {
-    let mut all = Vec::new();
-    if let Some(first) = state.first() {
-        let verb = if first.kind == Kind::Folder {
-            "打开"
-        } else {
-            "选中"
-        };
-        let name = quoted(&state.name(look, &first));
-        all.push(action("first", format!("{verb}{name}"), "", true));
+fn may_go(look: &Look) -> bool {
+    !matches!(look.verdict, None | Some(Verdict::Never(_)))
+}
+
+/// Why something is not as one would think. Nothing where it is.
+fn about(state: &State, look: &Look, aimed: bool) -> String {
+    let typed = state.text();
+    let entry = look.shot.entry.as_ref();
+    match look.verdict {
+        _ if look.reading.is_none() => String::new(),
+        _ if !typed.is_empty() && state.listed(look).is_empty() => {
+            format!("没有名字里有{}的", quoted(typed))
+        }
+        Some(Verdict::Never(why)) if aimed => why.into(),
+        _ if entry.is_some_and(|e| e.denied) => "没有权限查看".into(),
+        _ if entry.is_some_and(|e| e.files == 0 && e.size == 0) && !look.scanning() => {
+            "里面没有文件".into()
+        }
+        _ => String::new(),
     }
-    let target = look.target();
-    all.push(action("where", "打开所在位置", "ctrl+e", target.is_some()));
-    if let Some(target) = target.filter(|t| !is_drive(&t.path)) {
-        let may = !matches!(look.verdict, None | Some(Verdict::Never(_)));
+}
+
+/// The first is what Enter does, and Ctrl+Enter: what is listed first. It never moves anything, nor ends a scan.
+fn actions(state: &State, look: &Look) -> Vec<Action> {
+    let first = match state.first() {
+        Some(first) => {
+            let verb = match first.kind {
+                Kind::Folder => "打开",
+                _ if look.marked == Some(first.id) => "取消选中",
+                _ => "选中",
+            };
+            let name = quoted(&state.name(look, first));
+            action("first", format!("{verb}{name}"), "", true)
+        }
+        None => action("first", "打开", "", false),
+    };
+    let open = look.reading.is_some();
+    let mut all = vec![first, action("where", "打开所在位置", "ctrl+e", open)];
+    if let Some(target) = state.aimed() {
         let label = format!("把{}移到回收站", quoted(&target.name));
-        let mut bin = action("move", label, "ctrl+d", may);
+        let mut bin = action("move", label, "ctrl+d", may_go(look));
         bin.danger = true;
         all.push(bin);
     }
     if look.open != ROOT {
-        all.push(action("up", "返回上一层", "ctrl+u", true));
+        // An older FinalTools has Esc for itself.
+        let keys = if state.rings { "esc" } else { "ctrl+u" };
+        all.push(action("up", "返回上一层", keys, true));
     }
     if look.scanning() {
         all.push(action("stop", "停止扫描", "ctrl+s", true));
     }
-    let open = look.reading.is_some();
     all.push(action("rescan", "重新扫描", "ctrl+r", open));
     all.push(action("drives", "换一个盘或文件夹", "ctrl+o", true));
     all
 }
 
-fn question(look: &Look, target: &Target) -> Vec<Node> {
-    let mut amount = size(target.size);
+fn question(state: &State, look: &Look, target: &Target) -> Vec<Node> {
+    let mut facts = size(target.size);
     if target.folder {
-        amount = format!("{amount} · {} 个文件", count(target.files));
+        facts = format!("{facts} · {}", count(target.files, "个文件"));
         if look.scanning() {
-            amount.push_str("，还在扫描");
+            facts.push_str("，还在扫描");
         }
     }
+    let title = format!("把{}移到回收站？", quoted(&target.name));
     let mut parts = vec![
-        text(
-            "title",
-            format!("把{}移到回收站？", quoted(&target.name)),
-            TextStyle::Title,
-        ),
-        text("amount", amount, TextStyle::Body),
+        text("question", title, TextStyle::Title),
+        text("facts", facts, TextStyle::Body),
         hint("path", words::path(&target.path)),
     ];
     if let Some(why) = target.careful {
         parts.push(text("why", why, TextStyle::Body));
     }
-    parts.push(hint(
-        "after",
-        "清空回收站之前都可以还原；清空之后，空间才会腾出来。",
-    ));
-    // Enter is for the one that changes nothing.
+    // Of what a cloud drive syncs the reason says that it may not come back.
+    let after = if target.careful == Some(CLOUD) {
+        "清空回收站之后，空间才会腾出来。"
+    } else {
+        "清空回收站之前都可以还原；清空之后，空间才会腾出来。"
+    };
+    // Where the button was that asked, for a press too many to change nothing.
     let no = Part::Button {
         label: "取消".into(),
         enabled: true,
         strong: true,
     };
-    let children = vec![node("no", no), button("yes", "移到回收站", true)];
+    let yes = button("yes", "移到回收站", true);
+    let children = vec![hint("after", after), yes, node("no", no)];
     parts.push(node("answers", Part::Row { children }));
+    if state.rings {
+        let actions = vec![action("no", "取消", "esc", true)];
+        parts.push(node("actions", Part::Actions { actions }));
+    }
     parts
 }
 
 fn moving(target: &Target) -> Vec<Node> {
     let says = format!("正在把{}移到回收站…", quoted(&target.name));
     vec![
-        text("title", says, TextStyle::Body),
-        node("busy", Part::Progress { value: None }),
+        text("question", says, TextStyle::Body),
+        node("wait", Part::Progress { value: None }),
     ]
 }
 
-fn rows(state: &State, look: &Look, whole: u64, extras: &[Extra]) -> Vec<ListRow> {
-    let all = state.listed();
+fn rows(state: &State, look: &Look) -> Vec<ListRow> {
+    let all = state.listed(look);
     let more = all.len() > ROWS;
-    let mut rows: Vec<(u64, ListRow)> = all
-        .iter()
-        .take(ROWS)
-        .map(|e| (e.size, row(state, look, e, whole)))
-        .collect();
+    let unmarked = look.marked.filter(|_| chosen(state, look).is_none());
+    let mut rows: Vec<(u64, ListRow)> = Vec::new();
+    for entry in all.iter().take(ROWS) {
+        let row = row(state, look, entry, unmarked == Some(entry.id));
+        rows.push((entry.size, row));
+    }
     // They have no name to look for.
-    for extra in extras.iter().filter(|_| state.text().is_empty()) {
-        let at = rows.partition_point(|(size, _)| *size >= extra.size);
+    for extra in look.shot.extras.iter().filter(|_| state.text().is_empty()) {
+        let at = place(rows.iter().map(|(size, _)| *size), extra.size);
         rows.insert(at, (extra.size, extra_row(extra)));
     }
     let mut rows: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
@@ -437,12 +458,13 @@ fn rows(state: &State, look: &Look, whole: u64, extras: &[Extra]) -> Vec<ListRow
     rows
 }
 
-fn row(state: &State, look: &Look, entry: &Entry, whole: u64) -> ListRow {
-    let share = words::share(entry.size, whole);
+/// `marked`: it says so itself.
+fn row(state: &State, look: &Look, entry: &Entry, marked: bool) -> ListRow {
+    let share = words::share(entry.size, look.shot.whole);
     let subtitle = match entry.kind {
         _ if entry.denied => "没有权限查看".into(),
-        Kind::Folder => format!("{share} · {} 个文件", count(entry.files)),
-        _ if look.marked == Some(entry.id) => format!("已选中 · {share}"),
+        Kind::Folder => format!("{share} · {}", count(entry.files, "个文件")),
+        _ if marked => format!("已选中 · {share}"),
         _ => share,
     };
     ListRow {

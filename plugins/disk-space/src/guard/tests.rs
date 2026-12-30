@@ -12,6 +12,10 @@ fn places() -> Places {
         windows: paths(&[r"C:\Windows"]),
         programs: paths(&[r"C:\Program Files", r"C:\Program Files (x86)"]),
         program_data: paths(&[r"C:\ProgramData"]),
+        local: paths(&[r"C:\Users\me\AppData\Local"]),
+        local_low: paths(&[r"C:\Users\me\AppData\LocalLow"]),
+        roaming: paths(&[r"C:\Users\me\AppData\Roaming"]),
+        temp: paths(&[r"C:\Users\me\AppData\Local\Temp"]),
         profiles: Some(r"C:\Users".into()),
         profile: Some(r"C:\Users\me".into()),
         personal: paths(&[
@@ -215,6 +219,18 @@ fn what_windows_needs_at_the_root_of_a_drive_is_never() {
         r"D:\code\Windows",
         r"D:\code\$x",
     ]);
+    // Except these: a drive may be in a folder.
+    all_never(
+        WINDOWS,
+        &[
+            r"C:\mount\$RECYCLE.BIN\S-1-5-21\$R1",
+            r"D:\a\b\system volume information",
+        ],
+    );
+    all_careful(
+        BACKUP,
+        &[r"D:\WindowsImageBackup", r"D:\FileHistory\me\PC\Data"],
+    );
 }
 
 #[test]
@@ -274,7 +290,12 @@ fn programs_go_with_care_and_never_all_at_once() {
     );
     all_careful(
         GAME,
-        &[r"D:\SteamLibrary\steamapps\common\Game", r"D:\XboxGames\a"],
+        &[
+            r"D:\SteamLibrary",
+            r"D:\SteamLibrary\steamapps\common\Game",
+            r"C:\Games\Steam\steamapps",
+            r"D:\XboxGames\a",
+        ],
     );
 }
 
@@ -375,6 +396,10 @@ fn personal_folders_stay_and_what_is_in_them_may_go() {
             r"C:\Users\me\OneDrive\a",
             r"C:\Users\me\OneDrive - Contoso",
             r"F:\OneDrive - Contoso\a",
+            r"C:\Users\me\Dropbox\a",
+            r"C:\Users\me\iCloudDrive\a",
+            r"D:\Dropbox (Work)\a",
+            r"D:\坚果云\a",
         ],
     );
     all_careful(DOT, &[r"C:\Users\me\.ssh", r"C:\Users\me\.cargo\registry"]);
@@ -385,10 +410,14 @@ fn a_folder_with_a_protected_one_in_it_is_never() {
     all_never(HOLDS, &[r"D:\Mine", r"D:\Mine\家", r"G:\Tools"]);
     // Everything that is a place, in turn, some folders down.
     let deep = PathBuf::from(r"H:\a\b\c");
-    let only: [fn(&mut Places, PathBuf); 7] = [
+    let only: [fn(&mut Places, PathBuf); 11] = [
         |p, at| p.windows = vec![at],
         |p, at| p.programs = vec![at],
         |p, at| p.program_data = vec![at],
+        |p, at| p.local = vec![at],
+        |p, at| p.local_low = vec![at],
+        |p, at| p.roaming = vec![at],
+        |p, at| p.temp = vec![at],
         |p, at| p.profiles = Some(at),
         |p, at| p.profile = Some(at),
         |p, at| p.personal = vec![at],
@@ -477,6 +506,58 @@ fn the_folders_of_app_data_stay_and_their_contents_go_with_care() {
     ]);
 }
 
+/// As a link or Windows' settings leave them: the usual places still name them, and the real ones are elsewhere.
+#[test]
+fn folders_that_were_moved_are_protected_where_they_are_now() {
+    let mut moved = places();
+    moved.local.push(r"D:\L".into());
+    moved.local_low.push(r"D:\AppData\LocalLow".into());
+    moved.roaming.push(r"D:\Roam2".into());
+    moved.roaming.push(r"D:\AppData\Roaming".into());
+    moved.temp.push(r"D:\T".into());
+    moved.program_data.push(r"D:\PD".into());
+    moved.programs.push(r"D:\Apps\PF".into());
+    let told = |path: &str| verdict(Path::new(path), &moved);
+    for (why, path) in [
+        (ALL_DATA, r"D:\L"),
+        (ALL_DATA, r"D:\Roam2"),
+        (ALL_DATA, r"d:\appdata\roaming\"),
+        (ALL_DATA, r"D:\AppData\LocalLow"),
+        (HOLDS, r"D:\AppData"),
+        (ALL_DATA, r"D:\T"),
+        (ALL_DATA, r"D:\L\Packages"),
+        (ALL_DATA, r"D:\Roam2\Microsoft"),
+        (ALL_DATA, r"D:\Roam2\Microsoft\Windows\Start Menu"),
+        (KEYS, r"D:\Roam2\Microsoft\Protect\S-1"),
+        (KEYS, r"D:\Roam2\Microsoft\SystemCertificates"),
+        (KEYS, r"D:\AppData\Roaming\Microsoft\Credentials"),
+        (KEYS, r"D:\L\Microsoft\Vault"),
+        (STORE_APPS, r"D:\L\Microsoft\WindowsApps"),
+        (ACCOUNT, r"D:\L\Microsoft\Windows\UsrClass.dat"),
+        (ALL_DATA, r"D:\PD"),
+        (WINDOWS_PART, r"D:\PD\Microsoft\Crypto"),
+        (ALL_PROGRAMS, r"D:\Apps\PF"),
+        (HOLDS, r"D:\Apps"),
+        (STORE_APPS, r"D:\Apps\PF\WindowsApps\a"),
+        // Where they were, the link stays.
+        (ALL_DATA, r"C:\Users\me\AppData\Roaming"),
+    ] {
+        assert_eq!(told(path), Verdict::Never(why), "{path}");
+    }
+    for (why, path) in [
+        (DATA, r"D:\Roam2\Code"),
+        (CACHE, r"D:\Roam2\Code\Cache"),
+        (PROGRAM, r"D:\L\Programs\Python"),
+        (SHARED_DATA, r"D:\PD\Adobe"),
+        (PROGRAM, r"D:\Apps\PF\7-Zip"),
+    ] {
+        assert_eq!(told(path), Verdict::Careful(why), "{path}");
+    }
+    for path in [r"D:\L\Temp\a", r"D:\L\CrashDumps", r"D:\T\a", r"D:\Ta"] {
+        assert_eq!(told(path), Verdict::Allowed, "{path}");
+    }
+}
+
 #[test]
 fn a_git_folder_goes_with_care() {
     all_careful(
@@ -494,6 +575,22 @@ fn a_git_folder_goes_with_care() {
 fn another_drive_s_profiles_go_with_care() {
     all_careful(OTHER_USERS, &[r"D:\Users", r"D:\Users\old"]);
     all_allowed(&[r"D:\Users\old\a"]);
+    // The profiles were moved, and these stayed.
+    let mut moved = places();
+    moved.profiles = Some(r"D:\Users".into());
+    moved.profile = Some(r"D:\Users\me".into());
+    for path in [
+        r"C:\Users\you",
+        r"C:\Users\you\Documents",
+        r"C:\Users\you\Documents\a",
+        r"C:\Users\Public\Documents",
+    ] {
+        let told = verdict(Path::new(path), &moved);
+        assert_eq!(told, Verdict::Careful(OTHER_USERS), "{path}");
+    }
+    let told = |path: &str| verdict(Path::new(path), &moved);
+    assert_eq!(told(r"D:\Users\you\a"), Verdict::Never(OTHERS));
+    assert_eq!(told(r"D:\Users\me\a"), Verdict::Allowed);
 }
 
 /// Nothing is known of the computer: what has its usual name is protected all the same.

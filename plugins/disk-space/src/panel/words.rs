@@ -2,11 +2,13 @@
 
 use std::path::Path;
 
-/// Characters of a name in a sentence or on a button.
-const NAME: usize = 24;
-/// Characters of a row's title: more than it has room for, and far from what FinalTools takes at most.
+/// How wide a name may be in a sentence, where a Chinese character is 2 and a letter 1.
+const NAME: usize = 32;
+/// And on the button under the rings, beside which there may be a reason to read.
+const LABEL: usize = 24;
+/// The same for a row's title: more than it has room for, and far from what FinalTools takes at most.
 const TITLE: usize = 200;
-/// Characters of a path, which breaks into lines.
+/// And for a path, which breaks into lines.
 const PATH: usize = 400;
 
 /// The number and its unit, of at most three digits, cut off as Windows does it: a drive is never said to have more than it has.
@@ -26,19 +28,7 @@ pub fn parts(bytes: u64) -> (String, &'static str) {
         of <<= 10;
         unit += 1;
     }
-    let hundredths = (u128::from(bytes) * 100 / of) as u64;
-    let (whole, part) = (hundredths / 100, hundredths % 100);
-    let number = match whole {
-        0..=9 => format!("{whole}.{part:02}"),
-        10..=99 => format!("{whole}.{}", part / 10),
-        _ => format!("{whole}"),
-    };
-    let short = if number.contains('.') {
-        number.trim_end_matches('0').trim_end_matches('.')
-    } else {
-        &number
-    };
-    (short.into(), UNITS[unit])
+    (digits(bytes.into(), of), UNITS[unit])
 }
 
 pub fn size(bytes: u64) -> String {
@@ -46,24 +36,44 @@ pub fn size(bytes: u64) -> String {
     format!("{number} {unit}")
 }
 
-/// With a comma after each three digits.
-pub fn count(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, digit) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(digit);
+/// So many of `what`: exact below ten thousand, and of three digits at most from there on, as one says it.
+pub fn count(n: u64, what: &str) -> String {
+    let (of, unit) = match n {
+        0..=999 => return format!("{n} {what}"),
+        1_000..=9_999 => return format!("{},{:03} {what}", n / 1000, n % 1000),
+        10_000..=99_999_999 => (10_000, "万"),
+        _ => (100_000_000, "亿"),
+    };
+    format!("{} {unit}{what}", digits(n.into(), of))
+}
+
+/// `n` of `of`, cut off after three digits.
+fn digits(n: u128, of: u128) -> String {
+    let hundredths = n * 100 / of;
+    let (whole, part) = (hundredths / 100, hundredths % 100);
+    let number = match whole {
+        0..=9 => format!("{whole}.{part:02}"),
+        10..=99 => format!("{whole}.{}", part / 10),
+        _ => return whole.to_string(),
+    };
+    number.trim_end_matches('0').trim_end_matches('.').into()
+}
+
+/// How much of `whole` was found.
+pub fn found(part: u64, whole: u64) -> String {
+    let ((part, small), (whole, unit)) = (parts(part), parts(whole));
+    if small == unit {
+        format!("{part} / {whole} {unit}")
+    } else {
+        format!("{part} {small} / {whole} {unit}")
     }
-    out
 }
 
 pub fn share(part: u64, whole: u64) -> String {
     match u128::from(part) * 100 / u128::from(whole.max(1)) {
-        0 if part == 0 => "占 0%".into(),
-        0 => "占不到 1%".into(),
-        n => format!("占 {}%", n.min(100)),
+        0 if part == 0 => "0%".into(),
+        0 => "不到 1%".into(),
+        n => format!("{}%", n.min(100)),
     }
 }
 
@@ -80,16 +90,32 @@ fn clean(name: &str) -> String {
     name.chars().map(shown).collect()
 }
 
-/// At most so many characters: what is left out is in the middle, for the end of a name says what kind of file it is.
+/// How wide it is, near enough.
+fn wide(c: char) -> usize {
+    if c < '\u{1100}' || ('\u{2000}'..'\u{2e80}').contains(&c) {
+        1
+    } else {
+        2
+    }
+}
+
+/// No wider than that: what is left out is in the middle, for the end of a name says what kind of file it is.
 pub fn shorten(text: &str, most: usize) -> String {
-    let all: Vec<char> = text.chars().collect();
-    if all.len() <= most {
+    if text.chars().map(wide).sum::<usize>() <= most {
         return text.into();
     }
     let end = (most - 1) / 2;
-    let start = most - 1 - end;
-    let cut = [&all[..start], &['…'], &all[all.len() - end..]];
-    cut.concat().into_iter().collect()
+    let fits = |room: usize| {
+        let mut taken = 0;
+        move |c: &char| {
+            taken += wide(*c);
+            taken <= room
+        }
+    };
+    let start: String = text.chars().take_while(fits(most - 1 - end)).collect();
+    let end: Vec<char> = text.chars().rev().take_while(fits(end)).collect();
+    let end: String = end.into_iter().rev().collect();
+    format!("{start}…{end}")
 }
 
 pub fn title(name: &str) -> String {
@@ -99,6 +125,11 @@ pub fn title(name: &str) -> String {
 /// A name inside a sentence.
 pub fn quoted(name: &str) -> String {
     format!("“{}”", shorten(&clean(name), NAME))
+}
+
+/// The same where there is less room.
+pub fn labelled(name: &str) -> String {
+    format!("“{}”", shorten(&clean(name), LABEL))
 }
 
 /// Without the sign Windows needs before a name it would take for another one.
@@ -142,12 +173,26 @@ mod tests {
 
     #[test]
     fn counts_and_shares() {
-        let all = [0, 999, 1_000, 1_234_567].map(count);
-        assert_eq!(all, ["0", "999", "1,000", "1,234,567"]);
-        assert_eq!(share(32, 100), "占 32%");
-        assert_eq!(share(1, 1000), "占不到 1%");
-        assert_eq!(share(0, 0), "占 0%");
-        assert_eq!(share(u64::MAX, u64::MAX), "占 100%");
+        for (files, said) in [
+            (0, "0 个文件"),
+            (999, "999 个文件"),
+            (1_000, "1,000 个文件"),
+            (9_999, "9,999 个文件"),
+            (10_000, "1 万个文件"),
+            (12_345, "1.23 万个文件"),
+            (3_900_000, "390 万个文件"),
+            (14_300_000, "1430 万个文件"),
+            (99_999_999, "9999 万个文件"),
+            (123_456_789, "1.23 亿个文件"),
+        ] {
+            assert_eq!(count(files, "个文件"), said);
+        }
+        assert_eq!(share(32, 100), "32%");
+        assert_eq!(share(1, 1000), "不到 1%");
+        assert_eq!(share(0, 0), "0%");
+        assert_eq!(share(u64::MAX, u64::MAX), "100%");
+        assert_eq!(found(515 << 30, 894 << 30), "515 / 894 GB");
+        assert_eq!(found(3 << 20, 894 << 30), "3 MB / 894 GB");
     }
 
     #[test]
@@ -165,8 +210,12 @@ mod tests {
     fn a_long_name_keeps_its_end() {
         assert_eq!(quoted("node_modules"), "“node_modules”");
         let long = quoted("a very long name of a holiday film.mp4");
-        assert_eq!(long, "“a very long …ay film.mp4”");
+        assert_eq!(long, "“a very long name…oliday film.mp4”");
         assert_eq!(long.chars().count(), NAME + 2);
+        assert_eq!(
+            labelled("一个很长很长名字的文件用来试.iso"),
+            "“一个很长很长…用来试.iso”"
+        );
         assert_eq!(quoted("a\u{202e}gpj\n"), "“a\u{fffd}gpj\u{fffd}”");
     }
 }

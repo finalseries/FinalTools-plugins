@@ -1,8 +1,10 @@
 //! The panel over scans and a desktop that are made up.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ft_plugin_guest::core::protocol::{FromPlugin, Level, ToPlugin};
@@ -11,12 +13,13 @@ use ft_plugin_guest::core::ui::{
 };
 use ft_plugin_guest::{deliver, sent};
 
-use super::rings::{slices, Extra, DEEP, MOST, THIN};
+use super::order::{Inside, Orders, LOOK};
+use super::rings::{colour, slices, Extra, Open, DEEP, MOST, THIN};
 use super::source::{Entry, Id, Kind, Progress, Reader, Reading, ROOT};
 use super::state::{Done, Meant, State, View, Work};
 use super::{tree, DiskSpace};
-use crate::desktop::{Binned, Desktop, Drive};
-use crate::guard::Verdict;
+use crate::desktop::{Binned, Desktop, Drive, Seen};
+use crate::guard::{Verdict, CLOUD};
 
 const GB: u64 = 1 << 30;
 
@@ -27,6 +30,18 @@ struct Made {
     all: Mutex<Vec<Thing>>,
     ended: Mutex<bool>,
     stopped: Mutex<bool>,
+    /// Held by what is being moved.
+    paused: Arc<AtomicBool>,
+    /// How often it was asked what is in a folder.
+    asked: AtomicUsize,
+}
+
+struct Held(Arc<AtomicBool>);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
 }
 
 struct Thing {
@@ -118,6 +133,7 @@ impl Reading for Made {
     }
 
     fn children(&self, id: Id, most: usize) -> Vec<Entry> {
+        self.asked.fetch_add(1, Ordering::Relaxed);
         let all = self.all.lock().unwrap();
         let of = all.iter().filter(|t| t.parent == Some(id) && !t.gone);
         let mut of: Vec<Entry> = of.map(|t| t.entry.clone()).collect();
@@ -138,7 +154,13 @@ impl Reading for Made {
         }
     }
 
+    fn pause(&self) -> Box<dyn Any> {
+        self.paused.store(true, Ordering::Relaxed);
+        Box::new(Held(self.paused.clone()))
+    }
+
     fn remove(&self, id: Id) {
+        assert!(self.paused.load(Ordering::Relaxed), "it may not go on yet");
         let entry = self.entry(id).unwrap();
         let mut all = self.all.lock().unwrap();
         let mut at = Some(id);
@@ -163,6 +185,8 @@ struct Fake {
     verdict: Mutex<Verdict>,
     binned: Mutex<Binned>,
     chosen: Option<PathBuf>,
+    /// There is something at each path.
+    there: Mutex<bool>,
     scan: Mutex<Option<Arc<Made>>>,
     seen: Mutex<Vec<String>>,
 }
@@ -191,7 +215,14 @@ impl Desktop for Fake {
         *self.verdict.lock().unwrap()
     }
 
-    fn recycle(&self, path: &Path) -> Binned {
+    fn seen(&self, _: &Path) -> Option<Seen> {
+        self.there.lock().unwrap().then(Seen::default)
+    }
+
+    fn recycle(&self, path: &Path, _: &Seen) -> Binned {
+        let scan = self.scan.lock().unwrap().clone();
+        let paused = scan.is_none_or(|s| s.paused.load(Ordering::Relaxed));
+        assert!(paused, "the scan would have it open");
         self.saw("recycle", path);
         *self.binned.lock().unwrap()
     }
@@ -223,6 +254,7 @@ fn fake(scan: Option<Arc<Made>>) -> Arc<Fake> {
         verdict: Mutex::new(Verdict::Allowed),
         binned: Mutex::new(Binned::Done),
         chosen: Some(r"E:\picked".into()),
+        there: Mutex::new(true),
         scan: Mutex::new(scan),
         seen: Mutex::default(),
     })
@@ -233,7 +265,6 @@ struct Shown {
     plugin: DiskSpace,
     fake: Arc<Fake>,
     tree: Tree,
-    said: Vec<(String, Level)>,
 }
 
 impl Shown {
@@ -248,7 +279,6 @@ impl Shown {
             plugin,
             fake,
             tree: Tree { root: nothing },
-            said: Vec::new(),
         };
         shown.tell(ToPlugin::Open {
             api: 2,
@@ -265,14 +295,12 @@ impl Shown {
     }
 
     fn take(&mut self) {
-        self.said.clear();
         for (message, _) in sent() {
             match message {
                 FromPlugin::Ui { tree } => {
-                    assert_eq!(tree.check(), Ok(()), "{tree:#?}");
+                    assert_eq!(check(&tree), Ok(()), "{tree:#?}");
                     self.tree = tree;
                 }
-                FromPlugin::Notify { text, level } => self.said.push((text, level)),
                 other => panic!("{other:?}"),
             }
         }
@@ -295,6 +323,22 @@ impl Shown {
 
     fn click(&mut self, id: &str) {
         self.event(Event::Clicked { id: id.into() });
+    }
+
+    /// Once the question is there long enough.
+    fn answer(&mut self, id: &str) {
+        let mut panel = super::lock(self.plugin.panel.as_ref().unwrap());
+        if let View::Look(look) = &mut panel.state.view {
+            look.asked = None;
+        }
+        drop(panel);
+        self.click(id);
+    }
+
+    fn moves(&mut self, id: Id) {
+        self.row(id);
+        self.click("move");
+        self.answer("yes");
     }
 
     fn act(&mut self, action: &str) {
@@ -349,6 +393,22 @@ impl Shown {
         all.iter().find(|a| a.id == id).unwrap()
     }
 
+    /// What the button under the rings says.
+    fn button(&self) -> &str {
+        let all = ["move", "stop", "drives"].map(|id| self.tree.find(id).map(|n| &n.kind));
+        match all.into_iter().flatten().next() {
+            Some(Part::Button { label, .. }) => label,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// What Esc does.
+    fn esc(&self) -> Option<&str> {
+        let all = self.tree.actions()?.1;
+        let esc = all.iter().find(|a| a.shortcut == "esc")?;
+        Some(esc.id.as_str())
+    }
+
     fn enabled(&self, id: &str) -> bool {
         matches!(
             self.tree.find(id).map(|n| &n.kind),
@@ -358,6 +418,26 @@ impl Shown {
 
     fn seen(&self) -> Vec<String> {
         std::mem::take(&mut *self.fake.seen.lock().unwrap())
+    }
+}
+
+/// As FinalTools asks it of a tree. One from before the rings does not know Esc for an action, which it gets none of.
+fn check(tree: &Tree) -> Result<(), ft_plugin_guest::core::ui::Fault> {
+    let mut tree = tree.clone();
+    plain(&mut tree.root);
+    tree.check()
+}
+
+fn plain(node: &mut ft_plugin_guest::core::ui::Node) {
+    match &mut node.kind {
+        Part::Column { children } | Part::Row { children } => {
+            children.iter_mut().for_each(plain);
+        }
+        Part::Actions { actions } => {
+            let esc = actions.iter_mut().filter(|a| a.shortcut == "esc");
+            esc.for_each(|a| a.shortcut.clear());
+        }
+        _ => {}
     }
 }
 
@@ -426,7 +506,7 @@ fn it_opens_with_the_drives() {
     assert_eq!((all[0].rings[0].value, all[0].level), (96, Level::Error));
     assert_eq!(all[1].title, "Data (D:)");
     assert_eq!((all[1].rings[0].value, all[1].level), (50, Level::Info));
-    assert_eq!(shown.labels()[0], "看看系统盘 (C:)");
+    assert_eq!(shown.labels()[0], "扫描系统盘 (C:)");
 
     // Whatever comes for something that is not there does nothing.
     let before = shown.tree.clone();
@@ -449,10 +529,8 @@ fn it_opens_with_the_drives() {
         button: "look".into(),
     });
     assert_eq!(shown.seen(), [r"start D:\"]);
-    assert_eq!(
-        shown.said[0].0,
-        "打不开“Data (D:)”，它可能不在了，或没有权限"
-    );
+    let said = "打不开“Data (D:)”，它可能不在了，或没有权限";
+    assert_eq!(shown.says("hint"), said);
     assert_eq!(dials(&shown.tree).0.len(), 2);
 }
 
@@ -462,20 +540,20 @@ fn a_computer_with_no_drives_or_with_many() {
     let mut state = State::new(desktop, "C:".into(), true, true);
     let first = tree::tree(&mut state);
     assert_eq!(says(&first, "hint"), "正在看有哪些盘…");
-    assert_eq!(first.check(), Ok(()));
+    assert_eq!(check(&first), Ok(()));
     state.did(Done::Drives(Vec::new()));
     let none = tree::tree(&mut state);
     assert_eq!(says(&none, "hint"), "没有找到硬盘，可以选一个文件夹");
-    assert_eq!(none.check(), Ok(()));
+    assert_eq!(check(&none), Ok(()));
     let many: Vec<_> = ('C'..='Z').map(|c| drive(c, "", 100, 200)).collect();
     state.did(Done::Drives(many));
     let all = tree::tree(&mut state);
-    assert_eq!(all.check(), Ok(()));
+    assert_eq!(check(&all), Ok(()));
     assert_eq!(dials(&all).0.len() + dials(&all).1.len(), 24);
     // An older FinalTools has no small cards: the others are rows.
     state.stacks = false;
     let all = tree::tree(&mut state);
-    assert_eq!(all.check(), Ok(()));
+    assert_eq!(check(&all), Ok(()));
     assert_eq!(dials(&all).1.len(), 0);
     let Some(Part::List { rows }) = all.find("more").map(|n| &n.kind) else {
         panic!("{all:#?}")
@@ -511,7 +589,7 @@ fn what_is_typed_names_a_drive_or_a_folder() {
     ] {
         state.typed(text);
         assert_eq!(state.meant(), meant, "{text}");
-        assert_eq!(tree::tree(&mut state).check(), Ok(()));
+        assert_eq!(check(&tree::tree(&mut state)), Ok(()));
     }
 }
 
@@ -521,16 +599,16 @@ fn a_drive_from_the_start_to_the_end() {
     let mut shown = looking(&f, "d");
     assert_eq!(shown.seen(), [r"start D:\"]);
     // The box still says `d`, which is no name to look for.
-    assert_eq!(shown.titles(), ["films", "Note.txt", "12,304 个小文件"]);
+    assert_eq!(shown.titles(), ["films", "Note.txt", "1.23 万个小文件"]);
     let rings = shown.rings();
     assert_eq!(
         (rings.title.as_str(), rings.value.as_str()),
         ("Data (D:)", "100 GB")
     );
-    assert_eq!(rings.note, "正在扫描… 12,307 个文件");
+    assert_eq!(rings.note, "已扫描 100 GB / 0.97 TB");
     assert!(rings.busy && !rings.back);
     assert_eq!(rings.list, "list");
-    assert_eq!(shown.rows()[0].subtitle, "占 80% · 2 个文件");
+    assert_eq!(shown.rows()[0].subtitle, "80% · 2 个文件");
     assert_eq!(shown.rows()[1].right, "15 GB");
     // A drive is never moved.
     assert!(shown.labels().iter().all(|l| !l.contains("回收站")));
@@ -546,12 +624,12 @@ fn a_drive_from_the_start_to_the_end() {
     let rings = shown.rings();
     // 1000 GB are in use, and what was not found is said.
     assert_eq!((rings.value.as_str(), rings.busy), ("0.97 TB", false));
-    assert_eq!(rings.note, "12,312 个文件");
+    assert_eq!(rings.note, "1.23 万个文件");
     let other = rings.slices.iter().find(|s| s.id == "other").unwrap();
     let other = (other.id.as_str(), other.share, other.rest);
     assert_eq!(other, ("other", WHOLE / 10 * 8, true));
     assert_eq!(shown.titles()[0], "其他占用");
-    assert_eq!(shown.rows()[1].subtitle, "占 18% · 7 个文件");
+    assert_eq!(shown.rows()[1].subtitle, "18% · 7 个文件");
     shown.click("drives");
     assert_eq!(dials(&shown.tree).0.len(), 2);
 }
@@ -572,7 +650,7 @@ fn what_was_not_found_is_said_only_if_it_is_much_and_true() {
         if stopped {
             shown.act("stop");
             assert!(*f.scan.stopped.lock().unwrap());
-            assert!(shown.rings().note.ends_with("没有扫完"));
+            assert!(shown.rings().note == "没有扫完");
         }
         f.scan.end();
         shown.beat();
@@ -586,17 +664,26 @@ fn folders_open_files_are_marked_and_the_middle_leads_back() {
     let f = films(r"D:\stuff");
     let mut shown = looking(&f, r"D:\stuff");
     assert_eq!(shown.rings().title, "stuff");
-    assert_eq!(shown.says("about"), "“stuff” · 100 GB");
+    // Where the scan began nothing is asked about, and what the middle says is not said twice.
+    assert_eq!((shown.says("about"), shown.button()), ("", "停止扫描"));
+    assert!(shown.labels().iter().all(|l| !l.contains("回收站")));
     shown.row(f.films);
     let rings = shown.rings();
     assert_eq!((rings.title.as_str(), rings.back), ("films", true));
     assert_eq!(shown.titles(), ["old", "second.mp4"]);
     assert_eq!(shown.action("move").label, "把“films”移到回收站");
+    assert_eq!(
+        (shown.says("about"), shown.button()),
+        ("", "把“films”移到回收站")
+    );
     // One further out, in a folder that is not open.
     shown.slice(f.first);
     assert_eq!(shown.rings().chosen, format!("n{}", f.first.0));
     assert_eq!(shown.rings().title, "films");
-    assert_eq!(shown.says("about"), "已选中“first.mp4” · 60 GB");
+    assert_eq!(
+        (shown.says("about"), shown.button()),
+        ("", "把“first.mp4”移到回收站")
+    );
     assert_eq!(shown.action("move").label, "把“first.mp4”移到回收站");
     shown.seen();
     shown.act("where");
@@ -611,7 +698,8 @@ fn folders_open_files_are_marked_and_the_middle_leads_back() {
     assert_eq!(shown.rings().title, "stuff");
     assert!(!shown.rings().back);
     shown.row(f.note);
-    assert_eq!(shown.rows()[1].subtitle, "已选中 · 占 15%");
+    // FinalTools marks its row, for it has a slice.
+    assert_eq!(shown.rows()[1].subtitle, "15%");
     // The many small ones are no thing of their own.
     let before = shown.tree.clone();
     shown.row(Id(6));
@@ -627,17 +715,92 @@ fn typing_leaves_the_names_that_have_it() {
     assert_eq!(shown.titles(), ["Note.txt"]);
     assert_eq!(shown.labels()[0], "选中“Note.txt”");
     shown.act("first");
-    assert_eq!(shown.labels()[0], "打开所在位置");
+    // The text did what it was for.
+    assert_eq!(shown.titles().len(), 3);
+    assert_eq!(shown.button(), "把“Note.txt”移到回收站");
     shown.typed("il");
+    assert_eq!(shown.button(), "停止扫描", "something else is looked for");
     assert_eq!(shown.labels()[0], "打开“films”");
     shown.act("first");
-    // The text did what it was for.
     assert_eq!(shown.titles(), ["old", "second.mp4"]);
     shown.typed("nothing");
     assert_eq!(shown.titles(), [""; 0]);
     assert_eq!(shown.says("about"), "没有名字里有“nothing”的");
+    assert!(!shown.action("first").enabled);
     shown.typed("");
     assert_eq!(shown.titles().len(), 2);
+}
+
+#[test]
+fn text_that_was_used_is_no_name_to_look_for() {
+    let f = films(r"D:\stuff");
+    let mut shown = looking(&f, r"D:\stuff");
+    let all = ["films", "Note.txt", "1.23 万个小文件"];
+    for (text, titles) in [
+        (r"D:\stuff", &all[..]),
+        (r"D:\stuffNO", &all[1..2]),
+        (r"D:\stuff ", &all[..]),
+        (r"D:\stuff no", &all[1..2]),
+        (r"D:\stu", &all[..]),
+        (r"D", &all[..]),
+        (r"D:\stuffil", &all[..1]),
+        // It is another text now, and stays that.
+        ("no", &all[1..2]),
+        ("", &all[..]),
+        ("d", &[]),
+    ] {
+        shown.typed(text);
+        assert_eq!(shown.titles(), titles, "{text}");
+    }
+    // The drives read a text whole.
+    shown.typed("no");
+    shown.click("drives");
+    assert_eq!(shown.labels()[0], "扫描系统盘 (C:)");
+    shown.typed("n");
+    assert_eq!(shown.says("hint"), "没有 N: 盘");
+    shown.typed(r"D:\stuff\films");
+    assert_eq!(shown.labels()[0], "扫描“films”");
+}
+
+#[test]
+fn enter_is_for_the_first_row_and_never_ends_a_scan() {
+    let f = films(r"D:\stuff");
+    let mut shown = looking(&f, r"D:\stuff");
+    assert_eq!(shown.labels()[0], "打开“films”");
+    shown.act("first");
+    assert_eq!(shown.labels()[0], "打开“old”");
+    shown.act("first");
+    assert_eq!(shown.labels()[0], "选中“first.mp4”");
+    shown.act("first");
+    assert_eq!(shown.labels()[0], "取消选中“first.mp4”");
+    assert_eq!(shown.labels()[1], "打开所在位置");
+    shown.act("first");
+    assert_eq!(shown.rings().chosen, "");
+    assert!(!*f.scan.stopped.lock().unwrap());
+
+    // With nothing to open there is nothing that it does.
+    let mut empty = Shown::new(Some(Arc::new(Made::new(r"D:\stuff"))));
+    empty.typed(r"D:\stuff");
+    empty.act("go");
+    assert_eq!(empty.action("first").label, "打开");
+    assert!(!empty.action("first").enabled);
+}
+
+#[test]
+fn esc_goes_one_back_until_there_is_none() {
+    let f = films(r"D:\stuff");
+    let mut shown = looking(&f, r"D:\stuff");
+    assert_eq!(shown.esc(), None);
+    shown.row(f.films);
+    shown.row(f.old);
+    shown.click("move");
+    assert_eq!(shown.esc(), Some("no"));
+    shown.act("no");
+    assert_eq!((shown.esc(), shown.says("question")), (Some("up"), ""));
+    shown.act("up");
+    assert_eq!(shown.rings().title, "films");
+    shown.act("up");
+    assert_eq!(shown.esc(), None);
 }
 
 #[test]
@@ -648,36 +811,52 @@ fn a_question_comes_before_anything_is_moved() {
     shown.beat();
     shown.row(f.films);
     shown.seen();
-    for answer in ["no", "enter", "row"] {
+    for answer in ["no", "enter", "row", "middle"] {
         shown.click("move");
-        assert_eq!(shown.says("title"), "把“films”移到回收站？");
-        assert_eq!(shown.says("amount"), "80 GB · 2 个文件");
+        assert_eq!(shown.says("question"), "把“films”移到回收站？");
+        assert_eq!(shown.says("facts"), "80 GB · 2 个文件");
         assert_eq!(shown.says("path"), r"D:\stuff\films");
-        assert!(shown.tree.actions().is_none(), "Enter is for no action");
+        assert!(shown.says("after").contains("都可以还原"));
+        assert_eq!(shown.rings().title, "films", "it is still in sight");
         match answer {
-            "no" => shown.click("no"),
+            "no" => shown.answer("no"),
             "enter" => {
                 let text = String::new();
                 shown.event(Event::Entered { text });
             }
-            _ => shown.row(f.old),
+            "middle" => shown.click("rings"),
+            _ => {
+                shown.row(f.old);
+                shown.click("rings");
+            }
         }
-        assert_eq!(shown.says("title"), "");
+        assert_eq!(shown.says("question"), "");
     }
     assert!(shown.seen().is_empty());
 
     // The folder it was in is shown then, without it.
-    shown.click("move");
-    shown.click("yes");
+    shown.row(f.films);
+    shown.moves(f.old);
     assert_eq!(shown.seen(), [r"recycle D:\stuff\films\old"]);
-    let said = "已移到回收站，清空回收站后才会腾出 60 GB";
-    assert_eq!(shown.said, [(said.to_string(), Level::Info)]);
+    assert!(!f.scan.paused.load(Ordering::Relaxed), "it goes on");
+    let said = "“old”已移到回收站，清空后腾出 60 GB";
+    assert_eq!(shown.says("about"), said);
     assert_eq!(shown.rings().title, "films");
     assert_eq!(shown.titles(), ["second.mp4"]);
     assert_eq!(shown.rings().value, "20 GB");
+    // Another press there is not to take the folder it was in.
+    assert_eq!(shown.button(), "换一个盘");
+    assert!(shown.labels().iter().all(|l| !l.contains("回收站")));
+    shown.click("move");
+    assert_eq!(shown.says("question"), "");
     let before = shown.tree.clone();
     shown.slice(f.first);
     assert_eq!(shown.tree, before, "it went with its folder");
+    // What was said goes with the next thing that is done.
+    assert_eq!(shown.says("about"), "");
+    shown.click("rings");
+    shown.row(f.films);
+    assert_eq!(shown.button(), "把“films”移到回收站");
 }
 
 #[test]
@@ -689,56 +868,96 @@ fn only_what_may_be_moved_can_be() {
     assert!(!shown.enabled("move") && !shown.action("move").enabled);
     assert_eq!(shown.says("about"), "Windows 要用它");
     shown.slice(f.first);
-    assert_eq!(shown.says("about"), "“first.mp4”：Windows 要用它");
+    assert_eq!(shown.says("about"), "Windows 要用它");
+    assert_eq!(shown.button(), "把“first.mp4”移到回收站");
     shown.slice(f.first);
     // Pressed before that tree was there.
     shown.click("move");
-    assert_eq!(shown.said[0].0, "Windows 要用它");
-    assert_eq!(shown.says("title"), "");
+    assert_eq!(shown.says("about"), "Windows 要用它");
+    assert_eq!(shown.says("question"), "");
     *shown.fake.verdict.lock().unwrap() = Verdict::Careful("有程序可能打不开");
     shown.row(f.old);
     assert!(shown.enabled("move"));
     shown.click("move");
     assert_eq!(shown.says("why"), "有程序可能打不开");
-    assert!(shown.says("amount").ends_with("还在扫描"));
+    assert!(shown.says("after").contains("还原"));
+    assert!(shown.says("facts").ends_with("还在扫描"));
+    shown.answer("no");
+    // Its reason says the opposite of what is said of the others.
+    *shown.fake.verdict.lock().unwrap() = Verdict::Careful(CLOUD);
+    shown.click("move");
+    assert_eq!(shown.says("why"), CLOUD);
+    assert!(!shown.says("after").contains("还原"));
+    shown.answer("no");
+    // It was taken away by somebody else.
+    *shown.fake.there.lock().unwrap() = false;
+    shown.click("move");
+    assert_eq!(shown.says("question"), "");
+    assert!(shown.says("about").starts_with("找不到“old”了"));
 }
 
 #[test]
 fn each_end_of_a_move_has_its_words() {
-    for (binned, begins, level, gone) in [
-        (Binned::Done, "已移到回收站", Level::Info, true),
-        (Binned::Gone, "它已经不在了", Level::Info, true),
-        (
-            Binned::WouldDelete,
-            "没有移走：回收站放不下",
-            Level::Warning,
-            false,
-        ),
-        (
-            Binned::Changed,
-            "没有移走：它和扫描时",
-            Level::Warning,
-            false,
-        ),
-        (
-            Binned::Refused,
-            "没有移走：它正在使用",
-            Level::Warning,
-            false,
-        ),
+    for (binned, begins, gone) in [
+        (Binned::Done, "“Note.txt”已移到回收站", true),
+        (Binned::Gone, "“Note.txt”已经不在了", true),
+        (Binned::Deleted, "“Note.txt”没有进回收站", true),
+        (Binned::WouldDelete, "没有移走：回收站放不下", false),
+        (Binned::Changed, "没有移走：它和扫描时", false),
+        (Binned::Refused, "没有移走：它正在使用", false),
     ] {
-        let f = films(r"D:\stuff");
-        let mut shown = looking(&f, r"D:\stuff");
+        let f = films(r"D:\");
+        f.scan.end();
+        let mut shown = looking(&f, "d");
+        shown.beat();
         *shown.fake.binned.lock().unwrap() = binned;
-        shown.row(f.note);
-        shown.click("move");
-        shown.click("yes");
-        let (said, how) = &shown.said[0];
-        assert!(said.starts_with(begins) && *how == level, "{said}");
+        *shown.fake.drives.lock().unwrap() = vec![drive('D', "", 200 * GB, 115 * GB)];
+        shown.moves(f.note);
+        let said = shown.says("about");
+        assert!(said.starts_with(begins), "{said}");
         assert!(said.chars().count() < 50, "one line: {said}");
         assert_eq!(!shown.titles().contains(&"Note.txt"), gone, "{binned:?}");
-        assert_eq!(shown.says("title"), "");
+        assert_eq!(shown.says("question"), "");
+        let bin = shown.titles().contains(&"刚移到回收站的");
+        assert_eq!(bin, binned == Binned::Done);
+        if matches!(binned, Binned::Gone | Binned::Deleted) {
+            // It takes up nothing any more, so the rest of the drive is no more than before.
+            assert_eq!(shown.rings().value, "85 GB");
+        }
     }
+}
+
+#[test]
+fn a_drive_that_is_no_letter_has_a_name_that_is_taken() {
+    for root in [
+        "\\\\server\\sh\u{85}are\\".to_string(),
+        format!(r"\\server\{}\", "s".repeat(5000)),
+    ] {
+        let mut shown = Shown::new(Some(Arc::new(Made::new(&root))));
+        shown.typed(&root);
+        shown.act("go");
+        assert!(shown.rings().title.starts_with(r"\\server\s"));
+        shown.click("drives");
+    }
+}
+
+#[test]
+fn what_is_shown_is_asked_once() {
+    let f = films(r"D:\stuff");
+    let mut shown = looking(&f, r"D:\stuff");
+    let asked = || f.scan.asked.swap(0, Ordering::Relaxed);
+    assert!(asked() > 0);
+    shown.beat();
+    shown.row(f.note);
+    shown.row(f.note);
+    assert_eq!(asked(), 0, "it is as it was");
+    for text in ["o", "ot", "x"] {
+        shown.typed(text);
+    }
+    assert_eq!(asked(), 1, "all of it, to look for a name");
+    f.scan.grow(f.old, GB, 1);
+    shown.beat();
+    assert!(asked() > 0);
 }
 
 #[test]
@@ -764,11 +983,21 @@ fn one_thing_is_moved_at_a_time() {
         turn: 1,
         id: f.films,
         path: r"D:\stuff\films".into(),
+        seen: Seen::default(),
     };
+    // The second click of a double click.
+    let asked = tree::tree(&mut state);
+    for button in ["yes", "no"] {
+        assert_eq!(state.event(clicked(button)), None);
+        assert_eq!(tree::tree(&mut state), asked);
+    }
+    if let View::Look(look) = &mut state.view {
+        look.asked = None;
+    }
     assert_eq!(state.event(clicked("yes")), Some(work));
     let moving = tree::tree(&mut state);
-    assert_eq!(moving.check(), Ok(()));
-    assert!(says(&moving, "title").starts_with("正在把“films”"));
+    assert_eq!(check(&moving), Ok(()));
+    assert!(says(&moving, "question").starts_with("正在把“films”"));
     for event in [
         clicked("yes"),
         clicked("move"),
@@ -784,7 +1013,8 @@ fn one_thing_is_moved_at_a_time() {
     }
     // The one of a panel before is still on its way.
     state.did(Done::Recycled(1, f.films, None));
-    assert!(state.notices()[0].0.starts_with("上一次还没移完"));
+    let shown = tree::tree(&mut state);
+    assert!(says(&shown, "about").starts_with("上一次还没移完"));
     assert!(f.scan.entry(f.films).is_some());
 }
 
@@ -795,26 +1025,14 @@ fn what_went_to_the_recycle_bin_still_takes_up_the_drive() {
     *shown.fake.drives.lock().unwrap() = vec![drive('D', "", 1000 * GB, 900 * GB)];
     f.scan.end();
     shown.beat();
-    shown.row(f.note);
-    shown.click("move");
-    shown.click("yes");
+    shown.moves(f.note);
     let rings = shown.rings();
     assert_eq!(rings.value, "100 GB");
     assert!(rings.slices.iter().any(|s| s.label == "刚移到回收站的"));
     assert_eq!(
         shown.titles(),
-        ["films", "刚移到回收站的", "12,304 个小文件"]
+        ["films", "刚移到回收站的", "1.23 万个小文件"]
     );
-}
-
-#[test]
-fn the_folder_the_scan_began_with_can_go() {
-    let f = films(r"D:\stuff");
-    let mut shown = looking(&f, r"D:\stuff");
-    shown.click("move");
-    shown.click("yes");
-    assert_eq!(dials(&shown.tree).0.len(), 2);
-    assert!(shown.said[0].0.starts_with("已移到回收站"));
 }
 
 #[test]
@@ -836,16 +1054,17 @@ fn an_older_finaltools_has_the_list_and_the_words() {
     state.typed(r"D:\stuff");
     state.act_go();
     let opening = tree::tree(&mut state);
-    assert_eq!(opening.check(), Ok(()));
+    assert_eq!(check(&opening), Ok(()));
     state.did(Done::Started(1, Ok(f.scan.clone())));
     let row = format!("n{}", f.films.0);
     let list = "list".into();
     state.event(Event::RowClicked { list, row });
     let tree = tree::tree(&mut state);
-    assert_eq!(tree.check(), Ok(()));
+    assert_eq!(check(&tree), Ok(()));
     assert!(!format!("{tree:?}").contains("Rings"));
     assert_eq!(says(&tree, "title"), "films");
-    assert!(says(&tree, "amount").starts_with("80 GB · 正在扫描…"));
+    assert_eq!(says(&tree, "amount"), "80 GB · 2 个文件");
+    assert_eq!(tree.check(), Ok(()), "Esc is its own");
     assert_eq!(rows(&tree).len(), 2);
     state.event(Event::Clicked { id: "up".into() });
     assert_eq!(says(&tree::tree(&mut state), "title"), "stuff");
@@ -966,8 +1185,25 @@ fn a_list_is_as_long_as_one_can_use() {
 
 /// The slices of the root, after everything FinalTools asks of them and the panel promises was looked at.
 fn checked(scan: &Made, extras: &[Extra], hues: &mut HashMap<Id, u8>) -> Vec<Slice> {
-    let whole = scan.entry(ROOT).unwrap().size + extras.iter().map(|e| e.size).sum::<u64>();
-    let all = slices(scan, ROOT, whole, extras, hues, |e| e.name.clone());
+    let mut orders = Orders::default();
+    let open = Open {
+        reading: scan,
+        id: ROOT,
+        inside: &orders.inside(scan, ROOT, true, true),
+        whole: scan.entry(ROOT).unwrap().size + extras.iter().map(|e| e.size).sum::<u64>(),
+        extras,
+        done: true,
+    };
+    colour(&open, hues, false);
+    let all = slices(&open, &mut orders, hues, |e| e.name.clone());
+    let first = all.iter().filter(|s| s.within.is_none() && !s.rest);
+    let first: Vec<u8> = first.map(|s| s.hue).collect();
+    let largest: HashSet<_> = first.iter().take(HUES.into()).collect();
+    assert_eq!(largest.len(), first.len().min(HUES.into()), "{first:?}");
+    for (n, hue) in first.iter().enumerate() {
+        let next = first[(n + 1) % first.len()];
+        assert!(first.len() == 1 || *hue != next, "{first:?}");
+    }
     let rings = Rings {
         slices: all.clone(),
         ..Rings::default()
@@ -1082,9 +1318,144 @@ fn a_colour_stays_while_others_pass() {
         before[..8].iter().map(|s| s.hue).collect::<Vec<_>>(),
         [0, 1, 2, 3, 4, 5, 6, 7]
     );
+    // One that has the colour of a larger one passes it: of the largest none have the same, and the others stay as they are.
     scan.grow(all[9], 500, 1);
     scan.folder(ROOT, "new");
     let after = checked(&scan, &[], &mut hues);
     assert_ne!(before[0].id, after[0].id);
-    assert_eq!(colours(&before), colours(&after));
+    let (mut before, mut after) = (colours(&before), colours(&after));
+    let second = format!("n{}", all[1].0);
+    assert_eq!(
+        (before.remove(&second), after.remove(&second)),
+        (Some(1), Some(7))
+    );
+    assert_eq!(before, after);
+}
+
+#[test]
+fn neighbours_never_have_the_same_colour() {
+    let mut seed = 11u64;
+    let mut next = |below: u64| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+        (seed >> 33) % below
+    };
+    for many in 1..30 {
+        let scan = Made::new("root");
+        let all: Vec<Id> = (0..many).map(|_| scan.file(ROOT, "file", 100)).collect();
+        let mut hues = HashMap::new();
+        for _ in 0..50 {
+            // It looks at them itself.
+            checked(&scan, &[], &mut hues);
+            let one = all[next(many) as usize];
+            scan.grow(one, next(400), 0);
+        }
+    }
+}
+
+#[test]
+fn the_same_drive_looks_the_same_in_the_end() {
+    let looks = |steps: &[(usize, u64)]| {
+        let scan = Arc::new(Made::new(r"D:\stuff"));
+        let all: Vec<Id> = (0..12)
+            .map(|n| scan.folder(ROOT, &format!("folder {n}")))
+            .collect();
+        let mut shown = Shown::new(Some(scan.clone()));
+        shown.typed(r"D:\stuff");
+        shown.act("go");
+        for (n, size) in steps {
+            scan.grow(all[*n], *size, 1);
+            shown.beat();
+        }
+        for (n, id) in all.iter().enumerate() {
+            scan.grow(*id, 1000 - 10 * n as u64 - scan.entry(*id).unwrap().size, 1);
+        }
+        scan.end();
+        shown.beat();
+        let slices = shown.rings().slices.iter();
+        slices.map(|s| (s.id.clone(), s.hue)).collect::<Vec<_>>()
+    };
+    let once = looks(&[]);
+    assert_eq!(once[3].1, 3);
+    assert_eq!(
+        looks(&[(9, 700), (3, 500), (11, 80), (0, 600), (5, 550)]),
+        once
+    );
+}
+
+#[test]
+fn rows_do_not_jump_while_they_are_counted() {
+    let scan = Arc::new(Made::new(r"D:\stuff"));
+    let a = scan.file(ROOT, "a", 100);
+    let b = scan.file(ROOT, "b", 95);
+    let c = scan.file(ROOT, "c", 50);
+    let mut shown = Shown::new(Some(scan.clone()));
+    shown.typed(r"D:\stuff");
+    shown.act("go");
+    let mut order = |titles: [&str; 3]| {
+        shown.beat();
+        assert_eq!(shown.titles(), titles);
+        let slices: Vec<&str> = shown
+            .rings()
+            .slices
+            .iter()
+            .map(|s| s.label.as_str())
+            .collect();
+        assert_eq!(slices, titles, "the same");
+    };
+    order(["a", "b", "c"]);
+    scan.grow(b, 14, 0);
+    order(["a", "b", "c"]);
+    scan.grow(b, 1, 0);
+    order(["b", "a", "c"]);
+    // And not back again at once.
+    scan.grow(a, 15, 0);
+    order(["b", "a", "c"]);
+    // Past one, not past the other.
+    scan.grow(c, 78, 0);
+    order(["c", "b", "a"]);
+    scan.grow(a, 14, 0);
+    order(["c", "a", "b"]);
+    scan.end();
+    order(["a", "c", "b"]);
+}
+
+#[test]
+fn what_is_new_is_put_where_it_belongs() {
+    let scan = Made::new("root");
+    let first = scan.file(ROOT, "first", 100);
+    let last = scan.file(ROOT, "last", 10);
+    let mut orders = Orders::default();
+    let ids = |inside: Inside| inside.entries.iter().map(|e| e.id).collect::<Vec<_>>();
+    assert_eq!(ids(orders.inside(&scan, ROOT, true, false)), [first, last]);
+    orders.next();
+    let new = scan.file(ROOT, "new", 11);
+    let large = scan.file(ROOT, "large", 101);
+    let all = ids(orders.inside(&scan, ROOT, true, false));
+    assert_eq!(all, [large, first, new, last]);
+    assert!(all.len() < LOOK);
+}
+
+#[test]
+fn links_with_nothing_in_them_are_left_out() {
+    let f = films(r"D:\stuff");
+    f.scan.folder(ROOT, "All Users");
+    let shut = f.scan.folder(ROOT, "shut");
+    f.scan.deny(shut);
+    let mut shown = looking(&f, r"D:\stuff");
+    assert_eq!(
+        shown.titles(),
+        ["films", "Note.txt", "1.23 万个小文件", "shut"]
+    );
+    shown.typed("users");
+    assert!(shown.titles().is_empty());
+}
+
+#[test]
+fn a_marked_file_without_a_slice_says_so_in_its_row() {
+    let f = films(r"D:\stuff");
+    let tiny = f.scan.file(ROOT, "tiny", 5);
+    let mut shown = looking(&f, r"D:\stuff");
+    shown.row(tiny);
+    assert_eq!(shown.rings().chosen, "");
+    assert_eq!(shown.rows()[3].subtitle, "已选中 · 不到 1%");
 }

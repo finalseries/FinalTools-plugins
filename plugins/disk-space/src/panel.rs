@@ -1,8 +1,10 @@
-//! The panel. [`state`] is what it is about, [`tree`] how that is shown with [`rings`] and [`words`], and [`source`] the scan. Here
-//! are the threads: one for each thing that takes long, and one that looks at a running scan a few times a second. They end with
+//! The panel. [`state`] is what it is about, [`tree`] how that is shown with [`rings`] and [`words`], and [`source`] the scan, of
+//! which [`shot`] has what is on show, as [`order`] puts it. Here are the threads: one for each thing that takes long, and one that looks at a running scan a few times a second. They end with
 //! the panel they were started for.
 
+mod order;
 mod rings;
+mod shot;
 mod source;
 mod state;
 #[cfg(test)]
@@ -10,6 +12,7 @@ mod tests;
 mod tree;
 mod words;
 
+use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -176,6 +179,9 @@ impl Crew {
     fn carry(&self, panel: &Weak<Mutex<Panel>>, work: Work) {
         let mut next = Some(work);
         while let Some(work) = next.take() {
+            // Until it is out of the scan as well: a folder the scan has open cannot be moved.
+            let moves = matches!(work, Work::Recycle { .. });
+            let _pause = moves.then(|| pause(panel));
             let done = self.work(work);
             let Some(shown) = panel.upgrade() else { return };
             let mut shown = lock(&shown);
@@ -202,11 +208,16 @@ impl Crew {
                 self.desktop.reveal(&path);
                 Done::Revealed
             }
-            Work::Recycle { turn, id, path } => {
+            Work::Recycle {
+                turn,
+                id,
+                path,
+                seen,
+            } => {
                 if self.moving.swap(true, Ordering::AcqRel) {
                     return Done::Recycled(turn, id, None);
                 }
-                let binned = self.desktop.recycle(&path);
+                let binned = self.desktop.recycle(&path, &seen);
                 self.moving.store(false, Ordering::Release);
                 Done::Recycled(turn, id, Some(binned))
             }
@@ -240,8 +251,15 @@ impl Crew {
     }
 }
 
+/// Holds the scan until what it gives is dropped. Without the panel's lock, for it may wait.
+fn pause(panel: &Weak<Mutex<Panel>>) -> Option<Box<dyn Any>> {
+    let panel = panel.upgrade()?;
+    let reading = lock(&panel).state.reading()?;
+    Some(reading.pause())
+}
+
 impl Panel {
-    /// Sends what is shown now, if that is not what was sent last, and what there is to say.
+    /// Sends what is shown now, if that is not what was sent last.
     fn draw(&mut self) {
         if self.closed || self.opening {
             return;
@@ -250,9 +268,6 @@ impl Panel {
         if self.drawn.as_ref() != Some(&tree) {
             self.remote.ui(tree.clone());
             self.drawn = Some(tree);
-        }
-        for (text, level) in self.state.notices() {
-            self.remote.notify(&text, level);
         }
     }
 
