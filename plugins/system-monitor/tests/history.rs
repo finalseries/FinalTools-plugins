@@ -698,6 +698,8 @@ fn the_pages_are_shown() {
     person.goes_to(&t(words::SPAN_WEEK));
     shoot(&person, "history-week", large);
     person.presses(&t(words::SPAN_HOUR));
+    // Then they are called something else.
+    pause(700);
     person.goes_to(&curves(&person));
     person.key(0x24);
     pause(800);

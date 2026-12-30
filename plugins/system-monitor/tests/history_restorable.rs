@@ -34,7 +34,7 @@ fn powershell(what: &str) {
         )
         .unwrap();
         std::fs::rename(next, does).unwrap();
-        until("it to be done", LONG, || done.exists().then_some(()));
+        until("it to be done", seconds(90), || done.exists().then_some(()));
         pause(100);
         return;
     }
@@ -515,6 +515,13 @@ fn a_full_disk_stops_it_and_takes_nothing() {
     looks(&person);
     let run = hidden(&places[1]);
     person.waits_for(&t(words::RECORDS), LONG);
+    // So that what is missing begins with the full disk, and not with when this did not run.
+    for (place, before) in places.iter().zip(&before) {
+        until("the first", seconds(125), || {
+            (told(&history(place)).len() > before.len()).then_some(())
+        });
+    }
+    let before = places.each_ref().map(|p| told(&history(p)));
     let full = PathBuf::from(std::env::var_os("SM_PLACE").unwrap()).join("full");
     let _ = std::fs::create_dir_all(&full);
     let fills = || {
@@ -522,7 +529,10 @@ fn a_full_disk_stops_it_and_takes_nothing() {
         for (n, size) in [30_u32, 26, 22, 18, 15, 13, 12].into_iter().enumerate() {
             for m in 0.. {
                 let one = full.join(format!("{n}-{m}"));
-                let file = std::fs::File::create(&one).unwrap();
+                // At the very end there is not even room for its name.
+                let Ok(file) = std::fs::File::create(&one) else {
+                    break;
+                };
                 if file.set_len(1 << size).is_err() {
                     drop(file);
                     let _ = std::fs::remove_file(one);
@@ -567,17 +577,19 @@ fn a_full_disk_stops_it_and_takes_nothing() {
     for (place, before) in places.iter().zip(&before) {
         assert_eq!(gone(before, &told(&history(place))), 0);
     }
-    is_in_the_background(run.pid());
-    drop(free);
-    person.waits_without(&why, seconds(125));
-    pause(65_000);
+    let resident = run.pid();
+    is_in_the_background(resident);
+    // Nothing was said without a window, and it is once there is one.
     let mut run = run;
     run.tell(|h| h.open(None));
-    let other = Person::at(run);
+    let mut other = Person::at(run);
     other.stays_back();
-    pause(1000);
-    let said: Vec<_> = other.things().into_iter().map(|x| x.name).collect();
-    println!("{said:#?}");
+    let notice = before_first(words::HISTORY_STOPPED_NOTICE);
+    other.waits_for(&notice, LONG);
+    drop(free);
+    person.waits_without(&why, seconds(125));
+    other.waits_without(&notice, seconds(125));
+    pause(65_000);
     for (person, (place, before)) in [&person, &other]
         .into_iter()
         .zip(places.iter().zip(&before))
@@ -588,7 +600,7 @@ fn a_full_disk_stops_it_and_takes_nothing() {
         assert!(grown("full", before, place, None).len() > before.len());
     }
     person.closes();
-    other.closes();
+    quits(other.run(), resident);
 }
 
 /// SM-EDGE-1004: `SM_SLEEP` is what has the computer sleep. Somebody wakes it.
@@ -638,25 +650,40 @@ fn another_disk_is_written_to_with_others_only() {
     made::record(&place.data(""), 2 * HOUR, USUAL, Some(720 * 60));
     let letter = place.data("").to_str().unwrap()[..1].to_owned();
     powershell(&format!("Write-VolumeCache {letter}"));
-    let before = told(&history(&place));
     let person = opened(&place);
     looks(&person);
-    let began = Instant::now();
-    while began.elapsed() < seconds(190) {
-        assert_eq!(
-            told(&history(&place)).len(),
-            before.len(),
-            "{:?}",
-            began.elapsed()
-        );
-        pause(5000);
-    }
+    // How many the page says are waiting. Nothing is read of the disk meanwhile: Windows would write down there when that was,
+    // and whoever does it is another program too.
     let waits = before_first(words::RECORDS_WAIT);
-    let said = person
-        .things()
-        .into_iter()
-        .find(|x| x.name.starts_with(&waits));
-    println!("{:?}", said.expect("how many wait").name);
+    let waiting = || {
+        let all = person.things().into_iter().map(|x| x.name);
+        let said = all.filter_map(|n| n.strip_prefix(&waits).map(str::to_owned));
+        said.filter_map(|n| n.split(' ').next()?.parse::<usize>().ok())
+            .max()
+            .unwrap_or_default()
+    };
+    let moved = || {
+        let of = format!(
+            "(Get-CimInstance Win32_PerfRawData_PerfDisk_PhysicalDisk | ? Name -like '* {letter}:*').DiskBytesPersec"
+        );
+        let mut told = Command::new("powershell");
+        let told = told.args(["-NoProfile", "-Command", &of]).output().unwrap();
+        let told = String::from_utf8_lossy(&told.stdout);
+        told.trim().parse::<u64>().unwrap()
+    };
+    // Windows itself may use it now and then, and what waited is written then.
+    let (mut bytes, mut count) = (moved(), 0);
+    let began = Instant::now();
+    while count < 3 {
+        assert!(began.elapsed() < seconds(1200), "it is never left alone");
+        pause(2000);
+        let (now, more) = (waiting(), moved());
+        if now != count || more != bytes {
+            println!("{:?}: {now} wait, {} bytes", began.elapsed(), more - bytes);
+        }
+        (count, bytes) = (now, more);
+    }
+    let before = told(&history(&place));
     // Another program writes there.
     let other = place.data("").parent().unwrap().join("other");
     let used = Instant::now();
@@ -673,8 +700,11 @@ fn another_disk_is_written_to_with_others_only() {
     person.waits_for(&t(words::RECORDS), LONG);
     let after = grown("used", &before, &place, None);
     assert!(after.range(2 * HOUR + 1..).all(|(_, m)| m.before == 0));
-    // What was written goes there for a while. From then on it is left alone again.
-    pause(100_000);
+    // From then on it is left alone again, and what waits at the end is not kept.
+    until("it to wait again", seconds(900), || {
+        pause(2000);
+        (waiting() > 0).then_some(())
+    });
     let last = told(&history(&place)).len();
     person.closes();
     assert_eq!(
@@ -750,10 +780,14 @@ fn two_sticks_of_the_same_name_are_two() {
         asks(port);
         // The first time there is nothing on it yet.
         powershell(
-            "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; $d = Get-Disk | ? BusType -eq USB }; \
-             if ($d.PartitionStyle -eq 'RAW') { $d | Initialize-Disk -PartitionStyle MBR; \
-             $d | New-Partition -UseMaximumSize -DriveLetter T | Format-Volume -FileSystem NTFS -NewFileSystemLabel SAME | Out-Null } \
-             elseif (-not (Test-Path T:\\)) { $d | Get-Partition | Set-Partition -NewDriveLetter T }",
+            "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; \
+             $d = Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' } }; Start-Sleep 3; \
+             $p = $d | Get-Partition -ErrorAction SilentlyContinue; \
+             $v = $p | Get-Volume -ErrorAction SilentlyContinue; \
+             if ($v.FileSystemType -ne 'NTFS') { \
+             Set-Content C:\\smtest\\stick.txt \"select disk $($d.Number)`nclean`ncreate partition primary`nformat fs=ntfs quick label=SAME`nassign letter=T\"; \
+             diskpart /s C:\\smtest\\stick.txt } \
+             elseif ($p.DriveLetter -ne 'T') { $p | Set-Partition -NewDriveLetter T }",
         );
         there(true);
     };
