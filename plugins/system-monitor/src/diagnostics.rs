@@ -49,6 +49,14 @@ pub enum Event {
     KeysNotGiven(i32),
     /// What the program wrote down of what it had switched off was begun anew.
     RecordsBegun(i32),
+    /// How many minutes there are, or why they cannot be used.
+    HistoryOpened(u64, i32),
+    HistoryNotSaved(i32),
+    /// So many went by themselves.
+    HistoryTrimmed(u64),
+    /// So many the person had deleted; with a code, so many of those are left.
+    HistoryDeleted(u64, i32),
+    HistoryRestarted(i32),
     /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
     Panic(&'static str, u32),
     #[cfg(feature = "trial")]
@@ -95,6 +103,15 @@ impl Event {
             Event::NoIcon => write!(line, "no-icon"),
             Event::KeysNotGiven(code) => write!(line, "keys-not-given code={code}"),
             Event::RecordsBegun(code) => write!(line, "startup-records-begun code={code}"),
+            Event::HistoryOpened(count, code) => {
+                write!(line, "history-opened count={count} code={code}")
+            }
+            Event::HistoryNotSaved(code) => write!(line, "history-not-saved code={code}"),
+            Event::HistoryTrimmed(count) => write!(line, "history-trimmed count={count}"),
+            Event::HistoryDeleted(count, code) => {
+                write!(line, "history-deleted count={count} code={code}")
+            }
+            Event::HistoryRestarted(code) => write!(line, "history-restarted code={code}"),
             Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
             #[cfg(feature = "trial")]
             Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),

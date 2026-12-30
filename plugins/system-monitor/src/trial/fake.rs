@@ -26,7 +26,7 @@ use crate::metrics::disks::{Disk, Kind, Space};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::rate::sum;
 use crate::metrics::sys::computer::Memory;
-use crate::metrics::sys::plug::{Card, Disk as There, Plugged, Volume};
+use crate::metrics::sys::plug::{By, Card, Disk as There, Plugged, Volume};
 use crate::performance::plot::Plot;
 use crate::source::{Lack, Shown};
 
@@ -213,7 +213,7 @@ pub fn network() -> Option<Result<Networks, Lack>> {
         }
         let [received, sent, _] = made.read(&of.now);
         each.push(Network {
-            key: (n as u64, 0),
+            key: (n as u64, n as u128 + 1),
             name: Outside::new(&of.name, SHORT),
             kind: Outside::default(),
             is_hardware: of.hardware,
@@ -262,10 +262,12 @@ pub fn devices() -> Option<(Vec<There>, Vec<Volume>, Vec<Card>)> {
             node: String::new(),
             number: n as u64,
             name: Outside::new(&made.cards[n].name, SHORT),
+            by: By::Itself,
         });
     let disks = disks.map(|(_, plugged)| There {
         plugged,
         mark: None,
+        by: By::Itself,
     });
     Some((disks.collect(), volumes.collect(), cards.collect()))
 }
@@ -284,6 +286,7 @@ pub fn disk(of: &Plugged) -> Option<Result<Disk, Lack>> {
     Some(Ok(Disk {
         number: Shown::Value(n as u32),
         name: Shown::Value(Outside::new(&device.name, SHORT)),
+        own: Shown::Value(Outside::default()),
         kind: Shown::Value(Kind::SolidState),
         size: Shown::Value(1 << 40),
         read,

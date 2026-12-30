@@ -112,6 +112,15 @@ pub fn processes() -> Result<(Vec<Raw>, Taken), Lack> {
     Ok((all, taken))
 }
 
+/// Which start of Windows this is: another number at the next, whatever the clock says then. It is when the first process
+/// began, which stays as it was written down.
+pub fn boot() -> u64 {
+    const FIRST: u64 = 4;
+    let words = query(PROCESSES).unwrap_or_default();
+    let first = entries(&words, 256).find(|at| words[(at + 80) / 8] == FIRST);
+    first.map_or(0, |at| words[(at + 32) / 8])
+}
+
 /// The number that no two processes of one start of Windows share, by the process's number.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Sequences {

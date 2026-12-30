@@ -26,7 +26,16 @@ struct Devices {
     cards: Result<Vec<Card>, Lack>,
 }
 
-fn devices() -> Result<Devices, Lack> {
+/// `only`: of the volumes just those with one of these letters.
+fn devices(only: Option<&[char]>) -> Result<Devices, Lack> {
+    let mut devices = all_devices()?;
+    if let (Some(only), Ok(volumes)) = (only, &mut devices.volumes) {
+        volumes.retain(|v| only.contains(&v.letter));
+    }
+    Ok(devices)
+}
+
+fn all_devices() -> Result<Devices, Lack> {
     #[cfg(feature = "trial")]
     if let Some((disks, volumes, cards)) = crate::trial::fake::devices() {
         return Ok(Devices {
@@ -186,6 +195,8 @@ pub struct Hub {
     places: Places,
     latest: Latest,
     wake: Arc<dyn Fn() + Send + Sync>,
+    /// Nothing is read of a process but what the list of them says.
+    is_brief: bool,
     pace: Pace,
     /// When the next update is due: of the computer, and of the processes.
     next: [Option<Instant>; 2],
@@ -196,6 +207,25 @@ pub struct Hub {
 impl Hub {
     /// `wake` is called whenever there may be something new for [`Hub::tick`], on any thread.
     pub fn new(interval: Duration, wake: impl Fn() + Send + Sync + 'static) -> Hub {
+        Hub::of(interval, None, wake)
+    }
+
+    /// For the history: no titles, no files, no command lines, not what a card does for each process, and of the volumes only
+    /// those with these letters.
+    pub fn brief(
+        interval: Duration,
+        volumes: Vec<char>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Hub {
+        Hub::of(interval, Some(volumes), wake)
+    }
+
+    fn of(
+        interval: Duration,
+        only: Option<Vec<char>>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Hub {
+        let is_brief = only.is_some();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
         let places = Places::default();
         let to = || {
@@ -203,7 +233,10 @@ impl Hub {
             move || wake()
         };
         let (mut processors, mut network) = (ProcessorReader::default(), NetworkReader::default());
-        let mut processes = processes::Reader::default();
+        let mut processes = match is_brief {
+            true => processes::Reader::without_titles(),
+            false => processes::Reader::default(),
+        };
         let mut details = DetailReader::default();
         let of = places.clone();
         Hub {
@@ -212,7 +245,7 @@ impl Hub {
             battery: Source::new(|_| battery(), to()),
             network: Source::new(move |gap| network.read(gap), to()),
             processes: Source::new(move |gap| processes.read(gap), to()),
-            devices: Source::new(|_| devices(), to()),
+            devices: Source::new(move |_| devices(only.as_deref()), to()),
             disks: BTreeMap::new(),
             volumes: BTreeMap::new(),
             cards: BTreeMap::new(),
@@ -232,6 +265,7 @@ impl Hub {
             places,
             latest: Latest::default(),
             wake,
+            is_brief,
             pace: Pace::all(interval),
             next: [None; 2],
             news: News::default(),
@@ -329,7 +363,7 @@ impl Hub {
         if self.devices.read_at() != was.1 {
             self.plugged(now);
         }
-        if self.pace.processes.is_none() {
+        if self.pace.processes.is_none() || self.is_brief {
             // What is still taken in is of no use to anybody.
         } else if self.processes.read_at() != was.0 {
             self.listed(now);
@@ -487,6 +521,23 @@ impl Hub {
     /// The disks a volume is on, once that is known.
     pub fn disks_of(&self, volume: &Volume) -> Option<Vec<Plugged>> {
         self.places.on(&volume.device)
+    }
+
+    /// The disks with a number each that says which they are.
+    pub fn disks_by(&self, now: Instant) -> impl Iterator<Item = (&plug::Disk, Row<'_, Plugged, Disk>)> {
+        let there = match self.devices.shown(now) {
+            Shown::Value(devices) => devices.disks.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        there.iter().filter_map(move |disk| {
+            let (of, source) = self.disks.get_key_value(&disk.plugged)?;
+            Some((disk, row(of, source, now)))
+        })
+    }
+
+    /// The volume with the letter.
+    pub fn volume(&self, letter: char) -> Option<&Volume> {
+        self.volumes.keys().map(|(v, _)| v).find(|v| v.letter == letter)
     }
 
     /// The list of a kind of device, or why there is none.
@@ -723,7 +774,13 @@ mod tests {
 
         // Nobody looks at the processes for a while, and what was known of them is not shown again.
         hub.set_pace(pace(Some(EVERY * 100), None), Instant::now());
-        until(&mut hub, &wake, |hub, _| !hub.processes.is_asked());
+        // What is still on its way would be late a minute from now, and then there is something to do.
+        let end = Instant::now() + Duration::from_secs(20);
+        while hub.is_waiting() {
+            assert!(Instant::now() < end, "it did not come");
+            std::thread::sleep(Duration::from_millis(5));
+            hub.tick(Instant::now());
+        }
         assert!(hub.latest.known().is_empty());
         let later = Instant::now() + Duration::from_secs(60);
         hub.set_pace(pace(Some(EVERY * 100), Some(EVERY)), later);

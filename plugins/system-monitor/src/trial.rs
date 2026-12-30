@@ -104,6 +104,12 @@ pub fn wants(name: &str) -> bool {
     place().is_some_and(|p| p.join(name).exists())
 }
 
+/// The number in the file `name`.
+pub fn number(name: &str) -> Option<u64> {
+    let text = std::fs::read_to_string(place()?.join(name)).ok()?;
+    text.trim().parse().ok()
+}
+
 /// A line more in the file `name`.
 pub fn say(name: &str, line: &str) {
     if let Some(place) = place() {

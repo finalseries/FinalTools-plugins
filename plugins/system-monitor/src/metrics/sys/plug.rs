@@ -30,11 +30,23 @@ pub struct Plugged {
     pub since: u64,
 }
 
+/// How far the path says which device it is, for whoever has to tell it at another time too (SM-REQ-1012).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum By {
+    /// A number it has to itself is in the path.
+    Itself,
+    /// It is the one in that place, and not made to be taken out.
+    Place,
+    /// It is the one in that place until it is taken out.
+    Now,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disk {
     pub plugged: Plugged,
     /// The number Windows' partition manager has given it, which the names of its volumes have in them.
     pub mark: Option<String>,
+    pub by: By,
 }
 
 /// A volume with a letter, on a disk of this computer.
@@ -54,6 +66,7 @@ pub struct Card {
     pub node: String,
     pub number: u64,
     pub name: Outside,
+    pub by: By,
 }
 
 fn text(units: &[u16]) -> String {
@@ -149,11 +162,27 @@ fn since(node: &str) -> u64 {
     property::<1>(node, &DEVPKEY_Device_LastArrivalDate).map_or(0, |(at, _)| at[0])
 }
 
+/// By the name Windows' device manager has for it: `bus\kind\number`. The number is the device's own unless its second
+/// letter is `&`, and then it is where the device is.
+fn by(node: &str) -> By {
+    let number = node.rsplit('\\').next().unwrap_or_default();
+    let has_own = number.chars().nth(1).is_some_and(|c| c != '&');
+    if has_own {
+        return By::Itself;
+    }
+    match property::<1>(node, &DEVPKEY_Device_RemovalPolicy) {
+        // `CM_REMOVAL_POLICY_EXPECT_NO_REMOVAL`
+        Ok((policy, _)) if policy[0] == 1 => By::Place,
+        _ => By::Now,
+    }
+}
+
 pub fn disks() -> Result<Vec<Disk>, Lack> {
     let of = |path: String| {
         let node = node(&path).ok();
         Disk {
             mark: node.as_deref().and_then(mark),
+            by: node.as_deref().map_or(By::Now, by),
             plugged: Plugged {
                 since: node.as_deref().map_or(0, since),
                 path,
@@ -339,6 +368,7 @@ pub fn cards() -> Result<Vec<Card>, Lack> {
         Ok(Some(Card {
             number: number[0],
             name: Outside::new(&units, SHORT),
+            by: by(&node),
             plugged: Plugged {
                 since: since(&node),
                 path,
@@ -403,7 +433,15 @@ mod tests {
                 since: 1,
             },
             mark: mark.map(str::to_owned),
+            by: By::Now,
         }
+    }
+
+    #[test]
+    fn a_device_is_the_same_by_its_own_number() {
+        assert_eq!(by(r"USBSTOR\DISK&VEN_A&PROD_B\0123456789&0"), By::Itself);
+        // Where nothing can be asked about it, and its number is the socket's.
+        assert_eq!(by(r"USBSTOR\DISK&VEN_A&PROD_B\7&1234&0"), By::Now);
     }
 
     #[test]

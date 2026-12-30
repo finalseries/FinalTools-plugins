@@ -61,6 +61,8 @@ pub enum Kind {
 pub struct Disk {
     pub number: Shown<u32>,
     pub name: Shown<Outside>,
+    /// The number it has to itself, or nothing. Only to tell it from others: it is neither shown nor kept.
+    pub own: Shown<Outside>,
     pub kind: Shown<Kind>,
     /// In bytes.
     pub size: Shown<u64>,
@@ -75,7 +77,7 @@ pub struct Disk {
 pub trait Asked {
     fn power(&self) -> Power;
     fn number(&self) -> Result<u32, Lack>;
-    fn name(&self) -> Result<Vec<u16>, Lack>;
+    fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack>;
     fn seeks(&self) -> Result<bool, Lack>;
     fn size(&self) -> Result<u64, Lack>;
     fn performance(&self) -> Result<(Performance, Taken), Lack>;
@@ -88,7 +90,7 @@ impl Asked for Device {
     fn number(&self) -> Result<u32, Lack> {
         Device::number(self)
     }
-    fn name(&self) -> Result<Vec<u16>, Lack> {
+    fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
         Device::name(self)
     }
     fn seeks(&self) -> Result<bool, Lack> {
@@ -149,7 +151,8 @@ impl Numbers {
 
 pub struct DiskReader {
     number: Fixed<u32>,
-    name: Fixed<Outside>,
+    /// Its name, and its own number.
+    name: Fixed<(Outside, Outside)>,
     kind: Fixed<Kind>,
     size: Fixed<u64>,
     before: Option<(Performance, Taken)>,
@@ -189,8 +192,10 @@ impl DiskReader {
             Ok(()) => {
                 let woke = std::mem::take(&mut self.slept);
                 self.number.ask(woke, || disk.number());
-                self.name
-                    .ask(woke, || Ok(Outside::new(&disk.name()?, SHORT)));
+                self.name.ask(woke, || {
+                    let (name, own) = disk.name()?;
+                    Ok((Outside::new(&name, SHORT), Outside::new(&own, SHORT)))
+                });
                 self.kind.ask(woke, || {
                     Ok(match disk.seeks()? {
                         true => Kind::Hard,
@@ -206,9 +211,11 @@ impl DiskReader {
             }
         };
         let [read, written, active] = rates;
+        let (name, own) = (self.name.shown(power), self.name.shown(power));
         Disk {
             number: self.number.shown(power),
-            name: self.name.shown(power),
+            name: name.map(|(name, _)| name),
+            own: own.map(|(_, own)| own),
             kind: self.kind.shown(power),
             size: self.size.shown(power),
             read,
@@ -499,8 +506,8 @@ mod tests {
         fn number(&self) -> Result<u32, Lack> {
             self.say("number", 3)
         }
-        fn name(&self) -> Result<Vec<u16>, Lack> {
-            self.say("name", vec![65])
+        fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
+            self.say("name", (vec![65], vec![66]))
         }
         fn seeks(&self) -> Result<bool, Lack> {
             self.say("seeks", true)
@@ -526,6 +533,8 @@ mod tests {
             (shown.kind, shown.size),
             (Shown::Value(Kind::Hard), Shown::Value(500))
         );
+        assert_eq!(shown.name, Shown::Value(Outside::of("A", SHORT)));
+        assert_eq!(shown.own, Shown::Value(Outside::of("B", SHORT)));
         assert_eq!(shown.read, Shown::Reading);
         disk.performance.set(Performance {
             read: 100,

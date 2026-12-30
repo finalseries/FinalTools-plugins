@@ -45,6 +45,14 @@ impl Outside {
         Outside::new(&units, most)
     }
 
+    /// The same once more, of what was kept of one.
+    pub fn again(units: &[u16], is_cut: bool) -> Outside {
+        Outside {
+            units: units.into(),
+            is_cut,
+        }
+    }
+
     /// As it came. Only for what is said to use it so, such as the copying of a command line (SM-REQ-339).
     pub fn kept(&self) -> &[u16] {
         &self.units
