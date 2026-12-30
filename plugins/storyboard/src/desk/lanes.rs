@@ -146,10 +146,29 @@ fn paint(pieces: Vec<Piece>) -> impl IntoElement {
     .size_full()
 }
 
+/// Keep whole shots so the bars still start at the same point in each shot.
+fn wave_segs(segs: &[Seg], scroll: f32, room: f32) -> &[Seg] {
+    let first = segs.partition_point(|s| s.x + s.w - scroll < -BAR);
+    let rest = &segs[first..];
+    &rest[..rest.partition_point(|s| s.x - scroll <= room)]
+}
+
 /// How high the lanes are: what is said, the noises and the music.
 struct Lanes([f32; 3]);
 
 impl Lanes {
+    fn waves(board: &Board) -> Self {
+        // Even a muted cue makes its shot nonblank. Music alone needs a film to play over.
+        let lines = board.shots.iter().any(|s| s.line.is_some());
+        let noises = board.shots.iter().any(|s| !s.noises.is_empty());
+        let music = board.music.is_some() && board.used() > 0;
+        Self([
+            if lines { WAVES.0 } else { 0. },
+            if noises { WAVES.1 } else { 0. },
+            if music { WAVES.1 } else { 0. },
+        ])
+    }
+
     fn sum(&self) -> f32 {
         self.0.iter().sum()
     }
@@ -161,17 +180,11 @@ impl Lanes {
 
 impl Desk {
     fn lanes(&self, spans: &[Span]) -> Lanes {
+        if !self.sounds.mixes {
+            return Lanes::waves(&self.board);
+        }
         let lines = spans.iter().any(|s| matches!(s.place, Place::Line(_)));
         let rows = cues::rows(spans);
-        if !self.sounds.mixes {
-            let of = |is: bool, high: f32| if is { high } else { 0. };
-            let music = self.board.music.is_some() && !spans.is_empty();
-            return Lanes([
-                of(lines, WAVES.0),
-                of(rows > 0, WAVES.1),
-                of(music, WAVES.1),
-            ]);
-        }
         let rows = self.sounds.grab.as_ref().map_or(rows, |g| g.rows).max(1);
         let high = self.block_high(rows);
         Lanes([if lines { high } else { 0. }, high * rows as f32, high])
@@ -187,8 +200,11 @@ impl Desk {
     }
 
     pub(super) fn row_high(&self) -> f32 {
-        let pads = if self.sounds.mixes { PADS } else { 0. };
-        ROW + self.lanes(&self.spans()).sum() + pads
+        if self.sounds.mixes {
+            ROW + self.lanes(&self.spans()).sum() + PADS
+        } else {
+            ROW + Lanes::waves(&self.board).sum()
+        }
     }
 
     /// Where the blocks end, in the row.
@@ -208,6 +224,7 @@ impl Desk {
         let lanes = self.lanes(&spans);
         let room = self.frame().row().w;
         let scroll = self.player.scroll;
+        let visible = wave_segs(segs, scroll, room);
         let said = mix::said(&spans);
         let mut pieces = Vec::new();
         let mut signs = Vec::new();
@@ -220,7 +237,7 @@ impl Desk {
             };
             let color = color(span.place).opacity(if span.cue.off { 0.35 } else { 1. });
             let (top, high) = (lanes.top(lane) - TOP + 1., lanes.0[lane] - 2.);
-            for seg in segs.iter().filter(|s| s.long > 0) {
+            for seg in visible.iter().filter(|s| s.long > 0) {
                 // What is said longer than its shot is not seen under the next one, but the shot says so.
                 if matches!(span.place, Place::Line(shot) if shot != seg.shot) {
                     continue;
@@ -243,7 +260,8 @@ impl Desk {
                 }
             }
             if let Place::Line(shot) = span.place {
-                let seg = segs.iter().find(|s| s.shot == shot);
+                // The full row has one segment per shot, including blanks.
+                let seg = segs.get(shot);
                 if let (Some(over), Some(seg)) = (cues::over(&self.board, shot), seg) {
                     let badge = badge(over).absolute().top(px(TOP + 2.));
                     let left = seg.x + seg.w - scroll - 38.;
@@ -1145,4 +1163,47 @@ fn badge(over: f32) -> gpui::Div {
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
         .child(format!("+{over:.1}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound::{Cue, Sound, Source};
+
+    #[test]
+    fn waves_keep_whole_shots_at_both_edges() {
+        let segs = row::segs(5, &[], Ok(40.));
+        let scroll = segs[1].x + 36. + BAR;
+        let room = segs[3].x - scroll;
+        assert_eq!(wave_segs(&segs, scroll, room), &segs[1..=3]);
+        assert_eq!(wave_segs(&segs, scroll, room - 0.1), &segs[1..=2]);
+        assert!(wave_segs(&segs, 500., room).is_empty());
+        assert!(wave_segs(&[], scroll, room).is_empty());
+    }
+
+    #[test]
+    fn muted_sounds_have_lanes_but_music_needs_a_shot() {
+        let sound = Arc::new(Sound::new(
+            "quiet".into(),
+            Source::Made,
+            Wave::new(1, vec![0; 100]),
+        ));
+        let mut music = Cue::music(sound.clone());
+        music.off = true;
+        let mut board = Board {
+            music: Some(music),
+            ..Board::default()
+        };
+        assert_eq!(Lanes::waves(&board).0, [0.; 3]);
+
+        let mut line = Cue::line(sound.clone());
+        line.off = true;
+        board.shot_mut(2).line = Some(line);
+        assert_eq!(Lanes::waves(&board).0, [WAVES.0, 0., WAVES.1]);
+        board.shot_mut(2).line = None;
+        let mut noise = Cue::noise(sound, 0.);
+        noise.off = true;
+        board.shot_mut(1).noises.push(noise);
+        assert_eq!(Lanes::waves(&board).0, [0., WAVES.1, WAVES.1]);
+    }
 }
