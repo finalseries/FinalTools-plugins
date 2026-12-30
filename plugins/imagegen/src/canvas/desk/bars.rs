@@ -1,656 +1,282 @@
-//! What lies on the canvas: the buttons at its edges, the cards that open, and what is shown over all.
+//! What stands at the edges of the canvas and over it, and all of the window put together.
 
 use gpui::{
-    anchored, deferred, div, img, px, AnyElement, BoxShadow, CursorStyle, ExternalPaths,
-    FontWeight, Hsla, MouseButton, ObjectFit, Stateful,
+    div, percentage, px, svg, AnyElement, CursorStyle, ExternalPaths, FontWeight, MouseButton,
+    Stateful, Transformation,
 };
 
-use super::boxes::{icon, Seen};
-use super::shown::{Shown, LARGE, SMALL};
+use super::parts::{colored, filled, icon, lifted, panel, tip, FONT};
+use super::shown::Look;
+use super::talk::{dollars, Box_};
 use super::*;
-use crate::api::{self, Shape};
-use crate::canvas::graph::{MAX_COUNT, OFFERED};
 use crate::canvas::icons;
 
-fn shadow() -> Vec<BoxShadow> {
-    vec![BoxShadow {
-        color: gpui::black().opacity(0.14),
-        offset: gpui::point(px(0.), px(4.)),
-        blur_radius: px(20.),
-        spread_radius: px(0.),
-        inset: false,
-    }]
-}
-
-/// A row of buttons on the canvas.
-fn bar() -> gpui::Div {
-    div()
-        .h(px(40.))
-        .px(px(5.))
-        .flex()
-        .items_center()
-        .gap(px(2.))
-        .rounded(px(12.))
-        .bg(theme::card())
-        .border_1()
-        .border_color(theme::line())
-        .shadow(shadow())
-        .occlude()
-}
-
-fn button(id: &'static str) -> Stateful<gpui::Div> {
-    plain(id, theme::hover())
-}
-
-/// `over` is behind it when the mouse is.
-fn plain(id: &'static str, over: Hsla) -> Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .h(px(30.))
-        .px(px(9.))
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .rounded(px(8.))
-        .cursor(CursorStyle::PointingHand)
-        .hover(|s| s.bg(over))
-}
-
-fn split() -> gpui::Div {
-    div().w(px(1.)).h(px(18.)).mx(px(3.)).bg(theme::line())
-}
-
-fn strong(id: &'static str, text: String) -> Stateful<gpui::Div> {
-    plain(id, theme::accent_over())
-        .px(px(14.))
-        .bg(theme::accent())
-        .text_color(gpui::white())
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
-}
-
-type Doing = Box<dyn Fn(&mut Desk, &mut Window, &mut Context<Desk>)>;
-
-/// A row of a card.
-struct Row {
-    name: SharedString,
-    /// On the right.
-    note: SharedString,
-    picture: Option<&'static str>,
-    color: Hsla,
-    /// It is the one that is in use.
-    now: bool,
-    does: Doing,
-}
-
-fn row(
-    name: impl Into<SharedString>,
-    does: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
-) -> Row {
-    Row {
-        name: name.into(),
-        note: SharedString::default(),
-        picture: None,
-        color: theme::text(),
-        now: false,
-        does: Box::new(does),
-    }
-}
-
-impl Row {
-    fn note(self, note: impl Into<SharedString>) -> Row {
-        Row {
-            note: note.into(),
-            ..self
-        }
-    }
-
-    fn picture(self, data: &'static str, color: Hsla) -> Row {
-        let picture = Some(data);
-        Row {
-            picture,
-            color,
-            ..self
-        }
-    }
-
-    fn now(self, now: bool) -> Row {
-        Row { now, ..self }
-    }
-}
+/// How far the buttons at the top are from the edges, and how high they are.
+const OFF: f32 = 14.;
+const HIGH: f32 = 40.;
+/// A picture on its way from the library.
+const GHOST: f32 = 96.;
 
 impl Desk {
-    fn top(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn library_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let open = self.shelf.open;
+        let says = if open { "收起图库" } else { "图库" };
+        let color = if open { theme::accent() } else { theme::text() };
+        let button = colored("library", icons::LIBRARY, 34., says, color).on_click(cx.listener(
+            |d, _, _, cx| {
+                let open = !d.shelf.open;
+                d.open_shelf(open, false, cx);
+            },
+        ));
+        panel(HIGH / 2.)
+            .absolute()
+            .left(px(OFF))
+            .top(px(OFF))
+            .size(px(HIGH))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(button)
+            .into_any_element()
+    }
+
+    /// What the canvas is called. A press shows the others.
+    fn title(&self, left: f32, cx: &mut Context<Self>) -> AnyElement {
         let title = self.board.graph.title();
-        let title = title.unwrap_or_else(|| "空画布".into());
-        let boards = button("boards")
+        let open = matches!(self.menu, Some(Menu::Boards { .. }));
+        div()
+            .id("title")
+            .absolute()
+            .left(px(left))
+            .top(px(OFF))
+            .h(px(HIGH))
+            .max_w(px(300.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .rounded(px(12.))
+            .text_size(px(15.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .whitespace_nowrap()
+            .occlude()
+            .cursor(CursorStyle::PointingHand)
+            .when(open, |s| s.bg(theme::fill()))
+            .hover(|s| s.bg(theme::fill()))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(|d, _, _, cx| {
                 d.save(cx);
                 let all = d.book().list();
-                let card = Card::Boards { all, sure: false };
-                d.card = Some((card, gpui::point(px(16.), px(62.))));
-                cx.notify();
+                d.toggle(Menu::Boards { all, sure: false }, cx);
             }))
-            .child(
-                div()
-                    .max_w(px(220.))
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
-            .child(icon(icons::DOWN, px(14.), theme::faint()));
-        let step = |id, data, back: bool, can: bool| {
-            let color = if can { theme::text() } else { theme::pale() };
-            button(id)
-                .px(px(7.))
-                .on_click(cx.listener(move |d, _, _, cx| d.step(back, cx)))
-                .child(icon(data, px(16.), color))
-        };
-        let left = bar()
-            .child(boards)
-            .child(split())
-            .child(step("undo", icons::UNDO, true, !self.before.is_empty()))
-            .child(step("redo", icons::REDO, false, !self.after.is_empty()));
-        let count = self.count(&self.plan_all());
+            .child(title.unwrap_or_else(|| "新画布".into()))
+            .child(icon(icons::DOWN, 14., theme::pale()))
+            .into_any_element()
+    }
+
+    /// Those that are to be drawn, unless it is only the one that is picked: that has its own button.
+    pub(super) fn due(&self) -> Vec<Id> {
+        let due = self.plan_all();
+        match (self.one(), &due[..]) {
+            (Some(one), [only]) if one == *only => Vec::new(),
+            _ => due,
+        }
+    }
+
+    /// What is to be drawn on all of the canvas, or how much is on its way.
+    fn due_button(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let going = self.queue.len();
-        let right = (count > 0 || going > 0).then(|| {
-            bar()
-                .children((going > 0).then(|| {
-                    div()
-                        .px(px(9.))
-                        .text_color(theme::faint())
-                        .child(format!("还有 {going} 张在画"))
-                }))
-                .children(self.queue.can_stop().then(|| {
-                    button("stop")
-                        .on_click(cx.listener(|d, _, _, cx| d.stop(cx)))
-                        .child(icon(icons::STOP, px(14.), theme::text()))
-                        .child("停止排队的")
-                }))
-                .children((count > 0).then(|| {
-                    strong("all", format!("全部生成 {count} 张"))
-                        .on_click(cx.listener(|d, _, _, cx| d.draw_all(cx)))
-                }))
-        });
-        div()
+        let due = if going > 0 { Vec::new() } else { self.due() };
+        let shows = going > 0 || !due.is_empty();
+        let there = self.moves.to(Key::Due, f32::from(u8::from(shows)));
+        if !shows {
+            return None;
+        }
+        let all = panel(HIGH / 2.)
+            .id("due")
             .absolute()
-            .top(px(16.))
-            .left(px(16.))
-            .right(px(16.))
+            .right(px(OFF))
+            .top(px(OFF - 8. * (1. - there)))
+            .h(px(HIGH))
+            .pl(px(15.))
+            .pr(px(18.))
             .flex()
-            .justify_between()
-            .child(left)
-            .children(right)
-            .into_any_element()
-    }
-
-    fn bottom(&self, cx: &mut Context<Self>) -> AnyElement {
-        let add = |id, data, color, name: &'static str, kind: fn(&Desk) -> Kind| {
-            button(id)
-                .on_click(cx.listener(move |d, _, window, cx| {
-                    let kind = kind(d);
-                    d.add_here(kind, window, cx);
-                }))
-                .child(icon(data, px(16.), color))
-                .child(name)
-        };
-        let words = add(
-            "add_words",
-            icons::WORDS,
-            theme::words(),
-            "提示词",
-            |_| Desk::new_words(),
-        );
-        let picture = add(
-            "add_picture",
-            icons::PICTURE,
-            theme::accent(),
-            "图片",
-            |_| Kind::Picture(Given::default()),
-        );
-        let draw = add("add_draw", icons::DRAW, theme::accent(), "生成", |d| {
-            Kind::Draw(d.usual())
-        });
-        let small = |id, data| {
-            button(id)
-                .px(px(7.))
-                .child(icon(data, px(16.), theme::text()))
-        };
-        let zoom = format!("{:.0}%", self.view.k * 100.);
-        let row = bar()
-            .child(
-                div()
-                    .pl(px(8.))
-                    .pr(px(2.))
-                    .text_color(theme::faint())
-                    .child("加节点"),
-            )
-            .child(words)
-            .child(picture)
-            .child(draw)
-            .child(split())
-            .child(small("less", icons::LESS).on_click(cx.listener(|d, _, _, cx| d.zoom(0.8, cx))))
-            .child(
-                button("zoom")
-                    .px(px(2.))
-                    .w(px(44.))
-                    .justify_center()
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        let k = d.view.k;
-                        d.zoom(1. / k, cx);
-                    }))
-                    .child(zoom),
-            )
-            .child(small("more", icons::ADD).on_click(cx.listener(|d, _, _, cx| d.zoom(1.25, cx))))
-            .child(small("fit", icons::FIT).on_click(cx.listener(|d, _, _, cx| d.fit_all(cx))));
-        div()
-            .absolute()
-            .bottom(px(18.))
-            .left_0()
-            .right_0()
-            .flex()
-            .flex_col()
             .items_center()
-            .gap(px(10.))
-            .children((!self.said.is_empty()).then(|| {
-                div()
-                    .max_w(px(560.))
-                    .px(px(14.))
-                    .py(px(8.))
-                    .rounded(px(10.))
-                    .bg(theme::text())
-                    .text_color(theme::card())
-                    .child(self.said.clone())
-            }))
-            .child(row)
-            .into_any_element()
-    }
-
-    fn hint(&self) -> Option<AnyElement> {
-        self.board.graph.nodes.is_empty().then(|| {
-            div()
-                .absolute()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .text_color(theme::faint())
-                .child(
-                    div()
-                        .text_size(px(17.))
-                        .text_color(theme::text())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("空画布"),
-                )
-                .child("双击空白处加节点，或把图片拖进来")
-                .child("从节点边上的圆点拉线，就能接到下一个")
-                .into_any_element()
-        })
-    }
-
-    fn rows(&self, card: &Card) -> (Vec<Row>, f32) {
-        match card {
-            Card::Boards { all, sure } => {
-                let mut rows: Vec<Row> = Vec::new();
-                for listed in all {
-                    let path = listed.path.clone();
-                    let now = path == self.path;
-                    let title = listed.title.clone();
-                    rows.push(row(title, move |d, _, cx| d.open(&path, cx)).now(now));
-                }
-                let new = row("新建画布", |d, _, cx| d.new_board(cx));
-                rows.push(new.picture(icons::ADD, theme::text()));
-                let sure = *sure;
-                let name = if sure {
-                    "再按一次就删除，不能恢复"
-                } else {
-                    "删除当前画布"
-                };
-                let delete = row(name, move |d, _, cx| {
-                    if sure {
-                        return d.delete_board(cx);
-                    }
-                    if let Some((Card::Boards { sure, .. }, _)) = &mut d.card {
-                        *sure = true;
-                    }
-                    cx.notify();
-                });
-                rows.push(delete.picture(icons::CLOSE, theme::danger()));
-                (rows, 280.)
-            }
-            Card::Add { at, with } => (self.add_rows(*at, *with), 250.),
-            Card::Box(id) => (self.box_rows(*id), 220.),
-            Card::Model(id) => {
-                let id = *id;
-                let draw = self.board.graph.draw(id);
-                let rows = OFFERED.iter().map(|(lane, model, name)| {
-                    let mut one = draw.cloned().unwrap_or_default();
-                    one.take_model(*lane, model);
-                    let note = match (self.can_pay(*lane), lane) {
-                        (false, Lane::Account) => "还没登录".to_string(),
-                        (false, _) => "还没填密钥".to_string(),
-                        (_, Lane::Account) => "算进订阅用量".to_string(),
-                        (_, Lane::Key) => "按 OpenAI 计费".to_string(),
-                        (_, Lane::Gemini) => match api::price(&one.params()) {
-                            Some(each) => format!("约 US${each:.3}/张"),
-                            None => "按 Google 计费".to_string(),
-                        },
-                    };
-                    let now = draw.is_some_and(|d| d.model == *model && d.lane == *lane);
-                    let does = move |d: &mut Desk, _: &mut Window, cx: &mut Context<Desk>| {
-                        d.set(id, |draw| draw.take_model(*lane, model), cx);
-                    };
-                    row(*name, does).note(note).now(now)
-                });
-                (rows.collect(), 280.)
-            }
-            Card::Shape(id) => {
-                let id = *id;
-                let draw = self.board.graph.draw(id);
-                let shapes: &'static [Shape] = draw.map_or(&[], |d| api::shapes(d.lane));
-                let rows = shapes.iter().map(|shape| {
-                    let now = draw.is_some_and(|d| d.shape().ratio == shape.ratio);
-                    row(shape.label, move |d, _, cx| {
-                        d.set(id, |draw| draw.shape = shape.ratio.into(), cx);
-                    })
-                    .now(now)
-                });
-                (rows.collect(), 160.)
-            }
-            Card::Quality(id) => {
-                let id = *id;
-                let draw = self.board.graph.draw(id);
-                let all = draw.map_or(&[][..], Draw::qualities);
-                let rows = all.iter().map(|(quality, name)| {
-                    let now = draw.is_some_and(|d| d.quality == *quality);
-                    row(*name, move |d, _, cx| {
-                        d.set(id, |draw| draw.quality = (*quality).into(), cx);
-                    })
-                    .now(now)
-                });
-                (rows.collect(), 140.)
-            }
-            Card::Count(id) => {
-                let id = *id;
-                let has = self.board.graph.draw(id).map_or(1, |d| d.count);
-                let rows = (1..=MAX_COUNT).map(|n| {
-                    row(format!("一次 {n} 张"), move |d, _, cx| {
-                        d.set(id, |draw| draw.count = n, cx);
-                    })
-                    .now(n == has)
-                });
-                (rows.collect(), 140.)
-            }
-        }
-    }
-
-    fn add_rows(&self, at: (f32, f32), with: Option<(Id, Socket)>) -> Vec<Row> {
-        type Made = fn(&Desk) -> Kind;
-        let one = |name, note, data, color, kind: Made| {
-            row(name, move |d: &mut Desk, window, cx| {
-                d.card = None;
-                let kind = kind(d);
-                let at = match with {
-                    Some((id, _)) => d.left_of(id, at, true, Desk::size_of(&kind)),
-                    None => at,
-                };
-                d.add(kind, at, with, window, cx);
-            })
-            .note(note)
-            .picture(data, color)
-        };
-        let words = one(
-            "提示词",
-            "可以接到好几个生成",
-            icons::WORDS,
-            theme::words(),
-            |_| Desk::new_words(),
-        );
-        let picture = one(
-            "图片",
-            "拿来改或作参考",
-            icons::PICTURE,
-            theme::accent(),
-            |_| Kind::Picture(Given::default()),
-        );
-        let draw = one(
-            "生成",
-            "画一张新的",
-            icons::DRAW,
-            theme::accent(),
-            |d| Kind::Draw(d.usual()),
-        );
-        match with {
-            Some(_) => vec![picture, draw],
-            None => vec![words, picture, draw],
-        }
-    }
-
-    fn box_rows(&self, id: Id) -> Vec<Row> {
-        let mut rows = Vec::new();
-        let picture = self.board.picture(id).is_some();
-        let made = self.made(id);
-        if picture {
-            rows.push(row("看大图", move |d, _, cx| d.enlarge(id, cx)).note("双击"));
-            rows.push(row("从这张继续改", move |d, w, cx| {
-                d.card = None;
-                d.go_on(id, w, cx);
-            }));
-            rows.push(row("复制图片", move |d, _, cx| d.copy_picture(id, cx)).note("Ctrl+C"));
-        }
-        if made.is_some() {
-            let there = made
-                .and_then(|m| m.path.as_ref())
-                .is_some_and(|p| p.is_file());
-            rows.push(match there {
-                true => row("打开所在文件夹", move |d, _, cx| d.show_file(id, cx)),
-                false => row("存到下载", move |d, _, cx| d.save_again(id, cx)),
-            });
-        }
-        let node = self.board.graph.node(id);
-        if let Some(Kind::Picture(given)) = node.map(|n| &n.kind) {
-            let name = if given.file.is_some() {
-                "换一张图"
-            } else {
-                "选图片"
-            };
-            rows.push(row(name, move |d, _, cx| d.choose_files(id, cx)));
-        }
-        let double = row("复制一份节点", |d, _, cx| {
-            d.card = None;
-            d.double(cx);
-        });
-        rows.push(double.note("Ctrl+D"));
-        let mut delete = row("删除", |d, _, cx| {
-            d.card = None;
-            d.remove(cx);
-        });
-        delete.color = theme::danger();
-        rows.push(delete.note("Delete"));
-        rows
-    }
-
-    fn card(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (card, place) = self.card.as_ref()?;
-        let (rows, wide) = self.rows(card);
-        let rows = rows.into_iter().enumerate().map(|(n, one)| {
-            let does = one.does;
-            div()
-                .id(("row", n))
-                .h(px(32.))
+            .gap(px(9.))
+            .whitespace_nowrap()
+            .opacity(there.clamp(0., 1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if going > 0 {
+            let turned = self.turned(cx);
+            let stops = self.queue.can_stop();
+            let sign = svg()
+                .data(icons::TURNING.as_bytes())
+                .size(px(15.))
                 .flex_none()
-                .px(px(9.))
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .rounded(px(7.))
-                .cursor(CursorStyle::PointingHand)
-                .hover(|s| s.bg(theme::hover()))
-                .on_click(cx.listener(move |d, _, window, cx| does(d, window, cx)))
-                .children(one.picture.map(|data| icon(data, px(15.), one.color)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(match one.picture {
-                            // Only the picture has the colour, unless it warns.
-                            Some(_) if one.color != theme::danger() => theme::text(),
-                            _ => one.color,
-                        })
-                        .child(one.name),
-                )
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(theme::faint())
-                        .child(one.note),
-                )
-                .children(
-                    one.now
-                        .then(|| icon(icons::CHECK, px(14.), theme::accent())),
-                )
-        });
-        let list = div()
-            .id("card")
-            .w(px(wide))
-            .max_h(px((self.room.1 - 90.).max(120.)))
-            .overflow_y_scroll()
-            .p(px(5.))
-            .flex()
-            .flex_col()
-            .rounded(px(12.))
-            .bg(theme::card())
-            .border_1()
-            .border_color(theme::line())
-            .shadow(shadow())
-            .occlude()
-            .on_mouse_down_out(cx.listener(|d, _, _, cx| {
-                d.card = None;
-                cx.notify();
-            }))
-            .children(rows);
-        let place = anchored()
-            .position(*place)
-            .snap_to_window_with_margin(px(8.))
-            .child(list);
-        Some(deferred(place).with_priority(1).into_any_element())
-    }
-
-    /// A picture over all of the window.
-    fn large(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let id = self.large?;
-        let name = self.board.picture(id)?.to_string();
-        let shown = match self.picture(&name, LARGE, cx) {
-            // As long as it is read, the small one is there.
-            Shown::Reading => self.picture(&name, SMALL, cx),
-            shown => shown,
-        };
-        let of = self.board.results.get(&id).filter(|r| r.all.len() > 1);
-        let versions = of.map(|r| (r.at + 1, r.all.len()));
-        let (prompt, size) = match self.made(id) {
-            Some(m) => (m.origin.prompt.clone(), m.size),
-            None => match self.board.graph.node(id).map(|n| &n.kind) {
-                Some(Kind::Picture(given)) => (given.name.clone(), given.size),
-                _ => return None,
-            },
-        };
-        let white = gpui::white();
-        let small = |id: &'static str| plain(id, gpui::white().opacity(0.16)).text_color(white);
-        let picture = div()
-            .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .mt(px(20.))
-            .mb(px(12.));
-        let picture = match shown {
-            Shown::There(image) => picture.child(
-                img(image)
-                    .absolute()
-                    .size_full()
-                    .object_fit(ObjectFit::Contain),
-            ),
-            _ => picture,
-        };
-        let made = self.made(id).is_some();
-        let row = div()
-            .pb(px(18.))
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .children(versions.map(|(n, all)| {
+                .text_color(theme::accent())
+                .with_transformation(Transformation::rotate(percentage(turned)));
+            let stop = stops.then(|| {
                 div()
+                    .id("stop_all")
+                    .mr(px(-10.))
+                    .px(px(8.))
+                    .h(px(28.))
                     .flex()
                     .items_center()
-                    .child(
-                        small("large_before")
-                            .on_click(cx.listener(move |d, _, _, cx| d.turn(id, false, cx)))
-                            .child(icon(icons::LEFT, px(16.), white)),
-                    )
-                    .child(format!("{n}/{all}"))
-                    .child(
-                        small("large_next")
-                            .on_click(cx.listener(move |d, _, _, cx| d.turn(id, true, cx)))
-                            .child(icon(icons::RIGHT, px(16.), white)),
-                    )
-            }))
-            .child(
-                small("large_on")
-                    .on_click(cx.listener(move |d, _, window, cx| d.go_on(id, window, cx)))
-                    .child("从这张继续改"),
-            )
-            .child(
-                small("large_copy")
-                    .on_click(cx.listener(move |d, _, _, cx| d.copy_picture(id, cx)))
-                    .child("复制图片"),
-            )
-            .children(made.then(|| {
-                small("large_file")
-                    .on_click(cx.listener(move |d, _, _, cx| d.show_file(id, cx)))
-                    .child("打开所在文件夹")
-            }))
-            .child(
-                small("large_close")
-                    .on_click(cx.listener(|d, _, _, cx| {
-                        d.large = None;
-                        cx.notify();
-                    }))
-                    .child("关闭"),
-            );
-        let all = div()
-            .absolute()
-            .size_full()
-            .flex()
-            .flex_col()
-            .items_center()
-            .bg(theme::veil())
-            .text_color(white)
-            .occlude()
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|d, _, _, cx| {
-                    d.large = None;
-                    cx.notify();
-                }),
-            )
-            .child(picture)
+                    .rounded(px(14.))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(theme::text())
+                    .hover(|s| s.bg(theme::fill()))
+                    .tooltip(tip("停下所有还没送出的"))
+                    .on_click(cx.listener(|d, _, _, cx| d.stop(None, cx)))
+                    .child("停下")
+            });
+            let all = all
+                .text_color(theme::faint())
+                .child(sign)
+                .child(format!("正在画 {going} 张"))
+                .children(stop);
+            return Some(all.into_any_element());
+        }
+        let draws = due.iter().filter_map(|id| self.board.graph.draw(*id));
+        let price: f64 = draws.filter_map(Draw::price).sum();
+        let price = if price > 0. {
+            format!(" · 约 {}", dollars(price))
+        } else {
+            String::new()
+        };
+        let all = all
+            .group("due")
+            .font_weight(FontWeight::SEMIBOLD)
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(theme::accent()).text_color(gpui::white()))
+            .tooltip(tip("画还没画的和改过的（Ctrl+Shift+回车）"))
+            .on_click(cx.listener(|d, _, _, cx| d.draw_all(cx)))
             .child(
                 div()
-                    .max_w(px(760.))
-                    .pb(px(8.))
-                    .text_center()
-                    .line_clamp(2)
-                    .child(if self.said.is_empty() {
-                        format!("{prompt}　{} × {}", size.0, size.1)
-                    } else {
-                        self.said.to_string()
-                    }),
+                    .size(px(7.))
+                    .rounded(px(3.5))
+                    .bg(theme::accent())
+                    .group_hover("due", |s| s.bg(gpui::white())),
             )
-            .child(row.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()));
-        Some(deferred(all).with_priority(2).into_any_element())
+            .child(format!("画 {} 张{price}", self.count(&due)));
+        Some(all.into_any_element())
+    }
+
+    fn zoom_button(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.board.graph.nodes.is_empty() {
+            return None;
+        }
+        let all = div()
+            .id("zoom")
+            .absolute()
+            .right(px(16.))
+            .bottom(px(24.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(7.))
+            .text_color(theme::faint())
+            .occlude()
+            .cursor(CursorStyle::PointingHand)
+            .hover(|s| s.bg(theme::fill()))
+            .tooltip(tip("看全部（Ctrl+0）"))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|d, _, _, cx| d.fit_all(cx)))
+            .child(format!("{:.0}%", self.eye.k * 100.));
+        Some(all.into_any_element())
+    }
+
+    /// What was said, for a while, with what can be done about it.
+    fn message(&mut self, left: f32, place: Box_, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.said.is_empty() {
+            self.moves.forget(|k| *k == Key::Say);
+            return None;
+        }
+        let comes = self.moves.from(Key::Say, 0., 1.);
+        let does = self.then.as_ref().map(|then| {
+            let name = match then {
+                After::Undo | After::PutBack(_) => "撤销",
+                After::Panel => "去设置",
+            };
+            div()
+                .id("say_does")
+                .px(px(12.))
+                .py(px(5.))
+                .rounded(px(15.))
+                .text_color(theme::accent())
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor(CursorStyle::PointingHand)
+                .hover(|s| s.bg(theme::fill()))
+                .on_click(cx.listener(|d, _, _, cx| d.do_after(cx)))
+                .child(name)
+        });
+        let pill = panel(21.)
+            .min_h(px(42.))
+            .max_w(px(560.))
+            .pl(px(18.))
+            .pr(px(if does.is_some() { 6. } else { 18. }))
+            .py(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .opacity(comes.clamp(0., 1.))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(self.said.clone())
+            .children(does);
+        let by = 12. * (1. - comes);
+        let paints = self.large.as_ref().is_some_and(Large::paints);
+        let all = div().absolute().right_0().flex().justify_center();
+        let all = match (&self.large, self.board.graph.nodes.is_empty()) {
+            (Some(_), _) => all.left_0().top(px(if paints { 72. } else { 20. } - by)),
+            // The box is in the middle there.
+            (None, true) => all.left(px(left)).bottom(px(28. - by)),
+            _ => all.left(px(left)).bottom(px(place.above + 2. - by)),
+        };
+        Some(all.child(pill).into_any_element())
+    }
+
+    /// The picture that is carried from the library.
+    fn ghost(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Hold::Shelf {
+            files,
+            at,
+            moved: true,
+            ..
+        }) = &self.hold
+        else {
+            return None;
+        };
+        let (path, count, at) = (files.first()?.clone(), files.len(), *at);
+        let shown = self.picture(&path, Look::Tiny, cx);
+        let number = (count > 1).then(|| {
+            div()
+                .absolute()
+                .right(px(-7.))
+                .top(px(-7.))
+                .min_w(px(22.))
+                .h(px(22.))
+                .px(px(6.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(11.))
+                .bg(theme::accent())
+                .text_color(gpui::white())
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(count.to_string())
+        });
+        let all = div()
+            .absolute()
+            .left(at.x - px(GHOST / 2.))
+            .top(at.y - px(GHOST / 2.))
+            .size(px(GHOST))
+            .rounded(px(14.))
+            .bg(theme::card())
+            .shadow(lifted(1.))
+            .children(filled(&shown, 14.))
+            .children(number);
+        Some(all.into_any_element())
     }
 
     fn question(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -658,62 +284,111 @@ impl Desk {
             return None;
         }
         let going = self.queue.len();
-        let card = div()
+        let card = panel(22.)
             .w(px(400.))
-            .p(px(20.))
+            .p(px(22.))
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .rounded(px(16.))
-            .bg(theme::card())
-            .shadow(shadow())
+            .gap(px(8.))
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(px(17.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(format!("还有 {going} 张在画")),
             )
             .child(
                 div()
                     .text_color(theme::faint())
+                    .line_height(px(20.))
                     .child("现在关掉，已经送出的图拿不回来，但可能照样计费。也可以先收起窗口，画完存好后自己关。"),
             )
             .child(
                 div()
-                    .mt(px(6.))
+                    .mt(px(10.))
                     .flex()
                     .justify_end()
-                    .gap(px(6.))
+                    .gap(px(8.))
                     .child(
-                        button("stay")
+                        answer("stay", "取消")
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.asks = false;
                                 cx.notify();
-                            }))
-                            .child("取消"),
+                            })),
                     )
                     .child(
-                        button("now")
+                        answer("now", "马上关")
                             .text_color(theme::danger())
-                            .on_click(cx.listener(|d, _, window, cx| d.leave_now(window, cx)))
-                            .child("马上关"),
+                            .on_click(cx.listener(|d, _, window, cx| d.leave_now(window, cx))),
                     )
                     .child(
-                        strong("later", "画完再关".into())
+                        answer("later", "画完再关")
+                            .bg(theme::accent())
+                            .text_color(gpui::white())
+                            .font_weight(FontWeight::SEMIBOLD)
                             .on_click(cx.listener(|d, _, window, cx| d.leave_later(window, cx))),
                     ),
             );
         let all = div()
             .absolute()
-            .size_full()
+            .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(gpui::black().opacity(0.35))
+            .bg(gpui::black().opacity(0.3))
             .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(card);
-        Some(deferred(all).with_priority(3).into_any_element())
+        Some(all.into_any_element())
     }
+
+    /// The box is about what is picked now, and has the keys.
+    fn follow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edits != self.edits_now() {
+            self.end_typing(cx);
+            if matches!(self.menu, Some(Menu::More | Menu::Better)) && self.one().is_none() {
+                self.menu = None;
+            }
+            self.refill(cx);
+        }
+        let looks = self.large.as_ref().is_some_and(|l| !l.paints());
+        let focus = if self.asks || looks {
+            self.focus.clone()
+        } else if self.shelf.open && self.shelf.find.focus_handle(cx).is_focused(window) {
+            return;
+        } else {
+            self.field.focus_handle(cx)
+        };
+        if !focus.is_focused(window) {
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// From where it is seen in this frame.
+    fn move_eye(&mut self) {
+        let View { x, y, k } = self.view;
+        let x = self.moves.to(Key::ViewX, -x * k);
+        let y = self.moves.to(Key::ViewY, -y * k);
+        let k = self.moves.to(Key::ViewK, k).max(0.01);
+        self.eye = View {
+            x: -x / k,
+            y: -y / k,
+            k,
+        };
+    }
+}
+
+fn answer(id: &'static str, name: &'static str) -> Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(15.))
+        .flex()
+        .items_center()
+        .rounded(px(17.))
+        .bg(theme::fill())
+        .cursor(CursorStyle::PointingHand)
+        .hover(|s| s.opacity(0.85))
+        .child(name)
 }
 
 impl Render for Desk {
@@ -721,41 +396,63 @@ impl Render for Desk {
         let room = window.viewport_size();
         let room = (f32::from(room.width), f32::from(room.height));
         let other = std::mem::replace(&mut self.room, room) != room;
+        self.moves.now = Instant::now();
+        self.moves.still |= other || cx.reduce_motion();
         // Until somebody looks elsewhere, all of it is in sight, however large the window becomes.
         if self.fit && (other || self.new) {
-            self.new = false;
-            self.view = View::fit(&self.board, None, self.room);
+            self.view = View::fit(&self.board, &self.clear_room());
         }
+        self.new = false;
+        self.follow(window, cx);
+        self.move_eye();
+        let left = self.moves.to(Key::Left, self.shelf.wide());
+
         let ids = self.in_sight();
-        self.make_fields(&ids, window, cx);
-        let seen: Vec<(Id, Seen)> = ids.iter().map(|id| (*id, self.look_at(*id, cx))).collect();
-        let mut boxes = Vec::new();
-        for (id, seen) in seen {
-            boxes.extend(self.show_box(id, seen, cx));
-            boxes.extend(self.sockets(id, cx));
-        }
-        let large = self.large(cx);
+        let boxes: Vec<_> = ids
+            .into_iter()
+            .filter_map(|id| self.show_box(id, cx))
+            .collect();
+        let around = self.around(cx);
+        let start = self.welcome(left, cx);
+        let (composer, place) = self.composer(left, window, cx);
+        let menu = self.open_menu(place, cx);
+        let beside = if self.shelf.open {
+            self.shelf.wide() + 8.
+        } else {
+            OFF + HIGH + 6.
+        };
+        let beside = self.moves.to(Key::Title, beside);
+        let boards = self.boards(beside, cx);
+        let shelf = self.show_shelf(cx);
+        let due = self.due_button(cx);
+        let large = self.show_large_one(cx);
+        let paints = self.large.as_ref().is_some_and(Large::paints);
+        let message = self.message(left, place, cx);
+        let ghost = self.ghost(cx);
         self.let_go(window, cx);
-        let bars = large.is_none().then(|| [self.top(cx), self.bottom(cx)]);
-        let bars = bars.into_iter().flatten();
-        let grabs = self.space || matches!(self.hold, Some(Hold::Pan { .. }));
-        div()
+        let (composer, over) = if paints {
+            (None, Some(composer))
+        } else {
+            (Some(composer), None)
+        };
+        let all = div()
             .id("desk")
             .size_full()
             .relative()
             .overflow_hidden()
             .bg(theme::desk())
-            .font_family("Microsoft YaHei UI")
+            .font_family(FONT)
             .text_size(px(13.))
             .text_color(theme::text())
             .track_focus(&self.focus)
-            .cursor(if grabs {
-                CursorStyle::ClosedHand
-            } else {
-                CursorStyle::Arrow
+            .cursor(match &self.hold {
+                Some(Hold::Pan { moved: true, .. } | Hold::Shelf { moved: true, .. }) => {
+                    CursorStyle::ClosedHand
+                }
+                _ => CursorStyle::Arrow,
             })
+            .capture_key_down(cx.listener(Self::first_key))
             .on_key_down(cx.listener(Self::key))
-            .on_key_up(cx.listener(|d, e, _, cx| d.key_up(e, cx)))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::press))
             .on_mouse_down(MouseButton::Middle, cx.listener(Self::press))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::press))
@@ -764,12 +461,27 @@ impl Render for Desk {
                 d.drop_files(paths, window.mouse_position(), cx);
             }))
             .child(self.ground(cx))
-            .children(self.hint())
             .children(boxes)
             .children(self.over_all())
-            .children(bars)
-            .children(self.card(cx))
+            .children(around)
+            .children(start)
+            .children(self.zoom_button(cx))
+            .child(self.title(beside, cx))
+            .children(due)
+            .children(composer)
+            .children(shelf)
+            .child(self.library_button(cx))
+            .children(menu)
+            .children(boards)
             .children(large)
-            .children(self.question(cx))
+            .children(over)
+            .children(message)
+            .children(ghost)
+            .children(self.question(cx));
+        self.moves.still = false;
+        if self.moves.go() {
+            window.request_animation_frame();
+        }
+        all
     }
 }

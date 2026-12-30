@@ -8,13 +8,15 @@ use std::sync::Arc;
 
 use super::book::Board;
 use super::graph::{Graph, Id};
-use super::work::Order;
+use super::work::{Order, Words};
 use crate::MAX_AT_ONCE;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
     /// Not asked for yet: others come first, or it needs one of them.
     Queued,
+    /// The words for it are said better first.
+    Words,
     Asked,
     /// There is a limit for each minute: it is asked for again after so many seconds.
     Waits(u32),
@@ -30,6 +32,10 @@ struct Task {
     /// The drawings whose pictures it is still to get. One that is made in the same run is taken from that run only: an
     /// older one that is still on its way is not what was asked for. Else it is None, and any one will do.
     needs: BTreeMap<Id, Option<u64>>,
+    /// The pictures that one press asks of a drawing are of the same words.
+    words: Arc<Words>,
+    /// Set when it is not to be asked for, or not again.
+    stop: Arc<AtomicBool>,
 }
 
 impl Task {
@@ -57,8 +63,6 @@ pub struct Queue {
     /// The one that was asked for first first.
     tasks: Vec<Task>,
     next: u64,
-    /// Set when what only waits is not to be asked for again.
-    stop: Arc<AtomicBool>,
 }
 
 /// A picture that is over, for the canvas and the drawing it is for.
@@ -76,9 +80,17 @@ pub struct Over {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Busy {
     pub queued: usize,
+    pub words: usize,
     pub asked: usize,
     /// The shortest of the waits.
     pub waits: Option<u32>,
+}
+
+impl Busy {
+    /// Something of it could still be stopped.
+    pub fn can_stop(&self) -> bool {
+        self.queued + self.words > 0 || self.waits.is_some()
+    }
 }
 
 impl Queue {
@@ -101,6 +113,7 @@ impl Queue {
                 |r: &Id| nodes.contains(r) || (made.contains(r) && !pictures.contains_key(r));
             let of = |r: Id| (r, nodes.contains(&r).then_some(run));
             let needs: BTreeMap<Id, Option<u64>> = references.filter(missing).map(of).collect();
+            let words = Arc::<Words>::default();
             for _ in 0..draw.count {
                 self.next += 1;
                 self.tasks.push(Task {
@@ -109,6 +122,8 @@ impl Queue {
                     node: *node,
                     state: State::Queued,
                     needs: needs.clone(),
+                    words: words.clone(),
+                    stop: Arc::default(),
                 });
             }
         }
@@ -140,17 +155,20 @@ impl Queue {
             prompt: run.graph.prompt(task.node),
             lane: draw.lane,
             params: draw.params(),
+            words: draw.rewrite.then(|| task.words.clone()),
+            clear: draw.clear,
+            paint: draw.paint.clone(),
             recipe: run.graph.recipe(task.node, picture),
             references: references.map(|r| picture(r).unwrap_or_default()).collect(),
             place,
-            stop: self.stop.clone(),
+            stop: task.stop.clone(),
         })
     }
 
-    /// The other one says that it waits, or that it goes on.
-    pub fn waits(&mut self, job: u64, seconds: Option<u32>) {
+    /// How it goes with one that was given out.
+    pub fn goes(&mut self, job: u64, state: State) {
         if let Some(task) = self.tasks.iter_mut().find(|t| t.job == job) {
-            task.state = seconds.map_or(State::Asked, State::Waits);
+            task.state = state;
         }
     }
 
@@ -205,17 +223,30 @@ impl Queue {
         }
     }
 
-    /// Whatever was not sent yet is not. Gives how many those are.
-    pub fn stop(&mut self) -> usize {
+    /// Whatever was not sent yet is not: all of it, or what is for one drawing with what waits for that. Gives how many those
+    /// are, and the drawings that get nothing now.
+    pub fn stop(&mut self, of: Option<(&Path, Id)>) -> (usize, Vec<Id>) {
+        let runs = &self.runs;
+        let meant = |t: &Task| of.is_none_or(|(b, id)| t.node == id && runs[&t.run].board == b);
         let before = self.tasks.len();
-        self.tasks.retain(|t| t.state != State::Queued);
-        let waits = |t: &&Task| matches!(t.state, State::Waits(_));
-        let waiting = self.tasks.iter().filter(waits).count();
-        self.stop.store(true, Ordering::Relaxed);
-        self.stop = Arc::default();
-        let gone = before - self.tasks.len() + waiting;
+        let mut others = 0;
+        for t in self.tasks.iter().filter(|t| meant(t)) {
+            // One that was sent comes all the same, but is not asked for again.
+            t.stop.store(true, Ordering::Relaxed);
+            others += usize::from(matches!(t.state, State::Words | State::Waits(_)));
+        }
+        let runs = &self.runs;
+        self.tasks.retain(|t| {
+            let meant = of.is_none_or(|(b, id)| t.node == id && runs[&t.run].board == b);
+            t.state != State::Queued || !meant
+        });
+        let mut lost = Vec::new();
+        if let Some((board, id)) = of {
+            self.lose(board, id, &mut lost);
+        }
+        let all = before - self.tasks.len() + others;
         self.tidy();
-        gone
+        (all, lost)
     }
 
     fn tidy(&mut self) {
@@ -236,7 +267,7 @@ impl Queue {
         self.tasks.is_empty()
     }
 
-    /// Something could still be stopped.
+    /// Something of all this could still be stopped.
     pub fn can_stop(&self) -> bool {
         self.tasks.iter().any(|t| t.state != State::Asked)
     }
@@ -247,6 +278,7 @@ impl Queue {
         for t in self.tasks.iter().filter(of) {
             match t.state {
                 State::Queued => busy.queued += 1,
+                State::Words => busy.words += 1,
                 State::Asked => busy.asked += 1,
                 State::Waits(n) => busy.waits = Some(busy.waits.map_or(n, |w| w.min(n))),
             }
@@ -393,15 +425,31 @@ mod tests {
         let mut q = Queue::default();
         q.add(&path(), &board, &[a, b, c]);
         let first = q.next().unwrap();
-        assert!(q.can_stop());
-        assert_eq!(q.stop(), 2);
-        assert!(first.stop.load(Ordering::Relaxed));
-        assert_eq!((q.len(), q.can_stop()), (1, false));
-        q.waits(first.job, Some(9));
+        assert!(!q.busy(&path(), a).unwrap().can_stop());
+        assert!(q.busy(&path(), b).unwrap().can_stop());
+        assert_eq!(q.stop(None), (2, vec![]));
+        assert_eq!(q.len(), 1);
+        q.goes(first.job, State::Waits(9));
         assert_eq!(q.busy(&path(), a).unwrap().waits, Some(9));
-        assert_eq!(q.stop(), 1);
-        assert!(q.over(first.job, Some("a")).unwrap().first);
+        assert_eq!(q.stop(None).0, 1);
+        assert!(first.stop.load(Ordering::Relaxed));
+        q.over(first.job, None);
         q.add(&path(), &board, &[a]);
         assert!(!q.next().unwrap().stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn one_drawing_is_stopped_with_what_waits_for_it() {
+        let (board, [a, b, c]) = row();
+        let mut q = Queue::default();
+        q.add(&path(), &board, &[a]);
+        q.add(Path::new("other"), &board, &[a, b, c]);
+        q.add(&path(), &board, &[b, c]);
+        let first = q.next().unwrap();
+        q.goes(first.job, State::Words);
+        assert_eq!(q.stop(Some((&path(), b))), (2, vec![c]));
+        assert_eq!(q.len(), 4, "the other canvas goes on");
+        assert_eq!(q.stop(Some((&path(), a))).0, 1);
+        assert!(first.stop.load(Ordering::Relaxed));
     }
 }

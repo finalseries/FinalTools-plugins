@@ -1,16 +1,23 @@
 //! The canvas in its window: what is there, what is done with it, and what comes of it.
 
 mod bars;
-mod boxes;
+mod fan;
 mod hands;
+mod large;
 #[cfg(test)]
 mod look;
+mod menus;
+mod motion;
+mod parts;
+mod shelf;
 mod shown;
+mod stage;
+mod talk;
 #[cfg(test)]
 mod tests;
 mod words;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -22,16 +29,21 @@ use gpui::{
 use own_window::beside::{self, Place};
 
 use super::app;
-use super::book::{self, Board, Book, Closed, Listed, Results, View};
-use super::graph::{Draw, Given, Graph, Id, Kind, Link, WORDS};
-use super::layout::{self, Socket};
+use super::book::{self, Board, Book, Closed, Kept, Listed, Results, View};
+use super::graph::{Draw, Given, Graph, Id, Kind, Link};
+use super::layout::{self, Area, BESIDE};
+use super::library::{self, Gone};
 use super::mail::Mail;
-use super::queue::Queue;
+use super::queue::{Busy, Queue, State};
 use super::theme;
 use super::work::{self, News, Ways, STOPPED};
 use crate::api::Lane;
 use crate::shared::Handed;
+use large::Large;
+use motion::Moves;
+use shelf::Shelf;
 use shown::Pictures;
+use talk::Edits;
 use words::{Field, Said};
 
 /// How long after a change it is saved.
@@ -39,8 +51,6 @@ const SAVE: Duration = Duration::from_millis(700);
 /// How often it is looked whether the panel has something new, and whether the plug-in is still there.
 const LOOK: Duration = Duration::from_secs(3);
 const STEPS: usize = 100;
-/// Between a box and the one that is made beside it.
-const BESIDE: f32 = 90.;
 
 /// What the mouse has hold of.
 #[derive(Clone, Debug)]
@@ -48,8 +58,12 @@ enum Hold {
     Pan {
         from: Point<Pixels>,
         was: View,
+        moved: bool,
     },
+    /// `id` is the one under the mouse, and `more` that it is one of several.
     Boxes {
+        id: Id,
+        more: bool,
         from: (f32, f32),
         was: Vec<(Id, f32, f32)>,
         moved: bool,
@@ -61,43 +75,75 @@ enum Hold {
         was: Vec<Id>,
     },
     Wire(Wire),
-    Edge {
-        id: Id,
-        from: (f32, f32),
-        was: (f32, f32),
+    /// Pictures of the library, on their way to the canvas.
+    Shelf {
+        files: Vec<PathBuf>,
+        from: Point<Pixels>,
+        at: Point<Pixels>,
         moved: bool,
+        /// Another one of them.
+        more: bool,
     },
+    /// A stroke over the picture that is shown large.
+    Paint,
 }
 
-/// A link that is being pulled out of a socket.
+/// A link that is being pulled out of a box.
 #[derive(Clone, Debug)]
 struct Wire {
     id: Id,
-    socket: Socket,
     from: (f32, f32),
     at: (f32, f32),
-    /// The one that was there, and is taken off with this.
-    loose: Option<Link>,
 }
 
 /// What is open over the canvas.
 #[derive(Clone, Debug)]
-enum Card {
+enum Menu {
     /// The canvases there are. `sure`: a press on the button that deletes one was the first of two.
     Boards {
         all: Vec<Listed>,
         sure: bool,
     },
-    /// What can be added there, and be linked with that.
-    Add {
-        at: (f32, f32),
-        with: Option<(Id, Socket)>,
-    },
-    Box(Id),
-    Model(Id),
-    Shape(Id),
-    Quality(Id),
-    Count(Id),
+    Add,
+    More,
+    Set,
+    Model,
+    /// The better words that were sent.
+    Better,
+}
+
+/// What moves, for [`Moves`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Key {
+    ViewX,
+    ViewY,
+    ViewK,
+    Shelf,
+    Title,
+    Left,
+    Wide,
+    High,
+    Up,
+    Due,
+    Say,
+    Menu,
+    Large,
+    /// A box as it comes, its ring, the pictures behind it, and how far it is lifted.
+    Born(Id),
+    Ring(Id),
+    Behind(Id),
+    Lift(Id),
+    /// The pictures of the drawing that is picked, one beside the other, and what is on its right.
+    Strip(Id),
+    Fan,
+}
+
+/// What a press beside a message does.
+#[derive(Clone, Debug)]
+enum After {
+    Undo,
+    PutBack(Vec<Gone>),
+    Panel,
 }
 
 pub struct Desk {
@@ -108,12 +154,13 @@ pub struct Desk {
     /// What the panel wrote for this window, and when.
     handed: Handed,
     seen: Option<SystemTime>,
+    kept: Kept,
 
     path: PathBuf,
     board: Board,
     before: Vec<Graph>,
     after: Vec<Graph>,
-    /// The box that is typed in: all of that is one step.
+    /// The box whose words are typed: all of that is one step.
     typing: Option<Id>,
     dirty: bool,
     saving: Option<Task<()>>,
@@ -127,22 +174,41 @@ pub struct Desk {
     since: HashMap<(PathBuf, Id), Instant>,
     tick: Option<Task<()>>,
 
+    /// From where the canvas is seen, or will be when it stands still. `eye` is from where it is now.
     view: View,
+    eye: View,
     /// The size of the window.
     room: (f32, f32),
     /// All of it is in sight, until somebody moves it. `new`: it is another canvas than in the last frame.
     fit: bool,
     new: bool,
-    fields: HashMap<Id, Entity<Field>>,
+    moves: Moves<Key>,
+    /// What turns and breathes is counted from here.
+    began: Instant,
+    /// Those that came while somebody looked.
+    born: HashSet<Id>,
+
+    /// The one box that is typed in, and what its text is.
+    field: Entity<Field>,
+    edits: Edits,
+    /// Nobody typed in it since: keys that do something to what is picked still do.
+    fresh: bool,
+    /// What was typed for new drawings, and for one of a picture.
+    draft: String,
+    says: HashMap<Id, String>,
+
     pictures: Pictures,
     picked: Vec<Id>,
     link: Option<Link>,
     hold: Option<Hold>,
-    space: bool,
-    card: Option<(Card, Point<Pixels>)>,
-    /// The box whose picture is shown large.
-    large: Option<Id>,
+    /// The box the mouse is on.
+    over: Option<Id>,
+    menu: Option<Menu>,
+    /// A picture that is shown large.
+    large: Option<Large>,
+    shelf: Shelf,
     said: SharedString,
+    then: Option<After>,
     hush: Option<Task<()>>,
     /// Pictures are on their way and the window was to be closed: it asks, or waits for them.
     asks: bool,
@@ -154,6 +220,9 @@ impl Focusable for Desk {
         self.focus.clone()
     }
 }
+
+/// The name of a picture, where in the library it is from, and what is in it or why that cannot be read.
+type Read = (String, Option<PathBuf>, Result<Vec<u8>, String>);
 
 impl Desk {
     pub fn new(
@@ -185,6 +254,7 @@ impl Desk {
                 // Whoever comes back to it is not to have it closed under their hands.
                 d.leaves = false;
                 d.look(w, cx);
+                d.read_shelf(cx);
             }
         })
         .detach();
@@ -196,6 +266,18 @@ impl Desk {
         let handed = ways.shared.load().unwrap_or_default();
         // What no canvas has any more goes before one is open: nothing can be taken back into it then.
         ways.book.sweep();
+        let field = cx.new(|cx| Field::new("想画什么？", 15., Some(22.5), cx).sends());
+        cx.subscribe_in(&field, window, |desk, _, said, window, cx| {
+            desk.typed(said, window, cx);
+        })
+        .detach();
+        let shelf = Shelf::new(window, cx);
+        let kept = ways.book.kept();
+        let whole = View {
+            x: 0.,
+            y: 0.,
+            k: 1.,
+        };
         let mut desk = Desk {
             focus: cx.focus_handle(),
             path: ways.book.fresh(),
@@ -204,6 +286,7 @@ impl Desk {
             place,
             host,
             handed,
+            kept,
             board: Board::default(),
             before: Vec::new(),
             after: Vec::new(),
@@ -216,23 +299,30 @@ impl Desk {
             failed: HashMap::new(),
             since: HashMap::new(),
             tick: None,
-            view: View {
-                x: 0.,
-                y: 0.,
-                k: 1.,
-            },
+            view: whole,
+            eye: whole,
             room: (0., 0.),
             fit: true,
             new: true,
-            fields: HashMap::new(),
+            moves: Moves::new(),
+            began: Instant::now(),
+            born: HashSet::new(),
+            field,
+            // Not what it is, so that it is filled.
+            edits: Edits::Paint,
+            fresh: true,
+            draft: String::new(),
+            says: HashMap::new(),
             pictures: Pictures::default(),
             picked: Vec::new(),
             link: None,
             hold: None,
-            space: false,
-            card: None,
+            over: None,
+            menu: None,
             large: None,
+            shelf,
             said: SharedString::default(),
+            then: None,
             hush: None,
             asks: false,
             leaves: false,
@@ -241,16 +331,11 @@ impl Desk {
         let last = all
             .iter()
             .find_map(|l| Some((l, book::read(&l.path).ok()?)));
-        match last {
-            Some((listed, board)) => desk.put(listed.path.clone(), board),
-            // Who has never been here sees what it is for.
-            None if all.is_empty() => {
-                let example = Graph::example(&desk.usual());
-                desk.put(desk.path.clone(), Board::new(example));
-            }
-            None => {}
+        if let Some((listed, board)) = last {
+            desk.put(listed.path.clone(), board);
         }
-        window.focus(&desk.focus, cx);
+        desk.read_shelf(cx);
+        window.focus(&desk.field.focus_handle(cx), cx);
         desk
     }
 
@@ -258,10 +343,16 @@ impl Desk {
         &self.ways.book
     }
 
-    /// How the panel is set, for a new drawing.
+    /// How a new drawing is set: as the last one here, or else as the panel is.
     fn usual(&self) -> Draw {
         let h = &self.handed;
+        if let Some(draw) = self.kept.draw.as_ref().filter(|d| self.can_pay(d.lane)) {
+            return draw.clone();
+        }
         let mut draw = Draw::default();
+        if let Some(last) = &self.kept.draw {
+            (draw.rewrite, draw.clear) = (last.rewrite, last.clear);
+        }
         if !h.model.is_empty() {
             draw.lane = h.lane;
             draw.quality.clone_from(&h.quality);
@@ -269,6 +360,20 @@ impl Desk {
             draw.shape.clone_from(&h.shape);
         }
         draw
+    }
+
+    /// The next one is to be set like this one.
+    fn remember(&mut self, draw: &Draw) {
+        let draw = Draw {
+            text: String::new(),
+            count: 1,
+            paint: None,
+            ..draw.clone()
+        };
+        if self.kept.draw.as_ref() != Some(&draw) {
+            self.kept.draw = Some(draw);
+            let _ = self.book().keep(&self.kept);
+        }
     }
 
     /// The panel, or the person, wants it.
@@ -302,15 +407,39 @@ impl Desk {
     }
 
     fn say(&mut self, what: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.said = what.into();
+        self.say_with(what, None, cx);
+    }
+
+    fn say_with(
+        &mut self,
+        what: impl Into<SharedString>,
+        then: Option<After>,
+        cx: &mut Context<Self>,
+    ) {
+        (self.said, self.then) = (what.into(), then);
         self.hush = Some(cx.spawn(async move |desk, cx| {
             cx.background_executor().timer(Duration::from_secs(6)).await;
             let _ = desk.update(cx, |desk, cx| {
-                desk.said = SharedString::default();
-                cx.notify();
+                desk.hush(cx);
             });
         }));
         cx.notify();
+    }
+
+    fn hush(&mut self, cx: &mut Context<Self>) {
+        self.said = SharedString::default();
+        self.then = None;
+        cx.notify();
+    }
+
+    fn do_after(&mut self, cx: &mut Context<Self>) {
+        match self.then.take() {
+            Some(After::Undo) => self.step(true, cx),
+            Some(After::PutBack(gone)) => self.put_back(gone, cx),
+            Some(After::Panel) => return self.go_to_panel(cx),
+            None => {}
+        }
+        self.hush(cx);
     }
 
     // The canvases.
@@ -321,13 +450,15 @@ impl Desk {
         self.view = self.board.view.unwrap_or(self.view);
         self.before.clear();
         self.after.clear();
-        self.fields.clear();
         self.picked.clear();
+        self.says.clear();
+        self.born.clear();
+        self.moves.still = true;
         (self.typing, self.link, self.hold, self.large) = (None, None, None, None);
     }
 
     fn open(&mut self, path: &Path, cx: &mut Context<Self>) {
-        self.card = None;
+        self.menu = None;
         if path == self.path {
             return cx.notify();
         }
@@ -343,7 +474,7 @@ impl Desk {
     }
 
     fn new_board(&mut self, cx: &mut Context<Self>) {
-        self.card = None;
+        self.menu = None;
         if self.save(cx) {
             let path = self.book().fresh();
             self.put(path, Board::new(Graph::default()));
@@ -353,7 +484,7 @@ impl Desk {
 
     /// Takes this canvas away, and shows the next one.
     fn delete_board(&mut self, cx: &mut Context<Self>) {
-        self.card = None;
+        self.menu = None;
         if self.queue.has(&self.path) {
             return self.say("这张画布还有图在画，画完或停止后再删", cx);
         }
@@ -416,9 +547,9 @@ impl Desk {
     }
 
     fn end_typing(&mut self, cx: &mut Context<Self>) {
-        if let Some(field) = self.typing.take().and_then(|id| self.fields.get(&id)) {
+        if self.typing.take().is_some() {
             // From here on the canvas takes it back.
-            field.update(cx, |f, _| f.forget());
+            self.field.update(cx, |f, _| f.forget());
         }
     }
 
@@ -441,88 +572,12 @@ impl Desk {
         self.link = None;
         let graph = &self.board.graph;
         self.picked.retain(|id| graph.node(*id).is_some());
-        self.large = self.large.filter(|id| graph.node(*id).is_some());
-        for (id, field) in &self.fields {
-            if let Some(text) = graph.text(*id) {
-                if field.read(cx).text() != text {
-                    field.update(cx, |f, cx| f.set(text, cx));
-                }
-            }
-        }
+        self.large = None;
+        self.refill(cx);
         self.changed(cx);
     }
 
     // The boxes.
-
-    /// Each text that is in sight has a field, whose letters are as large as the rest.
-    fn make_fields(&mut self, ids: &[Id], window: &mut Window, cx: &mut Context<Self>) {
-        for id in ids {
-            let Some(text) = self.board.graph.text(*id) else {
-                continue;
-            };
-            if !self.fields.contains_key(id) {
-                let hint = match self.board.graph.is_words(*id) {
-                    true => "写提示词，接到一个或几个「生成」",
-                    false => "想画什么；接了图就写要改什么",
-                };
-                let field = cx.new(|cx| {
-                    let mut field = Field::new(hint, 13., Some(20.), cx);
-                    field.set(text, cx);
-                    field
-                });
-                let id = *id;
-                cx.subscribe_in(&field, window, move |desk, _, said, window, cx| {
-                    desk.typed(id, said, window, cx);
-                })
-                .detach();
-                let focus = field.focus_handle(cx);
-                cx.on_focus_out(&focus, window, |desk, _, _, cx| desk.end_typing(cx))
-                    .detach();
-                self.fields.insert(id, field);
-            }
-            let k = self.view.k;
-            self.fields[id].update(cx, |f, _| f.scale(13. * k, 20. * k));
-        }
-        let graph = &self.board.graph;
-        self.fields.retain(|id, _| graph.node(*id).is_some());
-    }
-
-    fn typed(&mut self, id: Id, said: &Said, window: &mut Window, cx: &mut Context<Self>) {
-        match said {
-            Said::Changed => {
-                let Some(text) = self.fields.get(&id).map(|f| f.read(cx).text().to_string()) else {
-                    return;
-                };
-                if self.typing != Some(id) {
-                    self.keep(cx);
-                    self.typing = Some(id);
-                }
-                if let Some(own) = self.board.graph.text_mut(id) {
-                    *own = text;
-                }
-                self.changed(cx);
-            }
-            Said::Files(paths) => {
-                let to = self.board.graph.draw(id).map(|_| id);
-                self.add_files(paths.clone(), to, None, cx);
-            }
-            Said::Full => self.say("太长了，放不下", cx),
-            Said::Enter => window.focus(&self.focus, cx),
-        }
-    }
-
-    /// Whether what is typed goes into a text.
-    fn writes(&self, window: &Window, cx: &gpui::App) -> bool {
-        let mut fields = self.fields.values();
-        fields.any(|f| f.focus_handle(cx).is_focused(window))
-    }
-
-    fn write_in(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
-        self.make_fields(&[id], window, cx);
-        if let Some(field) = self.fields.get(&id) {
-            window.focus(&field.focus_handle(cx), cx);
-        }
-    }
 
     fn pick(&mut self, id: Id) {
         self.picked = vec![id];
@@ -530,12 +585,15 @@ impl Desk {
         self.board.graph.raise(id);
     }
 
-    fn new_words() -> Kind {
-        let (w, h) = WORDS;
-        Kind::Words {
-            text: String::new(),
-            w,
-            h,
+    fn pick_none(&mut self) {
+        (self.picked, self.link) = (Vec::new(), None);
+    }
+
+    /// The one box that is picked.
+    fn one(&self) -> Option<Id> {
+        match self.picked[..] {
+            [id] => Some(id),
+            _ => None,
         }
     }
 
@@ -544,29 +602,37 @@ impl Desk {
         let mut one = Board::new(Graph::default());
         let id = one.graph.add(0., 0., kind.clone());
         let node = one.graph.node(id);
-        node.map_or(WORDS, |n| layout::size(&one, n))
+        node.map_or((0., 0.), |n| layout::size(&one, n))
     }
 
-    /// A new box with its corner there, where it is the one that is picked. It is one step with the link `with` that.
+    /// The part of the window where the canvas can be seen: beside the library and above the box.
+    fn clear_room(&self) -> Area {
+        let left = self.shelf.wide();
+        Area {
+            x: left + 55.,
+            y: 76.,
+            w: (self.room.0 - left - 110.).max(200.),
+            h: (self.room.1 - 76. - 124.).max(160.),
+        }
+    }
+
+    /// A new box with its corner there, where it is the one that is picked. It is one step with the link from `with`.
     fn add(
         &mut self,
         kind: Kind,
         (x, y): (f32, f32),
-        with: Option<(Id, Socket)>,
-        window: &mut Window,
+        with: Option<Id>,
         cx: &mut Context<Self>,
     ) -> Id {
         self.keep(cx);
-        let id = self.board.graph.add(x, y, kind);
-        let linked = match with {
-            Some((from, Socket::Out)) => self.board.graph.link(from, id),
-            Some((to, _)) => self.board.graph.link(id, to),
-            None => Ok(()),
-        };
-        self.pick(id);
-        if self.board.graph.text(id).is_some() {
-            self.write_in(id, window, cx);
+        if self.board.graph.nodes.is_empty() {
+            // It comes where the box was, and the box goes down.
+            (self.view.k, self.fit) = (1., false);
         }
+        let id = self.board.graph.add(x, y, kind);
+        self.born.insert(id);
+        let linked = with.map_or(Ok(()), |from| self.board.graph.link(from, id));
+        self.pick(id);
         self.changed(cx);
         if let Err(why) = linked {
             self.say(why, cx);
@@ -575,37 +641,57 @@ impl Desk {
     }
 
     /// Into the middle of what is in sight, where there is room.
-    fn add_here(&mut self, kind: Kind, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_here(&mut self, kind: Kind, cx: &mut Context<Self>) -> Id {
         let size = Self::size_of(&kind);
-        let (x, y) = self.view.world((self.room.0 / 2., self.room.1 / 2.));
+        let room = self.clear_room();
+        let middle = (room.x + room.w / 2., room.y + room.h / 2.);
+        if self.board.graph.nodes.is_empty() {
+            self.view.k = 1.;
+        }
+        let (x, y) = self.view.world(middle);
         let at = (x - size.0 / 2., y - size.1 / 2.);
         let at = layout::free(&self.board, at, size);
-        let id = self.add(kind, at, None, window, cx);
+        let id = self.add(kind, at, None, cx);
         self.reveal(id);
+        id
     }
 
-    /// A drawing beside a box, which goes on from it.
-    fn go_on(&mut self, from: Id, window: &mut Window, cx: &mut Context<Self>) {
+    /// A drawing beside a box, or there, which goes on from it.
+    fn go_on(
+        &mut self,
+        from: Id,
+        text: String,
+        at: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) -> Option<Id> {
         let graph = &self.board.graph;
-        let Some(node) = graph.node(from) else { return };
+        let node = graph.node(from)?;
         let draw = match &node.kind {
             // As that one was made, but only one of it.
             Kind::Draw(draw) => Draw {
-                text: String::new(),
+                text,
                 count: 1,
+                paint: None,
                 ..draw.clone()
             },
-            _ => self.usual(),
+            _ => Draw {
+                text,
+                ..self.usual()
+            },
         };
-        let (x, y) = (node.x + layout::size(&self.board, node).0 + BESIDE, node.y);
         let kind = Kind::Draw(draw);
-        let at = layout::free(&self.board, (x, y), Self::size_of(&kind));
-        self.large = None;
-        let id = self.add(kind, at, Some((from, Socket::Out)), window, cx);
+        let (own, new) = (layout::area(&self.board, node), Self::size_of(&kind));
+        let at = match at {
+            Some((x, y)) => (x + layout::OFF, y - new.1 / 2.),
+            None => (own.x + own.w + BESIDE, own.y + (own.h - new.1) / 2.),
+        };
+        let at = layout::free(&self.board, at, new);
+        let id = self.add(kind, at, Some(from), cx);
         self.reveal(id);
+        Some(id)
     }
 
-    /// Moves the canvas until the box is in sight.
+    /// Moves the canvas until the box is in sight with what belongs to it, and no more than that.
     fn reveal(&mut self, id: Id) {
         let Some(node) = self.board.graph.node(id) else {
             return;
@@ -613,14 +699,17 @@ impl Desk {
         let a = layout::area(&self.board, node);
         let (left, top) = self.view.screen((a.x, a.y));
         let (right, bottom) = self.view.screen((a.x + a.w, a.y + a.h));
+        let several = self.board.results.get(&id).is_some_and(|r| r.all.len() > 1);
+        let above = if several { 136. } else { 74. };
         let by = |low: f32, high: f32, least: f32, most: f32| match () {
             () if low < least => low - least,
             () if high > most => (high - most).min(low - least),
             () => 0.,
         };
         let before = self.view;
-        self.view.x += by(left, right, 24., self.room.0 - 24.) / self.view.k;
-        self.view.y += by(top, bottom, 64., self.room.1 - 72.) / self.view.k;
+        let side = self.shelf.wide() + 24.;
+        self.view.x += by(left, right, side, self.room.0 - 60.) / self.view.k;
+        self.view.y += by(top, bottom + 44., above, self.room.1 - 126.) / self.view.k;
         self.fit &= self.view == before;
     }
 
@@ -633,6 +722,9 @@ impl Desk {
         self.board.graph.remove(&picked);
         self.large = None;
         self.changed(cx);
+        if !picked.is_empty() {
+            self.say_with("已从画布拿掉", Some(After::Undo), cx);
+        }
     }
 
     fn double(&mut self, cx: &mut Context<Self>) {
@@ -651,44 +743,55 @@ impl Desk {
         self.changed(cx);
     }
 
-    fn set(&mut self, id: Id, how: impl FnOnce(&mut Draw), cx: &mut Context<Self>) {
-        self.card = None;
-        self.keep(cx);
-        if let Some(draw) = self.board.graph.draw_mut(id) {
-            how(draw);
+    /// Another setting of the drawing that is picked, or of the next one.
+    fn set(&mut self, how: impl FnOnce(&mut Draw), cx: &mut Context<Self>) {
+        let own = self.one().filter(|id| self.board.graph.draw(*id).is_some());
+        let mut draw = match own {
+            Some(id) => self.board.graph.draw(id).cloned().unwrap_or_default(),
+            None => self.usual(),
+        };
+        how(&mut draw);
+        self.remember(&draw);
+        if let Some(id) = own {
+            self.keep(cx);
+            if let Some(own) = self.board.graph.draw_mut(id) {
+                *own = draw;
+            }
+            self.changed(cx);
         }
-        self.changed(cx);
+        cx.notify();
     }
 
     /// Another one of the pictures of a drawing is the one that counts.
-    fn turn(&mut self, id: Id, on: bool, cx: &mut Context<Self>) {
+    fn turn_to(&mut self, id: Id, at: usize, cx: &mut Context<Self>) {
         if let Some(r) = self.board.results.get_mut(&id) {
-            let last = r.all.len().saturating_sub(1);
-            r.at = if on {
-                (r.at + 1).min(last)
-            } else {
-                r.at.saturating_sub(1)
-            };
+            r.at = at.min(r.all.len().saturating_sub(1));
             self.changed(cx);
         }
     }
 
     // Pictures from elsewhere.
 
-    fn choose_files(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.card = None;
+    fn choose_files(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
+        let to = self.takes_pictures();
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
-            multiple: false,
+            multiple: true,
             prompt: None,
         });
         cx.spawn(async move |desk, cx| {
             if let Ok(Ok(Some(paths))) = paths.await {
-                let _ = desk.update(cx, |d, cx| d.add_files(paths, Some(id), None, cx));
+                let _ = desk.update(cx, |d, cx| d.add_files(paths, to, None, cx));
             }
         })
         .detach();
+    }
+
+    /// The drawing that is picked gets what is chosen from somewhere.
+    fn takes_pictures(&self) -> Option<Id> {
+        self.one().filter(|id| self.board.graph.draw(*id).is_some())
     }
 
     /// Pictures become boxes of their own, or the picture of the box `to`; those for a drawing are linked with it.
@@ -699,8 +802,11 @@ impl Desk {
         at: Option<(f32, f32)>,
         cx: &mut Context<Self>,
     ) {
+        let ours = self.shelf.all.iter().map(|i| i.path.clone()).collect();
         let read = move || {
+            let ours: HashSet<PathBuf> = ours;
             let one = |path: PathBuf| {
+                let from = ours.contains(&path).then(|| path.clone());
                 let name = path
                     .file_name()
                     .unwrap_or_default()
@@ -708,10 +814,10 @@ impl Desk {
                     .into();
                 let large = |m: std::fs::Metadata| m.len() > crate::MAX_REFERENCE_BYTES;
                 if std::fs::metadata(&path).is_ok_and(large) {
-                    return (name, Err(crate::TOO_LARGE.to_string()));
+                    return (name, from, Err(crate::TOO_LARGE.to_string()));
                 }
                 let bytes = std::fs::read(&path).map_err(|_| "读不了这个文件".to_string());
-                (name, bytes)
+                (name, from, bytes)
             };
             paths.into_iter().map(one).collect()
         };
@@ -720,14 +826,14 @@ impl Desk {
 
     fn add_pictures(
         &mut self,
-        read: impl FnOnce() -> Vec<(String, Result<Vec<u8>, String>)> + Send + 'static,
+        read: impl FnOnce() -> Vec<Read> + Send + 'static,
         to: Option<Id>,
         at: Option<(f32, f32)>,
         cx: &mut Context<Self>,
     ) {
         let (book, path) = (self.book().clone(), self.path.clone());
         let work = cx.background_executor().spawn(async move {
-            let keep = |(name, bytes): (String, Result<Vec<u8>, String>)| {
+            let keep = |(name, path, bytes): Read| {
                 let given = bytes.and_then(|bytes| {
                     let size = book::usable(&bytes)?;
                     let file = book.put(&bytes).map_err(|_| "图片存不下来")?;
@@ -736,6 +842,7 @@ impl Desk {
                         file: Some(file),
                         name,
                         size,
+                        path,
                     })
                 });
                 given.map_err(|why| format!("{name}：{why}"))
@@ -766,48 +873,91 @@ impl Desk {
         let mut good = good.into_iter().filter_map(Result::ok).peekable();
         if good.peek().is_some() {
             self.keep(cx);
-            // The first one is for a box that has room for one.
+            // The first one is in place of the picture it was laid on.
+            let mut changed = false;
             if let Some(Kind::Picture(own)) = to
                 .and_then(|to| self.board.graph.node_mut(to))
                 .map(|n| &mut n.kind)
             {
                 *own = good.next().unwrap_or_default();
+                changed = true;
             }
             let draw = to.filter(|to| self.board.graph.draw(*to).is_some());
-            let (mut x, mut y) = match (draw.and_then(|d| self.board.graph.node(d)), at) {
-                (Some(node), _) => (node.x - BESIDE - layout::PICTURE, node.y),
-                (_, Some(at)) => at,
-                _ => {
-                    let (x, y) = self.view.world((self.room.0 / 2., self.room.1 / 2.));
-                    (x - layout::PICTURE / 2., y - 80.)
-                }
-            };
-            self.picked = to.filter(|_| draw.is_none()).into_iter().collect();
-            for given in good {
-                let kind = Kind::Picture(given);
-                (x, y) = layout::free(&self.board, (x, y), Self::size_of(&kind));
-                let id = self.board.graph.add(x, y, kind);
-                self.picked.push(id);
-                if let Some(Err(said)) = draw.map(|draw| self.board.graph.link(id, draw)) {
-                    why = why.or(Some(said.into()));
+            let mut picked: Vec<Id> = to.into_iter().collect();
+            if self.board.graph.nodes.is_empty() {
+                (self.view.k, self.fit) = (1., false);
+            }
+            for (n, given) in good.enumerate() {
+                // One that is there already is linked, and not laid there once more.
+                let same = given.path.as_ref().and_then(|path| {
+                    let mut nodes = self.board.graph.nodes.iter();
+                    let same = |n: &&super::graph::Node| matches!(&n.kind, Kind::Picture(g) if g.path.as_ref() == Some(path));
+                    nodes.find(same).map(|n| n.id)
+                });
+                let id = match same.filter(|_| draw.is_some()) {
+                    Some(id) => id,
+                    None => {
+                        let kind = Kind::Picture(given);
+                        let place = self.place_for(&kind, n, draw, at);
+                        let id = self.board.graph.add(place.0, place.1, kind);
+                        self.born.insert(id);
+                        id
+                    }
+                };
+                match draw.map(|draw| self.board.graph.link(id, draw)) {
+                    Some(Err(said)) => why = why.or(Some(said.into())),
+                    Some(Ok(())) => {}
+                    None => picked.push(id),
                 }
             }
+            if to.is_none() {
+                picked.truncate(crate::MAX_REFERENCES);
+            }
+            self.picked = picked;
+            if let Some(id) = self.one() {
+                self.reveal(id);
+            }
             self.changed(cx);
+            if changed {
+                self.say_with("换好了", Some(After::Undo), cx);
+            }
         }
         if let Some(why) = why {
             self.say(why, cx);
         }
     }
 
-    /// What was copied elsewhere: pictures, or words.
-    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Where the `n`th of some pictures goes: left of the drawing it is for, around a place, or into the middle.
+    fn place_for(
+        &self,
+        kind: &Kind,
+        n: usize,
+        draw: Option<Id>,
+        at: Option<(f32, f32)>,
+    ) -> (f32, f32) {
+        let (w, h) = Self::size_of(kind);
+        let draw = draw.and_then(|d| self.board.graph.node(d));
+        let place = match (draw, at) {
+            (Some(node), _) => {
+                let own = layout::area(&self.board, node);
+                (own.x - 110. - w, own.y + (own.h - h) / 2.)
+            }
+            (None, at) => {
+                let room = self.clear_room();
+                let middle = (room.x + room.w / 2., room.y + room.h / 2.);
+                let (x, y) = at.unwrap_or_else(|| self.view.world(middle));
+                (x - w / 2. + n as f32 * (w + 24.), y - h / 2.)
+            }
+        };
+        layout::free(&self.board, place, (w, h))
+    }
+
+    /// Pictures that were copied elsewhere. Words go into the box by themselves.
+    fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(held) = cx.read_from_clipboard() else {
             return;
         };
-        let to = match self.picked[..] {
-            [id] if !self.board.graph.is_words(id) => Some(id),
-            _ => None,
-        };
+        let to = self.takes_pictures();
         for entry in held.entries() {
             match entry {
                 ClipboardEntry::ExternalPaths(paths) => {
@@ -822,19 +972,13 @@ impl Desk {
                         } else {
                             book::as_png(&bytes)
                         };
-                        vec![(
-                            "粘贴的图片".to_string(),
-                            bytes.ok_or_else(|| "读不了".to_string()),
-                        )]
+                        let bytes = bytes.ok_or_else(|| "读不了".to_string());
+                        vec![("粘贴的图片".to_string(), None, bytes)]
                     };
                     return self.add_pictures(read, to, None, cx);
                 }
                 ClipboardEntry::String(_) => {}
             }
-        }
-        if let Some(text) = held.text().filter(|t| !t.trim().is_empty()) {
-            let (w, h) = WORDS;
-            self.add_here(Kind::Words { text, w, h }, window, cx);
         }
     }
 
@@ -871,13 +1015,12 @@ impl Desk {
         draws.map(|d| d.count).sum()
     }
 
-    fn draw(&mut self, id: Id, window: &mut Window, cx: &mut Context<Self>) {
+    fn draw(&mut self, id: Id, cx: &mut Context<Self>) {
         let plan = self.plan(id);
         for id in &plan {
             if let Some(why) = self.board.graph.lacks(*id) {
                 self.pick(*id);
                 self.reveal(*id);
-                self.write_in(*id, window, cx);
                 return self.say(why, cx);
             }
         }
@@ -903,11 +1046,15 @@ impl Desk {
                 continue;
             };
             if let Err(why) = self.handed.auth(draw.lane) {
-                return self.say(format!("{why}，先在 AI 生图面板里设置"), cx);
+                let why = format!("{why}，先在 AI 生图面板里设置");
+                return self.say_with(why, Some(After::Panel), cx);
             }
         }
         for id in plan {
             self.failed.remove(&(self.path.clone(), *id));
+            if let Some(draw) = self.board.graph.draw(*id).cloned() {
+                self.remember(&draw);
+            }
         }
         // The pictures come back to this file if another canvas is open by then, and the example has none yet.
         self.dirty |= !self.path.exists();
@@ -924,8 +1071,11 @@ impl Desk {
         }
         self.mark_since();
         if self.tick.is_none() && !self.queue.is_empty() {
+            // What is on its way breathes, or else only the seconds go on.
+            let each = if cx.reduce_motion() { 1000 } else { 33 };
+            let each = Duration::from_millis(each);
             self.tick = Some(cx.spawn(async move |desk, cx| loop {
-                cx.background_executor().timer(Duration::from_secs(1)).await;
+                cx.background_executor().timer(each).await;
                 let goes = desk.update(cx, |d, cx| {
                     cx.notify();
                     let goes = !d.queue.is_empty();
@@ -947,8 +1097,8 @@ impl Desk {
         let queue = &self.queue;
         self.since
             .retain(|(path, id), _| queue.busy(path, *id).is_some());
-        for id in self.board.results.keys().copied().chain(self.ids()) {
-            let asked = |b: super::queue::Busy| b.asked > 0 || b.waits.is_some();
+        for id in self.ids() {
+            let asked = |b: Busy| b.asked + b.words > 0 || b.waits.is_some();
             if self.queue.busy(&self.path, id).is_some_and(asked) {
                 let key = (self.path.clone(), id);
                 self.since.entry(key).or_insert_with(Instant::now);
@@ -960,10 +1110,20 @@ impl Desk {
         self.board.graph.nodes.iter().map(|n| n.id).collect()
     }
 
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        let gone = self.queue.stop();
+    /// All that was not sent yet is not, or only what is for one drawing.
+    fn stop(&mut self, of: Option<Id>, cx: &mut Context<Self>) {
+        let path = self.path.clone();
+        let of = of.map(|id| (path.as_path(), id));
+        let (gone, lost) = self.queue.stop(of);
+        for id in lost {
+            self.failed.remove(&(self.path.clone(), id));
+        }
         self.mark_since();
-        let rest = match self.queue.len() {
+        let left = match of {
+            Some((path, id)) => self.queue.busy(path, id).map_or(0, |b| b.asked),
+            None => self.queue.len(),
+        };
+        let rest = match left {
             0 => String::new(),
             n => format!("；{n} 张已经送出，画好仍会存下"),
         };
@@ -973,8 +1133,9 @@ impl Desk {
 
     fn hear(&mut self, news: News, cx: &mut Context<Self>) {
         match news {
-            News::Waits(job, seconds) => self.queue.waits(job, Some(seconds)),
-            News::Goes(job) => self.queue.waits(job, None),
+            News::Waits(job, seconds) => self.queue.goes(job, State::Waits(seconds)),
+            News::Words(job) => self.queue.goes(job, State::Words),
+            News::Goes(job) => self.queue.goes(job, State::Asked),
             News::Done(job, done) => {
                 let done = *done;
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());
@@ -1003,6 +1164,7 @@ impl Desk {
                     }
                 }
                 self.pump(cx);
+                self.read_shelf(cx);
                 self.leave_if_done(cx);
             }
         }
@@ -1030,18 +1192,26 @@ impl Desk {
         self.board.results.get(&id).and_then(Results::now)
     }
 
-    fn show_file(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.card = None;
-        let path = self.made(id).and_then(|m| m.path.clone());
+    /// The file of a box' picture where the person has it.
+    fn file_of(&self, id: Id) -> Option<PathBuf> {
+        let path = match &self.board.graph.node(id)?.kind {
+            Kind::Picture(given) => given.path.clone(),
+            _ => self.made(id)?.path.clone(),
+        };
+        path.filter(|p| p.is_file())
+    }
+
+    fn show_file(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.menu = None;
         match path.filter(|p| p.is_file()) {
             Some(path) => cx.reveal_path(&path),
-            None => self.say("文件已经不在那里了；右键「存到下载」可以再存一份", cx),
+            None => self.say("文件已经不在那里了；「存到下载」可以再存一份", cx),
         }
         cx.notify();
     }
 
     fn save_again(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.card = None;
+        self.menu = None;
         let Some(made) = self.made(id).cloned() else {
             return;
         };
@@ -1063,14 +1233,18 @@ impl Desk {
             }
         }
         self.changed(cx);
+        self.read_shelf(cx);
         self.say("已存到「下载」", cx);
     }
 
-    fn copy_picture(&mut self, id: Id, cx: &mut Context<Self>) {
-        self.card = None;
-        let name = self.board.picture(id).map(String::from);
-        let bytes = name.and_then(|n| std::fs::read(self.book().picture(&n)).ok());
-        let Some(bytes) = bytes else {
+    /// A picture as it is on the canvas.
+    fn own_file(&self, id: Id) -> Option<PathBuf> {
+        Some(self.book().picture(self.board.picture(id)?))
+    }
+
+    fn copy_picture(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.menu = None;
+        let Some(bytes) = path.and_then(|p| std::fs::read(p).ok()) else {
             return self.say("没复制成：图片读不了", cx);
         };
         let format = match crate::api::Format::of(&bytes) {
@@ -1103,7 +1277,7 @@ impl Desk {
         self.end_typing(cx);
         if !self.queue.is_empty() && !self.asks {
             self.asks = true;
-            self.card = None;
+            self.menu = None;
             cx.notify();
             return false;
         }

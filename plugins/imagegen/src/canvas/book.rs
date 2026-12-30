@@ -1,7 +1,7 @@
 //! The canvases in the plug-in's own folder: a file each, and a copy of every picture that is on one, so that a drawing can go
 //! on from it whatever became of the file in the Downloads folder.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -11,7 +11,7 @@ use std::time::SystemTime;
 use image::ImageDecoder;
 use serde::{Deserialize, Serialize};
 
-use super::graph::{Graph, Id, Kind};
+use super::graph::{Draw, Graph, Id, Kind};
 use crate::api::Format;
 use crate::picture::{self, Origin};
 
@@ -38,6 +38,9 @@ pub struct Made {
     /// See [`Graph::recipe`].
     pub recipe: String,
     pub origin: Origin,
+    /// What was sent in place of the person's words, if it was said better.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
     /// Where it was saved for the person.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
@@ -134,6 +137,16 @@ pub struct Listed {
     pub title: String,
 }
 
+/// What is kept for all canvases.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Kept {
+    /// The library's pictures that the person likes, by the names of their files.
+    pub liked: BTreeSet<String>,
+    /// How the last drawing was set, for the next one.
+    pub draw: Option<Draw>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Book {
     folder: PathBuf,
@@ -146,6 +159,24 @@ impl Book {
         let _ = fs::create_dir(&folder);
         let _ = fs::create_dir(folder.join("pictures"));
         Book { folder }
+    }
+
+    fn kept_at(&self) -> PathBuf {
+        self.folder.with_file_name("canvas.json")
+    }
+
+    pub fn kept(&self) -> Kept {
+        let bytes = fs::read(self.kept_at()).ok();
+        let kept = bytes.and_then(|b| serde_json::from_slice::<Kept>(&b).ok());
+        let mut kept = kept.unwrap_or_default();
+        if let Some(draw) = &mut kept.draw {
+            draw.mend();
+        }
+        kept
+    }
+
+    pub fn keep(&self, kept: &Kept) -> io::Result<()> {
+        write_whole(&self.kept_at(), &serde_json::to_vec(kept)?)
     }
 
     /// The one that was changed last first.
@@ -181,13 +212,7 @@ impl Book {
     }
 
     pub fn save(&self, path: &Path, board: &Board) -> io::Result<()> {
-        let bytes = serde_json::to_vec(board)?;
-        let new = path.with_extension("new");
-        let mut file = fs::File::create(&new)?;
-        file.write_all(&bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&new, path)
+        write_whole(path, &serde_json::to_vec(board)?)
     }
 
     pub fn picture(&self, name: &str) -> PathBuf {
@@ -217,6 +242,16 @@ impl Book {
             }
         }
     }
+}
+
+/// Whole or not at all.
+fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let new = path.with_extension("new");
+    let mut file = fs::File::create(&new)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&new, path)
 }
 
 pub fn read(path: &Path) -> Result<Board, Closed> {
@@ -304,6 +339,16 @@ pub fn pixels(path: &Path, side: u32) -> Option<image::RgbaImage> {
     Some(pixels)
 }
 
+/// A whole picture, the way up it is to be seen.
+pub fn upright(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let how = orientation(bytes);
+    let mut picture = image::load_from_memory(bytes).ok()?;
+    if let Some(how) = how {
+        picture.apply_orientation(how);
+    }
+    Some(picture)
+}
+
 /// One that was copied somewhere as something the services do not take, as a PNG.
 pub fn as_png(bytes: &[u8]) -> Option<Vec<u8>> {
     let picture = image::load_from_memory(bytes).ok()?;
@@ -384,6 +429,7 @@ pub mod tests {
                 quality: String::new(),
                 created: None,
             },
+            said: None,
             path: None,
         }
     }
@@ -403,6 +449,7 @@ pub mod tests {
                 file: Some(mine.clone()),
                 name: "我的.png".into(),
                 size: (4, 3),
+                path: None,
             }),
         );
         let to = graph.add(300., 0., draw("画\n两行"));
@@ -492,5 +539,23 @@ pub mod tests {
             .write_to(&mut io::Cursor::new(&mut webp), kind)
             .unwrap();
         assert_eq!(usable(&webp), Ok((8, 2)));
+    }
+
+    #[test]
+    fn what_is_liked_and_how_it_was_set_is_kept_beside_the_canvases() {
+        let folder = Folder::new();
+        let book = Book::new(&folder.0);
+        assert_eq!(book.kept(), Kept::default());
+        let mut kept = Kept::default();
+        kept.liked.insert("猫.png".into());
+        kept.draw = Some(Draw {
+            rewrite: false,
+            ..Draw::default()
+        });
+        book.keep(&kept).unwrap();
+        assert_eq!(book.kept(), kept);
+        assert!(book.list().is_empty(), "it is no canvas");
+        fs::write(book.kept_at(), "damaged").unwrap();
+        assert_eq!(book.kept(), Kept::default());
     }
 }

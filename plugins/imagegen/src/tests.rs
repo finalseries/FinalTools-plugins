@@ -1446,7 +1446,8 @@ fn bearer(a: &Asked) -> &str {
 fn only_the_services_are_asked() {
     let lanes = [Lane::Key, Lane::Account, Lane::Gemini];
     let settings = Settings::default();
-    let made = lanes.map(|lane| api::request(lane, "x", &settings.params(lane), &[]).0);
+    let made = lanes
+        .map(|lane| api::request(lane, "x", &settings.params(lane), &[], api::More::default()).0);
     let sign_in = [chatgpt::USER_CODE, chatgpt::DEVICE_TOKEN, chatgpt::TOKEN];
     for url in made.into_iter().chain(sign_in) {
         let host = ft_plugin_guest::core::manifest::plugin_url(url).map(|u| u.host);

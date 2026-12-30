@@ -24,7 +24,7 @@ const GENERATIONS: &str = "https://api.openai.com/v1/images/generations";
 const EDITS: &str = "https://api.openai.com/v1/images/edits";
 const ACCOUNT_GENERATIONS: &str = "https://chatgpt.com/backend-api/codex/images/generations";
 const ACCOUNT_EDITS: &str = "https://chatgpt.com/backend-api/codex/images/edits";
-const INTERACTIONS: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
+pub const INTERACTIONS: &str = "https://generativelanguage.googleapis.com/v1beta/interactions";
 /// The shape of Google's request and answer this module knows.
 const GOOGLE_REVISION: &str = "2026-05-20";
 
@@ -249,6 +249,13 @@ pub struct Params {
     pub quality: String,
 }
 
+impl Params {
+    /// Whether the model takes what is in [`More`].
+    pub fn can(&self) -> bool {
+        self.model != GEMINI_MODELS[1].0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     Png,
@@ -286,6 +293,15 @@ impl Format {
     }
 }
 
+/// What a picture can be asked for with besides. Only what [`Params::can`] is taken.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct More<'a> {
+    /// Nothing behind it.
+    pub clear: bool,
+    /// A PNG as large as the first reference picture, with what is to be changed of that.
+    pub mask: Option<&'a [u8]>,
+}
+
 /// The address and the JSON body for one picture. OpenAI's is `generations` without reference pictures and `edits` with
 /// them, each as a data URL; the first is the one edited.
 pub fn request(
@@ -293,8 +309,9 @@ pub fn request(
     prompt: &str,
     params: &Params,
     references: &[(Format, &[u8])],
+    more: More,
 ) -> (&'static str, Vec<u8>) {
-    let (fields, generations, edits) = match lane {
+    let (mut fields, generations, edits) = match lane {
         Lane::Key => (
             json!({
                 "model": params.model,
@@ -319,34 +336,52 @@ pub fn request(
             }
             (fields, ACCOUNT_GENERATIONS, ACCOUNT_EDITS)
         }
-        Lane::Gemini => return (INTERACTIONS, interaction(prompt, params, references)),
+        Lane::Gemini => return (INTERACTIONS, interaction(prompt, params, references, more)),
     };
+    if more.clear {
+        fields["background"] = json!("transparent");
+        fields["output_format"] = json!("png");
+    }
     let mut body = fields.to_string();
     if references.is_empty() {
         return (generations, body.into_bytes());
     }
     // The pictures are appended by hand, so each is encoded once, straight into the body.
-    body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 64).sum());
+    let mask = more.mask.map(|m| (Format::Png, m));
+    let all = references.iter().copied().chain(mask);
+    body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 64).sum());
     body.pop();
-    body.push_str(",\"images\":[");
-    for (i, (format, bytes)) in references.iter().enumerate() {
-        if i > 0 {
-            body.push(',');
-        }
+    let picture = |body: &mut String, (format, bytes): (Format, &[u8])| {
         body.push_str("{\"image_url\":\"data:");
         body.push_str(format.mime());
         body.push_str(";base64,");
-        base64::encode_into(bytes, &mut body);
+        base64::encode_into(bytes, body);
         body.push_str("\"}");
+    };
+    if let Some(mask) = mask {
+        body.push_str(",\"mask\":");
+        picture(&mut body, mask);
+    }
+    body.push_str(",\"images\":[");
+    for (i, reference) in references.iter().enumerate() {
+        if i > 0 {
+            body.push(',');
+        }
+        picture(&mut body, *reference);
     }
     body.push_str("]}");
     (edits, body.into_bytes())
 }
 
 /// Google's body: the reference pictures, the first of which is the one edited, then the prompt.
-fn interaction(prompt: &str, params: &Params, references: &[(Format, &[u8])]) -> Vec<u8> {
+fn interaction(
+    prompt: &str,
+    params: &Params,
+    references: &[(Format, &[u8])],
+    more: More,
+) -> Vec<u8> {
     // A large picture as a PNG is some 30 MB. The others are PNGs, which lose nothing when they are gone on with.
-    let format = if params.quality == "4K" {
+    let format = if params.quality == "4K" && !more.clear {
         Format::Jpeg
     } else {
         Format::Png
@@ -357,18 +392,32 @@ fn interaction(prompt: &str, params: &Params, references: &[(Format, &[u8])]) ->
     if params.size != "auto" {
         wanted["aspect_ratio"] = json!(params.size);
     }
+    if more.clear {
+        wanted["background"] = json!("transparent");
+    }
     // Google keeps the exchange for weeks unless it is told not to.
     let fields = json!({"model": params.model, "response_format": wanted, "store": false});
     let mut body = fields.to_string();
-    body.reserve(references.iter().map(|(_, b)| b.len() / 3 * 4 + 80).sum());
+    let mask = more.mask.map(|m| (Format::Png, m));
+    let all = references.iter().copied().chain(mask);
+    body.reserve(all.map(|(_, b)| b.len() / 3 * 4 + 160).sum());
     body.pop();
     body.push_str(",\"input\":[");
-    for (format, bytes) in references {
+    // What is painted over comes after the picture it is of, and both say what they are.
+    let first = references.len().min(1);
+    let first = references[..first].iter().map(|r| (*r, "base_image"));
+    let others = references.iter().skip(1).map(|r| (*r, ""));
+    for ((format, bytes), is) in first.chain(mask.map(|m| (m, "mask"))).chain(others) {
         body.push_str("{\"type\":\"image\",\"mime_type\":\"");
         body.push_str(format.mime());
         body.push_str("\",\"data\":\"");
         base64::encode_into(bytes, &mut body);
-        body.push_str("\"},");
+        body.push('"');
+        if mask.is_some() && !is.is_empty() {
+            let note = json!([{"type": "image_metadata", "reference_type": is}]);
+            body.push_str(&format!(",\"annotations\":{note}"));
+        }
+        body.push_str("},");
     }
     body.push_str(&json!({"type": "text", "text": prompt}).to_string());
     body.push_str("]}");
@@ -939,7 +988,7 @@ mod tests {
     }
 
     fn request(prompt: &str, p: &Params, r: &[(Format, &[u8])]) -> (&'static str, Vec<u8>) {
-        super::request(Lane::Key, prompt, p, r)
+        super::request(Lane::Key, prompt, p, r, More::default())
     }
 
     fn gemini(size: &str, quality: &str) -> Params {
@@ -953,7 +1002,7 @@ mod tests {
     #[test]
     fn gemini_is_asked_for_one_picture_and_keeps_nothing() {
         let ask = |p: &Params, r: &[(Format, &[u8])]| {
-            let (url, body) = super::request(Lane::Gemini, "一只\"猫\"", p, r);
+            let (url, body) = super::request(Lane::Gemini, "一只\"猫\"", p, r, More::default());
             assert_eq!(url, INTERACTIONS);
             serde_json::from_slice::<Value>(&body).unwrap()
         };
@@ -985,6 +1034,38 @@ mod tests {
         let sent = headers(&Auth::Gemini("AIza-x".into()));
         assert_eq!(header(&sent, "x-goog-api-key"), Some("AIza-x"));
         assert_eq!(header(&sent, "authorization"), None);
+    }
+
+    #[test]
+    fn what_is_painted_and_a_clear_background_are_asked_for_in_each_service_s_way() {
+        let more = More {
+            clear: true,
+            mask: Some(b"abc"),
+        };
+        let two: [(Format, &[u8]); 2] = [(Format::Png, b"de"), (Format::Jpeg, b"de")];
+        let ask = |lane, p: &Params| {
+            let (_, body) = super::request(lane, "猫", p, &two, more);
+            serde_json::from_slice::<Value>(&body).unwrap()
+        };
+        for lane in [Lane::Key, Lane::Account] {
+            let body = ask(lane, &Settings::default().params(lane));
+            assert_eq!(body["background"], "transparent");
+            assert_eq!(body["output_format"], "png");
+            assert_eq!(body["mask"]["image_url"], "data:image/png;base64,YWJj");
+            assert_eq!(body["images"].as_array().unwrap().len(), 2);
+        }
+        let p = gemini("auto", "4K");
+        assert!(p.can());
+        let body = ask(Lane::Gemini, &p);
+        let format = &body["response_format"];
+        assert_eq!(format["background"], "transparent");
+        assert_eq!(format["mime_type"], "image/png", "a JPEG has no background");
+        let is = |n: usize| body["input"][n]["annotations"][0]["reference_type"].as_str();
+        assert_eq!(
+            [is(0), is(1), is(2)],
+            [Some("base_image"), Some("mask"), None]
+        );
+        assert_eq!(body["input"][3]["type"], "text");
     }
 
     #[test]
@@ -1174,7 +1255,7 @@ mod tests {
             quality: quality.into(),
         };
         let ask = |p: &Params, r: &[(Format, &[u8])]| {
-            let (url, body) = super::request(Lane::Account, "一只猫", p, r);
+            let (url, body) = super::request(Lane::Account, "一只猫", p, r, More::default());
             (url, serde_json::from_slice::<Value>(&body).unwrap())
         };
         assert_eq!(

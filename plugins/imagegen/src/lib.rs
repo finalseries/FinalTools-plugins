@@ -1188,7 +1188,9 @@ impl ImageGen {
             .iter()
             .map(|(f, b)| (*f, b.as_slice()))
             .collect();
-        let (url, body) = api::request(job.auth.lane(), &job.prompt, &job.params, &references);
+        let more = api::More::default();
+        let (url, body) =
+            api::request(job.auth.lane(), &job.prompt, &job.params, &references, more);
         host.send(
             &FromPlugin::Http {
                 request,

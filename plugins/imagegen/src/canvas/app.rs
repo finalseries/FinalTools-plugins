@@ -49,6 +49,7 @@ pub fn run(folder: PathBuf, host: PathBuf) {
     Application::with_platform(Rc::new(platform))
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx| {
+            cx.set_reduce_motion(!own_window::hosted::moves());
             theme::set_dark(ways.shared.load().is_some_and(|h| h.dark));
             let options = options(cx);
             let window = cx.open_window(options, move |window, cx| {

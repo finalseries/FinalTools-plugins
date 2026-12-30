@@ -30,6 +30,8 @@ gpui_platform_windows = { version = "=0.3.0", default-features = false, features
 
 [target.'cfg(windows)'.dependencies]
 own-window = { path = "../../crates/own-window", version = "0.0.0" }
+# `windows`' own base, named by what its `implement` writes.
+windows-core = "0.101"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"
@@ -39,6 +41,7 @@ features = [
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_System_Com",
+    "Win32_System_Time",
     "Win32_UI_Shell",
 ]
 

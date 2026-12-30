@@ -1,4 +1,4 @@
-//! The boxes that are typed in.
+//! The box that is typed in.
 
 mod theme {
     pub use crate::canvas::theme::{accent as blue, pale as ink3, selection, text as ink};

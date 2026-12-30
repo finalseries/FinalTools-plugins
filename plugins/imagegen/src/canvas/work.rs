@@ -4,14 +4,17 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::Header;
 
 use super::book::{self, Book, Made};
 use super::net::{Answer, Lost};
-use crate::api::{self, Auth, Format, Lane, Params, Refusal};
+use super::paint::{Paint, Painted};
+use super::rewrite::{self, Wish};
+use crate::api::{self, Auth, Format, Lane, More, Params, Refusal};
 use crate::chatgpt::{self, Session};
 use crate::picture::{self, Origin};
 use crate::shared::Shared;
@@ -19,6 +22,9 @@ use crate::{name, MAX_AT_ONCE, MAX_GEMINI_BYTES, MAX_REFERENCES_BYTES};
 
 /// How long the other process may take to renew the sign-in.
 const RENEWAL: Duration = Duration::from_secs(60);
+
+/// How long better words may take. They are a help, not what was asked for.
+const PATIENCE: Duration = Duration::from_secs(25);
 
 /// What is said of one that was not asked for again.
 pub const STOPPED: &str = "已停止，没有画";
@@ -37,6 +43,10 @@ pub struct Ways {
     pub second: Duration,
 }
 
+/// The better words for the pictures of one press, once somebody asked for them: the first that needs them does, while the
+/// others wait. None within when none came.
+pub type Words = Mutex<Option<Option<String>>>;
+
 /// A picture that is asked for.
 #[derive(Clone, Debug)]
 pub struct Order {
@@ -44,6 +54,10 @@ pub struct Order {
     pub prompt: String,
     pub lane: Lane,
     pub params: Params,
+    /// Where the better words are, if there are to be any.
+    pub words: Option<Arc<Words>>,
+    pub clear: bool,
+    pub paint: Option<Paint>,
     pub recipe: String,
     /// By their names among the copies, the one that is changed first.
     pub references: Vec<String>,
@@ -58,7 +72,9 @@ pub struct Order {
 pub enum News {
     /// There is a limit for each minute: it is asked for again in so many seconds.
     Waits(u64, u32),
-    /// It goes on after that.
+    /// The words for it are said better.
+    Words(u64),
+    /// It is asked for, after any of those.
     Goes(u64),
     /// The picture, or why there is none. It may be made, and not be where the person looks for it.
     Done(u64, Box<Result<(Made, Option<String>), String>>),
@@ -87,11 +103,56 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
     if together > MAX_REFERENCES_BYTES {
         return Err("参考图合计不能超过 20 MB，少接一张".into());
     }
+    let mut params = order.params.clone();
+    let (mut painted, mut mask) = (None, None);
+    if let Some(paint) = &order.paint {
+        if order.references.first() != Some(&paint.of) {
+            return Err("涂的是另一张图：打开现在这张重新涂，或去掉涂抹".into());
+        }
+        const LOST: &str = "涂抹的地方用不了，重新涂一次";
+        let on = Painted::new(&references[0].1, &paint.strokes).ok_or(LOST)?;
+        let sent = on.send(lane).ok_or(LOST)?;
+        params.size = sent.size.unwrap_or_else(|| "auto".into());
+        if lane == Lane::Gemini {
+            params.size = "auto".into();
+        }
+        references[0] = (Format::Png, sent.picture);
+        (painted, mask) = (Some(on), Some(sent.mask));
+    }
+    let mut renewed = false;
+    let said = match &order.words {
+        Some(words) => {
+            tell(News::Words(order.job));
+            // Somebody else's trouble with it is none of this one's.
+            let mut words = words.lock().unwrap_or_else(PoisonError::into_inner);
+            if words.is_none() {
+                let wish = Wish {
+                    pictures: references.len(),
+                    painted: painted.is_some(),
+                    clear: order.clear,
+                };
+                *words = Some(better(ways, &mut auth, &mut renewed, &order.prompt, wish)?);
+            }
+            words.clone().flatten()
+        }
+        None => None,
+    };
+    if order.words.is_some() {
+        if order.stop.load(Ordering::Relaxed) {
+            return Err(STOPPED.into());
+        }
+        tell(News::Goes(order.job));
+    }
     let borrowed: Vec<(Format, &[u8])> = references.iter().map(|r| (r.0, &r.1[..])).collect();
-    let (url, body) = api::request(lane, &order.prompt, &order.params, &borrowed);
+    let more = More {
+        clear: order.clear,
+        mask: mask.as_deref(),
+    };
+    let prompt = said.as_deref().unwrap_or(&order.prompt);
+    let (url, body) = api::request(lane, prompt, &params, &borrowed, more);
     drop(references);
 
-    let (mut retries, mut waited, mut renewed) = (0, 0, false);
+    let (mut retries, mut waited) = (0, 0);
     let paid = if lane == Lane::Account {
         "算进用量"
     } else {
@@ -111,18 +172,24 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
         };
         if answer.status == 200 {
             let made = api::made(lane, &answer.body, chatgpt::sent_at(&answer.headers));
-            return keep(ways, order, made.map_err(|why| why.0)?);
-        }
-        if answer.status == 401 && !renewed {
-            if let Auth::Account { access, account } = &auth {
-                let session = renew(ways, access, account)?;
-                auth = Auth::Account {
-                    access: session.access,
-                    account: session.account,
-                };
-                renewed = true;
-                continue;
+            let mut made = made.map_err(|why| why.0)?;
+            let mut note = None;
+            if let Some(painted) = painted {
+                match painted.keep(&made.bytes) {
+                    Some(bytes) => made.bytes = bytes,
+                    // It is paid for, so it is shown for what it is.
+                    None => {
+                        note = Some("画回来的比例和原图不同，没法只换涂过的地方，这张整张都变了")
+                    }
+                }
+            } else if order.words.is_some() && said.is_none() && rewrite::worth(&order.prompt) {
+                note = Some("这次没改写成，是照你的原话画的");
             }
+            let (made, trouble) = keep(ways, order, made, said)?;
+            return Ok((made, trouble.or(note.map(String::from))));
+        }
+        if answer.status == 401 && fresh(ways, &mut auth, &mut renewed)? {
+            continue;
         }
         match api::refusal(lane, answer.status, &answer.headers, &answer.body) {
             Refusal::Failed { why, .. } => return Err(why),
@@ -145,6 +212,60 @@ fn draw(ways: &Ways, order: &Order, tell: &dyn Fn(News)) -> Result<(Made, Option
                     }
                 }
                 tell(News::Goes(order.job));
+            }
+        }
+    }
+}
+
+/// After a 401: whether there is another sign-in to try with. There is one once at most.
+fn fresh(ways: &Ways, auth: &mut Auth, renewed: &mut bool) -> Result<bool, String> {
+    let Auth::Account { access, account } = &*auth else {
+        return Ok(false);
+    };
+    if *renewed {
+        return Ok(false);
+    }
+    let session = renew(ways, access, account)?;
+    *auth = Auth::Account {
+        access: session.access,
+        account: session.account,
+    };
+    *renewed = true;
+    Ok(true)
+}
+
+/// The person's words, said better. None when nothing of use comes, and an error only when the picture would have the same.
+fn better(
+    ways: &Ways,
+    auth: &mut Auth,
+    renewed: &mut bool,
+    prompt: &str,
+    wish: Wish,
+) -> Result<Option<String>, String> {
+    if !rewrite::worth(prompt) {
+        return Ok(None);
+    }
+    loop {
+        let asked = rewrite::ask(auth, prompt, wish);
+        let (tell, hear) = channel();
+        let post = ways.post.clone();
+        // Left alone when it takes too long.
+        let ask = move || {
+            let _ = tell.send(post(asked.url, &asked.headers, &asked.body));
+        };
+        std::thread::spawn(ask);
+        let answer = match hear.recv_timeout(PATIENCE) {
+            Ok(Ok(answer)) => answer,
+            Ok(Err(_)) | Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                return Ok(None)
+            }
+        };
+        match answer.status {
+            200 => return Ok(rewrite::read(auth.lane(), &answer.body)),
+            401 if fresh(ways, auth, renewed)? => {}
+            status => {
+                eprintln!("the words were not said better: {status}");
+                return Ok(None);
             }
         }
     }
@@ -179,7 +300,12 @@ fn renew(ways: &Ways, access: &str, account: &str) -> Result<Session, String> {
     new.ok_or_else(|| "ChatGPT 登录已失效，在 AI 生图面板里重新登录后再试".into())
 }
 
-fn keep(ways: &Ways, order: &Order, made: api::Made) -> Result<(Made, Option<String>), String> {
+fn keep(
+    ways: &Ways,
+    order: &Order,
+    made: api::Made,
+    better: Option<String>,
+) -> Result<(Made, Option<String>), String> {
     let Some(format) = Format::of(&made.bytes) else {
         let who = order.lane.service();
         return Err(format!("{who} 送来的不是图片，这一张可能已经计费"));
@@ -213,6 +339,7 @@ fn keep(ways: &Ways, order: &Order, made: api::Made) -> Result<(Made, Option<Str
                 size,
                 recipe: order.recipe.clone(),
                 origin,
+                said: better,
                 path,
             };
             Ok((made, said))
@@ -283,6 +410,9 @@ pub mod tests {
             prompt: "猫".into(),
             lane: draw.lane,
             params: draw.params(),
+            words: None,
+            clear: false,
+            paint: None,
             recipe: "r".into(),
             references,
             place: 0,
@@ -370,6 +500,123 @@ pub mod tests {
             ways.shared.load().unwrap().follows(&session(1)),
             "the panel is to take it"
         );
+    }
+
+    /// What the subscription's text model answers.
+    pub fn words(text: &str) -> Answer {
+        let part = json!({"type": "output_text", "text": text});
+        let response = json!({"output": [{"type": "message", "content": [part]}]});
+        let event = json!({"type": "response.completed", "response": response});
+        Answer {
+            status: 200,
+            headers: vec![],
+            body: format!("data: {event}\n\n").into_bytes(),
+        }
+    }
+
+    #[test]
+    fn the_pictures_of_one_press_share_the_better_words() {
+        let folder = Folder::new();
+        let asked = Arc::new(Mutex::new(0));
+        let count = asked.clone();
+        let ways = ways(&folder, move |url, headers, body| {
+            let body: Value = serde_json::from_slice(body).unwrap();
+            // The sign-in ran out as well: the first to find that is the one for the words.
+            if url == chatgpt::TOKEN {
+                let new = chatgpt::tests::tokens("acc", "access-2", "refresh-2");
+                return Ok(Answer {
+                    status: 200,
+                    headers: vec![],
+                    body: new,
+                });
+            }
+            if api::header(headers, "authorization") != Some("Bearer access-2") {
+                return Ok(say(401, json!({})));
+            }
+            if url.ends_with("/responses") {
+                *count.lock().unwrap() += 1;
+                assert_eq!(body["input"][1]["content"][0]["text"], "猫");
+                return Ok(words("一只橘猫，窗边"));
+            }
+            assert_eq!(body["prompt"], "一只橘猫，窗边");
+            Ok(drawn(&png(3, 3, [5; 3])))
+        });
+        let order = Order {
+            words: Some(Arc::default()),
+            ..order(vec![])
+        };
+        std::thread::scope(|s| {
+            let all: Vec<_> = (0..3).map(|_| s.spawn(|| go(&ways, &order).0)).collect();
+            for one in all {
+                let (made, said) = one.join().unwrap().unwrap();
+                assert_eq!(made.said.as_deref(), Some("一只橘猫，窗边"));
+                assert_eq!((made.origin.prompt.as_str(), said), ("猫", None));
+            }
+        });
+        assert_eq!(*asked.lock().unwrap(), 1);
+    }
+
+    #[test]
+    fn without_better_words_it_is_drawn_with_the_person_s() {
+        let folder = Folder::new();
+        let ways = ways(&folder, |url, _, body| {
+            if url.ends_with("/responses") {
+                return Ok(say(500, json!({})));
+            }
+            let body: Value = serde_json::from_slice(body).unwrap();
+            assert_eq!(body["prompt"], "猫");
+            Ok(drawn(&png(3, 3, [5; 3])))
+        });
+        let order = Order {
+            words: Some(Arc::default()),
+            ..order(vec![])
+        };
+        let (made, said) = go(&ways, &order).0.unwrap();
+        assert_eq!(made.said, None);
+        assert!(said.unwrap().contains("原话"));
+    }
+
+    #[test]
+    fn what_is_not_painted_stays_and_paint_is_for_one_picture() {
+        let folder = Folder::new();
+        let ways = ways(&folder, |_, _, body| {
+            let body: Value = serde_json::from_slice(body).unwrap();
+            assert!(body["mask"]["image_url"].is_string());
+            assert_eq!(body["size"], "1152x576");
+            assert_eq!(body["background"], "transparent");
+            let wide = body["prompt"].as_str().unwrap().starts_with('猫');
+            let size = if wide { (60, 30) } else { (30, 30) };
+            Ok(drawn(&png(size.0, size.1, [250, 0, 0])))
+        });
+        let from = ways.book.put(&png(40, 20, [0, 0, 9])).unwrap();
+        let stroke = crate::canvas::paint::Stroke {
+            r: 0.1,
+            points: vec![(0.25, 0.25)],
+        };
+        let order = Order {
+            clear: true,
+            paint: Some(Paint {
+                of: from.clone(),
+                strokes: vec![stroke],
+            }),
+            ..order(vec![from])
+        };
+        let (made, said) = go(&ways, &order).0.unwrap();
+        assert_eq!((made.size, said), ((40, 20), None));
+        let picture = image::open(ways.book.picture(&made.file)).unwrap();
+        let picture = picture.into_rgb8();
+        assert_eq!(picture.get_pixel(10, 10).0, [250, 0, 0]);
+        assert_eq!(picture.get_pixel(30, 10).0, [0, 0, 9]);
+        let other = Order {
+            prompt: "狗".into(),
+            ..order.clone()
+        };
+        let (made, said) = go(&ways, &other).0.unwrap();
+        assert_eq!(made.size, (30, 30));
+        assert!(said.unwrap().contains("整张"));
+        let mut old = order;
+        old.paint.as_mut().unwrap().of = "old.png".into();
+        assert!(go(&ways, &old).0.unwrap_err().contains("重新涂"));
     }
 
     #[test]

@@ -1,26 +1,29 @@
-//! Where everything of a box is, on the canvas and in the window. All of it is counted: nothing is asked of the screen.
+//! Where everything is, on the canvas and in the window. All of it is counted: nothing is asked of the screen.
 
 use super::book::{Board, View};
-use super::graph::{Id, Kind, Link, Node};
+use super::graph::{Draw, Id, Kind, Link, Node};
 
-pub const HEAD: f32 = 34.;
-pub const PAD: f32 = 12.;
-/// The width of a drawing, and of a picture.
-pub const DRAW: f32 = 348.;
-pub const PICTURE: f32 = 220.;
-/// The rows of what goes into a drawing.
-pub const ROWS: [f32; 2] = [24., 30.];
-pub const GAP: f32 = 8.;
-pub const TEXT: f32 = 64.;
-pub const CHIPS: f32 = 26.;
-pub const FOOT: f32 = 30.;
-pub const NAME: f32 = 20.;
-/// How far from the middle of a socket a press is on it.
-pub const NEAR: f32 = 14.;
+/// The side of a square drawing and of a square picture. Others are as large, whatever their shape.
+pub const DRAW: f32 = 224.;
+pub const PICTURE: f32 = 164.;
+/// A card of words, and how its text stands in it.
+pub const WORDS: f32 = 208.;
+pub const PAD: (f32, f32) = (16., 14.);
+pub const LETTER: f32 = 14.;
+pub const LINE: f32 = 22.;
+pub const MOST_LINES: usize = 9;
+/// What is written below a drawing, with the gap above it.
+pub const BELOW: f32 = 46.;
+/// How far from a box its links end.
+pub const OFF: f32 = 10.;
+/// Between a box and the one that goes on from it.
+pub const BESIDE: f32 = 130.;
 /// How near and how far it can be seen from.
 pub const ZOOM: (f32, f32) = (0.15, 2.5);
+/// From farther away nothing can be read.
+pub const FAR: f32 = 0.45;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Area {
     pub x: f32,
     pub y: f32,
@@ -48,7 +51,7 @@ impl Area {
         }
     }
 
-    fn grown(&self, by: f32) -> Area {
+    pub fn grown(&self, by: f32) -> Area {
         Area {
             x: self.x - by,
             y: self.y - by,
@@ -56,49 +59,67 @@ impl Area {
             h: self.h + 2. * by,
         }
     }
-}
 
-/// What somebody can pull at.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Socket {
-    Out,
-    Words,
-    Pictures,
-}
-
-/// The height of a picture that is `wide`, neither too flat nor too tall for a box.
-fn tall(size: Option<(u32, u32)>, wide: f32, none: f32, (least, most): (f32, f32)) -> f32 {
-    match size {
-        Some((w, h)) if w > 0 && h > 0 => (wide * h as f32 / w as f32).clamp(least, most).round(),
-        _ => none,
-    }
-}
-
-/// The height of the part with the picture.
-pub fn picture(board: &Board, node: &Node) -> f32 {
-    match &node.kind {
-        Kind::Words { .. } => 0.,
-        Kind::Picture(given) => {
-            let size = given.file.as_ref().map(|_| given.size);
-            tall(size, PICTURE - 2. * PAD, 120., (90., 280.))
-        }
-        Kind::Draw(_) => {
-            let made = board.results.get(&node.id).and_then(|r| r.now());
-            let size = made.map(|m| m.size);
-            tall(size, DRAW - 2. * PAD, 120., (120., 330.))
+    /// The largest one of this shape in the middle of it.
+    pub fn holds(&self, (w, h): (f32, f32)) -> Area {
+        let k = (self.w / w).min(self.h / h);
+        let (w, h) = (w * k, h * k);
+        Area {
+            x: self.x + (self.w - w) / 2.,
+            y: self.y + (self.h - h) / 2.,
+            w,
+            h,
         }
     }
+}
+
+/// As large as a square of that side, in the shape of the picture unless that is a very long one.
+fn shaped((w, h): (f32, f32), side: f32) -> (f32, f32) {
+    let long = if w > 0. && h > 0. { w / h } else { 1. };
+    let long = long.clamp(0.4, 2.5).sqrt();
+    ((side * long).round(), (side / long).round())
+}
+
+/// The shape a drawing is asked for in, if that is said.
+fn wanted(draw: &Draw) -> Option<(f32, f32)> {
+    let ratio = draw.shape().ratio.split_once(':')?;
+    Some((ratio.0.parse().ok()?, ratio.1.parse().ok()?))
+}
+
+/// About so many lines, with the widths of the letters guessed.
+fn lines(text: &str) -> usize {
+    let room = WORDS - 2. * PAD.0;
+    let line = |line: &str| {
+        let wide = |c: char| if c.is_ascii() { 0.56 } else { 1. } * LETTER;
+        let wide: f32 = line.chars().map(wide).sum();
+        ((wide / (room - LETTER)).ceil() as usize).max(1)
+    };
+    text.lines().map(line).sum::<usize>().clamp(2, MOST_LINES)
+}
+
+/// The size of a picture in pixels, as a box has it.
+fn pixels(board: &Board, node: &Node) -> Option<(f32, f32)> {
+    let size = match &node.kind {
+        Kind::Words { .. } => return None,
+        Kind::Picture(given) => given.file.as_ref().map(|_| given.size)?,
+        Kind::Draw(_) => board.results.get(&node.id)?.now()?.size,
+    };
+    Some((size.0 as f32, size.1 as f32))
 }
 
 pub fn size(board: &Board, node: &Node) -> (f32, f32) {
-    let picture = picture(board, node);
+    let own = pixels(board, node);
     match &node.kind {
-        Kind::Words { w, h, .. } => (*w, *h),
-        Kind::Picture(_) => (PICTURE, HEAD + picture + 4. + NAME + GAP),
-        Kind::Draw(_) => {
-            let rows = ROWS[0] + ROWS[1];
-            let below = GAP + TEXT + GAP + CHIPS + GAP + FOOT + PAD;
-            (DRAW, HEAD + rows + 4. + picture + below)
+        Kind::Words { text } => (WORDS, lines(text) as f32 * LINE + 2. * PAD.1),
+        Kind::Picture(_) => shaped(own.unwrap_or((1., 1.)), PICTURE),
+        Kind::Draw(draw) => {
+            // Until there is one, it is as the picture that is changed.
+            let first = || {
+                let first = *board.graph.references(node.id).first()?;
+                pixels(board, board.graph.node(first)?)
+            };
+            let own = own.or_else(|| wanted(draw)).or_else(first);
+            shaped(own.unwrap_or((1., 1.)), DRAW)
         }
     }
 }
@@ -113,35 +134,38 @@ pub fn area(board: &Board, node: &Node) -> Area {
     }
 }
 
-/// The middle of a socket, if the box has it.
-pub fn socket(board: &Board, node: &Node, which: Socket) -> Option<(f32, f32)> {
-    let draws = matches!(node.kind, Kind::Draw(_));
-    let first = HEAD + ROWS[0] / 2.;
-    let (x, y) = match which {
-        Socket::Out => {
-            let y = if draws { first } else { HEAD / 2. };
-            (size(board, node).0, y)
-        }
-        Socket::Words if draws => (0., first),
-        Socket::Pictures if draws => (0., HEAD + ROWS[0] + ROWS[1] / 2.),
-        _ => return None,
+/// With what is written below it.
+fn whole(board: &Board, node: &Node) -> Area {
+    let area = area(board, node);
+    let below = if matches!(node.kind, Kind::Draw(_)) {
+        BELOW
+    } else {
+        0.
     };
-    Some((node.x + x, node.y + y))
+    Area {
+        h: area.h + below,
+        ..area
+    }
+}
+
+/// Where what goes out of a box begins, and where what goes in ends.
+pub fn out(a: &Area) -> (f32, f32) {
+    (a.x + a.w + OFF, a.y + a.h / 2.)
+}
+
+pub fn into(a: &Area) -> (f32, f32) {
+    (a.x - OFF, a.y + a.h / 2.)
 }
 
 /// Where a link begins and ends.
 pub fn ends(board: &Board, link: Link) -> Option<[(f32, f32); 2]> {
-    let (from, to) = (board.graph.node(link.from)?, board.graph.node(link.to)?);
-    let which = match from.kind {
-        Kind::Words { .. } => Socket::Words,
-        _ => Socket::Pictures,
-    };
-    Some([socket(board, from, Socket::Out)?, socket(board, to, which)?])
+    let area = |id| Some(area(board, board.graph.node(id)?));
+    Some([out(&area(link.from)?), into(&area(link.to)?)])
 }
 
 /// The two points that bend a link.
 pub fn bend([a, b]: [(f32, f32); 2]) -> [(f32, f32); 2] {
-    let by = ((b.0 - a.0).abs() / 2.).clamp(50., 260.);
+    let by = ((b.0 - a.0).abs() / 2.).clamp(46., 260.);
     [(a.0 + by, a.1), (b.0 - by, b.1)]
 }
 
@@ -170,14 +194,15 @@ pub fn away(ends: [(f32, f32); 2], at: (f32, f32)) -> f32 {
 /// The box there, the one on top.
 pub fn over(board: &Board, at: (f32, f32)) -> Option<Id> {
     let mut nodes = board.graph.nodes.iter().rev();
-    nodes.find(|n| area(board, n).has(at)).map(|n| n.id)
+    let near = |n: &&Node| area(board, n).grown(8.).has(at);
+    nodes.find(near).map(|n| n.id)
 }
 
 /// The nearest place at or below this one where a box of this size is on no other.
 pub fn free(board: &Board, (x, mut y): (f32, f32), (w, h): (f32, f32)) -> (f32, f32) {
     loop {
         let own = Area { x, y, w, h }.grown(15.);
-        let in_way = board.graph.nodes.iter().map(|n| area(board, n));
+        let in_way = board.graph.nodes.iter().map(|n| whole(board, n));
         match in_way
             .filter(|a| a.meets(&own))
             .map(|a| a.y + a.h)
@@ -207,31 +232,27 @@ impl View {
         self.y += before.1 - after.1;
     }
 
-    /// All of these boxes in a window of this size, with room for what lies on it.
-    pub fn fit(board: &Board, ids: Option<&[Id]>, (w, h): (f32, f32)) -> View {
+    /// All of it in this part of a window.
+    pub fn fit(board: &Board, room: &Area) -> View {
         let mut all: Option<(f32, f32, f32, f32)> = None;
         for n in &board.graph.nodes {
-            if ids.is_none_or(|ids| ids.contains(&n.id)) {
-                let a = area(board, n);
-                let new = (a.x, a.y, a.x + a.w, a.y + a.h);
-                all = Some(all.map_or(new, |o| {
-                    (
-                        o.0.min(new.0),
-                        o.1.min(new.1),
-                        o.2.max(new.2),
-                        o.3.max(new.3),
-                    )
-                }));
-            }
+            let a = whole(board, n);
+            let new = (a.x, a.y, a.x + a.w, a.y + a.h);
+            all = Some(all.map_or(new, |o| {
+                (
+                    o.0.min(new.0),
+                    o.1.min(new.1),
+                    o.2.max(new.2),
+                    o.3.max(new.3),
+                )
+            }));
         }
         let (left, top, right, bottom) = all.unwrap_or((0., 0., 600., 300.));
-        let (side, above, below) = (50., 76., 84.);
-        let room = ((w - 2. * side).max(100.), (h - above - below).max(100.));
-        let k = (room.0 / (right - left)).min(room.1 / (bottom - top));
-        let k = k.clamp(ZOOM.0, 1.);
+        let k = (room.w / (right - left)).min(room.h / (bottom - top));
+        let k = k.clamp(ZOOM.0, 1.1);
         View {
-            x: (left + right) / 2. - w / 2. / k,
-            y: (top + bottom) / 2. - (above + room.1 / 2.) / k,
+            x: (left + right) / 2. - (room.x + room.w / 2.) / k,
+            y: (top + bottom) / 2. - (room.y + room.h / 2.) / k,
             k,
         }
     }
@@ -242,22 +263,27 @@ mod tests {
     use super::*;
     use crate::canvas::book::tests::made;
     use crate::canvas::graph::tests::{draw, words};
-    use crate::canvas::graph::{Draw, Graph};
+    use crate::canvas::graph::Graph;
+
+    fn node(board: &Board, id: Id) -> &Node {
+        board.graph.node(id).unwrap()
+    }
 
     #[test]
-    fn a_link_goes_from_socket_to_socket_and_is_found_there() {
+    fn a_link_goes_from_box_to_box_and_is_found_there() {
         let board = Board::new(Graph::example(&Draw::default()));
         let g = &board.graph;
         for link in &g.links {
             let [a, b] = ends(&board, *link).unwrap();
-            let from = area(&board, g.node(link.from).unwrap());
-            assert_eq!(a.0, from.x + from.w);
-            assert_eq!(b.0, g.node(link.to).unwrap().x);
+            let from = area(&board, node(&board, link.from));
+            assert_eq!(a.0, from.x + from.w + OFF);
+            assert_eq!(b.0, node(&board, link.to).x - OFF);
+            assert!(b.0 > a.0 + 40.);
             assert!(away([a, b], a) < 0.1 && away([a, b], b) < 0.1);
             assert!(away([a, b], ((a.0 + b.0) / 2., (a.1 + b.1) / 2.)) < 1.);
             assert!(away([a, b], (a.0, a.1 + 80.)) > 20.);
         }
-        let all: Vec<Area> = g.nodes.iter().map(|n| area(&board, n)).collect();
+        let all: Vec<Area> = g.nodes.iter().map(|n| whole(&board, n)).collect();
         for (n, one) in all.iter().enumerate() {
             assert!(all[n + 1..].iter().all(|o| !o.meets(one)));
         }
@@ -267,30 +293,55 @@ mod tests {
     fn a_new_box_is_on_no_other() {
         let mut board = Board::new(Graph::default());
         for _ in 0..3 {
-            let (x, y) = free(&board, (0., 0.), (DRAW, 300.));
+            let (x, y) = free(&board, (0., 0.), (DRAW, DRAW));
             board.graph.add(x, y, draw(""));
         }
-        let all: Vec<Area> = board.graph.nodes.iter().map(|n| area(&board, n)).collect();
+        let nodes = board.graph.nodes.iter();
+        let all: Vec<Area> = nodes.map(|n| whole(&board, n)).collect();
         assert!(!all[0].meets(&all[1]) && !all[1].meets(&all[2]) && !all[0].meets(&all[2]));
         assert_eq!(over(&board, (5., 5.)), Some(1));
-        assert_eq!(over(&board, (-5., 5.)), None);
+        assert_eq!(over(&board, (-9., 5.)), None);
     }
 
     #[test]
-    fn a_drawing_is_as_tall_as_its_picture() {
+    fn a_drawing_has_the_shape_of_its_picture_or_of_what_is_asked_for() {
         let mut board = Board::new(Graph::default());
         let id = board.graph.add(0., 0., draw(""));
-        let high = |board: &Board| size(board, board.graph.node(id).unwrap()).1;
-        let empty = high(&board);
+        let of = |board: &Board, id| size(board, node(board, id));
+        assert_eq!(of(&board, id), (DRAW, DRAW));
+        board.graph.draw_mut(id).unwrap().shape = "2:3".into();
+        let (w, h) = of(&board, id);
+        assert!((h / w - 1.5).abs() < 0.02);
         let mut wide = made("a", "");
         wide.size = (2048, 1152);
         board.results.entry(id).or_default().add(wide, true);
-        let with = high(&board);
-        assert!((with - empty - ((DRAW - 2. * PAD) * 9. / 16. - 120.)).abs() < 1.);
+        let (w, h) = of(&board, id);
+        assert!((w / h - 16. / 9.).abs() < 0.02);
+        assert!((w * h / (DRAW * DRAW) - 1.).abs() < 0.02, "and is as large");
+        // One that goes on from it is like it.
+        let next = board.graph.add(600., 0., draw(""));
+        board.graph.link(id, next).unwrap();
+        assert_eq!(of(&board, next), (w, h));
         let mut long = made("b", "");
         long.size = (10, 4000);
         board.results.entry(id).or_default().add(long, true);
-        assert_eq!(high(&board), empty + 330. - 120.);
+        let (w, h) = of(&board, id);
+        assert!(w > 130. && h < 360.);
+    }
+
+    #[test]
+    fn a_card_is_as_tall_as_its_words() {
+        let mut board = Board::new(Graph::default());
+        let texts = ["", "猫", &"长".repeat(40), &"长".repeat(4000)];
+        let high: Vec<f32> = texts
+            .iter()
+            .map(|t| {
+                let id = board.graph.add(0., 0., words(t));
+                size(&board, node(&board, id)).1
+            })
+            .collect();
+        assert_eq!(high[0], high[1]);
+        assert!(high[2] > high[1] && high[3] > high[2] && high[3] < 230.);
     }
 
     #[test]
@@ -315,22 +366,37 @@ mod tests {
     fn everything_is_in_sight() {
         let mut board = Board::new(Graph::default());
         for n in 0..6 {
-            board
-                .graph
-                .add(n as f32 * 900., n as f32 * -300., words("猫"));
+            let at = (n as f32 * 900., n as f32 * -300.);
+            board.graph.add(at.0, at.1, words("猫"));
         }
-        let room = (1200., 800.);
-        let view = View::fit(&board, None, room);
+        let room = Area {
+            x: 300.,
+            y: 70.,
+            w: 900.,
+            h: 600.,
+        };
+        let view = View::fit(&board, &room);
         for n in &board.graph.nodes {
             let a = area(&board, n);
             let (x, y) = view.screen((a.x, a.y));
             let (r, b) = view.screen((a.x + a.w, a.y + a.h));
             assert!(
-                x >= 49. && y >= 75. && r <= 1151. && b <= 717.,
+                x >= 299. && y >= 69. && r <= 1201. && b <= 671.,
                 "{x} {y} {r} {b}"
             );
         }
-        assert_eq!(View::fit(&board, Some(&[1]), room).k, 1.);
-        View::fit(&Board::default(), None, room);
+        View::fit(&Board::default(), &room);
+    }
+
+    #[test]
+    fn a_picture_lies_whole_in_the_middle() {
+        let room = Area {
+            x: 10.,
+            y: 0.,
+            w: 100.,
+            h: 100.,
+        };
+        let a = room.holds((40., 20.));
+        assert_eq!((a.x, a.y, a.w, a.h), (10., 25., 100., 50.));
     }
 }

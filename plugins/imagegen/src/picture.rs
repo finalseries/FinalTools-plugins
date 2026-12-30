@@ -460,6 +460,12 @@ fn in_png(png: Vec<u8>, origin: &Origin) -> Vec<u8> {
     out
 }
 
+/// Whether a picture's beginning has such a packet, which may be cut off there.
+pub fn mentions_origin(beginning: &[u8]) -> bool {
+    let has = |what: &[u8]| beginning.windows(what.len()).any(|w| w == what);
+    has(NAMESPACE.as_bytes())
+}
+
 /// What [`with_origin`] wrote into a picture, if it is there.
 pub fn origin(picture: &[u8]) -> Option<Origin> {
     let in_jpeg = segments(picture)

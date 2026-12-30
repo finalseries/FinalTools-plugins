@@ -1,8 +1,12 @@
 //! What is on the canvas: boxes of words, pictures and drawings, and what goes from one into another. Nothing here is of
 //! the screen or of a service, so all of it can be tried without either.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
+use super::paint::Paint;
+use super::rewrite;
 use crate::api::{
     self, Lane, Params, Settings, ACCOUNT_MODEL, GEMINI_MODELS, MAX_PROMPT, MODELS, QUALITIES,
     RESOLUTIONS,
@@ -13,10 +17,6 @@ pub type Id = u32;
 
 /// Pictures asked for with one press, at most.
 pub const MAX_COUNT: u32 = 4;
-
-/// The usual size of a box of words, and the smallest it can be pulled to.
-pub const WORDS: (f32, f32) = (260., 150.);
-pub const LEAST: (f32, f32) = (180., 100.);
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Node {
@@ -30,7 +30,7 @@ pub struct Node {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Kind {
-    Words { text: String, w: f32, h: f32 },
+    Words { text: String },
     Picture(Given),
     Draw(Draw),
 }
@@ -47,6 +47,9 @@ pub struct Given {
     /// In pixels.
     #[serde(default)]
     pub size: (u32, u32),
+    /// The file it is a copy of, if that is one of the library's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 /// A picture that a service is to make.
@@ -61,6 +64,19 @@ pub struct Draw {
     /// An [`api::Shape::ratio`].
     pub shape: String,
     pub count: u32,
+    /// The words are said better before they are sent, see [`rewrite`].
+    #[serde(default = "yes")]
+    pub rewrite: bool,
+    /// With nothing behind it.
+    #[serde(default)]
+    pub clear: bool,
+    /// What of the first picture is changed. All of it when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paint: Option<Paint>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Draw {
@@ -72,6 +88,9 @@ impl Default for Draw {
             quality: QUALITIES[0].0.into(),
             shape: "auto".into(),
             count: 1,
+            rewrite: true,
+            clear: false,
+            paint: None,
         }
     }
 }
@@ -106,6 +125,7 @@ impl Draw {
         if !has {
             self.quality = self.qualities()[0].0.into();
         }
+        self.clear &= self.params().can();
     }
 
     fn settings(&self) -> Settings {
@@ -126,8 +146,19 @@ impl Draw {
         self.settings().params(self.lane)
     }
 
+    /// US dollars for all it asks for, where that is known.
+    pub fn price(&self) -> Option<f64> {
+        let one = api::price(&self.params())?;
+        let words = if self.rewrite {
+            rewrite::GEMINI_PRICE
+        } else {
+            0.
+        };
+        Some(one * f64::from(self.count) + words)
+    }
+
     /// What an unknown or a damaged file may hold is as at the beginning.
-    fn mend(&mut self) {
+    pub fn mend(&mut self) {
         if !OFFERED
             .iter()
             .any(|o| (o.0, o.1) == (self.lane, &self.model))
@@ -138,6 +169,10 @@ impl Draw {
         let (lane, model) = (self.lane, self.model.clone());
         self.take_model(lane, &model);
         self.count = self.count.clamp(1, MAX_COUNT);
+        if let Some(paint) = &mut self.paint {
+            paint.mend();
+        }
+        self.paint.take_if(|p| p.strokes.is_empty());
     }
 }
 
@@ -184,7 +219,7 @@ impl Graph {
     /// What is written in a box, where something can be.
     pub fn text(&self, id: Id) -> Option<&str> {
         match &self.node(id)?.kind {
-            Kind::Words { text, .. } => Some(text),
+            Kind::Words { text } => Some(text),
             Kind::Draw(draw) => Some(&draw.text),
             Kind::Picture(_) => None,
         }
@@ -192,7 +227,7 @@ impl Graph {
 
     pub fn text_mut(&mut self, id: Id) -> Option<&mut String> {
         match &mut self.node_mut(id)?.kind {
-            Kind::Words { text, .. } => Some(text),
+            Kind::Words { text } => Some(text),
             Kind::Draw(draw) => Some(&mut draw.text),
             Kind::Picture(_) => None,
         }
@@ -314,15 +349,6 @@ impl Graph {
         self.links.retain(|l| *l != link);
     }
 
-    /// The picture of `from` becomes the one that `to` changes.
-    pub fn put_first(&mut self, from: Id, to: Id) {
-        let link = Link { from, to };
-        if let Some(at) = self.links.iter().position(|l| *l == link) {
-            self.links.remove(at);
-            self.links.insert(0, link);
-        }
-    }
-
     /// All that is asked for: the words that go into it, and then its own.
     pub fn prompt(&self, id: Id) -> String {
         let own = self.text(id).into_iter();
@@ -342,6 +368,11 @@ impl Graph {
             Some("提示词太长，最多 32000 个字符")
         } else if self.references(id).iter().any(empty) {
             Some("接着的图片节点还没选图")
+        } else if self
+            .draw(id)
+            .is_some_and(|d| d.paint.is_some() && !d.params().can())
+        {
+            Some("Nano Banana Pro 不能只改涂过的地方，换个模型")
         } else {
             None
         }
@@ -408,14 +439,17 @@ impl Graph {
         let p = draw.params();
         let references = self.references(id);
         let references = references.iter().map(|r| picture(*r).unwrap_or_default());
-        let parts = [self.prompt(id), p.model, p.size, p.quality];
+        let how = format!("{}{}", u8::from(draw.rewrite), u8::from(draw.clear));
+        let parts = [self.prompt(id), p.model, p.size, p.quality, how];
         // FNV-1a, which is the same in every version of the program.
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut add = |b: u8| hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
         for part in parts.into_iter().chain(references) {
             for b in part.bytes().chain([0xff]) {
-                hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+                add(b);
             }
         }
+        draw.paint.iter().flat_map(Paint::bytes).for_each(add);
         format!("{hash:016x}")
     }
 
@@ -427,19 +461,7 @@ impl Graph {
             seen.push(n.id);
             match &mut n.kind {
                 Kind::Draw(draw) => draw.mend(),
-                Kind::Words { w, h, .. } => {
-                    *w = if w.is_finite() {
-                        w.max(LEAST.0)
-                    } else {
-                        WORDS.0
-                    };
-                    *h = if h.is_finite() {
-                        h.max(LEAST.1)
-                    } else {
-                        WORDS.1
-                    };
-                }
-                Kind::Picture(_) => {}
+                Kind::Words { .. } | Kind::Picture(_) => {}
             }
             new
         });
@@ -463,7 +485,8 @@ impl Graph {
         Some(short)
     }
 
-    /// What somebody sees who has never been here: words, a drawing of them, and one that goes on from it.
+    /// Words, a drawing of them, and one that goes on from it.
+    #[cfg(test)]
     pub fn example(draw: &Draw) -> Graph {
         let mut graph = Graph::default();
         let with = |text: &str| {
@@ -474,14 +497,9 @@ impl Graph {
             })
         };
         let text = "窗边打盹的橘猫，水彩，光线柔和".into();
-        let (w, h) = WORDS;
-        let words = graph.add(0., 40., Kind::Words { text, w, h });
-        let first = graph.add(w + 90., 0., with(""));
-        let next = graph.add(
-            w + 90. + 348. + 90.,
-            0.,
-            with("换成下雪的晚上，猫和构图不变"),
-        );
+        let words = graph.add(0., 76., Kind::Words { text });
+        let first = graph.add(338., 0., with(""));
+        let next = graph.add(692., 0., with("换成下雪的晚上，猫和构图不变"));
         graph.links = vec![
             Link {
                 from: words,
@@ -498,15 +516,11 @@ impl Graph {
 
 #[cfg(test)]
 pub mod tests {
+    use super::super::paint::Stroke;
     use super::*;
 
     pub fn words(text: &str) -> Kind {
-        let (w, h) = WORDS;
-        Kind::Words {
-            text: text.into(),
-            w,
-            h,
-        }
+        Kind::Words { text: text.into() }
     }
 
     pub fn draw(text: &str) -> Kind {
@@ -605,17 +619,67 @@ pub mod tests {
             recipe(&g),
             "what is farther away counts by its picture"
         );
-        g.put_first(b, d);
+        g.links.reverse();
         assert_eq!(g.references(d), [b, c]);
         assert_ne!(first, recipe(&g), "another one is changed");
-        g.put_first(c, d);
+        g.links.reverse();
         assert_eq!(first, recipe(&g));
         assert_ne!(first, g.recipe(d, |id| Some(format!("{id} new"))));
         g.draw_mut(d).unwrap().count = 3;
         assert_eq!(first, recipe(&g));
         g.draw_mut(d).unwrap().shape = "1:1".into();
         assert_ne!(first, recipe(&g));
+        g.draw_mut(d).unwrap().shape = "auto".into();
+        assert_eq!(first, recipe(&g));
+        let changes: [fn(&mut Draw); 3] = [
+            |d| d.rewrite = false,
+            |d| d.clear = true,
+            |d| d.paint = Some(painted()),
+        ];
+        for change in changes {
+            let mut g = g.clone();
+            change(g.draw_mut(d).unwrap());
+            assert_ne!(first, recipe(&g));
+        }
         assert_ne!(g.recipe(a, made), g.recipe(b, made));
+    }
+
+    fn painted() -> Paint {
+        let stroke = Stroke {
+            r: 0.1,
+            points: vec![(0.5, 0.5)],
+        };
+        Paint {
+            of: "a.png".into(),
+            strokes: vec![stroke],
+        }
+    }
+
+    #[test]
+    fn what_a_model_cannot_do_is_not_asked_of_it() {
+        let mut g = Graph::default();
+        let id = g.add(0., 0., draw("猫"));
+        let draw = g.draw_mut(id).unwrap();
+        (draw.clear, draw.paint) = (true, Some(painted()));
+        draw.take_model(Lane::Gemini, GEMINI_MODELS[0].0);
+        assert!(draw.clear);
+        assert_eq!(g.lacks(id), None);
+        let draw = g.draw_mut(id).unwrap();
+        draw.take_model(Lane::Gemini, GEMINI_MODELS[1].0);
+        assert!(!draw.clear);
+        assert!(g.lacks(id).unwrap().contains("涂过"));
+    }
+
+    #[test]
+    fn the_price_is_of_all_that_is_asked_for() {
+        let mut draw = Draw::default();
+        assert_eq!(draw.price(), None, "a subscription has none");
+        draw.take_model(Lane::Gemini, GEMINI_MODELS[1].0);
+        (draw.count, draw.rewrite) = (3, false);
+        let plain = draw.price().unwrap();
+        assert!((plain - 0.402).abs() < 1e-9);
+        draw.rewrite = true;
+        assert!(draw.price().unwrap() > plain);
     }
 
     #[test]

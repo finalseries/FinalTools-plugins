@@ -8,24 +8,30 @@ use serde_json::{json, Value};
 
 use super::*;
 use crate::canvas::book::tests::png;
+use crate::canvas::library::tests::made as in_library;
 use crate::canvas::net::{Answer, Lost};
-use crate::canvas::work::tests::{drawn, say, ways};
+use crate::canvas::work::tests::{drawn, say, ways, words};
 use crate::shared::tests::Folder;
 
 type Cx<'a> = &'a mut VisualTestContext;
-type Asked = (String, usize, Sender<Option<Answer>>);
+/// What was asked for, how many pictures went with it and whether some of the first is painted, and who waits for it.
+type Asked = (String, usize, bool, Sender<Option<Answer>>);
 
-/// Each request waits here until the test answers it.
+/// Each request for a picture waits here until the test answers it. What is rewritten comes back at once.
 fn service(folder: &Folder) -> (Ways, Receiver<Asked>) {
     let (tx, rx) = channel::<Asked>();
     let tx = Mutex::new(tx);
-    let ways = ways(folder, move |_, _, body| {
+    let ways = ways(folder, move |url, _, body| {
         let body: Value = serde_json::from_slice(body).unwrap();
+        if url.ends_with("/responses") {
+            return Ok(words("说得更清楚"));
+        }
         let prompt = body["prompt"].as_str().unwrap().to_string();
         let pictures = body["images"].as_array().map_or(0, Vec::len);
         let (answer, answered) = channel();
         let tx = tx.lock().unwrap().clone();
-        tx.send((prompt, pictures, answer)).unwrap();
+        tx.send((prompt, pictures, body["mask"].is_object(), answer))
+            .unwrap();
         answered.recv().ok().flatten().ok_or(Lost::Silent)
     });
     (ways, rx)
@@ -33,11 +39,28 @@ fn service(folder: &Folder) -> (Ways, Receiver<Asked>) {
 
 fn open<'a>(ways: &Ways, folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
     cx.executor().allow_parking();
+    cx.update(|cx| cx.set_reduce_motion(true));
     let (ways, place) = (ways.clone(), app::place(&folder.0));
     let (desk, cx) =
         cx.add_window_view(|window, cx| Desk::new(ways, place, PathBuf::new(), window, cx));
     cx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(900.)));
     cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (desk, cx)
+}
+
+/// With words on the canvas, a drawing of them, and one that goes on from that, which are drawn as they are said.
+fn begin<'a>(ways: &Ways, folder: &Folder, cx: &'a mut TestAppContext) -> (Entity<Desk>, Cx<'a>) {
+    let (desk, cx) = open(ways, folder, cx);
+    desk.update(cx, |d, cx| {
+        let draw = Draw {
+            rewrite: false,
+            ..d.usual()
+        };
+        let path = d.path.clone();
+        d.put(path, Board::new(Graph::example(&draw)));
+        cx.notify();
+    });
     cx.run_until_parked();
     (desk, cx)
 }
@@ -48,17 +71,32 @@ fn see<T>(desk: &Entity<Desk>, cx: Cx, what: impl FnOnce(&mut Desk) -> T) -> T {
 
 /// Where a place on the canvas is in the window.
 fn on(desk: &Entity<Desk>, at: (f32, f32), cx: Cx) -> Point<Pixels> {
-    let (x, y) = see(desk, cx, |d| d.view.screen(at));
+    let (x, y) = see(desk, cx, |d| d.eye.screen(at));
     gpui::point(gpui::px(x), gpui::px(y))
 }
 
-fn socket(desk: &Entity<Desk>, id: Id, which: Socket, cx: Cx) -> Point<Pixels> {
+fn middle(desk: &Entity<Desk>, id: Id, cx: Cx) -> Point<Pixels> {
     let at = see(desk, cx, |d| {
-        layout::socket(&d.board, d.board.graph.node(id).unwrap(), which).unwrap()
+        let a = layout::area(&d.board, d.board.graph.node(id).unwrap());
+        (a.x + a.w / 2., a.y + a.h / 2.)
     });
     on(desk, at, cx)
 }
 
+/// The button that goes on from the box that is picked.
+fn out(desk: &Entity<Desk>, id: Id, cx: Cx) -> Point<Pixels> {
+    let at = see(desk, cx, |d| {
+        layout::out(&layout::area(&d.board, d.board.graph.node(id).unwrap()))
+    });
+    on(desk, at, cx)
+}
+
+fn click(at: Point<Pixels>, cx: Cx) {
+    cx.simulate_click(at, Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[track_caller]
 fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: Cx) {
     let none = Modifiers::default();
     cx.simulate_mouse_down(from, MouseButton::Left, none);
@@ -69,6 +107,7 @@ fn drag(from: Point<Pixels>, to: Point<Pixels>, cx: Cx) {
     cx.run_until_parked();
 }
 
+#[track_caller]
 fn until(desk: &Entity<Desk>, cx: Cx, what: impl Fn(&Desk) -> bool) {
     for _ in 0..500 {
         cx.run_until_parked();
@@ -87,57 +126,65 @@ fn links(desk: &Entity<Desk>, cx: Cx) -> Vec<(Id, Id)> {
     })
 }
 
+fn text(id: Id) -> impl Fn(&mut Desk) -> String {
+    move |d| d.board.graph.text(id).unwrap().to_string()
+}
+
 const LONG: Duration = Duration::from_secs(10);
+const NOWHERE: Point<Pixels> = Point {
+    x: gpui::px(420.),
+    y: gpui::px(690.),
+};
 
 #[gpui::test]
 fn boxes_are_moved_and_linked_and_it_all_goes_back(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, _asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
-    // The example: words into a drawing, and that into another.
+    let (desk, cx) = begin(&ways, &folder, cx);
     assert_eq!(links(&desk, cx), [(1, 2), (2, 3)]);
     let first = see(&desk, cx, |d| d.board.graph.clone());
 
-    let head = |d: &mut Desk, id| {
-        let n = d.board.graph.node(id).unwrap();
-        (n.x + 120., n.y + 15.)
-    };
-    let from = see(&desk, cx, |d| head(d, 1));
-    let (from, to) = (
-        on(&desk, from, cx),
-        on(&desk, (from.0 - 30., from.1 + 60.), cx),
-    );
+    let from = middle(&desk, 1, cx);
+    let k = see(&desk, cx, |d| d.eye.k);
+    let to = gpui::point(from.x - gpui::px(30. * k), from.y);
     drag(from, to, cx);
-    let moved = see(&desk, cx, |d| {
-        (d.board.graph.node(1).unwrap().x, d.picked.clone())
-    });
-    assert_eq!(moved, (-30., vec![1]));
+    let x = see(&desk, cx, |d| d.board.graph.node(1).unwrap().x);
+    assert_eq!((x, see(&desk, cx, |d| d.picked.len())), (-30., 0));
 
     // Words into the second drawing as well.
-    let (from, to) = (
-        socket(&desk, 1, Socket::Out, cx),
-        socket(&desk, 3, Socket::Words, cx),
-    );
+    let at = middle(&desk, 1, cx);
+    click(at, cx);
+    assert_eq!(see(&desk, cx, |d| d.picked.clone()), [1]);
+    let (from, to) = (out(&desk, 1, cx), middle(&desk, 3, cx));
     drag(from, to, cx);
     assert_eq!(links(&desk, cx), [(1, 2), (2, 3), (1, 3)]);
-    // It cannot go round.
-    let (from, to) = (
-        socket(&desk, 3, Socket::Out, cx),
-        socket(&desk, 2, Socket::Pictures, cx),
-    );
-    drag(from, to, cx);
-    assert!(see(&desk, cx, |d| d.said.contains("绕成一圈")));
-    // Its end is taken off.
-    let (from, to) = (
-        socket(&desk, 3, Socket::Words, cx),
-        gpui::point(gpui::px(500.), gpui::px(700.)),
-    );
-    drag(from, to, cx);
-    assert_eq!(links(&desk, cx), [(1, 2), (2, 3)]);
-    // Let go on nothing, a wire makes the box it needs.
-    let from = socket(&desk, 1, Socket::Out, cx);
-    drag(from, to, cx);
-    assert_eq!(links(&desk, cx), [(1, 2), (2, 3), (1, 4)]);
+    // It cannot go round. Without a picture there is nothing to pull.
+    desk.update(cx, |d, cx| {
+        d.hold = Some(Hold::Wire(Wire {
+            id: 3,
+            from: (0., 0.),
+            at: (400., 100.),
+        }));
+        assert_eq!(d.aimed(), None);
+        d.release(NOWHERE, true, cx);
+        assert!(d.said.contains("绕成一圈"));
+    });
+    // A press on a link picks it, and it can be taken away.
+    let on_link = see(&desk, cx, |d| {
+        let link = Link { from: 1, to: 2 };
+        let [a, b] = layout::ends(&d.board, link).unwrap();
+        ((a.0 + b.0) / 2., (a.1 + b.1) / 2.)
+    });
+    let at = on(&desk, on_link, cx);
+    click(at, cx);
+    cx.simulate_keystrokes("delete");
+    assert_eq!(links(&desk, cx), [(2, 3), (1, 3)]);
+    // Let go on nothing, a link makes the drawing it needs.
+    let at = middle(&desk, 1, cx);
+    click(at, cx);
+    let from = out(&desk, 1, cx);
+    drag(from, NOWHERE, cx);
+    assert_eq!(links(&desk, cx), [(2, 3), (1, 3), (1, 4)]);
     assert!(see(&desk, cx, |d| d.board.graph.draw(4).is_some()));
 
     cx.simulate_keystrokes("escape ctrl-z ctrl-z ctrl-z ctrl-z");
@@ -147,56 +194,251 @@ fn boxes_are_moved_and_linked_and_it_all_goes_back(cx: &mut TestAppContext) {
     assert_eq!(nodes, first.nodes);
     assert_eq!(links(&desk, cx), [(1, 2), (2, 3)]);
     cx.simulate_keystrokes("ctrl-y ctrl-y ctrl-y ctrl-shift-z");
-    assert_eq!(links(&desk, cx), [(1, 2), (2, 3), (1, 4)]);
+    assert_eq!(links(&desk, cx), [(2, 3), (1, 3), (1, 4)]);
 }
 
 #[gpui::test]
 fn what_is_typed_is_one_step_and_is_there_next_time(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, _asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
-    let inside = see(&desk, cx, |d| {
-        let n = d.board.graph.node(1).unwrap();
-        (n.x + 100., n.y + 100.)
-    });
-    let at = on(&desk, inside, cx);
-    cx.simulate_click(at, Modifiers::default());
+    let (desk, cx) = begin(&ways, &folder, cx);
+    let at = middle(&desk, 1, cx);
+    click(at, cx);
+    // The box at the bottom has its words, and they are written there.
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("雪地里的狐狸f");
-    let text = |d: &mut Desk| d.board.graph.text(1).unwrap().to_string();
-    assert_eq!(see(&desk, cx, text), "雪地里的狐狸f");
-    // Keys that do something to a box are only letters here.
+    assert_eq!(see(&desk, cx, text(1)), "雪地里的狐狸f");
+    // Once somebody types, keys that do something to a card are only for the text.
     cx.simulate_keystrokes("backspace");
-    assert_eq!(see(&desk, cx, text), "雪地里的狐狸");
+    assert_eq!(see(&desk, cx, text(1)), "雪地里的狐狸");
     cx.simulate_keystrokes("escape ctrl-z");
-    assert!(see(&desk, cx, text).contains("橘猫"));
-    cx.simulate_keystrokes("ctrl-y delete");
+    assert!(see(&desk, cx, text(1)).contains("橘猫"));
+    cx.simulate_keystrokes("ctrl-y");
+    let at = middle(&desk, 1, cx);
+    click(at, cx);
+    cx.simulate_keystrokes("delete");
     assert_eq!(see(&desk, cx, |d| d.board.graph.nodes.len()), 2);
-    cx.simulate_keystrokes("ctrl-z");
-    assert_eq!(see(&desk, cx, text), "雪地里的狐狸");
+    // What was typed for nothing yet is not what the card said.
+    assert_eq!(
+        cx.update(|_, cx| desk.read(cx).field.read(cx).text().to_string()),
+        ""
+    );
+    desk.update(cx, |d, cx| d.do_after(cx));
+    assert_eq!(see(&desk, cx, text(1)), "雪地里的狐狸");
     cx.executor().advance_clock(SAVE * 2);
     cx.run_until_parked();
     let list = ways.book.list();
     assert_eq!((list.len(), list[0].title.as_str()), (1, "雪地里的狐狸"));
     let (again, cx) = open(&ways, &folder, cx);
-    assert_eq!(see(&again, cx, text), "雪地里的狐狸");
+    assert_eq!(see(&again, cx, text(1)), "雪地里的狐狸");
+}
+
+#[gpui::test]
+fn a_line_on_an_empty_canvas_is_drawn_and_then_changed(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, asked) = service(&folder);
+    let (desk, cx) = open(&ways, &folder, cx);
+    assert!(see(&desk, cx, |d| d.board.graph.nodes.is_empty()));
+    cx.simulate_input("一只猫");
+    cx.simulate_keystrokes("enter");
+    let (prompt, pictures, painted, answer) = asked.recv_timeout(LONG).unwrap();
+    assert_eq!(
+        (prompt.as_str(), pictures, painted),
+        ("说得更清楚", 0, false)
+    );
+    answer
+        .send(Some(drawn(&png(40, 40, [200, 10, 10]))))
+        .unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    see(&desk, cx, |d| {
+        let made = d.made(1).unwrap();
+        assert_eq!(made.said.as_deref(), Some("说得更清楚"));
+        assert_eq!(made.origin.prompt, "一只猫", "the person's own words stay");
+        assert_eq!(d.board.graph.text(1), Some("一只猫"));
+        assert!(d.board.right(1) && d.picked == [1]);
+    });
+    // The button beside it goes on from it, and the box is for that one.
+    let at = out(&desk, 1, cx);
+    click(at, cx);
+    assert_eq!(links(&desk, cx), [(1, 2)]);
+    cx.simulate_input("戴上帽子");
+    cx.simulate_keystrokes("enter");
+    let (_, pictures, _, answer) = asked.recv_timeout(LONG).unwrap();
+    assert_eq!(pictures, 1);
+    answer.send(Some(drawn(&png(40, 40, [9; 3])))).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    assert_eq!(see(&desk, cx, text(2)), "戴上帽子");
+    // In the words as they are, once that is wanted.
+    desk.update(cx, |d, cx| {
+        d.set(|own| own.rewrite = false, cx);
+        d.draw(2, cx);
+    });
+    let (prompt, _, _, answer) = asked.recv_timeout(LONG).unwrap();
+    assert_eq!(prompt, "戴上帽子");
+    answer.send(None).unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    assert!(!see(&desk, cx, |d| d.usual().rewrite), "it stays so");
+}
+
+#[gpui::test]
+fn keys_that_are_for_the_text_take_nothing_away(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = begin(&ways, &folder, cx);
+    let at = middle(&desk, 3, cx);
+    click(at, cx);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(see(&desk, cx, text(3)), "换成下雪的晚上，猫和构图不");
+    // From then on that one is for the text as well.
+    cx.simulate_keystrokes("delete");
+    assert_eq!(see(&desk, cx, |d| d.board.graph.nodes.len()), 3);
+    // Shift takes one more, and it is all taken away at once and had back.
+    let at = middle(&desk, 2, cx);
+    cx.simulate_click(at, Modifiers::shift());
+    cx.run_until_parked();
+    assert_eq!(see(&desk, cx, |d| d.picked.clone()), [3, 2]);
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(see(&desk, cx, |d| d.board.graph.nodes.len()), 1);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(see(&desk, cx, |d| d.board.graph.nodes.len()), 3);
+    cx.simulate_keystrokes("escape ctrl-a");
+    assert_eq!(see(&desk, cx, |d| d.picked.len()), 3);
+}
+
+#[gpui::test]
+fn only_what_is_painted_over_becomes_another_one(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, asked) = service(&folder);
+    let (desk, cx) = open(&ways, &folder, cx);
+    let file = folder.0.join("mine.png");
+    std::fs::write(&file, png(400, 400, [200, 10, 10])).unwrap();
+    desk.update(cx, |d, cx| d.add_files(vec![file], None, None, cx));
+    until(&desk, cx, |d| d.board.graph.nodes.len() == 1);
+    assert_eq!(see(&desk, cx, |d| d.picked.clone()), [1]);
+    cx.simulate_keystrokes("space");
+    desk.update(cx, |d, cx| {
+        assert!(d.large.is_some());
+        d.set(|own| own.rewrite = false, cx);
+        d.begin_paint(cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("一只鸟");
+    cx.simulate_keystrokes("enter");
+    assert!(see(&desk, cx, |d| d.said.contains("先在图上涂")));
+    let at = |x: f32| gpui::point(gpui::px(x), gpui::px(430.));
+    drag(at(640.), at(760.), cx);
+    cx.simulate_keystrokes("enter");
+    let (prompt, pictures, painted, answer) = asked.recv_timeout(LONG).unwrap();
+    assert!(prompt.starts_with("一只鸟") && pictures == 1 && painted);
+    answer
+        .send(Some(drawn(&png(400, 400, [10, 10, 200]))))
+        .unwrap();
+    until(&desk, cx, |d| d.queue.is_empty());
+    let made = see(&desk, cx, |d| d.own_file(2).unwrap());
+    let made = image::open(made).unwrap().into_rgb8();
+    let (w, h) = made.dimensions();
+    let far = |p: [u8; 3], q: [u8; 3]| p.iter().zip(q).all(|(a, b)| a.abs_diff(b) < 12);
+    assert!(far(made.get_pixel(w / 2, h / 2).0, [10, 10, 200]));
+    assert!(
+        far(made.get_pixel(4, 4).0, [200, 10, 10]),
+        "it is as it was"
+    );
+
+    // It can be painted again, with what was painted there. Esc leaves that, and then the picture.
+    desk.update(cx, |d, cx| d.paint_again(2, cx));
+    cx.run_until_parked();
+    assert!(see(&desk, cx, |d| d.large.as_ref().unwrap().is_painted()));
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(!see(&desk, cx, |d| d.large.as_ref().unwrap().is_painted()));
+    cx.simulate_keystrokes("escape");
+    assert!(see(&desk, cx, |d| d
+        .large
+        .as_ref()
+        .is_some_and(|l| !l.paints())));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(see(&desk, cx, |d| d.large.is_none()));
+    // Taken off, there is nothing painted any more.
+    desk.update(cx, |d, cx| d.take_off(Link { from: 1, to: 2 }, cx));
+    assert!(see(&desk, cx, |d| d
+        .board
+        .graph
+        .draw(2)
+        .unwrap()
+        .paint
+        .is_none()));
+}
+
+#[gpui::test]
+fn pictures_go_from_the_library_onto_the_canvas(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let downloads = ways.downloads.clone().unwrap();
+    let old = in_library(&downloads, "old.png", "旧的狐狸", Some(1_000));
+    let new = in_library(&downloads, "new.png", "新的猫", Some(200_000));
+    let (desk, cx) = begin(&ways, &folder, cx);
+    until(&desk, cx, |d| d.shelf.all.len() == 2);
+    assert!(!see(&desk, cx, |d| d.shelf.open));
+    desk.update(cx, |d, cx| d.open_shelf(true, false, cx));
+    cx.run_until_parked();
+    // The newest one is the first.
+    let first = gpui::point(gpui::px(50.), gpui::px(130.));
+    let at = middle(&desk, 3, cx);
+    drag(first, at, cx);
+    until(&desk, cx, |d| d.board.graph.nodes.len() == 4);
+    see(&desk, cx, |d| {
+        assert_eq!(d.board.graph.references(3), [2, 4]);
+        assert_eq!(d.file_of(4), Some(new.clone()));
+    });
+    // The same one once more is the one that is there.
+    let at = middle(&desk, 2, cx);
+    drag(first, at, cx);
+    until(&desk, cx, |d| d.board.graph.references(2) == [4]);
+    assert_eq!(see(&desk, cx, |d| d.board.graph.nodes.len()), 4);
+    // On nothing it is a box of its own, and on a picture it is in its place.
+    let second = gpui::point(first.x, gpui::px(130. + 94. + 36.));
+    drag(second, gpui::point(gpui::px(1250.), gpui::px(690.)), cx);
+    until(&desk, cx, |d| d.board.graph.nodes.len() == 5);
+    assert_eq!(see(&desk, cx, |d| d.file_of(5)), Some(old.clone()));
+    let at = middle(&desk, 4, cx);
+    drag(second, at, cx);
+    until(&desk, cx, |d| d.file_of(4) == Some(old.clone()));
+    assert!(see(&desk, cx, |d| d.said == "换好了"));
+    // A press looks at it.
+    click(first, cx);
+    assert!(see(&desk, cx, |d| d.large.is_some()));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+
+    // It is searched, and marked.
+    desk.update(cx, |d, cx| d.like(std::slice::from_ref(&old), cx));
+    assert!(ways.book.kept().liked.contains("old.png"));
+    // What is thrown away can be had back.
+    desk.update(cx, |d, cx| d.throw_away(vec![old.clone()], cx));
+    until(&desk, cx, |d| d.shelf.all.len() == 1);
+    assert!(!old.exists() && see(&desk, cx, |d| d.board.picture(5).is_some()));
+    until(&desk, cx, |d| d.said.contains("回收站"));
+    desk.update(cx, |d, cx| d.do_after(cx));
+    until(&desk, cx, |d| d.shelf.all.len() == 2);
+    assert!(old.exists() && see(&desk, cx, |d| d.likes(&old)));
 }
 
 #[gpui::test]
 fn a_press_draws_what_goes_into_it_first(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
-    see(&desk, cx, |d| d.pick(3));
+    let (desk, cx) = begin(&ways, &folder, cx);
+    let at = middle(&desk, 3, cx);
+    click(at, cx);
     cx.simulate_keystrokes("ctrl-enter");
-    let (prompt, pictures, answer) = asked.recv_timeout(LONG).unwrap();
+    let (prompt, pictures, _, answer) = asked.recv_timeout(LONG).unwrap();
     assert!(prompt.contains("橘猫") && pictures == 0);
     assert!(asked.try_recv().is_err(), "the other one waits for it");
     answer
         .send(Some(drawn(&png(30, 20, [200, 10, 10]))))
         .unwrap();
     until(&desk, cx, |d| d.made(2).is_some());
-    let (prompt, pictures, answer) = asked.recv_timeout(LONG).unwrap();
+    let (prompt, pictures, _, answer) = asked.recv_timeout(LONG).unwrap();
     assert!(prompt.contains("下雪") && pictures == 1);
     // Pictures on their way are not left behind.
     assert!(!desk.update(cx, |d, cx| d.may_close(cx)));
@@ -228,13 +470,12 @@ fn a_press_draws_what_goes_into_it_first(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_example_gets_its_picture_even_if_nothing_was_changed(cx: &mut TestAppContext) {
+fn a_canvas_gets_its_picture_even_if_nothing_was_changed(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
-    see(&desk, cx, |d| d.pick(2));
-    cx.simulate_keystrokes("ctrl-enter");
-    let (_, _, answer) = asked.recv_timeout(LONG).unwrap();
+    let (desk, cx) = begin(&ways, &folder, cx);
+    desk.update(cx, |d, cx| d.draw(2, cx));
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
     // At once, before it is saved by itself.
     let path = see(&desk, cx, |d| d.path.clone());
     desk.update(cx, |d, cx| d.new_board(cx));
@@ -262,9 +503,9 @@ fn who_comes_back_keeps_the_window(cx: &mut TestAppContext) {
 fn a_failure_is_said_where_it_is_and_what_is_lacking_before(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
+    let (desk, cx) = begin(&ways, &folder, cx);
     cx.simulate_keystrokes("ctrl-shift-enter");
-    let (_, _, answer) = asked.recv_timeout(LONG).unwrap();
+    let (_, _, _, answer) = asked.recv_timeout(LONG).unwrap();
     let error =
         json!({"message": "no", "code": "moderation_blocked", "type": "invalid_request_error"});
     answer
@@ -277,14 +518,12 @@ fn a_failure_is_said_where_it_is_and_what_is_lacking_before(cx: &mut TestAppCont
         assert_eq!(d.plan_all(), [2, 3]);
     });
     // Without words nothing is asked for.
-    cx.update(|window, cx| {
-        desk.update(cx, |d, cx| {
-            let id = d.board.graph.add(0., 900., Kind::Draw(d.usual()));
-            assert_eq!(d.plan_all(), [2, 3], "that one is left out");
-            d.draw(id, window, cx);
-            assert!(d.said.contains("先写下") && d.queue.is_empty());
-            d.handed.session = None;
-        });
+    desk.update(cx, |d, cx| {
+        let id = d.board.graph.add(0., 900., Kind::Draw(d.usual()));
+        assert_eq!(d.plan_all(), [2, 3], "that one is left out");
+        d.draw(id, cx);
+        assert!(d.said.contains("先写下") && d.queue.is_empty());
+        d.handed.session = None;
     });
     let mut handed = ways.shared.load().unwrap();
     handed.sign(None, true);
@@ -301,7 +540,7 @@ fn a_failure_is_said_where_it_is_and_what_is_lacking_before(cx: &mut TestAppCont
 fn pictures_from_elsewhere_become_boxes(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, _asked) = service(&folder);
-    let (desk, cx) = open(&ways, &folder, cx);
+    let (desk, cx) = begin(&ways, &folder, cx);
     let files: Vec<PathBuf> = (0..5u8)
         .map(|n| {
             let path = folder.0.join(format!("{n}.png"));
