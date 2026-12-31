@@ -75,6 +75,8 @@ pub struct Now {
     /// While it stands: the pictures of the last minute, one for each second. The last is where it stands.
     pub past: Vec<Arc<Picture>>,
     pub fast: bool,
+    /// The buttons that the game has as held.
+    pub buttons: u16,
     /// For how long it was played, in seconds.
     pub seconds: u64,
     pub trouble: Option<String>,
@@ -430,6 +432,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         let mut now = lock(self.shared);
         now.state = State::Stands;
         now.fast = false;
+        now.buttons = 0;
         now.past = self.past.iter().map(|m| m.picture.clone()).collect();
         next
     }
@@ -452,6 +455,7 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             now.picture = Some(picture);
             now.number += 1;
             now.fast = fast;
+            now.buttons = buttons;
             now.seconds = self.ticks / SECOND;
         }
         // Not all with the same picture.
@@ -790,11 +794,13 @@ mod tests {
         test.hold(Some(Held::default()));
         let number = play.now().number;
         until(&play, |n| n.number > number + 4);
+        assert_eq!(play.now().buttons, 0);
         test.hold(Some(a));
         until(&play, |n| point(n, 1) != up);
+        assert_eq!(play.now().buttons, button::A);
         // The person went elsewhere.
         test.hold(None);
-        until(&play, |n| n.state == State::Stands);
+        assert_eq!(until(&play, |n| n.state == State::Stands).buttons, 0);
         // The trigger that made it stand does not do it again until it is let go.
         let pause = Held {
             pause: true,

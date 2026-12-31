@@ -12,6 +12,7 @@ use gpui::{AnyWindowHandle, Application, AsyncApp, Context, QuitMode, WindowHand
 use own_window::hosted;
 
 use super::super::{theme, Begin, Board, From};
+use crate::hands::Held;
 use crate::kept::tests::Temporary;
 use crate::view::parts::Icons;
 
@@ -62,6 +63,17 @@ impl Look {
         });
         fits.unwrap();
         Look { window, folder }
+    }
+
+    /// Holds these on the handheld of the game that is played.
+    fn hold(&self, buttons: u16, cx: &mut AsyncApp) {
+        let held = Held {
+            buttons,
+            ..Held::default()
+        };
+        self.window
+            .update(cx, |b, _, _| crate::view::lock(&b.reach).test = Some(held))
+            .unwrap();
     }
 
     async fn wait(&self, millis: u64, cx: &mut AsyncApp) {
@@ -338,11 +350,28 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     });
     played.unwrap();
     look.wait(2000, cx).await;
-    look.shoot("wall", cx).await;
-    look.shows("far", |b, cx| b.zoom(0.45, cx), cx).await;
-    look.shows("consoles", |b, cx| b.open_consoles(cx), cx)
-        .await;
-    for (name, shot, seconds) in [(tobu, "play", 4), (sky, "pause", 14)] {
+    // One of them alone, so that they can be drawn at the same time: `wall` (with the two after it), or one of the others.
+    // Those that are not for the store are only drawn alone.
+    let only = std::env::var("FT_STORE").unwrap_or_default();
+    let own = ["wide", "stands", "bare", "grows"];
+    let wants = |shot: &str| only == shot || only == "1" && !own.contains(&shot);
+    if wants("wall") {
+        look.shoot("wall", cx).await;
+        look.shows("far", |b, cx| b.zoom(0.45, cx), cx).await;
+        look.shows("consoles", |b, cx| b.open_consoles(cx), cx)
+            .await;
+    }
+    for (name, shot, seconds) in [
+        (tobu, "play", 4),
+        (sky, "pause", 14),
+        (sky, "wide", 3),
+        (tobu, "stands", 3),
+        (tobu, "bare", 3),
+        (tobu, "grows", 0),
+    ] {
+        if !wants(shot) {
+            continue;
+        }
         let begins = |b: &mut Board, cx: &mut Context<Board>| {
             b.zoom(1., cx);
             b.page = crate::view::Page::Wall;
@@ -351,6 +380,7 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
                 play_to(b, sky, "1000", 0, 9 * 3600);
             }
             let game = b.games.iter().position(|g| g.found.name == name);
+            b.kept.bare = shot == "bare";
             b.begin(game.unwrap(), From::Left, cx);
         };
         look.window
@@ -360,19 +390,32 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
             look.draw(None, cx);
             look.wait(8, cx).await;
         }
-        if shot == "pause" {
-            look.window
-                .update(cx, |b, _, cx| b.event(&key("escape"), cx))
-                .unwrap();
-            look.settle(cx).await;
-            // Some seconds back.
-            let back = |b: &mut Board, cx: &mut Context<Board>| {
-                let all = b.session.as_ref().map_or(0, |s| s.past.len());
-                b.cut(all.saturating_sub(7), cx);
-            };
-            look.shows(shot, back, cx).await;
-        } else {
-            look.shoot(shot, cx).await;
+        match shot {
+            "pause" | "stands" => {
+                look.window
+                    .update(cx, |b, _, cx| b.event(&key("escape"), cx))
+                    .unwrap();
+                look.settle(cx).await;
+                // Some seconds back.
+                let back = |b: &mut Board, cx: &mut Context<Board>| {
+                    let all = b.session.as_ref().map_or(0, |s| s.past.len());
+                    b.cut(all.saturating_sub(7), cx);
+                };
+                look.shows(shot, back, cx).await;
+            }
+            "grows" => {
+                while look.window.update(cx, |b, _, _| b.grown < 0.2).unwrap() {
+                    look.draw(None, cx);
+                    look.wait(8, cx).await;
+                }
+                look.draw(Some(look.folder.join("grows-light.png")), cx);
+            }
+            _ => {
+                // Keys light up.
+                use mgba_core::button::{A, L, UP};
+                look.hold(if shot == "wide" { A | L | UP } else { A }, cx);
+                look.shoot(shot, cx).await;
+            }
         }
         look.window.update(cx, |b, _, cx| b.leave(cx)).unwrap();
     }
