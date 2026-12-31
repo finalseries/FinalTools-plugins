@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use ft_plugin_guest::outlive;
@@ -231,18 +231,15 @@ fn filled(words: &str, stands_for: &dyn Fn(&str) -> Option<String>) -> Option<St
     Some(filled + rest)
 }
 
-/// A file with a picture that a list names, when it may be looked for: on this computer, or where the games are. A list comes with
-/// games from anywhere, and to look for a file on another computer already tells that one who is looking.
+/// A file with a picture that a list names, when it is on the drive where the games are. A list comes with games from anywhere, and
+/// to look for a file on another computer already tells that one who is looking; a letter may stand for one as well.
 fn near(image: &str, folder: &Path) -> Option<PathBuf> {
     let image = tidy(&folder.join(image));
-    fn on(path: &Path) -> Option<Prefix<'_>> {
-        match path.components().next()? {
-            Component::Prefix(on) => Some(on.kind()),
-            _ => None,
-        }
-    }
-    let is_here = matches!(on(&image)?, Prefix::Disk(_)) || on(&image) == on(folder);
-    is_here.then_some(image)
+    let on = |path: &Path| match path.components().next()? {
+        Component::Prefix(on) => Some(known_by(Path::new(on.as_os_str())).replace('/', "\\")),
+        _ => None,
+    };
+    (on(&image)? == on(folder)?).then_some(image)
 }
 
 /// A file as text. ES-DE's have been through many hands: what is no text in it is not worth the whole file.
@@ -390,6 +387,8 @@ fn parts(games: &[PathBuf]) -> BTreeSet<String> {
     let mut parts = BTreeSet::new();
     let mut copies = BTreeSet::new();
     let bare = |path: &Path| known_by(&path.with_extension(""));
+    // What a sheet names may be anything, and only what is there counts.
+    let all: BTreeSet<_> = games.iter().map(|g| known_by(g)).collect();
     for sheet in games {
         let kind = kind(sheet);
         if matches!(kind.as_str(), "ccd" | "mds") {
@@ -407,7 +406,7 @@ fn parts(games: &[PathBuf]) -> BTreeSet<String> {
         let own = known_by(sheet);
         let named = text.lines().filter_map(|line| named(&kind, line.trim()));
         let named = named.map(|name| known_by(&beside.join(name)));
-        parts.extend(named.filter(|n| *n != own));
+        parts.extend(named.filter(|n| *n != own && all.contains(n)));
     }
     let of_copy = ["img", "sub", "cue", "bin", "iso", "mdf"];
     let same = games
@@ -635,9 +634,11 @@ fn plan(desk: &Desk, command: &str, rom: &Path) -> Option<Start> {
             continue;
         }
         // A part of RetroArch may not have been downloaded.
-        let core = word.strip_prefix("%CORE_").and_then(|c| c.split_once('%'));
-        with.push(match core {
-            Some((name, file)) => text(&desk.core(name, file, &program)?),
+        with.push(match word.split_once("%CORE_") {
+            Some((before, core)) => {
+                let (name, file) = core.split_once('%')?;
+                fill(before)? + &text(&desk.core(name, file, &program)?)
+            }
             None => fill(&word)?,
         });
     }
@@ -971,10 +972,15 @@ pub mod tests {
             panic!()
         };
         let game = deck.games.join("psp").join(sea);
-        assert_eq!(
-            with,
-            ["-L".into(), text(&more.join("psp.dll")), text(&game)]
-        );
+        let core = text(&more.join("psp.dll"));
+        assert_eq!(with, ["-L".into(), core.clone(), text(&game)]);
+        // There may be something before it in the same word.
+        let desk = Desk::of(&deck).unwrap();
+        let command = r"%EMULATOR_MANY% --in=%BASENAME%=%CORE_MANY%\psp.dll";
+        let Some(Start::Run { with, .. }) = plan(&desk, command, &game) else {
+            panic!()
+        };
+        assert_eq!(with, [format!("--in=Tower & Sea={core}")]);
     }
 
     #[test]
@@ -1013,6 +1019,7 @@ pub mod tests {
         put("Copied.mds", "");
         put("Copied.mdf", "");
         let kinds = ["m3u", "cue", "bin", "gdi", "ccd", "img", "mds", "mdf"].map(String::from);
+        put("Gone.m3u", "nowhere.cue\nC:/nowhere/else.cue");
         let found = look_in(&own.0, &kinds);
         let names = found.iter().map(|p| p.strip_prefix(&own.0).unwrap());
         let names: BTreeSet<_> = names.map(text).collect();
@@ -1021,6 +1028,7 @@ pub mod tests {
             "Copy.ccd",
             "Dream.gdi",
             "Game.cue",
+            "Gone.m3u",
             "Many.m3u",
             "My.m3u",
             "discs\\alone.bin",
@@ -1033,8 +1041,9 @@ pub mod tests {
         let here = Path::new("C:\\roms\\psp");
         let near = |image| near(image, here);
         assert_eq!(near("./a/../b.png"), Some("C:\\roms\\psp\\b.png".into()));
-        assert_eq!(near("D:/b.png"), Some("D:\\b.png".into()));
+        assert_eq!(near("c:/b.png"), Some("c:\\b.png".into()));
         for far in [
+            "Z:/b.png",
             "\\\\far\\share\\b.png",
             "//far/share/b.png",
             "\\\\?\\UNC\\far\\share\\b.png",
@@ -1047,6 +1056,7 @@ pub mod tests {
         let there = Path::new("\\\\nas\\roms\\psp");
         let image = there.join("b.png");
         assert_eq!(super::near("./b.png", there), Some(image));
+        assert!(super::near("//NAS/roms/b.png", there).is_some());
         assert_eq!(super::near("\\\\far\\roms\\b.png", there), None);
     }
 
