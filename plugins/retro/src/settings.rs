@@ -17,6 +17,9 @@ const MADE: &str = "复古游戏";
 const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
 /// How many folders have a page of their own. FinalTools takes 32; the others have what would be in it among the rows.
 const PAGES: usize = 30;
+/// How many are shown at all: a page has 500 rows. There may be more than [`MOST_FOLDERS`] of a time without a limit, and those
+/// without a page then have only the row that lets them go.
+const SHOWN: usize = 400;
 
 /// What a row asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,7 +99,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
         .places()
         .into_iter()
         .partition(|p| crate::find::is_game(p));
-    for (number, place) in folders.iter().take(MOST_FOLDERS).enumerate() {
+    for (number, place) in folders.iter().take(SHOWN).enumerate() {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
         let name = name.unwrap_or_else(|| path.clone());
@@ -119,11 +122,14 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
             row
         };
         if number >= PAGES {
-            let missing = if gone { "找不到：" } else { "" };
-            rows.push(open(&format!("{missing}{name}")));
-            let id = format!("forget-{mark}");
-            let title = format!("不再读取「{name}」");
-            rows.push(row(id, &title, "", forget("不再读取")));
+            let title = format!("{}{name}", if gone { "找不到：" } else { "" });
+            let (id, forget) = (format!("forget-{mark}"), forget("不再读取"));
+            if folders.len() > MOST_FOLDERS {
+                rows.push(row(id, &title, &path, forget));
+            } else {
+                rows.push(open(&title));
+                rows.push(row(id, &format!("不再读取「{name}」"), "", forget));
+            }
             continue;
         }
         let link = Kind::Link {
@@ -149,8 +155,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
             vec![group(open), group(forget)],
         );
     }
-    // Those of a time without a limit. They come up as others go.
-    if let Some(more) = folders.len().checked_sub(MOST_FOLDERS).filter(|n| *n > 0) {
+    if let Some(more) = folders.len().checked_sub(SHOWN).filter(|n| *n > 0) {
         let title = format!("还有 {more} 个文件夹");
         let words = "也在读取。去掉上面几个，它们就会出现在这里";
         rows.push(row(
@@ -309,6 +314,19 @@ mod tests {
             );
             let id = format!("open-{}", mark(place));
             assert!(rows.into_iter().any(|r| r.id == id && r.off));
+        }
+        // More of them, of a time without a limit.
+        let more: Vec<_> = (0..SHOWN + 1).map(|n| own.0.join(n.to_string())).collect();
+        let before = Folder::new(&own.0.join("before"));
+        std::fs::create_dir_all(own.0.join("before")).unwrap();
+        let kept = serde_json::json!({ "places": more }).to_string();
+        std::fs::write(own.0.join("before/kept.json"), kept).unwrap();
+        let shown = page(&before, Some(&deck), false);
+        assert_eq!(shown.check(0), Ok(()));
+        assert!(titles(&shown).contains(&"还有 1 个文件夹"));
+        for place in &more[..SHOWN] {
+            let id = format!("forget-{}", mark(place));
+            assert!(shown.takes(&id, &ft_plugin_guest::core::settings::Value::Pressed));
         }
         // Games that are given one by one are none of them.
         let games: Vec<_> = (0..500).map(|n| own.0.join(format!("{n}.gba"))).collect();
