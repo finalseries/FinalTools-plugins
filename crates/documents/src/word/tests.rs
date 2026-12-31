@@ -1487,6 +1487,21 @@ fn halves_keep_their_order_when_words_go_past_others() {
             assert_eq!(body(&editor), old);
         }
     }
+    // A field in a field: the inner one ends first.
+    let [begin, separate, end] = field;
+    let old = whole(
+        p("甲"),
+        par(&[&*begin, &begin, &separate].concat(), "乙", ""),
+        par("", "丙", &[&*end, &separate, &end].concat()),
+    );
+    let kinds = |text: &str| -> Vec<String> {
+        let all = text.split("fldCharType=\"").skip(1);
+        all.map(|t| t.split('"').next().unwrap().into()).collect()
+    };
+    let mut editor = open(&old);
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.remove_line(true);
+    assert_eq!(kinds(&body(&editor)), kinds(&old));
 }
 
 #[test]

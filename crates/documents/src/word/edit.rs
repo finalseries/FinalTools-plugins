@@ -1970,17 +1970,9 @@ impl Editor {
         let items: Vec<Item> = gone.iter().map(|m| marks[*m].1.clone()).collect();
         let stay = cut::stay(&items);
         let all = cut::pairs(marks.iter().map(|m| &m.1));
-        // What goes to the beginning and to the end of a paragraph.
-        let mut to: Vec<(Vec<usize>, [Vec<Item>; 2])> = Vec::new();
-        let mut put = |path: &[usize], end: bool, item: &Item| {
-            let mut item = item.clone();
-            item.within.clear();
-            let k = to.iter().position(|t| t.0 == path).unwrap_or(to.len());
-            if k == to.len() {
-                to.push((path.to_vec(), Default::default()));
-            }
-            to[k].1[usize::from(end)].push(item);
-        };
+        // Which marks go where: to the beginning or to the end of a paragraph.
+        let mut to: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+        let mut put = |m: usize, path: &[usize], end: bool| to.push((m, path.to_vec(), end));
         let place = |m: &usize| places[marks[*m].0].as_deref();
         let mut group = vec![usize::MAX; marks.len()];
         for (n, pieces) in all.iter().enumerate() {
@@ -2005,10 +1997,10 @@ impl Editor {
                 (None, None) => near,
             };
             match near {
-                Some(path) => put(path, ends, item),
+                Some(path) => put(m, path, ends),
                 None => match if ends { on() } else { back() } {
-                    Some(path) => put(path, !ends, item),
-                    None => put(&self.caret.path, false, item),
+                    Some(path) => put(m, path, !ends),
+                    None => put(m, &self.caret.path, false),
                 },
             }
         }
@@ -2019,7 +2011,7 @@ impl Editor {
             for m in pieces {
                 match (place(m), last) {
                     (Some(path), Some(last)) if path < last => {
-                        put(last, true, &marks[*m].1);
+                        put(*m, last, true);
                         past.push((path, &marks[*m].1));
                     }
                     (Some(path), _) => last = Some(path),
@@ -2036,10 +2028,15 @@ impl Editor {
                     .retain(|i| !matches!(&i.what, What::Mark(m) if Rc::ptr_eq(m, end)));
             }
         }
-        for (path, [first, last]) in to {
+        // Those that go to one place are in the order they had.
+        to.sort_by_key(|t| t.0);
+        let (last, first): (Vec<_>, Vec<_>) = to.into_iter().partition(|t| t.2);
+        for (m, path, end) in last.into_iter().chain(first.into_iter().rev()) {
+            let mut item = marks[m].1.clone();
+            item.within.clear();
             if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
-                par.items.splice(0..0, first);
-                par.items.extend(last);
+                let at = if end { par.items.len() } else { 0 };
+                par.items.insert(at, item);
             }
         }
     }

@@ -398,6 +398,9 @@ fn a_text_between_two_lines_is_no_setting() {
         "注意: 正文\n- 甲",
         "\n注意: 正文\n",
         "\n第一章: 正文",
+        "**注意**: 正文",
+        "> 引用: 正文",
+        "a: 正文: 乙\t# 丙",
         "\nNote: 正文: 乙",
         "a: \"甲\" 正文",
         "a: 正文:",
@@ -409,6 +412,7 @@ fn a_text_between_two_lines_is_no_setting() {
     for settings in [
         "title: x",
         "\ntitle: 内部标题",
+        "title: 标题\t# 备注: 内容",
         "  # 备注\ntitle: http://a.b/c:d # e: f",
         "a: \"b: c\" # d\nb: {c: d}\nc: \"一\n  二: 三\"\nd: >-\n  四",
         "a: # 注释\n\n- 甲",
@@ -496,6 +500,10 @@ fn comments_and_addresses_go_wherever_they_are() {
         (
             "<div title='>\"'><!-- 甲 -->1 < 2 <b>乙</b></div>\n",
             "<div title='>\"'>1 < 2 <b>乙</b></div>\n",
+        ),
+        (
+            "<div><title-card><!-- 甲 -->正文</title-card></div>\n",
+            "<div><title-card>正文</title-card></div>\n",
         ),
         (
             "<script>\na = \"<!--\";\n</SCRIPT>\n<!-- 甲 -->\n",

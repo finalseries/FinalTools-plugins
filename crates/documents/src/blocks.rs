@@ -162,7 +162,7 @@ fn tag_len(text: &str) -> usize {
     let Some((end, _)) = end else {
         return text.len();
     };
-    let name = text[1..end].split(|c: char| !c.is_ascii_alphanumeric());
+    let name = text[1..end].split(|c: char| c.is_ascii_whitespace() || c == '/');
     let name = name.map(str::to_ascii_lowercase).next().unwrap_or_default();
     if !matches!(&*name, "script" | "style" | "textarea" | "title") {
         return end + 1;

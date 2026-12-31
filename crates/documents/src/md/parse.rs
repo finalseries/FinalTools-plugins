@@ -205,6 +205,10 @@ fn front(text: &str) -> usize {
 
 /// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
 fn setting(line: &str) -> Option<(&str, &str)> {
+    // What Markdown lines begin with means something else there.
+    if line.starts_with(|c| "[]{}>|*&!%@`,".contains(c)) {
+        return None;
+    }
     let quoted = line.starts_with(['"', '\'']);
     let name = if quoted { quoted_len(line) } else { 0 };
     let ends_name = |at: usize| {
@@ -229,10 +233,8 @@ fn is_value(value: &str) -> bool {
         Some('[' | '{' | '|' | '>' | '&' | '*' | '!' | '#') | None => true,
         Some('@' | '`' | '%') => false,
         Some(_) => {
-            let words = value
-                .find(" #")
-                .map_or(value, |note| &value[..note])
-                .trim_end();
+            let note = [" #", "\t#"].iter().filter_map(|n| value.find(n)).min();
+            let words = value[..note.unwrap_or(value.len())].trim_end();
             !words.ends_with(':') && !words.contains(": ") && !words.contains(":\t")
         }
     }
