@@ -3,6 +3,7 @@
 //! FinalTools has the keyboard. On the wall what is typed goes into its box and looks for a game; while a game is played every
 //! key is told to this window, and what is held is asked of Windows.
 
+mod consoles;
 mod faces;
 mod pages;
 pub mod parts;
@@ -69,8 +70,8 @@ pub enum Page {
     Play,
     Pause,
     Keys,
-    /// How games of other consoles come here.
-    Others,
+    /// The consoles, or how games of others come here.
+    Consoles,
 }
 
 pub struct Game {
@@ -184,6 +185,10 @@ pub struct Board {
     emudeck: Option<EmuDeck>,
     /// Where the games are for its ES-DE, when it has that.
     roms: Option<PathBuf>,
+    /// Its program.
+    app: Option<PathBuf>,
+    /// Looks whether the person did what the page about it asks for.
+    checks: Task<()>,
     test: bool,
 
     pub games: Vec<Game>,
@@ -201,6 +206,7 @@ pub struct Board {
     uncrown: Task<()>,
     faces: Faces,
     dusk: Arc<Picture>,
+    dusk_ready: Option<Arc<RenderImage>>,
 
     /// As large as FinalTools made the window: a screen may be small, and a newer FinalTools has a line of its own under it.
     size: (f32, f32),
@@ -210,6 +216,11 @@ pub struct Board {
     text: String,
     pub matches: Vec<usize>,
     pub picked: usize,
+    /// The console whose games are the only ones that are shown.
+    pub only: Option<String>,
+    /// The console that is picked among all, and how far they are scrolled.
+    pub shelf: usize,
+    shelves_at: gpui::ScrollHandle,
     /// How much of the way from the cover to the game it is.
     grown: f32,
     grows: bool,
@@ -226,7 +237,6 @@ pub struct Board {
 
     said: Option<SharedString>,
     unsaid: Task<()>,
-    /// A game was handed to its emulator, which is not there yet.
     /// The games that were handed to their emulators, and when.
     starts: BTreeMap<Arc<str>, Instant>,
     told: Option<(bool, bool)>,
@@ -281,6 +291,8 @@ impl Board {
             kept,
             roms: begin.emudeck.as_ref().and_then(esde::roms),
             emudeck: begin.emudeck,
+            app: None,
+            checks: Task::ready(()),
             test: begin.test,
             games: Vec::new(),
             wall: Wall::default(),
@@ -295,12 +307,16 @@ impl Board {
             uncrown: Task::ready(()),
             faces: Faces::default(),
             dusk: Arc::new(dusk()),
+            dusk_ready: None,
             size: LARGE,
             page: Page::Wall,
             before: Page::Wall,
             text: String::new(),
             matches: Vec::new(),
             picked: 0,
+            only: None,
+            shelf: 0,
+            shelves_at: gpui::ScrollHandle::new(),
             grown: 0.,
             grows: false,
             frame: None,
@@ -334,11 +350,10 @@ impl Board {
         let Some(stand) = &self.stand else {
             return self.test;
         };
-        let keys = matches!(
-            self.page,
-            Page::Play | Page::Pause | Page::Keys | Page::Others
-        );
-        let back = keys || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
+        let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
+        let within =
+            self.page == Page::Consoles || self.page == Page::Results && self.only.is_some();
+        let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
                 window: stand.handle(),
@@ -400,8 +415,10 @@ impl Board {
 
     fn look_for_games(&mut self) {
         let mut places = self.kept.places.clone();
-        let games = self.emudeck.iter().map(|d| &d.games);
-        places.extend(games.chain(&self.roms).flat_map(|g| find::places(g)));
+        let games = self.emudeck.as_ref().map(|d| &d.games);
+        // Mostly those of ES-DE are the same.
+        let roms = self.roms.as_ref().filter(|r| Some(*r) != games);
+        places.extend(games.into_iter().chain(roms).flat_map(|g| find::places(g)));
         self.done = false;
         self.search = Some(search(
             places,
@@ -420,13 +437,14 @@ impl Board {
                     .put((id.into(), Face::Cover), cover.map(Arc::new));
             }
             News::Games { games, known, all } => {
+                let mut new = self.kept.known != known;
                 self.kept.known = known;
                 self.all |= all;
                 self.done = all;
                 // One that was taken away and is given again is wanted, wherever its file is now.
                 for id in self.fresh_games(games.iter()) {
                     if let Some(game) = self.kept.games.get_mut(&id) {
-                        game.hidden = false;
+                        new |= std::mem::take(&mut game.hidden);
                     }
                 }
                 match self.session {
@@ -435,7 +453,10 @@ impl Board {
                     None => self.take(games),
                 }
                 if all {
-                    self.write(cx);
+                    // It may be looked again and again, and mostly nothing is new.
+                    if new {
+                        self.write(cx);
+                    }
                     if self.session.is_none() {
                         self.greet(cx);
                     }
@@ -648,8 +669,9 @@ impl Board {
             return;
         }
         self.text = text.trim().into();
-        if matches!(self.page, Page::Wall | Page::Results) {
+        if matches!(self.page, Page::Wall | Page::Results | Page::Consoles) {
             self.menu = false;
+            self.only = None;
             let found = self.matches.get(self.picked).copied();
             self.find();
             if self.text.is_empty() && self.page == Page::Results {
@@ -665,6 +687,13 @@ impl Board {
     }
 
     fn find(&mut self) {
+        if let Some(only) = &self.only {
+            let all = self.games.iter().enumerate();
+            let of = all.filter(|(_, g)| g.console() == only);
+            self.matches = of.map(|(n, _)| n).collect();
+            self.picked = self.picked.min(self.matches.len().saturating_sub(1));
+            return;
+        }
         let words = self.text.to_lowercase();
         let mut found: Vec<(u8, usize)> = Vec::new();
         for (n, game) in self.games.iter().enumerate() {
@@ -912,6 +941,7 @@ impl Board {
     pub fn leave(&mut self, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.page = Page::Wall;
+        self.only = None;
         if let Some(games) = self.later.take() {
             self.take(games);
         }
@@ -1105,45 +1135,6 @@ impl Board {
         self.changed(cx);
     }
 
-    // ---- the other consoles
-
-    fn open_others(&mut self, cx: &mut Context<Self>) {
-        (self.page, self.menu, self.said) = (Page::Others, false, None);
-        self.look_again(cx);
-    }
-
-    /// EmuDeck may have been installed just now, or a game put into its folders.
-    fn look_again(&mut self, cx: &mut Context<Self>) {
-        if !self.test {
-            self.emudeck = EmuDeck::here();
-        }
-        self.roms = self.emudeck.as_ref().and_then(esde::roms);
-        self.look_for_games();
-        self.changed(cx);
-    }
-
-    fn close_others(&mut self, cx: &mut Context<Self>) {
-        self.page = Page::Wall;
-        self.changed(cx);
-    }
-
-    /// The other consoles that there are games of, and how many. The one with the most first.
-    pub fn others_there(&self) -> Vec<(&str, usize)> {
-        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
-        for away in self.games.iter().filter_map(|g| g.found.away.as_ref()) {
-            *count.entry(&away.console).or_default() += 1;
-        }
-        let mut count: Vec<_> = count.into_iter().collect();
-        count.sort_by_key(|c| std::cmp::Reverse(c.1));
-        count
-    }
-
-    fn open_outside(&mut self, what: &str, cx: &mut Context<Self>) {
-        if !self.test && !esde::open(what) {
-            self.say("没能打开", cx);
-        }
-    }
-
     fn keys(&self) -> Keys {
         let reach = lock(&self.reach);
         if self.asks.pad {
@@ -1285,11 +1276,7 @@ impl Board {
                 }
                 cx.notify();
             }
-            Page::Others => {
-                if matches!(key, "escape" | "backspace" | "enter") {
-                    self.close_others(cx);
-                }
-            }
+            Page::Consoles => self.key_consoles(key, cx),
         }
     }
 
@@ -1340,6 +1327,7 @@ impl Board {
             "up" => -(pages::ACROSS as isize),
             "down" => pages::ACROSS as isize,
             "enter" => return self.play(From::Left, cx),
+            "escape" | "backspace" if self.only.is_some() => return self.open_consoles(cx),
             _ => return,
         };
         let next = self.picked as isize + step;

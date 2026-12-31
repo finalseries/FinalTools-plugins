@@ -29,7 +29,13 @@ icons! {
     muted r##"<path d="M4 9.500v5h3.600L12.500 19V5L7.600 9.500z" fill="#000"/><path d="m16 9.500 5 5m0-5-5 5"/>"##
     file r##"<path d="M12 5v14M5 12h14"/>"##
     pad r##"<rect x="2.500" y="6.800" width="19" height="11.400" rx="5.700"/><path d="M8 10.700v3.600M6.200 12.500h3.600M14.900 13.900h.01M17.600 11.200h.01"/>"##
-    check r##"<path d="m5.500 12.600 4.300 4.200 8.700-9.300"/>"##
+    folder r##"<path d="M3.500 8V7a2.200 2.200 0 0 1 2.200-2.200h3.500l2.300 2.400h6.800A2.200 2.200 0 0 1 20.500 9.400v7.400a2.200 2.200 0 0 1-2.200 2.200H5.700a2.200 2.200 0 0 1-2.200-2.200z"/>"##
+    out r##"<path d="M8 16 17 7M9.500 7H17v7.500"/>"##
+    back r##"<path d="m14.500 5.500-6.500 6.500 6.500 6.500"/>"##
+    onward r##"<path d="m9.500 5.500 6.500 6.500-6.500 6.500"/>"##
+    look r##"<circle cx="10.500" cy="10.500" r="6.500"/><path d="m15.400 15.400 5.100 5.100"/>"##
+    again r##"<path d="M5 12a7 7 0 1 0 2.300-5.200L4.800 9M4.800 4.600V9h4.400"/>"##
+    remove r##"<circle cx="12" cy="12" r="8.500"/><path d="M8 12h8"/>"##
     close r##"<path d="m6.500 6.500 11 11m0-11-11 11"/>"##
 }
 
@@ -70,7 +76,7 @@ impl On {
         }
     }
 
-    fn well(self) -> (Hsla, Hsla) {
+    pub fn well(self) -> (Hsla, Hsla) {
         match self {
             On::Library => (theme::well(), theme::well_on()),
             On::Game => (rgba(0xffffff2b).into(), rgba(0xffffff4d).into()),
@@ -179,17 +185,26 @@ pub fn named(
 }
 
 /// One line of the menu.
-pub fn line(id: &'static str, words: &'static str) -> Stateful<Div> {
+pub fn line(
+    id: &'static str,
+    name: &'static str,
+    words: &'static str,
+    color: Hsla,
+) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(36.))
-        .px(px(12.))
+        .px(px(11.))
         .rounded(px(9.))
         .flex()
         .items_center()
+        .gap(px(10.))
         .cursor_pointer()
         .text_size(px(14.))
+        .text_color(color)
         .hover(|d| d.bg(theme::well()))
+        .active(|d| d.opacity(0.75))
+        .child(icon(name, 17., color))
         .child(words)
 }
 

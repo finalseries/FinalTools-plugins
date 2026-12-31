@@ -150,6 +150,12 @@ impl EmuDeck {
         EmuDeck::find(|name| std::env::var_os(name).map(Into::into))
     }
 
+    /// The program that installs and removes emulators, where its installer puts it.
+    pub fn app() -> Option<PathBuf> {
+        let programs = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs");
+        Some(programs.join("EmuDeck/EmuDeck.exe")).filter(|p| p.is_file())
+    }
+
     /// `variable` is an environment variable by its name.
     pub fn find(variable: impl Fn(&str) -> Option<PathBuf>) -> Option<EmuDeck> {
         let new = variable("APPDATA").map(|p| p.join("EmuDeck"));

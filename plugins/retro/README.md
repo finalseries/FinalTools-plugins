@@ -43,7 +43,7 @@
 2. 在 EmuDeck 的「Manage Emulators」里装 EmulationStation-DE（就是 ES-DE）和要用的模拟器。ES-DE 是选装的，没有它就只看得到 GBA、GB、GBC。
 3. 把游戏放进 `Emulation\roms` 里对应主机的文件夹，比如 PSP 的放 `roms\psp`。
 
-接到哪一步、还差什么，在「⋯ › 其他主机…」里看；还没有游戏时，第一页就有这个按钮。
+游戏库右下角的「主机」会一步一步告诉你还差什么，装好一步自己就往下走；还没有游戏时，从第一页的「添加 PSP、PS2 等其他主机的游戏」进去。接上以后，那一页把游戏按主机分开放，点一台就只看它的游戏。
 
 EmuDeck 装的 ES-DE 认得哪些主机，这里就认得哪些：PSP、PS2、NDS、Switch……游戏名、封面、用哪个模拟器，都照 ES-DE 里的来。
 

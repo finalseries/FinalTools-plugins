@@ -8,6 +8,7 @@ use ft_plugin_guest::core::ui::Event;
 use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
 use own_window::hosted::LARGE;
 
+use super::consoles::Next;
 use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
 use crate::hands::{Button, Keys};
@@ -506,35 +507,74 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
 }
 
-/// Whoever has no EmuDeck, or not all of it, is told what to do next; and what was done is seen without leaving.
+/// Whoever has no EmuDeck, or not all of it, is told the one thing to do next; and what was done is seen without leaving.
 #[gpui::test]
 fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::deck(&own);
     let mut person = Person::with(&own, None, cx);
-    person.does(|b, cx| b.open_others(cx));
-    assert!(person.is(|b| b.page == Page::Others && b.roms.is_none()));
-    // Typing does not lead away, as on the page with the keys.
-    person.types("a");
-    assert_eq!(person.is(|b| b.page), Page::Others);
+    person.does(|b, cx| b.open_consoles(cx));
+    assert!(person.is(|b| b.page == Page::Consoles && b.next() == Some(Next::EmuDeck)));
     let esde = deck.own.join("EmulationStation-DE");
-    let aside = own.0.join("aside");
+    let (aside, games) = (own.0.join("aside"), own.0.join("games aside"));
     fs::rename(&esde, &aside).unwrap();
+    fs::rename(&deck.games, &games).unwrap();
     let found = deck.clone();
     person.does(|b, cx| {
         b.emudeck = Some(found);
-        b.look_again(cx);
+        b.check(cx);
     });
     person.until(|b| b.done);
-    assert!(person.is(|b| b.roms.is_none() && b.others_there().is_empty()));
+    assert_eq!(person.is(Board::next), Some(Next::EsDe));
     fs::rename(&aside, &esde).unwrap();
-    person.does(|b, cx| b.look_again(cx));
-    person.until(|b| b.done && !b.games.is_empty());
-    assert!(person.is(|b| b.roms.is_some()));
-    let first = person.is(|b| b.others_there()[0].1);
-    assert_eq!(first, 2);
-    assert_eq!(person.is(|b| b.others_there().len()), 4);
+    person.does(|b, cx| b.check(cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(Board::next), Some(Next::Games));
+    fs::rename(&games, &deck.games).unwrap();
+    person.does(|b, cx| b.check(cx));
+    person.until(|b| b.done && b.next().is_none());
     person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+#[gpui::test]
+fn games_are_chosen_by_their_console(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    fs::write(deck.games.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.open_consoles(cx));
+    person.until(|b| b.done);
+    // The one with the most first, then by name. What an emulator plays and what is played here is of one console all the same.
+    let shelves = person.is(|b| {
+        let all = b.shelves().into_iter();
+        all.map(|s| (s.name, s.games.len())).collect::<Vec<_>>()
+    });
+    let names = [
+        "Game Boy Advance",
+        "PlayStation",
+        "PlayStation 3",
+        "PlayStation Portable",
+    ];
+    assert_eq!(shelves, names.map(|n| (n.to_string(), 2)));
+    person.press("right");
+    person.press("right");
+    person.press("right");
+    person.press("right");
+    assert_eq!(person.is(|b| b.shelf), 3);
+    person.press("enter");
+    assert!(person.is(|b| b.page == Page::Results && b.matches.len() == 2));
+    assert!(person.is(|b| b.matches.iter().all(|n| b.games[*n].console() == names[3])));
+    // Back, and what is typed looks among all of them.
+    person.press("escape");
+    assert_eq!(
+        person.is(|b| (b.page, b.only.clone())),
+        (Page::Consoles, None)
+    );
+    person.press("enter");
+    person.types("playstation");
+    assert_eq!(person.is(|b| (b.page, b.matches.len())), (Page::Results, 6));
+    person.types("");
     assert_eq!(person.is(|b| b.page), Page::Wall);
 }
 
@@ -592,9 +632,7 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     person.types("");
     assert!(person.is(|b| b.page == Page::Wall && b.game() == Some(sea)));
     assert!(person.is(|b| !b.was_left(sea) && b.others(sea).is_empty()));
-    assert!(person.is(|b| b
-        .about(sea)
-        .starts_with("Sony PlayStation Portable · 上次打开 ")));
+    assert!(person.is(|b| b.about(sea).starts_with("PlayStation Portable · 上次打开 ")));
 
     // As near as it gets, the wheel does not open another window.
     person.does(|b, cx| b.zoom(NEAR, cx));

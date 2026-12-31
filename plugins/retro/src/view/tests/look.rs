@@ -228,7 +228,7 @@ async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
     let shows = |deck: Option<crate::find::EmuDeck>| {
         move |b: &mut Board, cx: &mut Context<Board>| {
             b.emudeck = deck;
-            b.open_others(cx);
+            b.open_consoles(cx);
         }
     };
     look.shoot("ways-first", cx).await;
@@ -250,6 +250,23 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
     let look = Look::new(&kept, folder, cx).await;
     look.covers(&kept.0.join("games"), cx).await;
     look.shoot("others", cx).await;
+    look.shows("others-shelves", |b, cx| b.open_consoles(cx), cx)
+        .await;
+    look.shows(
+        "others-shelf",
+        |b, cx| b.open_shelf("PlayStation 2".into(), cx),
+        cx,
+    )
+    .await;
+    look.shows(
+        "others-back",
+        |b, cx| {
+            b.only = None;
+            b.close_consoles(cx);
+        },
+        cx,
+    )
+    .await;
     look.shows("others-far", |b, cx| b.zoom(0.4, cx), cx).await;
     look.shows("others-found", |b, cx| b.typed("playstation", cx), cx)
         .await;
@@ -270,6 +287,15 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
         b.say_for(Duration::from_secs(60), crate::view::starting(&name), cx);
     };
     look.shows("others-begins", begins, cx).await;
+    // Of only a few consoles. The wall does not know of it, so this is the last one.
+    let few = |b: &mut Board, cx: &mut Context<Board>| {
+        b.games
+            .retain(|g| ["PlayStation 2", "PlayStation Portable"].contains(&g.console()));
+        b.only = None;
+        b.page = crate::view::Page::Consoles;
+        cx.notify();
+    };
+    look.shows("others-few", few, cx).await;
 }
 
 #[test]

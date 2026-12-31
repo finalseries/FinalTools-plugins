@@ -195,7 +195,7 @@ impl Board {
         self.faces.begin();
         let round = round(self.size);
         let grown = self.grown(window);
-        let wall = self.grown < 1. && self.page != Page::Results;
+        let wall = self.grown < 1. && !matches!(self.page, Page::Results | Page::Consoles);
         let (covers, names, left) = match wall {
             true => self.covers(window),
             false => Default::default(),

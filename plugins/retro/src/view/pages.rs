@@ -11,6 +11,7 @@ use gpui::{
 
 use own_window::hosted::LARGE;
 
+use super::consoles::{back, short};
 use super::parts::{self, float, icon, line, main, named, other, On};
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page, LOUD};
@@ -31,7 +32,7 @@ pub struct Laid {
     volume: Bounds<Pixels>,
 }
 
-const DISPLAY: &str = "Segoe UI Variable Display";
+pub const DISPLAY: &str = "Segoe UI Variable Display";
 
 fn font(family: &'static str) -> Font {
     Font {
@@ -46,7 +47,7 @@ fn font(family: &'static str) -> Font {
     }
 }
 
-fn title(size: f32) -> Div {
+pub fn title(size: f32) -> Div {
     div()
         .font_family(DISPLAY)
         .font_weight(FontWeight::BOLD)
@@ -78,7 +79,7 @@ impl Render for Board {
             Page::Play => self.over_play(),
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
-            Page::Others => self.others_page(cx),
+            Page::Consoles => self.consoles(window, cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -175,7 +176,7 @@ impl Board {
                     .flex_col()
                     .items_center()
                     .justify_end()
-                    .pb(px(28.))
+                    .pb(px(22.))
                     .text_color(gpui::white())
                     .child(title(44.).child("把游戏拖进来"))
                     .child(
@@ -197,15 +198,29 @@ impl Board {
                             .child(
                                 other("folder", parts::grid, Some("选择文件夹…".into()), On::Game)
                                     .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
-                            )
-                            .child(
-                                other("others", parts::pad, Some("其他主机…".into()), On::Game)
-                                    .on_click(cx.listener(|b, _, _, cx| b.open_others(cx))),
                             ),
                     )
                     .child(
                         div()
-                            .mt(px(26.))
+                            .id("consoles")
+                            .mt(px(16.))
+                            .px(px(12.))
+                            .py(px(4.))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .text_size(px(14.5))
+                            .hover(|d| d.bg(On::Game.well().0))
+                            .active(|d| d.opacity(0.75))
+                            .on_click(cx.listener(|b, _, _, cx| b.open_consoles(cx)))
+                            .child("添加 PSP、PS2 等其他主机的游戏")
+                            .child(icon(parts::onward, 15., gpui::white())),
+                    )
+                    .child(
+                        div()
+                            .mt(px(16.))
                             .text_size(px(12.5))
                             .text_color(gpui::white().opacity(0.68))
                             .child("请用你自己的游戏文件。存档只留在这台电脑上。"),
@@ -214,18 +229,19 @@ impl Board {
             .into_any_element()
     }
 
-    /// The town at dusk over the whole panel. It is made ready once.
+    /// The town at dusk, and how wide it is for its height. It is made ready once.
+    pub(super) fn dusk_image(&mut self) -> (Arc<gpui::RenderImage>, f32) {
+        let ratio = self.dusk.ratio();
+        let image = self
+            .dusk_ready
+            .get_or_insert_with(|| super::faces::ready(&self.dusk, 6));
+        (image.clone(), ratio)
+    }
+
+    /// The town at dusk over the whole panel.
     fn first_picture(&mut self, dusk: Arc<crate::picture::Picture>) -> AnyElement {
-        self.screen.show(dusk.clone());
         let low = round(self.size);
-        let image = match &self.screen.ready {
-            Some((_, image)) => image.clone(),
-            None => {
-                let image = super::faces::ready(&dusk, 6);
-                self.screen.ready = Some((6, image.clone()));
-                image
-            }
-        };
+        let (image, _) = self.dusk_image();
         canvas(
             |_, _, _| {},
             move |whole, (), window, _| {
@@ -253,7 +269,7 @@ impl Board {
             // How long it was played only its emulator knows.
             let last = kept.map(|k| when::say(when::clock(k.played), when::clock(when::now())));
             let last = last.map_or("还没打开过".into(), |last| format!("上次打开 {last}"));
-            return format!("{} · {last}", away.console).into();
+            return format!("{} · {last}", short(&away.console)).into();
         }
         match kept {
             Some(kept) => {
@@ -305,6 +321,10 @@ impl Board {
                     },
                 )),
             )
+            .child(
+                other("consoles", parts::pad, Some("主机".into()), On::Library)
+                    .on_click(cx.listener(|board, _, _, cx| board.open_consoles(cx))),
+            )
             .when(spots > 0, |d| {
                 let words = format!("存档 {spots}").into();
                 d.child(
@@ -345,24 +365,44 @@ impl Board {
 
     fn menu(&self, cx: &mut Context<Self>) -> AnyElement {
         type Does = fn(&mut Board, &mut Context<Board>);
+        type Line = (&'static str, &'static str, &'static str, Does);
         let played = self.game().is_some_and(|g| self.was_left(g));
-        let mut lines: Vec<(&'static str, &'static str, Does)> = Vec::new();
-        if played {
-            lines.push(("over", "从头开始", Board::start_over));
+        let over: Option<Line> = Some(("over", parts::again, "从头开始", Board::start_over));
+        let groups: [Vec<Line>; 4] = [
+            over.filter(|_| played).into_iter().collect(),
+            vec![
+                ("files", parts::file, "添加游戏…", |b, cx| {
+                    b.choose(false, cx)
+                }),
+                ("folder", parts::folder, "添加文件夹…", |b, cx| {
+                    b.choose(true, cx)
+                }),
+            ],
+            vec![("keys", parts::keys, "按键…", Board::open_keys)],
+            vec![("away", parts::remove, "从游戏库移除", Board::remove)],
+        ];
+        let mut lines = Vec::new();
+        for group in groups.into_iter().filter(|g| !g.is_empty()) {
+            if !lines.is_empty() {
+                let between = div().mx(px(12.)).my(px(5.)).h(px(1.)).bg(theme::line());
+                lines.push(between.into_any_element());
+            }
+            for (id, name, words, does) in group {
+                let color = if id == "away" {
+                    theme::red()
+                } else {
+                    theme::ink()
+                };
+                let line = line(id, name, words, color)
+                    .on_click(cx.listener(move |board, _, _, cx| does(board, cx)));
+                lines.push(line.into_any_element());
+            }
         }
-        lines.push(("keys", "按键…", Board::open_keys));
-        lines.push(("files", "添加游戏…", |b, cx| b.choose(false, cx)));
-        lines.push(("folder", "添加文件夹…", |b, cx| b.choose(true, cx)));
-        lines.push(("others", "其他主机…", Board::open_others));
-        lines.push(("away", "从游戏库移除", Board::remove));
-        let lines = lines.into_iter().map(|(id, words, does)| {
-            line(id, words).on_click(cx.listener(move |board, _, _, cx| does(board, cx)))
-        });
         div()
             .absolute()
             .right(px(36.))
             .bottom(px(80.))
-            .w(px(196.))
+            .w(px(208.))
             .p(px(6.))
             .rounded(px(14.))
             .bg(theme::menu())
@@ -377,11 +417,25 @@ impl Board {
         if count == 0 {
             return layer()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_size(px(17.))
-                .text_color(theme::dim())
-                .child(format!("没有叫「{}」的游戏", self.text))
+                .pb(px(24.))
+                .child(icon(parts::look, 46., theme::dim()))
+                .child(
+                    title(24.)
+                        .mt(px(16.))
+                        .max_w(px(760.))
+                        .truncate()
+                        .child(format!("没有找到「{}」", self.text)),
+                )
+                .child(
+                    div()
+                        .mt(px(5.))
+                        .text_size(px(15.))
+                        .text_color(theme::dim())
+                        .child("试试游戏名里的几个字，或主机名，比如 PSP"),
+                )
                 .into_any_element();
         }
         const HIGH: f32 = 112.;
@@ -447,14 +501,44 @@ impl Board {
                     ),
             );
         }
-        layer()
-            .child(
-                title(28.)
+        let head = match &self.only {
+            Some(console) => layer()
+                .child(
+                    back("shelves")
+                        .on_click(cx.listener(|b, _: &ClickEvent, _, cx| b.open_consoles(cx))),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(76.))
+                        .top(px(25.))
+                        .flex()
+                        .items_baseline()
+                        .gap(px(10.))
+                        .child(title(26.).child(console.clone()))
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .text_color(theme::dim())
+                                .child(format!("{count} 个游戏")),
+                        ),
+                ),
+            None => layer().child(
+                title(26.)
                     .absolute()
                     .left(px(44.))
-                    .top(px(26.))
+                    .top(px(25.))
                     .child(format!("{count} 个结果")),
-            )
+            ),
+        };
+        // A row that is cut off fades out: there is more below.
+        let ground = theme::ground();
+        let fade = linear_gradient(
+            0.,
+            linear_color_stop(ground, 0.),
+            linear_color_stop(ground.opacity(0.), 1.),
+        );
+        layer()
             .child(
                 div()
                     .absolute()
@@ -472,6 +556,16 @@ impl Board {
                     .gap_y(px(22.))
                     .children(tiles),
             )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .w_full()
+                    .h(px(64.))
+                    .rounded_b(px(round(self.size)))
+                    .bg(fade),
+            )
+            .child(head)
             .into_any_element()
     }
 
@@ -509,7 +603,8 @@ impl Board {
             .map_or(gpui::black(), |p| super::stage::night(p));
         let shade = linear_gradient(
             0.,
-            linear_color_stop(night.opacity(0.95), 0.56),
+            // What is under the ruler and the buttons is not to be read through them.
+            linear_color_stop(night, 0.5),
             linear_color_stop(night.opacity(0.), 1.),
         );
         let strong = self.grown;
@@ -601,7 +696,7 @@ impl Board {
                     .absolute()
                     .bottom_0()
                     .w_full()
-                    .h(px(370.))
+                    .h(px(400.))
                     .rounded_b(px(round(self.size)))
                     .when(scrubs, |d| d.opacity(0.4))
                     .bg(shade),
@@ -1033,199 +1128,12 @@ impl Board {
             .child(
                 link("done", "完成")
                     .right(px(44.))
+                    .text_color(theme::accent())
+                    .font_weight(FontWeight::SEMIBOLD)
                     .on_click(cx.listener(|b, _, _, cx| b.close_keys(cx))),
             )
             .into_any_element()
     }
-}
-
-/// Where EmuDeck is had from.
-const EMUDECK: &str = "https://www.emudeck.com/";
-
-/// The other consoles: what is there for them, and what is still to be done.
-impl Board {
-    fn others_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let there = self.others_there();
-        let count: usize = there.iter().map(|c| c.1).sum();
-        let deck = self.emudeck.as_ref();
-        let done = [deck.is_some(), self.roms.is_some(), count > 0];
-        let next = done.iter().position(|d| !d);
-        let (head, words): (_, SharedString) = match next {
-            Some(0) => (
-                "把其他主机的游戏也放上来",
-                "PSP、PS2、NDS……照下面做一次，以后自动出现".into(),
-            ),
-            Some(1) => (
-                "找到 EmuDeck 了，还差 ES-DE",
-                "主机、封面和用哪个模拟器，都从 ES-DE 读".into(),
-            ),
-            Some(_) if !self.done => ("已接上 EmuDeck", "正在读取游戏…".into()),
-            Some(_) => ("已接上 EmuDeck", "放进游戏，就会出现在墙上".into()),
-            None => (
-                "已接上 EmuDeck",
-                format!("{count} 个游戏在墙上，新放进去的下次打开就会出现").into(),
-            ),
-        };
-        let games = self.roms.as_ref().or(deck.map(|d| &d.games));
-        let games = games.map(|g| g.to_string_lossy().into_owned());
-        let consoles = || {
-            let all = there.iter().map(|(name, n)| format!("{name}（{n}）"));
-            all.collect::<Vec<_>>().join("、")
-        };
-        let steps: [(&str, SharedString); 3] = [
-            (
-                "安装 EmuDeck",
-                match &games {
-                    Some(games) => format!("已找到，游戏文件夹是 {games}").into(),
-                    None => "它会装好各台主机的模拟器。装在哪个磁盘都能找到".into(),
-                },
-            ),
-            (
-                "在 EmuDeck 里装 ES-DE 和模拟器",
-                match done[1] {
-                    true => "已找到 ES-DE".into(),
-                    false => {
-                        "打开 Manage Emulators，安装 EmulationStation-DE 和要用的模拟器".into()
-                    }
-                },
-            ),
-            (
-                "把游戏放进对应主机的文件夹",
-                match done[2] {
-                    true => consoles().into(),
-                    false => "比如 PSP 的游戏放进 roms\\psp，PS2 的放进 roms\\ps2".into(),
-                },
-            ),
-        ];
-        let row = |n: usize, (name, words): (&'static str, SharedString)| {
-            let now = next == Some(n);
-            let mark = div()
-                .size(px(32.))
-                .flex_none()
-                .rounded_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(DISPLAY)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_size(px(15.));
-            let mark = match done[n] {
-                true => mark
-                    .bg(theme::accent())
-                    .child(icon(parts::check, 19., gpui::white())),
-                false if now => mark
-                    .bg(theme::ink())
-                    .text_color(theme::paper())
-                    .child((n + 1).to_string()),
-                false => mark.bg(theme::well()).child((n + 1).to_string()),
-            };
-            div()
-                .h(px(82.))
-                .pl(px(22.))
-                .pr(px(20.))
-                .flex()
-                .items_center()
-                .gap(px(16.))
-                .when(n > 0, |d| d.border_t_1().border_color(theme::line()))
-                .child(mark)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(16.))
-                                .line_height(px(23.))
-                                .child(name),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .line_height(px(20.))
-                                .text_color(theme::dim())
-                                .truncate()
-                                .child(words),
-                        ),
-                )
-                .when(!done[n] && !now, |d| d.opacity(0.55))
-        };
-        let [first, second, third] = steps;
-        let first = row(0, first).when(!done[0], |d| {
-            d.child(
-                small("get", "打开官网")
-                    .on_click(cx.listener(|b, _, _, cx| b.open_outside(EMUDECK, cx))),
-            )
-        });
-        let third = row(2, third).when_some(games.filter(|_| done[1]), |d, games| {
-            d.child(
-                small("roms", "打开文件夹")
-                    .on_click(cx.listener(move |b, _, _, cx| b.open_outside(&games, cx))),
-            )
-        });
-        layer()
-            .bg(theme::ground())
-            .rounded_b(px(round(self.size)))
-            .flex()
-            .flex_col()
-            .items_center()
-            .child(
-                div()
-                    .mt(px((self.size.1 - LARGE.1) * 0.5 + 62.))
-                    .text_center()
-                    .child(title(30.).child(head))
-                    .child(
-                        div()
-                            .mt(px(4.))
-                            .text_size(px(14.5))
-                            .text_color(theme::dim())
-                            .child(words),
-                    ),
-            )
-            .child(
-                div()
-                    .mt(px(28.))
-                    .w(px(680.))
-                    .rounded(px(22.))
-                    .bg(theme::key())
-                    .shadow(vec![
-                        BoxShadow::new(px(0.), px(6.), theme::shade()).blur_radius(px(16.)),
-                        BoxShadow::new(px(0.), px(0.), theme::line()).spread_radius(px(0.5)),
-                    ])
-                    .child(first)
-                    .child(row(1, second))
-                    .child(third),
-            )
-            .child(
-                link("again", "重新检查")
-                    .left(px(44.))
-                    .on_click(cx.listener(|b, _, _, cx| b.look_again(cx))),
-            )
-            .child(
-                link("done", "完成")
-                    .right(px(44.))
-                    .on_click(cx.listener(|b, _, _, cx| b.close_others(cx))),
-            )
-            .into_any_element()
-    }
-}
-
-/// A button in a row.
-fn small(id: &'static str, words: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .h(px(34.))
-        .px(px(16.))
-        .flex_none()
-        .rounded_full()
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .text_size(px(14.))
-        .bg(theme::well())
-        .hover(|d| d.bg(theme::well_on()))
-        .active(|d| d.opacity(0.75))
-        .child(words)
 }
 
 /// Where the buttons are on the keys page.
