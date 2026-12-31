@@ -270,6 +270,15 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     assert!(menu(&[small.clone(), third], None).is_empty());
     assert!(menu(&[own], None).is_empty());
 
+    // Others can still put there what stays, which they could not under a key that is volatile.
+    let theirs = [CLASS, ENTRY].map(|k| format!(r"HKCU\Software\Classes\{k}-other"));
+    for key in &theirs {
+        let reg = |args: &[&str]| Command::new("reg").args(args).output().unwrap();
+        let done = reg(&["add", key, "/f"]);
+        assert!(done.status.success(), "{key}: {done:?}");
+        assert!(reg(&["delete", key, "/f"]).status.success());
+    }
+
     // Of a program that was killed all of it is still there.
     let class = format!(r"HKCU\Software\Classes\{CLASS}");
     let kept = format!("FinalTools.MenuTest-{}", std::process::id());
@@ -277,7 +286,7 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     let kept = &*format!(r"HKCU\Software\Classes\{kept}");
     let reg = |args: &[&str]| {
         let done = Command::new("reg").args(args).output().unwrap();
-        assert!(done.status.success(), "{done:?}");
+        assert!(done.status.success(), "{args:?}: {done:?}");
     };
     reg(&["copy", &class, kept, "/s", "/f"]);
     let entry = format!(r"HKCU\Software\Classes\{ENTRY}");

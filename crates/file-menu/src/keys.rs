@@ -17,8 +17,11 @@ use windows::Win32::System::Registry::{
 use crate::{Owner, Told, VALUE};
 
 const CLASSES: &str = r"Software\Classes";
-/// Of every file, those above first.
-const ABOVE: [&str; 3] = ["*", r"*\shellex", r"*\shellex\ContextMenuHandlers"];
+/// Of every file.
+const HANDLERS: &str = r"*\shellex\ContextMenuHandlers";
+/// Those that are of others too, each after what it is under. A new account has none of them, and Windows would make them as
+/// volatile as what is put under them.
+const ABOVE: [&str; 4] = ["CLSID", "*", r"*\shellex", HANDLERS];
 /// Which process wrote it last.
 const WHOSE: &str = "Process";
 
@@ -39,7 +42,7 @@ fn id(owner: &Owner) -> String {
 }
 
 fn entry(owner: &Owner) -> String {
-    format!(r"{}\{}", ABOVE[2], owner.key)
+    format!(r"{HANDLERS}\{}", owner.key)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -159,12 +162,12 @@ pub fn put(owner: &Owner, told: &Told, dll: &Path) -> io::Result<()> {
             values: vec![("", dll.into()), ("ThreadingModel", "Apartment".into())],
         },
     ];
-    own.iter().try_for_each(|key| write(key, true))?;
     for path in ABOVE {
         let values = Vec::new();
         let path = path.into();
         write(&Key { path, values }, false)?;
     }
+    own.iter().try_for_each(|key| write(key, true))?;
     remove(&entry(owner))?;
     let one = Key {
         path: entry(owner),
