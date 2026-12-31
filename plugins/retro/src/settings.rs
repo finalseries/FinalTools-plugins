@@ -9,13 +9,13 @@ use sha2::{Digest, Sha256};
 
 use crate::esde;
 use crate::find::EmuDeck;
-use crate::kept::Folder;
+use crate::kept::{why, Folder, MOST_FOLDERS};
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
 const MADE: &str = "复古游戏";
 const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
-/// How many folders have a page of their own. FinalTools takes 32; the row of any other says at once what is to be done with it.
+/// How many folders have a page of their own. FinalTools takes 32; the others have what would be in it among the rows.
 const PAGES: usize = 30;
 
 /// What a row asks for.
@@ -41,10 +41,8 @@ pub fn make(folder: &Folder, documents: Option<&Path>) -> Result<PathBuf, String
         }
         folder.add_places(std::slice::from_ref(&made))
     };
-    match make() {
-        Ok(()) => Ok(made),
-        Err(_) => Err("没能建好文件夹，磁盘可能满了或不能写入".into()),
-    }
+    make().map_err(why)?;
+    Ok(made)
 }
 
 /// A row's name for a folder: the same however many others come and go.
@@ -98,7 +96,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
         .places()
         .into_iter()
         .partition(|p| crate::find::is_game(p));
-    for (number, place) in folders.iter().enumerate() {
+    for (number, place) in folders.iter().take(MOST_FOLDERS).enumerate() {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
         let name = name.unwrap_or_else(|| path.clone());
@@ -114,25 +112,27 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
             }),
         }
         };
+        let gone = win::is_gone(place);
+        let open = |title: &str| {
+            let mut row = row(format!("open-{mark}"), title, &path, button("打开"));
+            row.off = gone;
+            row
+        };
         if number >= PAGES {
-            let (id, forget) = (format!("forget-{mark}"), forget("不再读取"));
-            rows.push(row(id, &name, &path, forget));
+            let missing = if gone { "找不到：" } else { "" };
+            rows.push(open(&format!("{missing}{name}")));
+            let id = format!("forget-{mark}");
+            let title = format!("不再读取「{name}」");
+            rows.push(row(id, &title, "", forget("不再读取")));
             continue;
         }
-        let gone = win::is_gone(place);
         let link = Kind::Link {
             page: format!("place-{mark}"),
             value: if gone { "找不到" } else { "" }.into(),
             level: if gone { Level::Warning } else { Level::Info },
         };
         rows.push(row(format!("place-{mark}"), &name, &path, link));
-        let mut open = row(
-            format!("open-{mark}"),
-            "在资源管理器中打开",
-            &path,
-            button("打开"),
-        );
-        open.off = gone;
+        let open = open("在资源管理器中打开");
         let forget = row(
             format!("forget-{mark}"),
             "不再读取这个文件夹",
@@ -201,7 +201,7 @@ pub fn wish(id: &str, folder: &Folder, deck: Option<&EmuDeck>) -> Option<Wish> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kept::{tests::Temporary, MOST_PLACES};
+    use crate::kept::tests::Temporary;
 
     fn titles(page: &Page) -> Vec<&str> {
         let rows = page.groups.iter().flat_map(|g| &g.rows);
@@ -275,7 +275,7 @@ mod tests {
     fn every_folder_has_a_row_however_many_there_are() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0);
-        let all: Vec<_> = (0..MOST_PLACES)
+        let all: Vec<_> = (0..MOST_FOLDERS)
             .map(|n| own.0.join(n.to_string()))
             .collect();
         folder.add_places(&all).unwrap();
@@ -283,11 +283,24 @@ mod tests {
         let deck = crate::esde::tests::deck(&own);
         let shown = page(&folder, Some(&deck), false);
         assert_eq!(shown.check(0), Ok(()));
-        assert_eq!(shown.groups[0].rows.len(), MOST_PLACES + 2);
         for place in &all {
             let id = format!("forget-{}", mark(place));
             assert!(shown.takes(&id, &ft_plugin_guest::core::settings::Value::Pressed));
+            let rows = shown.groups[0].rows.iter();
+            let rows = rows.chain(
+                shown
+                    .pages
+                    .iter()
+                    .flat_map(|p| p.groups.iter().flat_map(|g| &g.rows)),
+            );
+            let id = format!("open-{}", mark(place));
+            assert!(rows.into_iter().any(|r| r.id == id && r.off));
         }
+        // Games that are given one by one are none of them.
+        let games: Vec<_> = (0..500).map(|n| own.0.join(format!("{n}.gba"))).collect();
+        folder.add_places(&games).unwrap();
+        folder.forget_place(&all[0]).unwrap();
+        folder.add_places(&all).unwrap();
     }
 
     #[test]

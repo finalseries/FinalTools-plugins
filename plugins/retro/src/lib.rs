@@ -44,11 +44,9 @@ mod plugin {
 
     use crate::app::{self, Ask};
     use crate::find::EmuDeck;
-    use crate::kept::Folder;
+    use crate::kept::{why, Folder};
     use crate::settings::{self, Wish};
     use crate::{esde, win};
-
-    const CANNOT: &str = "没能记住，磁盘可能满了或不能写入";
 
     /// Whether a window to choose a folder in is open. One is enough.
     static ASKS: AtomicBool = AtomicBool::new(false);
@@ -86,10 +84,13 @@ mod plugin {
         }
         std::thread::spawn(move || {
             let chosen = win::ask_for_folders();
-            let done = chosen.is_empty() || folder.add_places(&chosen).is_ok();
+            let done = match chosen.is_empty() {
+                true => Ok(()),
+                false => folder.add_places(&chosen).map_err(why),
+            };
             ASKS.store(false, Ordering::Release);
-            tell(&folder, &remote, (!done).then_some(CANNOT));
-            if done && !chosen.is_empty() {
+            tell(&folder, &remote, done.err());
+            if done.is_ok() && !chosen.is_empty() {
                 app::ask(Ask::Look(chosen));
             }
         });
@@ -133,7 +134,7 @@ mod plugin {
                 Wish::Open(place) => open(&place)?,
                 Wish::Forget(place) => {
                     let done = folder.forget_place(&place);
-                    done.map_err(|_| CANNOT)?;
+                    done.map_err(why)?;
                     app::ask(Ask::Look(Vec::new()));
                 }
             }

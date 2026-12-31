@@ -131,8 +131,16 @@ pub fn mark(art: &Path) -> Option<String> {
 
 /// The places have a file of their own, because two change it: the panel, and the settings in FinalTools' window.
 const PLACES: &str = "places.json";
-/// How many there may be: each has a row in the settings. More than anyone has.
-pub const MOST_PLACES: usize = 400;
+/// How many folders there may be: each has its rows in the settings. More than anyone has.
+pub const MOST_FOLDERS: usize = 200;
+/// Why the places were not changed, for the person.
+pub fn why(e: io::Error) -> &'static str {
+    match e.kind() {
+        io::ErrorKind::QuotaExceeded => "文件夹太多了，先在设置里去掉几个不用的",
+        _ => "没能记住这次的改动，磁盘可能满了或不能写入",
+    }
+}
+
 /// One after the other.
 static CHANGES: Mutex<()> = Mutex::new(());
 
@@ -177,6 +185,7 @@ impl Folder {
         }
     }
 
+    /// [`io::ErrorKind::QuotaExceeded`] is that there are too many folders.
     pub fn add_places(&self, new: &[PathBuf]) -> io::Result<()> {
         self.change_places(|places| {
             for place in new {
@@ -194,10 +203,11 @@ impl Folder {
     fn change_places(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
         let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut places = self.read_places()?;
-        let before = places.len();
+        let folders = |all: &[PathBuf]| all.iter().filter(|p| !crate::find::is_game(p)).count();
+        let before = folders(&places);
         change(&mut places);
-        if places.len() > MOST_PLACES.max(before) {
-            return Err(io::Error::other("too many folders"));
+        if folders(&places) > MOST_FOLDERS.max(before) {
+            return Err(io::ErrorKind::QuotaExceeded.into());
         }
         let all = serde_json::to_vec(&places).map_err(io::Error::other)?;
         put(&self.0.join(PLACES), &all)

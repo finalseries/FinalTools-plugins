@@ -32,7 +32,7 @@ use own_window::hosted::{Stand, LARGE};
 use crate::esde;
 use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
-use crate::kept::{Case, Face, Folder, Kept};
+use crate::kept::{why, Case, Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
@@ -589,9 +589,9 @@ impl Board {
         if paths.is_empty() || self.page == Page::Play {
             return;
         }
-        if self.folder.add_places(&paths).is_err() {
+        if let Err(e) = self.folder.add_places(&paths) {
             self.menu = false;
-            return self.say("没能记住这次的改动，磁盘可能满了或不能写入", cx);
+            return self.say(why(e), cx);
         }
         self.fresh.extend(paths);
         if self.session.is_some() {
