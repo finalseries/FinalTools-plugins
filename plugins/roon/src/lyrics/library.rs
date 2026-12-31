@@ -260,9 +260,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "asks a library at LIBRARY_AT (127.0.0.1:3300) for the songs in the file LIBRARY_SONGS, which is not here"]
+    #[ignore = "asks the library, or the one at LIBRARY_AT (127.0.0.1:3300), for the songs in the file LIBRARY_SONGS, which is not here"]
     fn a_real_one_answers() {
-        let get = local(std::env::var("LIBRARY_AT").unwrap());
+        let get = std::env::var("LIBRARY_AT").map_or_else(|_| super::super::internet(), local);
         let songs = std::fs::read(std::env::var("LIBRARY_SONGS").unwrap()).unwrap();
         // Each is its title, artist, album and seconds.
         let songs: Vec<(String, String, String, f64)> = serde_json::from_slice(&songs).unwrap();
