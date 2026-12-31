@@ -136,6 +136,9 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
     let folder = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
+    // Explorer gives the long names, and the folder may be told of by a short one (RUNNER~1).
+    let long = folder.canonicalize().unwrap();
+    let folder = PathBuf::from(long.to_str().unwrap().trim_start_matches(r"\\?\"));
     let small = write(&folder, "小 一.ftmenua".into(), 10);
     let large = write(&folder, "大.ftmenub".into(), 2000);
     let many: Vec<_> = (0..=MOST_FILES)
