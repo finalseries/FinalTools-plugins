@@ -1146,6 +1146,24 @@ fn a_picture_becomes_an_icon_a_bitmap_a_gif_and_a_drawing() {
     assert!(svg.contains("data:image/png;base64,iVBOR"));
 }
 
+/// The bytes said in it.
+fn base64(text: &str) -> Vec<u8> {
+    let six = |c: u8| match c {
+        b'A'..=b'Z' => c - b'A',
+        b'a'..=b'z' => c - b'a' + 26,
+        b'0'..=b'9' => c - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let text: Vec<u8> = text.bytes().filter(|c| *c != b'=').map(six).collect();
+    let four = |c: &[u8]| {
+        let all = c.iter().fold(0_u32, |all, six| all << 6 | u32::from(*six));
+        let all = all << (6 * (4 - c.len()));
+        all.to_be_bytes()[1..c.len()].to_vec()
+    };
+    text.chunks(4).flat_map(four).collect()
+}
+
 #[test]
 fn colours_of_other_screens_are_those_of_this_one_where_they_cannot_be_said() {
     let room = Room::new();
@@ -1171,6 +1189,14 @@ fn colours_of_other_screens_are_those_of_this_one_where_they_cannot_be_said() {
         .unwrap();
     let file = room.put("a.jpg", bytes);
     let is = seen(&made(&file, To::Bmp)).get_pixel(9, 9).0;
+    assert!(near(is, [200, 60, 100, 255]), "{is:?}");
+    // Nor does the one in a drawing say it: not everything that opens them would look.
+    let svg = fs::read_to_string(made(&file, To::Svg)).unwrap();
+    let inside = svg.split(['"', ',']).find(|s| s.starts_with("/9j/"));
+    let bytes = base64(inside.unwrap());
+    assert!(!bytes.windows(11).any(|w| w == b"ICC_PROFILE"));
+    let is = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    let is = is.get_pixel(9, 9).0;
     assert!(near(is, [200, 60, 100, 255]), "{is:?}");
 }
 

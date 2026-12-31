@@ -860,16 +860,31 @@ impl Picture {
         for (to, from) in rows.zip(from.chunks_exact(wide as usize * 4)) {
             to[left * 4..left * 4 + from.len()].copy_from_slice(from);
         }
-        // SAFETY: there are as many bytes as the size says, and Windows copies them.
+        self.on_screen(&all, (side, side), true)
+    }
+
+    /// The same in the colours of a screen, for what is not to say in which they are.
+    pub fn plain(self) -> Result<Picture> {
+        if self.profile.is_none() {
+            return Ok(self);
+        }
+        let mut plain = self.on_screen(&self.rgba()?, self.size, self.clear)?;
+        plain.gray = self.gray;
+        Ok(plain)
+    }
+
+    /// Of dots as `rgba` gives them.
+    fn on_screen(&self, dots: &[u8], size: (u32, u32), clear: bool) -> Result<Picture> {
+        // SAFETY: Windows is told how many bytes there are, and copies them.
         let made = unsafe {
             let kind = &GUID_WICPixelFormat32bppRGBA;
             self.factory
-                .CreateBitmapFromMemory(side, side, kind, side * 4, &all)
+                .CreateBitmapFromMemory(size.0, size.1, kind, size.0 * 4, dots)
         };
         let made = made.and_then(|m| m.cast()).map_err(|_| Failed::TooLarge)?;
-        let mut square = self.with(made, (side, side), true);
-        (square.profile, square.gray) = (None, false);
-        Ok(square)
+        let mut made = self.with(made, size, clear);
+        (made.profile, made.gray) = (None, false);
+        Ok(made)
     }
 
     /// Other dots, and all else as it is.

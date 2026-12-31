@@ -6,11 +6,11 @@ use std::path::Path;
 use crate::picture::Picture;
 use crate::{Failed, Result, To};
 
-pub fn save(from: &Picture, to: To, out: &Path) -> Result<()> {
+pub fn save(from: Picture, to: To, out: &Path) -> Result<()> {
     let made = match to {
-        To::Bmp => bmp(from)?,
-        To::Ico => ico(from)?,
-        To::GifPicture => gif(from)?,
+        To::Bmp => bmp(&from)?,
+        To::Ico => ico(&from)?,
+        To::GifPicture => gif(&from)?,
         _ => svg(from)?,
     };
     Ok(std::fs::write(out, made)?)
@@ -145,10 +145,11 @@ fn gif(from: &Picture) -> Result<Vec<u8>> {
 }
 
 /// The picture itself, in a frame that programs for drawings open. Its dots do not become lines.
-fn svg(from: &Picture) -> Result<Vec<u8>> {
+fn svg(from: Picture) -> Result<Vec<u8>> {
     let (width, height) = from.size;
     let is_photo = from.is_lossy && !from.clear;
-    let picture = from.whole(is_photo)?;
+    // Not everything that opens it would look for the colours the picture says it has.
+    let picture = from.plain()?.whole(is_photo)?;
     let kind = if is_photo { "jpeg" } else { "png" };
     let mut all = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width}\" height=\"{height}\" \

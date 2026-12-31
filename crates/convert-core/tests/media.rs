@@ -3,6 +3,10 @@
 //!     cargo test -p convert-core --test media -- --ignored
 #![cfg(windows)]
 
+#[allow(dead_code)]
+#[path = "../../preview-image/tests/common/make.rs"]
+mod make;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -278,6 +282,15 @@ fn a_picture_becomes_a_webp_and_an_avif() {
             let far = far as f64 / was.len() as f64;
             println!("  {far:.2} away");
             assert!(far < 4.0, "{name}: {far}");
+        }
+    }
+    let pages = room.folder.join("scan.tif");
+    let page = make::Dots::corners((60, 40));
+    fs::write(&pages, make::tiff(&[page.clone(), page], None)).unwrap();
+    for (to, name) in [(To::Webp, "webp"), (To::Avif, "avif")] {
+        let folder = room.all(&pages, to).0.unwrap();
+        for n in [1, 2] {
+            assert!(folder.join(format!("scan-{n}.{name}")).is_file());
         }
     }
     let film = room.put("c.mp4", 0.2, PLAIN);

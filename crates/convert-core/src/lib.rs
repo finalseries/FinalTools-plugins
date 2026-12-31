@@ -382,9 +382,12 @@ pub fn convert(
                 (false, _) => each(path, to, &go),
                 (_, None) => Err(Failed::NoFfmpeg),
                 (_, Some(program)) if matches!(to, To::Webp | To::Avif) => {
-                    let one = first(path)?;
-                    place::file(&[path], to.extension(), &go, |out| {
-                        media::picture(program, &one, to, out, &go)
+                    if kind(path) != Some(Kind::Picture) {
+                        return Err(Failed::Unfit);
+                    }
+                    let from = picture::read(path)?;
+                    place::several(path, to.extension(), from.count(), &go, |n, out| {
+                        media::picture(program, &from.open(n)?, to, out, &go)
                     })
                 }
                 (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
@@ -434,7 +437,7 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
         (Kind::Picture, To::Ico | To::GifPicture | To::Bmp | To::Svg) => {
             let from = picture::read(path)?;
             place::several(path, to.extension(), from.count(), go, |n, out| {
-                still::save(&from.open(n)?, to, out)
+                still::save(from.open(n)?, to, out)
             })
         }
         (
@@ -465,14 +468,6 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
                 book.save(to)
             })
         }
-    }
-}
-
-/// The only one in it, or the first of its pages.
-fn first(path: &Path) -> Result<picture::Picture> {
-    match kind(path) {
-        Some(Kind::Picture) => picture::read(path)?.open(0),
-        _ => Err(Failed::Unfit),
     }
 }
 
