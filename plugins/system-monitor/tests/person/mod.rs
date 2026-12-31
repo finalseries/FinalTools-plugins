@@ -4,7 +4,7 @@
 
 pub mod unseen;
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
 use windows::Win32::System::ProcessStatus::{
     K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo,
     PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
@@ -569,6 +572,11 @@ pub struct Thing {
     pub focused: bool,
 }
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
+}
+
 pub struct Person {
     run: Option<Run>,
     /// The one FinalTools started, and the one that has the window. They are the same as the plug-in is removed.
@@ -585,6 +593,12 @@ pub struct Person {
 /// gives an error.
 impl Person {
     pub fn at(run: Run) -> Person {
+        // With the screen off Windows draws four times a second, and nothing is seen in time. This keeps it on until the test has
+        // ended, but does not turn it on.
+        // SAFETY: a call by value.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
         let resident = run.pid();
         let window = until("window", LONG, || windows(resident).first().copied());
         let pid = process_of(window);
@@ -1184,7 +1198,12 @@ impl Person {
     /// Whether the process is there, and what it said as it ended.
     /// Where the keyboard is and what is chosen, for a test that has failed: it says only what did not come. Nothing here fails.
     fn tells(&self) -> String {
-        let mut all = format!("{}, {}", self.end(), self.is_at_the_keyboard());
+        let since = Instant::now();
+        // SAFETY: it only waits for Windows to draw.
+        (0..4).for_each(|_| _ = unsafe { DwmFlush() });
+        let frame = since.elapsed() / 4;
+        let (end, at) = (self.end(), self.is_at_the_keyboard());
+        let mut all = format!("{end}, {at}, Windows draws every {frame:?}");
         let things = self.elements().unwrap_or_default();
         for (n, thing) in things.iter().flat_map(Self::thing).enumerate() {
             let is_chosen = thing.chosen == Some(true);
@@ -1367,7 +1386,8 @@ impl Person {
 impl Drop for Person {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            println!("{}", self.tells());
+            // Not with `println!`: a second panic here, as nobody reads it any more, would end all the tests.
+            let _ = writeln!(std::io::stdout().lock(), "\n{}", self.tells());
         }
         // SAFETY: closed once.
         unsafe {
