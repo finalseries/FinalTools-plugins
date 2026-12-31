@@ -37,6 +37,7 @@ use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
 use crate::play::{fits, From, Order, Play, State};
+use crate::settings;
 use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
@@ -62,6 +63,8 @@ pub struct Begin {
     pub folder: PathBuf,
     pub remote: Remote,
     pub emudeck: Option<EmuDeck>,
+    /// Where a folder for games is made.
+    pub documents: Option<PathBuf>,
     /// The person is at a window of a test, which is not on the screen.
     pub test: bool,
 }
@@ -190,10 +193,11 @@ pub struct Board {
     folder: Folder,
     kept: Kept,
     emudeck: Option<EmuDeck>,
-    /// Where the games are for its ES-DE, when it has that.
+    /// Where its games are.
     roms: Option<PathBuf>,
-    /// Its program.
-    app: Option<PathBuf>,
+    documents: Option<PathBuf>,
+    /// The folder that was made for games, while it is one of those that are read.
+    made: Option<PathBuf>,
     /// Looks whether the person did what the page about it asks for.
     checks: Task<()>,
     test: bool,
@@ -306,9 +310,10 @@ impl Board {
             stand,
             folder,
             kept,
-            roms: begin.emudeck.as_ref().and_then(esde::roms),
+            roms: begin.emudeck.as_ref().map(esde::roms),
             emudeck: begin.emudeck,
-            app: None,
+            documents: begin.documents,
+            made: None,
             checks: Task::ready(()),
             test: begin.test,
             games: Vec::new(),
@@ -438,7 +443,8 @@ impl Board {
     // ---- the games
 
     fn look_for_games(&mut self) {
-        let mut places = self.kept.places.clone();
+        let mut places = self.folder.places();
+        self.made = settings::made(self.documents.as_deref()).filter(|m| places.contains(m));
         let games = self.emudeck.as_ref().map(|d| &d.games);
         // Mostly those of ES-DE are the same.
         let roms = self.roms.as_ref().filter(|r| Some(*r) != games);
@@ -583,17 +589,38 @@ impl Board {
         if paths.is_empty() || self.page == Page::Play {
             return;
         }
-        for path in &paths {
-            self.kept.add(path.clone());
+        if self.folder.add_places(&paths).is_err() {
+            self.menu = false;
+            return self.say("没能记住这次的改动，磁盘可能满了或不能写入", cx);
         }
         self.fresh.extend(paths);
         if self.session.is_some() {
             self.say("正在读取。回到游戏库就能看到", cx);
         }
         self.menu = false;
-        self.write(cx);
+        self.look_for_games();
+        // The settings may be open beside it.
+        self.remote.settings(crate::page(&self.folder));
+        self.changed(cx);
+    }
+
+    /// The person changed the folders in the settings, and gave these.
+    pub fn other_places(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.fresh.extend(given);
         self.look_for_games();
         self.changed(cx);
+    }
+
+    /// For whoever has no folder for games yet. It is opened, for them to put some into it.
+    fn make_folder(&mut self, cx: &mut Context<Self>) {
+        match settings::make(&self.folder, self.documents.as_deref()) {
+            Ok(made) => {
+                self.other_places(Vec::new(), cx);
+                self.remote.settings(crate::page(&self.folder));
+                self.open_outside(&made.to_string_lossy(), cx);
+            }
+            Err(words) => self.say(words, cx),
+        }
     }
 
     fn choose(&mut self, folders: bool, cx: &mut Context<Self>) {

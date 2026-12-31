@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +18,8 @@ pub const SPOTS: usize = 12;
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Kept {
-    /// Folders and files with games that the person gave.
-    pub places: Vec<PathBuf>,
+    /// The person's folders and files with games as they were before they had a file of their own: [`Folder::places`].
+    places: Vec<PathBuf>,
     /// By [`Known::id`].
     pub games: BTreeMap<String, Game>,
     /// What is in the files that were read before, by their path.
@@ -128,6 +129,11 @@ pub fn mark(art: &Path) -> Option<String> {
     Some(format!("{}\n{} {times:?}", art.display(), about.len()))
 }
 
+/// The places have a file of their own, because two change it: the panel, and the settings in FinalTools' window.
+const PLACES: &str = "places.json";
+/// One after the other.
+static CHANGES: Mutex<()> = Mutex::new(());
+
 /// The plug-in's folder.
 #[derive(Clone, Debug)]
 pub struct Folder(PathBuf);
@@ -152,6 +158,42 @@ impl Folder {
             let _ = fs::copy(&path, self.0.join("kept-before.json"));
         }
         put(&path, &all)
+    }
+
+    /// Folders and files with games that the person gave, as they are now.
+    pub fn places(&self) -> Vec<PathBuf> {
+        self.read_places().unwrap_or_default()
+    }
+
+    /// An error is a file that is there and cannot be read now: to write another one would lose what is in it.
+    fn read_places(&self) -> io::Result<Vec<PathBuf>> {
+        match fs::read(self.0.join(PLACES)) {
+            Ok(all) => Ok(serde_json::from_slice(&all).unwrap_or_else(|_| self.read().places)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(self.read().places),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn add_places(&self, new: &[PathBuf]) -> io::Result<()> {
+        self.change_places(|places| {
+            for place in new {
+                if !places.contains(place) {
+                    places.push(place.clone());
+                }
+            }
+        })
+    }
+
+    pub fn forget_place(&self, place: &Path) -> io::Result<()> {
+        self.change_places(|places| places.retain(|p| p != place))
+    }
+
+    fn change_places(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
+        let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut places = self.read_places()?;
+        change(&mut places);
+        let all = serde_json::to_vec(&places).map_err(io::Error::other)?;
+        put(&self.0.join(PLACES), &all)
     }
 
     fn game(&self, id: &str) -> PathBuf {
@@ -296,12 +338,6 @@ fn put(path: &Path, all: &[u8]) -> io::Result<()> {
 }
 
 impl Kept {
-    pub fn add(&mut self, place: PathBuf) {
-        if !self.places.contains(&place) {
-            self.places.push(place);
-        }
-    }
-
     pub fn game(&mut self, id: &str) -> &mut Game {
         self.games.entry(id.into()).or_default()
     }
@@ -358,12 +394,9 @@ pub mod tests {
         let folder = Folder::new(&own.0);
         assert_eq!(folder.read(), Kept::default());
         let mut kept = Kept::default();
-        kept.add("C:/games".into());
-        kept.add("C:/games".into());
         kept.game("abc").seconds = 12;
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
-        assert_eq!(kept.places.len(), 1);
 
         // Broken by something else: the one before it is as good as there is.
         kept.game("abc").seconds = 13;
@@ -372,6 +405,30 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn folders_from_before_they_had_a_file_stay() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        assert!(folder.places().is_empty());
+        fs::write(own.0.join("kept.json"), r#"{ "places": ["C:/games"] }"#).unwrap();
+        // Written again for something else, they are still there.
+        folder.write(&folder.read()).unwrap();
+        assert_eq!(folder.places(), [Path::new("C:/games")]);
+        let more = ["D:/more".into(), "C:/games".into()];
+        folder.add_places(&more).unwrap();
+        folder.forget_place(Path::new("C:/games")).unwrap();
+        // It does not come back out of the old file.
+        folder.write(&folder.read()).unwrap();
+        assert_eq!(folder.places(), [Path::new("D:/more")]);
+        folder.forget_place(Path::new("D:/more")).unwrap();
+        assert!(folder.places().is_empty());
+        // What is there and cannot be read is not written over.
+        fs::remove_file(own.0.join(PLACES)).unwrap();
+        fs::create_dir(own.0.join(PLACES)).unwrap();
+        assert!(folder.add_places(&more).is_err());
+        assert!(own.0.join(PLACES).is_dir());
     }
 
     #[test]

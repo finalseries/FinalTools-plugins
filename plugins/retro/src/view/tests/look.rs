@@ -44,6 +44,7 @@ impl Look {
             emudeck: std::env::var_os("FT_DECK").and_then(|deck| {
                 crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
             }),
+            documents: Some(kept.0.join("Documents")),
             test: true,
         };
         let window = cx.update(|cx| {

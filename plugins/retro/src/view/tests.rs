@@ -53,6 +53,7 @@ impl Person<'_> {
             folder: own.0.join("own"),
             remote: Default::default(),
             emudeck,
+            documents: Some(own.0.join("Documents")),
             test: true,
         };
         // Other threads wake this one.
@@ -585,7 +586,7 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
 }
 
-/// Whoever has no EmuDeck, or not all of it, is told the one thing to do next; and what was done is seen without leaving.
+/// Whoever has no EmuDeck, or no game for it, is told the one thing to do next; and what was done is seen without leaving.
 #[gpui::test]
 fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let own = Temporary::new();
@@ -593,19 +594,15 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let mut person = Person::with(&own, None, cx);
     person.does(|b, cx| b.open_consoles(cx));
     assert!(person.is(|b| b.page == Page::Consoles && b.next() == Some(Next::EmuDeck)));
-    let esde = deck.own.join("EmulationStation-DE");
-    let (aside, games) = (own.0.join("aside"), own.0.join("games aside"));
-    fs::rename(&esde, &aside).unwrap();
+    let games = own.0.join("games aside");
+    // It need not have ES-DE.
+    fs::remove_dir_all(deck.own.join("EmulationStation-DE")).unwrap();
     fs::rename(&deck.games, &games).unwrap();
     let found = deck.clone();
     person.does(|b, cx| {
         b.emudeck = Some(found);
         b.check(cx);
     });
-    person.until(|b| b.done);
-    assert_eq!(person.is(Board::next), Some(Next::EsDe));
-    fs::rename(&aside, &esde).unwrap();
-    person.does(|b, cx| b.check(cx));
     person.until(|b| b.done);
     assert_eq!(person.is(Board::next), Some(Next::Games));
     // What is to be done stays there while it is looked again.
@@ -616,6 +613,34 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     person.until(|b| b.done && b.next().is_none());
     person.press("escape");
     assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+#[gpui::test]
+fn folders_are_made_and_changed_beside_the_panel(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    assert!(person.is(|b| b.made.is_none() && b.games.is_empty()));
+    person.does(|b, cx| b.make_folder(cx));
+    person.until(|b| b.done);
+    let made = person.is(|b| b.made.clone().unwrap());
+    fs::write(made.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    person.does(|b, cx| b.other_places(Vec::new(), cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| b.games.len()), 1);
+
+    // In the settings: one more, and that one no longer.
+    let folder = Folder::new(&own.0.join("own"));
+    let more = games(&own, 2);
+    folder.add_places(std::slice::from_ref(&more)).unwrap();
+    person.does(|b, cx| b.other_places(vec![more], cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| b.games.len()), 3);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+    folder.forget_place(&made).unwrap();
+    person.does(|b, cx| b.other_places(Vec::new(), cx));
+    person.until(|b| b.done);
+    assert_eq!(person.is(|b| (b.games.len(), b.made.clone())), (2, None));
+    assert!(made.join("gba/Mine.gba").is_file());
 }
 
 #[gpui::test]

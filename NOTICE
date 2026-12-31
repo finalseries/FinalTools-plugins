@@ -36,3 +36,8 @@ plugins/retro/src/view/shells/gba.png and gb.png, are by mezzb, from
 https://github.com/libretro/common-overlays, under the Creative Commons Attribution 4.0
 licence (https://creativecommons.org/licenses/by/4.0/) and not under this repository's;
 the plug-in shows them cropped, smaller and with the held keys coloured.
+
+The lists of consoles and emulators in plugins/retro/src/esde, es_systems.xml and
+es_find_rules_portable.xml, are from ES-DE
+(https://gitlab.com/es-de/emulationstation-de), unchanged, under the MIT License in
+plugins/retro/LICENSE-ES-DE.

@@ -40,7 +40,6 @@ pub struct Shelf {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
     EmuDeck,
-    EsDe,
     Games,
 }
 
@@ -101,8 +100,6 @@ impl Board {
             None
         } else if self.emudeck.is_none() {
             Some(Next::EmuDeck)
-        } else if self.roms.is_none() {
-            Some(Next::EsDe)
         } else {
             Some(Next::Games)
         }
@@ -137,9 +134,8 @@ impl Board {
     pub fn check(&mut self, cx: &mut Context<Self>) {
         if !self.test {
             self.emudeck = EmuDeck::here();
-            self.app = EmuDeck::app();
         }
-        self.roms = self.emudeck.as_ref().and_then(esde::roms);
+        self.roms = self.emudeck.as_ref().map(esde::roms);
         if self.emudeck.is_some() {
             self.look_for_games();
         }
@@ -170,7 +166,6 @@ impl Board {
         let path = |p: &PathBuf| p.to_string_lossy().into_owned();
         match next {
             Next::EmuDeck => Some((parts::out, "打开 EmuDeck 官网", EMUDECK.into())),
-            Next::EsDe => Some((parts::out, "打开 EmuDeck", path(self.app.as_ref()?))),
             Next::Games => Some((parts::folder, "打开游戏文件夹", path(self.roms.as_ref()?))),
         }
     }
@@ -322,8 +317,11 @@ impl Board {
             away.is_none_or(|a| a.art.is_some())
         };
         let mut games: Vec<usize> = shelf.games.iter().filter(has).take(3).copied().collect();
+        // Without ES-DE there are no covers at all. One card then says the name of a game, as it does on the wall.
+        let mut name = None;
         if games.is_empty() {
             games.extend(shelf.games.first());
+            name = games.first().map(|n| self.games[*n].found.name.clone());
         }
         let mut color = theme::blank();
         let mut covers = Vec::new();
@@ -348,7 +346,19 @@ impl Board {
             covers.push((aside, wide, high, image));
         }
         let blank = theme::blank();
-        canvas(
+        let name = name.zip(covers.first()).map(|(name, (_, wide, high, _))| {
+            div()
+                .w(px(*wide))
+                .max_h(px(*high))
+                .px(px(10.))
+                .overflow_hidden()
+                .text_center()
+                .text_size(px(13.))
+                .line_height(px(18.))
+                .text_color(theme::dim())
+                .child(gpui::SharedString::from(name))
+        });
+        let art = canvas(
             |_, _, _| {},
             move |whole, (), window, _| {
                 let bright = gpui::Hsla {
@@ -379,8 +389,17 @@ impl Board {
                 }
             },
         )
-        .size_full()
-        .into_any_element()
+        .absolute()
+        .size_full();
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(art)
+            .children(name)
+            .into_any_element()
     }
 
     fn step_page(&mut self, next: Next, cx: &mut Context<Self>) -> Div {
@@ -390,18 +409,13 @@ impl Board {
                 "用 EmuDeck 装好 PSP、PS2、NDS 等主机的模拟器，它们的游戏就会自动出现在这里。"
                     .into(),
             ),
-            Next::EsDe => (
-                "再装上 ES-DE",
-                "在 EmuDeck 里打开 Manage Emulators，安装 EmulationStation-DE 和要用的模拟器。"
-                    .into(),
-            ),
             Next::Games => (
                 "放进第一个游戏",
                 "每台主机有自己的文件夹，比如 PSP 的游戏放进 psp。放好后会自动出现在这里。".into(),
             ),
         };
         let number = next as usize;
-        let dots = (0..3).map(|n| {
+        let dots = (0..2).map(|n| {
             div()
                 .w(px(if n == number { 22. } else { 7. }))
                 .h(px(7.))
@@ -454,7 +468,7 @@ impl Board {
                         div()
                             .text_size(px(12.5))
                             .text_color(theme::dim())
-                            .child(format!("第 {} 步，共 3 步", number + 1)),
+                            .child(format!("第 {} 步，共 2 步", number + 1)),
                     ),
             )
     }

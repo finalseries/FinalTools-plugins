@@ -1,10 +1,16 @@
 //! What is asked of Windows about the window, the keyboard and the time.
 
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, RECT};
+use windows::Win32::System::Com::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The plug-in's window, and the one that has the keyboard for it: FinalTools' input window, for ours is never active. As
@@ -21,6 +27,104 @@ pub fn has_drive(letter: char) -> bool {
     let all = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
     let number = u32::from(letter.to_ascii_uppercase()).wrapping_sub(u32::from('A'));
     number < 26 && all & 1 << number != 0
+}
+
+/// Whether a folder is known not to be there. One of the network is not asked: to wait for it would hold up the page.
+pub fn is_gone(place: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    /// `DRIVE_REMOTE`.
+    const FAR: u32 = 4;
+    let Some(Component::Prefix(on)) = place.components().next() else {
+        return false;
+    };
+    let letter = match on.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return false,
+    };
+    if !has_drive(letter.into()) {
+        return true;
+    }
+    let root = windows::core::HSTRING::from(format!("{}:\\", char::from(letter)));
+    // SAFETY: the name lives through the call.
+    let far = unsafe { GetDriveTypeW(&root) } == FAR;
+    !far && !place.is_dir()
+}
+
+/// A path that Windows gave, which is freed.
+///
+/// # Safety
+/// It is one that is freed with `CoTaskMemFree`, and is not used after this.
+unsafe fn taken(name: PWSTR) -> PathBuf {
+    // SAFETY: as above.
+    unsafe {
+        let path = OsString::from_wide(name.as_wide());
+        CoTaskMemFree(Some(name.0.cast()));
+        path.into()
+    }
+}
+
+/// The person's documents, wherever they moved them.
+pub fn documents() -> Option<PathBuf> {
+    // SAFETY: what it gives is taken once.
+    unsafe {
+        let name = SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None).ok()?;
+        Some(taken(name))
+    }
+}
+
+/// Has the person choose folders, and waits for it. None when they think better of it. For a thread of its own.
+pub fn ask_for_folders() -> Vec<PathBuf> {
+    // SAFETY: paired below, after all that was made in between is gone.
+    let entered = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let chosen = choose().unwrap_or_default();
+    if entered.is_ok() {
+        // SAFETY: as above.
+        unsafe { CoUninitialize() };
+    }
+    chosen
+}
+
+fn choose() -> windows::core::Result<Vec<PathBuf>> {
+    // SAFETY: COM is there on this thread, every string lives through its call, and what is given is taken once.
+    unsafe {
+        let mut at = RECT::default();
+        // On the screen where the person is. It belongs to an unseen window of ours, in front as FinalTools' may be.
+        let _ = GetWindowRect(GetForegroundWindow(), &mut at);
+        let owner = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            w!("复古游戏"),
+            WS_POPUP,
+            at.left,
+            at.top,
+            at.right - at.left,
+            at.bottom - at.top,
+            None,
+            None,
+            None,
+            None,
+        )?;
+        let ask = || {
+            let dialog: IFileOpenDialog =
+                CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            dialog.SetTitle(w!("选择放游戏的文件夹"))?;
+            let how = FOS_PICKFOLDERS | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM;
+            dialog.SetOptions(dialog.GetOptions()? | how)?;
+            dialog.Show(Some(owner))?;
+            let chosen = dialog.GetResults()?;
+            (0..chosen.GetCount()?)
+                .map(|n| {
+                    Ok(taken(
+                        chosen.GetItemAt(n)?.GetDisplayName(SIGDN_FILESYSPATH)?,
+                    ))
+                })
+                .collect()
+        };
+        let chosen = ask();
+        let _ = DestroyWindow(owner);
+        chosen
+    }
 }
 
 impl Place {

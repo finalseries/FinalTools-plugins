@@ -152,7 +152,11 @@ impl Board {
             linear_color_stop(dusk.1.opacity(0.98), 0.3),
             linear_color_stop(dusk.1.opacity(0.), 1.),
         );
+        let there = self.roms.as_ref().or(self.made.as_ref()).cloned();
         let hint: SharedString = match &self.roms {
+            None if self.made.is_some() => {
+                "或放进「文档」里的「复古游戏」文件夹，下次打开就会出现".into()
+            }
             Some(roms) => format!(
                 "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
                 roms.display()
@@ -199,7 +203,18 @@ impl Board {
                             .child(
                                 other("folder", parts::grid, Some("选择文件夹…".into()), On::Game)
                                     .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
-                            ),
+                            )
+                            .child({
+                                let words = match there {
+                                    Some(_) => "打开游戏文件夹",
+                                    None => "建一个文件夹",
+                                };
+                                other("place", parts::folder, Some(words.into()), On::Game)
+                                    .on_click(cx.listener(move |b, _, _, cx| match &there {
+                                        Some(place) => b.open_outside(&place.to_string_lossy(), cx),
+                                        None => b.make_folder(cx),
+                                    }))
+                            }),
                     )
                     .child(
                         div()

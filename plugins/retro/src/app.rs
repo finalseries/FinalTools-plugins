@@ -1,6 +1,7 @@
 //! The program: FinalTools is listened to on a thread of its own, and the first one has the window that stands in FinalTools'
 //! panel. A FinalTools that has no place for one is told so, and the first thread waits for the end.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -31,6 +32,8 @@ pub enum Ask {
     Typed(String),
     Event(Event),
     Theme(bool),
+    /// Which folders are read is another now. With what was given just then.
+    Look(Vec<PathBuf>),
     /// The panel was closed.
     Leave,
     /// The process is about to end. The other end is dropped once nothing draws any more.
@@ -122,6 +125,7 @@ impl Desk {
                 theme::set_dark(dark);
                 self.tell(cx, |_, cx| cx.notify());
             }
+            Ask::Look(given) => self.tell(cx, |board, cx| board.other_places(given, cx)),
             Ask::Leave => self.leave(cx),
             Ask::End(_done) => {
                 self.leave(cx);
@@ -145,6 +149,7 @@ impl Desk {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
             emudeck: EmuDeck::here(),
+            documents: crate::win::documents(),
             test: false,
         };
         let window = cx.update(|cx| {
