@@ -58,10 +58,10 @@ impl Board {
     }
 
     pub(super) fn screens_sheet(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (screens, look, why_silent) = {
+        let (screens, look, why_silent, apart) = {
             let player = self.player();
             let why = player.silent().map(|why| silent(why, player.here()));
-            (player.screens().clone(), player.look(), why)
+            (player.screens().clone(), player.look(), why, player.apart)
         };
         let (big, only) = (look.under_first, look.tv_silent);
         let about = match only {
@@ -117,9 +117,14 @@ impl Board {
             rule().id("rule-under-first"),
             item("tv-silent", "只显示画面", only).on_click(quiet),
             says("told-tv-silent", "声音不到电视上，留在原来的地方"),
-            item("under-first", "电视上用中文大字", big).on_click(turn),
-            says("told-under-first", "有翻译时，中文是大字，原文在下面"),
         ]);
+        // With a settings' page it is there, with the rest of what is about the words.
+        if !apart {
+            lines.extend([
+                item("under-first", "电视上用中文大字", big).on_click(turn),
+                says("told-under-first", "有翻译时，中文是大字，原文在下面"),
+            ]);
+        }
         menu(self.under_more(window), lines, window)
     }
 

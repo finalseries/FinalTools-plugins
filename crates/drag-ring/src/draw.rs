@@ -424,7 +424,11 @@ impl On<'_> {
             Some(Say::Failed { .. }) => FAILED,
             _ => LIT,
         };
-        let runs = matches!(scene.say, None | Some(Say::Going { count: None, .. }));
+        let runs = match scene.say {
+            None => true,
+            Some(Say::Going { count, part, .. }) => count.is_none() && *part == 0.0,
+            Some(_) => false,
+        };
         let head = (scene.time * ROUNDS).fract() * AROUND as f32;
         let done = (scene.now.done * AROUND as f32).round() as usize;
         let by = self.scale * self.zoom;
@@ -446,15 +450,19 @@ impl On<'_> {
 
     fn say(&mut self, say: &Say, since: f32, covers: f32) -> Option<()> {
         match say {
-            Say::Going { count: None, what } => {
+            Say::Going {
+                count: None,
+                part,
+                what,
+            } if *part == 0.0 => {
                 let at = self.at(0.0, 0.0);
                 self.write(what, at, 15.0, true, WHITE, covers);
             }
-            Say::Going {
-                count: Some((done, all)),
-                what,
-            } => {
-                let (done, all) = (done.to_string(), format!(" / {all}"));
+            Say::Going { count, part, what } => {
+                let (done, all) = match count {
+                    Some((done, all)) => (done.to_string(), format!(" / {all}")),
+                    None => (((part * 100.0) as u32).to_string(), " %".into()),
+                };
                 // Two sizes on one line, together in the middle.
                 let scale = self.scale;
                 let mut units = |words: &str, size: f32| {
@@ -472,11 +480,11 @@ impl On<'_> {
                 let at = self.at(0.0, 17.0);
                 self.write(what, at, 11.5, false, WHITE, covers * 0.85);
             }
-            Say::Done { what, then } | Say::Failed { what, then } => {
+            Say::Done { what, then } | Say::Failed { what, then } | Say::Ask { what, then } => {
                 let lines = lines(then);
                 // One line more, and all of it is higher.
                 let up = if lines.len() > 1 { 7.0 } else { 0.0 };
-                self.sign(matches!(say, Say::Done { .. }), since, up, covers)?;
+                self.sign(say, since, up, covers)?;
                 let size = 14.5_f32.min(108.0 / ems(what).max(1.0));
                 let at = self.at(0.0, 10.5 - up);
                 self.write(what, at, size, true, WHITE, covers);
@@ -489,10 +497,11 @@ impl On<'_> {
         Some(())
     }
 
-    /// A tick that is drawn as one would, or what is wrong.
-    fn sign(&mut self, is_done: bool, since: f32, up: f32, covers: f32) -> Option<()> {
+    /// A tick that is drawn as one would, an arrow for what is to come, or that something is wrong.
+    fn sign(&mut self, say: &Say, since: f32, up: f32, covers: f32) -> Option<()> {
         let mut line = PathBuilder::new();
-        if is_done {
+        let is_failed = matches!(say, Say::Failed { .. });
+        if matches!(say, Say::Done { .. }) {
             let (short, long) = (8.0 * SQRT_2, 16.5 * SQRT_2);
             let left = 1.0 - (since / 0.32).min(1.0);
             let drawn = (short + long) * (1.0 - left * left * left).max(0.02);
@@ -503,6 +512,12 @@ impl On<'_> {
             if second > 0.0 {
                 line.line_to(-4.0 + second, -12.5 - second);
             }
+        } else if !is_failed {
+            line.move_to(0.0, -35.0);
+            line.line_to(0.0, -14.5);
+            line.move_to(-8.5, -23.0);
+            line.line_to(0.0, -14.5);
+            line.line_to(8.5, -23.0);
         } else {
             line.move_to(0.0, -34.0);
             line.line_to(0.0, -22.0);
@@ -513,7 +528,7 @@ impl On<'_> {
         let [r, g, b] = WHITE;
         paint.set_color_rgba8(r, g, b, (covers * 255.0) as u8);
         let stroke = Stroke {
-            width: if is_done { 4.2 } else { 4.6 },
+            width: if is_failed { 4.6 } else { 4.2 },
             line_cap: LineCap::Round,
             line_join: LineJoin::Round,
             ..Stroke::default()

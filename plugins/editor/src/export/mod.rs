@@ -3,10 +3,7 @@
 //! What a document says goes through the blocks Markdown has, from whatever it is. Only a PDF of a Word document does not:
 //! that one is drawn as the document is laid out here.
 
-mod blocks;
-mod docx;
-mod html;
-mod plain;
+mod pages;
 #[cfg(test)]
 mod tests;
 
@@ -16,16 +13,17 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use gpui::{AssetSource, Window};
+use documents::{blocks, docx, html, plain, Images};
+use gpui::Window;
 
 use crate::file::{File, Kind, SaveError, Whole};
-use crate::md::{self, Block, Source};
+use crate::md::Block;
 use crate::pdf::{Drawn, Missing, Words, Written};
-use crate::pictures::{self, Pictures};
 use crate::word::{print, Editor};
 
 pub use blocks::of_text;
-use blocks::{of_pages, of_word};
+use blocks::of_word;
+use pages::of_pages;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -75,9 +73,6 @@ impl Format {
             || self == Format::Html && end.eq_ignore_ascii_case("htm")
     }
 }
-
-/// The bytes of a picture, by its address in the document.
-type Images<'a> = &'a dyn Fn(&str) -> Option<Vec<u8>>;
 
 /// The name of a folder, and the files in it by their names.
 type Beside = (String, Vec<(String, Vec<u8>)>);
@@ -191,10 +186,7 @@ pub fn text(blocks: Vec<Block>, folder: Option<&Path>, format: Format, to: &Path
             to: to.into(),
         };
     }
-    let near = |address: &str| {
-        let name = pictures::name(folder.unwrap_or(Path::new("")), address)?;
-        Some(Pictures.load(&name).ok()??.into_owned())
-    };
+    let near = |address: &str| documents::pictures::near(folder.unwrap_or(Path::new("")), address);
     take(blocks::shown(blocks), near, format, to)
 }
 
@@ -231,57 +223,21 @@ fn said(blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Result
     let title = to.file_stem().unwrap_or_default().to_string_lossy();
     let mut made = Made::default();
     made.bytes = match format {
-        Format::Html => html::make(&blocks, &title, images).into_bytes(),
+        Format::Html => html::make(&blocks, &title, images)?.into_bytes(),
         Format::Text => plain::make(&blocks).replace('\n', "\r\n").into_bytes(),
         Format::Word => docx::make(&blocks, images)?,
         // Set as the Word file of it would be.
         Format::Pdf => return Ok(Next::Lay(docx::make(&blocks, images)?)),
         Format::Markdown => {
-            let (blocks, beside) = apart(blocks, to, images);
-            let done = md::write(&Source::new(""), blocks);
-            let done = done.map_err(|e| format!("Markdown 写不出“{}”这一段", e.0))?;
-            made.beside = beside;
-            made.lacks = (!done.lost.is_empty())
-                .then(|| format!("有 {} 处格式在 Markdown 里写不出来", done.lost.len()));
+            let folder = free(to);
+            let done = documents::markdown(blocks, &folder, images)?;
+            made.beside = (!done.pictures.is_empty()).then_some((folder, done.pictures));
+            made.lacks =
+                (done.lost > 0).then(|| format!("有 {} 处格式在 Markdown 里写不出来", done.lost));
             done.text.into_bytes()
         }
     };
     Ok(Next::Made(made))
-}
-
-/// Markdown has no pictures in it. They go beside it, and the blocks lead there.
-fn apart(mut blocks: Vec<Block>, to: &Path, images: Images) -> (Vec<Block>, Option<Beside>) {
-    let folder = free(to);
-    // What is no letter or digit may mean something in an address.
-    let mut address = String::new();
-    for c in folder.chars() {
-        if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
-            address.push(c);
-        } else {
-            let mut own = [0; 4];
-            let own = c.encode_utf8(&mut own).bytes();
-            own.for_each(|b| address += &format!("%{b:02X}"));
-        }
-    }
-    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    let mut known: Vec<(String, String)> = Vec::new();
-    blocks::pictures(&mut blocks, &mut |src| {
-        if let Some((_, name)) = known.iter().find(|k| k.0 == *src) {
-            *src = format!("{address}/{name}");
-            return true;
-        }
-        let ready = images(src).and_then(|bytes| crate::photo::ready(&bytes));
-        let Some((bytes, end, _)) = ready else {
-            return false;
-        };
-        let end = if end == "jpeg" { "jpg" } else { end };
-        let name = format!("{}.{end}", files.len() + 1);
-        files.push((name.clone(), bytes));
-        known.push((std::mem::take(src), name.clone()));
-        *src = format!("{address}/{name}");
-        true
-    });
-    (blocks, (!files.is_empty()).then_some((folder, files)))
 }
 
 /// The name of a folder for the pictures of the file `to`, which is not there yet.

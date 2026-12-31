@@ -40,7 +40,7 @@ impl Default for Convert {
 
 impl Convert {
     /// What `word` is answered with, but not waited for for good.
-    fn ask<T>(&self, word: impl FnOnce(Sender<T>) -> Word) -> Option<T> {
+    fn hear<T>(&self, word: impl FnOnce(Sender<T>) -> Word) -> Option<T> {
         let (answer, answered) = channel();
         let _ = self.words.send(word(answer));
         answered.recv_timeout(LAST).ok()
@@ -52,7 +52,7 @@ impl Plugin for Convert {
         match message {
             // An empty panel would be seen for a moment, and take no file.
             ToPlugin::Open { .. } => {
-                self.ask(|done| Word::Open(host.remote(), done));
+                self.hear(|done| Word::Open(host.remote(), done));
             }
             ToPlugin::Event { event } => {
                 let _ = self.words.send(Word::Event(event));
@@ -73,15 +73,15 @@ impl Plugin for Convert {
     }
 
     fn settings(&mut self, _: &mut Host) -> Page {
-        self.ask(Word::Page).unwrap_or_default()
+        self.hear(Word::Page).unwrap_or_default()
     }
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
         let (id, late) = (id.to_owned(), Err("没有保存，请再试一次".into()));
-        self.ask(|done| Word::Set(id, value, done)).unwrap_or(late)
+        self.hear(|done| Word::Set(id, value, done)).unwrap_or(late)
     }
 
     fn quit(&mut self, _: &mut Host) {
-        self.ask(Word::End);
+        self.hear(Word::End);
     }
 }

@@ -1,6 +1,7 @@
 //! The work, in a process of its own. It is told what to do in one line and tells of each file in another. When whoever
 //! started it closes the way to it, or is gone, it takes away what is not finished and ends.
 
+use std::cell::Cell;
 use std::io::{self, BufRead, BufReader, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
-use convert_core::{convert, Failed, To};
+use convert_core::{convert, fetch, kind, kit, Failed, Kind, To, Told};
 use serde::{Deserialize, Serialize};
 
 /// The argument for this role.
@@ -16,12 +17,23 @@ pub const WORK: &str = "--work";
 const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be made, on the ring and in the panel, and what they are called there and after "已转成".
-const ALL: [(To, &str, &str); 5] = [
+const ALL: [(To, &str, &str); 16] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
     (To::OnePdf, "合成 PDF", "一个 PDF"),
     (To::Pages, "拆成单页", "单页 PDF"),
+    (To::Mp4, "MP4", "MP4"),
+    (To::Webm, "WebM", "WebM"),
+    (To::Gif, "GIF", "GIF"),
+    (To::Mp3, "MP3", "MP3"),
+    (To::M4a, "M4A", "M4A"),
+    (To::Wav, "WAV", "WAV"),
+    (To::Flac, "FLAC", "FLAC"),
+    (To::Word, "Word", "Word"),
+    (To::Markdown, "Markdown", "Markdown"),
+    (To::Html, "网页", "网页"),
+    (To::Text, "TXT", "TXT"),
 ];
 
 pub fn number(to: To) -> u8 {
@@ -36,27 +48,51 @@ pub fn label(to: To) -> &'static str {
     ALL[usize::from(number(to))].1
 }
 
-pub fn result(to: To) -> &'static str {
+fn result(to: To) -> &'static str {
     ALL[usize::from(number(to))].2
 }
 
+/// "转成" and what it is made into.
+pub fn into(to: To) -> String {
+    let made = result(to);
+    // Between Chinese words there is no space.
+    let space = if made.is_ascii() { " " } else { "" };
+    format!("转成{space}{made}")
+}
+
 /// On the ring: its name, a few words more if there is something to tell apart, and where it is, in degrees from the top. Each
-/// is always at the same place, so that a hand learns the way.
-pub fn on_ring(to: To, files: &[PathBuf]) -> (&'static str, &'static str, u16) {
+/// is always at the same place for the same kind of file, so that a hand learns the way, and what is wanted most is at the top.
+/// None for what is only in the panel.
+pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str, u16)> {
+    let is_film = files.iter().all(|f| kind(f) == Some(Kind::Video));
     let is_pdf = |f: &PathBuf| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
     let each = if files.iter().any(is_pdf) {
         "每页 1 张"
     } else {
         ""
     };
-    match to {
+    Some(match to {
+        To::Mp4 => ("MP4", "", 0),
+        To::Gif => ("GIF", "", 90),
+        To::Mp3 if is_film => ("MP3", "只留声音", 180),
+        To::Webm => ("WebM", "", 270),
+        // Five would be crowded, and it is as good as the other.
+        To::M4a if is_film => return None,
+        To::Mp3 => ("MP3", "", 0),
+        To::Wav => ("WAV", "", 90),
+        To::Flac => ("FLAC", "", 180),
+        To::M4a => ("M4A", "", 270),
+        To::Word => ("Word", "", 0),
+        To::Markdown => ("MD", "Markdown", 0),
+        To::Html => ("HTML", "网页", 90),
+        To::Text => ("TXT", "", 180),
         To::Jpg => ("JPG", each, 0),
         To::Png => ("PNG", each, 90),
         To::OnePdf => ("PDF", "合成 1 份", 180),
         To::Pdf if files.len() > 1 => ("PDF", "各 1 份", 270),
         To::Pdf => ("PDF", "", 270),
         To::Pages => ("PDF", "拆成单页", 270),
-    }
+    })
 }
 
 /// A reason in two parts that fit on the ring: what it is, and more of it.
@@ -75,6 +111,21 @@ pub fn briefly(why: &str) -> (String, String) {
 struct Order {
     to: u8,
     files: Vec<PathBuf>,
+    /// Where FFmpeg is if it was fetched, and whether it may be.
+    folder: PathBuf,
+    may_fetch: bool,
+}
+
+/// What the work tells.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum News {
+    /// There is no FFmpeg, and nothing was done.
+    NoFfmpeg,
+    /// So much of FFmpeg is there, of 1.
+    Fetched(f32),
+    /// So much of the file of this number is done.
+    Part(usize, f32),
+    Done(Done),
 }
 
 /// What became of the file of this number.
@@ -94,15 +145,20 @@ impl Running {
     }
 }
 
-/// Has it done by another process. `tell` hears of each file, and None when there is nothing more to hear.
+/// Has it done by another process. `tell` hears how it goes, and None when there is nothing more to hear. FFmpeg is fetched into
+/// `folder` when it takes that and it is not here, if it may be.
 pub fn start(
     files: Vec<PathBuf>,
     to: To,
-    tell: impl Fn(Option<Done>) + Send + 'static,
+    folder: &Path,
+    may_fetch: bool,
+    tell: impl Fn(Option<News>) + Send + 'static,
 ) -> io::Result<Running> {
     let order = Order {
         to: number(to),
         files,
+        folder: folder.into(),
+        may_fetch,
     };
     let mut order = serde_json::to_vec(&order)?;
     order.push(b'\n');
@@ -119,9 +175,9 @@ pub fn start(
     to.write_all(&order)?;
     std::thread::spawn(move || {
         for line in BufReader::new(from).lines() {
-            let done = line.ok().and_then(|l| serde_json::from_str(&l).ok());
-            if done.is_some() {
-                tell(done);
+            let news = line.ok().and_then(|l| serde_json::from_str(&l).ok());
+            if news.is_some() {
+                tell(news);
             }
         }
         let _ = child.wait();
@@ -135,7 +191,13 @@ pub fn run() {
     let mut order = String::new();
     let read = io::stdin().lock().read_line(&mut order);
     let order = read.ok().and_then(|_| serde_json::from_str(&order).ok());
-    let Some(Order { to, files }) = order else {
+    let Some(Order {
+        to,
+        files,
+        folder,
+        may_fetch,
+    }) = order
+    else {
         return;
     };
     let Some(to) = numbered(to) else {
@@ -148,16 +210,48 @@ pub fn run() {
         CANCEL.store(true, Ordering::Relaxed);
     });
     let out = Mutex::new(io::stdout());
-    convert(&files, to, &CANCEL, &|done| {
-        let file = files.get(done.file);
-        let done = Done {
-            file: done.file,
-            result: done.result.map_err(|why| because(&why, file)),
-        };
-        if let (Ok(mut line), Ok(mut out)) = (serde_json::to_vec(&done), out.lock()) {
+    let tell = |news: News| {
+        if let (Ok(mut line), Ok(mut out)) = (serde_json::to_vec(&news), out.lock()) {
             line.push(b'\n');
             let _ = out.write_all(&line).and_then(|()| out.flush());
         }
+    };
+    let done = |file: usize, result: Result<PathBuf, Failed>| {
+        let result = result.map_err(|why| because(&why, files.get(file)));
+        tell(News::Done(Done { file, result }));
+    };
+    let mut ffmpeg = None;
+    if to.takes_ffmpeg() {
+        ffmpeg = kit::find(&folder);
+        if ffmpeg.is_none() && !may_fetch {
+            return tell(News::NoFfmpeg);
+        }
+        if ffmpeg.is_none() {
+            // Enough to be seen to move.
+            let told = Cell::new(-1.0);
+            tell(News::Fetched(0.0));
+            let got = fetch(&folder, &CANCEL, &|part| {
+                if part - told.get() >= 0.01 {
+                    told.set(part);
+                    tell(News::Fetched(part));
+                }
+            });
+            match got {
+                Ok(program) => ffmpeg = Some(program),
+                Err(why) => {
+                    let why = because(&why, None);
+                    for file in 0..files.len() {
+                        let result = Err(why.clone());
+                        tell(News::Done(Done { file, result }));
+                    }
+                    return;
+                }
+            }
+        }
+    }
+    convert(&files, to, ffmpeg.as_deref(), &CANCEL, &|told| match told {
+        Told::Part(file, part) => tell(News::Part(file, part)),
+        Told::Done(d) => done(d.file, d.result),
     });
 }
 
@@ -175,6 +269,16 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
             | "raw" | "rw2" | "srw" | "3fr" => {
                 "这台电脑还不能解码这种 RAW：在微软商店安装「原始图像扩展」后再试"
             }
+            _ if matches!(file.and_then(|f| kind(f)), Some(Kind::Video | Kind::Sound)) => {
+                "内容不是能认出的视频或音频"
+            }
+            _ if matches!(
+                file.and_then(|f| kind(f)),
+                Some(Kind::Text | Kind::Markdown)
+            ) =>
+            {
+                "内容不是文字"
+            }
             _ => "内容不是能认出的图片或 PDF",
         }
         .into(),
@@ -182,6 +286,13 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         Failed::TooLarge => "太大了，转不了".into(),
         Failed::Locked => "PDF 有密码，先去掉密码再转".into(),
         Failed::Cancelled => "已取消".into(),
+        Failed::NoPictures => "里面没有画面".into(),
+        Failed::NoSound => "里面没有声音".into(),
+        Failed::TooLong => "超过 1 分钟，做成 GIF 会太大，先剪短再转".into(),
+        Failed::NoFfmpeg => "还缺 FFmpeg".into(),
+        Failed::Offline => "FFmpeg 没下载成，检查网络后再试".into(),
+        Failed::Said(_) => "转不了，文件可能已损坏".into(),
+        Failed::Told(why) => why.clone(),
         Failed::File(e) => say(e),
     }
 }

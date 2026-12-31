@@ -9,11 +9,13 @@ use std::time::{Duration, Instant};
 
 use explorer_trigger::{Act, From, Item, Options, Trigger, What};
 use ft_plugin_guest::core::protocol::{Level, MAX_NOTICE};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Remote, Shown};
 use preview_window::desk::{self, Rules, Subject};
 use preview_window::Order;
 
+use crate::page;
 use crate::panel::{self, Look};
 use crate::settings::{Store, Trouble};
 use crate::shown::{Leaving, Running, Said};
@@ -38,6 +40,11 @@ pub(crate) enum Word {
     Close,
     /// Whether FinalTools is dark, and the file that is wanted beside its results now, or none any more.
     Beside(Remote, bool, Option<Shown>),
+    /// The person looks at the page of the settings, or no more.
+    Sheet(Option<Remote>),
+    Page(Sender<Page>),
+    /// A row of it was set. Answered when that counts.
+    Set(String, Value, Sender<Result<(), String>>),
     /// What the process of this number with the windows says; None when it is gone.
     Said(u64, Option<Said>),
     Act(Act),
@@ -72,6 +79,10 @@ struct Resident {
     works: bool,
     /// None while it is closed.
     panel: Option<Remote>,
+    /// Whether FinalTools has a page for the settings, so that the panel has none.
+    apart: fn(&Remote) -> bool,
+    /// The way to that page while it is looked at, and what it shows.
+    sheet: Option<(Remote, Page)>,
     draft: String,
     refused: Option<String>,
     running: Option<Running>,
@@ -112,6 +123,8 @@ impl Resident {
             triggers: 0,
             works: true,
             panel: None,
+            apart: Remote::takes_settings,
+            sheet: None,
             draft: String::new(),
             refused: None,
             running: None,
@@ -168,6 +181,29 @@ impl Resident {
             }
             // The windows have nothing to do with the panel.
             Word::Close => self.panel = None,
+            Word::Sheet(sheet) => {
+                if sheet.is_some() {
+                    self.look();
+                }
+                self.sheet = sheet.map(|remote| (remote, Page::new()));
+                return;
+            }
+            Word::Page(done) => {
+                let page = page::of(&self.now(true, false));
+                // Who asked may have given up.
+                if done.send(page.clone()).is_ok() {
+                    if let Some((_, shown)) = &mut self.sheet {
+                        *shown = page;
+                    }
+                }
+            }
+            Word::Set(id, value, done) => {
+                let set = self.turn(&id, value);
+                self.draw_panel();
+                // The page is asked for next.
+                let _ = done.send(set);
+                return;
+            }
             Word::Event(event) => self.event(event),
             Word::Beside(remote, dark, file) => {
                 self.warn(&remote);
@@ -201,19 +237,53 @@ impl Resident {
         self.draw();
     }
 
-    fn draw(&self) {
-        let Some(remote) = &self.panel else {
-            return;
-        };
-        remote.ui(panel::of(&Look {
+    fn now(&self, apart: bool, beside: bool) -> Look<'_> {
+        Look {
             settings: self.store.now(),
             trouble: self.store.trouble(),
             works: self.works,
             draft: &self.draft,
             refused: self.refused.as_deref(),
             broken: self.broken,
-            beside: remote.takes_previews(),
-        }));
+            beside,
+            apart,
+        }
+    }
+
+    fn draw(&mut self) {
+        self.draw_panel();
+        if self.sheet.is_some() {
+            let page = page::of(&self.now(true, false));
+            if let Some((remote, shown)) = self.sheet.as_mut().filter(|(_, s)| *s != page) {
+                remote.settings(page.clone());
+                *shown = page;
+            }
+        }
+    }
+
+    fn draw_panel(&self) {
+        if let Some(remote) = &self.panel {
+            let look = self.now((self.apart)(remote), remote.takes_previews());
+            remote.ui(panel::of(&look));
+        }
+    }
+
+    /// Sets a row of the page.
+    fn turn(&mut self, id: &str, value: Value) -> Result<(), String> {
+        match (id, value) {
+            (_, Value::On(on)) => self.change(|s| s.switch(id, on)),
+            (panel::EXTENSION, Value::Text(name)) if name.trim().is_empty() => Ok(()),
+            (panel::EXTENSION, Value::Text(name)) => self.change(|s| s.add(&name)),
+            (panel::UNDERSTOOD, _) => self.store.seen(),
+            (panel::LOOK | panel::RETRY, _) => {
+                self.click(id);
+                Ok(())
+            }
+            _ => self.change(|s| {
+                s.skip.retain(|extension| page::row(extension) != id);
+                Ok(())
+            }),
+        }
     }
 
     /// Says once that the settings are not what they were, whether anybody opens the panel or not.
@@ -258,15 +328,7 @@ impl Resident {
                 });
             }
             Event::Clicked { id } => self.click(&id),
-            Event::Switched { id, on } => self.set(|s| {
-                match id.as_str() {
-                    panel::ON => s.on = on,
-                    panel::HOLD => s.hold = on,
-                    panel::LEAVE => s.leave = on,
-                    _ => {}
-                }
-                Ok(())
-            }),
+            Event::Switched { id, on } => self.set(|s| s.switch(&id, on)),
             Event::Changed { id, value } if id == panel::EXTENSION => self.write(&value),
             Event::Submitted { id, value } if id == panel::EXTENSION => {
                 self.write(&value);
@@ -308,8 +370,16 @@ impl Resident {
     }
 
     fn set(&mut self, how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>) {
-        self.refused = self.store.change(how).err();
+        self.refused = self.change(how).err();
+    }
+
+    fn change(
+        &mut self,
+        how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let done = self.store.change(how);
         self.apply();
+        done
     }
 
     /// Reads the settings, if they could not be read before.
@@ -668,6 +738,8 @@ mod tests {
             let mut resident = Resident::new(folder.clone(), channel().0);
             let (running, orders) = Running::deaf();
             (resident.running, resident.process, resident.processes) = (Some(running), 1, 1);
+            // As most tests are about, and those of the page are not.
+            resident.apart = |_| false;
             Test {
                 resident,
                 folder,
@@ -800,6 +872,53 @@ mod tests {
         // Once more, on a panel that was not drawn anew yet.
         test.event(remove());
         assert_eq!(test.resident.store.now().skip.len(), 0);
+    }
+
+    /// The page as it is asked for.
+    fn page(test: &mut Test) -> Page {
+        let (done, page) = channel();
+        test.resident.hear(Word::Page(done));
+        let page = page.try_recv().unwrap();
+        assert_eq!(page.check(0), Ok(()));
+        page
+    }
+
+    fn turn(test: &mut Test, id: &str, value: Value) -> Result<(), String> {
+        assert!(page(test).takes(id, &value), "{id}");
+        let (done, set) = channel();
+        test.resident.hear(Word::Set(id.into(), value, done));
+        set.try_recv().unwrap()
+    }
+
+    #[test]
+    fn the_page_sets_the_same_and_the_panel_only_says_where() {
+        let mut test = Test::new();
+        test.resident.apart = |_| true;
+        let panel = test.open();
+        assert!(panel.find(panel::ON).is_none() && panel.find("apart").is_some());
+        test.resident.hear(Word::Sheet(Some(Remote::default())));
+        turn(&mut test, panel::LEAVE, Value::On(true)).unwrap();
+        assert!(matches!(test.orders.next(), Some(Order::Rules(r)) if r.leave));
+        turn(&mut test, panel::EXTENSION, Value::Text(" .MP4 ".into())).unwrap();
+        assert!(matches!(test.orders.next(), Some(Order::Rules(r)) if r.skip == ["mp4"]));
+        let twice = turn(&mut test, panel::EXTENSION, Value::Text("mp4".into()));
+        assert!(twice.unwrap_err().contains("已经在"));
+        assert_eq!(test.resident.refused, None, "that is under the row there");
+        assert_eq!(Store::open(&test.folder).now(), test.resident.store.now());
+        turn(&mut test, &page::row("mp4"), Value::Pressed).unwrap();
+        assert!(test.resident.store.now().skip.is_empty());
+        test.orders.next();
+
+        turn(&mut test, panel::ON, Value::On(false)).unwrap();
+        assert!(says(&tree(), "off").contains("关着"));
+        assert!(page(&mut test).row(panel::HOLD).unwrap().off);
+        // What changes elsewhere is told, once.
+        turn(&mut test, panel::ON, Value::On(true)).unwrap();
+        page(&mut test);
+        assert!(page(&mut test).row(panel::RETRY).is_none());
+        test.resident.hear(Word::Act(Act::Works(false)));
+        assert!(page(&mut test).row(panel::RETRY).is_some());
+        test.resident.hear(Word::Act(Act::Works(false)));
     }
 
     #[test]

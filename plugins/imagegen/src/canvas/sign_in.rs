@@ -2,14 +2,77 @@
 //! asked again and again whether they did. What is sent and what an answer means is [`crate::chatgpt`]'s.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::net::Lost;
-use super::work::{patiently, Ways};
+use super::work::{patiently, News, Ways};
 use crate::chatgpt::{self, Device, Poll, Session};
 
 /// The person changed their mind. Nobody is told.
 pub const LEFT: &str = "";
+
+/// How far one is.
+#[derive(Default)]
+pub enum SignIn {
+    #[default]
+    Idle,
+    /// The code comes, or was typed in the browser.
+    Goes {
+        number: u64,
+        stop: Arc<AtomicBool>,
+        code: Option<String>,
+    },
+    Failed(&'static str),
+}
+
+impl SignIn {
+    /// Another one, in place of the one that goes on. `tell` hears of it under this number, and it is kept by then.
+    pub fn begin(&mut self, number: u64, ways: &Ways, tell: impl Fn(News) + Send + 'static) {
+        self.stop();
+        let stop = Arc::new(AtomicBool::new(false));
+        *self = SignIn::Goes {
+            number,
+            stop: stop.clone(),
+            code: None,
+        };
+        let ways = ways.clone();
+        std::thread::spawn(move || {
+            let code = |code| tell(News::Code(number, code));
+            let done = run(&ways, &stop, code).and_then(|session| {
+                // Where there is Codex's as well, this one was made to be used instead.
+                let own = ways.safe.load().codex.is_some();
+                let kept = ways
+                    .safe
+                    .change(|w| (w.session, w.own) = (Some(session), own));
+                kept.map_err(|_| "登录了，但没存下来：看看磁盘是不是满了")
+            });
+            tell(News::Signed(number, done));
+        });
+    }
+
+    pub fn stop(&mut self) {
+        if let SignIn::Goes { stop, .. } = std::mem::take(self) {
+            stop.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub fn code_came(&mut self, of: u64, came: String) {
+        match self {
+            SignIn::Goes { number, code, .. } if *number == of => *code = Some(came),
+            _ => {}
+        }
+    }
+
+    /// Whether it was this one that is over, and not one that was given up.
+    pub fn over(&mut self, of: u64, done: Result<(), &'static str>) -> bool {
+        if !matches!(self, SignIn::Goes { number, .. } if *number == of) {
+            return false;
+        }
+        *self = done.map_or_else(SignIn::Failed, |()| SignIn::Idle);
+        true
+    }
+}
 
 /// Gives the sign-in, or why there is none. `code` is told what to type.
 pub fn run(

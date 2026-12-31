@@ -180,6 +180,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "arraydeque"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d902e3d592a523def97af8f317b08ce16b7ab854c1985a0c671e6f15cebc236"
+
+[[package]]
 name = "arrayref"
 version = "0.3.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -703,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "convert"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "convert-core",
  "drag-ring",
@@ -718,6 +724,8 @@ dependencies = [
 name = "convert-core"
 version = "0.1.0"
 dependencies = [
+ "documents",
+ "flate2",
  "gif",
  "image",
  "image-webp",
@@ -958,6 +966,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "dictionary"
+version = "0.1.0"
+dependencies = [
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "miniz_oxide 0.8.9",
+ "program-about",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -966,6 +988,25 @@ dependencies = [
  "block-buffer",
  "const-oid",
  "crypto-common",
+]
+
+[[package]]
+name = "disk-scan"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "disk-space"
+version = "0.1.0"
+dependencies = [
+ "disk-scan",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]
@@ -988,6 +1029,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "documents"
+version = "0.1.0"
+dependencies = [
+ "encoding_rs",
+ "image",
+ "pulldown-cmark",
+ "saphyr-parser",
+ "windows 0.101.0",
+ "zip",
 ]
 
 [[package]]
@@ -1023,8 +1076,9 @@ dependencies = [
 
 [[package]]
 name = "editor"
-version = "0.3.3"
+version = "0.3.4"
 dependencies = [
+ "documents",
  "encoding_rs",
  "flate2",
  "ft-plugin-guest",
@@ -1053,14 +1107,12 @@ dependencies = [
  "lopdf",
  "own-window",
  "program-about",
- "pulldown-cmark",
  "raw-window-handle",
  "serde_json",
  "skrifa 0.50.0",
  "subsetter",
  "unicode-segmentation",
  "windows 0.101.0",
- "zip",
 ]
 
 [[package]]
@@ -1544,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "gemini"
-version = "0.4.2"
+version = "0.6.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2348,7 +2400,7 @@ checksum = "e17592d60ebacc7d5e169f4663c5f84f9161cc90328abcfe8456f41e4dfcb284"
 
 [[package]]
 name = "history"
-version = "0.3.4"
+version = "0.3.5"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2361,7 +2413,7 @@ dependencies = [
 
 [[package]]
 name = "homeassistant"
-version = "0.2.4"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2633,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "imagegen"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -2920,7 +2972,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "localsend"
-version = "0.4.4"
+version = "0.5.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -3679,7 +3731,7 @@ dependencies = [
 
 [[package]]
 name = "preview"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "explorer-trigger",
  "ft-plugin-guest",
@@ -4294,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "roon"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "claxon",
  "ft-plugin-guest",
@@ -4459,6 +4511,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "93fc1dc3aaa9bfed95e02e6eadabb4baf7e3078b0bd1b4d7b6b0b68378900502"
 dependencies = [
  "winapi-util",
+]
+
+[[package]]
+name = "saphyr-parser"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27fbff2b37a9ac0b496eff9046f702203a77d64c5364f7ada7191ed0d02d9b07"
+dependencies = [
+ "arraydeque",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -5147,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "tinyimg"
-version = "0.3.7"
+version = "0.4.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",

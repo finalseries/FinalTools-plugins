@@ -47,6 +47,9 @@ pub struct Board {
     /// It is FinalTools' panel and not a window of its own.
     #[serde(default)]
     pub hosted: bool,
+    /// The settings are a page of FinalTools'.
+    #[serde(default)]
+    pub apart: bool,
     /// The cards, while they are to be seen in the panel and not at the corner of the screen.
     #[serde(default)]
     pub cards: Vec<Card>,

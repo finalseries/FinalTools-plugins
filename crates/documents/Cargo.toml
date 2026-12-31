@@ -1,0 +1,22 @@
+[package]
+name = "documents"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Word, Markdown and text files without a window: reads them, edits them so that what is not understood stays, and writes what they say as another of these or as a web page."
+
+[lib]
+doctest = false
+
+[dependencies]
+encoding_rs = "0.8"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+saphyr-parser = "0.5"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = ["Win32_Globalization"]

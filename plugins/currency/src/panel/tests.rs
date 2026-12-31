@@ -148,6 +148,7 @@ fn height(tree: &Tree) -> f32 {
             Kind::Text { style, .. } => match style {
                 TextStyle::Body => 20.0,
                 TextStyle::Title => 24.0,
+                TextStyle::Display => 42.0,
                 TextStyle::Hint => 17.0,
             },
             Kind::Icon { .. } => 24.0,

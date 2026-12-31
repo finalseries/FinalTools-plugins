@@ -59,7 +59,7 @@ A 可以留作 B 的补充：电脑上已装 Filee 时，冷门格式交给它�
 | 写 WebP | `tinyimg-core`，**只有无损** | 有损要靠 FFmpeg 或引入 libwebp |
 | PDF → 图片 | `preview-pdf`（请 Windows 画） | 目前是为窗口写的，要加一个存成文件的入口 |
 | 图片 → PDF，合并、拆分 | 编辑器用的 `lopdf` | 要新写 |
-| Markdown → Word、网页、纯文本 | 编辑器的 `export/` | 和编辑器绑在一起，要先拆成独立的库 |
+| Markdown → Word、网页、纯文本 | `documents`，从编辑器拆出来的 | |
 | Word → PDF | 编辑器的 `word/print.rs` | 依赖 GPUI 的窗口，后台不能直接用 |
 | 安全读取文件 | `safe-read` | |
 | 知道资源管理器选了什么 | `explorer-trigger` | 目前只管按键，没有拖动 |
@@ -104,6 +104,7 @@ JPG 转无损 WebP 通常会变大，所以在有损 WebP 解决前，不要给�
 
 - 先找电脑上已有的，没有再问用户要不要下载。固定版本，核对 SHA-256，放在插件自己的文件夹，随插件一起移除。
 - Filee 用的 9.1 完整版下载 105 MB、占 272 MB，许可证是 GPL-3.0。它是单独下载、单独运行的程序，不放进我们的包；界面和 README 要写明来源和许可证。
+- 做的时候改用 essentials 版，只取里面的 `ffmpeg.exe`：下载约 37 MB，占 106 MB，要用的编码器都有。
 - 不下载的替代做法是 Windows 自带的编码器：这台电脑有 H.264、AAC、MP3、FLAC、ALAC，但在 Windows 自带的编码器里没看到 WebM 用的 Opus，也不能做 GIF。效果未验证。
 
 ## 建议的顺序
@@ -112,7 +113,7 @@ JPG 转无损 WebP 通常会变大，所以在有损 WebP 解决前，不要给�
 2. 转换库：图片和 PDF。
 3. 插件：圆环加面板。面板用来拖入或粘贴文件、看进度、改设置。
 4. 影片和声音，接 FFmpeg。
-5. 从编辑器拆出导出，做 Markdown、Word、TXT。
+5. 从编辑器拆出导出，做 Markdown、Word、TXT。（2026-12-31 已做：`crates/documents`，编辑器和转换库共用。）
 
 第 2、3 步做完就可以上架第一版。
 

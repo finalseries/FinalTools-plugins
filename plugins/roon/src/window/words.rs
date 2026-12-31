@@ -304,12 +304,15 @@ impl Board {
             );
         }
         if !sites.amll && !sites.lrclib {
+            let place = match self.player().apart {
+                true => "「管理中心 › 我的扩展 › 音乐」",
+                false => "右上角的「更多」",
+            };
             return self.no_words(
                 Instead {
                     of: icons::words,
                     title: "没有歌词来源",
-                    how: "AMLL 和 lrclib 都关掉了。在右上角的「更多」里打开一个，就会去查歌词。"
-                        .into(),
+                    how: format!("AMLL 和 lrclib 都关掉了。在{place}里打开一个，就会去查歌词。"),
                     button: None,
                 },
                 cx,

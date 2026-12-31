@@ -273,6 +273,9 @@ mod tests {
             moving: true,
             settings: true,
             previews: true,
+            rings: true,
+            answers: true,
+            pastes: true,
             host: 4321,
             stays: None,
         };

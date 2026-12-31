@@ -102,6 +102,10 @@ pub fn pins_left(width_dip: f32, across: usize) -> f32 {
 /// lines are only the steps in which it gets lower where the work area has no room for all of it.
 pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 46, max_lines: 12, footer_height_dip: 40 };
 
+/// The input window while it shows the selected file beside its lines (14-files), which keep the launcher's width and height: 1120 by
+/// 568. It is that high whatever it lists.
+pub const PREVIEW_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 1120, input_height_dip: 48, line_height_dip: 40, max_lines: 12, footer_height_dip: 40 };
+
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,6 +174,21 @@ pub fn enlarged(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Placement {
     Placement { surface: to, x, y, width, max_height, max_lines, ..*p }
 }
 
+/// The window placed as `p`, on `m`, as large as `to` while something stands beside its lines. The top left corner, where the person
+/// types, stays; it goes left or up only as far as it takes to be wholly in the work area. A low work area has fewer lines of it, and
+/// one that is not as wide as all of it has none.
+pub fn beside(p: &Placement, to: SurfaceSpec, m: &MonitorInfo) -> Option<Placement> {
+    let (width, max_height, _) = size_on(to, m);
+    if width < m.dpi.px(to.width_dip) {
+        return None;
+    }
+    let (width, max_height) = (width.max(p.width), max_height.max(p.max_height));
+    let x = p.x.min(m.work.right - width).max(m.work.left);
+    let y = p.y.min(m.work.bottom - max_height).max(m.work.top);
+    let max_lines = lines_in(to, m.dpi, max_height);
+    Some(Placement { surface: to, x, y, width, max_height, max_lines, ..*p })
+}
+
 /// The window placed as `p`, on `m`, with `room` pixels over it that belong to it: one in the middle goes down until the two
 /// together are there. One the person put somewhere stays, and so does one that would leave the work area.
 pub fn centred_under(p: &Placement, room: i32, m: &MonitorInfo) -> Placement {
@@ -211,6 +230,20 @@ fn launcher_edge(at: i32, was: i32, (small, large): (i32, i32), (start, end): (i
     let least = if only || at <= first { first } else { at.min(last) + aside };
     let most = if only || at >= last { end - small } else { at.max(first) + aside };
     was.clamp(least, most)
+}
+
+/// The same for a window [`beside`] made larger from `from` to `to`: the launcher's corner is the window's own, but where that is as
+/// far to the right or as low as it goes. There the launcher may have been farther, and is the nearest to `was` again.
+pub fn beside_corner(at: PointPx, was: PointPx, from: SurfaceSpec, to: SurfaceSpec, m: &MonitorInfo) -> PointPx {
+    let ((width, height, _), (wide, high, _)) = (size_on(from, m), size_on(to, m));
+    let edge = |at: i32, was: i32, small: i32, large: i32, start: i32, end: i32| {
+        let last = (end - large).max(start);
+        if at >= last { was.clamp(last, (end - small).max(last)) } else { at.max(start) }
+    };
+    PointPx {
+        x: edge(at.x, was.x, width, wide.max(width), m.work.left, m.work.right),
+        y: edge(at.y, was.y, height, high.max(height), m.work.top, m.work.bottom),
+    }
 }
 
 pub fn primary_index(monitors: &[MonitorInfo]) -> usize {

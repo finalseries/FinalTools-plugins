@@ -38,10 +38,23 @@ fn main() {
         what: what.into(),
         then: then.into(),
     };
-    let going = |count, what: &str| Say::Going {
+    let going = |count: Option<(usize, usize)>, part, what: &str| Say::Going {
         count,
+        part,
         what: what.into(),
     };
+    let film = [
+        ("MP4", "", 0),
+        ("GIF", "", 90),
+        ("MP3", "只留声音", 180),
+        ("WebM", "", 270),
+    ];
+    let word = [
+        ("MD", "Markdown", 0),
+        ("HTML", "网页", 90),
+        ("TXT", "", 180),
+    ];
+    let notes = [("Word", "", 0), ("HTML", "网页", 90), ("TXT", "", 180)];
     type Row<'a> = (
         &'a [(&'a str, &'a str, u16)],
         usize,
@@ -56,8 +69,13 @@ fn main() {
         (&pdf, 1, Some(1), None),
         (&six, 128, None, None),
         (&six, 128, Some(1), None),
-        (&four, 12, Some(0), Some(going(Some((5, 12)), "转成 JPG"))),
-        (&four, 1, Some(0), Some(going(None, "转成 JPG"))),
+        (
+            &four,
+            12,
+            Some(0),
+            Some(going(Some((5, 12)), 5.0 / 12.0, "转成 JPG")),
+        ),
+        (&four, 1, Some(0), Some(going(None, 0.0, "转成 JPG"))),
         (&four, 1, Some(0), Some(done("已转成 JPG", "打开文件夹"))),
         (
             &four,
@@ -71,6 +89,20 @@ fn main() {
             Some(0),
             Some(failed("没有转成", "这台电脑还不能解码 HEIC")),
         ),
+        (&film, 1, Some(0), None),
+        (&film, 1, None, None),
+        (&film, 1, Some(0), Some(going(None, 0.37, "转成 MP4"))),
+        (
+            &film,
+            1,
+            Some(0),
+            Some(Say::Ask {
+                what: "还缺 FFmpeg".into(),
+                then: "点这里下载 37 MB".into(),
+            }),
+        ),
+        (&word, 1, Some(0), None),
+        (&notes, 1, Some(0), None),
     ];
     let mut painter = Painter::default();
     for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -82,8 +114,7 @@ fn main() {
                 if let Some(say) = say {
                     motion.drops();
                     motion.done(match say {
-                        Say::Going { count: None, .. } => 0.0,
-                        Say::Going { .. } => 5.0 / 12.0,
+                        Say::Going { part, .. } => *part,
                         _ => 1.0,
                     });
                 }

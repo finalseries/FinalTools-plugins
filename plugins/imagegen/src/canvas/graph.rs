@@ -128,6 +128,13 @@ impl Draw {
         self.clear &= self.params().can();
     }
 
+    /// Somebody else pays, with the first model there is for that.
+    pub fn pay_with(&mut self, lane: Lane) {
+        if let Some((_, model, _)) = OFFERED.iter().find(|o| o.0 == lane) {
+            self.take_model(lane, model);
+        }
+    }
+
     fn settings(&self) -> Settings {
         let mut settings = Settings {
             shape: self.shape.clone(),

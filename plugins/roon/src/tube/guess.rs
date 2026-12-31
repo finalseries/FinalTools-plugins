@@ -5,8 +5,8 @@
 //! not heard anything yet gets what the site offers everybody.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -572,9 +572,37 @@ struct Drawn {
     picks: Vec<Pick>,
 }
 
+/// How often what is in each of these files was forgotten. A player that is gone may still have a question on its way: what it
+/// knows is from before, and is not to be written once more. Held while one is written or removed.
+static FORGOT: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+fn forgot(all: &[(PathBuf, u64)], file: &Path) -> u64 {
+    all.iter().find(|(own, _)| own == file).map_or(0, |f| f.1)
+}
+
+/// The file is gone, and stays so for all that read it. How often that was so, and false when it may still be there.
+fn remove(file: &Path) -> (u64, bool) {
+    let mut all = lock(&FORGOT);
+    let times = forgot(&all, file) + 1;
+    all.retain(|(own, _)| own != file);
+    all.push((file.into(), times));
+    let gone = [file, &file.with_extension("new")].map(|file| {
+        let gone = std::fs::remove_file(file);
+        gone.is_ok() || !file.exists()
+    });
+    (times, gone == [true, true])
+}
+
+/// Nothing is known of the person any more, while nobody plays. False when the file may still be there.
+pub fn forget(file: &Path) -> bool {
+    remove(file).1
+}
+
 /// What is known of the person, with its file. The songs are told by the thread that plays, and lists are asked for by others.
 pub struct Guess {
     file: PathBuf,
+    /// How often it was forgotten before this ([`FORGOT`]).
+    forgot: AtomicU64,
     taste: Mutex<Taste>,
     /// Held while the site is asked, so that two do not ask the same. Never taken by the thread that plays.
     asks: Mutex<()>,
@@ -587,10 +615,14 @@ pub struct Guess {
 
 impl Guess {
     pub fn new(file: PathBuf) -> Guess {
+        let all = lock(&FORGOT);
+        let forgot = forgot(&all, &file).into();
         let open = std::fs::read(&file).ok().and_then(|all| win::unseal(&all));
+        drop(all);
         let taste = open.and_then(|open| serde_json::from_slice(&open).ok());
         Guess {
             file,
+            forgot,
             taste: Mutex::new(taste.unwrap_or_default()),
             asks: Mutex::default(),
             renews: AtomicBool::default(),
@@ -603,6 +635,10 @@ impl Guess {
     fn change(&self, how: impl FnOnce(&mut Taste)) {
         let mut taste = lock(&self.taste);
         how(&mut taste);
+        let all = lock(&FORGOT);
+        if forgot(&all, &self.file) != self.forgot.load(Ordering::Relaxed) {
+            return;
+        }
         let new = self.file.with_extension("new");
         let sealed = win::seal(&serde_json::to_vec(&*taste).unwrap_or_default());
         let written = sealed.is_some_and(|sealed| {
@@ -653,11 +689,9 @@ impl Guess {
         *lock(&self.persons) += 1;
         lock(&self.lists).clear();
         *lock(&self.taste) = Taste::default();
-        let gone = [&self.file, &self.file.with_extension("new")].map(|file| {
-            let gone = std::fs::remove_file(file);
-            gone.is_ok() || !file.exists()
-        });
-        gone == [true, true]
+        let (times, gone) = remove(&self.file);
+        self.forgot.store(times, Ordering::Relaxed);
+        gone
     }
 
     /// What is known, for the person to see and to put right.
@@ -1398,6 +1432,35 @@ mod tests {
         assert!(!guess.unwanted(&list[0].track) && guess.about() == About::default());
         let list = guess.list(0, &client).unwrap();
         assert!(list.iter().all(|p| p.why == "大家在听"));
+    }
+
+    /// Regression: a question of a player that was gone already came back after its file was removed, and wrote all of it anew.
+    #[test]
+    fn what_was_forgotten_is_not_written_by_who_knew_it_before() {
+        let folder = Folder::new();
+        let file = folder.0.join("taste.bin");
+        let old = new(&folder);
+        old.heard(&track("月光", "林夜"));
+        // Nobody plays, and then somebody does.
+        for by_player in [false, true] {
+            let next = new(&folder);
+            assert!(file.exists());
+            assert!(if by_player {
+                next.forget()
+            } else {
+                forget(&file)
+            });
+            let person = *lock(&old.persons);
+            assert!(old.keep(Pool::default(), person), "it is not told");
+            old.heard(&track("晚风", "林夜"));
+            assert!(!file.exists());
+            // Who comes after that, or forgot it, goes on.
+            let next = if by_player { next } else { new(&folder) };
+            next.heard(&track("海", "林夜"));
+            let known = std::fs::read(&file).unwrap();
+            old.heard(&track("晚风", "林夜"));
+            assert_eq!(std::fs::read(&file).unwrap(), known);
+        }
     }
 
     #[test]

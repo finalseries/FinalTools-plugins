@@ -426,6 +426,7 @@ impl Panel {
             record,
             app,
             account,
+            answer: None,
         });
     }
 

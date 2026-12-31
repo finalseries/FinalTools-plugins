@@ -94,6 +94,8 @@ pub struct Player {
     /// What the person wants to be told the meaning of, how that goes, and whether it is still to be asked for.
     asked: Option<(Sung, Asked, bool)>,
     closed: bool,
+    /// FinalTools has a page for the settings, so that the menus have none.
+    pub apart: bool,
 }
 
 /// The requests for the strip's covers begin here, and those for the TV's: the window counts its own from 1.
@@ -255,6 +257,7 @@ impl Player {
             words: None,
             asked: None,
             closed: false,
+            apart: false,
         }
     }
 
