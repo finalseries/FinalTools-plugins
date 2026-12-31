@@ -81,7 +81,18 @@ pub struct Ring(win::Link);
 
 impl Ring {
     pub fn start(hears: impl Hears) -> std::io::Result<Ring> {
-        win::start(Box::new(hears)).map(Ring)
+        win::start(Box::new(hears), true).map(Ring)
+    }
+
+    /// Only what [`say`](Ring::say) and [`here`](Ring::here) do: it never opens, and does not listen to the mouse.
+    pub fn quiet(hears: impl Hears) -> std::io::Result<Ring> {
+        win::start(Box::new(hears), false).map(Ring)
+    }
+
+    /// Something was chosen elsewhere: what is said next is said at the pointer. Of what was dropped before nothing is heard
+    /// any more.
+    pub fn here(&self) {
+        self.0.tell(win::Do::Here);
     }
 
     /// Says something where the last one was dropped. Of what was dropped before that nothing is heard any more.

@@ -6,6 +6,9 @@ The idea of plugins/convert, a ring around the pointer that files are dragged to
 from Filee (https://github.com/KnifeLemon/Filee), Copyright (c) KnifeLemon, MIT
 License. None of its code or pictures is used.
 
+What plugins/convert has in File Explorer's right-click menu, and for which files, follows
+Flect (https://github.com/Ko7ayuki/Flect), Apache License 2.0. None of its code is used.
+
 FFmpeg (https://ffmpeg.org) converts films and sounds for plugins/convert. It is not in
 this repository or in any package: after the user agrees, the plug-in fetches the build of
 gyan.dev from https://github.com/GyanD/codexffmpeg, under the GNU General Public License
