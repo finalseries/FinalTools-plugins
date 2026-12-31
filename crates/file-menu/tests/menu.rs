@@ -271,8 +271,10 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     assert!(menu(&[own], None).is_empty());
 
     // Others can still put there what stays, which they could not under a key that is volatile.
-    let theirs = [CLASS, ENTRY].map(|k| format!(r"HKCU\Software\Classes\{k}-other"));
-    for key in &theirs {
+    for beside in [CLASS, ENTRY] {
+        let key = format!("{beside}-{}", std::process::id());
+        assert!(!is_there(&key));
+        let key = &*format!(r"HKCU\Software\Classes\{key}");
         let reg = |args: &[&str]| Command::new("reg").args(args).output().unwrap();
         let done = reg(&["add", key, "/f"]);
         assert!(done.status.success(), "{key}: {done:?}");
