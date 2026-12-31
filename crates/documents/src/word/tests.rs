@@ -1444,6 +1444,52 @@ fn a_mark_follows_words_that_go_on_below() {
 }
 
 #[test]
+fn halves_keep_their_order_when_words_go_past_others() {
+    let char = |kind: &str| format!("<w:r><w:fldChar w:fldCharType=\"{kind}\"/></w:r>");
+    let mark = |end: &str| format!("<w:bookmark{end} w:id=\"1\"/>");
+    let merge = |val: &str| format!("<w:tcPr><w:vMerge{val}/></w:tcPr>");
+    let par =
+        |a: &str, text: &str, b: &str| format!("<w:p>{a}<w:r><w:t>{text}</w:t></w:r>{b}</w:p>");
+    // The words of the cell on the right go below, past those on the left.
+    let whole = |left: String, right: String, below: String| {
+        format!(
+            "<w:tbl><w:tr><w:tc>{left}</w:tc><w:tc>{}{right}</w:tc></w:tr><w:tr><w:tc>{below}</w:tc><w:tc>{}<w:p/></w:tc></w:tr></w:tbl>{}",
+            merge(" w:val=\"restart\""),
+            merge(""),
+            p("后")
+        )
+    };
+    let field = ["begin", "separate", "end"].map(char);
+    for (start, end) in [
+        (vec![mark("Start")], vec![mark("End")]),
+        (field[..2].to_vec(), field[2..].to_vec()),
+        (field[..1].to_vec(), field[1..].to_vec()),
+    ] {
+        let (first, last) = (start.concat(), end.concat());
+        for old in [
+            whole(par(&first, "甲", ""), p("乙"), par("", "丙", &last)),
+            whole(p("甲"), par(&first, "乙", ""), par("", "丙", &last)),
+            whole(par(&first, "甲", &last), p("乙"), p("丙")),
+        ] {
+            let mut editor = open(&old);
+            editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+            editor.remove_line(true);
+            let text = body(&editor);
+            let names = start.iter().chain(&end);
+            let names = names.map(|x| x.trim_start_matches("<w:r>").trim_end_matches("</w:r>"));
+            let found: Vec<_> = names.map(|n| (text.find(n), text.rfind(n))).collect();
+            // Each is there once, or none of them.
+            let gone = found.iter().all(|f| f.0.is_none());
+            assert_eq!(gone, old.contains(&format!("甲</w:t></w:r>{last}")));
+            assert!(found.iter().all(|f| f.0 == f.1), "{text}");
+            assert!(gone || found.windows(2).all(|f| f[0] < f[1]), "{text}");
+            editor.back(false);
+            assert_eq!(body(&editor), old);
+        }
+    }
+}
+
+#[test]
 fn the_caret_is_not_in_a_cell_that_is_not_seen() {
     let (begin, on) = ("<w:vMerge w:val=\"restart\"/>|", "<w:vMerge/>|");
     let mut editor = open(&table(&[&["a", &format!("{begin}b")], &["c", on]]));

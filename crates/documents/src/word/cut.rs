@@ -421,6 +421,36 @@ pub fn orphans(gone: Vec<Item>) -> Vec<Item> {
     .collect()
 }
 
+/// The marks that are of each other, by their numbers: both halves of one, or all parts of a field.
+pub fn pairs<'a>(marks: impl Iterator<Item = &'a Item>) -> Vec<Vec<usize>> {
+    let mut all: Vec<Vec<usize>> = Vec::new();
+    let (mut begun, mut fields) = (std::collections::HashMap::new(), Vec::new());
+    for (i, item) in marks.enumerate() {
+        let What::Mark(mark) = &item.what else {
+            continue;
+        };
+        let of = match &mark.kind {
+            Pair::Begin(id) => {
+                begun.insert(id, all.len());
+                None
+            }
+            Pair::FieldBegin => {
+                fields.push(all.len());
+                None
+            }
+            Pair::End(id) => begun.remove(id),
+            Pair::FieldPart | Pair::FieldShows => fields.last().copied(),
+            Pair::FieldEnd => fields.pop(),
+            _ => continue,
+        };
+        match of {
+            Some(of) => all[of].push(i),
+            None => all.push(vec![i]),
+        }
+    }
+    all
+}
+
 /// Which of the pieces that were taken out have to stay: marks whose other half is elsewhere.
 pub fn stay(gone: &[Item]) -> Vec<bool> {
     let kinds: Vec<Option<Pair>> = gone

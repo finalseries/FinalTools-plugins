@@ -1951,50 +1951,90 @@ impl Editor {
         all
     }
 
-    /// After cells went: halves of marks whose other half is elsewhere go to the nearest words that stayed. `moved` says
-    /// where a paragraph is now.
+    /// After cells went: halves of marks whose other half is elsewhere go to the nearest words that stayed, and stay in
+    /// their order. `moved` says where a paragraph is now.
     fn rescue(
         &mut self,
         old: Vec<(Vec<usize>, Vec<Item>)>,
         moved: impl Fn(&[usize]) -> Option<Vec<usize>>,
     ) {
         let places: Vec<_> = old.iter().map(|(path, _)| moved(path)).collect();
-        let (mut from, mut gone) = (Vec::new(), Vec::new());
-        for (i, (_, marks)) in old.into_iter().enumerate() {
-            if places[i].is_none() {
-                from.extend(marks.iter().map(|_| i));
-                gone.extend(marks);
-            }
-        }
+        let marks = old.into_iter().enumerate();
+        // Each with the number of its paragraph.
+        let marks: Vec<(usize, Item)> = marks
+            .flat_map(|(i, (_, marks))| marks.into_iter().map(move |m| (i, m)))
+            .collect();
+        let gone: Vec<usize> = (0..marks.len())
+            .filter(|m| places[marks[*m].0].is_none())
+            .collect();
+        let items: Vec<Item> = gone.iter().map(|m| marks[*m].1.clone()).collect();
+        let stay = cut::stay(&items);
+        let all = cut::pairs(marks.iter().map(|m| &m.1));
         // What goes to the beginning and to the end of a paragraph.
         let mut to: Vec<(Vec<usize>, [Vec<Item>; 2])> = Vec::new();
-        let mut fields = 0;
-        let stay = cut::stay(&gone);
-        for ((i, mut item), _) in from.into_iter().zip(gone).zip(stay).filter(|x| x.1) {
-            let What::Mark(mark) = &item.what else {
-                continue;
-            };
-            // What ends goes back to where it still is, and what begins goes on to there.
-            let ends = match mark.kind {
-                Pair::End(_) => true,
-                Pair::FieldPart | Pair::FieldShows | Pair::FieldEnd => fields == 0,
-                _ => false,
-            };
-            fields += usize::from(mark.kind == Pair::FieldBegin);
-            let back = || Some((places[..i].iter().rev().flatten().next()?, true));
-            let on = || Some((places[i + 1..].iter().flatten().next()?, false));
-            let place = if ends {
-                back().or_else(on)
-            } else {
-                on().or_else(back)
-            };
-            let (path, end) = place.unwrap_or((&self.caret.path, false));
+        let mut put = |path: &[usize], end: bool, item: &Item| {
+            let mut item = item.clone();
             item.within.clear();
-            let k = to.iter().position(|t| t.0 == *path).unwrap_or(to.len());
+            let k = to.iter().position(|t| t.0 == path).unwrap_or(to.len());
             if k == to.len() {
-                to.push((path.clone(), Default::default()));
+                to.push((path.to_vec(), Default::default()));
             }
             to[k].1[usize::from(end)].push(item);
+        };
+        let place = |m: &usize| places[marks[*m].0].as_deref();
+        let mut group = vec![usize::MAX; marks.len()];
+        for (n, pieces) in all.iter().enumerate() {
+            pieces.iter().for_each(|m| group[*m] = n);
+        }
+        for (m, _) in gone.into_iter().zip(stay).filter(|x| x.1) {
+            let (i, item) = &marks[m];
+            let same = all.get(group[m]).map_or(&[][..], |g| g);
+            // Where the rest of it is: what comes after that goes back to there, and what comes before goes on to there.
+            let before = same.iter().rev().filter(|k| **k < m).find_map(place);
+            let after = same.iter().filter(|k| **k > m).find_map(place);
+            let lone = matches!(&item.what, What::Mark(m) if matches!(m.kind, Pair::End(_)));
+            let ends = before.is_some() || after.is_none() && lone;
+            let back = || places[..*i].iter().rev().flatten().next();
+            let on = || places[i + 1..].iter().flatten().next();
+            let near = if ends { back() } else { on() };
+            let near = near.map(|p| &p[..]);
+            // The words of a cell may have gone past others.
+            let near = match (before, after) {
+                (Some(least), _) => Some(near.map_or(least, |p| p.max(least))),
+                (None, Some(most)) => Some(near.map_or(most, |p| p.min(most))),
+                (None, None) => near,
+            };
+            match near {
+                Some(path) => put(path, ends, item),
+                None => match if ends { on() } else { back() } {
+                    Some(path) => put(path, !ends, item),
+                    None => put(&self.caret.path, false, item),
+                },
+            }
+        }
+        // Those that stayed, but where an earlier one of the same went past them.
+        let mut past = Vec::new();
+        for pieces in &all {
+            let mut last: Option<&[usize]> = None;
+            for m in pieces {
+                match (place(m), last) {
+                    (Some(path), Some(last)) if path < last => {
+                        put(last, true, &marks[*m].1);
+                        past.push((path, &marks[*m].1));
+                    }
+                    (Some(path), _) => last = Some(path),
+                    (None, _) => {}
+                }
+            }
+        }
+        for (path, end) in past {
+            let What::Mark(end) = &end.what else {
+                continue;
+            };
+            if let Some(par) = cut::par_mut(self.blocks_mut(), path) {
+                par.items
+                    .retain(|i| !matches!(&i.what, What::Mark(m) if Rc::ptr_eq(m, end)));
+            }
         }
         for (path, [first, last]) in to {
             if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {

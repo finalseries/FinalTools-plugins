@@ -177,7 +177,7 @@ fn front(text: &str) -> usize {
             return if is_text { 0 } else { at };
         }
         blank = line.is_empty();
-        if blank || line.starts_with('#') {
+        if blank || line.trim_start().starts_with('#') {
             continue;
         }
         let fits = match line.chars().next() {
@@ -213,7 +213,29 @@ fn setting(line: &str) -> Option<(&str, &str)> {
     };
     let mut colons = line[name..].match_indices(':').map(|(at, _)| name + at);
     let at = colons.find(|at| ends_name(*at))?;
-    Some((&line[..at], line[at + 1..].trim()))
+    let value = line[at + 1..].trim();
+    is_value(value).then_some((&line[..at], value))
+}
+
+/// Whether it may be all that a setting is on its line. Words with one more `: ` in them are of a text.
+fn is_value(value: &str) -> bool {
+    let is_note = |rest: &str| {
+        rest.trim().is_empty()
+            || rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#')
+    };
+    match value.chars().next() {
+        // What goes on in the next lines has no end here.
+        Some('"' | '\'') => is_note(&value[quoted_len(value)..]),
+        Some('[' | '{' | '|' | '>' | '&' | '*' | '!' | '#') | None => true,
+        Some('@' | '`' | '%') => false,
+        Some(_) => {
+            let words = value
+                .find(" #")
+                .map_or(value, |note| &value[..note])
+                .trim_end();
+            !words.ends_with(':') && !words.contains(": ") && !words.contains(":\t")
+        }
+    }
 }
 
 /// The length of the quoted text a line begins with.

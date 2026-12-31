@@ -117,25 +117,63 @@ fn says_more(runs: &mut Vec<Inline>) -> bool {
 
 /// HTML without its comments, and without the lines that had nothing else. None when it has none.
 fn without_comments(html: &str) -> Option<String> {
-    let begins = |text: &str| text.find("<!--");
     if !html.trim_start().starts_with('<') {
         return None;
     }
-    let mut at = begins(html)?;
-    let (mut out, mut rest) = (String::new(), html);
-    loop {
+    let (mut out, mut rest, mut had) = (String::new(), html, false);
+    while let Some(at) = rest.find('<') {
         out += &rest[..at];
+        rest = &rest[at..];
+        if !rest.starts_with("<!--") {
+            let (tag, after) = rest.split_at(tag_len(rest));
+            out += tag;
+            rest = after;
+            continue;
+        }
+        had = true;
         // `<!-->` is a whole one. One that does not end goes on to the end of the text.
-        let end = rest[at + 2..].find("-->").map(|n| at + 2 + n + 3);
-        rest = end.map_or("", |end| &rest[end..]);
+        rest = rest[2..].find("-->").map_or("", |end| &rest[2 + end + 3..]);
         if out.is_empty() || out.ends_with('\n') {
             rest = rest.strip_prefix('\n').unwrap_or(rest);
         }
-        match begins(rest) {
-            Some(next) => at = next,
-            None => return Some(out + rest),
-        }
     }
+    had.then(|| out + rest)
+}
+
+/// How long the tag is that a text begins with, with what is only text to a browser in elements such as scripts.
+fn tag_len(text: &str) -> usize {
+    let mut all = text.char_indices().skip(1).peekable();
+    if !all
+        .peek()
+        .is_some_and(|(_, c)| c.is_ascii_alphabetic() || *c == '/')
+    {
+        return 1;
+    }
+    let mut quote = None;
+    let end = all.find(|&(_, c)| {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
+        quote.is_none() && c == '>'
+    });
+    // Without an end all the rest is in it, as in a browser.
+    let Some((end, _)) = end else {
+        return text.len();
+    };
+    let name = text[1..end].split(|c: char| !c.is_ascii_alphanumeric());
+    let name = name.map(str::to_ascii_lowercase).next().unwrap_or_default();
+    if !matches!(&*name, "script" | "style" | "textarea" | "title") {
+        return end + 1;
+    }
+    let closes = |at: &usize| {
+        let after = &text.as_bytes()[*at + 2..];
+        let name = name.as_bytes();
+        after.len() >= name.len() && after[..name.len()].eq_ignore_ascii_case(name)
+    };
+    let mut ends = text[end..].match_indices("</").map(|(at, _)| end + at);
+    ends.find(closes).unwrap_or(text.len())
 }
 
 /// Calls `change` with the address of every picture. One it says no to becomes its words.

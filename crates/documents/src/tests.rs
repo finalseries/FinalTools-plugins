@@ -398,6 +398,9 @@ fn a_text_between_two_lines_is_no_setting() {
         "注意: 正文\n- 甲",
         "\n注意: 正文\n",
         "\n第一章: 正文",
+        "\nNote: 正文: 乙",
+        "a: \"甲\" 正文",
+        "a: 正文:",
         "    正文\n\n注意: 甲",
     ] {
         let said = said(&format!("---\n{text}\n---\n\n结尾\n"));
@@ -406,6 +409,8 @@ fn a_text_between_two_lines_is_no_setting() {
     for settings in [
         "title: x",
         "\ntitle: 内部标题",
+        "  # 备注\ntitle: http://a.b/c:d # e: f",
+        "a: \"b: c\" # d\nb: {c: d}\nc: \"一\n  二: 三\"\nd: >-\n  四",
         "a: # 注释\n\n- 甲",
         "# 注释\ntitle: \"a: b\"\ntags:\n- a\n- b\n\nmore: [\n  1\n]",
         "text: |\n  一行\n  # 二行",
@@ -484,6 +489,18 @@ fn comments_and_addresses_go_wherever_they_are() {
         ("# <!-- 备注 -->\n\n尾\n", "尾\n"),
         ("| a<!-- 甲 --> |\n| - |\n| <!-- 乙 --> |\n", "a\n\n"),
         ("<div>\n<!-- 甲 -->\n里\n</div>\n", "<div>\n里\n</div>\n"),
+        (
+            "<div title=\"<!--\">正文</div>\n",
+            "<div title=\"<!--\">正文</div>\n",
+        ),
+        (
+            "<div title='>\"'><!-- 甲 -->1 < 2 <b>乙</b></div>\n",
+            "<div title='>\"'>1 < 2 <b>乙</b></div>\n",
+        ),
+        (
+            "<script>\na = \"<!--\";\n</SCRIPT>\n<!-- 甲 -->\n",
+            "<script>\na = \"<!--\";\n</SCRIPT>\n",
+        ),
         (
             "[说明][a]\n\n[a]: /doc\n  \"标题\"\n[b]:\n  /b\n",
             "说明（/doc）\n",
