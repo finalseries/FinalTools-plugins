@@ -90,7 +90,7 @@
 
 「真机样子」的两张图是 mezzb 画的，来自 [libretro/common-overlays](https://github.com/libretro/common-overlays)，用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权，显示时裁剪、缩小过，按着的键加了颜色。原文件和说明在 [`src/view/shells`](src/view/shells/)。
 
-主机和模拟器的列表来自 [ES-DE](https://gitlab.com/es-de/emulationstation-de) 3.4.1，用 [MIT](LICENSE-ES-DE) 授权，原样放在 [`src/esde`](src/esde/)。
+主机和模拟器的列表来自 [ES-DE](https://gitlab.com/es-de/emulationstation-de) 3.4.1，用 [MIT](LICENSE-ES-DE) 授权，放在 [`src/esde`](src/esde/)。
 
 商店截图里的游戏都是作者允许展示的自制游戏，不在这个仓库里：
 

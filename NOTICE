@@ -42,5 +42,5 @@ the plug-in shows them cropped, smaller and with the held keys coloured.
 
 The lists of consoles and emulators in plugins/retro/src/esde, es_systems.xml and
 es_find_rules_portable.xml, are from ES-DE
-(https://gitlab.com/es-de/emulationstation-de), unchanged, under the MIT License in
-plugins/retro/LICENSE-ES-DE.
+(https://gitlab.com/es-de/emulationstation-de), with one slip of the pen put right, under
+the MIT License in plugins/retro/LICENSE-ES-DE.

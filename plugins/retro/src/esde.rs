@@ -133,15 +133,7 @@ impl Desk {
         // What the person or EmuDeck wrote takes the place of ES-DE's.
         let mut systems = systems(&own);
         let known: BTreeSet<String> = systems.iter().map(|s| s.name.clone()).collect();
-        let mut others = self::systems(&all);
-        if !self.is_there {
-            // These two have `.tap .TAR` there, where `.TAP` is meant. An archive is no game.
-            let wrong = |s: &&mut System| ["amstradcpc", "gx4000"].contains(&s.name.as_str());
-            for system in others.iter_mut().filter(wrong) {
-                system.kinds.retain(|k| k != "tar");
-            }
-        }
-        let others = others.into_iter();
+        let others = self::systems(&all).into_iter();
         systems.extend(others.filter(|s| !known.contains(&s.name)));
         systems.retain(|s| !NONE.contains(&s.name.as_str()));
         systems

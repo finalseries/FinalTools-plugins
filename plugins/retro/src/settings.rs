@@ -149,6 +149,20 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
             vec![group(open), group(forget)],
         );
     }
+    // Those of a time without a limit. They come up as others go.
+    if let Some(more) = folders.len().checked_sub(MOST_FOLDERS).filter(|n| *n > 0) {
+        let title = format!("还有 {more} 个文件夹");
+        let words = "也在读取。去掉上面几个，它们就会出现在这里";
+        rows.push(row(
+            "more".into(),
+            &title,
+            words,
+            Kind::Info {
+                value: String::new(),
+                level: Level::Info,
+            },
+        ));
+    }
     let add = Kind::Button {
         label: "添加…".into(),
         danger: false,
