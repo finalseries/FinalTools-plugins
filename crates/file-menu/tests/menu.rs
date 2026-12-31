@@ -1,20 +1,20 @@
 //! Explorer's own menu, asked for as Explorer asks for it: the DLL is loaded into this test. The extensions are nobody's.
 #![cfg(windows)]
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use file_menu::{Group, Item, Menu, Owner, Told};
-use windows::core::{Interface, GUID, HSTRING, PCSTR, PWSTR};
+use windows::core::{s, Interface, GUID, HRESULT, HSTRING, PCSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
-    COINIT_APARTMENTTHREADED,
+    CoInitializeEx, CoTaskMemFree, IClassFactory, IDataObject, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -120,11 +120,7 @@ fn menu(explorer: bool, files: &[PathBuf], choose: Option<&str>) -> Vec<String> 
         let all: IContextMenu = if explorer {
             items.BindToHandler(None, &BHID_SFUIObject).unwrap()
         } else {
-            let class = GUID::from_u128(CLASS_ID);
-            let made = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER);
-            // Once it is no longer registered.
-            let Ok(one) = made else { return Vec::new() };
-            let one: IShellExtInit = one;
+            let one: IShellExtInit = maker().CreateInstance(None).unwrap();
             let data: IDataObject = items.BindToHandler(None, &BHID_DataObject).unwrap();
             one.Initialize(None, &data, None).unwrap();
             one.cast().unwrap()
@@ -186,6 +182,23 @@ fn is_elevated() -> bool {
         got.unwrap();
     }
     is.TokenIsElevated != 0
+}
+
+/// Of the DLL as it was built, without anything that is registered.
+fn maker() -> IClassFactory {
+    type Get = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    let dll = ft_plugin_run::build_dll("file-menu-shell");
+    let mut maker: Option<IClassFactory> = None;
+    // SAFETY: the DLL stays, and its function is of the kind that COM says it is.
+    unsafe {
+        let dll = LoadLibraryW(&HSTRING::from(dll.as_os_str())).unwrap();
+        let get = GetProcAddress(dll, s!("DllGetClassObject")).unwrap();
+        let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, Get>(get);
+        let class = GUID::from_u128(CLASS_ID);
+        let to = (&raw mut maker).cast();
+        get(&class, &IClassFactory::IID, to).ok().unwrap();
+    }
+    maker.unwrap()
 }
 
 /// Whether Explorer's own menu has the entry. In a process with more rights than Explorer has, as those of GitHub's runners are, it
