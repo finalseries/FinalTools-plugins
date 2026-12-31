@@ -194,7 +194,12 @@ def reading(forms, word):
             out = out.replace(" ", "").replace("-", "")
             if out and not HAN.search(out):
                 return out
-    return "" if HAN.search(word) else word
+    return word if sounded(word) else ""
+
+
+def sounded(word):
+    """Whether it is written as it is read, and not 猫 or Tシャツ."""
+    return not re.search(HAN.pattern + "|[A-Za-z0-9]", word)
 
 
 def gloss(text, simple):
@@ -327,7 +332,7 @@ def main():
     for word, kana, text, part in extras(os.path.join(HERE, "extra-ja.txt"), simple):
         i = item(word, kana)
         if not kana:
-            kana = word if not HAN.search(word) else items[i].read[0] if i is not None else ""
+            kana = word if sounded(word) else items[i].read[0] if i is not None else ""
             if not kana:
                 unread.append(word)
         if (word, hiragana(kana)) in ours:

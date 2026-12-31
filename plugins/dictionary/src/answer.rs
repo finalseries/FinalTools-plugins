@@ -16,7 +16,7 @@ const MOST: usize = 4;
 pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Option<Answer> {
     match asked {
         // 1日 in a text that was copied is a date, and most likely a Chinese one.
-        Asked::Known(_) if from != AskFrom::Keyword && dated(whole) => None,
+        Asked::Known(_) if from != AskFrom::Keyword && terms::dated(whole) => None,
         Asked::Known(entry) => {
             let form = entry.form.as_ref().filter(|form| **form != entry.word);
             let form = form.map(|form| format!("{form} 的原形"));
@@ -40,15 +40,6 @@ pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Optio
         }),
         _ => None,
     }
-}
-
-/// `1日`, `２０日`, but not `20歳`, which no Chinese is written with.
-fn dated(whole: &str) -> bool {
-    let sign = whole.trim().trim_start_matches(char::is_numeric);
-    sign.len() < whole.trim().len()
-        && !sign.is_empty()
-        && sign.chars().all(terms::han)
-        && !japanese::only(sign)
 }
 
 fn meaning(entry: &Entry, about: Option<String>, accent: Accent) -> Option<Answer> {
@@ -172,7 +163,9 @@ mod tests {
             assert_eq!(said(chinese, AskFrom::Attached), None, "{chinese}");
         }
         // A date is most likely Chinese, unless it was looked for.
-        assert_eq!(said("1日", AskFrom::Attached), None);
+        for day in ["1日", "１日", "1\u{200b}日", "（1日）。", " 1日\r\n"] {
+            assert_eq!(said(day, AskFrom::Attached), None, "{day:?}");
+        }
         let day = said("１日", AskFrom::Keyword).unwrap();
         assert!(day.text.contains("一天"), "{day:?}");
         let age = said("20歳", AskFrom::Attached).unwrap();

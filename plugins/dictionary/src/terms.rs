@@ -40,10 +40,28 @@ pub fn tongue(word: &str) -> Tongue {
     }
 }
 
+/// `text` without what is not seen, and with plain letters and digits.
+fn plainly(text: &str) -> String {
+    text.chars().filter(|&c| !unseen(c)).map(plain).collect()
+}
+
+/// Without the marks around it.
+fn bared(text: &str) -> &str {
+    text.trim_matches(|c: char| !c.is_alphanumeric())
+}
+
+/// `1日`, `２０日。`, but not `20歳`, which no Chinese is written with.
+pub fn dated(text: &str) -> bool {
+    let text = plainly(text);
+    let day = bared(&text);
+    let sign = day.trim_start_matches(|c: char| c.is_ascii_digit());
+    sign.len() < day.len() && !sign.is_empty() && sign.chars().all(han) && !japanese::only(sign)
+}
+
 fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
-    let text: String = text.chars().filter(|&c| !unseen(c)).map(plain).collect();
+    let text = plainly(text);
     let whole = text.trim();
-    let bare = whole.trim_matches(|c: char| !c.is_alphanumeric());
+    let bare = bared(whole);
     if bare.is_empty() {
         return if whole.chars().all(mark) {
             Asked::Nothing
