@@ -119,6 +119,10 @@ pub fn shorten(text: &str, most: usize) -> String {
 }
 
 pub fn title(name: &str) -> String {
+    // Printable ASCII needs no cleaning and takes one unit per byte.
+    if name.len() <= TITLE && name.is_ascii() && !name.as_bytes().iter().any(u8::is_ascii_control) {
+        return name.to_owned();
+    }
     shorten(&clean(name), TITLE)
 }
 
@@ -218,6 +222,24 @@ mod tests {
         assert!(of("丙").ends_with(&format!(r"\{}", named("丙"))));
         assert!(of("丙").starts_with(r"C:\f") && of("丙").contains('…'));
         assert!(of("丙").chars().count() <= PATH + 211);
+    }
+
+    #[test]
+    fn titles_are_cleaned_before_measuring_their_width() {
+        for name in ["", " ~work-01.txt", "報告の写し.pdf", "a😀e\u{301}"] {
+            assert_eq!(title(name), name);
+        }
+        for c in ['\0', '\n', '\x7f', '\u{85}', '\u{202e}', '\u{2069}'] {
+            assert_eq!(title(&format!("a{c}b")), "a\u{fffd}b");
+        }
+        for name in [
+            "a".repeat(TITLE),
+            "b".repeat(TITLE + 1),
+            "中".repeat(TITLE / 2),
+            format!("{}\x7f", "x".repeat(TITLE - 1)),
+        ] {
+            assert_eq!(title(&name), shorten(&clean(&name), TITLE));
+        }
     }
 
     #[test]
