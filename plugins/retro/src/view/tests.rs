@@ -209,6 +209,13 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     person.does(|b, cx| b.start_over(cx));
     person.plays();
     assert_eq!(folder.read().games[&id].spots.len(), 2);
+    // The same while it stands.
+    assert_eq!(person.is(|b| b.page), Page::Pause);
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("原来的进度")));
+    person.plays();
+    assert_eq!(folder.read().games[&id].spots.len(), 3);
+    person.does(|b, cx| b.forget_spot(3, cx));
     person.press("spots");
     person.press("escape");
     assert_eq!(person.is(|b| (b.page, b.spots)), (Page::Pause, false));
@@ -237,8 +244,8 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     });
     let numbers =
         |kept: Kept| -> Vec<u32> { kept.games[&id].spots.iter().map(|s| s.number).collect() };
-    assert_eq!(numbers(folder.read()), [1, 3]);
-    assert!(folder.spot(&id, 3).is_some());
+    assert_eq!(numbers(folder.read()), [1, 4]);
+    assert!(folder.spot(&id, 4).is_some());
 
     // The next time it is the first.
     let mut person = Person::new(&own, person.cx);

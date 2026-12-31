@@ -1119,6 +1119,7 @@ impl Board {
             self.leave(cx);
             return self.say("读不出上次停下的地方，所以没有从头开始", cx);
         };
+        let kept = left.is_some();
         if let Some(moment) = left {
             // Without its own picture it has another one. The moment is what counts.
             let own = [Face::Left, Face::Cover];
@@ -1136,6 +1137,9 @@ impl Board {
             }
         }
         self.begin(game, From::Start, cx);
+        if kept {
+            self.say("已从头开始，原来的进度在「存档」里", cx);
+        }
     }
 
     pub fn loud(&mut self, volume: u8, cx: &mut Context<Self>) {

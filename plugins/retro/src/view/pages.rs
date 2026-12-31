@@ -639,7 +639,7 @@ impl Board {
             .left(px(36.))
             .bottom(px(24.))
             .flex()
-            .gap(px(10.))
+            .gap(px(6.))
             .when(begun, |d| {
                 d.child(
                     named("save", parts::save, "存下这里")
@@ -660,23 +660,27 @@ impl Board {
                     b.changed(cx);
                 })),
             )
+            .child(
+                named("over", parts::again, "从头开始")
+                    .on_click(cx.listener(|b, _, _, cx| b.start_over(cx))),
+            )
             .when(begun, |d| {
                 d.child(
                     named("cover", parts::cover, "设为封面")
                         .on_click(cx.listener(|b, _, _, cx| b.set_cover(cx))),
                 )
-            })
-            .child(
-                named("cases", parts::shell, "外壳")
-                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
-            );
+            });
         let right = div()
             .absolute()
             .right(px(36.))
             .bottom(px(24.))
             .flex()
-            .gap(px(10.))
+            .gap(px(6.))
             .child(self.volume(cx))
+            .child(
+                named("cases", parts::shell, "外壳")
+                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
+            )
             .child(
                 named("keys", parts::keys, "按键")
                     .on_click(cx.listener(|b, _, _, cx| b.open_keys(cx))),
@@ -829,7 +833,7 @@ impl Board {
         } else {
             parts::sound
         };
-        const WIDE: f32 = 104.;
+        const WIDE: f32 = 84.;
         div()
             .h(px(46.))
             .mr(px(8.))
