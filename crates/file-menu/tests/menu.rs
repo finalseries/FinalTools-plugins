@@ -272,7 +272,9 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
 
     // Of a program that was killed all of it is still there.
     let class = format!(r"HKCU\Software\Classes\{CLASS}");
-    let kept = r"HKCU\Software\FinalTools.MenuTest";
+    let kept = format!("FinalTools.MenuTest-{}", std::process::id());
+    assert!(!is_there(&kept));
+    let kept = &*format!(r"HKCU\Software\Classes\{kept}");
     let reg = |args: &[&str]| {
         let done = Command::new("reg").args(args).output().unwrap();
         assert!(done.status.success(), "{done:?}");
