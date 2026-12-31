@@ -1696,6 +1696,7 @@ fn store_shots() {
         record: None,
         app: None,
         account: None,
+        answer: None,
     });
     shoot(&shown, "drives", "");
 
