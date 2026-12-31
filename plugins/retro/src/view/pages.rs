@@ -9,8 +9,10 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString, Stateful, Window,
 };
 
+use own_window::hosted::LARGE;
+
 use super::parts::{self, float, icon, line, main, named, other, On};
-use super::stage::layer;
+use super::stage::{layer, round};
 use super::{lock, theme, Board, Page, LOUD};
 use crate::hands::{key_name, pad_name, Button};
 use crate::kept::Face;
@@ -61,6 +63,8 @@ fn measure(to: impl FnOnce(Bounds<Pixels>) + 'static) -> impl IntoElement {
 
 impl Render for Board {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let size = window.viewport_size();
+        self.size = (size.width.into(), size.height.into());
         self.watch(cx);
         let moves = self.step(cx.reduce_motion());
         if moves || self.page == Page::Play || self.page == Page::Keys && self.asks.ask.is_none() {
@@ -155,7 +159,7 @@ impl Board {
                     .bottom_0()
                     .w_full()
                     .h(px(340.))
-                    .rounded_b(px(8.))
+                    .rounded_b(px(round(self.size)))
                     .bg(shade),
             )
             .child(
@@ -202,6 +206,7 @@ impl Board {
     /// The town at dusk over the whole panel. It is made ready once.
     fn first_picture(&mut self, dusk: Arc<crate::picture::Picture>) -> AnyElement {
         self.screen.show(dusk.clone());
+        let low = round(self.size);
         let image = match &self.screen.ready {
             Some((_, image)) => image.clone(),
             None => {
@@ -217,7 +222,7 @@ impl Board {
                 let top = whole.origin.y + whole.size.height - high;
                 let place = Bounds::new(point(whole.origin.x, top), size(whole.size.width, high));
                 let mut part = whole;
-                part.size.height -= px(8.);
+                part.size.height -= px(low);
                 let mask = gpui::ContentMask { bounds: part };
                 window.with_content_mask(Some(mask), |window| {
                     let _ = window.paint_image(place, place, Default::default(), image, 0, false);
@@ -256,7 +261,7 @@ impl Board {
         let words = div()
             .absolute()
             .left(px(36.))
-            .top(px(514.))
+            .bottom(px(26.))
             .w(px(540.))
             .child(title(25.).truncate().child(name))
             .child(
@@ -269,7 +274,7 @@ impl Board {
         let buttons = div()
             .absolute()
             .right(px(36.))
-            .top(px(521.))
+            .bottom(px(27.))
             .flex()
             .gap(px(10.))
             .child(
@@ -296,7 +301,7 @@ impl Board {
         let crown = div()
             .absolute()
             .right(px(9.))
-            .top(px(200.))
+            .top(px(self.size.1 / 2. - 80.))
             .w(px(5.))
             .h(px(80.))
             .rounded_full()
@@ -362,7 +367,7 @@ impl Board {
         let scale = window.scale_factor();
         let mut tiles = Vec::new();
         // The row of the one that is picked is always there.
-        let first = (self.picked / ACROSS).saturating_sub(2) * ACROSS;
+        let first = (self.picked / ACROSS).saturating_sub(1) * ACROSS;
         for n in first..count.min(first + MOST.min(ACROSS * 4)) {
             let game = self.matches[n];
             let of = self.face(game, Face::Cover);
@@ -437,7 +442,7 @@ impl Board {
                     .top(px(84.))
                     .px(px(12.))
                     .w(px(932.))
-                    .h(px(500.))
+                    .bottom_0()
                     .overflow_hidden()
                     .pt(px(8.))
                     .flex()
@@ -577,7 +582,7 @@ impl Board {
                     .bottom_0()
                     .w_full()
                     .h(px(370.))
-                    .rounded_b(px(8.))
+                    .rounded_b(px(round(self.size)))
                     .when(scrubs, |d| d.opacity(0.4))
                     .bg(shade),
             )
@@ -862,8 +867,11 @@ impl Board {
             (false, _) => crate::win::is_down(keys.of(button) as u16),
         };
         let mut all = Vec::new();
-        all.push(cross());
+        // A little closer together where there is less room.
+        let up = ((self.size.1 - LARGE.1) * 0.55).clamp(-40., 0.);
+        all.push(cross(up));
         for (button, (left, top, wide, high)) in PLACES {
+            let top = top + up;
             let asked = ask == Some(button);
             let on = asked || ask.is_none() && held(button);
             let name: SharedString = match (asked, self.asks.pad) {
@@ -964,11 +972,11 @@ impl Board {
         };
         layer()
             .bg(theme::ground())
-            .rounded_b(px(8.))
+            .rounded_b(px(round(self.size)))
             .child(
                 div()
                     .absolute()
-                    .top(px(34.))
+                    .top(px(34. + up))
                     .w_full()
                     .text_center()
                     .child(title(30.).child(head))
@@ -1028,12 +1036,12 @@ const PLACES: [(Button, (f32, f32, f32, f32)); 11] = [
 ];
 
 /// The cross that the four directions are on.
-fn cross() -> AnyElement {
+fn cross(up: f32) -> AnyElement {
     let bar = |left: f32, top: f32, wide: f32, high: f32| {
         div()
             .absolute()
             .left(px(left))
-            .top(px(top))
+            .top(px(top + up))
             .w(px(wide))
             .h(px(high))
             .rounded(px(18.))

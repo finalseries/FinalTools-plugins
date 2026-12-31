@@ -4,8 +4,11 @@
 //!
 //! The wall is measured in units of its own. What is in the middle of the panel is large and pushes the others aside.
 
-/// The middle of what is looked at, in the panel.
-pub const MIDDLE: (f32, f32) = (490., 240.);
+/// The middle of what is looked at in a panel of `size`: above its own, for there are words under it.
+pub fn middle(size: (f32, f32)) -> (f32, f32) {
+    (size.0 / 2., size.1 * 0.405)
+}
+
 /// How high a cover is, and the one in the middle.
 pub const LOW: f32 = 152.;
 pub const HIGH: f32 = 290.;
@@ -279,17 +282,18 @@ impl Wall {
     /// All that is seen in a panel of `size`, the one in the middle last.
     pub fn seen(&self, look: Look, size: (f32, f32)) -> Vec<Seen> {
         let mut all = Vec::new();
+        let middle = middle(size);
         let small = look.zoom.min(1.);
         let top = ((look.y - 420. / small) / ROW).floor() as i32;
         let bottom = ((look.y + 430. / small) / ROW).ceil() as i32;
         for row in top..=bottom {
-            let Some(middle) = self.around(row, look.x) else {
+            let Some(nearest) = self.around(row, look.x) else {
                 continue;
             };
             for (from, step) in [(0, -1), (1, 1)] {
-                let mut column = middle.at.column + from;
+                let mut column = nearest.at.column + from;
                 while let Some(spot) = self.spot(At { row, column }) {
-                    let seen = lens(spot, look);
+                    let seen = lens(spot, look, middle);
                     let (x, w) = (seen.x, seen.wide / 2.);
                     if x + w < -20. || x - w > size.0 + 20. {
                         break;
@@ -322,7 +326,7 @@ fn turn(count: usize) -> usize {
 }
 
 /// The middle grows and gently pushes its neighbours away; far off, all get smaller towards the edge.
-fn lens(spot: Spot, look: Look) -> Seen {
+fn lens(spot: Spot, look: Look, middle: (f32, f32)) -> Seen {
     let (dx, dy) = (spot.x - look.x, spot.y - look.y);
     let near = (-((dx / 175.).powi(2) + (dy / 112.).powi(2))).exp();
     let large = 1. + (HIGH / LOW - 1.) * near;
@@ -335,8 +339,8 @@ fn lens(spot: Spot, look: Look) -> Seen {
     let size = large * look.zoom * (1. - 0.55 * out * edge);
     Seen {
         spot,
-        x: MIDDLE.0 + x,
-        y: MIDDLE.1 + y,
+        x: middle.0 + x,
+        y: middle.1 + y,
         wide: spot.wide * size,
         high: LOW * size,
         near,
@@ -460,10 +464,11 @@ mod tests {
         let wall = wall(30);
         let seen = wall.seen(HOME, PANEL);
         let last = seen.last().unwrap();
-        assert_eq!((last.x, last.y, last.high), (MIDDLE.0, MIDDLE.1, HIGH));
-        assert!(last.has(MIDDLE.0, MIDDLE.1));
+        let (x, y) = middle(PANEL);
+        assert_eq!((last.x, last.y, last.high), (x, y, HIGH));
+        assert!(last.has(x, y));
         for other in &seen[..seen.len() - 1] {
-            assert!(!other.has(MIDDLE.0, MIDDLE.1));
+            assert!(!other.has(x, y));
         }
     }
 }

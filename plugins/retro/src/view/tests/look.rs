@@ -8,7 +8,7 @@ use std::time::Duration;
 use ft_plugin_guest::core::ui::Event;
 use gpui::prelude::*;
 use gpui::{AnyWindowHandle, Application, AsyncApp, Context, QuitMode, WindowHandle};
-use own_window::hosted::{self, LARGE};
+use own_window::hosted;
 
 use super::super::{theme, Begin, Board};
 use crate::kept::tests::Temporary;
@@ -24,6 +24,9 @@ fn key(name: &str) -> Event {
         held: false,
     }
 }
+
+/// What a FinalTools with a line of its own under the panel leaves.
+const LARGE: (f32, f32) = (980., 552.);
 
 struct Look {
     window: WindowHandle<Board>,

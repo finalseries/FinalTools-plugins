@@ -185,6 +185,8 @@ pub struct Board {
     faces: Faces,
     dusk: Arc<Picture>,
 
+    /// As large as FinalTools made the window: a screen may be small, and a newer FinalTools has a line of its own under it.
+    size: (f32, f32),
     pub page: Page,
     /// Where the keys page was opened from.
     before: Page,
@@ -269,6 +271,7 @@ impl Board {
             uncrown: Task::ready(()),
             faces: Faces::default(),
             dusk: Arc::new(dusk()),
+            size: LARGE,
             page: Page::Wall,
             before: Page::Wall,
             text: String::new(),

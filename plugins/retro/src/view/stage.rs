@@ -15,10 +15,20 @@ use super::{faces, theme, Board, Hold, Page};
 use crate::kept::Face;
 use crate::picture::Picture;
 use crate::play::From;
-use crate::wall::{Seen, HIGH, LOW, MIDDLE, NEAR};
+use crate::wall::{middle, Seen, HIGH, LOW, NEAR};
 
 /// How round the panel is at the bottom.
 const ROUND: f32 = 8.;
+
+/// The same when nothing of FinalTools' is under it.
+pub fn round(size: (f32, f32)) -> f32 {
+    if size.1 >= LARGE.1 {
+        ROUND
+    } else {
+        0.
+    }
+}
+
 /// As far as the pointer may tremble in a click.
 const STILL: f32 = 5.;
 /// A pause between two turns of the wheel that are not the same.
@@ -95,7 +105,8 @@ impl Board {
             of.1 = Face::Cover;
             image = self.faces.get(&of, seen.high * scale, window);
         }
-        let away = ((seen.x - MIDDLE.0) / 980.).hypot((seen.y - MIDDLE.1) / 800.);
+        let (x, y) = middle(self.size);
+        let away = ((seen.x - x) / 980.).hypot((seen.y - y) / 800.);
         let zoom = self.look.zoom;
         Cover {
             bounds: at(seen.x, seen.y, seen.wide, seen.high),
@@ -109,7 +120,7 @@ impl Board {
 
     /// All of the wall, the one in the middle last. And where there is no picture yet, the names.
     fn covers(&mut self, window: &mut Window) -> (Vec<Cover>, Vec<AnyElement>, Option<Cover>) {
-        let all = self.wall.seen(self.look, LARGE);
+        let all = self.wall.seen(self.look, self.size);
         let (mut covers, mut names) = (Vec::with_capacity(all.len()), Vec::new());
         let mut left = None;
         for seen in &all {
@@ -146,10 +157,11 @@ impl Board {
         let t = smooth(self.grown);
         let zoom = self.look.zoom;
         let between = |a: f32, b: f32| a + (b - a) * t;
-        let high = between(HIGH * zoom, LARGE.1);
+        let high = between(HIGH * zoom, self.size.1);
+        let (x, y) = middle(self.size);
         let ready = picture.as_ref().map(|picture| {
             // Of one size on the whole way: only the graphics card makes it larger.
-            let times = faces::times(picture, LARGE.1 * window.scale_factor());
+            let times = faces::times(picture, self.size.1 * window.scale_factor());
             match &self.screen.ready {
                 Some((has, image)) if *has == times => image.clone(),
                 _ => {
@@ -164,8 +176,8 @@ impl Board {
         });
         let cover = Cover {
             bounds: at(
-                between(MIDDLE.0, LARGE.0 / 2.),
-                between(MIDDLE.1, LARGE.1 / 2.),
+                between(x, self.size.0 / 2.),
+                between(y, self.size.1 / 2.),
                 high * ratio,
                 high,
             ),
@@ -181,6 +193,7 @@ impl Board {
 
     pub(super) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.faces.begin();
+        let round = round(self.size);
         let grown = self.grown(window);
         let wall = self.grown < 1. && self.page != Page::Results;
         let (covers, names, left) = match wall {
@@ -197,7 +210,7 @@ impl Board {
         let paint = move |covers: Vec<Cover>, whole: Bounds<Pixels>, window: &mut Window| {
             // Not over the round corners of the panel.
             let mut part = whole;
-            part.size.height -= px(ROUND);
+            part.size.height -= px(round);
             let mask = gpui::ContentMask { bounds: part };
             window.with_content_mask(Some(mask), |window| {
                 for cover in covers {
@@ -208,7 +221,7 @@ impl Board {
         let under = canvas(
             |_, _, _| {},
             move |whole, (), window, _| {
-                ground(whole, theme::ground(), window);
+                ground(whole, round, theme::ground(), window);
                 paint(covers, whole, window);
             },
         );
@@ -224,7 +237,7 @@ impl Board {
             canvas(
                 |_, _, _| {},
                 move |whole, (), window, _| {
-                    ground(whole, night.opacity(dark), window);
+                    ground(whole, round, night.opacity(dark), window);
                     draw(cover, whole.origin, blank, window);
                 },
             )
@@ -248,7 +261,7 @@ impl Board {
                 .left_0()
                 .w_full()
                 .h(px(176.))
-                .rounded_b(px(ROUND))
+                .rounded_b(px(round))
                 .bg(part(0.52, 1.))
         });
         let is_wall = self.page == Page::Wall;
@@ -322,7 +335,7 @@ impl Board {
             self.throw(if stood { (0., 0.) } else { hold.speed });
             return cx.notify();
         }
-        let seen = self.wall.seen(self.look, LARGE);
+        let seen = self.wall.seen(self.look, self.size);
         let hit = seen.iter().rev().find(|s| s.has(hold.from.0, hold.from.1));
         let Some(hit) = hit else { return };
         if self.at.is_some_and(|a| a.at == hit.spot.at) {
@@ -415,10 +428,10 @@ fn blank(cover: &Cover, name: String, large: f32) -> AnyElement {
         .into_any_element()
 }
 
-fn ground(whole: Bounds<Pixels>, color: Hsla, window: &mut Window) {
+fn ground(whole: Bounds<Pixels>, round: f32, color: Hsla, window: &mut Window) {
     let round = Corners {
-        bottom_left: px(ROUND),
-        bottom_right: px(ROUND),
+        bottom_left: px(round),
+        bottom_right: px(round),
         ..Corners::default()
     };
     let none = gpui::transparent_black();

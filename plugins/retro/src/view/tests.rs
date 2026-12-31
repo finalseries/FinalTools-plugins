@@ -13,7 +13,7 @@ use crate::hands::{Button, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::Folder;
 use crate::tiny;
-use crate::wall::{MIDDLE, NEAR};
+use crate::wall::{middle, NEAR};
 
 mod look;
 
@@ -233,7 +233,8 @@ fn the_wall_is_dragged_zoomed_and_clicked(cx: &mut TestAppContext) {
     person.gives(place);
     let first = person.name();
     // The one beside it comes to the middle.
-    person.click(MIDDLE.0 + 260., MIDDLE.1);
+    let (x, y) = middle(LARGE);
+    person.click(x + 260., y);
     assert_ne!(person.name(), first);
     assert_eq!(person.is(|b| b.page), Page::Wall);
 
@@ -280,7 +281,7 @@ fn the_wall_is_dragged_zoomed_and_clicked(cx: &mut TestAppContext) {
     person.plays();
     person.press("escape");
     // The middle one is played by a click.
-    person.click(MIDDLE.0, MIDDLE.1);
+    person.click(x, y);
     assert_eq!(person.is(|b| b.page), Page::Play);
 }
 
