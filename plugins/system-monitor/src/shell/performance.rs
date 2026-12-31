@@ -105,7 +105,7 @@ impl Shell {
             performance.probe = None;
         }
         if let Some(name) = performance.model.take_told() {
-            self.read_aloud(&words::DEVICE_GONE_SAID.with(&[&name]));
+            self.read_news(&words::DEVICE_GONE_SAID.with(&[&name]));
         }
         cx.notify();
     }

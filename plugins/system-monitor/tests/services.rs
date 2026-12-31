@@ -64,6 +64,7 @@ fn sample() {
 fn open(place: &Place) -> Person {
     place.wish("clipboard");
     let person = place.open(exe());
+    person.is_the_active_one();
     person.stays_back();
     person
 }
@@ -618,7 +619,9 @@ fn whoever_gets_the_number_of_a_connection_next_is_not_its_process_ten_times() {
     person.presses(&t(words::ABOUT));
     with_links(&place, &all);
     drop(first);
-    let second = again(&numbers, TIMES * 2, seconds(150));
+    // Of each half for itself: which numbers Windows gives again is chance, and it may be twenty of one and none of the other.
+    let mut second = again(&numbers[..half], TIMES / 2, seconds(150));
+    second.extend(again(&numbers[half..], TIMES / 2, seconds(150)));
     let at = |pid: u32| numbers.iter().position(|n| *n == pid).unwrap();
     let (seen, unseen): (Vec<_>, Vec<_>) =
         second.iter().map(|of| at(of.id())).partition(|n| *n < half);

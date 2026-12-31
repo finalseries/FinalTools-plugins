@@ -733,10 +733,10 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
     // How bright it is, from 0 to 255.
     let bright = |c: &u32| ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10;
     // `changes` is what is done to the colours, and all is as it should be two seconds after it. Where the icon is does not
-    // change by that.
-    let at = reads.icon(words::TRAY_BACKGROUND);
+    // change by that, but Windows puts the hidden icons away when it leaves a contrast theme: they are shown again first.
     // None where the theme says whether it is dark: what matters is that it can be told from what is behind it.
     let looks = |name: &str, is_dark: Option<bool>, changes: &dyn Fn()| {
+        let at = reads.icon(words::TRAY_BACKGROUND);
         changes();
         let began = Instant::now();
         until("the icon to be seen", TWO, || {

@@ -364,7 +364,7 @@ impl Shell {
                 let had_trouble =
                     |stop| matches!(stop, Stop::Full | Stop::Busy(_) | Stop::Failed(_));
                 if is_well && was.is_some_and(had_trouble) {
-                    self.read_aloud(&words::HISTORY_GOES_ON.text());
+                    self.read_news(&words::HISTORY_GOES_ON.text());
                 }
                 if is_new && self.history.viewer.is_some() {
                     self.history.version = self.history.now.as_ref().map(|n| n.version);
@@ -437,7 +437,7 @@ impl Shell {
         if now == Some(None) {
             history.busiest = None;
             history.word = words::HISTORY_GONE.text();
-            self.read_aloud(&words::HISTORY_GONE.text());
+            self.read_news(&words::HISTORY_GONE.text());
         }
         if is_another {
             (self.history.end, self.history.busiest) = (None, None);

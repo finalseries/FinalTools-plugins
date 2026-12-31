@@ -493,10 +493,10 @@ fn settings_that_cannot_be_read_lock_until_there_is_a_choice(cx: &mut TestAppCon
 fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start_with(cx, |s| s.before = Before::Badly);
-    assert_eq!(shell.update(cx, |s, _| s.said.clone()), "");
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    let said = shell.update(cx, |s, _| s.said.clone());
+    let said = shell.update(cx, |s, _| s.aloud.said().clone());
     assert_eq!(said, words::ENDED_BADLY.text());
     press(&shell, cx, "ended-dismiss");
     assert!(shell.update(cx, |s, _| s.notices().is_empty()));
@@ -507,8 +507,11 @@ fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestApp
             s.read_out(cx);
             s.done = Some("twice".into());
             s.read_out(cx);
-            s.said.clone()
-        })
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().clone())
     };
     let (one, two) = (tell(cx), tell(cx));
     assert!(one != two && one.trim() == two.trim());
@@ -526,11 +529,11 @@ fn an_administrator_opens_no_folder(cx: &mut TestAppContext) {
     // Read away and done again, it is read out again.
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    let first = shell.update(cx, |s, _| s.said.clone());
+    let first = shell.update(cx, |s, _| s.aloud.said().clone());
     assert_eq!(first, told);
     press(&shell, cx, "done-dismiss");
     press(&shell, cx, "log-open");
-    let second = shell.update(cx, |s, _| s.said.clone());
+    let second = shell.update(cx, |s, _| s.aloud.said().clone());
     assert!(second != first && told == second.trim(), "{second:?}");
 }
 
@@ -596,6 +599,11 @@ fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| s.trial.fails = false);
     press(&shell, cx, "page-retry");
     assert!(!is_broken(cx));
+    for _ in 0..3 {
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+    }
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
 }
 
 /// SM-REQ-114, 529: what became of a big group and that nothing is chosen any more come at the same time.
@@ -610,7 +618,9 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
                 s.say(word.to_string().into(), cx);
             }
         });
-        let said = shell.update(cx, |s, _| s.said.to_string());
+        let said = shell.update(cx, |s, _| s.aloud.said().to_string());
+        cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
         cx.run_until_parked();
         said
     };
@@ -622,6 +632,82 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     assert_eq!(say(&["one", "two"], cx), "one two");
     assert_eq!(say(&["one", "two"], cx), "one two ");
     assert_eq!(say(&["one", "two"], cx), "one two");
+}
+
+/// SM-REQ-114: what became of something is there for its time, although the page that broke down with it is tried again at once.
+#[gpui::test]
+fn trying_a_page_again_takes_no_other_news_away(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.say("done".into(), cx);
+        s.broke(Page::About);
+    });
+    cx.run_until_parked();
+    let said = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.aloud.said().to_string());
+    let both = said(cx);
+    let broken = words::PAGE_FAILED.with(&[&Page::About.name().text()]);
+    assert!(
+        both.starts_with("done ") && both.contains(&*broken),
+        "{both}"
+    );
+    shell.update(cx, |s, cx| s.retry_page(Page::About, cx));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor()
+        .advance_clock(NEWS_STAY - Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), "");
+}
+
+/// SM-REQ-114, 529: a screen reader is told that there is something new, and asks for it a little later.
+#[gpui::test]
+fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |word: &str, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.say(word.to_owned().into(), cx));
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    let after = |time: Duration, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    let least = Duration::from_millis(1);
+    assert_eq!(say("one", cx), "one");
+    assert_eq!(say("two", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(after(NEWS_STAY - least, cx), "one");
+    assert_eq!(after(least, cx), "two three");
+    // Those are news as well, and the same once more is new.
+    assert_eq!(say("two three", cx), "two three");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    // Of where the person is only the last is read out after them, and then nothing holds it up.
+    let moves = |value: &str, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| {
+            s.read_aloud(value);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    assert_eq!(say("done", cx), "done");
+    for value in ["1", "2", "3"] {
+        assert_eq!(moves(value, cx), "done");
+    }
+    assert_eq!(after(NEWS_STAY, cx), "3");
+    for value in ["4", "5"] {
+        assert_eq!(moves(value, cx), value);
+    }
 }
 
 #[test]

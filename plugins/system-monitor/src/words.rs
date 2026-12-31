@@ -719,6 +719,7 @@ words! {
     IS_NOW = "{}，目前是{}";
     /// Between two sentences.
     NEXT = "\n";
+    NEWS_GIVEN_UP = "消息太多，有 {} 条没有读出。";
     LIST = "、";
 
     // The background, the start with Windows, and the keys (09).

@@ -4,7 +4,7 @@
 
 pub mod unseen;
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,6 +17,9 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
 use windows::Win32::System::ProcessStatus::{
     K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo,
     PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
@@ -25,6 +28,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
@@ -227,6 +231,16 @@ pub fn find_unseen(resident: u32) -> Option<HWND> {
     }
 }
 
+/// On a desktop that is not the usual one, Windows shows which keyboard is used in windows of its own, and makes them in the
+/// process whose window has the keyboard. They can be there before that one.
+fn is_of_windows(window: HWND) -> bool {
+    let mut class = [0; 64];
+    // SAFETY: a place that outlives the call.
+    let long = unsafe { GetClassNameW(window, &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..long]);
+    ["UAC_InputIndicatorOverlayWnd", "UAC Input Indicator"].contains(&class.as_str())
+}
+
 fn windows_of(pid: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
@@ -234,15 +248,16 @@ fn windows_of(pid: u32) -> Vec<HWND> {
             let found = &mut *(found.0 as *mut (u32, Vec<HWND>));
             let mut of = 0;
             GetWindowThreadProcessId(window, Some(&mut of));
-            if of == found.0 && IsWindowVisible(window).as_bool() {
+            if of == found.0 && IsWindowVisible(window).as_bool() && !is_of_windows(window) {
                 found.1.push(window);
             }
         }
         TRUE
     }
     let mut found = (pid, Vec::new());
+    // On a desktop without any window yet this is an error, and there are none.
     // SAFETY: as above.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)).unwrap() };
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
     found.1
 }
 
@@ -557,6 +572,11 @@ pub struct Thing {
     pub focused: bool,
 }
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
+}
+
 pub struct Person {
     run: Option<Run>,
     /// The one FinalTools started, and the one that has the window. They are the same as the plug-in is removed.
@@ -573,6 +593,12 @@ pub struct Person {
 /// gives an error.
 impl Person {
     pub fn at(run: Run) -> Person {
+        // With the screen off Windows draws four times a second, and nothing is seen in time. This keeps it on until the test has
+        // ended, but does not turn it on.
+        // SAFETY: a call by value.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
         let resident = run.pid();
         let window = until("window", LONG, || windows(resident).first().copied());
         let pid = process_of(window);
@@ -665,9 +691,35 @@ impl Person {
             // There is a title bar at least.
             let count = all.Length()?;
             if count == 0 {
-                return Err(E_FAIL.into());
+                return Err(windows_core::Error::new(E_FAIL, self.instead(&root)));
             }
             (0..count).map(|n| all.GetElement(n)).collect()
+        }
+    }
+
+    /// What there is to say of a window in which nothing is found: whether it answers at all, and who does for it.
+    fn instead(&self, root: &IUIAutomationElement) -> String {
+        // SAFETY: as above.
+        unsafe {
+            let (began, mut said) = (Instant::now(), 0);
+            let (none, how) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG);
+            let answers = SendMessageTimeoutW(
+                self.window,
+                WM_NULL,
+                none.0,
+                none.1,
+                how,
+                1000,
+                Some(&mut said),
+            );
+            let from = root.CurrentProviderDescription().map(|d| text(Some(d)));
+            format!(
+                "nothing in it, answers {} after {:?}, seen {}, hung {}, from {from:?}",
+                answers.0 != 0,
+                began.elapsed(),
+                IsWindowVisible(self.window).as_bool(),
+                IsHungAppWindow(self.window).as_bool(),
+            )
         }
     }
 
@@ -927,7 +979,7 @@ impl Person {
 
     /// Brings the keyboard to what has this name, as a screen reader does.
     pub fn goes_to(&self, name: &str) {
-        until(&format!("“{name}” to go to"), LONG, || {
+        let one = until(&format!("“{name}” to go to"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     if Self::kind_of(e, name)?.is_some() {
@@ -941,9 +993,39 @@ impl Person {
                 Ok(None)
             });
             // SAFETY: as above.
-            one.and_then(|e| unsafe { e.SetFocus() }.ok())
+            one.and_then(|e| unsafe { e.SetFocus() }.ok().map(|()| e))
         });
+        // The window takes it over by itself later. A key before that would go to where the keyboard was.
+        let began = Instant::now();
+        while !self.keyboard_is_at(&one) {
+            let took = began.elapsed();
+            assert!(took < LONG, "the keyboard is not at “{name}” in {took:?}");
+            pause(5);
+        }
+        let took = began.elapsed();
+        if took > Duration::from_millis(60) {
+            println!("the keyboard is at “{name}” after {took:?}");
+        }
         pause(60);
+    }
+
+    /// Whether it, or something in it, has the keyboard. In a list that is a row.
+    fn keyboard_is_at(&self, one: &IUIAutomationElement) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            let has = |e: &IUIAutomationElement| e.CurrentHasKeyboardFocus().map(|f| f.as_bool());
+            let below = || {
+                let any = self.ui.ControlViewCondition()?;
+                let all = one.FindAll(TreeScope_Descendants, &any)?;
+                for n in 0..all.Length()? {
+                    if has(&all.GetElement(n)?)? {
+                        return Ok(true);
+                    }
+                }
+                windows_core::Result::Ok(false)
+            };
+            has(one).unwrap_or(false) || below().unwrap_or(false)
+        }
     }
 
     /// Where on the screen that is what has this name.
@@ -999,9 +1081,13 @@ impl Person {
     }
 
     /// The same button twice, whatever is written on it by then: as somebody does who presses twice in haste.
-    pub fn presses_twice(&self, name: &str, between: Duration) {
+    ///
+    /// How long it was between them at most: each press asks Windows several things first, and on a computer with much to do
+    /// that can take longer than any haste.
+    pub fn presses_twice(&self, name: &str, between: Duration) -> Duration {
         let all = self.elements().unwrap();
         let button = Self::to_press(&all, name, false).unwrap().unwrap();
+        let began = Instant::now();
         Self::press(&button).unwrap();
         std::thread::sleep(between);
         // The button is the same one: only what is written on it is another. While something is done it is not to be pressed,
@@ -1009,6 +1095,7 @@ impl Person {
         if let Err(e) = Self::press(&button) {
             assert_eq!(e.code().0 as u32, UIA_E_ELEMENTNOTENABLED, "{e}");
         }
+        began.elapsed()
     }
 
     /// A key down and up again, given to this window alone.
@@ -1016,6 +1103,55 @@ impl Person {
         self.post(WM_KEYDOWN, key.into(), 1);
         self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
         pause(60);
+    }
+
+    /// Whether Windows has the window as the one that is in front and has the keyboard, among those of its program.
+    pub fn is_at_the_keyboard(&self) -> String {
+        let mut all = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a place that outlives the call, and says how long it is.
+        let asked = unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            GetGUIThreadInfo(of, &mut all)
+        };
+        let is = |of: HWND| match of {
+            of if of == self.window => "this window",
+            of if of.is_invalid() => "none",
+            of if is_of_windows(of) => "one of Windows",
+            _ => "another",
+        };
+        format!(
+            "active: {}, keyboard: {}, {asked:?}",
+            is(all.hwndActive),
+            is(all.hwndFocus)
+        )
+    }
+
+    /// On a desktop nobody is at, Windows sometimes makes no window of a program that has just started the active one, above all when
+    /// several start at once. Then no key gets anywhere, and whatever brings the keyboard somewhere waits for two seconds. This
+    /// makes the window the active one of its own program, and takes nothing from what somebody works with.
+    pub fn is_the_active_one(&self) {
+        // SAFETY: calls by value; the two threads are only together for that long.
+        unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            let mut all = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(of, &mut all).unwrap();
+            if !all.hwndActive.is_invalid() {
+                return;
+            }
+            let own = GetCurrentThreadId();
+            AttachThreadInput(own, of, true).unwrap();
+            let _ = SetActiveWindow(self.window);
+            let _ = SetFocus(Some(self.window));
+            AttachThreadInput(own, of, false).unwrap();
+        }
+        pause(100);
+        println!("made the active one: {}", self.is_at_the_keyboard());
     }
 
     /// Tells the window that it is in front, as Windows does. While somebody is at this computer no other window comes there by
@@ -1090,6 +1226,25 @@ impl Person {
     }
 
     /// Whether the process is there, and what it said as it ended.
+    /// Where the keyboard is and what is chosen, for a test that has failed: it says only what did not come. Nothing here fails.
+    fn tells(&self) -> String {
+        let since = Instant::now();
+        // SAFETY: it only waits for Windows to draw.
+        (0..4).for_each(|_| _ = unsafe { DwmFlush() });
+        let frame = since.elapsed() / 4;
+        let (end, at) = (self.end(), self.is_at_the_keyboard());
+        let mut all = format!("{end}, {at}, Windows draws every {frame:?}");
+        let things = self.elements().unwrap_or_default();
+        for (n, thing) in things.iter().flat_map(Self::thing).enumerate() {
+            let is_chosen = thing.chosen == Some(true);
+            if thing.focused || is_chosen {
+                let (focused, name) = (thing.focused, &thing.name);
+                all += &format!("\n  {n}: focused {focused}, chosen {is_chosen}, {name:?}");
+            }
+        }
+        all
+    }
+
     fn end(&self) -> String {
         let mut code = 0;
         // SAFETY: the handle lives, and has the right for it.
@@ -1107,19 +1262,27 @@ impl Person {
 
     /// Answers whether the window reacts, by a message that is waited for.
     pub fn reacts_within(&self, limit: u32) -> bool {
+        let since = Instant::now();
+        // Longer than is allowed: how much too long it was is told, and whether it came back at all.
         // SAFETY: a message that changes nothing.
-        unsafe {
+        let answered = unsafe {
             SendMessageTimeoutW(
                 self.window,
                 WM_NULL,
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_BLOCK,
-                limit,
+                limit.max(10_000),
                 None,
             )
             .0 != 0
+        };
+        let took = since.elapsed();
+        let is_so = answered && took <= Duration::from_millis(limit.into());
+        if !is_so {
+            println!("the window took {took:?} of {limit} ms, answered: {answered}");
         }
+        is_so
     }
 
     /// Does that, and the window answers within so many milliseconds all the while.
@@ -1252,6 +1415,10 @@ impl Person {
 
 impl Drop for Person {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Not with `println!`: a second panic here, as nobody reads it any more, would end all the tests.
+            let _ = writeln!(std::io::stdout().lock(), "\n{}", self.tells());
+        }
         // SAFETY: closed once.
         unsafe {
             let _ = CloseHandle(self.process);

@@ -170,7 +170,7 @@ impl Shell {
     }
 
     fn word_of_history(&mut self, word: SharedString, cx: &mut Context<Self>) {
-        self.read_aloud(&word);
+        self.read_news(&word);
         self.history.word = word;
         cx.notify();
     }

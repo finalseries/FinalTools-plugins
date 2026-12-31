@@ -105,6 +105,7 @@ impl Open {
         }
         place.wish("clipboard");
         let person = place.open(exe());
+        person.is_the_active_one();
         person.presses(&t(words::PERFORMANCE));
         until("the items", LONG, || person.row(&t(words::PROCESSOR)));
         person

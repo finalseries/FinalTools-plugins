@@ -240,7 +240,7 @@ fn what_cannot_be_read_is_not_said_to_be_gone(cx: &mut TestAppContext) {
         shell.update(cx, |s, cx| s.search_in::<OfServices>(cx));
         cx.executor().advance_clock(TYPED * 2);
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.said.to_string())
+        shell.update(cx, |s, _| s.aloud.said().to_string())
     };
     assert!(said(&shell, cx).contains(&*words::LOADING.text()));
     give(&shell, cx, four());

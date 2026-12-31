@@ -2,6 +2,7 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod aloud;
 mod background;
 mod controls;
 pub mod farewell;
@@ -51,6 +52,7 @@ use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
+use aloud::{Aloud, NEWS_STAY};
 use background::Background;
 use controls::{Controls, Region};
 use going::Going;
@@ -68,8 +70,6 @@ actions!(
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
 const READY: Duration = Duration::from_millis(500);
-/// What waits to be read out does not grow without end while nothing is drawn.
-const SAID_AT_ONCE: usize = 600;
 
 pub enum Letter {
     Keeper(Answer),
@@ -365,9 +365,7 @@ pub struct Shell {
     /// The notices that were read out.
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
-    said: SharedString,
-    /// What of that was drawn last, so that a screen reader has it.
-    drawn: RefCell<SharedString>,
+    aloud: Aloud,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -505,8 +503,7 @@ impl Shell {
             done: None,
             dismissed: HashSet::new(),
             told: HashSet::new(),
-            said: SharedString::default(),
-            drawn: RefCell::default(),
+            aloud: Aloud::default(),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -794,26 +791,36 @@ impl Shell {
             .map(|t| t.as_str())
             .collect();
         if !new.is_empty() {
-            self.read_aloud(&new.join(" "));
+            self.read_news(&new.join(" "));
             cx.notify();
         }
         self.told = now.into_iter().collect();
     }
 
-    /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
+    /// Has a screen reader read out what happened.
+    fn read_news(&mut self, words: &str) {
+        self.aloud.news(words);
+    }
+
+    /// Has a screen reader read out where the person is now.
     fn read_aloud(&mut self, words: &str) {
-        let drawn = self.drawn.borrow();
-        let waits = self.said != *drawn && !self.said.is_empty() && self.said.len() < SAID_AT_ONCE;
-        let mut said = match waits {
-            false => words.to_owned(),
-            true if self.said.trim_end().ends_with(words) => return,
-            true => format!("{} {words}", self.said.trim_end()),
-        };
-        // The same once more is something new to say, which another program only sees by another text.
-        if *drawn == said {
-            said.push(' ');
+        self.aloud.now(words);
+    }
+
+    /// What is to be read out is drawn now.
+    fn said_is_drawn(&mut self, cx: &mut Context<Self>) {
+        if !self.aloud.is_drawn() {
+            return;
         }
-        self.said = said.into();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NEWS_STAY).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.aloud.goes_on() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1114,13 +1121,12 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.read_aloud(&words::SAID_WITH_MARK.with(&[&text, &why]));
+        self.read_news(&words::SAID_WITH_MARK.with(&[&text, &why]));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.broken.remove(&page);
-        // Should it break down again, that is to be heard again.
-        self.said = SharedString::default();
+        self.aloud.clears();
         cx.notify();
     }
 
