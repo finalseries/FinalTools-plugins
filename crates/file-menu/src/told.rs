@@ -122,25 +122,23 @@ impl Told {
         self.groups.iter().find(has)
     }
 
-    /// What there is for these: nothing if it is so for one of them, and for different kinds what all of them have.
+    /// What there is for these: nothing if it is so for one of them, and for different kinds what all of them have. In which order
+    /// they are makes no difference.
     pub fn shown(&self, files: &[File]) -> Vec<Item> {
-        let mut groups: Vec<&Group> = Vec::new();
-        for file in files {
-            let Some(group) = self.group(&file.extension) else {
-                return Vec::new();
-            };
-            if !groups.iter().any(|g| std::ptr::eq(*g, group)) {
-                groups.push(group);
-            }
+        if !files.iter().all(|f| self.group(&f.extension).is_some()) {
+            return Vec::new();
         }
-        let Some((first, others)) = groups.split_first() else {
+        let has = |g: &&Group| files.iter().any(|f| g.extensions.contains(&f.extension));
+        let groups = self.groups.iter().filter(has);
+        let each: Vec<_> = groups.map(|g| some(&g.items, files, &|_| true)).collect();
+        let Some((first, others)) = each.split_first() else {
             return Vec::new();
         };
         let fits = |number| {
-            let has = |g: &&Group| g.items.iter().any(|i| i.does(number));
-            others.iter().all(has)
+            let mut others = others.iter();
+            others.all(|items| items.iter().any(|i| i.does(number)))
         };
-        some(&first.items, files, &fits)
+        some(first, files, &fits)
     }
 }
 
@@ -209,6 +207,7 @@ mod tests {
                         Item::new("Pages", 7),
                         Item::new("One", 3).several(),
                         Item::new("To JPG", 1),
+                        Item::new("Bare", 6).over(20),
                     ],
                 },
             ],
@@ -246,6 +245,9 @@ mod tests {
         assert_eq!(shown(&[("bmp", 9)]), "Into(JPG PNG) |Bare");
         assert_eq!(shown(&[("pdf", 9)]), "Pages To JPG");
         assert_eq!(shown(&[("png", 9), ("pdf", 9)]), "Into(JPG |One)");
+        assert_eq!(shown(&[("pdf", 9), ("png", 9)]), "Into(JPG |One)");
+        // One of the kinds has it only for larger ones.
+        assert_eq!(shown(&[("pdf", 9), ("png", 21)]), "Into(JPG |One) |Bare");
         assert_eq!(shown(&[("png", 9), ("exe", 9)]), "");
         assert_eq!(shown(&[]), "");
     }
