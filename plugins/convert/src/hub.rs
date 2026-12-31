@@ -6,11 +6,12 @@ use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use convert_core::{offers, To};
-use drag_ring::{Hears, Part, Ring, Say};
+use drag_ring::{Hears, Next, Part, Ring, Say};
 use file_menu::Menu;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
+use ring_link::{Offer, Provides, Served, CONVERT};
 
 use crate::panel::{self, Look};
 use crate::settings::{Settings, Store};
@@ -26,6 +27,8 @@ pub enum Word {
     Set(String, Value, Sender<Result<(), String>>),
     /// Dropped on the ring.
     Chosen(Vec<PathBuf>, u8),
+    /// Dropped on the ring of 快捷圆环, with its middle there.
+    Taken(Vec<PathBuf>, u8, (i32, i32)),
     /// Chosen in File Explorer's menu.
     Menu(Vec<PathBuf>, u8),
     /// The person wants to see what the ring said is done.
@@ -41,7 +44,9 @@ pub fn start(data: PathBuf) -> Sender<Word> {
     let (words, heard) = channel();
     let to = words.clone();
     std::thread::spawn(move || {
-        let mut hub = Hub::new(&data, to);
+        let mut hub = Hub::new(&data, to.clone());
+        // Without it this has its own ring, as if there was no other.
+        hub.served = ring_link::serve(CONVERT, Asked(to)).ok();
         hub.apply();
         hub.run(&heard);
     });
@@ -208,6 +213,8 @@ struct Hub {
     /// Whether that opens for what is dragged, or only says something.
     rings: bool,
     menu: Option<Menu>,
+    /// 快捷圆环 can ask and hand over files.
+    served: Option<Served>,
     dark: bool,
     panel: Option<Remote>,
     drawn: Option<Tree>,
@@ -225,28 +232,63 @@ struct Hub {
 }
 
 /// The ring's thread only asks for what names say, and leaves the rest to the hub.
-struct Ear(Sender<Word>);
+struct Ear {
+    words: Sender<Word>,
+    /// 快捷圆环 can ask here.
+    is_served: bool,
+}
+
+fn parts(files: &[PathBuf]) -> Vec<Part> {
+    let part = |to: To| {
+        let (name, note, way) = work::on_ring(to, files)?;
+        Some(Part {
+            id: work::number(to),
+            name: name.into(),
+            note: note.into(),
+            way,
+            icon: None,
+        })
+    };
+    offers(files).into_iter().filter_map(part).collect()
+}
 
 impl Hears for Ear {
-    fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
-        let part = |to: To| {
-            let (name, note, way) = work::on_ring(to, files)?;
-            Some(Part {
-                id: work::number(to),
-                name: name.into(),
-                note: note.into(),
-                way,
-            })
-        };
-        offers(files).into_iter().filter_map(part).collect()
+    /// There is one ring at a time.
+    fn listens(&self) -> bool {
+        !(self.is_served && ring_link::is_here())
     }
 
-    fn chosen(&self, files: Vec<PathBuf>, id: u8) {
-        let _ = self.0.send(Word::Chosen(files, id));
+    fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
+        parts(files)
+    }
+
+    fn chosen(&self, files: Vec<PathBuf>, id: u8, _: (i32, i32)) -> Next {
+        let _ = self.words.send(Word::Chosen(files, id));
+        Next::Here
     }
 
     fn clicked(&self) {
-        let _ = self.0.send(Word::Clicked);
+        let _ = self.words.send(Word::Clicked);
+    }
+}
+
+/// The same for the ring of 快捷圆环.
+struct Asked(Sender<Word>);
+
+impl Provides for Asked {
+    fn offers(&self, files: &[PathBuf]) -> Vec<Offer> {
+        let offer = |p: Part| Offer {
+            id: p.id,
+            name: p.name,
+            note: p.note,
+            way: p.way,
+        };
+        parts(files).into_iter().map(offer).collect()
+    }
+
+    fn takes(&self, files: Vec<PathBuf>, id: u8, at: (i32, i32)) -> bool {
+        // Only what was offered.
+        parts(&files).iter().any(|p| p.id == id) && self.0.send(Word::Taken(files, id, at)).is_ok()
     }
 }
 
@@ -261,6 +303,7 @@ impl Hub {
             ring: None,
             rings: false,
             menu: None,
+            served: None,
             dark: false,
             panel: None,
             drawn: None,
@@ -289,6 +332,7 @@ impl Hub {
 
     /// The work hears that it is over, and is waited for: it takes away what is not finished.
     fn end(&mut self, heard: &Receiver<Word>) {
+        self.served = None;
         (self.ring, self.menu) = (None, None);
         self.waiting.clear();
         let Some(number) = self.running.take().and(self.job.as_ref()).map(|j| j.number) else {
@@ -325,7 +369,7 @@ impl Hub {
                 }
             }
             Word::Page(answer) => {
-                let _ = answer.send(panel::page(self.store.now));
+                let _ = answer.send(panel::page(self.store.now, self.is_elsewhere()));
             }
             Word::Set(id, value, answer) => {
                 let set = value.on().map_or(Ok(()), |on| self.set(&id, on));
@@ -333,6 +377,14 @@ impl Hub {
             }
             Word::Chosen(files, number) => {
                 if let Some(to) = work::numbered(number) {
+                    self.add(files, to, true);
+                }
+            }
+            Word::Taken(files, number, at) => {
+                if let Some(to) = work::numbered(number) {
+                    if let Some(ring) = &self.ring {
+                        ring.takes(parts(&files), files.len(), number, at);
+                    }
                     self.add(files, to, true);
                 }
             }
@@ -422,16 +474,25 @@ impl Hub {
         }
     }
 
-    /// There is a ring and a menu, or none, as it is set. What is chosen in the menu is told of by the ring too, which then does
-    /// nothing else.
+    /// Whether 快捷圆环 has the ring now.
+    fn is_elsewhere(&self) -> bool {
+        self.served.is_some() && ring_link::is_here()
+    }
+
+    /// There is a ring and a menu, or none, as it is set. What is chosen in the menu, or dropped on another ring, is told of by
+    /// the ring too, which then does nothing else.
     fn apply(&mut self) {
         let Settings { ring, menu } = self.store.now;
         self.trouble = None;
         if self.ring.is_none() || self.rings != ring {
             // There cannot be two at once.
             self.ring = None;
-            let ear = Ear(self.words.clone());
-            let started = match (ring, menu) {
+            let is_served = self.served.is_some();
+            let ear = Ear {
+                words: self.words.clone(),
+                is_served,
+            };
+            let started = match (ring, menu || is_served) {
                 (true, _) => Some(Ring::start(ear)),
                 (_, true) => Some(Ring::quiet(ear)),
                 _ => None,
@@ -444,7 +505,7 @@ impl Hub {
                 Some(Err(e)) => self.trouble = Some(format!("现在没有圆环：{}", work::say(&e))),
                 None => {}
             }
-        } else if !ring && !menu {
+        } else if !ring && !menu && self.served.is_none() {
             self.ring = None;
         }
         if !menu {
@@ -653,6 +714,7 @@ impl Hub {
             asks: self.asks.iter().map(|j| j.files.len()).sum(),
             settings: self.store.now,
             has_page: remote.takes_settings(),
+            is_elsewhere: self.is_elsewhere(),
             trouble: self.trouble.as_deref(),
         });
         if self.drawn.as_ref() != Some(&tree) {

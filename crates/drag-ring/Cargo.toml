@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "A ring around the pointer while files are dragged with Ctrl held: each part of it is something to do with them. It knows nothing of what that is."
+description = "A ring around the pointer while files are dragged with Ctrl held, or a hotkey is: each part of it is something to choose. It knows nothing of what that is."
 
 [lib]
 doctest = false
@@ -26,6 +26,7 @@ features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_SystemServices",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",

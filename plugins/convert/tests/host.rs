@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
+use ft_plugin_guest::core::settings::Kind as Set;
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, workspace, Run};
@@ -282,6 +283,47 @@ fn documents_become_each_other() {
     let done = made(&mut run, vec![drop(old)], "make14");
     assert!(rows(&done)[0].subtitle.contains("密码"));
     assert_eq!(folder.names(), ["旧.docx", "笔记.docx", "笔记.md"]);
+    run.quit();
+}
+
+/// What the last settings say of the ring: whether it can be switched here.
+fn has_switch(seen: &[Action]) -> bool {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(page),
+        _ => None,
+    });
+    let ring = page.expect("the settings").row("ring").unwrap();
+    matches!(ring.kind, Set::Switch { .. })
+}
+
+#[test]
+fn another_ring_hands_over_what_is_dropped_on_it() {
+    if std::env::var_os("CI").is_none() {
+        return println!("not beside a FinalTools that is in use: set CI to try it");
+    }
+    let folder = Folder::new("link");
+    let mut run = open(program());
+    let photo = folder.copy("photo.webp", "照片.webp").path;
+    let seen = run.tell(|h| h.open_settings(1, None));
+    assert!(has_switch(&seen));
+    run.tell(|h| h.close_settings());
+
+    // This stands in for 快捷圆环. Another test's may be the one that is asked: it does the same.
+    let here = ring_link::here().unwrap();
+    let seen = run.tell(|h| h.open_settings(2, None));
+    assert!(!has_switch(&seen));
+    let files = [photo];
+    let offers = ring_link::offers(ring_link::CONVERT, &files);
+    println!("{offers:?}");
+    let jpg = offers.iter().find(|o| o.name == "JPG").unwrap();
+    assert!(!ring_link::take(ring_link::CONVERT, &files, 200, (0, 0)));
+    assert!(ring_link::take(ring_link::CONVERT, &files, jpg.id, (0, 0)));
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    while folder.names() != ["照片.jpg", "照片.webp"] {
+        assert!(std::time::Instant::now() < until, "{:?}", folder.names());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(here);
     run.quit();
 }
 

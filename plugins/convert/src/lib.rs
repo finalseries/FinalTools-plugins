@@ -1,7 +1,7 @@
 //! 格式转换, in two roles that are two processes of the one program:
 //!
 //! - the plug-in ([`Convert`]), which stays with FinalTools for the ring (`drag_ring`) and the menu (`file_menu`), and opens no
-//!   file;
+//!   file. Where 快捷圆环 is there too, that has the ring, and hands over what is dropped on it (`ring_link`);
 //! - one for each piece of work ([`work`]), which reads files from anywhere, may crash on them, and takes all its memory with it
 //!   when it is done.
 
