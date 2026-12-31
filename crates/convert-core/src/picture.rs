@@ -88,7 +88,7 @@ pub struct Pictures {
     decoder: Option<IWICBitmapDecoder>,
     count: u32,
     /// Windows reads from these until all above are gone.
-    bytes: Arc<[u8]>,
+    bytes: Arc<Box<[u8]>>,
 }
 
 pub fn read(path: &Path) -> Result<Pictures> {
@@ -124,7 +124,8 @@ fn from(bytes: Vec<u8>, extension: &str) -> Result<Pictures> {
     if !is_whole(format, &bytes) {
         return Err(Failed::Damaged);
     }
-    let bytes: Arc<[u8]> = bytes.into();
+    // Share the allocation without copying a full buffer or keeping any spare capacity.
+    let bytes = Arc::new(bytes.into_boxed_slice());
     let factory = factory().map_err(|_| Failed::Unknown)?;
     let class = match format {
         Format::Jpeg => CLSID_WICJpegDecoder,
@@ -698,7 +699,7 @@ pub struct Picture {
     is_jpeg: bool,
     factory: IWICImagingFactory,
     /// Windows reads from these until all above are gone.
-    bytes: Arc<[u8]>,
+    bytes: Arc<Box<[u8]>>,
 }
 
 impl Picture {
@@ -1133,4 +1134,23 @@ fn tiff_ends(bytes: &[u8]) -> bool {
         list = count.and_then(|n| notes.long(at + 2 + 12 * usize::from(n)));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_keeps_the_original_buffer_alive_for_windows() {
+        let bytes = include_bytes!("../../../testdata/progressive.jpg").to_vec();
+        let original = bytes.as_ptr();
+        let pictures = of_bytes(bytes).unwrap();
+        let picture = pictures.open(0).unwrap();
+        drop(pictures);
+
+        assert_eq!(picture.bytes.as_ptr(), original);
+        let png = picture.held(false, false).unwrap();
+        let decoded = image::load_from_memory(&png).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (480, 360));
+    }
 }
