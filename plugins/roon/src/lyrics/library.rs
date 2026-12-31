@@ -11,7 +11,7 @@ use super::sheet::{plain, Sheet, Site};
 use super::{shorn, written, Get, Silent, Song, NEAR};
 use crate::chinese;
 
-pub const AT: &str = "https://lyrics.yohaneowo.com/api/";
+pub const AT: &str = "https://lyrics.finalseries.app/api/";
 /// When it did not answer it is let be for so long.
 const RESTS: Duration = Duration::from_secs(600);
 /// Once each, what lines mean and how they are said is in the lines. How letters are read is there only when it is asked for.
