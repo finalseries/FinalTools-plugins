@@ -403,6 +403,8 @@ fn a_text_between_two_lines_is_no_setting() {
         "* 甲 : 正文",
         "*Note : 正文*",
         "& 注意: 正文",
+        "    正文: example",
+        "\n# 注释\n    正文: example\n    b: c",
         "a: &甲 c\n* 甲 : 正文",
         "a: x # &Note\n*Note : 正文*",
         "- 正文: 甲",
@@ -423,6 +425,7 @@ fn a_text_between_two_lines_is_no_setting() {
     for settings in [
         "title: x",
         "\ntitle: 内部标题",
+        "    # 备注\n  title: 内部标题\n  a: b",
         "a: {b: [c, {d: e}]}\nf:\n  - g: h\n    i:\n    - j",
         "!!str title: 内部标题\n&a !<tag:a.b,2000:c> \"b: c\": d\n*a : e",
         "! title: 内部标题\nkey: &b title\n*b : 内部标题",

@@ -189,6 +189,13 @@ fn front(text: &str) -> usize {
 
 /// Whether a name in these settings is more than a word a program knows. None when they are no settings.
 fn settings(yaml: &str) -> Option<bool> {
+    // Lines so far in are code in Markdown.
+    let mut lines = yaml.lines().map(|l| (l, l.trim_start()));
+    let (line, words) = lines.find(|(_, words)| !words.is_empty() && !words.starts_with('#'))?;
+    let before = &line[..line.len() - words.len()];
+    if before.len() > 3 || before.contains('\t') {
+        return None;
+    }
     let (mut depth, mut is_name, mut names, mut words) = (0, true, 0, false);
     for event in saphyr_parser::Parser::new_from_str(yaml) {
         let event = event.ok()?.0;
