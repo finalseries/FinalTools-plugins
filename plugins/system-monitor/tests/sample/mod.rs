@@ -560,7 +560,7 @@ pub fn handles_of_ours(of: &[&Made]) -> windows::core::Result<u32> {
             unsafe { NtQuerySystemInformation(EXTENDED_HANDLES, table.as_mut_ptr(), long, &mut 0) };
         match asked {
             STATUS_INFO_LENGTH_MISMATCH => {}
-            other => break other.ok().unwrap(),
+            other => break other.ok()?,
         }
     }
     let count = table[0].object;
