@@ -27,6 +27,7 @@ pub mod blocks;
 pub mod document;
 pub mod manifest;
 pub mod moving;
+pub mod preview;
 pub mod process;
 pub mod protocol;
 pub mod settings;

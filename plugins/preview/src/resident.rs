@@ -1,14 +1,17 @@
 //! The part that stays: hears what the trigger, the panel and the windows say, one after another on a thread of its own, and
 //! has the windows show it. FinalTools never waits for it.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::time::{Duration, Instant};
 
 use explorer_trigger::{Act, From, Item, Options, Trigger, What};
-use ft_plugin_guest::core::protocol::Level;
+use ft_plugin_guest::core::protocol::{Level, MAX_NOTICE};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
-use ft_plugin_guest::Remote;
+use ft_plugin_guest::{Remote, Shown};
 use preview_window::desk::{self, Rules, Subject};
 use preview_window::Order;
 
@@ -20,6 +23,14 @@ use crate::shown::{Leaving, Running, Said};
 /// Characters the field for an extension keeps. More are refused all the same.
 const DRAFT: usize = 64;
 
+/// So long after a file is wanted beside the results, or none any more, the process is asked whether it is there: some files take
+/// longer than that to be read. As long after that it is taken for one that hangs, which is before FinalTools gives it up.
+const LATE: Duration = Duration::from_secs(3);
+
+const SILENT: &str = "预览没有响应，请重新选择文件";
+const CRASHED: &str = "预览意外结束了，请重新选择文件";
+const NOT_STARTED: &str = "预览没有启动，请再试一次";
+
 pub(crate) enum Word {
     /// There is a way to the person now, without a panel.
     Way(Remote),
@@ -27,6 +38,8 @@ pub(crate) enum Word {
     Open(Remote, Sender<()>),
     Event(Event),
     Close,
+    /// Whether FinalTools is dark, and the file that is wanted beside its results now, or none any more.
+    Beside(Remote, bool, Option<Shown>),
     /// The person looks at the page of the settings, or no more.
     Sheet(Option<Remote>),
     Page(Sender<Page>),
@@ -76,7 +89,8 @@ struct Resident {
     /// The number of that process. Of the others only is heard when the one that waits is gone.
     process: u64,
     /// Started and waiting for the first file, as Windows may take longer to start one than a person who pressed Space waits.
-    /// It has seen no file. There is none while there is a preview, or while Space does nothing.
+    /// It has seen no file. There is none while there is a preview, or while nobody asks for one: Space does nothing, and
+    /// FinalTools has not wanted a file beside its results.
     spare: Option<(u64, Running)>,
     /// Counts the processes with the windows.
     processes: u64,
@@ -84,6 +98,20 @@ struct Resident {
     rules: Rules,
     /// The windows are gone though nobody closed them, for this reason.
     broken: Option<&'static str>,
+    /// What is wanted beside FinalTools' results. There is a process then.
+    beside: Option<Beside>,
+    /// There was such a file, so there will be another.
+    asked: bool,
+    /// By when something is to be heard of what is beside the results, and the number the process was asked with if it is there.
+    late: Option<(Instant, Option<u64>)>,
+    /// Counts those questions: an answer may come when there is another one already.
+    questions: u64,
+}
+
+/// The file beside the results.
+struct Beside {
+    remote: Remote,
+    number: u32,
 }
 
 impl Resident {
@@ -107,11 +135,29 @@ impl Resident {
             processes: 0,
             rules: Rules::default(),
             broken: None,
+            beside: None,
+            asked: false,
+            late: None,
+            questions: 0,
         }
     }
 
     fn run(mut self, heard: &Receiver<Word>) {
-        while let Ok(word) = heard.recv() {
+        loop {
+            let word = match self.late {
+                Some((late, _)) => {
+                    heard.recv_timeout(late.saturating_duration_since(Instant::now()))
+                }
+                None => heard.recv().map_err(RecvTimeoutError::from),
+            };
+            let word = match word {
+                Ok(word) => word,
+                Err(RecvTimeoutError::Timeout) => {
+                    self.is_late();
+                    continue;
+                }
+                Err(RecvTimeoutError::Disconnected) => return,
+            };
             if let Word::End(done) = word {
                 let spare = self.spare.take().map(|(_, spare)| spare);
                 // Told both before either is waited for.
@@ -146,7 +192,7 @@ impl Resident {
                 return;
             }
             Word::Page(done) => {
-                let page = page::of(&self.now(true));
+                let page = page::of(&self.now(true, false));
                 // Who asked may have given up.
                 if done.send(page.clone()).is_ok() {
                     if let Some((_, shown)) = &mut self.sheet {
@@ -162,6 +208,13 @@ impl Resident {
                 return;
             }
             Word::Event(event) => self.event(event),
+            Word::Beside(remote, dark, file) => {
+                self.warn(&remote);
+                match file {
+                    Some(file) => self.beside(remote, dark, file),
+                    None => self.over(),
+                }
+            }
             Word::Said(number, said) => {
                 if self.spare.as_ref().is_some_and(|(n, _)| *n == number) {
                     // It has nothing to say, so it is gone. The next one is started after the next preview.
@@ -187,7 +240,7 @@ impl Resident {
         self.draw();
     }
 
-    fn now(&self, apart: bool) -> Look<'_> {
+    fn now(&self, apart: bool, beside: bool) -> Look<'_> {
         Look {
             settings: self.store.now(),
             trouble: self.store.trouble(),
@@ -195,6 +248,7 @@ impl Resident {
             draft: &self.draft,
             refused: self.refused.as_deref(),
             broken: self.broken,
+            beside,
             apart,
         }
     }
@@ -202,7 +256,7 @@ impl Resident {
     fn draw(&mut self) {
         self.draw_panel();
         if self.sheet.is_some() {
-            let page = page::of(&self.now(true));
+            let page = page::of(&self.now(true, false));
             if let Some((remote, shown)) = self.sheet.as_mut().filter(|(_, s)| *s != page) {
                 remote.settings(page.clone());
                 *shown = page;
@@ -212,7 +266,8 @@ impl Resident {
 
     fn draw_panel(&self) {
         if let Some(remote) = &self.panel {
-            remote.ui(panel::of(&self.now((self.apart)(remote))));
+            let look = self.now((self.apart)(remote), remote.takes_previews());
+            remote.ui(panel::of(&look));
         }
     }
 
@@ -355,7 +410,7 @@ impl Resident {
         self.rules = rules;
         let order = Order::Rules(self.rules.clone());
         if self.running.as_mut().is_some_and(|r| !r.tell(&order)) {
-            self.broke("预览没有响应，请重新选择文件");
+            self.broke(SILENT);
         }
     }
 
@@ -397,11 +452,7 @@ impl Resident {
 
     /// In the windows there are, or in one that is opened for it.
     fn show(&mut self, order: &Order) {
-        if self.running.as_mut().is_some_and(|r| r.tell(order)) {
-            self.broken = None;
-            return;
-        }
-        // Of a process that does not listen, or of none: only who asks for a preview gets one.
+        // Only who asks for a preview gets one.
         let asked = matches!(
             order,
             Order::Show {
@@ -409,9 +460,74 @@ impl Resident {
                 ..
             }
         );
+        if self.running.as_mut().is_some_and(|r| r.tell(order)) {
+            self.broken = None;
+            return;
+        }
+        // Of a process that does not listen, or of none.
         if !asked {
             return self.go_on(order);
         }
+        self.lose(SILENT);
+        self.begin(order);
+    }
+
+    /// In the process there is, or in one that is started for it. What File Explorer shows there stays as it is.
+    fn beside(&mut self, remote: Remote, dark: bool, file: Shown) {
+        let number = file.number;
+        self.asked = true;
+        self.beside = Some(Beside { remote, number });
+        let subject = found(file.folder, &file.path);
+        let order = Order::Beside {
+            number,
+            dark,
+            subject,
+        };
+        // One that has just gone and is not heard of yet is not to take this file with it.
+        let is_told = |r: &mut Running| r.is_there() && r.tell(&order);
+        if self.running.as_mut().is_some_and(is_told) {
+            self.broken = None;
+        } else {
+            self.forget_it();
+            self.begin(&order);
+        }
+        // Counted from the first file that was not answered: whoever goes through many has a process that hangs found out as well.
+        // There may be none.
+        if self.beside.is_some() {
+            self.late.get_or_insert_with(soon);
+        }
+    }
+
+    /// Nothing is wanted there any more. The process goes with that, if there is no other preview in it.
+    fn over(&mut self) {
+        if self.beside.take().is_none() {
+            return;
+        }
+        let running = self.running.as_mut();
+        if running.is_some_and(|r| r.tell(&Order::BesideOver)) {
+            // It is to let go of the file. If it is empty it says so. What it was asked before that says nothing of it.
+            if self.late.is_none_or(|(_, asked)| asked.is_some()) {
+                self.late = Some(soon());
+            }
+        } else {
+            self.broke(SILENT);
+        }
+    }
+
+    fn is_late(&mut self) {
+        let was_asked = self.late.is_some_and(|(_, asked)| asked.is_some());
+        self.questions += 1;
+        let ask = Order::Ask(self.questions);
+        if !was_asked && self.running.as_mut().is_some_and(|r| r.tell(&ask)) {
+            self.late = Some((soon().0, Some(self.questions)));
+            return;
+        }
+        self.broke(SILENT);
+        self.draw();
+    }
+
+    /// In a process that has nothing in it yet, in the place of the one there was.
+    fn begin(&mut self, order: &Order) {
         self.dismiss();
         // One that has just gone, which is not heard of yet, would show nothing.
         let spare = self.spare.take();
@@ -420,11 +536,11 @@ impl Resident {
             Ok((number, mut running)) => {
                 if !running.tell(&Order::Rules(self.rules.clone())) || !running.tell(order) {
                     leave(running);
-                    return self.broke("预览没有响应，请重新选择文件");
+                    return self.broke(SILENT);
                 }
                 (self.running, self.process, self.broken) = (Some(running), number, None);
             }
-            Err(_) => self.broke("预览没有启动，请再试一次"),
+            Err(_) => self.broke(NOT_STARTED),
         }
     }
 
@@ -438,9 +554,9 @@ impl Resident {
         Ok((number, running))
     }
 
-    /// Has a process wait for the next Space, or none if there will be no such.
+    /// Has a process wait for the next file, or none if there will be no such.
     fn prepare(&mut self) {
-        if !self.store.now().on {
+        if !self.store.now().on && !self.asked {
             if let Some((_, spare)) = self.spare.take() {
                 leave(spare);
             }
@@ -455,7 +571,7 @@ impl Resident {
         match &mut self.running {
             Some(running) => {
                 if !running.tell(order) {
-                    self.broke("预览没有响应，请重新选择文件");
+                    self.broke(SILENT);
                 }
             }
             None => self.forget_it(),
@@ -464,17 +580,51 @@ impl Resident {
 
     fn said(&mut self, said: Option<Said>) {
         match said {
+            Some(Said::Here(number)) => {
+                if self.late.is_some_and(|(_, asked)| asked == Some(number)) {
+                    // The file takes its time.
+                    self.late = self.beside.is_some().then(soon);
+                }
+            }
             Some(Said::Left) => self.forget_it(),
             Some(Said::Empty(orders)) => {
-                if self.running.as_ref().is_some_and(|r| r.is_done(orders)) {
+                let is_done = |r: &Running| r.is_done(orders);
+                // The next file beside the results is shown by this one.
+                if self.beside.is_none() && self.running.as_ref().is_some_and(is_done) {
                     self.end();
+                }
+            }
+            Some(Said::Beside(number, window)) => {
+                if let Some(remote) = self.answered(number) {
+                    remote.preview(number, window as u64);
+                }
+            }
+            Some(Said::NotBeside(number, trouble)) => {
+                if let Some(remote) = self.answered(number) {
+                    // FinalTools ends a plug-in that says more than this.
+                    let trouble = trouble.chars().filter(|c| !c.is_control());
+                    remote.no_preview(number, &trouble.take(MAX_NOTICE).collect::<String>());
                 }
             }
             Some(Said::Like(what, how)) => self.set(|s| {
                 s.likings.insert(what, how);
                 Ok(())
             }),
-            None => self.broke("预览意外结束了，请重新选择文件"),
+            None => self.broke(CRASHED),
+        }
+    }
+
+    /// Of the file with this number something was heard. None if it is not wanted any more.
+    fn answered(&mut self, number: u32) -> Option<&Remote> {
+        let beside = self.beside.as_ref().filter(|b| b.number == number)?;
+        self.late = None;
+        Some(&beside.remote)
+    }
+
+    /// There is nothing beside the results any more, for this reason. The next file is tried again.
+    fn lose(&mut self, says: &str) {
+        if let Some(Beside { remote, number }) = self.beside.take() {
+            remote.no_preview(number, says);
         }
     }
 
@@ -487,6 +637,7 @@ impl Resident {
 
     /// The windows are gone, though nobody closed them.
     fn broke(&mut self, says: &'static str) {
+        self.lose(says);
         self.end();
         self.broken = Some(says);
         self.forget_it();
@@ -507,8 +658,14 @@ impl Resident {
     fn forget(&mut self) -> Option<Running> {
         // No process has this number.
         self.process = 0;
+        self.late = None;
         self.running.take()
     }
+}
+
+/// For [`Resident::late`].
+fn soon() -> (Instant, Option<u64>) {
+    (Instant::now() + LATE, None)
 }
 
 /// Ends it, and nobody waits for that.
@@ -530,6 +687,27 @@ fn subject(item: Item) -> Subject {
         size: item.size,
         modified: item.modified,
         id: item.id,
+    }
+}
+
+/// What FinalTools found, as the windows know it. What else there is to know of it is for the reader to find out: Windows may take
+/// its time to say anything of a share or a file that is only online.
+fn found(folder: bool, path: &[u16]) -> Subject {
+    let path = OsString::from_wide(path);
+    // A drive has no name.
+    let name = Path::new(&path).file_name().unwrap_or(&path).to_owned();
+    Subject {
+        what: if folder {
+            desk::What::Folder
+        } else {
+            desk::What::File
+        },
+        title: name.to_string_lossy().into_owned(),
+        name,
+        path: Some(path),
+        size: None,
+        modified: None,
+        id: Vec::new(),
     }
 }
 
@@ -600,6 +778,11 @@ mod tests {
             self.resident.hear(Word::Act(Act::Show(item, 3, from)));
         }
 
+        fn beside(&mut self, file: Option<Shown>) {
+            self.resident
+                .hear(Word::Beside(Remote::default(), true, file));
+        }
+
         fn said(&mut self, said: Option<Said>) {
             let number = self.resident.process;
             self.resident.hear(Word::Said(number, said));
@@ -614,6 +797,27 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&self.folder);
         }
+    }
+
+    fn file(number: u32, path: &str) -> Shown {
+        Shown {
+            number,
+            folder: false,
+            path: path.encode_utf16().collect(),
+        }
+    }
+
+    /// What FinalTools was told of its files: the number, the window, and why there is none.
+    fn told() -> Vec<(u32, u64, String)> {
+        let all = sent().into_iter().filter_map(|(m, _)| match m {
+            FromPlugin::Preview {
+                number,
+                window,
+                trouble,
+            } => Some((number, window, trouble)),
+            _ => None,
+        });
+        all.collect()
     }
 
     /// The last one that was sent, which the host takes.
@@ -886,6 +1090,215 @@ mod tests {
         test.open();
         test.said(None);
         assert!(says(&tree(), "broken").contains("意外结束"));
+    }
+
+    #[test]
+    fn a_file_beside_the_results_is_named_by_its_path_alone() {
+        let wide = |path: &str| path.encode_utf16().collect::<Vec<u16>>();
+        let long = format!(r"C:\{}\文 件.PNG", ["a"; 300].join("\\"));
+        for (folder, path, name) in [
+            (false, wide(&long), "文 件.PNG"),
+            (false, wide(r"\\server\share\a.b.txt"), "a.b.txt"),
+            (true, wide(r"C:\Users\"), "Users"),
+            (true, wide(r"D:\"), r"D:\"),
+        ] {
+            let subject = found(folder, &path);
+            assert_eq!(subject.what == desk::What::Folder, folder);
+            assert_eq!((&*subject.title, &subject.name), (name, &name.into()));
+            assert_eq!(subject.path, Some(OsString::from_wide(&path)));
+        }
+        // Half of a character stands there alone: Windows takes that for a name.
+        let odd = [0x43, 0x3A, 0x5C, 0xD83D, 0x61];
+        let subject = found(false, &odd);
+        assert_eq!(subject.name, OsString::from_wide(&odd[3..]));
+        assert_eq!(subject.path, Some(OsString::from_wide(&odd)));
+    }
+
+    #[test]
+    fn what_the_windows_say_of_a_file_beside_the_results_is_passed_on() {
+        let mut test = Test::new();
+        test.beside(Some(file(4, r"C:\a.txt")));
+        let Some(Order::Beside {
+            number: 4,
+            dark: true,
+            subject,
+        }) = test.orders.next()
+        else {
+            panic!("the file");
+        };
+        assert_eq!(subject.name, "a.txt");
+        test.said(Some(Said::Beside(4, 0x1_0A2C)));
+        assert_eq!(told(), [(4, 0x1_0A2C, String::new())]);
+        assert_eq!(test.resident.late, None, "it answered");
+
+        test.beside(Some(file(5, r"C:\b.txt")));
+        test.said(Some(Said::Beside(4, 1)));
+        assert_eq!(told(), [], "of the one before");
+        assert!(test.resident.late.is_some());
+        // No more than FinalTools takes: it would end the plug-in.
+        let long = "长\n".repeat(MAX_NOTICE + 1);
+        test.said(Some(Said::NotBeside(5, long)));
+        assert_eq!(told(), [(5, 0, "长".repeat(MAX_NOTICE))]);
+        assert!(test.resident.running.is_some());
+
+        test.orders.next();
+        test.beside(None);
+        assert!(matches!(test.orders.next(), Some(Order::BesideOver)));
+        test.said(Some(Said::Beside(5, 1)));
+        assert_eq!(told(), [], "none is wanted");
+        // It is not told twice.
+        test.beside(None);
+        assert!(test.orders.next().is_none());
+    }
+
+    #[test]
+    fn the_process_stays_for_what_is_beside_the_results_and_goes_with_it() {
+        let mut test = Test::new();
+        test.beside(Some(file(1, r"C:\a.txt")));
+        // The last of File Explorer's previews is closed.
+        test.said(Some(Said::Empty(1)));
+        assert!(test.resident.running.is_some());
+        test.orders.next();
+        test.beside(None);
+        test.said(Some(Said::Empty(1)));
+        assert!(test.resident.running.is_some(), "said before that");
+        test.said(Some(Said::Empty(2)));
+        assert!(test.resident.running.is_none());
+        assert_eq!((test.resident.late, test.resident.broken), (None, None));
+        // The next one is shown by the one that waits.
+        let (waits, _) = test.resident.spare.as_ref().unwrap();
+        let waits = *waits;
+        test.beside(Some(file(2, r"C:\b.txt")));
+        assert_eq!(test.resident.process, waits);
+        assert!(test.resident.running.as_ref().unwrap().is_done(2));
+        assert_eq!(told(), []);
+    }
+
+    #[test]
+    fn without_space_one_waits_once_a_file_was_beside_the_results() {
+        let mut test = Test::new();
+        test.said(Some(Said::Empty(0)));
+        let id = panel::ON.to_string();
+        test.open();
+        test.event(Event::Switched { id, on: false });
+        assert!(test.resident.spare.is_none());
+        test.beside(Some(file(1, r"C:\a.txt")));
+        assert!(test.resident.running.is_some());
+        test.beside(None);
+        // One order less if the file was not on its way yet.
+        for orders in [2, 3] {
+            test.said(Some(Said::Empty(orders)));
+        }
+        assert!(test.resident.running.is_none() && test.resident.spare.is_some());
+    }
+
+    #[test]
+    fn a_preview_from_file_explorer_and_a_file_beside_the_results_are_in_one_process() {
+        let mut test = Test::new();
+        let process = test.resident.process;
+        test.show(item(What::File, "a.txt"), Some(5));
+        assert!(matches!(test.orders.next(), Some(Order::Show { .. })));
+        test.beside(Some(file(1, r"C:\b.txt")));
+        assert!(matches!(test.orders.next(), Some(Order::Beside { .. })));
+        test.resident.hear(Word::Act(Act::Close));
+        assert!(matches!(test.orders.next(), Some(Order::Close)));
+        test.beside(None);
+        assert!(matches!(test.orders.next(), Some(Order::BesideOver)));
+        assert_eq!(test.resident.process, process);
+        // There may be a preview that is pinned, so nothing has to come of that. It is asked, and that is all.
+        test.resident.is_late();
+        assert!(matches!(test.orders.next(), Some(Order::Ask(1))));
+        test.said(Some(Said::Here(1)));
+        assert_eq!(test.resident.late, None);
+        assert_eq!(test.resident.process, process);
+        test.said(Some(Said::Empty(5)));
+        assert!(test.resident.running.is_none());
+    }
+
+    /// The answer to what was asked before the preview was over says nothing of how it lets go of the file.
+    #[test]
+    fn one_that_hangs_once_the_preview_is_over_is_found_out() {
+        let mut test = Test::new();
+        test.beside(Some(file(1, r"C:\a.txt")));
+        test.orders.next();
+        test.resident.is_late();
+        assert!(matches!(test.orders.next(), Some(Order::Ask(1))));
+        test.beside(None);
+        test.said(Some(Said::Here(1)));
+        assert!(matches!(test.resident.late, Some((_, None))));
+        assert!(matches!(test.orders.next(), Some(Order::BesideOver)));
+        test.resident.is_late();
+        // Nor does it if it comes only when the process was asked again.
+        test.said(Some(Said::Here(1)));
+        assert!(matches!(test.resident.late, Some((_, Some(2)))));
+        test.resident.is_late();
+        assert!(test.resident.running.is_none(), "it says nothing more");
+    }
+
+    #[test]
+    fn when_the_process_breaks_that_is_said_once_and_the_next_file_has_a_new_one() {
+        let mut test = Test::new();
+        test.beside(Some(file(1, r"C:\a.txt")));
+        let first = test.resident.process;
+        test.said(None);
+        assert_eq!(told(), [(1, 0, CRASHED.to_string())]);
+        assert!(test.resident.running.is_none(), "not for the same file");
+        test.beside(None);
+        assert_eq!(told(), []);
+
+        test.beside(Some(file(2, r"C:\b.txt")));
+        let second = test.resident.process;
+        assert!(test.resident.running.is_some() && second != first);
+        // It is asked over and over as long as the file takes, and then it hangs.
+        for _ in 0..3 {
+            assert!(matches!(test.resident.late, Some((_, None))));
+            test.resident.is_late();
+            assert!(matches!(test.resident.late, Some((_, Some(_)))));
+            test.said(Some(Said::Here(test.resident.questions)));
+        }
+        assert_eq!(told(), []);
+        test.resident.is_late();
+        // Another file does not give it more time.
+        test.beside(Some(file(3, r"C:\c.txt")));
+        assert!(matches!(test.resident.late, Some((_, Some(_)))));
+        test.resident.is_late();
+        assert_eq!(told(), [(3, 0, SILENT.to_string())]);
+        assert!(test.resident.running.is_none());
+        test.resident
+            .hear(Word::Said(second, Some(Said::Beside(3, 9))));
+        assert_eq!(told(), [], "what it still says is not heard");
+
+        // It is gone and nobody has heard so yet: the next file does not go with it.
+        test.beside(Some(file(4, r"C:\d.txt")));
+        let third = test.resident.process;
+        test.resident.running.as_mut().unwrap().kill();
+        test.beside(Some(file(5, r"C:\e.txt")));
+        test.resident.hear(Word::Said(third, None));
+        assert!(test.resident.process > third && test.resident.beside.is_some());
+        assert_eq!(told(), []);
+
+        // It does not even let go of the last one: it is ended, and FinalTools has nothing to hear of that.
+        test.beside(None);
+        test.resident.is_late();
+        test.resident.is_late();
+        assert!(test.resident.running.is_none());
+        assert_eq!(told(), []);
+    }
+
+    #[test]
+    fn a_process_that_takes_no_more_orders_is_replaced_for_either_of_the_two() {
+        let mut test = Test::new();
+        test.beside(Some(file(1, r"C:\a.txt")));
+        test.show(item(What::File, "a.txt"), Some(5));
+        assert_eq!(told(), [(1, 0, SILENT.to_string())]);
+        assert!(test.resident.running.as_ref().unwrap().is_done(2));
+
+        let mut test = Test::new();
+        test.show(item(What::File, "a.txt"), Some(5));
+        test.beside(Some(file(2, r"C:\b.txt")));
+        assert_eq!(told(), []);
+        assert!(test.resident.running.as_ref().unwrap().is_done(2));
+        assert!(test.resident.beside.is_some());
     }
 
     #[test]

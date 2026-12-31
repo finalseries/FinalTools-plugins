@@ -4,15 +4,17 @@
 
 mod common;
 
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use common::{press, shows, switch, tree, until, windows, SOON};
+use common::{is_seen, press, process_of, shows, switch, tree, until, windows, SOON};
 use ft_plugin_guest::core::ui::{Event, Kind, Tree};
 use ft_plugin_run::host::{Action, Dropped, Record};
 use ft_plugin_run::{build, Run};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND};
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
@@ -21,6 +23,9 @@ use windows::Win32::System::Threading::{
 };
 
 const NAME: &str = "preview-plugin.exe";
+
+/// The plug-in is found by its name among all that this process started, so one test at a time has one.
+static ONE: Mutex<()> = Mutex::new(());
 
 /// When a process began.
 ///
@@ -115,6 +120,21 @@ fn drop_file(run: &mut Run, path: &Path) {
     run.tell(|h| h.drop_files("file", vec![file]));
 }
 
+/// Has the file shown beside the results. The window it says and why there is none, as soon as either is said.
+fn beside(run: &mut Run, number: u32, path: &Path) -> (HWND, String) {
+    let path = path.as_os_str().encode_wide().collect();
+    let received = run.tell(|h| h.preview(number, false, path));
+    let is_it = |a: &Action| matches!(a, Action::Preview { number: n, .. } if *n == number);
+    let said = received.into_iter().find(is_it);
+    // On a busy computer a film may take as long as its reader is given.
+    match said.unwrap_or_else(|| run.wait(SOON * 3, is_it)) {
+        Action::Preview {
+            window, trouble, ..
+        } => (HWND(window as *mut _), trouble),
+        other => panic!("{other:?}"),
+    }
+}
+
 /// Each has its place in the archive before the list of them.
 fn zip(name: &str, content: &str) -> Vec<u8> {
     let long = |n: usize| (n as u32).to_le_bytes();
@@ -164,6 +184,7 @@ fn pdf() -> Vec<u8> {
 
 #[test]
 fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
     let exe = build("preview");
     let here = (std::process::id(), birth(std::process::id()).unwrap());
     // One that is not there yet: it is removed with what is in it.
@@ -369,7 +390,20 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     press(window, "固定");
     drop_file(&mut run, &small);
     shows(preview.0, &read);
-    assert_eq!(windows(preview.0).len(), 2);
+    let both = windows(preview.0);
+    assert_eq!(both.len(), 2);
+    // The one beside the results is in the same process, and neither has to do with the other. Nobody sees it here.
+    let (third, trouble) = beside(&mut run, 1, &picture);
+    assert_eq!((process_of(third), trouble.as_str()), (preview.0, ""));
+    assert!(common::says(third).contains("private-picture.png"));
+    run.tell(|h| h.preview_over());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(windows(preview.0), both);
+    beside(&mut run, 2, &picture);
+    both.into_iter().for_each(|window| press(window, "关闭"));
+    until("both are closed", SOON, || windows(preview.0).is_empty());
+    let (window, _) = beside(&mut run, 3, &small);
+    assert_eq!(process_of(window), preview.0, "it stays for the third");
     run.quit();
     until("nobody is left", SOON, || gone(&[plugin, preview]));
 
@@ -407,6 +441,114 @@ fn it_shows_what_is_dropped_and_leaves_nobody_and_nothing() {
     end(plugin);
     until("they end with it", SOON, || gone(&[preview]));
     drop(run);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// All of it without a window that anybody sees: FinalTools would show the one it is told of.
+#[test]
+fn it_shows_a_file_beside_the_results() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let exe = build("preview");
+    let here = (std::process::id(), birth(std::process::id()).unwrap());
+    let folder = common::folder::create("beside");
+    let file = |name: &str, bytes: &[u8]| {
+        let path = folder.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    let small = file("private-small.txt", b"hello");
+    let picture = file(
+        "private-picture.png",
+        include_bytes!("../../volume/icon.png"),
+    );
+    let skipped = file("private-skipped.log", b"secret");
+    let film = file(
+        "private-film.ts",
+        include_bytes!("../../../crates/preview-media/samples/film.ts"),
+    );
+    // Whoever uses this computer meanwhile may press Space.
+    let quiet =
+        r#"{"version":1,"enabled":false,"hold":true,"skip":["log"],"likings":{"media.mute":1}}"#;
+    let mut run = Run::start(&exe, |at| {
+        std::fs::write(at.join("settings.json"), quiet).unwrap();
+    });
+    until("the plug-in", SOON, || started_by(here).len() == 1);
+    let plugin = started_by(here)[0];
+    let says = |window: HWND, all: &[&str]| {
+        until(&format!("{all:?}"), SOON, || {
+            let says = common::says(window);
+            all.iter().all(|words| says.contains(words))
+        });
+    };
+
+    let began = Instant::now();
+    let (window, trouble) = beside(&mut run, 1, &small);
+    println!("the first file after {:?}", began.elapsed());
+    assert_eq!(trouble, "");
+    let preview = preview_of(plugin);
+    assert_eq!(process_of(window), preview.0);
+    says(window, &["private-small.txt", "编码 UTF-8"]);
+    let began = Instant::now();
+    assert_eq!(beside(&mut run, 2, &picture).0, window, "in the same one");
+    println!("the next one after {:?}", began.elapsed());
+    says(window, &["private-picture.png", "宽 256、高 256 像素"]);
+    assert_eq!(beside(&mut run, 3, &skipped).0, window);
+    says(window, &["private-skipped.log", "略过预览"]);
+    let began = Instant::now();
+    assert_eq!(beside(&mut run, 4, &film).0, window);
+    println!("a film after {:?}", began.elapsed());
+    std::thread::sleep(Duration::from_millis(500));
+    let names = common::buttons(window);
+    // Some editions of Windows come without a player.
+    if names.iter().any(|name| name.starts_with("循环")) {
+        assert!(
+            names.iter().any(|name| name.starts_with("播放")),
+            "{names:?}"
+        );
+        assert!(
+            !names.iter().any(|name| name.starts_with("暂停")),
+            "{names:?}"
+        );
+    }
+    assert!(!is_seen(window), "that is up to FinalTools");
+
+    // It breaks: that is said of the file, which is not tried again, and the next one is shown by another process.
+    let began = Instant::now();
+    end(preview);
+    let broke = |a: &Action| matches!(a, Action::Preview { number: 4, window: 0, trouble } if trouble.contains("意外结束"));
+    run.wait(SOON, broke);
+    println!("told that it broke after {:?}", began.elapsed());
+    let (window, trouble) = beside(&mut run, 5, &small);
+    assert_eq!(trouble, "");
+    let next = (process_of(window), birth(process_of(window)).unwrap());
+    assert_ne!(next, preview);
+    assert!(started_by(plugin).contains(&next));
+    says(window, &["private-small.txt", "编码 UTF-8"]);
+
+    // Nothing is left of it when it is over, and one without a file waits for the next.
+    run.tell(|h| h.preview_over());
+    until("it ends", Duration::from_secs(2), || {
+        gone(&[next]) && started_by(next).is_empty()
+    });
+    for path in [&small, &picture, &skipped, &film] {
+        let mut options = std::fs::File::options();
+        options.read(true).share_mode(0).open(path).unwrap();
+    }
+    let waits = preview_of(plugin);
+    let began = Instant::now();
+    let (window, _) = beside(&mut run, 6, &small);
+    println!("by the one that waits after {:?}", began.elapsed());
+    assert_eq!(process_of(window), waits.0);
+
+    run.quit_and(|data| {
+        assert!(!data.join("crash.txt").exists());
+        let problems = std::fs::read_dir(data.join("problems"));
+        for left in problems.into_iter().flatten() {
+            let left = std::fs::read_to_string(left.unwrap().path()).unwrap();
+            assert!(!left.contains("private"), "{left}");
+        }
+    });
+    until("nobody is left", SOON, || gone(&[plugin, waits]));
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

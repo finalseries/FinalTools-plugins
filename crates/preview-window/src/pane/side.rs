@@ -63,8 +63,13 @@ impl Pane {
         self.side.likings.borrow_mut().clone_from(likings);
     }
 
+    /// Whether the content has one. Beside the results only if it could be seen there.
     pub fn has_side(&self) -> bool {
-        self.side.now.borrow().is_some()
+        let side = self.side.now.borrow();
+        side.as_ref().is_some_and(|side| {
+            let has_room = || place::has_beside(self.inside().w, side.width, self.dpi.get());
+            !self.bare || side.calls || has_room()
+        })
     }
 
     /// Its width in units, if it is to be seen.
@@ -137,8 +142,7 @@ impl Pane {
                 self.rearrange();
                 if open {
                     // It is only there for that.
-                    // SAFETY: the window is this thread's.
-                    let _ = unsafe { SetFocus(Some(self.side.window.get())) };
+                    self.give_focus(self.side.window.get());
                 }
                 return Some(Turn::Called { name, open });
             }
@@ -921,8 +925,7 @@ impl IRawElementProviderFragment_Impl for Entry_Impl {
 
     fn SetFocus(&self) -> windows::core::Result<()> {
         self.ask(|pane, _| {
-            // SAFETY: the window is this thread's.
-            let _ = unsafe { SetFocus(Some(pane.side.window.get())) };
+            pane.give_focus(pane.side.window.get());
             pane.go_aside(self.1);
             Some(())
         })

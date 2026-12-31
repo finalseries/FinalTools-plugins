@@ -359,6 +359,11 @@ pub trait Body {
         Vec::new()
     }
 
+    /// Whether there is nothing to be done with this button without writing something. It is not there where nobody can.
+    fn writes_for(&self, _button: usize) -> bool {
+        false
+    }
+
     /// The button with this number was pressed: below it, or from [`OWN`] on beside its field.
     fn press(&mut self, _button: usize) -> Did {
         Did::Nothing
@@ -547,6 +552,8 @@ pub struct New<'a> {
     pub kept: Option<&'a dyn Any>,
     /// That was of the same file, which was only read again since.
     pub again: bool,
+    /// It is seen beside the results of FinalTools: nothing plays there before the person says so, and nothing can be written.
+    pub beside: bool,
 }
 
 /// Makes the body for the content of a file.
@@ -559,6 +566,7 @@ pub(crate) fn of(
     make: &Make,
     likings: &Likings,
     kept: Option<(&dyn Any, bool)>,
+    beside: bool,
 ) -> Box<dyn Body> {
     let message = match &view.state {
         State::Content(content) => {
@@ -568,6 +576,7 @@ pub(crate) fn of(
                 likings,
                 kept: kept.map(|(kept, _)| kept),
                 again: kept.is_some_and(|(_, again)| again),
+                beside,
             })
         }
         State::Card(card) => return Box::new(Info::of(&view.name, card, subject)),

@@ -90,7 +90,7 @@ impl Pane {
                 h: (layout.slide.h - 1).max(0),
             },
         );
-        let w = units(place::SHORT, dpi);
+        let w = units(place::SHORT, dpi).min(beside.max(0));
         put(
             second,
             Rect {

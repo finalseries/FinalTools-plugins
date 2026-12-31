@@ -55,6 +55,8 @@ const BUTTONS: [(&str, &str); 6] = [
 const GO: usize = 5;
 
 const LOCKED: &str = "这个 PDF 需要密码才能打开，请在下面输入";
+/// Where nothing can be written.
+const LOCKED_HERE: &str = "这个 PDF 需要密码才能打开，这里不能输入密码，请打开文件查看";
 /// So many characters of a password can be written.
 const LETTERS: usize = 127;
 const WRONG: &str = "密码不正确，请重新输入";
@@ -79,7 +81,9 @@ pub fn make(new: &New) -> Box<dyn body::Body> {
 
 fn made(new: &New) -> Body {
     let kept = new.kept.filter(|_| new.again);
-    Body::new(new.content, kept.and_then(|kept| kept.downcast_ref()))
+    let mut body = Body::new(new.content, kept.and_then(|kept| kept.downcast_ref()));
+    body.beside = new.beside;
+    body
 }
 
 /// Where somebody was, for when the same file is read again.
@@ -167,6 +171,8 @@ pub struct Body {
     /// How high the content is, in units.
     high: Cell<f32>,
     least: bool,
+    /// It is seen where nothing can be written.
+    beside: bool,
 }
 
 impl Body {
@@ -203,6 +209,7 @@ impl Body {
             bar: None,
             high: Cell::new(1.0),
             least: false,
+            beside: false,
         };
         if let Some(kept) = kept {
             let (page, why) = (kept.page, Why::Was(kept.part));
@@ -852,6 +859,7 @@ impl body::Body for Body {
         let says = match self.shows {
             Shows::Pages if self.hides() => "正在载入…",
             Shows::Pages => return self.paint(to, area),
+            Shows::Locked(_) if self.beside => LOCKED_HERE,
             Shows::Locked(_) => LOCKED,
             Shows::Broken => BROKEN,
         };
@@ -859,7 +867,7 @@ impl body::Body for Body {
         let h = to.height(says, Style::Plain, w);
         // The password is written right below it.
         let y = match self.shows {
-            Shows::Locked(_) => area.h - h - 14.0,
+            Shows::Locked(_) if !self.beside => area.h - h - 14.0,
             _ => (area.h - h) / 2.0,
         };
         let y = area.y + y.max(0.0);
@@ -868,6 +876,7 @@ impl body::Body for Body {
 
     fn says(&self) -> String {
         match self.shows {
+            Shows::Locked(_) if self.beside => return LOCKED_HERE.into(),
             Shows::Locked(_) => return LOCKED.into(),
             Shows::Broken => return BROKEN.into(),
             Shows::Pages if self.hides() => return "PDF 文档。正在载入".into(),
@@ -997,6 +1006,10 @@ impl body::Body for Body {
         BUTTONS.into_iter().enumerate().map(own).collect()
     }
 
+    fn writes_for(&self, button: usize) -> bool {
+        button == GO
+    }
+
     fn press(&mut self, button: usize) -> Did {
         match button {
             0 => self.step(-1.0, None),
@@ -1051,6 +1064,7 @@ impl body::Body for Body {
         let is_one = self.count().unwrap_or(self.pages.len()) < 2;
         let not = match self.shows {
             Shows::Broken => return None,
+            Shows::Locked(_) if self.beside => return None,
             Shows::Locked(_) => Some("输入密码后才有缩略图"),
             Shows::Pages if is_one && self.waits_for_more() => Some("还没有读到其他页"),
             Shows::Pages if is_one => Some("只有一页，没有缩略图可选"),
@@ -1406,6 +1420,7 @@ mod tests {
             likings: &Likings::default(),
             kept,
             again,
+            beside: false,
         });
         see(&body);
         (body, book)
@@ -1804,6 +1819,23 @@ mod tests {
             assert_eq!(body.moved(Motion::PageDown), Did::Nothing);
             assert!(body.line().is_empty() && body.keep().is_none());
         }
+    }
+
+    #[test]
+    fn where_nothing_can_be_written_no_password_is_asked_for() {
+        let (mut body, _book) = new(&Said::Locked { most: 127 }, None, false);
+        assert!(body.side().is_some());
+        body.beside = true;
+        assert_eq!(body.says(), LOCKED_HERE);
+        assert!(body.side().is_none() && body.buttons().is_empty());
+        // Of a page only its number is to be written.
+        let (body, _book) = twenty();
+        let named = |n: usize| body.buttons()[n].name.clone();
+        let writes: Vec<_> = (0..body.buttons().len())
+            .filter(|n| body.writes_for(*n))
+            .map(named)
+            .collect();
+        assert_eq!(writes, ["转到页（Ctrl+G）"]);
     }
 
     fn answers(book: &Book, failed: Option<Failed>, said: Option<Said>) {

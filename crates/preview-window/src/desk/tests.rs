@@ -532,3 +532,102 @@ fn folders_drives_and_what_is_windows_own_are_chosen_as_that() {
         assert!(matches!(inside, Selected::Item { .. }));
     }
 }
+
+impl Test {
+    fn beside(&mut self, number: u32, name: &str) -> Vec<Id> {
+        let effects = self.desk.beside(number, file(name), self.now);
+        self.act(effects)
+    }
+
+    fn beside_over(&mut self) {
+        let effects = self.desk.beside_over();
+        self.act(effects);
+    }
+}
+
+#[test]
+fn beside_the_results_only_what_was_asked_for_last_is_told() {
+    let mut test = Test::new();
+    assert_eq!(test.beside(1, "a"), NONE);
+    assert_eq!((test.desk.beside_seen(), test.desk.due()), (None, None));
+    // FinalTools says itself that it is read, however long that takes.
+    assert_eq!(test.wait(ms(5_000)), NONE);
+    assert_eq!(
+        test.said(test.load("a"), view("a", State::Loading)),
+        NONE,
+        "that is nothing to be seen"
+    );
+    assert_eq!(test.desk.beside_seen(), None);
+    assert_eq!(test.reads("a"), [BESIDE]);
+    assert_eq!(test.desk.beside_seen(), Some(1));
+
+    test.beside(2, "b");
+    let b = test.load("b");
+    assert_eq!(test.front(BESIDE).0, "a", "it stays until there is more");
+    assert_eq!(test.desk.beside_seen(), None, "but it is not the second");
+    test.beside(3, "c");
+    assert_eq!(test.said(b, view("b", content("b"))), NONE);
+    // Nobody has the first one open any more, though it is still seen.
+    assert_eq!(test.loads.values().collect::<Vec<_>>(), ["c"]);
+    assert_eq!(test.front(BESIDE), ("a", &content("a")));
+    assert_eq!(test.desk.beside_seen(), None);
+    test.said(test.load("c"), view("c", card()));
+    assert_eq!(test.desk.beside_seen(), Some(3));
+    assert_eq!(test.loads.values().collect::<Vec<_>>(), ["c"]);
+
+    test.beside(4, "d");
+    test.beside_over();
+    assert!(test.loads.is_empty() && test.desk.window(BESIDE).is_none());
+    assert_eq!(test.desk.beside_seen(), None);
+    test.beside(5, "d");
+    assert!(test.desk.window(BESIDE).unwrap().front.is_none(), "all new");
+    test.reads("d");
+    assert_eq!(test.desk.beside_seen(), Some(5));
+}
+
+#[test]
+fn beside_the_results_it_goes_on_whatever_the_others_do() {
+    let (mut test, id) = Test::open("a");
+    test.beside(1, "b");
+    assert_ne!(id, BESIDE);
+    assert_eq!(
+        (test.desk.active(), test.desk.waits(test.load("b"))),
+        (Some(id), Some(BESIDE))
+    );
+    // The one that follows waits no longer for that.
+    test.follow("c");
+    assert_eq!(test.desk.due(), Some(test.now + ms(151)));
+    test.reads("b");
+    assert_eq!((test.front(BESIDE).0, test.front(id).0), ("b", "a"));
+    assert_eq!(test.wait(ms(200)), [id]);
+    assert!(test.pin(id));
+    let effects = test.desk.close_active();
+    assert_eq!(effects, [], "it follows no selection");
+    test.close(id);
+    assert_eq!(test.front(BESIDE), ("b", &content("b")));
+    assert_eq!(test.desk.window(BESIDE).unwrap().total, 0);
+
+    // Nor do they close with it.
+    test.press("d");
+    let other = test.reads("d")[0];
+    test.beside_over();
+    assert_eq!(test.desk.active(), Some(other));
+    assert_eq!(test.front(other), ("d", &content("d")));
+    // It is none of those that can be pinned.
+    test.beside(2, "b");
+    assert!(!test.desk.is_full());
+}
+
+#[test]
+fn beside_the_results_only_that_file_is_brought_here() {
+    let mut test = Test::new();
+    test.beside(1, "a");
+    let a = test.load("a");
+    test.said(a, view("a", card()));
+    assert_eq!(test.desk.fetch(BESIDE), [Effect::Again(a, true)]);
+    test.said(a, view("a", State::Fetching));
+    assert_eq!(test.desk.beside_seen(), Some(1), "it is the same one");
+    // Another one is on its way: then nothing is.
+    test.beside(2, "b");
+    assert_eq!(test.desk.fetch(BESIDE), []);
+}

@@ -64,6 +64,9 @@ pub enum Action {
     /// Show these settings with the bytes of their pictures, in place of those before: with a panel open or not, while the
     /// person looks at them ([`crate::Host::open_settings`]).
     Settings { session: u32, page: Arc<Page>, pictures: Arc<[u8]> },
+    /// Window `window` of the plug-in's shows the file it was given with this `number` ([`crate::Host::preview`]); 0 for none, and
+    /// then `trouble` says why. Never of one that is not wanted any more.
+    Preview { number: u32, window: u64, trouble: String },
     /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
     Front,
     /// What the plug-in says to the newest [`crate::Host::ask`], by the number that gave, or that there is nothing to say. Once for each,

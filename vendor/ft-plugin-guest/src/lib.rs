@@ -45,6 +45,12 @@ pub trait Plugin: Default {
     /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
     fn strip(&mut self, _act: Act, _host: &mut Host) {}
 
+    /// The person has this file selected among the results of the input window, and [`Remote::preview`] says when a window of the
+    /// plug-in's shows it. None: nothing is to be seen there any more, and what was is stopped and let go of. They type on
+    /// meanwhile: the window never takes the keyboard, and nothing in it makes a sound by itself. Returns at once; what takes
+    /// time is a thread's. For a plug-in whose manifest says `previews`.
+    fn preview(&mut self, _file: Option<Shown>, _host: &mut Host) {}
+
     /// What the plug-in, whose manifest has `answers`, has to say to `text`, which the person brought along, typed or typed after its
     /// keyword. The answer goes back with [`Remote::answer`] under the same number, once: at once, for the list waits for it no
     /// longer than a blink, or from a thread, after which it still comes up. The newest question is the one that counts. The process may
@@ -86,6 +92,23 @@ pub trait Plugin: Default {
 
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
+}
+
+/// A file, or a folder, to show beside the results ([`Plugin::preview`]).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shown {
+    /// What [`Remote::preview`] is to name.
+    pub number: u32,
+    pub folder: bool,
+    /// The full path in UTF-16, as Windows has it: a name need not be text.
+    pub path: Vec<u16>,
+}
+
+/// Without the path, which no log is to have.
+impl std::fmt::Debug for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Shown({}, {}, {} units)", self.number, self.folder, self.path.len())
+    }
 }
 
 /// The plug-in's way back to the host while it handles a message: everything a [`Remote`] does.
@@ -334,6 +357,30 @@ impl Remote {
         let picture = strip.as_ref().map_or(&[][..], |(picture, _)| picture);
         let strip = strip.as_ref().map(|(picture, strip)| Box::new(Strip { picture: picture.len() as u32, ..strip.clone() }));
         self.send(&FromPlugin::Strip { strip }, picture);
+    }
+
+    /// Whether this FinalTools has a place for a preview beside its results ([`Plugin::preview`]).
+    pub fn takes_previews(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_previews());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Window `window` of the plug-in's, or of a program it started, shows something of the file with this number: its content, or
+    /// why there is none. FinalTools puts it in its place, gives it its size and shows it. Once for each file, and again when
+    /// it is another window.
+    pub fn preview(&self, number: u32, window: u64) {
+        if self.takes_previews() {
+            self.send(&FromPlugin::Preview { number, window, trouble: String::new() }, &[]);
+        }
+    }
+
+    /// There is no window that could show the file with this number, for this reason: a sentence for the person.
+    pub fn no_preview(&self, number: u32, trouble: &str) {
+        if self.takes_previews() {
+            self.send(&FromPlugin::Preview { number, window: 0, trouble: trouble.to_string() }, &[]);
+        }
     }
 
     /// Whether this FinalTools has a place in its panel for a window of the plug-in's own ([`ft_plugin_core::ui::Kind::Window`]).

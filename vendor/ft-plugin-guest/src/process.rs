@@ -14,7 +14,7 @@ use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
-use crate::{hand, Host, Plugin, Remote, Way};
+use crate::{core, hand, Host, Plugin, Remote, Shown, Way};
 
 /// [`Link::stays`] where the host never said.
 const NOT_ASKED: u8 = 2;
@@ -32,6 +32,7 @@ pub(crate) struct Link {
     six: bool,
     settings: bool,
     moving: bool,
+    previews: bool,
     rings: bool,
     answers: bool,
     pastes: bool,
@@ -104,6 +105,10 @@ impl Link {
 
     pub(crate) fn takes_moving(&self) -> bool {
         self.moving
+    }
+
+    pub(crate) fn takes_previews(&self) -> bool {
+        self.previews
     }
 
     pub(crate) fn takes_rings(&self) -> bool {
@@ -189,9 +194,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -229,6 +234,8 @@ pub fn run<P: Plugin>() -> ! {
             }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
+            Ok((ToProcess::Preview { number, folder }, path)) => plugin.preview(Some(Shown { number, folder, path: core::preview::path(path) }), &mut host),
+            Ok((ToProcess::PreviewOver, _)) => plugin.preview(None, &mut host),
             Ok((ToProcess::Ask { ask, text, from }, _)) => plugin.ask(ask, &text, from, &mut host),
             Ok((ToProcess::Removing, _)) => plugin.removing(&mut host),
             Ok((ToProcess::Quit, _)) => {

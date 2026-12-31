@@ -272,6 +272,7 @@ mod tests {
             six: true,
             moving: true,
             settings: true,
+            previews: true,
             rings: true,
             answers: true,
             pastes: true,

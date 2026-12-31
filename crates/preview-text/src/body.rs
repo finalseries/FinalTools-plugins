@@ -1033,6 +1033,10 @@ impl body::Body for Body {
         .into()
     }
 
+    fn writes_for(&self, button: usize) -> bool {
+        button == SEARCH
+    }
+
     fn press(&mut self, button: usize) -> Did {
         match button {
             0 => {
@@ -1141,6 +1145,7 @@ mod tests {
             likings: &Likings::default(),
             kept,
             again,
+            beside: false,
         };
         Body::new(&new, Encoding::BIG5)
     }
@@ -1201,6 +1206,15 @@ mod tests {
 
     fn found_says(body: &Body) -> String {
         body.field().unwrap().says
+    }
+
+    #[test]
+    fn only_what_is_looked_for_has_to_be_written() {
+        let body = body("a.txt", &content(&[b"a"], false), None, false);
+        let all = body.buttons().into_iter().enumerate();
+        let writes = all.filter(|(n, _)| body.writes_for(*n));
+        let writes: Vec<_> = writes.map(|(_, own)| own.name).collect();
+        assert_eq!(writes, ["搜索（Ctrl+F）"]);
     }
 
     #[test]

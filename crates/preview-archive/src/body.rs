@@ -1104,6 +1104,7 @@ mod tests {
             likings: &Likings::default(),
             kept,
             again,
+            beside: false,
         };
         let body = Body::new(&new, Encoding::BIG5);
         // As if it was drawn with room for ten rows.

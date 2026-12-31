@@ -66,6 +66,8 @@ impl Rules {
 
 /// The number of a window.
 pub type Id = u64;
+/// The one beside the results of FinalTools. Those that are counted begin at 1.
+pub const BESIDE: Id = 0;
 /// The number of a file that is read, once for each time it was chosen.
 pub type Load = u64;
 
@@ -96,6 +98,14 @@ pub struct Front {
     pub run: u64,
     /// Since when a word that it is being read is held back.
     held: Option<Instant>,
+    /// It is not read any more: only what there is of it is still seen.
+    ended: bool,
+}
+
+impl Front {
+    fn end(&mut self) -> Option<Effect> {
+        (!std::mem::replace(&mut self.ended, true)).then_some(Effect::End(self.load))
+    }
 }
 
 #[derive(Debug)]
@@ -116,6 +126,8 @@ pub struct Window {
     pub likings: Likings,
     /// Whether what is seen now may give the window its size. Not when the same is only read again.
     pub sizes: bool,
+    /// Of what was asked for last, in the one beside the results.
+    pub number: u32,
 }
 
 #[derive(Debug, Default)]
@@ -164,6 +176,37 @@ impl Desk {
     fn number(&mut self) -> u64 {
         self.numbers += 1;
         self.numbers
+    }
+
+    /// Shows this beside the results, whatever the other windows do. What is seen there stays until there is something of it, but
+    /// that file is let go of at once: it is not selected any more, and this one may take long.
+    pub fn beside(&mut self, number: u32, subject: Subject, now: Instant) -> Vec<Effect> {
+        let window = self.windows.entry(BESIDE).or_default();
+        window.number = number;
+        let ends = window.front.as_mut().and_then(Front::end);
+        let mut effects: Vec<_> = ends.into_iter().collect();
+        effects.extend(self.begin(BESIDE, subject, now));
+        effects
+    }
+
+    /// Nothing is to be seen there any more.
+    pub fn beside_over(&mut self) -> Vec<Effect> {
+        self.remove(BESIDE)
+    }
+
+    /// The number of what is seen there, once that is what was asked for last. Not as long as there is only the word that it is
+    /// read.
+    pub fn beside_seen(&self) -> Option<u32> {
+        let window = self.windows.get(&BESIDE).filter(|w| w.next.is_none())?;
+        let front = window.front.as_ref()?;
+        (front.view.state != State::Loading).then_some(window.number)
+    }
+
+    /// The window that waits for this file.
+    pub fn waits(&self, load: Load) -> Option<Id> {
+        let is_it = |w: &Window| w.next.as_ref().is_some_and(|n| n.load == load);
+        let found = self.windows.iter().find(|(_, w)| is_it(w));
+        found.map(|(id, _)| *id)
     }
 
     /// What is set counts at once for the preview that follows. A pinned one keeps what it has.
@@ -268,11 +311,10 @@ impl Desk {
         if self.active == Some(id) {
             self.active = None;
         }
-        let loads = window.next.map(|n| n.load).into_iter();
-        let loads = loads.chain(window.front.map(|f| f.load));
         // What is seen goes first, whatever the rest takes.
         let mut effects = vec![Effect::Gone(id)];
-        effects.extend(loads.map(Effect::End));
+        effects.extend(window.next.map(|n| Effect::End(n.load)));
+        effects.extend(window.front.and_then(|mut f| f.end()));
         if self.windows.is_empty() {
             effects.push(Effect::Empty);
         }
@@ -395,7 +437,9 @@ impl Desk {
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         let mut effects = Vec::new();
         for (&id, window) in &mut self.windows {
-            if let Some(next) = window.next.take_if(|n| now > n.since + PATIENCE) {
+            // Beside the results FinalTools itself says that it is read.
+            let is_late = |n: &mut Next| id != BESIDE && now > n.since + PATIENCE;
+            if let Some(next) = window.next.take_if(is_late) {
                 let view = loading(&next.subject);
                 effects.extend(turn(id, window, next, view, &self.rules.likings));
             }
@@ -416,9 +460,9 @@ impl Desk {
     }
 
     pub fn due(&self) -> Option<Instant> {
-        let since = self.windows.values().flat_map(|w| {
-            let held = || w.front.as_ref().and_then(|f| f.held);
-            w.next.as_ref().map(|n| n.since).or_else(held)
+        let since = self.windows.iter().filter_map(|(&id, w)| match &w.next {
+            Some(next) => (id != BESIDE).then_some(next.since),
+            None => w.front.as_ref().and_then(|f| f.held),
         });
         let first = since.min();
         first.map(|since| since + PATIENCE + Duration::from_millis(1))
@@ -440,11 +484,12 @@ fn turn(id: Id, window: &mut Window, next: Next, view: View, likings: &Likings) 
         skipped: next.skipped,
         run,
         held: None,
+        ended: false,
     };
     window.sizes |= !same;
     let before = window.front.replace(front);
     let mut effects = vec![Effect::Draw(id)];
-    effects.extend(before.map(|f| Effect::End(f.load)));
+    effects.extend(before.and_then(|mut f| f.end()));
     effects
 }
 

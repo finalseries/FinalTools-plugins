@@ -1,15 +1,16 @@
 //! The process the windows are in: what is said to it and what it says back, from both sides.
 
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
-use ft_plugin_guest::core::wire;
+use ft_plugin_guest::core::{preview, wire};
 use preview_image::copy::{finish, Copier};
 use preview_window::desk::{Likings, Rules, Subject, What};
 use preview_window::{Order, Remote, Setup, Windows};
@@ -31,8 +32,62 @@ const COPIED: Duration = Duration::from_millis(800);
 /// Orders the process may be behind with. One that is behind with more does not listen, and another takes its place.
 const WAITING: usize = 16;
 
-/// An [`Order`] on its way. The path, the name and File Explorer's own name go along beside [`Told::Show`] as Windows has
-/// them, which need not be text.
+/// A [`Subject`] on its way. The path, the name and File Explorer's own name go along after the rest as Windows has them, which
+/// need not be text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct About {
+    folder: bool,
+    /// How long the path and the name are; without a path it is on no disk.
+    path: Option<usize>,
+    name: usize,
+    title: String,
+    size: Option<u64>,
+    modified: Option<u64>,
+}
+
+impl About {
+    /// What goes along is added to `units`.
+    fn of(subject: &Subject, units: &mut Vec<u16>) -> About {
+        let mut add = |text: &OsStr| {
+            let before = units.len();
+            units.extend(text.encode_wide());
+            units.len() - before
+        };
+        let path = subject.path.as_deref();
+        let path = path.filter(|_| subject.what != What::Other);
+        let path = path.map(&mut add);
+        let name = add(&subject.name);
+        units.extend(&subject.id);
+        About {
+            folder: subject.what == What::Folder,
+            path,
+            name,
+            title: subject.title.clone(),
+            size: subject.size,
+            modified: subject.modified,
+        }
+    }
+
+    fn subject(self, units: &[u16]) -> Option<Subject> {
+        let (first, rest) = units.split_at_checked(self.path.unwrap_or(0))?;
+        let (name, id) = rest.split_at_checked(self.name)?;
+        Some(Subject {
+            what: match (self.path, self.folder) {
+                (None, _) => What::Other,
+                (_, true) => What::Folder,
+                (_, false) => What::File,
+            },
+            path: self.path.map(|_| OsString::from_wide(first)),
+            name: OsString::from_wide(name),
+            title: self.title,
+            size: self.size,
+            modified: self.modified,
+            id: id.to_vec(),
+        })
+    }
+}
+
+/// An [`Order`] on its way.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Told {
     Rules {
@@ -40,14 +95,9 @@ enum Told {
         leave: bool,
         likings: Likings,
     },
+    Ask(u64),
     Show {
-        folder: bool,
-        /// How long the path and the name are; without a path it is on no disk.
-        path: Option<usize>,
-        name: usize,
-        title: String,
-        size: Option<u64>,
-        modified: Option<u64>,
+        about: About,
         total: u32,
         window: i64,
         spot: Option<(i32, i32)>,
@@ -55,77 +105,86 @@ enum Told {
     },
     Total(u32),
     Close,
+    Beside {
+        number: u32,
+        dark: bool,
+        about: About,
+    },
+    BesideOver,
 }
 
 /// From it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Said {
+    /// It was asked with this number, and does not hang.
+    Here(u64),
     /// None follows the selection any more: the person closed it, or pinned it.
     Left,
     /// There is no window, after so many orders.
     Empty(u64),
     /// The person likes this of a format so from now on.
     Like(String, i64),
+    /// This window has something of the file with this number, for FinalTools to put beside its results.
+    Beside(u32, i64),
+    /// There is none, for this reason.
+    NotBeside(u32, String),
 }
 
 impl From<preview_window::Said> for Said {
     fn from(said: preview_window::Said) -> Said {
         match said {
+            preview_window::Said::Here(number) => Said::Here(number),
             preview_window::Said::Left => Said::Left,
             preview_window::Said::Empty(orders) => Said::Empty(orders),
             preview_window::Said::Like(what, how) => Said::Like(what, how),
+            preview_window::Said::Beside { number, window } => Said::Beside(number, window as i64),
+            preview_window::Said::NotBeside { number, trouble } => Said::NotBeside(number, trouble),
         }
     }
 }
 
 fn encode(order: &Order) -> Vec<u8> {
-    let mut beside: Vec<u16> = Vec::new();
+    let mut units: Vec<u16> = Vec::new();
     let told = match order {
         Order::Rules(rules) => Told::Rules {
             skip: rules.skip.clone(),
             leave: rules.leave,
             likings: rules.likings.clone(),
         },
+        Order::Ask(number) => Told::Ask(*number),
         Order::Show {
             subject,
             total,
             window,
             spot,
             pressed,
-        } => {
-            let mut add = |text: &OsStr| {
-                let before = beside.len();
-                beside.extend(text.encode_wide());
-                beside.len() - before
-            };
-            let path = subject.path.as_deref();
-            let path = path.filter(|_| subject.what != What::Other);
-            let path = path.map(&mut add);
-            let name = add(&subject.name);
-            beside.extend(&subject.id);
-            Told::Show {
-                folder: subject.what == What::Folder,
-                path,
-                name,
-                title: subject.title.clone(),
-                size: subject.size,
-                modified: subject.modified,
-                total: *total,
-                window: *window as i64,
-                spot: *spot,
-                pressed: *pressed,
-            }
-        }
+        } => Told::Show {
+            about: About::of(subject, &mut units),
+            total: *total,
+            window: *window as i64,
+            spot: *spot,
+            pressed: *pressed,
+        },
         Order::Total(total) => Told::Total(*total),
         Order::Close => Told::Close,
+        Order::Beside {
+            number,
+            dark,
+            subject,
+        } => Told::Beside {
+            number: *number,
+            dark: *dark,
+            about: About::of(subject, &mut units),
+        },
+        Order::BesideOver => Told::BesideOver,
     };
-    let beside: Vec<u8> = beside.into_iter().flat_map(u16::to_le_bytes).collect();
-    wire::encode(&told, &beside)
+    wire::encode(&told, &preview::payload(&units))
 }
 
 /// None if nobody of this program has said it.
 fn decode(frame: &[u8]) -> Option<Order> {
-    let (told, beside) = wire::decode::<Told>(frame).ok()?;
+    let (told, units) = wire::decode::<Told>(frame).ok()?;
+    let units = preview::path(units);
     Some(match told {
         Told::Rules {
             skip,
@@ -136,45 +195,32 @@ fn decode(frame: &[u8]) -> Option<Order> {
             leave,
             likings,
         }),
+        Told::Ask(number) => Order::Ask(number),
         Told::Show {
-            folder,
-            path,
-            name,
-            title,
-            size,
-            modified,
+            about,
             total,
             window,
             spot,
             pressed,
-        } => {
-            let units = beside.as_chunks::<2>().0.iter();
-            let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
-            let (first, rest) = units.split_at_checked(path.unwrap_or(0))?;
-            let (name, id) = rest.split_at_checked(name)?;
-            let subject = Subject {
-                what: match (path, folder) {
-                    (None, _) => What::Other,
-                    (_, true) => What::Folder,
-                    (_, false) => What::File,
-                },
-                path: path.map(|_| OsString::from_wide(first)),
-                name: OsString::from_wide(name),
-                title,
-                size,
-                modified,
-                id: id.to_vec(),
-            };
-            Order::Show {
-                subject,
-                total,
-                window: window as isize,
-                spot,
-                pressed,
-            }
-        }
+        } => Order::Show {
+            subject: about.subject(&units)?,
+            total,
+            window: window as isize,
+            spot,
+            pressed,
+        },
         Told::Total(total) => Order::Total(total),
         Told::Close => Order::Close,
+        Told::Beside {
+            number,
+            dark,
+            about,
+        } => Order::Beside {
+            number,
+            dark,
+            subject: about.subject(&units)?,
+        },
+        Told::BesideOver => Order::BesideOver,
     })
 }
 
@@ -240,17 +286,117 @@ fn listen(from: &mut impl Read, remote: &Remote) {
     remote.end();
 }
 
+/// The orders on their way to the process.
+#[derive(Default)]
+struct Line {
+    /// Each with whether it is about what is beside the results. There is only one that is.
+    orders: VecDeque<(bool, Vec<u8>)>,
+    /// There will be no more.
+    ended: bool,
+    /// Nobody takes them any more.
+    closed: bool,
+}
+
+#[derive(Default)]
+struct Orders {
+    line: Mutex<Line>,
+    more: Condvar,
+}
+
+impl Orders {
+    fn line(&self) -> MutexGuard<'_, Line> {
+        self.line.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The end of the line where they are taken.
+struct Waiting(Arc<Orders>);
+
+impl Waiting {
+    /// Until there will be no more.
+    fn each(self, mut to: impl FnMut(Vec<u8>) -> bool) {
+        loop {
+            let line = self.0.line();
+            let wait = |line: &mut Line| line.orders.is_empty() && !line.ended;
+            let waited = self.0.more.wait_while(line, wait);
+            let next = waited
+                .unwrap_or_else(PoisonError::into_inner)
+                .orders
+                .pop_front();
+            let Some((_, frame)) = next else { return };
+            if !to(frame) {
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut line = self.0.line();
+        line.closed = true;
+        line.orders.clear();
+    }
+}
+
+/// The end where they are given. The process has heard all of them when its input ends.
+struct Input {
+    orders: Arc<Orders>,
+    room: usize,
+}
+
+impl Input {
+    /// Whether it is on its way, and whether it is one more: of what is to be beside the results only the last counts, and one
+    /// that was not written yet is not written any more. It comes after all that was said before it, as the others do.
+    fn give(&self, is_beside: bool, frame: Vec<u8>) -> (bool, bool) {
+        let mut line = self.orders.line();
+        if line.closed {
+            return (false, false);
+        }
+        let before = line.orders.iter().position(|(is, _)| is_beside && *is);
+        if let Some(at) = before {
+            line.orders.remove(at);
+        } else if line.orders.len() >= self.room {
+            return (false, false);
+        }
+        line.orders.push_back((is_beside, frame));
+        self.orders.more.notify_one();
+        (true, before.is_none())
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.orders.line().ended = true;
+        self.orders.more.notify_one();
+    }
+}
+
 /// The process, from the plug-in's side.
 pub(crate) struct Running {
     process: Child,
     /// To the thread that writes to it: one that does not listen keeps that thread waiting, and nobody else. Its input ends
     /// when this is dropped.
-    input: SyncSender<Vec<u8>>,
+    input: Input,
     /// How many orders it was given.
     orders: u64,
 }
 
 impl Running {
+    /// With room for so many orders.
+    fn new(process: Child, room: usize) -> (Running, Waiting) {
+        let orders = Arc::new(Orders::default());
+        let running = Running {
+            process,
+            input: Input {
+                orders: orders.clone(),
+                room,
+            },
+            orders: 0,
+        };
+        (running, Waiting(orders))
+    }
+
     /// `heard` is told what it says, on a thread of its own, and nothing when it is gone.
     #[cfg(not(test))]
     pub fn start(
@@ -272,14 +418,10 @@ impl Running {
             .spawn()?;
         let pipes = process.stdin.take().zip(process.stdout.take());
         let (mut pipe, mut output) = pipes.ok_or(io::ErrorKind::BrokenPipe)?;
-        let (input, orders) = sync_channel::<Vec<u8>>(WAITING);
+        let (running, waiting) = Running::new(process, WAITING);
+        // One that is gone is heard of by the thread below.
         std::thread::spawn(move || {
-            // One that is gone is heard of by the thread below.
-            while let Ok(frame) = orders.recv() {
-                if write_frame(&mut pipe, &frame).is_err() {
-                    return;
-                }
-            }
+            waiting.each(|frame| write_frame(&mut pipe, &frame).is_ok());
         });
         std::thread::spawn(move || {
             while let Ok(Some(frame)) = read_frame(&mut output) {
@@ -290,20 +432,15 @@ impl Running {
             }
             heard(None);
         });
-        Ok(Running {
-            process,
-            input,
-            orders: 0,
-        })
+        Ok(running)
     }
 
     /// False if the process does not listen.
     pub fn tell(&mut self, order: &Order) -> bool {
-        if self.input.try_send(encode(order)).is_err() {
-            return false;
-        }
-        self.orders += 1;
-        true
+        let is_beside = matches!(order, Order::Beside { .. } | Order::BesideOver);
+        let (told, is_more) = self.input.give(is_beside, encode(order));
+        self.orders += u64::from(is_more);
+        told
     }
 
     /// Whether it has not ended.
@@ -331,16 +468,12 @@ impl Running {
             .stdout(Stdio::null())
             .spawn()?;
         let pipe = process.stdin.take();
-        let (input, orders) = sync_channel::<Vec<u8>>(WAITING);
+        let (running, waiting) = Running::new(process, WAITING);
         std::thread::spawn(move || {
             let _pipe = pipe;
-            while orders.recv().is_ok() {}
+            waiting.each(|_| true);
         });
-        Ok(Running {
-            process,
-            input,
-            orders: 0,
-        })
+        Ok(running)
     }
 
     #[cfg(test)]
@@ -352,7 +485,6 @@ impl Running {
     /// One that never listens, with room for one order.
     #[cfg(test)]
     pub fn deaf() -> (Running, Deaf) {
-        let (input, orders) = sync_channel(1);
         // Any program will do: nobody hears from it here.
         let process = Command::new("cmd")
             .args(["/c", "exit"])
@@ -360,12 +492,8 @@ impl Running {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        let running = Running {
-            process,
-            input,
-            orders: 0,
-        };
-        (running, Deaf(orders))
+        let (running, waiting) = Running::new(process, 1);
+        (running, Deaf(waiting))
     }
 }
 
@@ -389,18 +517,20 @@ impl Leaving {
 
 /// What was said to one that does not listen.
 #[cfg(test)]
-pub(crate) struct Deaf(std::sync::mpsc::Receiver<Vec<u8>>);
+pub(crate) struct Deaf(Waiting);
 
 #[cfg(test)]
 impl Deaf {
     pub fn next(&self) -> Option<Order> {
-        decode(&self.0.try_recv().ok()?)
+        let (_, frame) = self.0 .0.line().orders.pop_front()?;
+        decode(&frame)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc::channel;
 
     fn there(order: &Order) -> Order {
         decode(&encode(order)).unwrap()
@@ -417,6 +547,7 @@ mod tests {
             panic!("the rules");
         };
         assert_eq!(same, rules);
+        assert!(matches!(there(&Order::Ask(3)), Order::Ask(3)));
         assert!(matches!(there(&Order::Total(7)), Order::Total(7)));
         assert!(matches!(there(&Order::Close), Order::Close));
 
@@ -455,7 +586,22 @@ mod tests {
                 panic!("{order:?}");
             };
             assert_eq!(same, subject);
+            let order = Order::Beside {
+                number: u32::MAX,
+                dark: true,
+                subject: subject.clone(),
+            };
+            let Order::Beside {
+                number: u32::MAX,
+                dark: true,
+                subject: same,
+            } = there(&order)
+            else {
+                panic!("{order:?}");
+            };
+            assert_eq!(same, subject);
         }
+        assert!(matches!(there(&Order::BesideOver), Order::BesideOver));
         // What is on no disk has no path, whatever is said.
         let subject = Subject {
             what: What::Other,
@@ -486,20 +632,139 @@ mod tests {
     }
 
     #[test]
+    fn what_the_windows_say_crosses_as_it_is() {
+        // As a number of 64 bits a window may be less than 0.
+        for window in [0x1_0A2C, -2] {
+            let said = Said::from(preview_window::Said::Beside { number: 7, window });
+            let frame = wire::encode(&said, &[]);
+            let (same, _) = wire::decode::<Said>(&frame).unwrap();
+            assert_eq!(same, Said::Beside(7, window as i64));
+        }
+        let said = Said::from(preview_window::Said::NotBeside {
+            number: 8,
+            trouble: "不行".into(),
+        });
+        let frame = wire::encode(&said, &[]);
+        let (same, _) = wire::decode::<Said>(&frame).unwrap();
+        assert_eq!(same, Said::NotBeside(8, "不行".into()));
+    }
+
+    /// No window is seen for that.
+    #[test]
+    fn the_thread_with_the_windows_answers_when_it_is_asked() {
+        let (says, said) = channel();
+        let (gives, remote) = channel();
+        let shown = std::thread::spawn(move || {
+            let (windows, remote) = Windows::new(Setup {
+                config: Config::new(Path::new("none")),
+                make: Box::new(|_| panic!("there is no file")),
+                opener: PathBuf::new(),
+                open: OPEN,
+                said: Box::new(move |s| says.send(s).unwrap()),
+            })
+            .unwrap();
+            gives.send(remote).unwrap();
+            windows.run()
+        });
+        let remote = remote.recv().unwrap();
+        remote.tell(Order::Ask(3));
+        let next = || said.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(next(), preview_window::Said::Here(3));
+        assert_eq!(next(), preview_window::Said::Empty(1), "it counts");
+        remote.end();
+        shown.join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn of_what_is_beside_the_results_only_the_last_is_written() {
+        let beside = |number| Order::Beside {
+            number,
+            dark: false,
+            subject: Subject {
+                what: What::File,
+                path: Some(r"C:\a".into()),
+                name: "a".into(),
+                title: "a".into(),
+                size: None,
+                modified: None,
+                id: Vec::new(),
+            },
+        };
+        let (mut running, orders) = Running::deaf();
+        // There is room for one, and all these are one.
+        for number in 1..100 {
+            assert!(running.tell(&beside(number)));
+        }
+        assert!(running.is_done(1));
+        assert!(!running.tell(&Order::Close), "the others have to wait");
+        let next = orders.next();
+        assert!(matches!(next, Some(Order::Beside { number: 99, .. })));
+        assert!(orders.next().is_none());
+
+        assert!(running.tell(&beside(100)) && running.tell(&Order::BesideOver));
+        assert!(matches!(orders.next(), Some(Order::BesideOver)));
+        assert!(running.is_done(2));
+
+        // Where there is no room it is not told, and nothing of it is left for later.
+        assert!(running.tell(&Order::Close) && !running.tell(&beside(101)));
+        assert!(matches!(orders.next(), Some(Order::Close)));
+        assert!(running.tell(&Order::BesideOver) && running.is_done(4));
+        assert!(matches!(orders.next(), Some(Order::BesideOver)));
+
+        // Nobody takes them any more: no order gets there, not even in the place of one that waits.
+        assert!(running.tell(&beside(102)));
+        drop(orders);
+        assert!(!running.tell(&beside(103)) && !running.tell(&Order::Close));
+        assert!(running.is_done(5));
+        running.dismiss().wait();
+    }
+
+    #[test]
+    fn the_last_that_is_beside_the_results_comes_after_all_that_was_said_before_it() {
+        let process = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        let (mut running, waiting) = Running::new(process, WAITING);
+        let rules = Order::Rules(Rules::default());
+        for order in [Order::BesideOver, rules, Order::BesideOver, Order::Ask(1)] {
+            assert!(running.tell(&order));
+        }
+        assert!(running.is_done(3));
+        running.dismiss().wait();
+        // What was said before the end is still written.
+        let mut all = Vec::new();
+        waiting.each(|frame| {
+            all.push(decode(&frame).unwrap());
+            true
+        });
+        assert!(matches!(
+            all[..],
+            [Order::Rules(_), Order::BesideOver, Order::Ask(1)]
+        ));
+    }
+
+    #[test]
     fn what_nobody_here_says_is_no_order() {
-        let short = Told::Show {
+        let about = About {
             folder: false,
             path: Some(9),
             name: usize::MAX,
             title: String::new(),
             size: None,
             modified: None,
+        };
+        let beside = Told::Beside {
+            number: 1,
+            dark: false,
+            about: about.clone(),
+        };
+        let short = Told::Show {
+            about,
             total: 1,
             window: 0,
             spot: None,
             pressed: None,
         };
         assert!(decode(&wire::encode(&short, &[0; 20])).is_none());
+        assert!(decode(&wire::encode(&beside, &[0; 20])).is_none());
         assert!(decode(b"").is_none());
     }
 }

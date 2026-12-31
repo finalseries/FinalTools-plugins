@@ -9,7 +9,7 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::UI::Input::Ime::{
     ImmAssociateContextEx, GCS_RESULTSTR, IACE_DEFAULT, IMR_DOCUMENTFEED, IMR_RECONVERTSTRING,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 
 use super::*;
@@ -347,7 +347,9 @@ impl Pane {
 
     /// The lock its content has now. Whether it came or went.
     pub(super) fn renew_lock(&self) -> bool {
+        // Nobody can write where the focus never is.
         let lock = self.with_body(|body| body.lock()).flatten();
+        let lock = lock.filter(|_| !self.bare);
         let (had, says) = (self.is_locked(), lock.as_ref().map(|l| l.says.clone()));
         if let Some(lock) = lock.as_ref().filter(|_| !had) {
             if let Ok(made) = make(self.window.get(), lock) {
@@ -381,7 +383,7 @@ impl Pane {
         // SAFETY: the windows are this thread's.
         unsafe {
             if GetFocus() == field {
-                let _ = SetFocus(Some(self.content.get()));
+                self.give_focus(self.content.get());
             }
             let _ = DestroyWindow(field);
         }
@@ -397,7 +399,7 @@ impl Pane {
         unsafe {
             let _ = ShowWindow(field, SW_SHOWNA);
             if GetFocus() == self.content.get() {
-                let _ = SetFocus(Some(field));
+                self.give_focus(field);
             }
         }
     }
