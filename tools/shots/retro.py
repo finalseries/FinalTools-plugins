@@ -16,6 +16,7 @@ Needs Pillow, Chrome or Edge, and Windows' own fonts.
 """
 import math
 import os
+import pathlib
 import random
 import shutil
 import subprocess
@@ -141,11 +142,12 @@ def covers(into):
         with open(html, "w", encoding="utf8") as file:
             file.write(page)
         subprocess.run([browser, "--headless=new", "--disable-gpu", "--hide-scrollbars", "--user-data-dir=" + os.path.join(own, "browser"),
-            f"--window-size=700,{y}", "--screenshot=" + png, "file:///" + html.replace("\\", "/")], check=True, capture_output=True, timeout=60)
-        with Image.open(png) as all_:
+            f"--window-size=700,{y}", "--screenshot=" + png, pathlib.Path(html).resolve().as_uri()], check=True, capture_output=True, timeout=60)
+        with Image.open(png) as shot:
+            page = shot.convert("RGB")
             for console, name, w, h, top in at:
                 os.makedirs(os.path.join(into, console, "covers"), exist_ok=True)
-                all_.convert("RGB").crop((0, top, w, top + h)).save(os.path.join(into, console, "covers", name + ".png"))
+                page.crop((0, top, w, top + h)).save(os.path.join(into, console, "covers", name + ".png"))
 
 
 def deck(into, games, systems):
