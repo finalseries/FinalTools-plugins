@@ -9,11 +9,12 @@ use gpui::{
 };
 
 use super::super::controls::Region;
-use super::super::performance::curves::small;
+use super::super::performance::curves::{small, Look};
 use super::super::Shell;
 use crate::metrics::hub::Hub;
 use crate::performance::items::Key;
-use crate::performance::series::{Point, Series, Stretch, Why};
+use crate::performance::series::{together, Point, Series, Stretch, Why};
+use crate::performance::units::{apart, out_of};
 use crate::performance::Axis;
 use crate::processes::field::{a_second, bytes, card_name, Field, State};
 use crate::processes::{is_separate, Snapshot};
@@ -44,13 +45,6 @@ pub struct Tiles {
     moved: Option<Series>,
 }
 
-/// The number, and what is behind it.
-fn apart(text: &str) -> (SharedString, SharedString) {
-    let at = text.rfind([' ', '%']).unwrap_or(text.len());
-    let (number, unit) = text.split_at(at);
-    (number.to_owned().into(), unit.trim().to_owned().into())
-}
-
 fn state<T>(of: &Shown<T>) -> State {
     match of {
         Shown::Unavailable(lack) => State::Unavailable(*lack),
@@ -64,18 +58,6 @@ fn number<T>(
 ) -> Result<(SharedString, SharedString), State> {
     let state = state(&of);
     of.value().map(text).ok_or(state)
-}
-
-/// Both directions as one.
-fn both(a: Vec<Stretch>, b: &[Stretch]) -> Vec<Stretch> {
-    let with = |mut one: Stretch| {
-        let other = b.iter().find(|b| (b.from, b.to) == (one.from, one.to));
-        if let (Ok(value), Some(Ok(more))) = (&mut one.what, other.map(|o| o.what)) {
-            value.value += more.value;
-        }
-        one
-    };
-    a.into_iter().map(with).collect()
 }
 
 fn whole(share: f64) -> (SharedString, SharedString) {
@@ -135,15 +117,7 @@ impl Shell {
 
     fn memory_tile(&self, hub: &Hub, now: Instant) -> Tile {
         let of = hub.memory.shown(now);
-        let text = |(used, total): (u64, u64)| {
-            let (number, unit) = apart(&bytes(used as f64));
-            let total = bytes(total as f64);
-            let of = match total.ends_with(&*unit) {
-                true => words::OUT_OF.with(&[&total]),
-                false => words::UNIT_OUT_OF.with(&[&unit, &total]),
-            };
-            (number, of)
-        };
+        let text = |(used, total): (u64, u64)| out_of(used as f64, total as f64);
         Tile {
             field: Field::Private,
             name: words::MEMORY.text(),
@@ -189,7 +163,7 @@ impl Shell {
             }
         };
         let up = self.curve_of(&Key::Total, 1, now);
-        let curve = both(self.curve_of(&Key::Total, 0, now), &up);
+        let curve = together(self.curve_of(&Key::Total, 0, now), &up);
         Tile {
             field: Field::Traffic,
             name: words::NETWORK.text(),
@@ -257,7 +231,7 @@ impl Shell {
     }
 
     /// Those that do the most of it are first from now on.
-    fn order_by(&mut self, field: Field, cx: &mut Context<Self>) {
+    pub(in super::super) fn order_by(&mut self, field: Field, cx: &mut Context<Self>) {
         let how = self.settings.how();
         if how.sort != field || !how.falling {
             self.sort_so(field, true, cx);
@@ -333,8 +307,11 @@ impl Shell {
                 RANGE,
                 tile.at,
                 tile.top,
-                shade,
-                !colors.contrast,
+                Look {
+                    shade,
+                    is_filled: !colors.contrast,
+                    gap: None,
+                },
             );
             div()
                 .absolute()

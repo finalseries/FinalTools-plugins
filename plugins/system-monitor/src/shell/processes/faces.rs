@@ -71,7 +71,7 @@ impl Faces {
 
 impl Shell {
     /// `size` is in lengths of the text.
-    pub(super) fn face(&self, of: &Entry, size: f32, colors: Palette) -> AnyElement {
+    pub(in super::super) fn face(&self, of: &Entry, size: f32, colors: Palette) -> AnyElement {
         let place = div().flex_none().size(rems(size));
         match self.processes.faces.of(of) {
             Some(image) => {

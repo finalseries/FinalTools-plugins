@@ -54,6 +54,59 @@ fn of(value: f64, step: f64, units: &[&str]) -> SharedString {
     .into()
 }
 
+/// The number, and what it is counted in.
+pub fn apart(text: &str) -> (SharedString, SharedString) {
+    let at = text.rfind([' ', '%']).unwrap_or(text.len());
+    let (number, unit) = text.split_at(at);
+    (number.to_owned().into(), unit.trim().to_owned().into())
+}
+
+/// Of so many bytes, with the unit once where it is the same.
+pub fn out_of(used: f64, whole: f64) -> (SharedString, SharedString) {
+    let (used, whole) = (bytes(used), bytes(whole));
+    let (number, unit) = apart(&used);
+    let of = match whole.ends_with(&*unit) {
+        true => words::OUT_OF.with(&[&whole]),
+        false => words::UNIT_OUT_OF.with(&[&unit, &whole]),
+    };
+    (number, of)
+}
+
+pub fn count(of: u64) -> SharedString {
+    let digits = of.to_string();
+    let mut out = String::new();
+    for (n, digit) in digits.chars().enumerate() {
+        if n > 0 && (digits.len() - n).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out.into()
+}
+
+/// `of` is in hertz.
+pub fn gigahertz(of: u64) -> SharedString {
+    format!("{:.2} GHz", of as f64 / 1e9).into()
+}
+
+pub fn megahertz(of: u64) -> SharedString {
+    format!("{} MHz", count((of as f64 / 1e6).round() as u64)).into()
+}
+
+pub fn degrees(of: f64) -> SharedString {
+    format!("{of:.0} °C").into()
+}
+
+/// How long the computer has been on.
+pub fn up(of: Duration) -> SharedString {
+    let minutes = of.as_secs() / 60;
+    let (hours, minutes) = (minutes / 60, minutes % 60);
+    match (hours / 24, hours % 24) {
+        (0, hours) => words::UP_HOURS.with(&[&format!("{hours}:{minutes:02}")]),
+        (days, hours) => words::UP_DAYS.with(&[&days.to_string(), &hours.to_string()]),
+    }
+}
+
 /// The top of an axis for values up to `most`: the next of 1, 2 or 5 of a unit, tens or hundreds of it, and never less than
 /// `least` (SM-REQ-624).
 pub fn top(most: f64, least: f64) -> f64 {
@@ -88,6 +141,26 @@ mod tests {
     use super::*;
 
     const K: f64 = 1024.;
+
+    #[test]
+    fn numbers_are_written_as_people_read_them() {
+        assert_eq!(count(7), "7");
+        assert_eq!(count(2431), "2,431");
+        assert_eq!(count(1_234_567), "1,234,567");
+        assert_eq!(gigahertz(4_084_000_000), "4.08 GHz");
+        assert_eq!(megahertz(1_863_000_000), "1,863 MHz");
+        assert_eq!(up(Duration::from_secs(22_359)), "6:12 小时");
+        assert_eq!(up(Duration::from_secs(3 * 86_400 + 7200)), "3 天 2 小时");
+        let two = |(a, b): (SharedString, SharedString)| format!("{a}|{b}");
+        assert_eq!(two(apart("26%")), "26|%");
+        assert_eq!(two(apart("小于 1%")), "小于 1|%");
+        assert_eq!(two(apart("168")), "168|");
+        assert_eq!(
+            two(out_of(9.3 * K * K * K, 16. * K * K * K)),
+            "9.3|/ 16.0 GB"
+        );
+        assert_eq!(two(out_of(300. * K * K, 8. * K * K * K)), "300|MB / 8.0 GB");
+    }
 
     #[test]
     fn little_is_not_nothing() {

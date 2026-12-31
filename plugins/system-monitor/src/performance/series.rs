@@ -28,6 +28,7 @@ pub enum Why {
 
 pub type Point = Result<f64, Why>;
 
+#[derive(Clone)]
 struct Reading {
     at: Instant,
     slept: u64,
@@ -41,6 +42,7 @@ struct Reading {
     missing: u32,
 }
 
+#[derive(Clone)]
 pub struct Series {
     /// It was looked for since then. Before that there is no gap: there was nobody to see one.
     since: Instant,
@@ -75,6 +77,18 @@ pub fn find(stretches: &[Stretch], of: Instant) -> Option<&Stretch> {
         .find(|s| s.to == of && s.what.is_ok());
     let over = |s: &&Stretch| s.from <= of && of <= s.to;
     read.or_else(|| stretches.iter().find(over))
+}
+
+/// What two lines of one item are together, such as both directions of a network.
+pub fn together(a: Vec<Stretch>, b: &[Stretch]) -> Vec<Stretch> {
+    let with = |mut one: Stretch| {
+        let other = b.iter().find(|b| (b.from, b.to) == (one.from, one.to));
+        if let (Ok(value), Some(Ok(more))) = (&mut one.what, other.map(|o| o.what)) {
+            value.value += more.value;
+        }
+        one
+    };
+    a.into_iter().map(with).collect()
 }
 
 /// What one line says in words (SM-REQ-626).

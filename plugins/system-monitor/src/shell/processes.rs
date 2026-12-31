@@ -293,6 +293,9 @@ impl Shell {
                 self.show_processes(Shown::Reading, cx);
             }
         }
+        if !self.is_looking_at_computer() {
+            self.performance.forget_programs();
+        }
         if !self.is_looking() {
             self.reader.forget_processes();
         }

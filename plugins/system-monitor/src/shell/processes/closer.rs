@@ -15,7 +15,7 @@ use gpui::{
 
 use super::super::controls::Region;
 use super::super::icons;
-use super::super::performance::curves::small;
+use super::super::performance::curves::{small, Look};
 use super::super::values::{named_quietly, spoken};
 use super::super::view::words_of;
 use super::super::{scroll_by, Down, End, Home, PageDown, PageUp, Shell, Up};
@@ -359,7 +359,12 @@ impl Shell {
         let most = most.fold(0.05, |most: f64, v| most.max(v.value * 1.15));
         let now = closer.cell(Field::Processor, self.cards());
         let shade = color(colors.of.processor);
-        let curve = small(curve, RANGE, at, most, shade, !colors.contrast);
+        let look = Look {
+            shade,
+            is_filled: !colors.contrast,
+            gap: None,
+        };
+        let curve = small(curve, RANGE, at, most, look);
         Some(
             div()
                 .flex_none()

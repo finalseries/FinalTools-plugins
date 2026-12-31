@@ -49,6 +49,10 @@ impl Shell {
         self.page == Page::Performance && !self.minimized
     }
 
+    fn is_looking_at_programs(&self) -> bool {
+        self.is_looking_at_computer() && self.performance.has_programs()
+    }
+
     fn pace(&self) -> Pace {
         let interval = self.interval();
         #[cfg(feature = "trial")]
@@ -61,7 +65,8 @@ impl Shell {
                 true => interval,
                 false => UNSEEN,
             }),
-            processes: self.is_looking().then_some(interval),
+            // And beside the computer, which programs do the most.
+            processes: (self.is_looking() || self.is_looking_at_programs()).then_some(interval),
         }
     }
 
@@ -131,7 +136,10 @@ impl Shell {
             self.make_tiles(now);
             cx.notify();
         }
-        if news.computer && self.is_looking_at_computer() {
+        if news.processes && self.is_looking_at_programs() {
+            self.show_programs(now);
+        }
+        if news != News::default() && self.is_looking_at_computer() {
             self.show_computer(now, cx);
         }
         #[cfg(feature = "trial")]

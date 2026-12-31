@@ -458,7 +458,7 @@ fn the_pages_are_shown() {
 }
 
 /// Any of them as they are wanted, such as `performance,dark,640x480,12`: a page, the wishes, the size and the seconds
-/// until then. Several are parted by a space.
+/// until then. Several are parted by a space, and a space in a name is written `_`.
 #[test]
 #[ignore = "to be looked at"]
 fn pages_are_looked_at() {
@@ -489,7 +489,15 @@ fn pages_are_looked_at() {
                 place.wish("as-released");
                 place.wish_with("processes.json", &processes().to_string());
                 place.wish_with("links.json", &links().to_string());
-                place.wish_with("made-up.json", &computer().to_string());
+                let mut made = computer();
+                if parts.contains(&"asleep") {
+                    let name: Vec<u16> = "示例移动硬盘 2 TB".encode_utf16().collect();
+                    let disks = made["disks"].as_array_mut().unwrap();
+                    disks.push(json!({"name": name, "now": [[0, "asleep"]]}));
+                    let volumes = made["volumes"].as_array_mut().unwrap();
+                    volumes.push(json!({"letter": "D", "on": [1]}));
+                }
+                place.wish_with("made-up.json", &made.to_string());
                 for wish in &parts[1..] {
                     if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=".contains(c)) {
                         place.wish(wish);
@@ -501,9 +509,9 @@ fn pages_are_looked_at() {
                 // What is pressed first: a control by its name, or a row by what is in it.
                 for press in &parts[1..] {
                     if let Some(name) = press.strip_prefix('+') {
-                        person.presses(name);
+                        person.presses(&name.replace('_', " "));
                     } else if let Some(row) = press.strip_prefix('=') {
-                        person.presses_row(row);
+                        person.presses_row(&row.replace('_', " "));
                     }
                     pause(400);
                 }
