@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use crate::api::{self, Turn};
 use crate::app::{Step, Why};
 use crate::cli::{self, Live, Lost, Offer, Told, Wish};
+use crate::offer::question;
 use crate::route::{route, web, Route};
 use crate::who::Who;
 use kept::{Kept, Open, Past, Way};
@@ -234,6 +235,10 @@ pub struct Panel {
     parked: Vec<(Who, Talk)>,
     /// No plan was known when it opened, so whom to ask first can still change until the person does something.
     opening: Opening,
+    /// It was opened from what the result list offered ([`crate::offer`]), and its text is not here yet.
+    offered: bool,
+    /// The text to translate, as long as it is what is in the box: sent once more, it is still to be translated.
+    foreign: Option<String>,
 }
 
 /// What came since the panel opened.
@@ -328,6 +333,8 @@ impl Panel {
             talks,
             parked: Vec::new(),
             opening: Opening::Over,
+            offered: false,
+            foreign: None,
         };
         if seen && !panel.kept.last {
             let known = |who: Who| panel.kept.of(who).plan.is_some();
@@ -349,6 +356,12 @@ impl Panel {
         }
         panel.draw();
         panel
+    }
+
+    /// The person pressed Enter on the row that offers to translate, which says who is asked and what for: the text that
+    /// comes next is sent at once.
+    pub fn translate(&mut self) {
+        self.offered = true;
     }
 
     /// The panel closes: what there is of the answers that are still written, where the host does not have it yet.
@@ -706,6 +719,7 @@ impl Panel {
                 _ => Opening::Over,
             };
             self.text = text;
+            self.foreign.take_if(|foreign| *foreign != self.text.trim());
             // FinalTools empties the box when a question went.
             if !self.text.is_empty() {
                 self.talk_mut().go_on();
@@ -727,6 +741,10 @@ impl Panel {
                 if self.opening == Opening::Text {
                     self.opening = Opening::Brought;
                     self.settle_first();
+                }
+                if std::mem::take(&mut self.offered) {
+                    self.foreign = Some(self.text.trim().into());
+                    return self.enter();
                 }
                 if self.kept.at_once {
                     return self.enter();
@@ -1113,11 +1131,21 @@ impl Panel {
             self.talk_mut().trouble = "输入框里像是一个密钥，没有发送：先把它删掉".into();
             return None;
         }
+        let text = self.meant(text);
         if self.here() {
             self.ask(text);
             return None;
         }
         self.carry(text)
+    }
+
+    /// What is asked where `text` is sent.
+    fn meant(&self, text: String) -> String {
+        if self.foreign.as_ref() == Some(&text) {
+            question(&text)
+        } else {
+            text
+        }
     }
 
     /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
@@ -1132,7 +1160,7 @@ impl Panel {
         if self.is_key(&text) {
             return None;
         }
-        self.carry(text)
+        self.carry(self.meant(text))
     }
 
     fn carry(&mut self, text: String) -> Option<Question> {
@@ -1186,7 +1214,7 @@ impl Panel {
         if text.is_empty() {
             return;
         }
-        if self.desktop.copy(text) {
+        if self.desktop.copy(&self.meant(text.into())) {
             self.browse(page, true);
         } else {
             self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
