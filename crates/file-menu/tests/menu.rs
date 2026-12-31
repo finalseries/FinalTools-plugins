@@ -272,18 +272,20 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
 
     // Of a program that was killed all of it is still there.
     let class = format!(r"HKCU\Software\Classes\{CLASS}");
-    let kept = folder.join("kept.reg");
+    let kept = r"HKCU\Software\FinalTools.MenuTest";
     let reg = |args: &[&str]| {
         let done = Command::new("reg").args(args).output().unwrap();
         assert!(done.status.success(), "{done:?}");
     };
-    reg(&["export", &class, kept.to_str().unwrap()]);
+    reg(&["copy", &class, kept, "/s", "/f"]);
     let entry = format!(r"HKCU\Software\Classes\{ENTRY}");
     let id = CLASS.split_once('\\').unwrap().1;
     drop(here);
     assert!(!is_there(CLASS) && !is_there(ENTRY));
     assert!(menu(std::slice::from_ref(&small), None).is_empty());
-    reg(&["import", kept.to_str().unwrap()]);
+    reg(&["copy", kept, &class, "/s", "/f"]);
+    reg(&["delete", kept, "/f"]);
+    assert!(is_there(CLASS));
     reg(&["add", &entry, "/ve", "/d", id, "/f"]);
     let left = menu(std::slice::from_ref(&small), None);
     reg(&["delete", &entry, "/f"]);
