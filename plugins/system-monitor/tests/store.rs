@@ -443,3 +443,54 @@ fn the_pages_are_shown() {
         }
     });
 }
+
+/// Any of them as they are wanted, such as `performance,dark,640x480,12`: a page, the wishes, the size and the seconds
+/// until then. Several are parted by a space.
+#[test]
+#[ignore = "to be looked at"]
+fn pages_are_looked_at() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let to = PathBuf::from(std::env::var_os("SM_SHOTS").expect("the folder for the pictures"));
+    let wanted = std::env::var("SM_LOOK").expect("what is to be looked at");
+    std::thread::scope(|threads| {
+        for (n, one) in wanted.split_whitespace().enumerate() {
+            let (root, to) = (&root, &to);
+            threads.spawn(move || {
+                let parts: Vec<&str> = one.split(',').collect();
+                let is_size = |p: &&&str| {
+                    p.split_once('x')
+                        .is_some_and(|(w, _)| w.parse::<u32>().is_ok())
+                };
+                let size = parts.iter().find(is_size).unwrap_or(&"1040x720");
+                let (wide, high) = size.split_once('x').unwrap();
+                let wait = parts.iter().find_map(|p| p.parse().ok()).unwrap_or(5);
+                let place = Place::new(&format!("look-{n}"));
+                let items = json!({"history": true, "history_hours": 720});
+                let settings = json!({"format": 1, "saved": 1, "items": items});
+                place.put("settings.json", settings.to_string().as_bytes());
+                let (w, h): (u32, u32) = (wide.parse().unwrap(), high.parse().unwrap());
+                let area = json!({"x": 0, "y": 0, "width": w, "height": h});
+                let page = format!("page-{}", parts[0]);
+                let frame = json!({"area": area, "maximized": false, "page": page});
+                place.put("window.json", frame.to_string().as_bytes());
+                place.wish("as-released");
+                place.wish_with("processes.json", &processes().to_string());
+                place.wish_with("links.json", &links().to_string());
+                place.wish_with("made-up.json", &computer().to_string());
+                for wish in &parts[1..] {
+                    if !wish.starts_with(|c: char| c.is_ascii_digit()) {
+                        place.wish(wish);
+                    }
+                }
+                history(&data(&place));
+                let person = opened(&place);
+                pause(wait * 1000);
+                let mut of = Command::new("python");
+                of.arg(root.join("tools/shots/window.py"))
+                    .arg(person.pid.to_string());
+                of.arg(to.join(format!("{}.png", one.replace(',', "-"))));
+                assert!(of.args([wide, high]).status().unwrap().success());
+            });
+        }
+    });
+}

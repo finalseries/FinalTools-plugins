@@ -63,6 +63,9 @@ words! {
     CANCEL = "取消";
     DISMISS = "知道了";
     CLOSE = "关闭";
+    MINIMIZE = "最小化";
+    MAXIMIZE = "最大化";
+    AS_BEFORE = "向下还原";
     RETRY = "重试";
     BACK = "返回";
     COPY = "复制";

@@ -17,7 +17,7 @@ use super::super::processes::list::{tag, BAR, WIDE};
 use super::super::services::names_of;
 use super::super::steady;
 use super::super::values::{named_quietly, spoken};
-use super::super::view::{words_of, NARROW};
+use super::super::view::{words_of, PAGE};
 use super::super::{Down, End, Home, PageDown, PageUp, Shell, Up};
 use super::{fate, Beside, Column, Fate, Item, KeyOf, Pane};
 use crate::listing::{Listable, Listed};
@@ -94,10 +94,9 @@ impl Shell {
 
     fn has_columns<P: Pane>(&self, window: &Window) -> bool {
         let whole = window.viewport_size().width / window.rem_size();
-        let pages = if whole < NARROW { 0. } else { 12. };
         let is_beside = P::of(self).closer.is_some() && whole >= WIDE;
         let closer = if is_beside { 24.5 } else { 0. };
-        whole - pages - closer - 1.5 >= P::ROOM
+        whole - 2. * PAGE - closer - 1.5 >= P::ROOM
     }
 
     /// How high a row is, in lengths of the text.

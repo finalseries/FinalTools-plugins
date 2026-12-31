@@ -8,6 +8,7 @@ mod controls;
 pub mod farewell;
 mod going;
 mod history;
+pub mod icons;
 mod links;
 mod listed;
 mod pages;

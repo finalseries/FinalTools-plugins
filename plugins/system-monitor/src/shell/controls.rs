@@ -8,10 +8,11 @@ use std::rc::Rc;
 use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, rems, App, Bounds, Context, Div, FocusHandle, Pixels, Role, ScrollHandle,
-    SharedString, Stateful, Window,
+    canvas, div, rems, App, Bounds, Context, Div, FocusHandle, FontWeight, Pixels, Role,
+    ScrollHandle, SharedString, Stateful, Window,
 };
 
+use super::icons::{self, icon};
 use super::{Armed, Shell};
 use crate::theme::{color, Palette};
 
@@ -262,8 +263,8 @@ impl Shell {
             .relative()
             .max_w_full()
             // Outside the control, so that it stands out from what is behind all of them.
-            .p(rems(0.1))
-            .rounded_lg()
+            .p(rems(0.06))
+            .rounded(rems(0.7))
             .border_2()
             .border_color(gpui::transparent_black())
             .focus(|d| d.border_color(color(colors.focus)))
@@ -405,60 +406,71 @@ pub fn switched_off(of: Stateful<Div>) -> Stateful<Div> {
 
 /// What is to be seen of one, within the ring.
 pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
-    let chosen = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
+    let is_one = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
     let is_checked = match kind {
         Kind::Check(is) => Some(is),
         _ => None,
     };
-    let (behind, text, edge) = match kind {
-        _ if chosen => (colors.chosen, colors.on_chosen, colors.edge),
-        Kind::Tab(_) => (colors.side, colors.text, colors.side),
-        Kind::Off => (colors.paper, colors.faint, colors.line),
-        _ => (colors.card, colors.text, colors.edge),
+    let clear = gpui::transparent_black();
+    let (behind, text) = match kind {
+        // In a contrast theme what is chosen has its own colours, and no other shade says it.
+        _ if is_one && colors.contrast => (color(colors.chosen), colors.on_chosen),
+        _ if is_one => (color(colors.raised), colors.text),
+        Kind::Tab(_) | Kind::Choice(_) | Kind::Check(_) => (clear, colors.text),
+        Kind::Off => (color(colors.fill).opacity(0.6), colors.faint),
+        Kind::Button => (color(colors.fill), colors.text),
+    };
+    let edge = match colors.contrast {
+        true => color(colors.edge),
+        false => clear,
     };
     div()
         .flex()
         .items_center()
         .gap_2()
-        .px_3()
-        .py(rems(0.3))
-        .rounded_md()
+        .px(rems(0.75))
+        .py(rems(0.22))
+        .rounded(rems(0.5))
         .border_1()
-        .border_color(color(edge))
-        .bg(color(behind))
+        .border_color(edge)
+        .bg(behind)
         .text_color(color(text))
-        .when(kind == Kind::Off, |d| d.border_dashed())
-        .when(!chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
-        // Which one it is does not hang on the colour alone.
-        .when(matches!(kind, Kind::Choice(_)), |d| {
-            let dot = div().size(rems(0.45)).rounded_full();
-            let dot = dot.when(chosen, |d| d.bg(color(text)));
-            let ring = div().size(rems(0.9)).flex_none().rounded_full().border_1();
-            d.child(
-                ring.border_color(color(text))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(dot),
-            )
+        .when(kind == Kind::Off && colors.contrast, |d| d.border_dashed())
+        .when(!is_one && kind != Kind::Off, |d| {
+            d.hover(|d| d.bg(color(colors.fill_hover)))
+        })
+        // Which one it is does not hang on the shade alone.
+        .when(is_one, |d| {
+            d.font_weight(FontWeight::SEMIBOLD)
+                .when(!colors.contrast, |d| d.shadow_sm())
         })
         .when_some(is_checked, |d, is_checked| {
-            let square = div().size(rems(1.)).flex_none().rounded_sm().border_1();
-            d.child(
-                square
-                    .border_color(color(text))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .line_height(gpui::relative(1.))
-                    .when(is_checked, |d| d.child("\u{2713}")),
-            )
-        })
-        .when(kind == Kind::Tab(true), |d| {
-            d.font_weight(gpui::FontWeight::SEMIBOLD)
+            d.child(square(is_checked, colors))
         })
         .child(div().min_w_0().child(label))
+}
+
+/// The mark of what is there or not.
+pub fn square(is_checked: bool, colors: Palette) -> Div {
+    let square = div().size(rems(1.)).flex_none().rounded(rems(0.28));
+    let square = square.flex().items_center().justify_center().border_1();
+    match is_checked {
+        true => square
+            .border_color(color(colors.chosen))
+            .bg(color(colors.chosen))
+            .child(icon(icons::tick, 0.75, color(colors.on_chosen))),
+        false => square.border_color(color(colors.edge)),
+    }
+}
+
+/// Behind several of which one is chosen, so that they are seen to belong together.
+pub fn together(colors: Palette) -> Div {
+    div()
+        .flex()
+        .flex_wrap()
+        .max_w_full()
+        .rounded(rems(0.7))
+        .when(!colors.contrast, |d| d.bg(color(colors.fill)))
 }
 
 pub fn as_chosen(kind: Kind) -> Option<bool> {
