@@ -24,6 +24,9 @@ const DEVICES: usize = 1000;
 /// The last one of this run that was written.
 #[derive(Clone, Copy)]
 struct Last {
+    /// The history it was written in, and which run of that this is.
+    of: Salt,
+    run: u32,
     minute: u32,
     is_whole: bool,
 }
@@ -49,9 +52,6 @@ pub struct Keeper {
     held: Option<(u64, Held, Salt)>,
     /// One of those that were listed for that has gone since, and the places of the others are not what they were.
     has_moved: bool,
-    /// The history that was written in last.
-    of: Option<Salt>,
-    run: Option<u32>,
     last: Option<Last>,
     /// From which minute on there was nothing, because of what, and for how many seconds. None is before the first one.
     lost: Vec<(Option<u32>, Gap, u64)>,
@@ -107,8 +107,6 @@ impl Keeper {
             trouble: None,
             held: None,
             has_moved: false,
-            of: None,
-            run: None,
             last: None,
             lost: Vec::new(),
             newest: None,
@@ -418,16 +416,12 @@ impl Keeper {
             return Err(why.into());
         };
         let salt = shelf.salt();
-        let is_another = self.of.is_some_and(|of| of != salt);
-        if self.of != Some(salt) {
-            // Of what was written in another one nothing is known here.
-            (self.run, self.last) = (None, None);
-        }
-        let run = *self
-            .run
-            .get_or_insert_with(|| shelf.last().map_or(0, |t| t.run + 1));
-        minute.time.run = run;
-        minute.time.before = match self.last {
+        // Of what was written in another one nothing is known here.
+        let last = self.last.filter(|last| last.of == salt);
+        let is_another = self.last.is_some() && last.is_none();
+        let next = || shelf.last().map_or(0, |t| t.run + 1);
+        minute.time.run = last.map_or_else(next, |last| last.run);
+        minute.time.before = match last {
             // The first there is, and what was before it was never to be recorded or was deleted.
             _ if shelf.count() == 0 => None,
             Some(last) if last.is_whole && last.minute + 1 == minute.time.minute => None,
@@ -480,8 +474,9 @@ impl Keeper {
         if gone > 0 {
             note(Event::HistoryTrimmed(gone));
         }
-        self.of = Some(salt);
         self.last = Some(Last {
+            of: salt,
+            run: time.run,
             minute: time.minute,
             is_whole: time.seconds == 60,
         });
@@ -1113,6 +1108,33 @@ mod tests {
         test.put(2);
         let after = test.times().split_off(5);
         assert_eq!(after, [(1, 30, Some(Gap::Unknown)), (1, 31, None)]);
+    }
+
+    /// Nothing could be written in the other one, and then the first is there again: it goes on as if that had not been.
+    #[test]
+    fn what_was_never_written_in_another_history_changes_nothing() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(3);
+        let mut other = Test::new();
+        other.ask(Ask::Plan(ON));
+        other.put(5);
+        let mut other = other.again();
+        other.ask(Ask::Plan(ON));
+        other.put(1);
+        let of = |test: &Test| test.temp.0.join(FOLDER).join(shelf::name(0));
+        let first = std::fs::read(of(&test)).unwrap();
+        std::fs::copy(of(&other), of(&test)).unwrap();
+        test.keeper.set_space(Some(0));
+        test.ask(Ask::Look { again: true });
+        test.put(1);
+        assert_eq!(test.now().stop, Some(Stop::Full));
+        std::fs::write(of(&test), first).unwrap();
+        test.keeper.space = None;
+        test.ask(Ask::Look { again: true });
+        test.put(1);
+        let after = test.times().split_off(2);
+        assert_eq!(after, [(0, 2, None), (0, 4, Some(Gap::NotSaved))]);
     }
 
     /// It ran for ten minutes and was not to record, before there was a first one.
