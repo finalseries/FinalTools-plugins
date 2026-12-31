@@ -7,6 +7,7 @@ mod consoles;
 mod faces;
 mod pages;
 pub mod parts;
+mod photo;
 mod shell;
 mod stage;
 #[cfg(test)]
@@ -30,7 +31,7 @@ use own_window::hosted::{Stand, LARGE};
 use crate::esde;
 use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
-use crate::kept::{Face, Folder, Kept};
+use crate::kept::{Case, Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
@@ -39,6 +40,7 @@ use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
 use faces::Faces;
+use photo::Photos;
 
 /// How long what was done is said.
 const SAID: Duration = Duration::from_secs(3);
@@ -228,14 +230,19 @@ pub struct Board {
     /// How much of the way from the cover to the game it is.
     grown: f32,
     grows: bool,
-    /// How much of the handheld is around it.
+    /// What was around it, and how much of the way from there to [`Kept::case`] it is.
+    was: Case,
     cased: f32,
+    photos: Photos,
+    photos_read: Task<()>,
     frame: Option<Instant>,
     screen: Screen,
     session: Option<Session>,
     reach: Shared,
     pub menu: bool,
     pub spots: bool,
+    /// What may be around a game is there to be chosen.
+    cases: bool,
     asks: Asks,
     pads: (Pads, u32, Option<Instant>),
     slides: Option<bool>,
@@ -327,13 +334,17 @@ impl Board {
             shelves_at: gpui::ScrollHandle::new(),
             grown: 0.,
             grows: false,
+            was: Case::Drawn,
             cased: 1.,
+            photos: Photos::default(),
+            photos_read: Task::ready(()),
             frame: None,
             screen: Screen::default(),
             session: None,
             reach: Arc::new(std::sync::Mutex::new(reach)),
             menu: false,
             spots: false,
+            cases: false,
             asks: Asks::default(),
             pads: Default::default(),
             slides: None,
@@ -795,7 +806,7 @@ impl Board {
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.menu = false;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         // It grows out of its cover.
         if self.at.is_none_or(|s| s.game != game) {
             self.go_to(game);
@@ -843,6 +854,7 @@ impl Board {
     }
 
     fn plays(&mut self, cx: &mut Context<Self>) {
+        self.read_photos(cx);
         self.page = Page::Play;
         self.grows = true;
         if let Some(search) = &self.search {
@@ -914,7 +926,7 @@ impl Board {
             return;
         };
         let game = session.game;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         match &session.play {
             Some(play) => {
                 play.go(session.cut);
@@ -965,7 +977,7 @@ impl Board {
             self.say(words, cx);
         }
         self.grows = false;
-        self.spots = false;
+        (self.spots, self.cases) = (false, false);
         self.goal.zoom = self.goal.zoom.min(1.);
         self.look.zoom = self.look.zoom.min(1.);
         self.turned = self.goal.zoom;
@@ -1128,11 +1140,34 @@ impl Board {
         cx.notify();
     }
 
-    /// Puts the handheld around the game, or takes it away.
-    fn case(&mut self, cx: &mut Context<Self>) {
-        self.kept.bare = !self.kept.bare;
+    fn open_cases(&mut self, cx: &mut Context<Self>) {
+        (self.spots, self.cases) = (false, !self.cases);
+        self.read_photos(cx);
+        self.changed(cx);
+    }
+
+    fn set_case(&mut self, case: Case, cx: &mut Context<Self>) {
+        if case == self.kept.case {
+            return;
+        }
+        (self.was, self.cased) = (self.kept.case, 0.);
+        self.kept.case = case;
+        self.read_photos(cx);
         self.write(cx);
         cx.notify();
+    }
+
+    /// They are only read by those who want them.
+    fn read_photos(&mut self, cx: &mut Context<Self>) {
+        if self.photos.are_read() || !self.cases && self.kept.case != Case::Photo {
+            return;
+        }
+        let photos = self.photos.clone();
+        let read = cx.background_spawn(async move { photos.read() });
+        self.photos_read = cx.spawn(async move |board, cx| {
+            read.await;
+            let _ = board.update(cx, |_, cx| cx.notify());
+        });
     }
 
     // ---- keys
@@ -1361,8 +1396,20 @@ impl Board {
     fn key_pause(&mut self, key: &str, cx: &mut Context<Self>) {
         let cut = self.session.as_ref().map_or(0, |s| s.cut);
         match key {
+            "escape" | "left" | "right" if self.cases => {
+                let at = Case::ALL.iter().position(|c| *c == self.kept.case);
+                let at = at.unwrap_or(0) as isize;
+                let to = match key {
+                    "left" => at - 1,
+                    "right" => at + 1,
+                    _ => return self.open_cases(cx),
+                };
+                if let Some(case) = usize::try_from(to).ok().and_then(|to| Case::ALL.get(to)) {
+                    self.set_case(*case, cx);
+                }
+            }
             "escape" if self.spots && self.session.as_ref().is_some_and(|s| s.play.is_some()) => {
-                self.spots = false;
+                (self.spots, self.cases) = (false, false);
                 self.changed(cx);
             }
             "escape" => self.leave(cx),
@@ -1370,7 +1417,7 @@ impl Board {
             "left" if !self.spots => self.cut(cut.saturating_sub(1), cx),
             "right" if !self.spots => self.cut(cut + 1, cx),
             "spots" => {
-                self.spots = !self.spots;
+                (self.spots, self.cases) = (!self.spots, false);
                 self.changed(cx);
             }
             _ => {}
@@ -1401,12 +1448,12 @@ impl Board {
         let to = if self.grows { 1. } else { 0. };
         let step = if still { 1. } else { time / GROWS };
         self.grown += (to - self.grown).clamp(-step, step);
-        let case = if self.kept.bare { 0. } else { 1. };
-        if self.grown == 0. {
-            self.cased = case;
-        }
-        self.cased += (case - self.cased).clamp(-step, step);
-        let grows = self.grown != to || self.cased != case;
+        self.cased = if self.grown == 0. {
+            1.
+        } else {
+            (self.cased + step).min(1.)
+        };
+        let grows = self.grown != to || self.cased < 1.;
         let moves = self.look != self.goal && self.hold.is_none() || grows;
         if !moves {
             self.frame = None;

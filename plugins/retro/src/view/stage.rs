@@ -11,9 +11,9 @@ use gpui::{
 };
 use own_window::hosted::LARGE;
 
-use super::shell::{filled, Shell};
+use super::shell::{filled, is_wide, Around, Shell, Spot};
 use super::{faces, theme, Board, Hold, Page};
-use crate::kept::Face;
+use crate::kept::{Case, Face};
 use crate::picture::Picture;
 use crate::play::From;
 use crate::wall::{middle, Seen, HIGH, LOW, NEAR};
@@ -45,6 +45,15 @@ struct Cover {
     falls: f32,
     /// How much of the ground is over it.
     veil: f32,
+}
+
+/// The panel is only round at its bottom.
+fn corners(round: f32) -> Corners<Pixels> {
+    Corners {
+        bottom_left: px(round),
+        bottom_right: px(round),
+        ..Corners::default()
+    }
 }
 
 fn at(x: f32, y: f32, wide: f32, high: f32) -> Bounds<Pixels> {
@@ -143,8 +152,17 @@ impl Board {
         (covers, names, left)
     }
 
-    /// The picture of the game, on its way from its cover to as large as the panel.
-    fn grown(&mut self, window: &mut Window) -> Option<(Cover, Hsla, Option<Shell>)> {
+    /// None where there is no room for it.
+    pub(super) fn around(&self, case: Case, panel: (f32, f32), ratio: f32) -> Option<Around> {
+        match case {
+            Case::Drawn => Shell::of(panel, ratio).map(Around::Drawn),
+            Case::Photo => Some(Around::Photo(self.photos.of(panel, is_wide(ratio)))),
+            Case::Bare => None,
+        }
+    }
+
+    /// The picture of the game, on its way from its cover to as large as it is to be. And what is around it, the one before first.
+    fn grown(&mut self, window: &mut Window) -> Option<(Cover, Hsla, [Option<Around>; 2])> {
         for old in self.screen.old.drain(..) {
             let _ = window.drop_image(old);
         }
@@ -158,11 +176,14 @@ impl Board {
         let t = smooth(self.grown);
         let zoom = self.look.zoom;
         let between = |a: f32, b: f32| a + (b - a) * t;
-        let shell = Shell::of(self.size, ratio).filter(|_| self.cased > 0.);
-        let part = smooth(self.cased);
-        let large = shell.map_or(self.size.1, |s| self.size.1 + (s.high - self.size.1) * part);
-        let high = between(HIGH * zoom, large);
+        let around = [self.was, self.kept.case].map(|case| self.around(case, self.size, ratio));
+        let full = Spot::full(self.size);
+        let [was, to] = around
+            .each_ref()
+            .map(|a| a.as_ref().map_or(full, |a| a.spot(self.size)));
         let (x, y) = middle(self.size);
+        let high = HIGH * zoom;
+        let spot = Spot { x, y, high }.toward(was.toward(to, smooth(self.cased)), t);
         let ready = picture.as_ref().map(|picture| {
             // Of one size on the whole way: only the graphics card makes it larger.
             let times = faces::times(picture, self.size.1 * window.scale_factor());
@@ -179,12 +200,7 @@ impl Board {
             }
         });
         let cover = Cover {
-            bounds: at(
-                between(x, self.size.0 / 2.),
-                between(y, self.size.1 / 2.),
-                high * ratio,
-                high,
-            ),
+            bounds: spot.bounds(ratio),
             round: between(14. * zoom.min(1.), 0.),
             image: ready,
             shade: 1. - t,
@@ -192,7 +208,7 @@ impl Board {
             veil: 0.,
         };
         let ground = picture.map_or(gpui::black(), |p| night(&p));
-        Some((cover, ground, shell))
+        Some((cover, ground, around))
     }
 
     pub(super) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -234,12 +250,19 @@ impl Board {
         });
         let (held, goes) =
             (self.session.as_ref()).map_or((0, false), |s| (s.held, self.page == Page::Play));
-        let cased = dark * smooth(self.cased);
-        let game = grown.map(|(cover, night, shell)| {
+        let cased = smooth(self.cased);
+        let game = grown.map(|(cover, night, [was, now])| {
             // Under a whole handheld it would only be seen through it while that comes.
-            let whole = shell.is_some() && self.cased == 1.;
+            let whole = now.is_some() && self.cased == 1.;
             let night = night.opacity(if whole { 0. } else { dark });
-            let shell = shell.map(|s| s.paint(cover.bounds, held, goes, round).opacity(cased));
+            let goes_away = if now.is_some() { 1. } else { 1. - cased };
+            let around = [(was.filter(|_| self.cased < 1.), goes_away), (now, cased)].map(
+                |(around, strong)| {
+                    let around = around?;
+                    let around = around.paint(cover.bounds, held, goes, corners(round));
+                    Some(around.opacity(dark * strong))
+                },
+            );
             let under = canvas(
                 |_, _, _| {},
                 move |whole, (), window, _| ground(whole, round, night, window),
@@ -250,7 +273,7 @@ impl Board {
             );
             layer()
                 .child(under.size_full())
-                .children(shell)
+                .children(around.into_iter().flatten())
                 .child(layer().child(picture.size_full()))
         });
         let bottom = wall.then(|| {
@@ -438,12 +461,7 @@ fn blank(cover: &Cover, name: String, large: f32) -> AnyElement {
 }
 
 fn ground(whole: Bounds<Pixels>, round: f32, color: Hsla, window: &mut Window) {
-    let round = Corners {
-        bottom_left: px(round),
-        bottom_right: px(round),
-        ..Corners::default()
-    };
-    filled(whole, round, color, window);
+    filled(whole, corners(round), color, window);
 }
 
 fn draw(cover: Cover, origin: gpui::Point<Pixels>, blank: Hsla, window: &mut Window) {

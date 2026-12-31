@@ -14,6 +14,7 @@ use own_window::hosted;
 use super::super::{theme, Begin, Board, From};
 use crate::hands::Held;
 use crate::kept::tests::Temporary;
+use crate::kept::Case;
 use crate::view::parts::Icons;
 
 fn key(name: &str) -> Event {
@@ -353,7 +354,9 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     // One of them alone, so that they can be drawn at the same time: `wall` (with the two after it), or one of the others.
     // Those that are not for the store are only drawn alone.
     let only = std::env::var("FT_STORE").unwrap_or_default();
-    let own = ["wide", "stands", "bare", "grows"];
+    let own = [
+        "wide", "stands", "bare", "grows", "photo", "photo-gb", "cases", "cases-gb",
+    ];
     let wants = |shot: &str| only == shot || only == "1" && !own.contains(&shot);
     if wants("wall") {
         look.shoot("wall", cx).await;
@@ -367,6 +370,10 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
         (sky, "wide", 3),
         (tobu, "stands", 3),
         (tobu, "bare", 3),
+        (sky, "photo", 3),
+        (tobu, "photo-gb", 3),
+        (sky, "cases", 3),
+        (tobu, "cases-gb", 3),
         (tobu, "grows", 0),
     ] {
         if !wants(shot) {
@@ -380,7 +387,11 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
                 play_to(b, sky, "1000", 0, 9 * 3600);
             }
             let game = b.games.iter().position(|g| g.found.name == name);
-            b.kept.bare = shot == "bare";
+            b.kept.case = match shot {
+                "bare" => Case::Bare,
+                "photo" | "photo-gb" => Case::Photo,
+                _ => Case::Drawn,
+            };
             b.begin(game.unwrap(), From::Left, cx);
         };
         look.window
@@ -403,6 +414,21 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
                 };
                 look.shows(shot, back, cx).await;
             }
+            "cases" | "cases-gb" => {
+                look.window
+                    .update(cx, |b, _, cx| b.event(&key("escape"), cx))
+                    .unwrap();
+                look.settle(cx).await;
+                look.window.update(cx, |b, _, cx| b.open_cases(cx)).unwrap();
+                while !look
+                    .window
+                    .update(cx, |b, _, _| b.photos.are_read())
+                    .unwrap()
+                {
+                    look.wait(50, cx).await;
+                }
+                look.shoot(shot, cx).await;
+            }
             "grows" => {
                 while look.window.update(cx, |b, _, _| b.grown < 0.2).unwrap() {
                     look.draw(None, cx);
@@ -413,7 +439,14 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
             _ => {
                 // Keys light up.
                 use mgba_core::button::{A, L, UP};
-                look.hold(if shot == "wide" { A | L | UP } else { A }, cx);
+                look.hold(
+                    if ["wide", "photo"].contains(&shot) {
+                        A | L | UP
+                    } else {
+                        A
+                    },
+                    cx,
+                );
                 look.shoot(shot, cx).await;
                 look.hold(0, cx);
             }

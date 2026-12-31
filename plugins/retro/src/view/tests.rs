@@ -13,7 +13,7 @@ use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
 use crate::hands::{Button, Held, Keys};
 use crate::kept::tests::Temporary;
-use crate::kept::{Face, Folder, Kept, SPOTS};
+use crate::kept::{Case, Face, Folder, Kept, SPOTS};
 use crate::picture::dusk;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
@@ -244,7 +244,7 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn the_handheld_lights_up_and_can_be_taken_away(cx: &mut TestAppContext) {
+fn the_handheld_lights_up_and_another_is_chosen(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let place = games(&own, 1);
     let mut person = Person::new(&own, cx);
@@ -268,12 +268,19 @@ fn the_handheld_lights_up_and_can_be_taken_away(cx: &mut TestAppContext) {
 
     let folder = Folder::new(&own.0.join("own"));
     assert_eq!(person.is(|b| b.cased), 1.);
-    person.does(|b, cx| b.case(cx));
-    person.until(|b| b.cased == 0.);
-    assert!(folder.read().bare);
-    person.does(|b, cx| b.case(cx));
-    person.until(|b| b.cased == 1.);
-    assert!(!folder.read().bare);
+    assert_eq!(folder.read().case, Case::Drawn);
+    person.does(|b, cx| b.open_cases(cx));
+    // The keys go from one to the next, and not beyond the last.
+    for case in [Case::Photo, Case::Bare, Case::Bare] {
+        person.press("right");
+        person.until(|b| b.cased == 1. && b.photos.are_read());
+        assert_eq!(folder.read().case, case);
+    }
+    person.press("escape");
+    assert_eq!(person.is(|b| (b.page, b.cases)), (Page::Pause, false));
+    // Without them the keys go through the last minute again.
+    person.press("left");
+    assert_eq!(folder.read().case, Case::Bare);
 }
 
 #[gpui::test]

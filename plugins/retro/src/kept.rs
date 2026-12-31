@@ -28,8 +28,32 @@ pub struct Kept {
     pub pad: Chosen,
     /// From 0 to 100. None is as loud as it comes.
     pub volume: Option<u8>,
-    /// Without the handheld around a game, which is larger then.
-    pub bare: bool,
+    pub case: Case,
+}
+
+/// What is around a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Case {
+    /// The handheld that is drawn here.
+    #[default]
+    Drawn,
+    /// One as it was sold.
+    Photo,
+    /// Nothing: the game is as large as the panel.
+    Bare,
+}
+
+impl Case {
+    pub const ALL: [Case; 3] = [Case::Drawn, Case::Photo, Case::Bare];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Case::Drawn => "画的掌机",
+            Case::Photo => "真机样子",
+            Case::Bare => "不要外壳",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

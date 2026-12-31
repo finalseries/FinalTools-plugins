@@ -7,7 +7,76 @@ use gpui::{
 };
 use mgba_core::button;
 
+use super::photo::Photo;
 use super::stage::layer;
+
+/// Where the game is in a panel: its middle, and how high it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    pub x: f32,
+    pub y: f32,
+    pub high: f32,
+}
+
+impl Spot {
+    /// All of a panel.
+    pub fn full(panel: (f32, f32)) -> Spot {
+        Spot {
+            x: panel.0 / 2.,
+            y: panel.1 / 2.,
+            high: panel.1,
+        }
+    }
+
+    pub fn toward(self, to: Spot, part: f32) -> Spot {
+        let between = |a: f32, b: f32| a + (b - a) * part;
+        Spot {
+            x: between(self.x, to.x),
+            y: between(self.y, to.y),
+            high: between(self.high, to.high),
+        }
+    }
+
+    pub fn bounds(self, ratio: f32) -> Bounds<Pixels> {
+        let wide = self.high * ratio;
+        Bounds::new(
+            point(px(self.x - wide / 2.), px(self.y - self.high / 2.)),
+            size(px(wide), px(self.high)),
+        )
+    }
+}
+
+/// What is around a game.
+pub enum Around {
+    Drawn(Shell),
+    Photo(Photo),
+}
+
+impl Around {
+    pub fn spot(&self, panel: (f32, f32)) -> Spot {
+        match self {
+            Around::Drawn(shell) => Spot {
+                high: shell.high,
+                ..Spot::full(panel)
+            },
+            Around::Photo(photo) => photo.spot(),
+        }
+    }
+
+    /// `picture` is where the game is painted now.
+    pub fn paint(
+        self,
+        picture: Bounds<Pixels>,
+        held: u16,
+        goes: bool,
+        corners: Corners<Pixels>,
+    ) -> Div {
+        match self {
+            Around::Drawn(shell) => shell.paint(picture, held, goes, corners),
+            Around::Photo(photo) => photo.paint(held, corners),
+        }
+    }
+}
 
 /// The panel that the numbers here are of.
 const HIGH: f32 = 552.;
@@ -25,7 +94,7 @@ pub struct Shell {
     /// The game is for the console with the wide picture, which has two keys more.
     wide: bool,
     /// How high the picture is, and what of the glass is around it.
-    pub high: f32,
+    high: f32,
     rim: f32,
     /// How large the parts are, and those beside the picture, for which there may be little room.
     all: f32,
@@ -34,11 +103,16 @@ pub struct Shell {
     right: Point<f32>,
 }
 
+/// Whether a game is for the console with the wide picture.
+pub fn is_wide(ratio: f32) -> bool {
+    ratio > 1.3
+}
+
 impl Shell {
     /// None where there is no room for one beside the picture.
     pub fn of(panel: (f32, f32), ratio: f32) -> Option<Shell> {
         let all = panel.1 / HIGH;
-        let wide = ratio > 1.3;
+        let wide = is_wide(ratio);
         let (high, rim) = match wide {
             true => (450. * all, 17. * all),
             false => (498. * all, 20. * all),
@@ -65,8 +139,14 @@ impl Shell {
         })
     }
 
-    /// `picture` is where the game is painted now: the glass is around it on its whole way.
-    pub fn paint(self, picture: Bounds<Pixels>, held: u16, goes: bool, round: f32) -> Div {
+    /// The glass is around the picture on its whole way.
+    fn paint(
+        self,
+        picture: Bounds<Pixels>,
+        held: u16,
+        goes: bool,
+        corners: Corners<Pixels>,
+    ) -> Div {
         let colors = Colors::of(self.wide);
         let letters = self.round().into_iter().zip(["B", "A"]).map(|(at, name)| {
             let wide = 40. * self.part;
@@ -86,11 +166,6 @@ impl Shell {
         let parts = canvas(
             |_, _, _| {},
             move |whole, (), window, _| {
-                let corners = Corners {
-                    bottom_left: px(round),
-                    bottom_right: px(round),
-                    ..Corners::default()
-                };
                 filled(whole, corners, down(colors.body), window);
                 let mut pen = Pen {
                     origin: whole.origin,
