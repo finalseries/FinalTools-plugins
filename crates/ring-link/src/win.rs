@@ -226,12 +226,16 @@ impl Pipe {
 
     /// Until someone is there.
     pub fn wait(&self) -> io::Result<()> {
-        // SAFETY: the pipe is there as long as this, and what is written to until it is over.
-        let done = self.whole(|about| unsafe { ConnectNamedPipe(self.handle(), Some(about)) });
-        match done {
-            // They were faster.
-            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => Ok(()),
-            done => done.map(drop),
+        let mut were_faster = false;
+        let done = self.whole(|about| {
+            // SAFETY: the pipe is there as long as this, and what is written to until it is over.
+            let begun = unsafe { ConnectNamedPipe(self.handle(), Some(about)) };
+            were_faster = matches!(&begun, Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult());
+            begun
+        });
+        match were_faster {
+            true => Ok(()),
+            false => done.map(drop),
         }
     }
 

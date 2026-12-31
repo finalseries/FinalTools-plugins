@@ -408,6 +408,17 @@ mod tests {
     }
 
     #[test]
+    fn one_who_is_there_first_is_heard() {
+        let name = name("first");
+        let ends = Arc::new(win::Signal::new().unwrap());
+        let pipe = win::Pipe::new(&name, ends).unwrap();
+        let mut first = win::open(&name).unwrap();
+        write(&mut first, b"hello").unwrap();
+        pipe.wait().unwrap();
+        assert_eq!(read(&mut &pipe).unwrap(), b"hello");
+    }
+
+    #[test]
     fn what_was_given_up_is_not_done_later() {
         let name = name("late");
         let one = One::default();
