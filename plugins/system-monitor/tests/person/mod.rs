@@ -979,7 +979,7 @@ impl Person {
 
     /// Brings the keyboard to what has this name, as a screen reader does.
     pub fn goes_to(&self, name: &str) {
-        until(&format!("“{name}” to go to"), LONG, || {
+        let one = until(&format!("“{name}” to go to"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     if Self::kind_of(e, name)?.is_some() {
@@ -993,9 +993,37 @@ impl Person {
                 Ok(None)
             });
             // SAFETY: as above.
-            one.and_then(|e| unsafe { e.SetFocus() }.ok())
+            one.and_then(|e| unsafe { e.SetFocus() }.ok().map(|()| e))
         });
+        // The window takes it over by itself later. A key before that would go to where the keyboard was.
+        let began = Instant::now();
+        while !self.keyboard_is_at(&one) && began.elapsed() < Duration::from_secs(5) {
+            pause(5);
+        }
+        let took = began.elapsed();
+        if took > Duration::from_millis(60) {
+            println!("the keyboard is at “{name}” after {took:?}");
+        }
         pause(60);
+    }
+
+    /// Whether it, or something in it, has the keyboard. In a list that is a row.
+    fn keyboard_is_at(&self, one: &IUIAutomationElement) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            let has = |e: &IUIAutomationElement| e.CurrentHasKeyboardFocus().map(|f| f.as_bool());
+            let below = || {
+                let any = self.ui.ControlViewCondition()?;
+                let all = one.FindAll(TreeScope_Descendants, &any)?;
+                for n in 0..all.Length()? {
+                    if has(&all.GetElement(n)?)? {
+                        return Ok(true);
+                    }
+                }
+                windows_core::Result::Ok(false)
+            };
+            has(one).unwrap_or(false) || below().unwrap_or(false)
+        }
     }
 
     /// Where on the screen that is what has this name.
