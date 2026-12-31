@@ -152,11 +152,12 @@ impl Store {
         let end = end.to_string_lossy().to_ascii_lowercase();
         let copy = |n: u32| format!("{n}.{end}");
         // One that could not be taken away is not another's.
+        let after = |n: u32| n.checked_add(1).ok_or("设置里的编号用完了，没有放上去");
         while is_shortcut(path) && kept.join(copy(now.next)).exists() {
-            now.next += 1;
+            now.next = after(now.next)?;
         }
         let number = now.next;
-        now.next += 1;
+        now.next = after(number)?;
         let copy = is_shortcut(path).then(|| copy(number));
         if let Some(copy) = &copy {
             let done = std::fs::create_dir_all(&kept);
@@ -222,7 +223,7 @@ fn is_copy(name: &str) -> bool {
     let parts = name.split_once('.');
     parts.is_some_and(|(number, end)| {
         let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
-        is_number && ["lnk", "url"].contains(&end)
+        is_number && ["lnk", "url"].iter().any(|e| end.eq_ignore_ascii_case(e))
     })
 }
 
@@ -355,6 +356,12 @@ pub mod tests {
             .remove(store.now.items[0].as_ref().unwrap().number)
             .unwrap();
         assert!(mine.exists());
+
+        assert!(is_copy("0.LNK") && is_copy("12.Url") && !is_copy("x.lnk"));
+        // Numbers do not begin again.
+        let next = std::mem::replace(&mut store.now.next, u32::MAX);
+        assert!(store.add("last", &folder.0.join("last")).is_err());
+        store.now.next = next;
 
         // One that cannot be copied is not put there.
         assert!(store.add("gone", &folder.0.join("gone.lnk")).is_err());

@@ -111,7 +111,8 @@ pub fn is_here() -> bool {
 pub struct Served {
     ends: Arc<AtomicBool>,
     pipe: Arc<win::Pipe>,
-    thread: Option<JoinHandle<()>>,
+    /// The one that answers, and the one that watches it, which ends after.
+    threads: Option<[JoinHandle<()>; 2]>,
     _event: win::Event,
 }
 
@@ -122,7 +123,7 @@ pub fn serve(name: &str, provides: impl Provides) -> io::Result<Served> {
     let ends = Arc::new(AtomicBool::new(false));
     let (limits, limited) = channel();
     let watched = pipe.clone();
-    std::thread::spawn(move || watch(&watched, &limited));
+    let watches = std::thread::spawn(move || watch(&watched, &limited));
     let (is_over, asked) = (ends.clone(), pipe.clone());
     let thread = std::thread::spawn(move || {
         let pipe = asked;
@@ -140,7 +141,7 @@ pub fn serve(name: &str, provides: impl Provides) -> io::Result<Served> {
     Ok(Served {
         ends,
         pipe,
-        thread: Some(thread),
+        threads: Some([thread, watches]),
         _event,
     })
 }
@@ -169,15 +170,16 @@ fn watch(pipe: &win::Pipe, limited: &Receiver<Option<Instant>>) {
 impl Drop for Served {
     fn drop(&mut self) {
         self.ends.store(true, SeqCst);
-        let Some(thread) = self.thread.take() else {
+        let Some(threads) = self.threads.take() else {
             return;
         };
         let until = Instant::now() + Duration::from_secs(1);
-        while !thread.is_finished() && Instant::now() < until {
+        while !threads.iter().all(JoinHandle::is_finished) && Instant::now() < until {
             self.pipe.cancel();
             std::thread::sleep(Duration::from_millis(2));
         }
-        if thread.is_finished() {
+        // The pipe is gone with them, and another may have its name.
+        for thread in threads.into_iter().filter(JoinHandle::is_finished) {
             let _ = thread.join();
         }
     }
