@@ -6,7 +6,10 @@ mod anthropic;
 mod google;
 mod responses;
 
+use std::sync::LazyLock;
+
 use ft_plugin_guest::core::protocol::Header;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -110,14 +113,72 @@ pub fn headers(who: Who, key: &str) -> Vec<Header> {
         .collect()
 }
 
+// Other workspace crates can enable serde_json's preserve_order. Match the key order
+// of the former json! objects in either build, without copying the history into Values.
+static PRESERVE_ORDER: LazyLock<bool> = LazyLock::new(|| {
+    let mut map = serde_json::Map::new();
+    map.insert("role".into(), Value::Null);
+    map.insert("content".into(), Value::Null);
+    map.keys().next().unwrap() == "role"
+});
+
+struct Message<T>(&'static str, T);
+
+impl<T: Serialize> Serialize for Message<T> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(2))?;
+        if *PRESERVE_ORDER {
+            map.serialize_entry("role", self.0)?;
+            map.serialize_entry("content", &self.1)?;
+        } else {
+            map.serialize_entry("content", &self.1)?;
+            map.serialize_entry("role", self.0)?;
+        }
+        map.end()
+    }
+}
+
+enum Steps {
+    AssistantContent,
+    InputItems,
+}
+
+struct History<'a> {
+    model: &'a str,
+    turns: &'a [Turn],
+    question: &'a str,
+    steps: Steps,
+}
+
+impl Serialize for History<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut seq = serializer.serialize_seq(None)?;
+        for turn in self.turns {
+            seq.serialize_element(&Message("user", &turn.question))?;
+            match (turn.steps_for(self.model), &self.steps) {
+                (None, _) => seq.serialize_element(&Message("assistant", &turn.answer))?,
+                (Some(steps), Steps::AssistantContent) => {
+                    seq.serialize_element(&Message("assistant", steps))?;
+                }
+                (Some(steps), Steps::InputItems) => {
+                    for step in steps {
+                        seq.serialize_element(step)?;
+                    }
+                }
+            }
+        }
+        seq.serialize_element(&Message("user", self.question))?;
+        seq.end()
+    }
+}
+
 /// The body that asks `question` after `turns`. The service is asked to keep nothing, so all that was said goes along.
 pub fn request(who: Who, model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
-    let body = match who {
-        Who::Gemini => return google::request(model, turns, question),
+    match who {
+        Who::Gemini => google::request(model, turns, question),
         Who::Claude => anthropic::request(model, turns, question),
         Who::ChatGpt | Who::Grok => responses::request(model, turns, question),
-    };
-    body.to_string().into_bytes()
+    }
 }
 
 /// What an answer comes to, or why there is none, in the person's words.

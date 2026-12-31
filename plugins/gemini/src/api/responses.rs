@@ -1,8 +1,9 @@
 //! OpenAI's Responses API, which xAI has as well.
 
-use serde_json::{json, Value};
+use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde_json::Value;
 
-use super::{answered, by_status, field, Refusal, Said, Turn};
+use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn, PRESERVE_ORDER};
 
 pub const OPENAI: &str = "https://api.openai.com/v1/responses";
 pub const XAI: &str = "https://api.x.ai/v1/responses";
@@ -11,23 +12,36 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     vec![("Authorization", format!("Bearer {key}"))]
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Value {
-    let mut input = Vec::new();
-    for turn in turns {
-        input.push(json!({"role": "user", "content": turn.question}));
-        match turn.steps_for(model) {
-            Some(steps) => input.extend(steps.iter().cloned()),
-            None => input.push(json!({"role": "assistant", "content": turn.answer})),
-        }
-    }
-    input.push(json!({"role": "user", "content": question}));
-    json!({
-        "model": model,
-        "store": false,
+struct Request<'a>(History<'a>);
+
+impl Serialize for Request<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
         // The service keeps nothing, so its thoughts come along, sealed.
-        "include": ["reasoning.encrypted_content"],
-        "input": input,
-    })
+        let include = ["reasoning.encrypted_content"];
+        if *PRESERVE_ORDER {
+            map.serialize_entry("model", self.0.model)?;
+            map.serialize_entry("store", &false)?;
+            map.serialize_entry("include", &include)?;
+            map.serialize_entry("input", &self.0)?;
+        } else {
+            map.serialize_entry("include", &include)?;
+            map.serialize_entry("input", &self.0)?;
+            map.serialize_entry("model", self.0.model)?;
+            map.serialize_entry("store", &false)?;
+        }
+        map.end()
+    }
+}
+
+pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+    serde_json::to_vec(&Request(History {
+        model,
+        turns,
+        question,
+        steps: Steps::InputItems,
+    }))
+    .expect("a Responses request contains only JSON values")
 }
 
 pub fn said(value: &Value) -> Option<Said> {
