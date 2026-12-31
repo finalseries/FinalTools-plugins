@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::metrics::computer::{Network, Processors};
-use crate::metrics::sys::plug::{Card, Disk as There};
+use crate::metrics::sys::plug::{By, Card, Disk as There};
 use crate::processes::copy::{self, Names};
 use crate::source::LIMIT;
 
@@ -53,6 +53,7 @@ pub fn disk(n: usize) -> There {
     There {
         plugged: plugged(n),
         mark: None,
+        by: By::Now,
     }
 }
 
@@ -65,6 +66,7 @@ fn card(n: usize, name: &str) -> Card {
         node: String::new(),
         number: n as u64,
         name: outside(name),
+        by: By::Now,
     }
 }
 
@@ -202,6 +204,7 @@ impl Computer {
                     Some(name) => Shown::Value(outside(name)),
                     None => Shown::Unavailable(Lack::Denied),
                 },
+                own: Shown::Value(Outside::default()),
                 kind: Shown::Value(Kind::SolidState),
                 size: Shown::Value(1 << 40),
                 read: mega(now),

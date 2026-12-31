@@ -18,6 +18,7 @@ use crate::between::{read, write, ToWindow, Way};
 use crate::diagnostics::{self, note, End, Event};
 use crate::ending::Ending;
 use crate::frame::{middle, place, Frame};
+use crate::history::shelf;
 use crate::mail::Mail;
 use crate::running::{self, Before};
 use crate::settings::keeper::{Answer, Keeper};
@@ -84,7 +85,13 @@ pub fn run() {
     let to = mail.clone();
     let of = folder.clone();
     let (tell, first) = first_apart(move |answer| to.send(Letter::Keeper(answer)));
-    let keeper = Keeper::start(move || Store::open(of, &ITEMS, false), tell);
+    let keeper = Keeper::start(
+        move || {
+            let has_history = shelf::is_there(&of);
+            Store::open(of, &ITEMS, has_history)
+        },
+        tell,
+    );
     let state = match first(Duration::from_secs(1)) {
         Some(Answer::State(state)) => state,
         _ => State::Busy,

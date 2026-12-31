@@ -7,7 +7,9 @@ use super::controls::{Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
-use crate::settings::{Item, COLUMN, ITEMS, LINKS_SORT, RANGE, SERVICES_SORT, SHORTCUT, VIEW};
+use crate::settings::{
+    Item, COLUMN, HISTORY, ITEMS, KEEP, LINKS_SORT, RANGE, SERVICES_SORT, SHORTCUT, VIEW,
+};
 use crate::source::Shown;
 use crate::startup::records;
 use crate::theme::color;
@@ -26,6 +28,9 @@ impl Shell {
         let of_services = general.split_off(SERVICES_SORT);
         let of_performance = general.split_off(RANGE);
         let of_processes = general.split_off(VIEW);
+        let of_history = [HISTORY, KEEP];
+        let of_history = of_history.map(|n| self.item(n, &ITEMS[n], cx).into_any_element());
+        let of_history = of_history.into_iter().collect();
         let locked = self.settings.is_locked();
         div()
             .flex()
@@ -61,6 +66,7 @@ impl Shell {
                     .child(self.heading("links-title", words::LINKS_PAGE.text()))
                     .children(of_links),
             )
+            .child(self.history_card(of_history, cx))
             .child(self.log_card(cx))
             .child(self.kept_card(cx))
             .when(!locked, |d| {
@@ -337,6 +343,8 @@ impl Shell {
                     words::PRIVACY_SETTINGS.with(&[&settings]),
                     words::PRIVACY_FRAME.with(&[&within(frame::FILE)]),
                     words::PRIVACY_STARTUP.with(&[&within(records::FILE)]),
+                    words::PRIVACY_HISTORY.with(&[&within(crate::history::FOLDER)]),
+                    words::PRIVACY_HISTORY_KEPT.with(&[&kept]),
                     words::PRIVACY_LOG.with(&[&log]),
                     words::PRIVACY_KEPT.with(&[&kept]),
                     words::PRIVACY_RUNNING.with(&[&running]),

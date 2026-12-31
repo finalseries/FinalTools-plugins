@@ -717,6 +717,8 @@ words! {
     UNSAVED = "尚未保存";
     LOCKED = "设置已锁定，现在不能修改。";
     IS_NOW = "{}，目前是{}";
+    /// Between two sentences.
+    NEXT = "\n";
     LIST = "、";
 
     // The background, the start with Windows, and the keys (09).
@@ -766,9 +768,9 @@ words! {
     KEYS_REFUSED = "Windows 没有登记这组按键，原因不明";
 
     RESET = "重置所有设置";
-    RESET_WHAT = "让所有设置回到默认值，后台运行和快捷键也会关闭；开机启动目前不可用，不会改变。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
+    RESET_WHAT = "让所有设置回到默认值，后台运行和快捷键也会关闭；开机启动目前不可用，不会改变。历史记录会关闭，已有的记录都留着。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
     RESET_ASK = "重置所有设置？";
-    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。后台运行和快捷键也会关闭，快捷键的组合不保留；开机启动目前不可用，不会改变。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
+    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。后台运行和快捷键也会关闭，快捷键的组合不保留；开机启动目前不可用，不会改变。历史记录会关闭，保留范围回到默认值，已有的记录都留着。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
     RESET_DONE = "所有设置都已回到默认值";
     RESET_BUT_BACKGROUND = "其他设置都已回到默认值，但 FinalTools 没有照做，后台运行还开着；请再关闭一次";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
@@ -852,6 +854,7 @@ words! {
     INFO_PROGRAM = "系统监控 {}，Windows 组建 {}，{}";
     INFO_SETTING = "{}：{}";
     INFO_LOCKED = "设置：已锁定";
+    INFO_HISTORY = "历史记录：{} 笔，共 {}。{}";
     INFO_UNSAVED = "尚未保存的设置：{} 项";
     INFO_LOG = "诊断记录：{} 个文件，共 {}。最近的事件（时间是 UTC）：";
     INFO_NO_LOG = "诊断记录：无法取得";
@@ -860,6 +863,193 @@ words! {
     INFO_TEXT = "诊断信息全文";
     INFO_COPIED = "诊断信息已复制";
     INFO_NOT_COPIED = "没有复制：剪贴板正被其他程序使用，请再试一次";
+
+    // The history (10).
+    HISTORY_PAGE = "历史";
+    HISTORY = "历史记录";
+    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有上面的后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
+    HISTORY_OFF = "关闭";
+    HISTORY_ON = "开启";
+    HISTORY_WHERE = "放在 {}";
+    KEEP = "保留范围";
+    KEEP_WHAT = "以实际记录的时间计算，不是日历天数：每天只使用 8 小时的电脑，30 天份约等于 90 个日历天。超出时自动删除最旧的，每次最多 1 小时；要删除更多时会先问你。合计不超过 200 MB，先达到这个上限时，实际能保留的比选择的少。";
+    KEEP_7 = "7 天份（168 小时）";
+    KEEP_30 = "30 天份（720 小时）";
+    KEEP_90 = "90 天份（2,160 小时）";
+    KEEP_SAVED = "保留范围已改为 {}";
+    KEEP_NOT_SAVED = "保留范围没有改变：{}。没有删除任何记录，需要时请再选一次。";
+    KEEP_SUBSTITUTE = "目前用的是默认的保留范围，不是你选的，所以不会自动删除任何记录。选择一个保留范围后才恢复。";
+
+    /// How much was recorded.
+    HOURS = "{} 小时";
+    HOURS_MINUTES = "{} 小时 {} 分钟";
+    DAYS = "{} 天";
+    DAYS_HOURS = "{} 天 {} 小时";
+
+    HISTORY_NONE = "还没有历史记录";
+    HISTORY_ABOUT = "历史记录每分钟保存一笔整台电脑的概况，让你回头查看某个时间的状况和当时最忙的进程。它默认关闭，和效能页的曲线是两份独立的数据。";
+    HISTORY_TO_SETTINGS = "前往设置";
+    HISTORY_FIRST_SOON = "开启后 2 分钟内会出现第一笔";
+    HISTORY_GO = "查看历史";
+    RECORDS = "正在记录";
+    RECORDS_NOT = "没有在记录：{}";
+    RECORDS_WAIT = "正在记录。有 {} 笔还在内存里等待保存：存放历史记录的磁盘在休眠，或者没有其他程序在使用，系统监控不会为了保存而唤醒它。最多等 60 笔，再多时放弃最旧的。";
+    STOP_OFF = "历史记录已关闭";
+    STOP_SETTINGS = "暂时读不到历史记录的设置";
+    STOP_LOCKED = "历史记录已锁定";
+    STOP_FULL = "已达到 200 MB 的空间上限，而且现在不能自动删除旧的记录";
+    STOP_FAILED = "无法保存，{}。每分钟会再试一次，已有的记录不变";
+    STOP_BUSY = "暂时读不到历史记录，{}。会自动再试，已有的记录不变";
+    HISTORY_IS = "最早 {}，最新 {}；共记录 {}，占用 {}";
+    HISTORY_STAYS = "已有的 {}都还在，仍然可以查看，也可以在这里清除。";
+    HISTORY_SHORT = "空间上限先到：在 200 MB 之内，目前只能保留约 {}，比选择的保留范围少。";
+    HISTORY_READING = "正在读取历史记录…";
+    HISTORY_BUSY = "暂时读不到历史记录：{}。会自动再试，已有的记录不变。";
+    HISTORY_BROKEN = "历史记录有损坏或无法辨认的部分，已经锁定：不写入、不删除，也不修改原件。仍能辨认的部分可以查看。可以先不处理，其他功能照常。";
+    HISTORY_NEWER = "历史记录可能来自较新的版本，已经锁定：不写入、不删除，也不修改原件。仍能辨认的部分可以查看。可以先不处理，其他功能照常。";
+    HISTORY_LOCKED_NOTICE = "历史记录已锁定，没有在记录。原来的内容没有改变，可以在历史页处理。";
+    HISTORY_STOPPED_NOTICE = "历史记录没有在记录：{}。";
+    HISTORY_GOES_ON = "历史记录已恢复记录";
+
+    OVER_RANGE = "有较旧的记录超出保留范围，尚未删除。";
+    OVER_SPACE = "有较旧的记录超出空间上限，尚未删除。";
+    OVER_LARGEST = "最大的保留范围也放不下全部的记录，所以它们继续留着，等你确认。";
+    OVER_LOOK = "查看并确认删除";
+    OVER_WIDEN = "改为较大的保留范围：{}";
+    OVER_WIDEN_NONE = "改为较大的保留范围";
+    OVER_IS_LARGEST = "已经是最大的保留范围";
+    OVER_SETTINGS_LOCKED = "设置已锁定，要先在上方的提醒里选择怎么恢复设置";
+
+    HISTORY_CLEAR = "清除所有历史记录";
+    HISTORY_CLEAR_LOCKED = "历史记录已锁定，不能清除；可以改用“保留原件并重新开始记录”";
+    HISTORY_DELETE_ASK = "删除较旧的历史记录？";
+    HISTORY_DELETE_WHAT = "会删除从 {} 到 {} 的记录，共 {}，约 {}。删除后留下 {}。无法复原。";
+    HISTORY_DELETE_SETS = "目前用的是默认的保留范围。确认后，会先把 {} 保存为你的选择，保存成功才开始删除。";
+    HISTORY_DELETE_NARROWS = "确认后，会先把保留范围保存为 {}，保存成功才开始删除。";
+    HISTORY_DELETE_CONFIRM = "删除较旧的 {}";
+    HISTORY_CLEAR_ASK = "清除所有历史记录？";
+    HISTORY_CLEAR_WHAT = "会删除从 {} 到 {} 的所有记录，共 {}，占用 {}。无法复原。确认框开着期间新增的记录会留着。";
+    HISTORY_CLEAR_NOT_ORIGINALS = "不包含保留的 {} 份历史记录原件，它们可以在设置页清除。";
+    HISTORY_CLEAR_CONFIRM = "清除全部 {}";
+    HISTORY_DELETED = "已删除较旧的 {}，留下 {}";
+    HISTORY_CLEARED = "历史记录已清除";
+    HISTORY_NOTHING_OVER = "现在没有需要删除的记录";
+    HISTORY_NOTHING = "现在没有历史记录可以清除";
+    HISTORY_CHANGED = "没有删除：列出的那一段已经改变。请再查看一次。";
+    HISTORY_CHANGED_AGAIN = "列出的那一段已经改变，所以没有删除。下面是现在的内容。";
+    HISTORY_CHANGED_ORIGINALS = "没有重新开始：保留的原件已经改变。请再选一次。";
+    HISTORY_LEFT = "没有全部删除：要删除的还剩 {}，{}。可以再试一次。";
+    HISTORY_NOT_LOCKED = "没有删除：历史记录已锁定";
+    HISTORY_NOT_BUSY = "没有删除：暂时读不到历史记录，{}";
+
+    HISTORY_RESTART = "保留原件并重新开始记录";
+    HISTORY_RESTART_ASK = "重新开始记录？";
+    HISTORY_RESTART_WHAT = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的一份：{}（{}），无法复原。目前保留的有 {} 份，共 {}。";
+    HISTORY_RESTART_CONFIRM = "删除最旧的一份并重新开始";
+    HISTORY_RESTART_WHAT_SOME = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的 {} 份：{}（共 {}），无法复原。目前保留的有 {} 份，共 {}。";
+    HISTORY_RESTART_CONFIRM_SOME = "删除最旧的 {} 份并重新开始";
+    HISTORY_RESTARTED = "已经重新开始。原件保留在 {}，大小 {}。";
+    HISTORY_RESTARTED_LEFT = "要删除的旧原件没有全部删除，{}。可以在设置里清除。";
+    HISTORY_NOT_RESTARTED = "没有重新开始：无法另外保留原件。{}。历史记录和已有的原件都没有改变。";
+    HISTORY_ORIGINALS = "保留的历史记录原件";
+    HISTORY_ORIGINALS_WHAT = "历史记录损坏或无法辨认时，可以选择另外保留原件再重新开始，最多 3 份。";
+    HISTORY_ORIGINALS_CLEAR = "清除历史记录原件";
+    HISTORY_ORIGINALS_ASK = "清除所有历史记录原件？";
+    HISTORY_ORIGINALS_CLEAR_WHAT = "会删除以下 {} 份原件，共 {}，无法复原。目前的历史记录不变。";
+    HISTORY_ORIGINALS_CLEARED = "历史记录原件已清除";
+    HISTORY_ORIGINALS_NOT = "没有清除历史记录原件：{}";
+    HISTORY_ORIGINALS_LEFT = "还有 {} 份历史记录原件没能删除：{}";
+
+    // Looking back.
+    HISTORY_ASLEEP = "存放历史记录的磁盘正在休眠。读取会唤醒它。";
+    HISTORY_WAKE = "仍要读取";
+    SPAN = "长度";
+    SPAN_HOUR = "1 小时";
+    SPAN_DAY = "24 小时";
+    SPAN_WEEK = "7 天（168 小时）";
+    SPAN_ALL = "全部";
+    SPAN_WHAT = "以记录的时间计算，从最新一笔往前";
+    EARLIEST = "最早";
+    GO_EARLIER = "更早";
+    LATER = "更晚";
+    NEWEST = "最新";
+    IS_EARLIEST = "已经在最早的位置";
+    IS_NEWEST = "已经在最新的位置";
+    HISTORY_ITEMS = "历史项目";
+    IS_NOT_THERE = "目前没有接上";
+    MAYBE_THERE = "还不确定目前有没有接上";
+    HISTORY_AVERAGE = "平均值";
+    HISTORY_MOST = "最大值";
+    HISTORY_IN_USE = "使用中的内存";
+    HISTORY_READ = "读取";
+    HISTORY_WRITTEN = "写入";
+    HISTORY_CARD_MEMORY = "专用显存";
+    HISTORY_CHARGE = "剩余百分比";
+    HISTORY_GAP_IS = "斜线是没有数值的时段，不是 0。超过 1 小时的缩成固定宽度。";
+    HISTORY_MARKS = "竖线顶端的实心方块是重新开机，空心方块是系统时间改变。";
+    HISTORY_HOW = "这些是过去的记录。用左右方向键逐笔查看，Home 和 End 到这段范围的两端；也可以在曲线上点选。";
+    HISTORY_NOT_ALL = "名称里的账号名称、电脑名称和 IP 地址，在保存时就已换成代称。";
+    HISTORY_FROM_TO = "{} 至 {}";
+    /// What there is of a line in what is shown.
+    HISTORY_SUMMARY = "平均值最低 {}，最大值最高 {}（{}）";
+    HISTORY_NO_VALUES = "这段范围没有数值";
+    HISTORY_NO_GAPS = "没有缺口";
+    HISTORY_GAPS = "缺口合计 {}";
+    HISTORY_UNSURE = "另有 {} 处缺口长度无法确认";
+    LENGTH_UNSURE = "长度无法确认";
+    HISTORY_BATTERY = "这段范围最后的电池状态：{}";
+    HISTORY_BATTERY_ALSO = "期间也出现过：{}";
+    CHARGE_CHANGED = "这一分钟内改变过";
+    CHARGE_UNKNOWN = "状态不明";
+
+    TIMELINE = "时间轴";
+    TIMELINE_WHAT = "这段范围里的每一段记录与缺口，依记录的先后排列";
+    TIMELINE_PART = "{} 至 {}，记录 {}";
+    TIMELINE_GAP = "缺口 {}：{}";
+    TIMELINE_LOST = "无法读取：约 {} 笔";
+    TIMELINE_LOST_ALL = "无法读取";
+    RESTARTED_HERE = "重新开机";
+    CLOCK_SET_HERE = "系统时间改变";
+
+    HISTORY_CHOSEN = "选取的一笔";
+    HISTORY_PAST = "过去的记录";
+    HISTORY_AT = "{}，过去的记录";
+    HISTORY_VALUE = "平均 {}，最大 {}";
+    HISTORY_SECONDS = "只有 {} 秒有数值";
+    HISTORY_ALL_SECONDS = "{} 秒都有数值";
+    HISTORY_ONLY = "这一笔只有 {} 秒";
+    HISTORY_OF = "总量 {}";
+    HISTORY_PARTIAL = "有接口的数值没有计入";
+    HISTORY_GAP = "缺口：{}";
+    HISTORY_GONE = "选取的那一笔已经删除，所以不再选取任何一笔。";
+    HISTORY_NOT_CHOSEN = "还没有选取任何一笔";
+    WHY_NOT_RUNNING = "系统监控没有在运行";
+    WHY_HISTORY_OFF = "历史记录已关闭";
+    WHY_SLEPT = "电脑在睡眠";
+    WHY_DEVICE_ASLEEP = "设备休眠中";
+    WHY_NO_VALUE = "无法取得";
+    WHY_NOT_SAVED = "无法保存";
+    WHY_NO_SETTINGS = "设置无法读取";
+    WHY_LOCKED = "历史记录锁定";
+    WHY_UNKNOWN = "原因不明";
+    WHY_ABSENT = "无法取得：当时没有接上，或还认不出是哪一个";
+    WHY_UNREADABLE = "无法读取";
+    WHY_NOT_LOADED = "正在载入…";
+
+    BUSIEST = "当时最忙的进程";
+    BUSIEST_WHAT = "各项依这一分钟的平均值列出最高的 5 个。只供回顾，不能从这里结束或前往进程。存在时间短于读取间隔（10 秒）的进程可能不出现。";
+    BUSIEST_PROCESSOR = "处理器";
+    BUSIEST_MEMORY = "内存（专用工作集）";
+    BUSIEST_MOVED = "读写";
+    BUSIEST_NONE = "没有可以列出的进程";
+    BUSIEST_UNCOUNTED = "有 {} 个进程没有计入";
+    BUSY_ONE = "编号 {}，建立于 {}，{}";
+    BUSY_BOOT = "第 {} 次开机";
+    BUSY_BOOTS = "开机次序从现有记录里最早的一次算起；这一笔的那次开机始于 {}。";
+    NO_NAME = "名称没有保存";
+
+    PRIVACY_HISTORY = "历史记录：开启后，每分钟一笔（{}）。内容是处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值、最大值和有数值的秒数，设备的名称，以及处理器、内存、读写各最忙的 5 个进程的名称、编号、建立时间、是哪一次开机和用量。设备另外用一个还原不出序号或网卡地址的数字来认出是不是同一个。名称里的账号名称、电脑名称和 IP 地址在保存前就换成代称；不检查名称里是否写了命令，刚好有时会照原样保存。不保存命令行、环境变量、窗口标题、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号、进程的路径、说明和公司，也不保存服务和连接。没有加密。超过你选的保留范围或 200 MB 时，自动删除最旧的，每次最多 1 小时；可以在历史页和设置页全部清除。";
+    PRIVACY_HISTORY_KEPT = "历史记录的原件：历史记录损坏或无法辨认、而你选择重新开始时，另外保留的原件，最多 3 份（{}）。可以在设置页全部清除。";
 
     // Privacy.
     PRIVACY_NOTHING_SENT = "不送出任何数据";
@@ -875,9 +1065,9 @@ words! {
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
     PRIVACY_KEPT = "保留的原件：无法辨认的设置和停用记录，各最多 3 份（{}）。可以在设置页全部清除。";
     PRIVACY_RUNNING = "运行标记：这次运行的两个进程（图标和主窗口）的编号和开始时间，以及打开它们的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
-    PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
+    PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了；和历史记录是两份独立的数据。";
     PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
-    PRIVACY_BACKGROUND = "在后台时：只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。";
+    PRIVACY_BACKGROUND = "在后台时：没有开启历史记录时，只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。开启历史记录时，每 10 秒读取一次记录需要的数据，每分钟保存一笔。";
     PRIVACY_KEYS = "键盘：系统监控不监看键盘，也不记录按键。快捷键只向 Windows 登记你选的那一组，由 Windows 在它被按下时通知。选的组合保存在设置里，不写进诊断记录，也不放进诊断信息。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
@@ -897,7 +1087,7 @@ words! {
     REMOVE_KEEP = "保留数据";
     REMOVE_KEEP_WHAT = "留在 {}，重新安装后可以继续使用";
     REMOVE_DELETE = "删除数据";
-    REMOVE_DELETE_WHAT = "删除目前 Windows 账号的设置、窗口状态、停用记录、诊断记录和保留的原件，无法复原";
+    REMOVE_DELETE_WHAT = "删除目前 Windows 账号的设置、窗口状态、停用记录、历史记录、诊断记录和保留的原件，无法复原";
     REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
     REMOVE = "移除";
     REMOVE_DELETING = "正在删除数据";

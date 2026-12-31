@@ -5,6 +5,15 @@ use super::*;
 const M: Keys = keys(b'M');
 const N: Keys = keys(b'N');
 
+const PLAN: Plan = Plan {
+    on: Some(true),
+    keep: Some(9),
+};
+
+fn kept(keys: Option<Keys>) -> Option<Kept> {
+    Some(Kept { keys, plan: PLAN })
+}
+
 const fn keys(letter: u8) -> Keys {
     Keys::first(letter - b'A')
 }
@@ -29,6 +38,9 @@ struct Fake {
     is_open: bool,
     /// Windows starts no process.
     starts_none: bool,
+    /// What the one that writes the history was told, and whether a window hears of it.
+    history: Vec<Ask>,
+    is_seen: bool,
 }
 
 impl Hands for Fake {
@@ -75,6 +87,14 @@ impl Hands for Fake {
         );
         self.keys = keys;
         Ok(())
+    }
+
+    fn history(&mut self, ask: Ask) {
+        self.history.push(ask);
+    }
+
+    fn history_is_seen(&mut self, is: bool) {
+        assert_ne!(std::mem::replace(&mut self.is_seen, is), is);
     }
 
     fn reads(&mut self, after: u64) {
@@ -222,7 +242,7 @@ fn with_it_the_icon_stays_and_the_window_comes_back() {
     case.gone();
     assert_eq!(case.life.hands.icon, Some(false));
     assert!(!case.life.hands.is_open && !case.life.is_over());
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert!(case.life.due().is_none(), "nothing is waited for");
     assert_eq!(case.life.hands.reads, [1]);
     for (event, to_background) in [
@@ -523,19 +543,19 @@ fn after_changes_that_were_given_up_the_kept_keys_count() {
     });
     case.gone();
     case.life.hands.taken = vec![M];
-    case.take(Event::Read(1, Some(Some(M))));
+    case.take(Event::Read(1, kept(Some(M))));
     assert_eq!(case.life.hands.keys, None, "the one given up is free");
     assert_eq!(case.now().keys.wanted, Some(M));
     case.take(Event::Keys);
     let hello = case.life.hands.hellos.last().unwrap();
     assert_eq!(hello.now.keys.why, Some(NotKeys::Taken));
     // What was read late does not change what the window goes by.
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert_eq!(case.now().keys.wanted, Some(M));
     case.gone();
     assert_eq!(case.life.hands.reads, [1, 2]);
     // Nor what comes of the first reading after the second window.
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert_eq!(case.now().keys.wanted, Some(M));
     // Not read is not that there is none.
     case.take(Event::Read(2, None));
@@ -543,8 +563,33 @@ fn after_changes_that_were_given_up_the_kept_keys_count() {
     // Nor does a window that did not come up have the settings read again.
     case.life.hands.starts_none = true;
     case.take(Event::Icon(Press::Open));
-    case.take(Event::Read(2, Some(None)));
+    case.take(Event::Read(2, kept(None)));
     assert_eq!(case.now().keys.wanted, None);
+}
+
+/// The settings say what is done for the history, whoever has read them (SM-REQ-1004).
+#[test]
+fn the_history_goes_by_the_window_and_without_one_by_what_is_kept() {
+    let mut case = Case::new(false, Some(true));
+    case.life.begin(Kept::default(), case.at);
+    assert_eq!(case.life.hands.history, [Ask::Plan(Plan::default())]);
+    case.open();
+    let look = Ask::Look { again: false };
+    case.says(ToResident::History(look.clone()));
+    let told = Told::Held(1, Ok(None));
+    case.take(Event::History(told.clone()));
+    let open = case.life.hands.open.values().next().unwrap();
+    assert_eq!(open.last(), Some(&ToWindow::History(told)));
+    case.gone();
+    assert!(!case.life.hands.is_seen);
+    case.take(Event::Read(1, kept(None)));
+    assert_eq!(case.life.hands.history[1..], [look, Ask::Plan(PLAN)]);
+    // When they cannot be read it is not known whether it is on.
+    case.take(Event::Read(1, None));
+    assert_eq!(
+        case.life.hands.history.last(),
+        Some(&Ask::Plan(Plan::default()))
+    );
 }
 
 #[test]
@@ -557,7 +602,11 @@ fn what_was_given_up_does_not_count_when_the_settings_cannot_be_read() {
         })
     };
     let mut case = Case::new(false, Some(true));
-    case.life.begin(Some(M), case.at);
+    let kept = Kept {
+        keys: Some(M),
+        ..Kept::default()
+    };
+    case.life.begin(kept, case.at);
     case.open();
     chooses(&mut case, N);
     case.gone();
@@ -681,7 +730,7 @@ fn answers_that_come_late_are_not_taken_for_the_one_that_is_waited_for() {
 #[test]
 fn settings_that_are_not_read_in_time_do_not_hold_what_was_given_up() {
     let mut case = Case::new(false, Some(true));
-    case.life.begin(Some(M), case.at);
+    case.life.begin(kept(Some(M)).unwrap(), case.at);
     case.open();
     case.says(ToResident::Keys {
         number: 1,
@@ -693,19 +742,25 @@ fn settings_that_are_not_read_in_time_do_not_hold_what_was_given_up() {
     case.after(ANSWER);
     assert_eq!(case.life.hands.keys, Some(M));
     // They are what they are when they come, but not once there was another window.
-    case.take(Event::Read(1, Some(Some(N))));
+    case.take(Event::Read(1, kept(Some(N))));
     assert_eq!(case.life.hands.keys, Some(N));
     case.take(Event::Keys);
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     case.gone();
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert_eq!(case.life.hands.keys, Some(N));
 }
 
 #[test]
 fn started_with_finaltools_it_has_an_icon_and_no_window() {
     let mut case = Case::new(false, Some(true));
-    case.life.begin(Some(M), case.at);
+    case.life.begin(
+        Kept {
+            keys: Some(M),
+            ..Kept::default()
+        },
+        case.at,
+    );
     case.look();
     assert_eq!(
         (case.life.hands.icon, case.life.hands.keys),

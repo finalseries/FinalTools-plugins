@@ -1257,6 +1257,71 @@ fn another_rate_changes_nothing_that_was_and_makes_no_gap() {
     person.quits();
 }
 
+/// SM-REQ-1015: the curves have nothing of the history and the history nothing of them, whatever is done with either.
+#[test]
+#[ignore = "takes three minutes"]
+fn the_history_and_the_curves_leave_each_other_alone() {
+    let place = Place::new("both");
+    place.wish("draws");
+    let wave: Vec<Value> = (0..200)
+        .map(|n| json!([n * 5000, [0.1 + f64::from(n % 8) / 10.]]))
+        .collect();
+    let mut made = usual();
+    made["processors"] = json!([[wave]]);
+    let began = now();
+    make(&place, made, began);
+    let person = Open { range: 10, ..OPEN }.open(&place);
+    pause(40_000);
+    let line = || drawn_now(&place, began, 1)[0].lines[0].clone();
+    let before = line();
+    let switches = |to: Word| {
+        person.presses(&t(words::SETTINGS));
+        person.waits_for(&t(words::KEEP_7), LONG);
+        // The title bar has a button of that name as well.
+        person.presses_last(&t(to));
+    };
+    switches(words::HISTORY_ON);
+    let file = place.data(r"history\minutes-0000000000.bin");
+    let recorded = until("the first", seconds(125), || std::fs::read(&file).ok());
+    person.presses(&t(words::PERFORMANCE));
+    for range in [words::RANGE_1, words::RANGE_10] {
+        person.presses(&t(range));
+        pause(300);
+    }
+    assert!(recorded == std::fs::read(&file).unwrap());
+    person.presses(&t(words::HISTORY_PAGE));
+    for span in [words::SPAN_HOUR, words::SPAN_ALL] {
+        person.presses(&t(span));
+        pause(300);
+    }
+    person.presses(&t(words::HISTORY_CLEAR));
+    let ask = words::HISTORY_CLEAR_CONFIRM.with(&["|"]).to_string();
+    let ask = ask.split('|').next().unwrap().to_owned();
+    person.waits_for(&ask, LONG);
+    pause(800);
+    let all = person.things();
+    let name = all.iter().rev().find(|x| x.name.starts_with(&ask)).unwrap();
+    person.presses_last(&name.name);
+    until("nothing", LONG, || (!file.exists()).then_some(()));
+    switches(words::HISTORY_OFF);
+    person.presses(&t(words::PERFORMANCE));
+    until("the items", LONG, || person.row(&t(words::PROCESSOR)));
+    let after = line();
+    assert!(before.gaps.iter().chain(&after.gaps).all(|g| g.1 < 3.));
+    let points = |line: &Line| line.runs.iter().flatten().copied().collect::<Vec<_>>();
+    let (before, after) = (points(&before), points(&after));
+    println!("{} before, {} after", before.len(), after.len());
+    // On another page there is one every five seconds.
+    assert!(before.len() > 30 && after.len() > before.len() + 15);
+    // Several in one pixel are drawn as one, so one may be found where the one beside it was; and each value stays for five
+    // seconds.
+    for (at, value) in &before[1..before.len() - 1] {
+        let is_it = |p: &&(f64, f64)| (p.0 - at).abs() < 1.5 && (p.1 - value).abs() < 0.01;
+        assert!(after.iter().any(|p| is_it(&p)), "{at}: {value}, {after:?}");
+    }
+    person.quits();
+}
+
 /// SM-EDGE-609.
 #[test]
 #[ignore = "takes eleven minutes"]

@@ -166,10 +166,18 @@ impl Device {
         Ok(of.DeviceNumber)
     }
 
-    /// The maker's name and its own, as the device writes them.
-    pub fn name(&self) -> Result<Vec<u16>, Lack> {
+    /// The maker's name and its own, as the device writes them, and the number it has to itself, which is empty when it
+    /// says none. The number is only ever used to tell it from others, and is neither shown nor kept.
+    pub fn name(&self) -> Result<(Vec<u16>, Vec<u16>), Lack> {
         let (out, long) = self.ask(Query::Name, &[])?;
-        name_in(bytes(&out, long)).ok_or(Lack::Unreasonable)
+        let of = bytes(&out, long);
+        let number = text_in(
+            of,
+            offset_of!(STORAGE_DEVICE_DESCRIPTOR, SerialNumberOffset),
+        );
+        let number = number.unwrap_or_default().iter().map(|b| u16::from(*b));
+        let name = name_in(of).ok_or(Lack::Unreasonable)?;
+        Ok((name, number.collect()))
     }
 
     pub fn seeks(&self) -> Result<bool, Lack> {
@@ -231,21 +239,26 @@ fn words_for(parts: u32) -> Option<usize> {
     Some(long.div_ceil(8)).filter(|words| *words <= 1 << 16)
 }
 
+/// A text of a `STORAGE_DEVICE_DESCRIPTOR`, by the field that says where it is. None if it is not whole.
+fn text_in(bytes: &[u8], field: usize) -> Option<&[u8]> {
+    let at = u32::from_le_bytes(*bytes.get(field..)?.first_chunk()?);
+    // It has none.
+    if at == 0 {
+        return Some(&[]);
+    }
+    let text = bytes.get(at as usize..)?;
+    let end = text.iter().position(|b| *b == 0)?;
+    Some(text[..end].trim_ascii())
+}
+
 /// The names in a `STORAGE_DEVICE_DESCRIPTOR`. None if it is not whole.
 fn name_in(bytes: &[u8]) -> Option<Vec<u16>> {
-    let part = |field: usize| {
-        let at = u32::from_le_bytes(*bytes.get(field..)?.first_chunk()?);
-        // It has none.
-        if at == 0 {
-            return Some(&[][..]);
-        }
-        let text = bytes.get(at as usize..)?;
-        let end = text.iter().position(|b| *b == 0)?;
-        Some(text[..end].trim_ascii())
-    };
     let parts = [
-        part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset))?,
-        part(offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset))?,
+        text_in(bytes, offset_of!(STORAGE_DEVICE_DESCRIPTOR, VendorIdOffset))?,
+        text_in(
+            bytes,
+            offset_of!(STORAGE_DEVICE_DESCRIPTOR, ProductIdOffset),
+        )?,
     ];
     let parts = parts.iter().filter(|p| !p.is_empty());
     // ASCII by the standards; anything else is kept as the character of that number.
@@ -280,6 +293,18 @@ pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
         return Err(Lack::Unreasonable);
     }
     Ok((size, free))
+}
+
+/// What a file takes there is a multiple of this. `folder` need not be there yet, only one that it is to be in.
+pub fn unit(folder: &std::path::Path) -> Option<u64> {
+    folder.ancestors().find_map(|folder| {
+        let folder = HSTRING::from(folder.join("").as_os_str());
+        let (mut sectors, mut bytes) = (0_u32, 0_u32);
+        let (one, each) = (Some(&raw mut sectors), Some(&raw mut bytes));
+        // SAFETY: all outlive the call.
+        unsafe { GetDiskFreeSpaceW(&folder, one, each, None, None) }.ok()?;
+        Some(u64::from(sectors) * u64::from(bytes)).filter(|unit| *unit > 0)
+    })
 }
 
 /// The path to open a volume's device by.

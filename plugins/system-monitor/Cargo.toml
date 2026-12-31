@@ -52,6 +52,19 @@ name = "services"
 required-features = ["trial"]
 
 [[test]]
+name = "history"
+required-features = ["trial"]
+
+[[test]]
+name = "history_asked"
+required-features = ["trial"]
+
+# Only for a virtual machine that can be set back.
+[[test]]
+name = "history_restorable"
+required-features = ["trial"]
+
+[[test]]
 name = "hosted"
 required-features = ["trial"]
 
@@ -85,6 +98,8 @@ serde = { version = "1", features = ["derive"] }
 # `raw_value`: what this version does not know is kept as it is written (SM-EDGE-202).
 serde_json = { version = "1", features = ["raw_value"] }
 windows-core = "0.101"
+# By which a file of the history that was damaged is told (SM-REQ-1039).
+crc32fast = "1.5"
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"

@@ -238,6 +238,16 @@ pub fn named_quietly(of: Stateful<Div>, name: String) -> Stateful<Div> {
     })
 }
 
+/// A part of a cell where there is one text for all of it.
+pub fn within(part: &Part) -> String {
+    match part {
+        Part::Own(text) => text.to_string(),
+        Part::Missing(count) => missing(*count).to_string(),
+        Part::Outside(of) => of.within(),
+        Part::State(state) => state.text().to_string(),
+    }
+}
+
 /// A cell as a screen reader says it.
 pub fn spoken(cell: &Cell) -> String {
     let part = |part: &Part| match part {

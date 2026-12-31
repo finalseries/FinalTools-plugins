@@ -31,6 +31,8 @@ pub struct Ready {
     pub values: Values,
     /// These have a value that cannot be used, and their default until it is changed.
     pub invalid: Vec<usize>,
+    /// These have no value, and their default.
+    pub absent: Vec<usize>,
     /// There were settings, and none are left (SM-EDGE-206).
     pub lost: bool,
     /// The one before cannot be read. It is left as it is.
@@ -200,6 +202,7 @@ impl Store {
                 State::Ready(Ready {
                     values,
                     invalid,
+                    absent: document.absent(self.items),
                     lost: *lost,
                     previous_broken: matches!(self.before, Before::Broken),
                     kept,
@@ -231,6 +234,14 @@ impl Store {
         {
             return Ok(());
         }
+        self.save_firmly(changes, now)
+    }
+
+    /// The same, and it is written down even where it is what counts without that.
+    pub fn save_firmly(&mut self, changes: &Changes, now: i64) -> Result<(), Failure> {
+        let Now::Ready { document, .. } = &self.now else {
+            return Err(Failure::InUse);
+        };
         let (old, new) = (document.clone(), document.with(self.items, changes, now));
         let before = self.writes;
         self.replace(new)?;

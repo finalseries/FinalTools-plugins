@@ -1,4 +1,4 @@
-//! The process FinalTools starts (09). It has no window of its own to be seen, reads nothing of this computer, and draws
+//! The process FinalTools starts (09). It has no window of its own to be seen, reads nothing of this computer unless the history is on ([`crate::history`]), and draws
 //! nothing but an icon: when the person wants the window, it starts the program once more for that ([`crate::app`]), and
 //! when that is closed it ends, or stays with the icon if the person has chosen so.
 //!
@@ -21,14 +21,20 @@ use ft_plugin_guest::Remote;
 use crate::between::{Hello, ToWindow};
 use crate::diagnostics::{self, note, Event as Noted};
 use crate::disk::Folder;
+use crate::history::recording::History;
+use crate::history::shelf;
+use crate::history::talk::Ask;
 use crate::keys::{layouts, Keys, NotKeys};
 use crate::running::{self, Process};
 use crate::settings::store::{Failure, State, Store};
-use crate::settings::{ITEMS, SHORTCUT};
+use crate::settings::{plan, ITEMS, SHORTCUT};
 use crate::{system, words};
 use child::Child;
-use life::{Event, Hands, Life};
+use life::{Event, Hands, Kept, Life};
 use tray::{Heard, Tray};
+
+/// How long the last minute may take to be written, of the two seconds there are for the end.
+const LAST: Duration = Duration::from_millis(400);
 
 /// The way to [`Life`] from any thread. What is sent before there is anybody to take it waits.
 #[derive(Clone)]
@@ -59,14 +65,19 @@ pub struct Start {
     pub host: Option<u32>,
     pub way: Way,
     pub events: Receiver<Event>,
-    /// Without a window, and with these keys. None when a window is to be opened.
-    pub stays: Option<Option<Keys>>,
+    /// Without a window, and by these settings. None when a window is to be opened.
+    pub stays: Option<Kept>,
 }
 
-/// The combination in the settings. None when they cannot be read. Nothing is written.
-pub fn kept_keys(folder: Folder) -> Option<Option<Keys>> {
-    match Store::open(folder, &ITEMS, false).state() {
-        State::Ready(ready) => Some(Keys::of_choice(ready.values[SHORTCUT])),
+/// What is in the settings. None when they cannot be read. Nothing is written.
+pub fn kept(folder: Folder) -> Option<Kept> {
+    let has_history = shelf::is_there(&folder);
+    let state = Store::open(folder, &ITEMS, has_history).state();
+    match &state {
+        State::Ready(ready) => Some(Kept {
+            keys: Keys::of_choice(ready.values[SHORTCUT]),
+            plan: plan(&state),
+        }),
         _ => None,
     }
 }
@@ -85,7 +96,11 @@ pub fn run(start: Start) {
     mark.put();
     start.way.window.store(tray.number(), Ordering::Release);
     let stays = start.remote.stays();
+    let to = start.way.clone();
+    let tell = move |told| to.send(Event::History(told));
+    let history = History::start(start.folder.clone(), tell);
     let machine = Machine {
+        history: history.clone(),
         tray,
         child: None,
         way: start.way.clone(),
@@ -95,20 +110,22 @@ pub fn run(start: Start) {
     let parent = parent.map(|p| p.id);
     let mut life = Life::new(machine, start.elevated, start.host, parent, stays);
     note(Noted::ResidentStarted(start.stays.is_some()));
-    if let Some(keys) = start.stays {
-        life.begin(keys, Instant::now());
+    if let Some(kept) = start.stays {
+        life.begin(kept, Instant::now());
     }
     let run = Rc::new(Run {
         life: RefCell::new(life),
         events: start.events,
         way: start.way,
         mark,
+        history,
     });
     let own = run.clone();
     tray::listen(Rc::new(move |heard| own.hear(heard)));
     // What came before there was a window to be woken by.
     run.goes_on();
     tray::pump();
+    run.history.finish(LAST);
     run.mark.remove();
     note(Noted::ResidentEnded);
     diagnostics::finish(Duration::from_millis(300));
@@ -138,6 +155,7 @@ struct Run {
     events: Receiver<Event>,
     way: Way,
     mark: Mark,
+    history: History,
 }
 
 impl Run {
@@ -155,6 +173,7 @@ impl Run {
                 }
             }
             Heard::SessionEnds(true) => {
+                self.history.finish(LAST);
                 self.mark.remove();
                 note(Noted::ResidentEnded);
                 diagnostics::finish(Duration::from_millis(300));
@@ -191,6 +210,7 @@ impl Run {
 
 /// Windows, FinalTools and the window's process.
 struct Machine {
+    history: History,
     tray: Tray,
     child: Option<Child>,
     way: Way,
@@ -270,9 +290,17 @@ impl Hands for Machine {
         done
     }
 
+    fn history(&mut self, ask: Ask) {
+        self.history.ask(ask);
+    }
+
+    fn history_is_seen(&mut self, is: bool) {
+        self.history.window(is);
+    }
+
     fn reads(&mut self, after: u64) {
         let (folder, way) = (self.folder.clone(), self.way.clone());
-        std::thread::spawn(move || way.send(Event::Read(after, kept_keys(folder))));
+        std::thread::spawn(move || way.send(Event::Read(after, kept(folder))));
     }
 
     fn stay(&mut self, on: bool) {

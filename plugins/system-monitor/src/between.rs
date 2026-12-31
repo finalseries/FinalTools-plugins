@@ -8,6 +8,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::history::talk::{Ask, Told};
 use crate::keys::{Keys, NotKeys};
 
 /// What the program is started with for its window.
@@ -23,6 +24,8 @@ pub enum ToWindow {
     Now(Now),
     /// What came of [`ToResident::Keys`] of that number.
     Keys(u64, Result<(), NotKeys>),
+    /// What came of the history (10).
+    History(Told),
     /// The person ends all of the program: the same as closing the window, and nothing is to stay (SM-REQ-911).
     End,
     /// FinalTools ends it. Nobody is asked anything.
@@ -44,6 +47,8 @@ pub enum ToResident {
     Kept(Option<Keys>),
     /// Whether the program is to stay when its window is closed. With a number, for [`Now::heard`].
     Stay(u64, bool),
+    /// For the one that writes the history.
+    History(Ask),
     /// After [`ToWindow::End`]: the person is asked about changes that cannot be kept.
     Asks,
     /// They give the changes up, and the window closes.

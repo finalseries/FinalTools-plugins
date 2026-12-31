@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use crate::diagnostics::{self, Log};
 use crate::disk::Folder;
+use crate::history::{self, shelf};
 use crate::originals::KEPT;
 use crate::settings::store;
 use crate::startup::records;
@@ -59,10 +60,13 @@ fn delete_once(folder: &Folder) {
         let _ = held.remove(&name);
     }
     let (kept, log) = (held.inner(KEPT), held.inner(diagnostics::FOLDER));
+    let history = held.inner(history::FOLDER);
+    let _ = shelf::empty(&history);
+    let _ = shelf::Aside(&held).clear();
     let _ = store::originals(&held).clear();
     let _ = records::originals(&held).clear();
     let _ = Log::new(log.clone()).clear();
-    for inner in [kept, log] {
+    for inner in [kept, log, history] {
         let _ = inner.remove_empty();
     }
     drop(held);
@@ -74,6 +78,40 @@ fn everything(folder: &Folder) -> std::io::Result<Option<Vec<String>>> {
     match folder.held()? {
         Some(held) => held.everything(),
         None => Ok(None),
+    }
+}
+
+/// Whether this program makes a folder of that name there, so that what is in it is told of by its own name.
+fn is_own_folder(name: &str) -> bool {
+    let aside = |n| shelf::Aside::number(n).is_some();
+    [KEPT, diagnostics::FOLDER, history::FOLDER].contains(&name)
+        || name
+            .strip_prefix(KEPT)
+            .and_then(|n| n.strip_prefix('\\'))
+            .is_some_and(aside)
+}
+
+/// `name` is the path of it from the folder of all data on.
+fn look_at(it: &Folder, name: String, left: &mut Left) {
+    // Of a way to somewhere else it is not asked what is there.
+    let is_file = || std::fs::symlink_metadata(it.path()).is_ok_and(|of| of.is_file());
+    if !is_own_folder(&name) || is_file() {
+        left.names.push(name);
+        return;
+    }
+    match everything(it) {
+        Ok(None) => {}
+        Ok(Some(all)) if !all.is_empty() => {
+            for inner in all {
+                look_at(&it.inner(&inner), format!(r"{name}\{inner}"), left);
+            }
+        }
+        // Nothing that is in it says why it is there.
+        Ok(_) => left.names.push(name),
+        _ => {
+            left.names.push(name);
+            left.is_unsure = true;
+        }
     }
 }
 
@@ -89,26 +127,7 @@ fn left(folder: &Folder) -> Left {
         }
     };
     for name in all {
-        let inner = folder.inner(&name);
-        // Of a way to somewhere else it is not asked what is there.
-        let is_file = || std::fs::symlink_metadata(inner.path()).is_ok_and(|of| of.is_file());
-        if ![KEPT, diagnostics::FOLDER].contains(&&*name) || is_file() {
-            left.names.push(name);
-            continue;
-        }
-        match everything(&inner) {
-            Ok(None) => {}
-            Ok(Some(all)) if !all.is_empty() => {
-                let names = all.iter().map(|n| format!(r"{name}\{n}"));
-                left.names.extend(names);
-            }
-            // Nothing that is in it says why it is there.
-            Ok(_) => left.names.push(name),
-            _ => {
-                left.names.push(name);
-                left.is_unsure = true;
-            }
-        }
+        look_at(&folder.inner(&name), name, &mut left);
     }
     // The same goes for the folder itself.
     if left.names.is_empty() {
@@ -127,7 +146,12 @@ mod tests {
     use crate::disk::Step;
 
     fn fill(folder: &Path) {
-        for inner in [KEPT, diagnostics::FOLDER] {
+        for inner in [
+            KEPT,
+            r"kept\history-000002",
+            diagnostics::FOLDER,
+            history::FOLDER,
+        ] {
             std::fs::create_dir_all(folder.join(inner)).unwrap();
         }
         for name in [
@@ -141,6 +165,9 @@ mod tests {
             r"kept\startup-000004.json",
             r"kept\startup-000005.json.9.tmp",
             r"log\log-000001.txt",
+            r"history\minutes-0000000060.bin",
+            r"history\minutes-0000000060.bin.7.tmp",
+            r"kept\history-000002\minutes-0000000000.bin",
         ] {
             std::fs::write(folder.join(name), "x").unwrap();
         }
@@ -173,6 +200,8 @@ mod tests {
             "running-07-7.txt",
             "startup.json.00012.tmp",
             r"kept\startup-000005.json.09.tmp",
+            r"history\minutes-60.bin",
+            r"kept\history-000002\notes.txt",
         ];
         for name in others {
             std::fs::write(folder.join(name), "x").unwrap();
@@ -189,7 +218,13 @@ mod tests {
     /// Where the way goes, a file may have the very name this program gives.
     #[test]
     fn nothing_goes_by_a_way_that_leads_elsewhere() {
-        for inner in [KEPT, diagnostics::FOLDER, ""] {
+        for inner in [
+            KEPT,
+            diagnostics::FOLDER,
+            history::FOLDER,
+            r"kept\history-000002",
+            "",
+        ] {
             let temp = Temp::new();
             let (folder, other) = (temp.0.join("data"), temp.0.join("other"));
             fill(&folder);

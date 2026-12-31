@@ -300,7 +300,8 @@ impl Before {
 
 pub struct Reader {
     table: Table,
-    titles: TitleReader,
+    /// None when nobody is shown a title.
+    titles: Option<TitleReader>,
     own_session: Option<u32>,
 }
 
@@ -308,19 +309,31 @@ impl Default for Reader {
     fn default() -> Reader {
         Reader {
             table: Table::default(),
-            titles: TitleReader::new(|| super::read("titles", "", title::titles)),
+            titles: Some(TitleReader::new(|| {
+                super::read("titles", "", title::titles)
+            })),
             own_session: None,
         }
     }
 }
 
 impl Reader {
+    pub fn without_titles() -> Reader {
+        Reader {
+            table: Table::default(),
+            titles: None,
+            own_session: None,
+        }
+    }
+
     pub fn read(&mut self, gap: Duration) -> Result<List, Lack> {
         let mut titles = Err(Lack::Unknown);
         let mut before = Before::Times(HashMap::new());
         let read = super::read("processes", "", || {
-            before = Before::read()?;
-            titles = self.titles.read();
+            if let Some(reader) = &mut self.titles {
+                before = Before::read()?;
+                titles = reader.read();
+            }
             all()
         });
         let (list, taken, has_sequences) = read.inspect_err(|_| self.table.forget())?;
