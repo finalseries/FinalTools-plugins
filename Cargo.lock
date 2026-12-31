@@ -713,6 +713,7 @@ version = "0.3.1"
 dependencies = [
  "convert-core",
  "drag-ring",
+ "file-menu",
  "ft-plugin-guest",
  "ft-plugin-run",
  "program-about",
@@ -732,6 +733,7 @@ dependencies = [
  "jpeg-encoder",
  "lopdf",
  "png 0.18.1",
+ "tinyimg-core",
  "windows 0.101.0",
 ]
 
@@ -1294,6 +1296,14 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "file-menu"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+ "windows-core 0.101.0",
 ]
 
 [[package]]

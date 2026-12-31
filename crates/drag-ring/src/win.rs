@@ -62,6 +62,7 @@ const SILENT: Duration = Duration::from_millis(10_000);
 
 pub enum Do {
     Say(Say),
+    Here,
     Dark(bool),
     End,
 }
@@ -91,12 +92,13 @@ impl Drop for Link {
     }
 }
 
-pub fn start(hears: Box<dyn Hears>) -> io::Result<Link> {
+/// `rings`: whether there is a ring for what is dragged.
+pub fn start(hears: Box<dyn Hears>, rings: bool) -> io::Result<Link> {
     let (words, heard) = channel();
     let (ready, is_ready) = sync_channel(1);
     let thread = std::thread::spawn(move || {
         // SAFETY: the thread is new and has nothing of its own yet.
-        match unsafe { open(hears, heard) } {
+        match unsafe { open(hears, heard, rings) } {
             Ok(target) => {
                 let window = with(|s| s.windows[RING]);
                 let _ = ready.send(Ok(window.0 as isize));
@@ -186,7 +188,11 @@ fn with<T>(what: impl FnOnce(&mut State) -> T) -> T {
 
 /// # Safety
 /// Once for a thread.
-unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget> {
+unsafe fn open(
+    hears: Box<dyn Hears>,
+    heard: Receiver<Do>,
+    rings: bool,
+) -> Result<Option<IDropTarget>> {
     // SAFETY: all of it is of this thread.
     unsafe {
         SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -228,10 +234,13 @@ unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget
             moved: Instant::now(),
             held,
         }));
+        if !rings {
+            return Ok(None);
+        }
         let target: IDropTarget = Target.into();
         RegisterDragDrop(ring, &target)?;
         listen(MOUSE, RIDEV_INPUTSINK, ring)?;
-        Ok(target)
+        Ok(Some(target))
     }
 }
 
@@ -291,7 +300,7 @@ fn hears_keys(ring: HWND, hears: bool) {
 
 /// # Safety
 /// After [`open`], on its thread.
-unsafe fn run(ring: HWND, target: IDropTarget) {
+unsafe fn run(ring: HWND, target: Option<IDropTarget>) {
     // SAFETY: as above.
     unsafe {
         let mut message = MSG::default();
@@ -299,9 +308,11 @@ unsafe fn run(ring: HWND, target: IDropTarget) {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        let _ = listen(MOUSE, RIDEV_REMOVE, HWND::default());
-        hears_keys(ring, false);
-        let _ = RevokeDragDrop(ring);
+        if target.is_some() {
+            let _ = listen(MOUSE, RIDEV_REMOVE, HWND::default());
+            hears_keys(ring, false);
+            let _ = RevokeDragDrop(ring);
+        }
         drop(target);
         for window in with(|s| s.windows) {
             let _ = DestroyWindow(window);
@@ -322,6 +333,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             while let Ok(what) = with(|s| s.heard.try_recv()) {
                 match what {
                     Do::Say(say) => tell(say),
+                    Do::Here => here(pointer()),
                     Do::Dark(dark) => with(|s| s.dark = dark),
                     // SAFETY: ends the loop of this thread.
                     Do::End => unsafe { PostQuitMessage(0) },
@@ -771,6 +783,22 @@ fn tell(say: Say) {
     }
 }
 
+/// What is said next is said there, and what was said is gone.
+fn here(at: POINT) {
+    let (screen, scale) = screen(at);
+    let after = with(|s| {
+        // A ring that is open keeps its place: what is said comes to where it was.
+        if s.phase == Phase::Hidden {
+            (s.middle, s.scale) = (shape::middle((at.x, at.y), scale, screen), scale);
+        }
+        s.is_quiet = false;
+        s.discs[AFTER] = None;
+        s.windows[AFTER]
+    });
+    // SAFETY: a window of this thread.
+    let _ = unsafe { ShowWindow(after, SW_HIDE) };
+}
+
 /// What the ring was goes on as the other one, so that files can be dragged again while the work goes on.
 fn drops() {
     let after = with(|s| {
@@ -1034,7 +1062,7 @@ mod tests {
         // SAFETY: the thread is the test's own, and has all of it.
         unsafe {
             let (_words, heard) = channel();
-            let target = open(Box::new(One), heard).unwrap();
+            let target = open(Box::new(One), heard, true).unwrap().unwrap();
             with(|s| s.held = pretends);
             let path = |name: &str| {
                 let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
@@ -1158,8 +1186,25 @@ mod tests {
             enters(&other);
             assert!(with(|s| s.files[0].ends_with("lib.rs")));
 
+            // What was chosen elsewhere is said there, and all of it is on the screen.
+            hide();
+            tell(Say::Failed {
+                what: "x".into(),
+                then: String::new(),
+            });
+            here(POINT { x: 700, y: 500 });
+            assert!(with(|s| s.discs[AFTER].is_none()));
+            tell(Say::Done {
+                what: "x".into(),
+                then: String::new(),
+            });
+            assert_eq!(with(|s| s.discs[AFTER].as_ref().unwrap().at), {
+                let (screen, scale) = screen(POINT { x: 700, y: 500 });
+                shape::middle((700, 500), scale, screen)
+            });
+
             PostQuitMessage(0);
-            run(with(|s| s.windows[RING]), target);
+            run(with(|s| s.windows[RING]), Some(target));
         }
     }
 }

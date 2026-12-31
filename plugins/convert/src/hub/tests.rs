@@ -15,6 +15,7 @@ fn job(to: To, results: Vec<Option<Result<PathBuf, String>>>, ended: bool) -> Jo
         parts: vec![0.0; results.len()],
         fetched: None,
         lacks: false,
+        sizes: (0, 0),
         results,
         ended,
         cancelled: false,
@@ -60,6 +61,7 @@ fn every_panel_is_one_the_host_takes() {
                 });
                 assert_eq!(tree.check(), Ok(()));
                 assert_eq!(tree.find(panel::RING).is_some(), !has_page);
+                assert_eq!(tree.find(panel::MENU).is_some(), !has_page);
             }
         }
     }
@@ -81,6 +83,46 @@ fn it_says_what_came_of_it() {
         job(To::Jpg, vec![made(), None], false).says(),
         "正在转换 1 / 2"
     );
+}
+
+#[test]
+fn it_says_what_was_done_to_what_stays_of_its_kind() {
+    let says = |to, results| job(to, results, true).says();
+    assert_eq!(says(To::Turned(90), vec![made()]), "已向右转 90°");
+    assert_eq!(says(To::Scaled(50), vec![made()]), "已缩小到 50%");
+    assert_eq!(says(To::Bare, vec![made(), failed()]), "有 1 个没有做成");
+    let going = job(To::Scaled(50), vec![made(), None], false);
+    assert_eq!(going.says(), "正在缩小到 50% 1 / 2");
+
+    let mut smaller = job(To::Smaller(None), vec![made(), made()], true);
+    assert_eq!(smaller.says(), "已压缩");
+    smaller.sizes = (1000, 384);
+    assert_eq!(smaller.says(), "已压缩，小了 61%");
+    let what = "小了 61%".into();
+    let then = "打开文件夹".into();
+    assert_eq!(smaller.on_ring(), Say::Done { what, then });
+    // Nothing was made of one that is small already, and what was is to be shown.
+    smaller.results[0] = Some(Ok(smaller.files[0].clone()));
+    assert_eq!(smaller.made(), Some(Path::new("C:/a/x.jpg")));
+    smaller.results[1] = Some(Ok(smaller.files[1].clone()));
+    smaller.sizes = (0, 0);
+    assert_eq!(smaller.says(), "已经够小，没有另存");
+}
+
+#[test]
+fn what_is_chosen_in_the_menu_is_done() {
+    let (mut hub, _heard) = hub();
+    let one = || vec![PathBuf::from("C:/none/a.png")];
+    // One alone cannot be put together with anything.
+    hub.hear(Word::Menu(one(), work::number(To::OnePdf)));
+    assert!(hub.job.is_none() && hub.on_ring.is_none());
+    hub.hear(Word::Menu(one(), work::number(To::Bare)));
+    assert_eq!(
+        (hub.job.as_ref().unwrap().to, hub.on_ring),
+        (To::Bare, Some(1))
+    );
+    hub.hear(Word::Menu(one(), u8::MAX));
+    assert!(hub.waiting.is_empty());
 }
 
 #[test]
@@ -221,7 +263,7 @@ fn work_that_breaks_off_is_said_to() {
     assert_eq!(hub.on_ring, Some(2));
     let job = hub.job.as_ref().unwrap();
     assert_eq!((job.to, job.ended, job.failed()), (To::Png, true, 1));
-    assert_eq!(job.results[0], Some(Err("转换时意外中断".into())));
+    assert_eq!(job.results[0], Some(Err("意外中断了".into())));
     let tree = of(&Look {
         picked: &[],
         offers: &[],
@@ -333,7 +375,7 @@ fn what_never_began_failed_for_all_of_it() {
     assert_eq!((each.failed(), each.made().is_some()), (2, true));
     let mut one = job(To::OnePdf, vec![None, None, None], false);
     one.fails("没有开始");
-    one.fails("转换时意外中断");
+    one.fails("意外中断了");
     assert_eq!(one.results, [Some(Err("没有开始".into())), None, None]);
 }
 

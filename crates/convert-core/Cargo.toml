@@ -16,6 +16,7 @@ documents = { path = "../documents", version = "0.1.0" }
 flate2 = "1"
 gif = "0.14"
 image-webp = "0.2"
+tinyimg-core = { path = "../tinyimg-core", version = "0.1.0" }
 # The one the editor has, with the same features.
 lopdf = { version = "0.48", default-features = false }
 

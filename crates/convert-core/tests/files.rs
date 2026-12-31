@@ -967,3 +967,116 @@ fn what_is_no_document_says_so_and_leaves_nothing() {
     assert!(matches!(failed(&word, To::Mp4), Failed::NoFfmpeg));
     assert_eq!(room.names(), ["a.txt", "b.docx", "c.docx", "d.docx"]);
 }
+
+#[test]
+fn a_picture_in_another_size_is_beside_it_and_of_its_kind() {
+    let room = Room::new();
+    let dots = Dots::corners(SIZE);
+    let clear = Png {
+        clear: true,
+        ..Png::default()
+    };
+    let photo = room.put("a.JPG", make::jpeg(&dots, None));
+    let drawn = room.put("b.png", make::png(&dots, clear));
+    let old = room.put("c.webp", fs::read("../../testdata/photo.webp").unwrap());
+    for (file, name) in [(&photo, "a-50%.jpg"), (&drawn, "b-50%.png")] {
+        let made = made(file, To::Scaled(50));
+        assert_eq!(made.file_name().unwrap(), name);
+        assert_eq!(seen(&made).dimensions(), (48, 32));
+    }
+    has_corners(&room.0.join("a-50%.jpg"), "half of it");
+    // Nothing of what cannot be seen comes into the edge of what can.
+    let whole = seen(&drawn);
+    let half = seen(&room.0.join("b-50%.png"));
+    let opaque = |p: &image::RgbaImage| p.pixels().filter(|p| p.0[3] > 127).count();
+    assert!(opaque(&whole).abs_diff(opaque(&half) * 4) <= opaque(&whole) / 8);
+    assert!(made(&old, To::Scaled(25)).ends_with("c-25%.jpg"));
+    // It is never nothing.
+    assert_eq!(seen(&made(&photo, To::Scaled(1))).dimensions(), (1, 1));
+}
+
+#[test]
+fn a_turned_picture_has_its_corners_elsewhere() {
+    let room = Room::new();
+    let photo = room.put("a.jpg", make::jpeg(&Dots::corners(SIZE), None));
+    let drawn = room.put("b.png", make::png(&Dots::corners(SIZE), Png::default()));
+    let corners = |path: &Path| {
+        let seen = seen(path);
+        let (w, h) = seen.dimensions();
+        let at = |x, y| seen.get_pixel(w * x / 8, h * y / 8).0;
+        ((w, h), [at(1, 1), at(7, 1), at(1, 7), at(7, 7)])
+    };
+    for (degrees, size, wanted) in [
+        (90, (64, 96), [BLUE, RED, YELLOW, GREEN]),
+        (180, (96, 64), [YELLOW, BLUE, GREEN, RED]),
+        (270, (64, 96), [GREEN, YELLOW, RED, BLUE]),
+    ] {
+        for file in [&photo, &drawn] {
+            let (is, four) = corners(&made(file, To::Turned(degrees)));
+            assert_eq!(is, size);
+            let is_right = four.iter().zip(wanted).all(|(a, b)| near(*a, b));
+            assert!(is_right, "{degrees}: {four:?}");
+        }
+    }
+    // As long as wide, with each corner in the middle of a side, and nothing in its own.
+    let tilted = made(&drawn, To::Turned(45));
+    assert!(tilted.ends_with("b-45°.png"));
+    let tilted = seen(&tilted);
+    assert_eq!(tilted.dimensions(), (114, 114));
+    assert_eq!(tilted.get_pixel(1, 1).0, [0; 4]);
+    for ((x, y), colour) in [
+        ((50, 20), RED),
+        ((92, 62), GREEN),
+        ((22, 52), BLUE),
+        ((64, 92), YELLOW),
+    ] {
+        let is = tilted.get_pixel(x, y).0;
+        assert!(near(is, colour), "{x} {y}: {is:?}");
+    }
+    let white = seen(&made(&photo, To::Turned(45)));
+    assert!(near(white.get_pixel(1, 1).0, [255; 4]));
+}
+
+#[test]
+fn a_smaller_one_is_smaller_or_the_same_file() {
+    let room = Room::new();
+    let photo = room.put("a.jpg", fs::read("../../testdata/photo.jpg").unwrap());
+    let shot = room.put("b.png", fs::read("../../testdata/screenshot.png").unwrap());
+    let bytes = |p: &Path| fs::metadata(p).unwrap().len();
+    let made_of = made(&shot, To::Smaller(None));
+    assert!(made_of.ends_with("b-压缩.png") && bytes(&made_of) < bytes(&shot));
+    // At some time it does not get any smaller, and then there is no other file.
+    let mut last = photo;
+    let same = (0..9).find_map(|_| {
+        let next = made(&last, To::Smaller(None));
+        let is_same = next == last;
+        last = next;
+        is_same.then_some(())
+    });
+    assert!(same.is_some());
+    let noise = |n: u32| (n.wrapping_mul(2_654_435_761) >> 13) as u8;
+    let loud = image::RgbImage::from_fn(1500, 1200, |x, y| {
+        image::Rgb([0, 1, 2].map(|c| noise(x * 3 + y * 4801 + c)))
+    });
+    let large = room.0.join("c.png");
+    loud.save(&large).unwrap();
+    assert!(bytes(&large) > 4 << 20);
+    assert!(bytes(&made(&large, To::Smaller(Some(1)))) <= 1 << 20);
+    let film = room.put("d.mp4", "none");
+    assert!(matches!(failed(&film, To::Smaller(None)), Failed::Unfit));
+}
+
+#[test]
+fn a_photo_without_its_notes_looks_the_same() {
+    let room = Room::new();
+    let photo = make::jpeg(&Dots::corners(SIZE), Some(&notes()));
+    let photo = room.put("a.jpg", photo);
+    let made = made(&photo, To::Bare);
+    assert!(made.ends_with("a-无信息.jpg"));
+    let bytes = fs::read(&made).unwrap();
+    assert!(
+        !bytes.windows(4).any(|w| w == b"Kame")
+            && bytes.len() < fs::metadata(&photo).unwrap().len() as usize
+    );
+    assert_eq!(seen(&made), seen(&photo));
+}
