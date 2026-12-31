@@ -49,6 +49,12 @@ fn main() {
         ("MP3", "只留声音", 180),
         ("WebM", "", 270),
     ];
+    let word = [
+        ("MD", "Markdown", 0),
+        ("HTML", "网页", 90),
+        ("TXT", "", 180),
+    ];
+    let notes = [("Word", "", 0), ("HTML", "网页", 90), ("TXT", "", 180)];
     type Row<'a> = (
         &'a [(&'a str, &'a str, u16)],
         usize,
@@ -95,6 +101,8 @@ fn main() {
                 then: "点这里下载 37 MB".into(),
             }),
         ),
+        (&word, 1, Some(0), None),
+        (&notes, 1, Some(0), None),
     ];
     let mut painter = Painter::default();
     for scale in [1.0, 1.25, 1.5, 2.0] {

@@ -528,7 +528,7 @@ impl Layouter {
                 ..(**look).clone()
             })
         };
-        out.push(&object.label, &look, off, 0, true);
+        out.push(&object.short(), &look, off, 0, true);
     }
 
     fn paragraph(

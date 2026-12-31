@@ -81,7 +81,7 @@ pub struct Object {
     pub xml: String,
     /// Whether it is inside a run.
     pub run: bool,
-    /// What it is, in words, for what cannot be drawn.
+    /// What it is and all it says, in words, for what cannot be drawn.
     pub label: String,
     pub picture: Option<Picture>,
 }
@@ -349,11 +349,18 @@ fn label(kind: &str, text: &str) -> String {
     if text.is_empty() {
         return kind.into();
     }
-    let mut short: String = text.chars().take(24).collect();
-    if short.len() < text.len() {
-        short.push('…');
+    format!("{kind}：{text}")
+}
+
+impl Object {
+    /// The label as it is shown among the words: only how it begins.
+    pub fn short(&self) -> String {
+        let begins = self.label.find('：').map_or(0, |at| at + '：'.len_utf8());
+        match self.label[begins..].char_indices().nth(24) {
+            Some((end, _)) => format!("{}…", &self.label[..begins + end]),
+            None => self.label.clone(),
+        }
     }
-    format!("{kind}：{short}")
 }
 
 fn run(e: &El, within: &[Rc<Wrap>], out: &mut Vec<Item>) {

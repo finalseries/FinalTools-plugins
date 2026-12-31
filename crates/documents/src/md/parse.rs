@@ -6,6 +6,7 @@ use std::ops::Range;
 use pulldown_cmark::{
     Alignment, BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag,
 };
+use saphyr_parser::Event as Yaml;
 
 use super::ast::*;
 
@@ -159,22 +160,82 @@ fn key(name: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-/// The length of the front matter: the lines between two `---` a file may begin with.
+/// Longer ones are no settings.
+const MOST_SETTINGS: usize = 1 << 20;
+
+/// The length of the front matter: the lines between two `---` a file may begin with. What is no list of settings is a
+/// text between two lines.
 fn front(text: &str) -> usize {
     let Some(rest) = text.strip_prefix("---\n") else {
         return 0;
     };
-    if rest.lines().next().is_none_or(|l| l.trim().is_empty()) {
-        return 0;
-    }
-    let mut at = 4;
+    let (mut at, mut blank) = (0, false);
     for line in rest.split_inclusive('\n') {
-        at += line.len();
         if matches!(line.trim_end(), "---" | "...") {
-            return at;
+            let inside = &rest[..at];
+            // After an empty line it is more likely a text, or a heading over the second line.
+            let apart = inside.lines().next().is_some_and(|l| l.trim().is_empty());
+            let fits = settings(inside).is_some_and(|words| !apart || !blank && !words);
+            return if fits { 4 + at + line.len() } else { 0 };
+        }
+        blank = line.trim().is_empty();
+        at += line.len();
+        if at > MOST_SETTINGS {
+            break;
         }
     }
     0
+}
+
+/// Whether a name in these settings is more than a word a program knows. None when they are no settings.
+fn settings(yaml: &str) -> Option<bool> {
+    // Lines so far in are code in Markdown.
+    let mut lines = yaml.lines().map(|l| (l, l.trim_start()));
+    let (line, words) = lines.find(|(_, words)| !words.is_empty() && !words.starts_with('#'))?;
+    let before = &line[..line.len() - words.len()];
+    if before.len() > 3 || before.contains('\t') {
+        return None;
+    }
+    let (mut depth, mut is_name, mut names, mut words) = (0, true, 0, false);
+    for event in saphyr_parser::Parser::new_from_str(yaml) {
+        let event = event.ok()?.0;
+        match event {
+            Yaml::MappingEnd | Yaml::SequenceEnd => {
+                depth -= 1;
+                continue;
+            }
+            Yaml::MappingStart(..) if depth == 0 => {}
+            Yaml::MappingStart(..) | Yaml::SequenceStart(..) if depth == 1 && !is_name => {}
+            Yaml::Scalar(..) | Yaml::Alias(_) if depth == 1 && !is_name => {}
+            Yaml::Scalar(ref name, ..) if depth == 1 && !name.is_empty() => {
+                let known = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
+                words |= !name.chars().all(known);
+                names += 1;
+            }
+            Yaml::Alias(_) if depth == 1 => names += 1,
+            Yaml::MappingStart(..)
+            | Yaml::SequenceStart(..)
+            | Yaml::Scalar(..)
+            | Yaml::Alias(_)
+                if depth < 2 =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        if depth == 1 {
+            is_name = !is_name;
+        }
+        if matches!(event, Yaml::MappingStart(..) | Yaml::SequenceStart(..)) {
+            depth += 1;
+        }
+    }
+    (names > 0).then_some(words)
+}
+
+/// Whether a text is only addresses of links, of which nothing is shown.
+pub(crate) fn only_addresses(text: &str) -> bool {
+    Parser::new_ext(text, options()).next().is_none()
 }
 
 fn definitions(text: &str) -> Links {
@@ -865,12 +926,18 @@ impl<'a> Reader<'a> {
                         let mut alt = String::new();
                         let mut plain = true;
                         for (event, _) in &self.events[inner] {
+                            plain &= matches!(event, Event::Text(_));
                             match event {
-                                Event::Text(text) => alt.push_str(text),
-                                _ => plain = false,
+                                Event::Text(text) | Event::Code(text) => alt.push_str(text),
+                                Event::SoftBreak | Event::HardBreak => alt.push(' '),
+                                Event::InlineMath(text) => alt += &format!("${text}$"),
+                                Event::DisplayMath(text) => alt += &format!("$${text}$$"),
+                                Event::FootnoteReference(name) => alt += &format!("[^{name}]"),
+                                // How the words look: a picture has them without that.
+                                _ => {}
                             }
                         }
-                        if !plain || dest_url.is_empty() {
+                        if dest_url.is_empty() {
                             if source.contains('\n') {
                                 return Err(Unfit);
                             }
@@ -881,7 +948,7 @@ impl<'a> Reader<'a> {
                                 alt,
                                 title: title.to_string(),
                             };
-                            if link_type != LinkType::Inline && !source.contains('\n') {
+                            if (link_type != LinkType::Inline || !plain) && !source.contains('\n') {
                                 let run = Inline {
                                     what: what.clone(),
                                     marks: Marks::default(),

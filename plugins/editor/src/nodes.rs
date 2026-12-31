@@ -406,9 +406,14 @@ fn runs(node: &Node) -> Vec<Inline> {
 }
 
 #[cfg(test)]
+#[path = "../../../crates/documents/src/md/any.rs"]
+mod any;
+
+#[cfg(test)]
 mod tests {
+    use super::any::{change, dump, Dice, PARTS};
     use super::*;
-    use crate::md::Source;
+    use crate::md::{canon, Source};
     use gpui::AssetSource;
     use std::fs;
 
@@ -473,5 +478,36 @@ mod tests {
         assert!(attr(&far, "src").starts_with("file:///") && !attr(&far, FILE).is_empty());
         assert!(picture(&folder, None).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The editor's own tree holds all that a file says.
+    #[test]
+    fn the_screen_has_all_of_the_file() {
+        let config = crate::rich::config().unwrap();
+        let mut dice = Dice(std::env::var("FT_SEED").map_or(5, |s| s.parse().unwrap()));
+        for round in 0..3000 {
+            let mut text = String::new();
+            for _ in 0..1 + dice.roll(4) {
+                let mut part = PARTS[dice.roll(PARTS.len())].to_owned();
+                match dice.roll(6) {
+                    0 => part = format!("> {}", part.replace('\n', "\n> ")),
+                    1 => part = format!("- {}", part.replace('\n', "\n  ")),
+                    _ => {}
+                }
+                text.push_str(&part);
+                text.push_str("\n\n");
+            }
+            let mut blocks = Source::new(&text).blocks;
+            if round % 2 == 1 {
+                change(&mut blocks, &mut dice);
+            }
+            let nodes = to_nodes(&blocks, None);
+            let editor = gpdoc_plugin::prelude::Editor::from_document(&config, nodes);
+            let editor = editor.unwrap_or_else(|e| panic!("{e}\n{text}"));
+            let back = canon(from_nodes(editor.document().blocks()));
+            let blocks = canon(blocks);
+            assert_eq!(dump(&back, 0), dump(&blocks, 0), "{text}");
+            assert_eq!(back, blocks, "{text}");
+        }
     }
 }

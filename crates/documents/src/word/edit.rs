@@ -1,6 +1,6 @@
 //! The open document: the caret, what may be done to the text, and undo.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,7 @@ pub struct Editor {
     /// Where typing would go on in the same step.
     typing: Option<(Pos, Instant)>,
     revisions: u64,
-    pub(super) part_failed: bool,
+    pub part_failed: bool,
 }
 
 /// What was copied, to put it in again with all it had.
@@ -248,7 +248,7 @@ impl Editor {
 
     /// A file inside the document, such as a picture, by the relation that leads to it.
     pub fn media(&self, rel: &str) -> Option<(String, Rc<[u8]>)> {
-        let name = pack::target(&self.pack, &self.now.parts, rel)?;
+        let name = pack::inside(&self.pack, &self.now.parts, rel)?;
         let bytes = pack::bytes(&self.pack, &self.now.parts, &name)?;
         Some((name, bytes))
     }
@@ -865,8 +865,11 @@ impl Editor {
             }
             let lead = |parts: &Parts| {
                 let to = pack::target(&self.pack, parts, &rel)?;
-                let bytes = picture.then(|| pack::bytes(&self.pack, parts, &to));
-                Some((to, bytes.flatten()))
+                let bytes = picture
+                    .then(|| pack::inside(&self.pack, parts, &rel))
+                    .flatten()
+                    .and_then(|part| pack::bytes(&self.pack, parts, &part));
+                Some((to, bytes))
             };
             let (old, new) = (lead(&clip.parts), lead(&self.now.parts));
             let to = if old == new {
@@ -877,16 +880,19 @@ impl Editor {
                         let end = to.rsplit('.').next()?.to_owned();
                         self.parts(|_| {}, |now| now.picture(&bytes, &end))
                     }
-                    None => self.parts(|_| {}, |now| now.relate("hyperlink", &to, true)),
+                    None => {
+                        let kind = if picture { "image" } else { "hyperlink" };
+                        self.parts(|_| {}, |now| now.relate(kind, &to, true))
+                    }
                 })
             };
             moved.insert(rel, to);
         }
         let drawn = |i: &Item| matches!(&i.what, What::Object(o) if o.xml.contains("docPr"));
         let mut free = if items.iter().any(drawn) {
-            self.free_id()
+            self.free_ids()
         } else {
-            0
+            Ids::default()
         };
         let mut wraps: HashMap<*const Wrap, Option<Rc<Wrap>>> = HashMap::new();
         let (styles, lists) = (self.styles.clone(), self.lists.clone());
@@ -1523,11 +1529,31 @@ impl Editor {
         Some(((from, b), to.unwrap_or_default()))
     }
 
+    /// Whether a link is in what is selected of one paragraph.
+    fn has_link(&self) -> bool {
+        let (a, b) = self.selection();
+        let Some(par) = self.par(&a.path) else {
+            return false;
+        };
+        let mut seen = 0;
+        par.items.iter().any(|item| {
+            let from = seen;
+            seen += item.what.len();
+            let is_in = from < b.at && seen > a.at;
+            is_in
+                && item
+                    .within
+                    .iter()
+                    .any(|w| matches!(w.kind, Within::Link { .. }))
+        })
+    }
+
     /// Makes the selection a link, or puts the address in as one. No address takes the link away.
     pub fn set_link(&mut self, to: &str) -> bool {
         let to = to.trim();
         let known = ["http://", "https://", "mailto:", "ftp://", "file:"];
-        let to = if to.is_empty() || known.iter().any(|k| to.starts_with(k)) {
+        let is = |k: &&str| to.get(..k.len()).is_some_and(|t| t.eq_ignore_ascii_case(k));
+        let to = if to.is_empty() || known.iter().any(is) {
             to.to_owned()
         } else if to.contains('@') && !to.contains('/') {
             format!("mailto:{to}")
@@ -1540,7 +1566,7 @@ impl Editor {
             return false;
         }
         let old = self.link();
-        if to.is_empty() && old.is_none() {
+        if to.is_empty() && old.is_none() && !self.has_link() {
             return true;
         }
         let rel = if to.is_empty() {
@@ -1587,8 +1613,13 @@ impl Editor {
             let from = par.split(a.at);
             let end = par.split(b.at);
             for item in &mut par.items[from..end] {
+                let before = item.within.len();
                 item.within
                     .retain(|w| !matches!(w.kind, Within::Link { .. }));
+                if wrap.is_none() && item.within.len() == before {
+                    // It was in no link, so its colour is its own.
+                    continue;
+                }
                 let mut look = (*item.look).clone();
                 match &wrap {
                     Some(wrap) => {
@@ -1617,7 +1648,7 @@ impl Editor {
         let Some(rel) = self.parts(Self::step, |now| now.picture(bytes, end)) else {
             return false;
         };
-        let id = self.free_id();
+        let id = self.free_ids().take();
         let what = What::Object(Rc::new(Object {
             xml: drawing(&rel, id, size),
             run: true,
@@ -1628,17 +1659,18 @@ impl Editor {
         true
     }
 
-    /// A number for a drawing that no other one has.
-    fn free_id(&self) -> u32 {
-        let mut most = 0;
+    /// The numbers for drawings that no other one has.
+    fn free_ids(&self) -> Ids {
+        let mut used = HashSet::new();
         let mut text = String::new();
         self.now.blocks.iter().for_each(|b| b.write(&mut text));
         for (at, _) in text.match_indices("docPr ") {
             let tag = &text[at..text[at..].find('>').map_or(text.len(), |e| at + e)];
             let id = tag.split(" id=\"").nth(1).and_then(|r| r.split('"').next());
-            most = most.max(id.and_then(|i| i.parse().ok()).unwrap_or(0));
+            used.extend(id.and_then(|i| i.parse::<u32>().ok()));
         }
-        most.min(u32::MAX / 2) + 1
+        let last = used.iter().max().copied().unwrap_or(0);
+        Ids { used, last }
     }
 
     /// The picture at a place, to show it as selected.
@@ -1681,9 +1713,12 @@ impl Editor {
     // ---- tables ----
 
     pub fn insert_table(&mut self, rows: usize, columns: usize, width: i32) {
+        if rows == 0 || columns == 0 {
+            return;
+        }
         self.step();
         self.take();
-        let each = width / columns.max(1) as i32;
+        let each = width / columns as i32;
         let line = |name: &str| {
             El::new(name)
                 .with("w:val", "single")
@@ -1775,7 +1810,19 @@ impl Editor {
         }
     }
 
+    /// To a cell, or to the one it is of where cells are one.
     fn go_cell(&mut self, table: &[usize], r: usize, c: usize) {
+        let inside = [table, &[r, c, usize::MAX]].concat();
+        let seen = cut::table(&self.now.blocks, &inside).and_then(|(_, table, r, c)| {
+            let place = grid(table);
+            let on = |r: usize, c: usize| merge(&table.rows[r].cells[c]) == Merge::On;
+            let first = place[r][c].0;
+            let same = |r: usize| Some((r, place[r].iter().position(|p| p.0 == first)?));
+            let above = (0..=r).rev().map_while(same).find(|(r, c)| !on(*r, *c));
+            let beside = (0..place[r].len()).filter(|c| !on(r, *c));
+            above.or_else(|| Some((r, beside.min_by_key(|k| k.abs_diff(c))?)))
+        });
+        let (r, c) = seen.unwrap_or((r, c));
         let cell = [table, &[r, c]].concat();
         let paths = cut::paths(&self.now.blocks);
         if let Some(first) = paths.into_iter().find(|p| p.starts_with(&cell)) {
@@ -1825,8 +1872,23 @@ impl Editor {
                     let on = below.is_some_and(|b| merge(b) == Merge::On);
                     *cell = Rc::new(blank(cell, on));
                 }
+                let is_on = |c: &usize| merge(&row.cells[*c]) == Merge::On;
+                // One that is of the cell above is not seen.
+                let seen = (0..row.cells.len())
+                    .filter(|c| !is_on(c))
+                    .min_by_key(|n| n.abs_diff(c));
                 table.rows.insert(to, Rc::new(row));
-                (to, c)
+                match seen {
+                    Some(c) => (to, c),
+                    // The cell all of the row goes on with.
+                    None => {
+                        let begins = |r: &usize| {
+                            let k = place[*r].iter().position(|p| p.0 == first)?;
+                            (merge(&table.rows[*r].cells[k]) == Merge::Begins).then_some((*r, k))
+                        };
+                        (0..to).rev().find_map(|r| begins(&r)).unwrap_or((to, c))
+                    }
+                }
             }
             Line::Left | Line::Right => {
                 let edge = if line == Line::Right {
@@ -1878,32 +1940,104 @@ impl Editor {
         self.go_cell(&at, to.0, to.1);
     }
 
-    /// The marks of the whole document.
-    fn marks(&self) -> Vec<Item> {
+    /// All paragraphs and the marks in them.
+    fn marks(&self) -> Vec<(Vec<usize>, Vec<Item>)> {
         let mut all = Vec::new();
-        self.now
-            .blocks
-            .iter()
-            .for_each(|b| cut::pieces(b, &mut all));
-        all.retain(|i| matches!(i.what, What::Mark(_)));
+        cut::visit(&self.now.blocks, |path, par| {
+            let marks = par.items.iter();
+            let marks = marks.filter(|i| matches!(i.what, What::Mark(_)));
+            all.push((path.to_vec(), marks.cloned().collect()));
+        });
         all
     }
 
-    /// After cells went: halves of marks whose other half is elsewhere go to the caret.
-    fn rescue(&mut self, before: Vec<Item>) {
-        let same = |a: &Item, b: &Item| matches!((&a.what, &b.what), (What::Mark(a), What::Mark(b)) if Rc::ptr_eq(a, b));
-        let after = self.marks();
-        let gone = before
-            .into_iter()
-            .filter(|b| !after.iter().any(|a| same(a, b)));
-        let left = cut::orphans(gone.collect());
-        let (path, at) = (self.caret.path.clone(), self.caret.at);
-        if left.is_empty() {
-            return;
+    /// After cells went: halves of marks whose other half is elsewhere go to the nearest words that stayed, and stay in
+    /// their order. `moved` says where a paragraph is now.
+    fn rescue(
+        &mut self,
+        old: Vec<(Vec<usize>, Vec<Item>)>,
+        moved: impl Fn(&[usize]) -> Option<Vec<usize>>,
+    ) {
+        let places: Vec<_> = old.iter().map(|(path, _)| moved(path)).collect();
+        let marks = old.into_iter().enumerate();
+        // Each with the number of its paragraph.
+        let marks: Vec<(usize, Item)> = marks
+            .flat_map(|(i, (_, marks))| marks.into_iter().map(move |m| (i, m)))
+            .collect();
+        let gone: Vec<usize> = (0..marks.len())
+            .filter(|m| places[marks[*m].0].is_none())
+            .collect();
+        let items: Vec<Item> = gone.iter().map(|m| marks[*m].1.clone()).collect();
+        let stay = cut::stay(&items);
+        let all = cut::pairs(marks.iter().map(|m| &m.1));
+        // Which marks go where: to the beginning or to the end of a paragraph.
+        let mut to: Vec<(usize, Vec<usize>, bool)> = Vec::new();
+        let mut put = |m: usize, path: &[usize], end: bool| to.push((m, path.to_vec(), end));
+        let place = |m: &usize| places[marks[*m].0].as_deref();
+        let mut group = vec![usize::MAX; marks.len()];
+        for (n, pieces) in all.iter().enumerate() {
+            pieces.iter().for_each(|m| group[*m] = n);
         }
-        if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
-            let slot = par.slot(at);
-            par.items.splice(slot..slot, left);
+        for (m, _) in gone.into_iter().zip(stay).filter(|x| x.1) {
+            let (i, item) = &marks[m];
+            let same = all.get(group[m]).map_or(&[][..], |g| g);
+            // Where the rest of it is: what comes after that goes back to there, and what comes before goes on to there.
+            let before = same.iter().rev().filter(|k| **k < m).find_map(place);
+            let after = same.iter().filter(|k| **k > m).find_map(place);
+            let lone = matches!(&item.what, What::Mark(m) if matches!(m.kind, Pair::End(_)));
+            let ends = before.is_some() || after.is_none() && lone;
+            let back = || places[..*i].iter().rev().flatten().next();
+            let on = || places[i + 1..].iter().flatten().next();
+            let near = if ends { back() } else { on() };
+            let near = near.map(|p| &p[..]);
+            // The words of a cell may have gone past others.
+            let near = match (before, after) {
+                (Some(least), _) => Some(near.map_or(least, |p| p.max(least))),
+                (None, Some(most)) => Some(near.map_or(most, |p| p.min(most))),
+                (None, None) => near,
+            };
+            match near {
+                Some(path) => put(m, path, ends),
+                None => match if ends { on() } else { back() } {
+                    Some(path) => put(m, path, !ends),
+                    None => put(m, &self.caret.path, false),
+                },
+            }
+        }
+        // Those that stayed, but where an earlier one of the same went past them.
+        let mut past = Vec::new();
+        for pieces in &all {
+            let mut last: Option<&[usize]> = None;
+            for m in pieces {
+                match (place(m), last) {
+                    (Some(path), Some(last)) if path < last => {
+                        put(*m, last, true);
+                        past.push((path, &marks[*m].1));
+                    }
+                    (Some(path), _) => last = Some(path),
+                    (None, _) => {}
+                }
+            }
+        }
+        for (path, end) in past {
+            let What::Mark(end) = &end.what else {
+                continue;
+            };
+            if let Some(par) = cut::par_mut(self.blocks_mut(), path) {
+                par.items
+                    .retain(|i| !matches!(&i.what, What::Mark(m) if Rc::ptr_eq(m, end)));
+            }
+        }
+        // Those that go to one place are in the order they had.
+        to.sort_by_key(|t| t.0);
+        let (last, first): (Vec<_>, Vec<_>) = to.into_iter().partition(|t| t.2);
+        for (m, path, end) in last.into_iter().chain(first.into_iter().rev()) {
+            let mut item = marks[m].1.clone();
+            item.within.clear();
+            if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
+                let at = if end { par.items.len() } else { 0 };
+                par.items.insert(at, item);
+            }
         }
     }
 
@@ -1913,7 +2047,10 @@ impl Editor {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
         };
-        let place = grid(table);
+        let (line, place) = (r, grid(table));
+        // Cells whose words are now in the row below, and the cells of each row that went.
+        let mut lower = HashMap::new();
+        let mut out = vec![Vec::new(); place.len()];
         let (first, span) = place[r][c];
         let columns = place.iter().flatten().map(|p| p.0 + p.1).max().unwrap_or(1);
         if row && table.rows.len() == 1 || !row && span >= columns {
@@ -1934,6 +2071,7 @@ impl Editor {
                 };
                 let next = Rc::make_mut(&mut table.rows[r + 1]);
                 if merge(&next.cells[k]) == Merge::On {
+                    lower.insert(c, k);
                     next.src = None;
                     let below = Rc::make_mut(&mut next.cells[k]);
                     below.src = None;
@@ -1968,6 +2106,9 @@ impl Editor {
                 }
                 for (k, (a, n)) in places.iter().enumerate().rev() {
                     let over = over(*a, *n);
+                    if over == *n {
+                        out[r].push(k);
+                    }
                     if over == *n && row.cells.len() > 1 {
                         let mut lead = Rc::unwrap_or_clone(row.cells.remove(k)).lead;
                         match row.cells.get_mut(k) {
@@ -1978,6 +2119,17 @@ impl Editor {
                             }
                             Some(_) => {}
                             None => row.tail.insert_str(0, &lead),
+                        }
+                    } else if over == *n {
+                        // A row has a cell: an empty one, in a column that it left out until now.
+                        row.cells[k] = Rc::new(blank(&row.cells[k], false));
+                        set_span(Rc::make_mut(&mut row.cells[k]), 1);
+                        for name in [AFTER, BEFORE] {
+                            let n = pad(row, name);
+                            if n > 0 {
+                                set_pad(row, name, n - 1);
+                                break;
+                            }
                         }
                     } else if over > 0 {
                         set_span(Rc::make_mut(&mut row.cells[k]), (n - over).max(1));
@@ -1997,7 +2149,20 @@ impl Editor {
         let r = r.min(rows - 1);
         let c = c.min(table.rows[r].cells.len() - 1);
         self.go_cell(&at, r, c);
-        self.rescue(marks);
+        self.rescue(marks, |path| {
+            let Some([r, c, inside @ ..]) = path.strip_prefix(&*at) else {
+                return Some(path.to_vec());
+            };
+            let (r, c) = match row {
+                true if *r == line => (line, *lower.get(c)?),
+                // The words from above are in it now.
+                true if *r == line + 1 && lower.values().any(|k| k == c) => return None,
+                true => (r - usize::from(*r > line), *c),
+                false if out[*r].contains(c) => return None,
+                false => (*r, c - out[*r].iter().filter(|k| *k < c).count()),
+            };
+            Some([at.as_slice(), &[r, c], inside].concat())
+        });
     }
 
     pub fn remove_table(&mut self) {
@@ -2016,7 +2181,17 @@ impl Editor {
         let to = paths.iter().find(|p| **p >= at).or(paths.last());
         self.caret = Pos::new(to.map_or(&[], |p| p), 0);
         self.anchor = self.caret.clone();
-        self.rescue(marks);
+        self.rescue(marks, |path| {
+            let mut path = path.to_vec();
+            if path.starts_with(&at) {
+                return None;
+            }
+            // Those after it, among the same blocks, are one further up.
+            if path.starts_with(&at[..at.len() - 1]) && path[at.len() - 1] > last {
+                path[at.len() - 1] -= 1;
+            }
+            Some(path)
+        });
     }
 
     // ---- finding ----
@@ -2509,11 +2684,31 @@ pub fn drawing(rel: &str, id: u32, (cx, cy): (i64, i64)) -> String {
     )
 }
 
+/// Numbers of drawings.
+#[derive(Default)]
+struct Ids {
+    used: HashSet<u32>,
+    /// The highest that was seen, and later the last that was given.
+    last: u32,
+}
+
+impl Ids {
+    /// One that no other drawing has, and that Word takes: it reads them with a sign.
+    fn take(&mut self) -> u32 {
+        const MOST: u32 = i32::MAX as u32;
+        loop {
+            self.last = if self.last >= MOST { 1 } else { self.last + 1 };
+            if self.used.insert(self.last) {
+                return self.last;
+            }
+        }
+    }
+}
+
 /// Gives the drawings in an element numbers of their own, and the picture in it another relation.
-fn renumber(el: &mut El, free: &mut u32, rel: Option<&(String, String)>) {
+fn renumber(el: &mut El, free: &mut Ids, rel: Option<&(String, String)>) {
     if el.name == "wp:docPr" {
-        el.set("id", &free.to_string());
-        *free += 1;
+        el.set("id", &free.take().to_string());
     }
     if let Some((old, new)) = rel {
         for name in ["r:embed", "r:id"] {

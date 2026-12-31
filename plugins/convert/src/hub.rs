@@ -94,7 +94,7 @@ impl Job {
         }
         let done = self.results.iter().flatten().count();
         match self.files.len() {
-            1 => format!("正在转成 {}{percent}", work::result(self.to)),
+            1 => format!("正在{}{percent}", work::into(self.to)),
             all if self.to == To::OnePdf => format!("正在把 {all} 个文件合成一个 PDF"),
             all => format!("正在转换 {done} / {all}"),
         }
@@ -120,7 +120,7 @@ impl Job {
             } else if self.to == To::OnePdf {
                 "合成 PDF".into()
             } else {
-                format!("转成 {}", work::result(self.to))
+                work::into(self.to)
             };
             // Of one there is nothing to count.
             let is_one = all == 1 || self.to == To::OnePdf || self.fetched.is_some();

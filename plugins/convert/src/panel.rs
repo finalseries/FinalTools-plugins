@@ -6,7 +6,7 @@ use ft_plugin_guest::core::ui::{Kind, ListRow, Node, RowButton, TextStyle, Tree}
 
 use crate::hub::Job;
 use crate::settings::Settings;
-use crate::work::{label, name, result};
+use crate::work::{into, label, name};
 
 pub const FILES: &str = "files";
 pub const CLEAR: &str = "clear";
@@ -48,7 +48,7 @@ pub fn of(look: &Look) -> Tree {
     all.push(node(
         FILES,
         Kind::DropZone {
-            label: "把图片、PDF、视频或音频拖到这里".into(),
+            label: "把图片、PDF、视频、音频或文档拖到这里".into(),
             accept: Vec::new(),
             multiple: true,
             slim: look.job.is_some() || look.asks > 0 || !look.picked.is_empty(),
@@ -62,7 +62,8 @@ pub fn of(look: &Look) -> Tree {
         }
         all.push(text("picked", &names, TextStyle::Body));
         if look.offers.is_empty() {
-            let none = "这些文件不能一起转。能转的是图片和 PDF，或者视频和音频，两种要分开。";
+            let none =
+                "这些文件不能一起转。能一起转的是：图片和 PDF，视频和音频，Word、Markdown 和 TXT。";
             all.push(text("none", none, TextStyle::Hint));
         }
         let make = |to: &To| {
@@ -196,10 +197,9 @@ pub fn page(settings: Settings) -> Page {
 /// When all is done.
 pub fn finished(job: &Job) -> String {
     let failed = job.failed();
-    let made = result(job.to);
     match (job.results.iter().flatten().count() - failed, failed) {
         _ if job.cancelled => "已取消".into(),
-        (_, 0) => format!("已转成{}{made}", if made.is_ascii() { " " } else { "" }),
+        (_, 0) => format!("已{}", into(job.to)),
         (0, 1) => "没有转成".into(),
         (0, n) => format!("{n} 个都没有转成"),
         (_, n) => format!("有 {n} 个没有转成"),

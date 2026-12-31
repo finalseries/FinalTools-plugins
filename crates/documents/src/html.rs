@@ -2,38 +2,59 @@
 //!
 //! Source that is shown here as it is, such as HTML in Markdown, is shown so on the page as well. It is never run.
 
-use super::blocks::flat;
-use super::Images;
+use std::cell::Cell;
+
+use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, What};
 use crate::photo;
 use crate::word::xml::escape;
+use crate::Images;
 
 const STYLE: &str = "body{max-width:46em;margin:2.5em auto;padding:0 1.25em;font:16px/1.75 \"Microsoft YaHei\",\"PingFang SC\",\"Noto Sans SC\",sans-serif;color:#1f1f1f;background:#fff}\
 h1,h2,h3,h4,h5,h6{line-height:1.35;margin:1.6em 0 .6em}\
 img{max-width:100%;height:auto}\
 pre{padding:.9em 1.1em;background:#f5f5f5;border-radius:6px;overflow:auto;line-height:1.5}\
 code{font-family:Consolas,\"Courier New\",monospace;font-size:.92em}\
-:not(pre)>code{padding:.1em .3em;background:#f0f0f0;border-radius:4px}\
+:not(pre)>code{white-space:pre-wrap;padding:.1em .3em;background:#f0f0f0;border-radius:4px}\
 blockquote{margin:1em 0;padding:0 1em;border-left:4px solid #d9d9d9;color:#595959}\
 table{border-collapse:collapse;margin:1em 0}\
 th,td{padding:.35em .7em;border:1px solid #bfbfbf;vertical-align:top}\
 th{background:#f5f5f5}\
 hr{border:0;border-top:1px solid #d9d9d9;margin:2em 0}\
-li.task{list-style:none;margin-left:-1.4em}\
+ul>li.task{list-style:none;margin-left:-1.4em}\
 .kept{white-space:pre-wrap}\
 a{color:#0563c1}";
 
-pub fn make(blocks: &[Block], title: &str, images: Images) -> String {
-    let mut body = String::new();
-    write(blocks, images, false, &mut body);
-    format!(
-        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n{body}</body>\n</html>\n",
+/// The pictures of a page may be this long as letters. It is all in memory, here and where it is looked at.
+const MOST: usize = 256 << 20;
+
+struct Pictures<'a> {
+    images: Images<'a>,
+    /// How much more there may be. None when there was too much.
+    left: Cell<Option<usize>>,
+}
+
+pub fn make(blocks: &[Block], title: &str, images: Images) -> Result<String, String> {
+    up_to(MOST, blocks, title, images)
+}
+
+fn up_to(most: usize, blocks: &[Block], title: &str, images: Images) -> Result<String, String> {
+    let left = Cell::new(Some(most));
+    let pictures = Pictures { images, left };
+    let mut page = format!(
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n",
         escape(title)
-    )
+    );
+    write(blocks, &pictures, false, &mut page);
+    if pictures.left.get().is_none() {
+        return Err("图片太多或太大，放不进一个网页".into());
+    }
+    page += "</body>\n</html>\n";
+    Ok(page)
 }
 
 /// `tight` is within an item of a list that has one paragraph.
-fn write(blocks: &[Block], images: Images, tight: bool, out: &mut String) {
+fn write(blocks: &[Block], images: &Pictures, tight: bool, out: &mut String) {
     for block in blocks {
         match &block.kind {
             Kind::Paragraph(runs) if tight => *out += &words(runs, images),
@@ -82,7 +103,7 @@ fn write(blocks: &[Block], images: Images, tight: bool, out: &mut String) {
     }
 }
 
-fn list(list: &List, images: Images, out: &mut String) {
+fn list(list: &List, images: &Pictures, out: &mut String) {
     let (open, close) = match list.start {
         None => ("<ul>".into(), "</ul>"),
         Some(1) => ("<ol>".into(), "</ol>"),
@@ -117,7 +138,7 @@ pub fn safe(href: &str) -> bool {
     }
 }
 
-fn words(runs: &[Inline], images: Images) -> String {
+fn words(runs: &[Inline], images: &Pictures) -> String {
     let runs = flat(runs);
     let mut out = String::new();
     let mut link = None;
@@ -158,8 +179,11 @@ fn words(runs: &[Inline], images: Images) -> String {
 }
 
 /// `linked` is one that leads somewhere already: a link has none in it.
-fn image(src: &str, alt: &str, title: &str, linked: bool, images: Images) -> String {
-    let ready = images(src).and_then(|bytes| photo::ready(&bytes));
+fn image(src: &str, alt: &str, title: &str, linked: bool, images: &Pictures) -> String {
+    // When there is too much already, no more is read.
+    let more = images.left.get();
+    let ready = more.and_then(|_| (images.images)(src));
+    let ready = ready.and_then(|bytes| photo::ready(&bytes));
     let Some((bytes, kind, (w, _))) = ready else {
         // Where it is on the network can be gone to; the page does not fetch it by itself.
         let words = if alt.is_empty() { "图片" } else { alt };
@@ -170,6 +194,11 @@ fn image(src: &str, alt: &str, title: &str, linked: bool, images: Images) -> Str
             false => words,
         };
     };
+    let left = more.and_then(|n| n.checked_sub(bytes.len().div_ceil(3) * 4));
+    images.left.set(left);
+    if left.is_none() {
+        return String::new();
+    }
     let title = match title {
         "" => String::new(),
         title => format!(" title=\"{}\"", escape(title)),
@@ -210,6 +239,19 @@ mod tests {
         ] {
             assert_eq!(base64(bytes), text);
         }
+    }
+
+    #[test]
+    fn a_page_has_an_end() {
+        let image = image::RgbImage::from_pixel(2, 2, image::Rgb([1, 2, 3]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        image.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png = png.into_inner();
+        let one = png.len().div_ceil(3) * 4;
+        let blocks = crate::md::Source::new("![](a) ![](a)\n").blocks;
+        let make = |most| up_to(most, &blocks, "", &|_| Some(png.clone()));
+        assert_eq!(make(2 * one).unwrap().matches("<img").count(), 2);
+        assert!(make(2 * one - 1).is_err());
     }
 
     #[test]
