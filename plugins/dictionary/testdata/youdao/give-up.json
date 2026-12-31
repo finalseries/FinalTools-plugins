@@ -1,0 +1,131 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "give up",
+    "key-speech": "give+up",
+    "trans": [
+     {
+      "value": "停止",
+      "support": 1220
+     },
+     {
+      "value": "投降",
+      "support": 935
+     },
+     {
+      "value": "抛弃",
+      "support": 598
+     }
+    ]
+   },
+   {
+    "key": "Never give up",
+    "key-speech": "Never+give+up",
+    "trans": [
+     {
+      "value": "永不言弃"
+     },
+     {
+      "value": "决不放弃"
+     },
+     {
+      "value": "从不放弃"
+     }
+    ]
+   },
+   {
+    "key": "Doesn't give up on you",
+    "key-speech": "Doesn%27t+give+up+on+you",
+    "trans": [
+     {
+      "value": "从不放弃对你的信心"
+     },
+     {
+      "value": "从不废弃对你的信念"
+     },
+     {
+      "value": "从不对你放弃"
+     },
+     {
+      "value": "不会放弃你"
+     }
+    ]
+   },
+   {
+    "key": "Maybe I should give up",
+    "key-speech": "Maybe+I+should+give+up",
+    "trans": [
+     {
+      "value": "是不是应该放弃"
+     },
+     {
+      "value": "是否应该抛却"
+     },
+     {
+      "value": "或许我应该放弃"
+     }
+    ]
+   }
+  ]
+ },
+ "blng_sents_part": {
+  "sentence-count": 30,
+  "sentence-pair": [
+   {
+    "sentence": "This time I won't give up!",
+    "sentence-eng": "This time I won't <b>give</b> <b>up</b>!",
+    "sentence-translation": "这次我不会再放弃了！"
+   }
+  ],
+  "more": "blng_sents"
+ },
+ "input": "give up",
+ "meta": {
+  "input": "give up",
+  "guessLanguage": "eng",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "meta",
+   "simple",
+   "ec"
+  ]
+ },
+ "le": "en",
+ "lang": "eng",
+ "ec": {
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "usphone": "ɡɪv ʌp",
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "v. 放弃，停止，戒除（做某事或拥有某物）；认输，投降，罢手；放弃，让出，交出（所有权、权利、职位、座位、领土等，尤指被迫放弃工作）；对……不再抱希望，对……绝望，宣布无法治愈或解决（give up on somebody/something）；投案自首（give oneself up）；沉溺于，纵情于，投身于某种感觉、影响或活动（give oneself up to something）"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "return-phrase": {
+     "l": {
+      "i": "give up"
+     }
+    },
+    "usspeech": "give+up&type=2"
+   }
+  ]
+ }
+}

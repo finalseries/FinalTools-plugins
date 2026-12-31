@@ -1,0 +1,77 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "Deepfake",
+    "key-speech": "Deepfake",
+    "trans": [
+     {
+      "value": "深度伪造",
+      "support": 6
+     },
+     {
+      "value": "深度虚假",
+      "support": 1
+     }
+    ]
+   }
+  ]
+ },
+ "input": "deepfake",
+ "meta": {
+  "input": "deepfake",
+  "guessLanguage": "eng",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "meta",
+   "simple",
+   "ec"
+  ]
+ },
+ "le": "en",
+ "lang": "eng",
+ "ec": {
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "v. 深度伪造"
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "n. 深度伪造"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "speech": "deepfake",
+    "return-phrase": {
+     "l": {
+      "i": "deepfake"
+     }
+    }
+   }
+  ]
+ }
+}

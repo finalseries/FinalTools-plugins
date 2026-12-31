@@ -1,0 +1,155 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "幂等",
+    "trans": [
+     {
+      "value": "idempotence",
+      "support": 272
+     }
+    ]
+   },
+   {
+    "key": "幂等矩阵",
+    "trans": [
+     {
+      "cls": {
+       "cl": [
+        "数"
+       ]
+      },
+      "value": "idempotent matrix"
+     }
+    ]
+   },
+   {
+    "key": "幂等元",
+    "trans": [
+     {
+      "value": "idempotent"
+     }
+    ]
+   },
+   {
+    "key": "幂等因子",
+    "trans": [
+     {
+      "cls": {
+       "cl": [
+        "数"
+       ]
+      },
+      "value": "idemfactor"
+     }
+    ]
+   }
+  ]
+ },
+ "blng_sents_part": {
+  "sentence-count": 28,
+  "sentence-pair": [
+   {
+    "sentence": "如果所依赖服务的API是幂等的，那就意味着可以安全地对失败请求进行重试。",
+    "sentence-eng": "如果所依赖服务的API是<b>幂</b><b>等</b>的，那就意味着可以安全地对失败请求进行重试。",
+    "sentence-translation": "If the API of a dependent service is idempotent, that means it is safe to retry failed requests."
+   },
+   {
+    "sentence": "例如，GET应该是安全的只读幂等(idempotent)调用，它不应该以任何方式更改资源的状态。",
+    "sentence-eng": "例如，GET应该是安全的只读<b>幂</b><b>等</b>(idempotent)调用，它不应该以任何方式更改资源的状态。",
+    "sentence-translation": "For example, GET should be a safe, read-only idempotent call and should not alter the state of the resource in any manner."
+   },
+   {
+    "sentence": "由于PUT操作具有幂等性，因而如果结果不清可以进行重试，且不会有副作用(此情形相当于提交同一订单2次)。",
+    "sentence-eng": "由于PUT操作具有<b>幂</b><b>等</b>性，因而如果结果不清可以进行重试，且不会有副作用(此情形相当于提交同一订单2次)。",
+    "sentence-translation": "As the PUT operation is idempotent, it can be retried if the result is unclear without causing unwanted effects (in this case, submitting the same order twice)."
+   }
+  ],
+  "more": "blng_sents"
+ },
+ "input": "幂等",
+ "ce": {
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "pos": "adj.",
+         "i": [
+          "",
+          {
+           "#text": "idempotent",
+           "@action": "link",
+           "@href": "app:ds:idempotent"
+          }
+         ],
+         "#tran": "（数学、计算机）幂等的；等幂的；（数学）"
+        }
+       }
+      ]
+     }
+    ],
+    "phone": "mì děng",
+    "return-phrase": {
+     "l": {
+      "i": "幂等"
+     }
+    }
+   }
+  ]
+ },
+ "meta": {
+  "input": "幂等",
+  "guessLanguage": "zh",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "ce",
+   "meta",
+   "ce_new",
+   "simple"
+  ]
+ },
+ "ce_new": {
+  "source": {
+   "name": "新汉英大辞典"
+  },
+  "word": [
+   {
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "{数} idempotent"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "phone": "mì děng",
+    "return-phrase": {
+     "l": {
+      "i": [
+       "幂等"
+      ]
+     }
+    }
+   }
+  ]
+ },
+ "le": "en",
+ "lang": "eng"
+}

@@ -147,7 +147,7 @@ async fn all(folder: PathBuf, cx: &mut AsyncApp) {
         (options.show, options.focus) = (false, false);
         cx.open_window(options, |window, cx| {
             window.resize(gpui::size(gpui::px(1240.), gpui::px(775.)));
-            cx.new(|cx| Desk::new(ways, window, cx))
+            cx.new(|cx| Desk::new(ways, false, window, cx))
         })
     });
     let window = window.await.unwrap();

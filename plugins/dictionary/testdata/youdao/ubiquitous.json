@@ -1,0 +1,154 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "Ubiquitous",
+    "key-speech": "Ubiquitous",
+    "trans": [
+     {
+      "value": "无所不在",
+      "support": 2100
+     },
+     {
+      "value": "无处不在",
+      "support": 1391
+     },
+     {
+      "value": "普遍存在的",
+      "support": 355
+     },
+     {
+      "value": "到处存在的",
+      "support": 136
+     }
+    ]
+   },
+   {
+    "key": "ubiquitous computing",
+    "key-speech": "ubiquitous+computing",
+    "trans": [
+     {
+      "value": "普适计算"
+     },
+     {
+      "value": "泛在计算"
+     },
+     {
+      "value": "无所不在的计算"
+     },
+     {
+      "value": "无所不在的运算"
+     }
+    ]
+   },
+   {
+    "key": "Ubiquitous NetWork",
+    "key-speech": "Ubiquitous+NetWork",
+    "trans": [
+     {
+      "value": "泛在网络"
+     },
+     {
+      "value": "泛在网"
+     },
+     {
+      "value": "无所不在的网络"
+     },
+     {
+      "value": "无处不在的网络"
+     }
+    ]
+   },
+   {
+    "key": "Ubiquitous Player",
+    "key-speech": "Ubiquitous+Player",
+    "trans": [
+     {
+      "value": "多功能播放器"
+     },
+     {
+      "value": "全能播放器"
+     },
+     {
+      "value": "万能播放器"
+     }
+    ]
+   }
+  ]
+ },
+ "blng_sents_part": {
+  "sentence-count": 28,
+  "sentence-pair": [
+   {
+    "sentence": "The ubiquitous nature of E-mail makes it a simple and useful means of feedback.",
+    "sentence-eng": "The <b>ubiquitous</b> nature of E-mail makes it a simple and useful means of feedback.",
+    "sentence-translation": "电子邮件非常普遍，这让它成为了一种简单实用的反馈手段。"
+   },
+   {
+    "sentence": "\"I can envision a future in which robotic devices will become a nearly ubiquitous part of our day-to-day lives,\" says Gates.",
+    "sentence-eng": "\"I can envision a future in which robotic devices will become a nearly <b>ubiquitous</b> part of our day-to-day lives,\" says Gates.",
+    "sentence-translation": "盖茨说：“我可以预见，在未来，机器人设备将成为我们日常生活中几乎无处不在的一部分。”"
+   },
+   {
+    "sentence": "It could purr along like any luxury car or, at a press of the ubiquitous sport button, growl loudly as you disappear down the road.",
+    "sentence-eng": "It could purr along like any luxury car or, at a press of the <b>ubiquitous</b> sport button, growl loudly as you disappear down the road.",
+    "sentence-translation": "它可以像任何一辆豪华轿车一样低吟前行，而一旦你按下那个无所不在的运动按钮，车便咆哮着瞬间消失在路上。"
+   }
+  ],
+  "more": "blng_sents"
+ },
+ "input": "ubiquitous",
+ "meta": {
+  "input": "ubiquitous",
+  "guessLanguage": "eng",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "meta",
+   "simple",
+   "ec"
+  ]
+ },
+ "le": "en",
+ "lang": "eng",
+ "ec": {
+  "exam_type": [
+   "GRE",
+   "SAT"
+  ],
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "usphone": "juːˈbɪkwɪtəs; juːˈbɪkwətəs",
+    "ukphone": "juːˈbɪkwɪtəs; juːˈbɪkwətəs",
+    "ukspeech": "ubiquitous&type=1",
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "adj. 普遍存在的，无所不在的"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "return-phrase": {
+     "l": {
+      "i": "ubiquitous"
+     }
+    },
+    "usspeech": "ubiquitous&type=2"
+   }
+  ]
+ }
+}

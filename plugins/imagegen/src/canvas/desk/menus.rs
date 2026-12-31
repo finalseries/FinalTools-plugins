@@ -8,6 +8,7 @@ use super::*;
 use crate::api::Shape;
 use crate::canvas::graph::{MAX_COUNT, OFFERED};
 use crate::canvas::icons;
+use crate::canvas::page::AT;
 
 type Doing = Box<dyn Fn(&mut Desk, &mut Context<Desk>)>;
 
@@ -399,14 +400,26 @@ impl Desk {
         });
         let mut all = self.rows(rows.collect(), cx);
         all.push(split());
-        let last = vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)];
-        all.push(
-            div()
-                .id("account")
-                .children(self.rows(last, cx))
-                .into_any_element(),
-        );
+        all.push(self.to_account("account", cx));
         all
+    }
+
+    /// The way to who pays, or where that is.
+    fn to_account(&self, id: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        if self.apart {
+            let said = div()
+                .px(px(10.))
+                .py(px(7.))
+                .text_size(px(12.))
+                .line_height(px(18.))
+                .text_color(theme::faint())
+                .child("登录和密钥：")
+                .child(AT);
+            return said.into_any_element();
+        }
+        let way = vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)];
+        let way = div().id(id).children(self.rows(way, cx));
+        way.into_any_element()
     }
 
     /// The better words of the picture that is seen.
@@ -500,9 +513,7 @@ impl Desk {
             .id("boards_rest")
             .children(self.rows(vec![row(icons::ADD, "新画布", Desk::new_board)], cx));
         // An empty canvas has no models to choose from, where this is otherwise.
-        let sign_in = div()
-            .id("boards_account")
-            .children(self.rows(vec![row(icons::KEY, "登录和密钥…", Desk::open_sheet)], cx));
+        let sign_in = self.to_account("boards_account", cx);
         let away = div()
             .id("boards_away")
             .h(px(34.))

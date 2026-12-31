@@ -1,0 +1,130 @@
+{
+ "web_trans": {
+  "web-translation": [
+   {
+    "@same": "true",
+    "key": "Went",
+    "key-speech": "Went",
+    "trans": [
+     {
+      "value": "去",
+      "support": 42
+     }
+    ]
+   },
+   {
+    "key": "Since You Went Away",
+    "key-speech": "Since+You+Went+Away",
+    "trans": [
+     {
+      "value": "自君别后"
+     },
+     {
+      "value": "当你离开"
+     },
+     {
+      "value": "自从你离开"
+     },
+     {
+      "value": "相离至今"
+     }
+    ]
+   },
+   {
+    "key": "I Went To Your Wedding",
+    "key-speech": "I+Went+To+Your+Wedding",
+    "trans": [
+     {
+      "value": "参加你的婚礼"
+     },
+     {
+      "value": "我要参加你的婚礼"
+     }
+    ]
+   },
+   {
+    "key": "the day you went away",
+    "key-speech": "the+day+you+went+away",
+    "trans": [
+     {
+      "value": "你离去的那天"
+     },
+     {
+      "value": "你离开的那一天"
+     },
+     {
+      "value": "你离去的那一天"
+     }
+    ]
+   }
+  ]
+ },
+ "input": "went",
+ "meta": {
+  "input": "went",
+  "guessLanguage": "eng",
+  "isHasSimpleDict": "1",
+  "le": "en",
+  "lang": "eng",
+  "dicts": [
+   "web_trans",
+   "blng_sents_part",
+   "meta",
+   "simple",
+   "ec"
+  ]
+ },
+ "le": "en",
+ "lang": "eng",
+ "ec": {
+  "exam_type": [
+   "初中",
+   "高中",
+   "CET4",
+   "CET6",
+   "考研"
+  ],
+  "source": {
+   "name": "有道词典",
+   "url": "https://dict.youdao.com"
+  },
+  "word": [
+   {
+    "usphone": "went",
+    "ukphone": "went",
+    "ukspeech": "went&type=1",
+    "trs": [
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "v. 去，过去（go 的过去式）；进展，进行；变为（均作 go 的过去式，亦用于 go 加介词/副词的短语动词，如 went on、went through）"
+         ]
+        }
+       }
+      ]
+     },
+     {
+      "tr": [
+       {
+        "l": {
+         "i": [
+          "n. （Went）人名，又译（德、匈、荷）文特、（英）温特"
+         ]
+        }
+       }
+      ]
+     }
+    ],
+    "return-phrase": {
+     "l": {
+      "i": "went"
+     }
+    },
+    "prototype": "wend",
+    "usspeech": "went&type=2"
+   }
+  ]
+ }
+}
