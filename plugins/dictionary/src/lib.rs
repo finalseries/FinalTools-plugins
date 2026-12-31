@@ -31,6 +31,8 @@ use ft_plugin_guest::{Host, Plugin};
 use panel::{Books, Desktop, Panel, Timed};
 
 struct Windows {
+    /// There while looking words up on the net is off.
+    offline: std::path::PathBuf,
     player: sound::Player,
     began: Instant,
 }
@@ -60,6 +62,19 @@ impl Desktop for Windows {
         win::east()
     }
 
+    fn is_offline(&self) -> bool {
+        self.offline.exists()
+    }
+
+    fn set_offline(&self, off: bool) {
+        // Told again with the next record, where this fails.
+        let _ = match (off, self.is_offline()) {
+            (true, false) => std::fs::write(&self.offline, []),
+            (false, true) => std::fs::remove_file(&self.offline),
+            _ => Ok(()),
+        };
+    }
+
     fn millis(&self) -> u64 {
         self.began.elapsed().as_millis() as u64
     }
@@ -77,6 +92,7 @@ impl Dictionary {
             let remote = host.remote();
             let silent = move || remote.notify("放不出发音，请检查扬声器", Level::Warning);
             let windows = Windows {
+                offline: host.data_dir().join("offline"),
                 player: sound::Player::new(silent),
                 began: Instant::now(),
             };

@@ -50,6 +50,9 @@ pub trait Desktop: Send {
     fn east(&self) -> i64;
     /// From any moment on, and never back.
     fn millis(&self) -> u64;
+    /// What [`Desktop::set_offline`] was told last, in an earlier run too.
+    fn is_offline(&self) -> bool;
+    fn set_offline(&self, off: bool);
 }
 
 /// Where the panel looks things up.
@@ -219,11 +222,11 @@ impl Panel {
         }
     }
 
-    /// What the result list says of `text`. The record may not have been told yet, so nothing in here is kept or sent.
+    /// What the result list says of `text`. The record may not have been told yet, so nothing in here is kept or sent, and
+    /// whether the net may be used is known from the last time.
     pub fn answer(&self, text: &str, from: AskFrom) -> Option<Answer> {
         let answer = answer::answer((self.books.read)(text), text, from, self.kept.accent);
-        // Nothing is looked up on the net where the person is known to have turned that off.
-        let off = self.keeps != Keeps::No && !self.kept.online;
+        let off = !self.kept.online || self.keeps == Keeps::No && self.desktop.is_offline();
         answer.filter(|answer| !(answer.offer && off))
     }
 
@@ -311,6 +314,7 @@ impl Panel {
         } else {
             (self.kept, self.keeps) = (kept, keeps);
         }
+        self.note_online();
     }
 
     fn typed(&mut self, text: String) {
@@ -821,6 +825,7 @@ impl Panel {
     fn restart(&mut self) {
         if let Keeps::Odd(_) = self.keeps {
             (self.kept, self.keeps) = (Kept::default(), Keeps::Yes);
+            self.note_online();
             self.save();
             self.turned();
         }
@@ -833,8 +838,16 @@ impl Panel {
         self.save();
     }
 
+    /// For [`Panel::answer`], which may be asked before the record is told.
+    fn note_online(&self) {
+        if self.keeps != Keeps::No {
+            self.desktop.set_offline(!self.kept.online);
+        }
+    }
+
     fn go_online(&mut self, online: bool) {
         self.kept.online = online;
+        self.note_online();
         self.save();
         self.say = None;
         self.due = None;

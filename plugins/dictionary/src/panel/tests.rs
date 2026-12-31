@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ft_plugin_guest::core::settings::Page as Settings;
 use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, TextStyle};
@@ -13,6 +13,7 @@ struct World {
     copied: Mutex<Vec<String>>,
     browsed: Mutex<Vec<String>>,
     played: Mutex<Vec<Vec<u8>>>,
+    offline: AtomicBool,
 }
 
 struct Fake(Arc<World>);
@@ -38,6 +39,12 @@ impl Desktop for Fake {
     }
     fn millis(&self) -> u64 {
         self.0.millis.load(Ordering::Relaxed)
+    }
+    fn is_offline(&self) -> bool {
+        self.0.offline.load(Ordering::Relaxed)
+    }
+    fn set_offline(&self, off: bool) {
+        self.0.offline.store(off, Ordering::Relaxed);
     }
 }
 
@@ -1222,6 +1229,10 @@ fn the_thread_does_what_is_due() {
         fn millis(&self) -> u64 {
             self.0.elapsed().as_millis() as u64
         }
+        fn is_offline(&self) -> bool {
+            false
+        }
+        fn set_offline(&self, _: bool) {}
     }
     sent();
     let rig = Rig::default();
@@ -1253,4 +1264,32 @@ fn the_thread_does_what_is_due() {
         assert!(std::time::Instant::now() < end, "the thread goes on");
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+}
+
+#[test]
+fn the_result_list_knows_that_the_net_is_off_before_the_record_is_told() {
+    /// What a panel that was only just started says of `word`, on the computer of `desk`.
+    fn fresh(desk: &Desk, word: &str) -> Option<Answer> {
+        let books = desk.rig.panel.books;
+        let clock = Box::new(Fake(desk.rig.world.clone()));
+        Panel::new(Host::default().remote(), clock, books).answer(word, AskFrom::Attached)
+    }
+    let mut desk = Desk::new();
+    assert!(fresh(&desk, "deepfake").unwrap().offer);
+    desk.settings();
+    desk.set("online", Value::On(false));
+    assert!(fresh(&desk, "deepfake").is_none());
+    assert!(fresh(&desk, "love").is_some(), "that one is in here");
+    desk.set("online", Value::On(true));
+    assert!(fresh(&desk, "deepfake").is_some());
+
+    // A record of another computer, or of a run whose own mark was lost.
+    let mut kept = Kept::default();
+    kept.online = false;
+    let desk = Desk::with(&kept);
+    assert!(fresh(&desk, "deepfake").is_none());
+    // One that could not be read this time says nothing of it.
+    let mut desk = Desk::away(&Kept::default());
+    desk.open_as(Some(RecordOutcome::Failed));
+    assert!(fresh(&desk, "deepfake").is_some());
 }
