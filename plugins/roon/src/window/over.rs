@@ -486,9 +486,10 @@ impl Board {
     }
 
     fn more(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let (look, asked, strip) = {
+        let (look, asked, strip, apart) = {
             let player = self.player();
-            (player.look(), player.sites(), player.has_strip())
+            let (sites, strip) = (player.sites(), player.has_strip());
+            (player.look(), sites, strip, player.apart)
         };
         let front = look.front;
         let front_ = cx.listener(|board, _: &ClickEvent, window, cx| board.front(window, cx));
@@ -503,7 +504,8 @@ impl Board {
             cx.notify();
         });
         let panel = self.panel.is_some();
-        let mut keys = Some(item("keys", "全局快捷键", false).on_click(keys));
+        let keys = item("keys", "全局快捷键", false).on_click(keys);
+        let mut keys = (!apart).then_some(keys);
         let mut lines = Vec::new();
         if !panel {
             // In the panel they are under the cover.
@@ -521,7 +523,7 @@ impl Board {
             false => "保持在最前面",
         };
         lines.push(item("front", words, front).on_click(front_));
-        if strip || panel {
+        if !apart && (strip || panel) {
             // Said where it is switched off and on.
             let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
             let told = told.text_color(theme::soft()).child(asked.told());
@@ -537,7 +539,7 @@ impl Board {
                     .debug_selector(|| "told-lyrics".into()),
             ]);
         }
-        if strip {
+        if !apart && strip {
             lines.extend(self.strip_lines(cx));
         }
         lines.push(rule().id("rule"));
@@ -550,10 +552,10 @@ impl Board {
                 let afar = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
                     board.chose(|look| look.afar = !look.afar, cx);
                 });
-                lines.extend([
-                    item("afar", "媒体键也管别处的音箱", look.afar).on_click(afar),
-                    item("leave", "更换 Roon Server", false).on_click(leave),
-                ]);
+                if !apart {
+                    lines.push(item("afar", "媒体键也管别处的音箱", look.afar).on_click(afar));
+                }
+                lines.push(item("leave", "更换 Roon Server", false).on_click(leave));
             }
             Some(now) => {
                 let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
@@ -583,19 +585,30 @@ impl Board {
                 let forget = cx.listener(|board, _: &ClickEvent, _, cx| {
                     board.over = None;
                     board.player().order(Order::Forget);
-                    board.guess.forget();
-                    board.unwanted.clear();
                     cx.notify();
                 });
                 lines.extend([
                     item("sign", words, false).on_click(sign),
                     item("taste", "我的口味", false).on_click(taste),
-                    item("forget", "清空听歌记录", false).on_click(forget),
-                    rule().id("rule-compat"),
-                    item("compat", "兼容播放模式", now.compat).on_click(compat),
-                    told.id("told-compat"),
                 ]);
+                if !apart {
+                    lines.extend([
+                        item("forget", "清空听歌记录", false).on_click(forget),
+                        rule().id("rule-compat"),
+                        item("compat", "兼容播放模式", now.compat).on_click(compat),
+                        told.id("told-compat"),
+                    ]);
+                }
             }
+        }
+        if apart {
+            let where_ = "歌词、长条、快捷键：管理中心 › 我的扩展 › 音乐";
+            let told = div().px(px(10.)).py(px(6.)).text_size(px(11.));
+            let told = told.text_color(theme::soft()).child(where_);
+            lines.extend([
+                rule().id("rule-apart"),
+                told.id("apart").debug_selector(|| "apart".into()),
+            ]);
         }
         menu(self.under_more(window), lines, window)
     }

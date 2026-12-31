@@ -81,6 +81,8 @@ const LISTENED: f64 = 240.0;
 const LEFT: f64 = 30.0;
 /// The voice tells where it is more often than this. A longer way is one that was jumped.
 const TICK: f64 = 5.0;
+/// What the person heard, in the plug-in's folder.
+const TASTE: &str = "taste.bin";
 /// So many lines are kept of what became of the account.
 const LINES: usize = 20;
 /// What could not be asked is asked again after this.
@@ -334,6 +336,8 @@ pub struct Standing {
     pub saving: Option<Box<Saving>>,
     /// Counts what went into the person's lists: they are others than before.
     pub saved: u64,
+    /// Counts how often what they heard was forgotten: what was offered is of no use then.
+    pub forgot: u64,
     pub picks: Picks,
 }
 
@@ -407,10 +411,22 @@ impl Tools {
             file: folder.join("account.bin"),
             tvs: folder.join("tvs.bin"),
             notes: folder.join("sign-in.txt"),
-            taste: folder.join("taste.bin"),
+            taste: folder.join(TASTE),
             claude,
         }
     }
+}
+
+/// Nothing of what the person heard is known any more, while there is no player. False when it still may be.
+pub fn forget(folder: &Path) -> bool {
+    guess::forget(&folder.join(TASTE))
+}
+
+/// What a player that is gone does each time an answer comes to it after that: it writes all it knows.
+#[cfg(test)]
+pub fn late(folder: &Path) -> impl Fn() {
+    let guess = guess::Guess::new(folder.join(TASTE));
+    move || guess.heard(&Track::default())
 }
 
 /// Whoever reads it can use YouTube as the person, so it is for this Windows account only.
@@ -910,6 +926,7 @@ impl<W: Way> Tube<W> {
         };
         self.desk.way.tell(News::Said { text, wrong });
         self.unpick();
+        self.standing.forgot += 1;
         self.stand();
         self.look_at_heart();
     }

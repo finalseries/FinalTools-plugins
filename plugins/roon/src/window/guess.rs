@@ -48,6 +48,11 @@ impl Board {
             // They were for somebody else.
             self.guess.forget();
         }
+        let forgot = standing.as_ref().map_or(0, |s| s.forgot);
+        if std::mem::replace(&mut self.guess_forgot, forgot) != forgot {
+            // Here, or on the page of the settings.
+            self.guess_new();
+        }
         let picks = standing.map_or(Picks::Off, |s| s.picks);
         if std::mem::replace(&mut self.picks, picks) != picks {
             if let Picks::There(number) = picks {

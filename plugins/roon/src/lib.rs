@@ -40,6 +40,7 @@ pub mod lyrics;
 pub mod moo;
 #[allow(unsafe_code)]
 mod net;
+pub mod page;
 pub mod player;
 pub mod queue;
 mod rest;
@@ -66,6 +67,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use ft_plugin_guest::core::protocol::{Level, RecordOutcome, RequestId, SaveOutcome, ToPlugin};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
@@ -115,7 +117,7 @@ fn find(wanted: Option<&str>) -> Vec<Server> {
 
 /// The record, or what a hotkey saved after it: without a window the record cannot be.
 fn newest(store: &Store, record: Kept) -> Kept {
-    let away = store.read().filter(|away| away.saved > record.saved);
+    let away = store.latest().filter(|away| away.saved > record.saved);
     away.unwrap_or(record)
 }
 
@@ -128,6 +130,41 @@ pub struct Engine {
     away: Sender<Say>,
     /// The way to FinalTools, when there is to be a strip.
     strips: Option<Remote>,
+    /// What the page of the settings shows, while it is looked at.
+    sheet: Arc<Mutex<Option<Sheet>>>,
+    /// The number of the last record that FinalTools was given.
+    latest: Arc<AtomicU32>,
+    /// The connection that is on its way out. It may save something yet.
+    leaving: Option<Receiver<()>>,
+}
+
+/// The person looks at the settings.
+struct Sheet {
+    kept: Kept,
+    /// The hotkeys that another program has.
+    taken: Vec<Press>,
+    /// Whether the host keeps records.
+    keeps: bool,
+    remote: Remote,
+    /// What is shown.
+    told: Option<Page>,
+}
+
+impl Sheet {
+    fn page(&mut self) -> Page {
+        let page = page::page(&self.kept, &self.taken);
+        self.told = Some(page.clone());
+        page
+    }
+
+    /// Something else changed what it shows.
+    fn tell(&mut self) {
+        let before = self.told.take();
+        let page = self.page();
+        if before.as_ref() != Some(&page) {
+            self.remote.settings(page);
+        }
+    }
 }
 
 impl Drop for Engine {
@@ -144,9 +181,10 @@ struct Open {
     gone: Receiver<()>,
     /// The window's, while there is one.
     bell: Arc<Mutex<Option<Bell>>>,
-    /// Whether the host keeps records, and hands them out: only since the plug-in was chosen.
+    /// Whether the host keeps records, and hands them out: only while the panel or the settings are open.
     keeps: Arc<AtomicBool>,
-    latest: Arc<AtomicU32>,
+    /// And whether it does so for the panel.
+    by_panel: bool,
 }
 
 /// What the window is for, while it is open.
@@ -179,6 +217,7 @@ struct Out {
     store: Store,
     hotkeys: Arc<Mutex<Hotkeys>>,
     away: Sender<Say>,
+    sheet: Arc<Mutex<Option<Sheet>>>,
 }
 
 impl Way for Out {
@@ -199,11 +238,21 @@ impl Way for Out {
             let request = self.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             self.remote.save(RequestId(request), &kept.write());
         }
-        self.store.write(kept)
+        let written = self.store.write(kept);
+        if let Some(sheet) = &mut *lock(&self.sheet) {
+            sheet.kept.clone_from(kept);
+            sheet.tell();
+        }
+        written
     }
 
     fn keys(&mut self, keys: &Keys) -> Vec<Press> {
-        lock(&self.hotkeys).set(keys)
+        let taken = lock(&self.hotkeys).set(keys);
+        if let Some(sheet) = &mut *lock(&self.sheet) {
+            sheet.taken.clone_from(&taken);
+            sheet.tell();
+        }
+        taken
     }
 
     fn find(&mut self, wanted: Option<&str>) -> Vec<Server> {
@@ -226,6 +275,9 @@ impl Engine {
             hotkeys: Arc::new(Mutex::new(hotkeys)),
             away,
             strips: None,
+            sheet: Arc::default(),
+            latest: Arc::default(),
+            leaving: None,
         }
     }
 
@@ -248,9 +300,9 @@ impl Engine {
         if self.open.is_none() {
             self.begin(begin);
         }
+        self.keeps(keeps);
         let open = self.open.as_ref().expect("it has begun");
         *lock(&open.bell) = Some(bell);
-        open.keeps.store(keeps, Ordering::Relaxed);
         lock(&open.running.player).watched = true;
         let _ = open.running.orders.send(Input::Order(Order::Now));
         open.running.clone()
@@ -267,10 +319,123 @@ impl Engine {
 
     /// The panel is closed and a window stays. The host takes a record only with a panel; the file has it, and is the newer one
     /// next time.
-    pub fn panel_closed(&self) {
-        if let Some(open) = &self.open {
-            open.keeps.store(false, Ordering::Relaxed);
+    pub fn panel_closed(&mut self) {
+        self.keeps(false);
+    }
+
+    /// Whether the host takes a record for the panel. It does for the settings as well.
+    fn keeps(&mut self, by_panel: bool) {
+        let by_sheet = lock(&self.sheet).as_ref().is_some_and(|s| s.keeps);
+        if let Some(open) = &mut self.open {
+            open.by_panel = by_panel;
+            open.keeps.store(by_panel || by_sheet, Ordering::Relaxed);
         }
+    }
+
+    /// The person looks at the settings from now on. `record` is what FinalTools has, if it keeps any.
+    pub fn settings_opened(&mut self, record: Option<Kept>, remote: Remote) {
+        let keeps = record.is_some();
+        let kept = newest(&self.store, record.unwrap_or_default());
+        let taken = match self.player() {
+            Some(player) => lock(&player).keys().map(|k| k.1.clone()),
+            None => None,
+        };
+        let taken = taken.unwrap_or_else(|| lock(&self.hotkeys).set(&kept.keys));
+        *lock(&self.sheet) = Some(Sheet {
+            kept,
+            taken,
+            keeps,
+            remote,
+            told: None,
+        });
+        self.keeps(self.open.as_ref().is_some_and(|o| o.by_panel));
+    }
+
+    pub fn settings_closed(&mut self) {
+        *lock(&self.sheet) = None;
+        self.keeps(self.open.as_ref().is_some_and(|o| o.by_panel));
+    }
+
+    pub fn page(&self) -> Page {
+        let mut sheet = lock(&self.sheet);
+        sheet.as_mut().map_or_else(page::unknown, Sheet::page)
+    }
+
+    /// The person set a row there. With a player it is the player's, which saves it; what is shown of it is so from here on.
+    pub fn set(&mut self, id: &str, value: &Value) -> Result<(), String> {
+        let Some(mut kept) = lock(&self.sheet).as_ref().map(|s| s.kept.clone()) else {
+            return Ok(());
+        };
+        let running = self.running();
+        if let Some(running) = &running {
+            let player = lock(&running.player);
+            // The last of it may not be saved yet.
+            (kept.look, kept.source) = (player.look(), player.source());
+            if let Some((keys, _)) = player.keys() {
+                kept.keys.clone_from(keys);
+            }
+        }
+        let order = |order| {
+            if let Some(running) = &running {
+                lock(&running.player).order(order);
+            }
+        };
+        let mut taken = None;
+        if id == page::FORGET {
+            if running.is_none() && !tube::forget(self.store.folder()) {
+                return Err("没能删除听歌记录，请再试一次".into());
+            }
+            order(Order::Forget);
+            return Ok(());
+        } else if id == page::COMPAT {
+            kept.tube.compat = value.on() == Some(true);
+            order(Order::Compat(kept.tube.compat));
+        } else if let Some(keys) = page::combos(&kept.keys, id, value) {
+            kept.keys = keys?;
+            match &running {
+                Some(running) => lock(&running.player).set_keys(kept.keys.clone()),
+                None => taken = Some(lock(&self.hotkeys).set(&kept.keys)),
+            }
+        } else if page::look(&mut kept.look, id, value) {
+            if let Some(running) = &running {
+                lock(&running.player).set_look(kept.look);
+            }
+        } else {
+            return Ok(());
+        }
+        let saved = running.is_some() || self.keep(&mut kept);
+        if let Some(sheet) = &mut *lock(&self.sheet) {
+            sheet.kept = kept;
+            if let Some(taken) = taken {
+                sheet.taken = taken;
+            }
+        }
+        match saved {
+            true => Ok(()),
+            false => Err("没有保存下来，重新启动后会恢复原状。请看看磁盘是不是满了".into()),
+        }
+    }
+
+    /// Without a player: what is remembered from now on.
+    fn keep(&mut self, kept: &mut Kept) -> bool {
+        if let Some(leaving) = self.leaving.take() {
+            let _ = leaving.recv_timeout(LAST);
+            // How loud it was, or where it was heard, may have been saved meanwhile.
+            let last = self.store.latest().filter(|l| l.saved > kept.saved);
+            if let Some(last) = last {
+                let (look, keys) = (kept.look, std::mem::take(&mut kept.keys));
+                let compat = kept.tube.compat;
+                *kept = Kept { look, keys, ..last };
+                kept.tube.compat = compat;
+            }
+        }
+        kept.saved += 1;
+        let sheet = lock(&self.sheet);
+        if let Some(sheet) = sheet.as_ref().filter(|s| s.keeps) {
+            let request = self.latest.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            sheet.remote.save(RequestId(request), &kept.write());
+        }
+        self.store.write(kept)
     }
 
     /// The window is gone. What it was for goes with it, unless it is for the strip as well.
@@ -283,12 +448,12 @@ impl Engine {
         let connects = || self.store.read().is_some_and(|k| k.may_connect());
         // Who signs in just now is still to be heard of.
         let stays = signs || self.strips.is_some() && (plays || connects());
+        // Without a panel the host takes no record; the file has it, and is the newer one next time.
+        self.keeps(false);
         if !stays {
-            self.close();
+            self.leaving = self.close();
         } else if let Some(open) = &self.open {
             *lock(&open.bell) = None;
-            // Without a panel the host takes no record; the file has it, and is the newer one next time.
-            open.keeps.store(false, Ordering::Relaxed);
             let mut player = lock(&open.running.player);
             player.watched = false;
             player.take_pictures();
@@ -329,6 +494,7 @@ impl Engine {
             }
         });
         let mut player = Player::new(orders.clone(), rung);
+        player.apart = remote.takes_settings();
         let newest_kept = newest(&self.store, kept.clone());
         player.looks(newest_kept.look);
         player.from(newest_kept.source);
@@ -352,15 +518,15 @@ impl Engine {
             rings_screen,
             told,
         );
-        let latest = Arc::new(AtomicU32::new(0));
         let out = Out {
             player: player.clone(),
             remote: remote.clone(),
             keeps: keeps.clone(),
-            latest: latest.clone(),
+            latest: self.latest.clone(),
             store: self.store.clone(),
             hotkeys: self.hotkeys.clone(),
             away: self.away.clone(),
+            sheet: self.sheet.clone(),
         };
         let (free, freed) = channel();
         let opened = Say::Opened(player.clone(), remote, free);
@@ -383,7 +549,7 @@ impl Engine {
             gone,
             bell,
             keeps,
-            latest,
+            by_panel: false,
         });
     }
 
@@ -455,14 +621,9 @@ impl Plugin for Roon {
                 app::ask(Ask::Show(self.0.clone(), Box::new(begin), host.dark()));
             }
             ToPlugin::Saved { request, outcome } if !matches!(outcome, SaveOutcome::Saved) => {
-                let engine = lock(&self.0);
-                if engine
-                    .open
-                    .as_ref()
-                    .is_some_and(|o| o.latest.load(Ordering::Relaxed) == request.0)
-                {
+                if lock(&self.0).latest.load(Ordering::Relaxed) == request.0 {
                     host.remote().notify(
-                        "FinalTools 未能保存 Roon 设置，重新打开后可能恢复原状",
+                        "FinalTools 未能保存音乐的设置，重新打开后可能恢复原状",
                         Level::Warning,
                     );
                 }
@@ -476,6 +637,27 @@ impl Plugin for Roon {
             ToPlugin::Close if host.is_hosted() => app::ask(Ask::Leave),
             _ => {}
         }
+    }
+
+    fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {
+        let kept = match record {
+            Some(RecordOutcome::Data { .. }) => Some(Kept::read(bytes)),
+            Some(_) => Some(Kept::default()),
+            None => None,
+        };
+        lock(&self.0).settings_opened(kept, host.remote());
+    }
+
+    fn settings(&mut self, _: &mut Host) -> Page {
+        lock(&self.0).page()
+    }
+
+    fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
+        lock(&self.0).set(id, &value)
+    }
+
+    fn settings_closed(&mut self, _: &mut Host) {
+        lock(&self.0).settings_closed();
     }
 
     fn theme(&mut self, dark: bool, _: &mut Host) {
@@ -498,6 +680,7 @@ impl Plugin for Roon {
 mod tests {
     use super::*;
     use crate::core::{zone, Core, Guest, ID, TOKEN};
+    use crate::kept::Source;
     use ft_plugin_guest::core::protocol::FromPlugin;
     use ft_plugin_guest::core::strip::Strip;
     use ft_plugin_guest::sent;
@@ -613,6 +796,89 @@ mod tests {
         // What the server gave anew is not lost, though there was no window to save the record.
         let newer = Store::new(folder.0.clone()).read().unwrap();
         assert_eq!(newer.saved, 7);
+    }
+
+    /// What FinalTools was given to keep since the last time.
+    fn records() -> Vec<Kept> {
+        let all = sent().into_iter();
+        let saves = all.filter(|(m, _)| matches!(m, FromPlugin::Save { .. }));
+        saves.map(|(_, record)| Kept::read(&record)).collect()
+    }
+
+    #[test]
+    fn what_is_set_without_a_player_is_there_for_the_next() {
+        let folder = Folder::new();
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        let old = Kept {
+            source: Source::YouTube,
+            saved: 4,
+            ..Kept::default()
+        };
+        roon.settings_opened(Some(old), Host::default().remote());
+        assert_eq!(roon.page().check(0), Ok(()));
+        sent();
+        for (id, value) in [
+            ("lyrics", Value::On(false)),
+            ("compat", Value::On(true)),
+            ("strip", Value::Chosen("classic".into())),
+        ] {
+            assert!(roon.page().takes(id, &value), "{id}");
+            assert_eq!(roon.set(id, &value), Ok(()));
+        }
+        assert!(roon.running().is_none(), "nothing is connected to");
+        let taste = folder.0.join("taste.bin");
+        let late = tube::late(&folder.0);
+        late();
+        assert!(taste.exists());
+        assert_eq!(roon.set("forget", &Value::Pressed), Ok(()));
+        assert!(!taste.exists());
+        late();
+        assert!(!taste.exists(), "what was forgotten stays so");
+        let kept = records().pop().unwrap();
+        assert!(!kept.look.lyrics && kept.look.classic && kept.tube.compat);
+        assert_eq!(kept.saved, 7);
+        assert_eq!(Store::new(folder.0.clone()).read(), Some(kept.clone()));
+        // A hotkey that cannot be is told, and nothing is saved.
+        let wrong = roon.set("key.play", &Value::Text("ctrl+p".into()));
+        assert!(wrong.is_err() && records().is_empty());
+        roon.settings_closed();
+        assert_eq!(roon.set("lyrics", &Value::On(true)), Ok(()));
+        assert!(records().is_empty());
+        assert_eq!(newest(&roon.store, Kept::default()), kept);
+    }
+
+    #[test]
+    fn what_is_set_with_a_player_is_the_players_and_saved_without_a_panel() {
+        let (folder, core) = (Folder::new(), Core::new());
+        let mut roon = Engine::new(folder.0.clone(), Times::default());
+        let kept = kept(&core, Keys::default());
+        let running = open(&mut roon, Some(kept.clone()));
+        let (_guest, _) = core.listener(zones());
+        until_shown(&running);
+        roon.panel_closed();
+        roon.settings_opened(Some(kept), Host::default().remote());
+        assert_eq!(roon.set("afar", &Value::On(true)), Ok(()));
+        assert!(lock(&running.player).look().afar);
+        assert!(lock(&running.player).apart, "the menus have none");
+        let by = Instant::now() + Duration::from_secs(10);
+        while !lock(&roon.sheet).as_ref().unwrap().kept.look.afar
+            || !roon.store.latest().is_some_and(|k| k.look.afar)
+        {
+            assert!(Instant::now() < by, "the player saves it");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let keeps = |roon: &Engine| {
+            let open = roon.open.as_ref().unwrap();
+            open.keeps.load(Ordering::Relaxed)
+        };
+        assert!(keeps(&roon));
+        // The panel and the settings each end without the other.
+        roon.keeps(true);
+        roon.settings_closed();
+        assert!(keeps(&roon));
+        roon.panel_closed();
+        assert!(!keeps(&roon));
+        close(&mut roon);
     }
 
     #[test]

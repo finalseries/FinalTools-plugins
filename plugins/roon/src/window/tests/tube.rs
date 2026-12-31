@@ -845,6 +845,12 @@ fn a_song_that_is_not_wanted_is_gone_at_once(cx: &mut TestAppContext) {
     click("more", cx);
     click("forget", cx);
     assert_eq!(t.ordered(), [Order::Forget]);
+    // Wherever it was forgotten, the list is another once it is so.
+    let forgot = Standing {
+        forgot: 1,
+        ..Standing::default()
+    };
+    stands(forgot, &t, &board, cx);
     until(&board, cx, guessed);
     assert_eq!(titles(&board, cx), before);
 }
