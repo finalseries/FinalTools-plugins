@@ -4,12 +4,14 @@
 #![deny(unsafe_code)]
 
 pub mod app;
+pub mod between;
 pub mod clipboard;
 pub mod diagnostics;
 pub mod disk;
 pub mod ending;
 pub mod frame;
 pub mod hosts;
+pub mod keys;
 pub mod links;
 pub mod listing;
 pub mod metrics;
@@ -17,6 +19,7 @@ pub mod originals;
 pub mod own_data;
 pub mod performance;
 pub mod processes;
+pub mod resident;
 pub mod running;
 pub mod services;
 pub mod settings;
