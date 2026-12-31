@@ -7,7 +7,7 @@ use std::cell::Cell;
 use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, What};
 use crate::photo;
-use crate::word::xml::escape;
+use crate::word::xml::{escape, escape_into};
 use crate::Images;
 
 const STYLE: &str = "body{max-width:46em;margin:2.5em auto;padding:0 1.25em;font:16px/1.75 \"Microsoft YaHei\",\"PingFang SC\",\"Noto Sans SC\",sans-serif;color:#1f1f1f;background:#fff}\
@@ -24,6 +24,7 @@ hr{border:0;border-top:1px solid #d9d9d9;margin:2em 0}\
 ul>li.task{list-style:none;margin-left:-1.4em}\
 .kept{white-space:pre-wrap}\
 a{color:#0563c1}";
+const END: &str = "</body>\n</html>\n";
 
 /// The pictures of a page may be this long as letters. It is all in memory, here and where it is looked at.
 const MOST: usize = 256 << 20;
@@ -38,18 +39,57 @@ pub fn make(blocks: &[Block], title: &str, images: Images) -> Result<String, Str
     up_to(MOST, blocks, title, images)
 }
 
+fn header(title: &str) -> String {
+    format!(
+        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n",
+        escape(title)
+    )
+}
+
+// Spaces at the beginning of a line of text are meant.
+fn kept(text: &str) -> bool {
+    text.starts_with([' ', '\t']) || text.contains("  ") || text.contains('\t')
+}
+
+fn paragraph(keep: bool) -> &'static str {
+    if keep {
+        "<p class=\"kept\">"
+    } else {
+        "<p>"
+    }
+}
+
+/// Like making a page from [crate::blocks::of_text], without building runs for every line and break.
+pub fn of_text(text: &str, title: &str) -> String {
+    let mut page = header(title);
+    // Allow for one paragraph and the end of the page even for a single long line.
+    page.reserve(text.len() + 64);
+    let nonblank = |line: &&str| !line.trim().is_empty();
+    let mut lines = text.lines();
+    while let Some(first) = lines.find(nonblank) {
+        // A later line can require preserved spaces for the entire paragraph.
+        let keep = kept(first) || lines.clone().take_while(nonblank).any(kept);
+        page += paragraph(keep);
+        escape_into(first, &mut page);
+        for line in lines.by_ref().take_while(nonblank) {
+            page += "<br>";
+            escape_into(line, &mut page);
+        }
+        page += "</p>\n";
+    }
+    page += END;
+    page
+}
+
 fn up_to(most: usize, blocks: &[Block], title: &str, images: Images) -> Result<String, String> {
     let left = Cell::new(Some(most));
     let pictures = Pictures { images, left };
-    let mut page = format!(
-        "<!DOCTYPE html>\n<html lang=\"zh\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>{}</title>\n<style>{STYLE}</style>\n</head>\n<body>\n",
-        escape(title)
-    );
+    let mut page = header(title);
     write(blocks, &pictures, false, &mut page);
     if pictures.left.get().is_none() {
         return Err("图片太多或太大，放不进一个网页".into());
     }
-    page += "</body>\n</html>\n";
+    page += END;
     Ok(page)
 }
 
@@ -59,12 +99,12 @@ fn write(blocks: &[Block], images: &Pictures, tight: bool, out: &mut String) {
         match &block.kind {
             Kind::Paragraph(runs) if tight => *out += &words(runs, images),
             Kind::Paragraph(runs) => {
-                // Spaces at the beginning of a line of text are meant.
-                let kept = runs.iter().any(
-                    |r| matches!(&r.what, What::Text(t) if t.starts_with([' ', '\t']) || t.contains("  ") || t.contains('\t')),
-                );
-                let class = if kept { " class=\"kept\"" } else { "" };
-                *out += &format!("<p{class}>{}</p>", words(runs, images));
+                let keep = runs
+                    .iter()
+                    .any(|r| matches!(&r.what, What::Text(t) if kept(t)));
+                *out += paragraph(keep);
+                *out += &words(runs, images);
+                *out += "</p>";
             }
             Kind::Heading(level, runs) => {
                 let n = (*level).clamp(1, 6);
@@ -227,6 +267,38 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_matches_its_blocks() {
+        let title = "文<&>\"'🚀";
+        let lines = [
+            "",
+            " ",
+            "\t",
+            "　",
+            "\u{a0}",
+            "a",
+            "a ",
+            " b",
+            "a  b",
+            "x\ty",
+            "中文🙂",
+            "<br>&\"'",
+            "\u{1}\u{fffe}\u{ffff}",
+            "a\r\nb",
+            "\n\n",
+        ];
+        for first in lines {
+            for next in lines {
+                for last in lines {
+                    let text = format!("{first}\n{next}\n{last}");
+                    let blocks = crate::blocks::of_text(&text);
+                    let expected = make(&blocks, title, &|_| unreachable!()).unwrap();
+                    assert_eq!(of_text(&text, title), expected, "{text:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bytes_as_letters() {
