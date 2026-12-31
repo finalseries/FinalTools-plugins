@@ -43,6 +43,7 @@ pub fn open_by(place: &Place, view: &str, order: &str) -> Person {
         place.wish("sequences-unsupported");
     }
     let person = place.open(exe());
+    person.is_the_active_one();
     person.stays_back();
     person.presses(&t(words::PROCESSES));
     until("the list", LONG, || {

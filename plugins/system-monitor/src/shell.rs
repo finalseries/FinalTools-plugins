@@ -1126,6 +1126,7 @@ impl Shell {
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.broken.remove(&page);
+        self.aloud.clears();
         cx.notify();
     }
 

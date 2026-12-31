@@ -633,8 +633,9 @@ fn a_page_that_breaks_down_leaves_the_others() {
     assert!(person.finds(&told));
     person.presses(&t(words::SETTINGS));
     person.presses(&t(words::INTERVAL_2));
-    pause(500);
-    assert_eq!(items(&place)["interval"], 2);
+    until("it to be kept", seconds(5), || {
+        (place.read("settings.json").is_some() && items(&place)["interval"] == 2).then_some(())
+    });
     place.unwish("page-fails");
     person.presses(&t(words::trial::TRIAL));
     person.waits_for(&told, seconds(2));

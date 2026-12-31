@@ -599,6 +599,7 @@ fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| s.trial.fails = false);
     press(&shell, cx, "page-retry");
     assert!(!is_broken(cx));
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
 }
 
 /// SM-REQ-114, 529: what became of a big group and that nothing is chosen any more come at the same time.

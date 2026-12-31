@@ -76,6 +76,7 @@ fn open(place: &Place, view: &str, sort: &str, with_all_columns: bool) -> Person
     place.put("settings.json", all.to_string().as_bytes());
     place.wish("clipboard");
     let person = place.open(exe());
+    person.is_the_active_one();
     person.presses(&t(words::PROCESSES));
     until("the list", LONG, || {
         (!rows(&person).is_empty()).then_some(())

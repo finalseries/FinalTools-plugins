@@ -189,6 +189,7 @@ impl Case {
     /// The page, with that one chosen.
     fn page(&self) -> Person {
         let person = self.place.open(exe());
+        person.is_the_active_one();
         person.stays_back();
         person.presses(&t(words::STARTUP));
         if self.in_windows.is_some() {

@@ -25,6 +25,7 @@ use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
@@ -1058,6 +1059,55 @@ impl Person {
         self.post(WM_KEYDOWN, key.into(), 1);
         self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
         pause(60);
+    }
+
+    /// Whether Windows has the window as the one that is in front and has the keyboard, among those of its program.
+    pub fn is_at_the_keyboard(&self) -> String {
+        let mut all = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a place that outlives the call, and says how long it is.
+        let asked = unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            GetGUIThreadInfo(of, &mut all)
+        };
+        let is = |of: HWND| match of {
+            of if of == self.window => "this window",
+            of if of.is_invalid() => "none",
+            of if is_of_windows(of) => "one of Windows",
+            _ => "another",
+        };
+        format!(
+            "active: {}, keyboard: {}, {asked:?}",
+            is(all.hwndActive),
+            is(all.hwndFocus)
+        )
+    }
+
+    /// On a desktop nobody is at, Windows sometimes makes no window of a program that has just started the active one, above all when
+    /// several start at once. Then no key gets anywhere, and whatever brings the keyboard somewhere waits for two seconds. This
+    /// makes the window the active one of its own program, and takes nothing from what somebody works with.
+    pub fn is_the_active_one(&self) {
+        // SAFETY: calls by value; the two threads are only together for that long.
+        unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            let mut all = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(of, &mut all).unwrap();
+            if !all.hwndActive.is_invalid() {
+                return;
+            }
+            let own = GetCurrentThreadId();
+            AttachThreadInput(own, of, true).unwrap();
+            let _ = SetActiveWindow(self.window);
+            let _ = SetFocus(Some(self.window));
+            AttachThreadInput(own, of, false).unwrap();
+        }
+        pause(100);
+        println!("made the active one: {}", self.is_at_the_keyboard());
     }
 
     /// Tells the window that it is in front, as Windows does. While somebody is at this computer no other window comes there by

@@ -1051,6 +1051,7 @@ fn a_person_ends_two_thousand_and_goes_on() {
     assert!(began.elapsed() < seconds(2), "{:?}", began.elapsed());
     person.goes_to(&t(words::END_LIST));
     // It is pressed only once, and has to be when the keyboard is there.
+    println!("{}", person.is_at_the_keyboard());
     until("the keyboard at the list", LONG, || {
         let mut all = person.things().into_iter();
         all.find(|x| x.focused && x.place.1 >= 2000)

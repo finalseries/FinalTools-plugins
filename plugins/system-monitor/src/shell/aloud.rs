@@ -62,6 +62,14 @@ impl Aloud {
         }
     }
 
+    /// What was read out is not true any more, and is not to be found there by whoever looks. What is still to be read out stays.
+    pub fn clears(&mut self) {
+        if self.said == self.drawn {
+            self.said = SharedString::default();
+            self.last.clear();
+        }
+    }
+
     /// Puts it behind what was not drawn yet, or in the place of what was. Whether there is room for it.
     fn adds(&mut self, words: &str) -> bool {
         if self.said == self.drawn {
@@ -92,8 +100,10 @@ impl Aloud {
         }
         self.drawn = self.said.clone();
         self.undrawn = 0;
-        self.stays = std::mem::take(&mut self.has_news);
-        self.stays
+        // While others stay there are none, and those stay for as long as they were to.
+        let begins = std::mem::take(&mut self.has_news);
+        self.stays |= begins;
+        begins
     }
 
     /// The news have been there long enough. Whether there is something else to be drawn.
@@ -233,6 +243,26 @@ mod tests {
             heard.push(drawn(&mut aloud));
         }
         assert_eq!(heard.join(" "), all.join(" "));
+    }
+
+    #[test]
+    fn what_is_over_is_not_there_any_more() {
+        let mut aloud = Aloud::default();
+        aloud.news("broken");
+        aloud.clears();
+        assert_eq!(drawn(&mut aloud), "broken", "it was not read out yet");
+        aloud.clears();
+        assert!(!aloud.is_drawn(), "nothing new stays");
+        assert!(aloud.said().is_empty());
+        // It is heard again, as what it is, and after what stayed.
+        aloud.news("broken");
+        assert_eq!(drawn(&mut aloud), "");
+        assert_eq!(after(&mut aloud), "broken");
+        aloud.goes_on();
+        aloud.clears();
+        drawn(&mut aloud);
+        aloud.now("1");
+        assert_eq!(drawn(&mut aloud), "1");
     }
 
     #[test]
