@@ -3148,6 +3148,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgba-core"
+version = "0.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4319,6 +4326,28 @@ dependencies = [
  "tiny-skia 0.12.0",
  "usvg 0.49.0",
  "zune-jpeg",
+]
+
+[[package]]
+name = "retro"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "mgba-core",
+ "own-window",
+ "png 0.18.1",
+ "program-about",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows 0.101.0",
+ "zip",
 ]
 
 [[package]]

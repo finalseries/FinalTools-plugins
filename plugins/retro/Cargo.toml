@@ -1,0 +1,58 @@
+[package]
+name = "retro"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "复古游戏, the FinalTools plug-in: the person's own games for the GBA, the GB and the GBC, played in the panel."
+
+# Not the library's name: the two would write one .pdb. `ft-store` packs it as `retro.exe`.
+[[bin]]
+name = "retro-plugin"
+path = "src/main.rs"
+
+[dependencies]
+ft-plugin-guest = { path = "../../vendor/ft-plugin-guest", version = "0.0.0" }
+mgba-core = { path = "../../crates/mgba-core", version = "0.0.0" }
+own-window = { path = "../../crates/own-window", version = "0.0.0" }
+gpui = { version = "=0.3.0", default-features = false, features = ["windows-manifest"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11"] }
+# What GPUI takes a picture in. The same as its own, and no format of a file.
+image = { version = "0.25", default-features = false }
+flate2 = "1"
+png = "0.18"
+raw-window-handle = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.101"
+features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Power",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+]
+
+[build-dependencies]
+program-about = { path = "../../crates/program-about", version = "0.1.0" }
+
+[dev-dependencies]
+# FinalTools' own host, for `tests/host.rs`: the release program run as FinalTools runs it.
+ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
+# A window that is not on the screen, for `src/view/tests.rs`, and pictures of one.
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
+gpui_platform_windows = { version = "=0.3.0", default-features = false, features = ["d3d11", "test-support"] }

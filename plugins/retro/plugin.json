@@ -1,0 +1,14 @@
+{
+  "api": 2,
+  "id": "retro",
+  "name": "复古游戏",
+  "version": "0.1.0",
+  "author": "FinalTools",
+  "description": "在 FinalTools 的面板里玩你自己的 GBA、GB、GBC 游戏：把游戏拖进来就能玩，离开时自动记住玩到哪里，可以往回倒一分钟，随时存档。装了 EmuDeck 会自动读它的游戏文件夹。键盘和 Xbox 手柄都能用。不附带任何游戏，也不联网。",
+  "keywords": ["游戏", "复古", "模拟器", "掌机", "retro", "game", "gba", "gbc"],
+  "entry": "retro.exe",
+  "icon": "icon.png",
+  "panel": false,
+  "hosted": true,
+  "large": true
+}
