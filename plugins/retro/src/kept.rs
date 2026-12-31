@@ -28,6 +28,8 @@ pub struct Kept {
     pub pad: Chosen,
     /// From 0 to 100. None is as loud as it comes.
     pub volume: Option<u8>,
+    /// Without the handheld around a game, which is larger then.
+    pub bare: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

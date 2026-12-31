@@ -662,7 +662,18 @@ impl Board {
                     named("cover", parts::cover, "设为封面")
                         .on_click(cx.listener(|b, _, _, cx| b.set_cover(cx))),
                 )
-            });
+            })
+            .child(
+                named(
+                    "shell",
+                    parts::shell,
+                    match self.kept.bare {
+                        true => "装上外壳",
+                        false => "收起外壳",
+                    },
+                )
+                .on_click(cx.listener(|b, _, _, cx| b.case(cx))),
+            );
         let right = div()
             .absolute()
             .right(px(36.))

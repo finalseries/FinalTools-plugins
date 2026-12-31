@@ -95,6 +95,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 
 用自己的窗口放进面板的插件（汇率、Home Assistant、LocalSend），`shots.ps1` 只拍得到外框。面板里的画面由各自 `window` 下的 `look.rs` 用显卡画出，不会上屏幕，运行方法写在文件里；画出的 PNG 是预乘透明度的，叠到外框输入栏下面就是商店的图。
 
+复古游戏的图要有游戏在跑：`tools/shots/retro.py` 摆好可以展示的自制游戏和画出来的封面，插件自己的测试画出面板，再由它放进窗口里，用法写在文件里。
+
 格式转换的圆环不在面板里：`drag-ring` 的例子 `looks` 用程序自己的画法把它写成图，`tools/shots/ring.py` 再把它放到虚构的文件窗口上，用法写在文件里。
 
 ## index.json.sig

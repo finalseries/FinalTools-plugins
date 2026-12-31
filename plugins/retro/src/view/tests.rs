@@ -11,7 +11,7 @@ use own_window::hosted::LARGE;
 use super::consoles::Next;
 use super::{Begin, Board, Page};
 use crate::find::EmuDeck;
-use crate::hands::{Button, Keys};
+use crate::hands::{Button, Held, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::{Face, Folder, Kept, SPOTS};
 use crate::picture::dusk;
@@ -241,6 +241,39 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     let mut person = Person::new(&own, person.cx);
     person.until(|b| b.games.len() == 3);
     assert_eq!(person.name(), name);
+}
+
+#[gpui::test]
+fn the_handheld_lights_up_and_can_be_taken_away(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.press("enter");
+    person.until(|b| {
+        let play = b.session.as_ref().and_then(|s| s.play.as_ref());
+        play.is_some_and(|p| p.now().number > 6)
+    });
+    let a = mgba_core::button::A;
+    person.is(|b| {
+        super::lock(&b.reach).test = Some(Held {
+            buttons: a,
+            ..Held::default()
+        });
+    });
+    person.until(|b| b.session.as_ref().unwrap().held == a);
+    person.press("escape");
+    person.until(|b| b.page == Page::Pause);
+    assert_eq!(person.is(|b| b.session.as_ref().unwrap().held), 0);
+
+    let folder = Folder::new(&own.0.join("own"));
+    assert_eq!(person.is(|b| b.cased), 1.);
+    person.does(|b, cx| b.case(cx));
+    person.until(|b| b.cased == 0.);
+    assert!(folder.read().bare);
+    person.does(|b, cx| b.case(cx));
+    person.until(|b| b.cased == 1.);
+    assert!(!folder.read().bare);
 }
 
 #[gpui::test]
