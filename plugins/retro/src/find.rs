@@ -3,6 +3,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Cursor, Read};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -35,26 +36,30 @@ pub fn is_game(path: &Path) -> bool {
 pub fn all(places: &[PathBuf]) -> Vec<File> {
     let mut found = BTreeSet::new();
     for place in places {
-        look(place, 0, &mut found);
+        if look(place, 0, &mut found).is_break() {
+            break;
+        }
     }
     found.into_iter().collect()
 }
 
-fn look(place: &Path, deep: usize, found: &mut BTreeSet<File>) {
+fn look(place: &Path, deep: usize, found: &mut BTreeSet<File>) -> ControlFlow<()> {
     let Ok(about) = fs::metadata(place) else {
-        return;
+        return ControlFlow::Continue(());
     };
-    if found.len() >= MANY {
-        return;
-    }
     if about.is_dir() {
         // A link that leads back to where it is ends here as well.
-        let inside = fs::read_dir(place).ok().filter(|_| deep < DEEP);
-        for one in inside.into_iter().flatten().flatten() {
+        if deep >= DEEP {
+            return ControlFlow::Continue(());
+        }
+        let Ok(inside) = fs::read_dir(place) else {
+            return ControlFlow::Continue(());
+        };
+        for one in inside.flatten() {
             let path = one.path();
             let folder = one.file_type().is_ok_and(|t| !t.is_file());
             if folder || is_game(&path) {
-                look(&path, deep + 1, found);
+                look(&path, deep + 1, found)?;
             }
         }
     } else if is_game(place) && (1..=LARGEST).contains(&about.len()) {
@@ -65,7 +70,11 @@ fn look(place: &Path, deep: usize, found: &mut BTreeSet<File>) {
             size: about.len(),
             changed: changed.map_or(0, |c| c.as_nanos() as u64),
         });
+        if found.len() >= MANY {
+            return ControlFlow::Break(());
+        }
     }
+    ControlFlow::Continue(())
 }
 
 /// The game in a file, out of its archive. None when there is none in it, an error when it cannot be read now.
@@ -247,13 +256,32 @@ mod tests {
         let gb = put(&own.0, "a/b/c/old.gb", b"22");
         put(&own.0, "a/systeminfo.txt", b"3");
         put(&own.0, "a/empty.gba", b"");
+        let last = put(&own.0, "1/2/3/4/5/6/last.gb", b"4");
         put(&own.0, "1/2/3/4/5/6/7/deep.gba", b"4");
         let single = put(&own.0, "single.gbc", b"5");
         let places = [own.0.join("a"), single.clone(), gba.clone()];
         let found: Vec<_> = all(&places).into_iter().map(|f| f.path).collect();
         assert_eq!(found, [gba, gb, single]);
         assert_eq!(all(&[own.0.join("nowhere")]), []);
-        assert_eq!(all(&[own.0.join("1")]), []);
+        let found = all(&[own.0.join("1")]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, last);
+    }
+
+    #[test]
+    fn the_last_game_stops_the_search_in_every_parent_folder() {
+        let own = Temporary::new();
+        let last = put(&own.0, "a/b/last.gb", b"1");
+        let mut found = (1..MANY)
+            .map(|i| File {
+                path: format!("{i}.gb").into(),
+                size: 1,
+                changed: 0,
+            })
+            .collect();
+        assert!(look(&own.0, 0, &mut found).is_break());
+        assert_eq!(found.len(), MANY);
+        assert!(found.iter().any(|file| file.path == last));
     }
 
     #[test]
