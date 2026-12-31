@@ -357,6 +357,7 @@ fn finaltools_ends_it_in_time() {
     case.take(Event::Icon(Press::Open));
     case.after(QUITS);
     assert!(case.life.is_over());
+    assert_eq!(case.life.hands.killed, 1, "its window does not stay");
     // The person was about to be asked something.
     let mut case = Case::opened(true);
     case.take(Event::Icon(Press::End));
@@ -368,6 +369,14 @@ fn finaltools_ends_it_in_time() {
     case.gone();
     case.take(Event::Quit);
     assert!(case.life.is_over());
+    assert_eq!(case.life.hands.killed, 0);
+    // One that goes in time is not ended by force.
+    let mut case = Case::opened(true);
+    case.take(Event::Quit);
+    case.gone();
+    case.after(QUITS);
+    assert!(case.life.is_over());
+    assert_eq!(case.life.hands.killed, 0);
 }
 
 #[test]

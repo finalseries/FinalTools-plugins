@@ -51,6 +51,8 @@ pub struct Background {
     /// The word on what was done last with the keys, and with the background.
     of_keys: SharedString,
     of_stay: SharedString,
+    /// The settings were begun anew, and FinalTools has not said yet that nothing stays.
+    is_reset: bool,
     /// The keyboard is in the field.
     pub listens: Rc<Cell<bool>>,
     /// All of the program is to end, and not only the window.
@@ -65,7 +67,7 @@ enum Asked {
     Again(Keys),
     /// What the settings have, by nobody's doing here.
     Kept(Option<Keys>),
-    /// The settings were begun anew since. Whatever comes of it, they count.
+    /// It was taken back, or the settings were begun anew since. Whatever comes of it, they count.
     Void,
 }
 
@@ -82,6 +84,7 @@ impl Background {
             stays_asked: (now.heard, false),
             of_keys: SharedString::default(),
             of_stay: SharedString::default(),
+            is_reset: false,
             listens: Rc::default(),
             ends_all: false,
         }
@@ -111,6 +114,15 @@ impl Background {
             keys,
             anyway,
         });
+    }
+
+    /// The person does not want what was chosen last after all, and there is no answer yet.
+    fn takes_back(&mut self) {
+        let is_chosen = |asked: &Asked| matches!(asked, Asked::Chosen(Some(_)));
+        self.next.take_if(|next| is_chosen(next));
+        if let Some((_, asked)) = self.asked.as_mut().filter(|(_, asked)| is_chosen(asked)) {
+            *asked = Asked::Void;
+        }
     }
 
     fn ask_to_stay(&mut self, on: bool) {
@@ -177,6 +189,13 @@ impl Shell {
         if before.tray != now.tray {
             // It is something new when it comes again.
             self.dismissed.remove("tray");
+        }
+        if now.asked.is_none() && std::mem::take(&mut self.background.is_reset) {
+            let word = match now.stays {
+                Some(true) => words::RESET_BUT_BACKGROUND,
+                _ => words::RESET_DONE,
+            };
+            self.is_done(word.text());
         }
         let was_asked = before.asked.filter(|_| now.asked.is_none());
         if was_asked.is_some_and(|on| now.stays != Some(on)) {
@@ -313,6 +332,9 @@ impl Shell {
     }
 
     fn choose_keys(&mut self, is: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !is {
+            self.background.takes_back();
+        }
         self.background.is_choosing = is;
         // Nothing is filled in beforehand (SM-REQ-927).
         self.background.with = [false; 3];
@@ -331,13 +353,18 @@ impl Shell {
             return;
         }
         let on = !self.background.stays();
+        if std::mem::take(&mut self.background.is_reset) {
+            // Whatever becomes of it now is what was pressed since.
+            self.is_done(words::RESET_DONE.text());
+        }
         self.background.of_stay = SharedString::default();
         self.background.ask_to_stay(on);
         cx.notify();
     }
 
-    /// The settings are begun anew, and were kept so. The keys are one of them.
-    pub(super) fn reset_background(&mut self) {
+    /// The settings are begun anew, and were kept so. The keys are one of them. Whether that is all: if not, it is told once
+    /// FinalTools has answered.
+    pub(super) fn reset_background(&mut self) -> bool {
         self.background.is_choosing = false;
         self.background.of_keys = SharedString::default();
         // What was chosen before is not to come back with its answer.
@@ -345,9 +372,11 @@ impl Shell {
         if let Some((_, asked)) = &mut self.background.asked {
             *asked = Asked::Void;
         }
-        if self.background.stays() {
+        self.background.is_reset = self.background.stays();
+        if self.background.is_reset {
             self.background.ask_to_stay(false);
         }
+        !self.background.is_reset
     }
 
     /// As if the window was closed, but that nothing stays (SM-REQ-911).

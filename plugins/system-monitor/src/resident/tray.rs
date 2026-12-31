@@ -347,6 +347,8 @@ extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
             return LRESULT(1);
         }
         WM_ENDSESSION if w.0 == 0 => tell(Heard::SessionEnds(false)),
+        // Windows would take the window away, and with it the icon, the keys and all that is heard here.
+        WM_CLOSE => tell(Heard::Event(Event::Quit)),
         _ if message != 0 && message == TASKBAR.get() => tell(Heard::Event(Event::Taskbar)),
         // SAFETY: passed on as it came.
         _ => return unsafe { DefWindowProcW(window, message, w, l) },

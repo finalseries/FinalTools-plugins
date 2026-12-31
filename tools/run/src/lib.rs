@@ -183,9 +183,9 @@ impl Run {
         let until = Instant::now() + limit;
         loop {
             match self.next_by(until) {
-                Some(Step::Action(_)) => {}
+                Some(Step::Action(_)) if Instant::now() < until => {}
                 Some(Step::NotGone(_) | Step::Ended(_)) => return false,
-                Some(Step::Done) | None => return true,
+                Some(Step::Action(_) | Step::Done) | None => return true,
             }
         }
     }

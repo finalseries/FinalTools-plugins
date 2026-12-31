@@ -129,6 +129,10 @@ fn note_panics() {
 
 /// The whole program, once `main` has said where libraries may come from.
 pub fn run() {
+    #[cfg(feature = "trial")]
+    while crate::trial::wants("waits") {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     if std::env::args_os().nth(1).is_some_and(|a| a == WINDOW) {
         return window::run();
     }
@@ -199,7 +203,7 @@ pub fn run() {
     let _ = system::make_private(folder.path(), &OWN);
     store::sweep(&folder);
     records::originals(&folder).sweep();
-    diagnostics::start(folder.inner(diagnostics::FOLDER), true);
+    diagnostics::start(folder.inner(diagnostics::FOLDER));
     resident::run(resident::Start {
         remote,
         folder,

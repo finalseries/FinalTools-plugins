@@ -189,6 +189,10 @@ impl<H: Hands> Life<H> {
         }
         if matches!(self.end, End::By(end) if end <= at) {
             if self.quits {
+                // No window outlives the program (SM-REQ-911).
+                if self.window.is_some() {
+                    self.hands.kills();
+                }
                 self.over = true;
             } else {
                 self.hands.kills();
@@ -446,7 +450,9 @@ impl<H: Hands> Life<H> {
         let is_due = match self.now.tray {
             Tray::Off => true,
             Tray::There => self.says != Some(is_open),
-            Tray::Coming | Tray::Failed => self.next.is_some_and(|n| n <= at),
+            // Until there is another taskbar, or it is chosen anew.
+            Tray::Failed => false,
+            Tray::Coming => self.next.is_some_and(|n| n <= at),
         };
         if !is_due {
             return;
@@ -461,11 +467,8 @@ impl<H: Hands> Life<H> {
         // Without one it is nobody's fault, and there will be one again.
         let since = has_taskbar.then(|| self.refused.unwrap_or(at));
         self.refused = since;
-        if since.is_some_and(|s| at >= s + REFUSED) || self.now.tray == Tray::Failed {
-            if self.now.tray != Tray::Failed {
-                self.hands.gives_up();
-            }
-            // Until there is another taskbar, or it is chosen anew.
+        if since.is_some_and(|s| at >= s + REFUSED) {
+            self.hands.gives_up();
             (self.now.tray, self.next) = (Tray::Failed, None);
         } else {
             self.now.tray = Tray::Coming;

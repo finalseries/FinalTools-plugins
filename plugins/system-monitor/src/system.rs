@@ -784,12 +784,18 @@ fn pressed(w: WPARAM, l: LPARAM) -> Option<(u16, [bool; 3], bool)> {
     // SAFETY: a call by value. It says how things were at this message, and not how they are now.
     let is_held = |of: VIRTUAL_KEY| unsafe { GetKeyState(of.0.into()) } < 0;
     let with = [VK_CONTROL, VK_MENU, VK_SHIFT].map(is_held);
-    let [ctrl, alt, _] = with;
+    let is_one = !is_for_another(key, with);
+    is_one.then(|| (key.0, with, is_held(VK_LWIN) || is_held(VK_RWIN)))
+}
+
+fn is_for_another(key: VIRTUAL_KEY, [ctrl, alt, shift]: [bool; 3]) -> bool {
     match key {
-        VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN | VK_CAPITAL => None,
-        VK_TAB | VK_ESCAPE if !ctrl && !alt => None,
-        VK_F4 | VK_SPACE if alt && !ctrl => None,
-        _ => Some((key.0, with, is_held(VK_LWIN) || is_held(VK_RWIN))),
+        VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN | VK_CAPITAL => true,
+        VK_TAB | VK_ESCAPE => !ctrl && !alt,
+        // With Shift too it is a combination like any other.
+        VK_F4 => alt && !ctrl && !shift,
+        VK_SPACE => alt && !ctrl,
+        _ => false,
     }
 }
 
@@ -858,6 +864,33 @@ pub fn show_file(path: &[u16]) -> Result<(), NoPlace> {
 mod tests {
     use super::*;
     use crate::disk::tests::Temp;
+
+    #[test]
+    fn what_closes_the_window_or_goes_on_is_no_combination() {
+        let (ctrl, alt, shift) = (
+            [true, false, false],
+            [false, true, false],
+            [false, true, true],
+        );
+        for (key, with) in [
+            (VK_F4, alt),
+            (VK_SPACE, alt),
+            (VK_TAB, [false; 3]),
+            (VK_ESCAPE, [false, false, true]),
+            (VK_SHIFT, shift),
+        ] {
+            assert!(is_for_another(key, with), "{key:?} {with:?}");
+        }
+        for (key, with) in [
+            (VK_F4, shift),
+            (VK_F4, [true, true, false]),
+            (VK_F4, ctrl),
+            (VK_F5, alt),
+            (VK_ESCAPE, ctrl),
+        ] {
+            assert!(!is_for_another(key, with), "{key:?} {with:?}");
+        }
+    }
 
     #[test]
     fn the_folder_is_this_accounts_alone() {

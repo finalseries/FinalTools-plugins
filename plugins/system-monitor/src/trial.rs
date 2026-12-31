@@ -15,6 +15,7 @@
 //!   dark           Windows is dark
 //!   contrast       Windows has a contrast theme
 //!   icon-fails     there is no icon to be had in the taskbar
+//!   waits          it does nothing at all yet: for whoever is to hear all of it from the start on
 //!   behind         the window comes up without taking the keyboard from the person at this computer
 //!   quiet          nothing is read and none of the others is looked for later on: for measuring
 //!   flood          20 MB go to the log, once

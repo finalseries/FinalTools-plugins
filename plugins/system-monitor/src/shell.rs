@@ -650,6 +650,11 @@ impl Shell {
         cx.notify();
     }
 
+    fn is_done(&mut self, word: SharedString) {
+        self.done = Some(word);
+        self.dismissed.remove("done");
+    }
+
     /// The word on what the person had done to the settings.
     fn tell(&mut self, tell: Tell) {
         self.done = Some(match tell {
@@ -666,10 +671,8 @@ impl Shell {
             Tell::Chosen(Err(ChoiceFailure::NotSaved(e))) => {
                 words::CHOICE_NOT_SAVED.with(&[&e.why()])
             }
-            Tell::Reset(Ok(())) => {
-                self.reset_background();
-                words::RESET_DONE.text()
-            }
+            Tell::Reset(Ok(())) if !self.reset_background() => return,
+            Tell::Reset(Ok(())) => words::RESET_DONE.text(),
             Tell::Reset(Err(e)) => words::RESET_FAILED.with(&[&e.why()]),
             Tell::KeptCleared(Ok(())) => words::KEPT_CLEARED.text(),
             Tell::KeptCleared(Err((Some(left), e))) => {

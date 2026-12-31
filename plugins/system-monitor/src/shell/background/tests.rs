@@ -283,6 +283,7 @@ fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
         key(cx, "tab");
         key(cx, "enter");
     };
+    let done = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.done.clone());
     // What cannot be kept changes none of the three (SM-REQ-904).
     stage.is_full(true);
     reset(cx);
@@ -291,7 +292,7 @@ fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
     stage.is_full(false);
     shell.update(cx, |s, _| s.done = None);
     reset(cx);
-    until(&shell, cx, |s| s.done.is_some());
+    until(&shell, cx, |s| !s.background.stays());
     let said = stage.said();
     assert!(said.contains(&ToResident::Stay(1, false)), "{said:?}");
     assert!(
@@ -299,6 +300,45 @@ fn a_reset_turns_all_of_it_off(cx: &mut TestAppContext) {
             .any(|s| matches!(s, ToResident::Keys { keys: None, .. })),
         "{said:?}"
     );
+    // All of it is only said to be so when FinalTools has done its part.
+    assert_eq!(done(cx), None);
+    let heard = |heard, on| Now { heard, ..stays(on) };
+    hears(&shell, cx, ToWindow::Now(heard(1, true)));
+    assert_eq!(done(cx), Some(words::RESET_BUT_BACKGROUND.text()));
+    reset(cx);
+    until(&shell, cx, |s| !s.background.stays());
+    hears(&shell, cx, ToWindow::Now(heard(2, false)));
+    assert_eq!(done(cx), Some(words::RESET_DONE.text()));
+    // Where nothing stays there is nothing to wait for.
+    shell.update(cx, |s, _| s.done = None);
+    reset(cx);
+    until(&shell, cx, |s| s.done.is_some());
+    assert_eq!(done(cx), Some(words::RESET_DONE.text()));
+}
+
+/// What was taken back does not come with its answer after all.
+#[gpui::test]
+fn a_choice_that_is_taken_back_is_not_kept(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = start(&stage, cx, stays(false));
+    press(&shell, cx, KEYS_SWITCH);
+    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, b'K');
+    assert_eq!(stage.said().len(), 1, "the second waits");
+    shell.update_in(cx, |s, window, cx| s.choose_keys(false, window, cx));
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    assert_eq!(kept(&stage), 0);
+    assert!(!shell.update(cx, |s, _| s.settings.has_changes()));
+    // Windows is to have it back.
+    let none = ToResident::Keys {
+        number: 2,
+        keys: None,
+        anyway: true,
+    };
+    assert_eq!(stage.said(), [none]);
+    hears(&shell, cx, ToWindow::Keys(2, Ok(())));
+    assert!(stage.said().is_empty());
+    assert!(word(&shell, cx).is_empty());
 }
 
 #[gpui::test]

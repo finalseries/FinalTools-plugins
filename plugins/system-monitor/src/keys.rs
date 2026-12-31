@@ -55,8 +55,23 @@ choices! {
 
 /// One of [`CHOICES`], and not the first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
+#[serde(into = "u8", try_from = "u8")]
 pub struct Keys(u8);
+
+impl From<Keys> for u8 {
+    fn from(keys: Keys) -> u8 {
+        keys.0
+    }
+}
+
+/// What the other process says is no more than a number until it is known to be one of them.
+impl TryFrom<u8> for Keys {
+    type Error = &'static str;
+
+    fn try_from(choice: u8) -> Result<Keys, &'static str> {
+        Keys::of_choice(choice.into()).ok_or("no combination of keys")
+    }
+}
 
 /// Why something that was pressed is none of them (SM-REQ-929).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -180,6 +195,17 @@ mod tests {
         }
         assert_eq!(CHOICES.len(), 189);
         assert_eq!((Keys::of_choice(0), Keys::of_choice(189)), (None, None));
+    }
+
+    /// The other process may say any number.
+    #[test]
+    fn a_number_that_is_none_of_them_is_not_read_as_one() {
+        for n in 0..=u8::MAX {
+            let read = serde_json::from_str::<Keys>(&n.to_string()).ok();
+            assert_eq!(read, Keys::of_choice(n.into()), "{n}");
+        }
+        let last = Keys::of_choice(188).unwrap();
+        assert_eq!(serde_json::to_string(&last).unwrap(), "188");
     }
 
     #[test]

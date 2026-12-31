@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -12,6 +12,7 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -58,6 +59,7 @@ pub struct Listener {
 }
 
 impl Listener {
+    /// Hears all from when this returns. Whoever is not to do anything before that has to wait for it.
     pub fn at(process: u32) -> Listener {
         let is_over = Arc::<AtomicBool>::default();
         let own = is_over.clone();
@@ -69,10 +71,10 @@ impl Listener {
                 DebugActiveProcess(process).unwrap();
                 DebugSetProcessKillOnExit(false).unwrap();
             }
-            to.send(()).unwrap();
-            Debugger::new().runs(&own)
+            Debugger::new(to).runs(&own)
         });
-        begun.recv().unwrap();
+        let stops = begun.recv_timeout(Duration::from_secs(20));
+        stops.expect("it stops at the ways to the keyboard");
         Listener { is_over, thread }
     }
 
@@ -99,14 +101,17 @@ struct Debugger {
     ways: Vec<(usize, u8, Way)>,
     /// Whether it stops at them already.
     processes: HashMap<u32, (HANDLE, bool)>,
-    threads: HashMap<u32, HANDLE>,
+    /// Told when it does so in one.
+    begun: Sender<()>,
+    /// Each with its process.
+    threads: HashMap<u32, (HANDLE, u32)>,
     /// Those that do the first step, after which it stops there again.
     steps: HashMap<u32, usize>,
     asked: Vec<Asked>,
 }
 
 impl Debugger {
-    fn new() -> Debugger {
+    fn new(begun: Sender<()>) -> Debugger {
         // SAFETY: the names are written here, and the bytes are those of functions that are there.
         let ways = unsafe {
             let user = GetModuleHandleW(w!("user32.dll")).unwrap();
@@ -125,6 +130,7 @@ impl Debugger {
         Debugger {
             ways: ways.into(),
             processes: HashMap::new(),
+            begun,
             threads: HashMap::new(),
             steps: HashMap::new(),
             asked: Vec::new(),
@@ -133,7 +139,8 @@ impl Debugger {
 
     fn runs(mut self, is_over: &AtomicBool) -> Vec<Asked> {
         let mut event = DEBUG_EVENT::default();
-        while !is_over.load(Ordering::Relaxed) {
+        // None is left alone within a step: that would be its end.
+        while !is_over.load(Ordering::Relaxed) || !self.steps.is_empty() {
             // SAFETY: the place outlives the calls, and what is read of it is what Windows says it has.
             unsafe {
                 if WaitForDebugEvent(&mut event, 100).is_err() {
@@ -164,10 +171,11 @@ impl Debugger {
                 let info = event.u.CreateProcessInfo;
                 let _ = CloseHandle(info.hFile);
                 self.processes.insert(process, (info.hProcess, false));
-                self.threads.insert(thread, info.hThread);
+                self.threads.insert(thread, (info.hThread, process));
             }
             CREATE_THREAD_DEBUG_EVENT => {
-                self.threads.insert(thread, event.u.CreateThread.hThread);
+                let of = event.u.CreateThread.hThread;
+                self.threads.insert(thread, (of, process));
             }
             EXIT_THREAD_DEBUG_EVENT => {
                 self.threads.remove(&thread);
@@ -175,7 +183,8 @@ impl Debugger {
             }
             EXIT_PROCESS_DEBUG_EVENT => {
                 self.processes.remove(&process);
-                self.threads.remove(&thread);
+                self.threads.retain(|_, (_, of)| *of != process);
+                self.steps.remove(&thread);
             }
             LOAD_DLL_DEBUG_EVENT => {
                 let _ = CloseHandle(event.u.LoadDll.hFile);
@@ -204,6 +213,7 @@ impl Debugger {
             for (at, ..) in &self.ways {
                 assert!(puts(*handle, *at, 0xcc));
             }
+            let _ = self.begun.send(());
         }
     }
 
@@ -220,6 +230,7 @@ impl Debugger {
                 return DBG_EXCEPTION_NOT_HANDLED;
             };
             puts(handle, at, 0xcc);
+            self.others(process, thread, |of| ResumeThread(of));
             return DBG_CONTINUE;
         }
         if what.ExceptionCode != EXCEPTION_BREAKPOINT {
@@ -230,19 +241,41 @@ impl Debugger {
             // The one with which a debugger begins.
             return DBG_CONTINUE;
         };
-        let of = self.threads[&thread];
+        let of = self.threads[&thread].0;
         let mut registers = Registers(CONTEXT {
             ContextFlags: CONTEXT_FULL_AMD64,
             ..Default::default()
         });
         GetThreadContext(of, &mut registers.0).unwrap();
-        self.notes(process, handle, way, &registers.0);
-        puts(handle, at, first);
         registers.0.Rip = at as u64;
+        let is_of_it = |other: &u32| {
+            self.threads
+                .get(other)
+                .is_some_and(|(_, of)| *of == process)
+        };
+        if self.steps.keys().any(is_of_it) {
+            // Another one was here at the same moment and does its step while this one stands still. Then it comes again.
+            SetThreadContext(of, &registers.0).unwrap();
+            return DBG_CONTINUE;
+        }
+        self.notes(process, handle, way, &registers.0);
+        // Nobody else gets past while it does not stop here.
+        self.others(process, thread, |of| SuspendThread(of));
+        puts(handle, at, first);
         registers.0.EFlags |= 0x100;
         SetThreadContext(of, &registers.0).unwrap();
         self.steps.insert(thread, at);
         DBG_CONTINUE
+    }
+
+    /// All threads of the process but that one.
+    fn others(&self, process: u32, but: u32, does: impl Fn(HANDLE) -> u32) {
+        for (thread, (handle, of)) in &self.threads {
+            if *of == process && *thread != but {
+                // One that is about to end cannot be held, and does nothing any more.
+                does(*handle);
+            }
+        }
     }
 
     fn notes(&mut self, process: u32, handle: HANDLE, way: Way, with: &CONTEXT) {
@@ -285,13 +318,13 @@ fn puts(to: HANDLE, at: usize, byte: u8) -> bool {
     }
 }
 
-/// Does both, until it is ended.
+/// Does both once its input is at its end, until it is ended.
 pub fn spies() {
     unsafe extern "system" fn passes(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
         // SAFETY: what came is given on.
         unsafe { CallNextHookEx(None, code, w, l) }
     }
-    std::thread::sleep(Duration::from_millis(1500));
+    std::io::stdin().read_line(&mut String::new()).unwrap();
     // SAFETY: all outlive the calls, and the function lives as long as this program.
     unsafe {
         let own = GetModuleHandleW(None).unwrap();

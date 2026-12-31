@@ -73,7 +73,7 @@ pub fn run() {
     };
     system::hear_of_the_end_first();
     let private = system::is_private(folder.path());
-    diagnostics::start(folder.inner(diagnostics::FOLDER), false);
+    diagnostics::start(folder.inner(diagnostics::FOLDER));
     note(Event::Started);
     let before = running::look(&folder, system::runs);
     if before != Before::Well {

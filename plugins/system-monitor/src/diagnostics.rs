@@ -251,22 +251,20 @@ enum Ask {
 /// The way to the thread that writes.
 static WAY: Mutex<Option<Sender<Ask>>> = Mutex::new(None);
 
-/// Starts the thread. What was noted before is lost. With `lets_go` no file stays open between two notes: the program has two
-/// processes, and what one of them has open the other could not clear.
-pub fn start(folder: Folder, lets_go: bool) {
+/// Starts the thread. What was noted before is lost. No file stays open between two notes: the program has two processes. What
+/// one of them has open the other could not clear, and what one of them has filled the other would go on writing to.
+pub fn start(folder: Folder) {
     let (tx, rx) = channel();
     *WAY.lock().unwrap_or_else(PoisonError::into_inner) = Some(tx);
-    std::thread::spawn(move || work(Log::new(folder), lets_go, &rx));
+    std::thread::spawn(move || work(Log::new(folder), &rx));
 }
 
-fn work(mut log: Log, lets_go: bool, asks: &Receiver<Ask>) {
+fn work(mut log: Log, asks: &Receiver<Ask>) {
     for ask in asks {
         match ask {
             Ask::Note(event, time) => {
                 log.write(event, time);
-                if lets_go {
-                    log.file = None;
-                }
+                log.file = None;
             }
             Ask::Done(to) => drop(to.send(())),
             Ask::Summary(to) => drop(to.send(log.summary().ok())),
@@ -329,7 +327,7 @@ mod tests {
             None
         });
         let (tx, rx) = channel();
-        let writer = std::thread::spawn(move || work(Log::new(folder), false, &rx));
+        let writer = std::thread::spawn(move || work(Log::new(folder), &rx));
         tx.send(Ask::Note(Event::Started, 0)).unwrap();
         let (late, gone) = channel();
         drop(gone);
@@ -338,7 +336,7 @@ mod tests {
         let (done, reply) = channel();
         tx.send(Ask::Done(done)).unwrap();
         reply.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(lists.try_iter().count(), 1, "only to open the log");
+        assert_eq!(lists.try_iter().count(), 2, "only for the two notes");
         let text = std::fs::read_to_string(temp.0.join("log-000001.txt")).unwrap();
         assert!(text.ends_with("ended by=1\n"));
 

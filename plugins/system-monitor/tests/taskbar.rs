@@ -94,6 +94,28 @@ fn strikes(keys: &[VIRTUAL_KEY]) {
     pause(120);
 }
 
+/// Keys that are down until this is dropped, however that comes.
+struct Held(Vec<VIRTUAL_KEY>);
+
+impl Held {
+    fn new(keys: &[VIRTUAL_KEY]) -> Held {
+        let held = Held(keys.to_vec());
+        sends(&keys.iter().map(|k| stroke(*k, false)).collect::<Vec<_>>());
+        held
+    }
+
+    /// As a keyboard says it of the last one, over and over.
+    fn again(&self) {
+        sends(&[stroke(*self.0.last().unwrap(), false)]);
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        sends(&self.0.iter().map(|k| stroke(*k, true)).collect::<Vec<_>>());
+    }
+}
+
 const COMBINATION: [VIRTUAL_KEY; 4] = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_F11];
 
 /// Text as it comes from no key at all.
@@ -557,16 +579,32 @@ fn shot(of: RECT, called: &str) -> (Vec<u32>, usize) {
 }
 
 /// Windows light or dark, as its settings have it.
+const THEME: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+const LIGHT: [&str; 2] = ["SystemUsesLightTheme", "AppsUseLightTheme"];
+
+fn reg(args: &[&str]) -> Option<String> {
+    let done = std::process::Command::new("reg.exe").args(args).output();
+    let done = done.unwrap();
+    let is_done = done.status.success();
+    is_done.then(|| String::from_utf8_lossy(&done.stdout).into_owned())
+}
+
 fn has_theme(light: bool) {
-    let set = |name: &str| {
-        let path = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    has_themes([Some(light); 2]);
+}
+
+/// Each as it is said to be, and none where there was none.
+fn has_themes(all: [Option<bool>; 2]) {
+    for (name, light) in LIGHT.into_iter().zip(all) {
+        let Some(light) = light else {
+            let is_there = reg(&["query", THEME, "/v", name]).is_some();
+            assert!(!is_there || reg(&["delete", THEME, "/v", name, "/f"]).is_some());
+            continue;
+        };
         let to = if light { "1" } else { "0" };
-        let args = ["add", path, "/v", name, "/t", "REG_DWORD", "/d", to, "/f"];
-        let done = std::process::Command::new("reg.exe").args(args).output();
-        assert!(done.unwrap().status.success());
-    };
-    set("SystemUsesLightTheme");
-    set("AppsUseLightTheme");
+        let args = ["add", THEME, "/v", name, "/t", "REG_DWORD", "/d", to, "/f"];
+        assert!(reg(&args).is_some());
+    }
     // SAFETY: the text outlives the call, which waits for nobody for long.
     unsafe {
         let of = LPARAM(w!("ImmersiveColorSet").as_ptr() as isize);
@@ -581,6 +619,45 @@ fn has_theme(light: bool) {
             None,
         );
     }
+}
+
+/// The colours of Windows as they were, which they are again when this is dropped.
+struct Colours {
+    light: [Option<bool>; 2],
+    has_contrast: bool,
+}
+
+impl Colours {
+    fn now() -> Colours {
+        let is_light = |name| Some(reg(&["query", THEME, "/v", name])?.contains("0x1"));
+        Colours {
+            light: LIGHT.map(is_light),
+            has_contrast: is_contrast(),
+        }
+    }
+}
+
+impl Drop for Colours {
+    fn drop(&mut self) {
+        if is_contrast() != self.has_contrast {
+            has_contrast(self.has_contrast);
+            // Windows goes to a theme of its own first.
+            pause(8000);
+        }
+        has_themes(self.light);
+    }
+}
+
+fn is_contrast() -> bool {
+    let mut how = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let to = Some((&raw mut how).cast());
+    // SAFETY: the structure says its length and outlives the call.
+    unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, how.cbSize, to, Default::default()) }
+        .unwrap();
+    how.dwFlags.contains(HCF_HIGHCONTRASTON)
 }
 
 fn has_contrast(on: bool) {
@@ -614,14 +691,7 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
     has_icon(resident, true, TWO);
     let mut run = person.leaves();
     is_in_the_background(resident);
-    let was_light = std::process::Command::new("reg.exe")
-        .args([
-            "query",
-            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-        ])
-        .args(["/v", "SystemUsesLightTheme"])
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("0x1"));
+    let before = Colours::now();
     // How bright it is, from 0 to 255.
     let bright = |c: &u32| ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10;
     // `changes` is what is done to the colours, and all is as it should be two seconds after it. Where the icon is does not
@@ -673,7 +743,7 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
     pause(8000);
     // It goes back to a theme of Windows' own.
     looks("after-contrast", true, &|| has_theme(false));
-    has_theme(was_light);
+    drop(before);
     done.unwrap();
     quits(&mut run, resident);
 }
@@ -778,8 +848,10 @@ fn without_a_taskbar_it_stays() {
     let end = Instant::now() + seconds(120);
     while Instant::now() < end {
         assert!(is_there(resident) && windows(resident).is_empty());
+        assert!(taskbar().is_none(), "Windows made one by itself");
         pause(500);
     }
+    assert!(taskbar().is_none());
     let explorer = std::process::Command::new("explorer.exe").spawn();
     explorer_comes_back();
     has_icon(resident, true, TEN);
@@ -899,22 +971,20 @@ fn the_keys_bring_the_window_to_the_front() {
         pause(300);
         other.comes_first();
         let began = Instant::now();
-        if n < 2 {
+        // The last time they are held down for five seconds.
+        let held = (n == 2).then(|| Held::new(&COMBINATION));
+        if held.is_none() {
             strikes(&COMBINATION);
-        } else {
-            // Held down for five seconds.
-            sends(&COMBINATION.map(|key| stroke(key, false)));
         }
         let person = came_first(run, began);
-        if n == 2 {
+        if let Some(held) = held {
             let end = Instant::now() + seconds(5);
             while Instant::now() < end {
-                sends(&[stroke(VK_F11, false)]);
+                held.again();
                 pause(33);
                 assert_eq!(windows(resident).len(), 1);
             }
             assert_eq!(window_process(resident), Some(person.pid));
-            sends(&COMBINATION.map(|key| stroke(key, true)));
         }
         run = person.leaves();
     }
@@ -962,7 +1032,7 @@ fn the_keys_answer_no_question() {
     person.goes_to(&cancel);
     // Down since before.
     other.comes_first();
-    sends(&[stroke(VK_RETURN, false)]);
+    let held = Held::new(&[VK_RETURN]);
     strikes(&COMBINATION);
     until("the window in front", seconds(1), || {
         (front() == person.window).then_some(())
@@ -970,11 +1040,11 @@ fn the_keys_answer_no_question() {
     person.goes_to(&confirm(1));
     let end = Instant::now() + TWO;
     while Instant::now() < end {
-        sends(&[stroke(VK_RETURN, false)]);
+        held.again();
         pause(33);
     }
     assert!(is_asked(&person) && target.runs());
-    sends(&[stroke(VK_RETURN, true)]);
+    drop(held);
     pause(300);
     assert!(is_asked(&person) && target.runs());
     // The menu does not take it away either (SM-REQ-910).
@@ -1227,9 +1297,12 @@ fn nobody_listens_to_the_keyboard() {
     // One that does both is noted.
     let mut spy = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["spies", "--exact", "--ignored", "--nocapture"])
+        .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let heard = listener::Listener::at(spy.id());
+    // It has waited for that.
+    drop(spy.stdin.take());
     pause(3000);
     let all = heard.ends();
     spy.kill().and_then(|()| spy.wait()).unwrap();
@@ -1239,8 +1312,11 @@ fn nobody_listens_to_the_keyboard() {
 
     let place = Place::new("listens");
     place.unwish("behind");
+    // It does nothing before it is heard.
+    place.wish("waits");
     let mut run = place.launch_with(exe(), Some(true));
     let heard = listener::Listener::at(run.pid());
+    place.unwish("waits");
     run.tell(|h| h.open(None));
     let person = Person::at(run);
     let resident = person.resident;
