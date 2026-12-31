@@ -20,6 +20,7 @@ user.GetDC.restype = gdi.CreateCompatibleDC.restype = wintypes.HDC
 gdi.CreateCompatibleBitmap.restype = wintypes.HBITMAP
 gdi.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi.SelectObject.restype = wintypes.HGDIOBJ
 gdi.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
 gdi.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT, ctypes.c_void_p, ctypes.c_void_p,
                           wintypes.UINT]
@@ -59,11 +60,15 @@ def main() -> None:
     dwm.DwmGetWindowAttribute(window, 9, ctypes.byref(seen), ctypes.sizeof(seen))
     memory = gdi.CreateCompatibleDC(user.GetDC(None))
     bitmap = gdi.CreateCompatibleBitmap(user.GetDC(None), wide, high)
-    gdi.SelectObject(memory, bitmap)
-    user.PrintWindow(window, memory, 2)
+    before = gdi.SelectObject(memory, bitmap)
+    if not before or not user.PrintWindow(window, memory, 2):
+        raise SystemExit("the window did not draw itself")
+    # Its points can be read only once nothing draws on it.
+    gdi.SelectObject(memory, before)
     head = ctypes.create_string_buffer(struct.pack("IiiHHIIiiII", 40, wide, -high, 1, 32, 0, 0, 0, 0, 0, 0))
     points = ctypes.create_string_buffer(wide * high * 4)
-    gdi.GetDIBits(memory, bitmap, 0, high, points, head, 0)
+    if gdi.GetDIBits(memory, bitmap, 0, high, points, head, 0) != high:
+        raise SystemExit("the picture could not be read")
     whole_picture = Image.frombuffer("RGB", (wide, high), points.raw, "raw", "BGRX", 0, 1)
     # Nor the line around it, which is black in what the window says of itself.
     inner = [seen.left - whole.left + 2, seen.top - whole.top, seen.right - whole.left - 2, seen.bottom - whole.top - 2]
