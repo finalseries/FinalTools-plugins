@@ -35,11 +35,12 @@ use super::layout::{self, Area, BESIDE};
 use super::library::{self, Gone};
 use super::mail::Mail;
 use super::queue::{Busy, Queue, State};
+use super::sign_in::SignIn;
 use super::theme;
-use super::work::{self, News, Ways, STOPPED};
+use super::work::{self, News, Ways, SIGNED_OUT, STOPPED};
 use crate::api::Lane;
 use crate::wallet::Wallet;
-use account::{Sheet, SignIn};
+use account::Sheet;
 use large::Large;
 use motion::Moves;
 use shelf::Shelf;
@@ -151,6 +152,8 @@ pub struct Desk {
     ways: Ways,
     /// What there is to pay with.
     wallet: Wallet,
+    /// FinalTools has a page where that is changed.
+    apart: bool,
     kept: Kept,
     /// Where that is seen to, while it is open.
     sheet: Option<Sheet>,
@@ -227,7 +230,7 @@ impl Focusable for Desk {
 type Read = (String, Option<PathBuf>, Result<Vec<u8>, String>);
 
 impl Desk {
-    pub fn new(ways: Ways, window: &mut Window, cx: &mut Context<Self>) -> Desk {
+    pub fn new(ways: Ways, apart: bool, window: &mut Window, cx: &mut Context<Self>) -> Desk {
         app::dress(window);
         let mail: Mail<News> = Mail::default();
         let letters = mail.clone();
@@ -243,10 +246,16 @@ impl Desk {
                 // Whoever comes back to it is not to have it closed under their hands.
                 d.leaves = false;
                 // They may have been to Codex to sign in.
-                d.wallet = d.ways.safe.load();
+                d.came_back(cx);
                 d.read_shelf(cx);
                 cx.notify();
             }
+        })
+        .detach();
+        // The program may go on without it, for the settings.
+        cx.on_release(|d, _| {
+            d.sign_in.stop();
+            d.queue.stop(None);
         })
         .detach();
         let me = cx.weak_entity();
@@ -274,6 +283,7 @@ impl Desk {
             path: ways.book.fresh(),
             ways,
             wallet,
+            apart,
             kept,
             sheet: None,
             sign_in: SignIn::Idle,
@@ -1111,15 +1121,14 @@ impl Desk {
             News::Waits(job, seconds) => self.queue.goes(job, State::Waits(seconds)),
             News::Words(job) => self.queue.goes(job, State::Words),
             News::Goes(job) => self.queue.goes(job, State::Asked),
-            News::Code(number, code) => self.code_came(number, code),
+            News::Code(number, code) => self.sign_in.code_came(number, code),
             News::Signed(number, done) => self.signed(number, done, cx),
             News::Done(job, done) => {
                 let done = *done;
                 // The sign-in may have been renewed for it, or found to be over.
-                let signed_in = self.wallet.account().is_some();
-                self.wallet = self.ways.safe.load();
-                if signed_in && self.wallet.account().is_none() {
-                    self.say_with("ChatGPT 登录已失效", Some(After::Account), cx);
+                self.wallet_changed(cx);
+                if done.as_ref().is_err_and(|why| why == SIGNED_OUT) {
+                    self.signed_out(cx);
                 }
                 let file = done.as_ref().ok().map(|d| d.0.file.clone());
                 if let Some(over) = self.queue.over(job, file.as_deref()) {
@@ -1275,7 +1284,11 @@ impl Desk {
     fn leave_if_done(&mut self, cx: &mut Context<Self>) {
         // One that is not saved stays, with what it says.
         if self.leaves && self.queue.is_empty() && self.save(cx) {
-            cx.quit();
+            cx.defer(|cx| {
+                for window in cx.windows() {
+                    let _ = window.update(cx, |_, window, _| window.remove_window());
+                }
+            });
         }
     }
 }

@@ -116,6 +116,7 @@ pub struct Safe {
     writing: Arc<Mutex<()>>,
     renewing: Arc<Mutex<()>>,
     codex: Codex,
+    told: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl Safe {
@@ -125,12 +126,19 @@ impl Safe {
             writing: Arc::default(),
             renewing: Arc::default(),
             codex: Codex::default(),
+            told: None,
         }
     }
 
     /// With the sign-in of this Codex beside what is kept here.
     pub fn with(self, codex: Codex) -> Safe {
         Safe { codex, ..self }
+    }
+
+    /// `told` is called after each change that was kept, on the thread that made it.
+    pub fn telling(self, told: impl Fn() + Send + Sync + 'static) -> Safe {
+        let told = Some(Arc::new(told) as _);
+        Safe { told, ..self }
     }
 
     pub fn codex(&self) -> &Codex {
@@ -161,7 +169,7 @@ impl Safe {
 
     /// Changes what is there now, which another thread may have changed. Whole or not at all.
     pub fn change<T>(&self, how: impl FnOnce(&mut Wallet) -> T) -> io::Result<T> {
-        let _one = held(&self.writing);
+        let one = held(&self.writing);
         let before = self.read();
         let mut wallet = before.clone().unwrap_or_default();
         let out = how(&mut wallet);
@@ -177,6 +185,11 @@ impl Safe {
         let new = self.path.with_extension("new");
         fs::write(&new, bytes)?;
         fs::rename(&new, &self.path)?;
+        // Who hears of it reads it again.
+        drop(one);
+        if let Some(told) = &self.told {
+            told();
+        }
         Ok(out)
     }
 
