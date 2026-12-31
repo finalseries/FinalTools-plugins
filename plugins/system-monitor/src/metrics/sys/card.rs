@@ -61,9 +61,8 @@ pub struct Whole {
 pub struct Own {
     pub engines: Vec<u64>,
     pub taken: Taken,
-    /// In bytes.
-    pub dedicated: u64,
-    pub shared: u64,
+    /// Its own and what is borrowed of the computer's, in bytes. What the engines did is known also without it.
+    pub memory: Result<(u64, u64), Lack>,
 }
 
 /// What an engine is for, as its driver says.
@@ -211,14 +210,21 @@ pub fn sensors(card: &Card, about: &About) -> Result<Sensors, Lack> {
     )?;
     let caps = D3DKMT_ADAPTER_PERFDATACAPS::default();
     let caps = opened.ask(KMTQAITYPE_ADAPTERPERFDATA_CAPS, caps);
-    let draws = about.engines.iter().position(|e| *e == Engine::Draw);
-    let node = D3DKMT_NODE_PERFDATA {
-        NodeOrdinal: draws.unwrap_or(0) as u32,
-        ..Default::default()
-    };
-    let node = opened.ask(KMTQAITYPE_NODEPERFDATA, node);
+    // How fast another engine runs says nothing of the one that draws.
+    let node = drawing(&about.engines).and_then(|n| {
+        let of = D3DKMT_NODE_PERFDATA {
+            NodeOrdinal: n,
+            ..Default::default()
+        };
+        opened.ask(KMTQAITYPE_NODEPERFDATA, of).ok()
+    });
     let (caps, node) = (caps.unwrap_or_default(), node.unwrap_or_default());
     Ok(said(&of, &caps, &node))
+}
+
+fn drawing(engines: &[Engine]) -> Option<u32> {
+    let place = engines.iter().position(|e| *e == Engine::Draw);
+    place.map(|n| n as u32)
 }
 
 fn said(
@@ -302,7 +308,7 @@ pub fn of_process(card: &Card, borrowed: &[bool], process: &Process) -> Result<O
     };
     // SAFETY: the answer is of the kind asked for, and all of it numbers.
     let all = unsafe { all.ProcessAdapterInformation };
-    if all.NodeCount > MOST || all.NbSegments as usize > borrowed.len() {
+    if all.NodeCount > MOST {
         return Err(Lack::Unreasonable);
     }
     let engine = |n| {
@@ -312,8 +318,24 @@ pub fn of_process(card: &Card, borrowed: &[bool], process: &Process) -> Result<O
         Ok(of.RunningTime as u64)
     };
     let (engines, taken) = taken(|| (0..all.NodeCount).map(engine).collect::<Result<_, Lack>>());
+    Ok(Some(Own {
+        engines: engines?,
+        taken,
+        memory: memory_of(card, borrowed, process, all.NbSegments),
+    }))
+}
+
+fn memory_of(
+    card: &Card,
+    borrowed: &[bool],
+    process: &Process,
+    segments: u32,
+) -> Result<(u64, u64), Lack> {
+    if segments as usize > borrowed.len() {
+        return Err(Lack::Unreasonable);
+    }
     let (mut dedicated, mut shared) = (0_u64, 0_u64);
-    for (n, is_borrowed) in (0..all.NbSegments).zip(borrowed) {
+    for (n, is_borrowed) in (0..segments).zip(borrowed) {
         let kind = D3DKMT_QUERYSTATISTICS_PROCESS_SEGMENT;
         let of = ask(card, kind, Some(process), n).map_err(lack_of)?;
         // SAFETY: as above.
@@ -325,12 +347,7 @@ pub fn of_process(card: &Card, borrowed: &[bool], process: &Process) -> Result<O
         };
         *to = to.saturating_add(of.BytesCommitted);
     }
-    Ok(Some(Own {
-        engines: engines?,
-        taken,
-        dedicated,
-        shared,
-    }))
+    Ok((dedicated, shared))
 }
 
 #[cfg(test)]
@@ -354,6 +371,12 @@ mod tests {
         (of.Temperature, of.Power, node.Frequency) = (u32::MAX, u32::MAX, u64::MAX);
         let odd = said(&of, &caps, &node);
         assert_eq!((odd.temperature, odd.power, odd.clock), (None, None, None));
+    }
+
+    #[test]
+    fn only_the_engine_that_draws_says_how_fast_that_runs() {
+        assert_eq!(drawing(&[Engine::Copy, Engine::Draw]), Some(1));
+        assert_eq!(drawing(&[Engine::Decode, Engine::Copy]), None);
     }
 
     #[test]

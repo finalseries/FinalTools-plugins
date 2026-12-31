@@ -51,8 +51,10 @@ impl ProcessorReader {
         let (groups, taken) = read.inspect_err(|_| self.before = None)?;
         let mut processors = self.take(groups, taken, gap);
         if !self.is_brief {
-            let chip = self.chip.get_or_insert_with(|| Arc::new(chip::chip()));
-            processors.chip = chip.clone();
+            // What could not be read is asked for again.
+            let chip = self.chip.take().filter(|c| c.is_all());
+            let chip = chip.unwrap_or_else(|| Arc::new(chip::chip()));
+            processors.chip = self.chip.insert(chip).clone();
             processors.clock = self.clock(gap);
         }
         Ok(processors)

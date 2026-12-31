@@ -163,8 +163,9 @@ pub struct DiskReader {
     size: Fixed<u64>,
     before: Option<(Performance, Taken)>,
     lately: Lately,
-    /// The last one, and when it was asked for.
-    temperature: Fixed<(Temperature, Instant)>,
+    temperature: Fixed<Temperature>,
+    /// When it was asked for. That stays so while it sleeps.
+    asked: Option<Instant>,
     /// Nobody is shown it.
     is_brief: bool,
     slept: bool,
@@ -180,6 +181,7 @@ impl Default for DiskReader {
             before: None,
             lately: Lately::default(),
             temperature: Fixed::Unasked,
+            asked: None,
             is_brief: false,
             slept: false,
         }
@@ -272,12 +274,14 @@ impl DiskReader {
         let count = of.read.wrapping_add(of.written);
         self.lately.look(count, now).and_then(|()| {
             let is_old = |at| now.saturating_duration_since(at) >= Self::TEMPERATURE_STAYS;
-            if matches!(self.temperature, Fixed::Known((_, at)) if is_old(at)) {
+            // What it refused once is asked no more before it has slept.
+            let is_refused = matches!(self.temperature, Fixed::Refused(_));
+            if !is_refused && self.asked.is_none_or(is_old) {
+                self.asked = Some(now);
                 self.temperature = Fixed::Unasked;
+                self.temperature.ask(false, || disk.temperature());
             }
-            self.temperature
-                .ask(false, || Ok((disk.temperature()?, now)));
-            self.temperature.shown(Power::On).map(|(of, _)| of)
+            self.temperature.shown(Power::On)
         })
     }
 
@@ -671,7 +675,7 @@ mod tests {
         assert_eq!(look(true), (Shown::Reading, false));
         assert_eq!(look(false), unused);
         assert_eq!(look(true), (Shown::Value(40.), true));
-        for n in 1..30 {
+        for n in 1..29 {
             assert_eq!(look(false), (Shown::Value(40.), n % 10 == 0), "{n}");
         }
         for _ in 0..60 {
@@ -689,6 +693,14 @@ mod tests {
         assert_eq!(look(false), (Shown::Unavailable(Lack::Asleep), false));
         disk.power.set(Power::On);
         assert_eq!(look(true), (Shown::Reading, false));
+        assert_eq!(look(true), (Shown::Value(40.), true));
+        // Also when it has slept in between it is not asked again so soon.
+        disk.power.set(Power::Asleep);
+        assert_eq!(look(false), (Shown::Unavailable(Lack::Asleep), false));
+        disk.power.set(Power::On);
+        for n in 2..10 {
+            assert_eq!(look(true), (Shown::Reading, false), "{n}");
+        }
         assert_eq!(look(true), (Shown::Value(40.), true));
     }
 

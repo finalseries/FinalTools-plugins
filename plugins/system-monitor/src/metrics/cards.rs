@@ -231,8 +231,8 @@ fn had(before: Option<Option<Own>>, now: Option<&Own>, about: &About, gap: Durat
     let shares = shares(before.flatten().as_ref().map(at).as_ref(), &at(now), gap);
     Had {
         usage: busiest(&shares, &about.engines),
-        dedicated: Shown::Value(now.dedicated),
-        shared: Shown::Value(now.shared),
+        dedicated: now.memory.map(|(dedicated, _)| dedicated).into(),
+        shared: now.memory.map(|(_, shared)| shared).into(),
     }
 }
 
@@ -374,8 +374,7 @@ mod tests {
         let own = |at, time| Own {
             engines: vec![time],
             taken: clock.at(at),
-            dedicated: 7,
-            shared: 3,
+            memory: Ok((7, 3)),
         };
         assert_eq!(had(Some(None), None, &about, GAP), Had::NONE);
         assert_eq!(had(None, None, &about, GAP).usage, Shown::Reading);
@@ -392,6 +391,15 @@ mod tests {
             GAP,
         );
         assert_eq!(then.usage, Shown::Value((0.5, Engine::Other)));
+        // What it did is known also where its memory is not.
+        let less = Own {
+            memory: Err(Lack::Unknown),
+            ..own(1000, 5_000_000)
+        };
+        let then = had(Some(Some(own(0, 0))), Some(&less), &about, GAP);
+        assert_eq!(then.usage, Shown::Value((0.5, Engine::Other)));
+        let lack = Shown::Unavailable(Lack::Unknown);
+        assert_eq!((then.dedicated, then.shared), (lack, lack));
     }
 
     #[test]

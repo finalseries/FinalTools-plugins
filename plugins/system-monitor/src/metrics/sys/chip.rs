@@ -11,18 +11,41 @@ use windows::Win32::System::SystemInformation::*;
 
 use super::super::outside::{Outside, SHORT};
 use super::lack;
-use crate::source::Lack;
+use crate::source::{Lack, Shown};
 
 /// What stays the same as long as the computer runs.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Chip {
     pub name: Option<Outside>,
-    pub cores: u32,
+    pub cores: Shown<Cores>,
+    /// In hertz.
+    pub base: Option<u64>,
+}
+
+impl Default for Chip {
+    fn default() -> Chip {
+        Chip {
+            name: None,
+            cores: Shown::Reading,
+            base: None,
+        }
+    }
+}
+
+impl Chip {
+    /// Whether nothing would be won by asking again.
+    pub fn is_all(&self) -> bool {
+        self.name.is_some() && self.base.is_some() && matches!(self.cores, Shown::Value(_))
+    }
+}
+
+/// How many there are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cores {
+    pub all: u32,
     /// Of those, the ones made to save power, where there are two kinds.
     pub saving: u32,
     pub threads: u32,
-    /// In hertz.
-    pub base: Option<u64>,
 }
 
 const KEY: windows::core::PCWSTR = w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
@@ -60,15 +83,9 @@ pub fn chip() -> Chip {
     let end = name.iter().position(|u| *u == 0).unwrap_or(name.len());
     let text = String::from_utf16_lossy(&name[..end]);
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let kinds = cores();
-    let fastest = kinds.iter().map(|(class, _)| *class).max();
-    let count =
-        |of: &dyn Fn(u8) -> bool| kinds.iter().filter(|(class, _)| of(*class)).count() as u32;
     Chip {
         name: (named && !text.is_empty()).then(|| Outside::of(&text, SHORT)),
-        cores: count(&|_| true),
-        saving: count(&|class| Some(class) != fastest),
-        threads: kinds.iter().map(|(_, threads)| threads).sum(),
+        cores: cores().and_then(|kinds| counts(&kinds)).into(),
         base: (clocked && (1..20_000).contains(&megahertz)).then(|| hertz(megahertz.into())),
     }
 }
@@ -77,22 +94,31 @@ fn hertz(megahertz: u64) -> u64 {
     megahertz * 1_000_000
 }
 
+/// No computer is without any: then the answer was not understood.
+fn counts(kinds: &[(u8, u32)]) -> Result<Cores, Lack> {
+    let fastest = kinds.iter().map(|(class, _)| *class).max();
+    let fastest = fastest.ok_or(Lack::Unreasonable)?;
+    let saving = kinds.iter().filter(|(class, _)| *class != fastest);
+    Ok(Cores {
+        all: kinds.len() as u32,
+        saving: saving.count() as u32,
+        threads: kinds.iter().map(|(_, threads)| threads).sum(),
+    })
+}
+
 /// Of each core its kind, by a number that is the higher the more it does, and how many threads it has.
-fn cores() -> Vec<(u8, u32)> {
+fn cores() -> Result<Vec<(u8, u32)>, Lack> {
     let mut long = 0;
     // SAFETY: without a buffer it only says how long that has to be.
     let _ = unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, None, &mut long) };
     let mut words = vec![0_u64; (long as usize).div_ceil(8)];
     let buffer = Some(words.as_mut_ptr().cast());
     // SAFETY: the buffer is as long as said, aligned, and outlives the call.
-    if unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, &mut long) }
-        .is_err()
-    {
-        return Vec::new();
-    }
+    unsafe { GetLogicalProcessorInformationEx(RelationProcessorCore, buffer, &mut long) }
+        .map_err(|e| lack(e.code()))?;
     // SAFETY: the same buffer, which has no gaps.
     let bytes: &[u8] = unsafe { std::slice::from_raw_parts(words.as_ptr().cast(), long as usize) };
-    parts(bytes)
+    Ok(parts(bytes))
 }
 
 /// Each entry has what it is, its length, and then of a core: flags, its kind, 20 bytes of nothing, in how many groups it is,
@@ -278,14 +304,23 @@ mod tests {
         let all = [core(1, 0b11), core(0, 0b100)].concat();
         assert_eq!(parts(&all), [(1, 2), (0, 1)]);
         assert_eq!(parts(&all[..60]), [(1, 2)]);
+        let of = Cores {
+            all: 2,
+            saving: 1,
+            threads: 3,
+        };
+        assert_eq!(counts(&parts(&all)), Ok(of));
+        // Not that there are none.
+        assert_eq!(counts(&[]), Err(Lack::Unreasonable));
     }
 
     #[test]
     fn this_computers_processor_is_known() {
         let chip = chip();
-        assert!(chip.name.is_some() && chip.base.is_some());
-        assert!(chip.cores > 0 && chip.threads >= chip.cores && chip.saving < chip.cores);
-        assert_eq!(chip.threads, super::super::list::processor_count());
+        assert!(chip.is_all());
+        let cores = chip.cores.value().unwrap();
+        assert!(cores.all > 0 && cores.threads >= cores.all && cores.saving < cores.all);
+        assert_eq!(cores.threads, super::super::list::processor_count());
         let speed = Speed::open().unwrap();
         // Not every Windows counts it.
         if let Ok(first) = speed.read() {

@@ -9,20 +9,27 @@ const LONG: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub struct Lately {
-    counted: Option<u64>,
+    counted: Option<(u64, Instant)>,
     used: Option<Instant>,
 }
 
 impl Lately {
-    /// `count` stays what it is while nobody uses the device.
+    /// `count` grows while somebody uses the device. When in between that was is not known, so it was right after the last
+    /// look; and after too long without one, or when it counts from the beginning again, nothing is known of it.
     pub fn look(&mut self, count: u64, now: Instant) -> Shown<()> {
-        match self.counted.replace(count) {
-            None => return Shown::Reading,
-            Some(old) if old != count => self.used = Some(now),
-            Some(_) => {}
+        let is_recent = |at| now.saturating_duration_since(at) < LONG;
+        match self.counted.replace((count, now)) {
+            Some((old, at)) if is_recent(at) && old <= count => {
+                if old < count {
+                    self.used = Some(at);
+                }
+            }
+            _ => {
+                self.used = None;
+                return Shown::Reading;
+            }
         }
-        let is_used = |at| now.saturating_duration_since(at) < LONG;
-        match self.used.is_some_and(is_used) {
+        match self.used.is_some_and(is_recent) {
             true => Shown::Value(()),
             false => Shown::Unavailable(Lack::Unused),
         }
@@ -46,11 +53,16 @@ mod tests {
         assert_eq!(lately.look(5, at(0)), Shown::Reading);
         assert_eq!(lately.look(5, at(1)), unused);
         assert_eq!(lately.look(6, at(2)), Shown::Value(()));
-        assert_eq!(lately.look(6, at(31)), Shown::Value(()));
-        assert_eq!(lately.look(6, at(32)), unused);
-        // It counts from 0 again: something was done.
-        assert_eq!(lately.look(0, at(33)), Shown::Value(()));
+        // It was used at some time after the first second.
+        assert_eq!(lately.look(6, at(30)), Shown::Value(()));
+        assert_eq!(lately.look(6, at(31)), unused);
+        // It counts from 0 again: when that was is not known.
+        assert_eq!(lately.look(0, at(32)), Shown::Reading);
+        assert_eq!(lately.look(0, at(33)), unused);
+        // Nobody looked for a while, as after a pause: that may have been long ago.
+        assert_eq!(lately.look(1, at(63)), Shown::Reading);
+        assert_eq!(lately.look(1, at(64)), unused);
         lately.forget();
-        assert_eq!(lately.look(9, at(34)), Shown::Reading);
+        assert_eq!(lately.look(9, at(65)), Shown::Reading);
     }
 }

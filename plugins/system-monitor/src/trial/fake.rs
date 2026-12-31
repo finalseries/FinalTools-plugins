@@ -26,7 +26,7 @@ use crate::metrics::disks::{Disk, Kind, Space};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::rate::sum;
 use crate::metrics::sys::card::{About, Engine, Kind as Of, Sensors};
-use crate::metrics::sys::chip::Chip;
+use crate::metrics::sys::chip::{Chip, Cores};
 use crate::metrics::sys::computer::Memory;
 use crate::metrics::sys::device::Temperature;
 use crate::metrics::sys::plug::{By, Card, Disk as There, Plugged, Volume};
@@ -181,9 +181,11 @@ pub fn processors() -> Option<Result<Processors, Lack>> {
     };
     let chip = Chip {
         name: Some(Outside::of("Example Processor 12", SHORT)),
-        cores: 12,
-        saving: 4,
-        threads: 20,
+        cores: Shown::Value(Cores {
+            all: 12,
+            saving: 4,
+            threads: 20,
+        }),
         base: Some(3_600_000_000),
     };
     Some(Ok(Processors {
