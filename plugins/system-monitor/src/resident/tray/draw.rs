@@ -215,20 +215,22 @@ pub fn draws(window: HWND, l: LPARAM) -> LRESULT {
         else {
             return LRESULT(0);
         };
+        // All of it is to be as it was found.
+        let before = SaveDC(of.hDC);
         let is_chosen = of.itemState.0 & ODS_SELECTED.0 != 0;
         let brush = CreateSolidBrush(if is_chosen { CHOSEN } else { BEHIND });
         FillRect(of.hDC, &of.rcItem, brush);
         let _ = DeleteObject(brush.into());
         let dpi = GetDpiForWindow(window).max(96);
         let font = font(dpi, is_bold(of.itemID));
-        let before = SelectObject(of.hDC, font.into());
+        SelectObject(of.hDC, font.into());
         SetBkMode(of.hDC, TRANSPARENT);
         SetTextColor(of.hDC, TEXT);
         let mut room = of.rcItem;
         room.left += (18 * dpi / 96) as i32;
         let how = DT_SINGLELINE | DT_VCENTER | DT_LEFT;
         DrawTextW(of.hDC, &mut text, &mut room, how);
-        SelectObject(of.hDC, before);
+        let _ = RestoreDC(of.hDC, before);
         let _ = DeleteObject(font.into());
     }
     LRESULT(1)

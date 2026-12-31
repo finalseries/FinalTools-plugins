@@ -395,6 +395,14 @@ impl Settings {
             })
     }
 
+    /// The choice as it is kept, whatever was changed since. None if that cannot be read.
+    pub fn on_disk(&self, item: usize) -> Option<usize> {
+        match &self.state {
+            State::Ready(ready) => Some(ready.values[item]),
+            _ => None,
+        }
+    }
+
     pub fn is_unsaved(&self, item: usize) -> bool {
         self.failure.is_some() && self.changes.contains_key(&item)
     }

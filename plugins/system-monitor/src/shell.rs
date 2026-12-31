@@ -73,8 +73,9 @@ pub enum Letter {
     Keeper(Answer),
     /// From the process that has the icon.
     Resident(ToWindow),
-    /// Pressed in the field for a combination: the key, what was held with it, and whether that was the key of Windows, too.
-    Pressed(u16, With, bool),
+    /// Pressed in the field for a combination: which choosing that was for, the key, what was held with it, and whether that
+    /// was the key of Windows, too.
+    Pressed(u64, u16, With, bool),
     News(News),
     /// How much there is in the log.
     Log(Option<Summary>),
@@ -402,8 +403,8 @@ impl Shell {
             system::listen_to_keys(
                 own,
                 background.listens.clone(),
-                move |key, with, windows| {
-                    to.send(Letter::Pressed(key, with, windows));
+                move |number, key, with, windows| {
+                    to.send(Letter::Pressed(number, key, with, windows));
                 },
             );
             let to = mail.clone();
@@ -591,7 +592,11 @@ impl Shell {
                 }
             }
             Letter::Resident(what) => self.heard_resident(what, window, cx),
-            Letter::Pressed(key, with, windows) => self.try_keys(with, key, windows, cx),
+            Letter::Pressed(number, key, with, windows) => {
+                if self.background.chooses(number) {
+                    self.try_keys(with, key, windows, cx);
+                }
+            }
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
             Letter::Startup => return self.read_startup(window, cx),

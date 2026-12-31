@@ -380,6 +380,18 @@ fn finaltools_ends_it_in_time() {
 }
 
 #[test]
+fn asked_to_end_twice_it_takes_no_longer() {
+    let mut case = Case::opened(true);
+    case.take(Event::Quit);
+    let end = case.life.due();
+    case.after(QUITS / 2);
+    case.take(Event::Quit);
+    assert_eq!(case.life.due(), end);
+    case.after(QUITS / 2);
+    assert!(case.life.is_over() && case.life.hands.killed == 1);
+}
+
+#[test]
 fn a_new_taskbar_gets_one_icon() {
     let mut case = Case::opened(true);
     case.gone();
@@ -512,6 +524,53 @@ fn after_changes_that_were_given_up_the_kept_keys_count() {
     case.take(Event::Icon(Press::Open));
     case.take(Event::Read(2, Some(None)));
     assert_eq!(case.now().keys.wanted, None);
+}
+
+#[test]
+fn what_was_given_up_does_not_count_when_the_settings_cannot_be_read() {
+    let chooses = |case: &mut Case, keys| {
+        case.says(ToResident::Keys {
+            number: 1,
+            keys: Some(keys),
+            anyway: false,
+        })
+    };
+    let mut case = Case::new(false, Some(true));
+    case.life.begin(Some(M), case.at);
+    case.open();
+    chooses(&mut case, N);
+    case.gone();
+    assert_eq!(case.life.hands.keys, Some(N));
+    case.take(Event::Read(1, None));
+    assert_eq!(
+        (case.life.hands.keys, case.now().keys.wanted),
+        (Some(M), Some(M))
+    );
+    // One that was kept by the window is the one.
+    case.take(Event::Keys);
+    chooses(&mut case, N);
+    case.says(ToResident::Kept(Some(N)));
+    case.gone();
+    case.take(Event::Read(2, None));
+    assert_eq!(
+        (case.life.hands.keys, case.now().keys.wanted),
+        (Some(N), Some(N))
+    );
+}
+
+#[test]
+fn the_settings_are_read_only_for_a_program_that_may_stay() {
+    for (elevated, stays) in [(false, None), (false, Some(false)), (true, Some(true))] {
+        let mut case = Case::new(elevated, stays);
+        case.open();
+        case.gone();
+        assert!(case.life.is_over() && case.life.hands.reads.is_empty());
+    }
+    // FinalTools has not answered yet.
+    let mut case = Case::opened(false);
+    case.says(ToResident::Stay(1, true));
+    case.gone();
+    assert_eq!(case.life.hands.reads, [1]);
 }
 
 #[test]

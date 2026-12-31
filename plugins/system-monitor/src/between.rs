@@ -39,6 +39,9 @@ pub enum ToResident {
         keys: Option<Keys>,
         anyway: bool,
     },
+    /// The combination in the settings as they are kept, whenever that is another one: what counts if they cannot be read once
+    /// the window is gone.
+    Kept(Option<Keys>),
     /// Whether the program is to stay when its window is closed. With a number, for [`Now::heard`].
     Stay(u64, bool),
     /// After [`ToWindow::End`]: the person is asked about changes that cannot be kept.

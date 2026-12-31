@@ -55,7 +55,13 @@ impl Asked {
 
 pub struct Listener {
     is_over: Arc<AtomicBool>,
-    thread: JoinHandle<Vec<Asked>>,
+    thread: JoinHandle<Heard>,
+}
+
+pub struct Heard {
+    pub asked: Vec<Asked>,
+    /// The processes in which it stopped at all the ways, from before they could go any of them.
+    pub processes: Vec<u32>,
 }
 
 impl Listener {
@@ -78,7 +84,7 @@ impl Listener {
         Listener { is_over, thread }
     }
 
-    pub fn ends(self) -> Vec<Asked> {
+    pub fn ends(self) -> Heard {
         self.is_over.store(true, Ordering::Relaxed);
         self.thread.join().unwrap()
     }
@@ -107,7 +113,7 @@ struct Debugger {
     threads: HashMap<u32, (HANDLE, u32)>,
     /// Those that do the first step, after which it stops there again.
     steps: HashMap<u32, usize>,
-    asked: Vec<Asked>,
+    heard: Heard,
 }
 
 impl Debugger {
@@ -133,11 +139,14 @@ impl Debugger {
             begun,
             threads: HashMap::new(),
             steps: HashMap::new(),
-            asked: Vec::new(),
+            heard: Heard {
+                asked: Vec::new(),
+                processes: Vec::new(),
+            },
         }
     }
 
-    fn runs(mut self, is_over: &AtomicBool) -> Vec<Asked> {
+    fn runs(mut self, is_over: &AtomicBool) -> Heard {
         let mut event = DEBUG_EVENT::default();
         // None is left alone within a step: that would be its end.
         while !is_over.load(Ordering::Relaxed) || !self.steps.is_empty() {
@@ -159,7 +168,7 @@ impl Debugger {
             // SAFETY: a call by value.
             let _ = unsafe { DebugActiveProcessStop(*process) };
         }
-        self.asked
+        self.heard
     }
 
     /// # Safety
@@ -179,7 +188,8 @@ impl Debugger {
             }
             EXIT_THREAD_DEBUG_EVENT => {
                 self.threads.remove(&thread);
-                self.steps.remove(&thread);
+                // Another one of the process can end it in the middle of its step.
+                self.stepped(process, thread);
             }
             EXIT_PROCESS_DEBUG_EVENT => {
                 self.processes.remove(&process);
@@ -213,8 +223,22 @@ impl Debugger {
             for (at, ..) in &self.ways {
                 assert!(puts(*handle, *at, 0xcc));
             }
+            self.heard.processes.push(process);
             let _ = self.begun.send(());
         }
+    }
+
+    /// That thread's step is over, however it ended: it stops there again, and the others go on. Whether there was one.
+    fn stepped(&mut self, process: u32, thread: u32) -> bool {
+        let Some(at) = self.steps.remove(&thread) else {
+            return false;
+        };
+        if let Some((handle, _)) = self.processes.get(&process) {
+            puts(*handle, at, 0xcc);
+        }
+        // SAFETY: they are held by this one, and their handles are open.
+        self.others(process, thread, |of| unsafe { ResumeThread(of) });
+        true
     }
 
     /// # Safety
@@ -226,12 +250,10 @@ impl Debugger {
             return DBG_EXCEPTION_NOT_HANDLED;
         };
         if what.ExceptionCode == EXCEPTION_SINGLE_STEP {
-            let Some(at) = self.steps.remove(&thread) else {
-                return DBG_EXCEPTION_NOT_HANDLED;
+            return match self.stepped(process, thread) {
+                true => DBG_CONTINUE,
+                false => DBG_EXCEPTION_NOT_HANDLED,
             };
-            puts(handle, at, 0xcc);
-            self.others(process, thread, |of| ResumeThread(of));
-            return DBG_CONTINUE;
         }
         if what.ExceptionCode != EXCEPTION_BREAKPOINT {
             return DBG_EXCEPTION_NOT_HANDLED;
@@ -280,7 +302,7 @@ impl Debugger {
 
     fn notes(&mut self, process: u32, handle: HANDLE, way: Way, with: &CONTEXT) {
         if way != Way::Raw {
-            self.asked.push(Asked::Hook {
+            self.heard.asked.push(Asked::Hook {
                 process,
                 kind: with.Rcx as i32,
                 thread: if way == Way::Hook {
@@ -295,7 +317,7 @@ impl Debugger {
             let mut one = [0; size_of::<RAWINPUTDEVICE>()];
             assert!(reads(handle, with.Rcx as usize + n * one.len(), &mut one));
             let short = |at: usize| u16::from_le_bytes([one[at], one[at + 1]]);
-            self.asked.push(Asked::Raw {
+            self.heard.asked.push(Asked::Raw {
                 process,
                 device: (short(0), short(2)),
                 flags: u32::from(short(4)) | u32::from(short(6)) << 16,

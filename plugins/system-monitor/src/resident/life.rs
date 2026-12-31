@@ -97,6 +97,8 @@ pub struct Life<H> {
     host: Option<u32>,
     parent: Option<u32>,
     now: Now,
+    /// The combination in the settings, as far as is known here. What the window goes by may not be kept yet.
+    kept: Option<Keys>,
     /// What the window knows of it.
     told: Now,
     /// Until when FinalTools is waited for, and what it was asked.
@@ -139,6 +141,7 @@ impl<H: Hands> Life<H> {
             host,
             parent,
             now,
+            kept: None,
             told: now,
             answer: None,
             sent: None,
@@ -158,6 +161,7 @@ impl<H: Hands> Life<H> {
 
     /// Without a window, as FinalTools starts it with itself: `keys` are those of the settings.
     pub fn begin(&mut self, keys: Option<Keys>, at: Instant) {
+        self.kept = keys;
         self.chosen(keys);
         self.settle(at);
     }
@@ -238,10 +242,11 @@ impl<H: Hands> Life<H> {
             }
             Event::Read(after, keys) => {
                 // One that is open by now has said what it goes by, and after another they are read once more.
-                let keys = keys.filter(|_| self.window.is_none() && after == self.windows);
-                if let Some(keys) = keys {
-                    if keys != self.now.keys.wanted || self.now.keys.why.is_some() {
-                        self.chosen(keys);
+                if self.window.is_none() && after == self.windows {
+                    // If they cannot be read, what was given up is not to count for that.
+                    self.kept = keys.unwrap_or(self.kept);
+                    if self.kept != self.now.keys.wanted || self.now.keys.why.is_some() {
+                        self.chosen(self.kept);
                     }
                 }
             }
@@ -251,6 +256,8 @@ impl<H: Hands> Life<H> {
                     (self.next, self.refused) = (Some(at), None);
                 }
             }
+            // Said once more it gives no more time.
+            Event::Quit if self.quits => {}
             Event::Quit => {
                 self.quits = true;
                 self.hands.says(ToWindow::Quit);
@@ -277,6 +284,7 @@ impl<H: Hands> Life<H> {
                 let done = self.ask_for(keys, anyway);
                 self.hands.says(ToWindow::Keys(number, done));
             }
+            ToResident::Kept(keys) => self.kept = keys,
             ToResident::Stay(number, on) => {
                 self.now.heard = number;
                 if self.now.stays.is_some() {
@@ -383,11 +391,13 @@ impl<H: Hands> Life<H> {
 
     fn gone(&mut self) {
         let shows = self.window.take().and_then(|w| w.shows);
+        // Or it is over now, and nobody needs them.
+        let may_stay = self.now.stays == Some(true) || self.answer.is_some();
         match (shows, self.end) {
             // It was asked for as the window was closing already.
             (Some((_, to_background)), End::No) => self.start(false, to_background),
             // What was not kept is not to count either.
-            (None, End::No) => self.hands.reads(self.windows),
+            (None, End::No) if may_stay && !self.elevated => self.hands.reads(self.windows),
             _ => {}
         }
     }

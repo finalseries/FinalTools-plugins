@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::*;
+use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::Accessibility::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::{Shell_NotifyIconGetRect, NOTIFYICONIDENTIFIER};
@@ -789,6 +790,17 @@ fn explorer_comes_back() {
     });
 }
 
+/// Has Explorer there again when it goes, however the test ends.
+struct ExplorerAgain;
+
+impl Drop for ExplorerAgain {
+    fn drop(&mut self) {
+        if taskbar().is_none() {
+            let _ = std::process::Command::new("explorer.exe").spawn();
+        }
+    }
+}
+
 /// SM-EDGE-901.
 #[test]
 #[ignore = "only in a virtual machine"]
@@ -839,6 +851,7 @@ fn without_a_taskbar_it_stays() {
     has_icon(resident, true, TWO);
     let mut run = person.leaves();
     is_in_the_background(resident);
+    let again = ExplorerAgain;
     // The way out for whoever looks into Explorer: it is not started again.
     // SAFETY: a message without pointers.
     unsafe { PostMessageW(taskbar(), WM_USER + 436, WPARAM(0), LPARAM(0)).unwrap() };
@@ -852,10 +865,9 @@ fn without_a_taskbar_it_stays() {
         pause(500);
     }
     assert!(taskbar().is_none());
-    let explorer = std::process::Command::new("explorer.exe").spawn();
+    drop(again);
     explorer_comes_back();
     has_icon(resident, true, TEN);
-    drop(explorer);
     quits(&mut run, resident);
 }
 
@@ -1194,6 +1206,29 @@ fn an_administrators_has_no_icon_and_does_not_stay() {
     is_gone_in(run.pid(), seconds(5));
 }
 
+/// A process whose end can be seen after the one that started it is gone, too.
+struct OfWindow(u32, HANDLE);
+
+impl OfWindow {
+    fn new(pid: u32) -> Option<OfWindow> {
+        // SAFETY: a call by value; the handle is closed below.
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok()?;
+        Some(OfWindow(pid, handle))
+    }
+
+    fn is_gone_in(&self, limit: Duration) -> bool {
+        // SAFETY: the handle is open.
+        unsafe { WaitForSingleObject(self.1, limit.as_millis() as u32) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for OfWindow {
+    fn drop(&mut self) {
+        // SAFETY: opened above, and closed once.
+        let _ = unsafe { CloseHandle(self.1) };
+    }
+}
+
 /// The fourth of the automatic checks: a hundred steps in any order, and there is always a way in or no program.
 #[test]
 #[ignore = "only in a virtual machine, takes half an hour"]
@@ -1213,6 +1248,8 @@ fn there_is_a_way_in_or_no_program() {
     let mut stays = true;
     let mut run: Option<Run> = None;
     let mut fails = false;
+    // Those of this program so far.
+    let mut had: Vec<OfWindow> = Vec::new();
     for n in 0..100 {
         let step = any(12);
         let was = run.as_ref().map(Run::pid);
@@ -1263,9 +1300,17 @@ fn there_is_a_way_in_or_no_program() {
         // As long as it waits for an icon it has a minute for that.
         let limit = seconds(if fails { 80 } else { 15 });
         let began = Instant::now();
+        let mut notes = || {
+            let new = window_process(resident).filter(|new| had.iter().all(|h| h.0 != *new));
+            had.extend(new.and_then(OfWindow::new));
+        };
         // A window that is about to close is no way in.
-        pause(1200);
+        for _ in 0..12 {
+            notes();
+            pause(100);
+        }
         until(&format!("{n}: a way in after “{what}”"), limit, || {
+            notes();
             let is = !is_there(resident)
                 || !windows(resident).is_empty()
                 // Only a new one fails: one from before is there still, and leads in.
@@ -1277,7 +1322,9 @@ fn there_is_a_way_in_or_no_program() {
             began.elapsed()
         );
         if !is_there(resident) {
-            assert!(windows(resident).is_empty());
+            for one in had.drain(..) {
+                assert!(one.is_gone_in(TWO), "{n}: its window's process is there");
+            }
             run = None;
         }
     }
@@ -1295,17 +1342,18 @@ fn nobody_listens_to_the_keyboard() {
     only_where_it_can_be_set_back();
     let reads = Reads::new();
     // One that does both is noted.
-    let mut spy = std::process::Command::new(std::env::current_exe().unwrap())
+    let spy = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["spies", "--exact", "--ignored", "--nocapture"])
+        .env(SPIES, "1")
         .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let heard = listener::Listener::at(spy.id());
+        .spawn();
+    let mut spy = Spy(spy.unwrap());
+    let heard = listener::Listener::at(spy.0.id());
     // It has waited for that.
-    drop(spy.stdin.take());
+    drop(spy.0.stdin.take());
     pause(3000);
-    let all = heard.ends();
-    spy.kill().and_then(|()| spy.wait()).unwrap();
+    let listener::Heard { asked: all, .. } = heard.ends();
+    drop(spy);
     println!("the spy: {all:?}");
     assert!(all.iter().any(listener::Asked::is_hook_of_the_keyboard));
     assert!(all.iter().any(listener::Asked::is_keyboard_from_afar));
@@ -1320,6 +1368,7 @@ fn nobody_listens_to_the_keyboard() {
     run.tell(|h| h.open(None));
     let person = Person::at(run);
     let resident = person.resident;
+    let first = person.pid;
     for page in [
         words::PROCESSES,
         words::PERFORMANCE,
@@ -1356,11 +1405,18 @@ fn nobody_listens_to_the_keyboard() {
     }
     clicks(middle(reads.icon(words::TRAY_BACKGROUND)), false);
     let mut person = Person::at(run);
+    let second = person.pid;
     person.presses(&t(words::ABOUT));
     pause(1000);
     quits(person.run(), resident);
-    let all = heard.ends();
-    println!("this program: {all:?}");
+    let listener::Heard {
+        asked: all,
+        processes,
+    } = heard.ends();
+    println!("this program: {all:?}, of {processes:?}");
+    for of in [resident, first, second] {
+        assert!(processes.contains(&of), "{of} was not heard");
+    }
     assert!(all.iter().all(|a| !a.is_hook_of_the_keyboard()));
     assert!(all.iter().all(|a| !a.is_keyboard_from_afar()));
     // Nor is it anywhere in what is kept.
@@ -1378,10 +1434,26 @@ fn nobody_listens_to_the_keyboard() {
     }
 }
 
+/// Says to [`spies`] that it is meant.
+const SPIES: &str = "SM_SPIES";
+
+/// The program that does it, which is not to stay however the test ends.
+struct Spy(std::process::Child);
+
+impl Drop for Spy {
+    fn drop(&mut self) {
+        let _ = self.0.kill().and_then(|()| self.0.wait());
+    }
+}
+
 /// A program that listens to the keyboard wherever the person is, in both ways.
 #[test]
 #[ignore = "only for the tests to start"]
 fn spies() {
+    // It never ends by itself, so all the tests of this file in a row are not to come to it.
+    if std::env::var_os(SPIES).is_none() {
+        return;
+    }
     only_where_it_can_be_set_back();
     listener::spies();
 }

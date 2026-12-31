@@ -37,8 +37,9 @@ const WITHS: [Word; 3] = [
 pub struct Background {
     way: Way,
     now: Now,
-    /// The combination is being chosen.
+    /// The combination is being chosen, and how often that was begun.
     is_choosing: bool,
+    choosings: u64,
     /// Of the list.
     with: With,
     /// What was asked of the other process, by its number, and what is to be asked when that is answered: one after the
@@ -53,8 +54,10 @@ pub struct Background {
     of_stay: SharedString,
     /// The settings were begun anew, and FinalTools has not said yet that nothing stays.
     is_reset: bool,
-    /// The keyboard is in the field.
-    pub listens: Rc<Cell<bool>>,
+    /// The keyboard is in the field, and which choosing it is for.
+    pub listens: Rc<Cell<Option<u64>>>,
+    /// The combination in the settings as they are kept, which the other process was told of last.
+    kept: Option<Keys>,
     /// All of the program is to end, and not only the window.
     ends_all: bool,
 }
@@ -77,6 +80,7 @@ impl Background {
             way,
             now,
             is_choosing: false,
+            choosings: 0,
             with: [false; 3],
             asked: None,
             next: None,
@@ -86,6 +90,8 @@ impl Background {
             of_stay: SharedString::default(),
             is_reset: false,
             listens: Rc::default(),
+            // It goes by the one that is kept while there is no window.
+            kept: now.keys.wanted,
             ends_all: false,
         }
     }
@@ -93,6 +99,11 @@ impl Background {
     /// Whether the program is to stay, as far as anybody has said.
     fn stays(&self) -> bool {
         self.now.asked.or(self.now.stays) == Some(true)
+    }
+
+    /// Whether what was pressed during that choosing is still for it. It may have been given up since, or done.
+    pub fn chooses(&self, number: u64) -> bool {
+        self.is_choosing && self.choosings == number
     }
 
     fn ask(&mut self, asked: Asked) {
@@ -210,6 +221,11 @@ impl Shell {
     /// or begun anew.
     pub(super) fn sync_keys(&mut self) {
         let background = &mut self.background;
+        if let Some(kept) = self.settings.on_disk(SHORTCUT).map(Keys::of_choice) {
+            if std::mem::replace(&mut background.kept, kept) != kept {
+                background.way.say(ToResident::Kept(kept));
+            }
+        }
         // What cannot be read now is not that there is none.
         if self.settings.is_locked() || background.asked.is_some() {
             return;
@@ -336,6 +352,7 @@ impl Shell {
             self.background.takes_back();
         }
         self.background.is_choosing = is;
+        self.background.choosings += u64::from(is);
         // Nothing is filled in beforehand (SM-REQ-927).
         self.background.with = [false; 3];
         self.background.of_keys = SharedString::default();
@@ -372,8 +389,10 @@ impl Shell {
         if let Some((_, asked)) = &mut self.background.asked {
             *asked = Asked::Void;
         }
-        self.background.is_reset = self.background.stays();
-        if self.background.is_reset {
+        // Turned off a moment ago it is not off before FinalTools has said so.
+        let now = &self.background.now;
+        self.background.is_reset = now.asked.is_some() || now.stays == Some(true);
+        if self.background.stays() {
             self.background.ask_to_stay(false);
         }
         !self.background.is_reset
@@ -444,7 +463,8 @@ impl Shell {
     pub(super) fn hears_keys(&self, window: &Window) {
         let at = self.controls.borrow().focused(window);
         let hears = self.asking.is_none() && at.is_some_and(|a| a == FIELD);
-        self.background.listens.set(hears);
+        let number = self.background.choosings;
+        self.background.listens.set(hears.then_some(number));
     }
 
     pub(super) fn background_card(&self, cx: &mut Context<Self>) -> impl IntoElement {

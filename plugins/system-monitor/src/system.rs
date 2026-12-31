@@ -734,10 +734,11 @@ pub fn listen(window: HWND, listener: impl Fn(News) + 'static) {
 /// GPUI has another letter for some, by what they would write.
 pub fn listen_to_keys(
     window: HWND,
-    listens: Rc<Cell<bool>>,
-    heard: impl Fn(u16, [bool; 3], bool) + 'static,
+    listens: Rc<Cell<Option<u64>>>,
+    heard: impl Fn(u64, u16, [bool; 3], bool) + 'static,
 ) {
-    type To = (Rc<Cell<bool>>, Box<dyn Fn(u16, [bool; 3], bool)>);
+    type Heard = dyn Fn(u64, u16, [bool; 3], bool);
+    type To = (Rc<Cell<Option<u64>>>, Box<Heard>);
     unsafe extern "system" fn hear(
         window: HWND,
         message: u32,
@@ -748,13 +749,13 @@ pub fn listen_to_keys(
     ) -> LRESULT {
         // SAFETY: the box made below, which is never let go: there is one window for as long as the process.
         let (listens, heard) = unsafe { &*(to as *const To) };
-        if listens.get() {
+        if let Some(number) = listens.get() {
             match message {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     if let Some((key, with, windows)) = pressed(w, l) {
                         // Held down it is one.
                         if l.0 & 1 << 30 == 0 {
-                            heard(key, with, windows);
+                            heard(number, key, with, windows);
                         }
                         return LRESULT(0);
                     }
