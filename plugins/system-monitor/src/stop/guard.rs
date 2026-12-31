@@ -264,6 +264,7 @@ mod tests {
             api: 1,
             data_dir: "C:\\x".into(),
             dark: false,
+            language: "zh-CN".into(),
             gauges: true,
             strip: true,
             blocks: true,
