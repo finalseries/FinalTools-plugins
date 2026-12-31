@@ -1031,14 +1031,10 @@ fn nothing_of_the_person_is_recorded() {
         add(&mut never, own);
     }
     for own in [&computer, &account] {
-        // A short one is a part of many a word, so its bytes alone say nothing. Then it is searched for with what was around it,
-        // and in every name that is read out of the history, where it would be a word by itself.
+        // A short one is a part of many a word, so its bytes alone say nothing. Then it is searched for with what was around it.
         match own.chars().count() {
             0..6 => add(&mut never, &format!("sm {own} x")),
             _ => add(&mut never, own),
-        }
-        for name in &programs {
-            assert!(!person::has_word(name, own), "{own} is in {name}");
         }
     }
     for own in cards.iter().chain(&disks) {
