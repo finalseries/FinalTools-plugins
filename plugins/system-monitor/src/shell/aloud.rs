@@ -132,22 +132,21 @@ impl Aloud {
     /// The news have been there long enough. Whether there is something else to be drawn.
     pub fn goes_on(&mut self) -> bool {
         self.stays = false;
+        let goes_on = self.given_up > 0 || !self.news.is_empty();
+        if let Some(now) = self.now.take_if(|_| goes_on) {
+            self.waited += 1;
+            // Before all the others, so that there is room for it. They come next, however few of them have room beside it.
+            if self.waited > AFTER && self.adds(&now) {
+                self.has_news = true;
+            } else {
+                self.now = Some(now);
+            }
+        }
         if self.given_up > 0 {
             let many = self.given_up.to_string();
             if self.adds(&words::NEWS_GIVEN_UP.with(&[&many])) {
                 self.given_up = 0;
                 self.has_news = true;
-                // So much comes that this would have to wait for very long.
-                self.waited = AFTER;
-            }
-        }
-        // Before the others, so that there is room for it.
-        if !self.news.is_empty() && self.now.is_some() {
-            self.waited += 1;
-            if self.waited > AFTER {
-                if let Some(now) = self.now.take().filter(|now| !self.adds(now)) {
-                    self.now = Some(now);
-                }
             }
         }
         while let Some(words) = self.news.pop_front() {
@@ -459,6 +458,43 @@ mod tests {
         assert_eq!(after(&mut aloud).trim(), "last");
         assert_eq!(after(&mut aloud), "[here]");
         assert!(!aloud.goes_on());
+    }
+
+    /// It has no room beside what else is said, and neither is lost for that.
+    #[test]
+    fn long_news_and_a_long_place_of_the_person_both_come() {
+        let long = |n: usize| format!("<{n}>{}", "x".repeat(AT_ONCE));
+        let here = "h".repeat(AT_ONCE - 10);
+        let mut aloud = Aloud::default();
+        aloud.news("first");
+        drawn(&mut aloud);
+        aloud.now("[here]");
+        (0..=AFTER).for_each(|n| aloud.news(&long(n)));
+        let mut heard = String::new();
+        // As long as it asks to be called again, and no longer.
+        for _ in 0..20 {
+            aloud.goes_on();
+            if !aloud.is_drawn() {
+                break;
+            }
+            heard.push_str(aloud.said());
+        }
+        heard.push_str(aloud.said());
+        assert!(heard.contains("[here]") && heard.contains(&long(AFTER)));
+        // More is given up in each round, and that is said as well.
+        let mut before = 0;
+        let mut given_up = 0;
+        for round in 0..50 {
+            (0..21).for_each(|n| aloud.news(&long(1000 + round * 21 + n)));
+            aloud.now(&here);
+            let heard = after(&mut aloud);
+            before = if heard.contains(&here) { 0 } else { before + 1 };
+            assert!(before <= AFTER, "{round}");
+            let mark = words::NEWS_GIVEN_UP.with(&["|"]);
+            given_up += usize::from(heard.contains(mark.split_once('|').unwrap().1));
+        }
+        assert!(given_up > 0);
+        assert!(waits(&aloud) <= WAITING);
     }
 
     fn waits(aloud: &Aloud) -> usize {
