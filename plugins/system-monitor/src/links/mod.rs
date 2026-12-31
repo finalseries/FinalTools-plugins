@@ -444,7 +444,8 @@ impl Reader {
             let key = link.key.of_all();
             let before = self.confirmed.get(&key).copied();
             let before = before.filter(|owner| *owner != Owner::Unread);
-            let owner = before.or(match &link.host {
+            // What the clock did matters only for one whose owner is not known yet.
+            let owner = before.or_else(|| match &link.host {
                 // With a clock that was put back within this very reading the times say nothing.
                 Host::Of(..) | Host::Unsure(..) if !is_steady => {
                     link.host = Host::Unsure(link.key.owner, Doubt::Unread);
@@ -586,7 +587,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// The same when there were two in different states, and nobody can say which of them is left.
     /// Nobody could say whose it is when it was first seen. By the times it can be said later, unless the clock was put back
     /// since: then one that came after the connection seems older than it.
     #[test]
@@ -615,7 +615,12 @@ pub(crate) mod tests {
         own.look_at_clock(now);
         assert!(one(&mut own, 100, Some(&later)).id().is_some());
 
-        // It was put back while they were read.
+        // Also while they were read: it is known already, and by more than the times.
+        let links = together(false, vec![raw("10.0.0.1", Some(2), 7, 100)]);
+        assert!(own.join(links, Some(&later), false)[0].host.id().is_some());
+        assert!(one(&mut own, 100, Some(&later)).id().is_some());
+
+        // It was put back while they were read for the first time.
         let mut own = reader();
         for is_steady in [false, true] {
             let links = together(false, vec![raw("10.0.0.1", Some(2), 7, 100)]);
@@ -645,10 +650,12 @@ pub(crate) mod tests {
         let shared = Shared::default();
         let (begins, began) = channel();
         let (go, wait) = channel::<()>();
+        // Before the first begins to read, so that what it finds is new enough for all that wait.
+        let before = Instant::now();
         let first = std::thread::spawn({
             let shared = shared.clone();
             move || {
-                shared.read_after(Instant::now(), WAIT, || {
+                shared.read_after(before, WAIT, || {
                     begins.send(()).unwrap();
                     wait.recv().unwrap();
                     Ok(Arc::new(running(&[(7, 1, 1)])))
@@ -665,7 +672,7 @@ pub(crate) mod tests {
         let long = Duration::from_secs(60);
         let waits = std::thread::spawn({
             let shared = shared.clone();
-            move || shared.read_after(Instant::now() - long, long, never)
+            move || shared.read_after(before, long, never)
         });
         go.send(()).unwrap();
         assert_eq!(first.join().unwrap().unwrap().len(), 1);

@@ -1312,13 +1312,15 @@ fn ten_thousand_do_not_hold_the_person_up() {
     let person = open(&place);
     let mut worst = Duration::ZERO;
     let mut does = |what: &str, act: &dyn Fn(), is_seen: &dyn Fn() -> bool| {
+        println!("{what}");
         let began = Instant::now();
-        act();
-        assert!(person.reacts_within(500), "{what}");
-        let reacted = began.elapsed();
-        until(what, LONG, || is_seen().then_some(()));
+        // From before it is asked for until it is seen, also while a word is typed.
+        person.reacts_during(500, || {
+            act();
+            until(what, LONG, || is_seen().then_some(()));
+        });
         let done = began.elapsed();
-        println!("{what}: reacts in {reacted:?}, done and read back in {done:?}");
+        println!("{what}: done and read back in {done:?}");
         worst = worst.max(done);
         pause(100);
     };

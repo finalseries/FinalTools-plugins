@@ -4,6 +4,7 @@
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -973,6 +974,47 @@ impl Person {
             )
             .0 != 0
         }
+    }
+
+    /// Does that, and the window answers within so many milliseconds all the while.
+    pub fn reacts_during<T>(&self, limit: u32, act: impl FnOnce() -> T) -> T {
+        /// Also when what is done breaks down: nobody waits for this for ever.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let window = self.window.0 as usize;
+        let is_done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let asks = scope.spawn(|| {
+                let mut slowest = Duration::ZERO;
+                while !is_done.load(Ordering::Relaxed) {
+                    let began = Instant::now();
+                    let window = HWND(window as *mut _);
+                    let (none, block) = ((WPARAM(0), LPARAM(0)), SMTO_BLOCK);
+                    // SAFETY: a message that changes nothing. When the window is gone it fails.
+                    let said = unsafe {
+                        SendMessageTimeoutW(window, WM_NULL, none.0, none.1, block, limit, None)
+                    };
+                    slowest = slowest.max(began.elapsed());
+                    if said.0 == 0 {
+                        return Err(slowest);
+                    }
+                    pause(5);
+                }
+                Ok(slowest)
+            });
+            let done = {
+                let _done = Done(&is_done);
+                act()
+            };
+            let slowest = asks.join().unwrap();
+            println!("the slowest answer: {slowest:?}");
+            assert!(slowest.is_ok(), "it did not answer in {limit} ms");
+            done
+        })
     }
 
     pub fn run(&mut self) -> &mut Run {
