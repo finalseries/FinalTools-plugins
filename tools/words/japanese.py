@@ -8,6 +8,7 @@ The folder has what README.md says to put there. Only the standard library.
 
 import collections
 import gzip
+import html
 import json
 import os
 import re
@@ -110,10 +111,45 @@ def part_of(tags):
     return "", ""
 
 
+ENGLISH = [
+    ("adj-na", "na-adj."), ("adj-ix", "adj."), ("adj-i", "adj."), ("adj-pn", "adj."), ("adj-t", "adj."), ("adj-f", "adj."), ("adj-no", "n."), ("adv", "adv."),
+    ("aux", "aux."), ("conj", "conj."), ("cop", "aux."), ("ctr", "counter"), ("exp", "phrase"), ("int", "int."), ("n-pref", "prefix"), ("n-suf", "suffix"),
+    ("num", "num."), ("pn", "pron."), ("pref", "prefix"), ("prt", "particle"), ("suf", "suffix"), ("n", "n."),
+]
+# Characters in an English sense: two or three lines of the panel.
+WIDE = 160
+OF_OLD = {"arch", "obs", "rare", "dated", "hist"}
+
+
+def english(entry):
+    """`[(part, meaning)]`, as the editors of JMdict have it."""
+    now, old, tags = [], [], []
+    for sense in re.findall(r"<sense>(.*?)</sense>", entry, re.S):
+        # One that names no kind of word is of the kind of the one before.
+        tags = re.findall(r"<pos>&(.*?);", sense) or tags
+        verb = next((t for t in tags if re.match(r"v[1-5ksz]", t)), "")
+        if verb:
+            way = "v.i." if "vi" in tags and "vt" not in tags else "v.t." if "vt" in tags and "vi" not in tags else "v."
+            part = {"1": " ichidan", "5": " godan", "s": " suru"}.get(verb[1], "")
+            part = "n./suru" if verb == "vs" and tags[0] != "vs" else way + part
+        else:
+            part = next((label for tag in tags for name, label in ENGLISH if tag.startswith(name)), "")
+        text = ""
+        for one in re.findall(r"<gloss[^>]*>(.*?)</gloss>", sense, re.S):
+            one = html.unescape(one)
+            if text and len(text) + len(one) > WIDE:
+                break
+            text += ("; " if text else "") + one
+        text = text if len(text) <= WIDE else text[:WIDE - 1] + "…"
+        if text:
+            (old if OF_OLD & set(re.findall(r"<misc>&(.*?);", sense)) else now).append((part, text))
+    return (now or old)[:SENSES]
+
+
 # Of a noun that takes する, where only the verb is meant.
 VERBS = {"s": "サ变"}
 
-Item = collections.namedtuple("Item", "written read part kind kana common")
+Item = collections.namedtuple("Item", "written read part kind kana common english")
 
 
 def jmdict(path):
@@ -131,7 +167,7 @@ def jmdict(path):
         tags = re.findall(r"<pos>&(.*?);", sense)
         part, kind = part_of(tags)
         ranks = [r for _, r in written + read if r is not None]
-        item = Item([w for w, _ in written], [w for w, _ in read], part, kind, "<misc>&uk;" in sense, min(ranks) if ranks else None)
+        item = Item([w for w, _ in written], [w for w, _ in read], part, kind, "<misc>&uk;" in sense, min(ranks) if ranks else None, english(entry))
         for word in dict.fromkeys(item.written + item.read):
             by[word].append(len(items))
         items.append(item)
@@ -470,12 +506,23 @@ def main():
             if not own and chosen.get(key, ([], []))[0] and key not in [t[2] for t in some]:
                 some.insert(at, (None, 0, key, None))
 
+    def in_english(key, w):
+        """は is the particle where that is what is said of it, and not a tooth."""
+        found = [i for i in by.get(key, ()) if hiragana(w.kana) in map(hiragana, items[i].read)]
+        if w.ours and not HAN.search(key):
+            found = [i for i in found if not items[i].written or items[i].kana] or found
+        # ます is no trout, and これ no call.
+        i = min(found, key=lambda i: (w.ours and items[i].part != w.senses[0][0], rank(i), bool(items[i].written) and not items[i].kana), default=None)
+        return items[i].english if i is not None else []
+
     for key, (own, some) in chosen.items():
         # A link says no more than what is here.
         some = some if not HAN.search(key) or not own else []
         parts = []
         for w in own:
-            parts.append("\x1f".join([w.kana if w.kana != key else "=", w.tone, w.kind] + ["%s\t%s" % s for s in w.senses]))
+            both = ["\x1f".join("%s\t%s" % s for s in senses) for senses in (w.senses, in_english(key, w))]
+            parts.append("\x1f".join([w.kana if w.kana != key else "=", w.tone, w.kind, "\x1c".join(filter(None, both))]))
+            count["english"] += bool(both[1])
         for _, _, word, i in some:
             # かわいい is how it is mostly written, whatever the head is.
             same = i is not None and items[i].kana and not HAN.search(key)
@@ -495,7 +542,7 @@ def main():
 
     if "--say" in sys.argv:
         for word in " ".join(sys.argv[sys.argv.index("--say") + 1:]).split():
-            print(word, "|", lines.get(word, "-").replace("\x1f", " / ").replace("\x1d", " || ").replace("\t", " "))
+            print(word, "|", lines.get(word, "-").replace("\x1f", " / ").replace("\x1d", " || ").replace("\x1c", "\n     = ").replace("\t", " "))
         return
     blob = pack(lines)
     with open(OUT, "wb") as f:

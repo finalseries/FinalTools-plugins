@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::kinds::{Accent, Term, Tongue};
+use crate::kinds::{Accent, Lang, Term, Tongue};
 
 const VERSION: u64 = 1;
 pub const MAX_STARRED: usize = 5000;
@@ -45,6 +45,7 @@ impl Note {
         })
     }
 
+    /// Of a Chinese word this has no more than that it is not Japanese: what it is in is seen from its characters.
     pub fn term(&self) -> Term {
         let tongue = if self.ja {
             Tongue::Japanese
@@ -72,6 +73,8 @@ enum KeptAccent {
 enum KeptTongue {
     English,
     Japanese,
+    /// Never: it is here since `Tongue` has it.
+    Chinese,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,9 +198,13 @@ fn line(text: &str, most: usize) -> String {
 }
 
 /// The notes as a file for Excel and Anki. `east` is how many seconds the person's clock is ahead of UTC.
-pub fn csv(notes: &[Note], east: i64) -> Vec<u8> {
+pub fn csv(notes: &[Note], east: i64, lang: Lang) -> Vec<u8> {
     // Without the mark at its start Excel takes the file for one in the computer's old code page.
-    let mut out = String::from("\u{feff}\"单词\",\"释义\",\"时间\"\r\n");
+    let head = lang.say(
+        "\"单词\",\"释义\",\"时间\"",
+        "\"Word\",\"Meaning\",\"Time\"",
+    );
+    let mut out = format!("\u{feff}{head}\r\n");
     for note in notes {
         let cells = [&note.word, &note.meaning, &time(note.at, east)].map(|text| cell(text));
         out += &cells.join(",");
@@ -372,10 +379,16 @@ mod tests {
             "",
         ];
         assert_eq!(
-            String::from_utf8(csv(&notes, 8 * 3600)).unwrap(),
+            String::from_utf8(csv(&notes, 8 * 3600, Lang::Chinese)).unwrap(),
             expected.join("\r\n")
         );
-        assert_eq!(csv(&[], 0).iter().filter(|b| **b == b'\n').count(), 1);
+        assert_eq!(
+            csv(&[], 0, Lang::English)
+                .iter()
+                .filter(|b| **b == b'\n')
+                .count(),
+            1
+        );
     }
 
     #[test]

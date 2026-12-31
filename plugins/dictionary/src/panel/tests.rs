@@ -80,10 +80,11 @@ fn japanese(term: &Term) -> Option<Entry> {
     })
 }
 
-fn look(term: &Term) -> Option<Entry> {
+fn look(term: &Term, _: Lang) -> Option<Entry> {
     match term.tongue {
         Tongue::English => known(&term.text),
         Tongue::Japanese => japanese(term),
+        Tongue::Chinese => None,
     }
 }
 
@@ -112,7 +113,7 @@ fn known(word: &str) -> Option<Entry> {
     })
 }
 
-fn read(text: &str) -> Asked {
+fn read(text: &str, _: Lang) -> Asked {
     let entry = |word| known(word).unwrap();
     match text {
         "" => Asked::Nothing,
@@ -222,6 +223,9 @@ impl Default for Rig {
                 Voice::English(accent) => format!("https://youdao.test/{accent:?}/{word}"),
                 Voice::Japanese => {
                     format!("https://youdao.test/ja/{}", crate::youdao::encoded(word))
+                }
+                Voice::Chinese => {
+                    format!("https://youdao.test/zh/{}", crate::youdao::encoded(word))
                 }
             },
         };
@@ -1083,7 +1087,7 @@ fn a_word_is_starred_and_not() {
     desk.act("export");
     let (request, name, csv) = desk.files[0].clone();
     assert_eq!(name, "查词收藏.csv");
-    assert_eq!(csv, kept::csv(kept.starred(), 8 * 3600));
+    assert_eq!(csv, kept::csv(kept.starred(), 8 * 3600, Lang::Chinese));
     assert_eq!(desk.label("folder"), "");
     let outcome = WriteOutcome::Written {
         file: FileId(7),
@@ -1397,10 +1401,27 @@ fn texts_of_any_length_with_any_mark_fit() {
             term: en(&long),
             offline: Some(entry.clone()),
             inside: Some(long.clone()),
+            other: Some(Box::new(entry.clone())),
+        },
+        Page::Given {
+            entry: entry.clone(),
+            words: (0..20)
+                .map(|n| Entry {
+                    word: format!("{n}{long}"),
+                    tongue: Tongue::Chinese,
+                    ..entry.clone()
+                })
+                .collect(),
         },
     ];
     // One from before it pastes says what the button does there, and is not sent a style it does not know.
-    for (page, pastes) in pages.iter().flat_map(|page| [(page, true), (page, false)]) {
+    for (page, pastes, lang) in pages.iter().flat_map(|page| {
+        [(page, true), (page, false)]
+            .into_iter()
+            .flat_map(|(page, pastes)| {
+                [Lang::Chinese, Lang::English].map(|lang| (page, pastes, lang))
+            })
+    }) {
         let tree = view::tree(&view::Scene {
             page,
             entry: Some(entry.clone()),
@@ -1409,6 +1430,8 @@ fn texts_of_any_length_with_any_mark_fit() {
             held: true,
             trouble: Some(Trouble::Net),
             kept: &kept,
+            to: Tongue::English,
+            lang,
             keeps: Keeps::Odd(kept::Odd::Newer),
             also: Some(&entry),
             back: Some("返回"),
@@ -1423,7 +1446,12 @@ fn texts_of_any_length_with_any_mark_fit() {
         if let (Page::Chinese { .. }, Some(Kind::Actions { actions })) =
             (page, tree.find("actions").map(|n| &n.kind))
         {
-            let says = if pastes { "贴回 " } else { "复制 " };
+            let says = match (pastes, lang) {
+                (true, Lang::Chinese) => "贴回 ",
+                (false, Lang::Chinese) => "复制 ",
+                (true, Lang::English) => "Paste ",
+                (false, Lang::English) => "Copy ",
+            };
             assert!(actions[0].label.starts_with(says));
         }
         if let Some(Kind::Document { text }) = tree.find("senses").map(|n| &n.kind) {
@@ -1601,7 +1629,7 @@ fn store_shots() {
                 let name = match term.tongue {
                     Tongue::Japanese => "ja",
                     Tongue::English if term.text.is_ascii() => &term.text,
-                    Tongue::English => "zh",
+                    _ => "zh",
                 };
                 format!("https://youdao.test/{name}")
             },
@@ -1636,9 +1664,174 @@ fn store_shots() {
     let mut desk = words(&kept);
     desk.text("");
     shoot(&desk, "saved", "");
+
+    // As it is with FinalTools in English.
+    let mut desk = in_english();
+    for (name, typed) in [("english", "love"), ("pinyin", "学校")] {
+        desk.text(typed);
+        shoot(&desk, name, typed);
+    }
 }
 
 fn words_own(word: &str) -> String {
-    let entry = (Books::default().look)(&en(word)).expect(word);
+    let entry = (Books::default().look)(&en(word), Lang::Chinese).expect(word);
     entry.senses[0].text.clone()
+}
+
+/// With the words that come with the plug-in, for one who has FinalTools in English.
+fn in_english() -> Desk {
+    let mut desk = Desk::away(&Kept::default());
+    desk.rig.panel.books = Books {
+        found,
+        url: |term| {
+            format!(
+                "https://youdao.test/{:?}/{}",
+                term.tongue,
+                crate::youdao::encoded(&term.text)
+            )
+        },
+        voice: |word, voice| {
+            format!(
+                "https://youdao.test/{voice:?}/{}",
+                crate::youdao::encoded(word)
+            )
+        },
+        ..Books::default()
+    };
+    desk.rig.panel.set_lang(Lang::English);
+    desk.open();
+    desk
+}
+
+/// No Chinese is left in what is said, but for the words themselves.
+fn all_english(desk: &Desk, but: &[&str]) {
+    let Some(tree) = &desk.tree else {
+        panic!("no tree")
+    };
+    let mut texts = vec![
+        desk.reads("under").to_owned(),
+        desk.reads("said").to_owned(),
+    ];
+    if let Some(Kind::Actions { actions }) = tree.find("actions").map(|n| &n.kind) {
+        texts.extend(actions.iter().map(|a| a.label.clone()));
+    }
+    for mut text in texts {
+        for word in but {
+            text = text.replace(word, "");
+        }
+        assert!(!text.contains(crate::terms::han), "{text}");
+    }
+}
+
+#[test]
+fn a_chinese_word_is_explained_to_one_who_reads_english() {
+    let mut desk = in_english();
+    desk.text("爱");
+    assert_eq!(desk.reads("word"), "爱");
+    assert_eq!(desk.reads("under"), "ài  ·  Traditional 愛");
+    assert!(desk.reads("senses").starts_with("to love"));
+    all_english(&desk, &["愛"]);
+    // It is asked for examples, as an English word is for one who reads Chinese.
+    desk.wait(300);
+    assert_eq!(desk.urls(), ["https://youdao.test/Chinese/%E7%88%B1"]);
+    desk.act("say");
+    assert_eq!(desk.urls(), ["https://youdao.test/Chinese/%E7%88%B1"]);
+    // It is starred, and found again from the list.
+    desk.act("star");
+    assert!(desk.reads("under").ends_with("★ Starred"));
+    desk.text("");
+    all_english(&desk, &["爱"]);
+    desk.click("words", "爱");
+    assert_eq!(desk.reads("under"), "ài  ·  Traditional 愛  ·  ★ Starred");
+}
+
+#[test]
+fn an_english_word_gives_the_chinese_and_asks_nobody() {
+    let mut desk = in_english();
+    desk.text("love");
+    assert!(
+        desk.titles("chinese").contains(&"爱"),
+        "{:?}",
+        desk.titles("chinese")
+    );
+    let row = desk
+        .rows("chinese")
+        .iter()
+        .find(|r| r.title == "爱")
+        .unwrap();
+    assert!(row.subtitle.starts_with("ài · to love"), "{}", row.subtitle);
+    assert_eq!(desk.reads("under"), "love in Chinese");
+    let first = desk.titles("chinese")[0].to_owned();
+    assert_eq!(desk.label("first"), format!("Paste {first}"));
+    desk.wait(5000);
+    assert!(desk.urls().is_empty());
+    desk.act("first");
+    assert_eq!(desk.pasted, std::slice::from_ref(&first));
+    desk.act("details");
+    assert_eq!(desk.reads("word"), first);
+    desk.act("back");
+    desk.act("whole");
+    assert_eq!(desk.reads("word"), "love");
+    assert!(desk.reads("under").contains(" /") && !desk.reads("senses").is_empty());
+    desk.text("went");
+    assert_eq!(desk.reads("under"), "go in Chinese  ·  base form of went");
+}
+
+#[test]
+fn a_word_of_both_languages_is_turned_over() {
+    let mut desk = in_english();
+    desk.text("学校");
+    assert_eq!(desk.reads("under"), "xuéxiào  ·  Traditional 學校");
+    assert_eq!(desk.label("other"), "学校 in Japanese");
+    desk.act("other");
+    assert!(
+        desk.reads("under").starts_with("がっこう"),
+        "{}",
+        desk.reads("under")
+    );
+    assert!(desk.reads("senses").contains("school"));
+    assert_eq!(desk.label("other"), "学校 in Chinese");
+    desk.act("other");
+    assert!(desk.reads("under").starts_with("xuéxiào"));
+    // No Chinese is mostly written so.
+    desk.text("手紙");
+    assert!(desk.reads("under").starts_with("てがみ"));
+    all_english(&desk, &["手紙"]);
+}
+
+#[test]
+fn what_is_open_goes_over_to_another_language() {
+    let mut desk = in_english();
+    desk.text("爱");
+    desk.rig.panel.set_lang(Lang::Chinese);
+    desk.take();
+    assert!(desk.find("word").is_none() && desk.reads("under").contains("英文"));
+    desk.rig.panel.set_lang(Lang::English);
+    desk.take();
+    assert_eq!(desk.reads("word"), "爱");
+    // What is not here is looked for in English alone, whatever was chosen in Chinese.
+    desk.rig.panel.kept.to = Tongue::Japanese;
+    desk.text("苹果苹果");
+    all_english(&desk, &["苹果苹果"]);
+    desk.wait(300);
+    assert!(desk.urls().contains(&format!(
+        "https://youdao.test/English/{}",
+        crate::youdao::encoded("苹果苹果")
+    )));
+    assert!(desk.actions().iter().all(|a| a.id != "to"));
+    desk.text("明天下午三点开会");
+    all_english(&desk, &[]);
+    let page = view::settings_page(&Kept::default(), Keeps::Yes, Lang::English);
+    page.check(0).unwrap();
+    let all = serde_json::to_string(&page).unwrap();
+    assert!(!all.contains(crate::terms::han), "{all}");
+    for keeps in [
+        Keeps::No,
+        Keeps::Odd(kept::Odd::Newer),
+        Keeps::Odd(kept::Odd::Broken),
+    ] {
+        let page = view::settings_page(&Kept::default(), keeps, Lang::English);
+        let all = serde_json::to_string(&page).unwrap();
+        assert!(!all.contains(crate::terms::han), "{all}");
+    }
 }
