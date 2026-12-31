@@ -18,6 +18,8 @@ use crate::{Group, Item, Owner, What, When, MOST};
 
 const CLASSES: &str = r"Software\Classes";
 const FILES: &str = "SystemFileAssociations";
+/// Of every program's classes.
+const IDS: &str = "CLSID";
 /// Of the owner's key: which process wrote it last.
 const WHOSE: &str = "Process";
 /// A line above an entry (ECF_SEPARATORBEFORE).
@@ -100,7 +102,7 @@ fn own(owner: &Owner, groups: &[Group]) -> Vec<Key> {
     let class = id(owner.class);
     let mut all = vec![
         Key::new(owner.key.into()).with(WHOSE, std::process::id().to_string()),
-        Key::new(format!(r"CLSID\{class}")).with("", owner.title.clone()),
+        Key::new(format!(r"{IDS}\{class}")).with("", owner.title.clone()),
     ];
     for group in groups {
         list(&mut all, owner.key, group.name, &class, &group.items);
@@ -232,6 +234,8 @@ fn remove_empty(path: &str) {
 /// Everything, instead of what may be there from before.
 pub fn put(owner: &Owner, groups: &[Group]) -> io::Result<()> {
     remove(owner.key)?;
+    // A new account has none, and Windows would make it as volatile as what is put under it.
+    write(&Key::new(IDS.into()), false)?;
     for key in own(owner, groups) {
         write(&key, true)?;
     }
@@ -281,13 +285,86 @@ pub fn take_away(owner: &Owner, groups: &[Group]) {
             remove_empty(&file);
         }
     }
-    let _ = remove(&format!(r"CLSID\{}", id(owner.class)));
+    let _ = remove(&format!(r"{IDS}\{}", id(owner.class)));
+    remove_empty(IDS);
     let _ = remove(owner.key);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Registry::RegOverridePredefKey;
+
+    /// To this process the user's part of the registry is an empty key of the test's own. No other test here reads it.
+    #[test]
+    fn on_a_new_account_others_can_still_write_what_stays() {
+        let mine = wide(&format!(
+            r"Software\FinalTools.MenuTest-{}",
+            std::process::id()
+        ));
+        let mut account = HKEY::default();
+        // SAFETY: the name ends with a zero and outlives the calls. The key is open for as long as it stands in for the other.
+        unsafe {
+            let made = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(mine.as_ptr()),
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut account,
+                None,
+            );
+            done(made).unwrap();
+            done(RegOverridePredefKey(HKEY_CURRENT_USER, Some(account))).unwrap();
+        }
+        let owner = Owner {
+            key: "Some.Files",
+            class: 1,
+            title: "Files".into(),
+            icon: None,
+        };
+        let groups = [Group {
+            name: "Picture",
+            extensions: vec!["jpg"],
+            items: vec![Item::new("PNG", 7)],
+        }];
+        let others = [r"CLSID\other", r"SystemFileAssociations\.jpg\shell\other"];
+        let put = put(&owner, &groups);
+        let written = others.map(|k| write(&Key::new(k.into()), false));
+        take_away(&owner, &groups);
+        // What is of others is left there.
+        let left = others.map(is_there);
+        // SAFETY: as above. Nothing of the test's is left behind, whatever came of it.
+        unsafe {
+            let _ = RegOverridePredefKey(HKEY_CURRENT_USER, None);
+            let _ = RegCloseKey(account);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(mine.as_ptr()));
+        }
+        put.unwrap();
+        for (key, written) in others.iter().zip(written) {
+            written.unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        assert_eq!(left, [true, true]);
+    }
+
+    fn is_there(path: &str) -> bool {
+        let path = wide(&format!(r"{CLASSES}\{path}"));
+        let mut open = HKEY::default();
+        // SAFETY: the name ends with a zero and outlives the call.
+        unsafe {
+            let found = windows::Win32::System::Registry::RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                None,
+                KEY_READ,
+                &mut open,
+            );
+            let _ = RegCloseKey(open);
+            found.is_ok()
+        }
+    }
 
     #[test]
     fn what_is_written_is_what_was_said() {
