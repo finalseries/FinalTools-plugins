@@ -21,6 +21,9 @@ unused-allowed-license = "allow"
 exceptions = [
     # Its DCT is from libjpeg. IJG asks that programs say they are based in part on the work of the Independent JPEG Group.
     { allow = ["IJG"], crate = "jpeg-encoder" },
+    # mGBA, unchanged, in a crate of its own (crates/mgba-core). MPL-2.0 holds for its files alone: they stay as they are, with
+    # its license beside them and in the package, and a word on where they are from. Only for the plug-in for old games.
+    { allow = ["MPL-2.0"], crate = "mgba-core" },
 ]
 
 [sources]
