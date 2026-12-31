@@ -101,6 +101,8 @@ pub struct History {
     /// Before which place what is shown ends. None is the newest, whatever comes.
     end: Option<u64>,
     chosen: Option<Spot>,
+    /// What the person had chosen, as long as its file cannot be read and the gap that is there is chosen for it.
+    meant: Option<Spot>,
     busiest: Option<(u64, Result<Arc<Busiest>, Bad>)>,
     seen: Option<Seen>,
     /// The disk is asleep, and the person has not said yet that it may be woken for this; or has.
@@ -134,6 +136,7 @@ impl Default for History {
             span: USUAL,
             end: None,
             chosen: None,
+            meant: None,
             busiest: None,
             seen: None,
             waits: false,
@@ -423,11 +426,14 @@ impl Shell {
     /// What was chosen may have been deleted, and nothing else is chosen for it (SM-REQ-1022).
     fn chosen_is_there(&mut self, is_another: bool) {
         let history = &mut self.history;
-        let now = history.chosen.map(|spot| match is_another {
+        let own = history.meant.take().or(history.chosen);
+        let now = own.map(|spot| match is_another {
             true => None,
             false => is_now(spot, &history.index),
         });
         history.chosen = now.flatten();
+        // It is what is chosen again once it can be read.
+        history.meant = own.filter(|_| matches!(history.chosen, Some(Spot::Lost(_))));
         if now == Some(None) {
             history.busiest = None;
             history.word = words::HISTORY_GONE.text();
@@ -493,7 +499,7 @@ impl Shell {
         };
         if history.end.is_none() {
             // It goes on with what comes, and so nothing is chosen.
-            history.chosen = None;
+            (history.chosen, history.meant) = (None, None);
             history.busiest = None;
         }
         history.look_along();
@@ -523,7 +529,7 @@ impl Shell {
         }
         // Where it is and what is shown stay as they are from now on, whatever comes.
         history.end = Some(history.shown().1);
-        history.chosen = Some(spot);
+        (history.chosen, history.meant) = (Some(spot), None);
         history.word = SharedString::default();
         if let Some(row) = history.seen.as_ref().and_then(|s| s.track.row(spot)) {
             let strategy = gpui::ScrollStrategy::Nearest;

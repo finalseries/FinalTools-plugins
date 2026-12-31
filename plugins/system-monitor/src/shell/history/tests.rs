@@ -89,6 +89,7 @@ impl<'a> Both<'a> {
         }
     }
 
+    #[track_caller]
     fn until(&mut self, is: impl Fn(&Shell) -> bool) {
         for _ in 0..1000 {
             self.go_on();
@@ -338,29 +339,34 @@ fn the_busiest_that_could_not_be_read_are_tried_again(cx: &mut TestAppContext) {
 fn what_is_chosen_is_lost_with_its_file_and_there_again_with_it(cx: &mut TestAppContext) {
     let stage = Stage::new();
     record(&stage.folder(), 180);
-    let file = stage.folder().path().join(FOLDER).join(name(60));
-    let whole = std::fs::read(&file).unwrap();
+    let folder = stage.folder().path().join(FOLDER);
     let mut both = Both::new(stage, Page::History, cx);
     let shell = both.shell.clone();
     both.until(is_seen);
-    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(70), cx));
-    let has_busiest = |s: &Shell| matches!(&s.history.busiest, Some((70, Ok(_))));
-    both.until(has_busiest);
     let reads = |both: &mut Both| {
         both.see(|s| s.history.viewer.as_ref().unwrap().want(Want::New));
     };
     let is_locked = |s: &Shell| s.history.now.as_ref().is_some_and(|n| n.place.is_locked());
-    // Each time it is damaged the other process looks at it again.
-    for _ in 0..2 {
+    // Each time it is damaged the other process looks at it again. Of the last file it is not known then how far it went, and
+    // the minute that was chosen is chosen again all the same.
+    for (number, place, lost) in [(60, 70, 70), (60, 71, 71), (120, 170, 120)] {
+        let file = folder.join(name(number));
+        let whole = std::fs::read(&file).unwrap();
+        shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(place), cx));
+        let has_busiest = move |s: &Shell| matches!(&s.history.busiest, Some((_, Ok(all))) if all.first == number);
+        both.until(has_busiest);
         std::fs::write(&file, b"nothing of it").unwrap();
         reads(&mut both);
-        both.until(|s| s.history.chosen == Some(Spot::Lost(70)) && is_locked(s));
+        both.until(|s| s.history.chosen == Some(Spot::Lost(lost)) && is_locked(s));
+        // Once more as it is, and it is not forgotten.
+        reads(&mut both);
+        both.until(|s| s.history.chosen == Some(Spot::Lost(lost)));
         assert!(both.see(|s| s.history.busiest.is_none() && s.history.is_doubted));
         assert!(!both.see(|s| s.history_text()).is_empty());
         std::fs::write(&file, &whole).unwrap();
         both.keeper
             .ask(Ask::Look { again: true }, true, Instant::now());
-        both.until(|s| s.history.chosen == Some(Spot::Minute(70)) && has_busiest(s));
+        both.until(|s| s.history.chosen == Some(Spot::Minute(place)) && has_busiest(s));
         assert!(!both.see(|s| s.history.is_doubted) && !both.see(|s| is_locked(s)));
     }
     assert_ne!(both.word(), *words::HISTORY_GONE.text());

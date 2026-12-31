@@ -92,8 +92,7 @@ fn work(
         recorder: None,
         moment: sys::now(),
         wrote: None,
-        used: None,
-        seen: HashMap::new(),
+        used: Used::default(),
         there: There::default(),
     };
     #[cfg(feature = "trial")]
@@ -174,11 +173,9 @@ struct Recording {
     recorder: Option<Recorder>,
     /// When it was here last.
     moment: Moment,
-    /// When something was written here, and when others have used its disk.
+    /// When something was written here, and what others have done with its disk.
     wrote: Option<Instant>,
-    used: Option<Instant>,
-    /// The last reading that was looked at for that, of each disk it is on.
-    seen: HashMap<Plugged, Instant>,
+    used: Used,
     there: There,
 }
 
@@ -187,6 +184,26 @@ struct Recording {
 struct There {
     has_battery: bool,
     networks: Vec<Key>,
+}
+
+/// When others have used one of the disks the history is on.
+#[derive(Default)]
+struct Used {
+    last: Option<Instant>,
+    /// The last reading that was looked at for that, of each of them.
+    seen: HashMap<Plugged, Instant>,
+}
+
+impl Used {
+    fn is_new(&mut self, disk: &Plugged, read: Instant) -> bool {
+        let seen = self.seen.insert(disk.clone(), read);
+        seen.is_none_or(|seen| seen < read)
+    }
+
+    /// The disks are not read at the same moment, and which is the last here says nothing.
+    fn note(&mut self, read: Instant) {
+        self.last = self.last.max(Some(read));
+    }
 }
 
 impl Recording {
@@ -334,7 +351,7 @@ impl Recording {
         let Some(hub) = &self.hub else { return };
         let volume = self.letter.and_then(|l| hub.volume(l));
         let on = volume.and_then(|v| hub.disks_of(v)).unwrap_or_default();
-        self.seen.retain(|disk, _| on.contains(disk));
+        self.used.seen.retain(|disk, _| on.contains(disk));
         for row in hub
             .disks_there(now)
             .into_iter()
@@ -343,14 +360,13 @@ impl Recording {
             let (Some(last), Shown::Value(disk)) = (row.last, row.shown) else {
                 continue;
             };
-            let seen = self.seen.insert(row.of.clone(), last.at);
-            if seen.is_some_and(|seen| seen >= last.at) {
+            if !self.used.is_new(row.of, last.at) {
                 continue;
             }
             let is_own = self.wrote.is_some_and(|w| last.at < w + EVERY + OWN_USE);
             let moved = [disk.read, disk.written].map(|m| m.value().unwrap_or(0.));
             if moved.iter().sum::<f64>() > 0. && !is_own {
-                self.used = Some(last.at);
+                self.used.note(last.at);
             }
         }
     }
@@ -381,6 +397,7 @@ impl Recording {
             Power::Unknown => false,
             Power::On => self
                 .used
+                .last
                 .is_some_and(|used| now.saturating_duration_since(used) < EVERY + USED),
         }
     }
@@ -519,6 +536,25 @@ mod tests {
     #[test]
     fn a_start_of_windows_has_a_number() {
         assert!(boot() != 0 && boot() == boot());
+    }
+
+    /// A volume on two disks, both in use, of which the one that comes first was read last.
+    #[test]
+    fn each_disk_is_looked_at_by_itself_and_the_last_use_counts() {
+        let mut used = Used::default();
+        let [first, second] = ["a", "b"].map(|path| Plugged {
+            path: path.into(),
+            since: 0,
+        });
+        let early = Instant::now();
+        let late = early + Duration::from_secs(5);
+        for (disk, read) in [(&first, late), (&second, early)] {
+            assert!(used.is_new(disk, read));
+            used.note(read);
+            assert!(!used.is_new(disk, read), "it was looked at");
+        }
+        assert_eq!(used.last, Some(late));
+        assert!(used.is_new(&second, late));
     }
 
     #[test]

@@ -49,7 +49,7 @@ pub struct Keeper {
     held: Option<(u64, Held, Salt)>,
     /// One of those that were listed for that has gone since, and the places of the others are not what they were.
     has_moved: bool,
-    /// Of which history the two below are.
+    /// The history that was written in last.
     of: Option<Salt>,
     run: Option<u32>,
     last: Option<Last>,
@@ -419,7 +419,7 @@ impl Keeper {
         };
         let salt = shelf.salt();
         let is_another = self.of.is_some_and(|of| of != salt);
-        if self.of.replace(salt) != Some(salt) {
+        if self.of != Some(salt) {
             // Of what was written in another one nothing is known here.
             (self.run, self.last) = (None, None);
         }
@@ -480,6 +480,7 @@ impl Keeper {
         if gone > 0 {
             note(Event::HistoryTrimmed(gone));
         }
+        self.of = Some(salt);
         self.last = Some(Last {
             minute: time.minute,
             is_whole: time.seconds == 60,
@@ -1100,10 +1101,18 @@ mod tests {
         let of = |test: &Test| test.temp.0.join(FOLDER).join(shelf::name(0));
         std::fs::copy(of(&other), of(&test)).unwrap();
         test.ask(Ask::Look { again: true });
-        test.next = 5;
+        test.next = 4;
+        // Not at the first try, and it is not known any better for that.
+        test.keeper.set_space(Some(0));
+        test.put(1);
+        assert_eq!(test.now().stop, Some(Stop::Full));
+        assert_eq!(test.written().len(), 5);
+        let shelf = test.keeper.shelf.as_mut().unwrap();
+        shelf.set_space(1 << 20);
+        test.next = 30;
         test.put(2);
         let after = test.times().split_off(5);
-        assert_eq!(after, [(1, 5, Some(Gap::Unknown)), (1, 6, None)]);
+        assert_eq!(after, [(1, 30, Some(Gap::Unknown)), (1, 31, None)]);
     }
 
     /// It ran for ten minutes and was not to record, before there was a first one.
