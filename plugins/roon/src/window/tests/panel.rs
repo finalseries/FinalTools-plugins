@@ -133,8 +133,9 @@ fn the_keys_of_the_input_box_play_and_choose(cx: &mut TestAppContext) {
     // From the words to what plays next.
     press("tab", &board, cx);
     press("down down enter up up enter", &board, cx);
+    // Its words are there then, and have no rows.
     assert_eq!(t.ordered(), [play_from(9), control("pause")]);
-    press("pagedown enter", &board, cx);
+    press("tab pagedown enter", &board, cx);
     assert_eq!(t.ordered(), [play_from(8)]);
     stood();
     press("ctrl-w", &board, cx);

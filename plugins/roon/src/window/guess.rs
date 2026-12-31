@@ -124,6 +124,7 @@ impl Board {
         if let Some(output) = output {
             self.played = None;
             self.guess.play_guess(self.guess_at, &output);
+            self.turn_to_words(cx);
         }
         cx.notify();
     }

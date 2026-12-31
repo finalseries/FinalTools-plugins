@@ -63,6 +63,8 @@ pub(super) struct Panel {
     pub turn: Turn,
     /// Nobody has chosen what is on the right since it was opened, nor is it known whether something plays.
     pub begins: bool,
+    /// A song was chosen while nothing played: its words are on the right once it is there.
+    pub sings: bool,
 }
 
 impl Panel {
@@ -80,6 +82,7 @@ impl Panel {
             sung: Sung::default(),
             turn: Turn::new(source),
             begins: true,
+            sings: false,
         }
     }
 }
@@ -99,7 +102,7 @@ impl Board {
             (panel.query, panel.address) = Default::default();
             panel.boxed.clear();
             (panel.only, panel.aside) = (None, false);
-            panel.begins = true;
+            (panel.begins, panel.sings) = (true, false);
         }
         // It may be another list by now.
         self.guess.forget();
@@ -356,10 +359,36 @@ impl Board {
         }
     }
 
+    /// A song was chosen of those that play next or may be liked: its words are what is looked at then, if they are wanted at all.
+    pub(super) fn turn_to_words(&mut self, cx: &mut Context<Self>) {
+        let wanted = {
+            let player = self.player();
+            player.look().lyrics && player.sites().any()
+        };
+        let idle = self.is_idle();
+        let Some(panel) = self.panel.as_mut().filter(|_| wanted) else {
+            return;
+        };
+        if idle {
+            // Until then there is nothing to say in place of the list, and it may not play at all.
+            panel.sings = true;
+        } else {
+            self.turn_to(Tab::Words, cx);
+        }
+    }
+
+    /// The song that was chosen is there.
+    pub(super) fn sing(&mut self, cx: &mut Context<Self>) {
+        let waits = self.panel.as_ref().is_some_and(|p| p.open && p.sings);
+        if waits && !self.is_idle() {
+            self.turn_to(Tab::Words, cx);
+        }
+    }
+
     pub(super) fn turn_to(&mut self, tab: Tab, cx: &mut Context<Self>) {
         if let Some(panel) = &mut self.panel {
             panel.tab = tab;
-            panel.begins = false;
+            (panel.begins, panel.sings) = (false, false);
         }
         self.chosen = None;
         if tab == Tab::Lists && self.in_lists() {

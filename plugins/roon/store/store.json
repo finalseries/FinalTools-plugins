@@ -14,7 +14,8 @@
   ],
   "changes": [
     "歌词先从 FinalLyrics 查：大多有逐字时间、中文翻译、注音、罗马拼音和副歌；没有这首歌才查 AMLL 和 lrclib.net",
-    "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧"
+    "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧",
+    "在「接下来」或「猜你喜欢」里选一首来放，右边会自动换成它的歌词；加到歌单时不换"
   ],
   "needs": "同一个局域网里开着的 Roon Server；或者用 YouTube，不用另外安装",
   "network": "局域网的 Roon Server 和电视；YouTube、Google；FinalLyrics、lrclib.net（会收到歌名、歌手、专辑、时长），可关；GitHub；用 Claude 时连它",
