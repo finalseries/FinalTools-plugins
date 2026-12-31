@@ -28,6 +28,8 @@ const TICK: Duration = Duration::from_millis(100);
 const LAST: Duration = Duration::from_millis(700);
 /// How long it is said that something could not be moved.
 const LONG: Duration = Duration::from_secs(7);
+/// The same when the person has to do something about it.
+const LONGER: Duration = Duration::from_secs(60);
 
 struct Moving {
     way: Arc<Way>,
@@ -48,7 +50,7 @@ pub struct Sorting {
     moving: Option<Moving>,
     moved: Vec<PathBuf>,
     /// What could not be moved, of all of them, each with why.
-    troubles: Vec<(String, String)>,
+    troubles: Vec<(String, Trouble)>,
     task: Option<Task<()>>,
     asks: Option<Task<()>>,
 }
@@ -204,8 +206,8 @@ impl Board {
             let mut troubles = Vec::new();
             for load in loads {
                 if way.stop.load(Ordering::Relaxed) {
-                    let stopped = std::io::ErrorKind::Interrupted.into();
-                    troubles.push((find::name(&load.main), why(&Trouble::No(stopped))));
+                    let stopped = std::io::Error::from(std::io::ErrorKind::Interrupted);
+                    troubles.push((find::name(&load.main), stopped.into()));
                     break;
                 }
                 let name = find::name(&load.main);
@@ -213,11 +215,10 @@ impl Board {
                     Ok(all) => {
                         moved.push(load.to(&folder, &load.main));
                         if !all {
-                            let words = "已经放好，但原来的那份删不掉，还留在原处";
-                            troubles.push((name, words.into()));
+                            troubles.push((name, Trouble::Stays));
                         }
                     }
-                    Err(e) => troubles.push((name, why(&e))),
+                    Err(e) => troubles.push((name, e)),
                 }
             }
             over.store(true, Ordering::Release);
@@ -265,12 +266,21 @@ impl Board {
 
     pub(super) fn say_trouble(&mut self, cx: &mut Context<Self>) {
         let troubles = std::mem::take(&mut self.sorting.troubles);
-        if let Some((name, why)) = troubles.first() {
-            let more = match troubles.len() {
-                1 => String::new(),
-                n => format!("。另外还有 {} 个也没有移好", n - 1),
-            };
-            self.say_for(LONG, format!("「{name}」：{why}{more}"), cx);
+        // Whoever has to bring something back is told of all of it.
+        let (apart, others): (Vec<_>, Vec<_>) = troubles
+            .into_iter()
+            .partition(|t| matches!(t.1, Trouble::Apart(_)));
+        let long = if apart.is_empty() { LONG } else { LONGER };
+        let more = match others.len() {
+            0 | 1 => String::new(),
+            n => format!("。另外还有 {} 个也没有移好", n - 1),
+        };
+        let shown = apart.iter().chain(others.first());
+        let words: Vec<_> = shown
+            .map(|(name, trouble)| format!("「{name}」：{}", why(trouble)))
+            .collect();
+        if !words.is_empty() {
+            self.say_for(long, words.join("。") + &more, cx);
         }
     }
 
@@ -515,6 +525,12 @@ mod tests {
     use super::*;
 
     impl Sorting {
+        pub fn goes_wrong(&mut self) {
+            let there = std::io::Error::from(std::io::ErrorKind::AlreadyExists);
+            let apart = Trouble::Apart(vec!["X:\\one".into(), "X:\\two".into()]);
+            self.troubles = vec![("A".into(), there.into()), ("B".into(), apart)];
+        }
+
         /// Whether it asks for games to be moved to this console now.
         pub fn is_at(&self, called: &str) -> bool {
             let batch = self.left.front();

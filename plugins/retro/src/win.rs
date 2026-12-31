@@ -103,45 +103,66 @@ impl Held {
             how.access_mode(access).share_mode(FILE_SHARE_READ.0);
             how.open(path)
         };
-        match open(GENERIC_READ.0 | DELETE.0) {
-            Ok(file) => Ok(Held { file, may: true }),
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(Held {
+        let held = match open(GENERIC_READ.0 | DELETE.0) {
+            Ok(file) => Held { file, may: true },
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Held {
                 file: open(GENERIC_READ.0)?,
                 may: false,
-            }),
-            Err(e) => Err(e),
+            },
+            Err(e) => return Err(e),
+        };
+        // What is opened is where a link leads to, and that would be deleted.
+        match std::fs::symlink_metadata(path)?.is_symlink() {
+            true => Err(std::io::ErrorKind::InvalidInput.into()),
+            false => Ok(held),
         }
     }
 
     /// The very file that was read, whatever is called so by now. Whether it is gone.
     pub fn delete(self) -> bool {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::Storage::FileSystem::*;
-        let file = HANDLE(self.file.as_raw_handle());
-        let new = FILE_DISPOSITION_INFO_EX {
-            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
-                FILE_DISPOSITION_FLAG_DELETE.0
-                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
-                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
-            ),
-        };
-        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-        let set = |kind, what: *const std::ffi::c_void, long: usize| {
-            // SAFETY: the handle is this file's, and what is given is as long as it says and lives through the call.
-            unsafe { SetFileInformationByHandle(file, kind, what, long as u32) }.is_ok()
-        };
-        // Not every drive knows the first.
-        self.may
-            && (set(
-                FileDispositionInfoEx,
-                (&raw const new).cast(),
-                size_of_val(&new),
-            ) || set(
-                FileDispositionInfo,
-                (&raw const old).cast(),
-                size_of_val(&old),
-            ))
+        self.may && delete(self.file)
     }
+}
+
+/// A new file that is told from every other one by what this gives, also when it is called something else later.
+pub fn create(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+    use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ};
+    let mut how = std::fs::OpenOptions::new();
+    how.write(true).create_new(true);
+    how.access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0);
+    how.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
+    how.open(path)
+}
+
+/// Deletes this file, wherever it is by now. Whether it is gone.
+pub fn delete(file: std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::*;
+    let own = HANDLE(file.as_raw_handle());
+    let new = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let set = |kind, what: *const std::ffi::c_void, long: usize| {
+        // SAFETY: the handle is this file's, and what is given is as long as it says and lives through the call.
+        unsafe { SetFileInformationByHandle(own, kind, what, long as u32) }.is_ok()
+    };
+    // Not every drive knows the first.
+    set(
+        FileDispositionInfoEx,
+        (&raw const new).cast(),
+        size_of_val(&new),
+    ) || set(
+        FileDispositionInfo,
+        (&raw const old).cast(),
+        size_of_val(&old),
+    )
 }
 
 /// The person's documents, wherever they moved them.

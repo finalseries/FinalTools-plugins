@@ -898,6 +898,17 @@ fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
     let said = person.is(|b| b.said.clone().unwrap());
     assert!(said.contains("One") && said.contains("还有 1 个"), "{said}");
     assert!(games.iter().all(|g| fs::read(g).unwrap() == b"new"));
+
+    // What has to be brought back is said, whatever else went wrong before.
+    person.does(|b, cx| {
+        b.sorting.goes_wrong();
+        b.say_trouble(cx);
+    });
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(
+        said.contains("X:\\one") && said.contains("X:\\two"),
+        "{said}"
+    );
 }
 
 #[gpui::test]

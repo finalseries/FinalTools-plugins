@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::win::{rename, Held};
+use crate::win::{create, delete, rename, Held};
 
 /// How much is written before it is asked again whether the person wants it to stop.
 const PART: usize = 4 << 20;
@@ -31,8 +31,10 @@ pub type Pair = (PathBuf, PathBuf);
 pub enum Trouble {
     /// Nothing was changed.
     No(io::Error),
-    /// This one went and could not be brought back: another program took hold of it in between.
-    Apart(PathBuf),
+    /// These went and could not be brought back: another program took hold of them in between.
+    Apart(Vec<PathBuf>),
+    /// All of it is where it was to be, and some of it still where it was, too.
+    Stays,
 }
 
 impl From<io::Error> for Trouble {
@@ -76,10 +78,11 @@ fn rename_all(files: &[Pair], way: &Way) -> Result<(), Trouble> {
     for (n, (from, to)) in files.iter().enumerate() {
         if let Err(e) = way.goes().and_then(|()| rename(from, to)) {
             // All of them, also when one of them stays.
-            let apart: Vec<_> = files[..n].iter().filter(|p| !bring_back(p)).collect();
-            return Err(match apart.first() {
-                Some((_, to)) => Trouble::Apart(to.clone()),
-                None => e.into(),
+            let apart = files[..n].iter().filter(|p| !bring_back(p));
+            let apart: Vec<_> = apart.map(|(_, to)| to.clone()).collect();
+            return Err(match apart.is_empty() {
+                true => e.into(),
+                false => Trouble::Apart(apart),
             });
         }
     }
@@ -104,7 +107,7 @@ fn beside(to: &Path) -> io::Result<(PathBuf, File)> {
         }
         name.push(UNDONE);
         let path = PathBuf::from(name);
-        match File::create_new(&path) {
+        match create(&path) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             made => return Ok((path, made?)),
         }
@@ -116,35 +119,31 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
     // Nobody changes them, or puts others in their places, until they are gone.
     let old: io::Result<Vec<Held>> = files.iter().map(|(from, _)| Held::new(from)).collect();
     let old = old?;
-    let mut new: Vec<Pair> = Vec::new();
-    let mut write = || {
+    let mut new: Vec<(PathBuf, File)> = Vec::new();
+    let mut write = || -> io::Result<()> {
         for (held, (_, to)) in old.iter().zip(files) {
-            let (path, file) = beside(to)?;
-            new.push((path, to.clone()));
-            copy(&held.file, file, way)?;
+            new.push(beside(to)?);
+            copy(&held.file, &new[new.len() - 1].1, way)?;
         }
-        rename_all(&new, way)
+        for ((path, _), (_, to)) in new.iter().zip(files) {
+            way.goes()?;
+            rename(path, to)?;
+        }
+        Ok(())
     };
     if let Err(e) = write() {
-        // Only what was made here.
-        for (path, _) in &new {
-            let _ = fs::remove_file(path);
+        // Only what was made here, whatever it is called by now.
+        for (_, file) in new {
+            delete(file);
         }
-        return Err(match e {
-            // The old ones are all there. This is only a copy too many.
-            Trouble::Apart(copy) => {
-                let _ = fs::remove_file(copy);
-                io::Error::other("a copy was taken hold of").into()
-            }
-            no => no,
-        });
+        return Err(e.into());
     }
     // Every one of them, also when one stays.
     let stay = old.into_iter().map(Held::delete).filter(|gone| !gone);
     Ok(stay.count() == 0)
 }
 
-fn copy(mut old: &File, mut new: File, way: &Way) -> io::Result<()> {
+fn copy(mut old: &File, mut new: &File, way: &Way) -> io::Result<()> {
     let about = old.metadata()?;
     let mut part = vec![0; PART];
     let mut long = 0;
@@ -174,8 +173,10 @@ fn copy(mut old: &File, mut new: File, way: &Way) -> io::Result<()> {
 /// Why it was not done, for the person.
 pub fn why(trouble: &Trouble) -> String {
     let e = match trouble {
-        Trouble::Apart(path) => {
-            return format!("只移了一部分，还有文件在 {}，请把它移回来", path.display());
+        Trouble::Stays => return "已经放好，但原来的那份删不掉，还留在原处".into(),
+        Trouble::Apart(all) => {
+            let all: Vec<_> = all.iter().map(|p| p.display().to_string()).collect();
+            return format!("只移了一部分，请把这些移回来：{}", all.join("、"));
         }
         Trouble::No(e) => e,
     };
@@ -287,35 +288,42 @@ mod tests {
     }
 
     #[test]
-    fn it_is_said_when_a_part_could_not_be_brought_back() {
+    fn it_is_said_what_could_not_be_brought_back() {
         let own = Temporary::new();
-        let mut files = two(&own.0).to_vec();
+        let files = two(&own.0);
         fs::create_dir_all(own.0.join("psx")).unwrap();
-        // Something else is where the first one was, before the second one cannot go.
-        fs::write(&files[1].1, "another").unwrap();
-        files.insert(0, (own.0.join("a/gone"), own.0.join("psx/gone")));
-        fs::write(&files[0].0, "x").unwrap();
         rename(&files[0].0, &files[0].1).unwrap();
+        // Another one is where it was.
         fs::write(&files[0].0, "new").unwrap();
         assert!(!bring_back(&files[0]));
-        let words = why(&Trouble::Apart(files[0].1.clone()));
-        assert!(words.contains("psx") && words.contains("移回来"));
+        assert_eq!(fs::read(&files[0].0).unwrap(), b"new");
+        let words = why(&Trouble::Apart(files.map(|f| f.1).to_vec()));
+        assert!(words.contains("Disc.cue") && words.contains("Disc.bin"));
     }
 
     #[test]
-    fn one_that_another_program_has_stays() {
-        use std::os::windows::fs::OpenOptionsExt;
+    fn only_what_was_made_here_is_deleted() {
         let own = Temporary::new();
-        let files = two(&own.0);
-        let alone = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&files[1].0);
-        let e = carry(&files, &Way::default()).unwrap_err();
-        assert!(why(&e).contains("别的程序"), "{e:?}");
-        assert_eq!(there(&own.0, "a").len(), 2);
-        assert_eq!(there(&own.0, "psx"), [""; 0]);
-        drop(alone);
+        let (path, file) = beside(&own.0.join("Disc.bin")).unwrap();
+        let to = own.0.join("Disc.bin");
+        rename(&path, &to).unwrap();
+        // Another program puts its own there.
+        fs::rename(&to, own.0.join("aside")).unwrap();
+        fs::write(&to, "theirs").unwrap();
+        assert!(delete(file));
+        assert_eq!(there(&own.0, ""), ["Disc.bin"]);
+        assert_eq!(fs::read(&to).unwrap(), b"theirs");
+    }
+
+    #[test]
+    fn a_link_is_not_taken_for_what_it_leads_to() {
+        let own = Temporary::new();
+        let (real, link) = (own.0.join("real.iso"), own.0.join("link.iso"));
+        fs::write(&real, "x").unwrap();
+        // Not everybody may make one.
+        if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
+            assert!(Held::new(&link).is_err() && real.is_file());
+        }
     }
 
     /// `FT_OTHER` is a folder on another drive than the one for what is temporary.

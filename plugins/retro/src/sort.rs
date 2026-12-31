@@ -252,8 +252,8 @@ fn consoles(homes: &[Home], kind: &str) -> Vec<Console> {
     CONSOLES.iter().filter_map(of).collect()
 }
 
-/// The sheets in a folder, each with what it names, all of them as they are known.
-type Sheets = BTreeMap<PathBuf, Vec<BTreeMap<String, PathBuf>>>;
+/// The sheets in a folder, each with what it names, all of them as they are known. None for one that cannot be looked into.
+type Sheets = BTreeMap<PathBuf, Option<Vec<BTreeMap<String, PathBuf>>>>;
 
 fn is_sheet(path: &Path) -> bool {
     let kind = esde::kind(path);
@@ -269,14 +269,20 @@ fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
     if is_sheet(path) || ["bin", "img", "iso", "chd"].contains(&esde::kind(path).as_str()) {
         // Another file beside it may say that this one is a part of it.
         let beside = sheets.entry(root.into()).or_insert_with(|| {
-            let inside = fs::read_dir(root).into_iter().flatten().flatten();
-            let sheets = inside.map(|e| e.path()).filter(|p| is_sheet(p));
+            let inside: Result<Vec<_>, _> = fs::read_dir(root).ok()?.collect();
+            let sheets = inside
+                .ok()?
+                .into_iter()
+                .map(|e| e.path())
+                .filter(|p| is_sheet(p));
             let whole = |p: PathBuf| {
                 let parts = esde::made_of(&p).into_iter();
                 parts.chain([p]).map(known).collect()
             };
-            sheets.map(whole).collect()
+            Some(sheets.map(whole).collect())
         });
+        // What belongs to it cannot be told then.
+        let beside = beside.as_ref()?;
         loop {
             let before = all.len();
             for sheet in beside.iter() {
@@ -299,7 +305,9 @@ fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
         let rest = f.strip_prefix(root).ok();
         rest.is_some_and(|r| r.components().all(|c| matches!(c, Component::Normal(_))))
     };
-    if !all.values().all(is_inside) {
+    // A link is no file that could be taken.
+    let is_file = |f: &PathBuf| fs::symlink_metadata(f).is_ok_and(|a| a.is_file());
+    if !all.values().all(|f| is_inside(f) && is_file(f)) {
         return None;
     }
     let sheets = all.values().filter(|p| is_sheet(p));
