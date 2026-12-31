@@ -31,7 +31,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
@@ -121,7 +122,10 @@ enum Phase {
     Hidden,
     /// There, but not to be seen: it may not be files that are dragged.
     Waits,
+    /// The files are over it.
     Seen,
+    /// They were, and may come back: it is there for as long as Ctrl is held.
+    Stays,
 }
 
 /// A ring that is seen, or what is left of one.
@@ -164,6 +168,8 @@ struct State {
     is_quiet: bool,
     /// When everything moved last.
     moved: Instant,
+    /// Whether this key or button is down.
+    held: fn(u16) -> bool,
 }
 
 /// Which of the two.
@@ -219,6 +225,7 @@ unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget
             chosen: None,
             is_quiet: false,
             moved: Instant::now(),
+            held,
         }));
         let target: IDropTarget = Target.into();
         RegisterDragDrop(ring, &target)?;
@@ -281,7 +288,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
         AWAY => {
             // Another drag may have begun since.
-            if with(|s| s.phase != Phase::Seen) {
+            if with(|s| !matches!(s.phase, Phase::Seen | Phase::Stays)) {
                 hide();
             }
             return LRESULT(0);
@@ -340,17 +347,30 @@ fn pointer() -> POINT {
     at
 }
 
-fn moved(buttons: u32) {
+fn held(key: u16) -> bool {
     // SAFETY: only asks.
-    let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    let (down, up) = if is_swapped {
+    unsafe { GetAsyncKeyState(key.into()) < 0 }
+}
+
+/// Whether the right button is the one that drags.
+fn is_swapped() -> bool {
+    // SAFETY: only asks.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// Whether the files are still dragged, and with Ctrl.
+fn goes_on(held: fn(u16) -> bool) -> bool {
+    let button = if is_swapped() { VK_RBUTTON } else { VK_LBUTTON };
+    held(VK_CONTROL.0) && held(button.0) && !held(VK_ESCAPE.0)
+}
+
+fn moved(buttons: u32) {
+    let (down, up) = if is_swapped() {
         (RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP)
     } else {
         (RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP)
     };
     if buttons & down != 0 {
-        // SAFETY: only asks.
-        let held = |key: u16| unsafe { GetAsyncKeyState(key.into()) } < 0;
         let others = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
         let is_meant = held(VK_CONTROL.0) && !others.iter().any(|key| held(key.0));
         let at = is_meant.then(pointer);
@@ -360,8 +380,8 @@ fn moved(buttons: u32) {
     let phase = with(|s| s.phase);
     if buttons & up != 0 {
         with(|s| s.down = None);
-        // Once it is seen, the drag says itself how it ends.
-        if phase == Phase::Waits {
+        // While files are over it, the drag says itself how it ends.
+        if matches!(phase, Phase::Waits | Phase::Stays) {
             hide();
         }
         return;
@@ -479,6 +499,10 @@ enum Turn {
 }
 
 fn moves() {
+    // Keys are not listened to: whether they are still down is asked here.
+    if with(|s| s.phase == Phase::Stays && !goes_on(s.held)) {
+        hide();
+    }
     let turns = with(|s| {
         let now = Instant::now();
         let seconds = now.duration_since(s.moved).as_secs_f32();
@@ -788,6 +812,11 @@ impl IDropTarget_Impl for Target_Impl {
     ) -> Result<()> {
         let files = files(data.ok()?);
         let (ring, takes) = with(|s| {
+            if s.phase == Phase::Stays && s.files == files {
+                // It is still there, and stays as it is.
+                s.phase = Phase::Seen;
+                return (s.windows[RING], true);
+            }
             let mut parts = match files.is_empty() {
                 true => Vec::new(),
                 false => s.hears.offers(&files),
@@ -833,7 +862,18 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        hide();
+        chooses(None);
+        // It is called when the drag ends as well.
+        let stays = with(|s| {
+            let stays = s.phase == Phase::Seen && goes_on(s.held);
+            if stays {
+                s.phase = Phase::Stays;
+            }
+            stays
+        });
+        if !stays {
+            hide();
+        }
         Ok(())
     }
 
@@ -858,5 +898,128 @@ impl IDropTarget_Impl for Target_Impl {
         drops();
         with(|s| s.hears.chosen(files, id));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+
+    use super::*;
+
+    static CTRL: AtomicBool = AtomicBool::new(true);
+    static BUTTON: AtomicBool = AtomicBool::new(true);
+    static ESC: AtomicBool = AtomicBool::new(false);
+
+    fn pretends(key: u16) -> bool {
+        match key {
+            k if k == VK_CONTROL.0 => CTRL.load(SeqCst),
+            k if k == VK_ESCAPE.0 => ESC.load(SeqCst),
+            _ => BUTTON.load(SeqCst),
+        }
+    }
+
+    struct One;
+
+    impl Hears for One {
+        fn offers(&self, _: &[PathBuf]) -> Vec<Part> {
+            vec![Part {
+                id: 7,
+                name: "JPG".into(),
+                note: String::new(),
+                way: 0,
+            }]
+        }
+
+        fn chosen(&self, _: Vec<PathBuf>, _: u8) {}
+    }
+
+    /// The timer is not waited for.
+    fn later() -> bool {
+        for _ in 0..80 {
+            with(|s| s.moved -= Duration::from_millis(16));
+            moves();
+        }
+        with(|s| s.discs[RING].is_some())
+    }
+
+    #[test]
+    fn it_stays_until_ctrl_is_let_go() {
+        // SAFETY: the thread is the test's own, and has all of it.
+        unsafe {
+            let (_words, heard) = channel();
+            let target = open(Box::new(One), heard).unwrap();
+            with(|s| s.held = pretends);
+            let path = |name: &str| {
+                let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None).unwrap();
+                let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+                data
+            };
+            let (data, other) = (path("Cargo.toml"), path("src\\lib.rs"));
+            let at = POINTL { x: 300, y: 300 };
+            let enters = |data: &IDataObject| {
+                let mut effect = DROPEFFECT_COPY;
+                target
+                    .DragEnter(data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert!(with(|s| s.phase == Phase::Seen));
+            };
+            let opened = || with(|s| s.discs[RING].as_ref().map(|d| d.opened));
+            let begins = || {
+                CTRL.store(true, SeqCst);
+                BUTTON.store(true, SeqCst);
+                ESC.store(false, SeqCst);
+                wait_at(POINT { x: 300, y: 300 });
+                enters(&data);
+            };
+
+            // Out of it and back again: it is the same ring, and still takes them.
+            begins();
+            let first = opened();
+            target.DragLeave().unwrap();
+            assert!(later());
+            enters(&data);
+            assert_eq!(opened(), first);
+            // Over it Ctrl may be let go before the button.
+            CTRL.store(false, SeqCst);
+            assert!(later());
+            target.DragLeave().unwrap();
+            assert!(!later());
+
+            // Away from it Ctrl, the button and Esc each end it.
+            for (key, is_down) in [(&CTRL, false), (&BUTTON, false), (&ESC, true)] {
+                begins();
+                target.DragLeave().unwrap();
+                assert!(later());
+                key.store(is_down, SeqCst);
+                assert!(!later());
+                assert!(with(|s| s.phase == Phase::Hidden && s.files.is_empty()));
+            }
+
+            // Mouse messages may come before the timer.
+            begins();
+            target.DragLeave().unwrap();
+            moved(if is_swapped() {
+                RI_MOUSE_BUTTON_2_UP
+            } else {
+                RI_MOUSE_BUTTON_1_UP
+            });
+            assert!(!later());
+
+            // Other files are not taken for those that left.
+            begins();
+            target.DragLeave().unwrap();
+            enters(&other);
+            assert!(with(|s| s.files[0].ends_with("lib.rs")));
+
+            PostQuitMessage(0);
+            run(with(|s| s.windows[RING]), target);
+        }
     }
 }
