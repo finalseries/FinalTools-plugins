@@ -1,8 +1,7 @@
 //! The registry: what there is to be there, and to write it and take it away again.
 //!
 //! What says where the DLL is is volatile, and so is the entry that names it. The keys that is under may be needed by others,
-//! who could not write anything that stays under a volatile one; when nobody has anything there at the end, those of
-//! the menu go too.
+//! who could not write anything that stays under a volatile one, so they are made to stay, and are left there.
 
 use std::io;
 use std::path::Path;
@@ -230,14 +229,13 @@ fn is_ours(owner: &Owner) -> bool {
     read.is_ok() && String::from_utf16_lossy(&text[..length]) == std::process::id().to_string()
 }
 
+/// Those above stay: any program may be about to write there.
 pub fn take_away(owner: &Owner) {
     if !is_ours(owner) {
         return;
     }
     let _ = remove(&entry(owner));
     let _ = remove(&class(owner));
-    // The first stays: any program may be about to write there.
-    ABOVE[1..].iter().rev().for_each(|path| remove_empty(path));
 }
 
 #[cfg(test)]
