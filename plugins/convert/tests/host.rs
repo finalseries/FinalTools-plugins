@@ -16,6 +16,16 @@ fn program() -> &'static Path {
     EXE.get_or_init(|| build("convert"))
 }
 
+/// Without the menu: a FinalTools this computer has in use may have it, and there is only one.
+fn open(program: &Path) -> Run {
+    let without = |data: &Path| {
+        std::fs::write(data.join("settings.json"), "{\"menu\": false}").unwrap();
+    };
+    let mut run = Run::start(program, without);
+    run.tell(|h| h.open(Some(Record::Empty)));
+    run
+}
+
 /// A folder that goes with the test.
 struct Folder(PathBuf);
 
@@ -94,7 +104,7 @@ fn made(run: &mut Run, files: Vec<Dropped>, button: &str) -> Tree {
 #[test]
 fn files_on_the_panel_become_what_was_asked_for() {
     let folder = Folder::new("panel");
-    let mut run = Run::open(program(), Record::Empty).0;
+    let mut run = open(program());
     let quiet = run.memory();
     let photo = folder.copy("photo.webp", "照片 1.webp");
     let done = made(&mut run, vec![photo], "make0");
@@ -149,7 +159,7 @@ fn without_ffmpeg() -> Run {
     let path = std::env::var_os("PATH").unwrap_or_default();
     let dirs = std::env::split_paths(&path).filter(|d| !d.join("ffmpeg.exe").exists());
     std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
-    Run::open(program, Record::Empty).0
+    open(program)
 }
 
 /// A second of a tone.
@@ -212,7 +222,7 @@ fn sixty(folder: &Folder) -> (Run, Vec<Action>) {
     let files: Vec<_> = (0..60)
         .map(|n| folder.copy("photo.jpg", &format!("{n:02}.jpg")))
         .collect();
-    let mut run = Run::open(program(), Record::Empty).0;
+    let mut run = open(program());
     let seen = run.tell(|h| h.drop_files("files", files));
     tree(&mut run, seen, |t| t.find("make1").is_some());
     let seen = click(&mut run, "make1");
@@ -252,7 +262,7 @@ fn cancelled_from_the_panel() {
 #[test]
 fn documents_become_each_other() {
     let folder = Folder::new("documents");
-    let mut run = Run::open(program(), Record::Empty).0;
+    let mut run = open(program());
     let notes = folder.0.join("笔记.md");
     std::fs::write(&notes, "# 标题\n\n一段**粗**字\n").unwrap();
     let drop = |path: PathBuf| Dropped {
@@ -273,4 +283,32 @@ fn documents_become_each_other() {
     assert!(rows(&done)[0].subtitle.contains("密码"));
     assert_eq!(folder.names(), ["旧.docx", "笔记.docx", "笔记.md"]);
     run.quit();
+}
+
+/// Whether it is in this person's part of the registry.
+fn is_there(key: &str) -> bool {
+    let key = format!(r"HKCU\Software\Classes\{key}");
+    let mut asked = std::process::Command::new("reg");
+    asked
+        .args(["query", &key])
+        .output()
+        .unwrap()
+        .status
+        .success()
+}
+
+#[test]
+fn the_menu_is_there_for_as_long_as_it_runs() {
+    if std::env::var_os("CI").is_none() {
+        return println!("not beside a FinalTools that is in use: set CI to try it");
+    }
+    let keys = [
+        "FinalTools.Files",
+        r"SystemFileAssociations\.jpg\shell\FinalTools.Files",
+        r"SystemFileAssociations\.mkv\shell\FinalTools.Files",
+    ];
+    let run = Run::open(program(), Record::Empty).0;
+    assert!(keys.iter().all(|k| is_there(k)));
+    run.quit();
+    assert!(!keys.iter().any(|k| is_there(k)));
 }

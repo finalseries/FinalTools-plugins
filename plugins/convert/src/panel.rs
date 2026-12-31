@@ -14,6 +14,7 @@ pub const CANCEL: &str = "cancel";
 pub const DONE: &str = "done";
 pub const SHOW: &str = "show";
 pub const RING: &str = "ring";
+pub const MENU: &str = "menu";
 pub const FETCH: &str = "fetch";
 pub const NOT: &str = "not";
 /// What is fetched of FFmpeg.
@@ -39,7 +40,7 @@ pub struct Look<'a> {
     pub settings: Settings,
     /// Whether these can be set elsewhere.
     pub has_page: bool,
-    /// Why there is no ring though there should be, or something is not kept.
+    /// Why there is no ring or no menu though there should be, or something is not kept.
     pub trouble: Option<&'a str>,
 }
 
@@ -97,13 +98,18 @@ pub fn of(look: &Look) -> Tree {
         all.push(text("trouble", trouble, TextStyle::Body));
     }
     if !look.has_page {
-        let kind = Kind::Toggle {
-            label: "按住 Ctrl 拖文件时显示圆环".into(),
-            on: look.settings.ring,
-            check: false,
-            enabled: true,
-        };
-        all.push(node(RING, kind));
+        for (id, label, on) in [
+            (RING, "按住 Ctrl 拖文件时显示圆环", look.settings.ring),
+            (MENU, "在文件的右键菜单里显示", look.settings.menu),
+        ] {
+            let kind = Kind::Toggle {
+                label: label.into(),
+                on,
+                check: false,
+                enabled: true,
+            };
+            all.push(node(id, kind));
+        }
     }
     let how = match look.settings.ring {
         true => HOW,
@@ -133,12 +139,13 @@ fn job_of(job: &Job, waiting: usize) -> Vec<Node> {
         let path = &job.files[n];
         let (subtitle, buttons) = match &job.results[n] {
             None if job.is_going() && job.parts[n] > 0.0 => (
-                format!("已转 {}%", (job.parts[n] * 100.0) as u32),
+                format!("已完成 {}%", (job.parts[n] * 100.0) as u32),
                 Vec::new(),
             ),
-            None if job.is_going() => ("还没转".into(), Vec::new()),
+            None if job.is_going() => ("还没开始".into(), Vec::new()),
             None => (String::new(), Vec::new()),
             Some(Err(why)) => (why.clone(), Vec::new()),
+            Some(Ok(made)) if made == path => ("已经够小，没有另存".into(), Vec::new()),
             Some(Ok(made)) => {
                 let show = RowButton {
                     id: SHOW.into(),
@@ -178,16 +185,26 @@ fn job_of(job: &Job, waiting: usize) -> Vec<Node> {
 pub fn page(settings: Settings) -> Page {
     let mut page = Page::new();
     page.groups.push(Group {
-        rows: vec![Row {
-            id: RING.into(),
-            title: "拖放圆环".into(),
-            detail: "先按住 Ctrl 再拖文件，鼠标旁出现圆环，选一个格式就转".into(),
-            off: false,
-            kind: Set::Switch { on: settings.ring },
-        }],
+        rows: vec![
+            Row {
+                id: RING.into(),
+                title: "拖放圆环".into(),
+                detail: "先按住 Ctrl 再拖文件，鼠标旁出现圆环，选一个格式就转".into(),
+                off: false,
+                kind: Set::Switch { on: settings.ring },
+            },
+            Row {
+                id: MENU.into(),
+                title: "右键菜单".into(),
+                detail: format!("右键点文件，在「显示更多选项 › {}」里", crate::menu::TITLE),
+                off: false,
+                kind: Set::Switch { on: settings.menu },
+            },
+        ],
         note: "在关闭面板后也要用，请保持「在后台运行」开启。\
             拖到一半才按 Ctrl，还是原来的复制；以管理员身份运行的窗口里没有作用。\
-            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。"
+            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。\
+            一次选了超过 100 个文件时，Windows 不显示这个右键菜单，请用圆环。"
             .into(),
         ..Group::default()
     });
@@ -197,12 +214,20 @@ pub fn page(settings: Settings) -> Page {
 /// When all is done.
 pub fn finished(job: &Job) -> String {
     let failed = job.failed();
+    let not = match crate::work::is_other(job.to) {
+        true => "没有转成",
+        false => "没有做成",
+    };
     match (job.results.iter().flatten().count() - failed, failed) {
         _ if job.cancelled => "已取消".into(),
-        (_, 0) => format!("已{}", into(job.to)),
-        (0, 1) => "没有转成".into(),
-        (0, n) => format!("{n} 个都没有转成"),
-        (_, n) => format!("有 {n} 个没有转成"),
+        (_, 0) if job.is_as_small() => "已经够小，没有另存".into(),
+        (_, 0) => match job.saved() {
+            Some(percent) => format!("已{}，小了 {percent}%", into(job.to)),
+            None => format!("已{}", into(job.to)),
+        },
+        (0, 1) => not.into(),
+        (0, n) => format!("{n} 个都{not}"),
+        (_, n) => format!("有 {n} 个{not}"),
     }
 }
 
