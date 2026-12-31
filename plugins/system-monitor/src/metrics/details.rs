@@ -335,6 +335,10 @@ impl DetailReader {
     }
 
     fn ask(&mut self, id: &Identity) -> Result<Details, Lack> {
+        #[cfg(feature = "trial")]
+        if let Some(made) = crate::trial::processes::details(id) {
+            return Ok(made);
+        }
         let process = match Process::open(id.pid, Rights::Look) {
             Ok(process) => process,
             Err(NotOpen::Gone) => return Err(Lack::Unknown),
@@ -395,6 +399,10 @@ impl About {
 
 /// `power` says whether a file on the volume of that device may be read now.
 pub fn about(path: &[u16], power: impl Fn(&str) -> device::Power) -> About {
+    #[cfg(feature = "trial")]
+    if let Some(made) = crate::trial::processes::about(path) {
+        return made;
+    }
     let volume = match file::place(path) {
         Place::Network => return About::Left(Unread::Network),
         // Nobody says whether reading from it would have something turn.

@@ -19,6 +19,7 @@
 //!   contrast       Windows has a contrast theme
 //!   icon-fails     there is no icon to be had in the taskbar
 //!   waits          it does nothing at all yet: for whoever is to hear all of it from the start on
+//!   as-released    the pages for tests are not among the others: for pictures
 //!   behind         the window comes up without taking the keyboard from the person at this computer
 //!   quiet          nothing is read and none of the others is looked for later on: for measuring
 //!   flood          20 MB go to the log, once
@@ -64,6 +65,7 @@
 //!   reads          each reading and each question to a disk is noted in reads.txt
 //!
 //!   made-up.json   a computer that is made up (see [`fake`])
+//!   processes.json the processes that are made up (see [`processes`])
 //!   draws          what is painted of each curve is noted in drawn.txt
 //!
 //! For what is started when the person signs in: [`startup`]. For services and connections: [`services`] and [`links`].
@@ -72,6 +74,7 @@
 
 pub(crate) mod fake;
 pub mod links;
+pub(crate) mod processes;
 pub mod services;
 pub mod startup;
 

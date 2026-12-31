@@ -97,6 +97,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\shots.ps1 -FinalTools 
 
 复古游戏的图要有游戏在跑：`tools/shots/retro.py` 摆好可以展示的自制游戏和画出来的封面，插件自己的测试画出面板，再由它放进窗口里，用法写在文件里。
 
+系统监控有自己的窗口：它的测试 `store` 用虚构的电脑、进程、连接和历史打开每一页，再由 `tools/shots/window.py` 拍下来，用法写在 `plugins/system-monitor/tests/store.rs` 开头。
+
 格式转换的圆环不在面板里：`drag-ring` 的例子 `looks` 用程序自己的画法把它写成图，`tools/shots/ring.py` 再把它放到虚构的文件窗口上，用法写在文件里。
 
 ## index.json.sig

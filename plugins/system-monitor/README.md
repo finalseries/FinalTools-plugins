@@ -1,6 +1,6 @@
 # 系统监控
 
-开发中，不发布（`UNRELEASED`）。有进程页与结束进程、效能页、启动项、服务、连接、历史记录、设置、隐私说明、关于与诊断记录。
+查看这台电脑在忙什么：进程与结束进程、效能曲线、启动项、服务、网络连接，以及可选的历史记录。不联网，不需要管理员权限，数据只留在这台电脑上。
 
 在 FinalTools 选取「系统监控」打开它自己的窗口。再选取一次，会把同一个窗口带到前面，不会多开一个。需要 Windows 11 24H2（组建 26100）以后的 x64 电脑。
 
@@ -139,7 +139,7 @@
 
 ## 开发
 
-需求是封板的规格 `01`～`10`，插件形态的不同之处见 [SPEC-ADAPTATIONS.md](../../SPEC-ADAPTATIONS.md)，验收结果见 [M1](../../docs/system-monitor-m1.md)、[M2](../../docs/system-monitor-m2.md)、[M3](../../docs/system-monitor-m3.md)、[M4](../../docs/system-monitor-m4.md)、[M5](../../docs/system-monitor-m5.md)、[M6](../../docs/system-monitor-m6.md)、[M7](../../docs/system-monitor-m7.md)、[M8](../../docs/system-monitor-m8.md)、[M9](../../docs/system-monitor-m9.md)、[M10](../../docs/system-monitor-m10.md) 记录。
+需求是封板的规格 `01`～`10`，插件形态的不同之处见 [SPEC-ADAPTATIONS.md](../../SPEC-ADAPTATIONS.md)，验收结果见 [M1](../../docs/system-monitor-m1.md)、[M2](../../docs/system-monitor-m2.md)、[M3](../../docs/system-monitor-m3.md)、[M4](../../docs/system-monitor-m4.md)、[M5](../../docs/system-monitor-m5.md)、[M6](../../docs/system-monitor-m6.md)、[M7](../../docs/system-monitor-m7.md)、[M8](../../docs/system-monitor-m8.md)、[M9](../../docs/system-monitor-m9.md)、[M10](../../docs/system-monitor-m10.md)、[M11 总验收](../../docs/system-monitor-m11.md) 记录。
 
 ```sh
 cargo test -p system-monitor                                    # 单元测试与发行版的宿主测试
@@ -153,6 +153,7 @@ cargo test -p system-monitor --features trial --test services    # 服务与连�
 cargo test -p system-monitor --features trial --test resident    # 后台与快捷键
 cargo test -p system-monitor --features trial --test history     # 历史记录；长的几项另加 -- --ignored
 cargo test -p system-monitor --features trial --test history_asked -- --ignored # 历史记录的删除与确认
+SM_SHOTS=plugins/system-monitor/store cargo test -p system-monitor --features trial --test store -- --ignored # 商店的截图，内容都是虚构的
 cargo run -p system-monitor --example measure -- cost <exe> 60   # 处理器与内存
 ```
 

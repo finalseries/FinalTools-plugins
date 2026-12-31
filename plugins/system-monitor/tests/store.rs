@@ -1,0 +1,425 @@
+//! The store's pictures (`docs/store.md`): the pages as they are, of a computer, programs, connections and a history that are
+//! all made up, so that nobody's are in them. On a desktop nobody uses, at 1280 by 760:
+//!
+//!   set SM_SHOTS=plugins/system-monitor/store
+//!   cargo test -p system-monitor --features trial --test store -- --ignored
+#![cfg(all(windows, feature = "trial"))]
+
+mod made;
+mod person;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use made::seen::{data, opened};
+use made::{Computer, HOUR};
+use person::{pause, Person, Place};
+use serde_json::{json, Value};
+use system_monitor::history::device::{Is, Keys};
+use system_monitor::history::segment::{About, Segment};
+use system_monitor::history::{shelf, Cell, Kind};
+use system_monitor::metrics::outside::{Outside, LONG as LETTERS};
+
+struct Program {
+    file: &'static str,
+    title: &'static str,
+    said: &'static str,
+    /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card.
+    count: u32,
+    takes: [f64; 4],
+}
+
+const fn program(
+    file: &'static str,
+    title: &'static str,
+    said: &'static str,
+    count: u32,
+    takes: [f64; 4],
+) -> Program {
+    Program {
+        file,
+        title,
+        said,
+        count,
+        takes,
+    }
+}
+
+const PROGRAMS: [Program; 14] = [
+    program(
+        r"Cutter\Cutter.exe",
+        "海边的一天.cut",
+        "剪辑台",
+        1,
+        [0.164, 2860., 48., 0.34],
+    ),
+    program(
+        r"Harbor\Harbor.exe",
+        "旅行攻略 - 港湾浏览器",
+        "港湾浏览器",
+        6,
+        [0.068, 1940., 3.2, 0.07],
+    ),
+    program(
+        r"Forge\Forge.exe",
+        "",
+        "编译工具",
+        3,
+        [0.051, 760., 21., 0.],
+    ),
+    program(
+        r"Studio\Studio.exe",
+        "main.rs - 码坊",
+        "码坊",
+        4,
+        [0.023, 1180., 0.8, 0.02],
+    ),
+    program(
+        r"Tune\Tune.exe",
+        "正在播放：远山",
+        "小调音乐",
+        1,
+        [0.009, 312., 0.3, 0.01],
+    ),
+    program(
+        r"Chat\Chat.exe",
+        "周末小组",
+        "聊聊",
+        2,
+        [0.006, 486., 0.1, 0.],
+    ),
+    program(
+        r"Cloudbox\Cloudbox.exe",
+        "",
+        "云盒同步",
+        1,
+        [0.005, 148., 1.6, 0.],
+    ),
+    program(
+        r"Notes\Notes.exe",
+        "读书笔记",
+        "随手记",
+        1,
+        [0.003, 96., 0., 0.],
+    ),
+    program(
+        r"Mail\Mail.exe",
+        "收件箱",
+        "信鸽邮件",
+        1,
+        [0.002, 224., 0.05, 0.],
+    ),
+    program(r"Photo\Photo.exe", "", "相片整理", 1, [0.001, 410., 0., 0.]),
+    program(
+        r"Backup\Backup.exe",
+        "",
+        "定时备份",
+        1,
+        [0.001, 62., 0.4, 0.],
+    ),
+    program(
+        r"Reader\Reader.exe",
+        "说明书.pdf",
+        "阅读器",
+        1,
+        [0., 176., 0., 0.],
+    ),
+    program(r"Dock\Dock.exe", "", "桌面小组件", 1, [0., 58., 0., 0.]),
+    program(r"Weather\Weather.exe", "", "天气", 1, [0., 44., 0., 0.]),
+];
+
+const COMPANY: &str = "示例软件";
+const DISK: &str = "示例固态硬盘 1 TB";
+const NETWORK: &str = "示例有线网卡";
+const CARD: &str = "示例显卡";
+const MB: f64 = 1048576.;
+const GB: f64 = 1024. * MB;
+
+fn units(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}
+
+fn path(of: &Program) -> String {
+    format!(r"C:\Program Files\{}", of.file)
+}
+
+fn first(place: usize) -> u32 {
+    1204 + place as u32 * 640
+}
+
+fn processes() -> Value {
+    let mut all = Vec::new();
+    for (place, of) in PROGRAMS.iter().enumerate() {
+        // The first of several takes the most.
+        let parts: f64 = (1..=of.count).map(|n| 1. / f64::from(n)).sum();
+        for n in 0..of.count {
+            let part = 1. / f64::from(n + 1) / parts;
+            let [share, memory, moved, card] = of.takes.map(|all| all * part);
+            all.push(json!({
+                "pid": first(place) + n * 28,
+                "parent": if n == 0 { 0 } else { first(place) },
+                "path": path(of),
+                "title": if n == 0 { of.title } else { "" },
+                "description": of.said,
+                "company": COMPANY,
+                "share": share,
+                "memory": memory,
+                "moved": moved,
+                "card": card,
+            }));
+        }
+    }
+    Value::from(all)
+}
+
+/// Up and down between 0 and 1, never the same for two of them, and the same again after two minutes.
+fn wave(second: u64, of: u64) -> f64 {
+    let turn = second as f64 / 120. * std::f64::consts::TAU;
+    let part = |times: u64, high: f64| high * (turn * times as f64 + of as f64 * 1.7).sin();
+    0.5 + part(2, 0.2) + part(5 + of % 3, 0.14) + part(17 + of % 5, 0.09) + part(41, 0.05)
+}
+
+fn computer() -> Value {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let times = |value: &dyn Fn(u64) -> Vec<f64>| -> Value {
+        (0..120).map(|s| json!([s * 1000, value(s)])).collect()
+    };
+    let processors: Vec<Value> = (0..16)
+        .map(|n| times(&|s| vec![0.05 + 0.75 * wave(s, 2).powi(2) + 0.1 * wave(s, n)]))
+        .collect();
+    json!({
+        "began": now.as_micros() as u64,
+        "every": 120_000,
+        "processors": [processors],
+        "memory": times(&|s| vec![0.61 + 0.03 * wave(s, 3)]),
+        "disks": [{
+            "name": units(DISK),
+            "now": times(&|s| {
+                let busy = wave(s, 5).powi(2);
+                vec![busy * 0.6, busy * 90. * MB, wave(s, 6).powi(2) * 40. * MB]
+            }),
+        }],
+        "volumes": [{"letter": "C", "on": [0]}],
+        "networks": [{
+            "name": units(NETWORK),
+            "hardware": true,
+            "now": times(&|s| vec![wave(s, 7).powi(2) * 9. * MB, wave(s, 8).powi(2) * 2. * MB]),
+        }],
+        "cards": [{
+            "name": units(CARD),
+            "now": times(&|s| vec![0.2 + 0.5 * wave(s, 9), 3.4 * GB, 0.3 * GB]),
+        }],
+    })
+}
+
+/// Of addresses that are kept for examples and lead nowhere.
+fn links() -> Value {
+    let mut all = Vec::new();
+    // Nothing of this computer's.
+    for (address, udp) in [
+        ("0.0.0.0", false),
+        ("0.0.0.0", true),
+        ("::", false),
+        ("::", true),
+    ] {
+        all.push(json!({"count": 0, "udp": udp, "local": [address, 0, 0], "only": true}));
+    }
+    let began = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let began = (began.as_millis() as u64 + 11_644_473_600_000) * 10_000;
+    let owner = |file: &str| {
+        let is = |p: &Program| p.file.ends_with(file);
+        first(PROGRAMS.iter().position(is).unwrap())
+    };
+    let mut add = |udp: bool, local: (&str, u16), remote: Option<(&str, u16)>, state, file| {
+        all.push(json!({
+            "udp": udp,
+            "local": [local.0, 0, local.1],
+            "remote": remote.map(|(address, port)| (address, 0, port)),
+            "state": state,
+            "owner": owner(file),
+            "created": began,
+        }));
+    };
+    let own = "192.0.2.24";
+    let (listens, stands, closes) = (Some(2), Some(5), Some(8));
+    let https = |last: &'static str| Some((last, 443));
+    add(
+        false,
+        (own, 50112),
+        https("203.0.113.10"),
+        stands,
+        "Harbor.exe",
+    );
+    add(
+        false,
+        (own, 50113),
+        https("203.0.113.10"),
+        stands,
+        "Harbor.exe",
+    );
+    add(
+        false,
+        (own, 50127),
+        https("198.51.100.7"),
+        stands,
+        "Harbor.exe",
+    );
+    add(
+        false,
+        (own, 50140),
+        https("203.0.113.86"),
+        closes,
+        "Harbor.exe",
+    );
+    add(
+        false,
+        (own, 50204),
+        https("198.51.100.42"),
+        stands,
+        "Cloudbox.exe",
+    );
+    add(
+        false,
+        (own, 50218),
+        Some(("198.51.100.90", 993)),
+        stands,
+        "Mail.exe",
+    );
+    add(
+        false,
+        (own, 50233),
+        https("203.0.113.120"),
+        stands,
+        "Chat.exe",
+    );
+    add(
+        false,
+        (own, 50251),
+        https("203.0.113.33"),
+        stands,
+        "Tune.exe",
+    );
+    add(false, ("127.0.0.1", 8080), None, listens, "Studio.exe");
+    add(false, ("0.0.0.0", 22000), None, listens, "Cloudbox.exe");
+    add(
+        false,
+        ("2001:db8::24", 50260),
+        https("2001:db8:7::15"),
+        stands,
+        "Harbor.exe",
+    );
+    add(false, ("::1", 8080), None, listens, "Studio.exe");
+    add(true, ("0.0.0.0", 5353), None, None, "Harbor.exe");
+    add(true, ("0.0.0.0", 21027), None, None, "Cloudbox.exe");
+    Value::from(all)
+}
+
+/// The one of the tests with names people may read.
+fn history(folder: &Path) {
+    const COMPUTER: Computer = Computer {
+        disks: 1,
+        networks: 1,
+        cards: 1,
+        battery: false,
+        new: 0,
+        letters: 8,
+    };
+    let folder = folder.join("history");
+    std::fs::create_dir_all(&folder).unwrap();
+    // The devices of `computer`, which are there now too.
+    let mut keys = Keys::new([7; 16]);
+    let always = |path: &str| Is::Always(path.to_owned(), Vec::new());
+    let mut key = |kind, is| keys.of(kind, is).unwrap();
+    let disk = key(Kind::Disk, always("made-up-disk-000"));
+    let network = key(Kind::Network, Is::Network(1));
+    let card = key(Kind::Card, always("made-up-card-000"));
+    let called = |text: &str| Some(Arc::new(Outside::of(text, LETTERS)));
+    for from in (0..76 * HOUR).step_by(HOUR as usize) {
+        let mut segment = Segment::new(About {
+            first: from,
+            salt: [7; 16],
+            agreed: Some(720 * 60),
+            after: None,
+        });
+        for place in from..from + HOUR {
+            let mut minute = made::minute(place, COMPUTER);
+            for item in &mut minute.items {
+                (item.key, item.name) = match item.key.kind {
+                    Kind::Disk => (disk, called(&format!("{DISK} (C:)"))),
+                    Kind::Network => (network, called(NETWORK)),
+                    Kind::Card => (card, called(CARD)),
+                    _ => (item.key, None),
+                };
+                if item.key.kind == Kind::Processors {
+                    // Busy by day.
+                    let hour = (place % (24 * HOUR)) as f64 / HOUR as f64;
+                    let day = (-((hour - 9.) / 5.).powi(4)).exp();
+                    let average = 0.06 + day * 0.7 * wave(place / 3 % 120, place / 360).powi(2);
+                    item.cells = vec![Cell::Value {
+                        average: average as f32,
+                        most: (average * 1.3 + 0.04) as f32,
+                        seconds: 60,
+                    }];
+                }
+            }
+            // Those of each measure are not the same ones.
+            for (n, program) in minute.programs.iter_mut().enumerate() {
+                let of = &PROGRAMS[[0, 1, 2, 3, 4, 0, 1, 3, 2, 5, 0, 2, 1, 6, 10][n]];
+                program.name = called(of.file.rsplit('\\').next().unwrap());
+            }
+            segment.push(minute);
+        }
+        std::fs::write(folder.join(shelf::name(from)), segment.bytes()).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "for the store"]
+fn the_pages_are_shown() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let to = std::env::var_os("SM_SHOTS").expect("the folder for the pictures");
+    let to = root.join(PathBuf::from(to));
+    let shoot = |person: &Person, name: &str| {
+        let mut of = Command::new("python");
+        of.arg(root.join("tools/shots/window.py"));
+        of.arg(person.pid.to_string())
+            .arg(to.join(format!("{name}.png")));
+        assert!(of.args(["1280", "760"]).status().unwrap().success());
+    };
+    std::fs::create_dir_all(&to).unwrap();
+    // Each in a window of its own, which begins with that page. The curve is to be there from one end to the other.
+    let pages = [
+        ("processes", 5),
+        ("links", 5),
+        ("history", 5),
+        ("performance", 64),
+    ];
+    std::thread::scope(|threads| {
+        for (page, wait) in pages {
+            let shoot = &shoot;
+            threads.spawn(move || {
+                let place = Place::new(&format!("store-{page}"));
+                let items = json!({"history": true, "history_hours": 720, "performance_range": 1});
+                let settings = json!({"format": 1, "saved": 1, "items": items});
+                place.put("settings.json", settings.to_string().as_bytes());
+                let area = json!({"x": 0, "y": 0, "width": 1280, "height": 760});
+                let page_is = format!("page-{page}");
+                let frame = json!({"area": area, "maximized": false, "page": page_is});
+                place.put("window.json", frame.to_string().as_bytes());
+                place.wish("as-released");
+                place.wish_with("processes.json", &processes().to_string());
+                place.wish_with("links.json", &links().to_string());
+                place.wish_with("made-up.json", &computer().to_string());
+                if page == "performance" {
+                    place.wish("dark");
+                }
+                history(&data(&place));
+                let person = opened(&place);
+                pause(wait * 1000);
+                shoot(&person, page);
+            });
+        }
+    });
+}
