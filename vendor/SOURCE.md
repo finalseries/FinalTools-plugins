@@ -1,7 +1,7 @@
 # Source
 
 Copied unchanged by `tools/vendor.sh` from FinalTools (<https://github.com/finalseries/FinalTools>), commit
-`d9cd1bfb400d5cce75a91deeea6db39340df7f6c` (2026-12-31):
+`0ee162aeac780707b146992313db61069c9584e9` (2026-12-31):
 
 - `crates/ft-common`: `Cargo.toml` and `src/`.
 - `crates/ft-plugin-core`: `Cargo.toml` and `src/`.

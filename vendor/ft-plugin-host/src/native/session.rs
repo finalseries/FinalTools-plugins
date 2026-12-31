@@ -142,6 +142,8 @@ pub(crate) struct Session {
     untold: bool,
     /// It was asked about its removal, and has not answered.
     removing: bool,
+    /// It was told at its start whether it is kept running. Only then may it ask for that, or open a window of its own accord.
+    pub(crate) may_stay: bool,
     /// It has a window up that the program did not open.
     own_window: bool,
     queue: VecDeque<Outgoing>,
@@ -173,6 +175,7 @@ impl Session {
             unheard: Vec::new(),
             untold: false,
             removing: false,
+            may_stay: false,
             own_window: false,
             queue: VecDeque::new(),
         }
@@ -705,11 +708,11 @@ impl Session {
             return Ok(asked.then_some(Action::Removal { go }));
         }
         if let FromPlugin::Stay { on } = message {
-            return Ok(Some(Action::Stay { on }));
+            return Ok(self.may_stay.then_some(Action::Stay { on }));
         }
         if message == FromPlugin::Opened {
-            self.own_window = true;
-            return Ok(Some(Action::Opened));
+            self.own_window = self.may_stay;
+            return Ok(self.may_stay.then_some(Action::Opened));
         }
         if message == FromPlugin::Close && std::mem::take(&mut self.own_window) && !self.told {
             return Ok(Some(Action::Close));
@@ -1313,7 +1316,7 @@ mod tests {
     /// A window that came up without an `Open` is closed once, and an `Open` before that takes it over.
     #[test]
     fn a_window_that_no_open_asked_for_is_told_of_and_closed_once() {
-        let mut s = Session::new(Limits::default());
+        let mut s = Session { may_stay: true, ..Session::new(Limits::default()) };
         assert_eq!(ask(&mut s, FromPlugin::Close), None, "there is none");
         assert_eq!(ask(&mut s, FromPlugin::Opened), Some(Action::Opened));
         assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
@@ -1328,6 +1331,20 @@ mod tests {
         s.stays(true);
         s.stays(false);
         assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Stays(false)), None));
+    }
+
+    /// One that was not told whether it is kept running gets nowhere with either, and has no window to close.
+    #[test]
+    fn only_a_plug_in_that_may_stay_asks_to_or_opens_by_itself() {
+        let mut s = Session::new(Limits::default());
+        for message in [FromPlugin::Stay { on: true }, FromPlugin::Stay { on: false }, FromPlugin::Opened, FromPlugin::Close] {
+            assert_eq!(ask(&mut s, message.clone()), None, "{message:?}");
+        }
+        // Its panel is as any other.
+        s.open(None);
+        assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
+        assert_eq!(ask(&mut s, FromPlugin::Opened), None);
+        assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
     }
 
     /// The input window comes to the front for the plug-in's window in the panel, and for nothing else of its.
