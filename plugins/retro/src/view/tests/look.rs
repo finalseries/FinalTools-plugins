@@ -1,7 +1,7 @@
 //! Pictures of the window, for looking at it: drawn by the graphics card as they would be in the panel, and never on the screen.
 //! `FT_GAMES` is a folder with games, for none are in this repository.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -66,6 +66,25 @@ impl Look {
         cx.background_executor().timer(wait).await;
     }
 
+    /// Until no cover has come for a while.
+    async fn covers(&self, games: &Path, cx: &mut AsyncApp) {
+        let (mut had, mut still) = (0, 0);
+        for _ in 0..60 {
+            self.wait(1000, cx).await;
+            let made = std::fs::read_dir(games).map_or(0, |all| {
+                all.flatten()
+                    .filter(|game| game.path().join("cover.png").exists())
+                    .count()
+            });
+            still = if made == had { still + 1 } else { 0 };
+            had = made;
+            if had > 0 && still == 5 {
+                break;
+            }
+        }
+        println!("covers: {had}");
+    }
+
     fn draw(&self, into: Option<PathBuf>, cx: &mut AsyncApp) -> Duration {
         let mut took = Duration::ZERO;
         let drawn = AnyWindowHandle::from(self.window).update(cx, |_, window, cx| {
@@ -122,7 +141,7 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
         .unwrap();
     look.wait(100, cx).await;
     look.shoot("wall-new", cx).await;
-    look.wait(9000, cx).await;
+    look.covers(&kept.0.join("games"), cx).await;
     look.shoot("wall", cx).await;
     look.shows("wall-moved", |b, cx| b.event(&key("right"), cx), cx)
         .await;
