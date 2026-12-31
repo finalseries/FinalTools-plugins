@@ -131,6 +131,8 @@ pub fn mark(art: &Path) -> Option<String> {
 
 /// The places have a file of their own, because two change it: the panel, and the settings in FinalTools' window.
 const PLACES: &str = "places.json";
+/// How many there may be: each has a row in the settings. More than anyone has.
+pub const MOST_PLACES: usize = 400;
 /// One after the other.
 static CHANGES: Mutex<()> = Mutex::new(());
 
@@ -168,7 +170,8 @@ impl Folder {
     /// An error is a file that is there and cannot be read now: to write another one would lose what is in it.
     fn read_places(&self) -> io::Result<Vec<PathBuf>> {
         match fs::read(self.0.join(PLACES)) {
-            Ok(all) => Ok(serde_json::from_slice(&all).unwrap_or_else(|_| self.read().places)),
+            Ok(all) => serde_json::from_slice(&all)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(self.read().places),
             Err(e) => Err(e),
         }
@@ -191,7 +194,11 @@ impl Folder {
     fn change_places(&self, change: impl FnOnce(&mut Vec<PathBuf>)) -> io::Result<()> {
         let _one = CHANGES.lock().unwrap_or_else(PoisonError::into_inner);
         let mut places = self.read_places()?;
+        let before = places.len();
         change(&mut places);
+        if places.len() > MOST_PLACES.max(before) {
+            return Err(io::Error::other("too many folders"));
+        }
         let all = serde_json::to_vec(&places).map_err(io::Error::other)?;
         put(&self.0.join(PLACES), &all)
     }
@@ -425,6 +432,9 @@ pub mod tests {
         folder.forget_place(Path::new("D:/more")).unwrap();
         assert!(folder.places().is_empty());
         // What is there and cannot be read is not written over.
+        fs::write(own.0.join(PLACES), "[\"C:/ga").unwrap();
+        assert!(folder.places().is_empty() && folder.add_places(&more).is_err());
+        assert_eq!(fs::read(own.0.join(PLACES)).unwrap(), b"[\"C:/ga");
         fs::remove_file(own.0.join(PLACES)).unwrap();
         fs::create_dir(own.0.join(PLACES)).unwrap();
         assert!(folder.add_places(&more).is_err());

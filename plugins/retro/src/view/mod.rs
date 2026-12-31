@@ -600,7 +600,7 @@ impl Board {
         self.menu = false;
         self.look_for_games();
         // The settings may be open beside it.
-        self.remote.settings(crate::page(&self.folder));
+        crate::tell(&self.folder, &self.remote, None);
         self.changed(cx);
     }
 
@@ -616,7 +616,7 @@ impl Board {
         match settings::make(&self.folder, self.documents.as_deref()) {
             Ok(made) => {
                 self.other_places(Vec::new(), cx);
-                self.remote.settings(crate::page(&self.folder));
+                crate::tell(&self.folder, &self.remote, None);
                 self.open_outside(&made.to_string_lossy(), cx);
             }
             Err(words) => self.say(words, cx),

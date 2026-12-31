@@ -30,15 +30,16 @@ mod when;
 mod win;
 
 pub use app::run;
-use plugin::page;
+use plugin::tell;
 pub use plugin::Retro;
 
 mod plugin {
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, PoisonError};
 
     use ft_plugin_guest::core::protocol::{Level, ToPlugin};
-    use ft_plugin_guest::core::settings::{Page, Value};
+    use ft_plugin_guest::core::settings::{Page, Trouble, Value};
     use ft_plugin_guest::{Host, Plugin, Remote};
 
     use crate::app::{self, Ask};
@@ -47,11 +48,26 @@ mod plugin {
     use crate::settings::{self, Wish};
     use crate::{esde, win};
 
+    const CANNOT: &str = "没能记住，磁盘可能满了或不能写入";
+
     /// Whether a window to choose a folder in is open. One is enough.
     static ASKS: AtomicBool = AtomicBool::new(false);
 
-    /// The settings as they are now.
-    pub fn page(folder: &Folder) -> Page {
+    /// One page after the other: an older one is not to come after a newer.
+    static TELLS: Mutex<()> = Mutex::new(());
+
+    /// Shows the settings as they are now, if they are open, with what went wrong with the row to add a folder.
+    pub fn tell(folder: &Folder, remote: &Remote, trouble: Option<&str>) {
+        let _one = TELLS.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut page = page(folder);
+        page.trouble = trouble.map(|text| Trouble {
+            row: "add".into(),
+            text: text.into(),
+        });
+        remote.settings(page);
+    }
+
+    fn page(folder: &Folder) -> Page {
         let asks = ASKS.load(Ordering::Acquire);
         settings::page(folder, EmuDeck::here().as_ref(), asks)
     }
@@ -72,16 +88,10 @@ mod plugin {
             let chosen = win::ask_for_folders();
             let done = chosen.is_empty() || folder.add_places(&chosen).is_ok();
             ASKS.store(false, Ordering::Release);
-            let mut page = page(&folder);
-            if !done {
-                page.trouble = Some(ft_plugin_guest::core::settings::Trouble {
-                    row: "add".into(),
-                    text: "没能记住，磁盘可能满了或不能写入".into(),
-                });
-            } else if !chosen.is_empty() {
+            tell(&folder, &remote, (!done).then_some(CANNOT));
+            if done && !chosen.is_empty() {
                 app::ask(Ask::Look(chosen));
             }
-            remote.settings(page);
         });
     }
 
@@ -123,7 +133,7 @@ mod plugin {
                 Wish::Open(place) => open(&place)?,
                 Wish::Forget(place) => {
                     let done = folder.forget_place(&place);
-                    done.map_err(|_| "没能记住，磁盘可能满了或不能写入")?;
+                    done.map_err(|_| CANNOT)?;
                     app::ask(Ask::Look(Vec::new()));
                 }
             }

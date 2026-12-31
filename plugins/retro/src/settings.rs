@@ -15,8 +15,8 @@ use crate::win;
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
 const MADE: &str = "复古游戏";
 const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
-/// How many folders have a row. More than anyone has.
-const MOST: usize = 100;
+/// How many folders have a page of their own. FinalTools takes 32; the row of any other says at once what is to be done with it.
+const PAGES: usize = 30;
 
 /// What a row asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,10 +98,27 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
         .places()
         .into_iter()
         .partition(|p| crate::find::is_game(p));
-    for place in folders.iter().take(MOST) {
+    for (number, place) in folders.iter().enumerate() {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
         let name = name.unwrap_or_else(|| path.clone());
+        let forget = |label: &str| {
+            Kind::Button {
+            label: label.into(),
+            danger: true,
+            busy: false,
+            confirm: Some(Confirm {
+                text: "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。"
+                    .into(),
+                action: "不再读取".into(),
+            }),
+        }
+        };
+        if number >= PAGES {
+            let (id, forget) = (format!("forget-{mark}"), forget("不再读取"));
+            rows.push(row(id, &name, &path, forget));
+            continue;
+        }
         let gone = win::is_gone(place);
         let link = Kind::Link {
             page: format!("place-{mark}"),
@@ -116,17 +133,12 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool) -> Page {
             button("打开"),
         );
         open.off = gone;
-        let forget = Kind::Button {
-            label: String::new(),
-            danger: true,
-            busy: false,
-            confirm: Some(Confirm {
-                text: "里面的游戏会从游戏库消失。文件、存档和进度都不会删除，再添加就回来了。"
-                    .into(),
-                action: "不再读取".into(),
-            }),
-        };
-        let forget = row(format!("forget-{mark}"), "不再读取这个文件夹", "", forget);
+        let forget = row(
+            format!("forget-{mark}"),
+            "不再读取这个文件夹",
+            "",
+            forget(""),
+        );
         let group = |row| Group {
             rows: vec![row],
             ..Group::default()
@@ -189,7 +201,7 @@ pub fn wish(id: &str, folder: &Folder, deck: Option<&EmuDeck>) -> Option<Wish> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kept::tests::Temporary;
+    use crate::kept::{tests::Temporary, MOST_PLACES};
 
     fn titles(page: &Page) -> Vec<&str> {
         let rows = page.groups.iter().flat_map(|g| &g.rows);
@@ -257,6 +269,25 @@ mod tests {
             Some(Wish::Open(deck.games.clone()))
         );
         assert_eq!(wish("emudeck", &folder, None), None);
+    }
+
+    #[test]
+    fn every_folder_has_a_row_however_many_there_are() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        let all: Vec<_> = (0..MOST_PLACES)
+            .map(|n| own.0.join(n.to_string()))
+            .collect();
+        folder.add_places(&all).unwrap();
+        assert!(folder.add_places(&[own.0.join("more")]).is_err());
+        let deck = crate::esde::tests::deck(&own);
+        let shown = page(&folder, Some(&deck), false);
+        assert_eq!(shown.check(0), Ok(()));
+        assert_eq!(shown.groups[0].rows.len(), MOST_PLACES + 2);
+        for place in &all {
+            let id = format!("forget-{}", mark(place));
+            assert!(shown.takes(&id, &ft_plugin_guest::core::settings::Value::Pressed));
+        }
     }
 
     #[test]

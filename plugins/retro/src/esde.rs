@@ -133,7 +133,15 @@ impl Desk {
         // What the person or EmuDeck wrote takes the place of ES-DE's.
         let mut systems = systems(&own);
         let known: BTreeSet<String> = systems.iter().map(|s| s.name.clone()).collect();
-        let others = self::systems(&all).into_iter();
+        let mut others = self::systems(&all);
+        if !self.is_there {
+            // These two have `.tap .TAR` there, where `.TAP` is meant. An archive is no game.
+            let wrong = |s: &&mut System| ["amstradcpc", "gx4000"].contains(&s.name.as_str());
+            for system in others.iter_mut().filter(wrong) {
+                system.kinds.retain(|k| k != "tar");
+            }
+        }
+        let others = others.into_iter();
         systems.extend(others.filter(|s| !known.contains(&s.name)));
         systems.retain(|s| !NONE.contains(&s.name.as_str()));
         systems
@@ -153,7 +161,9 @@ impl Desk {
 
     fn list(&self, system: &str, folder: &Path) -> List {
         let file = Path::new("gamelists").join(system).join("gamelist.xml");
-        let mut list = read(&self.data.join(file)).map_or_else(List::default, |l| list(&l, folder));
+        // What is left of one that was removed says nothing any more.
+        let own = self.is_there.then(|| read(&self.data.join(file))).flatten();
+        let mut list = own.map_or_else(List::default, |l| list(&l, folder));
         // What other programs leave beside the games fills in what is missing.
         let beside = read(&folder.join("gamelist.xml"));
         for (path, other) in beside
@@ -512,7 +522,8 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
             } else {
                 within.with_extension("")
             };
-            let art = art(&desk.media.join(&system.name), &stem);
+            let media = desk.is_there.then(|| desk.media.join(&system.name));
+            let art = media.and_then(|m| art(&m, &stem));
             let id = format!(
                 "{}\n{}",
                 system.name,
@@ -921,8 +932,23 @@ pub mod tests {
             let games = games.filter(|g| g.away.system == system);
             games.map(|g| (g.name, g.away.console)).collect::<Vec<_>>()
         };
+        let cpc = deck.games.join("amstradcpc");
+        fs::create_dir_all(&cpc).unwrap();
+        fs::write(cpc.join("All.tar"), b"x").unwrap();
+        fs::write(cpc.join("One.tap"), b"x").unwrap();
+        // What was hidden there, and called something else, and its covers.
+        let lists = esde.join("ES-DE/gamelists/psp");
+        fs::create_dir_all(&lists).unwrap();
+        let hidden = "<gameList><game><path>./Tower &amp; Sea.iso</path><name>Old</name><hidden>true</hidden></game></gameList>";
+        fs::write(lists.join("gamelist.xml"), hidden).unwrap();
+        let covers = esde.join("ES-DE/downloaded_media/psp/covers");
+        fs::create_dir_all(&covers).unwrap();
+        fs::write(covers.join("Tower & Sea.png"), b"x").unwrap();
         for gone in [esde.join("resources"), esde.clone()] {
             fs::remove_dir_all(gone).unwrap();
+            assert_eq!(of("amstradcpc").len(), 1);
+            let away = games(&deck).into_iter().filter(|g| g.away.system == "psp");
+            assert!(away.into_iter().all(|g| g.away.art.is_none()));
             assert_eq!(roms(&deck), deck.games);
             let psp = of("psp").into_iter().map(|g| g.0).collect::<BTreeSet<_>>();
             assert!(psp.contains("second") && psp.iter().any(|n| n.starts_with("Tower & Sea")));
