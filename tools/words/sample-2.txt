@@ -1,0 +1,126 @@
+# A second list, written after the words were chosen. At first 114 of its 124 were found; what was missing went into
+# `extra.txt`, or was found by a rule made wider, since.
+abundance
+accountability
+adjacent
+aftermath
+alleviate
+amenities
+anomaly
+apprehensive
+backpack
+bandwidth
+bewildered
+blunt
+bottleneck
+brittle
+candid
+cumbersome
+curb
+dwindle
+eavesdrop
+embark
+empathy
+entrepreneur
+exacerbate
+feasible
+flaky
+flimsy
+forgo
+fringe
+glimpse
+grumpy
+haphazard
+hindsight
+idiosyncratic
+immutable
+incentive
+inadvertently
+intricate
+jargon
+jeopardize
+juxtaposition
+knack
+laundromat
+lucrative
+mundane
+nonchalant
+obfuscate
+opinionated
+orthogonal
+oversight
+parsimonious
+peculiar
+perks
+pivotal
+placeholder
+polymorphism
+prerequisite
+quarrel
+quintessential
+rampant
+rebuttal
+recursion
+reminiscent
+rudimentary
+sanitize
+scarcity
+sluggish
+spurious
+stale
+steep
+stubborn
+subtle
+tailored
+tangible
+teammate
+thrive
+trivial
+turmoil
+unscathed
+vague
+vendor
+versatile
+vulnerability
+wary
+whimsical
+yearn
+zealous
+benchmarks
+downloading
+swept
+woven
+foreseen
+crises
+clumsier
+rethrown
+double-edged sword
+cut corners
+drag and drop
+face to face
+hit the nail on the head
+in the meantime
+jump to conclusions
+keep an eye on
+on the other hand
+play it by ear
+pros and cons
+put up with
+raise the bar
+run out of
+ran out of
+shut down
+speak of the devil
+take it for granted
+think outside the box
+trial and error
+turned down
+vice versa
+wrap up
+exit code
+hard drive
+key binding
+login failed
+network error
+password reset
+source code
