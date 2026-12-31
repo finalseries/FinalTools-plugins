@@ -1713,9 +1713,12 @@ impl Editor {
     // ---- tables ----
 
     pub fn insert_table(&mut self, rows: usize, columns: usize, width: i32) {
+        if rows == 0 || columns == 0 {
+            return;
+        }
         self.step();
         self.take();
-        let each = width / columns.max(1) as i32;
+        let each = width / columns as i32;
         let line = |name: &str| {
             El::new(name)
                 .with("w:val", "single")
@@ -1807,7 +1810,19 @@ impl Editor {
         }
     }
 
+    /// To a cell, or to the one it is of where cells are one.
     fn go_cell(&mut self, table: &[usize], r: usize, c: usize) {
+        let inside = [table, &[r, c, usize::MAX]].concat();
+        let seen = cut::table(&self.now.blocks, &inside).and_then(|(_, table, r, c)| {
+            let place = grid(table);
+            let on = |r: usize, c: usize| merge(&table.rows[r].cells[c]) == Merge::On;
+            let first = place[r][c].0;
+            let same = |r: usize| Some((r, place[r].iter().position(|p| p.0 == first)?));
+            let above = (0..=r).rev().map_while(same).find(|(r, c)| !on(*r, *c));
+            let beside = (0..place[r].len()).filter(|c| !on(r, *c));
+            above.or_else(|| Some((r, beside.min_by_key(|k| k.abs_diff(c))?)))
+        });
+        let (r, c) = seen.unwrap_or((r, c));
         let cell = [table, &[r, c]].concat();
         let paths = cut::paths(&self.now.blocks);
         if let Some(first) = paths.into_iter().find(|p| p.starts_with(&cell)) {
@@ -1925,32 +1940,67 @@ impl Editor {
         self.go_cell(&at, to.0, to.1);
     }
 
-    /// The marks of the whole document.
-    fn marks(&self) -> Vec<Item> {
+    /// All paragraphs and the marks in them.
+    fn marks(&self) -> Vec<(Vec<usize>, Vec<Item>)> {
         let mut all = Vec::new();
-        self.now
-            .blocks
-            .iter()
-            .for_each(|b| cut::pieces(b, &mut all));
-        all.retain(|i| matches!(i.what, What::Mark(_)));
+        cut::visit(&self.now.blocks, |path, par| {
+            let marks = par.items.iter();
+            let marks = marks.filter(|i| matches!(i.what, What::Mark(_)));
+            all.push((path.to_vec(), marks.cloned().collect()));
+        });
         all
     }
 
-    /// After cells went: halves of marks whose other half is elsewhere go to the caret.
-    fn rescue(&mut self, before: Vec<Item>) {
-        let same = |a: &Item, b: &Item| matches!((&a.what, &b.what), (What::Mark(a), What::Mark(b)) if Rc::ptr_eq(a, b));
-        let after = self.marks();
-        let gone = before
-            .into_iter()
-            .filter(|b| !after.iter().any(|a| same(a, b)));
-        let left = cut::orphans(gone.collect());
-        let (path, at) = (self.caret.path.clone(), self.caret.at);
-        if left.is_empty() {
-            return;
+    /// After cells went: halves of marks whose other half is elsewhere go to the nearest words that stayed. `moved` says
+    /// where a paragraph is now.
+    fn rescue(
+        &mut self,
+        old: Vec<(Vec<usize>, Vec<Item>)>,
+        moved: impl Fn(&[usize]) -> Option<Vec<usize>>,
+    ) {
+        let places: Vec<_> = old.iter().map(|(path, _)| moved(path)).collect();
+        let (mut from, mut gone) = (Vec::new(), Vec::new());
+        for (i, (_, marks)) in old.into_iter().enumerate() {
+            if places[i].is_none() {
+                from.extend(marks.iter().map(|_| i));
+                gone.extend(marks);
+            }
         }
-        if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
-            let slot = par.slot(at);
-            par.items.splice(slot..slot, left);
+        // What goes to the beginning and to the end of a paragraph.
+        let mut to: Vec<(Vec<usize>, [Vec<Item>; 2])> = Vec::new();
+        let mut fields = 0;
+        let stay = cut::stay(&gone);
+        for ((i, mut item), _) in from.into_iter().zip(gone).zip(stay).filter(|x| x.1) {
+            let What::Mark(mark) = &item.what else {
+                continue;
+            };
+            // What ends goes back to where it still is, and what begins goes on to there.
+            let ends = match mark.kind {
+                Pair::End(_) => true,
+                Pair::FieldPart | Pair::FieldShows | Pair::FieldEnd => fields == 0,
+                _ => false,
+            };
+            fields += usize::from(mark.kind == Pair::FieldBegin);
+            let back = || Some((places[..i].iter().rev().flatten().next()?, true));
+            let on = || Some((places[i + 1..].iter().flatten().next()?, false));
+            let place = if ends {
+                back().or_else(on)
+            } else {
+                on().or_else(back)
+            };
+            let (path, end) = place.unwrap_or((&self.caret.path, false));
+            item.within.clear();
+            let k = to.iter().position(|t| t.0 == *path).unwrap_or(to.len());
+            if k == to.len() {
+                to.push((path.clone(), Default::default()));
+            }
+            to[k].1[usize::from(end)].push(item);
+        }
+        for (path, [first, last]) in to {
+            if let Some(par) = cut::par_mut(self.blocks_mut(), &path) {
+                par.items.splice(0..0, first);
+                par.items.extend(last);
+            }
         }
     }
 
@@ -1960,7 +2010,10 @@ impl Editor {
         let Some((at, table, r, c)) = cut::table(&self.now.blocks, &self.caret.path) else {
             return;
         };
-        let place = grid(table);
+        let (line, place) = (r, grid(table));
+        // Cells whose words are now in the row below, and the cells of each row that went.
+        let mut lower = HashMap::new();
+        let mut out = vec![Vec::new(); place.len()];
         let (first, span) = place[r][c];
         let columns = place.iter().flatten().map(|p| p.0 + p.1).max().unwrap_or(1);
         if row && table.rows.len() == 1 || !row && span >= columns {
@@ -1981,6 +2034,7 @@ impl Editor {
                 };
                 let next = Rc::make_mut(&mut table.rows[r + 1]);
                 if merge(&next.cells[k]) == Merge::On {
+                    lower.insert(c, k);
                     next.src = None;
                     let below = Rc::make_mut(&mut next.cells[k]);
                     below.src = None;
@@ -2015,6 +2069,9 @@ impl Editor {
                 }
                 for (k, (a, n)) in places.iter().enumerate().rev() {
                     let over = over(*a, *n);
+                    if over == *n {
+                        out[r].push(k);
+                    }
                     if over == *n && row.cells.len() > 1 {
                         let mut lead = Rc::unwrap_or_clone(row.cells.remove(k)).lead;
                         match row.cells.get_mut(k) {
@@ -2055,7 +2112,20 @@ impl Editor {
         let r = r.min(rows - 1);
         let c = c.min(table.rows[r].cells.len() - 1);
         self.go_cell(&at, r, c);
-        self.rescue(marks);
+        self.rescue(marks, |path| {
+            let Some([r, c, inside @ ..]) = path.strip_prefix(&*at) else {
+                return Some(path.to_vec());
+            };
+            let (r, c) = match row {
+                true if *r == line => (line, *lower.get(c)?),
+                // The words from above are in it now.
+                true if *r == line + 1 && lower.values().any(|k| k == c) => return None,
+                true => (r - usize::from(*r > line), *c),
+                false if out[*r].contains(c) => return None,
+                false => (*r, c - out[*r].iter().filter(|k| *k < c).count()),
+            };
+            Some([at.as_slice(), &[r, c], inside].concat())
+        });
     }
 
     pub fn remove_table(&mut self) {
@@ -2074,7 +2144,17 @@ impl Editor {
         let to = paths.iter().find(|p| **p >= at).or(paths.last());
         self.caret = Pos::new(to.map_or(&[], |p| p), 0);
         self.anchor = self.caret.clone();
-        self.rescue(marks);
+        self.rescue(marks, |path| {
+            let mut path = path.to_vec();
+            if path.starts_with(&at) {
+                return None;
+            }
+            // Those after it, among the same blocks, are one further up.
+            if path.starts_with(&at[..at.len() - 1]) && path[at.len() - 1] > last {
+                path[at.len() - 1] -= 1;
+            }
+            Some(path)
+        });
     }
 
     // ---- finding ----

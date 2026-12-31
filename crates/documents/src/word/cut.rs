@@ -411,6 +411,18 @@ pub fn emptied(gone: &[Item]) -> Vec<Rc<Mark>> {
 
 /// Of the marks among pieces that were taken out, those that have to stay.
 pub fn orphans(gone: Vec<Item>) -> Vec<Item> {
+    let stay = stay(&gone);
+    let kept = gone.into_iter().zip(stay).filter(|(_, stay)| *stay);
+    // Alone, without what was around them.
+    kept.map(|(mut item, _)| {
+        item.within.clear();
+        item
+    })
+    .collect()
+}
+
+/// Which of the pieces that were taken out have to stay: marks whose other half is elsewhere.
+pub fn stay(gone: &[Item]) -> Vec<bool> {
     let kinds: Vec<Option<Pair>> = gone
         .iter()
         .map(|i| match &i.what {
@@ -453,13 +465,7 @@ pub fn orphans(gone: Vec<Item>) -> Vec<Item> {
             _ => {}
         }
     }
-    let kept = gone.into_iter().zip(keep).filter(|(_, keep)| *keep);
-    // Alone, without what was around them.
-    kept.map(|(mut item, _)| {
-        item.within.clear();
-        item
-    })
-    .collect()
+    keep
 }
 
 /// All pieces of a block, for what is in it besides words.
@@ -688,7 +694,13 @@ pub fn slice(blocks: &[Rc<Block>], a: (&[usize], usize), b: (&[usize], usize)) -
             }
             Block::Held(held) => {
                 let last = paths(&held.blocks).pop().unwrap_or_default();
-                let from = from.unwrap_or((&[0], 0));
+                // The first block, however deep, and all of it.
+                let (mut first, mut inside) = (vec![0], &held.blocks);
+                while let Some(Block::Held(held)) = inside.first().map(|b| &**b) {
+                    first.push(0);
+                    inside = &held.blocks;
+                }
+                let from = from.unwrap_or((&first, 0));
                 let to = to.unwrap_or((&last, usize::MAX));
                 out.extend(slice(&held.blocks, from, to));
             }

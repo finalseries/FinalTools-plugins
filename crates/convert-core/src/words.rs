@@ -72,7 +72,8 @@ fn write(path: &Path, said: Vec<Block>, to: To, images: Images, go: &Go) -> Resu
         To::Word => file(docx::make(&said, images).map_err(Failed::Told)?),
         To::Html => {
             let title = path.file_stem().unwrap_or_default().to_string_lossy();
-            file(html::make(&said, &title, images).into_bytes())
+            let page = html::make(&said, &title, images).map_err(Failed::Told)?;
+            file(page.into_bytes())
         }
         To::Text => file(plain::make(&said).replace('\n', "\r\n").into_bytes()),
         To::Markdown => with_pictures(path, said, images, go, file),

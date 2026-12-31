@@ -50,11 +50,13 @@ fn write(blocks: &[Block], before: &str, out: &mut String) {
 
 fn list(list: &List, before: &str, out: &mut String) {
     for (n, item) in list.items.iter().enumerate() {
-        let mark = match (item.checked, list.start) {
-            (Some(true), _) => "[x] ".into(),
-            (Some(false), _) => "[ ] ".into(),
-            (None, Some(start)) => format!("{}. ", start.saturating_add(n as u64)),
-            (None, None) => "- ".to_string(),
+        let number = list.start.map(|start| start.saturating_add(n as u64));
+        let number = number.map_or(String::new(), |n| format!("{n}. "));
+        let mark = match item.checked {
+            Some(true) => number + "[x] ",
+            Some(false) => number + "[ ] ",
+            None if number.is_empty() => "- ".into(),
+            None => number,
         };
         let mut own = String::new();
         let inner = format!("{before}{}", " ".repeat(mark.len()));

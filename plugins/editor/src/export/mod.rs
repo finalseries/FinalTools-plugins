@@ -223,7 +223,7 @@ fn said(blocks: Vec<Block>, images: Images, format: Format, to: &Path) -> Result
     let title = to.file_stem().unwrap_or_default().to_string_lossy();
     let mut made = Made::default();
     made.bytes = match format {
-        Format::Html => html::make(&blocks, &title, images).into_bytes(),
+        Format::Html => html::make(&blocks, &title, images)?.into_bytes(),
         Format::Text => plain::make(&blocks).replace('\n', "\r\n").into_bytes(),
         Format::Word => docx::make(&blocks, images)?,
         // Set as the Word file of it would be.

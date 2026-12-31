@@ -324,7 +324,8 @@ fn what_is_not_whole_fails_and_leaves_nothing() {
 #[test]
 fn cancelled_in_the_middle_leaves_nothing() {
     let room = Room::new();
-    let pages = vec![Dots::corners(SIZE); 40];
+    // So many that it is not done before this is awake again on a busy computer.
+    let pages = vec![Dots::corners(SIZE); 1000];
     let file = room.put("scan.tif", make::tiff(&pages, None));
     let cancel = AtomicBool::new(false);
     let done = Mutex::new(Vec::new());
@@ -337,7 +338,7 @@ fn cancelled_in_the_middle_leaves_nothing() {
             });
         });
         let folder = room.0.join("scan");
-        while !folder.join("scan-02.png").exists() {
+        while !folder.join("scan-0002.png").exists() {
             assert!(done.lock().unwrap().is_empty(), "it was too fast to see");
             std::hint::spin_loop();
         }

@@ -9,6 +9,7 @@ mod write;
 
 pub use ast::{canon, Align, Block, Inline, Item, Kind, Link, List, Marks, Row, Table, What};
 pub use diff::matches;
+pub(crate) use parse::only_addresses;
 pub use parse::{parse, Source};
 pub use write::{write, Written};
 

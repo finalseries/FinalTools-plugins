@@ -159,44 +159,61 @@ fn key(name: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
-/// The length of the front matter: the lines between two `---` a file may begin with.
+/// The length of the front matter: the lines between two `---` a file may begin with. What is no list of settings is a
+/// text between two lines.
 fn front(text: &str) -> usize {
     let Some(rest) = text.strip_prefix("---\n") else {
         return 0;
     };
-    if rest.lines().next().is_none_or(|l| l.trim().is_empty()) {
-        return 0;
-    }
+    // After an empty line it is more likely a text, or a heading over the second line.
+    let apart = rest.lines().next().is_some_and(|l| l.trim().is_empty());
     let mut at = 4;
-    let mut has_name = false;
+    let (mut named, mut takes_list, mut blank, mut words) = (false, false, false, false);
     for line in rest.split_inclusive('\n') {
         at += line.len();
         let line = line.trim_end();
         if matches!(line, "---" | "...") {
-            return if has_name { at } else { 0 };
+            let is_text = !named || apart && (blank || words);
+            return if is_text { 0 } else { at };
         }
-        // Without a name it may be empty, more of the setting above, or a comment. Anything else is a text between two lines.
-        let more = line.is_empty() || line.starts_with([' ', '\t', '#', ']', '}']);
-        if !more && line != "-" && !line.starts_with("- ") {
-            if !is_setting(line) {
-                return 0;
+        blank = line.is_empty();
+        if blank || line.starts_with('#') {
+            continue;
+        }
+        let fits = match line.chars().next() {
+            // More of the setting above.
+            Some(' ' | '\t' | ']' | '}') => named,
+            Some('-') if line == "-" || line.starts_with("- ") => takes_list,
+            _ => {
+                let Some((name, value)) = setting(line) else {
+                    return 0;
+                };
+                named = true;
+                takes_list = value.is_empty() || value.starts_with(['#', '&', '!']);
+                words |= !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_-.\"'".contains(c));
+                true
             }
-            has_name = true;
+        };
+        if !fits {
+            return 0;
         }
     }
     0
 }
 
 /// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
-fn is_setting(line: &str) -> bool {
+fn setting(line: &str) -> Option<(&str, &str)> {
     let quoted = line.starts_with(['"', '\'']);
     let name = if quoted { quoted_len(line) } else { 0 };
     let ends_name = |at: usize| {
         let named = at > 0 && (!quoted || line[name..at].trim().is_empty());
         named && (at + 1 == line.len() || line[at + 1..].starts_with([' ', '\t']))
     };
-    let mut colons = line[name..].match_indices(':');
-    colons.any(|(at, _)| ends_name(name + at))
+    let mut colons = line[name..].match_indices(':').map(|(at, _)| name + at);
+    let at = colons.find(|at| ends_name(*at))?;
+    Some((&line[..at], line[at + 1..].trim()))
 }
 
 /// The length of the quoted text a line begins with.
@@ -213,6 +230,11 @@ fn quoted_len(line: &str) -> usize {
         }
     }
     line.len()
+}
+
+/// Whether a text is only addresses of links, of which nothing is shown.
+pub(crate) fn only_addresses(text: &str) -> bool {
+    Parser::new_ext(text, options()).next().is_none()
 }
 
 fn definitions(text: &str) -> Links {

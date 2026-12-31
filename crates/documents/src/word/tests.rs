@@ -1351,3 +1351,137 @@ fn a_column_goes_with_the_only_cell_of_a_row() {
     editor.back(false);
     assert_eq!(body(&editor), old);
 }
+
+#[test]
+fn halves_of_a_bookmark_stay_around_what_is_left_of_a_table() {
+    let mark = |end: &str| format!("<w:bookmark{end} w:id=\"1\"/>");
+    let (start, end) = (mark("Start"), mark("End"));
+    // `a` is in a paragraph before its words, and `b` after them.
+    let par =
+        |a: &str, text: &str, b: &str| format!("<w:p>{a}<w:r><w:t>{text}</w:t></w:r>{b}</w:p>");
+    let whole = |cells: [String; 4]| {
+        let [a, b, c, d] = cells.map(|c| format!("<w:tc>{c}</w:tc>"));
+        format!("<w:tbl><w:tr>{a}{b}</w:tr><w:tr>{c}{d}</w:tr></w:tbl>")
+    };
+    let order = |text: &str| {
+        let of = |what: &str| text.find(what).unwrap_or_else(|| panic!("{what} {text}"));
+        (of("bookmarkStart"), of("bookmarkEnd"))
+    };
+    let old = whole([par(&start, "甲", ""), par("", "乙", &end), p("丙"), p("丁")]) + &p("后");
+    let mut editor = open(&old);
+    editor.go(Pos::new(&[0, 1, 0, 0], 0), false);
+    editor.remove_line(false);
+    let text = body(&editor);
+    let (a, b) = order(&text);
+    assert!(a < text.find('乙').unwrap() && a < b, "{text}");
+    assert!(b < text.find('丁').unwrap(), "{text}");
+    editor.back(false);
+    assert_eq!(body(&editor), old);
+    // The end goes back to the words before.
+    editor.go(Pos::new(&[0, 1, 1, 0], 0), false);
+    editor.remove_line(false);
+    let text = body(&editor);
+    let (a, b) = order(&text);
+    assert!(a < b && b < text.find('丙').unwrap(), "{text}");
+    editor.back(false);
+    // With the row both go.
+    editor.go(Pos::new(&[0, 0, 1, 0], 0), false);
+    editor.remove_line(true);
+    assert!(!body(&editor).contains("bookmark"), "{}", body(&editor));
+    // From before the table into it, and from it to what is after.
+    for (old, one) in [
+        (
+            par(&start, "前", "") + &whole([p("甲"), par("", "乙", &end), p("丙"), p("丁")]),
+            1,
+        ),
+        (
+            whole([p("甲"), par(&start, "乙", ""), p("丙"), p("丁")]) + &par("", "后", &end),
+            0,
+        ),
+    ] {
+        for row in [true, false] {
+            let mut editor = open(&old);
+            editor.go(Pos::new(&[one, 0, 1, 0], 0), false);
+            editor.remove_line(row);
+            let (a, b) = order(&body(&editor));
+            assert!(a < b, "{}", body(&editor));
+        }
+        let mut editor = open(&old);
+        editor.go(Pos::new(&[one, 0, 1, 0], 0), false);
+        editor.remove_table();
+        let (a, b) = order(&body(&editor));
+        assert!(a < b, "{}", body(&editor));
+    }
+}
+
+#[test]
+fn a_mark_follows_words_that_go_on_below() {
+    let mark = |end: &str| format!("<w:bookmark{end} w:id=\"1\"/>");
+    let merge = |val: &str| format!("<w:tcPr><w:vMerge{val}/></w:tcPr>");
+    let old = format!(
+        "<w:tbl><w:tr><w:tc>{}</w:tc><w:tc>{}<w:p>{}<w:r><w:t>甲</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>乙</w:t></w:r>{}</w:p></w:tc></w:tr><w:tr><w:tc>{}</w:tc><w:tc>{}<w:p/></w:tc><w:tc>{}</w:tc></w:tr></w:tbl><w:p/>",
+        p("一"),
+        merge(" w:val=\"restart\""),
+        mark("Start"),
+        mark("End"),
+        p("二"),
+        merge(""),
+        p("丙")
+    );
+    let mut editor = open(&old);
+    editor.go(Pos::new(&[0, 0, 0, 0], 0), false);
+    editor.remove_line(true);
+    let text = body(&editor);
+    let of = |what: &str| text.find(what).unwrap();
+    assert!(
+        of("二") < of("bookmarkStart") && of("bookmarkStart") < of("甲"),
+        "{text}"
+    );
+    assert!(
+        of("甲") < of("bookmarkEnd") && of("bookmarkEnd") < of("丙"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_caret_is_not_in_a_cell_that_is_not_seen() {
+    let (begin, on) = ("<w:vMerge w:val=\"restart\"/>|", "<w:vMerge/>|");
+    let mut editor = open(&table(&[&["a", &format!("{begin}b")], &["c", on]]));
+    editor.go(Pos::new(&[0, 1, 0, 0], 0), false);
+    editor.remove_line(false);
+    assert_eq!(shape(&editor, 0), "b/^");
+    assert_eq!(editor.caret.path, [0, 0, 0, 0]);
+}
+
+#[test]
+fn a_table_of_nothing_is_none() {
+    let mut editor = open(&p("甲乙"));
+    let old = body(&editor);
+    at(&mut editor, &[0], 0, 1);
+    editor.insert_table(0, 2, 5000);
+    editor.insert_table(2, 0, 5000);
+    assert_eq!(body(&editor), old);
+    assert!(editor.selected());
+}
+
+#[test]
+fn controls_in_controls_are_copied() {
+    let control = |inside: &str| format!("<w:sdt><w:sdtContent>{inside}</w:sdtContent></w:sdt>");
+    let inner = control(&format!("{}{}", p("乙"), p("丙")));
+    // A table that a control begins with stays one.
+    let cell = control(&control(&table(&[&["乙"]])));
+    for (old, all, tables) in [
+        (control(&(inner + &p("丁"))), "甲乙丙丁戊", 0),
+        (cell, "甲乙戊", 2),
+    ] {
+        let mut editor = open(&format!("{}{old}{}", p("甲"), p("戊")));
+        editor.select_all();
+        let clip = editor.copy().unwrap();
+        editor.go(Pos::new(&[2], 1), false);
+        editor.paste(&clip);
+        let text: String = editor.text().split_whitespace().collect();
+        assert_eq!(text, all.repeat(2));
+        let made = body(&editor);
+        assert_eq!(made.matches("<w:tbl>").count(), tables, "{made}");
+    }
+}

@@ -111,7 +111,7 @@ fn markdown_to_word_and_back() {
 
 #[test]
 fn a_page_shows_what_is_said_and_runs_nothing() {
-    let page = html::make(&blocks(SAMPLE), "a<b", &red);
+    let page = html::make(&blocks(SAMPLE), "a<b", &red).unwrap();
     for part in [
         "<title>a&lt;b</title>",
         "<h1>标题 <em>one</em></h1>",
@@ -129,7 +129,7 @@ fn a_page_shows_what_is_said_and_runs_nothing() {
         assert!(page.contains(part), "{part}\n————\n{page}");
     }
     let bad = "<script>alert(1)</script>\n\n[x](javascript:alert%281%29) ![](https://a.b/t.png)\n";
-    let page = html::make(&blocks(bad), "x", &|_| None);
+    let page = html::make(&blocks(bad), "x", &|_| None).unwrap();
     assert!(!page.contains("<script"), "{page}");
     assert!(!page.contains("href=\"javascript"), "{page}");
     assert!(!page.contains("<img"), "{page}");
@@ -138,9 +138,10 @@ fn a_page_shows_what_is_said_and_runs_nothing() {
         &blocks("[![x](https://a.b/t.png)](https://c.d)\n"),
         "x",
         &|_| None,
-    );
+    )
+    .unwrap();
     assert!(page.contains("<a href=\"https://c.d\">[x]</a>"), "{page}");
-    let page = html::make(&of_text("a\n  b"), "x", &|_| None);
+    let page = html::make(&of_text("a\n  b"), "x", &|_| None).unwrap();
     assert!(page.contains("<p class=\"kept\">a<br>  b</p>"), "{page}");
 }
 
@@ -393,12 +394,19 @@ fn a_text_between_two_lines_is_no_setting() {
         "\"甲: 乙\" 正文: 丙",
         ": 正文",
         "\"正文: 甲",
+        "- 甲\n- 乙\n\n注意: 正文",
+        "注意: 正文\n- 甲",
+        "\n注意: 正文\n",
+        "\n第一章: 正文",
+        "    正文\n\n注意: 甲",
     ] {
         let said = said(&format!("---\n{text}\n---\n\n结尾\n"));
         assert!(said.contains("正文") && said.contains("结尾"), "{said}");
     }
     for settings in [
         "title: x",
+        "\ntitle: 内部标题",
+        "a: # 注释\n\n- 甲",
         "# 注释\ntitle: \"a: b\"\ntags:\n- a\n- b\n\nmore: [\n  1\n]",
         "text: |\n  一行\n  # 二行",
         "title: 标题\n\"internal:id\": 42",
@@ -463,4 +471,105 @@ fn many_spaces_in_a_mark_are_one_step() {
     let done = crate::markdown(vec![Block::new(Kind::Paragraph(runs))], "", &|_| None).unwrap();
     assert!(done.text.contains("**粗**"));
     assert!(begun.elapsed().as_secs() < 5, "{:?}", begun.elapsed());
+}
+
+#[test]
+fn comments_and_addresses_go_wherever_they_are() {
+    let said = |text: &str| plain::make(&blocks::shown(blocks(text)));
+    for (text, left) in [
+        ("<!-- 甲 --><!-- 乙 -->\n\n尾\n", "尾\n"),
+        ("<!-- 甲\n\n乙 --> <!---->\n<!--> \n\n尾\n", "尾\n"),
+        ("甲<!-- 备注 -->乙\n", "甲乙\n"),
+        ("甲 `<!-- 码 -->` <b>乙</b>\n", "甲 <!-- 码 --> <b>乙</b>\n"),
+        ("# <!-- 备注 -->\n\n尾\n", "尾\n"),
+        ("| a<!-- 甲 --> |\n| - |\n| <!-- 乙 --> |\n", "a\n\n"),
+        ("<div>\n<!-- 甲 -->\n里\n</div>\n", "<div>\n里\n</div>\n"),
+        (
+            "[说明][a]\n\n[a]: /doc\n  \"标题\"\n[b]:\n  /b\n",
+            "说明（/doc）\n",
+        ),
+    ] {
+        assert_eq!(said(text).trim_end(), left.trim_end(), "{text}");
+    }
+    // A comment that does not end hides the rest, as in a browser.
+    assert_eq!(said("甲\n\n<!-- 乙\n\n丙\n"), "甲\n");
+}
+
+#[test]
+fn code_in_a_cell_keeps_its_lines() {
+    let line = |text: &str| {
+        let text = escape(text);
+        format!("<w:p><w:r><w:rPr><w:rFonts w:ascii=\"Consolas\" w:hAnsi=\"Consolas\"/></w:rPr><w:t xml:space=\"preserve\">{text}</w:t></w:r></w:p>")
+    };
+    let cell = |text: &str| format!("<w:tc><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:tc>");
+    let code = [line("def f(a|b):"), line("    a = 1"), line("    b")].concat();
+    let table = format!(
+        "<w:tbl><w:tr>{}{}</w:tr><w:tr><w:tc>{code}</w:tc>{}</w:tr></w:tbl><w:p/>",
+        cell("甲"),
+        cell("乙"),
+        cell("丙")
+    );
+    let said = of_word(&word_of(&table));
+    let page = html::make(&said, "", &|_| None).unwrap();
+    assert!(page.contains("<code>    a = 1</code><br>"), "{page}");
+    assert!(page.contains("white-space:pre-wrap"));
+    assert!(plain::make(&said).contains("def f(a|b):     a = 1     b\t丙"));
+    let text = crate::markdown(said, "", &|_| None).unwrap().text;
+    let back = html::make(&blocks(&text), "", &|_| None).unwrap();
+    assert!(
+        back.contains("<code>    a = 1</code><br>"),
+        "{text}\n{back}"
+    );
+    // Empty lines within it are of it as well.
+    let code = |text: &str| {
+        let info = String::new();
+        let text = text.into();
+        Block::new(Kind::Code { info, text })
+    };
+    let runs = blocks::one(&[code("a\n\n  b\n"), code("")]);
+    assert_eq!(plain::words(&runs), "a\n\n  b");
+}
+
+#[test]
+fn tasks_with_numbers_keep_them() {
+    let mut said = blocks("3. 甲\n4. 乙\n\n- [x] 丙\n");
+    let Kind::List(tasks) = &mut said[0].kind else {
+        panic!()
+    };
+    tasks.items[0].checked = Some(true);
+    tasks.items[1].checked = Some(false);
+    assert_eq!(plain::make(&said), "3. [x] 甲\n4. [ ] 乙\n\n[x] 丙\n");
+    let page = html::make(&said, "", &|_| None).unwrap();
+    assert!(page.contains("ul>li.task{list-style:none"));
+    assert!(page.contains("<ol start=\"3\">"), "{page}");
+}
+
+#[test]
+fn a_text_box_says_all_of_it() {
+    let long = "一二三四五六七八九十".repeat(4);
+    let shape = format!("<w:p><w:r><w:pict><v:textbox><w:txbxContent><w:p><w:r><w:t>{long}</w:t></w:r></w:p><w:p><w:r><w:t>尾</w:t></w:r></w:p></w:txbxContent></v:textbox></w:pict></w:r></w:p>");
+    let said = plain::make(&of_word(&word_of(&shape)));
+    assert_eq!(said, format!("文本框：{long} 尾\n"));
+}
+
+#[test]
+fn a_list_that_shows_nothing_is_no_list() {
+    let bytes = docx::make(&blocks("3. 甲\n4. 乙\n"), &red).unwrap();
+    let pack = Pack::open(bytes.into()).unwrap();
+    let name = "word/numbering.xml";
+    let old = pack::text(&pack, &Parts::new(), name).unwrap();
+    let said = |new: String| {
+        let mut parts = Parts::new();
+        parts.insert(name.into(), new.into_bytes().into());
+        plain::make(&of_word(
+            &Editor::open(pack.write(&parts).unwrap().into()).unwrap(),
+        ))
+    };
+    assert_eq!(said(old.clone()), "3. 甲\n4. 乙\n");
+    let none = old.replace("w:val=\"decimal\"", "w:val=\"none\"");
+    assert_eq!(said(none), "甲\n\n乙\n");
+    // Where the first number is not said, it is 0.
+    let unsaid = old.replace("<w:start w:val=\"3\"/>", "");
+    assert_ne!(unsaid, old);
+    assert_eq!(said(unsaid), "0. 甲\n1. 乙\n");
 }

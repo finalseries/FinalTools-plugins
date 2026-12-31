@@ -133,13 +133,16 @@ impl El {
         out
     }
 
-    /// The words of all elements of these names below.
+    /// The words of all elements of these names below, with a space after each paragraph.
     pub fn all_text(&self, names: &[&str], out: &mut String) {
         for e in self.els() {
             if names.contains(&&*e.name) {
                 out.push_str(&e.text());
             } else {
                 e.all_text(names, out);
+                if matches!(&*e.name, "w:p" | "a:p") {
+                    out.push(' ');
+                }
             }
         }
     }

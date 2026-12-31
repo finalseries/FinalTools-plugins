@@ -4,7 +4,9 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::md::{Align, Block, Inline, Item, Kind, Link, List, Marks, Row, Table, What};
+use crate::md::{
+    only_addresses, Align, Block, Inline, Item, Kind, Link, List, Marks, Row, Table, What,
+};
 use crate::word::breaks::ideograph;
 use crate::word::edit::{grid, merge, Merge};
 use crate::word::model::{self, Within};
@@ -71,29 +73,69 @@ pub fn shown(mut blocks: Vec<Block>) -> Vec<Block> {
 }
 
 fn for_reader(blocks: &mut Vec<Block>) {
-    blocks.retain_mut(|block| {
-        let text = match &mut block.kind {
-            Kind::Raw(text) => text.trim(),
-            Kind::Quote(inner) => {
-                let had = !inner.is_empty();
-                for_reader(inner);
-                return !(had && inner.is_empty());
+    blocks.retain_mut(|block| match &mut block.kind {
+        Kind::Raw(text) => {
+            if let Some(rest) = without_comments(text) {
+                *text = rest;
             }
-            Kind::List(list) => {
-                list.items
-                    .iter_mut()
-                    .for_each(|i| for_reader(&mut i.blocks));
-                return true;
+            !only_addresses(text)
+        }
+        Kind::Quote(inner) => {
+            let had = !inner.is_empty();
+            for_reader(inner);
+            !(had && inner.is_empty())
+        }
+        Kind::List(list) => {
+            let items = list.items.iter_mut();
+            items.for_each(|i| for_reader(&mut i.blocks));
+            true
+        }
+        Kind::Paragraph(runs) | Kind::Heading(_, runs) => says_more(runs),
+        Kind::Table(table) => {
+            for cell in table.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                says_more(cell);
             }
-            _ => return true,
-        };
-        let comment = text.starts_with("<!--") && text.find("-->") == Some(text.len().max(3) - 3);
-        let address = |l: &str| {
-            let l = l.trim_start();
-            l.starts_with('[') && !l.starts_with("[^") && l.contains("]:")
-        };
-        !(comment || text.lines().all(address))
+            true
+        }
+        Kind::Code { .. } | Kind::Rule => true,
     });
+}
+
+/// Takes the comments out of a paragraph. Whether it was more than these.
+fn says_more(runs: &mut Vec<Inline>) -> bool {
+    let had = runs.len();
+    runs.retain(|r| match &r.what {
+        What::Raw(text) => without_comments(text).is_none_or(|t| !t.is_empty()),
+        _ => true,
+    });
+    let empty = |r: &Inline| match &r.what {
+        What::Text(text) => text.trim().is_empty(),
+        what => *what == What::Break,
+    };
+    runs.len() == had || !runs.iter().all(empty)
+}
+
+/// HTML without its comments, and without the lines that had nothing else. None when it has none.
+fn without_comments(html: &str) -> Option<String> {
+    let begins = |text: &str| text.find("<!--");
+    if !html.trim_start().starts_with('<') {
+        return None;
+    }
+    let mut at = begins(html)?;
+    let (mut out, mut rest) = (String::new(), html);
+    loop {
+        out += &rest[..at];
+        // `<!-->` is a whole one. One that does not end goes on to the end of the text.
+        let end = rest[at + 2..].find("-->").map(|n| at + 2 + n + 3);
+        rest = end.map_or("", |end| &rest[end..]);
+        if out.is_empty() || out.ends_with('\n') {
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+        match begins(rest) {
+            Some(next) => at = next,
+            None => return Some(out + rest),
+        }
+    }
 }
 
 /// Calls `change` with the address of every picture. One it says no to becomes its words.
@@ -237,7 +279,9 @@ impl Reader<'_> {
         if let Some(level) = level {
             return Ok(Some(Block::new(Kind::Heading(level, runs))));
         }
-        if let (Some((_, level)), Some(marker)) = (set.list, self.markers.get(path)) {
+        // One that shows nothing before its words is a paragraph as others are.
+        let marker = self.markers.get(path).filter(|m| !m.text.is_empty());
+        if let (Some((_, level)), Some(marker)) = (set.list, marker) {
             let number = marker.number.map(|n| n.max(0) as u64);
             return Err(Listed {
                 level,
@@ -373,15 +417,27 @@ pub fn one(blocks: &[Block]) -> Vec<Inline> {
     lines(blocks).join(&end)
 }
 
-/// What blocks say, with the marks of lists before their items. None of the lines is empty.
+/// What blocks say, with the marks of lists before their items. None of the lines is empty but those in code.
 fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
     let plain = |words: &str| Inline::text(words, Marks::default());
     let mut out: Vec<Vec<Inline>> = Vec::new();
     for block in blocks {
         match &block.kind {
+            Kind::Paragraph(runs) | Kind::Heading(_, runs) if runs.is_empty() => {}
             Kind::Paragraph(runs) | Kind::Heading(_, runs) => out.push(runs.clone()),
             Kind::Rule => {}
-            Kind::Code { text, .. } | Kind::Raw(text) => {
+            Kind::Code { text, .. } => {
+                let code = Marks {
+                    code: true,
+                    ..Default::default()
+                };
+                let line = |l: &str| match l.trim() {
+                    "" => vec![],
+                    _ => vec![Inline::text(l, code.clone())],
+                };
+                out.extend(text.trim_matches('\n').lines().map(line));
+            }
+            Kind::Raw(text) => {
                 let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
                 out.extend(lines.map(|l| vec![plain(l)]));
             }
@@ -416,7 +472,6 @@ fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
             }
         }
     }
-    out.retain(|line| !line.is_empty());
     out
 }
 
