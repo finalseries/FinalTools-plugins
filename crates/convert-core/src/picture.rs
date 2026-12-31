@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use windows::core::{Interface, GUID, HSTRING, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{E_FAIL, GENERIC_WRITE, S_OK};
+use windows::Win32::Foundation::{E_FAIL, GENERIC_READ, GENERIC_WRITE, S_OK};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::StructuredStorage::*;
 use windows::Win32::System::Com::*;
@@ -573,6 +573,31 @@ unsafe fn turned(
 
 /// # Safety
 /// Only calls to Windows.
+unsafe fn on_screen(
+    factory: &IWICImagingFactory,
+    from: &IWICBitmapSource,
+    profile: &[u8],
+    clear: bool,
+) -> Com<IWICBitmapSource> {
+    let kind = match clear {
+        true => GUID_WICPixelFormat32bppBGRA,
+        false => GUID_WICPixelFormat24bppBGR,
+    };
+    // SAFETY: what is made is owned here.
+    unsafe {
+        let (is, to) = (factory.CreateColorContext()?, factory.CreateColorContext()?);
+        is.InitializeFromMemory(profile)?;
+        const SRGB: u32 = 1;
+        to.InitializeFromExifColorSpace(SRGB)?;
+        let made = factory.CreateColorTransformer()?;
+        let from = WICConvertBitmapSource(&kind, from)?;
+        made.Initialize(&from, &is, &to, &kind)?;
+        made.cast()
+    }
+}
+
+/// # Safety
+/// Only calls to Windows.
 unsafe fn resized(
     factory: &IWICImagingFactory,
     from: &IWICBitmapSource,
@@ -630,6 +655,13 @@ fn tilt(
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Coded {
+    Png,
+    Jpeg,
+    Heif,
+}
+
 /// How the dots are written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Write {
@@ -638,6 +670,8 @@ enum Write {
     Clear,
     /// What can be seen through shows white.
     OnWhite,
+    /// The same, with a byte for nothing after each. A HEIC is written of no others.
+    Wide,
     /// Only how much can be seen through.
     OnlyClear,
     /// Without that.
@@ -657,6 +691,7 @@ impl Write {
         match self {
             Write::Gray | Write::OnlyClear => (GUID_WICPixelFormat8bppGray, 1),
             Write::Clear => (GUID_WICPixelFormat32bppBGRA, 4),
+            Write::Wide => (GUID_WICPixelFormat32bppBGR, 4),
             _ => (GUID_WICPixelFormat24bppBGR, 3),
         }
     }
@@ -676,6 +711,10 @@ impl Write {
                 Write::OnWhite => {
                     let on = [b, g, r].map(|c| white(c, a));
                     dots[n * 3..n * 3 + 3].copy_from_slice(&on);
+                }
+                Write::Wide => {
+                    let on = [b, g, r].map(|c| white(c, a));
+                    dots[n * 4..n * 4 + 3].copy_from_slice(&on);
                 }
                 Write::Gray | Write::Colours | Write::Clear => return,
             }
@@ -775,6 +814,96 @@ impl Picture {
         Ok(self)
     }
 
+    /// All dots in the colours of a screen, with how much is seen of each.
+    pub fn rgba(&self) -> Result<Vec<u8>> {
+        let (width, height) = self.size;
+        let mut dots = vec![0; room(width, height)?];
+        let kind = GUID_WICPixelFormat32bppRGBA;
+        // SAFETY: there is room for all rows.
+        unsafe {
+            // Greys are the same in all of them, or as near as it matters.
+            let profile = self.profile.as_deref().filter(|_| !self.gray);
+            let on_screen = profile.map(|p| on_screen(&self.factory, &self.source, p, self.clear));
+            // One that Windows does not take is not worth to lose the picture for.
+            let source = on_screen.and_then(|made| made.ok());
+            let source = WICConvertBitmapSource(&kind, source.as_ref().unwrap_or(&self.source));
+            source
+                .and_then(|s| s.CopyPixels(std::ptr::null(), width * 4, &mut dots))
+                .map_err(|_| Failed::Damaged)?;
+        }
+        Ok(dots)
+    }
+
+    /// In the middle of a square of this side, with nothing beside it.
+    pub fn square(&self, side: u32) -> Result<Picture> {
+        let long = self.size.0.max(self.size.1);
+        let part =
+            |n: u32| (u64::from(n) * u64::from(side) + u64::from(long) / 2) / u64::from(long);
+        let (wide, high) = (
+            part(self.size.0).max(1) as u32,
+            part(self.size.1).max(1) as u32,
+        );
+        // SAFETY: only calls to Windows.
+        let small = unsafe {
+            let dots = self.held_dots();
+            dots.and_then(|dots| resized(&self.factory, &dots, (wide, high)))
+        };
+        let small = self.with(
+            small.map_err(|_| Failed::TooLarge)?,
+            (wide, high),
+            self.clear,
+        );
+        let from = small.rgba()?;
+        let mut all = vec![0; room(side, side)?];
+        let (left, top) = ((side - wide) as usize / 2, (side - high) as usize / 2);
+        let rows = all.chunks_exact_mut(side as usize * 4).skip(top);
+        for (to, from) in rows.zip(from.chunks_exact(wide as usize * 4)) {
+            to[left * 4..left * 4 + from.len()].copy_from_slice(from);
+        }
+        self.on_screen(&all, (side, side), true)
+    }
+
+    /// The same in the colours of a screen, for what is not to say in which they are.
+    pub fn plain(self) -> Result<Picture> {
+        if self.profile.is_none() {
+            return Ok(self);
+        }
+        let mut plain = self.on_screen(&self.rgba()?, self.size, self.clear)?;
+        plain.gray = self.gray;
+        Ok(plain)
+    }
+
+    /// Of dots as `rgba` gives them.
+    fn on_screen(&self, dots: &[u8], size: (u32, u32), clear: bool) -> Result<Picture> {
+        // SAFETY: Windows is told how many bytes there are, and copies them.
+        let made = unsafe {
+            let kind = &GUID_WICPixelFormat32bppRGBA;
+            self.factory
+                .CreateBitmapFromMemory(size.0, size.1, kind, size.0 * 4, dots)
+        };
+        let made = made.and_then(|m| m.cast()).map_err(|_| Failed::TooLarge)?;
+        let mut made = self.with(made, size, clear);
+        (made.profile, made.gray) = (None, false);
+        Ok(made)
+    }
+
+    /// Other dots, and all else as it is.
+    fn with(&self, source: IWICBitmapSource, size: (u32, u32), clear: bool) -> Picture {
+        Picture {
+            source,
+            size,
+            clear,
+            gray: self.gray,
+            profile: self.profile.clone(),
+            notes: self.notes.clone(),
+            is_lossy: self.is_lossy,
+            turn: 1,
+            is_jpeg: false,
+            factory: self.factory.clone(),
+            bytes: self.bytes.clone(),
+        }
+    }
+
     /// In memory, as they can be reckoned with: a colour counts for as much as is seen of it.
     ///
     /// # Safety
@@ -795,15 +924,22 @@ impl Picture {
         }
     }
 
+    /// As a PNG, a JPEG or a HEIC.
     pub fn save(&self, to: To, path: &Path, go: &Go) -> Result<()> {
+        let coded = match to {
+            To::Jpg => Coded::Jpeg,
+            To::Heic => Coded::Heif,
+            _ => Coded::Png,
+        };
         // SAFETY: the name outlives the call.
         let stream = unsafe {
             let made = self.factory.CreateStream().map_err(file)?;
-            made.InitializeFromFilename(&HSTRING::from(path), GENERIC_WRITE.0)
+            made.InitializeFromFilename(&HSTRING::from(path), GENERIC_READ.0 | GENERIC_WRITE.0)
                 .map_err(file)?;
             made
         };
         let how = match (to, self.gray, self.clear) {
+            (To::Heic, ..) => Write::Wide,
             (_, true, _) => Write::Gray,
             (To::Jpg, _, true) => Write::OnWhite,
             (_, _, true) => Write::Clear,
@@ -813,7 +949,7 @@ impl Picture {
         unsafe {
             self.write(
                 &stream.cast().map_err(file)?,
-                to == To::Jpg,
+                coded,
                 how,
                 self.notes.as_ref(),
                 go,
@@ -830,11 +966,27 @@ impl Picture {
             (_, _, true) => Write::NotClear,
             _ => Write::Colours,
         };
+        self.in_memory(jpeg, how)
+    }
+
+    /// The same with all that can be seen through in it.
+    pub fn whole(&self, jpeg: bool) -> Result<Vec<u8>> {
+        let how = match (self.gray, self.clear) {
+            (true, _) => Write::Gray,
+            (_, true) if jpeg => Write::OnWhite,
+            (_, true) => Write::Clear,
+            _ => Write::Colours,
+        };
+        self.in_memory(jpeg, how)
+    }
+
+    fn in_memory(&self, jpeg: bool, how: Write) -> Result<Vec<u8>> {
+        let coded = if jpeg { Coded::Jpeg } else { Coded::Png };
         let never = std::sync::atomic::AtomicBool::new(false);
         // SAFETY: the memory is the stream's own, and no more is read than there is room for.
         unsafe {
             let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(file)?;
-            self.write(&stream, jpeg, how, None, &Go(&never))?;
+            self.write(&stream, coded, how, None, &Go(&never))?;
             let mut length = 0;
             stream
                 .Seek(0, STREAM_SEEK_END, Some(&mut length))
@@ -856,12 +1008,13 @@ impl Picture {
     unsafe fn write(
         &self,
         to: &IStream,
-        jpeg: bool,
+        coded: Coded,
         how: Write,
         notes: Option<&IWICMetadataQueryReader>,
         go: &Go,
     ) -> Result<()> {
         let (width, height) = self.size;
+        let jpeg = coded == Coded::Jpeg;
         if jpeg && width.max(height) > MAX_JPEG {
             return Err(Failed::TooLarge);
         }
@@ -871,15 +1024,17 @@ impl Picture {
         unsafe {
             let source =
                 WICConvertBitmapSource(&read, &self.source).map_err(|_| Failed::Damaged)?;
-            let kind = if jpeg {
-                GUID_ContainerFormatJpeg
-            } else {
-                GUID_ContainerFormatPng
+            let kind = match coded {
+                Coded::Jpeg => GUID_ContainerFormatJpeg,
+                Coded::Png => GUID_ContainerFormatPng,
+                Coded::Heif => GUID_ContainerFormatHeif,
             };
-            let encoder = self
-                .factory
-                .CreateEncoder(&kind, &GUID::zeroed())
-                .map_err(file)?;
+            let encoder = self.factory.CreateEncoder(&kind, &GUID::zeroed());
+            let encoder = encoder.map_err(|e| match coded {
+                // For this one Windows needs an extension.
+                Coded::Heif => Failed::NoHeif,
+                _ => file(e),
+            })?;
             encoder
                 .Initialize(to, WICBitmapEncoderNoCache)
                 .map_err(file)?;
