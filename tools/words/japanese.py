@@ -22,7 +22,9 @@ OUT = os.path.join(HERE, "..", "..", "plugins", "dictionary", "data", "japanese.
 KANA = re.compile(r"[\u3041-\u3096\u309d\u309e\u30a1-\u30fa\u30fc-\u30fe]")
 HAN = re.compile(r"[\u3400-\u9fff\uf900-\ufaff々〇\U00020000-\U000323af]")
 # What a word may be made of. What has none of these is no Japanese word to look for.
-WORD = re.compile(r"[\u3041-\u3096\u309d\u309e\u30a1-\u30fe\u3400-\u9fff\uf900-\ufaff々〇〆A-Za-z0-9]+")
+WORD = re.compile(r"[\u3041-\u3096\u309d\u309e\u30a1-\u30fe\u3400-\u9fff\uf900-\ufaff々〇〆\U00020000-\U000323afA-Za-z0-9]+")
+# JMdict has Ｔシャツ and １日. Who looks for them is asked for with plain letters, as `plain` in terms.rs makes them.
+PLAIN = {c: c - 0xfee0 for c in (*range(0xff10, 0xff1a), *range(0xff21, 0xff3b), *range(0xff41, 0xff5b))}
 SENSES = 8
 ROOM = 60  # Characters in a sense: two lines of the panel.
 LINKS = 8
@@ -66,7 +68,17 @@ class Simple:
         return "".join(out)
 
     def of_japanese(self, word):
-        return self.of("".join(self.new.get(c, c) for c in word))
+        # 並 is 竝 in that table, and 并 only in the other one.
+        return self.of("".join(new if modern(self.of(new := self.new.get(c, c))) else c for c in word))
+
+
+def modern(text):
+    """Whether these are the characters of simplified Chinese: 竝, 衞 and 働 are not."""
+    try:
+        text.encode("gb2312")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 # --- JMdict: how a word is written and read, what kind it is, and how common ---------------------
@@ -112,7 +124,7 @@ def jmdict(path):
             for x in re.findall("<%s>(.*?)</%s>" % (name, name), entry, re.S):
                 info = re.findall(r"_inf>&(.*?);", x)
                 rank = [int(p[2:]) if p.startswith("nf") else 8 if p == "ichi1" else 99 for p in re.findall(r"_pri>(.*?)<", x)]
-                yield re.search("<%s>(.*?)<" % inner, x)[1], info, (min(rank) if rank else None)
+                yield re.search("<%s>(.*?)<" % inner, x)[1].translate(PLAIN), info, (min(rank) if rank else None)
         written = [(w, r) for w, info, r in elements("k_ele", "keb") if "sK" not in info]
         read = [(w, r) for w, info, r in elements("r_ele", "reb") if "sk" not in info]
         sense = re.search(r"<sense>(.*?)</sense>", entry, re.S)[1]
@@ -233,7 +245,7 @@ def wiktionary(paths, simple):
                     if text not in to:
                         to.append(text)
                 texts = now or old or names
-                texts = [t for t in texts if not t.startswith(("同上", "上面词源"))]
+                texts = [t for t in texts if not t.startswith(("同上", "上面词源", "近义词", "反义词"))]
                 if not texts:
                     continue
                 kana = reading(d.get("forms") or [], word)
@@ -254,7 +266,7 @@ FIRST = {}
 def extras(path, simple):
     with open(path, encoding="utf-8") as f:
         for line in f:
-            line = line.rstrip("\n")
+            line = line.rstrip("\n").translate(PLAIN)
             if not line or line.startswith("#"):
                 continue
             if line.startswith("@ "):
@@ -263,7 +275,9 @@ def extras(path, simple):
                 continue
             if line.startswith("= "):
                 for word in line[2:].split():
-                    yield word, "", simple.of_japanese(word), ""
+                    same = simple.of_japanese(word)
+                    assert modern(same), word
+                    yield word, "", same, ""
                 continue
             head, _, text = line.partition(" ")
             m = re.fullmatch(r"([^\[{]+)(?:\[(.+)\])?(?:\{(.+)\})?", head)
@@ -294,6 +308,7 @@ def hiragana(text):
 
 
 def main():
+    sys.stdout.reconfigure(encoding="utf-8")
     folder = sys.argv[1]
     at = lambda name: os.path.join(folder, name)  # noqa: E731
     simple = Simple(folder)
@@ -308,18 +323,23 @@ def main():
         # A word in kana is first the one that is written so.
         return min(found, key=lambda i: (rank(i), bool(items[i].written) and not items[i].kana), default=None)
 
-    unread = []
+    unread, twice, ours = [], [], set()
     for word, kana, text, part in extras(os.path.join(HERE, "extra-ja.txt"), simple):
         i = item(word, kana)
         if not kana:
             kana = word if not HAN.search(word) else items[i].read[0] if i is not None else ""
             if not kana:
                 unread.append(word)
+        if (word, hiragana(kana)) in ours:
+            twice.append("%s[%s]" % (word, kana))
+        ours.add((word, hiragana(kana)))
         senses = [(part, t) for t in text.split(" | ")]
+        # Ours is said instead of what the editors say, but how it sounds is theirs.
+        tone = next((w.tone for w in words[word] if w.tone and hiragana(w.kana) == hiragana(kana)), "")
         words[word] = [w for w in words[word] if hiragana(w.kana) != hiragana(kana)]
-        tone = ""
         words[word].insert(0, Word(word, kana, tone, "", senses, True))
     print("no reading:", unread)
+    assert not twice, "written twice: " + " ".join(twice)
 
     # One for each way to read it, the commonest first.
     known = {}
@@ -458,7 +478,10 @@ def main():
         flag = ""
         if not KANA.search(key) and HAN.search(key):
             # Not how Chinese is written: 駅, 切手. Or it is, in traditional characters, and means something else: 手紙.
-            ours = simple.of(key) not in chinese
+            # 1日 is a day of the month in Chinese too.
+            plain = simple.of(re.sub("[A-Za-z0-9]", "", key))
+            # A list of Chinese words has 歳 too, which is only written so in Japan.
+            ours = plain not in chinese or any(c in simple.new and not modern(c) for c in plain)
             flag = "!" if ours or key in FRIENDS and simple.of(key) != key else ""
         lines[key] = flag + "\x1d".join(parts)
         count["own" if own else "link"] += 1

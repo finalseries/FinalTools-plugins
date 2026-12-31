@@ -284,10 +284,11 @@ fn japanese_term(text: &str) -> Option<(String, Option<Entry>)> {
     // Read so by a machine from a book.
     let bare = bare.replace("加滅", "加減").replace("ラツパ", "ラッパ");
     let bare = bare.trim_matches(|c: char| !c.is_alphanumeric());
-    let bare = (bare
-        .strip_suffix('だ')
-        .filter(|b| b.chars().nth(1).is_some()))
-    .unwrap_or(bare);
+    // Not off からだ, which is a word, and not off 死んだ, which is no word without it.
+    let is_word = |text: &str| japanese::look(text).iter().any(|e| e.form.is_none());
+    let bare = (bare.strip_suffix('だ'))
+        .filter(|less| !is_word(bare) && is_word(less))
+        .unwrap_or(bare);
     let fits = |c: char| kana(c) || terms::han(c) || c.is_ascii_alphanumeric();
     let long = bare.chars().count();
     let japanese = |c: char| kana(c) || terms::han(c);
@@ -1303,6 +1304,10 @@ mod tests {
             ("〈略〉携帯電話．", Some("携帯電話")),
             ("好きだ", Some("好き")),
             ("奇麗だ", Some("綺麗")),
+            ("からだ", Some("体")),
+            ("なみだ", Some("涙")),
+            ("あいだ", Some("間")),
+            ("死んだ", Some("死んだ")),
             ("がくしゅう", Some("学習")),
             ("ざんぎょうする", Some("残業する")),
             ("みなら·う", Some("見習う")),

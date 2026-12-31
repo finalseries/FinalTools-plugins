@@ -160,6 +160,16 @@ fn in_kana(whole: &str, bare: &str) -> Asked {
 }
 
 fn chinese(whole: &str, bare: &str) -> Asked {
+    // 1日 and 20歳: with a number in it nothing is sent, but those are here.
+    if bare.starts_with(|c: char| c.is_ascii_digit()) {
+        let mut found = japanese::look(bare);
+        found.retain(|entry| entry.form.is_none());
+        match found.len() {
+            0 => {}
+            1 => return Asked::Known(found.remove(0)),
+            _ => return Asked::Parts(found),
+        }
+    }
     // `·` is in the names of people: 史蒂夫·乔布斯.
     let fits = |c: char| han(c) || c == '·' || c.is_ascii_alphanumeric();
     if !bare.chars().all(fits) || !few_letters(bare) {
@@ -907,6 +917,21 @@ mod tests {
             )
             .collect();
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// Whichever way its number is written.
+    #[test]
+    fn a_japanese_word_with_a_number_in_it_is_known() {
+        check(&[
+            ("１日", "known 1日"),
+            ("1日", "known 1日"),
+            ("２０歳", "known 20歳"),
+            ("20歳", "known 20歳"),
+            ("Ｔシャツ", "known Tシャツ"),
+            // Those are in no dictionary, and may be anything.
+            ("123日", "other"),
+            ("138号码", "other"),
+        ]);
     }
 
     /// With the words that come with the plug-in.
