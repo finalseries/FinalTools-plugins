@@ -144,9 +144,20 @@ fn is_remote(at: &Parts) -> bool {
 
 /// Opens a file or folder in a way that stands in nobody's way.
 fn open(at: &Parts, access: u32, flags: u32) -> io::Result<File> {
+    open_beside(at, access, flags, FILE_SHARE_WRITE.0)
+}
+
+/// Opens a file so that nobody can write to it until this is closed. Fails while somebody has it open to write. It may
+/// still be moved, and the right to move it is all this asks for.
+fn hold(at: &Parts) -> io::Result<File> {
+    open_beside(at, FILE_READ_ATTRIBUTES.0 | DELETE.0, ITSELF, 0)
+}
+
+/// `writers`: whether others may write to it meanwhile.
+fn open_beside(at: &Parts, access: u32, flags: u32, writers: u32) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(access)
-        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0 | writers)
         // A folder opens only with the first.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | flags)
         .open(at.verbatim())
@@ -329,12 +340,23 @@ fn send(seen: &Seen, real: &Parts) -> Result<()> {
                 E_CHANGED_STATE.into()
             });
         }
-        // The shell goes by the name again: at the last moment, that is still what was looked at, and as it was then. Somebody may have
-        // written to it while it was waited for.
+        // The shell goes by the name again: at the last moment, that is still what was looked at, and as it was then.
+        // Somebody may have written to it while it was waited for.
+        let is_as_seen = |there: &File| see(there).as_ref() == Some(seen);
         let there = open(real, FILE_READ_ATTRIBUTES.0, ITSELF);
-        if there.ok().and_then(|there| see(&there)).as_ref() != Some(seen) {
+        if !there.is_ok_and(|there| is_as_seen(&there)) {
             return Err(E_CHANGED_STATE.into());
         }
+        // The shell takes its time, and may be waiting for whoever writes to it: what they wrote would go along. So a
+        // file is held until it is moved, and looked at once more. What is in a folder was never compared.
+        let _held = match seen.kind {
+            Kind::File => match hold(real).map_err(Error::from) {
+                Ok(held) if is_as_seen(&held) => Some(held),
+                Err(e) if is_in_use(e.code()) => return Err(e),
+                _ => return Err(E_CHANGED_STATE.into()),
+            },
+            Kind::Folder | Kind::Link => None,
+        };
         source.RecycleItem(&item, &bin, TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32)?;
     }
     Ok(())
