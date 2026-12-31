@@ -415,6 +415,7 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
                 use mgba_core::button::{A, L, UP};
                 look.hold(if shot == "wide" { A | L | UP } else { A }, cx);
                 look.shoot(shot, cx).await;
+                look.hold(0, cx);
             }
         }
         look.window.update(cx, |b, _, cx| b.leave(cx)).unwrap();
