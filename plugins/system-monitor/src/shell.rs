@@ -3,10 +3,12 @@
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
 mod controls;
+pub mod farewell;
 mod pages;
 mod performance;
 mod processes;
 mod reading;
+mod startup;
 #[cfg(feature = "trial")]
 mod trial;
 mod values;
@@ -17,7 +19,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{actions, px, Context, Pixels, ScrollHandle, SharedString, Subscription, Window};
+use gpui::{
+    actions, px, Context, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
+};
 
 use crate::diagnostics::{self, note, End as Ended, Event, Summary};
 use crate::ending::Ending;
@@ -60,6 +65,11 @@ pub enum Letter {
     Info(String),
     /// Something may have come of what is read.
     Read,
+    /// The same of what is started when the person signs in.
+    Startup,
+    /// Which originals of its records there are, and whether they were removed.
+    RecordsKept(u64, Option<Vec<String>>),
+    RecordsCleared(Result<(), NotCleared>),
     /// From the page it was asked for on.
     Copied(Page, Result<Copied, NotCopied>),
     CommandCopied(bool),
@@ -100,6 +110,7 @@ pub enum Page {
     All,
     Processes,
     Performance,
+    Startup,
     Settings,
     Privacy,
     About,
@@ -113,6 +124,7 @@ pub const PAGES: &[Page] = &[
     Page::All,
     Page::Processes,
     Page::Performance,
+    Page::Startup,
     Page::Settings,
     Page::Privacy,
     Page::About,
@@ -127,6 +139,7 @@ impl Page {
             Page::All => words::trial::ALL_VALUES,
             Page::Processes => words::PROCESSES,
             Page::Performance => words::PERFORMANCE,
+            Page::Startup => words::STARTUP,
             Page::Settings => words::SETTINGS,
             Page::Privacy => words::PRIVACY,
             Page::About => words::ABOUT,
@@ -142,6 +155,7 @@ impl Page {
             Page::All => "page-all",
             Page::Processes => "page-processes",
             Page::Performance => "page-performance",
+            Page::Startup => "page-startup",
             Page::Settings => "page-settings",
             Page::Privacy => "page-privacy",
             Page::About => "page-about",
@@ -155,6 +169,10 @@ enum Question {
     Reset,
     ClearLog,
     ClearKept,
+    /// The originals of the records of what was switched off.
+    ClearRecords,
+    /// To switch on what is started when the person signs in, although it may be another by now.
+    Enable(Box<startup::Enabling>),
     /// With all of the text that will be in the clipboard.
     CopyInfo(SharedString),
     /// With what was shown when it was asked (SM-EDGE-411).
@@ -169,10 +187,73 @@ struct Asking {
     question: Question,
     /// An answer other than the one that changes nothing counts from then on. None until it has been drawn.
     ready: Option<Instant>,
-    /// The press of the button began when it counted.
-    armed: bool,
+    armed: Armed,
     /// The control that brought it up.
     back: Option<SharedString>,
+}
+
+/// A press of a button counts by when it began, and each way to press says that for itself: what else goes down or up
+/// meanwhile makes no early press count.
+#[derive(Default)]
+struct Armed {
+    pointer: bool,
+    enter: bool,
+    space: bool,
+    /// Of the press that ends just now.
+    counts: bool,
+}
+
+impl Armed {
+    fn pointer_down(&mut self, event: &MouseDownEvent, is_ready: bool) {
+        if event.button == MouseButton::Left {
+            self.pointer = is_ready;
+        }
+    }
+
+    fn pointer_up(&mut self, event: &MouseUpEvent) {
+        if event.button == MouseButton::Left {
+            self.counts = std::mem::take(&mut self.pointer);
+        }
+    }
+
+    /// One that is held down says so again and again, and is not pressed anew.
+    fn key_down(&mut self, event: &KeyDownEvent, is_ready: bool) {
+        if event.is_held {
+            return;
+        }
+        if let Some(key) = self.key(&event.keystroke) {
+            *key = is_ready;
+        }
+    }
+
+    fn key_up(&mut self, event: &KeyUpEvent) {
+        if let Some(key) = self.key(&event.keystroke) {
+            self.counts = std::mem::take(key);
+        }
+    }
+
+    /// Both may be down at once.
+    fn key(&mut self, keystroke: &Keystroke) -> Option<&mut bool> {
+        match &*keystroke.key {
+            "enter" => Some(&mut self.enter),
+            "space" => Some(&mut self.space),
+            _ => None,
+        }
+    }
+
+    /// By a screen reader, which presses all at once.
+    fn at_once(&mut self, is_ready: bool) {
+        self.counts = is_ready;
+    }
+
+    fn take(&mut self) -> bool {
+        std::mem::take(&mut self.counts)
+    }
+}
+
+/// Whether a button is pressed with that key.
+fn presses(keystroke: &Keystroke) -> bool {
+    matches!(&*keystroke.key, "enter" | "space")
 }
 
 impl Asking {
@@ -216,6 +297,7 @@ pub struct Shell {
     reader: Reader,
     processes: Processes,
     performance: Performance,
+    startup: startup::Startup,
     /// Pages that broke down, until the person has them tried again.
     broken: HashSet<Page>,
     asking: Option<Asking>,
@@ -324,6 +406,8 @@ impl Shell {
         let stopper = Stopper::new(start.ours, start.ending.brake.clone());
         let processes = Processes::new(&start.settings, widths, colors, stopper, window, cx);
 
+        let startup = startup::Startup::new(&processes.colors, window, cx);
+
         let before = start.frame.as_ref().map(|f| f.page.as_str());
         let page = PAGES.iter().find(|p| Some(p.key()) == before);
         let mut shell = Shell {
@@ -341,6 +425,7 @@ impl Shell {
             reader: Reader::default(),
             processes,
             performance: Performance::default(),
+            startup,
             broken: HashSet::new(),
             asking: None,
             asked: 0,
@@ -364,6 +449,7 @@ impl Shell {
         };
         shell.dress(window);
         shell.read_log();
+        shell.read_startup_kept();
         shell.placed(window);
         let first = shell.controls.get_mut().handle(shell.page.key(), cx);
         window.focus(&first, cx);
@@ -415,6 +501,7 @@ impl Shell {
             self.placed(window);
             if page == Page::Settings {
                 self.read_log();
+                self.read_startup_kept();
             }
             self.begin_or_end_looking(window, cx);
             #[cfg(feature = "trial")]
@@ -449,6 +536,9 @@ impl Shell {
             }
             // Many a second, and most of them show nothing new.
             Letter::Read => return self.read(window, cx),
+            Letter::Startup => return self.read_startup(window, cx),
+            Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),
+            Letter::RecordsCleared(result) => self.startup_kept_cleared(result),
             Letter::Copied(page, result) => self.copied(page, result, cx),
             Letter::CommandCopied(done) => self.command_copied(done, cx),
             Letter::Place(result) => self.place_shown(result, cx),
@@ -678,7 +768,7 @@ impl Shell {
         self.asking = Some(Asking {
             question,
             ready: None,
-            armed: false,
+            armed: Armed::default(),
             back,
         });
         self.question_scroll.set_offset(gpui::Point::default());
@@ -703,7 +793,7 @@ impl Shell {
     fn wait_again(&mut self) {
         if let Some(asking) = &mut self.asking {
             asking.ready = asking.ready.map(|_| Instant::now() + READY);
-            asking.armed = false;
+            asking.armed = Armed::default();
         }
     }
 
@@ -720,20 +810,18 @@ impl Shell {
         Some(asking.question)
     }
 
-    /// Begins a press of the button that does it.
-    fn arm(&mut self) {
+    /// The button that does it is pressed, or let go.
+    fn arm(&mut self, with: impl FnOnce(&mut Armed, bool)) {
         if let Some(asking) = &mut self.asking {
-            asking.armed = asking.is_ready();
+            let is_ready = asking.is_ready();
+            with(&mut asking.armed, is_ready);
         }
     }
 
     /// `is_other`: by the other button of a question that has two that do something.
     fn confirm(&mut self, is_other: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self
-            .asking
-            .as_ref()
-            .is_some_and(|a| a.armed && a.is_ready())
-        {
+        let asking = self.asking.as_mut();
+        if !asking.is_some_and(|a| a.armed.take() && a.is_ready()) {
             return;
         }
         if self.asks_to_end() {
@@ -747,6 +835,8 @@ impl Shell {
                 std::thread::spawn(move || mail.send(Letter::LogCleared(diagnostics::clear())));
             }
             Some(Question::ClearKept) => self.keep(Some(Keep::ClearKept)),
+            Some(Question::ClearRecords) => self.clear_startup_kept(),
+            Some(Question::Enable(of)) => self.enable_startup(*of, cx),
             Some(Question::CopyInfo(text)) => {
                 self.done = Some(
                     match crate::clipboard::copy(&text.encode_utf16().collect::<Vec<_>>()) {

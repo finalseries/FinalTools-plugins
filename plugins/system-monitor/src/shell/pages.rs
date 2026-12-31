@@ -1,7 +1,7 @@
 //! The pages of the shell itself: the settings, what there is to know about privacy, and about the program.
 
 use gpui::prelude::*;
-use gpui::{div, rems, Context, Role, SharedString, Window};
+use gpui::{div, rems, AnyElement, Context, Role, SharedString, Window};
 
 use super::controls::{Kind, Region};
 use super::view::words_of;
@@ -9,6 +9,7 @@ use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
 use crate::settings::{Item, COLUMN, ITEMS, RANGE, VIEW};
 use crate::source::Shown;
+use crate::startup::records;
 use crate::theme::color;
 use crate::words::{self, Word};
 use crate::{diagnostics, frame, running};
@@ -254,6 +255,48 @@ impl Shell {
             .children(none.map(|none| words_of("kept-none", none.text())))
             .children(lines.into_iter().map(|l| div().child(l)))
             .children(clear.map(|c| div().flex().child(c)))
+            .children(self.kept_records(cx))
+    }
+
+    /// The same of what the program had written down of what it switched off (SM-REQ-736).
+    fn kept_records(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut all = vec![
+            self.heading("records-title", words::RECORDS_KEPT.text())
+                .into_any_element(),
+            self.faint("records-what", words::RECORDS_KEPT_WHAT.text())
+                .into_any_element(),
+        ];
+        let mut add = |id: String, word: SharedString| {
+            all.push(div().child(words_of(id, word)).into_any_element());
+        };
+        let kept = match &self.startup.kept {
+            Shown::Value(kept) if kept.is_empty() => {
+                add("records-none".into(), words::KEPT_NONE.text());
+                return all;
+            }
+            Shown::Value(kept) => &kept[..],
+            Shown::Reading => {
+                add("records-none".into(), words::LOADING.text());
+                return all;
+            }
+            Shown::Unavailable(_) => {
+                add("records-none".into(), words::UNAVAILABLE.text());
+                &[]
+            }
+        };
+        for name in kept {
+            let path = format!(r"{}\{KEPT}\{name}", self.shown_as);
+            add(format!("records-{name}"), path.into());
+        }
+        let clear = self.button(
+            "records-clear",
+            words::RECORDS_KEPT_CLEAR.text(),
+            Region::Page,
+            cx,
+            |this, window, cx| this.ask(Question::ClearRecords, window, cx),
+        );
+        all.push(div().flex().child(clear).into_any_element());
+        all
     }
 
     /// What is written here is what is done: whoever changes the one changes the other (SM-REQ-125).
@@ -280,6 +323,7 @@ impl Shell {
                 vec![
                     words::PRIVACY_SETTINGS.with(&[&settings]),
                     words::PRIVACY_FRAME.with(&[&within(frame::FILE)]),
+                    words::PRIVACY_STARTUP.with(&[&within(records::FILE)]),
                     words::PRIVACY_LOG.with(&[&log]),
                     words::PRIVACY_KEPT.with(&[&kept]),
                     words::PRIVACY_RUNNING.with(&[&running]),

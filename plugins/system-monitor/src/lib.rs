@@ -10,12 +10,15 @@ pub mod disk;
 pub mod ending;
 pub mod frame;
 pub mod metrics;
+pub mod originals;
+pub mod own_data;
 pub mod performance;
 pub mod processes;
 pub mod running;
 pub mod settings;
 pub mod shell;
 pub mod source;
+pub mod startup;
 pub mod stop;
 #[allow(unsafe_code)]
 pub mod system;

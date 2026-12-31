@@ -85,7 +85,7 @@ pub fn is_elevated() -> bool {
 }
 
 /// The account's number, as text.
-fn account() -> windows::core::Result<String> {
+pub fn account() -> windows::core::Result<String> {
     let token = token()?;
     // The longest there is, with the pointer to it in front, on a boundary for that.
     let mut user = [0u64; 32];
@@ -690,6 +690,11 @@ fn rest_if_minimized(window: HWND) {
 /// Opens `folder` in Windows' file manager, by its own program: nothing that belongs to a folder's view is loaded here.
 pub fn show_folder(folder: &Path) -> std::io::Result<()> {
     explorer(|explorer| explorer.arg(folder))
+}
+
+/// Opens the page of Windows' settings that has the same switches.
+pub fn show_startup_settings() -> std::io::Result<()> {
+    explorer(|explorer| explorer.arg("ms-settings:startupapps"))
 }
 
 fn explorer(with: impl FnOnce(&mut Command) -> &mut Command) -> std::io::Result<()> {

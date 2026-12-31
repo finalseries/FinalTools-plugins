@@ -5,7 +5,7 @@ use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
 use windows::Win32::Foundation::{DEVPROPKEY, ERROR_SUCCESS};
-use windows::Win32::Storage::FileSystem::QueryDosDeviceW;
+use windows::Win32::Storage::FileSystem::{GetFullPathNameW, QueryDosDeviceW};
 use windows::Win32::System::Ioctl::{GUID_DEVINTERFACE_DISK, GUID_DEVINTERFACE_VOLUME};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
@@ -195,6 +195,69 @@ fn stands_for(name: &str) -> Option<String> {
     (long > 0).then(|| text(&out))
 }
 
+/// A whole path: with a drive, or of another computer. One of Windows' own kind is none that people have.
+pub fn is_whole(path: &[u16]) -> bool {
+    let is = |unit: &u16, any: &[u8]| any.iter().any(|b| *unit == u16::from(*b));
+    let has_drive = matches!(path, [drive, colon, back, _, ..]
+        if u8::try_from(*drive).is_ok_and(|d| d.is_ascii_alphabetic()) && is(colon, b":") && is(back, br"\/"));
+    let is_network = matches!(path, [one, two, first, ..]
+        if is(one, br"\") && is(two, br"\") && !is(first, br"\/?."));
+    (has_drive || is_network) && !path.iter().any(|u| *u < 32 || is(u, b"\""))
+}
+
+/// The path by the name of the device it leads to, as [`super::file`] takes them. It is only worked out from its letters
+/// and those of the drives: nothing is opened. None of one that is not whole, or of a drive that is not there.
+pub fn native(path: &[u16]) -> Option<Vec<u16>> {
+    const BACK: u16 = b'\\' as u16;
+    let mut path = straight(path)?;
+    // A drive may stand for a folder of another.
+    for _ in 0..4 {
+        if let [BACK, BACK, rest @ ..] = &path[..] {
+            let mut out: Vec<u16> = r"\Device\Mup\".encode_utf16().collect();
+            out.extend(rest);
+            return Some(out);
+        }
+        let [drive, colon, rest @ ..] = &path[..] else {
+            return None;
+        };
+        let drive = u8::try_from(*drive).ok().filter(u8::is_ascii_alphabetic)?;
+        if *colon != u16::from(b':') || rest.first() != Some(&BACK) {
+            return None;
+        }
+        let of = stands_for(&format!("{}:", char::from(drive)))?;
+        let (of, is_native) = match of.strip_prefix(r"\??\") {
+            Some(of) => (
+                of.replacen("UNC\\", r"\\", usize::from(of.starts_with("UNC\\"))),
+                false,
+            ),
+            None => (of, true),
+        };
+        let mut new: Vec<u16> = of.trim_end_matches('\\').encode_utf16().collect();
+        new.extend(rest);
+        if is_native {
+            return Some(new);
+        }
+        path = new;
+    }
+    None
+}
+
+/// Without `.` and `..`, without blanks at the end of names, and with strokes of one kind: what Windows makes of a path before it
+/// opens it. Its letters alone are looked at.
+fn straight(path: &[u16]) -> Option<Vec<u16>> {
+    if !is_whole(path) {
+        return None;
+    }
+    let path = HSTRING::from_wide(path);
+    let mut out = vec![0; 1 << 15];
+    // SAFETY: both outlive the call.
+    let long = unsafe { GetFullPathNameW(&path, Some(&mut out), None) } as usize;
+    (1..out.len()).contains(&long).then(|| {
+        out.truncate(long);
+        out
+    })
+}
+
 /// The volumes of this computer's disks that have a letter. A network drive, a folder with a letter and a drive for discs
 /// are none (SM-REQ-315).
 pub fn volumes() -> Result<Vec<Volume>, Lack> {
@@ -261,7 +324,9 @@ pub fn cards() -> Result<Vec<Card>, Lack> {
         let Some((number, _)) = if_there(property::<1>(&node, &CARD_NUMBER))? else {
             return Ok(None);
         };
-        let name = property::<64>(&node, &DEVPKEY_Device_DeviceDesc);
+        // The same as the description of the device, which is only a pointer into a list of Windows' own: to look it up there
+        // has Windows write a copy of that list into its folder when the program is elevated.
+        let name = property::<64>(&node, &DEVPKEY_Device_DriverDesc);
         let units = name.map_or_else(
             |_| Vec::new(),
             |(name, size)| {
@@ -303,6 +368,22 @@ pub fn power(card: &Card) -> Power {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_leads_to_a_device() {
+        let of = |path: &str| {
+            let path: Vec<u16> = path.encode_utf16().collect();
+            native(&path).map(|p| String::from_utf16(&p).unwrap())
+        };
+        let c = stands_for("C:").unwrap();
+        assert_eq!(of(r"C:\a\b.exe"), Some(format!(r"{c}\a\b.exe")));
+        assert_eq!(of("c:/a/x/../b.exe"), Some(format!(r"{c}\a\b.exe")));
+        let other = r"\Device\Mup\server\share\b.exe";
+        assert_eq!(of(r"\\server\share\b.exe").as_deref(), Some(other));
+        for none in ["", r"\\?\C:\a", r"C:\a\0b"] {
+            assert_eq!(of(&none.replace(r"\0", "\0")), None, "{none}");
+        }
+    }
 
     #[test]
     fn one_that_cannot_be_asked_is_not_gone() {

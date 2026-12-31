@@ -267,6 +267,12 @@ impl Hub {
         }
     }
 
+    /// Says of the volume of a file whether it may be read now, for whoever reads others than those of processes.
+    pub fn power(&self) -> impl Fn(&str) -> super::sys::device::Power + Send + Sync + 'static {
+        let places = self.places.clone();
+        move |volume| places.power(volume)
+    }
+
     /// An answer is still to come to what was asked.
     pub fn is_waiting(&mut self) -> bool {
         let mut is_waiting = self.details.is_waiting() || self.files.is_waiting();

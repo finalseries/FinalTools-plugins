@@ -593,3 +593,56 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     assert_eq!(say(&["one", "two"], cx), "one two ");
     assert_eq!(say(&["one", "two"], cx), "one two");
 }
+
+#[test]
+fn a_press_counts_by_when_it_began_itself() {
+    let key = |name: &'static str| gpui::Keystroke::parse(name).unwrap();
+    let down = |name: &'static str| gpui::KeyDownEvent {
+        keystroke: key(name),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    let up = |name: &'static str| gpui::KeyUpEvent {
+        keystroke: key(name),
+    };
+    let pointer_down = |button| gpui::MouseDownEvent {
+        button,
+        ..Default::default()
+    };
+    let pointer_up = |button| gpui::MouseUpEvent {
+        button,
+        ..Default::default()
+    };
+    let (left, right) = (gpui::MouseButton::Left, gpui::MouseButton::Right);
+    let mut armed = Armed::default();
+    // Held since before, and all else goes down once it counts.
+    armed.pointer_down(&pointer_down(left), false);
+    armed.pointer_down(&pointer_down(right), true);
+    armed.key_down(&down("a"), true);
+    armed.key_down(&down("enter"), true);
+    armed.pointer_up(&pointer_up(left));
+    assert!(!armed.take());
+    armed.key_up(&up("a"));
+    assert!(!armed.take());
+    armed.key_up(&up("enter"));
+    assert!(armed.take() && !armed.take(), "it counts once");
+    armed.key_down(
+        &gpui::KeyDownEvent {
+            is_held: true,
+            ..down("space")
+        },
+        true,
+    );
+    armed.key_up(&up("space"));
+    assert!(!armed.take());
+    // Both keys at once: the early one goes up first.
+    armed.key_down(&down("enter"), false);
+    armed.key_down(&down("space"), true);
+    armed.key_up(&up("enter"));
+    assert!(!armed.take());
+    armed.key_up(&up("space"));
+    assert!(armed.take());
+    armed.pointer_down(&pointer_down(left), true);
+    armed.pointer_up(&pointer_up(left));
+    assert!(armed.take());
+}

@@ -10,6 +10,11 @@ pub fn now() -> i64 {
     }
 }
 
+/// Milliseconds since 1970 of tenths of microseconds since 1601, by which Windows counts.
+pub fn since_1970(ticks: u64) -> i64 {
+    (ticks / 10_000) as i64 - 11_644_473_600_000
+}
+
 /// `2026-12-28 09:30:05` of the milliseconds since 1970, in the zone they are of.
 pub fn text(milliseconds: i64) -> String {
     let seconds = milliseconds.div_euclid(1000);
@@ -31,6 +36,12 @@ pub fn text(milliseconds: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_counts_from_an_older_day() {
+        assert_eq!(since_1970(0), -11_644_473_600_000);
+        assert_eq!(since_1970(116_444_736_000_000_000), 0);
+    }
 
     #[test]
     fn days_are_those_of_the_calendar() {

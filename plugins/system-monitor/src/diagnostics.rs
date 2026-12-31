@@ -35,6 +35,10 @@ pub enum Event {
     FrameNotSaved(i32),
     MarkNotWritten(i32),
     SourceSilent(u32),
+    /// Something that is started was to be switched: whether off, the place it is in, what came of it, and Windows' number.
+    Switched(bool, u32, u32, i32),
+    /// What the program wrote down of what it had switched off was begun anew.
+    RecordsBegun(i32),
     /// Where in the source. Built in, and shortened so that no folder of the computer it was built on is in it.
     Panic(&'static str, u32),
     #[cfg(feature = "trial")]
@@ -65,6 +69,14 @@ impl Event {
             Event::FrameNotSaved(code) => write!(line, "window-not-saved code={code}"),
             Event::MarkNotWritten(code) => write!(line, "mark-not-written code={code}"),
             Event::SourceSilent(source) => write!(line, "source-silent source={source}"),
+            Event::Switched(to_off, place, outcome, code) => {
+                let to = if to_off { "off" } else { "on" };
+                write!(
+                    line,
+                    "startup-switched to={to} place={place} outcome={outcome} code={code}"
+                )
+            }
+            Event::RecordsBegun(code) => write!(line, "startup-records-begun code={code}"),
             Event::Panic(file, at) => write!(line, "panic at={file}:{at}"),
             #[cfg(feature = "trial")]
             Event::Trial(n) => write!(line, "trial n={n} {}", "x".repeat(200)),
@@ -92,12 +104,15 @@ pub struct Log {
     file: Option<(File, u64)>,
 }
 
-fn number(name: &str) -> Option<u64> {
-    let digits = name.strip_prefix("log-")?.strip_suffix(".txt")?;
-    digits
-        .bytes()
-        .all(|b| b.is_ascii_digit())
-        .then(|| digits.parse().ok())?
+fn name(number: u64) -> String {
+    format!("log-{number:06}.txt")
+}
+
+/// Only of a name that [`name`] gives: a file that is called almost so is somebody else's.
+fn number(file: &str) -> Option<u64> {
+    let digits = file.strip_prefix("log-")?.strip_suffix(".txt")?;
+    let number = digits.parse().ok()?;
+    (name(number) == file).then_some(number)
 }
 
 impl Log {
@@ -129,7 +144,7 @@ impl Log {
             let length = |n: &String| std::fs::metadata(self.path(n)).map_or(LENGTH, |m| m.len());
             if names.last().is_none_or(|n| length(n) >= LENGTH) {
                 let last = names.last().and_then(|n| number(n)).unwrap_or(0);
-                names.push(format!("log-{:06}.txt", last + 1));
+                names.push(name(last + 1));
                 for name in &names[..names.len().saturating_sub(FILES)] {
                     self.folder.remove(name)?;
                 }
@@ -189,10 +204,15 @@ impl Log {
     /// Removes all of it.
     pub fn clear(&mut self) -> Result<(), NotCleared> {
         self.file = None;
-        let names = self.names().map_err(|e| (None, e.into()))?;
+        let unknown = |e: std::io::Error| (None, e.into());
+        // Nothing goes where the folder is a way to another.
+        let Some(folder) = self.folder.held().map_err(unknown)? else {
+            return Ok(());
+        };
+        let names = self.names().map_err(unknown)?;
         let failed: Vec<_> = names
             .iter()
-            .filter_map(|n| self.folder.remove(n).err())
+            .filter_map(|n| folder.remove(n).err())
             .collect();
         let left = failed.len();
         match failed.into_iter().next() {

@@ -7,6 +7,7 @@
 mod person;
 mod sample;
 
+use ft_plugin_run::host::{End, Record};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -904,9 +905,7 @@ fn there_is_one_window_however_often_it_is_started() {
     });
     // Chosen again in the same FinalTools.
     person.run().tell(|h| h.close());
-    person
-        .run()
-        .tell(|h| h.open(Some(ft_plugin_run::host::Record::Empty)));
+    person.run().tell(|h| h.open(Some(Record::Empty)));
     until("restored", seconds(5), || {
         (!unsafe { IsIconic(person.window) }.as_bool()).then_some(())
     });
@@ -918,13 +917,29 @@ fn there_is_one_window_however_often_it_is_started() {
     let began = Instant::now();
     let others: Vec<_> = (0..20).map(|_| place.launch(exe())).collect();
     println!("20 starts in {:?}", began.elapsed());
+    for mut other in others {
+        let pid = other.pid();
+        let (stop, stopped) = std::sync::mpsc::channel::<()>();
+        let (began, begun) = std::sync::mpsc::channel();
+        // Its windows go with it, so it is looked for them as long as it runs.
+        let looks = std::thread::spawn(move || {
+            assert!(windows(pid).is_empty());
+            began.send(()).unwrap();
+            while stopped.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                assert!(windows(pid).is_empty());
+                pause(5);
+            }
+        });
+        begun.recv().unwrap();
+        let ended = other.tell_last(|h| h.open(Some(Record::Empty)), LONG);
+        assert_eq!(ended, (End::Exited, Some(0)));
+        drop(stop);
+        looks.join().unwrap();
+    }
     until("restored", seconds(10), || {
         (!unsafe { IsIconic(person.window) }.as_bool()).then_some(())
     });
     pause(1500);
-    for other in &others {
-        assert!(windows(other.pid()).is_empty());
-    }
     assert_eq!(windows(person.pid).len(), 1);
     assert!(person.reacts_within(500));
     person.closes();

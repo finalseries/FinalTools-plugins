@@ -8,10 +8,11 @@ mod person;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use ft_plugin_run::host::Record;
+use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
-use person::{modules, pause, until, windows, Person, NETWORK};
+use person::{modules, pause, until, windows, Person, LONG, NETWORK};
 use system_monitor::{system, words};
+use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
 
 fn open(exe: &Path) -> Person {
     Person::at(Run::open(exe, Record::Empty).0)
@@ -60,6 +61,7 @@ fn the_program_that_is_shipped() {
     // Where nothing can be built, as in a virtual machine, `SM_EXE` is the one that was.
     let exe = std::env::var_os("SM_EXE").map_or_else(|| build("system-monitor"), PathBuf::from);
     has_nothing_it_should_not(&exe);
+    asks_before_it_goes(&exe, &data);
     let names = is_one_window(&exe, &data);
     loads_nothing_from_beside_it(&exe, &names);
 }
@@ -74,6 +76,8 @@ fn has_nothing_it_should_not(exe: &Path) {
         for wish in [
             "SYSTEM_MONITOR_TRIAL",
             "SYSTEM_MONITOR_DATA",
+            "SYSTEM_MONITOR_STARTUP",
+            "startup-refused",
             "page-fails",
             "text-200",
             "guard-critical",
@@ -86,6 +90,21 @@ fn has_nothing_it_should_not(exe: &Path) {
     // Never more rights than the one that starts it.
     assert!(has(&program, "level=\"asInvoker\""));
     assert!(!has(&program, "requireAdministrator") && !has(&program, "highestAvailable"));
+}
+
+/// SM-REQ-133: whoever closes the question does not have it removed, and it has left nothing.
+fn asks_before_it_goes(exe: &Path, data: &Data) {
+    let mut run = Run::start(exe, |_| ());
+    run.tell(|h| h.removing());
+    let mut person = Person::at(run);
+    person.waits_for(&words::REMOVE_DATA.text(), LONG);
+    person.waits_for(r"%LOCALAPPDATA%\SystemMonitor", LONG);
+    person.post(WM_CLOSE, 0, 0);
+    let is_answer = |a: &Action| matches!(a, Action::Removal { .. });
+    let answer = person.run().wait(LONG, is_answer);
+    assert_eq!(answer, Action::Removal { go: false });
+    until("its end", LONG, || (!person.is_there()).then_some(()));
+    assert!(!data.0.exists());
 }
 
 /// The names of the libraries it loads.

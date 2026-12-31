@@ -9,10 +9,11 @@ use gpui::{div, px, relative, rems, text, AnyElement, Context, Role, SharedStrin
 
 use super::controls::{Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
 use super::*;
+use crate::startup::change::Ask;
 use crate::theme::color;
 
 /// Narrower than this, in lengths of the text, the pages are listed at the top.
-const NARROW: f32 = 46.;
+pub const NARROW: f32 = 46.;
 
 /// A line of its own for a screen reader, by a name that is there once.
 pub(super) fn words_of(name: impl Into<SharedString>, words: SharedString) -> gpui::Text {
@@ -259,7 +260,7 @@ impl Shell {
             .map(|d| match page {
                 Page::Performance if is_split => d.child(made),
                 // As large as the window, and its list is scrolled by itself. In a small one the page is, too.
-                Page::Processes => d
+                Page::Processes | Page::Startup => d
                     .p_2()
                     .child(div().min_h_full().flex().flex_col().child(made)),
                 _ => d
@@ -276,6 +277,7 @@ impl Shell {
             Page::All => self.all_page(cx),
             Page::Processes => self.processes_page(window, cx),
             Page::Performance => self.performance_page(window, cx),
+            Page::Startup => self.startup_page(window, cx),
             Page::Settings => self.settings_page(cx).into_any_element(),
             Page::Privacy => self.privacy_page().into_any_element(),
             Page::About => self.about_page(cx).into_any_element(),
@@ -330,6 +332,26 @@ impl Shell {
                 Some(words::KEPT_CLEAR),
                 words::CANCEL,
             ),
+            Question::ClearRecords => (
+                words::RECORDS_KEPT_CLEAR_ASK,
+                match &self.startup.kept {
+                    Shown::Value(kept) => {
+                        words::RECORDS_KEPT_CLEAR_WHAT.with(&[&kept.len().to_string()])
+                    }
+                    _ => words::KEPT_CLEAR_ALL.text(),
+                },
+                Some(words::RECORDS_KEPT_CLEAR),
+                words::CANCEL,
+            ),
+            Question::Enable(of) => (
+                words::SWITCH_ASK,
+                match of.ask {
+                    Ask::Changed => words::SWITCH_ASK_CHANGED.text(),
+                    Ask::Unknown => words::SWITCH_ASK_UNKNOWN.text(),
+                },
+                Some(words::SWITCH_ON),
+                words::CANCEL,
+            ),
             Question::CopyInfo(_) => (
                 words::INFO_ASK,
                 words::INFO_ASK_WHAT.text(),
@@ -379,6 +401,28 @@ impl Shell {
                 .text_xs()
                 .children(lines.collect::<Vec<_>>())
         });
+        let command = match &asking.question {
+            Question::Enable(of) => Some(&of.command),
+            _ => None,
+        };
+        let command = command.map(|command| {
+            div()
+                .id("question-command")
+                .role(Role::Document)
+                .aria_label(words::SWITCH_ASK_COMMAND.text())
+                .aria_value(command.spoken())
+                .p_2()
+                .border_1()
+                .border_color(color(colors.line))
+                .bg(color(colors.paper))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(color(colors.faint))
+                        .child(words::SWITCH_ASK_COMMAND.text()),
+                )
+                .child(self.long_text(command))
+        });
         let cancel = self.button(
             CANCEL,
             cancel.text(),
@@ -390,7 +434,7 @@ impl Shell {
         );
         // A key that was down before the question came up is no answer to it, not even this one (SM-REQ-515).
         let cancel = cancel.capture_key_down(|event, window, _| {
-            if event.is_held && matches!(&*event.keystroke.key, "enter" | "space") {
+            if event.is_held && presses(&event.keystroke) {
                 window.prevent_default();
             }
         });
@@ -410,17 +454,24 @@ impl Shell {
             );
             // The press counts by when it began: one that was held down as the question came up is not an answer to it.
             button
-                .capture_any_mouse_down(cx.listener(|this, _, _, _| this.arm()))
-                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, _| {
-                    if !event.is_held {
-                        this.arm();
-                    }
+                .capture_any_mouse_down(cx.listener(|this, event, _, _| {
+                    this.arm(|armed, is_ready| armed.pointer_down(event, is_ready));
+                }))
+                .capture_any_mouse_up(cx.listener(|this, event, _, _| {
+                    this.arm(|armed, _| armed.pointer_up(event));
+                }))
+                .capture_key_down(cx.listener(|this, event, _, _| {
+                    this.arm(|armed, is_ready| armed.key_down(event, is_ready));
+                }))
+                .capture_key_up(cx.listener(|this, event, _, _| {
+                    this.arm(|armed, _| armed.key_up(event));
                 }))
         };
         let other = other.map(|word| answer(OTHER, word, cx));
         let confirm = confirm.map(|word| answer(CONFIRM, word, cx));
         let title = match &asking.question {
             Question::CopyCommand(of) => title.with(&[&of.name]),
+            Question::Enable(of) => title.with(&[&of.name]),
             _ => title.text(),
         };
         let title = ending.as_ref().map_or(title, |e| e.title.clone());
@@ -467,7 +518,8 @@ impl Shell {
                     .gap_2()
                     .child(self.heading("question-title", title))
                     .child(words_of("question-what", what))
-                    .children(info),
+                    .children(info)
+                    .children(command),
             )
             .children(lines)
             .child(

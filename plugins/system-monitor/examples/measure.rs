@@ -1,6 +1,7 @@
 //! The window under FinalTools' own host, and what it costs.
 //!
 //!   measure open <exe> <seconds>     opens it and says its number
+//!   measure remove <exe> <seconds>   the same of the window that comes up before it is removed
 //!   measure start <exe> <times>      from the host's start of it to its second frame. Only for a build for tests
 //!   measure cost <exe> <seconds> [open|minimized|restored]...  processor time and memory of each of these, or of all, then
 //!                                    how long it takes to close
@@ -59,8 +60,7 @@ fn cost(process: HANDLE) -> (f64, f64, f64) {
     }
 }
 
-fn open(exe: &Path, seconds: u64) {
-    let (run, _) = Run::open(exe, Record::Empty);
+fn open(run: Run, seconds: u64) {
     println!("{}", run.pid());
     std::thread::sleep(Duration::from_secs(seconds));
     if window(run.pid()).is_invalid() {
@@ -168,7 +168,12 @@ fn main() {
     let exe: PathBuf = std::path::absolute(&args[1]).unwrap();
     let n = args[2].parse().unwrap();
     match args[0].as_str() {
-        "open" => open(&exe, n),
+        "open" => open(Run::open(&exe, Record::Empty).0, n),
+        "remove" => {
+            let mut run = Run::start(&exe, |_| ());
+            run.tell(|h| h.removing());
+            open(run, n);
+        }
         "start" => start(&exe, n as usize),
         "cost" => measure(&exe, n, &args[3..]),
         other => panic!("{other}?"),

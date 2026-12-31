@@ -22,7 +22,7 @@ use crate::processes::table::Of;
 use crate::processes::{Entry, Found, Snapshot};
 use crate::source::{Lack, Shown};
 use crate::theme::color;
-use crate::words;
+use crate::words::{self, Word};
 
 /// How the names of the controls here begin.
 pub const PREFIX: &str = "closer-";
@@ -90,15 +90,57 @@ impl Closer {
 
     /// Where the field the keyboard is at is in the window.
     pub fn place(&self) -> Option<Bounds<Pixels>> {
-        let mut place = self.scroll.bounds_for_item(self.at)?;
-        place.origin += self.scroll.offset();
-        // It may be longer than there is room for.
-        Some(place.intersect(&self.scroll.bounds()))
+        place_in(self.at, &self.scroll)
     }
 
     pub fn field(&self) -> Field {
         ALL[self.at]
     }
+}
+
+/// A list of fields, whatever they are of.
+#[derive(Clone, Copy)]
+pub struct FieldList {
+    /// Among the controls.
+    pub name: &'static str,
+    pub count: usize,
+    /// Which one the keyboard is at, and how they are scrolled. None when there are none.
+    pub at: fn(&Shell) -> Option<(usize, &ScrollHandle)>,
+    /// The keyboard goes to that one.
+    pub go: fn(&mut Shell, usize),
+}
+
+/// One of them.
+pub struct OneField {
+    pub key: &'static str,
+    pub name: Word,
+    pub what: Option<Word>,
+    pub value: Cell,
+    /// It may be very long.
+    pub is_long: bool,
+}
+
+const LISTED: FieldList = FieldList {
+    name: FIELDS,
+    count: ALL.len(),
+    at: |this| {
+        let closer = this.processes.closer.as_ref()?;
+        Some((closer.at, &closer.scroll))
+    },
+    go: |this, to| {
+        if let Some(closer) = &mut this.processes.closer {
+            closer.at = to;
+            this.processes.moved.set(true);
+        }
+    },
+};
+
+/// Where the field the keyboard is at is in the window.
+pub fn place_in(at: usize, scroll: &ScrollHandle) -> Option<Bounds<Pixels>> {
+    let mut place = scroll.bounds_for_item(at)?;
+    place.origin += scroll.offset();
+    // It may be longer than there is room for.
+    Some(place.intersect(&scroll.bounds()))
 }
 
 /// The text with its marks, and where those are.
@@ -138,18 +180,29 @@ impl Shell {
         Some((field, closer.cell(field, self.cards())))
     }
 
-    fn go_to_field(&mut self, to: impl Fn(usize) -> usize, cx: &mut Context<Self>) {
-        if let Some(closer) = &mut self.processes.closer {
-            closer.at = to(closer.at).min(ALL.len() - 1);
-            closer.scroll.scroll_to_item(closer.at);
-            self.processes.moved.set(true);
-            cx.notify();
-        }
+    fn go_to_field(
+        &mut self,
+        list: FieldList,
+        to: impl Fn(usize) -> usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((at, scroll)) = (list.at)(self) else {
+            return;
+        };
+        let to = to(at).min(list.count - 1);
+        scroll.scroll_to_item(to);
+        (list.go)(self, to);
+        cx.notify();
     }
 
-    fn scroll_fields(&self, by: impl Fn(Pixels) -> Pixels, cx: &mut Context<Self>) {
-        if let Some(closer) = &self.processes.closer {
-            scroll_by(&closer.scroll, by);
+    fn scroll_fields(
+        &self,
+        list: FieldList,
+        by: impl Fn(Pixels) -> Pixels,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((_, scroll)) = (list.at)(self) {
+            scroll_by(scroll, by);
             cx.notify();
         }
     }
@@ -304,17 +357,39 @@ impl Shell {
 
     fn fields_view(&self, window: &Window, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let closer = self.processes.closer.as_ref()?;
+        let fields = ALL.iter().map(|field| OneField {
+            key: field.key(),
+            name: field.name(),
+            what: match matches!(field, Field::Description | Field::Company | Field::Version) {
+                true => Some(words::CLAIMED),
+                false => field.what(),
+            },
+            value: closer.cell(*field, self.cards()),
+            is_long: *field == Field::Command,
+        });
+        self.fields_of(LISTED, fields.collect(), window, cx)
+    }
+
+    /// All that is known of one thing, one below the other. It is one stop of the keyboard.
+    pub(in super::super) fn fields_of(
+        &self,
+        of: FieldList,
+        fields: Vec<OneField>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let (at, scroll) = (of.at)(self)?;
         let colors = self.colors();
-        let (handle, mark) = self.controls.borrow_mut().part_in_page(FIELDS, cx);
+        let (handle, mark) = self.controls.borrow_mut().part_in_page(of.name, cx);
         let handle = handle.tab_stop(self.is_reached(Some(Region::Page)));
         let is_focused = handle.is_focused(window);
-        let fields = ALL.iter().enumerate().map(|(n, field)| {
-            let is_at = n == closer.at;
-            self.field_view(n, *field, is_at, is_at && is_focused, cx)
+        let fields = fields.into_iter().enumerate().map(|(n, field)| {
+            let is_at = n == at;
+            self.field_view(of, n, field, is_at, is_at && is_focused, cx)
         });
         let fields: Vec<_> = fields.collect();
         // What is marked is where the list is, and not what is in it.
-        let list = div().id(FIELDS);
+        let list = div().id(of.name);
         Some(
             // However much is in it, it is no longer than the room there is, and makes the page no longer.
             div()
@@ -325,29 +400,31 @@ impl Shell {
                 .child(
                     list.role(Role::ListBox)
                         .aria_label(words::DETAILS.text())
-                        .aria_size_of_set(ALL.len())
+                        .aria_size_of_set(of.count)
                         .track_focus(&handle)
                         .absolute()
                         .inset_0()
                         .overflow_y_scroll()
-                        .track_scroll(&closer.scroll)
+                        .track_scroll(scroll)
                         .flex()
                         .flex_col()
-                        .on_action(
-                            cx.listener(|this, _: &Down, _, cx| this.go_to_field(|n| n + 1, cx)),
-                        )
-                        .on_action(cx.listener(|this, _: &Up, _, cx| {
-                            this.go_to_field(|n| n.saturating_sub(1), cx);
+                        .on_action(cx.listener(move |this, _: &Down, _, cx| {
+                            this.go_to_field(of, |n| n + 1, cx);
                         }))
-                        .on_action(cx.listener(|this, _: &Home, _, cx| this.go_to_field(|_| 0, cx)))
-                        .on_action(cx.listener(|this, _: &End, _, cx| {
-                            this.go_to_field(|_| usize::MAX, cx);
+                        .on_action(cx.listener(move |this, _: &Up, _, cx| {
+                            this.go_to_field(of, |n| n.saturating_sub(1), cx);
                         }))
-                        .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                            this.scroll_fields(|h| -h * 0.8, cx);
+                        .on_action(cx.listener(move |this, _: &Home, _, cx| {
+                            this.go_to_field(of, |_| 0, cx);
                         }))
-                        .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                            this.scroll_fields(|h| h * 0.8, cx);
+                        .on_action(cx.listener(move |this, _: &End, _, cx| {
+                            this.go_to_field(of, |_| usize::MAX, cx);
+                        }))
+                        .on_action(cx.listener(move |this, _: &PageDown, _, cx| {
+                            this.scroll_fields(of, |h| -h * 0.8, cx);
+                        }))
+                        .on_action(cx.listener(move |this, _: &PageUp, _, cx| {
+                            this.scroll_fields(of, |h| h * 0.8, cx);
                         }))
                         // Enter is no button here, and does nothing to anything.
                         .on_key_down(|e: &KeyDownEvent, _, cx| {
@@ -365,36 +442,34 @@ impl Shell {
 
     fn field_view(
         &self,
+        of: FieldList,
         n: usize,
-        field: Field,
+        field: OneField,
         is_at: bool,
         is_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors();
-        let closer = self.processes.closer.as_ref();
-        let value = closer.map_or(Vec::new(), |c| c.cell(field, self.cards()));
-        let is_claim = matches!(field, Field::Description | Field::Company | Field::Version);
-        let what = match is_claim {
-            true => Some(words::CLAIMED),
-            false => field.what(),
-        };
-        let name = field.name().text();
-        let said = words::IS.with(&[&name, &spoken(&value)]);
+        let OneField {
+            key, what, value, ..
+        } = &field;
+        let what = *what;
+        let name = field.name.text();
+        let said = words::IS.with(&[&name, &spoken(value)]);
         let come_to = cx.listener(move |this, _: &(), window, cx| {
             if this.is_reached(Some(Region::Page)) {
-                this.focus_on(FIELDS, window, cx);
-                this.go_to_field(|_| n, cx);
+                this.focus_on(of.name, window, cx);
+                this.go_to_field(of, |_| n, cx);
             }
         });
         let shown = match &value[..] {
             // It may be very long, and is one element for that reason.
-            [Part::Outside(of)] if field == Field::Command && !of.is_empty() => {
+            [Part::Outside(of)] if field.is_long && !of.is_empty() => {
                 self.long_text(of).into_any_element()
             }
-            _ => self.in_full(&value).into_any_element(),
+            _ => self.in_full(value).into_any_element(),
         };
-        let option = div().id(field.key()).role(Role::ListBoxOption);
+        let option = div().id(*key).role(Role::ListBoxOption);
         named_quietly(option, said.to_string())
             .aria_position_in_set(n)
             .aria_selected(is_at)
@@ -406,10 +481,8 @@ impl Shell {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    this.focus_on(FIELDS, window, cx);
-                    if let Some(closer) = &mut this.processes.closer {
-                        closer.at = n;
-                    }
+                    this.focus_on(of.name, window, cx);
+                    (of.go)(this, n);
                 }),
             )
             .flex_none()
@@ -435,7 +508,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn long_text(&self, of: &Outside) -> impl IntoElement {
+    pub(in super::super) fn long_text(&self, of: &Outside) -> impl IntoElement {
         let colors = self.colors();
         let (text, marks) = marked(of);
         let style = HighlightStyle {

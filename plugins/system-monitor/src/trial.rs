@@ -5,6 +5,8 @@
 //!   window-fails   where the window was cannot be read
 //!   save-fails     the settings cannot be written: the disk is full
 //!   keep-fails     what cannot be read cannot be kept elsewhere: the disk is full
+//!   records-busy, records-full     the records of what was switched off cannot be read, or not be written
+//!   delete-fails   where the window was cannot be deleted
 //!   page-fails     the page for tests breaks down as it is drawn
 //!   source-hangs   the source for tests does not answer
 //!   administrator  the program takes itself for an administrator's
@@ -59,9 +61,12 @@
 //!   made-up.json   a computer that is made up (see [`fake`])
 //!   draws          what is painted of each curve is noted in drawn.txt
 //!
+//! For what is started when the person signs in: [`startup`].
+//!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
 pub(crate) mod fake;
+pub mod startup;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -81,6 +86,7 @@ use crate::metrics::Counters;
 use crate::processes::copy::Names;
 use crate::settings::store::FILE;
 use crate::source::Lack;
+use crate::startup::records::FILE as RECORDS;
 use crate::system::{Contrast, Look};
 
 fn place() -> Option<&'static PathBuf> {
@@ -125,6 +131,13 @@ pub fn folder() -> Option<Folder> {
         match step {
             Step::Read if name == FILE && wants("read-fails") => Some(Error::from_raw_os_error(32)),
             Step::Read if name == crate::frame::FILE && wants("window-fails") => {
+                Some(Error::from_raw_os_error(5))
+            }
+            Step::Read if name == RECORDS && wants("records-busy") => {
+                Some(Error::from_raw_os_error(32))
+            }
+            Step::Write if name == RECORDS && wants("records-full") => Some(full()),
+            Step::Write if name == crate::frame::FILE && wants("delete-fails") => {
                 Some(Error::from_raw_os_error(5))
             }
             Step::Write if name == FILE && wants("save-fails") => Some(full()),

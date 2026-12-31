@@ -12,8 +12,8 @@ use gpui::{
     SharedString, Stateful, Window,
 };
 
-use super::Shell;
-use crate::theme::color;
+use super::{Armed, Shell};
+use crate::theme::{color, Palette};
 
 /// The button of a question that changes nothing.
 pub const CANCEL: &str = "cancel";
@@ -236,7 +236,7 @@ impl Shell {
         let pressed = cx.listener(move |this, _: &(), window, cx| {
             if reached {
                 if is_answer {
-                    this.arm();
+                    this.arm(Armed::at_once);
                 }
                 read(this, window, cx);
             }
@@ -280,69 +280,14 @@ impl Shell {
         cx: &mut Context<Self>,
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
-        let colors = self.colors();
-        let chosen = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
-        let is_checked = match kind {
-            Kind::Check(is) => Some(is),
-            _ => None,
-        };
-        let (behind, text, edge) = match kind {
-            _ if chosen => (colors.chosen, colors.on_chosen, colors.edge),
-            Kind::Tab(_) => (colors.side, colors.text, colors.side),
-            Kind::Off => (colors.paper, colors.faint, colors.line),
-            _ => (colors.card, colors.text, colors.edge),
-        };
-        let inside = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py(rems(0.3))
-            .rounded_md()
-            .border_1()
-            .border_color(color(edge))
-            .bg(color(behind))
-            .text_color(color(text))
-            .when(kind == Kind::Off, |d| d.border_dashed())
-            .when(!chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
-            // Which one it is does not hang on the colour alone.
-            .when(matches!(kind, Kind::Choice(_)), |d| {
-                let dot = div().size(rems(0.45)).rounded_full();
-                let dot = dot.when(chosen, |d| d.bg(color(text)));
-                let ring = div().size(rems(0.9)).flex_none().rounded_full().border_1();
-                d.child(
-                    ring.border_color(color(text))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(dot),
-                )
-            })
-            .when_some(is_checked, |d, is_checked| {
-                let square = div().size(rems(1.)).flex_none().rounded_sm().border_1();
-                d.child(
-                    square
-                        .border_color(color(text))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_xs()
-                        .line_height(gpui::relative(1.))
-                        .when(is_checked, |d| d.child("\u{2713}")),
-                )
-            })
-            .when(kind == Kind::Tab(true), |d| {
-                d.font_weight(gpui::FontWeight::SEMIBOLD)
-            })
-            .child(div().min_w_0().child(label.clone()));
         let role = match kind {
             Kind::Button | Kind::Off => Role::Button,
             Kind::Tab(_) => Role::Tab,
             Kind::Choice(_) => Role::RadioButton,
             Kind::Check(_) => Role::CheckBox,
         };
-        self.pressable(name.into(), role, label, region, cx, does)
-            .child(inside)
+        self.pressable(name.into(), role, label.clone(), region, cx, does)
+            .child(faced(label, kind, self.colors()))
             .when_some(as_chosen(kind), |d, chosen| match kind {
                 Kind::Tab(_) => d.aria_selected(chosen),
                 _ => d.aria_toggled(chosen.into()),
@@ -453,7 +398,65 @@ pub fn switched_off(of: Stateful<Div>) -> Stateful<Div> {
     of.a11y_synthetic_children(|parts| parts.parent_node().set_disabled())
 }
 
-fn as_chosen(kind: Kind) -> Option<bool> {
+/// What is to be seen of one, within the ring.
+pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
+    let chosen = matches!(kind, Kind::Tab(true) | Kind::Choice(true));
+    let is_checked = match kind {
+        Kind::Check(is) => Some(is),
+        _ => None,
+    };
+    let (behind, text, edge) = match kind {
+        _ if chosen => (colors.chosen, colors.on_chosen, colors.edge),
+        Kind::Tab(_) => (colors.side, colors.text, colors.side),
+        Kind::Off => (colors.paper, colors.faint, colors.line),
+        _ => (colors.card, colors.text, colors.edge),
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .py(rems(0.3))
+        .rounded_md()
+        .border_1()
+        .border_color(color(edge))
+        .bg(color(behind))
+        .text_color(color(text))
+        .when(kind == Kind::Off, |d| d.border_dashed())
+        .when(!chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
+        // Which one it is does not hang on the colour alone.
+        .when(matches!(kind, Kind::Choice(_)), |d| {
+            let dot = div().size(rems(0.45)).rounded_full();
+            let dot = dot.when(chosen, |d| d.bg(color(text)));
+            let ring = div().size(rems(0.9)).flex_none().rounded_full().border_1();
+            d.child(
+                ring.border_color(color(text))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(dot),
+            )
+        })
+        .when_some(is_checked, |d, is_checked| {
+            let square = div().size(rems(1.)).flex_none().rounded_sm().border_1();
+            d.child(
+                square
+                    .border_color(color(text))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .line_height(gpui::relative(1.))
+                    .when(is_checked, |d| d.child("\u{2713}")),
+            )
+        })
+        .when(kind == Kind::Tab(true), |d| {
+            d.font_weight(gpui::FontWeight::SEMIBOLD)
+        })
+        .child(div().min_w_0().child(label))
+}
+
+pub fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
         Kind::Button | Kind::Off => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) | Kind::Check(chosen) => Some(chosen),

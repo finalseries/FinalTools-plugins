@@ -1,11 +1,12 @@
-use std::fs;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
+use std::{fs, io};
 
 use super::*;
-use crate::disk::tests::Temp;
+use crate::disk::tests::{leads, Temp};
 use crate::disk::Step;
 use crate::settings::{defaults, Choice, APPEARANCE, INTERVAL, ITEMS};
+use crate::words;
 
 fn open(temp: &Temp) -> Store {
     Store::open(Folder::new(&temp.0), &ITEMS, false)
@@ -282,6 +283,71 @@ fn what_is_left_of_a_copy_goes_at_the_next_start() {
     let left = |folder: std::path::PathBuf| fs::read_dir(folder).unwrap().count();
     assert_eq!(left(temp.0.join(KEPT)), 2, "that and what is another's");
     assert_eq!(left(temp.0.clone()), 1);
+}
+
+/// Neither by the folder of the originals nor by the one it is in, where another's file may have the very same name.
+#[test]
+fn at_the_start_nothing_goes_by_a_way_that_leads_elsewhere() {
+    let temp = Temp::new();
+    let (own, other) = (temp.0.join("own"), temp.0.join("other"));
+    fs::create_dir_all(other.join(KEPT)).unwrap();
+    let left = [
+        "startup.json.77.tmp",
+        r"kept\settings-000002.json.77.tmp",
+        r"kept\startup-000002.json.77.tmp",
+    ]
+    .map(|name| other.join(name));
+    for file in &left {
+        fs::write(file, "x").unwrap();
+    }
+    let sweeps = || {
+        sweep(&Folder::new(&own));
+        crate::startup::records::originals(&Folder::new(&own)).sweep();
+        assert!(left.iter().all(|file| file.exists()));
+    };
+    leads(&own, &other);
+    sweeps();
+    fs::remove_dir(&own).unwrap();
+    fs::create_dir(&own).unwrap();
+    leads(&own.join(KEPT), &other.join(KEPT));
+    sweeps();
+    fs::remove_dir(own.join(KEPT)).unwrap();
+}
+
+/// More than are kept would go.
+#[test]
+fn too_many_are_nobodys_where_the_folder_leads_elsewhere() {
+    let temp = Temp::new();
+    let (own, other) = (temp.0.join("own"), temp.0.join("other"));
+    fs::create_dir_all(&own).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    for n in 1..=5 {
+        fs::write(other.join(format!("startup-{n:06}.json")), "x").unwrap();
+    }
+    let folder = Folder::new(&own);
+    let originals = crate::startup::records::originals(&folder);
+    leads(&own.join(KEPT), &other);
+    originals.drop_oldest();
+    assert_eq!(fs::read_dir(&other).unwrap().count(), 5);
+    fs::remove_dir(own.join(KEPT)).unwrap();
+    fs::rename(&other, own.join(KEPT)).unwrap();
+    originals.drop_oldest();
+    assert_eq!(originals.all().unwrap().len(), 3);
+}
+
+/// Windows takes both names for the same.
+#[test]
+fn a_copy_takes_no_place_of_one_that_is_called_almost_so() {
+    let temp = Temp::new();
+    let kept = temp.0.join(KEPT);
+    fs::create_dir(&kept).unwrap();
+    fs::write(kept.join("STARTUP-000001.json"), "theirs").unwrap();
+    fs::write(temp.0.join(crate::startup::records::FILE), "own").unwrap();
+    let folder = Folder::new(&temp.0);
+    let name = crate::startup::records::originals(&folder).keep().unwrap();
+    assert_eq!(name, "startup-000002.json");
+    let theirs = fs::read(kept.join("STARTUP-000001.json")).unwrap();
+    assert_eq!(theirs, b"theirs");
 }
 
 /// One of the same number would be lost, and nothing is said to be cleared.

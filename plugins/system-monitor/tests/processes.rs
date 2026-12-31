@@ -716,8 +716,12 @@ fn nothing_is_read_while_nobody_can_see_it() {
     let of_curves = || of(&["processors"]);
     until("some", LONG, || (of_page() > 2).then_some(()));
     let rests = |what: &str| {
-        // What was asked already comes to its end.
-        pause(1500);
+        // What was asked already comes to its end, which takes a busy computer some seconds with all of the details.
+        until("the end of what was asked", LONG, || {
+            let before = of_page();
+            pause(1500);
+            (of_page() == before).then_some(())
+        });
         let (before, others) = (of_page(), of_curves());
         pause(6000);
         assert_eq!(of_page(), before, "{what}");

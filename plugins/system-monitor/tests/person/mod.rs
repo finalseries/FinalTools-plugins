@@ -9,12 +9,13 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
-use windows::core::{implement, Interface, BOOL, BSTR, HRESULT, HSTRING};
+use windows::core::{implement, w, Interface, BOOL, BSTR, HRESULT, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
@@ -151,6 +152,28 @@ pub fn windows(pid: u32) -> Vec<HWND> {
     found.1
 }
 
+/// What changes a computer does not run on one somebody works at.
+pub fn only_where_it_can_be_set_back() {
+    let mut maker = [0_u16; 64];
+    let mut bytes = size_of_val(&maker) as u32;
+    // SAFETY: the place is of the length said and outlives the call.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!(r"HARDWARE\DESCRIPTION\System\BIOS"),
+            w!("SystemManufacturer"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(maker.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+    };
+    let maker = String::from_utf16_lossy(&maker);
+    let is_virtual = read.is_ok() && maker.starts_with("QEMU");
+    let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
+    assert!(is_virtual && is_meant, "not a computer to be set back");
+}
+
 /// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
 pub struct Place(PathBuf);
 
@@ -165,8 +188,28 @@ impl Place {
         place
     }
 
+    /// One that is there for the next test too, with what is in it already.
+    pub fn that_stays(path: PathBuf) -> Place {
+        std::fs::create_dir_all(path.join("wishes")).unwrap();
+        std::fs::write(path.join("stays"), "").unwrap();
+        let place = Place(path);
+        place.wish("behind");
+        place
+    }
+
     pub fn data(&self, name: &str) -> PathBuf {
         self.0.join("data").join(name)
+    }
+
+    /// What stands for the places Windows starts programs from.
+    pub fn startup(&self) -> PathBuf {
+        self.0.join("startup")
+    }
+
+    /// From now on it is about what this computer starts itself.
+    pub fn takes_windows_own(&self) {
+        only_where_it_can_be_set_back();
+        std::fs::write(self.0.join("of-windows"), "").unwrap();
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) {
@@ -223,6 +266,19 @@ impl Place {
         let _ = system_monitor::words::NAME.text();
         let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.0.join("data"));
         let _trial = Variable::set("SYSTEM_MONITOR_TRIAL", &self.0.join("wishes"));
+        // Never what this computer starts at sign-in.
+        let startup = self.startup();
+        std::fs::create_dir_all(&startup).unwrap();
+        // Or, where that can be put back, what it does start.
+        let of_windows = self.0.join("of-windows").exists();
+        let startup = match of_windows {
+            true => {
+                only_where_it_can_be_set_back();
+                PathBuf::from("windows")
+            }
+            false => startup,
+        };
+        let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
         Run::start(exe, |_| ())
     }
 
@@ -255,6 +311,9 @@ impl Drop for Variable {
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if self.0.join("stays").exists() {
+            return;
+        }
         for _ in 0..50 {
             if std::fs::remove_dir_all(&self.0).is_ok() {
                 return;
@@ -603,13 +662,15 @@ impl Person {
     }
 
     fn presses_one(&self, name: &str, last: bool) {
-        // The page may have been drawn anew between the two. Then nobody was told, and it is looked for once more.
+        // The page may have been drawn anew between the two, or the button may wait for something for a moment. Then nobody
+        // was told, and it is looked for once more.
+        const NOT_ENABLED: HRESULT = HRESULT(0x8004_0200_u32 as i32);
         const GONE: HRESULT = HRESULT(0x8004_0201_u32 as i32);
         until(&format!("“{name}” to press"), LONG, || {
             let button = self.reads(|all| Self::to_press(all, name, last))?;
             match Self::press(&button) {
                 Ok(()) => Some(()),
-                Err(e) if e.code() == GONE => None,
+                Err(e) if [GONE, NOT_ENABLED].contains(&e.code()) => None,
                 Err(e) => panic!("{name}: {e}"),
             }
         });
@@ -635,13 +696,19 @@ impl Person {
 
     /// Chooses that row, as a screen reader does. Its name may be another by the next moment.
     pub fn presses_row(&self, words: &str) {
+        self.presses_row_with(words, "");
+    }
+
+    /// The one of these that has the other words in it as well.
+    pub fn presses_row_with(&self, words: &str, and: &str) {
         let words = format!("{words}，");
         until(&format!("row “{words}”"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     // SAFETY: as above.
                     let (kind, name) = unsafe { (e.CachedControlType()?, e.CachedName()?) };
-                    if Self::is_row(kind) && text(Some(name)).contains(&words) {
+                    let name = text(Some(name));
+                    if Self::is_row(kind) && name.contains(&words) && name.contains(and) {
                         return Ok(Some(e.clone()));
                     }
                 }
@@ -680,6 +747,19 @@ impl Person {
         }
     }
 
+    /// Puts that into the field and nothing else. What comes before the keyboard has got there is lost, and then it is done
+    /// once more.
+    pub fn searches(&self, field: &str, text: &str) {
+        until(&format!("“{text}” in “{field}”"), LONG, || {
+            self.goes_to(field);
+            self.key(0x1b);
+            self.types(text);
+            let all = self.things();
+            let is = all.iter().find(|t| t.name == field)?;
+            is.value.eq_ignore_ascii_case(text).then_some(())
+        });
+    }
+
     /// Any text, as it comes from the keyboard of another language.
     pub fn writes(&self, text: &str) {
         for unit in text.encode_utf16() {
@@ -693,6 +773,19 @@ impl Person {
         let all = self.elements().unwrap_or_default();
         if let Ok(Some(button)) = Self::to_press(&all, name, false) {
             let _ = Self::press(&button);
+        }
+    }
+
+    /// The same button twice, whatever is written on it by then: as somebody does who presses twice in haste.
+    pub fn presses_twice(&self, name: &str, between: Duration) {
+        let all = self.elements().unwrap();
+        let button = Self::to_press(&all, name, false).unwrap().unwrap();
+        Self::press(&button).unwrap();
+        std::thread::sleep(between);
+        // The button is the same one: only what is written on it is another. While something is done it is not to be pressed,
+        // and then nothing comes of it.
+        if let Err(e) = Self::press(&button) {
+            assert_eq!(e.code().0 as u32, UIA_E_ELEMENTNOTENABLED, "{e}");
         }
     }
 
@@ -812,11 +905,25 @@ impl Person {
     }
 
     /// Ended from outside, from one moment to the next.
-    pub fn killed(mut self) {
+    pub fn killed(self) {
+        self.killed_during(Duration::ZERO, |_| ());
+    }
+
+    /// Ended by force after that time, whatever it is at because of what the person does meanwhile.
+    pub fn killed_during(mut self, after: Duration, does: impl FnOnce(&Person)) {
         hurry(self.pid);
+        let process = self.process.0 as usize;
+        // The thread ends in here whatever becomes of the other, so it never has the number of a handle that is closed.
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(after);
+                // SAFETY: the handle has the right for it, and lives until this thread is done.
+                unsafe { TerminateProcess(HANDLE(process as *mut _), 9).unwrap() };
+            });
+            does(&self);
+        });
         // SAFETY: the handle lives and has the right for it.
         unsafe {
-            TerminateProcess(self.process, 9).unwrap();
             // Nothing is asked of how long that takes.
             assert_eq!(WaitForSingleObject(self.process, 60_000), WAIT_OBJECT_0);
         }

@@ -9,9 +9,11 @@ use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
     div, point, px, relative, rems, size, uniform_list, AnyElement, Bounds, ClickEvent, Context,
-    Div, DragMoveEvent, Empty, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Role,
-    ScrollEvent, SharedString, Window,
+    Div, DragMoveEvent, Empty, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
+    Pixels, Role, ScrollEvent, ScrollHandle, SharedString, Window,
 };
+
+use line_field::Field as Line;
 
 use super::super::controls::{Kind, Region};
 use super::super::values::{named_quietly, spoken};
@@ -28,9 +30,9 @@ use crate::words;
 /// How high a row is, in lengths of the text.
 const ROW: f32 = 1.75;
 /// From this width on, in lengths of the text, what is looked at closer is beside the list and not below it.
-const WIDE: f32 = 62.;
+pub const WIDE: f32 = 62.;
 /// How wide the bars are by which the list can be moved with the pointer.
-const BAR: Pixels = px(11.);
+pub const BAR: Pixels = px(11.);
 /// How far a row is moved for each that it is under, and for how many of them (SM-EDGE-405).
 const STEP: f32 = 0.9;
 const STEPS: usize = 12;
@@ -182,22 +184,25 @@ impl Shell {
                     .child(list)
                     .children(closer),
             )
-            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<Dragged>, window, cx| {
-                let dragged = *e.drag(cx);
-                this.drag(dragged, e.event.position, window, cx);
-            }))
+            .map(|d| self.dragged(d, cx))
             .into_any_element()
     }
 
-    fn above(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A box to look for something in a list, with how much there is in it.
+    pub(in super::super) fn search_view(
+        &self,
+        name: &'static str,
+        search: &Entity<Line>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let colors = self.colors();
-        let processes = &self.processes;
-        let (handle, mark) = self.controls.borrow_mut().part_in_page(SEARCH, cx);
+        let (handle, mark) = self.controls.borrow_mut().part_in_page(name, cx);
         let reached = self.is_reached(Some(Region::Page));
         let is_focused = handle.is_focused(window);
         handle.tab_stop(reached);
-        let long = processes.search.read(cx).text().encode_utf16().count();
-        let search = div()
+        let long = search.read(cx).text().encode_utf16().count();
+        div()
             .key_context("Typing")
             .relative()
             .child(mark)
@@ -216,14 +221,43 @@ impl Shell {
                 colors.edge
             }))
             .bg(color(colors.card))
-            .child(div().flex_1().h_full().child(processes.search.clone()))
+            .child(div().flex_1().h_full().child(search.clone()))
             .child(
                 div()
                     .flex_none()
                     .text_xs()
                     .text_color(color(colors.faint))
                     .child(words::SEARCH_LENGTH.with(&[&long.to_string()])),
-            );
+            )
+    }
+
+    /// Has it follow the pointer when a bar or an edge in it is dragged.
+    pub(in super::super) fn dragged(&self, of: Div, cx: &mut Context<Self>) -> Div {
+        of.on_drag_move(cx.listener(|this, e: &DragMoveEvent<Dragged>, window, cx| {
+            let dragged = *e.drag(cx);
+            this.drag(dragged, e.event.position, window, cx);
+        }))
+    }
+
+    /// What the rows of this page are scrolled by, and how high all of them are together.
+    fn rows_of_page(&self, window: &Window) -> (ScrollHandle, Pixels) {
+        let (list, high, count) = match self.page {
+            Page::Startup => (
+                &self.startup.list,
+                self.startup_row(window),
+                self.startup.table.rows().len(),
+            ),
+            _ => (&self.processes.list, ROW, self.processes.table.rows().len()),
+        };
+        let list = list.0.borrow().base_handle.clone();
+        (list, window.rem_size() * high * count as f32)
+    }
+
+    fn above(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = self.colors();
+        let processes = &self.processes;
+        let is_empty = processes.search.read(cx).text().is_empty();
+        let search = self.search_view(SEARCH, &processes.search, window, cx);
         let commands = self.control(
             "processes-commands",
             words::SEARCH_COMMANDS.text(),
@@ -232,7 +266,7 @@ impl Shell {
             cx,
             |this, _, cx| this.search_commands(cx),
         );
-        let clear = (long > 0).then(|| {
+        let clear = (!is_empty).then(|| {
             self.button(
                 "processes-clear",
                 words::SEARCH_CLEAR.text(),
@@ -544,7 +578,7 @@ impl Shell {
                     .right(BAR)
                     .child(list),
             )
-            .children(self.down_bar(count, window, cx))
+            .children(self.down_bar(window, cx))
             .into_any_element()
     }
 
@@ -921,7 +955,7 @@ impl Shell {
     }
 
     /// All that is in the cell, which may be cut off there, and the reasons.
-    fn tip_of(
+    pub(in super::super) fn tip_of(
         &self,
         cell: Cell,
         what: Option<words::Word>,
@@ -965,15 +999,13 @@ impl Shell {
     }
 
     /// How far down the list is, to be seen and dragged.
-    fn down_bar(
+    pub(in super::super) fn down_bar(
         &self,
-        count: usize,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<impl IntoElement> {
-        let list = self.processes.list.0.borrow().base_handle.clone();
+        let (list, whole) = self.rows_of_page(window);
         let view = list.bounds().size.height;
-        let whole = window.rem_size() * ROW * count as f32;
         if whole <= view || view <= px(0.) {
             return None;
         }
@@ -987,15 +1019,15 @@ impl Shell {
             .h(long)
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, e: &MouseDownEvent, _, cx| {
-                    let list = this.processes.list.0.borrow().base_handle.clone();
+                cx.listener(|this, e: &MouseDownEvent, window, cx| {
+                    let (list, _) = this.rows_of_page(window);
                     this.processes.drag = (e.position.y, -list.offset().y);
                     cx.stop_propagation();
                 }),
             );
         let bar = self.bar().id("down-bar").on_click(cx.listener(
             move |this, e: &ClickEvent, window, cx| {
-                let list = this.processes.list.0.borrow().base_handle.clone();
+                let (list, _) = this.rows_of_page(window);
                 let is_below = e.position().y - list.bounds().top() > at;
                 this.scroll_rows(
                     -list.offset().y + if is_below { view } else { -view },
@@ -1015,8 +1047,7 @@ impl Shell {
     }
 
     fn scroll_rows(&mut self, to: Pixels, window: &Window, cx: &mut Context<Self>) {
-        let list = self.processes.list.0.borrow().base_handle.clone();
-        let whole = window.rem_size() * ROW * self.processes.table.rows().len() as f32;
+        let (list, whole) = self.rows_of_page(window);
         let most = (whole - list.bounds().size.height).max(px(0.));
         list.set_offset(point(px(0.), -to.clamp(px(0.), most)));
         cx.notify();
@@ -1070,16 +1101,8 @@ impl Shell {
                 self.widen(field, wide, window, cx);
             }
             Dragged::Down => {
-                let view = self
-                    .processes
-                    .list
-                    .0
-                    .borrow()
-                    .base_handle
-                    .bounds()
-                    .size
-                    .height;
-                let whole = window.rem_size() * ROW * self.processes.table.rows().len() as f32;
+                let (list, whole) = self.rows_of_page(window);
+                let view = list.bounds().size.height;
                 let room = view - thumb_length(view, whole);
                 if room > px(0.) {
                     let by = (whole - view) * ((to.y - from) / room);
@@ -1193,7 +1216,7 @@ impl Shell {
 /// How the names of the titles begin.
 pub const TITLE: &str = "title-";
 
-fn tag(word: SharedString, colors: Palette) -> Div {
+pub fn tag(word: SharedString, colors: Palette) -> Div {
     div()
         .flex_none()
         .px_1()
