@@ -705,3 +705,21 @@ fn an_address_may_be_typed_before_it_is_asked_for(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("main").is_some());
     assert!(lock(&t.library).searched.is_empty());
 }
+
+#[gpui::test]
+fn with_a_page_for_the_settings_the_menu_has_none(cx: &mut TestAppContext) {
+    let (t, board, cx) = hosted(cx);
+    lock(&t.player).apart = true;
+    changed(&board, cx);
+    click("more", cx);
+    assert!(cx.debug_bounds("apart").is_some());
+    for stays in ["small", "front", "screens", "leave"] {
+        assert!(cx.debug_bounds(stays).is_some(), "{stays}");
+    }
+    for gone in ["keys", "lyrics", "sites", "strip-words", "afar", "compat"] {
+        assert!(cx.debug_bounds(gone).is_none(), "{gone} is on the page");
+    }
+    click("screens", cx);
+    assert!(cx.debug_bounds("told-screens").is_some());
+    assert!(cx.debug_bounds("under-first").is_none());
+}

@@ -383,6 +383,7 @@ pub fn scene(state: &State) -> Scene {
     let mut board = state.desk.as_ref().map(|desk| Board {
         raised: desk.raised,
         hosted: state.hosted,
+        apart: state.apart,
         cards: Vec::new(),
         alias: settings.alias.clone(),
         receive: settings.receive,

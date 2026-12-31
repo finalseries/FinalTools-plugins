@@ -6,6 +6,7 @@ mod house;
 
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
@@ -125,6 +126,32 @@ fn who_has_no_account_signs_in_there_and_it_opens_again() {
     is_ready(second, &run);
     run.tell(|h| h.close());
     run.quit();
+}
+
+/// The last page of the settings that was sent.
+fn page(seen: &[Action]) -> &Page {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    });
+    page.expect("a page")
+}
+
+#[test]
+fn who_signs_out_in_the_settings_is_out_everywhere() {
+    let house = furnished();
+    let account = house.account();
+    let mut run = Run::start(&build("homeassistant"), |path| {
+        assert!(Folder::new(path).keep_account(&account));
+    });
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    assert!(page(&seen).row("sign-out").is_some());
+    let seen = run.tell(|h| assert_eq!(h.set("sign-out", Value::Pressed), None));
+    assert!(page(&seen).trouble.is_none() && page(&seen).row("sign-in").is_some());
+    // The person leaves at once, and it is told all the same.
+    run.tell(|h| h.close_settings());
+    run.quit_and(|folder| assert!(!folder.join("account.bin").exists()));
+    assert!(house.state().signed_out);
 }
 
 #[test]

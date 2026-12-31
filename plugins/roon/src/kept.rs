@@ -228,6 +228,12 @@ impl Store {
         Kept::of(&open)
     }
 
+    /// The same, also when nothing works without the window.
+    pub fn latest(&self) -> Option<Kept> {
+        let last = self.last().clone();
+        last.or_else(|| self.read())
+    }
+
     /// Whether the file is now as it is to be.
     pub fn write(&self, kept: &Kept) -> bool {
         // Held until the end, so that the file and this are the same write.

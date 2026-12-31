@@ -16,6 +16,7 @@ use crate::desk::{self, Desk, Note};
 use crate::desktop::Desktop;
 use crate::find::{scan, Finder};
 use crate::http::{encode, Stop};
+use crate::page;
 use crate::proto::{self, clean, mime, written, Accepted, FileInfo, Info, Offer, Times};
 use crate::scene::{Look, Scene};
 use crate::server::{Server, Slot};
@@ -171,6 +172,13 @@ impl Transfer {
 #[derive(Default)]
 pub struct State {
     pub settings: Settings,
+    /// The settings are kept: the person chose or set something once.
+    pub used: bool,
+    /// They have a page in FinalTools, and the way there while the person looks at it.
+    pub apart: bool,
+    pub sheet: Option<Remote>,
+    /// The person is asked there for the folder.
+    pub placing: bool,
     pub devices: Vec<Device>,
     /// Those that were heard of since they were looked for last.
     pub heard: HashSet<u64>,
@@ -319,6 +327,7 @@ impl Hub {
         let settings = kept.unwrap_or_default();
         let state = State {
             settings,
+            used: known,
             ..State::default()
         };
         let hub = Arc::new(Hub {
@@ -354,6 +363,7 @@ impl Hub {
 
     pub(crate) fn save_settings(&self, state: &mut State) {
         state.unsaved = !self.store.keep(&state.settings);
+        state.used = true;
         if state.unsaved {
             state.tell("设置未能保存，重新启动后可能恢复原状。");
         }
@@ -433,6 +443,7 @@ impl Hub {
     pub fn open(self: &Arc<Hub>, host: Remote, hosted: bool) {
         self.change(|state| {
             state.hosted = hosted;
+            state.apart = hosted && host.takes_settings();
             // From here on the plug-in was used.
             state.dark = Some(host.dark());
             // With the window at once: without one all would be over.
@@ -473,6 +484,8 @@ impl Hub {
     /// Shows what changes until the end.
     fn paint(self: Arc<Hub>) {
         let mut shown = (Scene::default(), 0);
+        // What the page of the settings said last.
+        let mut said = None;
         // When a card goes by itself.
         let mut due: Option<Instant> = None;
         let mut state = self.state();
@@ -484,7 +497,14 @@ impl Hub {
                 let picks = state.picks();
                 let next = (desk::scene(&state), picks.count);
                 state.rest(&next.0);
+                let sheet = state.sheet.clone().map(|to| (to, page::page(&state)));
                 drop(state);
+                if let Some((to, page)) = &sheet {
+                    if said.as_ref() != Some(page) {
+                        to.settings(page.clone());
+                    }
+                }
+                said = sheet.map(|s| s.1);
                 if next != shown {
                     self.desktop.show(&next.0, &picks, &self);
                     shown = next;

@@ -36,6 +36,8 @@ pub enum Ask {
     Typed(String),
     Event(Event),
     Theme(bool),
+    /// Nobody is signed in any more: that was done in the settings.
+    SignedOut,
     /// The panel was closed.
     Leave,
     /// The process is about to end. The other end is dropped once nothing draws any more.
@@ -158,6 +160,7 @@ impl Desk {
                 theme::set_dark(dark);
                 self.tell(cx, |_, cx| cx.notify());
             }
+            Ask::SignedOut => self.tell(cx, |board, cx| board.signed_off(cx)),
             Ask::Leave => self.leave(cx).await,
             Ask::End(_done) => {
                 self.leave(cx).await;

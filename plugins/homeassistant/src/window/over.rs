@@ -260,13 +260,20 @@ impl Board {
                         cx.notify();
                     })),
             )
-            .child(
-                row("sign-out", "退出登录…").on_click(cx.listener(|board, _, _, cx| {
-                    cx.stop_propagation();
-                    board.ask(Sure::SignOut);
-                    cx.notify();
-                })),
-            )
+            .map(|card| match self.apart {
+                true => card.child(
+                    faint("退出登录：管理中心 › 我的扩展 › Home Assistant")
+                        .px(px(10.))
+                        .py(px(6.)),
+                ),
+                false => card.child(row("sign-out", "退出登录…").on_click(cx.listener(
+                    |board, _, _, cx| {
+                        cx.stop_propagation();
+                        board.ask(Sure::SignOut);
+                        cx.notify();
+                    },
+                ))),
+            })
     }
 
     fn sure_card(&mut self, view: Option<&View>, asks: &Asks, cx: &mut Context<Self>) -> Div {
@@ -285,7 +292,7 @@ impl Board {
             }
             Sure::SignOut => (
                 "要退出登录吗？".into(),
-                "会删掉这台电脑上的登录信息，收藏会留着",
+                crate::page::GOES,
                 "退出登录".into(),
             ),
         };

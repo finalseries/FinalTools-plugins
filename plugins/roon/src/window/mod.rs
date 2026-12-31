@@ -233,6 +233,8 @@ pub struct Board {
     guess: Finder,
     guess_at: u64,
     guess_signed: bool,
+    /// What was forgotten when it was asked for ([`crate::tube::Standing::forgot`]).
+    guess_forgot: u64,
     /// How far Claude was with choosing for them when that was looked at last.
     picks: Picks,
     /// What is known of their taste is there instead.
@@ -344,6 +346,7 @@ impl Board {
             lists_grid: ScrollHandle::new(),
             guess_at: 0,
             guess_signed: false,
+            guess_forgot: 0,
             picks: standing.picks,
             tastes: false,
             guess_list: UniformListScrollHandle::new(),

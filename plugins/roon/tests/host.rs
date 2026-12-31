@@ -12,6 +12,7 @@ use core::library::Library;
 use core::{zone, Core, ID, TOKEN};
 use ft_plugin_guest::core::blocks::{Kind as Block, Style};
 use ft_plugin_guest::core::protocol::SaveOutcome;
+use ft_plugin_guest::core::settings::Value;
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::{Event, Kind};
 use ft_plugin_run::host::{Action, Record};
@@ -423,6 +424,27 @@ fn its_hotkeys_are_there_from_the_start_and_go_with_it() {
     let memory = run.memory() >> 10;
     println!("private memory in the background: {memory} KB");
     assert!(memory < 10 << 10);
+    // Its settings are there without a player, and what is set is kept, by FinalTools and by itself.
+    let page = |seen: &[Action]| {
+        let pages = seen.iter().rev().find_map(|a| match a {
+            Action::Settings { page, .. } => Some(page.clone()),
+            _ => None,
+        });
+        pages.expect("a page")
+    };
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Data(kept.write()))));
+    assert!(page(&seen).row("key.next").is_some());
+    let classic = Value::Chosen("classic".into());
+    let seen = run.tell(|h| assert_eq!(h.set("strip", classic), None));
+    assert!(page(&seen).trouble.is_none());
+    let saved = seen.iter().any(|a| matches!(a, Action::Save { .. }));
+    assert!(saved && !free(combo), "it has its hotkey as before");
+    // Without its last key, and with it again.
+    run.tell(|h| assert_eq!(h.set("key.next", Value::Text(String::new())), None));
+    assert!(free(combo));
+    run.tell(|h| assert_eq!(h.set("key.next", Value::Text(next.to_lowercase())), None));
+    assert!(!free(combo));
+    run.tell(|h| h.close_settings());
     // Windows is about to end: it answers, and goes on for as long as that takes.
     until("window that hears of it", || asks_to_end(run.pid()));
     run.tell(|h| h.theme(true));
