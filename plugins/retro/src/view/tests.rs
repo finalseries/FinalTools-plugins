@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::ui::Event;
@@ -14,6 +16,7 @@ use crate::find::EmuDeck;
 use crate::hands::{Button, Held, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::{Case, Face, Folder, Kept, SPOTS};
+use crate::library::News;
 use crate::picture::dusk;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
@@ -268,19 +271,19 @@ fn the_handheld_lights_up_and_another_is_chosen(cx: &mut TestAppContext) {
 
     let folder = Folder::new(&own.0.join("own"));
     assert_eq!(person.is(|b| b.cased), 1.);
-    assert_eq!(folder.read().case, Case::Drawn);
+    assert_eq!(folder.read().case(), Case::Drawn);
     person.does(|b, cx| b.open_cases(cx));
     // The keys go from one to the next, and not beyond the last.
     for case in [Case::Photo, Case::Bare, Case::Bare] {
         person.press("right");
         person.until(|b| b.shown == case && b.cased == 1. && b.photos.are_read());
-        assert_eq!(folder.read().case, case);
+        assert_eq!(folder.read().case(), case);
     }
     person.press("escape");
     assert_eq!(person.is(|b| (b.page, b.cases)), (Page::Pause, false));
     // Without them the keys go through the last minute again.
     person.press("left");
-    assert_eq!(folder.read().case, Case::Bare);
+    assert_eq!(folder.read().case(), Case::Bare);
 }
 
 #[gpui::test]
@@ -609,6 +612,26 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_search_that_was_given_up_says_nothing_more(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    assert_eq!(person.is(|b| b.games.len()), 2);
+    // It was slower than the one after it, and had found nothing yet.
+    let late = |given_up: bool| News::Games {
+        games: Vec::new(),
+        known: Default::default(),
+        all: true,
+        old: Arc::new(AtomicBool::new(given_up)),
+    };
+    person.does(|b, cx| b.hear(late(true), cx));
+    assert_eq!(person.is(|b| b.games.len()), 2);
+    person.does(|b, cx| b.hear(late(false), cx));
+    assert_eq!(person.is(|b| b.games.len()), 0);
+}
+
+#[gpui::test]
 fn games_are_chosen_by_their_console(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::deck(&own);
@@ -659,6 +682,9 @@ fn consoles_with_almost_one_name_stay_two(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let deck = crate::esde::tests::deck(&own);
     let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.open_consoles(cx));
+    // What it finds would take the place of the names here.
+    person.until(|b| b.done);
     person.does(|b, _| {
         let away = b.games.iter_mut().filter_map(|g| g.found.away.as_mut());
         let of = away.filter(|a| a.system == "psx" || a.system == "psp");
@@ -669,7 +695,6 @@ fn consoles_with_almost_one_name_stay_two(cx: &mut TestAppContext) {
             };
         }
     });
-    person.does(|b, cx| b.open_consoles(cx));
     let shelves = person.is(|b| {
         let all = b
             .shelves()

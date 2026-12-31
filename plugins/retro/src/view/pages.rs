@@ -902,7 +902,7 @@ impl Board {
                     }
                 },
             );
-            let is = case == self.kept.case;
+            let is = case == self.kept.case();
             let ring = |strong| {
                 let color = gpui::white().opacity(strong);
                 vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.5))]

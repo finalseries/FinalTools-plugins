@@ -387,11 +387,11 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
                 play_to(b, sky, "1000", 0, 9 * 3600);
             }
             let game = b.games.iter().position(|g| g.found.name == name);
-            b.kept.case = match shot {
+            b.kept.case = Some(match shot {
                 "bare" => Case::Bare,
                 "photo" | "photo-gb" => Case::Photo,
                 _ => Case::Drawn,
-            };
+            });
             b.begin(game.unwrap(), From::Left, cx);
         };
         look.window

@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -459,7 +460,10 @@ impl Board {
                 self.faces
                     .put((id.into(), Face::Cover), cover.map(Arc::new));
             }
-            News::Games { games, known, all } => {
+            News::Games { old, .. } if old.load(Ordering::Relaxed) => return,
+            News::Games {
+                games, known, all, ..
+            } => {
                 let mut new = self.kept.known != known;
                 self.kept.known = known;
                 self.all |= all;
@@ -1149,10 +1153,10 @@ impl Board {
     }
 
     fn set_case(&mut self, case: Case, cx: &mut Context<Self>) {
-        if case == self.kept.case {
+        if case == self.kept.case() {
             return;
         }
-        self.kept.case = case;
+        self.kept.case = Some(case);
         self.read_photos(cx);
         self.write(cx);
         cx.notify();
@@ -1160,7 +1164,7 @@ impl Board {
 
     /// They are only read by those who want them.
     fn read_photos(&mut self, cx: &mut Context<Self>) {
-        if self.photos.are_read() || !self.cases && self.kept.case != Case::Photo {
+        if self.photos.are_read() || !self.cases && self.kept.case() != Case::Photo {
             return;
         }
         let photos = self.photos.clone();
@@ -1398,7 +1402,7 @@ impl Board {
         let cut = self.session.as_ref().map_or(0, |s| s.cut);
         match key {
             "escape" | "left" | "right" if self.cases => {
-                let at = Case::ALL.iter().position(|c| *c == self.kept.case);
+                let at = Case::ALL.iter().position(|c| *c == self.kept.case());
                 let at = at.unwrap_or(0) as isize;
                 let to = match key {
                     "left" => at - 1,
@@ -1451,10 +1455,10 @@ impl Board {
         self.grown += (to - self.grown).clamp(-step, step);
         self.cased = (self.cased + step).min(1.);
         if self.grown == 0. {
-            self.shown = self.kept.case;
+            self.shown = self.kept.case();
             self.cased = 1.;
-        } else if self.cased == 1. && self.shown != self.kept.case {
-            (self.was, self.shown) = (self.shown, self.kept.case);
+        } else if self.cased == 1. && self.shown != self.kept.case() {
+            (self.was, self.shown) = (self.shown, self.kept.case());
             self.cased = if still { 1. } else { 0. };
         }
         let grows = self.grown != to || self.cased < 1.;
