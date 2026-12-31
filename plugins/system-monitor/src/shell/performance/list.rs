@@ -10,7 +10,7 @@ use super::super::view::words_of;
 use super::super::{Down, End, Home, Shell, Up};
 use crate::performance::items::Item;
 use crate::performance::Entry;
-use crate::processes::field::{Cell, Part};
+use crate::processes::field::{members, Cell, Part};
 use crate::theme::color;
 use crate::words;
 
@@ -20,6 +20,8 @@ pub const ITEMS: &str = "performance-items";
 /// What a row says in one line: states without their reasons, which are beside it and in what is chosen.
 fn short(cell: &Cell) -> String {
     let part = |part: &Part| match part {
+        Part::Small(text) | Part::Unseen(text) => text.to_string(),
+        Part::Members(count) => members(*count).to_string(),
         Part::Own(text) => text.to_string(),
         Part::State(state) => state.text().to_string(),
         Part::Missing(count) => words::BESIDE

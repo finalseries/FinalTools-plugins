@@ -56,7 +56,8 @@ impl Shell {
             return Pace::all(interval);
         }
         Pace {
-            computer: Some(match self.is_looking_at_computer() {
+            // Above the processes is what the computer does.
+            computer: Some(match self.is_looking_at_computer() || self.is_looking() {
                 true => interval,
                 false => UNSEEN,
             }),
@@ -126,6 +127,9 @@ impl Shell {
     fn show(&mut self, news: News, now: Instant, cx: &mut Context<Self>) {
         if news.processes && self.is_looking() {
             self.show_new_processes(now, cx);
+        } else if news.computer && self.is_looking() {
+            self.make_tiles(now);
+            cx.notify();
         }
         if news.computer && self.is_looking_at_computer() {
             self.show_computer(now, cx);

@@ -51,6 +51,7 @@ impl Pane for OfStartup {
     const FIELDS: &'static str = "startup-fields";
     const WORDS: Words = Words {
         title: words::STARTUP,
+        short: words::STARTUP_SEARCH_SHORT,
         hint: words::STARTUP_SEARCH,
         count: words::STARTUP_COUNT,
         found: words::STARTUP_FOUND,

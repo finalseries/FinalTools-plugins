@@ -13,9 +13,10 @@ use gpui::{
 
 use super::super::controls::Region;
 use super::super::processes::closer::{FieldList, OneField, ROOM};
-use super::super::processes::list::{tag, BAR, WIDE};
+use super::super::processes::list::{BAR, WIDE};
 use super::super::services::names_of;
 use super::super::steady;
+use super::super::values::pill;
 use super::super::values::{named_quietly, spoken};
 use super::super::view::{words_of, PAGE};
 use super::super::{Down, End, Home, PageDown, PageUp, Shell, Up};
@@ -87,7 +88,7 @@ impl Shell {
 
     pub(super) fn beside_view(&self, id: String, of: &Beside, colors: Palette) -> AnyElement {
         match of {
-            Beside::Own(word) => tag(word.clone(), colors).into_any_element(),
+            Beside::Own(word) => pill(word.clone(), colors).into_any_element(),
             Beside::Services(all) => self.services_tag(id, all, colors),
         }
     }
@@ -642,7 +643,7 @@ impl Shell {
             );
         let tags: Vec<_> = P::tags(self, row)
             .into_iter()
-            .map(|word| tag(word, colors))
+            .map(|word| pill(word, colors))
             .collect();
         let gone = match fate {
             Fate::Gone(at) => {

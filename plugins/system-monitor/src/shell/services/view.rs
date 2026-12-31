@@ -66,6 +66,7 @@ impl Pane for OfServices {
     const FIELDS: &'static str = "services-fields";
     const WORDS: Words = Words {
         title: words::SERVICES,
+        short: words::SERVICES_SEARCH_SHORT,
         hint: words::SERVICES_SEARCH,
         count: words::SERVICES_COUNT,
         found: words::SERVICES_FOUND,
@@ -336,10 +337,13 @@ impl Shell {
             .flex_shrink(4.)
             .items_center()
             .overflow_hidden()
-            .px_1()
-            .rounded_sm()
-            .border_1()
-            .border_color(color(colors.edge))
+            .px(rems(0.4))
+            .rounded_full()
+            .map(|d| match colors.contrast {
+                true => d.border_1().border_color(color(colors.edge)),
+                false => d.bg(color(colors.fill)),
+            })
+            .text_color(color(colors.faint))
             .text_xs()
             .children(word)
             // There may be a hundred, so the pointer can go there and scroll them (SM-EDGE-811).

@@ -105,6 +105,8 @@ serde_json = { version = "1", features = ["raw_value"] }
 windows-core = "0.101"
 # By which a file of the history that was damaged is told (SM-REQ-1039).
 crc32fast = "1.5"
+# The icons of programs, which are pictures already or points.
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.dependencies.windows]
 version = "0.101"

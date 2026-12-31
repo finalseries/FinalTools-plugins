@@ -5061,6 +5061,7 @@ dependencies = [
  "ft-plugin-run",
  "gpui",
  "gpui_platform_windows",
+ "image",
  "line-field",
  "own-window",
  "program-about",

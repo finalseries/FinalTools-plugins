@@ -37,6 +37,12 @@ icons! {
     smaller r##"<path d="M4 12h16"/>"##
     larger r##"<rect x="4.500" y="4.500" width="15" height="15" rx="2.500"/>"##
     as_before r##"<rect x="4" y="8" width="12" height="12" rx="2.200"/><path d="M8.500 4.500H17a2.500 2.500 0 0 1 2.500 2.500v8.500"/>"##
+    command r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500"/><path d="M7.500 9.500l3 2.500-3 2.500M12.500 15h4"/>"##
+    folder r##"<path d="M3.500 7.500a2 2 0 0 1 2-2h4l2 2.500h7a2 2 0 0 1 2 2v6.500a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/>"##
+    above r##"<path d="M12 19V6M6.500 11L12 5.500l5.500 5.500"/>"##
+    copy r##"<rect x="8.500" y="8.500" width="11" height="11" rx="2.500"/><path d="M15.500 8.500V7A2.500 2.500 0 0 0 13 4.500H7A2.500 2.500 0 0 0 4.500 7v6A2.500 2.500 0 0 0 7 15.500h1.500"/>"##
+    info r##"<circle cx="12" cy="12" r="8.500"/><path d="M12 11v5M12 7.900h.01" stroke-width="2"/>"##
+    program r##"<rect x="3.500" y="5" width="17" height="14" rx="2.500"/><path d="M3.500 9h17"/>"##
     close r##"<path d="M5 5l14 14M19 5L5 19"/>"##
 }
 

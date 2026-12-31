@@ -37,6 +37,8 @@ pub struct Palette {
     pub lines: [u32; 2],
     /// What each thing that is measured has as its own.
     pub of: Measured,
+    /// The same behind white text.
+    pub filled: Measured,
     pub dark: bool,
     /// A contrast theme: what can be pressed has an edge, and nothing hangs on a shade.
     pub contrast: bool,
@@ -69,7 +71,12 @@ impl Global for Palette {}
 impl Palette {
     /// For what is on `chosen`: in a contrast theme nothing but the text made for it can be read there.
     pub fn of_chosen(self) -> Palette {
+        let fill = match self.contrast {
+            true => self.chosen,
+            false => 0x084cb4,
+        };
         Palette {
+            fill,
             text: self.on_chosen,
             faint: self.on_chosen,
             edge: self.on_chosen,
@@ -80,6 +87,14 @@ impl Palette {
         }
     }
 }
+
+const ON_WHITE: Measured = Measured {
+    processor: 0x0a62e6,
+    memory: 0x18863b,
+    disk: 0xbc5600,
+    card: 0x8147f0,
+    network: 0x00809a,
+};
 
 const LIGHT: Palette = Palette {
     paper: 0xf2f2f6,
@@ -108,6 +123,7 @@ const LIGHT: Palette = Palette {
         card: 0x8a4dff,
         network: 0x00809a,
     },
+    filled: ON_WHITE,
     dark: false,
     contrast: false,
 };
@@ -139,6 +155,7 @@ const DARK: Palette = Palette {
         card: 0xa97bff,
         network: 0x3cc4dc,
     },
+    filled: ON_WHITE,
     dark: true,
     contrast: false,
 };
@@ -184,6 +201,14 @@ fn of_contrast(c: Contrast) -> Palette {
             disk: c.text,
             card: c.text,
             network: c.text,
+        },
+        // There what is chosen has the colours for that.
+        filled: Measured {
+            processor: c.highlight,
+            memory: c.highlight,
+            disk: c.highlight,
+            card: c.highlight,
+            network: c.highlight,
         },
         contrast: true,
         dark: luminance(c.window) < 0.5,
@@ -258,6 +283,11 @@ mod tests {
             assert!(ratio(p.text, p.fill_hover) >= 4.5);
             assert!(ratio(0xffffff, p.ends) >= 4.5);
             assert!(ratio(0xffffff, p.on) >= 3.);
+            for filled in p.filled.all() {
+                assert!(ratio(0xffffff, filled) >= 4.5, "{filled:06x}");
+            }
+            let chosen = p.of_chosen();
+            assert!(ratio(chosen.text, chosen.fill) >= 4.5);
             // They are words, too.
             for of in p.of.all() {
                 assert!(ratio(of, p.card) >= 4.5, "{of:06x}");

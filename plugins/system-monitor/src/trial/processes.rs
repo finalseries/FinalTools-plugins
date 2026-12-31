@@ -11,7 +11,7 @@ use crate::metrics::cards::Had;
 use crate::metrics::details::{program, About, Details, Integrity};
 use crate::metrics::identity::{Identity, Sequence};
 use crate::metrics::outside::{Outside, SHORT};
-use crate::metrics::program::Claims;
+use crate::metrics::program::{Claims, Icon, Kind};
 use crate::metrics::sys::card::Engine;
 use crate::metrics::sys::list::{processor_count, Raw};
 use crate::source::Shown;
@@ -38,6 +38,9 @@ struct Made {
     /// Of each card: the share, and in MB its own memory and what is shared.
     #[serde(default)]
     cards: Vec<[f64; 3]>,
+    /// The path of a PNG that is its icon.
+    #[serde(default)]
+    icon: Option<String>,
 }
 
 /// They stay as they are for as long as the program runs.
@@ -149,6 +152,9 @@ pub fn about(path: &[u16]) -> Option<About> {
         description: said(&of.description),
         company: said(&of.company),
         version: said("1.0"),
-        icon: Shown::Value(None),
+        icon: Shown::Value(of.icon.as_ref().map(|path| Icon {
+            side: 64,
+            kind: Kind::Png(std::fs::read(path).expect("no such icon")),
+        })),
     }))
 }

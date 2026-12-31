@@ -1,7 +1,7 @@
 //! The page of the computer as a whole (06): what is chosen, what is looked at in the curves, and what the person does there.
 //! What there is to be shown is in [`crate::performance`]; [`list`], [`details`] and [`curves`] draw it.
 
-mod curves;
+pub(super) mod curves;
 mod details;
 mod list;
 #[cfg(test)]

@@ -60,7 +60,7 @@ pub const COLUMN: usize = 14;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 28] = [
+pub static ITEMS: [Item; 34] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -131,16 +131,22 @@ pub static ITEMS: [Item; 28] = [
             by("\"processor\"", Field::Processor),
             by("\"memory\"", Field::Private),
             by("\"moved\"", Field::Moved),
+            by("\"network\"", Field::Traffic),
             by("\"cards\"", Field::Cards),
-            by("\"created\"", Field::Created),
-            by("\"parent\"", Field::Parent),
+            by("\"video\"", Field::Video),
+            by("\"engine\"", Field::Engine),
+            by("\"card0\"", Field::OfCard(0)),
+            by("\"card1\"", Field::OfCard(1)),
+            by("\"shared\"", Field::Borrowed),
+            by("\"title\"", Field::Title),
             by("\"path\"", Field::Path),
             by("\"account\"", Field::Account),
-            by("\"integrity\"", Field::Integrity),
-            by("\"title\"", Field::Title),
+            by("\"parent\"", Field::Parent),
+            by("\"created\"", Field::Created),
             by("\"threads\"", Field::Threads),
             by("\"description\"", Field::Description),
             by("\"company\"", Field::Company),
+            by("\"integrity\"", Field::Integrity),
         ],
         default: 2,
     },
@@ -308,16 +314,22 @@ pub static ITEMS: [Item; 28] = [
     column("processes_show_processor", Field::Processor, true),
     column("processes_show_memory", Field::Private, true),
     column("processes_show_moved", Field::Moved, true),
+    column("processes_show_network", Field::Traffic, true),
     column("processes_show_cards", Field::Cards, true),
-    column("processes_show_created", Field::Created, false),
-    column("processes_show_parent", Field::Parent, false),
+    column("processes_show_video", Field::Video, true),
+    column("processes_show_engine", Field::Engine, false),
+    column("processes_show_card0", Field::OfCard(0), false),
+    column("processes_show_card1", Field::OfCard(1), false),
+    column("processes_show_shared", Field::Borrowed, false),
+    column("processes_show_title", Field::Title, false),
     column("processes_show_path", Field::Path, false),
     column("processes_show_account", Field::Account, false),
-    column("processes_show_integrity", Field::Integrity, false),
-    column("processes_show_title", Field::Title, false),
+    column("processes_show_parent", Field::Parent, false),
+    column("processes_show_created", Field::Created, false),
     column("processes_show_threads", Field::Threads, false),
     column("processes_show_description", Field::Description, false),
     column("processes_show_company", Field::Company, false),
+    column("processes_show_integrity", Field::Integrity, false),
 ];
 
 /// In which direction a list is: the first is that the largest comes first.
@@ -746,7 +758,7 @@ mod tests {
     fn a_page_can_be_shown_otherwise_while_they_are_locked_and_nothing_of_it_is_kept() {
         let mut settings = Settings::new(&ITEMS, State::Busy);
         assert!(settings.show_by(VIEW, 2).is_none());
-        assert!(settings.show_by(COLUMN + 5, 0).is_none());
+        assert!(settings.show_by(COLUMN + 15, 0).is_none());
         assert_eq!(settings.how().view, View::Tree);
         assert!(settings.columns().contains(&Field::Created) && !settings.has_changes());
         settings.answer(Answer::State(with(SORT, 0)));
@@ -825,7 +837,7 @@ mod tests {
         let settings = Settings::new(&ITEMS, ready());
         assert_eq!(
             settings.columns(),
-            [Name, Pid, Processor, Private, Moved, Cards]
+            [Name, Pid, Processor, Private, Moved, Traffic, Cards, Video]
         );
         let how = settings.how();
         assert_eq!((how.sort, how.falling), (Processor, true));

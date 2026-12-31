@@ -152,7 +152,8 @@ const PROGRAMS: [Program; 14] = [
 const COMPANY: &str = "示例软件";
 const DISK: &str = "示例固态硬盘 1 TB";
 const NETWORK: &str = "示例有线网卡";
-const CARD: &str = "示例显卡";
+const BUILT_IN: &str = "示例内置显卡";
+const CARD: &str = "示例独立显卡";
 const MB: f64 = 1048576.;
 const GB: f64 = 1024. * MB;
 
@@ -162,6 +163,13 @@ fn units(text: &str) -> Vec<u16> {
 
 fn path(of: &Program) -> String {
     format!(r"C:\Program Files\{}", of.file)
+}
+
+/// Drawn for these pictures.
+fn icon(of: &Program) -> PathBuf {
+    let name = of.file.split('\\').next().unwrap().to_lowercase();
+    let icons = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/icons");
+    icons.join(format!("{name}.png"))
 }
 
 fn first(place: usize) -> u32 {
@@ -187,7 +195,9 @@ fn processes() -> Value {
                 "memory": memory,
                 "moved": moved,
                 "network": network,
-                "cards": [[card, held, held * 0.08]],
+                // What is seen is drawn by the one in the processor.
+                "cards": [[card * 0.12, 0., held * 0.4], [card, held, held * 0.08]],
+                "icon": icon(of),
             }));
         }
     }
@@ -228,6 +238,9 @@ fn computer() -> Value {
             "now": times(&|s| vec![wave(s, 7).powi(2) * 9. * MB, wave(s, 8).powi(2) * 2. * MB]),
         }],
         "cards": [{
+            "name": units(BUILT_IN),
+            "now": times(&|s| vec![0.03 + 0.12 * wave(s, 4), 0.1 * GB, 0.9 * GB]),
+        }, {
             "name": units(CARD),
             "now": times(&|s| vec![0.2 + 0.5 * wave(s, 9), 3.4 * GB, 0.3 * GB]),
         }],
@@ -478,17 +491,27 @@ fn pages_are_looked_at() {
                 place.wish_with("links.json", &links().to_string());
                 place.wish_with("made-up.json", &computer().to_string());
                 for wish in &parts[1..] {
-                    if !wish.starts_with(|c: char| c.is_ascii_digit()) {
+                    if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=".contains(c)) {
                         place.wish(wish);
                     }
                 }
                 history(&data(&place));
                 let person = opened(&place);
                 pause(wait * 1000);
+                // What is pressed first: a control by its name, or a row by what is in it.
+                for press in &parts[1..] {
+                    if let Some(name) = press.strip_prefix('+') {
+                        person.presses(name);
+                    } else if let Some(row) = press.strip_prefix('=') {
+                        person.presses_row(row);
+                    }
+                    pause(400);
+                }
+                pause(1200);
                 let mut of = Command::new("python");
                 of.arg(root.join("tools/shots/window.py"))
                     .arg(person.pid.to_string());
-                of.arg(to.join(format!("{}.png", one.replace(',', "-"))));
+                of.arg(to.join(format!("{}.png", one.replace([',', '+', '='], "-"))));
                 assert!(of.args([wide, high]).status().unwrap().success());
             });
         }

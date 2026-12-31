@@ -73,6 +73,8 @@ pub(super) fn fate<R>(of: &Listed<R>) -> Fate {
 /// The words of one page.
 pub struct Words {
     pub title: Word,
+    /// What is in the box to search in, and all that is to be said of it.
+    pub short: Word,
     pub hint: Word,
     /// How many there are, and how many were found of them.
     pub count: Word,
@@ -226,7 +228,14 @@ impl<P: Pane> List<P> {
             table: Table::new(order.0, order.1),
             still: None,
             list: UniformListScrollHandle::new(),
-            search: search_box(hint, colors, Shell::typed_in::<P>, window, cx),
+            search: search_box(
+                P::WORDS.short.text(),
+                hint,
+                colors,
+                Shell::typed_in::<P>,
+                window,
+                cx,
+            ),
             counting: None,
             closer: None,
             fields: ScrollHandle::new(),

@@ -110,6 +110,7 @@ impl Pane for OfLinks {
     const FIELDS: &'static str = "links-fields";
     const WORDS: Words = Words {
         title: words::LINKS,
+        short: words::LINKS_SEARCH_SHORT,
         hint: words::LINKS_SEARCH,
         count: words::LINKS_COUNT,
         found: words::LINKS_FOUND,

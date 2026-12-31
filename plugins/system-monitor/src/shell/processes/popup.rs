@@ -5,18 +5,20 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{
-    anchored, deferred, div, point, px, relative, rems, AnyElement, Context, KeyDownEvent, Pixels,
-    Point, Role, SharedString, Window,
+    anchored, deferred, div, point, px, relative, rems, AnyElement, Context, FontWeight,
+    KeyDownEvent, Pixels, Point, Role, SharedString, Window,
 };
 
-use super::super::controls::{switched_off, Kind, Region};
+use super::super::controls::{switched_off, Region};
+use super::super::icons::{self, icon};
 use super::super::listed::on_pane;
 use super::super::view::words_of;
 use super::super::Shell;
 use super::ends::{Kind as End, EACH};
+use super::list::{COLUMNS as COLUMNS_BUTTON, MORE};
 use super::LIST;
 use crate::processes::field::{Field, COLUMNS};
-use crate::processes::table::{Key, Of};
+use crate::processes::table::{Key, Of, View};
 use crate::settings::COLUMN;
 use crate::theme::color;
 use crate::words;
@@ -34,6 +36,15 @@ pub enum Act {
     End(End),
 }
 
+/// What else can be done with the list.
+#[derive(Clone, Copy)]
+enum More {
+    Open(bool),
+    Commands,
+    Columns,
+    Numbers,
+}
+
 pub enum What {
     /// Of the row that was drawn there, or why nothing can be done with it.
     Menu {
@@ -44,7 +55,12 @@ pub enum What {
     },
     /// Of the row that is chosen on another page, at the place it was asked for.
     Listed(Point<Pixels>),
-    Columns,
+    /// Which columns there are, at the place that was asked for.
+    Columns(Point<Pixels>),
+    /// What else can be done with the list, below its button.
+    More(Point<Pixels>),
+    /// What the numbers in it are.
+    Numbers,
     /// What became of each.
     Each,
 }
@@ -129,7 +145,7 @@ impl Shell {
             acts.push(Act::CopyRow);
             let columns = match field {
                 Some(field) => vec![field],
-                None => self.settings.columns(),
+                None => self.columns(),
             };
             let columns = columns.into_iter().filter(|f| !f.is_private());
             acts.extend(columns.map(Act::CopyCell));
@@ -166,7 +182,101 @@ impl Shell {
 
     pub(super) fn open_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let first = format!("{OF_COLUMN}{}", Field::Name.key());
-        self.open_popup(What::Columns, first.into(), window, cx);
+        let at = self.below_control(COLUMNS_BUTTON);
+        self.open_popup(What::Columns(at), first.into(), window, cx);
+    }
+
+    /// Where what a button brings up begins.
+    fn below_control(&self, name: &str) -> Point<Pixels> {
+        let place = self.controls.borrow().place(name);
+        place.map_or(Point::default(), |place| {
+            place.bottom_left() + point(px(0.), px(4.))
+        })
+    }
+
+    pub(super) fn open_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = self.below_control(MORE);
+        self.open_popup(What::More(at), "more-0".into(), window, cx);
+    }
+
+    fn more_view(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut acts = Vec::new();
+        if self.processes.table.how().view != View::List {
+            acts.extend([More::Open(true), More::Open(false)]);
+        }
+        acts.extend([More::Commands, More::Columns, More::Numbers]);
+        let items = acts.into_iter().enumerate().map(|(n, act)| {
+            let (label, is_on) = match act {
+                More::Open(true) => (words::OPEN_ALL, None),
+                More::Open(false) => (words::CLOSE_ALL, None),
+                More::Commands => (words::SEARCH_COMMANDS, Some(self.processes.with_commands)),
+                More::Columns => (words::CHOOSE_COLUMNS, None),
+                More::Numbers => (words::NUMBERS_WHAT, None),
+            };
+            let does = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.close_popup(window, cx);
+                match act {
+                    More::Open(is_open) => this.open_all(is_open, cx),
+                    More::Commands => this.search_commands(cx),
+                    More::Columns => this.open_columns(window, cx),
+                    More::Numbers => {
+                        this.open_popup(What::Numbers, "numbers-close".into(), window, cx);
+                    }
+                }
+            };
+            let name = format!("more-{n}").into();
+            match is_on {
+                None => self.menu_item(name, label.text(), None, cx, does),
+                Some(is_on) => {
+                    self.menu_check(name, (label.text(), label.text()), is_on, None, cx, does)
+                }
+            }
+        });
+        let items = items.collect();
+        self.menu_of(None, items, window)
+    }
+
+    /// Of each column that is shown what its values are.
+    fn numbers_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let faint = color(self.colors().faint);
+        let mut all = vec![(words::VIEW_GROUPS, words::GROUPS_WHAT)];
+        let columns = self.columns().into_iter();
+        all.extend(columns.filter_map(|field| Some((field.name(), field.what()?))));
+        let lines = all.into_iter().enumerate().map(|(n, (name, what))| {
+            div()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(words_of(format!("number-{n}"), name.text())),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(faint)
+                        .child(words_of(format!("number-what-{n}"), what.text())),
+                )
+        });
+        let lines: Vec<_> = lines.collect();
+        let close = self.button(
+            "numbers-close",
+            words::CLOSE.text(),
+            Region::Popup,
+            cx,
+            |this, window, cx| {
+                this.close_popup(window, cx);
+            },
+        );
+        self.popup_box()
+            .role(Role::Dialog)
+            .aria_label(words::NUMBERS_WHAT.text())
+            .p(rems(1.25))
+            .gap(rems(0.75))
+            .w(rems(26.))
+            .max_w(relative(0.94))
+            .max_h(relative(0.94))
+            .child(self.heading("numbers-title", words::NUMBERS_WHAT.text()))
+            .children(lines)
+            .child(div().flex().justify_end().child(close))
     }
 
     fn act(&mut self, act: Act, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,12 +339,21 @@ impl Shell {
                     on_pane!(self.page, P => self.menu_in::<P>(window, cx), _ => return None);
                 place.child(menu).into_any_element()
             }
-            What::Columns => div()
+            What::Columns(at) => {
+                let place = anchored().position(*at).snap_to_window_with_margin(px(8.));
+                let columns = self.columns_view(window, cx);
+                place.child(columns).into_any_element()
+            }
+            What::More(at) => {
+                let place = anchored().position(*at).snap_to_window_with_margin(px(8.));
+                place.child(self.more_view(window, cx)).into_any_element()
+            }
+            What::Numbers => div()
                 .size_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.columns_view(cx))
+                .child(self.numbers_view(cx))
                 .into_any_element(),
             What::Each => div()
                 .size_full()
@@ -266,12 +385,15 @@ impl Shell {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .overflow_y_scroll()
             .track_scroll(&self.processes.popup_scroll)
-            .p_1()
+            .p(rems(0.375))
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(rems(0.8))
             .border_1()
-            .border_color(color(colors.edge))
+            .border_color(color(match colors.contrast {
+                true => colors.edge,
+                false => colors.line,
+            }))
             .bg(color(colors.card))
             .shadow_lg()
     }
@@ -284,6 +406,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut items = Vec::new();
+        let (mut n, mut has_end) = (0, false);
         for act in acts
             .iter()
             .copied()
@@ -304,7 +427,12 @@ impl Shell {
                 (Some(Act::End(kind)), Some(of)) => self.end_what(kind, &of, false).err(),
                 _ => None,
             };
-            let name = format!("menu-{}", items.len());
+            let is_end = matches!(act, Some(Act::End(_)));
+            if is_end && !std::mem::replace(&mut has_end, true) && !items.is_empty() {
+                items.push(self.divider());
+            }
+            let name = format!("menu-{n}");
+            n += 1;
             items.push(
                 self.menu_item(
                     name.into(),
@@ -344,6 +472,63 @@ impl Shell {
             .into_any_element()
     }
 
+    /// Between what belongs together.
+    fn divider(&self) -> AnyElement {
+        div()
+            .flex_none()
+            .h(px(1.))
+            .mx(rems(0.6))
+            .my(rems(0.3))
+            .bg(color(self.colors().line))
+            .into_any_element()
+    }
+
+    /// One that is there or not, with what there is to know of it at its end. What is said of it may be more than what is
+    /// shown.
+    fn menu_check(
+        &self,
+        name: SharedString,
+        (shown, label): (SharedString, SharedString),
+        is_on: bool,
+        beside: Option<SharedString>,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> AnyElement {
+        let colors = self.colors();
+        let is_among_others = name.starts_with("more-");
+        let mark = div().flex_none().w(rems(1.1));
+        let mark = mark.when(is_on, |d| {
+            d.child(icon(icons::tick, 0.8, color(colors.text)))
+        });
+        let inside = div()
+            .flex()
+            .items_center()
+            .gap(rems(0.35))
+            // Those beside it that are no marks begin where its words do.
+            .when(is_among_others, |d| d.flex_row_reverse())
+            .px(rems(if is_among_others { 0.7 } else { 0.5 }))
+            .py(rems(0.22))
+            .rounded(rems(0.45))
+            .hover(|d| d.bg(color(colors.hover)))
+            .child(mark)
+            .child(div().flex_1().min_w_0().child(shown))
+            .children(beside.map(|beside| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(color(colors.faint))
+                    .child(beside)
+            }));
+        let region = Some(Region::Popup);
+        self.pressable(name, Role::CheckBox, label, region, cx, does)
+            .aria_toggled(is_on.into())
+            .p_0()
+            .rounded(rems(0.5))
+            .flex_none()
+            .child(inside)
+            .into_any_element()
+    }
+
     pub(in super::super) fn menu_item(
         &self,
         name: SharedString,
@@ -355,9 +540,9 @@ impl Shell {
         let colors = self.colors();
         let is_off = why_not.is_some();
         let inside = div()
-            .px_3()
-            .py(rems(0.2))
-            .rounded_md()
+            .px(rems(0.7))
+            .py(rems(0.22))
+            .rounded(rems(0.45))
             .hover(|d| d.bg(color(colors.hover)))
             .when(is_off, |d| d.text_color(color(colors.faint)))
             .child(label.clone())
@@ -371,63 +556,83 @@ impl Shell {
         let region = Some(Region::Popup);
         self.pressable(name, Role::MenuItem, label, region, cx, does)
             .child(inside)
+            .p_0()
+            .rounded(rems(0.5))
             .flex_none()
             .when_some(why_not, |d, why| switched_off(d).aria_description(why))
             .into_any_element()
     }
 
     /// Those there are, which of them are shown, and how wide they are. The command line is none of them (SM-REQ-406).
-    fn columns_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn columns_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.settings.columns();
-        let columns = COLUMNS.iter().enumerate().map(|(n, field)| {
-            let field = *field;
-            let name = field.name().text();
-            let width = format!("{:.0}", self.processes.width(field));
-            let label = words::COLUMN_WIDTH.with(&[&name, &width]);
-            let id = format!("{OF_COLUMN}{}", field.key());
-            let region = Some(Region::Popup);
-            if field == Field::Name {
-                // Always there: only its width can be changed.
-                let inside = div().px_3().py(rems(0.3)).child(label.clone());
-                return self
-                    .pressable(id.into(), Role::Button, label, region, cx, |_, _, _| ())
-                    .child(inside)
-                    .into_any_element();
-            }
-            let is_shown = shown.contains(&field);
-            let kind = Kind::Check(is_shown);
-            self.control(id, label, kind, region, cx, move |this, _, cx| {
-                this.show_by([(COLUMN + n - 1, usize::from(is_shown))], cx);
+        let faint = color(self.colors().faint);
+        let snapshot = self.processes.table.snapshot();
+        let cards = snapshot.map_or(&[][..], |s| &s.cards);
+        let kind = |n: u8| {
+            let is_separate = cards.get(usize::from(n))?.is_separate?;
+            Some(match is_separate {
+                true => words::CARD_SEPARATE.text(),
+                false => words::CARD_BUILT_IN.text(),
             })
-            .into_any_element()
-        });
-        let columns: Vec<_> = columns.collect();
-        let back = self.button(
-            "columns-back",
-            words::WIDTHS_BACK.text(),
-            Region::Popup,
+        };
+        let mut lines = Vec::new();
+        for (n, field) in COLUMNS.iter().copied().enumerate() {
+            // One card by itself is what all are.
+            if matches!(field, Field::OfCard(n) if cards.len() < 2 || usize::from(n) >= cards.len())
+            {
+                continue;
+            }
+            let title = match field {
+                Field::Name => Some(words::COLUMNS_USUAL),
+                Field::Cards => Some(words::COLUMNS_CARDS),
+                Field::Title => Some(words::COLUMNS_MORE),
+                _ => None,
+            };
+            lines.extend(title.map(|title| {
+                div()
+                    .px(rems(0.6))
+                    .pt(rems(0.35))
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(faint)
+                    .child(title.text())
+                    .into_any_element()
+            }));
+            let name = field.title().text();
+            let width = format!("{:.0}", self.processes.width(field));
+            let label = words::COLUMN_WIDTH.with(&[&field.name().text(), &width]);
+            let id = format!("{OF_COLUMN}{}", field.key());
+            let is_shown = field == Field::Name || shown.contains(&field);
+            let beside = match field {
+                Field::Traffic => Some(words::COLUMN_ABOUT.text()),
+                Field::OfCard(n) => kind(n),
+                _ => None,
+            };
+            // The first is always there: only its width can be changed.
+            let line = self.menu_check(id.into(), (name, label), is_shown, beside, cx, {
+                move |this, _, cx| {
+                    if field != Field::Name {
+                        this.show_by([(COLUMN + n - 1, usize::from(is_shown))], cx);
+                    }
+                }
+            });
+            lines.push(line);
+        }
+        let back = self.menu_item(
+            "columns-back".into(),
+            words::COLUMNS_BACK.text(),
+            None,
             cx,
             |this, window, cx| this.widths_back(window, cx),
         );
-        let close = self.button(
-            "columns-close",
-            words::CLOSE.text(),
-            Region::Popup,
-            cx,
-            |this, window, cx| {
-                this.close_popup(window, cx);
-            },
-        );
-        let faint = color(self.colors().faint);
         self.popup_box()
             .role(Role::Dialog)
             .aria_label(words::COLUMNS_CHOOSE.text())
             .aria_description(words::COLUMNS_CHOOSE_WHAT.text())
-            .p_3()
-            .gap_1()
-            .w(rems(24.))
+            .w(rems(15.))
             .max_w(relative(0.94))
-            .max_h(relative(0.94))
+            .max_h(window.viewport_size().height - px(16.))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let by = match e.keystroke.key.as_str() {
                     "left" => -1.,
@@ -437,15 +642,17 @@ impl Shell {
                 this.widen_focused(by, window, cx);
                 cx.stop_propagation();
             }))
-            .child(self.heading("columns-title", words::COLUMNS_CHOOSE.text()))
+            .children(lines)
+            .child(self.divider())
+            .child(back)
             .child(
                 div()
+                    .px(rems(0.6))
+                    .py(rems(0.3))
                     .text_xs()
                     .text_color(faint)
                     .child(words_of("columns-what", words::COLUMNS_CHOOSE_WHAT.text())),
             )
-            .children(columns)
-            .child(div().flex().flex_wrap().gap_1().child(back).child(close))
     }
 
     fn widen_focused(&mut self, by: f32, window: &mut Window, cx: &mut Context<Self>) {
@@ -454,7 +661,11 @@ impl Shell {
         let Some(field) = COLUMNS.iter().find(|f| Some(f.key()) == at) else {
             return;
         };
-        let to = self.processes.width(*field) + by;
+        let from = match field {
+            Field::Name => self.name_width(window),
+            _ => self.processes.width(*field),
+        };
+        let to = from + by;
         self.widen(*field, to, window, cx);
         let width = format!("{:.0}", self.processes.width(*field));
         self.read_aloud(&words::COLUMN_WIDTH.with(&[&field.name().text(), &width]));

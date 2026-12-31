@@ -15,25 +15,35 @@ use gpui::{
 
 use line_field::Field as Line;
 
-use super::super::controls::{Kind, Region};
+use super::super::controls::{together, Kind, Region};
+use super::super::icons::{self, icon};
 use super::super::listed::{on_pane, Pane};
 use super::super::services::names_of;
 use super::super::steady;
-use super::super::values::{named_quietly, spoken};
+use super::super::values::{named_quietly, pill, spoken};
 use super::super::view::words_of;
 use super::super::{Down, End, Home, Page, PageDown, PageUp, Shell, Up};
+use super::tiles::of_field;
 use super::{name_of, Pause, LIST, SEARCH};
-use crate::processes::field::{missing, Cell, Field, Part, State};
+use crate::processes::field::{
+    amount, amount_of_group, members, missing, Cell, Field, Part, State,
+};
 use crate::processes::search::Hit;
 use crate::processes::table::{Go, Key, Of, Row, Seen, View};
+use crate::processes::Entry;
 use crate::source::Shown;
 use crate::theme::{color, Palette};
 use crate::words;
 
 /// How high a row is, in lengths of the text.
-const ROW: f32 = 1.75;
+const ROW: f32 = 2.4;
+/// How far what is chosen stays from the edges of the list, and the room right of the last column, for the button above it.
+const INSET: f32 = 0.375;
+const GUTTER: f32 = 1.1;
+/// Below this height of the window, in lengths of the text, the tiles are without their curves.
+const LOW: f32 = 36.;
 /// From this width on, in lengths of the text, what is looked at closer is beside the list and not below it.
-pub const WIDE: f32 = 62.;
+pub const WIDE: f32 = 58.;
 /// How wide the bars are by which the list can be moved with the pointer.
 pub const BAR: Pixels = px(11.);
 /// How far a row is moved for each that it is under, and for how many of them (SM-EDGE-405).
@@ -86,13 +96,19 @@ impl Shell {
             false => window.viewport_size().width - BAR,
         };
         let width = |field| rem * processes.width(field);
+        let room = (room - rem * (2. * INSET + GUTTER)).max(px(0.));
         let mut whole = px(0.);
         let mut others = Vec::new();
-        for field in self.settings.columns().into_iter().skip(1) {
+        for field in self.columns().into_iter().skip(1) {
             others.push((field, whole, width(field)));
             whole += width(field);
         }
         let name = width(Field::Name).min(room * 0.6);
+        // The names have all that the others leave, until the person says otherwise.
+        let name = match processes.widths.contains_key(Field::Name.key()) {
+            true => name,
+            false => name.max(room - whole),
+        };
         let seen = (room - name).max(px(0.));
         Across {
             name,
@@ -101,6 +117,11 @@ impl Shell {
             seen,
             aside: processes.aside.clamp(px(0.), (whole - seen).max(px(0.))),
         }
+    }
+
+    /// How wide the names are now, in lengths of the text.
+    pub(super) fn name_width(&self, window: &Window) -> f32 {
+        self.across(window).name / window.rem_size()
     }
 
     fn move_aside(&mut self, to: Pixels, window: &Window, cx: &mut Context<Self>) {
@@ -155,7 +176,7 @@ impl Shell {
             .min_h(rems(12.))
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(rems(0.4))
             .child(self.list_view(window, cx))
             .child(self.below(window, cx));
         let closer = closer.map(|closer| {
@@ -165,25 +186,27 @@ impl Shell {
                 .flex_col()
                 .flex_shrink_0()
                 .map(|d| match is_wide {
-                    true => d.w(rems(24.)),
+                    true => d.w(rems(17.5)),
                     false => d.flex_grow(1.),
                 })
                 .child(closer)
         });
+        let is_low = window.viewport_size().height / window.rem_size() < LOW;
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap(rems(0.75))
             .child(self.above(window, cx))
+            .children(self.tiles_view(is_low, cx))
             .child(
                 div()
                     .flex_grow(1.)
                     .flex_shrink_0()
                     .flex()
                     .when(!is_wide, |d| d.flex_col())
-                    .gap_2()
+                    .gap(rems(0.75))
                     .child(list)
                     .children(closer),
             )
@@ -205,33 +228,39 @@ impl Shell {
         let is_focused = handle.is_focused(window);
         handle.tab_stop(reached);
         let long = search.read(cx).text().encode_utf16().count();
+        let is_long = long > 200;
         div()
             .key_context("Typing")
             .relative()
             .child(mark)
             .flex_1()
-            .min_w(rems(14.))
+            .min_w(rems(11.))
+            .max_w(rems(22.))
             .h(rems(2.))
-            .px_2()
+            .px(rems(0.6))
             .flex()
             .items_center()
-            .gap_2()
-            .rounded_md()
+            .gap(rems(0.45))
+            .rounded(rems(0.6))
             .border_2()
-            .border_color(color(if is_focused {
-                colors.focus
-            } else {
-                colors.edge
+            .border_color(match (is_focused, colors.contrast) {
+                (true, _) => color(colors.focus),
+                (false, true) => color(colors.edge),
+                _ => gpui::transparent_black(),
+            })
+            .bg(color(match is_focused {
+                true => colors.card,
+                false => colors.fill,
             }))
-            .bg(color(colors.card))
+            .child(icon(icons::find, 0.95, color(colors.faint)))
             .child(div().flex_1().h_full().child(search.clone()))
-            .child(
+            .children(is_long.then(|| {
                 div()
                     .flex_none()
                     .text_xs()
                     .text_color(color(colors.faint))
-                    .child(words::SEARCH_LENGTH.with(&[&long.to_string()])),
-            )
+                    .child(words::SEARCH_LENGTH.with(&[&long.to_string()]))
+            }))
     }
 
     /// Has it follow the pointer when a bar or an edge in it is dragged.
@@ -252,24 +281,18 @@ impl Shell {
         (list, window.rem_size() * high * count as f32)
     }
 
+    /// What the page is shown by, and what is done with the one that is chosen.
     fn above(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
         let processes = &self.processes;
         let is_empty = processes.search.read(cx).text().is_empty();
         let search = self.search_view(SEARCH, &processes.search, window, cx);
-        let commands = self.control(
-            "processes-commands",
-            words::SEARCH_COMMANDS.text(),
-            Kind::Check(processes.with_commands),
-            Some(Region::Page),
-            cx,
-            |this, _, cx| this.search_commands(cx),
-        );
         let clear = (!is_empty).then(|| {
-            self.button(
+            self.tool(
                 "processes-clear",
                 words::SEARCH_CLEAR.text(),
-                Region::Page,
+                icons::close,
+                false,
                 cx,
                 |this, _, cx| this.clear_search(cx),
             )
@@ -295,66 +318,74 @@ impl Shell {
             )
             .aria_position_in_set(n)
         });
-        let views = div()
+        let views = together(colors)
             .id("processes-views")
             .role(Role::RadioGroup)
             .aria_label(words::VIEW.text())
             .aria_size_of_set(3)
-            .flex()
             .children(views.collect::<Vec<_>>());
-        let mut buttons = Vec::new();
-        if how.view != View::List {
-            for (name, word, is_open) in [
-                ("processes-open", words::OPEN_ALL, true),
-                ("processes-close", words::CLOSE_ALL, false),
-            ] {
-                buttons.push(self.button(
-                    name,
-                    word.text(),
-                    Region::Page,
-                    cx,
-                    move |this, _, cx| this.open_all(is_open, cx),
-                ));
-            }
-        }
-        buttons.push(self.button(
-            "processes-columns",
-            words::CHOOSE_COLUMNS.text(),
-            Region::Page,
-            cx,
-            |this, window, cx| this.open_columns(window, cx),
-        ));
-        let pause = match processes.pause == Pause::Yes {
-            true => words::GO_ON,
-            false => words::PAUSE,
+        let (pause, picture) = match processes.pause == Pause::Yes {
+            true => (words::GO_ON, icons::play),
+            false => (words::PAUSE, icons::pause),
         };
-        buttons.push(self.button(
+        let pause = self.tool(
             "processes-pause",
             pause.text(),
-            Region::Page,
+            picture,
+            processes.pause == Pause::Yes,
             cx,
             |this, window, cx| this.pause_or_go_on(window, cx),
-        ));
+        );
+        let more = self.tool(
+            MORE,
+            words::MORE.text(),
+            icons::more,
+            false,
+            cx,
+            |this, window, cx| this.open_more(window, cx),
+        );
+        let is_open = processes.closer.is_some();
+        let look = match is_open {
+            true => words::LOOK_NOT,
+            false => words::LOOK,
+        };
+        let look = self.tool(
+            "processes-look",
+            look.text(),
+            icons::info,
+            is_open,
+            cx,
+            |this, window, cx| this.look_or_not(window, cx),
+        );
         let chosen = processes.table.chosen_one();
-        buttons.extend(self.end_buttons_of_chosen(chosen.as_ref(), cx));
+        let end = self.end_button_of_chosen(chosen.as_ref(), cx);
         let paused = self.paused().map(|paused| {
             div()
-                .px_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(color(colors.edge))
+                .px(rems(0.6))
+                .py(rems(0.15))
+                .rounded_full()
+                .when(colors.contrast, |d| {
+                    d.border_1().border_color(color(colors.edge))
+                })
                 .bg(color(colors.notice))
+                .text_xs()
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(words_of("processes-paused", paused))
         });
-        let row = || div().flex().flex_wrap().items_center().gap_1();
-        div()
+        let row = || div().flex().flex_wrap().items_center().gap(rems(0.35));
+        row()
             .flex_none()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(row().child(search).children(clear).child(commands))
-            .child(row().child(views).children(buttons).children(paused))
+            .justify_between()
+            .child(row().child(views).child(pause).child(more).children(paused))
+            .child(
+                row()
+                    .flex_1()
+                    .justify_end()
+                    .child(search)
+                    .children(clear)
+                    .child(look)
+                    .child(end),
+            )
     }
 
     fn list_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -362,25 +393,22 @@ impl Shell {
         let processes = &self.processes;
         let rows = processes.table.rows().clone();
         let across = self.across(window);
+        self.processes.titled.set((across.name, across.seen));
         let is_empty = rows.is_empty();
         let body = match is_empty {
             true => self.no_rows(cx),
             false => self.rows_view(rows, window, cx),
         };
-        div()
+        self.ground()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .overflow_hidden()
-            .rounded_md()
-            .border_1()
-            .border_color(color(colors.line))
-            .bg(color(colors.card))
-            .child(self.titles(&across, cx))
+            .child(self.titles(&across, colors, cx))
             .child(body)
             .when(across.whole > across.seen, |d| {
-                d.child(self.aside_bar(&across, cx))
+                d.child(self.aside_bar(&across, window, cx))
             })
     }
 
@@ -414,8 +442,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn titles(&self, across: &Across, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = self.colors();
+    fn titles(&self, across: &Across, colors: Palette, cx: &mut Context<Self>) -> impl IntoElement {
         let others = across.others.iter().map(|(field, from, wide)| {
             self.title(*field, *wide, cx)
                 .absolute()
@@ -423,24 +450,44 @@ impl Shell {
                 .left(*from - across.aside)
         });
         let others: Vec<_> = others.collect();
+        let colums = self.pressable(
+            COLUMNS.into(),
+            Role::Button,
+            words::CHOOSE_COLUMNS.text(),
+            Some(Region::Page),
+            cx,
+            |this, window, cx| this.open_columns(window, cx),
+        );
+        let face = div()
+            .size(rems(1.5))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.4))
+            .hover(|d| d.bg(color(colors.hover)))
+            .child(icon(icons::plus, 0.85, color(colors.faint)));
+        let tip = || div().child(words::CHOOSE_COLUMNS.text()).into_any_element();
         div()
             .flex_none()
             .w_full()
-            .h(rems(2.))
+            .h(rems(2.1))
+            .pl(rems(INSET))
             .flex()
+            .items_center()
+            .text_xs()
             .border_b_1()
             .border_color(color(colors.line))
-            .bg(color(colors.side))
             .child(self.title(Field::Name, across.name, cx).flex_none())
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(across.seen)
                     .h_full()
                     .relative()
                     .overflow_hidden()
                     .children(others),
             )
+            .child(colums.p_0().child(face).tooltip(self.tip(tip)))
     }
 
     fn title(&self, field: Field, wide: Pixels, cx: &mut Context<Self>) -> Div {
@@ -457,18 +504,19 @@ impl Shell {
             let arrow = if how.falling { "\u{2193}" } else { "\u{2191}" };
             div().flex_none().child(arrow)
         });
+        let own = of_field(field, colors.of).unwrap_or(colors.text);
         let inside = div()
-            .w_full()
-            .h_full()
-            .px_1()
+            .size_full()
+            .px(rems(PAD))
             .flex()
             .items_center()
-            .gap_1()
+            .gap(rems(0.15))
             .when(field_is_right(field), |d| d.justify_end())
-            .rounded_sm()
+            .rounded(rems(0.4))
             .hover(|d| d.bg(color(colors.hover)))
+            .text_color(color(if is_by { own } else { colors.faint }))
             .when(is_by, |d| d.font_weight(FontWeight::SEMIBOLD))
-            .child(div().min_w_0().truncate().child(name.clone()))
+            .child(div().min_w_0().truncate().child(field.title().text()))
             .children(arrow);
         let what = match field {
             Field::Name => (how.view == View::Groups).then_some(words::GROUPS_WHAT),
@@ -493,17 +541,20 @@ impl Shell {
             .child(inside)
             .when_some(what, |d, what| d.aria_description(what.text()))
             .p_0()
+            .rounded(rems(0.4))
             .size_full()
             .tooltip(tip);
+        // It is there to be seen when the pointer comes to it.
         let edge = div()
             .id(format!("edge-{}", field.key()))
             .absolute()
             .right_0()
-            .top_0()
-            .h_full()
+            .top(rems(0.4))
+            .bottom(rems(0.4))
             .w(px(7.))
             .border_r_1()
-            .border_color(color(colors.line))
+            .border_color(gpui::transparent_black())
+            .hover(|d| d.border_color(color(colors.edge)))
             .cursor_col_resize()
             .on_mouse_down(
                 MouseButton::Left,
@@ -513,7 +564,17 @@ impl Shell {
                 }),
             )
             .on_drag(Dragged::Edge(field), |_, _, _, cx| cx.new(|_| Empty));
-        div().w(wide).h_full().relative().child(button).child(edge)
+        let columns = cx.listener(|this, _: &MouseDownEvent, window, cx| {
+            this.open_columns(window, cx);
+            cx.stop_propagation();
+        });
+        div()
+            .w(wide)
+            .h_full()
+            .relative()
+            .on_mouse_down(MouseButton::Right, columns)
+            .child(button)
+            .child(edge)
     }
 
     fn rows_view(
@@ -660,10 +721,15 @@ impl Shell {
     fn name_of(&self, row: &Row) -> String {
         let table = &self.processes.table;
         let mut said: Vec<String> = Vec::new();
-        for field in self.settings.columns() {
+        for field in self.columns() {
             let cell = spoken(&self.cell_of(&row.of, field, row.has_ended));
-            said.push(match field {
-                Field::Name => cell,
+            said.push(match (field, &row.of) {
+                // What it says of itself comes first, as it is to be seen.
+                (Field::Name, Of::Process(of)) => match of.title() {
+                    (said, Some(_)) => format!("{} {cell}", said.spoken()),
+                    _ => cell,
+                },
+                (Field::Name, _) => cell,
                 _ => format!("{} {cell}", field.name().text()),
             });
         }
@@ -740,14 +806,27 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let across = self.across(window);
+        if self.processes.titled.get() != (across.name, across.seen) {
+            // The window has another size, which is only known now: the titles are drawn for the one before.
+            cx.on_next_frame(window, |_, _, cx| cx.notify());
+        }
         let is_focused = {
             let mut controls = self.controls.borrow_mut();
             controls.handle(LIST, cx).is_focused(window)
         };
         let rows = self.processes.table.rows().clone();
         let range = range.start.min(rows.len())..range.end.min(rows.len());
-        let made = range.map(|n| self.row_view(n, &rows[n], &across, is_focused, cx));
+        self.processes.faces.make_room(cx);
+        let most = self.most(&rows);
+        let made = range.map(|n| self.row_view(n, &rows[n], &across, most, is_focused, cx));
         made.collect()
+    }
+
+    /// The most that any row has of what they are in order by. None if that is not measured.
+    fn most(&self, rows: &[Row]) -> Option<f64> {
+        let field = self.processes.table.how().sort;
+        let all = rows.iter().filter_map(|row| amount_of(row, field));
+        all.reduce(f64::max).filter(|most| *most > 0.)
     }
 
     fn row_view(
@@ -755,6 +834,7 @@ impl Shell {
         n: usize,
         row: &Row,
         across: &Across,
+        most: Option<f64>,
         is_focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -768,7 +848,7 @@ impl Shell {
             .iter()
             .filter(|(_, from, wide)| *from < seen.end && *from + *wide > seen.start)
             .map(|(field, from, wide)| {
-                self.cell_view(n, row, *field, cx)
+                self.cell_view(n, row, *field, most, cx)
                     .absolute()
                     .top_0()
                     .left(*from - across.aside)
@@ -785,34 +865,45 @@ impl Shell {
                 }
             }
         });
+        let ring = (is_at && is_focused).then(|| {
+            let ring = if is_chosen {
+                colors.on_chosen
+            } else {
+                colors.focus
+            };
+            div()
+                .absolute()
+                .inset(px(if is_chosen { 2. } else { 0. }))
+                .rounded(rems(0.45))
+                .border_2()
+                .border_color(color(ring))
+        });
         let inside = div()
             .relative()
-            .size_full()
+            .h_full()
+            .mx(rems(INSET))
+            .rounded(rems(0.55))
             .flex()
             .items_center()
-            .border_1()
-            .border_color(match is_at && is_focused {
-                true => color(colors.focus),
-                false => gpui::transparent_black(),
+            .map(|d| match is_chosen {
+                true => d
+                    .bg(color(colors.chosen))
+                    .text_color(color(colors.on_chosen)),
+                false => d
+                    .when(n % 2 == 1, |d| d.bg(color(colors.side)))
+                    .hover(|d| d.bg(color(colors.hover))),
             })
-            .when(is_chosen, |d| {
-                // Not by the colour behind it alone.
-                let bar = div().absolute().left_0().top_0().h_full().w(px(4.));
-                d.bg(color(colors.chosen))
-                    .text_color(color(colors.on_chosen))
-                    .child(bar.bg(color(colors.focus)))
-            })
-            .when(!is_chosen, |d| d.hover(|d| d.bg(color(colors.hover))))
+            .children(ring)
             .on_mouse_down(MouseButton::Left, pressed)
             .child(
-                self.cell_view(n, row, Field::Name, cx)
+                self.cell_view(n, row, Field::Name, None, cx)
                     .flex_none()
                     .w(across.name),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .flex_none()
+                    .w(across.seen)
                     .h_full()
                     .relative()
                     .overflow_hidden()
@@ -842,12 +933,15 @@ impl Shell {
         n: usize,
         row: &Row,
         field: Field,
+        most: Option<f64>,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let cell = self.cell_of(&row.of, field, row.has_ended);
-        let colors = match self.processes.table.chosen() == Some(&row.key) {
-            true => self.colors().of_chosen(),
-            false => self.colors(),
+        let is_chosen = self.processes.table.chosen() == Some(&row.key);
+        let own = self.colors();
+        let colors = match is_chosen {
+            true => own.of_chosen(),
+            false => own,
         };
         let menu = {
             let key = row.key.clone();
@@ -857,60 +951,169 @@ impl Shell {
                 cx.stop_propagation();
             })
         };
-        let is_right = field_is_right(field);
-        let mut inside = self.in_line(&cell, field.is_of_others(), colors);
-        // The number is the last, so that all of them end below each other.
-        if is_right {
-            inside.reverse();
+        if field == Field::Name {
+            return self
+                .name_view(n, row, cell, colors, cx)
+                .on_mouse_down(MouseButton::Right, menu);
         }
-        let shown = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap_1()
-            .overflow_hidden()
-            .when(is_right, |d| d.justify_end())
-            .children(inside);
-        let is_name = field == Field::Name;
-        let is_group = matches!(row.of, Of::Group(_));
-        let tip = self.tip_of(cell, (is_name && is_group).then_some(words::GROUPS_WHAT));
-        let services = is_name.then(|| self.processes.services_of_row(row));
-        let services = services.flatten();
-        let has_services = services.is_some();
-        let services = services.map(|all| self.services_tag(format!("services-{n}"), all, colors));
-        let shown = shown.id(format!("value-{n}-{}", field.key()));
-        // The services have a tip of their own beside it.
-        let (shown, tip) = match has_services {
-            true => (shown.tooltip(tip), None),
-            false => (shown, Some(tip)),
+        let is_right = field_is_right(field);
+        let is_by = self.processes.table.how().sort == field;
+        let amount = amount_of(row, field).filter(|_| !row.has_ended);
+        // What is not in it is before the number, so that all of them end below each other.
+        let (lacks, rest): (Cell, Cell) = match is_right {
+            true => cell
+                .iter()
+                .cloned()
+                .partition(|p| matches!(p, Part::Missing(_))),
+            false => (Cell::new(), cell.clone()),
         };
+        let mut inside = self.in_line(&lacks, false, colors);
+        inside.extend(self.in_line(&rest, field.is_of_others(), colors));
+        // How much of the most that any has that is.
+        let bar = most.filter(|_| is_by).zip(amount).map(|(most, amount)| {
+            let shade = match (is_chosen, of_field(field, own.of)) {
+                (false, Some(shade)) => color(shade),
+                _ => color(colors.text),
+            };
+            let part = (amount / most).clamp(0., 1.) as f32;
+            div()
+                .absolute()
+                .bottom(rems(0.22))
+                .right(rems(PAD))
+                .w(rems(3.))
+                .h(px(3.))
+                .rounded_full()
+                .bg(shade.opacity(0.16))
+                .child(
+                    div()
+                        .absolute()
+                        .right_0()
+                        .h_full()
+                        .rounded_full()
+                        .bg(shade)
+                        .when(part > 0., |d| d.w(relative(part)).min_w(px(3.))),
+                )
+        });
+        let tip = self.tip_of(cell, None);
         div()
             .id(format!("cell-{n}-{}", field.key()))
             .h_full()
-            .px_1()
+            .px(rems(PAD))
             .flex()
             .items_center()
-            .gap_1()
             .on_mouse_down(MouseButton::Right, menu)
-            .when_some(tip, |d, tip| d.tooltip(tip))
-            .map(|d| match is_name {
-                true => {
-                    let beside = beside_name(row).into_iter().map(|word| tag(word, colors));
-                    d.children(self.before_name(row, colors, cx))
-                        .child(shown.flex_initial())
-                        .children(services)
-                        .children(beside.collect::<Vec<_>>())
-                }
-                false => d.child(shown),
-            })
+            .tooltip(tip)
+            .child(
+                div()
+                    .id(format!("value-{n}-{}", field.key()))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(rems(0.2))
+                    .overflow_hidden()
+                    .when(is_right, |d| d.justify_end())
+                    .when(field == Field::Pid, |d| d.text_xs())
+                    .when(field == Field::Pid || amount == Some(0.), |d| {
+                        d.text_color(color(colors.faint))
+                    })
+                    .when(is_by && field.is_measured(), |d| {
+                        d.font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .children(inside),
+            )
+            .children(bar)
+    }
+
+    /// Its icon, what people know it by, and its file.
+    fn name_view(
+        &self,
+        n: usize,
+        row: &Row,
+        cell: Cell,
+        colors: Palette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let is_group = matches!(row.of, Of::Group(_));
+        let first = first_of(&row.of);
+        let (title, file) = first.title();
+        let name = Cell::from([Part::Outside(title.clone())]);
+        let name = div()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .overflow_hidden()
+            .font_weight(FontWeight::MEDIUM)
+            .children(self.in_line(&name, true, colors));
+        let members: Cell = cell
+            .iter()
+            .filter(|p| matches!(p, Part::Members(_)))
+            .cloned()
+            .collect();
+        let members = self.in_line(&members, true, colors);
+        let file = file.map(|file| {
+            let file = Cell::from([Part::Outside(file.clone())]);
+            div()
+                .min_w_0()
+                // What it is called says more, and gives way later.
+                .flex_shrink(3.)
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .text_xs()
+                .text_color(color(colors.faint))
+                .children(self.in_line(&file, true, colors))
+        });
+        let what = match (file.is_some(), is_group) {
+            (true, _) => Some(words::TITLE_WHAT),
+            (false, true) => Some(words::GROUPS_WHAT),
+            _ => None,
+        };
+        let mut whole = cell;
+        if file.is_some() {
+            let said = [
+                Part::Outside(title.clone()),
+                Part::Own(words::SPACED.with(&[""])),
+            ];
+            whole.splice(0..0, said);
+        }
+        let shown = div()
+            .id(format!("value-{n}-name"))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(rems(0.5))
+            .overflow_hidden()
+            .tooltip(self.tip_of(whole, what))
+            .child(name)
+            .children(members)
+            .children(file);
+        // The services have a tip of their own beside it.
+        let services = self.processes.services_of_row(row);
+        let services = services.map(|all| self.services_tag(format!("services-{n}"), all, colors));
+        let beside = beside_name(row).into_iter().map(|word| pill(word, colors));
+        let beside: Vec<_> = beside.collect();
+        div()
+            .id(format!("cell-{n}-name"))
+            .h_full()
+            .pr(rems(PAD))
+            .flex()
+            .items_center()
+            .gap(rems(0.5))
+            .children(self.before_name(row, colors, cx))
+            .child(self.face(first, 1.625, colors))
+            .child(shown)
+            .children(services)
+            .children(beside)
     }
 
     /// How deep it is, and whether it is open.
     fn before_name(&self, row: &Row, colors: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut all = Vec::new();
         let step = rems(STEP * row.level.min(STEPS) as f32);
-        all.push(div().flex_none().w(step).into_any_element());
+        if row.level > 0 {
+            all.push(div().flex_none().w(step).into_any_element());
+        }
         if row.level > STEPS {
             all.push(
                 div()
@@ -927,8 +1130,7 @@ impl Shell {
             .h_full()
             .flex()
             .items_center()
-            .justify_center()
-            .text_base();
+            .justify_center();
         all.push(match row.is_open {
             None => sign.into_any_element(),
             Some(is_open) => {
@@ -939,9 +1141,16 @@ impl Shell {
                     cx.stop_propagation();
                 });
                 sign.cursor_pointer()
-                    .hover(|d| d.bg(color(colors.line)))
                     .on_mouse_down(MouseButton::Left, turn)
-                    .child(if is_open { "\u{25BE}" } else { "\u{25B8}" })
+                    .child(icon(
+                        if is_open {
+                            icons::opened
+                        } else {
+                            icons::closed
+                        },
+                        0.7,
+                        color(colors.faint),
+                    ))
                     .into_any_element()
             }
         });
@@ -958,7 +1167,8 @@ impl Shell {
         self.tip(move || {
             let part = |part: &Part| {
                 let words: SharedString = match part {
-                    Part::Own(text) => text.clone(),
+                    Part::Own(text) | Part::Small(text) | Part::Unseen(text) => text.clone(),
+                    Part::Members(count) => members(*count),
                     Part::Missing(count) => missing(*count),
                     Part::State(state) => state.whole(),
                     Part::Outside(of) if of.is_empty() => words::BLANK.text(),
@@ -979,7 +1189,7 @@ impl Shell {
     }
 
     fn bar(&self) -> Div {
-        div().bg(color(self.colors().side))
+        div()
     }
 
     fn thumb(&self, id: &'static str, what: Dragged) -> gpui::Stateful<Div> {
@@ -988,7 +1198,8 @@ impl Shell {
             .id(id)
             .absolute()
             .rounded_full()
-            .bg(color(colors.edge))
+            .bg(color(colors.edge).opacity(if colors.contrast { 1. } else { 0.55 }))
+            .hover(|d| d.bg(color(colors.edge)))
             .on_drag(what, |_, _, _, cx| cx.new(|_| Empty))
     }
 
@@ -1047,16 +1258,22 @@ impl Shell {
         cx.notify();
     }
 
-    fn aside_bar(&self, across: &Across, cx: &mut Context<Self>) -> impl IntoElement {
+    fn aside_bar(
+        &self,
+        across: &Across,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let long = thumb_length(across.seen, across.whole);
         let most = across.whole - across.seen;
         let at = (across.seen - long) * (across.aside / most);
+        let before = across.name + window.rem_size() * INSET;
         let from = across.aside;
         let thumb = self
             .thumb("aside-thumb", Dragged::Aside)
             .top(px(2.))
             .h(px(7.))
-            .left(across.name + at)
+            .left(before + at)
             .w(long)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1066,7 +1283,7 @@ impl Shell {
                 }),
             );
         let by = across.seen * 0.8;
-        let middle = across.name + at;
+        let middle = before + at;
         self.bar()
             .id("aside-bar")
             .flex_none()
@@ -1128,12 +1345,6 @@ impl Shell {
         if let Some(of) = table.chosen_one() {
             note("processes-chosen", words::IS_CHOSEN.with(&[&name_of(&of)]));
         }
-        if table.how().view == View::Groups {
-            note("processes-groups", words::GROUPS_WHAT.text());
-        }
-        if self.settings.columns().contains(&Field::Moved) {
-            note("processes-moved", words::MOVED_NOTE.text());
-        }
         if let Some(snapshot) = table.snapshot() {
             if snapshot.cards_missing > 0 {
                 let count = snapshot.cards_missing.to_string();
@@ -1186,14 +1397,16 @@ impl Shell {
             .text_xs()
             .line_height(relative(1.5))
             .text_color(color(colors.faint))
-            // It is always there, so that the rows do not move when something is said.
-            .child(div().min_h(rems(1.2)).children(word))
+            .px(rems(0.4))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
+                    // The button in it is higher than a line, and the rows are not to move when it comes.
+                    .min_h(rems(1.7))
                     .gap_x_4()
+                    .children(word)
                     .children(notes)
                     .children(refused),
             )
@@ -1202,7 +1415,7 @@ impl Shell {
     /// The reasons of what is not there in a row, which the pointer gets at the cell.
     fn missing(&self, row: &Row) -> Option<String> {
         let mut all = Vec::new();
-        for field in self.settings.columns() {
+        for field in self.columns() {
             for part in self.cell_of(&row.of, field, row.has_ended) {
                 if let Part::State(state @ (State::Unavailable(_) | State::NotRead(_))) = part {
                     let why = words::IS.with(&[&field.name().text(), &state.whole()]);
@@ -1217,15 +1430,26 @@ impl Shell {
 /// How the names of the titles begin.
 pub const TITLE: &str = "title-";
 
-pub fn tag(word: SharedString, colors: Palette) -> Div {
-    div()
-        .flex_none()
-        .px_1()
-        .rounded_sm()
-        .border_1()
-        .border_color(color(colors.edge))
-        .text_xs()
-        .child(word)
+/// How far what is in a column is from its edges.
+const PAD: f32 = 0.45;
+
+/// What brings up the choice of columns, and what else can be done here.
+pub const COLUMNS: &str = "processes-columns";
+pub const MORE: &str = "processes-more";
+
+/// The one a row stands for.
+pub fn first_of(of: &Of) -> &Entry {
+    match of {
+        Of::Process(of) => of,
+        Of::Group(of) => &of.members[0],
+    }
+}
+
+fn amount_of(row: &Row, field: Field) -> Option<f64> {
+    match &row.of {
+        Of::Process(of) => amount(of, field),
+        Of::Group(of) => amount_of_group(of, field),
+    }
 }
 
 fn thumb_length(seen: Pixels, whole: Pixels) -> Pixels {
@@ -1240,7 +1464,11 @@ fn field_is_right(field: Field) -> bool {
             | Field::Processor
             | Field::Private
             | Field::Moved
+            | Field::Traffic
             | Field::Cards
+            | Field::Video
+            | Field::OfCard(_)
+            | Field::Borrowed
             | Field::Threads
     )
 }

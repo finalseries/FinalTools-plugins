@@ -124,10 +124,21 @@ words! {
     // The processes.
     OF_NAME = "名称";
     OF_PID = "进程编号";
+    OF_PID_SHORT = "编号";
     OF_PROCESSOR = "处理器";
     OF_PRIVATE = "内存（专用工作集）";
     OF_CARDS = "显卡";
     OF_CARDS_WHAT = "最忙的一张显卡里，最忙的一个引擎用了多少。";
+    OF_TRAFFIC = "网络";
+    OF_TRAFFIC_WHAT = "上传加下载，由 Windows 的统计估算，可能偏低。经过 VPN 和只用 UDP 的程序不一定都算得到。";
+    OF_VIDEO = "显存";
+    OF_VIDEO_WHAT = "独立显卡上的专用显存。没有独立显卡时，是内置显卡使用的全部内存。";
+    OF_ENGINE = "GPU 引擎";
+    OF_ENGINE_WHAT = "用得最多的是哪一张显卡的哪一个引擎，例如 3D 或视频解码。";
+    OF_CARD_0 = "GPU 0";
+    OF_CARD_1 = "GPU 1";
+    OF_BORROWED = "共享显存";
+    OF_BORROWED_WHAT = "显卡向电脑借用的内存，所有显卡加在一起。";
     OF_CREATED = "建立时间";
     OF_PARENT = "父进程";
     OF_PATH = "路径";
@@ -152,8 +163,17 @@ words! {
     NUMBER_IS = "（{}）";
     BESIDE = "（{}）";
     MEMBERS = "{} 个进程";
-    HIGHEST = "最高 {}";
-    CARD_NUMBER = " 显卡 {}";
+    HIGHEST = "最高 ";
+    /// A card by its number, as Windows' own task manager has it.
+    CARD_NUMBER = "GPU {}";
+    SPACED = " {}";
+    ON_CARD = "{} · {}";
+    ENGINE_DRAW = "3D";
+    ENGINE_COPY = "复制";
+    ENGINE_ENCODE = "视频编码";
+    ENGINE_DECODE = "视频解码";
+    ENGINE_OTHER = "其他";
+    ENGINE_NONE = "没有使用";
     /// In the clipboard, for what is the person's own.
     INSTEAD_COMPUTER = "<电脑名称>";
     INSTEAD_ACCOUNT = "<账号名称>";
@@ -180,6 +200,29 @@ words! {
     GO_ON = "继续更新";
     PAUSED = "已暂停，数据时间 {}";
     GROUPS_WHAT = "分组只看路径是否相同，不代表已确认来源";
+    /// Behind a number.
+    OUT_OF = "/ {}";
+    UNIT_OUT_OF = "{} / {}";
+    CARD_BUILT_IN = "内显";
+    CARD_SEPARATE = "独显";
+    CARD_HAS = "显存 {} / {}";
+    TILE_WHAT = "按下后，{}用得最多的排在最前面";
+    MORE = "更多";
+    LOOK = "看它的详细资料";
+    LOOK_NOT = "收起详细资料";
+    LOOK_IN_GROUP = "分组里用处理器最多的是 {}，显示的是它的资料";
+    TITLE_WHAT = "前面是文件自己写的说明，没有经过验证；后面是文件的名称。";
+    END_SHORT = "结束";
+    STARTUP_SEARCH_SHORT = "搜索启动项";
+    SERVICES_SEARCH_SHORT = "搜索服务";
+    LINKS_SEARCH_SHORT = "搜索连接";
+    SEARCH_SHORT = "搜索程序";
+    NUMBERS_WHAT = "这些数字怎么算的";
+    COLUMNS_USUAL = "常用";
+    COLUMNS_CARDS = "显卡";
+    COLUMNS_MORE = "更多";
+    COLUMNS_BACK = "恢复默认栏位和栏宽";
+    COLUMN_ABOUT = "大约";
     MOVED_NOTE = "读写：网络的部分可能偏低";
     REFUSED = "有 {} 个进程的部分数据需要管理员身份";
     REFUSED_WHY = "为什么";

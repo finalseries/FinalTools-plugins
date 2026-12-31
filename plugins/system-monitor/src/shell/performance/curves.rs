@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use gpui::accesskit::Action;
 use gpui::prelude::*;
 use gpui::{
-    canvas, div, fill, pattern_slash, point, px, rems, size, AnyElement, App, Bounds, ContentMask,
-    Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseMoveEvent, PathBuilder,
-    Pixels, Role, SharedString, Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, pattern_slash, point, px, rems, size,
+    AnyElement, App, Bounds, ContentMask, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, MouseMoveEvent, PathBuilder, Pixels, Role, SharedString, Window,
 };
 
 use super::super::values::named_quietly;
@@ -153,6 +153,57 @@ impl Picture {
             window.paint_quad(fill(line, color(colors.text)));
         }
     }
+}
+
+/// A small one beside its number, which only shows how that went. Where nothing was read there is no line.
+pub fn small(
+    of: Vec<Stretch>,
+    range: Duration,
+    at: Instant,
+    top: f64,
+    shade: Hsla,
+    is_filled: bool,
+) -> impl IntoElement {
+    let paint = move |bounds: Bounds<Pixels>, _: (), window: &mut Window, _: &mut App| {
+        if !window.content_mask().bounds.intersects(&bounds) {
+            return;
+        }
+        let high = bounds.size.height - LINE * 2.;
+        let to = |(x, y): (f32, f32)| {
+            let y = bounds.bottom() - LINE - high * y.clamp(0., 1.);
+            point(bounds.left() + px(x), y)
+        };
+        for run in plot(&of, range, at, f32::from(bounds.size.width), top).runs {
+            let (Some(first), Some(last)) = (run.first(), run.last()) else {
+                continue;
+            };
+            if is_filled && run.len() > 1 {
+                let mut below = PathBuilder::fill();
+                below.move_to(point(to(*first).x, bounds.bottom()));
+                run.iter().for_each(|at| below.line_to(to(*at)));
+                below.line_to(point(to(*last).x, bounds.bottom()));
+                below.close();
+                if let Ok(below) = below.build() {
+                    let ground = linear_gradient(
+                        180.,
+                        linear_color_stop(shade.opacity(0.32), 0.),
+                        linear_color_stop(shade.opacity(0.04), 1.),
+                    );
+                    window.paint_path(below, ground);
+                }
+            }
+            let mut line = PathBuilder::stroke(px(1.75));
+            line.move_to(to(*first));
+            match run.len() {
+                1 => line.line_to(to(*first) + point(px(1.5), px(0.))),
+                _ => run[1..].iter().for_each(|at| line.line_to(to(*at))),
+            }
+            if let Ok(line) = line.build() {
+                window.paint_path(line, shade);
+            }
+        }
+    };
+    canvas(|_, _, _| (), paint).size_full()
 }
 
 /// How long before `at`.

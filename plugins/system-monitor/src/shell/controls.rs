@@ -137,6 +137,14 @@ impl Controls {
         self.now.iter().map(|s| s.name.clone()).collect()
     }
 
+    /// Where it was drawn the last time.
+    pub fn place(&self, name: &str) -> Option<Bounds<Pixels>> {
+        let all = self.now.iter().chain(&self.before);
+        let mut seen = all.filter(|s| s.name == name);
+        let place = seen.find_map(|s| s.place.as_ref().map(|p| p.get()));
+        place.filter(|place| place.size.height > gpui::px(0.))
+    }
+
     #[cfg(test)]
     pub fn place_of(&self, name: &str) -> Bounds<Pixels> {
         let seen = self.now.iter().find(|s| s.name == name);
@@ -194,6 +202,8 @@ pub enum Kind {
     Button,
     /// One that does nothing now.
     Off,
+    /// One that ends something, or does what cannot be taken back.
+    Ends,
     /// One of the pages, or of the choices of a setting, and whether it is the one.
     Tab(bool),
     Choice(bool),
@@ -267,7 +277,8 @@ impl Shell {
             .rounded(rems(0.7))
             .border_2()
             .border_color(gpui::transparent_black())
-            .focus(|d| d.border_color(color(colors.focus)))
+            // Whoever uses the pointer knows where it is.
+            .focus_visible(|d| d.border_color(color(colors.focus)))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, window, cx| does(this, window, cx)))
             // Without these GPUI presses with the pointer where the control is, and one that is scrolled out of sight
@@ -287,7 +298,7 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         let role = match kind {
-            Kind::Button | Kind::Off => Role::Button,
+            Kind::Button | Kind::Off | Kind::Ends => Role::Button,
             Kind::Tab(_) => Role::Tab,
             Kind::Choice(_) => Role::RadioButton,
             Kind::Check(_) => Role::CheckBox,
@@ -309,6 +320,41 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         self.control(name, label, Kind::Button, Some(region), cx, does)
+    }
+
+    /// A button that is a picture, with its name for the pointer and a screen reader.
+    pub(super) fn tool(
+        &self,
+        name: impl Into<SharedString>,
+        label: SharedString,
+        picture: &'static str,
+        is_on: bool,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> Stateful<Div> {
+        let colors = self.colors();
+        let (behind, on_it) = match (is_on, colors.contrast) {
+            (true, true) => (color(colors.chosen), colors.on_chosen),
+            (true, false) => (color(colors.fill_hover), colors.text),
+            _ => (gpui::transparent_black(), colors.text),
+        };
+        let face = div()
+            .size(rems(1.9))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.55))
+            .bg(behind)
+            .when(colors.contrast, |d| {
+                d.border_1().border_color(color(colors.edge))
+            })
+            .when(!is_on, |d| d.hover(|d| d.bg(color(colors.fill))))
+            .child(icon(picture, 1.05, color(on_it)));
+        let (tip, region) = (label.clone(), Some(Region::Page));
+        self.pressable(name.into(), Role::Button, label, region, cx, does)
+            .flex_none()
+            .tooltip(self.tip(move || div().child(tip.clone()).into_any_element()))
+            .child(face)
     }
 
     /// A button that does nothing now but say why: the keyboard comes to it all the same, so that anybody can find out.
@@ -419,6 +465,8 @@ pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
         Kind::Tab(_) | Kind::Choice(_) | Kind::Check(_) => (clear, colors.text),
         Kind::Off => (color(colors.fill).opacity(0.6), colors.faint),
         Kind::Button => (color(colors.fill), colors.text),
+        Kind::Ends if colors.contrast => (color(colors.ends), colors.danger),
+        Kind::Ends => (color(colors.ends), 0xffffff),
     };
     let edge = match colors.contrast {
         true => color(colors.edge),
@@ -436,7 +484,11 @@ pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
         .bg(behind)
         .text_color(color(text))
         .when(kind == Kind::Off && colors.contrast, |d| d.border_dashed())
-        .when(!is_one && kind != Kind::Off, |d| {
+        .when(kind == Kind::Ends, |d| {
+            d.font_weight(FontWeight::SEMIBOLD)
+                .hover(|d| d.opacity(0.88))
+        })
+        .when(!is_one && !matches!(kind, Kind::Off | Kind::Ends), |d| {
             d.hover(|d| d.bg(color(colors.fill_hover)))
         })
         // Which one it is does not hang on the shade alone.
@@ -475,7 +527,7 @@ pub fn together(colors: Palette) -> Div {
 
 pub fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
-        Kind::Button | Kind::Off => None,
+        Kind::Button | Kind::Off | Kind::Ends => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) | Kind::Check(chosen) => Some(chosen),
     }
 }

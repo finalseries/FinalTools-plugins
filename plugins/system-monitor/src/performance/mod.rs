@@ -527,6 +527,18 @@ impl Model {
         of.map_or_else(|| vec![Part::Own(words::DISK.text())], |i| self.title(i))
     }
 
+    /// Of one that is not chosen, up to `at`.
+    pub fn stretches_of(
+        &self,
+        key: &Key,
+        line: usize,
+        range: Duration,
+        at: Instant,
+    ) -> Vec<series::Stretch> {
+        let item = self.items.iter().find(|i| i.key == *key);
+        item.map_or(Vec::new(), |i| i.series.stretches(line, range, at, None))
+    }
+
     pub fn at(&self) -> Instant {
         self.at
     }
