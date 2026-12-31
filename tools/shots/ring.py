@@ -22,6 +22,8 @@ FILES = [
     ("灯塔", "cover-wide.jpg"), ("旋钮", "made-1.jpg"), ("唱片", "made-2.jpg"), ("星光", "made-3.jpg"),
 ]
 
+PAPERS = ["会议纪要", "读书笔记", "项目计划", "旅行清单", "采访提纲", "课程大纲", "菜谱", "年终总结"]
+
 
 def font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(os.path.join(os.environ["WINDIR"], "Fonts", "msyhbd.ttc" if bold else "msyh.ttc"), size)
@@ -61,10 +63,32 @@ def files(kind: str) -> Image.Image:
         page.paste("#dcebfd", (x, y), rounded((EACH, TALL - 14), 10))
         # The lighthouse is at the left of its picture.
         at = 0.2 if "wide" in file else 0.5
-        picture = Image.open(os.path.join(SAMPLES, file)).convert("RGB")
-        picture = ImageOps.fit(picture, (EACH - 36, TALL - 84), Image.Resampling.LANCZOS, centering=(at, 0.5))
-        page.paste(picture, (x + 18, y + 16), rounded(picture.size, 6))
+        if kind == "docx":
+            name = PAPERS[n]
+            picture = paper(name, n)
+        else:
+            picture = Image.open(os.path.join(SAMPLES, file)).convert("RGB")
+            picture = ImageOps.fit(picture, (EACH - 36, TALL - 84), Image.Resampling.LANCZOS, centering=(at, 0.5))
+        page.paste(picture, (x + (EACH - picture.width) // 2, y + 16), rounded(picture.size, 6))
         draw.text((x + EACH // 2, y + TALL - 56), f"{name}.{kind}", font=font(20), fill="#1d1d1f", anchor="ma")
+    return page
+
+
+def paper(name: str, n: int) -> Image.Image:
+    """The first page of a document: its name, and lines where its words are."""
+    page = Image.new("RGB", (226, TALL - 84), "white")
+    draw = ImageDraw.Draw(page)
+    draw.rectangle([0, 0, page.width - 1, page.height - 1], outline="#d5d9e0")
+    draw.text((26, 26), name, font=font(22, True), fill="#2b2f36")
+    y = 74
+    for block in range(4):
+        for line in range(2 + (n + block) % 3):
+            if y > page.height - 30:
+                return page
+            is_last = line == 1 + (n + block) % 3
+            draw.rounded_rectangle([26, y, 110 + 22 * ((n + block) % 3) if is_last else 200, y + 6], 3, fill="#c9ced8")
+            y += 17
+        y += 14
     return page
 
 
@@ -85,8 +109,8 @@ def main() -> None:
     middle = (WIDE // 2, HIGH // 2 + 39)
     for name, kind, ring, tip in [
         ("ring", "heic", "2-light-01.png", (38, -138)),
-        ("done", "heic", "2-light-09.png", None),
         ("film", "mov", "2-light-12.png", (38, -138)),
+        ("words", "docx", "2-light-16.png", (38, -138)),
     ]:
         page = files(kind)
         picture = Image.open(os.path.join(drawn, ring)).convert("RGBA")

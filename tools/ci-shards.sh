@@ -22,7 +22,7 @@ SHARDS=(editor pictures files home devices plugins)
 shard_of() {
     case "$1" in
         editor) echo editor ;;
-        convert-core | tinyimg | tinyimg-core | imagegen) echo pictures ;;
+        convert-core | documents | tinyimg | tinyimg-core | imagegen) echo pictures ;;
         safe-read | preview | preview-archive | preview-image | preview-markdown | preview-media | preview-pdf | preview-text | preview-window | explorer-trigger) echo files ;;
         roon | homeassistant) echo home ;;
         localsend | input-check) echo devices ;;

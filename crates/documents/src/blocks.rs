@@ -4,8 +4,9 @@ use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::md::{Align, Block, Inline, Item, Kind, Link, List, Marks, Row, Table, What};
-use crate::pdf::Written;
+use crate::md::{
+    only_addresses, Align, Block, Inline, Item, Kind, Link, List, Marks, Row, Table, What,
+};
 use crate::word::breaks::ideograph;
 use crate::word::edit::{grid, merge, Merge};
 use crate::word::model::{self, Within};
@@ -18,7 +19,7 @@ fn paragraph(runs: Vec<Inline>) -> Block {
 }
 
 /// Whether nothing is between two lines that are put together: Chinese has no spaces.
-fn close(before: Option<char>, after: Option<char>) -> bool {
+pub fn close(before: Option<char>, after: Option<char>) -> bool {
     let wide = |c: char| ideograph(c) || matches!(c as u32, 0x3000..=0x30FF | 0xFF00..=0xFFEF);
     matches!((before, after), (Some(a), Some(b)) if wide(a) && wide(b))
 }
@@ -59,23 +60,120 @@ pub fn flat(runs: &[Inline]) -> Vec<Inline> {
 
 /// Without what is there for programs and not for a reader: the settings at the beginning, comments, and the addresses
 /// of links, which the links have themselves.
-pub fn shown(blocks: Vec<Block>) -> Vec<Block> {
-    let mut first = true;
-    let reader = |block: &Block| {
-        let first = std::mem::take(&mut first);
-        let Kind::Raw(text) = &block.kind else {
-            return true;
-        };
-        let text = text.trim();
-        let settings = first && (text.starts_with("---") || text.starts_with("+++"));
-        let comment = text.starts_with("<!--") && text.find("-->") == Some(text.len().max(3) - 3);
-        let address = |l: &str| {
-            let l = l.trim_start();
-            l.starts_with('[') && !l.starts_with("[^") && l.contains("]:")
-        };
-        !(settings || comment || text.lines().all(address))
+pub fn shown(mut blocks: Vec<Block>) -> Vec<Block> {
+    let settings = blocks.first().is_some_and(|b| match &b.kind {
+        Kind::Raw(text) => text.trim().starts_with("---") || text.trim().starts_with("+++"),
+        _ => false,
+    });
+    if settings {
+        blocks.remove(0);
+    }
+    for_reader(&mut blocks);
+    blocks
+}
+
+fn for_reader(blocks: &mut Vec<Block>) {
+    blocks.retain_mut(|block| match &mut block.kind {
+        Kind::Raw(text) => {
+            if let Some(rest) = without_comments(text) {
+                *text = rest;
+            }
+            !only_addresses(text)
+        }
+        Kind::Quote(inner) => {
+            let had = !inner.is_empty();
+            for_reader(inner);
+            !(had && inner.is_empty())
+        }
+        Kind::List(list) => {
+            let items = list.items.iter_mut();
+            items.for_each(|i| for_reader(&mut i.blocks));
+            true
+        }
+        Kind::Paragraph(runs) | Kind::Heading(_, runs) => says_more(runs),
+        Kind::Table(table) => {
+            for cell in table.rows.iter_mut().flat_map(|r| &mut r.cells) {
+                says_more(cell);
+            }
+            true
+        }
+        Kind::Code { .. } | Kind::Rule => true,
+    });
+}
+
+/// Takes the comments out of a paragraph. Whether it was more than these.
+fn says_more(runs: &mut Vec<Inline>) -> bool {
+    let had = runs.len();
+    runs.retain(|r| match &r.what {
+        What::Raw(text) => without_comments(text).is_none_or(|t| !t.is_empty()),
+        _ => true,
+    });
+    let empty = |r: &Inline| match &r.what {
+        What::Text(text) => text.trim().is_empty(),
+        what => *what == What::Break,
     };
-    blocks.into_iter().filter(reader).collect()
+    runs.len() == had || !runs.iter().all(empty)
+}
+
+/// HTML without its comments, and without the lines that had nothing else. None when it has none.
+fn without_comments(html: &str) -> Option<String> {
+    if !html.trim_start().starts_with('<') {
+        return None;
+    }
+    let (mut out, mut rest, mut had) = (String::new(), html, false);
+    while let Some(at) = rest.find('<') {
+        out += &rest[..at];
+        rest = &rest[at..];
+        if !rest.starts_with("<!--") {
+            let (tag, after) = rest.split_at(tag_len(rest));
+            out += tag;
+            rest = after;
+            continue;
+        }
+        had = true;
+        // `<!-->` is a whole one. One that does not end goes on to the end of the text.
+        rest = rest[2..].find("-->").map_or("", |end| &rest[2 + end + 3..]);
+        if out.is_empty() || out.ends_with('\n') {
+            rest = rest.strip_prefix('\n').unwrap_or(rest);
+        }
+    }
+    had.then(|| out + rest)
+}
+
+/// How long the tag is that a text begins with, with what is only text to a browser in elements such as scripts.
+fn tag_len(text: &str) -> usize {
+    let mut all = text.char_indices().skip(1).peekable();
+    if !all
+        .peek()
+        .is_some_and(|(_, c)| c.is_ascii_alphabetic() || *c == '/')
+    {
+        return 1;
+    }
+    let mut quote = None;
+    let end = all.find(|&(_, c)| {
+        match quote {
+            Some(q) if q == c => quote = None,
+            None if matches!(c, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
+        quote.is_none() && c == '>'
+    });
+    // Without an end all the rest is in it, as in a browser.
+    let Some((end, _)) = end else {
+        return text.len();
+    };
+    let name = text[1..end].split(|c: char| c.is_ascii_whitespace() || c == '/');
+    let name = name.map(str::to_ascii_lowercase).next().unwrap_or_default();
+    if !matches!(&*name, "script" | "style" | "textarea" | "title") {
+        return end + 1;
+    }
+    let closes = |at: &usize| {
+        let after = &text.as_bytes()[*at + 2..];
+        let name = name.as_bytes();
+        after.len() >= name.len() && after[..name.len()].eq_ignore_ascii_case(name)
+    };
+    let mut ends = text[end..].match_indices("</").map(|(at, _)| end + at);
+    ends.find(closes).unwrap_or(text.len())
 }
 
 /// Calls `change` with the address of every picture. One it says no to becomes its words.
@@ -126,37 +224,6 @@ pub fn of_text(whole: &str) -> Vec<Block> {
         runs.push(Inline::text(line, Marks::default()));
     }
     out
-}
-
-/// The lines of the pages of a PDF. One that goes to the right edge goes on in the next.
-pub fn of_pages(pages: &[Vec<Written>]) -> Vec<Block> {
-    let mut out: Vec<String> = Vec::new();
-    let mut open: Option<&Written> = None;
-    for lines in pages {
-        let right = lines.iter().map(|l| l.area.x1).fold(0., f64::max);
-        for line in lines {
-            let on = open.take().is_some_and(|l| {
-                let near = line.area.y0 > l.area.y0 && line.area.y0 - l.area.y1 < 0.9 * l.size;
-                // Or it is the next page, which begins above.
-                let near = near || line.area.y1 < l.area.y0;
-                near && (l.size - line.size).abs() < 0.1 * l.size
-                    && line.area.x0 < l.area.x0 + l.size
-            });
-            match out.last_mut().filter(|_| on) {
-                Some(last) => {
-                    let (a, b) = (last.chars().next_back(), line.text.chars().next());
-                    if !close(a, b) {
-                        last.push(' ');
-                    }
-                    *last += &line.text;
-                }
-                None => out.push(line.text.clone()),
-            }
-            open = (line.area.x1 > right - 2.5 * line.size).then_some(line);
-        }
-    }
-    let say = |line: String| paragraph(vec![Inline::text(line, Marks::default())]);
-    out.into_iter().map(say).collect()
 }
 
 struct Reader<'a> {
@@ -250,7 +317,9 @@ impl Reader<'_> {
         if let Some(level) = level {
             return Ok(Some(Block::new(Kind::Heading(level, runs))));
         }
-        if let (Some((_, level)), Some(marker)) = (set.list, self.markers.get(path)) {
+        // One that shows nothing before its words is a paragraph as others are.
+        let marker = self.markers.get(path).filter(|m| !m.text.is_empty());
+        if let (Some((_, level)), Some(marker)) = (set.list, marker) {
             let number = marker.number.map(|n| n.max(0) as u64);
             return Err(Listed {
                 level,
@@ -386,15 +455,27 @@ pub fn one(blocks: &[Block]) -> Vec<Inline> {
     lines(blocks).join(&end)
 }
 
-/// What blocks say, with the marks of lists before their items. None of the lines is empty.
+/// What blocks say, with the marks of lists before their items. None of the lines is empty but those in code.
 fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
     let plain = |words: &str| Inline::text(words, Marks::default());
     let mut out: Vec<Vec<Inline>> = Vec::new();
     for block in blocks {
         match &block.kind {
+            Kind::Paragraph(runs) | Kind::Heading(_, runs) if runs.is_empty() => {}
             Kind::Paragraph(runs) | Kind::Heading(_, runs) => out.push(runs.clone()),
             Kind::Rule => {}
-            Kind::Code { text, .. } | Kind::Raw(text) => {
+            Kind::Code { text, .. } => {
+                let code = Marks {
+                    code: true,
+                    ..Default::default()
+                };
+                let line = |l: &str| match l.trim() {
+                    "" => vec![],
+                    _ => vec![Inline::text(l, code.clone())],
+                };
+                out.extend(text.trim_matches('\n').lines().map(line));
+            }
+            Kind::Raw(text) => {
                 let lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
                 out.extend(lines.map(|l| vec![plain(l)]));
             }
@@ -429,7 +510,6 @@ fn lines(blocks: &[Block]) -> Vec<Vec<Inline>> {
             }
         }
     }
-    out.retain(|line| !line.is_empty());
     out
 }
 

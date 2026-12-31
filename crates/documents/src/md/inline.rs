@@ -288,19 +288,29 @@ fn can_stand(outside: Class, inside: Class) -> bool {
     }
 }
 
-/// Takes a mark off the outermost character at one end of a piece; whether more than punctuation lost it.
+/// Takes a mark off the outermost character at one end of a piece, or off all the spaces there; whether more than punctuation lost it.
 fn give_way(pieces: &mut Vec<Piece>, i: usize, mark: usize, start: bool) -> bool {
     let mut without = pieces[i].clone();
     without.on[mark] = false;
     match &mut pieces[i].unit {
         Unit::Text(text) => {
+            // No mark can stand beside any of the spaces: one after another each would become a piece.
             let cut = if start {
-                text.chars().next().map_or(0, char::len_utf8)
+                match text.len() - text.trim_start().len() {
+                    0 => text.chars().next().map_or(0, char::len_utf8),
+                    spaces => spaces,
+                }
             } else {
-                text.char_indices().next_back().map_or(0, |(at, _)| at)
+                match text.trim_end().len() {
+                    all if all == text.len() => {
+                        text.char_indices().next_back().map_or(0, |(at, _)| at)
+                    }
+                    words => words,
+                }
             };
             let rest = text.split_off(cut);
-            let first = std::mem::replace(text, rest);
+            let mut first = std::mem::replace(text, rest);
+            first.shrink_to_fit();
             // `text` is now what comes second.
             let (inner, outer) = if start {
                 (std::mem::take(text), first)

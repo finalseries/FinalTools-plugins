@@ -3,8 +3,10 @@ use std::path::Path;
 use gpui::{AppContext as _, TestAppContext};
 
 use super::*;
+use crate::md::{self, Source};
 use crate::pdf::tests::{says, HELLO};
 use crate::pdf::{Area, Paper, Thing};
+use crate::pictures;
 use crate::word::pack::{self, Now, Pack, Parts};
 use crate::word::xml::escape;
 
@@ -61,17 +63,6 @@ fn red(src: &str) -> Option<Vec<u8>> {
     (src == "a.png").then(|| png(4, 2))
 }
 
-fn markdown(blocks: Vec<Block>) -> String {
-    md::write(&Source::new(""), blocks).unwrap().text
-}
-
-fn made(next: Result<Next, String>) -> Made {
-    match next.unwrap() {
-        Next::Made(made) => made,
-        Next::Lay(_) => panic!("it has to be laid out"),
-    }
-}
-
 /// A Word file with this in it.
 fn word_of(inside: &str) -> Editor {
     let pack = Pack::open(pack::new().into()).unwrap();
@@ -91,96 +82,24 @@ fn par(props: &str, text: &str) -> String {
     format!("<w:p><w:pPr>{props}</w:pPr><w:r><w:t>{text}</w:t></w:r></w:p>")
 }
 
-#[test]
-fn markdown_to_word_and_back() {
-    let bytes = docx::make(&blocks(SAMPLE), &red).unwrap();
-    let editor = Editor::open(bytes.into()).unwrap();
-    let back = markdown(of_word(&editor));
-    // What Word has no word for comes back as what it looks like.
-    let same = [
-        "# 标题 *one*\n",
-        "一段**粗的**、*斜的*、~~划掉~~和 `code`，还有[链接](https://a.b/c?d=1&e=2)。",
-        "第二行\n",
-        "## 二级\n",
-        "- 甲\n- 乙\n  1. 里面一\n  2. 里面二\n- 丙\n",
-        "3. 从三开始\n4. 四\n",
-        "☑",
-        "引用 ",
-        "fn a() {\n\tif a < b {}\n}\n```\n",
-        "| 名 | 数 | 中 |",
-        "只有一格",
-        "---\n",
-        "![图片](",
-    ];
-    for part in same {
-        assert!(back.contains(part), "{part}\n————\n{back}");
+fn made(next: Result<Next, String>) -> Made {
+    match next.unwrap() {
+        Next::Made(made) => made,
+        Next::Lay(_) => panic!("it has to be laid out"),
     }
 }
 
-#[test]
-fn a_page_shows_what_is_said_and_runs_nothing() {
-    let page = html::make(&blocks(SAMPLE), "a<b", &red);
-    for part in [
-        "<title>a&lt;b</title>",
-        "<h1>标题 <em>one</em></h1>",
-        "<strong>粗的</strong>",
-        "<a href=\"https://a.b/c?d=1&amp;e=2\">链接</a>",
-        "<br>第二行</p>",
-        "<ol start=\"3\">",
-        "checked disabled> 做完",
-        "if a &lt; b {}",
-        "<td style=\"text-align:right\">1</td>",
-        "<th style=\"text-align:center\">中</th>",
-        "<img src=\"data:image/png;base64,",
-        "alt=\"红\" width=\"4\"",
-    ] {
-        assert!(page.contains(part), "{part}\n————\n{page}");
-    }
-    let bad = "<script>alert(1)</script>\n\n[x](javascript:alert%281%29) ![](https://a.b/t.png)\n";
-    let page = html::make(&blocks(bad), "x", &|_| None);
-    assert!(!page.contains("<script"), "{page}");
-    assert!(!page.contains("href=\"javascript"), "{page}");
-    assert!(!page.contains("<img"), "{page}");
-    // No link within a link, and one end of a line for one.
-    let page = html::make(
-        &blocks("[![x](https://a.b/t.png)](https://c.d)\n"),
-        "x",
-        &|_| None,
+fn word_with_rels(body: &str, rels: &str) -> Editor {
+    let pack = Pack::open(pack::new().into()).unwrap();
+    let mut parts = Parts::new();
+    let main = pack::text(&pack, &parts, &pack.main).unwrap();
+    let main = main.replacen("<w:p/>", body, 1);
+    parts.insert(pack.main.clone(), main.into_bytes().into());
+    parts.insert(
+        "word/_rels/document.xml.rels".into(),
+        rels.as_bytes().into(),
     );
-    assert!(page.contains("<a href=\"https://c.d\">[x]</a>"), "{page}");
-    let page = html::make(&of_text("a\n  b"), "x", &|_| None);
-    assert!(page.contains("<p class=\"kept\">a<br>  b</p>"), "{page}");
-}
-
-#[test]
-fn plain_text_has_the_words_and_the_marks_of_lists() {
-    let text = plain::make(&blocks(SAMPLE));
-    for part in [
-        "标题 one\n\n一段粗的、斜的、划掉和 code，还有链接（https://a.b/c?d=1&e=2）。\n第二行\n",
-        "- 甲\n- 乙\n  1. 里面一\n  2. 里面二\n- 丙\n",
-        "3. 从三开始\n4. 四\n",
-        "[x] 做完\n[ ] 没做\n",
-        "名\t数\t中\na\t1\tb\n",
-        "[红] 完\n",
-    ] {
-        assert!(text.contains(part), "{part}\n————\n{text}");
-    }
-    assert_eq!(plain::make(&[]), "");
-    let code = |text: &str| {
-        let info = String::new();
-        let text = text.into();
-        Block::new(md::Kind::Code { info, text })
-    };
-    let mut all = blocks("- a\n- b\n");
-    if let md::Kind::List(list) = &mut all[0].kind {
-        list.items[0].blocks = vec![code("\nx\ny")];
-        list.items[1].blocks.clear();
-    }
-    assert_eq!(plain::make(&all), "- \n  x\n  y\n- \n");
-    // What ends with spaces or with empty cells keeps them.
-    assert_eq!(plain::make(&[code("a  \n  \nb\t")]), "a  \n  \nb\t\n");
-    let table = blocks("| a | b | c |\n| - | - | - |\n| 1 | | |\n");
-    assert_eq!(plain::make(&table), "a\tb\tc\n1\t\t\n");
+    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
 }
 
 #[test]
@@ -198,16 +117,6 @@ fn plain_text_keeps_picture_words_without_taking_the_file() {
     assert_eq!(made(txt.make()).bytes, "[红] [图片] [缺]\r\n".as_bytes());
     let page = String::from_utf8(made(html.make()).bytes).unwrap();
     assert!(page.contains("data:image/png;base64,"));
-}
-
-#[test]
-fn lines_of_a_source_are_put_together() {
-    let say = |text: &str| plain::make(&blocks::shown(blocks(text)));
-    assert_eq!(say("中文\n接着\n"), "中文接着\n");
-    assert_eq!(say("one\ntwo\n"), "one two\n");
-    assert_eq!(say("---\na: 1\n---\n\n<!-- x -->\n\n字\n"), "字\n");
-    let two = of_text("甲\r\n  乙\r\n\r\n\r\n丙");
-    assert_eq!(plain::make(&two), "甲\n  乙\n\n丙\n");
 }
 
 #[test]
@@ -263,181 +172,6 @@ fn names_get_the_end_they_need() {
     assert_eq!(of("a", Format::Pdf), ("a.pdf".into(), true));
     assert_eq!(of("a.md", Format::Word), ("a.md.docx".into(), true));
     assert_eq!(of("a.htm", Format::Html), ("a.htm".into(), false));
-}
-
-/// Has numbers of two levels: 1. and 1.1.
-fn numbered(inside: &str) -> Editor {
-    let bytes = docx::make(&blocks("1. a\n"), &red).unwrap();
-    let pack = Pack::open(bytes.into()).unwrap();
-    let mut parts = Parts::new();
-    let now = Now {
-        pack: &pack,
-        parts: &mut parts,
-    };
-    let kinds = pack::kind(&pack, now.parts, "numbering").unwrap();
-    let all = now.text(&kinds).unwrap();
-    let all = all.replacen("w:val=\"%2.\"", "w:val=\"%1.%2.\"", 1);
-    let main = now.text(&pack.main).unwrap();
-    let from = main.find("<w:body>").unwrap() + 8;
-    let to = main.rfind("<w:sectPr").unwrap();
-    let main = format!("{}{inside}{}", &main[..from], &main[to..]);
-    now.parts.insert(kinds, all.into_bytes().into());
-    now.parts
-        .insert(pack.main.clone(), main.into_bytes().into());
-    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
-}
-
-fn item(level: usize, text: &str) -> String {
-    par(
-        &format!("<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"1\"/></w:numPr>"),
-        text,
-    )
-}
-
-#[test]
-fn numbers_of_more_levels_are_those_of_their_own() {
-    let all = [(0, "a"), (1, "b"), (1, "c"), (0, "d"), (1, "e")];
-    let all = all.map(|(level, text)| item(level, text)).concat();
-    let back = markdown(of_word(&numbered(&all)));
-    assert_eq!(back, "1. a\n   1. b\n   2. c\n2. d\n   1. e\n");
-}
-
-fn word_with_rels(body: &str, rels: &str) -> Editor {
-    let pack = Pack::open(pack::new().into()).unwrap();
-    let mut parts = Parts::new();
-    let main = pack::text(&pack, &parts, &pack.main).unwrap();
-    let main = main.replacen("<w:p/>", body, 1);
-    parts.insert(pack.main.clone(), main.into_bytes().into());
-    parts.insert(
-        "word/_rels/document.xml.rels".into(),
-        rels.as_bytes().into(),
-    );
-    Editor::open(pack.write(&parts).unwrap().into()).unwrap()
-}
-
-#[test]
-fn word_links_use_the_first_relation_for_each_id() {
-    let ids = ["a", "b", "c", "absent", "a"];
-    let body = ids.map(|id| {
-        format!(r#"<w:p><w:hyperlink r:id="{id}"><w:r><w:t>x</w:t></w:r></w:hyperlink></w:p>"#)
-    });
-    let rels = r#"<Relationships>
-        <Relationship Id="a" Target="../media/a"/>
-        <Relationship Id="a" Target="ignored"/>
-        <Relationship Id="b"/>
-        <Relationship Id="b" Target="ignored"/>
-        <Relationship Id="c" Target="https://a.b/?x=1&amp;y=2" TargetMode="External"/>
-    </Relationships>"#;
-    let editor = word_with_rels(&body.concat(), rels);
-    let blocks = of_word(&editor);
-    assert_eq!(blocks.len(), ids.len());
-    for (block, id) in blocks.iter().zip(ids) {
-        let md::Kind::Paragraph(runs) = &block.kind else {
-            panic!("expected a paragraph");
-        };
-        let href = runs[0].marks.link.as_ref().map(|l| l.href.as_str());
-        assert_eq!(href, editor.address(id).as_deref(), "{id}");
-    }
-}
-
-#[test]
-fn a_new_page_or_column_within_a_paragraph_parts_words() {
-    let brk = |kind: &str| format!("<w:r><w:br w:type=\"{kind}\"/></w:r>");
-    let word = |w: &str| format!("<w:r><w:t>{w}</w:t></w:r>");
-    let (page, column) = (brk("page"), brk("column"));
-    let all = format!(
-        "<w:p>{page}{}{page}{}{column}<w:r><w:br/></w:r>{}{page}</w:p><w:p>{page}</w:p>",
-        word("Hello"),
-        word("World"),
-        word("!")
-    );
-    let said = plain::make(&of_word(&word_of(&all)));
-    assert_eq!(said, "Hello\nWorld\n\n!\n");
-}
-
-fn list(start: Option<u64>, items: Vec<Vec<Block>>) -> Block {
-    let item = |blocks| md::Item {
-        checked: None,
-        blocks,
-        span: Default::default(),
-        mark: Default::default(),
-        indent: Default::default(),
-    };
-    let items = items.into_iter().map(item).collect();
-    Block::new(md::Kind::List(md::List { start, items }))
-}
-
-#[test]
-fn what_is_in_a_cell_keeps_its_pictures_and_marks() {
-    let bytes = docx::make(&blocks("![红](a.png)\n"), &red).unwrap();
-    let whole = Editor::open(bytes.into()).unwrap();
-    let shot = of_word(&whole).remove(0);
-    let bold = || blocks("**b**\n").remove(0);
-    let inner = blocks("| x | y |\n| - | - |\n").remove(0);
-    let all = [
-        blocks("p\n").remove(0),
-        list(
-            Some(3),
-            vec![vec![shot.clone(), list(None, vec![vec![bold()]])], vec![]],
-        ),
-        Block::new(md::Kind::Quote(vec![shot])),
-        inner,
-    ];
-    let runs = blocks::one(&all);
-    let pictures = runs
-        .iter()
-        .filter(|r| matches!(r.what, md::What::Image { .. }));
-    assert_eq!(pictures.count(), 2);
-    assert!(runs
-        .iter()
-        .any(|r| r.marks.bold && r.what == md::What::Text("b".into())));
-    assert_eq!(plain::words(&runs), "p\n3. [图片]\n- b\n4.\n[图片]\nx\ty");
-}
-
-/// The words of the whole Word file, as it is written.
-fn main_of(text: &str, images: Images) -> String {
-    let pack = Pack::open(docx::make(&blocks(text), images).unwrap().into()).unwrap();
-    let mut parts = Parts::new();
-    let now = Now {
-        pack: &pack,
-        parts: &mut parts,
-    };
-    now.text(&pack.main).unwrap().to_string()
-}
-
-#[test]
-fn a_ticked_item_counts() {
-    let mut all = list(Some(1), vec![blocks("a\n"), blocks("b\n"), blocks("c\n")]);
-    if let md::Kind::List(list) = &mut all.kind {
-        list.items[0].checked = Some(true);
-        list.items[2].checked = Some(false);
-    }
-    let bytes = docx::make(&[all], &red).unwrap();
-    let back = markdown(of_word(&Editor::open(bytes.into()).unwrap()));
-    assert_eq!(back, "1. ☑ a\n2. b\n3. ☐ c\n");
-}
-
-#[test]
-fn a_picture_in_a_cell_is_no_wider_than_it() {
-    let big = |_: &str| Some(png(2000, 100));
-    let wide = |text: &str| -> i64 {
-        let main = main_of(text, &big);
-        let from = main.find("<wp:extent cx=\"").unwrap() + 15;
-        main[from..].split('"').next().unwrap().parse().unwrap()
-    };
-    // Between the margins of the paper, and of one of four columns.
-    assert_eq!(wide("![](a.png)\n") / 635, 8306);
-    let table = "| a | b | c | d |\n| - | - | - | - |\n| ![](a.png) | | | |\n";
-    let cell = wide(table) / 635;
-    assert!((1800..=8306 / 4 - 216).contains(&cell), "{cell}");
-    // Of thirty, each has little more than its margins.
-    let table = format!(
-        "|{}\n|{}\n| ![](a.png) |\n",
-        " a |".repeat(30),
-        " - |".repeat(30)
-    );
-    let cell = wide(&table) / 635;
-    assert!((1..=8306 / 30 - 216).contains(&cell), "{cell}");
 }
 
 #[gpui::test]

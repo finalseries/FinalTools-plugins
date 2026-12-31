@@ -248,3 +248,29 @@ fn cancelled_from_the_panel() {
     assert!(folder.names().iter().all(|n| !n.ends_with(".part")));
     run.quit();
 }
+
+#[test]
+fn documents_become_each_other() {
+    let folder = Folder::new("documents");
+    let mut run = Run::open(program(), Record::Empty).0;
+    let notes = folder.0.join("笔记.md");
+    std::fs::write(&notes, "# 标题\n\n一段**粗**字\n").unwrap();
+    let drop = |path: PathBuf| Dropped {
+        name: path.file_name().unwrap().to_str().unwrap().into(),
+        size: std::fs::metadata(&path).unwrap().len(),
+        path,
+    };
+    let done = made(&mut run, vec![drop(notes.clone())], "make12");
+    assert_eq!(says(&done, "job"), "已转成 Word");
+    std::fs::remove_file(&notes).unwrap();
+    let done = made(&mut run, vec![drop(folder.0.join("笔记.docx"))], "make13");
+    assert_eq!(rows(&done)[0].subtitle, "→ 笔记.md");
+    let back = std::fs::read_to_string(&notes).unwrap();
+    assert_eq!(back, "# 标题\n\n一段**粗**字\n");
+    let old = folder.0.join("旧.docx");
+    std::fs::write(&old, [0xD0, 0xCF, 0x11, 0xE0]).unwrap();
+    let done = made(&mut run, vec![drop(old)], "make14");
+    assert!(rows(&done)[0].subtitle.contains("密码"));
+    assert_eq!(folder.names(), ["旧.docx", "笔记.docx", "笔记.md"]);
+    run.quit();
+}

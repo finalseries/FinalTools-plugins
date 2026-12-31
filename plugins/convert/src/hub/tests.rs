@@ -71,6 +71,7 @@ fn it_says_what_came_of_it() {
     let says = |to, results| job(to, results, true).says();
     assert_eq!(says(To::Jpg, vec![made(), made()]), "已转成 JPG");
     assert_eq!(says(To::OnePdf, vec![made(), None]), "已转成一个 PDF");
+    assert_eq!(says(To::Html, vec![made()]), "已转成网页");
     assert_eq!(
         says(To::Jpg, vec![made(), failed(), failed()]),
         "有 2 个没有转成"
@@ -132,7 +133,7 @@ fn it_says_it_shorter_on_the_ring() {
 
 #[test]
 fn everything_has_its_own_place_on_the_ring() {
-    let some: [&[&str]; 10] = [
+    let some: [&[&str]; 14] = [
         &["a.heic"],
         &["a.heic", "b.png"],
         &["a.pdf"],
@@ -143,6 +144,10 @@ fn everything_has_its_own_place_on_the_ring() {
         &["a.mp4", "b.mov"],
         &["a.ogg"],
         &["a.mp4", "b.wav"],
+        &["a.docx"],
+        &["a.md"],
+        &["a.txt"],
+        &["a.docx", "b.md"],
     ];
     for files in some {
         let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();

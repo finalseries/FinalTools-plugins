@@ -2,7 +2,7 @@
 //! when it is whole, so a name never stands for half a file.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -185,13 +185,36 @@ pub(crate) fn take_away(file: &Path) {
 }
 
 /// A new folder that is gone with this unless it is to be kept, with the files that were made for it and no others.
-struct Folder {
+pub struct Folder {
     path: PathBuf,
     made: Vec<PathBuf>,
-    keep: bool,
+    pub keep: bool,
 }
 
 impl Folder {
+    /// For the pictures of what is made of `from`.
+    pub fn beside(from: &Path) -> Result<Folder> {
+        let stem = from.file_stem().unwrap_or_default().to_string_lossy();
+        let folder = from.parent().unwrap_or(Path::new("."));
+        Folder::new(folder, &format!("{stem}.files"))
+    }
+
+    pub fn name(&self) -> String {
+        let name = self.path.file_name().unwrap_or_default();
+        name.to_string_lossy().into_owned()
+    }
+
+    /// A new file in it, that came with `from`.
+    pub fn put(&mut self, name: &str, bytes: &[u8], from: &Path) -> Result<()> {
+        let to = self.path.join(name);
+        let mut file = fs::File::create_new(&to)?;
+        self.made.push(to.clone());
+        file.write_all(bytes)?;
+        drop(file);
+        mark(&[from], &to);
+        Ok(())
+    }
+
     fn new(beside: &Path, stem: &str) -> Result<Folder> {
         for n in 0..NAMES {
             let path = beside.join(name(stem, n, None));

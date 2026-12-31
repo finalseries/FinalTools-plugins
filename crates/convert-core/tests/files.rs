@@ -324,7 +324,8 @@ fn what_is_not_whole_fails_and_leaves_nothing() {
 #[test]
 fn cancelled_in_the_middle_leaves_nothing() {
     let room = Room::new();
-    let pages = vec![Dots::corners(SIZE); 40];
+    // So many that it is not done before this is awake again on a busy computer.
+    let pages = vec![Dots::corners(SIZE); 1000];
     let file = room.put("scan.tif", make::tiff(&pages, None));
     let cancel = AtomicBool::new(false);
     let done = Mutex::new(Vec::new());
@@ -337,7 +338,7 @@ fn cancelled_in_the_middle_leaves_nothing() {
             });
         });
         let folder = room.0.join("scan");
-        while !folder.join("scan-02.png").exists() {
+        while !folder.join("scan-0002.png").exists() {
             assert!(done.lock().unwrap().is_empty(), "it was too fast to see");
             std::hint::spin_loop();
         }
@@ -874,4 +875,95 @@ fn a_locked_pdf_says_so() {
     assert!(!doc.was_encrypted());
     assert!(text(&doc, doc.page_iter().next().unwrap()).contains("Locked 2"));
     made(&open, To::Png);
+}
+
+const ZONE: &str = "[ZoneTransfer]\r\nZoneId=3\r\n";
+const NOTES: &str = "---\ntitle: x\n---\n\n# 标题\n\n**粗**的一段，[链接](https://a.b/c)。\n\n- 甲\n- 乙\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n![红](图%201.png)\n";
+
+/// What a Word file says, in words alone.
+fn said(path: &Path) -> String {
+    let editor = documents::word::Editor::open(fs::read(path).unwrap().into()).unwrap();
+    documents::plain::make(&documents::blocks::of_word(&editor))
+}
+
+#[test]
+fn markdown_becomes_word_a_page_and_text() {
+    let room = Room::new();
+    room.put("图 1.png", make::png(&Dots::corners(SIZE), Png::default()));
+    let notes = room.put("笔记.md", NOTES);
+    let word = made(&notes, To::Word);
+    assert_eq!(word, room.0.join("笔记.docx"));
+    let words = said(&word);
+    for part in ["标题", "粗的一段", "- 甲", "1\t2", "[图片]"] {
+        assert!(words.contains(part), "{part}\n{words}");
+    }
+    assert!(!words.contains("title"));
+    let page = fs::read_to_string(made(&notes, To::Html)).unwrap();
+    assert!(page.contains("<h1>标题</h1>") && page.contains("<title>笔记</title>"));
+    // It is one file.
+    assert!(page.contains("src=\"data:image/png;base64,"));
+    let text = fs::read_to_string(made(&notes, To::Text)).unwrap();
+    assert!(text.starts_with("标题\r\n") && text.contains("（https://a.b/c）"));
+    assert_eq!(fs::read_to_string(&notes).unwrap(), NOTES);
+    let names = ["图 1.png", "笔记.docx", "笔记.html", "笔记.md", "笔记.txt"];
+    assert_eq!(room.names(), names);
+}
+
+#[test]
+fn a_word_file_becomes_markdown_with_its_pictures_beside_it() {
+    let room = Room::new();
+    let red = room.put("图 1.png", make::png(&Dots::corners(SIZE), Png::default()));
+    let word = made(&room.put("笔 记.md", NOTES), To::Word);
+    fs::remove_file(red).unwrap();
+    fs::remove_file(room.0.join("笔 记.md")).unwrap();
+    // Somebody has a folder of that name.
+    fs::create_dir(room.0.join("笔 记.files")).unwrap();
+    fs::write(format!("{}:Zone.Identifier", word.display()), ZONE).unwrap();
+    let text = fs::read_to_string(made(&word, To::Markdown)).unwrap();
+    for part in [
+        "# 标题\n",
+        "**粗**的一段，[链接](https://a.b/c)",
+        "- 甲\n- 乙\n",
+    ] {
+        assert!(text.contains(part), "{part}\n{text}");
+    }
+    let picture = room.0.join("笔 记.files (1)/1.png");
+    assert!(text.contains("](笔%20记.files%20%281%29/1.png)"), "{text}");
+    has_corners(&picture, "of the Word file");
+    let zone = fs::read_to_string(format!("{}:Zone.Identifier", picture.display())).unwrap();
+    assert_eq!(zone, ZONE);
+    assert_eq!(names(&room.0.join("笔 记.files")).len(), 0);
+    // And back: the picture is found where it leads.
+    let page = made(&room.0.join("笔 记.md"), To::Html);
+    assert!(fs::read_to_string(page).unwrap().contains("data:image/png"));
+}
+
+#[test]
+fn text_becomes_word_in_whatever_it_is_written() {
+    let room = Room::new();
+    let gbk: &[u8] =
+        b"\xd6\xd0\xce\xc4\xb5\xc4\xd2\xbb\xb6\xce\xce\xc4\xd7\xd6\r\n\xb5\xda\xb6\xfe\xd0\xd0\r\n";
+    let words = said(&made(&room.put("旧.txt", gbk), To::Word));
+    assert_eq!(words, "中文的一段文字\n第二行\n");
+    assert_eq!(said(&made(&room.put("空.txt", ""), To::Word)), "");
+    let page = made(&room.put("a.txt", "a <b>\n"), To::Html);
+    assert!(fs::read_to_string(page).unwrap().contains("a &lt;b&gt;"));
+}
+
+#[test]
+fn what_is_no_document_says_so_and_leaves_nothing() {
+    let room = Room::new();
+    let no_text = room.put("a.txt", b"\0\x01\x02\0\xff");
+    assert!(matches!(failed(&no_text, To::Word), Failed::Unknown));
+    let locked = room.put("b.docx", [0xD0, 0xCF, 0x11, 0xE0, 0, 0]);
+    match failed(&locked, To::Markdown) {
+        Failed::Told(why) => assert!(why.contains("密码"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let broken = room.put("c.docx", "PK");
+    assert!(matches!(failed(&broken, To::Text), Failed::Told(_)));
+    // What it cannot become it does not become.
+    let word = room.put("d.docx", "PK");
+    assert!(matches!(failed(&word, To::Mp4), Failed::NoFfmpeg));
+    assert_eq!(room.names(), ["a.txt", "b.docx", "c.docx", "d.docx"]);
 }

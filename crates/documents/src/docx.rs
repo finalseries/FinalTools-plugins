@@ -1,18 +1,20 @@
 //! Blocks as a Word file, in the styles a new one has.
 
-use super::blocks::flat;
-use super::Images;
+use crate::blocks::flat;
 use crate::md::{Align, Block, Inline, Kind, List, Marks, What};
 use crate::photo;
 use crate::word::edit::drawing;
 use crate::word::pack::{self, Now, Pack, Parts};
 use crate::word::xml::escape;
+use crate::Images;
 
 const NUMBERING: &str =
     "application/vnd.openxmlformats-officedocument.wordprocessingml.numbering+xml";
 const W: &str = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
 /// Between the margins of a new file, in twentieths of a point.
 const ROOM: i32 = 8306;
+/// The last number of a list in Word.
+const MOST: u64 = 32767;
 /// How far a level of a list is indented.
 const STEP: i32 = 420;
 /// The margin of a cell at its left and at its right.
@@ -189,7 +191,7 @@ impl Writer<'_> {
                 None => ("bullet", ["•", "◦", "▪"][i % 3].to_owned()),
                 Some(_) => ("decimal", format!("%{}.", i + 1)),
             };
-            let first = start.filter(|_| i == level).unwrap_or(1).min(32767);
+            let first = start.filter(|_| i == level).unwrap_or(1);
             let left = STEP * (i as i32 + 1);
             kind += &format!("<w:lvl w:ilvl=\"{i}\"><w:start w:val=\"{first}\"/><w:numFmt w:val=\"{format}\"/><w:lvlText w:val=\"{text}\"/><w:lvlJc w:val=\"left\"/><w:pPr><w:ind w:left=\"{left}\" w:hanging=\"{STEP}\"/></w:pPr></w:lvl>");
         }
@@ -203,7 +205,13 @@ impl Writer<'_> {
 
     fn list(&mut self, list: &List, at: At) {
         let level = at.level.min(8);
-        let id = self.number(list.start, level);
+        // Word counts no further: there the numbers are text.
+        let count = list.items.len() as u64;
+        let far = list.start.filter(|n| n.saturating_add(count) > MOST + 1);
+        let id = match far {
+            None => self.number(list.start, level),
+            Some(_) => 0,
+        };
         let inner = At {
             indent: at.indent + STEP,
             level: at.level + 1,
@@ -211,7 +219,7 @@ impl Writer<'_> {
         };
         let left = inner.indent;
         let indent = format!("<w:ind w:left=\"{left}\" w:hanging=\"{STEP}\"/>");
-        for item in &list.items {
+        for (n, item) in list.items.iter().enumerate() {
             // The mark stands before the first paragraph, and before nothing when the item begins with another block.
             let (first, rest) = match item.blocks.split_first() {
                 Some((block, rest)) => match &block.kind {
@@ -226,6 +234,16 @@ impl Writer<'_> {
                 "<w:numPr><w:ilvl w:val=\"{level}\"/><w:numId w:val=\"{id}\"/></w:numPr>{after}"
             );
             let mark = item.checked.map(|done| if done { "☑" } else { "☐" });
+            if let Some(start) = far {
+                let number = start.saturating_add(n as u64);
+                let mark = mark.map_or(String::new(), |mark| format!("{mark} "));
+                let mark = format!(
+                    "<w:r><w:t>{number}.</w:t><w:tab/><w:t xml:space=\"preserve\">{mark}</w:t></w:r>{runs}"
+                );
+                self.par(after, &indent, "", &mark);
+                self.blocks(rest, inner);
+                continue;
+            }
             match mark {
                 // A box stands where the dot would, and after a number: the items below it count on.
                 Some(mark) if list.start.is_none() => {
@@ -428,7 +446,7 @@ mod tests {
         let mut editor = Editor::open(bytes.into()).unwrap();
         assert!(editor.set_link("https://example.org/?x=1&y=2"));
         let editor = Editor::open(editor.write().unwrap().into()).unwrap();
-        let blocks = super::super::blocks::of_word(&editor);
+        let blocks = crate::blocks::of_word(&editor);
         let Kind::Paragraph(runs) = &blocks[0].kind else {
             panic!()
         };

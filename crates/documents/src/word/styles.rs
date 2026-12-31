@@ -610,10 +610,11 @@ fn level(e: &El) -> Level {
         look.remove("w:rFonts");
     }
     Level {
+        // ECMA-376 part 1, 17.9.25: it is 0 where it is not said.
         start: e
             .find("w:start")
             .and_then(|s| s.number("w:val"))
-            .unwrap_or(1),
+            .unwrap_or(0),
         format,
         text,
         props: e.find("w:pPr").cloned().into_iter().collect(),
