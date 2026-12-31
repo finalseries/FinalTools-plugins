@@ -10,7 +10,7 @@
 use std::fmt;
 
 use crate::url::{self, Url};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::version::Version;
@@ -33,6 +33,10 @@ pub const MAX_SERVICE: usize = 64;
 pub const MAX_TOOLS: usize = 32;
 pub const MAX_TOOL: usize = 128;
 pub const MAX_DOMAIN: usize = 253;
+/// Characters of a text the person brought along that a plug-in may ask to be asked about ([`Answers::attached`]).
+pub const MAX_ATTACHED: u16 = 2_000;
+/// Characters of what is typed that one with `"typed": "latin"` is asked about ([`Answers::takes_typed`]).
+pub const TYPED_LATIN: std::ops::RangeInclusive<usize> = 3..=48;
 
 /// The file as written.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +95,10 @@ pub struct Manifest {
     /// this passes it over.
     #[serde(default, skip_serializing_if = "is_no")]
     pub settings: bool,
+    /// Whether it answers in the result list, before it is opened ([`crate::process::ToProcess::Ask`]), and what it is asked
+    /// about. A host from before this passes it over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<Answers>,
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -109,6 +117,51 @@ pub struct Manifest {
     /// asked. Such a plug-in is not ended for its removal either.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub removal: Option<String>,
+}
+
+/// What a plug-in is asked about beside the text after its keyword, which it always is. It is told no other text.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answers {
+    /// The text the person had selected or copied when the input window came up, where it is of no more characters than this:
+    /// 1 to [`MAX_ATTACHED`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attached: Option<u16>,
+    /// What is typed without a keyword, where it is of this kind. One of a later host's is as none.
+    #[serde(default, deserialize_with = "known", skip_serializing_if = "Option::is_none")]
+    pub typed: Option<Typed>,
+}
+
+/// A kind of typed text that a plug-in is asked about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Typed {
+    /// A word or a few in basic Latin letters.
+    Latin,
+}
+
+fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Typed>, D::Error> {
+    // Serde would also take `{"latin":null}` for it.
+    let kind = Some(Value::deserialize(from)?).filter(Value::is_string);
+    Ok(kind.and_then(|kind| Typed::deserialize(kind).ok()))
+}
+
+impl Answers {
+    /// Whether it is asked about this text the person brought along. White space at either end does not count.
+    pub fn takes_attached(&self, text: &str) -> bool {
+        let text = text.trim();
+        !text.is_empty() && self.attached.is_some_and(|most| text.chars().nth(most.into()).is_none())
+    }
+
+    /// Whether it is asked about this text, typed without a keyword. White space at either end does not count.
+    pub fn takes_typed(&self, text: &str) -> bool {
+        let text = text.trim();
+        match self.typed {
+            Some(Typed::Latin) => {
+                TYPED_LATIN.contains(&text.len()) && text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'-' | b'\''))
+            }
+            None => false,
+        }
+    }
 }
 
 /// A use of the person's account that FinalTools gives passes for.
@@ -172,6 +225,7 @@ pub struct Plugin {
     pub gauges: bool,
     pub strip: bool,
     pub settings: bool,
+    pub answers: Option<Answers>,
     pub icon: Option<String>,
     pub app: Option<App>,
     pub account: Option<AccountUse>,
@@ -207,6 +261,7 @@ impl Plugin {
             gauges: self.gauges,
             strip: self.strip,
             settings: self.settings,
+            answers: self.answers,
             icon: self.icon.clone(),
             app: self.app.clone(),
             account: self.account,
@@ -333,6 +388,8 @@ pub enum Refusal {
     Entry,
     /// It lists permissions, which this host API has none of.
     Permissions,
+    /// `attached` is 0 or over [`MAX_ATTACHED`].
+    Answers,
     Icon,
     /// The service or a tool is not a name of one, or there are no tools, too many, or a repeat.
     App,
@@ -356,6 +413,7 @@ impl fmt::Display for Refusal {
             Refusal::Amounts => write!(f, "amounts must be at most {MAX_AMOUNTS} distinct units of 1 to {MAX_KEYWORD} characters without spaces or digits"),
             Refusal::Entry => write!(f, "entry is not a plain .exe file name"),
             Refusal::Permissions => write!(f, "permissions are not part of host API {API}: a plug-in runs with everything the person can do"),
+            Refusal::Answers => write!(f, "answers.attached is not 1 to {MAX_ATTACHED}"),
             Refusal::Icon => write!(f, "icon is not a plain .png file name"),
             Refusal::App => write!(f, "app is not a service of 1 to {MAX_SERVICE} of a-z, 0-9, _ and - with 1 to {MAX_TOOLS} distinct tools of 1 to {MAX_TOOL} of A-Z, 0-9 and _"),
             Refusal::Removal => write!(f, "removal is empty, longer than {MAX_DESCRIPTION} characters, or has control characters or outer spaces"),
@@ -418,6 +476,9 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
     if lists_anything(&m.permissions) {
         return Err(Refusal::Permissions);
     }
+    if m.answers.and_then(|a| a.attached).is_some_and(|most| !(1..=MAX_ATTACHED).contains(&most)) {
+        return Err(Refusal::Answers);
+    }
     if let Some(icon) = &m.icon {
         if !is_plain_file(icon, "png") {
             return Err(Refusal::Icon);
@@ -451,6 +512,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         gauges: m.gauges,
         strip: m.strip,
         settings: m.settings,
+        answers: m.answers,
         icon: m.icon.clone(),
         app: m.app.clone(),
         account: m.account,
@@ -506,6 +568,7 @@ mod tests {
             gauges: true,
             strip: true,
             settings: true,
+            answers: Some(Answers { attached: Some(MAX_ATTACHED), typed: Some(Typed::Latin) }),
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
@@ -525,6 +588,87 @@ mod tests {
         assert_eq!(with(r#""of a later host""#), Ok(Some(AccountUse::Unknown)));
         assert_eq!(with("null"), Ok(None));
         assert!(!encode(&Manifest { account: None, ..good() }).contains("account"), "what is not there is not written");
+    }
+
+    #[test]
+    fn what_it_answers_is_bounded_and_a_kind_of_a_later_host_is_none() {
+        let with = |value: &str| {
+            let mut whole = serde_json::to_value(good()).unwrap();
+            whole["answers"] = serde_json::from_str(value).unwrap();
+            decode(&whole.to_string()).map(|p| p.answers)
+        };
+        let answers = |attached, typed| Ok(Some(Answers { attached, typed }));
+        assert_eq!(with(r#"{"attached":2000,"typed":"latin"}"#), answers(Some(2000), Some(Typed::Latin)));
+        assert_eq!(with(r#"{"attached":1}"#), answers(Some(1), None));
+        assert_eq!(with("{}"), answers(None, None), "after its keyword alone");
+        assert_eq!(with("null"), Ok(None));
+        for later in [r#""kana""#, r#"["latin","kana"]"#, r#"{"latin":null}"#, "7", "null"] {
+            assert_eq!(with(&format!(r#"{{"typed":{later},"files":true}}"#)), answers(None, None), "{later}");
+        }
+        for bad in [0, 2001, u16::MAX] {
+            assert_eq!(with(&format!(r#"{{"attached":{bad}}}"#)), Err(Refusal::Answers), "{bad}");
+        }
+        for bad in [r#"{"attached":-1}"#, r#"{"attached":65536}"#, r#"{"attached":"all"}"#, "true"] {
+            assert_eq!(with(bad), Err(Refusal::Json), "{bad}");
+        }
+        assert!(!encode(&Manifest { answers: None, ..good() }).contains("answers"), "what is not there is not written");
+        let none = serde_json::to_string(&Answers::default()).unwrap();
+        assert_eq!(none, "{}");
+    }
+
+    #[test]
+    fn what_is_typed_is_asked_about_where_it_looks_like_words_in_latin_letters() {
+        let latin = Answers { typed: Some(Typed::Latin), ..Answers::default() };
+        let (longest, longer) = ("a".repeat(48), "a".repeat(49));
+        for (text, asked) in [
+            ("love", true),
+            ("  love\t", true),
+            ("abc", true),
+            ("give up", true),
+            ("well-known", true),
+            ("don't", true),
+            ("ABC", true),
+            (longest.as_str(), true),
+            (longer.as_str(), false),
+            ("ab", false),
+            (" ab ", false),
+            ("", false),
+            ("   ", false),
+            ("-able", false),
+            ("'tis", false),
+            ("win11", false),
+            ("a.b", false),
+            ("c:\\", false),
+            ("don’t", false),
+            ("café", false),
+            ("give\tup", false),
+            ("give\nup", false),
+            ("苹果树", false),
+        ] {
+            assert_eq!(latin.takes_typed(text), asked, "{text:?}");
+            assert!(!Answers { attached: Some(2000), typed: None }.takes_typed(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_text_brought_along_is_asked_about_up_to_its_length_in_characters() {
+        let upto = |attached| Answers { attached, typed: Some(Typed::Latin) };
+        for (most, text, asked) in [
+            (Some(5), "hello", true),
+            (Some(5), " \nhello\r\n", true),
+            (Some(5), "hello!", false),
+            (Some(5), "一二三四五", true),
+            (Some(5), "一二三四五六", false),
+            (Some(5), "a\nb", true),
+            (Some(5), "", false),
+            (Some(5), " \n\u{3000}", false),
+            (Some(1), "x", true),
+            (Some(1), "xy", false),
+            (None, "hello", false),
+        ] {
+            assert_eq!(upto(most).takes_attached(text), asked, "{most:?} {text:?}");
+        }
+        assert!(upto(Some(MAX_ATTACHED)).takes_attached(&"词".repeat(2000)) && !upto(Some(MAX_ATTACHED)).takes_attached(&"词".repeat(2001)));
     }
 
     #[test]

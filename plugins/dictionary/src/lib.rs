@@ -7,6 +7,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+mod answer;
 mod kept;
 mod kinds;
 mod panel;
@@ -22,6 +23,7 @@ mod win;
 
 use std::time::Instant;
 
+use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{Level, RecordOutcome, ToPlugin};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
@@ -29,6 +31,8 @@ use ft_plugin_guest::{Host, Plugin};
 use panel::{Books, Desktop, Panel, Timed};
 
 struct Windows {
+    /// There while looking words up on the net is off.
+    offline: std::path::PathBuf,
     player: sound::Player,
     began: Instant,
 }
@@ -58,6 +62,19 @@ impl Desktop for Windows {
         win::east()
     }
 
+    fn is_offline(&self) -> bool {
+        self.offline.exists()
+    }
+
+    fn set_offline(&self, off: bool) {
+        // Told again with the next record, where this fails.
+        let _ = match (off, self.is_offline()) {
+            (true, false) => std::fs::write(&self.offline, []),
+            (false, true) => std::fs::remove_file(&self.offline),
+            _ => Ok(()),
+        };
+    }
+
     fn millis(&self) -> u64 {
         self.began.elapsed().as_millis() as u64
     }
@@ -75,6 +92,7 @@ impl Dictionary {
             let remote = host.remote();
             let silent = move || remote.notify("放不出发音，请检查扬声器", Level::Warning);
             let windows = Windows {
+                offline: host.data_dir().join("offline"),
                 player: sound::Player::new(silent),
                 began: Instant::now(),
             };
@@ -88,6 +106,11 @@ impl Dictionary {
 impl Plugin for Dictionary {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         self.with(host, |p| p.hear(message, payload));
+    }
+
+    fn ask(&mut self, ask: u32, text: &str, from: AskFrom, host: &mut Host) {
+        let answer = self.with(host, |p| p.answer(text, from));
+        host.answer(ask, answer);
     }
 
     fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {

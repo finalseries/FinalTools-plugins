@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ft_plugin_core::manifest;
+use ft_plugin_core::process::{AskFrom, MAX_ASK};
 use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, FromPlugin, HttpOutcome, PassOutcome, PictureId, RecordOutcome, RequestId, SaveOutcome, ToPlugin, ToolOutcome, WriteOutcome};
 use ft_plugin_core::settings::{Page, Value};
 use ft_plugin_core::strip::Act;
@@ -39,6 +40,7 @@ pub(crate) enum Outgoing {
     Shown,
     Strip(Act),
     Stays(bool),
+    Ask { ask: u32, text: String, from: AskFrom },
     Removing,
 }
 
@@ -130,8 +132,8 @@ pub(crate) struct Session {
     app: Option<AppState>,
     /// How the person's account stands for the plug-in; none for one that does not use it, whose passes are refused.
     account: Option<AccountState>,
-    /// The plug-in is handling an event and has not opened a window for it, with `Reveal`, `Connect` or `SignIn`, nor had the
-    /// person asked, with `Pass`.
+    /// The plug-in is handling an event and has not opened a window for it, with `Reveal`, `Connect` or `SignIn`, nor gone back to
+    /// the one before with `Paste`, nor had the person asked, with `Pass`.
     may_show: bool,
     /// The request the plug-in was handed the answer to last, if the last thing it was handed is one.
     answered: Option<RequestId>,
@@ -140,6 +142,12 @@ pub(crate) struct Session {
     unheard: Vec<Typed>,
     /// The person is yet to be told that something was not.
     untold: bool,
+    /// The number of the newest question, until it is answered.
+    asked: Option<u32>,
+    /// That of the last one the plug-in has taken up, 0 for none, and of the one it was handed last and has not.
+    heard: u32,
+    asking: Option<u32>,
+    next_ask: u32,
     /// It was asked about its removal, and has not answered.
     removing: bool,
     /// It was told at its start whether it is kept running. Only then may it ask for that, or open a window of its own accord.
@@ -174,6 +182,10 @@ impl Session {
             answered: None,
             unheard: Vec::new(),
             untold: false,
+            asked: None,
+            heard: 0,
+            asking: None,
+            next_ask: 1,
             removing: false,
             may_stay: false,
             own_window: false,
@@ -235,6 +247,7 @@ impl Session {
         if let Some(s) = &mut self.settings {
             s.opening = matches!(next, Outgoing::Message(ToPlugin::SettingsOpen { .. }, _));
         }
+        self.asking = if let Outgoing::Ask { ask, .. } = &next { Some(*ask) } else { None };
         self.taken = false;
         Some(next)
     }
@@ -245,6 +258,7 @@ impl Session {
         if let Some(s) = &mut self.settings {
             s.told |= std::mem::take(&mut s.opening);
         }
+        self.heard = self.asking.take().unwrap_or(self.heard);
         !std::mem::replace(&mut self.taken, true)
     }
 
@@ -267,15 +281,16 @@ impl Session {
         waiting + bytes <= self.payload_limit()
     }
 
-    /// The panel opens. Without a record the program keeps none. Nothing when it is open.
-    pub(crate) fn open(&mut self, record: Option<Record>) {
+    /// The panel opens, from the answer of this number if from one. Without a record the program keeps none. Nothing when it is
+    /// open.
+    pub(crate) fn open(&mut self, answer: Option<u32>, record: Option<Record>) {
         if self.open {
             return;
         }
         self.open = true;
         let (record, bytes, saves) = self.told_record(record);
         self.saves = saves;
-        self.send(ToPlugin::Open { api: API, record, app: self.app, account: self.account }, bytes);
+        self.send(ToPlugin::Open { api: API, record, app: self.app, account: self.account, answer }, bytes);
     }
 
     /// What the plug-in is told of its record, with the payload, and whether what it saves then is kept.
@@ -404,6 +419,7 @@ impl Session {
     /// The plug-in ends: nothing more is handed to it, and it waits for nothing.
     pub(crate) fn drop_waiting(&mut self) {
         self.untold = false;
+        self.asked = None;
         self.queue.clear();
         self.requests.clear();
     }
@@ -448,6 +464,20 @@ impl Session {
     pub(crate) fn stays(&mut self, on: bool) {
         self.queue.retain(|o| !matches!(o, Outgoing::Stays(_)));
         self.queue.push_back(Outgoing::Stays(on));
+    }
+
+    /// The question's number, when it is one to ask. In place of one that waits still.
+    pub(crate) fn ask(&mut self, text: &str, from: AskFrom) -> Option<u32> {
+        let text = text.trim();
+        if text.is_empty() || text.chars().nth(MAX_ASK).is_some() {
+            return None;
+        }
+        let ask = self.next_ask;
+        self.next_ask += 1;
+        self.asked = Some(ask);
+        self.queue.retain(|o| !matches!(o, Outgoing::Ask { .. }));
+        self.queue.push_back(Outgoing::Ask { ask, text: text.to_string(), from });
+        Some(ask)
     }
 
     pub(crate) fn removing(&mut self) {
@@ -707,6 +737,11 @@ impl Session {
             self.removing &= !asked;
             return Ok(asked.then_some(Action::Removal { go }));
         }
+        if let FromPlugin::Answer { ask, answer } = message {
+            // To the newest question, once, and not before the plug-in has it: a number may be guessed.
+            let counts = self.heard == ask && self.asked.take_if(|asked| *asked == ask).is_some();
+            return Ok(counts.then_some(Action::Answer { ask, answer }));
+        }
         if let FromPlugin::Stay { on } = message {
             return Ok(self.may_stay.then_some(Action::Stay { on }));
         }
@@ -742,7 +777,7 @@ impl Session {
                 FromPlugin::Write { request, .. } => self.answer(Pending::Write.failed(request)),
                 FromPlugin::Http { request, .. } => self.answer(Pending::Http.failed(request)),
                 FromPlugin::Tool { request, .. } => self.answer(Pending::Tool.failed(request)),
-                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Close => Ok(None),
+                FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Paste | FromPlugin::Answer { .. } | FromPlugin::Connect | FromPlugin::Pass { .. } | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Close => Ok(None),
             };
         }
         let action = match message {
@@ -790,6 +825,14 @@ impl Session {
                     None => return Err(Fault::Reveal(file)),
                 }
             }
+            FromPlugin::Paste => {
+                // The clipboard's text ends at a NUL: what is behind one would be lost.
+                let Some(text) = std::str::from_utf8(payload).ok().filter(|t| !t.contains('\0')) else { return Err(Fault::Message(protocol::Fault::Paste)) };
+                if !self.taken || !std::mem::take(&mut self.may_show) {
+                    return Ok(None);
+                }
+                Action::Paste { text: text.to_string() }
+            }
             FromPlugin::Tool { request, .. } if self.app.is_none() => return self.answer(ToPlugin::Tool { request, outcome: ToolOutcome::Refused }),
             FromPlugin::Tool { request, .. } if payload.len() > protocol::MAX_ARGUMENTS => {
                 return self.answer(ToPlugin::Tool { request, outcome: ToolOutcome::TooLarge });
@@ -805,7 +848,7 @@ impl Session {
             FromPlugin::Notify { text, level } => Action::Notify { text, level },
             FromPlugin::Pass { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Save { .. } => return Ok(None),
             FromPlugin::Front if self.tree.as_ref().is_some_and(Tree::is_window) => Action::Front,
-            FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened => return Ok(None),
+            FromPlugin::Front | FromPlugin::Answer { .. } | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened => return Ok(None),
             FromPlugin::Close => {
                 self.shut(false);
                 Action::Close
@@ -824,7 +867,7 @@ fn has_extension(name: &str, extension: &str) -> bool {
 fn asks(message: &FromPlugin) -> Option<RequestId> {
     match message {
         FromPlugin::Read { request, .. } | FromPlugin::Write { request, .. } | FromPlugin::Http { request, .. } | FromPlugin::Save { request } | FromPlugin::Tool { request, .. } | FromPlugin::Pass { request } => Some(*request),
-        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Notify { .. } | FromPlugin::Close => None,
+        FromPlugin::Ui { .. } | FromPlugin::Picture { .. } | FromPlugin::Reveal { .. } | FromPlugin::Paste | FromPlugin::Answer { .. } | FromPlugin::Connect | FromPlugin::SignIn | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Front | FromPlugin::Removal { .. } | FromPlugin::Stay { .. } | FromPlugin::Opened | FromPlugin::Notify { .. } | FromPlugin::Close => None,
     }
 }
 
@@ -845,7 +888,7 @@ fn too_many_lines(tree: Option<&Tree>, event: &Event) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_plugin_core::protocol::{Level, Method};
+    use ft_plugin_core::protocol::{Answer, Level, Method};
     use ft_plugin_core::ui::Node;
 
     fn tree() -> Tree {
@@ -874,8 +917,8 @@ mod tests {
     /// Opened, with its tree, and nothing waiting.
     fn opened() -> Session {
         let mut s = Session::new(Limits::default());
-        s.open(Some(Record::Empty));
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty), app: None, account: None });
+        s.open(None, Some(Record::Empty));
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: Some(RecordOutcome::Empty), app: None, account: None, answer: None });
         assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(tree())));
         s.done();
         s
@@ -1020,6 +1063,100 @@ mod tests {
         assert_eq!(s.receive(FromPlugin::Reveal { file: FileId(99) }, &[]), Err(Fault::Reveal(FileId(99))));
     }
 
+    #[test]
+    fn a_question_is_answered_once_by_its_number_and_only_the_newest() {
+        let mut s = Session::new(Limits::default());
+        let said = |ask, answer: Option<Answer>| FromPlugin::Answer { ask, answer };
+        let love = || Some(Answer { title: "love".into(), text: "爱".into(), ..Answer::default() });
+        assert_eq!(ask(&mut s, said(0, love())), None, "nobody asked");
+        assert_eq!(ask(&mut s, said(1, love())), None, "nor for that");
+        assert_eq!(s.ask(" lov\n", AskFrom::Typed), Some(1));
+        assert_eq!(ask(&mut s, said(1, love())), None, "a guess, sent before it was asked");
+        assert_eq!(s.hand_over(), Some(Outgoing::Ask { ask: 1, text: "lov".into(), from: AskFrom::Typed }));
+        assert_eq!(ask(&mut s, said(1, love())), None, "nor has it taken it up");
+        assert!(s.take_up());
+        s.done();
+        assert_eq!(ask(&mut s, said(2, love())), None, "a number to come");
+        assert_eq!(ask(&mut s, said(1, love())), Some(Action::Answer { ask: 1, answer: love() }), "with no panel, and after it was done with the question");
+        assert_eq!(ask(&mut s, said(1, None)), None, "once");
+        // Two more while it is at work with one: the first of those is never told.
+        assert_eq!(s.ask("love", AskFrom::Attached), Some(2));
+        assert_eq!(s.hand_over(), Some(Outgoing::Ask { ask: 2, text: "love".into(), from: AskFrom::Attached }));
+        assert_eq!((s.ask("lover", AskFrom::Keyword), s.ask("lovers", AskFrom::Keyword)), (Some(3), Some(4)));
+        assert!(s.take_up());
+        assert_eq!(ask(&mut s, said(2, love())), None, "late: another was asked since");
+        assert_eq!(ask(&mut s, said(4, love())), None, "that one is on its way still");
+        assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Ask { ask: 4, text: "lovers".into(), from: AskFrom::Keyword }), None));
+        assert!(s.take_up());
+        assert_eq!(ask(&mut s, said(3, love())), None);
+        assert_eq!(ask(&mut s, said(4, None)), Some(Action::Answer { ask: 4, answer: None }), "nothing to say is an answer");
+        let long = Some(Answer { text: "x".repeat(protocol::MAX_ANSWER + 1), ..love().unwrap() });
+        assert_eq!(s.receive(said(4, long), &[]), Err(Fault::Message(protocol::Fault::Answer)));
+        assert_eq!(s.receive(said(4, Some(Answer { title: "a\u{1b}".into(), ..Answer::default() })), &[]), Err(Fault::Message(protocol::Fault::Answer)));
+    }
+
+    #[test]
+    fn a_text_that_is_none_or_too_long_is_not_asked_about() {
+        let mut s = Session::new(Limits::default());
+        for text in ["", " \n\u{3000}", &"词".repeat(MAX_ASK + 1)] {
+            assert_eq!(s.ask(text, AskFrom::Attached), None);
+        }
+        assert!(!s.has_work());
+        assert_eq!(s.ask(&format!(" {}\n", "词".repeat(MAX_ASK)), AskFrom::Attached), Some(1), "numbers are for what is asked");
+        s.drop_waiting();
+        assert!(!s.has_work() && s.asked.is_none(), "the plug-in ends");
+    }
+
+    #[test]
+    fn a_panel_opened_from_an_answer_is_told_which_and_the_text_after_it() {
+        let mut s = Session::new(Limits::default());
+        assert_eq!(s.ask("love", AskFrom::Keyword), Some(1));
+        assert!(matches!(s.hand_over(), Some(Outgoing::Ask { ask: 1, .. })) && s.take_up());
+        s.done();
+        s.open(Some(1), None);
+        s.input("love");
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: None, answer: Some(1) });
+        assert_eq!(handed(&mut s), ToPlugin::Input { text: "love".into() });
+        // A question beside the panel takes nothing from it.
+        assert_eq!(s.ask("hate", AskFrom::Typed), Some(2));
+        assert!(matches!(s.hand_over(), Some(Outgoing::Ask { ask: 2, .. })) && s.take_up());
+        assert!(s.is_open() && matches!(ask(&mut s, FromPlugin::Ui { tree: tree() }), Some(Action::Ui(_))));
+        assert_eq!(ask(&mut s, FromPlugin::Answer { ask: 2, answer: None }), Some(Action::Answer { ask: 2, answer: None }));
+    }
+
+    #[test]
+    fn a_paste_is_one_for_each_event_and_shares_it_with_a_reveal() {
+        let mut s = opened();
+        let paste = |s: &mut Session, bytes: &[u8]| s.receive(FromPlugin::Paste, bytes);
+        let click = || Event::Clicked { id: "x".into() };
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "nothing the person did");
+        s.input("typed");
+        handed(&mut s);
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "nor is a text typed after the keyword");
+        s.event(click());
+        on_its_way(&mut s);
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "sent before it knew of the click");
+        assert!(s.take_up());
+        assert_eq!(paste(&mut s, "爱\nlove".as_bytes()), Ok(Some(Action::Paste { text: "爱\nlove".into() })));
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "a second one");
+        assert_eq!(ask(&mut s, FromPlugin::Reveal { file: FileId(1) }), None, "one place to go for one click");
+        s.event(click());
+        handed(&mut s);
+        s.done();
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "after the event was handled");
+        for (bytes, fits) in [(vec![b'a'; protocol::MAX_PASTE], true), (vec![b'a'; protocol::MAX_PASTE + 1], false), (vec![], false), (b"a\xff".to_vec(), false), (b"a\0b".to_vec(), false)] {
+            s.event(click());
+            handed(&mut s);
+            let got = paste(&mut s, &bytes);
+            assert_eq!(matches!(got, Ok(Some(Action::Paste { .. }))), fits, "{}", bytes.len());
+            assert!(fits || got == Err(Fault::Message(protocol::Fault::Paste)));
+        }
+        s.event(click());
+        s.close();
+        handed(&mut s);
+        assert_eq!(paste(&mut s, b"a"), Ok(None), "with no panel");
+    }
+
     fn tool(request: u32) -> FromPlugin {
         FromPlugin::Tool { request: RequestId(request), tool: "GMAIL_FETCH_EMAILS".into() }
     }
@@ -1029,8 +1166,8 @@ mod tests {
         let mut s = Session::new(Limits::default());
         s.app(AppState::Ready);
         assert!(!s.has_work(), "told with the panel");
-        s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None });
+        s.open(None, None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None, answer: None });
         s.done();
         s
     }
@@ -1087,8 +1224,8 @@ mod tests {
     fn with_account(account: AccountState) -> Session {
         let mut s = Session::new(Limits::default());
         s.account(account);
-        s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(account) });
+        s.open(None, None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(account), answer: None });
         s.done();
         s
     }
@@ -1151,8 +1288,8 @@ mod tests {
         assert_eq!(handed(&mut s), ToPlugin::Pass { request: RequestId(2), outcome: PassOutcome::Out });
         s.account(AccountState::Out);
         assert!(!s.has_work());
-        s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(AccountState::Out) });
+        s.open(None, None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: Some(AccountState::Out), answer: None });
         s.account(AccountState::Waiting);
         s.account(AccountState::Ask);
         assert_eq!(handed(&mut s), ToPlugin::Account { account: AccountState::Ask }, "the last alone");
@@ -1173,8 +1310,8 @@ mod tests {
         assert_eq!(handed(&mut s), ToPlugin::Close, "the panel it was for is gone");
         s.app(AppState::Ready);
         assert!(!s.has_work());
-        s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None });
+        s.open(None, None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: Some(AppState::Ready), account: None, answer: None });
     }
 
     #[test]
@@ -1205,8 +1342,8 @@ mod tests {
         assert_eq!(handed(&mut s), ToPlugin::File { request: RequestId(1), outcome: FileOutcome::Missing });
         assert!(!s.has_work());
 
-        s.open(None);
-        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: None });
+        s.open(None, None);
+        assert_eq!(handed(&mut s), ToPlugin::Open { api: API, record: None, app: None, account: None, answer: None });
         ask(&mut s, FromPlugin::Ui { tree: tree() });
         let newer = drop_one(&mut s);
         assert_ne!(newer, file, "a number is not used twice");
@@ -1221,7 +1358,7 @@ mod tests {
     fn a_tree_from_before_the_panel_opened_again_is_not_that_panels() {
         let mut s = opened();
         s.close();
-        s.open(None);
+        s.open(None, None);
         assert_eq!(handed(&mut s), ToPlugin::Close);
         assert_eq!(ask(&mut s, FromPlugin::Ui { tree: tree() }), None);
         assert_eq!(ask(&mut s, FromPlugin::Close), None);
@@ -1241,10 +1378,10 @@ mod tests {
     #[test]
     fn a_panel_closed_before_the_plug_in_took_it_up_is_not_opened_by_that() {
         let mut s = Session::new(Limits::default());
-        s.open(None);
+        s.open(None, None);
         on_its_way(&mut s);
         s.close();
-        s.open(None);
+        s.open(None, None);
         s.take_up();
         assert_eq!(ask(&mut s, FromPlugin::Close), None, "from the panel before");
         assert_eq!(handed(&mut s), ToPlugin::Close);
@@ -1266,7 +1403,7 @@ mod tests {
         let moves = ft_plugin_core::protocol::Gauge { moving: Some(ft_plugin_core::moving::Around { light: 2, dark: 1, frames }), ..gauge(1, "c") };
         let around = Action::Gauges(vec![(moves.clone(), GaugePictures { icon: vec![1], light: vec![2, 3], dark: vec![4] }), (gauge(1, "d"), icon(&[5]))]);
         assert_eq!(s.receive(FromPlugin::Gauges { gauges: vec![moves, gauge(1, "d")] }, &[1, 2, 3, 4, 5]), Ok(Some(around)));
-        s.open(None);
+        s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown));
         assert_eq!(s.receive(sent(), &[7, 8]), Err(Fault::Message(protocol::Fault::Gauges)));
@@ -1283,7 +1420,7 @@ mod tests {
         let mut s = Session::new(Limits::default());
         let strip = |picture| Box::new(Strip { picture, title: "a".into(), ..Strip::default() });
         assert_eq!(s.receive(FromPlugin::Strip { strip: Some(strip(2)) }, &[7, 8]), Ok(Some(Action::Strip(Some((strip(2), vec![7, 8]))))));
-        s.open(None);
+        s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(s.receive(FromPlugin::Strip { strip: None }, &[]), Ok(Some(Action::Strip(None))));
         assert_eq!(s.receive(FromPlugin::Strip { strip: Some(strip(2)) }, &[7]), Err(Fault::Message(protocol::Fault::Strip)));
@@ -1321,7 +1458,7 @@ mod tests {
         assert_eq!(ask(&mut s, FromPlugin::Opened), Some(Action::Opened));
         assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
         assert_eq!(ask(&mut s, FromPlugin::Opened), Some(Action::Opened));
-        s.open(None);
+        s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
         assert!(!s.is_open());
@@ -1341,7 +1478,7 @@ mod tests {
             assert_eq!(ask(&mut s, message.clone()), None, "{message:?}");
         }
         // Its panel is as any other.
-        s.open(None);
+        s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(ask(&mut s, FromPlugin::Opened), None);
         assert_eq!((ask(&mut s, FromPlugin::Close), ask(&mut s, FromPlugin::Close)), (Some(Action::Close), None));
@@ -1352,7 +1489,7 @@ mod tests {
     fn only_its_window_in_the_panel_brings_the_input_window_to_the_front() {
         let mut s = Session::new(Limits::default());
         assert_eq!(ask(&mut s, FromPlugin::Front), None);
-        s.open(None);
+        s.open(None, None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(ask(&mut s, FromPlugin::Front), None);
         let window = Tree { root: Node { id: "w".into(), kind: Kind::Window { window: 7, height: 0, back: false, keys: false } } };
@@ -1366,7 +1503,7 @@ mod tests {
     fn an_open_not_handed_over_is_taken_back() {
         let mut s = Session::new(Limits::default());
         s.theme(true);
-        s.open(None);
+        s.open(None, None);
         s.input("x");
         s.theme(false);
         s.close();
@@ -1392,13 +1529,13 @@ mod tests {
     fn a_record_that_could_not_be_read_is_not_written_over() {
         for (record, saves) in [(None, false), (Some(Record::Failed), false), (Some(Record::Unreadable), true), (Some(Record::Data(vec![1])), true)] {
             let mut s = Session::new(Limits::default());
-            s.open(record);
+            s.open(None, record);
             handed(&mut s);
             assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new").unwrap().is_some(), saves);
         }
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
-        s.open(Some(Record::Data(vec![1; 11])));
-        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed), app: None, account: None }, vec![])), "longer than this host hands over");
+        s.open(None, Some(Record::Data(vec![1; 11])));
+        assert_eq!(s.hand_over(), Some(Outgoing::Message(ToPlugin::Open { api: API, record: Some(RecordOutcome::Failed), app: None, account: None, answer: None }, vec![])), "longer than this host hands over");
         assert!(s.take_up());
         assert_eq!(s.receive(FromPlugin::Save { request: RequestId(1) }, b"new"), Ok(None));
         let mut s = opened();
@@ -1436,7 +1573,7 @@ mod tests {
         assert!(s.receive(FromPlugin::Save { request: RequestId(9999) }, b"x").is_ok());
 
         let mut s = Session::new(Limits { frame_bytes: wire::HEADER + wire::MAX_JSON + 10, ..Limits::default() });
-        s.open(None);
+        s.open(None, None);
         handed(&mut s);
         ask(&mut s, FromPlugin::Ui { tree: tree() });
         let file = drop_one(&mut s);

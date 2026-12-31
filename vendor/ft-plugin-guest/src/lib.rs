@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_plugin_core::moving::{Around, Frames};
-use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RecordOutcome, RequestId, ToPlugin};
+use ft_plugin_core::process::AskFrom;
+use ft_plugin_core::protocol::{Answer, FileId, FromPlugin, Gauge, Level, RecordOutcome, RequestId, ToPlugin, MAX_ANSWER, MAX_ANSWER_ENTER, MAX_ANSWER_TITLE, MAX_PASTE};
 use ft_plugin_core::settings::{Page, Trouble, Value};
 use ft_plugin_core::strip::{Act, Strip};
 use ft_plugin_core::ui::Tree;
@@ -43,6 +44,14 @@ pub trait Plugin: Default {
 
     /// The person did this on the plug-in's strip ([`Remote::strip`]). What it changes is sent with the next strip.
     fn strip(&mut self, _act: Act, _host: &mut Host) {}
+
+    /// What the plug-in, whose manifest has `answers`, has to say to `text`, which the person brought along, typed or typed after its
+    /// keyword. The answer goes back with [`Remote::answer`] under the same number, once: at once, for the list waits for it no
+    /// longer than a blink, or from a thread, after which it still comes up. The newest question is the one that counts. The process may
+    /// have been started for this, and no panel opens: what is kept for the plug-in it has not been told yet.
+    fn ask(&mut self, ask: u32, _text: &str, _from: AskFrom, host: &mut Host) {
+        host.answer(ask, None);
+    }
 
     /// The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this and no panel
     /// opens: a window of the plug-in's own says what stays behind and asks what there is to ask, and [`Remote::removal`] tells
@@ -253,6 +262,41 @@ impl Remote {
         true
     }
 
+    /// Whether this FinalTools asks the plug-in while the person types ([`Plugin::ask`]). One from before it does not: there only
+    /// its panel answers.
+    pub fn takes_answers(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_answers());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Whether this FinalTools pastes a text where the person was ([`Remote::paste`]) and draws
+    /// [`ft_plugin_core::ui::TextStyle::Display`]. One from before it does neither, and ends the plug-in for a tree with that style.
+    pub fn takes_paste(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_paste());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// The answer to the [`Plugin::ask`] of this number, or that there is nothing to say. Each of its texts is made one line and cut
+    /// to what a row holds; one without a title is as none.
+    pub fn answer(&self, ask: u32, answer: Option<Answer>) {
+        if self.takes_answers() {
+            self.send(&FromPlugin::Answer { ask, answer: answer.and_then(tidy) }, &[]);
+        }
+    }
+
+    /// Puts `text` where the person was before they called FinalTools, whose window goes, and on the clipboard. Only while handling an
+    /// event, once for each: the host passes over any other. Does nothing where [`Remote::takes_paste`] is false, without a text, and
+    /// with one of more than [`MAX_PASTE`] bytes or with a NUL, where the clipboard's text ends: half of it would be worse than none.
+    pub fn paste(&self, text: &str) {
+        if self.takes_paste() && (1..=MAX_PASTE).contains(&text.len()) && !text.contains('\0') {
+            self.send(&FromPlugin::Paste, text.as_bytes());
+        }
+    }
+
     /// The settings as they are now, whole, from a thread that did what took long or saw something change. Passed over while
     /// the person does not look at them.
     pub fn settings(&self, mut page: Page) {
@@ -376,6 +420,27 @@ impl Remote {
     }
 }
 
+/// The answer as the host takes it.
+fn tidy(answer: Answer) -> Option<Answer> {
+    let line = |text: &str, most: usize| {
+        // A line break or a tab is a space between words, and any other control character nothing.
+        let words = text.split_whitespace().map(|word| word.chars().filter(|c| !c.is_control()).collect::<String>());
+        let line = words.filter(|word| !word.is_empty()).collect::<Vec<_>>().join(" ");
+        if line.chars().nth(most).is_none() {
+            return line;
+        }
+        line.chars().take(most - 1).chain(['…']).collect()
+    };
+    let answer = Answer {
+        title: line(&answer.title, MAX_ANSWER_TITLE),
+        note: line(&answer.note, MAX_ANSWER_TITLE),
+        text: line(&answer.text, MAX_ANSWER),
+        enter: line(&answer.enter, MAX_ANSWER_ENTER),
+        offer: answer.offer,
+    };
+    (!answer.title.is_empty()).then_some(answer)
+}
+
 /// What the host told the plug-in.
 #[cfg(windows)]
 impl Remote {
@@ -494,6 +559,43 @@ mod tests {
         assert!(out[0].0.check(6).is_ok() && out[1].0.check(1).is_ok());
         let FromPlugin::Gauges { gauges } = &out[0].0 else { panic!("gauges") };
         assert_eq!((gauges[0].moving, gauges[1].moving), (Some(Around { light: 2, dark: 1, frames }), None));
+    }
+
+    #[test]
+    fn a_plug_in_with_nothing_to_say_says_so() {
+        Counter::default().ask(3, "love", AskFrom::Typed, &mut Host::default());
+        assert_eq!(sent(), [(FromPlugin::Answer { ask: 3, answer: None }, vec![])]);
+    }
+
+    #[test]
+    fn an_answer_is_made_to_fit() {
+        let said = |answer: Answer| {
+            Host::default().answer(1, Some(answer));
+            let (message, _) = sent().pop().unwrap();
+            assert_eq!(message.check(0), Ok(()));
+            let FromPlugin::Answer { ask: 1, answer } = message else { panic!("{message:?}") };
+            answer
+        };
+        let whole = Answer { title: "词".repeat(MAX_ANSWER_TITLE), note: "/lʌv/".into(), text: "n. 爱".into(), enter: "打开".into(), offer: true };
+        assert_eq!(said(whole.clone()), Some(whole.clone()), "what fits is as it was");
+        let got = said(Answer { title: "a".repeat(MAX_ANSWER_TITLE + 1), note: " a\u{0}\u{1b}b ".into(), text: "n. 爱\r\n\tv.  爱".repeat(50), enter: "x".repeat(99), offer: false }).unwrap();
+        assert_eq!(got.title, "a".repeat(MAX_ANSWER_TITLE - 1) + "…");
+        assert_eq!(got.note, "ab");
+        assert!(got.text.starts_with("n. 爱 v. 爱") && got.text.ends_with('…') && got.text.chars().count() == MAX_ANSWER, "{}", got.text);
+        assert_eq!(got.enter.chars().count(), MAX_ANSWER_ENTER);
+        for none in ["", " \n", "\u{0}"] {
+            assert_eq!(said(Answer { title: none.into(), ..whole.clone() }), None, "{none:?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_is_whole_or_none() {
+        let host = Host::default();
+        for (text, went) in [("爱\n".to_string(), true), ("a".repeat(MAX_PASTE), true), (String::new(), false), ("a".repeat(MAX_PASTE + 1), false), ("a\0b".into(), false)] {
+            host.paste(&text);
+            let expected: Vec<_> = went.then(|| (FromPlugin::Paste, text.into_bytes())).into_iter().collect();
+            assert_eq!(sent(), expected);
+        }
     }
 
     #[test]

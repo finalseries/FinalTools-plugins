@@ -74,7 +74,7 @@ impl Preview {
     }
 
     /// Waits until that is done, but not for good.
-    fn ask<T>(&self, word: impl FnOnce(Sender<T>) -> Word) -> Option<T> {
+    fn hear<T>(&self, word: impl FnOnce(Sender<T>) -> Word) -> Option<T> {
         let (done, is_done) = channel();
         self.tell(word(done));
         is_done.recv_timeout(LAST).ok()
@@ -86,7 +86,7 @@ impl Plugin for Preview {
         match message {
             // An empty panel would be seen for a moment, and take no file.
             ToPlugin::Open { .. } => {
-                self.ask(|done| Word::Open(host.remote(), done));
+                self.hear(|done| Word::Open(host.remote(), done));
             }
             ToPlugin::Event { event } => self.tell(Word::Event(event)),
             ToPlugin::Close => self.tell(Word::Close),
@@ -104,11 +104,11 @@ impl Plugin for Preview {
 
     fn settings(&mut self, _: &mut Host) -> Page {
         // One that comes later is shown when it does.
-        self.ask(Word::Page).unwrap_or_default()
+        self.hear(Word::Page).unwrap_or_default()
     }
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
-        let set = self.ask(|done| Word::Set(id.into(), value, done));
+        let set = self.hear(|done| Word::Set(id.into(), value, done));
         set.unwrap_or_else(|| Err("文件预览没有响应，请再试一次".into()))
     }
 
@@ -117,6 +117,6 @@ impl Plugin for Preview {
     }
 
     fn quit(&mut self, _: &mut Host) {
-        self.ask(Word::End);
+        self.hear(Word::End);
     }
 }

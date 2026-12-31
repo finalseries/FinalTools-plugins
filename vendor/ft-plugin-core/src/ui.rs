@@ -320,6 +320,9 @@ pub enum TextStyle {
     Title,
     /// Secondary text in the muted colour.
     Hint,
+    /// The largest there is, for the one thing the panel is about, such as the word it explains: once in a panel. Only to a host
+    /// whose `Hello` said `pastes`: one from before it would end the plug-in.
+    Display,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

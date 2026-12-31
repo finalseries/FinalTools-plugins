@@ -9,8 +9,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{
-    FileId, FromPlugin, HttpOutcome, Level, Method, RecordOutcome, RequestId, SaveOutcome,
+    Answer, FileId, FromPlugin, HttpOutcome, Level, Method, RecordOutcome, RequestId, SaveOutcome,
     ToPlugin, WriteOutcome,
 };
 use ft_plugin_guest::core::settings::{self, Trouble as Refusal, Value};
@@ -19,7 +20,7 @@ use ft_plugin_guest::Remote;
 
 use crate::kept::{self, Kept};
 use crate::kinds::{Accent, Asked, Entry, Found, Sense};
-use crate::{terms, view, words, youdao};
+use crate::{answer, terms, view, words, youdao};
 
 /// Milliseconds without another key before Youdao is asked.
 const PAUSE: u64 = 300;
@@ -49,6 +50,9 @@ pub trait Desktop: Send {
     fn east(&self) -> i64;
     /// From any moment on, and never back.
     fn millis(&self) -> u64;
+    /// What [`Desktop::set_offline`] was told last, in an earlier run too.
+    fn is_offline(&self) -> bool;
+    fn set_offline(&self, off: bool);
 }
 
 /// Where the panel looks things up.
@@ -218,6 +222,14 @@ impl Panel {
         }
     }
 
+    /// What the result list says of `text`. The record may not have been told yet, so nothing in here is kept or sent, and
+    /// whether the net may be used is known from the last time.
+    pub fn answer(&self, text: &str, from: AskFrom) -> Option<Answer> {
+        let answer = answer::answer((self.books.read)(text), text, from, self.kept.accent);
+        let off = !self.kept.online || self.keeps == Keeps::No && self.desktop.is_offline();
+        answer.filter(|answer| !(answer.offer && off))
+    }
+
     /// In how many milliseconds [`Panel::tick`] has something to do.
     pub fn wait(&self) -> Option<u64> {
         let noted = self.since.map(|since| since + STAYS);
@@ -302,6 +314,7 @@ impl Panel {
         } else {
             (self.kept, self.keeps) = (kept, keeps);
         }
+        self.note_online();
     }
 
     fn typed(&mut self, text: String) {
@@ -688,11 +701,14 @@ impl Panel {
         }
     }
 
-    /// The English the person chose goes to where they write. All of it is here and in [`view::GIVE`], for the day FinalTools
-    /// pastes it.
+    /// The English the person chose goes to where they write, by themselves where this FinalTools does not paste.
     fn give(&mut self, text: &str) {
         self.note();
-        self.copy(text, "，回到原来的地方按 Ctrl+V");
+        if self.remote.takes_paste() {
+            self.remote.paste(text);
+        } else {
+            self.copy(text, "，回到原来的地方按 Ctrl+V");
+        }
     }
 
     fn copy(&self, text: &str, then: &str) {
@@ -809,6 +825,7 @@ impl Panel {
     fn restart(&mut self) {
         if let Keeps::Odd(_) = self.keeps {
             (self.kept, self.keeps) = (Kept::default(), Keeps::Yes);
+            self.note_online();
             self.save();
             self.turned();
         }
@@ -821,8 +838,16 @@ impl Panel {
         self.save();
     }
 
+    /// For [`Panel::answer`], which may be asked before the record is told.
+    fn note_online(&self) {
+        if self.keeps != Keeps::No {
+            self.desktop.set_offline(!self.kept.online);
+        }
+    }
+
     fn go_online(&mut self, online: bool) {
         self.kept.online = online;
+        self.note_online();
         self.save();
         self.say = None;
         self.due = None;
@@ -852,6 +877,7 @@ impl Panel {
             back: !self.over.is_empty(),
             wrote: self.wrote.is_some(),
             all: !self.remote.takes_settings(),
+            pastes: self.remote.takes_paste(),
         });
         if self.drawn.as_ref() != Some(&tree) {
             self.remote.ui(tree.clone());

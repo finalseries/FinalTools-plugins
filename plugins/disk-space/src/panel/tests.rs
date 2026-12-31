@@ -310,6 +310,7 @@ impl Shown {
             record: None,
             app: None,
             account: None,
+            answer: None,
         });
         shown
     }
@@ -951,6 +952,7 @@ fn the_end_waits_for_what_is_to_be_moved() {
         record: None,
         app: None,
         account: None,
+        answer: None,
     };
     deliver(&mut plugin, open, &[]);
     let mut looking = State::new(fake.clone(), "C:".into(), true, true);
@@ -1205,6 +1207,7 @@ fn close_ends_the_scan_and_opening_begins_anew() {
         record: None,
         app: None,
         account: None,
+        answer: None,
     });
     assert_eq!(dials(&shown.tree).0.len(), 2);
 }
@@ -1219,6 +1222,7 @@ fn the_threads_end_with_the_scan() {
         record: None,
         app: None,
         account: None,
+        answer: None,
     };
     deliver(&mut plugin, open, &[]);
     let act = |action: &str| ToPlugin::Event {

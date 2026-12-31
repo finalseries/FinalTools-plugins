@@ -52,7 +52,8 @@ pub enum ToPlugin {
     /// `app` says how the service in the manifest's `app` stands. Absent for a plug-in that names none, and from a host
     /// from before it, to which a plug-in sends neither `Tool` nor `Connect` (it does not know them and would stop the
     /// plug-in): the person needs a newer FinalTools. `account` is the same for the manifest's `account`, and for `Pass`
-    /// and `SignIn`.
+    /// and `SignIn`. `answer`: the person opened it from its answer to the [`crate::process::ToProcess::Ask`] of this number. The
+    /// whole text follows as the first `Input`, as it does without.
     Open {
         api: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -61,6 +62,8 @@ pub enum ToPlugin {
         app: Option<AppState>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         account: Option<AccountState>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<u32>,
     },
     /// What the person typed after the keyword in the input window, whole, after each change.
     Input { text: String },
@@ -299,6 +302,12 @@ pub enum FromPlugin {
     /// one per host message; one at any other time is passed over. No answer; the host ends a plug-in that names any other
     /// number.
     Reveal { file: FileId },
+    /// Put the frame's payload, 1 to [`MAX_PASTE`] bytes of UTF-8 text without a NUL, where the person was before the input window came up: the
+    /// panel and the window go, the text is on the clipboard and pasted there once. Where that place is gone it stays on the
+    /// clipboard, and the person is told. Only while handling an `Event`, at most one per host message, as `Reveal`; one at any
+    /// other time is passed over, and so is one for which the person changed the text of the box or of a field since that `Event`.
+    /// No answer. Only to a host whose `Hello` said `pastes`.
+    Paste,
     /// Call a tool of the service the plug-in is an app of, one its manifest names; the frame's payload is the arguments, a
     /// JSON object. Answered by `Tool`. The host sends it with the person's sign-in, which the plug-in never sees. Only when
     /// `Open` carried `app`.
@@ -341,6 +350,13 @@ pub enum FromPlugin {
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
     Front,
+    /// The answer to [`crate::process::ToProcess::Ask`] of this number, or that there is nothing to say; at most one for each. Passed over
+    /// where another was asked since, or none of this number was. With a panel open or not. Only to a host that asked.
+    Answer {
+        ask: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer: Option<Answer>,
+    },
     /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
     /// removed. The host ends it. Passed over where nothing was asked.
     Removal { go: bool },
@@ -353,6 +369,37 @@ pub enum FromPlugin {
     Opened,
     /// The plug-in is done; the host closes the panel and ends it.
     Close,
+}
+
+/// What a plug-in says to what the person brought along or typed, in a row of the result list. Each is one line.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Answer {
+    /// What it is about, such as the word: 1 to [`MAX_ANSWER_TITLE`] characters.
+    pub title: String,
+    /// Behind the title in the muted colour, such as how the word is said: up to [`MAX_ANSWER_TITLE`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
+    /// The answer itself, under the title: up to [`MAX_ANSWER`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// What Enter does on that row, in a word or two, up to [`MAX_ANSWER_ENTER`]. Empty is 打开.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub enter: String,
+    /// It is no answer yet, but something the plug-in can do with the text once the person wants it. It stands after the
+    /// answers.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub offer: bool,
+}
+
+fn is_no(b: &bool) -> bool {
+    !*b
+}
+
+impl Answer {
+    pub fn fits(&self) -> bool {
+        let line = |text: &str, most: usize| text.chars().nth(most).is_none() && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
+        !self.title.trim().is_empty() && line(&self.title, MAX_ANSWER_TITLE) && line(&self.note, MAX_ANSWER_TITLE) && line(&self.text, MAX_ANSWER) && line(&self.enter, MAX_ANSWER_ENTER)
+    }
 }
 
 /// An icon with up to three rings around it, each filled as far as something is left.
@@ -534,6 +581,14 @@ pub enum Level {
     Error,
 }
 
+/// Characters of an [`Answer`]'s title, and of its note.
+pub const MAX_ANSWER_TITLE: usize = 80;
+/// Characters of an [`Answer`]'s text.
+pub const MAX_ANSWER: usize = 200;
+/// Characters of what an [`Answer`] says Enter does.
+pub const MAX_ANSWER_ENTER: usize = 12;
+/// Bytes of a [`FromPlugin::Paste`].
+pub const MAX_PASTE: usize = 16 << 10;
 /// Characters in a notice.
 pub const MAX_NOTICE: usize = 256;
 /// Gauges the input row has room for.
@@ -596,6 +651,10 @@ pub enum Fault {
     Settings(settings::Fault),
     /// Not a tool's name ([`crate::manifest::is_tool`]).
     Tool,
+    /// Without a title, over a limit of [`Answer`], or with a control character.
+    Answer,
+    /// Nothing, over [`MAX_PASTE`], no UTF-8, or with a NUL.
+    Paste,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
     Payload,
 }
@@ -644,7 +703,7 @@ impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. } | FromPlugin::Paste);
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
@@ -686,6 +745,8 @@ impl FromPlugin {
             }
             FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
             FromPlugin::Settings { page, .. } => page.check(payload_len).map_err(Fault::Settings),
+            FromPlugin::Answer { answer, .. } => answer.as_ref().is_none_or(Answer::fits).then_some(()).ok_or(Fault::Answer),
+            FromPlugin::Paste => (1..=MAX_PASTE).contains(&payload_len).then_some(()).ok_or(Fault::Paste),
         }
     }
 }
@@ -777,7 +838,7 @@ mod tests {
 
     #[test]
     fn host_messages_are_tagged_json_objects() {
-        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None, account: None }).unwrap();
+        let open = serde_json::to_string(&ToPlugin::Open { api: crate::API, record: None, app: None, account: None, answer: None }).unwrap();
         assert_eq!(open, r#"{"type":"open","api":2}"#);
         assert_eq!(serde_json::to_string(&ToPlugin::Close).unwrap(), r#"{"type":"close"}"#);
         let file = ToPlugin::File { request: RequestId(3), outcome: FileOutcome::Data { size: 10 } };
@@ -808,6 +869,9 @@ mod tests {
             FromPlugin::Removal { go: true },
             FromPlugin::Stay { on: true },
             FromPlugin::Opened,
+            FromPlugin::Answer { ask: 1, answer: None },
+            FromPlugin::Answer { ask: 2, answer: Some(Answer { title: "love".into(), offer: true, ..Answer::default() }) },
+            FromPlugin::Paste,
             FromPlugin::Close,
         ];
         for m in msgs {
@@ -845,18 +909,18 @@ mod tests {
 
     #[test]
     fn open_tells_of_the_record_only_when_the_host_keeps_one() {
-        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None, account: None }).unwrap();
+        let open = |record| serde_json::to_string(&ToPlugin::Open { api: 2, record, app: None, account: None, answer: None }).unwrap();
         assert_eq!(open(None), r#"{"type":"open","api":2}"#, "what a host from before records sends");
         assert_eq!(open(Some(RecordOutcome::Data { size: 3 })), r#"{"type":"open","api":2,"record":{"kind":"data","size":3}}"#);
         assert_eq!(open(Some(RecordOutcome::Empty)), r#"{"type":"open","api":2,"record":{"kind":"empty"}}"#);
-        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None, account: None });
+        assert_eq!(serde_json::from_str::<ToPlugin>(r#"{"type":"open","api":2}"#).unwrap(), ToPlugin::Open { api: 2, record: None, app: None, account: None, answer: None });
         let saved = ToPlugin::Saved { request: RequestId(2), outcome: SaveOutcome::TooLarge };
         assert_eq!(serde_json::to_string(&saved).unwrap(), r#"{"type":"saved","request":2,"outcome":{"kind":"too_large"}}"#);
     }
 
     #[test]
     fn open_tells_of_the_app_only_to_one() {
-        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart), account: None };
+        let open = ToPlugin::Open { api: 2, record: None, app: Some(AppState::Apart), account: None, answer: None };
         let text = serde_json::to_string(&open).unwrap();
         assert_eq!(text, r#"{"type":"open","api":2,"app":{"kind":"apart"}}"#);
         assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
@@ -868,7 +932,7 @@ mod tests {
 
     #[test]
     fn open_tells_of_the_account_only_to_one_that_uses_it() {
-        let open = ToPlugin::Open { api: 2, record: None, app: None, account: Some(AccountState::Ask) };
+        let open = ToPlugin::Open { api: 2, record: None, app: None, account: Some(AccountState::Ask), answer: None };
         let text = serde_json::to_string(&open).unwrap();
         assert_eq!(text, r#"{"type":"open","api":2,"account":{"kind":"ask"}}"#);
         assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open);
@@ -878,6 +942,52 @@ mod tests {
         for m in [FromPlugin::SignIn, FromPlugin::Pass { request: RequestId(1) }] {
             assert_eq!((m.check(0), m.check(1)), (Ok(()), Err(Fault::Payload)));
         }
+    }
+
+    #[test]
+    fn an_answer_is_a_few_short_lines_with_a_title() {
+        let check = |answer: Answer| FromPlugin::Answer { ask: 1, answer: Some(answer) }.check(0);
+        let most = Answer { title: "词".repeat(MAX_ANSWER_TITLE), note: "词".repeat(MAX_ANSWER_TITLE), text: "词".repeat(MAX_ANSWER), enter: "词".repeat(MAX_ANSWER_ENTER), offer: true };
+        assert_eq!(check(most.clone()), Ok(()));
+        let least = Answer { title: "a".into(), ..Answer::default() };
+        assert_eq!(check(least.clone()), Ok(()));
+        for bad in [
+            Answer { title: String::new(), ..most.clone() },
+            Answer { title: " \u{3000}".into(), ..most.clone() },
+            Answer { title: "a".repeat(MAX_ANSWER_TITLE + 1), ..least.clone() },
+            Answer { note: "a".repeat(MAX_ANSWER_TITLE + 1), ..least.clone() },
+            Answer { text: "a".repeat(MAX_ANSWER + 1), ..least.clone() },
+            Answer { enter: "a".repeat(MAX_ANSWER_ENTER + 1), ..least.clone() },
+            Answer { title: "a\nb".into(), ..least.clone() },
+            Answer { note: "a\u{7f}".into(), ..least.clone() },
+            Answer { text: "a\tb".into(), ..least.clone() },
+            // No control characters, and breaks of a line all the same.
+            Answer { text: "a\u{2028}b".into(), ..least.clone() },
+            Answer { note: "a\u{2029}b".into(), ..least.clone() },
+            Answer { enter: "\u{0}".into(), ..least },
+        ] {
+            assert_eq!(check(bad.clone()), Err(Fault::Answer), "{bad:?}");
+        }
+        let none = FromPlugin::Answer { ask: 1, answer: None };
+        assert_eq!((none.check(0), none.check(1)), (Ok(()), Err(Fault::Payload)));
+        assert_eq!(serde_json::from_str::<FromPlugin>(r#"{"type":"answer","ask":1}"#).unwrap(), none);
+        assert!(serde_json::from_str::<FromPlugin>(r#"{"type":"answer","ask":1,"answer":{"text":"a"}}"#).is_err(), "no title");
+    }
+
+    #[test]
+    fn a_paste_is_its_payload() {
+        for (bytes, fits) in [(0, false), (1, true), (MAX_PASTE, true), (MAX_PASTE + 1, false)] {
+            assert_eq!(FromPlugin::Paste.check(bytes), if fits { Ok(()) } else { Err(Fault::Paste) }, "{bytes}");
+        }
+        assert_eq!(serde_json::to_string(&FromPlugin::Paste).unwrap(), r#"{"type":"paste"}"#);
+    }
+
+    #[test]
+    fn open_tells_of_the_answer_it_was_opened_from() {
+        let open = |answer| ToPlugin::Open { api: 2, record: None, app: None, account: None, answer };
+        let text = serde_json::to_string(&open(Some(7))).unwrap();
+        assert_eq!(text, r#"{"type":"open","api":2,"answer":7}"#);
+        assert_eq!(serde_json::from_str::<ToPlugin>(&text).unwrap(), open(Some(7)));
     }
 
     #[test]

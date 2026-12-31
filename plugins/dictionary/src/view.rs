@@ -16,8 +16,6 @@ use crate::youdao::encoded;
 
 /// What the settings open the panel with to write the file: a program may only do that with its panel open.
 pub(crate) const EXPORT: &str = "导出收藏";
-/// What Enter does with an English word that was found.
-pub(crate) const GIVE: &str = "复制";
 pub(crate) const UK: &str = "uk";
 const US: &str = "us";
 
@@ -87,12 +85,8 @@ pub(crate) struct Scene<'a> {
     pub wrote: bool,
     /// This FinalTools has no page for the settings.
     pub all: bool,
-}
-
-/// The largest text of a panel, of which there is one.
-fn largest() -> TextStyle {
-    // TextStyle::Display once the vendored FinalTools has it, and only to a host that does.
-    TextStyle::Title
+    /// This FinalTools puts a text where the person writes, and has [`TextStyle::Display`]: both came with one version.
+    pub pastes: bool,
 }
 
 pub(crate) fn tree(scene: &Scene) -> Tree {
@@ -128,7 +122,12 @@ fn word_page(scene: &Scene, word: &str, inside: Option<&str>) -> Part {
     let word = entry.map_or(word, |e| &e.word);
     let starred = scene.kept.is_starred(word);
     let accent = scene.kept.accent;
-    let mut lines = vec![text("word", largest(), &line(word, MOST_GIST))];
+    let largest = if scene.pastes {
+        TextStyle::Display
+    } else {
+        TextStyle::Title
+    };
+    let mut lines = vec![text("word", largest, &line(word, MOST_GIST))];
     let mut under = Vec::new();
     match entry {
         Some(entry) => {
@@ -203,16 +202,21 @@ fn missing(scene: &Scene) -> &'static str {
 
 /// How the word is said, in the accent the person chose where that is known.
 fn sound(entry: &Entry, accent: Accent) -> String {
+    ipa(entry, accent).unwrap_or_else(|| match accent {
+        Accent::Uk => "英音".into(),
+        Accent::Us => "美音".into(),
+    })
+}
+
+/// The same where it is known in either accent.
+pub(crate) fn ipa(entry: &Entry, accent: Accent) -> Option<String> {
     let (uk, us) = (("英", &entry.uk), ("美", &entry.us));
     let (own, other) = match accent {
         Accent::Uk => (uk, us),
         Accent::Us => (us, uk),
     };
     let known = [own, other].into_iter().find(|(_, ipa)| !ipa.is_empty());
-    known.map_or_else(
-        || format!("{}音", own.0),
-        |(name, ipa)| format!("{name} /{}/", line(ipa, MOST_SAID)),
-    )
+    known.map(|(name, ipa)| format!("{name} /{}/", line(ipa, MOST_SAID)))
 }
 
 fn senses(entry: &Entry) -> Kind {
@@ -288,7 +292,8 @@ fn chinese(scene: &Scene, text: &str) -> Part {
     };
     let row = |w: &&Word| row(&w.word, &w.meaning, "", Some(details()));
     let rows = words.iter().map(row).collect();
-    let give = format!("{GIVE} {}", line(&first.word, MOST_SAID));
+    let give = if scene.pastes { "贴回" } else { "复制" };
+    let give = format!("{give} {}", line(&first.word, MOST_SAID));
     let details = format!("看 {} 的释义", line(&first.word, MOST_SAID));
     (
         vec![node("english", Kind::List { rows })],
