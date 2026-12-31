@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "dictionary"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
@@ -1477,6 +1477,7 @@ dependencies = [
 name = "ft-win-common"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "windows 0.101.0",
 ]
 

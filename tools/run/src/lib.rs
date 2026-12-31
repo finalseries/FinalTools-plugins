@@ -140,6 +140,7 @@ impl Run {
             exe: exe.into(),
             data_dir: folder.0.clone(),
             dark: false,
+            language: "zh-CN",
             settings,
             stays: None,
         };

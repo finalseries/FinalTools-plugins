@@ -30,6 +30,7 @@ pub mod moving;
 pub mod preview;
 pub mod process;
 pub mod protocol;
+pub mod script;
 pub mod settings;
 pub mod strip;
 pub mod theme;

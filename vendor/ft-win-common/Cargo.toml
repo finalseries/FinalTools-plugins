@@ -7,6 +7,9 @@ license.workspace = true
 publish = false
 description = "Windows helpers the FinalTools modules share: the log, panic capture, COM apartments, file replacement, child processes over pipes."
 
+[dependencies]
+ft-common = { path = "../ft-common", version = "0.0.0" }
+
 [dependencies.windows]
 version = "0.101"
 features = [
@@ -14,8 +17,11 @@ features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",

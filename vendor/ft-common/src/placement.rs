@@ -78,9 +78,9 @@ impl SurfaceSpec {
     }
 }
 
-/// The launcher window's size (01's input window): 640 logical units wide, an input row of 48, up to 9 result lines of 40
+/// The launcher window's size (01's input window): 860 logical units wide, an input row of 48, up to 9 result lines of 40
 /// and the bar of 40 at the bottom.
-pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 640, input_height_dip: 48, line_height_dip: 40, max_lines: 9, footer_height_dip: 40 };
+pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 860, input_height_dip: 48, line_height_dip: 40, max_lines: 9, footer_height_dip: 40 };
 
 /// The pinned area stands on result lines as icons side by side: a cell's width, and the space kept free left and
 /// right of the cells, in logical units.
@@ -102,9 +102,9 @@ pub fn pins_left(width_dip: f32, across: usize) -> f32 {
 /// lines are only the steps in which it gets lower where the work area has no room for all of it.
 pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 46, max_lines: 12, footer_height_dip: 40 };
 
-/// The input window while it shows the selected file beside its lines (14-files), which keep the launcher's width and height: 1120 by
-/// 568. It is that high whatever it lists.
-pub const PREVIEW_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 1120, input_height_dip: 48, line_height_dip: 40, max_lines: 12, footer_height_dip: 40 };
+/// The input window while it shows the selected file beside its lines (14-files), in the launcher's width: 860 by 568. It is that high
+/// whatever it lists.
+pub const PREVIEW_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 860, input_height_dip: 48, line_height_dip: 40, max_lines: 12, footer_height_dip: 40 };
 
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
