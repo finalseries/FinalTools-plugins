@@ -1835,3 +1835,45 @@ fn what_is_open_goes_over_to_another_language() {
         assert!(!all.contains(crate::terms::han), "{all}");
     }
 }
+
+#[test]
+fn what_is_put_together_out_of_words_keeps_what_was_put_together() {
+    let mut desk = in_english();
+    desk.text("thank you");
+    assert_eq!(desk.titles("chinese"), ["谢谢你"]);
+    desk.act("details");
+    let made = |desk: &Desk| {
+        assert_eq!(desk.reads("word"), "谢谢你");
+        assert!(desk.reads("under").starts_with("xièxie nǐ"));
+        assert!(!desk.reads("senses").is_empty());
+    };
+    made(&desk);
+    // And so it does from the list.
+    desk.act("star");
+    desk.text("");
+    desk.click("words", "谢谢你");
+    made(&desk);
+}
+
+#[test]
+fn what_was_starred_as_chinese_opens_as_chinese() {
+    let mut desk = in_english();
+    desk.text("手紙");
+    desk.act("other");
+    let chinese = desk.reads("under").to_owned();
+    assert!(chinese.contains("Simplified 手纸"), "{chinese}");
+    desk.act("star");
+    desk.text("");
+    desk.click("words", "手紙");
+    assert_eq!(desk.reads("under"), format!("{chinese}  ·  ★ Starred"));
+    desk.act("other");
+    assert!(desk.reads("under").starts_with("てがみ"));
+    // The Japanese one is starred for itself.
+    desk.act("star");
+    desk.act("back");
+    assert_eq!(desk.titles("words"), ["手紙", "手紙"]);
+    let japanese = desk.rows("words")[0].id.clone();
+    let (list, row) = ("words".into(), japanese);
+    desk.event(Event::RowClicked { list, row });
+    assert!(desk.reads("under").starts_with("てがみ"));
+}

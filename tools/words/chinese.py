@@ -24,7 +24,8 @@ ROOM = 160  # Characters in a sense: two or three lines of the panel.
 
 # --- Pinyin --------------------------------------------------------------------------------------
 
-MARKS = {"a": "āáǎà", "e": "ēéěè", "i": "īíǐì", "o": "ōóǒò", "u": "ūúǔù", "ü": "ǖǘǚǜ", "m": "m̄ḿm̌m̀", "n": "n̄ńňǹ"}
+# Some of these are two characters each.
+MARKS = {"a": "āáǎà", "e": "ēéěè", "i": "īíǐì", "o": "ōóǒò", "u": "ūúǔù", "ü": "ǖǘǚǜ", "m": ("m̄", "ḿ", "m̌", "m̀"), "n": ("n̄", "ń", "ň", "ǹ")}
 SYLLABLE = re.compile(r"[A-Za-zü]+[1-5]")
 
 
@@ -43,9 +44,7 @@ def marked(syllable):
         at = max((i for i, c in enumerate(small) if c in "iouü"), default=next((i for i, c in enumerate(small) if c in "mn"), None))
     if at is None:
         return letters
-    mark = {k: [v[i:i + 1] for i in range(4)] for k, v in MARKS.items()}
-    mark["m"], mark["n"] = ["m̄", "ḿ", "m̌", "m̀"], ["n̄", "ń", "ň", "ǹ"]
-    to = mark[small[at]][tone - 1]
+    to = MARKS[small[at]][tone - 1]
     return letters[:at] + (to.upper() if letters[at].isupper() else to) + letters[at + 1:]
 
 

@@ -731,4 +731,13 @@ mod tests {
         }
         assert!(count > 70_000, "{count}");
     }
+
+    /// ねんとう is the beginning of the year, and としがしら who is the oldest.
+    #[test]
+    fn what_one_reading_alone_means_is_not_said_of_another() {
+        let all = super::look("年頭", Lang::English);
+        let year = all.iter().find(|e| e.kana == "ねんとう").unwrap();
+        let said = |what: &str| year.senses.iter().any(|s| s.text.contains(what));
+        assert!(said("beginning of the year") && !said("oldest"));
+    }
 }

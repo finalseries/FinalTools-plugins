@@ -133,6 +133,32 @@ impl Page {
         Page::word(entry)
     }
 
+    fn tongue(&self) -> Option<Tongue> {
+        match self {
+            Page::Word { term, .. } => Some(term.tongue),
+            _ => None,
+        }
+    }
+
+    /// The other language of it comes to the front, if there is one.
+    fn turn(&mut self) -> bool {
+        let Page::Word {
+            term,
+            offline,
+            other,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let Some(entry) = other.take() else {
+            return false;
+        };
+        *term = entry.term();
+        *other = offline.replace(*entry).map(Box::new);
+        true
+    }
+
     /// What Youdao may be asked, where Chinese is looked up in `to`.
     fn query(&self, to: Tongue) -> Option<Term> {
         match self {
@@ -505,10 +531,20 @@ impl Panel {
         self.note();
         // Long Chinese that was looked up before may be a sentence all the same: that is asked for again.
         let theirs = matches!(self.page(), Page::Empty);
-        let page = match self.read(&term.text) {
+        let mut read = self.read(&term.text);
+        let japanese = term.tongue == Tongue::Japanese;
+        if let (Page::Chinese { .. }, Lang::English) = (&read, self.lang) {
+            // It was starred where it was put together, and says as much again.
+            let made = chinese::made(&term.text).filter(|_| !theirs || terms::at_once(&term.text));
+            read = made.map_or(read, Page::word);
+        } else if !japanese && read.tongue() == Some(Tongue::Japanese) {
+            // Kept as Chinese: 手紙 is Japanese first only for who types it.
+            read.turn();
+        }
+        let page = match read {
             page
             @ (Page::Word { inside: None, .. } | Page::Chinese { .. } | Page::Given { .. })
-                if term.tongue != Tongue::Japanese =>
+                if !japanese =>
             {
                 page
             }
@@ -878,9 +914,21 @@ impl Panel {
             self.go(Page::word(entry), true);
         } else if matches!(self.page(), Page::Chinese { .. } | Page::Given { .. }) && !details {
             self.give(&term.text);
+        } else if let Some(made) = self.made(term).cloned() {
+            self.note();
+            self.go(Page::word(made), true);
         } else {
             self.open_word(term);
         }
+    }
+
+    /// Of the Chinese on show for an English word, what is made of words, and is found nowhere by itself.
+    fn made(&self, term: &Term) -> Option<&Entry> {
+        let Page::Given { words, .. } = self.page() else {
+            return None;
+        };
+        let made = |e: &&Entry| e.term() == *term && !chinese::has(&e.word);
+        words.iter().find(made)
     }
 
     /// The word the person chose goes to where they write, by themselves where this FinalTools does not paste.
@@ -997,22 +1045,16 @@ impl Panel {
                 keep(&mut self.clips, clip, sound.to_vec(), MOST_CLIPS);
             }
             _ if !awaited => {}
-            Err(trouble) => {
-                let text = match trouble {
-                    Trouble::Net => self.lang.say(
+            failed => {
+                let text = if failed == Err(Trouble::Net) {
+                    self.lang.say(
                         "没连上网，放不了发音",
                         "No connection, so there is no sound",
-                    ),
-                    Trouble::Service => self
-                        .lang
-                        .say("有道没有给出发音", "Youdao has no sound for this"),
+                    )
+                } else {
+                    self.lang
+                        .say("有道没有给出发音", "Youdao has no sound for this")
                 };
-                self.remote.notify(text, Level::Warning);
-            }
-            Ok(_) => {
-                let text = self
-                    .lang
-                    .say("有道没有给出发音", "Youdao has no sound for this");
                 self.remote.notify(text, Level::Warning);
             }
         }
@@ -1075,19 +1117,7 @@ impl Panel {
 
     /// The same characters in the other language.
     fn turn_over(&mut self) {
-        let page = self.over.last_mut().unwrap_or(&mut self.page);
-        let Page::Word {
-            term,
-            offline,
-            other,
-            ..
-        } = page
-        else {
-            return;
-        };
-        if let Some(entry) = other.take() {
-            *term = entry.term();
-            *other = offline.replace(*entry).map(Box::new);
+        if self.over.last_mut().unwrap_or(&mut self.page).turn() {
             self.turned();
             self.ask();
         }

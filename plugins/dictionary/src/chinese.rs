@@ -45,6 +45,11 @@ pub fn either(text: &str) -> Option<(Entry, Option<Entry>)> {
     }
 }
 
+/// Chinese that is no word itself, by the words in it: 谢谢你.
+pub fn made(text: &str) -> Option<Entry> {
+    Book::default().made(text)
+}
+
 /// The Chinese for an English word: of what it means, those that are words themselves, and else what is made of words: 谢谢你.
 pub fn given(entry: &Entry) -> Vec<Entry> {
     let book = Book::default();

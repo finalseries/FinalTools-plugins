@@ -120,10 +120,13 @@ ENGLISH = [
 WIDE = 160
 OF_OLD = {"arch", "obs", "rare", "dated", "hist"}
 
+# `written` and `read`: the only ones it is a sense of, where not of all.
+Gloss = collections.namedtuple("Gloss", "part text old written read")
+
 
 def english(entry):
-    """`[(part, meaning)]`, as the editors of JMdict have it."""
-    now, old, tags = [], [], []
+    """All that the editors of JMdict have of it."""
+    all_, tags = [], []
     for sense in re.findall(r"<sense>(.*?)</sense>", entry, re.S):
         # One that names no kind of word is of the kind of the one before.
         tags = re.findall(r"<pos>&(.*?);", sense) or tags
@@ -142,8 +145,9 @@ def english(entry):
             text += ("; " if text else "") + one
         text = text if len(text) <= WIDE else text[:WIDE - 1] + "…"
         if text:
-            (old if OF_OLD & set(re.findall(r"<misc>&(.*?);", sense)) else now).append((part, text))
-    return (now or old)[:SENSES]
+            only = [{x.translate(PLAIN) for x in re.findall("<%s>(.*?)<" % name, sense)} for name in ("stagk", "stagr")]
+            all_.append(Gloss(part, text, bool(OF_OLD & set(re.findall(r"<misc>&(.*?);", sense))), only[0], {hiragana(x) for x in only[1]}))
+    return all_
 
 
 # Of a noun that takes する, where only the verb is meant.
@@ -513,7 +517,11 @@ def main():
             found = [i for i in found if not items[i].written or items[i].kana] or found
         # ます is no trout, and これ no call.
         i = min(found, key=lambda i: (w.ours and items[i].part != w.senses[0][0], rank(i), bool(items[i].written) and not items[i].kana), default=None)
-        return items[i].english if i is not None else []
+        if i is None:
+            return []
+        # What is only meant by another way to write or to read it is not said of this one.
+        fits = [g for g in items[i].english if (not g.written or key in g.written or key not in items[i].written) and (not g.read or hiragana(w.kana) in g.read)]
+        return [(g.part, g.text) for g in [g for g in fits if not g.old] or fits][:SENSES]
 
     for key, (own, some) in chosen.items():
         # A link says no more than what is here.
