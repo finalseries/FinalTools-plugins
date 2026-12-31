@@ -3148,6 +3148,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "mgba-core"
+version = "0.0.0"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "minimal-lexical"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
