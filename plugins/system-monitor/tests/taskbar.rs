@@ -593,22 +593,34 @@ fn reg(args: &[&str]) -> Option<String> {
     is_done.then(|| String::from_utf8_lossy(&done.stdout).into_owned())
 }
 
+/// What there is of each. Outside there is none when it cannot be read.
+fn themes() -> Option<[Option<bool>; 2]> {
+    let all = reg(&["query", THEME])?;
+    Some(LIGHT.map(|name| {
+        let all = all.lines().map(|line| line.split_whitespace());
+        // Windows takes the names for the same whatever the size of their letters.
+        let mut own = all.filter(|line| {
+            let first = line.clone().next();
+            first.is_some_and(|first| first.eq_ignore_ascii_case(name))
+        });
+        Some(own.next()?.last()? == "0x1")
+    }))
+}
+
 fn has_theme(light: bool) {
     assert!(has_themes([Some(light); 2]));
 }
 
 /// Each as it is said to be, and none where there was none. Whether all of them are.
 fn has_themes(all: [Option<bool>; 2]) -> bool {
-    let mut is_done = true;
     for (name, light) in LIGHT.into_iter().zip(all) {
         let Some(light) = light else {
             let _ = reg(&["delete", THEME, "/v", name, "/f"]);
-            is_done &= reg(&["query", THEME]).is_some_and(|all| !all.contains(name));
             continue;
         };
         let to = if light { "1" } else { "0" };
         let args = ["add", THEME, "/v", name, "/t", "REG_DWORD", "/d", to, "/f"];
-        is_done &= reg(&args).is_some();
+        let _ = reg(&args);
     }
     // SAFETY: the text outlives the call, which waits for nobody for long.
     unsafe {
@@ -624,7 +636,7 @@ fn has_themes(all: [Option<bool>; 2]) -> bool {
             None,
         );
     }
-    is_done
+    themes() == Some(all)
 }
 
 /// The colours of Windows as they were, which they are again when this is dropped.
@@ -636,13 +648,8 @@ struct Colours {
 impl Colours {
     /// Nothing is changed when they cannot be read: that is not that there are none.
     fn now() -> Colours {
-        let all = reg(&["query", THEME]).expect("the colours can be read");
-        let is_light = |name| {
-            let line = all.lines().find(|l| l.contains(name))?;
-            Some(line.contains("0x1"))
-        };
         Colours {
-            light: LIGHT.map(is_light),
+            light: themes().expect("the colours can be read"),
             has_contrast: is_contrast(),
         }
     }
