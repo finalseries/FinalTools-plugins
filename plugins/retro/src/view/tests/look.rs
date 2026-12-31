@@ -456,6 +456,39 @@ async fn store(folder: PathBuf, cx: &mut AsyncApp) {
     }
 }
 
+/// ES-DE in the window for a while, for another program to show the window and look at it: what the graphics card draws of two
+/// programs is only one on the screen. `FT_ES_DE` is an `ES-DE.exe` with nothing of anybody's beside it.
+#[test]
+#[ignore = "starts the ES-DE in FT_ES_DE"]
+fn es_de() {
+    let program = PathBuf::from(std::env::var_os("FT_ES_DE").expect("FT_ES_DE is a program"));
+    let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
+    Application::with_platform(Rc::new(platform))
+        .with_assets(Icons)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            cx.spawn(async move |cx| {
+                let window = cx.update(|cx| {
+                    cx.open_window(hosted::options(LARGE, cx), |window, cx| {
+                        let stand = hosted::stand(window, cx);
+                        let remote = ft_plugin_guest::Host::default().remote();
+                        cx.new(|cx| super::super::front::Desk::new(remote, stand, program, cx))
+                    })
+                });
+                let window = window.await.unwrap();
+                let shown = Duration::from_secs(14);
+                cx.background_executor().timer(shown).await;
+                let done = window.update(cx, |desk, window, _| {
+                    desk.close();
+                    window.remove_window();
+                });
+                done.unwrap();
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+}
+
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {

@@ -4,12 +4,12 @@
 use std::path::{Path, PathBuf};
 
 use ft_plugin_guest::core::protocol::Level;
-use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Row};
+use ft_plugin_guest::core::settings::{Choice, Confirm, Group, Kind, Page, Row, Value};
 use sha2::{Digest, Sha256};
 
 use crate::esde;
 use crate::find::EmuDeck;
-use crate::kept::{Folder, CANNOT};
+use crate::kept::{Folder, Front, CANNOT};
 use crate::win;
 
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
@@ -84,9 +84,43 @@ fn row(id: String, title: &str, detail: &str, kind: Kind) -> Row {
     }
 }
 
-/// `asks`: a window to choose a folder in is open. `turned`: how often the person asked for the next folders.
-pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool, turned: usize) -> Page {
+const WALL: &str = "wall";
+const ES_DE: &str = "es-de";
+
+/// What is not in the folder.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Now {
+    /// The person has ES-DE.
+    pub es_de: bool,
+    /// A window to choose a folder in is open.
+    pub asks: bool,
+    /// How often the person asked for the next folders.
+    pub turned: usize,
+}
+
+pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
     let mut page = Page::new();
+    if now.es_de {
+        let choice = |id: &str, title: &str| Choice {
+            id: id.into(),
+            title: title.into(),
+        };
+        let kind = Kind::Segments {
+            options: vec![choice(WALL, "照片墙"), choice(ES_DE, "ES-DE")],
+            chosen: match folder.front() {
+                Front::Wall => WALL,
+                Front::EsDe => ES_DE,
+            }
+            .into(),
+        };
+        page.groups.push(Group {
+            title: "界面".into(),
+            rows: vec![row("front".into(), "打开时显示", "", kind)],
+            note: "照片墙是这个扩展自己的。ES-DE 是你电脑上的那一个，在面板里打开，主题、游戏和设置都照你原来的；游戏由它自己的模拟器打开，不在面板里玩。"
+                .into(),
+            ..Group::default()
+        });
+    }
     let mut rows = Vec::new();
     if let Some(deck) = deck {
         let roms = esde::roms(deck);
@@ -99,7 +133,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool, turned: usize) 
         .into_iter()
         .partition(|p| crate::find::is_game(p));
     let parts = folders.len().div_ceil(SHOWN).max(1);
-    let first = turned % parts * SHOWN;
+    let first = now.turned % parts * SHOWN;
     for place in folders.iter().skip(first).take(SHOWN) {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
@@ -144,7 +178,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool, turned: usize) 
     let add = Kind::Button {
         label: "添加…".into(),
         danger: false,
-        busy: asks,
+        busy: now.asks,
         confirm: None,
     };
     let words = "放在哪里、叫什么名字都可以，里面的文件夹也会一起找";
@@ -173,6 +207,18 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, asks: bool, turned: usize) 
         ..Group::default()
     });
     page
+}
+
+/// What was chosen for the panel to show.
+pub fn front(id: &str, value: &Value) -> Option<Front> {
+    match value {
+        Value::Chosen(which) if id == "front" => match which.as_str() {
+            WALL => Some(Front::Wall),
+            ES_DE => Some(Front::EsDe),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// What the button `id` is for. None when its folder is not there any more.
@@ -205,7 +251,7 @@ mod tests {
     fn whoever_has_no_folder_has_one_made() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0.join("own"));
-        let shown = page(&folder, None, false, 0);
+        let shown = page(&folder, None, &Now::default());
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(titles(&shown), ["添加文件夹", "还没有游戏文件夹？"]);
         assert_eq!(wish("make", &folder, None), Some(Wish::Make));
@@ -220,7 +266,7 @@ mod tests {
         assert!(place.join("gba/mine.gba").is_file());
         assert_eq!(folder.places(), [place]);
         assert_eq!(
-            titles(&page(&folder, None, false, 0)),
+            titles(&page(&folder, None, &Now::default())),
             ["复古游戏", "添加文件夹"]
         );
     }
@@ -236,7 +282,14 @@ mod tests {
             .add_places(&[one.clone(), two.clone(), file.clone(), one.clone()])
             .unwrap();
         let deck = crate::esde::tests::deck(&own);
-        let shown = page(&folder, Some(&deck), true, 0);
+        let shown = page(
+            &folder,
+            Some(&deck),
+            &Now {
+                asks: true,
+                ..Now::default()
+            },
+        );
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(
             titles(&shown),
@@ -273,7 +326,14 @@ mod tests {
         let deck = crate::esde::tests::deck(&own);
         let mut seen = 0;
         for turned in 0..14 {
-            let shown = page(&folder, Some(&deck), false, turned);
+            let shown = page(
+                &folder,
+                Some(&deck),
+                &Now {
+                    turned,
+                    ..Now::default()
+                },
+            );
             assert_eq!(shown.check(0), Ok(()));
             for place in all.iter().skip(turned * SHOWN).take(SHOWN) {
                 let pressed = ft_plugin_guest::core::settings::Value::Pressed;
@@ -284,7 +344,17 @@ mod tests {
             }
         }
         assert_eq!(seen, all.len());
-        let titled = |turned| titles(&page(&folder, None, false, turned)).join(" ");
+        let titled = |turned| {
+            titles(&page(
+                &folder,
+                None,
+                &Now {
+                    turned,
+                    ..Now::default()
+                },
+            ))
+            .join(" ")
+        };
         assert!(titled(13).contains("第 391–401 个，一共 401 个"));
         // After the last come the first again, also when some went meanwhile.
         assert_eq!(titled(14), titled(0));
@@ -293,6 +363,34 @@ mod tests {
             folder.forget_place(place).unwrap();
         }
         assert!(!titled(3).contains("一共"));
+    }
+
+    #[test]
+    fn what_the_panel_shows_is_asked_of_whoever_has_es_de() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        assert_eq!(titles(&page(&folder, None, &Now::default())).len(), 2);
+        let has = Now {
+            es_de: true,
+            ..Now::default()
+        };
+        let chosen = || {
+            let shown = page(&folder, None, &has);
+            assert_eq!(shown.check(0), Ok(()));
+            match &shown.groups[0].rows[0].kind {
+                Kind::Segments { chosen, .. } => chosen.clone(),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(chosen(), WALL);
+        let choose = |id: &str, which: &str| front(id, &Value::Chosen(which.into()));
+        folder.set_front(choose("front", ES_DE).unwrap()).unwrap();
+        assert_eq!((folder.front(), chosen().as_str()), (Front::EsDe, ES_DE));
+        assert_eq!(choose("front", WALL), Some(Front::Wall));
+        assert_eq!((choose("front", "x"), choose("add", WALL)), (None, None));
+        // What cannot be read is the wall.
+        std::fs::write(own.0.join("front.json"), "x").unwrap();
+        assert_eq!(folder.front(), Front::Wall);
     }
 
     #[test]

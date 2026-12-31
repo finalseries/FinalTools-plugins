@@ -14,9 +14,11 @@ use gpui::prelude::*;
 use gpui::{App, Application, AsyncApp, QuitMode, WindowHandle};
 use own_window::hosted::{self, LARGE};
 
+use crate::esde;
 use crate::find::EmuDeck;
+use crate::kept::{Folder, Front};
 use crate::mail::Mail;
-use crate::view::{parts::Icons, theme, Begin, Board};
+use crate::view::{front, parts::Icons, theme, Begin, Board};
 use crate::Retro;
 
 /// GPUI's thread for the screen's rhythm lets go of the graphics card after the window did, and nothing tells when. A
@@ -104,9 +106,15 @@ fn start() {
         });
 }
 
+/// What the panel shows.
+enum Shown {
+    Wall(WindowHandle<Board>),
+    EsDe(WindowHandle<front::Desk>),
+}
+
 #[derive(Default)]
 struct Desk {
-    window: Option<WindowHandle<Board>>,
+    window: Option<Shown>,
     /// When the last window went.
     bare: Option<Instant>,
 }
@@ -138,13 +146,19 @@ impl Desk {
     }
 
     fn tell(&self, cx: &mut AsyncApp, what: impl FnOnce(&mut Board, &mut gpui::Context<Board>)) {
-        if let Some(window) = &self.window {
+        if let Some(Shown::Wall(window)) = &self.window {
             let _ = window.update(cx, |board, _, cx| what(board, cx));
         }
     }
 
     async fn show(&mut self, remote: Remote, cx: &mut AsyncApp) {
         theme::set_dark(remote.dark());
+        if Folder::new(remote.data_dir()).front() == Front::EsDe {
+            // Whoever has it no more sees the wall.
+            if let Some(program) = esde::program(EmuDeck::here().as_ref()) {
+                return self.show_es_de(remote, program, cx).await;
+            }
+        }
         let begin = Begin {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
@@ -159,25 +173,56 @@ impl Desk {
                 cx.new(|cx| Board::new(begin, stand, cx))
             })
         });
-        self.window = window.await.ok();
-        let stands = self.window.as_ref().is_some_and(|window| {
+        let window = window.await.ok();
+        let stands = window.as_ref().is_some_and(|window| {
             let stands = window.update(cx, |board, _, _| board.stand());
             stands.unwrap_or(false)
         });
+        self.window = window.map(Shown::Wall);
         if !stands {
-            self.leave(cx);
-            remote.notify("没能打开复古游戏，请再试一次", Level::Warning);
-            remote.close();
+            self.fail(&remote, cx);
         }
+    }
+
+    async fn show_es_de(&mut self, remote: Remote, program: PathBuf, cx: &mut AsyncApp) {
+        let own = remote.clone();
+        let window = cx.update(|cx| {
+            cx.set_reduce_motion(!hosted::moves());
+            cx.open_window(hosted::options(LARGE, cx), |window, cx| {
+                let stand = hosted::stand(window, cx);
+                cx.new(|cx| front::Desk::new(own, stand, program, cx))
+            })
+        });
+        let window = window.await.ok();
+        let stands = window.as_ref().is_some_and(|window| {
+            let stands = window.update(cx, |desk, _, _| desk.stand());
+            stands.unwrap_or(false)
+        });
+        self.window = window.map(Shown::EsDe);
+        if !stands {
+            self.fail(&remote, cx);
+        }
+    }
+
+    fn fail(&mut self, remote: &Remote, cx: &mut AsyncApp) {
+        self.leave(cx);
+        remote.notify("没能打开复古游戏，请再试一次", Level::Warning);
+        remote.close();
     }
 
     /// The window goes, and the game that was played writes down where it is.
     fn leave(&mut self, cx: &mut AsyncApp) {
         if let Some(window) = self.window.take() {
-            let _ = window.update(cx, |board, window, _| {
-                board.close();
-                window.remove_window();
-            });
+            let _ = match window {
+                Shown::Wall(w) => w.update(cx, |board, window, _| {
+                    board.close();
+                    window.remove_window();
+                }),
+                Shown::EsDe(w) => w.update(cx, |desk, window, _| {
+                    desk.close();
+                    window.remove_window();
+                }),
+            };
             self.bare = Some(Instant::now());
         }
     }

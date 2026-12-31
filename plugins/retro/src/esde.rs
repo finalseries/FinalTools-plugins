@@ -540,6 +540,14 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
     all
 }
 
+/// ES-DE itself, when it is on this computer: EmuDeck's, or one that was installed without it.
+pub fn program(deck: Option<&EmuDeck>) -> Option<PathBuf> {
+    let theirs = deck.map(|d| d.own.join("EmulationStation-DE"));
+    let alone = std::env::var_os("ProgramFiles").map(|p| Path::new(&p).join("ES-DE"));
+    let all = theirs.into_iter().chain(alone);
+    all.map(|f| f.join("ES-DE.exe")).find(|p| p.is_file())
+}
+
 /// What is to be done for a game to be played.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Start {

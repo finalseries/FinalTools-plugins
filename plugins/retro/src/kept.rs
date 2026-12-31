@@ -131,7 +131,21 @@ pub fn mark(art: &Path) -> Option<String> {
 
 /// The places have a file of their own, because two change it: the panel, and the settings in FinalTools' window.
 const PLACES: &str = "places.json";
-/// When the places could not be changed, for the person.
+/// What the panel shows, for the same reason in a file of its own.
+const FRONT: &str = "front.json";
+
+/// What the panel shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Front {
+    /// The wall of covers.
+    #[default]
+    Wall,
+    /// The person's ES-DE.
+    EsDe,
+}
+
+/// When they could not be changed, for the person.
 pub const CANNOT: &str = "没能记住这次的改动，磁盘可能满了或不能写入";
 
 /// One after the other.
@@ -198,6 +212,17 @@ impl Folder {
         change(&mut places);
         let all = serde_json::to_vec(&places).map_err(io::Error::other)?;
         put(&self.0.join(PLACES), &all)
+    }
+
+    pub fn front(&self) -> Front {
+        let read = |all: Vec<u8>| serde_json::from_slice(&all).ok();
+        let kept = fs::read(self.0.join(FRONT)).ok().and_then(read);
+        kept.unwrap_or_default()
+    }
+
+    pub fn set_front(&self, front: Front) -> io::Result<()> {
+        let all = serde_json::to_vec(&front).map_err(io::Error::other)?;
+        put(&self.0.join(FRONT), &all)
     }
 
     fn game(&self, id: &str) -> PathBuf {

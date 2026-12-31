@@ -11,6 +11,8 @@ mod esde;
 mod find;
 #[allow(unsafe_code)]
 mod hands;
+#[allow(unsafe_code)]
+mod inside;
 mod kept;
 mod library;
 #[path = "../../../shared/mail.rs"]
@@ -45,7 +47,7 @@ mod plugin {
     use crate::app::{self, Ask};
     use crate::find::EmuDeck;
     use crate::kept::{Folder, CANNOT};
-    use crate::settings::{self, Wish};
+    use crate::settings::{self, Now, Wish};
     use crate::{esde, win};
 
     /// Whether a window to choose a folder in is open. One is enough.
@@ -68,9 +70,13 @@ mod plugin {
     }
 
     fn page(folder: &Folder) -> Page {
-        let asks = ASKS.load(Ordering::Acquire);
-        let turned = TURNED.load(Ordering::Relaxed);
-        settings::page(folder, EmuDeck::here().as_ref(), asks, turned)
+        let deck = EmuDeck::here();
+        let now = Now {
+            es_de: esde::program(deck.as_ref()).is_some(),
+            asks: ASKS.load(Ordering::Acquire),
+            turned: TURNED.load(Ordering::Relaxed),
+        };
+        settings::page(folder, deck.as_ref(), &now)
     }
 
     fn open(place: &Path) -> Result<(), String> {
@@ -124,8 +130,11 @@ mod plugin {
             page(&Folder::new(host.data_dir()))
         }
 
-        fn changed(&mut self, id: &str, _: Value, host: &mut Host) -> Result<(), String> {
+        fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {
             let folder = Folder::new(host.data_dir());
+            if let Some(front) = settings::front(id, &value) {
+                return Ok(folder.set_front(front).map_err(|_| CANNOT)?);
+            }
             let wish = settings::wish(id, &folder, EmuDeck::here().as_ref());
             match wish.ok_or("这个文件夹已经不在列表里了")? {
                 Wish::Add => ask(folder, host.remote()),

@@ -5,6 +5,7 @@
 
 mod consoles;
 mod faces;
+pub mod front;
 mod pages;
 pub mod parts;
 mod photo;
