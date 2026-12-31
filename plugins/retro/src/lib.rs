@@ -1,11 +1,13 @@
-//! 复古游戏, a FinalTools plug-in: the person's own games for the GBA, the GB and the GBC, played in the panel.
+//! 复古游戏, a FinalTools plug-in: the person's own games for the GBA, the GB and the GBC, played in the panel,
+//! and those for other consoles, which their own emulators play.
 //!
 //! [`library`] finds the games and has a picture made of each, [`wall`] says where the covers are, and [`play`] runs one of them on a
-//! thread of its own, with [`hands`] and [`sound`]. Nothing goes to the internet, and the files of the games are only read.
+//! thread of its own, with [`hands`] and [`sound`]. [`esde`] knows of the other consoles. Nothing goes to the internet, and the files of the games are only read.
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
 mod app;
+mod esde;
 mod find;
 #[allow(unsafe_code)]
 mod hands;

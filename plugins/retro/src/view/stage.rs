@@ -195,7 +195,7 @@ impl Board {
         self.faces.begin();
         let round = round(self.size);
         let grown = self.grown(window);
-        let wall = self.grown < 1. && self.page != Page::Results;
+        let wall = self.grown < 1. && !matches!(self.page, Page::Results | Page::Consoles);
         let (covers, names, left) = match wall {
             true => self.covers(window),
             false => Default::default(),
@@ -373,7 +373,9 @@ impl Board {
                 return self.rest_soon(cx);
             }
         };
-        if enters && by > 1. {
+        // Not one that is in another window: that would come as a surprise.
+        let here = self.game().is_some_and(|g| !self.games[g].is_away());
+        if enters && here && by > 1. {
             return self.play(From::Left, cx);
         }
         self.zoom_by(by, cx);

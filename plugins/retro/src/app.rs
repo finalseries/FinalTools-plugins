@@ -144,7 +144,7 @@ impl Desk {
         let begin = Begin {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
-            emudeck: EmuDeck::find(|name| std::env::var_os(name).map(Into::into)),
+            emudeck: EmuDeck::here(),
             test: false,
         };
         let window = cx.update(|cx| {

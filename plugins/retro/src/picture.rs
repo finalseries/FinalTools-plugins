@@ -4,9 +4,16 @@ use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
 use flate2::Compression;
 use std::io::{Read, Write};
+use std::path::Path;
 
 /// No console paints more.
 const MOST: u32 = 256;
+/// How high the picture of a game of another console is kept, and how wide it may be for its height.
+const ART: u32 = 440;
+const WIDEST: f32 = 1.85;
+const SLIMMEST: f32 = 0.6;
+/// What shines through such a picture.
+const UNDER: u8 = 0x22;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Picture {
@@ -42,6 +49,51 @@ impl Picture {
     /// How wide it is for its height.
     pub fn ratio(&self) -> f32 {
         self.width as f32 / self.height as f32
+    }
+
+    /// It is no console's, but painted or photographed: its points are not to be seen.
+    pub fn is_art(&self) -> bool {
+        self.height > MOST as usize
+    }
+
+    /// Half as wide and high, each point of four.
+    pub fn halved(&self) -> Picture {
+        Picture::new((self.width / 2).max(1), (self.height / 2).max(1), |x, y| {
+            let mut sum = [0_u32; 4];
+            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                let x = (x * 2 + dx).min(self.width - 1);
+                let y = (y * 2 + dy).min(self.height - 1);
+                let point = self.points[y * self.width + x].to_le_bytes();
+                for (sum, part) in sum.iter_mut().zip(point) {
+                    *sum += u32::from(part);
+                }
+            }
+            u32::from_le_bytes(sum.map(|s| ((s + 2) / 4) as u8))
+        })
+    }
+
+    /// The picture that another program has of a game, of any size.
+    pub fn from_art(path: &Path) -> Option<Picture> {
+        let art = open(path)?.decode().ok()?;
+        let (wide, high) = shape(art.width(), art.height());
+        let (x, y) = ((art.width() - wide) / 2, (art.height() - high) / 2);
+        let art = art.crop_imm(x, y, wide, high);
+        let wide = (wide as f32 * ART as f32 / high as f32).round() as u32;
+        let art = art.resize_exact(wide.max(1), ART, image::imageops::FilterType::CatmullRom);
+        let points = art.to_rgba8();
+        let point = |p: &image::Rgba<u8>| {
+            let [r, g, b, a] = p.0;
+            let on = |c: u8| {
+                let (c, a) = (u32::from(c), u32::from(a));
+                ((c * a + u32::from(UNDER) * (255 - a)) / 255) as u8
+            };
+            u32::from_le_bytes([on(r), on(g), on(b), 0])
+        };
+        Some(Picture {
+            width: points.width() as usize,
+            height: points.height() as usize,
+            points: points.pixels().map(point).collect(),
+        })
     }
 
     /// Each point as a square of `times`, in the order of bytes that the window wants: blue first, and nothing shines through.
@@ -87,7 +139,8 @@ impl Picture {
             .ok()?;
         let about = png.info();
         let (width, height) = about.size();
-        let fits = (1..=MOST).contains(&width) && (1..=MOST).contains(&height);
+        let most = (ART as f32 * WIDEST).ceil() as u32;
+        let fits = (1..=most).contains(&width) && (1..=ART).contains(&height);
         let kind = (about.color_type, about.bit_depth);
         if !fits || kind != (png::ColorType::Rgb, png::BitDepth::Eight) {
             return None;
@@ -115,6 +168,34 @@ impl Picture {
         // Beyond some there is no telling which is the better one.
         count.min(48) * (rest * 100 / self.points.len().max(1)).min(60)
     }
+}
+
+fn open(path: &Path) -> Option<image::ImageReader<std::io::BufReader<std::fs::File>>> {
+    let mut art = image::ImageReader::open(path).ok()?;
+    let mut limits = image::Limits::default();
+    (limits.max_image_width, limits.max_image_height) = (Some(12_000), Some(12_000));
+    art.limits(limits);
+    // Its name may say something else than what it is.
+    art.with_guessed_format().ok()
+}
+
+/// How much of a picture is shown: all of it, or its middle when it is very wide or very slim.
+fn shape(wide: u32, high: u32) -> (u32, u32) {
+    let ratio = wide as f32 / high as f32;
+    if ratio > WIDEST {
+        ((high as f32 * WIDEST) as u32, high)
+    } else if ratio < SLIMMEST {
+        (wide, (wide as f32 / SLIMMEST) as u32)
+    } else {
+        (wide, high)
+    }
+}
+
+/// The same for one that is not read yet. None when it is no picture.
+pub fn art_shape(path: &Path) -> Option<(u32, u32)> {
+    let (wide, high) = open(path)?.into_dimensions().ok()?;
+    let (wide, high) = shape(wide, high);
+    (wide > 0 && high > 0).then_some((wide, high))
 }
 
 /// A moment of a game as a file: it is mostly zeros, and what is broken is noticed.
@@ -222,6 +303,18 @@ mod tests {
         let (red, other) = ([0, 0, 255, 255], [0x11, 0x22, 0x33, 255]);
         let row = [red, red, other, other].concat();
         assert_eq!(large, [row.clone(), row].concat());
+    }
+
+    #[test]
+    fn a_large_picture_is_made_smaller_by_all_of_its_points() {
+        let picture = Picture::new(5, 4, |x, _| if x % 2 == 0 { 0x00_0010 } else { 0x00_2030 });
+        let small = picture.halved();
+        assert_eq!((small.width, small.height), (2, 2));
+        assert!(small.points.iter().all(|p| *p == 0x00_1020));
+        let one = Picture::new(1, 1, |_, _| 7);
+        assert_eq!(one.halved(), one);
+        // What a console paints has its points, and what is larger has not.
+        assert!(!picture.is_art() && Picture::new(1, 440, |_, _| 0).is_art());
     }
 
     #[test]
