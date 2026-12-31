@@ -236,14 +236,32 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     let own = folder.join("folder.ftmenua");
     std::fs::create_dir(&own).unwrap();
 
+    // What a version that wrote each entry itself left when it was killed, and beside one of them another program's.
+    let owner = owner(&folder);
+    let former = ["ftmenua", "ftmenub"].map(|e| format!(r"SystemFileAssociations\.{e}"));
+    let entries = former
+        .each_ref()
+        .map(|k| format!(r"{k}\shell\{}", owner.key));
+    let others = format!(r"{}\shell\Other", former[1]);
+    for key in entries.iter().chain([&others, &owner.key.to_owned()]) {
+        assert!(!is_there(key));
+        let key = format!(r"HKCU\Software\Classes\{key}");
+        let added = Command::new("reg").args(["add", &key, "/f"]).output();
+        assert!(added.unwrap().status.success());
+    }
+
     let (chosen, told_of) = channel();
     let begun = Instant::now();
-    let owner = owner(&folder);
     let started = Menu::start(owner.clone(), told(), move |files, number| {
         chosen.send((files, number)).unwrap();
     });
     let here = started.unwrap();
     println!("there after {:?}", begun.elapsed());
+    assert!(!entries.iter().any(|k| is_there(k)) && !is_there(owner.key));
+    assert!(!is_there(&former[0]) && is_there(&others));
+    let rest = format!(r"HKCU\Software\Classes\{}", former[1]);
+    let removed = Command::new("reg").args(["delete", &rest, "/f"]).output();
+    assert!(removed.unwrap().status.success());
     let explorer = is_shown_by_explorer(&owner, &small);
     let menu = |files: &[PathBuf], choose| menu(explorer, files, choose);
     let next = || {

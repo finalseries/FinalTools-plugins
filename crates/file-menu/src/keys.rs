@@ -9,9 +9,9 @@ use std::path::Path;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegQueryInfoKeyW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
-    REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegEnumKeyW, RegGetValueW,
+    RegOpenKeyExW, RegQueryInfoKeyW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
 use crate::{Owner, Told, VALUE};
@@ -22,6 +22,8 @@ const HANDLERS: &str = r"*\shellex\ContextMenuHandlers";
 /// Those that are of others too, each after what it is under. A new account has none of them, and Windows would make them as
 /// volatile as what is put under them.
 const ABOVE: [&str; 4] = ["CLSID", "*", r"*\shellex", HANDLERS];
+/// Where the entries were before there was a DLL, one for each extension.
+const FORMER: &str = "SystemFileAssociations";
 /// Which process wrote it last.
 const WHOSE: &str = "Process";
 
@@ -112,13 +114,7 @@ fn remove_empty(path: &str) {
     // SAFETY: as above. A key with others in it is never deleted by the last call.
     unsafe {
         let path = PCWSTR(path.as_ptr());
-        let found = windows::Win32::System::Registry::RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            path,
-            None,
-            KEY_READ,
-            &mut open,
-        );
+        let found = RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut open);
         if found.is_err() {
             return;
         }
@@ -143,8 +139,44 @@ fn remove_empty(path: &str) {
     }
 }
 
+/// The names of the keys in it.
+fn below(path: &str) -> Vec<String> {
+    let path = wide(&format!(r"{CLASSES}\{path}"));
+    let mut open = HKEY::default();
+    let mut all = Vec::new();
+    // SAFETY: the name ends with a zero and outlives the call, and no more is written than there is room for.
+    unsafe {
+        let path = PCWSTR(path.as_ptr());
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut open).is_err() {
+            return all;
+        }
+        let mut name = [0_u16; 256];
+        while RegEnumKeyW(open, all.len() as u32, Some(&mut name)).is_ok() {
+            let length = name.iter().position(|&c| c == 0).unwrap_or(name.len());
+            all.push(String::from_utf16_lossy(&name[..length]));
+        }
+        let _ = RegCloseKey(open);
+    }
+    all
+}
+
+/// What a version without the DLL left there when it was killed. Its entries would be shown beside the new one.
+fn remove_former(owner: &Owner) {
+    for extension in below(FORMER) {
+        let file = format!(r"{FORMER}\{extension}");
+        let shell = format!(r"{file}\shell");
+        if below(&shell).iter().any(|name| name == owner.key) {
+            let _ = remove(&format!(r"{shell}\{}", owner.key));
+            remove_empty(&shell);
+            remove_empty(&file);
+        }
+    }
+    let _ = remove(owner.key);
+}
+
 /// Everything, instead of what may be there from before. The entry comes last.
 pub fn put(owner: &Owner, told: &Told, dll: &Path) -> io::Result<()> {
+    remove_former(owner);
     remove(&class(owner))?;
     let text = serde_json::to_string(told)?;
     let dll = dll.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
