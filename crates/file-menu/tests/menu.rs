@@ -130,15 +130,17 @@ fn write(folder: &Path, name: String, bytes: usize) -> PathBuf {
     path
 }
 
+/// To be compared: Explorer gives the long names, and the folder may be told of by a short one (RUNNER~1).
+fn long(files: &[PathBuf]) -> Vec<PathBuf> {
+    files.iter().map(|f| f.canonicalize().unwrap()).collect()
+}
+
 #[test]
 fn explorer_shows_it_and_hands_over_what_was_chosen() {
     // SAFETY: the thread is the test's own.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
     let folder = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
     std::fs::create_dir(&folder).unwrap();
-    // Explorer gives the long names, and the folder may be told of by a short one (RUNNER~1).
-    let long = folder.canonicalize().unwrap();
-    let folder = PathBuf::from(long.to_str().unwrap().trim_start_matches(r"\\?\"));
     let small = write(&folder, "小 一.ftmenua".into(), 10);
     let large = write(&folder, "大.ftmenub".into(), 2000);
     let many: Vec<_> = (0..=MOST_FILES)
@@ -164,19 +166,22 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     });
     let here = started.unwrap();
     println!("there after {:?}", begun.elapsed());
-    let next = || told.recv_timeout(Duration::from_secs(20)).unwrap();
+    let next = || {
+        let (files, number): (Vec<_>, _) = told.recv_timeout(Duration::from_secs(20)).unwrap();
+        (long(&files), number)
+    };
 
     assert_eq!(menu(std::slice::from_ref(&small), Some("乙")), ["转成/乙"]);
-    assert_eq!(next(), (vec![small.clone()], 2));
+    assert_eq!(next(), (long(std::slice::from_ref(&small)), 2));
     let shown = menu(std::slice::from_ref(&large), Some("很大"));
     // With the line above it.
     assert_eq!(shown, ["转成/甲", "", "很大"]);
-    assert_eq!(next(), (vec![large.clone()], 300));
+    assert_eq!(next(), (long(std::slice::from_ref(&large)), 300));
     let begun = Instant::now();
     assert_eq!(menu(&many[1..], Some("甲")), ["转成/甲"]);
     let (files, number) = next();
     println!("{} files after {:?}", files.len(), begun.elapsed());
-    assert_eq!((files, number), (many[1..].to_vec(), 1));
+    assert_eq!((files, number), (long(&many[1..]), 1));
     // Should this be more one day, `MOST_FILES` and what the person is told are to be changed.
     assert!(menu(&many, None).is_empty());
 
