@@ -176,7 +176,7 @@ impl Board {
         let t = smooth(self.grown);
         let zoom = self.look.zoom;
         let between = |a: f32, b: f32| a + (b - a) * t;
-        let around = [self.was, self.kept.case].map(|case| self.around(case, self.size, ratio));
+        let around = [self.was, self.shown].map(|case| self.around(case, self.size, ratio));
         let full = Spot::full(self.size);
         let [was, to] = around
             .each_ref()

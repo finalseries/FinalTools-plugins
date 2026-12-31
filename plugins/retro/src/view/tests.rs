@@ -273,7 +273,7 @@ fn the_handheld_lights_up_and_another_is_chosen(cx: &mut TestAppContext) {
     // The keys go from one to the next, and not beyond the last.
     for case in [Case::Photo, Case::Bare, Case::Bare] {
         person.press("right");
-        person.until(|b| b.cased == 1. && b.photos.are_read());
+        person.until(|b| b.shown == case && b.cased == 1. && b.photos.are_read());
         assert_eq!(folder.read().case, case);
     }
     person.press("escape");
@@ -281,6 +281,34 @@ fn the_handheld_lights_up_and_another_is_chosen(cx: &mut TestAppContext) {
     // Without them the keys go through the last minute again.
     person.press("left");
     assert_eq!(folder.read().case, Case::Bare);
+}
+
+#[gpui::test]
+fn one_handheld_comes_after_the_other(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    person.press("enter");
+    person.plays();
+    person.does(|b, cx| {
+        b.set_case(Case::Photo, cx);
+        b.step(false);
+        assert_eq!((b.was, b.shown, b.cased), (Case::Drawn, Case::Photo, 0.));
+        b.step(false);
+        let way = b.cased;
+        assert!(way > 0. && way < 1.);
+        // Another before it is there: nothing jumps.
+        b.set_case(Case::Drawn, cx);
+        b.step(false);
+        assert_eq!((b.was, b.shown), (Case::Drawn, Case::Photo));
+        assert!(b.cased >= way);
+        while b.shown != Case::Drawn {
+            assert!(b.step(false));
+        }
+        assert_eq!((b.was, b.cased), (Case::Photo, 0.));
+    });
+    person.until(|b| b.shown == Case::Drawn && b.cased == 1.);
 }
 
 #[gpui::test]

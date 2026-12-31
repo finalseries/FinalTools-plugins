@@ -230,8 +230,9 @@ pub struct Board {
     /// How much of the way from the cover to the game it is.
     grown: f32,
     grows: bool,
-    /// What was around it, and how much of the way from there to [`Kept::case`] it is.
+    /// What was around it, what is to be, and how much of the way there it is. One that is chosen meanwhile comes after.
     was: Case,
+    shown: Case,
     cased: f32,
     photos: Photos,
     photos_read: Task<()>,
@@ -335,6 +336,7 @@ impl Board {
             grown: 0.,
             grows: false,
             was: Case::Drawn,
+            shown: Case::Drawn,
             cased: 1.,
             photos: Photos::default(),
             photos_read: Task::ready(()),
@@ -1150,7 +1152,6 @@ impl Board {
         if case == self.kept.case {
             return;
         }
-        (self.was, self.cased) = (self.kept.case, 0.);
         self.kept.case = case;
         self.read_photos(cx);
         self.write(cx);
@@ -1448,11 +1449,14 @@ impl Board {
         let to = if self.grows { 1. } else { 0. };
         let step = if still { 1. } else { time / GROWS };
         self.grown += (to - self.grown).clamp(-step, step);
-        self.cased = if self.grown == 0. {
-            1.
-        } else {
-            (self.cased + step).min(1.)
-        };
+        self.cased = (self.cased + step).min(1.);
+        if self.grown == 0. {
+            self.shown = self.kept.case;
+            self.cased = 1.;
+        } else if self.cased == 1. && self.shown != self.kept.case {
+            (self.was, self.shown) = (self.shown, self.kept.case);
+            self.cased = if still { 1. } else { 0. };
+        }
         let grows = self.grown != to || self.cased < 1.;
         let moves = self.look != self.goal && self.hold.is_none() || grows;
         if !moves {
