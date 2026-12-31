@@ -65,6 +65,10 @@ pub enum Action {
     Front,
     /// What came of [`crate::Host::removing`]: whether the plug-in is to be removed. Once.
     Removal { go: bool },
+    /// The person wants it kept running, or not: [`crate::Host::stays`] tells it how it is then.
+    Stay { on: bool },
+    /// It put up a window of its own, without having been opened. [`Action::Close`] comes when that is done.
+    Opened,
     /// The plug-in is done with its panel: close it.
     Close,
 }

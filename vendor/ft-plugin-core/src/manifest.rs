@@ -67,6 +67,11 @@ pub struct Manifest {
     /// Whether it is kept running with FinalTools, unless the person turns that off.
     #[serde(default, skip_serializing_if = "is_no")]
     pub background: bool,
+    /// Whether the person may have it kept running, which it is not until they say so: for one with windows of its own, in those
+    /// ([`crate::protocol::FromPlugin::Stay`]) or in 我的扩展. After a crash it is not started again by itself. A host from before
+    /// this passes it over, and never keeps the plug-in. Nothing for one that has a panel or is a `background` one.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub may_stay: bool,
     /// Whether its panel is better with more room than the launcher has, as one with a long list is.
     #[serde(default, skip_serializing_if = "is_no")]
     pub large: bool,
@@ -161,6 +166,7 @@ pub struct Plugin {
     pub panel: bool,
     pub hosted: bool,
     pub background: bool,
+    pub may_stay: bool,
     pub large: bool,
     pub lines: bool,
     pub gauges: bool,
@@ -195,6 +201,7 @@ impl Plugin {
             panel: self.panel,
             hosted: self.hosted,
             background: self.background,
+            may_stay: self.may_stay,
             large: self.large,
             lines: self.lines,
             gauges: self.gauges,
@@ -438,6 +445,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         panel: m.panel,
         hosted: m.hosted,
         background: m.background,
+        may_stay: m.may_stay && !m.background && !m.panel && !m.hosted,
         large: m.large,
         lines: m.lines,
         gauges: m.gauges,
@@ -492,6 +500,7 @@ mod tests {
             panel: true,
             hosted: true,
             background: true,
+            may_stay: false,
             large: true,
             lines: true,
             gauges: true,
@@ -577,6 +586,17 @@ mod tests {
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
         assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip, p.settings), (true, true, true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
+    }
+
+    #[test]
+    fn only_one_with_windows_of_its_own_that_is_not_kept_anyway_may_be_asked_about() {
+        let of = |panel, hosted, background| {
+            let m = Manifest { panel, hosted, background, may_stay: true, ..good() };
+            decode(&encode(&m)).unwrap().may_stay
+        };
+        assert!(of(false, false, false));
+        assert!(!of(true, false, false) && !of(false, true, false) && !of(false, false, true));
+        assert!(!encode(&good()).contains("may_stay"), "what is as usual is not written");
     }
 
     #[test]

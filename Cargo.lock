@@ -991,6 +991,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-scan"
+version = "0.1.0"
+dependencies = [
+ "windows 0.101.0",
+]
+
+[[package]]
+name = "disk-space"
+version = "0.1.0"
+dependencies = [
+ "disk-scan",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "program-about",
+ "windows 0.101.0",
+ "windows-core 0.101.0",
+]
+
+[[package]]
 name = "display"
 version = "0.2.0"
 dependencies = [

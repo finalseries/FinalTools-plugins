@@ -65,6 +65,8 @@ pub struct Launch {
     pub dark: bool,
     /// Whether the program shows what the plug-in sends for its settings ([`Host::open_settings`]).
     pub settings: bool,
+    /// Whether it is kept running, for a plug-in that may be ([`Host::stays`]). `None` for any other.
+    pub stays: Option<bool>,
 }
 
 /// What [`Host::next`] gives.
@@ -201,8 +203,10 @@ impl Host {
             // Neither is what it reads of use, though a program it left behind may hold that pipe as well.
             writer.stop();
         })?;
-        let host = Host { process, job, out: started.outgoing, inbox, session: Session::new(limits), limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, host: std::process::id() }, &[]));
+        let mut session = Session::new(limits);
+        session.may_stay = launch.stays.is_some();
+        let host = Host { process, job, out: started.outgoing, inbox, session, limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, rings: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 
@@ -307,6 +311,11 @@ impl Host {
     /// The person did this on the plug-in's strip.
     pub fn strip(&mut self, act: Act) {
         self.tell(|s| s.strip(act));
+    }
+
+    /// Whether it is kept running from now on, for a plug-in that was told so at its start ([`Launch::stays`]).
+    pub fn stays(&mut self, on: bool) {
+        self.tell(|s| s.stays(on));
     }
 
     /// The person is about to remove the plug-in. [`Action::Removal`] is its answer, which takes as long as the person does.
@@ -507,6 +516,7 @@ impl Host {
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
+                Some(Outgoing::Stays(on)) => break (wire::encode(&ToProcess::Stays { on }, &[]), Vec::new()),
                 Some(Outgoing::Removing) => break (wire::encode(&ToProcess::Removing, &[]), Vec::new()),
                 None => return,
             };
@@ -912,7 +922,7 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
     }
@@ -1087,7 +1097,7 @@ mod tests {
         assert!(!host.busy());
         // Not even ready, with `Open` waiting.
         let exe = host_program();
-        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true }, Limits::default(), || {}).unwrap();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
         host.open(None);
         assert!(host.busy());
         host.quit();
