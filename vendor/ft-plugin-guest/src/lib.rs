@@ -290,9 +290,9 @@ impl Remote {
 
     /// Puts `text` where the person was before they called FinalTools, whose window goes, and on the clipboard. Only while handling an
     /// event, once for each: the host passes over any other. Does nothing where [`Remote::takes_paste`] is false, without a text, and
-    /// with one of more than [`MAX_PASTE`] bytes: half of it would be worse than none.
+    /// with one of more than [`MAX_PASTE`] bytes or with a NUL, where the clipboard's text ends: half of it would be worse than none.
     pub fn paste(&self, text: &str) {
-        if self.takes_paste() && (1..=MAX_PASTE).contains(&text.len()) {
+        if self.takes_paste() && (1..=MAX_PASTE).contains(&text.len()) && !text.contains('\0') {
             self.send(&FromPlugin::Paste, text.as_bytes());
         }
     }
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_paste_is_whole_or_none() {
         let host = Host::default();
-        for (text, went) in [("爱\n".to_string(), true), ("a".repeat(MAX_PASTE), true), (String::new(), false), ("a".repeat(MAX_PASTE + 1), false)] {
+        for (text, went) in [("爱\n".to_string(), true), ("a".repeat(MAX_PASTE), true), (String::new(), false), ("a".repeat(MAX_PASTE + 1), false), ("a\0b".into(), false)] {
             host.paste(&text);
             let expected: Vec<_> = went.then(|| (FromPlugin::Paste, text.into_bytes())).into_iter().collect();
             assert_eq!(sent(), expected);

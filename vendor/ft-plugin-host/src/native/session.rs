@@ -826,7 +826,8 @@ impl Session {
                 }
             }
             FromPlugin::Paste => {
-                let Ok(text) = std::str::from_utf8(payload) else { return Err(Fault::Message(protocol::Fault::Paste)) };
+                // The clipboard's text ends at a NUL: what is behind one would be lost.
+                let Some(text) = std::str::from_utf8(payload).ok().filter(|t| !t.contains('\0')) else { return Err(Fault::Message(protocol::Fault::Paste)) };
                 if !self.taken || !std::mem::take(&mut self.may_show) {
                     return Ok(None);
                 }
@@ -1143,7 +1144,7 @@ mod tests {
         handed(&mut s);
         s.done();
         assert_eq!(paste(&mut s, b"a"), Ok(None), "after the event was handled");
-        for (bytes, fits) in [(vec![b'a'; protocol::MAX_PASTE], true), (vec![b'a'; protocol::MAX_PASTE + 1], false), (vec![], false), (b"a\xff".to_vec(), false)] {
+        for (bytes, fits) in [(vec![b'a'; protocol::MAX_PASTE], true), (vec![b'a'; protocol::MAX_PASTE + 1], false), (vec![], false), (b"a\xff".to_vec(), false), (b"a\0b".to_vec(), false)] {
             s.event(click());
             handed(&mut s);
             let got = paste(&mut s, &bytes);
