@@ -97,7 +97,9 @@ impl Held {
     pub fn new(path: &Path) -> std::io::Result<Held> {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Foundation::GENERIC_READ;
-        use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+        };
         let open = |access: u32| {
             let mut how = std::fs::OpenOptions::new();
             how.access_mode(access).share_mode(FILE_SHARE_READ.0);
@@ -111,10 +113,14 @@ impl Held {
             },
             Err(e) => return Err(e),
         };
-        // What is opened is where a link leads to, and that would be deleted.
-        match std::fs::symlink_metadata(path)?.is_symlink() {
-            true => Err(std::io::ErrorKind::InvalidInput.into()),
-            false => Ok(held),
+        // What is opened is where a link leads to, and that would be deleted. The name itself has to be this very file.
+        let own = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        match number(&own)? == number(&held.file)? {
+            true => Ok(held),
+            false => Err(std::io::ErrorKind::InvalidInput.into()),
         }
     }
 
@@ -122,6 +128,18 @@ impl Held {
     pub fn delete(self) -> bool {
         self.may && delete(self.file)
     }
+}
+
+/// What tells a file from every other one, and a link from what it leads to.
+fn number(file: &std::fs::File) -> std::io::Result<[u32; 3]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::*;
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is this file's, and what is written to lives through the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut about) }
+        .map_err(|e| std::io::Error::other(e.message()))?;
+    let (high, low) = (about.nFileIndexHigh, about.nFileIndexLow);
+    Ok([about.dwVolumeSerialNumber, high, low])
 }
 
 /// A new file that is told from every other one by what this gives, also when it is called something else later.

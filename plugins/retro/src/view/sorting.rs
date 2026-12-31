@@ -266,10 +266,10 @@ impl Board {
 
     pub(super) fn say_trouble(&mut self, cx: &mut Context<Self>) {
         let troubles = std::mem::take(&mut self.sorting.troubles);
-        // Whoever has to bring something back is told of all of it.
+        // Whoever has to bring something back, or to delete something, is told of all of it.
         let (apart, others): (Vec<_>, Vec<_>) = troubles
             .into_iter()
-            .partition(|t| matches!(t.1, Trouble::Apart(_)));
+            .partition(|t| matches!(t.1, Trouble::Apart(_) | Trouble::Left(_)));
         let long = if apart.is_empty() { LONG } else { LONGER };
         let more = match others.len() {
             0 | 1 => String::new(),

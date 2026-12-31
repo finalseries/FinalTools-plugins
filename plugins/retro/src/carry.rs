@@ -33,6 +33,8 @@ pub enum Trouble {
     No(io::Error),
     /// These went and could not be brought back: another program took hold of them in between.
     Apart(Vec<PathBuf>),
+    /// The old ones are all there. These are copies too many, which could not be deleted.
+    Left(Vec<PathBuf>),
     /// All of it is where it was to be, and some of it still where it was, too.
     Stays,
 }
@@ -120,6 +122,7 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
     let old: io::Result<Vec<Held>> = files.iter().map(|(from, _)| Held::new(from)).collect();
     let old = old?;
     let mut new: Vec<(PathBuf, File)> = Vec::new();
+    let mut placed = 0;
     let mut write = || -> io::Result<()> {
         for (held, (_, to)) in old.iter().zip(files) {
             new.push(beside(to)?);
@@ -128,15 +131,22 @@ fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
         for ((path, _), (_, to)) in new.iter().zip(files) {
             way.goes()?;
             rename(path, to)?;
+            placed += 1;
         }
         Ok(())
     };
     if let Err(e) = write() {
         // Only what was made here, whatever it is called by now.
-        for (_, file) in new {
-            delete(file);
+        let mut left = Vec::new();
+        for (n, (path, file)) in new.into_iter().enumerate() {
+            if !delete(file) {
+                left.push(if n < placed { files[n].1.clone() } else { path });
+            }
         }
-        return Err(e.into());
+        return Err(match left.is_empty() {
+            true => e.into(),
+            false => Trouble::Left(left),
+        });
     }
     // Every one of them, also when one stays.
     let stay = old.into_iter().map(Held::delete).filter(|gone| !gone);
@@ -172,11 +182,15 @@ fn copy(mut old: &File, mut new: &File, way: &Way) -> io::Result<()> {
 
 /// Why it was not done, for the person.
 pub fn why(trouble: &Trouble) -> String {
+    let say = |all: &[PathBuf]| {
+        let all: Vec<_> = all.iter().map(|p| p.display().to_string()).collect();
+        all.join("、")
+    };
     let e = match trouble {
         Trouble::Stays => return "已经放好，但原来的那份删不掉，还留在原处".into(),
-        Trouble::Apart(all) => {
-            let all: Vec<_> = all.iter().map(|p| p.display().to_string()).collect();
-            return format!("只移了一部分，请把这些移回来：{}", all.join("、"));
+        Trouble::Apart(all) => return format!("只移了一部分，请把这些移回来：{}", say(all)),
+        Trouble::Left(all) => {
+            return format!("没有移成，原来的都在。那边多出来的请删掉：{}", say(all));
         }
         Trouble::No(e) => e,
     };
@@ -299,6 +313,8 @@ mod tests {
         assert_eq!(fs::read(&files[0].0).unwrap(), b"new");
         let words = why(&Trouble::Apart(files.map(|f| f.1).to_vec()));
         assert!(words.contains("Disc.cue") && words.contains("Disc.bin"));
+        let words = why(&Trouble::Left(vec!["X:\\copy".into()]));
+        assert!(words.contains("X:\\copy") && words.contains("原来的都在"));
     }
 
     #[test]
@@ -323,6 +339,23 @@ mod tests {
         // Not everybody may make one.
         if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
             assert!(Held::new(&link).is_err() && real.is_file());
+        }
+    }
+
+    #[test]
+    fn one_that_another_program_has_stays() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for carries in [carry, copy_all] {
+            let own = Temporary::new();
+            let files = two(&own.0);
+            fs::create_dir_all(own.0.join("psx")).unwrap();
+            let mut alone = fs::OpenOptions::new();
+            let alone = alone.write(true).share_mode(1).open(&files[1].0).unwrap();
+            let e = carries(&files, &Way::default()).unwrap_err();
+            assert!(why(&e).contains("别的程序"), "{e:?}");
+            assert_eq!(there(&own.0, "a").len(), 2);
+            assert_eq!(there(&own.0, "psx"), [""; 0]);
+            drop(alone);
         }
     }
 
