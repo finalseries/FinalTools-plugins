@@ -1,28 +1,35 @@
 //! What File Explorer's right-click menu shows for each kind of file, and to whom it tells what was chosen.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use convert_core::{extensions, Kind, To, BARE, SMALLER};
-use file_menu::{Group, Item, Menu, Owner};
+use file_menu::{Group, Item, Menu, Owner, Told};
 
 use crate::work::{into as said, label, number};
 
 pub const TITLE: &str = "FinalTools";
-/// Beside it, for what has too many formats to have all below one entry.
-const INTO: &str = "FinalTools 转换";
-const KEY: &str = "FinalTools.Files";
+/// Beside the program.
+const DLL: &str = "file_menu_shell.dll";
 const CLASS: u128 = 0x7c3e9d52_41b8_4f0a_9a6d_d2b05e8f1c34;
 
-/// For as long as the plug-in runs, and this is there.
-pub fn start(chosen: impl Fn(Vec<PathBuf>, u8) + Send + 'static) -> std::io::Result<Menu> {
+/// For as long as the plug-in runs, and this is there. `folder` is the plug-in's own.
+pub fn start(
+    folder: &Path,
+    chosen: impl Fn(Vec<PathBuf>, u8) + Send + 'static,
+) -> std::io::Result<Menu> {
     let program = std::env::current_exe()?;
     let owner = Owner {
-        key: KEY,
+        key: "FinalTools.Files",
         class: CLASS,
-        title: TITLE.into(),
-        icon: Some(format!("\"{}\",0", program.display())),
+        dll: program.with_file_name(DLL),
+        folder: folder.to_owned(),
     };
-    Menu::start(owner, groups(), move |files, number| {
+    let told = Told {
+        title: TITLE.into(),
+        icon: Some(program.display().to_string()),
+        groups: groups(),
+    };
+    Menu::start(owner, told, move |files, number| {
         if let Ok(number) = u8::try_from(number) {
             chosen(files, number);
         }
@@ -39,7 +46,7 @@ fn whole(to: To) -> Item {
 }
 
 /// Not for what is one already.
-fn other(to: To, is: &[&'static str]) -> Item {
+fn other(to: To, is: &[&str]) -> Item {
     item(to).not(is)
 }
 
@@ -47,40 +54,45 @@ fn into(items: Vec<Item>) -> Item {
     Item::more("转换", items)
 }
 
+fn group(kind: Kind, items: Vec<Item>) -> Group {
+    Group {
+        extensions: extensions(kind).iter().map(|e| (*e).to_owned()).collect(),
+        items,
+    }
+}
+
+/// In the order of Flect's.
+fn pictures() -> Vec<Item> {
+    let sizes = [50, 25].map(|n| item(To::Scaled(n)));
+    let limits = [10, 5, 3, 1].map(|n| item(To::Smaller(Some(n))).over(u64::from(n) << 20));
+    let mut smaller = vec![item(To::Smaller(None))];
+    smaller.extend(limits);
+    smaller[1].line = true;
+    let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
+    let formats = vec![
+        other(To::Jpg, &["jpg", "jpeg", "jpe", "jfif"]),
+        other(To::Png, &["png"]),
+        other(To::Webp, &["webp"]),
+        other(To::Avif, &["avif"]),
+        other(To::Heic, &["heic", "heif"]),
+        item(To::Ico),
+        other(To::GifPicture, &["gif"]),
+        other(To::Bmp, &["bmp", "dib"]),
+        item(To::Svg),
+        item(To::Pdf).line(),
+        item(To::OnePdf).several(),
+    ];
+    vec![
+        Item::more("调整尺寸", sizes.into()),
+        Item::more("压缩", smaller).only(&SMALLER),
+        Item::more("旋转", turns.into()),
+        into(formats),
+        item(To::Bare).only(&BARE),
+    ]
+}
+
 fn groups() -> Vec<Group> {
     use Kind::*;
-    const JPG: &[&str] = &["jpg", "jpeg", "jpe", "jfif"];
-    let pictures = || {
-        vec![
-            other(To::Jpg, JPG),
-            other(To::Png, &["png"]),
-            other(To::Webp, &["webp"]),
-            other(To::Avif, &["avif"]),
-            other(To::Heic, &["heic", "heif"]),
-            item(To::Ico),
-            other(To::GifPicture, &["gif"]),
-            other(To::Bmp, &["bmp", "dib"]),
-            item(To::Svg),
-            item(To::Pdf).line(),
-            item(To::OnePdf),
-        ]
-    };
-    let changes = || {
-        let sizes = vec![item(To::Scaled(50)), item(To::Scaled(25))];
-        let turns = [90, 270, 180, 45].map(|n| item(To::Turned(n)));
-        [
-            Item::more("调整尺寸", sizes),
-            Item::more("旋转", turns.into()),
-        ]
-    };
-    let smaller = || {
-        let limits = [10, 5, 3, 1].map(|n| item(To::Smaller(Some(n))).over(u64::from(n) << 20));
-        let mut all = vec![item(To::Smaller(None))];
-        all.extend(limits);
-        // There is none of these for most.
-        all[1].line = true;
-        Item::more("压缩", all)
-    };
     let sounds = |is_film: bool| {
         let own = |own: &'static [&'static str]| if is_film { &[] } else { own };
         vec![
@@ -90,61 +102,18 @@ fn groups() -> Vec<Group> {
             other(To::Flac, own(&["flac"])),
         ]
     };
-    let group = |name, kind, items| Group {
-        name,
-        title: None,
-        extensions: extensions(kind).to_vec(),
-        items,
-    };
-
-    // Three kinds of pictures: a few can do less than others.
-    let rest = |of: &[&'static str], not: &[&str]| -> Vec<&'static str> {
-        of.iter().filter(|e| !not.contains(e)).copied().collect()
-    };
-    let bare = || item(To::Bare).line();
-    let mut full = vec![smaller()];
-    full.extend(changes());
-    full.push(bare());
-    let mut noted = Vec::from(changes());
-    noted.push(bare());
-
     vec![
-        Group {
-            name: "Into",
-            title: Some(INTO.into()),
-            extensions: extensions(Picture).to_vec(),
-            items: pictures(),
-        },
-        Group {
-            name: "Picture",
-            title: None,
-            extensions: SMALLER.to_vec(),
-            items: full,
-        },
-        Group {
-            name: "Photo",
-            title: None,
-            extensions: rest(&BARE, &SMALLER),
-            items: noted,
-        },
-        Group {
-            name: "Plain",
-            title: None,
-            extensions: rest(extensions(Picture), &BARE),
-            items: changes().into(),
-        },
+        group(Picture, pictures()),
         group(
-            "Pdf",
             Pdf,
             vec![
-                item(To::OnePdf),
+                item(To::OnePdf).several(),
                 item(To::Pages),
                 whole(To::Jpg).line(),
                 whole(To::Png),
             ],
         ),
         group(
-            "Film",
             Video,
             vec![
                 into(vec![
@@ -155,9 +124,8 @@ fn groups() -> Vec<Group> {
                 Item::more("提取音频", sounds(true)),
             ],
         ),
-        group("Sound", Sound, vec![into(sounds(false))]),
+        group(Sound, vec![into(sounds(false))]),
         group(
-            "Word",
             Word,
             vec![into(vec![
                 item(To::Markdown),
@@ -166,43 +134,37 @@ fn groups() -> Vec<Group> {
             ])],
         ),
         group(
-            "Markdown",
             Markdown,
             vec![into(vec![item(To::Word), item(To::Html), item(To::Text)])],
         ),
-        group(
-            "Text",
-            Text,
-            vec![into(vec![item(To::Word), item(To::Html)])],
-        ),
+        group(Text, vec![into(vec![item(To::Word), item(To::Html)])]),
     ]
 }
 
 #[cfg(test)]
 mod tests {
-    use file_menu::{What, MOST};
+    use file_menu::What;
 
     use super::*;
     use crate::work::numbered;
 
-    fn count(items: &[Item]) -> usize {
+    fn check(items: &[Item]) {
         assert!(!items.is_empty());
-        let each = |i: &Item| match &i.what {
-            What::Do(n) => {
-                assert!(numbered(*n as u8)
-                    .is_some_and(|to| [label(to), &said(to)].contains(&i.label.as_str())));
-                1
+        for item in items {
+            match &item.what {
+                What::Do(n) => {
+                    let to = numbered(*n as u8).unwrap();
+                    assert!([label(to), &said(to)].contains(&item.label.as_str()));
+                }
+                What::More(items) => check(items),
             }
-            What::More(items) => count(items),
-        };
-        items.iter().map(each).sum()
+        }
     }
 
     #[test]
     fn every_kind_of_file_has_a_menu_and_each_entry_does_what_it_says() {
         let groups = groups();
-        let main = groups.iter().filter(|g| g.title.is_none());
-        let mut all: Vec<_> = main.flat_map(|g| g.extensions.clone()).collect();
+        let mut all: Vec<_> = groups.iter().flat_map(|g| &g.extensions).collect();
         let had = all.len();
         all.sort_unstable();
         all.dedup();
@@ -216,13 +178,9 @@ mod tests {
             Kind::Markdown,
             Kind::Text,
         ] {
-            assert!(extensions(kind).iter().all(|e| all.contains(e)), "{kind:?}");
+            let of = extensions(kind);
+            assert!(of.iter().all(|e| all.iter().any(|a| a == e)), "{kind:?}");
         }
-        for group in &groups {
-            let most = group.extensions.iter().map(|e| group.count(e)).max();
-            println!("{}: {} {most:?}", group.name, count(&group.items));
-            // Explorer says nothing of the rest.
-            assert!(most.is_some_and(|m| m <= MOST), "{}", group.name);
-        }
+        groups.iter().for_each(|group| check(&group.items));
     }
 }

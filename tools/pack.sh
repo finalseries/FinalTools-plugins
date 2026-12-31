@@ -64,6 +64,12 @@ for manifest in "${manifests[@]}"; do
     for file in LICENSE-APACHE NOTICE "$folder"/LICENSE*; do
         if [[ -f "$file" ]]; then extras+=(--extra "$file"); fi
     done
+    # Explorer loads this one for the right-click menu.
+    if grep -q '^file-menu = ' "$folder/Cargo.toml"; then
+        dll=$(cargo build --locked --release --lib -p file-menu-shell --target-dir target/plugins --message-format json-render-diagnostics |
+            grep -o '"[^"]*file_menu_shell\.dll"' | tail -n 1 | tr -d '"' | sed 's/\\\\/\//g')
+        extras+=(--extra "$dll")
+    fi
     cargo run --locked -q -p ft-store -- pack --plugin "$folder" \
         --exe "$exe" "${extras[@]}" --out dist/packages
 done

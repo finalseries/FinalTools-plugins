@@ -454,7 +454,7 @@ impl Hub {
             let chosen = move |files, number| {
                 let _ = words.send(Word::Menu(files, number));
             };
-            match crate::menu::start(chosen) {
+            match crate::menu::start(&self.folder.with_file_name("menu"), chosen) {
                 Ok(menu) => self.menu = Some(menu),
                 Err(e) => self.trouble = Some(format!("右键菜单没有加上：{}", work::say(&e))),
             }

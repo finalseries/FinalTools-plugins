@@ -302,10 +302,11 @@ fn the_menu_is_there_for_as_long_as_it_runs() {
     if std::env::var_os("CI").is_none() {
         return println!("not beside a FinalTools that is in use: set CI to try it");
     }
+    let dll = ft_plugin_run::build_dll("file-menu-shell");
+    assert_eq!(dll.parent(), program().parent());
     let keys = [
-        "FinalTools.Files",
-        r"SystemFileAssociations\.jpg\shell\FinalTools.Files",
-        r"SystemFileAssociations\.mkv\shell\FinalTools.Files",
+        r"CLSID\{7c3e9d52-41b8-4f0a-9a6d-d2b05e8f1c34}\InprocServer32",
+        r"*\shellex\ContextMenuHandlers\FinalTools.Files",
     ];
     let run = Run::open(program(), Record::Empty).0;
     assert!(keys.iter().all(|k| is_there(k)));

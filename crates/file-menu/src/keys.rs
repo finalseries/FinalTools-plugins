@@ -1,132 +1,45 @@
 //! The registry: what there is to be there, and to write it and take it away again.
 //!
-//! Each extension has one entry that names a list, and the lists are the program's own keys. Only those are volatile. The keys
-//! they are under may be needed by others, who could not write anything that stays under a volatile one; when nobody has
-//! anything there at the end, they go too.
+//! What says where the DLL is is volatile, and so is the entry that names it. The keys that is under may be needed by others,
+//! who could not write anything that stays under a volatile one; when nobody has anything there at the end, they go too.
 
 use std::io;
+use std::path::Path;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegGetValueW, RegQueryInfoKeyW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
-    REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE,
+    REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
-use crate::{Group, Item, Owner, What, When};
+use crate::{Owner, Told, VALUE};
 
 const CLASSES: &str = r"Software\Classes";
-const FILES: &str = "SystemFileAssociations";
-/// Of the owner's key: which process wrote it last.
+/// Of every file, those above first.
+const ABOVE: [&str; 3] = ["*", r"*\shellex", r"*\shellex\ContextMenuHandlers"];
+/// Which process wrote it last.
 const WHOSE: &str = "Process";
-/// A line above an entry (ECF_SEPARATORBEFORE).
-const LINE: u32 = 0x20;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Value {
-    Text(String),
-    Number(u32),
-}
 
 /// A key below the classes with its values.
-#[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
     path: String,
-    values: Vec<(&'static str, Value)>,
+    values: Vec<(&'static str, String)>,
 }
 
-impl Key {
-    fn new(path: String) -> Key {
-        Key {
-            path,
-            values: Vec::new(),
-        }
-    }
-
-    fn with(mut self, name: &'static str, value: impl Into<String>) -> Key {
-        self.values.push((name, Value::Text(value.into())));
-        self
-    }
+/// The class, and where its DLL is.
+fn class(owner: &Owner) -> String {
+    format!(r"CLSID\{}", id(owner))
 }
 
-fn id(class: u128) -> String {
-    format!("{{{:?}}}", windows::core::GUID::from_u128(class))
+fn id(owner: &Owner) -> String {
+    let id = windows::core::GUID::from_u128(owner.class);
+    format!("{{{id:?}}}")
 }
 
-/// A condition as Explorer reads it.
-fn condition(when: &When) -> Option<String> {
-    let not = |e: &&str| format!("NOT System.FileExtension:=\".{e}\"");
-    let mut all: Vec<_> = when.not.iter().map(not).collect();
-    all.extend(when.over.map(|bytes| format!("System.Size:>{bytes}")));
-    (!all.is_empty()).then(|| all.join(" AND "))
-}
-
-/// The program's own keys, those above before those below.
-fn own(owner: &Owner, groups: &[Group]) -> Vec<Key> {
-    fn list(all: &mut Vec<Key>, root: &str, name: &str, class: &str, items: &[Item]) {
-        let shell = format!(r"{root}\{name}\shell");
-        all.push(Key::new(format!(r"{root}\{name}")));
-        all.push(Key::new(shell.clone()));
-        for (n, item) in items.iter().enumerate() {
-            // They are shown in the order of these names. The program is told the name of what was chosen.
-            let (key, more) = match &item.what {
-                What::Do(number) => (format!("{n:02}-{number}"), None),
-                What::More(items) => (format!("{n:02}"), Some((format!("{name}{n:02}"), items))),
-            };
-            let path = format!(r"{shell}\{key}");
-            let mut one = Key::new(path.clone())
-                .with("MUIVerb", item.label.clone())
-                // Without this there is nothing for more than 15 files.
-                .with("MultiSelectModel", "Player");
-            if let Some(condition) = condition(&item.when) {
-                one = one.with("AppliesTo", condition);
-            }
-            if item.line {
-                one.values.push(("CommandFlags", Value::Number(LINE)));
-            }
-            if let Some((below, _)) = &more {
-                one = one.with("ExtendedSubCommandsKey", format!(r"{root}\{below}"));
-            }
-            all.push(one);
-            match more {
-                Some((below, items)) => list(all, root, &below, class, items),
-                None => {
-                    all.push(Key::new(format!(r"{path}\command")).with("DelegateExecute", class))
-                }
-            }
-        }
-    }
-    let class = id(owner.class);
-    let mut all = vec![
-        Key::new(owner.key.into()).with(WHOSE, std::process::id().to_string()),
-        Key::new(format!(r"CLSID\{class}")).with("", owner.title.clone()),
-    ];
-    for group in groups {
-        list(&mut all, owner.key, group.name, &class, &group.items);
-    }
-    all
-}
-
-/// The entry for an extension, and the keys it is under, those above first.
-fn entry(owner: &Owner, group: &Group, extension: &str) -> ([String; 2], Key) {
-    let file = format!(r"{FILES}\.{extension}");
-    let shell = format!(r"{file}\shell");
-    let (key, title) = match &group.title {
-        None => (owner.key.to_owned(), &owner.title),
-        Some(title) => (format!("{}.{}", owner.key, group.name), title),
-    };
-    let mut one = Key::new(format!(r"{shell}\{key}"))
-        .with("MUIVerb", title.clone())
-        .with("MultiSelectModel", "Player")
-        .with(
-            "ExtendedSubCommandsKey",
-            format!(r"{}\{}", owner.key, group.name),
-        );
-    if let Some(icon) = &owner.icon {
-        one = one.with("Icon", icon.clone());
-    }
-    ([file, shell], one)
+fn entry(owner: &Owner) -> String {
+    format!(r"{}\{}", ABOVE[2], owner.key)
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -163,19 +76,13 @@ fn write(key: &Key, volatile: bool) -> io::Result<()> {
         );
         done(made)?;
         let set = key.values.iter().try_for_each(|(name, value)| {
-            let (kind, bytes): (_, Vec<u8>) = match value {
-                Value::Text(text) => (
-                    REG_SZ,
-                    wide(text).into_iter().flat_map(u16::to_le_bytes).collect(),
-                ),
-                Value::Number(number) => (REG_DWORD, number.to_le_bytes().into()),
-            };
+            let bytes: Vec<u8> = wide(value).into_iter().flat_map(u16::to_le_bytes).collect();
             let name = wide(name);
             done(RegSetValueExW(
                 open,
                 PCWSTR(name.as_ptr()),
                 None,
-                kind,
+                REG_SZ,
                 Some(&bytes),
             ))
         });
@@ -233,28 +140,42 @@ fn remove_empty(path: &str) {
     }
 }
 
-/// Everything, instead of what may be there from before.
-pub fn put(owner: &Owner, groups: &[Group]) -> io::Result<()> {
-    remove(owner.key)?;
-    for key in own(owner, groups) {
-        write(&key, true)?;
+/// Everything, instead of what may be there from before. The entry comes last.
+pub fn put(owner: &Owner, told: &Told, dll: &Path) -> io::Result<()> {
+    remove(&class(owner))?;
+    let text = serde_json::to_string(told)?;
+    let dll = dll.to_str().ok_or(io::ErrorKind::InvalidFilename)?;
+    let own = [
+        Key {
+            path: class(owner),
+            values: vec![
+                ("", told.title.clone()),
+                (WHOSE, std::process::id().to_string()),
+                (VALUE, text),
+            ],
+        },
+        Key {
+            path: format!(r"{}\InprocServer32", class(owner)),
+            values: vec![("", dll.into()), ("ThreadingModel", "Apartment".into())],
+        },
+    ];
+    own.iter().try_for_each(|key| write(key, true))?;
+    for path in ABOVE {
+        let values = Vec::new();
+        let path = path.into();
+        write(&Key { path, values }, false)?;
     }
-    for group in groups {
-        for extension in &group.extensions {
-            let (above, one) = entry(owner, group, extension);
-            for path in above {
-                write(&Key::new(path), false)?;
-            }
-            remove(&one.path)?;
-            write(&one, true)?;
-        }
-    }
-    Ok(())
+    remove(&entry(owner))?;
+    let one = Key {
+        path: entry(owner),
+        values: vec![("", id(owner))],
+    };
+    write(&one, true)
 }
 
-/// Whether the entries are this process's. Another one of the same program may have written its own since.
+/// Whether the entry is this process's. Another one of the same program may have written its own since.
 fn is_ours(owner: &Owner) -> bool {
-    let (path, name) = (wide(&format!(r"{CLASSES}\{}", owner.key)), wide(WHOSE));
+    let (path, name) = (wide(&format!(r"{CLASSES}\{}", class(owner))), wide(WHOSE));
     let mut text = [0_u16; 16];
     let mut bytes = size_of_val(&text) as u32;
     // SAFETY: both names end with a zero, and no more is written than there is room for.
@@ -273,78 +194,11 @@ fn is_ours(owner: &Owner) -> bool {
     read.is_ok() && String::from_utf16_lossy(&text[..length]) == std::process::id().to_string()
 }
 
-pub fn take_away(owner: &Owner, groups: &[Group]) {
+pub fn take_away(owner: &Owner) {
     if !is_ours(owner) {
         return;
     }
-    for group in groups {
-        for extension in &group.extensions {
-            let ([file, shell], one) = entry(owner, group, extension);
-            let _ = remove(&one.path);
-            remove_empty(&shell);
-            remove_empty(&file);
-        }
-    }
-    let _ = remove(&format!(r"CLSID\{}", id(owner.class)));
-    let _ = remove(owner.key);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn what_is_written_is_what_was_said() {
-        let owner = Owner {
-            key: "Some.Files",
-            class: 1,
-            title: "Files".into(),
-            icon: None,
-        };
-        let group = Group {
-            name: "Picture",
-            title: None,
-            extensions: vec!["jpg"],
-            items: vec![
-                Item::more("Into", vec![Item::new("PNG", 7).not(&["png", "apng"])]),
-                Item::new("Smaller", 300).over(1024).line(),
-            ],
-        };
-        let all = own(&owner, std::slice::from_ref(&group));
-        let paths: Vec<&str> = all.iter().map(|k| k.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            [
-                "Some.Files",
-                r"CLSID\{00000000-0000-0000-0000-000000000001}",
-                r"Some.Files\Picture",
-                r"Some.Files\Picture\shell",
-                r"Some.Files\Picture\shell\00",
-                r"Some.Files\Picture00",
-                r"Some.Files\Picture00\shell",
-                r"Some.Files\Picture00\shell\00-7",
-                r"Some.Files\Picture00\shell\00-7\command",
-                r"Some.Files\Picture\shell\01-300",
-                r"Some.Files\Picture\shell\01-300\command",
-            ]
-        );
-        let text = |t: &str| Value::Text(t.into());
-        let not = "NOT System.FileExtension:=\".png\" AND NOT System.FileExtension:=\".apng\"";
-        assert!(all[7].values.contains(&("AppliesTo", text(not))));
-        let smaller = &all[9].values;
-        assert!(smaller.contains(&("AppliesTo", text("System.Size:>1024"))));
-        assert!(smaller.contains(&("CommandFlags", Value::Number(LINE))));
-        let (_, one) = entry(&owner, &group, "jpg");
-        assert_eq!(one.path, r"SystemFileAssociations\.jpg\shell\Some.Files");
-        let list = ("ExtendedSubCommandsKey", text(r"Some.Files\Picture"));
-        assert!(one.values.contains(&list));
-        let group = Group {
-            title: Some("More".into()),
-            ..group
-        };
-        let (_, one) = entry(&owner, &group, "jpg");
-        let path = r"SystemFileAssociations\.jpg\shell\Some.Files.Picture";
-        assert_eq!(one.path, path);
-        assert!(one.values.contains(&("MUIVerb", text("More"))));
-    }
+    let _ = remove(&entry(owner));
+    let _ = remove(&class(owner));
+    ABOVE.iter().rev().for_each(|path| remove_empty(path));
 }

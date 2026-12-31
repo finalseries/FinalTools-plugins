@@ -1,4 +1,4 @@
-//! Explorer's own menu, asked for as Explorer asks for it. The extensions are nobody's.
+//! Explorer's own menu, asked for as Explorer asks for it: the DLL is loaded into this test. The extensions are nobody's.
 #![cfg(windows)]
 
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use file_menu::{Group, Item, Menu, Owner, MOST, MOST_FILES};
+use file_menu::{Group, Item, Menu, Owner, Told};
 use windows::core::{Interface, HSTRING, PCSTR, PWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
@@ -20,47 +20,47 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MIIM_ID, MIIM_STRING, MIIM_SUBMENU, WM_INITMENUPOPUP,
 };
 
-fn owner() -> Owner {
+const CLASS: &str = r"CLSID\{5b1f1c0e-7f0a-4c6e-9a51-3f7e2b8c4d11}";
+const ENTRY: &str = r"*\shellex\ContextMenuHandlers\FinalTools.MenuTest";
+const TITLE: &str = "菜单 test";
+
+fn owner(folder: &Path) -> Owner {
     Owner {
         key: "FinalTools.MenuTest",
         class: 0x5b1f1c0e_7f0a_4c6e_9a51_3f7e2b8c4d11,
-        title: "菜单 test".into(),
-        icon: None,
+        dll: ft_plugin_run::build_dll("file-menu-shell"),
+        folder: folder.join("dll"),
     }
 }
 
-fn groups() -> Vec<Group> {
+fn told() -> Told {
     let into = vec![
         Item::new("甲", 1).not(&["ftmenua"]),
         Item::new("乙", 2).not(&["ftmenub"]),
+        Item::new("合", 3).several(),
     ];
-    vec![
-        Group {
-            name: "Test",
-            title: None,
-            extensions: vec!["ftmenua", "ftmenub"],
-            items: vec![
-                Item::more("转成", into),
-                Item::new("很大", 300).over(1024).line(),
-            ],
-        },
-        full(0),
-    ]
-}
-
-/// As many as there may be, and so many more. One is not for these files.
-fn full(more: u16) -> Group {
+    // More than Explorer shows without a DLL.
     let list = |n: u16| {
-        let each = (0..3 + more).map(|m| Item::new(format!("{n}{m}"), 10 * n + m));
+        let each = (0..9).map(|m| Item::new(format!("{n}{m}"), 10 * n + m));
         Item::more(format!("第{n}"), each.collect())
     };
-    let mut items: Vec<_> = (1..5).map(list).collect();
-    items.insert(0, Item::new("没有", 9).not(&["ftmenuc"]));
-    Group {
-        name: "Full",
-        title: Some("菜单 test 二".into()),
-        extensions: vec!["ftmenuc"],
+    let group = |extensions: &[&str], items| Group {
+        extensions: extensions.iter().map(|e| (*e).to_owned()).collect(),
         items,
+    };
+    Told {
+        title: TITLE.into(),
+        icon: Some(std::env::current_exe().unwrap().display().to_string()),
+        groups: vec![
+            group(
+                &["ftmenua", "ftmenub"],
+                vec![
+                    Item::more("转成", into),
+                    Item::new("很大", 300).over(1024).line(),
+                ],
+            ),
+            group(&["ftmenuc"], (1..6).map(list).collect()),
+        ],
     }
 }
 
@@ -86,7 +86,7 @@ fn menu(files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
                 }
                 let label = String::from_utf16_lossy(&text[..item.cch as usize]);
                 // Of others' entries nothing is asked.
-                if above.is_empty() && !label.starts_with(&owner().title) {
+                if above.is_empty() && label != TITLE {
                     continue;
                 }
                 let label = format!("{above}/{label}");
@@ -163,34 +163,23 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     std::fs::create_dir(&folder).unwrap();
     let small = write(&folder, "小 一.ftmenua".into(), 10);
     let large = write(&folder, "大.ftmenub".into(), 2000);
-    let many: Vec<_> = (0..=MOST_FILES)
+    let third = write(&folder, "三.ftmenuc".into(), 10);
+    let many: Vec<_> = (0..1000)
         .map(|n| write(&folder, format!("{n}.ftmenub"), 10))
         .collect();
+    let own = folder.join("folder.ftmenua");
+    std::fs::create_dir(&own).unwrap();
 
-    // Somebody else has something there, which stays, and could write more.
-    let others = r"HKCU\Software\Classes\SystemFileAssociations\.ftmenub\shell\Other";
-    let reg = |args: &[&str]| {
-        Command::new("reg")
-            .args(args)
-            .output()
-            .unwrap()
-            .status
-            .success()
-    };
-    assert!(reg(&["add", others, "/f"]));
-
-    let none = Menu::start(owner(), vec![full(1)], |_, _| {});
-    assert!(none.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
-
-    let (chosen, told) = channel();
+    let (chosen, told_of) = channel();
     let begun = Instant::now();
-    let started = Menu::start(owner(), groups(), move |files, number| {
+    let started = Menu::start(owner(&folder), told(), move |files, number| {
         chosen.send((files, number)).unwrap();
     });
     let here = started.unwrap();
     println!("there after {:?}", begun.elapsed());
     let next = || {
-        let (files, number): (Vec<_>, _) = told.recv_timeout(Duration::from_secs(20)).unwrap();
+        let wait = Duration::from_secs(20);
+        let (files, number): (Vec<_>, _) = told_of.recv_timeout(wait).unwrap();
         (long(&files), number)
     };
 
@@ -201,31 +190,36 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     assert_eq!(shown, ["转成/甲", "", "很大"]);
     assert_eq!(next(), (long(std::slice::from_ref(&large)), 300));
     let begun = Instant::now();
-    assert_eq!(menu(&many[1..], Some("甲")), ["转成/甲"]);
+    assert_eq!(menu(&many, Some("合")), ["转成/甲", "转成/合"]);
     let (files, number) = next();
     println!("{} files after {:?}", files.len(), begun.elapsed());
-    assert_eq!((files, number), (long(&many[1..]), 1));
-    // Explorer says nothing of those there is no room for.
-    let third = write(&folder, "三.ftmenuc".into(), 10);
-    assert_eq!(full(0).count("ftmenuc"), MOST);
-    let shown = menu(std::slice::from_ref(&third), Some("42"));
-    assert_eq!(shown.len(), MOST - 4, "{shown:?}");
-    assert_eq!(shown.last().unwrap(), "/菜单 test 二/第4/42");
-    assert_eq!(next(), (long(&[third]), 42));
-    // Should this be more one day, `MOST_FILES` and what the person is told are to be changed.
-    assert!(menu(&many, None).is_empty());
+    assert_eq!((files, number), (long(&many), 3));
+    let shown = menu(std::slice::from_ref(&third), Some("58"));
+    assert_eq!((shown.len(), &*shown[44]), (45, "第5/58"));
+    assert_eq!(next(), (long(std::slice::from_ref(&third)), 58));
+    // Nothing is the same for these, and this is no file.
+    assert!(menu(&[small.clone(), third], None).is_empty());
+    assert!(menu(&[own], None).is_empty());
 
+    // Of a program that was killed all of it is still there.
+    let class = format!(r"HKCU\Software\Classes\{CLASS}");
+    let kept = folder.join("kept.reg");
+    let reg = |args: &[&str]| {
+        let done = Command::new("reg").args(args).output().unwrap();
+        assert!(done.status.success(), "{done:?}");
+    };
+    reg(&["export", &class, kept.to_str().unwrap()]);
+    let entry = format!(r"HKCU\Software\Classes\{ENTRY}");
+    let id = CLASS.split_once('\\').unwrap().1;
     drop(here);
+    assert!(!is_there(CLASS) && !is_there(ENTRY));
     assert!(menu(std::slice::from_ref(&small), None).is_empty());
-    assert!(!is_there("FinalTools.MenuTest"));
-    assert!(!is_there(r"CLSID\{5b1f1c0e-7f0a-4c6e-9a51-3f7e2b8c4d11}"));
-    assert!(!is_there(r"SystemFileAssociations\.ftmenua"));
-    assert!(!is_there(r"SystemFileAssociations\.ftmenuc"));
-    assert!(!is_there(
-        r"SystemFileAssociations\.ftmenub\shell\FinalTools.MenuTest"
-    ));
-    assert!(is_there(r"SystemFileAssociations\.ftmenub\shell\Other"));
-    let theirs = r"HKCU\Software\Classes\SystemFileAssociations\.ftmenub";
-    assert!(reg(&["delete", theirs, "/f"]));
-    std::fs::remove_dir_all(&folder).unwrap();
+    reg(&["import", kept.to_str().unwrap()]);
+    reg(&["add", &entry, "/ve", "/d", id, "/f"]);
+    let left = menu(std::slice::from_ref(&small), None);
+    reg(&["delete", &entry, "/f"]);
+    reg(&["delete", &class, "/f"]);
+    assert!(left.is_empty());
+    // The DLL is still in this process, and nothing can delete it.
+    let _ = std::fs::remove_dir_all(&folder);
 }

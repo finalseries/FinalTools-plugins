@@ -1,4 +1,4 @@
-//! The object Explorer hands the files to, on a thread that does nothing else.
+//! The object the DLL in Explorer hands the files to, on a thread that does nothing else.
 
 use std::ffi::c_void;
 use std::io;
@@ -7,26 +7,24 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, GUID, PCWSTR};
-use windows::Win32::Foundation::{E_NOTIMPL, LPARAM, POINT, WPARAM};
+use windows::core::{implement, IUnknown, Interface, Ref, Result, BOOL, GUID, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::StructuredStorage::IPropertyBag;
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoRegisterClassObject, CoRevokeClassObject, CoTaskMemFree, CoUninitialize,
-    IClassFactory, IClassFactory_Impl, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
-    REGCLS_MULTIPLEUSE,
+    CoInitializeEx, CoRegisterClassObject, CoRevokeClassObject, CoUninitialize, IClassFactory,
+    IClassFactory_Impl, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED, REGCLS_MULTIPLEUSE,
 };
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId};
 use windows::Win32::UI::Shell::{
     IExecuteCommand, IExecuteCommand_Impl, IInitializeCommand, IInitializeCommand_Impl,
-    IObjectWithSelection, IObjectWithSelection_Impl, IShellItemArray, SHChangeNotify,
-    SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SIGDN_FILESYSPATH,
+    SHChangeNotify, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW, TranslateMessage, MSG,
     PM_NOREMOVE, WM_QUIT,
 };
 
-use crate::{keys, Group, Owner};
+use crate::{dll, event, keys, Owner, Told};
 
 type Chosen = Box<dyn Fn(Vec<PathBuf>, u16) + Send>;
 
@@ -45,13 +43,13 @@ impl Drop for Link {
     }
 }
 
-pub fn start(owner: Owner, groups: Vec<Group>, chosen: Chosen) -> io::Result<Link> {
+pub fn start(owner: Owner, told: Told, chosen: Chosen) -> io::Result<Link> {
     let (ready, is_ready) = sync_channel(1);
     let ends = std::thread::spawn(move || {
         // SAFETY: the thread is new and has no apartment yet.
-        let begun = unsafe { begin(&owner, &groups, chosen) };
-        let class = match begun {
-            Ok(class) => class,
+        let begun = unsafe { begin(&owner, &told, chosen) };
+        let (class, here) = match begun {
+            Ok(begun) => begun,
             Err(e) => {
                 let _ = ready.send(Err(e));
                 return;
@@ -65,7 +63,8 @@ pub fn start(owner: Owner, groups: Vec<Group>, chosen: Chosen) -> io::Result<Lin
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }
-            keys::take_away(&owner, &groups);
+            keys::take_away(&owner);
+            let _ = CloseHandle(here);
             changed();
             let _ = CoRevokeClassObject(class);
             CoUninitialize();
@@ -80,11 +79,12 @@ pub fn start(owner: Owner, groups: Vec<Group>, chosen: Chosen) -> io::Result<Lin
     })
 }
 
-/// The object is there before the entries are.
+/// The object is there before the entry is.
 ///
 /// # Safety
 /// Once for a thread.
-unsafe fn begin(owner: &Owner, groups: &[Group], chosen: Chosen) -> io::Result<u32> {
+unsafe fn begin(owner: &Owner, told: &Told, chosen: Chosen) -> io::Result<(u32, HANDLE)> {
+    let dll = dll::place(&owner.dll, &owner.folder)?;
     // SAFETY: all of it is of this thread.
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -104,14 +104,27 @@ unsafe fn begin(owner: &Owner, groups: &[Group], chosen: Chosen) -> io::Result<u
                 return Err(e.into());
             }
         };
-        if let Err(e) = keys::put(owner, groups) {
-            keys::take_away(owner, groups);
-            let _ = CoRevokeClassObject(class);
-            CoUninitialize();
-            return Err(e);
+        let name = HSTRING::from(event(owner.class));
+        let here = CreateEventW(None, true, false, &name).map_err(io::Error::from);
+        let put = here.and_then(|here| match keys::put(owner, told, &dll) {
+            Ok(()) => Ok(here),
+            Err(e) => {
+                keys::take_away(owner);
+                let _ = CloseHandle(here);
+                Err(e)
+            }
+        });
+        match put {
+            Ok(here) => {
+                changed();
+                Ok((class, here))
+            }
+            Err(e) => {
+                let _ = CoRevokeClassObject(class);
+                CoUninitialize();
+                Err(e)
+            }
         }
-        changed();
-        Ok(class)
     }
 }
 
@@ -147,8 +160,8 @@ impl IClassFactory_Impl for Maker_Impl {
     }
 }
 
-/// One choice: Explorer says which it is, then which files, then that it is to be done.
-#[implement(IExecuteCommand, IObjectWithSelection, IInitializeCommand)]
+/// One choice: it is said which it is, then which files, then that it is to be done.
+#[implement(IExecuteCommand, IInitializeCommand)]
 struct Choice {
     chosen: Arc<Mutex<Chosen>>,
     number: Mutex<Option<u16>>,
@@ -164,34 +177,9 @@ impl IInitializeCommand_Impl for Choice_Impl {
     fn Initialize(&self, name: &PCWSTR, _: Ref<IPropertyBag>) -> Result<()> {
         // SAFETY: COM gives a name that ends with a zero.
         let name = unsafe { name.to_string() }.unwrap_or_default();
-        let number = name.rsplit('-').next().and_then(|n| n.parse().ok());
+        let number = name.parse().ok();
         set(&self.number, number);
         Ok(())
-    }
-}
-
-#[allow(non_snake_case)]
-impl IObjectWithSelection_Impl for Choice_Impl {
-    fn SetSelection(&self, items: Ref<IShellItemArray>) -> Result<()> {
-        use std::os::windows::ffi::OsStringExt;
-        let items = items.ok()?;
-        // SAFETY: each name is this thread's own, ends with a zero, and is freed once it was read.
-        let files = unsafe {
-            let one = |n| -> Result<PathBuf> {
-                let name = items.GetItemAt(n)?.GetDisplayName(SIGDN_FILESYSPATH)?;
-                let path = std::ffi::OsString::from_wide(name.as_wide());
-                CoTaskMemFree(Some(name.0.cast()));
-                Ok(path.into())
-            };
-            // What is no file on a disk has no such name, and is left out.
-            (0..items.GetCount()?).filter_map(|n| one(n).ok()).collect()
-        };
-        set(&self.files, files);
-        Ok(())
-    }
-
-    fn GetSelection(&self, _: *const GUID, _: *mut *mut c_void) -> Result<()> {
-        Err(E_NOTIMPL.into())
     }
 }
 
@@ -201,7 +189,16 @@ impl IExecuteCommand_Impl for Choice_Impl {
         Ok(())
     }
 
-    fn SetParameters(&self, _: &PCWSTR) -> Result<()> {
+    /// Whole paths, with a line for each: no name has an end of a line in it. All at once, since each question to Explorer
+    /// takes its time, and there may be thousands.
+    fn SetParameters(&self, files: &PCWSTR) -> Result<()> {
+        use std::os::windows::ffi::OsStringExt;
+        // SAFETY: COM gives a text that ends with a zero.
+        let files = unsafe { files.as_wide() };
+        let lines = files.split(|c| *c == u16::from(b'\n'));
+        let lines = lines.filter(|l| !l.is_empty());
+        let files = lines.map(|l| std::ffi::OsString::from_wide(l).into());
+        set(&self.files, files.collect());
         Ok(())
     }
 
