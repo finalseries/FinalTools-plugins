@@ -1199,19 +1199,27 @@ impl Person {
 
     /// Answers whether the window reacts, by a message that is waited for.
     pub fn reacts_within(&self, limit: u32) -> bool {
+        let since = Instant::now();
+        // Longer than is allowed: how much too long it was is told, and whether it came back at all.
         // SAFETY: a message that changes nothing.
-        unsafe {
+        let answered = unsafe {
             SendMessageTimeoutW(
                 self.window,
                 WM_NULL,
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_BLOCK,
-                limit,
+                limit.max(10_000),
                 None,
             )
             .0 != 0
+        };
+        let took = since.elapsed();
+        let is_so = answered && took <= Duration::from_millis(limit.into());
+        if !is_so {
+            println!("the window took {took:?} of {limit} ms, answered: {answered}");
         }
+        is_so
     }
 
     /// Does that, and the window answers within so many milliseconds all the while.
