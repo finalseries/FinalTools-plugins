@@ -7,6 +7,7 @@ mod consoles;
 mod faces;
 mod pages;
 pub mod parts;
+mod shell;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -98,13 +99,14 @@ struct Reach {
     place: Option<Place>,
     since: Instant,
     hands: Hands,
-    test: bool,
+    /// In a test, what is held.
+    test: Option<Held>,
 }
 
 impl Reach {
     fn held(&mut self) -> Option<Held> {
-        if self.test {
-            return Some(Held::default());
+        if self.test.is_some() {
+            return self.test;
         }
         match self.place {
             Some(place) if place.holds() => Some(self.hands.held()),
@@ -130,6 +132,8 @@ struct Session {
     /// Which of them is shown.
     cut: usize,
     fast: bool,
+    /// The buttons that light up on the handheld.
+    held: u16,
 }
 
 /// The picture on the stage.
@@ -224,6 +228,8 @@ pub struct Board {
     /// How much of the way from the cover to the game it is.
     grown: f32,
     grows: bool,
+    /// How much of the handheld is around it.
+    cased: f32,
     frame: Option<Instant>,
     screen: Screen,
     session: Option<Session>,
@@ -265,7 +271,7 @@ impl Board {
             place: None,
             since: Instant::now(),
             hands,
-            test: begin.test,
+            test: begin.test.then(Held::default),
         };
         let news = Mail::default();
         let mail: Mail<News> = news.clone();
@@ -321,6 +327,7 @@ impl Board {
             shelves_at: gpui::ScrollHandle::new(),
             grown: 0.,
             grows: false,
+            cased: 1.,
             frame: None,
             screen: Screen::default(),
             session: None,
@@ -817,6 +824,7 @@ impl Board {
             past: Vec::new(),
             cut: 0,
             fast: false,
+            held: 0,
         });
         self.plays(cx);
         if let Some(words) = trouble {
@@ -829,7 +837,7 @@ impl Board {
         let mut reach = lock(&self.reach);
         reach.place = Place::of(reach.own);
         reach.since = Instant::now();
-        if reach.place.is_none() && !reach.test {
+        if reach.place.is_none() && reach.test.is_none() {
             self.remote.front();
         }
     }
@@ -856,6 +864,7 @@ impl Board {
                 self.screen.show(picture.clone());
             }
             session.fast = now.fast;
+            session.held = now.buttons;
             match now.state {
                 State::Loads | State::Goes => {}
                 State::Fails => {
@@ -983,6 +992,7 @@ impl Board {
             past: left.into_iter().collect(),
             cut: 0,
             fast: false,
+            held: 0,
         });
         (self.page, self.spots, self.grows, self.menu) = (Page::Pause, true, true, false);
         self.changed(cx);
@@ -1115,6 +1125,13 @@ impl Board {
         if let Some(play) = self.session.as_ref().and_then(|s| s.play.as_ref()) {
             play.loud(volume);
         }
+        cx.notify();
+    }
+
+    /// Puts the handheld around the game, or takes it away.
+    fn case(&mut self, cx: &mut Context<Self>) {
+        self.kept.bare = !self.kept.bare;
+        self.write(cx);
         cx.notify();
     }
 
@@ -1384,7 +1401,13 @@ impl Board {
         let to = if self.grows { 1. } else { 0. };
         let step = if still { 1. } else { time / GROWS };
         self.grown += (to - self.grown).clamp(-step, step);
-        let moves = self.look != self.goal && self.hold.is_none() || self.grown != to;
+        let case = if self.kept.bare { 0. } else { 1. };
+        if self.grown == 0. {
+            self.cased = case;
+        }
+        self.cased += (case - self.cased).clamp(-step, step);
+        let grows = self.grown != to || self.cased != case;
+        let moves = self.look != self.goal && self.hold.is_none() || grows;
         if !moves {
             self.frame = None;
         }

@@ -11,6 +11,7 @@ use gpui::{
 };
 use own_window::hosted::LARGE;
 
+use super::shell::{filled, Shell};
 use super::{faces, theme, Board, Hold, Page};
 use crate::kept::Face;
 use crate::picture::Picture;
@@ -143,7 +144,7 @@ impl Board {
     }
 
     /// The picture of the game, on its way from its cover to as large as the panel.
-    fn grown(&mut self, window: &mut Window) -> Option<(Cover, Hsla)> {
+    fn grown(&mut self, window: &mut Window) -> Option<(Cover, Hsla, Option<Shell>)> {
         for old in self.screen.old.drain(..) {
             let _ = window.drop_image(old);
         }
@@ -157,7 +158,10 @@ impl Board {
         let t = smooth(self.grown);
         let zoom = self.look.zoom;
         let between = |a: f32, b: f32| a + (b - a) * t;
-        let high = between(HIGH * zoom, self.size.1);
+        let shell = Shell::of(self.size, ratio).filter(|_| self.cased > 0.);
+        let part = smooth(self.cased);
+        let large = shell.map_or(self.size.1, |s| self.size.1 + (s.high - self.size.1) * part);
+        let high = between(HIGH * zoom, large);
         let (x, y) = middle(self.size);
         let ready = picture.as_ref().map(|picture| {
             // Of one size on the whole way: only the graphics card makes it larger.
@@ -188,7 +192,7 @@ impl Board {
             veil: 0.,
         };
         let ground = picture.map_or(gpui::black(), |p| night(&p));
-        Some((cover, ground))
+        Some((cover, ground, shell))
     }
 
     pub(super) fn stage(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -228,18 +232,26 @@ impl Board {
             );
             layer().opacity(strong).child(one.size_full())
         });
-        let game = grown.map(|(cover, night)| {
-            canvas(
+        let (held, goes) =
+            (self.session.as_ref()).map_or((0, false), |s| (s.held, self.page == Page::Play));
+        let cased = dark * smooth(self.cased);
+        let game = grown.map(|(cover, night, shell)| {
+            // Under a whole handheld it would only be seen through it while that comes.
+            let whole = shell.is_some() && self.cased == 1.;
+            let night = night.opacity(if whole { 0. } else { dark });
+            let shell = shell.map(|s| s.paint(cover.bounds, held, goes, round).opacity(cased));
+            let under = canvas(
                 |_, _, _| {},
-                move |whole, (), window, _| {
-                    ground(whole, round, night.opacity(dark), window);
-                    draw(cover, whole.origin, blank, window);
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
+                move |whole, (), window, _| ground(whole, round, night, window),
+            );
+            let picture = canvas(
+                |_, _, _| {},
+                move |whole, (), window, _| draw(cover, whole.origin, blank, window),
+            );
+            layer()
+                .child(under.size_full())
+                .children(shell)
+                .child(layer().child(picture.size_full()))
         });
         let bottom = wall.then(|| {
             let ground = theme::ground();
@@ -431,8 +443,7 @@ fn ground(whole: Bounds<Pixels>, round: f32, color: Hsla, window: &mut Window) {
         bottom_right: px(round),
         ..Corners::default()
     };
-    let none = gpui::transparent_black();
-    window.paint_quad(quad(whole, round, color, px(0.), none, Default::default()));
+    filled(whole, round, color, window);
 }
 
 fn draw(cover: Cover, origin: gpui::Point<Pixels>, blank: Hsla, window: &mut Window) {

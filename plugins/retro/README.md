@@ -29,6 +29,8 @@
 
 **切到别的程序，或面板收起来，游戏就自己暂停。**
 
+游戏外面是一台画出来的掌机，按着的键会亮，灯绿色是在玩、橙色是暂停。外观是自己画的，没有照着哪台真机。想要画面更大，在暂停里按「收起外壳」，要回来再按「装上外壳」。其他主机的模拟器在自己的窗口里，没有这个外壳。
+
 暂停之后：
 
 - **往回看**：最近一分钟，每秒一格。拖到哪里，就从哪里继续。
@@ -72,3 +74,12 @@ EmuDeck 装的 ES-DE 认得哪些主机，这里就认得哪些：PSP、PS2、ND
 ## 用到的
 
 模拟器核心是 [mGBA](https://mgba.io) 0.11.0，用 [MPL-2.0](LICENSE-mGBA) 授权，原样放在 [`crates/mgba-core`](../../crates/mgba-core/)。没有放任何主机的 BIOS，用的是 mGBA 自己写的替代。
+
+商店截图里的游戏都是作者允许展示的自制游戏，不在这个仓库里：
+
+- [Skyland](https://github.com/evanbowman/skyland-gba)，Evan Bowman，MPL-2.0。
+- [Tobu Tobu Girl](https://github.com/SimonLarsen/tobutobugirl) 和 [Tobu Tobu Girl Deluxe](https://github.com/SimonLarsen/tobutobugirl-dx)，Tangram Games，画面用 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 授权。
+- [Shock Lobster](https://github.com/tbsp/shock-lobster)，Dave VanEe，zlib。
+- [Libbet and the Magic Floor](https://github.com/pinobatch/libbet)，Damian Yerrick，zlib。
+
+其他主机的封面是画出来的，没有这些游戏。做法在 [`tools/shots/retro.py`](../../tools/shots/retro.py)。
