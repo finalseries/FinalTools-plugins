@@ -4329,6 +4329,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "retro"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "gpui",
+ "gpui_platform_windows",
+ "image",
+ "mgba-core",
+ "own-window",
+ "png 0.18.1",
+ "program-about",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2",
+ "windows 0.101.0",
+ "zip",
+]
+
+[[package]]
 name = "rgb"
 version = "0.8.53"
 source = "registry+https://github.com/rust-lang/crates.io-index"

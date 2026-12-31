@@ -124,7 +124,9 @@ impl Game {
     pub fn rows(&self) -> impl Iterator<Item = &[u32]> {
         let (width, height) = self.size();
         self.pixels
-            .chunks_exact(STRIDE)
+            .as_chunks::<STRIDE>()
+            .0
+            .iter()
             .take(height)
             .map(move |row| &row[..width])
     }
