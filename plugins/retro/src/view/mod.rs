@@ -12,7 +12,7 @@ mod tests;
 pub mod theme;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -223,7 +223,8 @@ pub struct Board {
     said: Option<SharedString>,
     unsaid: Task<()>,
     /// A game was handed to its emulator, which is not there yet.
-    starts: Option<Instant>,
+    /// The games that were handed to their emulators, and when.
+    starts: BTreeMap<Arc<str>, Instant>,
     told: Option<(bool, bool)>,
     news: Mail<News>,
     search: Option<Search>,
@@ -309,7 +310,7 @@ impl Board {
             laid: Rc::default(),
             said: None,
             unsaid: Task::ready(()),
-            starts: None,
+            starts: BTreeMap::new(),
             told: None,
             news,
             search: None,
@@ -407,7 +408,7 @@ impl Board {
         match news {
             News::Cover(id, cover) => {
                 self.faces
-                    .put((id.into(), Face::Cover), Some(Arc::new(cover)));
+                    .put((id.into(), Face::Cover), cover.map(Arc::new));
             }
             News::Games { games, known, all } => {
                 self.kept.known = known;
@@ -431,9 +432,16 @@ impl Board {
                     }
                 }
             }
-            News::Started(Ok(())) => {}
-            News::Started(Err(words)) => {
-                self.starts = None;
+            News::Started(id, Ok(())) => {
+                let now = when::now();
+                self.kept.game(&id).played = now;
+                if let Some(game) = self.games.iter_mut().find(|g| g.id == id) {
+                    game.played = now;
+                }
+                self.write(cx);
+            }
+            News::Started(id, Err(words)) => {
+                self.starts.remove(&id);
                 self.say(words, cx);
             }
             News::Spot(new, kept) => {
@@ -696,25 +704,24 @@ impl Board {
             return;
         };
         // Whoever presses again because nothing is to be seen yet wants it once.
-        if self.starts.is_some_and(|at| at.elapsed() < STARTS) {
+        self.starts.retain(|_, at| at.elapsed() < STARTS);
+        let id = self.games[game].id.clone();
+        if self.starts.contains_key(&id) {
             return;
         }
-        self.starts = Some(Instant::now());
+        self.starts.insert(id.clone(), Instant::now());
         self.say_for(STARTS, starting(&found.name), cx);
         let news = self.news.clone();
         let test = self.test;
         std::thread::spawn(move || {
+            // A test starts nothing.
             let done = match test {
+                true if found.path.exists() => Ok(()),
                 true => Err(format!("{} {}", away.system, found.path.display())),
                 false => esde::start(&deck, &away.system, &found.path),
             };
-            news.send(News::Started(done));
+            news.send(News::Started(id, done));
         });
-        let id = self.games[game].id.clone();
-        let now = when::now();
-        self.kept.game(&id).played = now;
-        self.games[game].played = now;
-        self.write(cx);
         self.changed(cx);
     }
 

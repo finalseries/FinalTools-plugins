@@ -531,14 +531,32 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     let id = person.is(|b| b.games[sea].id.clone());
     person.until(|b| b.faces.is_ready(&(id.clone(), Face::Cover)));
 
-    // It is handed over once, however often is pressed. A test starts nothing, and says what it was asked for.
+    // One that could not be handed over was not opened. A test starts nothing, and says what it was asked for.
+    let folder = Folder::new(&own.0.join("own"));
+    let (file, aside) = (deck.games.join("psp/Tower & Sea.iso"), own.0.join("aside"));
+    fs::rename(&file, &aside).unwrap();
     person.press("enter");
-    person.press("enter");
-    assert!(person.is(|b| b.session.is_none() && b.page == Page::Results));
     person.until(|b| b.said.as_ref().is_some_and(|s| s.starts_with("psp ")));
     assert!(person.is(|b| b.said.clone().unwrap().ends_with("Tower & Sea.iso")));
-    let folder = Folder::new(&own.0.join("own"));
+    assert!(person.is(|b| b.starts.is_empty() && b.games[sea].played == 0));
+    assert!(folder.read().games.get(&*id).is_none_or(|g| g.played == 0));
+    fs::rename(&aside, &file).unwrap();
+
+    // It is handed over once, however often is pressed.
+    person.press("enter");
+    let first = person.is(|b| b.starts[&id]);
+    person.press("enter");
+    assert!(person.is(|b| b.starts[&id] == first));
+    assert!(person.is(|b| b.session.is_none() && b.page == Page::Results));
+    person.until(|b| b.games[sea].played > 0);
     assert!(folder.read().games[&*id].played > 0);
+    // Another one does not wait for that.
+    person.types("second");
+    person.press("enter");
+    let second = person.is(|b| b.games[b.game().unwrap()].id.clone());
+    person.until(|b| b.kept.games.get(&*second).is_some_and(|g| g.played > 0));
+    assert!(person.is(|b| b.starts.len() == 2 && b.starts[&id] == first));
+    person.types("tower");
     person.types("");
     assert!(person.is(|b| b.page == Page::Wall && b.game() == Some(sea)));
     assert!(person.is(|b| !b.was_left(sea) && b.others(sea).is_empty()));
@@ -548,7 +566,7 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
 
     // As near as it gets, the wheel does not open another window.
     person.does(|b, cx| b.zoom(NEAR, cx));
-    person.does(|b, _| b.starts = None);
+    person.does(|b, _| b.starts.clear());
     let (x, y) = middle(LARGE);
     for _ in 0..3 {
         person.cx.simulate_event(gpui::ScrollEvent {
@@ -557,7 +575,7 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
             ..Default::default()
         });
     }
-    assert!(person.is(|b| b.starts.is_none() && b.session.is_none()));
+    assert!(person.is(|b| b.starts.is_empty() && b.session.is_none()));
 
     // Taken away, and given again.
     person.does(|b, cx| b.remove(cx));

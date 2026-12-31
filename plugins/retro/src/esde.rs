@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::windows::process::CommandExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::Command;
 
 use ft_plugin_guest::outlive;
@@ -25,6 +25,8 @@ const LINKS: [&str; 4] = ["lnk", "url", "bat", "cmd"];
 /// How deep in a console's folder is looked, how many games are taken at most, and how large a file of ES-DE's may be.
 const DEEP: usize = 6;
 const MANY: usize = 5000;
+/// How many files of one console are looked at. A disc may be in a hundred of them.
+const FILES: usize = 50_000;
 const LARGEST: u64 = 64 << 20;
 /// The folders with pictures of a game, the best first. The second is EmuDeck's.
 const PICTURES: [&str; 7] = [
@@ -157,22 +159,28 @@ impl Desk {
                     .map(|p| p.join(entry))
                     .find(|p| p.is_file());
             }
-            one(&tidy(Path::new(&self.filled(entry)?)))
+            one(&tidy(Path::new(&filled(entry, &|name| self.place(name))?)))
         })
     }
 
-    fn core(&self, name: &str, emulator: &Path) -> Option<PathBuf> {
-        let folder = emulator.parent()?.to_string_lossy().into_owned();
+    /// A part of an emulator, as `RETROARCH` and `\\name_libretro.dll`: in the first of the places for them where it is.
+    fn core(&self, name: &str, file: &str, emulator: &Path) -> Option<PathBuf> {
+        let home = emulator.parent()?;
         self.rule("core", name, &|entry| {
-            let place = self.filled(&entry.replace("%EMUPATH%", &folder))?;
-            Some(tidy(Path::new(&place))).filter(|p| p.is_dir())
+            let place = filled(entry, &|name| match name {
+                "EMUPATH" => Some(text(home)),
+                name => self.place(name),
+            })?;
+            Some(tidy(Path::new(&(place + file)))).filter(|p| p.is_file())
         })
     }
 
-    fn filled(&self, entry: &str) -> Option<String> {
-        let entry = entry.replace("%ESPATH%", &self.program.to_string_lossy());
-        let entry = entry.replace("%ROMPATH%", &self.games.to_string_lossy());
-        (!entry.contains('%')).then_some(entry)
+    fn place(&self, name: &str) -> Option<String> {
+        match name {
+            "ESPATH" => Some(text(&self.program)),
+            "ROMPATH" => Some(text(&self.games)),
+            _ => None,
+        }
     }
 
     fn rule(
@@ -204,6 +212,37 @@ impl Desk {
                 .find_map(|e| finds(e.text()?.trim()))
         })
     }
+}
+
+fn text(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
+
+/// With what the names between two `%` stand for. None when one is not known. It is all done in one go: what is filled in may have
+/// such a sign itself.
+fn filled(words: &str, stands_for: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let (mut filled, mut rest) = (String::new(), words);
+    while let Some((before, after)) = rest.split_once('%') {
+        let (name, after) = after.split_once('%')?;
+        filled += before;
+        filled += &stands_for(name)?;
+        rest = after;
+    }
+    Some(filled + rest)
+}
+
+/// A file with a picture that a list names, when it may be looked for: on this computer, or where the games are. A list comes with
+/// games from anywhere, and to look for a file on another computer already tells that one who is looking.
+fn near(image: &str, folder: &Path) -> Option<PathBuf> {
+    let image = tidy(&folder.join(image));
+    fn on(path: &Path) -> Option<Prefix<'_>> {
+        match path.components().next()? {
+            Component::Prefix(on) => Some(on.kind()),
+            _ => None,
+        }
+    }
+    let is_here = matches!(on(&image)?, Prefix::Disk(_)) || on(&image) == on(folder);
+    is_here.then_some(image)
 }
 
 /// A file as text. ES-DE's have been through many hands: what is no text in it is not worth the whole file.
@@ -297,7 +336,7 @@ fn list(file: &str, folder: &Path) -> List {
             name: child(one, "name").unwrap_or_default().into(),
             hidden: child(one, "hidden") == Some("true"),
             with: child(one, "altemulator").map(Into::into),
-            image: child(one, "image").map(|i| tidy(&folder.join(i))),
+            image: child(one, "image").and_then(|i| near(i, folder)),
         };
         list.games.insert(known_by(&folder.join(path)), game);
     }
@@ -309,7 +348,18 @@ fn kind(path: &Path) -> String {
     kind.to_string_lossy().to_lowercase()
 }
 
-/// The games in a console's folder. A folder may be one as well, when it is called like one.
+/// The games in a console's folder, without the files that others are made of.
+fn look_in(folder: &Path, kinds: &[String]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    look(folder, kinds, 0, &mut found);
+    // The discs of a game may be in a folder of their own.
+    let parts = parts(&found);
+    found.retain(|g| !parts.contains(&known_by(g)));
+    found.truncate(MANY);
+    found
+}
+
+/// What is called like a game in a folder. A folder may be one as well, when it is called like one.
 fn look(place: &Path, kinds: &[String], deep: usize, found: &mut Vec<PathBuf>) {
     if place.join("noload.txt").exists() {
         return;
@@ -326,13 +376,8 @@ fn look(place: &Path, kinds: &[String], deep: usize, found: &mut Vec<PathBuf>) {
             folders.push(path);
         }
     }
-    let parts = parts(&games);
-    games.retain(|g| {
-        !g.file_name()
-            .is_some_and(|n| parts.contains(&n.to_string_lossy().to_lowercase()))
-    });
     games.sort();
-    let room = MANY.saturating_sub(found.len());
+    let room = FILES.saturating_sub(found.len());
     found.extend(games.into_iter().take(room));
     folders.sort();
     for folder in folders.iter().filter(|_| deep < DEEP) {
@@ -343,20 +388,13 @@ fn look(place: &Path, kinds: &[String], deep: usize, found: &mut Vec<PathBuf>) {
 /// What others of the files are made of: a disc is a sheet and what the sheet names, and a game of several discs is a list of them.
 fn parts(games: &[PathBuf]) -> BTreeSet<String> {
     let mut parts = BTreeSet::new();
-    let name = |p: &Path| {
-        p.file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase()
-    };
+    let mut copies = BTreeSet::new();
+    let bare = |path: &Path| known_by(&path.with_extension(""));
     for sheet in games {
         let kind = kind(sheet);
-        let own = name(sheet);
         if matches!(kind.as_str(), "ccd" | "mds") {
             // These name nothing: what belongs to them is called the same.
-            let stem = sheet.file_stem();
-            let same = games.iter().filter(|g| g.file_stem() == stem);
-            parts.extend(same.map(|g| name(g)).filter(|n| *n != own));
+            copies.insert(bare(sheet));
         }
         if !matches!(kind.as_str(), "cue" | "gdi" | "m3u" | "toc") {
             continue;
@@ -365,15 +403,41 @@ fn parts(games: &[PathBuf]) -> BTreeSet<String> {
         let Some(text) = small.then(|| read(sheet)).flatten() else {
             continue;
         };
-        let text = text.to_lowercase();
-        parts.extend(
-            games
-                .iter()
-                .map(|g| name(g))
-                .filter(|n| *n != own && text.contains(n.as_str())),
-        );
+        let beside = sheet.parent().unwrap_or(Path::new(""));
+        let own = known_by(sheet);
+        let named = text.lines().filter_map(|line| named(&kind, line.trim()));
+        let named = named.map(|name| known_by(&beside.join(name)));
+        parts.extend(named.filter(|n| *n != own));
     }
+    let of_copy = ["img", "sub", "cue", "bin", "iso", "mdf"];
+    let same = games
+        .iter()
+        .filter(|g| of_copy.contains(&kind(g).as_str()) && copies.contains(&bare(g)));
+    parts.extend(same.map(|g| known_by(g)));
     parts
+}
+
+/// The file that a line of a sheet names, by the kind of the sheet.
+fn named(kind: &str, line: &str) -> Option<String> {
+    if kind == "m3u" {
+        // A name for the disc may follow.
+        let name = line.split('|').next()?.trim();
+        return (!name.is_empty() && !name.starts_with('#')).then(|| name.into());
+    }
+    let words = words(line);
+    let name = match kind {
+        // Its number, where it begins, what it is and how long its parts are; then the name, and one number more.
+        "gdi" => words.get(4..words.len().checked_sub(1)?)?,
+        "cue" if words.first()?.eq_ignore_ascii_case("FILE") => {
+            words.get(1..words.len().checked_sub(1)?)?
+        }
+        "toc" if matches!(words.first()?.as_str(), "FILE" | "AUDIOFILE" | "DATAFILE") => {
+            words.get(1..2)?
+        }
+        _ => return None,
+    };
+    // One with spaces in it may stand there without marks.
+    (!name.is_empty()).then(|| name.join(" "))
 }
 
 fn art(media: &Path, within: &Path) -> Option<PathBuf> {
@@ -404,8 +468,7 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
             system.kinds.retain(|k| k == OTHERS);
         }
         let folder = desk.folder(&system);
-        let mut found = Vec::new();
-        look(&folder, &system.kinds, 0, &mut found);
+        let found = look_in(&folder, &system.kinds);
         if found.is_empty() {
             continue;
         }
@@ -443,7 +506,7 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
                 away: Away {
                     system: system.name.clone(),
                     console: system.full.clone(),
-                    art: art.or(listed.image.filter(|i| i.is_file())),
+                    art: art.or_else(|| listed.image.filter(|i| i.is_file())),
                 },
                 path,
             });
@@ -549,27 +612,16 @@ fn plan(desk: &Desk, command: &str, rom: &Path) -> Option<Start> {
     }
     let program = desk.emulator(emulator)?;
     let home = program.parent()?;
-    let text = |p: &Path| p.to_string_lossy().into_owned();
     let stem = text(Path::new(rom.file_stem()?));
-    // What is in the game's name is not filled in again, so it is all done in one go.
-    let fill = |word: &str| -> Option<String> {
-        let (mut filled, mut rest) = (String::new(), word);
-        while let Some((before, after)) = rest.split_once('%') {
-            let (name, after) = after.split_once('%')?;
-            filled += before;
-            filled += &match name {
-                "ROM" | "ROMRAW" => text(&rom),
-                "BASENAME" => stem.clone(),
-                "FILENAME" => text(Path::new(rom.file_name()?)),
-                "GAMEDIR" | "GAMEDIRRAW" => text(own),
-                "EMUDIR" | "EMUPATH" => text(home),
-                "ESPATH" => text(&desk.program),
-                "ROMPATH" => text(&desk.games),
-                name => text(&desk.core(name.strip_prefix("CORE_")?, &program)?),
-            };
-            rest = after;
-        }
-        Some(filled + rest)
+    let fill = |word: &str| {
+        filled(word, &|name| match name {
+            "ROM" | "ROMRAW" => Some(text(&rom)),
+            "BASENAME" => Some(stem.clone()),
+            "FILENAME" => Some(text(Path::new(rom.file_name()?))),
+            "GAMEDIR" | "GAMEDIRRAW" => Some(text(own)),
+            "EMUDIR" | "EMUPATH" => Some(text(home)),
+            name => desk.place(name),
+        })
     };
     let mut with = Vec::new();
     for word in words {
@@ -582,12 +634,12 @@ fn plan(desk: &Desk, command: &str, rom: &Path) -> Option<Start> {
             with.extend(self::words(&more.unwrap_or_default()));
             continue;
         }
-        let filled = fill(&word)?;
-        // A part of RetroArch that was not downloaded.
-        if word.starts_with("%CORE_") && !Path::new(&filled).is_file() {
-            return None;
-        }
-        with.push(filled);
+        // A part of RetroArch may not have been downloaded.
+        let core = word.strip_prefix("%CORE_").and_then(|c| c.split_once('%'));
+        with.push(match core {
+            Some((name, file)) => text(&desk.core(name, file, &program)?),
+            None => fill(&word)?,
+        });
     }
     let folder = from.map_or_else(|| Some(text(home)), |f| fill(&f))?;
     Some(Start::Run {
@@ -855,7 +907,7 @@ pub mod tests {
             }
             other => panic!("{other:?}"),
         };
-        let text = |path: PathBuf| path.to_string_lossy().into_owned();
+        let text = |path: PathBuf| text(&path);
         // For the whole console, for one game, and with more words from a file.
         let sea = "Tower & Sea.iso";
         let whole = text(at("roms\\psp\\Tower & Sea.iso"));
@@ -894,6 +946,108 @@ pub mod tests {
         assert!(said.contains("Sony PlayStation 的模拟器"), "{said}");
         let said = start(&deck, "psx", &at("roms/psx/gone.bin")).unwrap_err();
         assert!(said.contains("移走"));
+    }
+
+    /// The signs of a command may be in the name of a folder, and a part of an emulator in the second place for them.
+    #[test]
+    fn parts_and_programs_are_found_wherever_they_are() {
+        let own = Temporary::new();
+        let here = Temporary(own.0.join("100% of %ROM% it"));
+        let deck = deck(&here);
+        let at = |path: &str| here.0.join(path);
+        let rules = at("deck/EmuDeck/EmulationStation-DE/ES-DE/custom_systems/es_find_rules.xml");
+        let two = r#"<ruleList><core name="MANY"><rule type="corepath"><entry>%EMUPATH%\cores</entry>
+            <entry>%WHAT%\cores</entry><entry>%ESPATH%\more</entry></rule></core></ruleList>"#;
+        fs::write(rules, two).unwrap();
+        fs::remove_file(at("deck/EmuDeck/Emulators/one/one.exe")).unwrap();
+        fs::remove_file(at("deck/EmuDeck/Emulators/two/two-qtx64.exe")).unwrap();
+        fs::create_dir_all(at("deck/EmuDeck/Emulators/many/cores")).unwrap();
+        let sea = "Tower & Sea.iso";
+        assert_eq!(starts(&deck, "psp", sea), None);
+        let more = at("deck\\EmuDeck\\EmulationStation-DE\\more");
+        fs::create_dir_all(&more).unwrap();
+        fs::write(more.join("psp.dll"), b"").unwrap();
+        let Some(Start::Run { with, .. }) = starts(&deck, "psp", sea) else {
+            panic!()
+        };
+        let game = deck.games.join("psp").join(sea);
+        assert_eq!(
+            with,
+            ["-L".into(), text(&more.join("psp.dll")), text(&game)]
+        );
+    }
+
+    #[test]
+    fn a_game_of_several_files_is_there_once() {
+        let own = Temporary::new();
+        let put = |name: &str, what: &str| {
+            let path = own.0.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, what).unwrap();
+        };
+        // What it names is in a folder of its own; one that is called like the end of another is a game.
+        put(
+            "Many.m3u",
+            "# Game.cue\ndiscs/One.cue|Disc 1\r\n.\\discs\\two.CUE\n",
+        );
+        put(
+            "discs/One.cue",
+            "REM FILE \"alone.bin\"\nFILE \"One.bin\" BINARY\n  TRACK 01",
+        );
+        put("discs/One.bin", "");
+        put("discs/Two.cue", "file Two of it.bin BINARY");
+        put("discs/Two of it.bin", "");
+        put("discs/alone.bin", "");
+        put("Game.cue", "");
+        put("My.m3u", "MyGame.cue");
+        put("MyGame.cue", "");
+        put(
+            "Dream.gdi",
+            "2\n1 0 4 2352 a b.bin 0\n2 9 0 2352 \"c d.bin\" 0\n",
+        );
+        put("a b.bin", "");
+        put("c d.bin", "");
+        put("Copy.ccd", "");
+        put("Copy.img", "");
+        put("Copied.m3u", "Copied.mds");
+        put("Copied.mds", "");
+        put("Copied.mdf", "");
+        let kinds = ["m3u", "cue", "bin", "gdi", "ccd", "img", "mds", "mdf"].map(String::from);
+        let found = look_in(&own.0, &kinds);
+        let names = found.iter().map(|p| p.strip_prefix(&own.0).unwrap());
+        let names: BTreeSet<_> = names.map(text).collect();
+        let games = [
+            "Copied.m3u",
+            "Copy.ccd",
+            "Dream.gdi",
+            "Game.cue",
+            "Many.m3u",
+            "My.m3u",
+            "discs\\alone.bin",
+        ];
+        assert_eq!(names, games.map(String::from).into());
+    }
+
+    #[test]
+    fn a_list_cannot_have_other_computers_asked() {
+        let here = Path::new("C:\\roms\\psp");
+        let near = |image| near(image, here);
+        assert_eq!(near("./a/../b.png"), Some("C:\\roms\\psp\\b.png".into()));
+        assert_eq!(near("D:/b.png"), Some("D:\\b.png".into()));
+        for far in [
+            "\\\\far\\share\\b.png",
+            "//far/share/b.png",
+            "\\\\?\\UNC\\far\\share\\b.png",
+            "\\\\.\\pipe\\b.png",
+            "//./UNC/far/share/b.png",
+        ] {
+            assert_eq!(near(far), None, "{far}");
+        }
+        // The games themselves may be on one.
+        let there = Path::new("\\\\nas\\roms\\psp");
+        let image = there.join("b.png");
+        assert_eq!(super::near("./b.png", there), Some(image));
+        assert_eq!(super::near("\\\\far\\roms\\b.png", there), None);
     }
 
     /// Whatever is in the game's name comes to EmuDeck's script as it is.

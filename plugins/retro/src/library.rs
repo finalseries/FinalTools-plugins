@@ -11,7 +11,7 @@ use mgba_core::{button, Game};
 
 use crate::esde::{self, Away};
 use crate::find::{self, EmuDeck, File};
-use crate::kept::{Face, Folder, Known, Spot};
+use crate::kept::{mark, Face, Folder, Known, Spot};
 use crate::mail::Mail;
 use crate::picture::{art_shape, Picture};
 use crate::win::go_last;
@@ -44,10 +44,10 @@ pub enum News {
         known: BTreeMap<PathBuf, Known>,
         all: bool,
     },
-    /// A cover was made.
-    Cover(String, Picture),
-    /// A game was handed to its emulator, or why it was not.
-    Started(Result<(), String>),
+    /// A cover was made, or there is none any more.
+    Cover(String, Option<Picture>),
+    /// The game with this id was handed to its emulator, or why it was not.
+    Started(Arc<str>, Result<(), String>),
     /// A moment that the person wanted to keep was written down, or could not be.
     Spot(NewSpot, bool),
 }
@@ -155,29 +155,38 @@ fn run(
     // Those that have a picture already are quick.
     games.sort_by_key(|g| g.away.is_none());
     for game in games {
-        let art = game.away.as_ref().map(|a| a.art.as_deref());
-        let has = match art {
-            Some(Some(art)) => folder.has_cover_of(&game.id, art),
-            Some(None) => true,
-            None => folder.has_cover(&game.id),
-        };
-        if has {
+        if let Some(away) = &game.away {
+            let art = away.art.as_deref();
+            let Some((art, mark)) = art.and_then(|a| Some((a, mark(a)?))) else {
+                if folder.has_cover(&game.id) && folder.forget_cover(&game.id).is_ok() {
+                    news.send(News::Cover(game.id, None));
+                }
+                continue;
+            };
+            if folder.has_cover_of(&game.id, &mark) {
+                continue;
+            }
+            if !goes() {
+                return;
+            }
+            if let Some(cover) = Picture::from_art(art) {
+                // Made again the next time when it cannot be written.
+                let _ = folder.put_cover_of(&game.id, &mark, &cover);
+                news.send(News::Cover(game.id, Some(cover)));
+            }
+            continue;
+        }
+        if folder.has_cover(&game.id) {
             continue;
         }
         if !goes() {
             return;
         }
-        let cover = match art {
-            Some(art) => art.and_then(Picture::from_art),
-            None => {
-                let rom = find::read(&game.path).ok().flatten();
-                rom.and_then(|rom| cover(rom, goes))
-            }
-        };
-        let Some(cover) = cover else { continue };
-        // Made again the next time when it cannot be written.
-        let _ = folder.put_face(&game.id, Face::Cover, &cover);
-        news.send(News::Cover(game.id, cover));
+        let rom = find::read(&game.path).ok().flatten();
+        if let Some(cover) = rom.and_then(|rom| cover(rom, goes)) {
+            let _ = folder.put_face(&game.id, Face::Cover, &cover);
+            news.send(News::Cover(game.id, Some(cover)));
+        }
     }
 }
 
@@ -359,16 +368,34 @@ mod tests {
         std::thread::sleep(Duration::from_millis(20));
         fs::write(&art, b"no picture any more").unwrap();
         look();
-        let News::Games { games, .. } = &news(&mail, 1)[0] else {
+        let all = news(&mail, 2);
+        let News::Games { games, .. } = &all[0] else {
             panic!()
         };
+        assert!(matches!(&all[1], News::Cover(id, None) if *id == sea.id));
+        assert!(!folder.has_cover(&sea.id));
         let sea = games.iter().find(|g| g.name.starts_with("Tower")).unwrap();
         assert_eq!(sea.shape, NO_ART);
         let new = image::RgbImage::from_pixel(90, 30, image::Rgb([1, 2, 3]));
         new.save(&art).unwrap();
         look();
         assert!(
-            matches!(&news(&mail, 2)[1], News::Cover(id, c) if *id == sea.id && c.width == 807)
+            matches!(&news(&mail, 2)[1], News::Cover(id, Some(c)) if *id == sea.id && c.width == 807)
         );
+        // Without it there is another one, which was there long before.
+        let old = own.0.join("media/psp/screenshots/Tower & Sea.png");
+        fs::rename(&art, own.0.join("aside.png")).unwrap();
+        let new = image::RgbImage::from_pixel(50, 50, image::Rgb([1, 2, 3]));
+        new.save(&old).unwrap();
+        let long_ago = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1 << 30);
+        let file = fs::File::options().write(true).open(&old).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+        look();
+        assert!(
+            matches!(&news(&mail, 2)[1], News::Cover(id, Some(c)) if *id == sea.id && c.width == 440)
+        );
+        look();
+        news(&mail, 1);
     }
 }
