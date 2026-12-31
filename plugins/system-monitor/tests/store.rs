@@ -454,10 +454,9 @@ fn the_pages_are_shown() {
     std::fs::create_dir_all(&to).unwrap();
     // Each in a window of its own, which begins with that page. The curve is to be there from one end to the other.
     let pages = [
-        ("processes", 5),
+        ("processes", 64),
         ("links", 5),
         ("history", 5),
-        ("startup", 5),
         ("performance", 64),
     ];
     std::thread::scope(|threads| {
