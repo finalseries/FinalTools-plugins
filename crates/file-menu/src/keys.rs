@@ -239,3 +239,66 @@ pub fn take_away(owner: &Owner) {
     // The first stays: any program may be about to write there.
     ABOVE[1..].iter().rev().for_each(|path| remove_empty(path));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Registry::RegOverridePredefKey;
+
+    /// To this process the user's part of the registry is an empty key of the test's own. No other test here reads it.
+    #[test]
+    fn on_a_new_account_others_can_still_write_what_stays() {
+        let mine = format!(r"Software\FinalTools.MenuTest-{}", std::process::id());
+        let mine = wide(&mine);
+        let mut account = HKEY::default();
+        // SAFETY: the name ends with a zero and outlives the calls. The key is open for as long as it stands in for the other.
+        unsafe {
+            let made = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(mine.as_ptr()),
+                None,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_READ | KEY_WRITE,
+                None,
+                &mut account,
+                None,
+            );
+            done(made).unwrap();
+            done(RegOverridePredefKey(HKEY_CURRENT_USER, Some(account))).unwrap();
+        }
+        let owner = Owner {
+            key: "Some.Files",
+            class: 1,
+            dll: "one.dll".into(),
+            folder: "folder".into(),
+        };
+        let told = Told {
+            title: "Files".into(),
+            icon: None,
+            groups: Vec::new(),
+        };
+        let others = [r"CLSID\other".to_owned(), format!(r"{HANDLERS}\other")];
+        let put = put(&owner, &told, Path::new("one.dll"));
+        let is_whole = below("CLSID") == [id(&owner)] && below(HANDLERS) == [owner.key];
+        let written = others.each_ref().map(|path| {
+            let (path, values) = (path.clone(), Vec::new());
+            write(&Key { path, values }, false)
+        });
+        take_away(&owner);
+        // What is of others is left there, and nothing else.
+        let left = [below("CLSID"), below(HANDLERS)];
+        // SAFETY: as above. Nothing of the test's is left behind, whatever came of it.
+        unsafe {
+            let _ = RegOverridePredefKey(HKEY_CURRENT_USER, None);
+            let _ = RegCloseKey(account);
+            let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(mine.as_ptr()));
+        }
+        put.unwrap();
+        assert!(is_whole);
+        for (key, written) in others.iter().zip(written) {
+            written.unwrap_or_else(|e| panic!("{key}: {e}"));
+        }
+        assert_eq!(left, [["other"], ["other"]]);
+    }
+}
