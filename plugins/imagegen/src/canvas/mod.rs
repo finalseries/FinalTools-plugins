@@ -15,6 +15,7 @@ mod library;
 mod mail;
 #[allow(unsafe_code)]
 mod net;
+mod page;
 mod paint;
 mod queue;
 #[allow(unsafe_code)]

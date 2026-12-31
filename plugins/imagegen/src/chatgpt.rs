@@ -34,6 +34,15 @@ pub struct Session {
     pub plan: Option<String>,
 }
 
+impl Session {
+    /// The plan as people know it.
+    pub fn plan_name(&self) -> Option<String> {
+        let mut all = self.plan.as_deref()?.chars().take(24);
+        let first = all.next().map(|c| c.to_ascii_uppercase());
+        Some(first.into_iter().chain(all).collect())
+    }
+}
+
 /// A code on its way to be typed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Device {

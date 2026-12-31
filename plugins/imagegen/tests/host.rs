@@ -5,6 +5,7 @@
 use std::os::windows::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
+use ft_plugin_guest::core::settings::{Kind, Page, Value};
 use ft_plugin_run::host::{Action, Record};
 use ft_plugin_run::{build, Run};
 use windows::core::{BOOL, HSTRING, PWSTR};
@@ -163,4 +164,98 @@ fn the_program_ends_with_its_window() {
         let _ = CloseHandle(process);
         assert!(ended, "it goes on without its window");
     }
+}
+
+/// The last page of the settings that was sent.
+fn page(seen: &[Action]) -> &Page {
+    let page = seen.iter().rev().find_map(|a| match a {
+        Action::Settings { page, .. } => Some(&**page),
+        _ => None,
+    });
+    page.expect("a page")
+}
+
+fn filled(page: &Page, id: &str) -> bool {
+    matches!(
+        page.row(id).unwrap().kind,
+        Kind::Secret { filled: true, .. }
+    )
+}
+
+/// Whether the process ends within this time.
+fn ends(pid: u32, within: u32) -> bool {
+    // SAFETY: the handle is closed once, after the wait. A process that cannot be opened is gone.
+    unsafe {
+        let Ok(process) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            return true;
+        };
+        let ended = WaitForSingleObject(process, within) == WAIT_OBJECT_0;
+        let _ = CloseHandle(process);
+        ended
+    }
+}
+
+#[test]
+fn it_is_set_without_its_window_and_the_settings_outlive_that() {
+    let exe = build("imagegen");
+    if aside("it_is_set_without_its_window_and_the_settings_outlive_that") {
+        return;
+    }
+    // What the panel left is there, though no window was opened since.
+    let mut run = Run::start(&exe, |_| ());
+    let seen = run.tell(|h| h.open_settings(1, Some(Record::Data(old()))));
+    assert!(seen
+        .iter()
+        .any(|a| matches!(a, Action::Save { bytes, .. } if bytes.is_empty())));
+    assert!(filled(page(&seen), "key") && !filled(page(&seen), "gemini-key"));
+    let key = Value::Text("AIza12345678".into());
+    let seen = run.tell(|h| assert_eq!(h.set("gemini-key", key), None));
+    assert!(page(&seen).trouble.is_none() && filled(page(&seen), "gemini-key"));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(windows(run.pid()), [], "nobody asked for the window");
+
+    // The window comes and goes beside them.
+    run.tell(|h| h.open(Some(Record::Empty)));
+    let window = until("window", || windows(run.pid()).first().copied());
+    let close = |window| {
+        // SAFETY: a message without pointers.
+        unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    };
+    close(window);
+    until("end of the window", || {
+        windows(run.pid()).is_empty().then_some(())
+    });
+    assert!(!ends(run.pid(), 700), "the settings went with the window");
+    let seen = run.tell(|h| assert_eq!(h.set("key", Value::Text(String::new())), None));
+    assert!(!filled(page(&seen), "key") && filled(page(&seen), "gemini-key"));
+    run.tell(|h| h.close());
+    run.tell(|h| h.open(Some(Record::Empty)));
+    let window = until("second window", || windows(run.pid()).first().copied());
+
+    // The settings leave it alone, and without either there is nothing to go on for.
+    run.tell(|h| h.close_settings());
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(windows(run.pid()), [window]);
+    close(window);
+    assert!(ends(run.pid(), 20_000), "it goes on without its window");
+}
+
+#[test]
+fn it_ends_with_the_settings_that_outlived_its_window() {
+    let exe = build("imagegen");
+    if aside("it_ends_with_the_settings_that_outlived_its_window") {
+        return;
+    }
+    let (mut run, _) = Run::open(&exe, Record::Empty);
+    let window = until("window", || windows(run.pid()).first().copied());
+    run.tell(|h| h.open_settings(1, Some(Record::Empty)));
+    // SAFETY: a message without pointers.
+    unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }.unwrap();
+    until("end of the window", || {
+        windows(run.pid()).is_empty().then_some(())
+    });
+    let pid = run.pid();
+    assert!(!ends(pid, 700));
+    run.tell(|h| h.close_settings());
+    assert!(ends(pid, 20_000), "it goes on for nobody");
 }
