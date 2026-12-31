@@ -1,11 +1,11 @@
 [package]
 name = "dictionary"
-version = "0.2.0"
+version = "0.3.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
-description = "查词, the FinalTools plug-in: what an English or Japanese word means, how it is said, and either for a Chinese one."
+description = "查词, the FinalTools plug-in: what an English or Japanese word means, how it is said, and either for a Chinese one. In English, what a Chinese word means."
 
 # Not the library's name: the two would write one .pdb. `ft-store` packs it as `dictionary.exe`.
 [[bin]]

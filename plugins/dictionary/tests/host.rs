@@ -229,3 +229,38 @@ fn what_is_starred_and_set_is_kept() {
     // It ends with its panel open as well.
     run.quit();
 }
+
+#[test]
+fn in_english_a_chinese_word_is_explained() {
+    let (mut run, _) = Run::open(program(), Record::Empty);
+    let actions = run.tell(|h| h.input("爱"));
+    let request = asked(&mut run, &actions, "&q=%E7%88%B1&");
+    run.tell(|h| h.http(request, HttpOutcome::Unreachable, vec![]));
+
+    // FinalTools goes over to English with the panel open.
+    let actions = run.tell(|h| h.language("en"));
+    let tree_ = tree(&actions);
+    assert_eq!(reads(tree_, "word"), "爱");
+    assert!(reads(tree_, "under").starts_with("ài  ·  Traditional 愛"));
+    assert!(reads(tree_, "senses").starts_with("to love"));
+    let request = asked(&mut run, &actions, "&q=%E7%88%B1&");
+    run.tell(|h| h.http(request, HttpOutcome::Unreachable, vec![]));
+
+    let began = Instant::now();
+    let actions = run.tell(|h| h.input("love"));
+    println!(
+        "Chinese for a word after {} ms",
+        began.elapsed().as_millis()
+    );
+    let Some(Kind::List { rows }) = tree(&actions).find("chinese").map(|n| &n.kind) else {
+        panic!("{actions:?}")
+    };
+    assert!(rows.iter().any(|r| r.title == "爱"), "{rows:?}");
+    println!("with the Chinese words: {} KB", run.memory() >> 10);
+
+    // Back in Chinese, it is English that is explained.
+    run.tell(|h| h.language("zh-CN"));
+    let actions = run.tell(|h| h.input("quota"));
+    assert!(reads(tree(&actions), "senses").contains("配额"));
+    run.quit();
+}

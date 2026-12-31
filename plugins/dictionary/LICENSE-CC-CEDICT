@@ -1,0 +1,17 @@
+The Chinese words of this plug-in (data/chinese.bin in its source, and part of dictionary.exe)
+
+They are under the Creative Commons Attribution-ShareAlike 4.0 International licence:
+https://creativecommons.org/licenses/by-sa/4.0/legalcode
+The program that reads them is a work of its own, under the licence of its repository.
+
+What they are made from:
+
+  * CC-CEDICT, https://cc-cedict.org, a Chinese-English dictionary kept by its community and published by MDBG,
+    https://www.mdbg.net/chinese/dictionary?page=cc-cedict, under CC BY-SA 4.0. It goes back to CEDICT,
+    Copyright (C) 1997, 1998 Paul Andrew Denisowski. The edition of 2026-12-31 was taken.
+  * How common a word is: the word list of jieba, https://github.com/fxsjy/jieba, Copyright (c) 2013 Sun Junyi, MIT
+    License. It puts the readings of a character in order; no line of it is in here.
+
+What was changed: the pinyin is written with marks for the tones, long meanings are shortened, what only says that a word is
+another way to write the same one is left out, and the entries are in another order and form.
+How it was done is in tools/words of https://github.com/finalseries/FinalTools-plugins.

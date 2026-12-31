@@ -3,38 +3,57 @@
 use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::Answer;
 
-use crate::kinds::{Accent, Asked, Entry};
+use crate::kinds::{Accent, Asked, Entry, Lang, Tongue};
 use crate::panel::gist;
-use crate::{japanese, terms, view};
+use crate::{chinese, japanese, terms, view};
 
 /// What Enter does on the row of a word that is here.
-const LOOK: &str = "看释义";
+fn look(lang: Lang) -> String {
+    lang.say("看释义", "Details").into()
+}
+
 /// Of the words that sound alike.
 const MOST: usize = 4;
+/// Of the Chinese for an English word.
+const MOST_GIVEN: usize = 6;
 
 /// `whole` is what `asked` was read from.
-pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Option<Answer> {
+pub fn answer(
+    asked: Asked,
+    whole: &str,
+    from: AskFrom,
+    accent: Accent,
+    lang: Lang,
+) -> Option<Answer> {
     match asked {
         // 1日 in a text that was copied is a date, and most likely a Chinese one.
         Asked::Known(_) if from != AskFrom::Keyword && terms::dated(whole) => None,
         Asked::Known(entry) => {
             let form = entry.form.as_ref().filter(|form| **form != entry.word);
-            let form = form.map(|form| format!("{form} 的原形"));
-            meaning(&entry, form, accent)
+            let form = form.map(|form| base_of(form, lang));
+            given(&entry, form.clone(), lang).or_else(|| meaning(&entry, form, accent, lang))
         }
         Asked::Parts(entries) => match &entries[..] {
-            [entry] => meaning(entry, Some(format!("取自 {}", whole.trim())), accent),
-            entries => several(entries),
+            [entry] => meaning(entry, Some(taken_from(whole.trim(), lang)), accent, lang),
+            entries => several(entries, lang),
         },
+        Asked::Chinese(word) if lang == Lang::English => {
+            meaning(&chinese::either(&word)?.0, None, accent, lang)
+        }
         // 手紙 is no Chinese as it is written. Where it was typed, or is behind the keyword, English may be wanted for it.
         Asked::Chinese(word) if from == AskFrom::Attached && japanese::only(&word) => {
-            meaning(japanese::look(&word).first()?, None, accent)
+            meaning(japanese::look(&word, lang).first()?, None, accent, lang)
         }
         // A name or a slip of the finger is no reason for a row: only what was copied, or is behind the keyword, is meant.
         Asked::Unknown(word) if from != AskFrom::Typed && terms::at_once(&word) => Some(Answer {
             title: word,
-            text: "本机词库没有，按 Enter 联网查".into(),
-            enter: "联网查".into(),
+            text: lang
+                .say(
+                    "本机词库没有，按 Enter 联网查",
+                    "Not among the words on this PC. Press Enter to look it up online",
+                )
+                .into(),
+            enter: lang.say("联网查", "Look it up").into(),
             offer: true,
             ..Answer::default()
         }),
@@ -42,20 +61,46 @@ pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Optio
     }
 }
 
-fn meaning(entry: &Entry, about: Option<String>, accent: Accent) -> Option<Answer> {
-    let text = gist(entry);
-    let sound = view::sound(entry, accent);
-    let note: Vec<String> = sound.into_iter().chain(about).collect();
-    (!text.is_empty()).then(|| Answer {
+pub(crate) fn base_of(form: &str, lang: Lang) -> String {
+    lang.say(format!("{form} 的原形"), format!("base form of {form}"))
+}
+
+pub(crate) fn taken_from(name: &str, lang: Lang) -> String {
+    lang.say(format!("取自 {name}"), format!("from {name}"))
+}
+
+/// An English word is one to say in Chinese, for one who has FinalTools in English.
+fn given(entry: &Entry, about: Option<String>, lang: Lang) -> Option<Answer> {
+    if lang != Lang::English || entry.tongue != Tongue::English {
+        return None;
+    }
+    let words = chinese::given(entry);
+    let words = words.iter().take(MOST_GIVEN);
+    let words: Vec<String> = words.map(|w| format!("{} {}", w.word, w.pinyin)).collect();
+    (!words.is_empty()).then(|| Answer {
         title: entry.word.clone(),
-        note: note.join("  ·  "),
-        text,
-        enter: LOOK.into(),
+        note: about.unwrap_or_default(),
+        text: view::line(&words.join("; "), view::MOST_GIST),
+        enter: look(lang),
         offer: false,
     })
 }
 
-fn several(entries: &[Entry]) -> Option<Answer> {
+fn meaning(entry: &Entry, about: Option<String>, accent: Accent, lang: Lang) -> Option<Answer> {
+    let text = gist(entry, lang);
+    let sound = view::sound(entry, accent, lang);
+    let also = Some(entry.also.clone()).filter(|also| !also.is_empty());
+    let note: Vec<String> = sound.into_iter().chain(also).chain(about).collect();
+    (!text.is_empty()).then(|| Answer {
+        title: entry.word.clone(),
+        note: note.join("  ·  "),
+        text,
+        enter: look(lang),
+        offer: false,
+    })
+}
+
+fn several(entries: &[Entry], lang: Lang) -> Option<Answer> {
     let mut words: Vec<&str> = Vec::new();
     let mut texts = Vec::new();
     for entry in entries.iter().take(MOST) {
@@ -68,8 +113,8 @@ fn several(entries: &[Entry]) -> Option<Answer> {
     }
     (!words.is_empty()).then(|| Answer {
         title: words.join(" · "),
-        text: texts.join("；"),
-        enter: LOOK.into(),
+        text: view::line(&texts.join(lang.say("；", "; ")), 200),
+        enter: look(lang),
         ..Answer::default()
     })
 }
@@ -79,7 +124,48 @@ mod tests {
     use super::*;
 
     fn said(text: &str, from: AskFrom) -> Option<Answer> {
-        answer(terms::read(text), text, from, Accent::Us)
+        said_in(text, from, Lang::Chinese)
+    }
+
+    fn said_in(text: &str, from: AskFrom, lang: Lang) -> Option<Answer> {
+        answer(terms::read(text, lang), text, from, Accent::Us, lang)
+    }
+
+    #[test]
+    fn in_english_a_chinese_word_has_its_pinyin_and_an_english_one_its_chinese() {
+        for from in ALL {
+            let said = |text: &str| said_in(text, from, Lang::English);
+            let love = said("爱").unwrap();
+            assert_eq!(
+                (love.title.as_str(), love.note.as_str(), love.enter.as_str()),
+                ("爱", "ài  ·  Traditional 愛", "Details")
+            );
+            assert!(love.text.starts_with("to love"), "{}", love.text);
+            let there = said("love").unwrap();
+            assert!(there.text.contains("爱 ài"), "{}", there.text);
+            let went = said("went").unwrap();
+            assert_eq!(
+                (went.title.as_str(), went.note.as_str()),
+                ("go", "base form of went")
+            );
+            let ate = said("食べました").unwrap();
+            assert_eq!(ate.note, "たべる ②  ·  base form of 食べました");
+            assert!(ate.text.starts_with("v.t. ichidan to eat"), "{}", ate.text);
+            assert!(said("手紙").unwrap().text.contains("letter"));
+            assert_eq!(said("明天下午三点开会"), None);
+            assert_eq!(said("苹果苹果"), None);
+        }
+        let new = said_in("doomscrolling", AskFrom::Keyword, Lang::English).unwrap();
+        assert!(new.offer && new.enter == "Look it up");
+        // FinalTools takes no more than these of an answer.
+        for word in ["set", "run", "爱", "行", "発", "take", "する", "かける"] {
+            let said = said_in(word, AskFrom::Keyword, Lang::English).unwrap();
+            let long = |text: &str| text.chars().count();
+            assert!(
+                long(&said.note) <= 80 && long(&said.text) <= 200 && long(&said.enter) <= 12,
+                "{said:?}"
+            );
+        }
     }
 
     const ALL: [AskFrom; 3] = [AskFrom::Attached, AskFrom::Keyword, AskFrom::Typed];

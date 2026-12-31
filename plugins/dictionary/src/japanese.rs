@@ -2,13 +2,12 @@
 //!
 //! `data/japanese.bin` is a file like the one of [`words`]. What is said of a word is one item for each way to read it, divided by
 //! `\x1d`: its kana (`=` where that is how it is written), the mora its voice goes down after, what its forms are made by
-//! ([`Kind`]), and its senses; or, after `>`, another word it is one more way to write. After `~` it is that too, but itself what
+//! ([`Kind`]), and its senses in Chinese and after `\x1c` in English; or, after `>`, another word it is one more way to write. After `~` it is that too, but itself what
 //! people mostly write. A `!` before all of them says that no Chinese is written so.
 
-use std::cell::RefCell;
-
-use crate::kinds::{Entry, Sense, Tongue};
-use crate::{terms, words};
+use crate::kinds::{Entry, Lang, Sense, Tongue};
+use crate::terms;
+use crate::words::Pages;
 
 static DATA: &[u8] = include_bytes!("../data/japanese.bin");
 
@@ -24,28 +23,27 @@ pub fn kana(c: char) -> bool {
     matches!(c, '\u{3041}'..='\u{3096}' | '\u{309d}' | '\u{309e}' | '\u{30a1}'..='\u{30fa}' | '\u{30fc}'..='\u{30fe}')
 }
 
-/// The words `text` may be: one, or those that sound alike where it is only the sound. A form of a word gives the word.
-pub fn look(text: &str) -> Vec<Entry> {
-    Book::default().look(text)
+/// The words `text` may be: one, or those that sound alike where it is only the sound. A form of a word gives the word. What they
+/// mean is in `lang`, or in Chinese where it is only known so.
+pub fn look(text: &str, lang: Lang) -> Vec<Entry> {
+    Book::new(lang).look(text)
 }
 
-/// The file, with those of its blocks open that were looked in: to find what a form is made of takes some hundred looks.
-#[derive(Default)]
-struct Book(RefCell<Vec<(usize, Vec<u8>)>>);
+struct Book {
+    pages: Pages,
+    lang: Lang,
+}
 
 impl Book {
+    fn new(lang: Lang) -> Book {
+        Book {
+            pages: Pages::of(DATA),
+            lang,
+        }
+    }
+
     fn said(&self, word: &str) -> Option<String> {
-        let mut pages = self.0.borrow_mut();
-        let block = words::block(DATA, word.as_bytes())?;
-        let at = match pages.iter().position(|(at, _)| *at == block.at) {
-            Some(at) => at,
-            None => {
-                pages.push((block.at, block.opened()?));
-                pages.len() - 1
-            }
-        };
-        let said = words::read(&pages[at].1, word)?;
-        String::from_utf8(said.to_vec()).ok()
+        self.pages.said(word)
     }
 
     fn look(&self, text: &str) -> Vec<Entry> {
@@ -78,7 +76,7 @@ impl Book {
     fn entries(&self, word: &str) -> Vec<Entry> {
         let mut found: Vec<Entry> = Vec::new();
         let (own, others) = self.items(word);
-        found.extend(entry(own));
+        found.extend(entry(own, self.lang));
         for (other, same) in others {
             let (mut items, _) = self.items(&other);
             // 角 is かど first, but not where かく was asked for.
@@ -93,7 +91,7 @@ impl Book {
                     (item.kana, item.tone) = (word.into(), String::new());
                 }
             }
-            let Some(mut entry) = entry(items) else {
+            let Some(mut entry) = entry(items, self.lang) else {
                 continue;
             };
             if same {
@@ -105,7 +103,7 @@ impl Book {
     }
 
     fn items(&self, word: &str) -> Items {
-        items(word, &self.said(word).unwrap_or_default())
+        items(word, &self.said(word).unwrap_or_default(), self.lang)
     }
 
     /// The word that `text` is a form of: 食べました, 走って, 高くない, 静かな, 勉強している.
@@ -164,7 +162,7 @@ impl Book {
 
 /// Whether `text` is a Japanese word, and no Chinese as it is written: 駅, 切手, or 手紙, which in Chinese is something else.
 pub fn only(text: &str) -> bool {
-    Book::default()
+    Pages::of(DATA)
         .said(text)
         .is_some_and(|said| said.starts_with('!'))
 }
@@ -201,7 +199,7 @@ struct Item {
 }
 
 /// One word, with what it means when it is read in another way after the first.
-fn entry(items: Vec<Item>) -> Option<Entry> {
+fn entry(items: Vec<Item>, lang: Lang) -> Option<Entry> {
     let mut items = items.into_iter();
     let first = items.next()?;
     let mut entry = Entry {
@@ -215,7 +213,7 @@ fn entry(items: Vec<Item>) -> Option<Entry> {
     for item in items {
         entry.senses.extend(item.senses.into_iter().map(|s| Sense {
             part: s.part,
-            text: format!("{}：{}", item.kana, s.text),
+            text: format!("{}{}{}", item.kana, lang.say("：", ": "), s.text),
         }));
     }
     entry.senses.truncate(MOST_SENSES);
@@ -225,7 +223,7 @@ fn entry(items: Vec<Item>) -> Option<Entry> {
 /// What the file says of a word itself, and the words it is another way to write, with whether it is the usual one.
 type Items = (Vec<Item>, Vec<(String, bool)>);
 
-fn items(word: &str, said: &str) -> Items {
+fn items(word: &str, said: &str, lang: Lang) -> Items {
     let (mut own, mut others) = (Vec::new(), Vec::new());
     for item in said.trim_start_matches('!').split('\x1d') {
         if let Some(other) = item.strip_prefix('>') {
@@ -233,16 +231,22 @@ fn items(word: &str, said: &str) -> Items {
         } else if let Some(other) = item.strip_prefix('~') {
             others.push((other.into(), true));
         } else if !item.is_empty() {
-            own.push(read(word, item));
+            own.push(read(word, item, lang));
         }
     }
     (own, others)
 }
 
-fn read(word: &str, item: &str) -> Item {
-    let mut parts = item.split('\x1f');
+fn read(word: &str, item: &str, lang: Lang) -> Item {
+    let mut parts = item.splitn(4, '\x1f');
     let mut next = || parts.next().unwrap_or_default();
-    let (kana, tone, kind) = (next(), next(), next());
+    let (kana, tone, kind, said) = (next(), next(), next(), next());
+    let (chinese, english) = said.split_once('\x1c').unwrap_or((said, ""));
+    // Some 3,800 words are only explained in Chinese.
+    let said = match lang {
+        Lang::English if !english.is_empty() => english,
+        _ => chinese,
+    };
     Item {
         word: word.into(),
         kana: if kana == "=" { word } else { kana }.into(),
@@ -255,7 +259,8 @@ fn read(word: &str, item: &str) -> Item {
             "i" => Some(Kind::Adjective),
             _ => None,
         },
-        senses: parts
+        senses: said
+            .split('\x1f')
             .filter_map(|s| s.split_once('\t'))
             .map(|(part, text)| Sense {
                 part: part.into(),
@@ -564,6 +569,29 @@ fn te(stem: &str, soft: bool, add: &mut dyn FnMut(&str, &str, Kind)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::words;
+
+    fn look(text: &str) -> Vec<Entry> {
+        super::look(text, Lang::Chinese)
+    }
+
+    #[test]
+    fn a_word_is_explained_in_the_language_of_the_interface() {
+        for (word, means) in [
+            ("食べました", "v.t. ichidan to eat"),
+            ("手紙", "n. letter"),
+            ("これ", "pron. this; this one"),
+            ("ます", "aux. expresses politeness"),
+            ("勉強", "n./suru study"),
+        ] {
+            let entry = &super::look(word, Lang::English)[0];
+            let first = &entry.senses[0];
+            let said = format!("{} {}", first.part, first.text);
+            assert!(said.starts_with(means), "{word}: {said}");
+            assert!(!entry.senses.iter().any(|s| s.text.contains('\x1c')));
+        }
+        assert_eq!(look("手紙")[0].senses[0].text, "信，信件");
+    }
 
     fn words(text: &str) -> Vec<String> {
         look(text).into_iter().map(|e| e.word).collect()
@@ -690,17 +718,26 @@ mod tests {
         let all: std::collections::HashMap<_, _> = words::all(DATA).into_iter().collect();
         let count = all.len();
         for (key, said) in &all {
-            let (own, others) = items(key, said);
+            let (own, others) = items(key, said, Lang::Chinese);
             assert!(own.len() + others.len() > 0, "{key}");
             for item in own {
                 let sound = !item.kana.contains(terms::han);
                 assert!(!item.senses.is_empty() && sound, "{key} {said}");
             }
             for (other, _) in others {
-                let whole = !items(&other, &all[&other]).0.is_empty();
+                let whole = !items(&other, &all[&other], Lang::Chinese).0.is_empty();
                 assert!(whole, "{key} {other}");
             }
         }
         assert!(count > 70_000, "{count}");
+    }
+
+    /// ねんとう is the beginning of the year, and としがしら who is the oldest.
+    #[test]
+    fn what_one_reading_alone_means_is_not_said_of_another() {
+        let all = super::look("年頭", Lang::English);
+        let year = all.iter().find(|e| e.kana == "ねんとう").unwrap();
+        let said = |what: &str| year.senses.iter().any(|s| s.text.contains(what));
+        assert!(said("beginning of the year") && !said("oldest"));
     }
 }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 
 pub mod concepts;
+pub mod crash;
 pub mod han;
 pub mod lang;
 pub mod matcher;

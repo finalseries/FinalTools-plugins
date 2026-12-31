@@ -1,6 +1,8 @@
 //! 查词, a FinalTools plug-in: what an English or Japanese word means and how it is said, and either for a Chinese expression.
 //!
-//! The common words come with it ([`words`], [`japanese`]) and need no net. Youdao ([`youdao`]) has the rest. The [`panel::Panel`] is all
+//! Where FinalTools is in English it is the other way about: what a Chinese word means, and the Chinese for an English one.
+//!
+//! The common words come with it ([`words`], [`japanese`], [`chinese`]) and need no net. Youdao ([`youdao`]) has the rest. The [`panel::Panel`] is all
 //! the plug-in knows: one for the whole process, since the panel and the settings may be open at the same time and are about
 //! the same record.
 
@@ -8,6 +10,7 @@
 #![deny(unsafe_code)]
 
 mod answer;
+mod chinese;
 mod japanese;
 mod kept;
 mod kinds;
@@ -29,6 +32,7 @@ use ft_plugin_guest::core::protocol::{Level, RecordOutcome, ToPlugin};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 
+use kinds::Lang;
 use panel::{Books, Desktop, Panel, Timed};
 
 struct Windows {
@@ -91,14 +95,20 @@ impl Dictionary {
     fn with<R>(&mut self, host: &Host, act: impl FnOnce(&mut Panel) -> R) -> R {
         let panel = self.panel.get_or_insert_with(|| {
             let remote = host.remote();
-            let silent = move || remote.notify("放不出发音，请检查扬声器", Level::Warning);
+            let silent = move || {
+                let text = Lang::of(&remote.language())
+                    .say("放不出发音，请检查扬声器", "No sound. Check your speakers");
+                remote.notify(text, Level::Warning);
+            };
             let windows = Windows {
                 offline: host.data_dir().join("offline"),
                 player: sound::Player::new(silent),
                 began: Instant::now(),
             };
             let windows = Box::new(windows);
-            Timed::new(Panel::new(host.remote(), windows, Books::default()))
+            let mut panel = Panel::new(host.remote(), windows, Books::default());
+            panel.set_lang(Lang::of(&host.language()));
+            Timed::new(panel)
         });
         panel.with(act)
     }
@@ -107,6 +117,10 @@ impl Dictionary {
 impl Plugin for Dictionary {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         self.with(host, |p| p.hear(message, payload));
+    }
+
+    fn language(&mut self, language: &str, host: &mut Host) {
+        self.with(host, |p| p.set_lang(Lang::of(language)));
     }
 
     fn ask(&mut self, ask: u32, text: &str, from: AskFrom, host: &mut Host) {

@@ -37,6 +37,7 @@ pub(crate) enum Outgoing {
     /// An answer of this module's own; so many may wait.
     Own(ToPlugin),
     Theme(bool),
+    Language(&'static str),
     Shown,
     Strip(Act),
     /// A file by its path in UTF-16, and its number; none: nothing is to be seen any more.
@@ -453,6 +454,11 @@ impl Session {
     pub(crate) fn theme(&mut self, dark: bool) {
         self.queue.retain(|o| !matches!(o, Outgoing::Theme(_)));
         self.queue.push_back(Outgoing::Theme(dark));
+    }
+
+    pub(crate) fn language(&mut self, language: &'static str) {
+        self.queue.retain(|o| !matches!(o, Outgoing::Language(_)));
+        self.queue.push_back(Outgoing::Language(language));
     }
 
     pub(crate) fn shown(&mut self) {
@@ -1544,8 +1550,11 @@ mod tests {
         s.open(None, None);
         s.input("x");
         s.theme(false);
+        s.language("zh-CN");
+        s.language("en");
         s.close();
         assert_eq!(s.hand_over(), Some(Outgoing::Theme(false)));
+        assert_eq!(s.hand_over(), Some(Outgoing::Language("en")), "only the newest");
         assert!(s.hand_over().is_none());
     }
 

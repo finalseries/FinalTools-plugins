@@ -7,6 +7,8 @@
 //! rest), and then what is said of each, divided by `\x1e`. A look opens the one or two blocks it needs and lets them go:
 //! nothing is kept between looks, and the rest of the file stays pages on disk that Windows never has to read.
 
+use std::cell::RefCell;
+
 use crate::kinds::{Entry, Sense};
 
 static DATA: &[u8] = include_bytes!("../data/words.bin");
@@ -255,6 +257,36 @@ impl Block<'_> {
     }
 }
 
+/// One of the files, with those of its blocks open that were looked in: to find what a form is made of takes some hundred looks.
+pub(crate) struct Pages {
+    data: &'static [u8],
+    open: RefCell<Vec<(usize, Vec<u8>)>>,
+}
+
+impl Pages {
+    pub fn of(data: &'static [u8]) -> Pages {
+        Pages {
+            data,
+            open: RefCell::default(),
+        }
+    }
+
+    /// What the file says of a word.
+    pub fn said(&self, word: &str) -> Option<String> {
+        let mut open = self.open.borrow_mut();
+        let block = block(self.data, word.as_bytes())?;
+        let at = match open.iter().position(|(at, _)| *at == block.at) {
+            Some(at) => at,
+            None => {
+                open.push((block.at, block.opened()?));
+                open.len() - 1
+            }
+        };
+        let said = read(&open[at].1, word)?;
+        String::from_utf8(said.to_vec()).ok()
+    }
+}
+
 /// The block `key` is in if it is in any.
 pub(crate) fn block<'a>(data: &'a [u8], key: &[u8]) -> Option<Block<'a>> {
     let number =
@@ -355,6 +387,7 @@ fn record(key: &str, said: &[u8]) -> Option<Record> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kinds::Lang;
 
     fn entry(word: &str) -> Entry {
         look(word).unwrap_or_else(|| panic!("{word} is not found"))
@@ -709,7 +742,7 @@ mod tests {
             "ばばばばばばばばばばばば",
         ] {
             let began = std::time::Instant::now();
-            let count = crate::japanese::look(word).len();
+            let count = crate::japanese::look(word, Lang::Chinese).len();
             println!("{word}: {:?}, {count}", began.elapsed());
         }
         let words: Vec<_> = all(DATA).into_iter().step_by(97).collect();

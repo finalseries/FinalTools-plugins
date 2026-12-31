@@ -4,8 +4,9 @@
 //! or an address that was copied must not be one of those, so whatever is in doubt is [`Asked::Other`]. No rule tells every short
 //! sentence from an expression: one that could be either is sent only when the person says so ([`at_once`]).
 
+use crate::chinese;
 use crate::japanese::{self, kana};
-use crate::kinds::{Asked, Entry, Tongue};
+use crate::kinds::{Asked, Entry, Lang, Tongue};
 use crate::words;
 
 /// Longer than any phrase among the words, and than any name worth taking apart.
@@ -17,8 +18,8 @@ const EXPRESSION: usize = 12;
 /// Chinese up to this is hardly ever one.
 const SHORT: usize = 4;
 
-pub fn read(text: &str) -> Asked {
-    read_with(text, &words::look)
+pub fn read(text: &str, lang: Lang) -> Asked {
+    read_with(text, &words::look, lang)
 }
 
 /// Whether what [`Asked::Unknown`] or [`Asked::Chinese`] has may be sent without being told to. A phrase or a longer Chinese
@@ -58,7 +59,7 @@ pub fn dated(text: &str) -> bool {
     sign.len() < day.len() && !sign.is_empty() && sign.chars().all(han) && !japanese::only(sign)
 }
 
-fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
+fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>, lang: Lang) -> Asked {
     let text = plainly(text);
     let whole = text.trim();
     let bare = bared(whole);
@@ -83,10 +84,10 @@ fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
         return Asked::Other;
     }
     if bare.contains(kana) {
-        return in_kana(whole, bare);
+        return in_kana(whole, bare, lang);
     }
     if bare.contains(han) {
-        return chinese(whole, bare);
+        return in_han(whole, bare, lang);
     }
 
     // `etc.` and `C++` are words with their marks. Without them `C++` would be the letter C.
@@ -150,8 +151,8 @@ fn abroad(c: char) -> bool {
 }
 
 /// What has kana in it is Japanese: a word or a form of one, and else a word that is not here, or a sentence.
-fn in_kana(whole: &str, bare: &str) -> Asked {
-    let mut found = japanese::look(bare);
+fn in_kana(whole: &str, bare: &str, lang: Lang) -> Asked {
+    let mut found = japanese::look(bare, lang);
     if found.len() > 1 {
         return Asked::Parts(found);
     }
@@ -177,10 +178,14 @@ fn in_kana(whole: &str, bare: &str) -> Asked {
     }
 }
 
-fn chinese(whole: &str, bare: &str) -> Asked {
+fn in_han(whole: &str, bare: &str, lang: Lang) -> Asked {
+    // What is a word is no sentence: 是不是.
+    if lang == Lang::English && chinese::has(bare) {
+        return Asked::Chinese(bare.to_owned());
+    }
     // 1日 and 20歳: with a number in it nothing is sent, but those are here.
     if bare.starts_with(|c: char| c.is_ascii_digit()) {
-        let mut found = japanese::look(bare);
+        let mut found = japanese::look(bare, lang);
         found.retain(|entry| entry.form.is_none());
         match found.len() {
             0 => {}
@@ -608,6 +613,32 @@ fn random(name: &str, pieces: usize, parts: &[Part]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read(text: &str) -> Asked {
+        super::read(text, Lang::Chinese)
+    }
+
+    fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
+        super::read_with(text, look, Lang::Chinese)
+    }
+
+    #[test]
+    fn a_chinese_word_is_one_in_english_whatever_it_looks_like() {
+        for word in ["爱", "是不是", "怎么了", "無處不在", "卡拉OK"] {
+            assert_eq!(
+                super::read(word, Lang::English),
+                Asked::Chinese(word.into())
+            );
+        }
+        for text in ["明天下午三点开会", "我们明天去", "密码abc123"] {
+            assert_eq!(super::read(text, Lang::English), Asked::Other, "{text}");
+        }
+        // What is not among them may be one all the same.
+        assert_eq!(
+            super::read("苹果树", Lang::English),
+            Asked::Chinese("苹果树".into())
+        );
+    }
 
     /// A few words, in small letters and as they are asked for, but for the forms.
     fn look(word: &str) -> Option<Entry> {

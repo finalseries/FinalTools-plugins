@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use serde_json::Value;
 
 use crate::japanese::{self, kana};
-use crate::kinds::{Accent, Entry, Example, Found, Sense, Term, Tongue, Voice, Word};
+use crate::kinds::{Accent, Entry, Example, Found, Lang, Sense, Term, Tongue, Voice, Word};
 use crate::terms;
 
 /// The answer is not one of Youdao's, or its form has changed.
@@ -39,7 +39,7 @@ const SENTENCE: usize = 300;
 pub fn url(term: &Term) -> String {
     let q = encoded(term.text.trim());
     match term.tongue {
-        Tongue::English => {
+        Tongue::English | Tongue::Chinese => {
             format!("https://dict.youdao.com/jsonapi?jsonversion=2&q={q}&dicts={DICTS}")
         }
         Tongue::Japanese => {
@@ -55,6 +55,7 @@ pub fn voice(word: &str, voice: Voice) -> String {
         Voice::English(Accent::Uk) => "type=1",
         Voice::English(Accent::Us) => "type=2",
         Voice::Japanese => "le=jap",
+        Voice::Chinese => "le=zh",
     };
     format!(
         "https://dict.youdao.com/dictvoice?audio={}&{kind}",
@@ -285,7 +286,11 @@ fn japanese_term(text: &str) -> Option<(String, Option<Entry>)> {
     let bare = bare.replace("加滅", "加減").replace("ラツパ", "ラッパ");
     let bare = bare.trim_matches(|c: char| !c.is_alphanumeric());
     // Not off からだ, which is a word, and not off 死んだ, which is no word without it.
-    let is_word = |text: &str| japanese::look(text).iter().any(|e| e.form.is_none());
+    let is_word = |text: &str| {
+        japanese::look(text, Lang::Chinese)
+            .iter()
+            .any(|e| e.form.is_none())
+    };
     let bare = (bare.strip_suffix('だ'))
         .filter(|less| !is_word(bare) && is_word(less))
         .unwrap_or(bare);
@@ -295,7 +300,7 @@ fn japanese_term(text: &str) -> Option<(String, Option<Entry>)> {
     if !(1..=15).contains(&long) || !bare.chars().all(fits) || !bare.contains(japanese) {
         return None;
     }
-    let mut found = japanese::look(bare);
+    let mut found = japanese::look(bare, Lang::Chinese);
     // More than one that sounds so: which is not known.
     let known = if found.len() == 1 { found.pop() } else { None };
     let Some(entry) = known else {

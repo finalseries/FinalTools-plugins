@@ -6,10 +6,10 @@ The program that reads them is a work of its own, under the licence of its repos
 
 What they are made from:
 
-  * The meanings: Chinese Wiktionary, https://zh.wiktionary.org, by its editors, under CC BY-SA 4.0. Who wrote an entry is
+  * The meanings in Chinese: Chinese Wiktionary, https://zh.wiktionary.org, by its editors, under CC BY-SA 4.0. Who wrote an entry is
     in the history of its page. Read by Wiktextract (Tatu Ylonen: Wiktextract: Wiktionary as Machine-Readable Structured
     Data, LREC 2022) and taken from https://kaikki.org on 2026-12-31.
-  * The readings, the other ways to write a word, the parts of speech and how common a word is: JMdict,
+  * The meanings in English, the readings, the other ways to write a word, the parts of speech and how common a word is: JMdict,
     https://www.edrdg.org/jmdict/j_jmdict.html, the property of the Electronic Dictionary Research and Development Group,
     used in conformance with the Group's licence, https://www.edrdg.org/edrdg/licence.html (CC BY-SA 4.0).
     Taken on 2026-12-31.
@@ -17,6 +17,6 @@ What they are made from:
   * Which words are Chinese: the word list of jieba, https://github.com/fxsjy/jieba, Copyright (c) 2013 Sun Junyi, MIT
     License. No line of it is in here.
 
-What was changed: only some of the entries were taken, and of those the meanings alone, shortened and in simplified
-characters. The two were put together, and the meanings of some 5,400 words that had none were written for this plug-in.
+What was changed: only some of the entries were taken, and of those the meanings alone, shortened, and the Chinese ones in
+simplified characters. The two were put together, and the meanings of some 5,400 words that had none were written for this plug-in.
 How it was done is in tools/words of https://github.com/finalseries/FinalTools-plugins.
