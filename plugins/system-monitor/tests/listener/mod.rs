@@ -12,7 +12,9 @@ use windows::core::{s, w};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Diagnostics::Debug::*;
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::System::Threading::{ResumeThread, SuspendThread};
+use windows::Win32::System::Threading::{
+    OpenProcess, ResumeThread, SuspendThread, PROCESS_SET_INFORMATION,
+};
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -64,6 +66,20 @@ pub struct Heard {
     pub processes: Vec<u32>,
 }
 
+/// Whoever begins with a process that runs already hears nothing of those it starts, unless this is asked for.
+fn hears_below(process: u32) {
+    windows::core::link!("ntdll.dll" "system" fn NtSetInformationProcess(process: HANDLE, class: i32, from: *const u32, long: u32) -> NTSTATUS);
+    const DEBUG_FLAGS: i32 = 31;
+    const INHERITED: u32 = 1;
+    // SAFETY: a number of the length said that outlives the call; the handle is closed once.
+    unsafe {
+        let of = OpenProcess(PROCESS_SET_INFORMATION, false, process).unwrap();
+        let done = NtSetInformationProcess(of, DEBUG_FLAGS, &INHERITED, 4);
+        CloseHandle(of).unwrap();
+        done.ok().unwrap();
+    }
+}
+
 impl Listener {
     /// Hears all from when this returns. Whoever is not to do anything before that has to wait for it.
     pub fn at(process: u32) -> Listener {
@@ -77,6 +93,7 @@ impl Listener {
                 DebugActiveProcess(process).unwrap();
                 DebugSetProcessKillOnExit(false).unwrap();
             }
+            hears_below(process);
             Debugger::new(to).runs(&own)
         });
         // Before it is waited for, so that it ends also when that takes too long.
