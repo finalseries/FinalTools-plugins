@@ -28,6 +28,8 @@ pub struct Kept {
     pub pad: Chosen,
     /// From 0 to 100. None is as loud as it comes.
     pub volume: Option<u8>,
+    /// What is around a game. Not read from the `bare` that was here for some hours before the plug-in was ever published: no
+    /// one has a file with it.
     pub case: Case,
 }
 
