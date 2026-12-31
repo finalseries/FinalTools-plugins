@@ -30,6 +30,7 @@ use std::time::{Duration, Instant};
 use crate::api::{self, Turn};
 use crate::app::{Step, Why};
 use crate::cli::{self, Live, Lost, Offer, Told, Wish};
+use crate::offer::question;
 use crate::route::{route, web, Route};
 use crate::who::Who;
 use kept::{Kept, Open, Past, Way};
@@ -234,6 +235,10 @@ pub struct Panel {
     parked: Vec<(Who, Talk)>,
     /// No plan was known when it opened, so whom to ask first can still change until the person does something.
     opening: Opening,
+    /// It was opened from what the result list offered ([`crate::offer`]), and its text is not here yet.
+    offered: bool,
+    /// The text to translate, until it is sent. Another in the box is a question like any.
+    foreign: Option<String>,
 }
 
 /// What came since the panel opened.
@@ -328,6 +333,8 @@ impl Panel {
             talks,
             parked: Vec::new(),
             opening: Opening::Over,
+            offered: false,
+            foreign: None,
         };
         if seen && !panel.kept.last {
             let known = |who: Who| panel.kept.of(who).plan.is_some();
@@ -349,6 +356,12 @@ impl Panel {
         }
         panel.draw();
         panel
+    }
+
+    /// The person pressed Enter on the row that offers to translate, which says who is asked and what for: the text that
+    /// comes next is sent at once.
+    pub fn translate(&mut self) {
+        self.offered = true;
     }
 
     /// The panel closes: what there is of the answers that are still written, where the host does not have it yet.
@@ -727,6 +740,10 @@ impl Panel {
                 if self.opening == Opening::Text {
                     self.opening = Opening::Brought;
                     self.settle_first();
+                }
+                if std::mem::take(&mut self.offered) {
+                    self.foreign = Some(self.text.trim().into());
+                    return self.enter();
                 }
                 if self.kept.at_once {
                     return self.enter();
@@ -1113,10 +1130,19 @@ impl Panel {
             self.talk_mut().trouble = "输入框里像是一个密钥，没有发送：先把它删掉".into();
             return None;
         }
+        let foreign = self.foreign.as_ref() == Some(&text);
+        if foreign {
+            text = question(&text);
+        }
         if self.here() {
             self.ask(text);
+            // Where the panel asks for a key first, it is still to be translated.
+            if foreign && self.talk().asking.is_some() {
+                self.foreign = None;
+            }
             return None;
         }
+        self.foreign = None;
         self.carry(text)
     }
 

@@ -13,6 +13,7 @@ mod answer;
 mod api;
 mod app;
 mod cli;
+mod offer;
 mod panel;
 mod route;
 mod who;
@@ -30,12 +31,14 @@ mod plugin {
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+    use ft_plugin_guest::core::process::AskFrom;
     use ft_plugin_guest::core::protocol::{RecordOutcome, ToPlugin};
     use ft_plugin_guest::core::settings::{Page, Value};
     use ft_plugin_guest::{Host, Plugin};
 
     use crate::app::{send, Why};
     use crate::cli::{self, Live, Wish};
+    use crate::offer::offer;
     use crate::panel::{Desktop, Left, Panel, Place, Question};
     use crate::who::Who;
     use crate::win;
@@ -178,13 +181,20 @@ mod plugin {
     }
 
     impl Plugin for Ask {
+        fn ask(&mut self, ask: u32, text: &str, from: AskFrom, host: &mut Host) {
+            host.answer(ask, offer(text, from));
+        }
+
         fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
             match (message, &self.open) {
-                (ToPlugin::Open { record, .. }, _) => {
+                (ToPlugin::Open { record, answer, .. }, _) => {
                     let panel = self.begin(true, record, payload, host);
                     // Not before there is a panel for it to tell.
                     let whose = {
                         let mut panel = lock(&panel);
+                        if answer.is_some() {
+                            panel.translate();
+                        }
                         panel.tend(Duration::ZERO);
                         panel.unsure()
                     };

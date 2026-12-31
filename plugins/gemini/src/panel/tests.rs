@@ -1917,6 +1917,47 @@ fn what_it_is_opened_with_is_asked_at_once_when_the_person_set_it_so() {
     assert_eq!(*desk.runs().asked.lock().unwrap(), ["a"]);
 }
 
+/// As the host does when the row that offers it is chosen.
+fn open_to_translate(desk: &Desk, text: &str) -> Panel {
+    let mut panel = open(desk, None);
+    panel.translate();
+    write(&mut panel, text);
+    event(&mut panel, Event::Entered { text: text.into() });
+    panel
+}
+
+#[test]
+fn what_was_offered_is_translated_at_once() {
+    let desk = programs();
+    let panel = open_to_translate(&desk, "It is safe to retry.");
+    let asked = desk.runs().asked.lock().unwrap().clone();
+    assert_eq!(asked, [question("It is safe to retry.")]);
+    // The next thing that is typed is a question like any.
+    assert!(!panel.offered && panel.foreign.is_none());
+
+    // A key in the clipboard is told to nobody.
+    let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
+    let asked = |desk: &Desk| {
+        let running = desk.running();
+        running
+            .iter()
+            .map(|s| s.asked.lock().unwrap().len())
+            .sum::<usize>()
+    };
+    let desk = programs();
+    let panel = open_to_translate(&desk, key);
+    assert_eq!(asked(&desk), 0);
+    assert!(panel.talk().trouble.contains("密钥"));
+
+    // Opened by its keyword it waits for Enter in the panel, as ever.
+    let desk = programs();
+    let mut panel = open(&desk, None);
+    write(&mut panel, "It is safe to retry.");
+    let text = "It is safe to retry.".into();
+    event(&mut panel, Event::Entered { text });
+    assert_eq!(asked(&desk), 0);
+}
+
 const TYPED: &str = "天空为什么是蓝的";
 const ANSWER: &str = "因为空气会把阳光**散射**开，而蓝光散射得比红光多得多。\n\n\
     - 阳光里各种颜色都有\n- 波长越短，越容易被空气分子散射\n- 所以从四面八方进到眼睛里的，多半是蓝光\n\n\
