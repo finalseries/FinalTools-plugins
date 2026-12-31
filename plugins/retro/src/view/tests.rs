@@ -513,7 +513,7 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     let deck = crate::esde::tests::deck(&own);
     let mut person = Person::with(&own, None, cx);
     person.does(|b, cx| b.open_others(cx));
-    assert!(person.is(|b| b.page == Page::Others && !b.has_esde));
+    assert!(person.is(|b| b.page == Page::Others && b.roms.is_none()));
     // Typing does not lead away, as on the page with the keys.
     person.types("a");
     assert_eq!(person.is(|b| b.page), Page::Others);
@@ -526,11 +526,11 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
         b.look_again(cx);
     });
     person.until(|b| b.done);
-    assert!(person.is(|b| !b.has_esde && b.others_there().is_empty()));
+    assert!(person.is(|b| b.roms.is_none() && b.others_there().is_empty()));
     fs::rename(&aside, &esde).unwrap();
     person.does(|b, cx| b.look_again(cx));
     person.until(|b| b.done && !b.games.is_empty());
-    assert!(person.is(|b| b.has_esde));
+    assert!(person.is(|b| b.roms.is_some()));
     let first = person.is(|b| b.others_there()[0].1);
     assert_eq!(first, 2);
     assert_eq!(person.is(|b| b.others_there().len()), 4);

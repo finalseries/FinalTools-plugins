@@ -15,6 +15,14 @@ pub struct Place {
     pub front: isize,
 }
 
+/// Whether this letter stands for a drive now. The drive is not asked: one of the network may take long to answer.
+pub fn has_drive(letter: char) -> bool {
+    // SAFETY: only asks.
+    let all = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let number = u32::from(letter.to_ascii_uppercase()).wrapping_sub(u32::from('A'));
+    number < 26 && all & 1 << number != 0
+}
+
 impl Place {
     /// The window that `own` stands in, if it is in front: FinalTools puts `own` under the input row, as wide as its input
     /// window and within it.

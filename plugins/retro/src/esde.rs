@@ -457,9 +457,15 @@ fn art(media: &Path, within: &Path) -> Option<PathBuf> {
     })
 }
 
-/// Whether EmuDeck has ES-DE. It asks the person whether they want it.
-pub fn is_there(deck: &EmuDeck) -> bool {
-    Desk::of(deck).is_some_and(|desk| !desk.systems().is_empty())
+/// Where the games are for ES-DE: the person may have told it another folder than EmuDeck's. None without ES-DE, for EmuDeck
+/// asks whether one wants it.
+pub fn roms(deck: &EmuDeck) -> Option<PathBuf> {
+    let desk = Desk::of(deck)?;
+    // What it wrote stays when it is removed.
+    let own = desk
+        .program
+        .join("resources/systems/windows/es_systems.xml");
+    own.is_file().then(|| tidy(&desk.games))
 }
 
 /// All games of ES-DE's that are not played in the panel.
@@ -896,6 +902,21 @@ pub mod tests {
         fs::remove_dir_all(deck.own.join("EmulationStation-DE")).unwrap();
         assert_eq!(super::games(&deck), []);
         assert!(start(&deck, "psp", &games[3].path).is_err());
+    }
+
+    #[test]
+    fn es_de_may_have_another_folder_for_the_games() {
+        let own = Temporary::new();
+        let deck = deck(&own);
+        assert_eq!(roms(&deck).as_ref(), Some(&deck.games));
+        let settings = deck
+            .own
+            .join("EmulationStation-DE/ES-DE/settings/es_settings.xml");
+        let other = r#"<string name="ROMDirectory" value="D:/more/roms" />"#;
+        fs::write(settings, other).unwrap();
+        assert_eq!(roms(&deck), Some("D:\\more\\roms".into()));
+        fs::remove_dir_all(deck.own.join("EmulationStation-DE/resources")).unwrap();
+        assert_eq!(roms(&deck), None);
     }
 
     fn starts(deck: &EmuDeck, system: &str, game: &str) -> Option<Start> {

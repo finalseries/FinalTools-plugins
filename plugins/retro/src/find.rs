@@ -8,6 +8,8 @@ use std::time::UNIX_EPOCH;
 
 use sha2::{Digest, Sha256};
 
+use crate::win::has_drive;
+
 /// What the files are called.
 const GAMES: [&str; 8] = ["gba", "agb", "gb", "gbc", "cgb", "sgb", "dmg", "zip"];
 /// How deep in a folder is looked, and how many files are taken at most.
@@ -154,14 +156,13 @@ impl EmuDeck {
         let old = variable("USERPROFILE").map(|p| p.join("emudeck"));
         let read = |own: PathBuf| {
             let settings = fs::read(own.join("settings.ps1")).ok()?;
-            Some((own, String::from_utf8_lossy(&settings).into_owned()))
+            EmuDeck::read(own, &script(&settings), &has_drive)
         };
-        let (own, settings) = [new, old].into_iter().flatten().find_map(read)?;
-        EmuDeck::read(own, &settings)
+        [new, old].into_iter().flatten().find_map(read)
     }
 
     /// Only these lines are looked at: there are passwords for other things in that file.
-    fn read(own: PathBuf, settings: &str) -> Option<EmuDeck> {
+    fn read(own: PathBuf, settings: &str, is_there: &dyn Fn(char) -> bool) -> Option<EmuDeck> {
         let set = |wanted: &str| {
             // It is a script: what is said last counts.
             settings.lines().rev().find_map(|line| {
@@ -170,22 +171,27 @@ impl EmuDeck {
                 ours.then(|| value.trim())
             })
         };
-        // On a drive of the network it says `$testdrive.ToString() + ":\Emulation\roms"`, and which letter that is elsewhere.
+        // On a drive of the network it says `$testdrive.ToString() + ":\Emulation\roms"`, and which letter that is elsewhere. The
+        // letter may be one of that script's alone, and then what it stands for is taken.
+        let marks = ['"', '\''];
         let letter = set("$testdrive").and_then(|drive| {
             let (_, name) = drive.split_once("-Name")?;
-            name.trim_start()
-                .trim_start_matches(['"', '\''])
-                .chars()
-                .next()
+            let name = name.trim_start().trim_start_matches(marks);
+            name.chars().next()
         });
+        let drive = match letter.filter(|l| is_there(*l)) {
+            Some(letter) => Some(format!("{letter}:")),
+            None => set("$VolName").map(|v| v.trim_matches(marks).into()),
+        };
         let place = |wanted: &str| {
             let value = set(wanted)?;
             let path = match value.strip_prefix("$testdrive.ToString()") {
                 Some(rest) => {
                     let rest = rest.trim_start().strip_prefix('+')?.trim();
-                    format!("{}{}", letter?, rest.trim_matches(['"', '\'']))
+                    let rest = rest.trim_matches(marks).strip_prefix(':')?;
+                    format!("{}{rest}", drive.as_ref()?)
                 }
-                None => value.trim_matches(['"', '\'']).into(),
+                None => value.trim_matches(marks).into(),
             };
             Some(PathBuf::from(path)).filter(|p| p.is_absolute())
         };
@@ -195,10 +201,24 @@ impl EmuDeck {
             own,
         })
     }
+}
 
-    pub fn places(&self) -> [PathBuf; 3] {
-        ["gba", "gb", "gbc"].map(|folder| self.games.join(folder))
-    }
+/// Where the games that are played here are in such a folder.
+pub fn places(games: &Path) -> [PathBuf; 3] {
+    ["gba", "gb", "gbc"].map(|folder| games.join(folder))
+}
+
+/// A script as text. PowerShell writes them in two ways, and EmuDeck's settings are in the other one while it writes them.
+fn script(all: &[u8]) -> String {
+    let text = match all.strip_prefix(b"\xff\xfe") {
+        Some(all) => {
+            let (all, _) = all.as_chunks();
+            let all: Vec<_> = all.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            String::from_utf16_lossy(&all)
+        }
+        None => String::from_utf8_lossy(all).into_owned(),
+    };
+    text.trim_start_matches('\u{feff}').into()
 }
 
 #[cfg(test)]
@@ -296,10 +316,32 @@ mod tests {
         put(&own.0, "EmuDeck/settings.ps1", settings.as_bytes());
         let variable = |name: &str| (name == "APPDATA").then(|| own.0.clone());
         let emudeck = EmuDeck::find(variable).unwrap();
-        assert_eq!(emudeck.places()[0], Path::new("C:\\Emulation\\roms\\gba"));
+        assert_eq!(
+            places(&emudeck.games)[0],
+            Path::new("C:\\Emulation\\roms\\gba")
+        );
         assert_eq!(emudeck.tools.as_deref(), Some(Path::new("C:\\x")));
         assert_eq!(emudeck.own, own.0.join("EmuDeck"));
-        let read = |settings| EmuDeck::read("C:\\deck".into(), settings);
+        // One that says nothing is not in the way of the older one, and both ways of writing are read.
+        let two = |name: &str| match name {
+            "APPDATA" => Some(own.0.join("new")),
+            _ => Some(own.0.join("old")),
+        };
+        let words = |games: &str| format!("\u{feff}$romsPath=\"{games}\"\r\n");
+        put(&own.0, "new/EmuDeck/settings.ps1", b"$mode=\"\"");
+        put(
+            &own.0,
+            "old/emudeck/settings.ps1",
+            words("D:\\old").as_bytes(),
+        );
+        assert_eq!(EmuDeck::find(two).unwrap().games, Path::new("D:\\old"));
+        let wide: Vec<u8> = words("D:\\新")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        put(&own.0, "new/EmuDeck/settings.ps1", &wide);
+        assert_eq!(EmuDeck::find(two).unwrap().games, Path::new("D:\\新"));
+        let read = |settings| EmuDeck::read("C:\\deck".into(), settings, &|_| true);
         assert_eq!(EmuDeck::find(|_| None), None);
         assert_eq!(read("$romsPath=\"\""), None);
         assert_eq!(read("$romsPath=\"$env:USERPROFILE\\roms\""), None);
@@ -307,12 +349,17 @@ mod tests {
         let last = read("$romsPath=\"C:\\a\"\n$romsPath='D:\\b'").unwrap();
         assert_eq!(last.games, Path::new("D:\\b"));
         // As it writes it for a drive of the network.
-        let far = r#"$testdrive=New-PSDrive -Name "Z" -PSProvider FileSystem -Root "$VolName"
+        let far = r#"$VolName="\\nas\games"
+$testdrive=New-PSDrive -Name "Z" -PSProvider FileSystem -Root "$VolName"
 $romsPath=$testdrive.ToString() + ":\Emulation\roms"
 $toolsPath=$testdrive.ToString() + ":\Emulation\tools""#;
         let far_away = read(far).unwrap();
         assert_eq!(far_away.games, Path::new("Z:\\Emulation\\roms"));
         assert_eq!(far_away.tools.unwrap(), Path::new("Z:\\Emulation\\tools"));
-        assert_eq!(read(far.split_once('\n').unwrap().1), None);
+        // Without the letter the other computer is asked itself.
+        let far_away = EmuDeck::read("C:\\deck".into(), far, &|_| false).unwrap();
+        assert_eq!(far_away.games, Path::new("\\\\nas\\games\\Emulation\\roms"));
+        let nowhere = far.split_once('\n').unwrap().1;
+        assert_eq!(EmuDeck::read("C:\\deck".into(), nowhere, &|_| false), None);
     }
 }

@@ -150,10 +150,10 @@ impl Board {
             linear_color_stop(dusk.1.opacity(0.98), 0.3),
             linear_color_stop(dusk.1.opacity(0.), 1.),
         );
-        let hint: SharedString = match &self.emudeck {
-            Some(deck) => format!(
+        let hint: SharedString = match &self.roms {
+            Some(roms) => format!(
                 "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
-                deck.games.display()
+                roms.display()
             )
             .into(),
             None => "支持 .gba、.gb、.gbc，压缩包也可以".into(),
@@ -1048,7 +1048,7 @@ impl Board {
         let there = self.others_there();
         let count: usize = there.iter().map(|c| c.1).sum();
         let deck = self.emudeck.as_ref();
-        let done = [deck.is_some(), self.has_esde, count > 0];
+        let done = [deck.is_some(), self.roms.is_some(), count > 0];
         let next = done.iter().position(|d| !d);
         let (head, words): (_, SharedString) = match next {
             Some(0) => (
@@ -1066,7 +1066,8 @@ impl Board {
                 format!("{count} 个游戏在墙上，新放进去的下次打开就会出现").into(),
             ),
         };
-        let games = deck.map(|d| d.games.to_string_lossy().into_owned());
+        let games = self.roms.as_ref().or(deck.map(|d| &d.games));
+        let games = games.map(|g| g.to_string_lossy().into_owned());
         let consoles = || {
             let all = there.iter().map(|(name, n)| format!("{name}（{n}）"));
             all.collect::<Vec<_>>().join("、")

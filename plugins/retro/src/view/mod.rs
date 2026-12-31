@@ -26,7 +26,7 @@ use gpui::{Context, PathPromptOptions, RenderImage, SharedString, Task};
 use own_window::hosted::{Stand, LARGE};
 
 use crate::esde;
-use crate::find::EmuDeck;
+use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
 use crate::kept::{Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
@@ -182,8 +182,8 @@ pub struct Board {
     folder: Folder,
     kept: Kept,
     emudeck: Option<EmuDeck>,
-    /// As it was when the page about it was opened.
-    has_esde: bool,
+    /// Where the games are for its ES-DE, when it has that.
+    roms: Option<PathBuf>,
     test: bool,
 
     pub games: Vec<Game>,
@@ -279,8 +279,8 @@ impl Board {
             stand,
             folder,
             kept,
+            roms: begin.emudeck.as_ref().and_then(esde::roms),
             emudeck: begin.emudeck,
-            has_esde: false,
             test: begin.test,
             games: Vec::new(),
             wall: Wall::default(),
@@ -400,7 +400,8 @@ impl Board {
 
     fn look_for_games(&mut self) {
         let mut places = self.kept.places.clone();
-        places.extend(self.emudeck.iter().flat_map(EmuDeck::places));
+        let games = self.emudeck.iter().map(|d| &d.games);
+        places.extend(games.chain(&self.roms).flat_map(|g| find::places(g)));
         self.done = false;
         self.search = Some(search(
             places,
@@ -1116,7 +1117,7 @@ impl Board {
         if !self.test {
             self.emudeck = EmuDeck::here();
         }
-        self.has_esde = self.emudeck.as_ref().is_some_and(esde::is_there);
+        self.roms = self.emudeck.as_ref().and_then(esde::roms);
         self.look_for_games();
         self.changed(cx);
     }
