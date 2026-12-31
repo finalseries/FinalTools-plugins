@@ -205,28 +205,21 @@ fn front(text: &str) -> usize {
 
 /// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
 fn setting(mut line: &str) -> Option<(&str, &str)> {
-    let is_word = |word: &str, more: &str| {
-        let fits = |c: char| c.is_ascii_alphanumeric() || more.contains(c);
-        word.chars().all(fits)
-    };
     // The type of the name, as in `!!str name: value`, and what others know it by.
     while line.starts_with(['!', '&']) {
         let (word, rest) = line.split_once([' ', '\t'])?;
-        if !is_word(&word[1..], "!-_.:/%,<>") {
+        let fits = |c: char| c.is_ascii_alphanumeric() || "!-_.:/%,<>".contains(c);
+        if word.len() == 1 || !word[1..].chars().all(fits) {
             return None;
         }
         line = rest.trim_start();
     }
-    // One known by a word is that word, a space and the colon.
-    let known = line.strip_prefix('*').and_then(|l| l.split_once(' '));
-    let known = known.filter(|(word, _)| !word.is_empty() && is_word(word, "-_"));
-    let known = known.map(|(word, _)| 1 + word.len());
     // What Markdown lines begin with means something else there.
-    if known.is_none() && line.starts_with(|c| "[]{}>|*%@`,".contains(c)) {
+    if line.starts_with(|c| "[]{}>|*%@`,".contains(c)) {
         return None;
     }
-    let quoted = known.is_some() || line.starts_with(['"', '\'']);
-    let name = known.unwrap_or_else(|| if quoted { quoted_len(line) } else { 0 });
+    let quoted = line.starts_with(['"', '\'']);
+    let name = if quoted { quoted_len(line) } else { 0 };
     let ends_name = |at: usize| {
         let named = at > 0 && (!quoted || line[name..at].trim().is_empty());
         named && (at + 1 == line.len() || line[at + 1..].starts_with([' ', '\t']))
