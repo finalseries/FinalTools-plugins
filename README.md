@@ -14,7 +14,7 @@
 ```
 plugins/<id>/        每个插件一个 crate：plugin.json、icon.png、src/、README.md
 plugins/<id>/store/  它在商店里的介绍（store.json）与截图
-crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；drag-ring：按住 Ctrl 拖文件时在鼠标旁出现的圆环；file-menu：文件资源管理器右键菜单里的一项，程序运行时才有，不在资源管理器里放 DLL；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-archive：预览里的压缩文件：只读目录，列出里面有什么；preview-image：预览里的图片：解码、缩放与复制；preview-markdown：预览里的 Markdown：在读文件的进程里拆成标题、段落、表格等，判断链接与图片指向哪里，在窗口里排版；preview-media：预览里的影片与声音，用系统自己的解码器播放；preview-pdf：预览里的 PDF：找出每一页，请 Windows 画，上下连着显示；preview-text：预览里的文本与代码：判断编码、分行、上色；convert-core：图片与 PDF 互转，压缩、缩小、旋转图片，清除拍摄信息，多个文件合成一个 PDF，把 PDF 拆成单页，Word、Markdown 和 TXT 互转，用 FFmpeg 转视频和音频；documents：不用窗口的 Word、Markdown 和文本：读、改、写成别的格式，文件编辑器和格式转换共用；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
+crates/              插件用的库（tinyimg-core：纯 Rust 图片压缩；shown-pictures：记住宿主还留着哪些图片，不见的重新送；safe-read：在单独的进程里安全地读取文件；drag-ring：在鼠标旁出现的圆环，按住 Ctrl 拖文件时，或按住一个键时；ring-link：让一个插件的圆环把文件交给另一个插件；file-menu：文件资源管理器右键菜单里的一项，程序运行时才有，不在资源管理器里放 DLL；explorer-trigger：在文件资源管理器里按空白键，和跟着选取；preview-window：预览窗口；preview-archive：预览里的压缩文件：只读目录，列出里面有什么；preview-image：预览里的图片：解码、缩放与复制；preview-markdown：预览里的 Markdown：在读文件的进程里拆成标题、段落、表格等，判断链接与图片指向哪里，在窗口里排版；preview-media：预览里的影片与声音，用系统自己的解码器播放；preview-pdf：预览里的 PDF：找出每一页，请 Windows 画，上下连着显示；preview-text：预览里的文本与代码：判断编码、分行、上色；convert-core：图片与 PDF 互转，压缩、缩小、旋转图片，清除拍摄信息，多个文件合成一个 PDF，把 PDF 拆成单页，Word、Markdown 和 TXT 互转，用 FFmpeg 转视频和音频；documents：不用窗口的 Word、Markdown 和文本：读、改、写成别的格式，文件编辑器和格式转换共用；line-field：窗口里的单行输入框；own-window：有面板又有自己窗口的插件共用的部分）
 vendor/              从 FinalTools 原样复制的插件 SDK 与宿主（来源见 SOURCE.md，用 tools/vendor.sh 更新）
 tools/store/         ft-store：打包、校验插件包，生成 index.json（不签名）
 tools/run/           测试用：把插件的程序交给 FinalTools 自己的宿主运行，也导出商店截图要的面板
@@ -43,6 +43,7 @@ testdata/            生成的测试图片与生成脚本
 | [复古游戏](plugins/retro/) | 在面板里玩你自己的 GBA、GB、GBC 游戏：拖进来就是一面照片墙，回车从上次停下的地方继续，能倒回最近一分钟，键盘和手柄都行；装了 EmuDeck，其他主机的游戏也在同一面墙上，用它的模拟器打开；不带游戏，不联网 |
 | [分镜速写板](plugins/storyboard/) | 用数位笔画分镜，一次画一格；写好秒数就能播放，可以录对白、加音效和配乐；存成 PDF、打印，或把线稿和提示词交给 AI |
 | [格式转换](plugins/convert/) | 图片和 PDF 互转，HEIC、WebP、RAW 转 JPG，多个文件合成一个 PDF，视频和音频互转，Word、Markdown 和 TXT 互转；按住 Ctrl 拖文件，在鼠标旁的圆环上选格式；只在第一次转视频或音频时，问过才下载 FFmpeg |
+| [快捷圆环](plugins/quick-ring/) | 按住一个键，鼠标旁出现圆环，往应用的方向甩一下鼠标，松开就打开；最多 8 个应用、游戏、文件夹或文件；装了格式转换，按住 Ctrl 拖文件也用它选格式 |
 | [查词](plugins/dictionary/) | 复制一个英文或日语词再打开 FinalTools，第一行就是意思；打「fy ubiquitous」或「fy 食べる」看意思、读音和例句，按 Enter 听发音；打「fy 无处不在」找英文或日语怎么说；常用词在本机查，断网也能用，例句、新词和中文找外文会连到有道词典；可以收藏，导出成 CSV |
 | [磁盘空间](plugins/disk-space/) | 看看是什么占满了硬盘：用环形图和列表按大小列出一个盘或文件夹里的东西，一层一层点进去，不要的移到回收站；系统和程序的文件夹有保护；不需要管理员权限，不联网 |
 | [系统监控](plugins/system-monitor/) | 看看这台电脑在忙什么：进程的分组、列表和树状，结束进程前一定先问；处理器、内存、磁盘、网络和显卡的曲线；启动项、服务和网络连接；可以每分钟记一笔，回头看某个时间是谁在忙；有自己的窗口，不需要管理员权限，不联网 |

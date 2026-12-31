@@ -1,4 +1,5 @@
-//! Writes pictures of the ring into the folder it is given: at several sizes of the screen, all it can be.
+//! Writes pictures of the ring into the folder it is given: at several sizes of the screen, all it can be. Those of what is
+//! opened are first.
 
 #[cfg(windows)]
 fn main() {
@@ -10,6 +11,7 @@ fn main() {
         name: (*name).into(),
         note: (*note).into(),
         way: *way,
+        icon: None,
     };
     let four = [
         ("JPG", "", 0),
@@ -104,7 +106,83 @@ fn main() {
         (&word, 1, Some(0), None),
         (&notes, 1, Some(0), None),
     ];
+    // What is opened: the plug-ins' own pictures stand for programs.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
+    let icon = |id: &str| {
+        let file = std::fs::File::open(root.join(id).join("icon.png")).unwrap();
+        let mut png = png::Decoder::new(std::io::BufReader::new(file));
+        png.set_transformations(png::Transformations::ALPHA | png::Transformations::EXPAND);
+        let mut png = png.read_info().unwrap();
+        let mut dots = vec![0; png.output_buffer_size().unwrap()];
+        png.next_frame(&mut dots).unwrap();
+        for [r, g, b, a] in dots.as_chunks_mut::<4>().0 {
+            let by = |c: u8| (u32::from(c) * u32::from(*a) / 255) as u8;
+            (*r, *g, *b) = (by(*r), by(*g), by(*b));
+        }
+        drag_ring::Icon::new(png.info().width, png.info().height, dots)
+    };
+    let programs = [
+        ("手柄检测", "input-check", 0),
+        ("音乐", "roon", 90),
+        ("系统监控", "system-monitor", 180),
+        ("AI 生图", "imagegen", 270),
+        ("复古游戏", "retro", 45),
+        ("磁盘空间分析工具", "disk-space", 135),
+        ("LocalSend", "localsend", 225),
+        ("文件编辑器", "editor", 315),
+    ];
+    let programs = programs.map(|(name, id, way)| Part {
+        icon: icon(id),
+        ..part(&(name, "", way))
+    });
     let mut painter = Painter::default();
+    for scale in [1.0, 1.5, 2.0] {
+        let of = |n: usize, many: usize| (many, Some(n));
+        let mut scenes = vec![(8, None), (3, Some(1))];
+        scenes.extend((0..8).map(|n| of(n, 8)));
+        for (n, (many, chosen)) in scenes.into_iter().enumerate() {
+            let parts = &programs[..many];
+            let motion = Motion::opened(chosen.map(|c| (c, parts[c].way)));
+            save(
+                &mut painter,
+                &to,
+                &format!("{scale}-open-{n:02}"),
+                &Scene {
+                    parts,
+                    files: 0,
+                    now: motion.now(),
+                    say: None,
+                    time: 0.4,
+                    said: 1.0,
+                    dark: false,
+                    scale,
+                },
+            );
+        }
+        let mut motion = Motion::opens_small();
+        for _ in 0..90 {
+            motion.step(1.0 / 60.0);
+        }
+        let say = Say::Opens {
+            what: programs[4].name.clone(),
+            icon: programs[4].icon.clone(),
+        };
+        save(
+            &mut painter,
+            &to,
+            &format!("{scale}-opens"),
+            &Scene {
+                parts: &[],
+                files: 0,
+                now: motion.now(),
+                say: Some(&say),
+                time: 0.4,
+                said: 1.0,
+                dark: false,
+                scale,
+            },
+        );
+    }
     for scale in [1.0, 1.25, 1.5, 2.0] {
         for dark in [false, true] {
             for (n, (parts, files, chosen, say)) in rows.iter().enumerate() {
@@ -131,16 +209,8 @@ fn main() {
                     dark,
                     scale,
                 };
-                let map = painter.paint(&scene).unwrap();
-                let name = format!("{scale}-{}-{n:02}.png", if dark { "dark" } else { "light" });
-                let file = std::fs::File::create(to.join(name)).unwrap();
-                let mut png = png::Encoder::new(file, map.width(), map.height());
-                png.set_color(png::ColorType::Rgba);
-                let dots = map.pixels().iter().map(|d| d.demultiply());
-                let dots: Vec<u8> = dots
-                    .flat_map(|d| [d.red(), d.green(), d.blue(), d.alpha()])
-                    .collect();
-                png.write_header().unwrap().write_image_data(&dots).unwrap();
+                let name = format!("{scale}-{}-{n:02}", if dark { "dark" } else { "light" });
+                save(&mut painter, &to, &name, &scene);
             }
         }
     }
@@ -186,6 +256,24 @@ fn main() {
             some.iter().max().unwrap()
         );
     }
+}
+
+#[cfg(windows)]
+fn save(
+    painter: &mut drag_ring::look::Painter,
+    to: &std::path::Path,
+    name: &str,
+    scene: &drag_ring::look::Scene,
+) {
+    let map = painter.paint(scene).unwrap();
+    let file = std::fs::File::create(to.join(name.to_owned() + ".png")).unwrap();
+    let mut png = png::Encoder::new(file, map.width(), map.height());
+    png.set_color(png::ColorType::Rgba);
+    let dots = map.pixels().iter().map(|d| d.demultiply());
+    let dots: Vec<u8> = dots
+        .flat_map(|d| [d.red(), d.green(), d.blue(), d.alpha()])
+        .collect();
+    png.write_header().unwrap().write_image_data(&dots).unwrap();
 }
 
 #[cfg(not(windows))]

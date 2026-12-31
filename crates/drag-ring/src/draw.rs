@@ -3,13 +3,15 @@
 use std::collections::HashMap;
 use std::f32::consts::{SQRT_2, TAU};
 
-use tiny_skia::{LineCap, LineJoin, Paint, PathBuilder, Pixmap, Stroke, Transform};
+use tiny_skia::{
+    FilterQuality, LineCap, LineJoin, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+};
 
 use crate::letters;
 use crate::motion::Now;
-use crate::shape::{BIG, HALF, SMALL, WORDS};
+use crate::shape::{BIG, HALF, ICON, SMALL, WORDS};
 use crate::text::{self, Mask};
-use crate::{Part, Say};
+use crate::{Icon, Part, Say};
 
 type Colour = [u8; 3];
 
@@ -44,6 +46,8 @@ pub struct Scene<'a> {
 pub struct Painter {
     disc: Option<([u32; 3], Pixmap)>,
     words: HashMap<(String, u32, bool), Mask>,
+    /// By where the picture is in memory, which it keeps, and the size.
+    icons: HashMap<(usize, u32), (Icon, Pixmap)>,
 }
 
 /// Dots of its side, always even.
@@ -72,6 +76,7 @@ impl Painter {
         let mut on = On {
             map,
             words: &mut self.words,
+            icons: &mut self.icons,
             middle,
             scale: scene.scale,
             zoom,
@@ -217,6 +222,7 @@ fn disc(scale: f32, far: f32, grid: f32, dark: bool) -> Option<Pixmap> {
 struct On<'a> {
     map: Pixmap,
     words: &'a mut HashMap<(String, u32, bool), Mask>,
+    icons: &'a mut HashMap<(usize, u32), (Icon, Pixmap)>,
     middle: f32,
     scale: f32,
     zoom: f32,
@@ -305,6 +311,54 @@ impl On<'_> {
         put(&mut self.map, mask, at, times * self.zoom, colour, covers);
     }
 
+    /// A picture with its middle there. As with words it is made smaller once for each of a few sizes, `size` in units, and
+    /// from there on the way to another.
+    fn icon(&mut self, icon: &Icon, at: (f32, f32), (size, times): (f32, f32), covers: f32) {
+        let side = (size * self.scale).round().max(1.0) as u32;
+        let key = (std::sync::Arc::as_ptr(&icon.0) as usize, side);
+        let made = self.icons.entry(key);
+        let map = &made
+            .or_insert_with(|| (icon.clone(), smaller(&icon.0, side)))
+            .1;
+        let times = times * self.zoom;
+        let left = at.0 - map.width() as f32 / 2.0 * times;
+        let top = at.1 - map.height() as f32 / 2.0 * times;
+        let is_whole = (times - 1.0).abs() < 0.004;
+        let to = match is_whole {
+            true => Transform::from_translate(left.round(), top.round()),
+            false => Transform::from_scale(times, times).post_translate(left, top),
+        };
+        let paint = PixmapPaint {
+            opacity: covers.clamp(0.0, 1.0),
+            quality: match is_whole {
+                true => FilterQuality::Nearest,
+                false => FilterQuality::Bilinear,
+            },
+            ..PixmapPaint::default()
+        };
+        self.map.draw_pixmap(0, 0, map.as_ref(), &paint, to, None);
+    }
+
+    /// The name of what is chosen, where no arrow is and no picture.
+    fn name(&mut self, name: &str, covers: f32) {
+        const ROOM: f32 = 74.0;
+        let capital = name.to_uppercase();
+        let each = (2.0 * self.scale).round().max(2.0);
+        let wide = (6 * capital.chars().count()) as f32 * each;
+        if wide <= ROOM * self.scale && letters::lamps(&capital).is_some() {
+            let at = self.at(0.0, 0.0);
+            self.word(&capital, at, each * self.zoom, LIT, covers);
+            return;
+        }
+        let size = 13.0;
+        let lines = lines(name, ROOM / size, ROOM / size);
+        let up = 8.5 * (lines.len() as f32 - 1.0);
+        for (n, line) in lines.iter().enumerate() {
+            let at = self.at(0.0, 17.0 * n as f32 - up);
+            self.write(line, at, size, true, LIT, covers);
+        }
+    }
+
     /// Everything there is to choose, and what is chosen.
     fn parts(&mut self, scene: &Scene, edge: f32) {
         let now = &scene.now;
@@ -338,6 +392,15 @@ impl On<'_> {
             let size = mix(1.0, grown, lit);
             let has_note = !part.note.is_empty();
             let (sin, cos) = f32::from(way).to_radians().sin_cos();
+            if let Some(icon) = &part.icon {
+                // There is less room between eight of them.
+                const GROWN: f32 = 1.24;
+                let whole = if lit < 0.5 { 1.0 } else { GROWN };
+                let size = (ICON * whole, mix(1.0, GROWN, lit) / whole);
+                let at = self.at(WORDS * sin, -WORDS * cos);
+                self.icon(icon, at, size, covers);
+                continue;
+            }
             let out = if is_aslant { 90.0 } else { WORDS };
             let (x, mut y) = (out * sin, -out * cos);
             if has_note && way == 90 {
@@ -358,8 +421,17 @@ impl On<'_> {
                 self.grown(&part.note, at, size, false, colour, covers);
             }
         }
+        let has_icons = parts.iter().any(|p| p.icon.is_some());
         if shown > 0.01 {
-            self.arrow((sin, cos), now.far, scene.time, shown);
+            let rows = if has_icons { 1 } else { 3 };
+            self.arrow((sin, cos), (now.far, rows), scene.time, shown);
+        }
+        if let (Some(most), true) = (most, has_icons) {
+            // It changes at once when another is chosen, and not halfway.
+            let clear = (2.0 * now.each[most] - 1.0).clamp(0.0, 1.0);
+            if clear * now.parts > 0.01 {
+                self.name(&parts[most].name, clear * now.parts);
+            }
         }
         let covers = (1.0 - now.far * now.any) * now.parts * now.show;
         if scene.files > 1 && covers > 0.01 {
@@ -369,12 +441,14 @@ impl On<'_> {
         }
     }
 
-    /// Three of them, the first the brightest, that shimmer.
-    fn arrow(&mut self, (sin, cos): (f32, f32), far: f32, time: f32, covers: f32) {
+    /// So many of them, the first the brightest, that shimmer.
+    fn arrow(&mut self, (sin, cos): (f32, f32), (far, rows): (f32, i32), time: f32, covers: f32) {
         let each = (3.0 * self.scale).round().max(2.0) * self.zoom;
-        let start = (40.0 + 7.0 * far) * self.scale * self.zoom;
+        // A single one is nearer to what it points at, for the name is in the middle.
+        let start = if rows == 1 { 45.0 } else { 40.0 };
+        let start = (start + 7.0 * far) * self.scale * self.zoom;
         let off = sharp(0.0, each);
-        for row in 0..3 {
+        for row in 0..rows {
             let nth = row as f32;
             let light = 0.91 + 0.09 * (time * 7.0 + nth * 1.5).sin();
             for n in -4..=4_i32 {
@@ -427,6 +501,7 @@ impl On<'_> {
         let runs = match scene.say {
             None => true,
             Some(Say::Going { count, part, .. }) => count.is_none() && *part == 0.0,
+            Some(Say::Opens { .. }) => true,
             Some(_) => false,
         };
         let head = (scene.time * ROUNDS).fract() * AROUND as f32;
@@ -480,8 +555,21 @@ impl On<'_> {
                 let at = self.at(0.0, 17.0);
                 self.write(what, at, 11.5, false, WHITE, covers * 0.85);
             }
+            Say::Opens { what, icon } => {
+                let has_icon = icon.is_some();
+                if let Some(icon) = icon {
+                    let at = self.at(0.0, -13.0);
+                    self.icon(icon, at, (46.0, 1.0), covers);
+                }
+                let lines = lines(what, 8.4, 6.6);
+                let start = if has_icon { 25.0 } else { 0.0 };
+                for (n, line) in lines.iter().enumerate() {
+                    let at = self.at(0.0, start + 15.0 * n as f32);
+                    self.write(line, at, 12.0, true, WHITE, covers);
+                }
+            }
             Say::Done { what, then } | Say::Failed { what, then } | Say::Ask { what, then } => {
-                let lines = lines(then);
+                let lines = lines(then, 8.6, 7.0);
                 // One line more, and all of it is higher.
                 let up = if lines.len() > 1 { 7.0 } else { 0.0 };
                 self.sign(say, since, up, covers)?;
@@ -560,14 +648,52 @@ fn em(c: char) -> f32 {
     }
 }
 
-/// What fits into the lower part of the disc, on two lines at most.
-fn lines(words: &str) -> Vec<String> {
-    const FIRST: f32 = 8.6;
-    const SECOND: f32 = 7.0;
+/// The same picture, no wider and no higher than this.
+fn smaller(map: &Pixmap, side: u32) -> Pixmap {
+    let most = map.width().max(map.height()).max(1) as f32;
+    let by = side as f32 / most;
+    let to = |n: u32| ((n as f32 * by).round() as u32).max(1);
+    let (width, height) = (to(map.width()), to(map.height()));
+    let mut made = Pixmap::new(width, height).expect("neither is nothing");
+    let dots = map.data().as_chunks::<4>().0;
+    // Of each line of dots, those from one place to another, and how much of each.
+    let span = |n: u32, many: u32, of: u32| {
+        let each = of as f32 / many as f32;
+        let (from, to) = (n as f32 * each, (n + 1) as f32 * each);
+        let last = (to.ceil() as u32).min(of);
+        (from as u32..last).map(move |at| {
+            let part = (to.min(at as f32 + 1.0) - from.max(at as f32)).max(0.0);
+            (at as usize, part / each)
+        })
+    };
+    for (n, dot) in made
+        .data_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (x, y) = (n as u32 % width, n as u32 / width);
+        let mut all = [0.0_f32; 4];
+        for (row, high) in span(y, height, map.height()) {
+            for (column, wide) in span(x, width, map.width()) {
+                let from = dots[row * map.width() as usize + column];
+                for (sum, one) in all.iter_mut().zip(from) {
+                    *sum += f32::from(one) * high * wide;
+                }
+            }
+        }
+        *dot = all.map(|sum| (sum + 0.5) as u8);
+    }
+    made
+}
+
+/// What fits into the disc on two lines at most, so many sizes of its letters wide.
+fn lines(words: &str, first: f32, second: f32) -> Vec<String> {
     if words.is_empty() {
         return Vec::new();
     }
-    if ems(words) <= FIRST {
+    if ems(words) <= first {
         return vec![words.into()];
     }
     let all: Vec<char> = words.chars().collect();
@@ -582,19 +708,19 @@ fn lines(words: &str) -> Vec<String> {
     };
     // About the same on both, and no more than there is room for.
     let half = ems(words) * 0.55;
-    let mut cut = fits(0, half.max(ems(words) - SECOND).min(FIRST));
+    let mut cut = fits(0, half.max(ems(words) - second).min(first));
     // Not within a word or a number.
     let is_within =
         |at: usize| all[at - 1].is_ascii_alphanumeric() && all[at].is_ascii_alphanumeric();
     let whole = (1..=cut).rev().find(|at| !is_within(*at));
     cut = whole.unwrap_or(cut);
     let text = |part: &[char]| part.iter().collect::<String>().trim().to_owned();
-    let end = fits(cut, SECOND);
-    let mut second = text(&all[cut..end]);
+    let end = fits(cut, second);
+    let mut rest = text(&all[cut..end]);
     if end < all.len() {
-        second = text(&all[cut..fits(cut, SECOND - 1.0)]) + "…";
+        rest = text(&all[cut..fits(cut, second - 1.0)]) + "…";
     }
-    vec![text(&all[..cut]), second]
+    vec![text(&all[..cut]), rest]
 }
 
 /// A mask with its middle there, so many times as large.
@@ -650,7 +776,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_picture_is_as_light_when_it_is_smaller() {
+        let map = |side: u32, dot: &dyn Fn(u32) -> [u8; 4]| {
+            let dots = (0..side * side).flat_map(dot).collect();
+            Icon::new(side, side, dots).unwrap()
+        };
+        let plain = map(100, &|_| [90, 60, 30, 120]);
+        let small = smaller(&plain.0, 42);
+        assert_eq!((small.width(), small.height()), (42, 42));
+        assert!(small
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|d| *d == [90, 60, 30, 120]));
+        // Every other dot, and larger than it was.
+        let every = map(64, &|n| if n % 2 == 0 { [200; 4] } else { [0; 4] });
+        let half = smaller(&every.0, 32);
+        assert!(half.data().iter().all(|d| *d == 100));
+        assert_eq!(smaller(&every.0, 96).width(), 96);
+        // More colour than what covers would not be a picture.
+        assert_eq!(map(1, &|_| [255, 9, 255, 10]).0.data(), [10, 9, 10, 10]);
+        assert!(Icon::new(0, 4, Vec::new()).is_none() && Icon::new(2, 2, vec![0; 3]).is_none());
+    }
+
+    #[test]
     fn long_words_are_on_two_lines() {
+        let lines = |words: &str| lines(words, 8.6, 7.0);
         assert_eq!(lines(""), Vec::<String>::new());
         assert_eq!(lines("先去掉密码再转"), ["先去掉密码再转"]);
         let two = lines("这台电脑还不能解码 HEIC");
@@ -674,6 +826,7 @@ mod tests {
                 name: name.into(),
                 note: name.into(),
                 way,
+                icon: None,
             }];
             let mut motion = crate::motion::Motion::opens();
             motion.chooses(Some((0, way)));
@@ -704,6 +857,7 @@ mod tests {
                 name: (*name).into(),
                 note: "各 1 份".into(),
                 way,
+                icon: (way == 90).then(|| Icon::new(64, 64, vec![200; 64 * 64 * 4]).unwrap()),
             })
             .collect();
         let mut painter = Painter::default();

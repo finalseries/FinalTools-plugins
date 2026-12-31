@@ -57,6 +57,7 @@ fn every_panel_is_one_the_host_takes() {
                     asks: picked.len().min(2),
                     settings: Settings::default(),
                     has_page,
+                    is_elsewhere: !has_page,
                     trouble: Some("x"),
                 });
                 assert_eq!(tree.check(), Ok(()));
@@ -65,7 +66,9 @@ fn every_panel_is_one_the_host_takes() {
             }
         }
     }
-    assert_eq!(page(Settings::default()).check(0), Ok(()));
+    for is_elsewhere in [true, false] {
+        assert_eq!(page(Settings::default(), is_elsewhere).check(0), Ok(()));
+    }
 }
 
 #[test]
@@ -272,6 +275,7 @@ fn work_that_breaks_off_is_said_to() {
         asks: 0,
         settings: Settings::default(),
         has_page: true,
+        is_elsewhere: false,
         trouble: None,
     });
     assert!(matches!(
@@ -416,6 +420,7 @@ fn store_shots() {
             asks: 0,
             settings: Settings::default(),
             has_page: true,
+            is_elsewhere: false,
             trouble: None,
         });
         shots.take([(FromPlugin::Ui { tree }, vec![])]);

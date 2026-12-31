@@ -7,6 +7,8 @@ pub const SMALL: f32 = 77.0;
 pub const WORDS: f32 = 87.0;
 /// Nothing is chosen this near to the middle.
 pub const MIDDLE: f32 = 40.0;
+/// How wide a picture is.
+pub const ICON: f32 = 42.0;
 /// Half of the window: there is a shadow around the ring.
 pub const HALF: f32 = 179.0;
 /// Between the ring and the edge of the screen.
@@ -59,7 +61,8 @@ mod tests {
     fn a_part_is_where_its_words_are() {
         let four = [0, 90, 180, 270];
         let six = [0, 45, 90, 180, 270, 315];
-        for ways in [&four[..], &six[..]] {
+        let eight = [0, 45, 90, 135, 180, 225, 270, 315];
+        for ways in [&four[..], &six[..], &eight[..]] {
             for (n, way) in ways.iter().enumerate() {
                 for off in [-20.0_f32, 0.0, 20.0] {
                     let (sin, cos) = (f32::from(*way) + off).to_radians().sin_cos();
