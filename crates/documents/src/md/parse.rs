@@ -169,6 +169,8 @@ fn front(text: &str) -> usize {
     let apart = rest.lines().next().is_some_and(|l| l.trim().is_empty());
     let mut at = 4;
     let (mut named, mut takes_list, mut blank, mut words) = (false, false, false, false);
+    // What values and names are known by further down: `&word`.
+    let mut known = std::collections::HashSet::new();
     for line in rest.split_inclusive('\n') {
         at += line.len();
         let line = line.trim_end();
@@ -185,7 +187,7 @@ fn front(text: &str) -> usize {
             Some(' ' | '\t' | ']' | '}') => named,
             Some('-') if line == "-" || line.starts_with("- ") => takes_list,
             _ => {
-                let Some((name, value)) = setting(line) else {
+                let Some((name, value)) = setting(line, &known) else {
                     return 0;
                 };
                 named = true;
@@ -199,27 +201,39 @@ fn front(text: &str) -> usize {
         if !fits {
             return 0;
         }
+        let marks = line.split_whitespace();
+        known.extend(marks.filter_map(|word| word.strip_prefix('&')));
     }
     0
 }
 
 /// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
-fn setting(mut line: &str) -> Option<(&str, &str)> {
+fn setting<'a>(
+    mut line: &'a str,
+    known: &std::collections::HashSet<&str>,
+) -> Option<(&'a str, &'a str)> {
     // The type of the name, as in `!!str name: value`, and what others know it by.
     while line.starts_with(['!', '&']) {
         let (word, rest) = line.split_once([' ', '\t'])?;
         let fits = |c: char| c.is_ascii_alphanumeric() || "!-_.:/%,<>".contains(c);
-        if word.len() == 1 || !word[1..].chars().all(fits) {
+        if word == "&" || !word[1..].chars().all(fits) {
             return None;
         }
         line = rest.trim_start();
     }
-    // What Markdown lines begin with means something else there.
-    if line.starts_with(|c| "[]{}>|*%@`,".contains(c)) {
+    // A name that was said before: `*word :`, with a space before the colon. Else a star is of Markdown.
+    let other = line
+        .strip_prefix('*')
+        .and_then(|l| l.split_whitespace().next());
+    let other = other
+        .filter(|word| known.contains(word))
+        .map(|w| 1 + w.len());
+    // As is what other lines begin with.
+    if other.is_none() && line.starts_with(|c| "[]{}>|*%@`,".contains(c)) {
         return None;
     }
-    let quoted = line.starts_with(['"', '\'']);
-    let name = if quoted { quoted_len(line) } else { 0 };
+    let quoted = other.is_some() || line.starts_with(['"', '\'']);
+    let name = other.unwrap_or_else(|| if quoted { quoted_len(line) } else { 0 });
     let ends_name = |at: usize| {
         let named = at > 0 && (!quoted || line[name..at].trim().is_empty());
         named && (at + 1 == line.len() || line[at + 1..].starts_with([' ', '\t']))

@@ -403,6 +403,8 @@ fn a_text_between_two_lines_is_no_setting() {
         "* 甲 : 正文",
         "*Note : 正文*",
         "& 注意: 正文",
+        "a: &b c\n*Note : 正文*",
+        "a: &b c\n*b: 正文",
         "![图](a.png): 正文",
         "&nbsp; 正文",
         "> 引用: 正文",
@@ -418,7 +420,8 @@ fn a_text_between_two_lines_is_no_setting() {
     for settings in [
         "title: x",
         "\ntitle: 内部标题",
-        "!!str title: 内部标题\n&a !<tag:a.b,2000:c> \"b: c\": d",
+        "!!str title: 内部标题\n&a !<tag:a.b,2000:c> \"b: c\": d\n*a : e",
+        "! title: 内部标题\nkey: &b title\n*b : 内部标题",
         "title: 标题\t# 备注: 内容",
         "  # 备注\ntitle: http://a.b/c:d # e: f",
         "a: \"b: c\" # d\nb: {c: d}\nc: \"一\n  二: 三\"\nd: >-\n  四",
