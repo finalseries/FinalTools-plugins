@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
-use super::amll::{artists, read, title, OTHER, SAME};
-use super::sheet::{Sheet, Site};
+use super::amll::{read, title, OTHER, SAME};
+use super::sheet::{plain, Sheet, Site};
 use super::{shorn, written, Get, Silent, Song, NEAR};
 use crate::chinese;
 
@@ -34,6 +34,14 @@ fn sheet(text: &str) -> Option<Sheet> {
     read(text, crate::win::is_traditional(), Site::Library)
 }
 
+/// Those who play a song. A stroke or an ampersand within a name is part of it: AC/DC is not DC.
+fn artists(text: &str) -> Vec<String> {
+    let mut all = text.replace(" / ", ";").replace(" & ", ";");
+    all.retain(|c| !c.is_control());
+    let several = all.split([',', ';', '、', '，']);
+    several.map(plain).filter(|a| !a.is_empty()).collect()
+}
+
 #[derive(Default)]
 pub struct Library {
     /// Since when it is let be.
@@ -41,16 +49,14 @@ pub struct Library {
 }
 
 impl Library {
-    /// Nothing when it says that there is none.
-    fn ask(&mut self, what: &str, get: &Get) -> Result<Option<Vec<u8>>, Silent> {
+    /// The status and what came with it: 200, that there is none, or that it does not take this question. The last says nothing
+    /// of other songs.
+    fn ask(&mut self, what: &str, get: &Get) -> Result<(u32, Vec<u8>), Silent> {
         if self.silent.is_some_and(|at| at.elapsed() < RESTS) {
             return Err(Silent);
         }
-        let answer = match get(&format!("{AT}{what}")) {
-            Some((200, body)) => Some(Some(body)),
-            Some((404, _)) => Some(None),
-            _ => None,
-        };
+        let answer = get(&format!("{AT}{what}"));
+        let answer = answer.filter(|a| matches!(a.0, 200 | 400 | 404 | 413 | 414 | 422 | 431));
         self.silent = answer.is_none().then(Instant::now);
         answer.ok_or(Silent)
     }
@@ -70,27 +76,35 @@ impl Library {
             written(&song.album),
             song.seconds,
         );
-        if let Some(body) = self.ask(&exact, get)? {
-            let text = String::from_utf8(body).ok().filter(|t| t.contains("<tt"));
-            return Ok(sheet(&text.ok_or_else(|| self.odd())?));
+        match self.ask(&exact, get)? {
+            (200, body) => {
+                let text = String::from_utf8(body).ok().filter(|t| t.contains("<tt"));
+                return Ok(sheet(&text.ok_or_else(|| self.odd())?));
+            }
+            (404, _) => {}
+            _ => return Ok(None),
         }
         // It knows a song by all of its artists and in one script; a player may name one of them, or write it in the other.
         let name = title(&song.title);
-        let by: Vec<String> = artists(&song.artist).collect();
+        let by = artists(&song.artist);
         if name.is_empty() || by.is_empty() {
             return Ok(None);
         }
         for way in chinese::ways(shorn(&song.title, SAME, OTHER)) {
             let search = format!("search?{HOW}&limit={MOST}&track_name={}", written(&way));
-            // It has an answer to each search, if only an empty one.
-            let body = self.ask(&search, get)?.ok_or_else(|| self.odd())?;
+            let body = match self.ask(&search, get)? {
+                (200, body) => body,
+                // It has an answer to each search, if only an empty one.
+                (404, _) => return Err(self.odd()),
+                _ => return Ok(None),
+            };
             let found = serde_json::from_slice::<Vec<Record>>(&body).map_err(|_| self.odd())?;
             let mut found: Vec<Record> = found
                 .into_iter()
                 .filter(|r| {
                     (r.duration - song.seconds).abs() <= NEAR
                         && title(&r.track_name) == name
-                        && artists(&r.artist_name).any(|a| by.contains(&a))
+                        && artists(&r.artist_name).iter().any(|a| by.contains(a))
                 })
                 .collect();
             let off = |r: &Record| (r.duration - song.seconds).abs();
@@ -186,11 +200,38 @@ mod tests {
     }
 
     #[test]
+    fn a_name_with_a_stroke_in_it_is_one() {
+        for (text, all) in [
+            ("AC/DC", &["acdc"][..]),
+            ("DC", &["dc"]),
+            ("甲 / 乙 & 丙", &["甲", "乙", "丙"]),
+            ("甲, 乙、丙;丁", &["甲", "乙", "丙", "丁"]),
+            (" / ", &[]),
+        ] {
+            assert_eq!(artists(text), all, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_question_it_does_not_take_says_nothing_of_the_next_song() {
+        for status in [400, 414] {
+            let no = || Some((status, String::new()));
+            for answers in [vec![no()], vec![none(), no()]] {
+                let mut library = Library::default();
+                assert_eq!(find(&mut library, answers).0, Ok(None));
+                let (found, _) = find(&mut library, vec![Some((200, FILE.into()))]);
+                assert!(found.unwrap().is_some());
+            }
+        }
+    }
+
+    #[test]
     fn while_it_does_not_answer_it_is_let_be() {
         let page = || Some((200, "<html>".to_string()));
         for bad in [
             vec![None],
             vec![Some((530, String::new()))],
+            vec![Some((429, String::new()))],
             vec![page()],
             // Nothing of its is there.
             vec![none(), none()],
