@@ -64,6 +64,7 @@ fn sample() {
 fn open(place: &Place) -> Person {
     place.wish("clipboard");
     let person = place.open(exe());
+    person.is_the_active_one();
     person.stays_back();
     person
 }

@@ -1182,6 +1182,20 @@ impl Person {
     }
 
     /// Whether the process is there, and what it said as it ended.
+    /// Where the keyboard is and what is chosen, for a test that has failed: it says only what did not come. Nothing here fails.
+    fn tells(&self) -> String {
+        let mut all = format!("{}, {}", self.end(), self.is_at_the_keyboard());
+        let things = self.elements().unwrap_or_default();
+        for (n, thing) in things.iter().flat_map(Self::thing).enumerate() {
+            let is_chosen = thing.chosen == Some(true);
+            if thing.focused || is_chosen {
+                let (focused, name) = (thing.focused, &thing.name);
+                all += &format!("\n  {n}: focused {focused}, chosen {is_chosen}, {name:?}");
+            }
+        }
+        all
+    }
+
     fn end(&self) -> String {
         let mut code = 0;
         // SAFETY: the handle lives, and has the right for it.
@@ -1352,6 +1366,9 @@ impl Person {
 
 impl Drop for Person {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            println!("{}", self.tells());
+        }
         // SAFETY: closed once.
         unsafe {
             let _ = CloseHandle(self.process);
