@@ -1,6 +1,6 @@
 # The words of 查词
 
-The English ones first; the [Japanese](#the-japanese-words) are below.
+The English ones first; the [Japanese](#the-japanese-words) and the [Chinese](#the-chinese-words) are below.
 
 `build.py` makes `plugins/dictionary/data/words.bin` from [ECDICT](https://github.com/skywind3000/ECDICT) (MIT, its
 license is `plugins/dictionary/LICENSE-ECDICT`) and `extra.txt`, which is ours. It needs Python and nothing else.
@@ -78,9 +78,38 @@ are from (`unknown` in the data). Whoever wants more words has to look for them 
 What common words lacked by that is in `extra-ja.txt`, about 5,400 words that are ours. They were written by an AI for this
 plug-in and no one who knows Japanese has read all of them: put right what is wrong there.
 
+For FinalTools in English there is what JMdict says of a word as well, behind the Chinese in each item. 29,625 of the 33,411 words have
+it; the rest are not in JMdict as they are read there.
+
 JMdict has the rest: how a word is read and written, its part of speech, what its forms are made by, and how common it is, by
 which words that sound alike are put in order. Where that is not what people expect, a line with `@` in `extra-ja.txt` says so.
 
 `!` before a word says that it is no Chinese as it is written, and that copying it may bring up its meaning: its simplified form
 is not in jieba's list (駅, 切手), or it is one of `FRIENDS`, which mean something else in Chinese (手紙, 勉強). The other words
 of kanji are only shown to whoever asks for them.
+
+## The Chinese words
+
+`chinese.py` makes `plugins/dictionary/data/chinese.bin`, which is for FinalTools in English: what a Chinese word means and how it
+is said. It has the same form again, and needs a folder with two files:
+
+| file | from | SHA-256 |
+| --- | --- | --- |
+| `cedict.txt.gz` | [CC-CEDICT](https://www.mdbg.net/chinese/export/cedict/cedict_1_0_ts_utf-8_mdbg.txt.gz), of 2026-12-31T09:07:32Z | unpacked: `c237e651caddc691b5343e618d42be41e4d3999b0014b49245f1f7c5140ed335` |
+| `jieba.txt` | the same as for the Japanese | above |
+
+```sh
+python -I tools/words/chinese.py <folder>
+python -I tools/words/chinese.py <folder> --say 爱 长   # shows, and writes nothing
+cargo test -p dictionary --lib chinese
+```
+
+All 125,686 entries are kept, in 199,109 records and 4,460,549 bytes. A record is a word in simplified characters; the traditional
+form leads to it (`>`), and where one stands for two words, as 发 does, both are there. The pinyin has marks for the tones, and a
+word of up to three syllables is written together. The licence is in `plugins/dictionary/LICENSE-CC-CEDICT`: CC BY-SA 4.0.
+
+Of the readings of one character the one that common words have comes first, by jieba's counts; `FIRST` puts right what that gets
+wrong. What only calls a word a variant, a surname or a part of others comes last.
+
+No list goes from English to Chinese. `given` in `chinese.rs` takes the Chinese that ECDICT has for the word, keeps what
+is a word here, and else puts one together out of words.

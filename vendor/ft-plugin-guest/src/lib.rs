@@ -38,6 +38,10 @@ pub trait Plugin: Default {
     /// The person changed the theme. For a plug-in with a window of its own; a panel's colours are the host's.
     fn theme(&mut self, _dark: bool, _host: &mut Host) {}
 
+    /// The person changed the language of the interface to this one ([`Remote::language`]). What is open and has texts of the plug-in's
+    /// own, its panel or its settings, is sent again in it.
+    fn language(&mut self, _language: &str, _host: &mut Host) {}
+
     /// The input window came up with this plug-in's gauges ([`Remote::gauges`]) or its strip ([`Remote::strip`]). What they show may be old by now:
     /// a thread sees to that, and sends them again.
     fn shown(&mut self, _host: &mut Host) {}
@@ -507,6 +511,12 @@ impl Remote {
     /// Whether the person's theme is the dark one.
     pub fn dark(&self) -> bool {
         self.link().is_some_and(process::Link::dark)
+    }
+
+    /// The language FinalTools shows itself in, as a tag: `zh-CN` or `en` now, and others may come. For one it has no texts in, a
+    /// plug-in shows its English ones. Empty in a FinalTools from before it said, and in a test.
+    pub fn language(&self) -> String {
+        self.link().map(process::Link::language).unwrap_or_default()
     }
 
     /// The host has said that the process is to end: a long piece of work may stop here.

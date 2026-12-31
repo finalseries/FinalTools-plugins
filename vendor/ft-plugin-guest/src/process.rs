@@ -25,6 +25,7 @@ pub(crate) struct Link {
     out: Mutex<File>,
     data_dir: PathBuf,
     dark: AtomicBool,
+    language: Mutex<String>,
     gauges: bool,
     strip: bool,
     blocks: bool,
@@ -81,6 +82,10 @@ impl Link {
 
     pub(crate) fn dark(&self) -> bool {
         self.dark.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn language(&self) -> String {
+        self.language.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     pub(crate) fn takes_gauges(&self) -> bool {
@@ -194,9 +199,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -227,6 +232,10 @@ pub fn run<P: Plugin>() -> ! {
             Ok((ToProcess::Theme { dark }, _)) => {
                 link.dark.store(dark, Ordering::Relaxed);
                 plugin.theme(dark, &mut host);
+            }
+            Ok((ToProcess::Language { language }, _)) => {
+                link.language.lock().unwrap_or_else(PoisonError::into_inner).clone_from(&language);
+                plugin.language(&language, &mut host);
             }
             Ok((ToProcess::Stays { on }, _)) => {
                 link.stays.store(on.into(), Ordering::Relaxed);

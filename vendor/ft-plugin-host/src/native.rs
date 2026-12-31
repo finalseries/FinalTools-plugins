@@ -63,6 +63,8 @@ pub struct Launch {
     /// The plug-in's own folder, there already. The process works in it.
     pub data_dir: PathBuf,
     pub dark: bool,
+    /// What the interface is in, as a tag: `en`.
+    pub language: &'static str,
     /// Whether the program shows what the plug-in sends for its settings ([`Host::open_settings`]).
     pub settings: bool,
     /// Whether it is kept running, for a plug-in that may be ([`Host::stays`]). `None` for any other.
@@ -206,7 +208,7 @@ impl Host {
         let mut session = Session::new(limits);
         session.may_stay = launch.stays.is_some();
         let host = Host { process, job, out: started.outgoing, inbox, session, limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, rings: true, answers: true, pastes: true, host: std::process::id(), stays: launch.stays }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, language: launch.language.into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, previews: true, rings: true, answers: true, pastes: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 
@@ -319,6 +321,11 @@ impl Host {
 
     pub fn theme(&mut self, dark: bool) {
         self.tell(|s| s.theme(dark));
+    }
+
+    /// The interface is in another language from now on, given as [`Launch::language`] is.
+    pub fn language(&mut self, language: &'static str) {
+        self.tell(|s| s.language(language));
     }
 
     /// The input window came up.
@@ -548,6 +555,7 @@ impl Host {
                 Some(Outgoing::Message(message, payload)) => (message, payload),
                 Some(Outgoing::Own(message)) => (message, Vec::new()),
                 Some(Outgoing::Theme(dark)) => break (wire::encode(&ToProcess::Theme { dark }, &[]), Vec::new()),
+                Some(Outgoing::Language(language)) => break (wire::encode(&ToProcess::Language { language: language.into() }, &[]), Vec::new()),
                 Some(Outgoing::Shown) => break (wire::encode(&ToProcess::Shown, &[]), Vec::new()),
                 Some(Outgoing::Strip(act)) => break (wire::encode(&ToProcess::Strip(act), &[]), Vec::new()),
                 Some(Outgoing::Preview(Some((number, folder, path)))) => break (wire::encode(&ToProcess::Preview { number, folder }, &[]), ft_plugin_core::preview::payload(&path)),
@@ -959,7 +967,7 @@ mod tests {
 
     /// A host whose process is one that says nothing and goes on; what a plug-in would say is put in its inbox.
     fn silent() -> Host {
-        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
+        let host = Host::start(&Launch { exe: host_program(), data_dir: std::env::temp_dir(), dark: false, language: "en", settings: true, stays: None }, Limits::default(), || {}).unwrap();
         says(&host, &FromProcess::Ready { api: API });
         host
     }
@@ -1151,7 +1159,7 @@ mod tests {
         assert!(!host.busy());
         // Not even ready, with `Open` waiting.
         let exe = host_program();
-        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, settings: true, stays: None }, Limits::default(), || {}).unwrap();
+        let mut host = Host::start(&Launch { exe, data_dir: std::env::temp_dir(), dark: false, language: "en", settings: true, stays: None }, Limits::default(), || {}).unwrap();
         host.open(None);
         assert!(host.busy());
         host.quit();

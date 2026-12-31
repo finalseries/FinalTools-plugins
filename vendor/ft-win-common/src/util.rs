@@ -158,7 +158,9 @@ pub fn open_log(dir: &Path) {
                 batch
             };
             // One batch is one job: a panic while writing it loses that batch, and is logged with the next.
+            let mark = crate::crash::mark();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| file.write_lines(&batch))).is_err() {
+                crate::crash::caught(mark);
                 log(&format!("caught panic in log: {} lines lost", batch.len()));
             }
             if let Ok(mut q) = l.queue.lock() {
@@ -207,9 +209,11 @@ pub fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// Runs `f`; a panic is logged with `context` and turned into `None` so the process goes on.
 pub fn guarded<R>(context: &str, f: impl FnOnce() -> R) -> Option<R> {
+    let mark = crate::crash::mark();
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => Some(r),
         Err(p) => {
+            crate::crash::caught(mark);
             log(&format!("caught panic in {context}: {}", panic_text(p.as_ref())));
             None
         }

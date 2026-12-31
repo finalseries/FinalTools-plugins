@@ -1,10 +1,39 @@
 //! What the parts of the plug-in hand each other.
 
+/// What FinalTools is in, and so what is said here. To one who has it in Chinese a Chinese word is what others are looked up for;
+/// to anybody else it is one to be explained.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lang {
+    #[default]
+    Chinese,
+    English,
+}
+
+impl Lang {
+    /// As FinalTools names it. One from before it said so has most of its people in China.
+    pub fn of(tag: &str) -> Lang {
+        if tag.is_empty() || tag.starts_with("zh") {
+            Lang::Chinese
+        } else {
+            Lang::English
+        }
+    }
+
+    pub fn say<T>(self, chinese: T, english: T) -> T {
+        match self {
+            Lang::Chinese => chinese,
+            Lang::English => english,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Tongue {
     #[default]
     English,
     Japanese,
+    /// A word that is explained, in an interface that is not in Chinese.
+    Chinese,
 }
 
 /// A word or an expression, and the language it is looked up in. Chinese is looked up in the one its words are wanted in.
@@ -37,6 +66,10 @@ pub struct Entry {
     /// How a Japanese word is read, and the mora its voice goes down after: `ねこ` and `1`. Empty where it is not known.
     pub kana: String,
     pub tone: String,
+    /// How a Chinese word is read: `ài`.
+    pub pinyin: String,
+    /// The same Chinese word in the other characters: `Traditional 愛`. Empty where there is no other.
+    pub also: String,
     pub senses: Vec<Sense>,
 }
 
@@ -101,6 +134,7 @@ pub enum Asked {
 pub enum Voice {
     English(Accent),
     Japanese,
+    Chinese,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
