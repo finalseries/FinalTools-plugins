@@ -1,6 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 use ft_plugin_guest::core::protocol::Header;
+use ft_plugin_guest::core::settings::{Kind as Row, Value as Set};
 use ft_plugin_guest::core::ui::{Action, Kind, ListRow};
 use ft_plugin_guest::{sent, Host};
 use serde_json::{json, Value};
@@ -115,6 +116,17 @@ fn desk() -> Desk {
     }
 }
 
+/// The panel of a FinalTools that has no page for the settings.
+fn place() -> Place {
+    Place {
+        remote: Host::default().remote(),
+        apart: false,
+        seen: true,
+        after: 0,
+        before: None,
+    }
+}
+
 fn open(desk: &Desk, kept: Option<&Kept>) -> Panel {
     open_after(desk, kept, None)
 }
@@ -130,7 +142,7 @@ fn open_after(desk: &Desk, kept: Option<&Kept>, left: Option<Left>) -> Panel {
         RecordOutcome::Empty
     };
     let desk = Box::new(desk.clone());
-    let mut panel = Panel::new(Host::default().remote(), desk, Some(record), &bytes, left);
+    let mut panel = Panel::new(place(), desk, Some(record), &bytes, left);
     panel.tend(Duration::ZERO);
     panel
 }
@@ -138,8 +150,7 @@ fn open_after(desk: &Desk, kept: Option<&Kept>, left: Option<Left>) -> Panel {
 /// With what a newer version kept.
 fn open_unread() -> Panel {
     let record = Some(RecordOutcome::Data { size: 7 });
-    let remote = Host::default().remote();
-    Panel::new(remote, Box::new(desk()), record, br#"{"v":4}"#, None)
+    Panel::new(place(), Box::new(desk()), record, br#"{"v":4}"#, None)
 }
 
 fn key(who: Who) -> &'static str {
@@ -1916,6 +1927,143 @@ const CAFE: &str = "几个方向，看哪个像你的店：\n\n\
     - **九条命咖啡**：俏皮一点\n\n先查一下当地有没有同名的店。";
 const SHORTER: &str = "两三个字的：\n\n- **半日猫**\n- **小憩**\n- **喵呜**\n\n\
     我最喜欢「半日猫」：像在说坐一个下午，也不会和别家撞名。";
+
+/// What is behind the page of the settings while there is no panel.
+fn behind(desk: &Desk, kept: &Kept) -> Panel {
+    let place = Place {
+        apart: true,
+        seen: false,
+        ..place()
+    };
+    let bytes = kept.record();
+    let size = bytes.len() as u64;
+    let record = Some(RecordOutcome::Data { size });
+    Panel::new(place, Box::new(desk.clone()), record, &bytes, None)
+}
+
+fn set(panel: &mut Panel, id: &str, value: Set) -> Result<(), String> {
+    let page = panel.page();
+    assert_eq!(page.check(0), Ok(()));
+    assert!(page.takes(id, &value), "{id}");
+    let done = panel.set(id, &value);
+    assert_eq!(panel.page().check(0), Ok(()));
+    done
+}
+
+fn chosen(id: &str) -> Set {
+    Set::Chosen(id.into())
+}
+
+fn saved() -> Vec<Kept> {
+    let all = sent().into_iter();
+    let saves = all.filter(|(message, _)| matches!(message, FromPlugin::Save { .. }));
+    saves
+        .map(|(_, bytes)| Kept::read(&bytes).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_page_sets_what_is_kept_without_a_panel_or_a_program() {
+    let desk = Desk {
+        programs: vec![Who::Claude],
+        ..desk()
+    };
+    sent();
+    let mut panel = behind(&desk, &Kept::new(Who::Grok));
+    assert!(sent().is_empty() && desk.running().is_empty());
+    set(&mut panel, "first", chosen("claude")).unwrap();
+    set(&mut panel, "first_model", chosen("haiku")).unwrap();
+    set(&mut panel, "at_once", Set::On(true)).unwrap();
+    set(&mut panel, "deep.claude", Set::On(true)).unwrap();
+    set(&mut panel, "way.grok", chosen("here")).unwrap();
+    let wrong = set(&mut panel, "key.grok", Set::Text(key(Who::Claude).into()));
+    assert!(wrong.unwrap_err().contains("要填"));
+    let typed = format!(" {} ", key(Who::Grok));
+    set(&mut panel, "key.grok", Set::Text(typed)).unwrap();
+    let page = serde_json::to_string(&panel.page()).unwrap();
+    assert!(!page.contains(key(Who::Grok)), "a key is never shown");
+    // Each of them is kept, which the page is told of as well.
+    let mut all = Vec::new();
+    for (message, bytes) in sent() {
+        if let FromPlugin::Save { request } = message {
+            let outcome = SaveOutcome::Saved;
+            panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+            all.push(Kept::read(&bytes).unwrap());
+        }
+    }
+    let last = all.pop().unwrap();
+    assert_eq!(last.first, Some(Who::Claude));
+    assert_eq!(last.first_model, Some((Who::Claude, "haiku".into())));
+    assert!(last.at_once && last.of(Who::Claude).deep);
+    assert_eq!(last.of(Who::Grok).key, key(Who::Grok));
+    assert_eq!(last.of(Who::Grok).way, Some(Way::Here));
+    assert!(desk.running().is_empty(), "nobody asks anything");
+    set(&mut panel, "key.grok", Set::Text(String::new())).unwrap();
+    assert!(saved().pop().unwrap().of(Who::Grok).key.is_empty());
+    set(&mut panel, "get.grok", Set::Pressed).unwrap();
+    assert_eq!(desk.did(), [format!("open {}", Who::Grok.keys())]);
+}
+
+#[test]
+fn talks_are_forgotten_only_after_a_question() {
+    let mut kept = here(Who::Claude);
+    kept.remember(Past {
+        id: 1,
+        who: Who::Claude,
+        at: 1,
+        turns: vec![Turn::plain("问".into(), "答".into(), "m".into())],
+        open: None,
+    });
+    let mut panel = behind(&desk(), &kept);
+    assert!(panel.page().row("history").is_none());
+    let page = panel.page();
+    let row = &page.row("forget").unwrap().kind;
+    assert!(matches!(row, Row::Button { confirm: Some(c), .. } if c.text.contains("1 段")));
+    set(&mut panel, "forget", Set::Pressed).unwrap();
+    assert!(panel.kept.forgets && panel.kept.talks.is_empty());
+    set(&mut panel, "history", Set::On(true)).unwrap();
+    assert!(!panel.kept.forgets);
+}
+
+#[test]
+fn a_panel_with_a_page_for_its_settings_has_none_and_tells_that_of_changes() {
+    let mut panel = open(&desk(), Some(&here(Who::Claude)));
+    panel.apart = true;
+    act(&mut panel, "settings");
+    assert!(panel.tree().find("apart").is_some());
+    for gone in ["way", "key_row", "first", "at_once", "history"] {
+        assert!(panel.tree().find(gone).is_none(), "{gone}");
+    }
+    act(&mut panel, "back");
+    panel.looked_at(true);
+    set(&mut panel, "way.claude", chosen("app")).unwrap();
+    let app = serde_json::to_string(&panel.tree()).unwrap();
+    assert!(app.contains("桌面版"), "it is asked there from now on");
+}
+
+#[test]
+fn the_next_one_goes_on_with_what_was_not_saved_yet() {
+    let mut kept = here(Who::Claude);
+    kept.last = true;
+    let mut first = behind(&desk(), &kept);
+    set(&mut first, "at_once", Set::On(true)).unwrap();
+    let (before, after) = first.hand_on();
+    let place = Place {
+        before,
+        after,
+        ..place()
+    };
+    let old = kept.record();
+    let size = old.len() as u64;
+    let record = Some(RecordOutcome::Data { size });
+    let mut panel = Panel::new(place, Box::new(desk()), record, &old, None);
+    assert!(panel.kept.at_once, "newer than the host's record");
+    let request = panel.saving[0].0;
+    let outcome = SaveOutcome::Saved;
+    panel.hear(ToPlugin::Saved { request, outcome }, &[]);
+    assert!(panel.stored.at_once && panel.saving.is_empty());
+    assert!(panel.number() > request.0, "no number is given twice");
+}
 
 #[test]
 #[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]

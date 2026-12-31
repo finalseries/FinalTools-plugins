@@ -696,6 +696,8 @@ fn a_person_signs_in_with_the_browser_and_out_again(cx: &mut TestAppContext) {
     };
     let address = house.address.clone();
     assert!(folder.0.account() == Some(Account { address, key }));
+    // As it is with a FinalTools without a page for the settings.
+    t.read(|b| b.apart = false);
     t.click("menu");
     t.rest();
     t.click("sign-out");
@@ -709,6 +711,22 @@ fn a_person_signs_in_with_the_browser_and_out_again(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(folder.0.account().is_none() && t.read(|b| b.link.is_none()));
+}
+
+#[gpui::test]
+fn who_signs_out_in_the_settings_is_out_in_the_panel(cx: &mut TestAppContext) {
+    let (house, folder) = (furnished(), Temporary::new());
+    folder.0.keep_account(&house.account());
+    let mut t = open(&folder, Some(&house), cx);
+    t.ready();
+    t.click("menu");
+    t.rest();
+    assert!(t.cx.debug_bounds("browser").is_some());
+    assert!(t.cx.debug_bounds("sign-out").is_none(), "that is there");
+    assert!(folder.0.forget_account());
+    t.tell(Board::signed_off);
+    assert!(t.read(|b| b.link.is_none() && b.account.is_none() && !b.menu));
+    t.read(|b| until_signed(&b.sign_in, |s| s.seen.is_some()));
 }
 
 #[gpui::test]

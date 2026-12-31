@@ -433,6 +433,8 @@ impl BoardView {
         match self.panel.as_ref().map(|p| p.asks) {
             Some(For::Pin) => self.give_pin(cx),
             Some(For::Address) => self.meet(cx),
+            // It has no name to change where FinalTools has the settings.
+            Some(For::Name) if self.board.apart => {}
             Some(For::Name) if !self.name.read(cx).text().trim().is_empty() => self.rename(cx),
             Some(For::Words) if self.ready(cx) => {
                 // To cancel takes a press on the button.

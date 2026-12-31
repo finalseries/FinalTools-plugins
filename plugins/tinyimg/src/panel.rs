@@ -1,10 +1,12 @@
 //! The panel. From the top: where pictures go in, what became of them, and below that the settings, which most people set
-//! once. The place to drop on never moves, since a drag may be on its way there.
+//! once. Where FinalTools has a page for them ([`crate::page`]) there is only how hard to press, and what was set there.
+//! The place to drop on never moves, since a drag may be on its way there.
 
 use ft_plugin_guest::core::ui::{Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use tinyimg_core::{size_text, Format, Mode};
 
 use crate::files::EXTENSIONS;
+use crate::page::{BESIDE, REPLACE};
 use crate::settings::{Job, Level};
 use crate::state::{Entry, Phase, Stage, State};
 use crate::tinify::key_ok;
@@ -61,19 +63,14 @@ impl State {
         if !cloud || self.typed.unknown.is_some() {
             lines.push(text("limits", &self.limits(), TextStyle::Hint));
         }
-        let replace = self.settings.replace;
-        let meaning = if replace {
-            "原图移到回收站，可以从那里还原"
+        if self.apart {
+            let at = "存到哪里、用不用云端：管理中心 › 我的扩展 › TinyImg";
+            let said = format!("{}。{at}", self.where_done());
+            lines.push(text("place-meaning", &said, TextStyle::Hint));
         } else {
-            "另存为 <名>.min，原图不动"
-        };
-        let saves = vec![
-            choice("beside", "存到原图旁边", !replace),
-            choice("replace", "替换原图", replace),
-            text("save-meaning", meaning, TextStyle::Hint),
-        ];
-        lines.push(row("saves", saves));
-        self.place(&mut lines);
+            self.saves(&mut lines);
+            self.place(&mut lines);
+        }
         // Last, next to the settings that were just changed, and so that it moves none of them when it appears.
         let outdated = self.outdated();
         if outdated > 0 {
@@ -284,12 +281,24 @@ impl State {
         said
     }
 
-    /// Where the work is done.
-    fn place(&self, lines: &mut Vec<Node>) {
+    /// Where the results go.
+    fn saves(&self, lines: &mut Vec<Node>) {
+        let replace = self.settings.replace;
+        let meaning = if replace { REPLACE } else { BESIDE };
+        let saves = vec![
+            choice("beside", "存到原图旁边", !replace),
+            choice("replace", "替换原图", replace),
+            text("save-meaning", meaning, TextStyle::Hint),
+        ];
+        lines.push(row("saves", saves));
+    }
+
+    /// Where the work is done, in words.
+    fn where_done(&self) -> String {
         let s = &self.settings;
         let on_way = |e: &&Entry| matches!(e.job, Job::Cloud(_)) && !e.phase.finished();
         let still = self.files.iter().filter(on_way).count();
-        let said = if s.uses_cloud() && !self.uploads() {
+        if s.uses_cloud() && !self.uploads() {
             if still > 0 {
                 format!("写了限制：新加的在本机压缩；之前加的 {still} 张仍会用 Tinify")
             } else {
@@ -303,11 +312,16 @@ impl State {
             "还没有密钥，图片先在本机压缩，不会上传".into()
         } else {
             "图片不会离开这台电脑".into()
-        };
+        }
+    }
+
+    /// The same, to be chosen.
+    fn place(&self, lines: &mut Vec<Node>) {
+        let s = &self.settings;
         let places = vec![
             choice("local", "本机", !s.cloud),
             choice("cloud", "Tinify 云端", s.cloud),
-            text("place-meaning", &said, TextStyle::Hint),
+            text("place-meaning", &self.where_done(), TextStyle::Hint),
         ];
         lines.push(row("places", places));
         if !s.cloud {

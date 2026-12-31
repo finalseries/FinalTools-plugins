@@ -9,6 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use preview_window::desk::Likings;
 use serde::{Deserialize, Serialize};
 
+use crate::panel;
+
 const NAME: &str = "settings.json";
 const VERSION: u32 = 1;
 /// A longer file is none of this plug-in's.
@@ -48,6 +50,17 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// By the id of what it is switched with.
+    pub fn switch(&mut self, id: &str, on: bool) -> Result<(), String> {
+        match id {
+            panel::ON => self.on = on,
+            panel::HOLD => self.hold = on,
+            panel::LEAVE => self.leave = on,
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// `written` is as the person wrote it. Says why not, if so.
     pub fn add(&mut self, written: &str) -> Result<(), String> {
         let name = written.trim();
