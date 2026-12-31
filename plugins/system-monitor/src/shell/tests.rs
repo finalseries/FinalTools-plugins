@@ -599,6 +599,10 @@ fn a_page_that_breaks_down_leaves_the_others(cx: &mut TestAppContext) {
     shell.update(cx, |s, _| s.trial.fails = false);
     press(&shell, cx, "page-retry");
     assert!(!is_broken(cx));
+    for _ in 0..3 {
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+    }
     assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
 }
 

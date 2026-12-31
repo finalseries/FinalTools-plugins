@@ -27,6 +27,8 @@ pub struct Aloud {
     has_news: bool,
     /// News were drawn and stay for now.
     stays: bool,
+    /// When they and all that wait have stayed they are to be gone.
+    is_over: bool,
     news: VecDeque<String>,
     /// How many of them came since something was drawn, while none stayed.
     undrawn: usize,
@@ -62,9 +64,12 @@ impl Aloud {
         }
     }
 
-    /// What was read out is not true any more, and is not to be found there by whoever looks. What is still to be read out stays.
+    /// Something that was read out, or waits for it, is not true any more, and is not to be found there later by whoever looks. All
+    /// news stay for their time all the same: there may be others with it.
     pub fn clears(&mut self) {
-        if self.said == self.drawn {
+        if self.stays || self.has_news {
+            self.is_over = true;
+        } else if self.said == self.drawn {
             self.said = SharedString::default();
             self.last.clear();
         }
@@ -72,7 +77,7 @@ impl Aloud {
 
     /// Puts it behind what was not drawn yet, or in the place of what was. Whether there is room for it.
     fn adds(&mut self, words: &str) -> bool {
-        if self.said == self.drawn {
+        if self.said == self.drawn || self.said.is_empty() {
             self.says(words.to_owned());
         } else if self.last != words {
             let said = self.said.trim_end();
@@ -118,6 +123,9 @@ impl Aloud {
             self.has_news = true;
         }
         if !self.has_news {
+            if std::mem::take(&mut self.is_over) {
+                self.clears();
+            }
             if let Some(now) = self.now.take() {
                 self.now(&now);
             }
@@ -246,23 +254,67 @@ mod tests {
     }
 
     #[test]
-    fn what_is_over_is_not_there_any_more() {
+    fn what_is_over_is_gone_once_it_has_stayed() {
         let mut aloud = Aloud::default();
+        // Before it was drawn, and after: whatever is with it can be read out.
+        for is_drawn in [false, true] {
+            aloud.news("done");
+            aloud.news("broken");
+            if is_drawn {
+                aloud.is_drawn();
+            }
+            aloud.clears();
+            assert_eq!(drawn(&mut aloud).trim(), "done broken");
+            assert!(aloud.goes_on());
+            assert!(!aloud.is_drawn(), "nothing new stays");
+            assert!(aloud.said().is_empty());
+        }
+        // Once it has stayed it is gone at once, and is heard again.
         aloud.news("broken");
+        assert_eq!(drawn(&mut aloud), "broken");
+        assert!(!aloud.goes_on());
         aloud.clears();
-        assert_eq!(drawn(&mut aloud), "broken", "it was not read out yet");
-        aloud.clears();
-        assert!(!aloud.is_drawn(), "nothing new stays");
-        assert!(aloud.said().is_empty());
-        // It is heard again, as what it is, and after what stayed.
-        aloud.news("broken");
         assert_eq!(drawn(&mut aloud), "");
-        assert_eq!(after(&mut aloud), "broken");
-        aloud.goes_on();
+        aloud.news("broken");
+        assert_eq!(drawn(&mut aloud), "broken");
+        // Again while the first stays, and while it waits itself: both are heard, and gone when all have stayed.
         aloud.clears();
-        drawn(&mut aloud);
+        aloud.news("broken");
+        assert_eq!(after(&mut aloud), "broken ");
+        aloud.news("other");
+        aloud.news("broken");
+        aloud.clears();
+        assert_eq!(after(&mut aloud), "other broken");
+        assert_eq!(after(&mut aloud), "");
+        assert!(!aloud.goes_on());
+    }
+
+    #[test]
+    fn long_news_come_after_what_is_over() {
+        let long = "x".repeat(AT_ONCE * 2);
+        for is_over_first in [false, true] {
+            let mut aloud = Aloud::default();
+            aloud.news("broken");
+            aloud.is_drawn();
+            if is_over_first {
+                aloud.clears();
+                aloud.news(&long);
+            } else {
+                aloud.news(&long);
+                aloud.clears();
+            }
+            assert!(aloud.goes_on());
+            assert!(aloud.is_drawn());
+            assert_eq!(aloud.said(), &*long);
+        }
+        // Gone, and not drawn since.
+        let mut aloud = Aloud::default();
         aloud.now("1");
-        assert_eq!(drawn(&mut aloud), "1");
+        aloud.is_drawn();
+        aloud.clears();
+        aloud.news(&long);
+        assert!(aloud.is_drawn());
+        assert_eq!(aloud.said(), &*long);
     }
 
     #[test]
