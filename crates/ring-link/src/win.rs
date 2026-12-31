@@ -1,12 +1,17 @@
 //! What is asked of Windows: the events and the pipe.
 
+use std::cell::Cell;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::sync::Arc;
+use std::time::Instant;
 
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, WAIT_OBJECT_0,
+};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -15,7 +20,8 @@ use windows::Win32::Security::{
     TOKEN_QUERY,
 };
 use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+    SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerSessionId,
@@ -24,9 +30,10 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE,
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SetEvent,
+    WaitForMultipleObjects, INFINITE, SYNCHRONIZATION_SYNCHRONIZE,
 };
-use windows::Win32::System::IO::CancelIoEx;
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
 /// Of this session of Windows, as `Local` says.
 fn event(name: &str) -> HSTRING {
@@ -116,11 +123,39 @@ pub fn is_there(name: &str) -> bool {
     }
 }
 
-/// The end that is asked: one at a time.
-pub struct Pipe(File);
+/// Told once, to whoever waits.
+pub struct Signal(OwnedHandle);
+
+impl Signal {
+    pub fn new() -> io::Result<Signal> {
+        // SAFETY: the handle is nobody else's.
+        let made =
+            unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) };
+        Ok(Signal(made))
+    }
+
+    pub fn tell(&self) {
+        // SAFETY: the event is there as long as this.
+        let _ = unsafe { SetEvent(self.handle()) };
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+}
+
+/// The end that is asked: one at a time. Nothing it waits for is waited for beyond the limit, or once it is to end. Another
+/// thread could not stop it: taking back what one thread waits for may itself wait for what that thread does next.
+pub struct Pipe {
+    pipe: OwnedHandle,
+    /// Of what is waited for.
+    done: Signal,
+    ends: Arc<Signal>,
+    pub limit: Cell<Option<Instant>>,
+}
 
 impl Pipe {
-    pub fn new(name: &str) -> io::Result<Pipe> {
+    pub fn new(name: &str, ends: Arc<Signal>) -> io::Result<Pipe> {
         const ROOM: u32 = 64 << 10;
         let name = HSTRING::from(pipe(name));
         let who = Who::new()?;
@@ -130,10 +165,10 @@ impl Pipe {
             bInheritHandle: false.into(),
         };
         // SAFETY: the name is there for the call, and the handle is nobody else's.
-        unsafe {
+        let pipe = unsafe {
             let made = CreateNamedPipeW(
                 &name,
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 1,
                 ROOM,
@@ -144,21 +179,59 @@ impl Pipe {
             if made.is_invalid() {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Pipe(File::from_raw_handle(made.0)))
-        }
+            OwnedHandle::from_raw_handle(made.0)
+        };
+        Ok(Pipe {
+            pipe,
+            done: Signal::new()?,
+            ends,
+            limit: Cell::new(None),
+        })
     }
 
     fn handle(&self) -> HANDLE {
-        HANDLE(self.0.as_raw_handle())
+        HANDLE(self.pipe.as_raw_handle())
+    }
+
+    /// What `begin` began is over when this returns, in one way or another. How many bytes it was.
+    fn whole(
+        &self,
+        begin: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+    ) -> io::Result<usize> {
+        let mut about = OVERLAPPED {
+            hEvent: self.done.handle(),
+            ..OVERLAPPED::default()
+        };
+        let mut count = 0;
+        match begin(&mut about) {
+            Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => return Err(e.into()),
+            _ => {}
+        }
+        let left = self.limit.get().map(|until| {
+            let left = until.saturating_duration_since(Instant::now());
+            left.as_millis().min(u128::from(INFINITE - 1)) as u32
+        });
+        // SAFETY: all of it is here until Windows is done with it, which is waited for.
+        unsafe {
+            let all = [self.done.handle(), self.ends.handle()];
+            let is_done = WaitForMultipleObjects(&all, false, left.unwrap_or(INFINITE));
+            if is_done != WAIT_OBJECT_0 {
+                let _ = CancelIoEx(self.handle(), Some(&about));
+            }
+            // It may have been done just before.
+            GetOverlappedResult(self.handle(), &about, &mut count, true)?;
+        }
+        Ok(count as usize)
     }
 
     /// Until someone is there.
     pub fn wait(&self) -> io::Result<()> {
-        // SAFETY: the pipe is there as long as this.
-        match unsafe { ConnectNamedPipe(self.handle(), None) } {
+        // SAFETY: the pipe is there as long as this, and what is written to until it is over.
+        let done = self.whole(|about| unsafe { ConnectNamedPipe(self.handle(), Some(about)) });
+        match done {
             // They were faster.
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => Ok(()),
-            done => Ok(done?),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_CONNECTED.0 as i32) => Ok(()),
+            done => done.map(drop),
         }
     }
 
@@ -167,23 +240,19 @@ impl Pipe {
         // SAFETY: as above.
         let _ = unsafe { DisconnectNamedPipe(self.handle()) };
     }
-
-    /// From another thread: what is waited for now fails.
-    pub fn cancel(&self) {
-        // SAFETY: as above.
-        let _ = unsafe { CancelIoEx(self.handle(), None) };
-    }
 }
 
 impl Read for &Pipe {
     fn read(&mut self, to: &mut [u8]) -> io::Result<usize> {
-        (&self.0).read(to)
+        // SAFETY: as above.
+        self.whole(|about| unsafe { ReadFile(self.handle(), Some(to), None, Some(about)) })
     }
 }
 
 impl Write for &Pipe {
     fn write(&mut self, what: &[u8]) -> io::Result<usize> {
-        (&self.0).write(what)
+        // SAFETY: as above.
+        self.whole(|about| unsafe { WriteFile(self.handle(), Some(what), None, Some(about)) })
     }
 
     fn flush(&mut self) -> io::Result<()> {

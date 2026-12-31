@@ -19,7 +19,7 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
-use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::sync_channel;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -109,77 +109,53 @@ pub fn is_here() -> bool {
 
 /// As long as there is this, it is asked.
 pub struct Served {
-    ends: Arc<AtomicBool>,
-    pipe: Arc<win::Pipe>,
-    /// The one that answers, and the one that watches it, which ends after.
-    threads: Option<[JoinHandle<()>; 2]>,
+    ends: Arc<win::Signal>,
+    is_over: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
     _event: win::Event,
 }
 
 /// Answers whoever asks for `name`. There can be one at a time.
 pub fn serve(name: &str, provides: impl Provides) -> io::Result<Served> {
-    let pipe = Arc::new(win::Pipe::new(name)?);
+    let ends = Arc::new(win::Signal::new()?);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let pipe = win::Pipe::new(name, ends.clone())?;
     let _event = win::Event::new(name)?;
-    let ends = Arc::new(AtomicBool::new(false));
-    let (limits, limited) = channel();
-    let watched = pipe.clone();
-    let watches = std::thread::spawn(move || watch(&watched, &limited));
-    let (is_over, asked) = (ends.clone(), pipe.clone());
+    let over = is_over.clone();
     let thread = std::thread::spawn(move || {
-        let pipe = asked;
-        while !is_over.load(SeqCst) {
+        while !over.load(SeqCst) {
+            pipe.limit.set(None);
             match pipe.wait() {
-                Ok(()) if is_over.load(SeqCst) => return,
+                Ok(()) if over.load(SeqCst) => return,
                 // Someone who went away in the middle, or says nothing, is not answered.
-                Ok(()) => drop(answer(&mut &*pipe, &provides, &limits)),
-                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                Ok(()) => drop(answer(&pipe, &provides)),
+                // They are gone already.
+                Err(_) => std::thread::sleep(Duration::from_millis(1)),
             }
-            let _ = limits.send(None);
             pipe.leave();
         }
     });
     Ok(Served {
         ends,
-        pipe,
-        threads: Some([thread, watches]),
+        is_over,
+        thread: Some(thread),
         _event,
     })
 }
 
-/// No one who asks keeps the pipe from others: what is waited for beyond the limit fails. None is no limit.
-fn watch(pipe: &win::Pipe, limited: &Receiver<Option<Instant>>) {
-    const AGAIN: Duration = Duration::from_millis(20);
-    let mut limit: Option<Instant> = None;
-    loop {
-        let next = match limit {
-            None => limited.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            Some(until) => {
-                // It may have been between two waits.
-                let left = until.saturating_duration_since(Instant::now()).max(AGAIN);
-                limited.recv_timeout(left)
-            }
-        };
-        match next {
-            Ok(next) => limit = next,
-            Err(RecvTimeoutError::Timeout) => pipe.cancel(),
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-    }
-}
-
 impl Drop for Served {
     fn drop(&mut self) {
-        self.ends.store(true, SeqCst);
-        let Some(threads) = self.threads.take() else {
+        self.is_over.store(true, SeqCst);
+        self.ends.tell();
+        let Some(thread) = self.thread.take() else {
             return;
         };
+        // Only what it does with files may keep it.
         let until = Instant::now() + Duration::from_secs(1);
-        while !threads.iter().all(JoinHandle::is_finished) && Instant::now() < until {
-            self.pipe.cancel();
-            std::thread::sleep(Duration::from_millis(2));
+        while !thread.is_finished() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
         }
-        // The pipe is gone with them, and another may have its name.
-        for thread in threads.into_iter().filter(JoinHandle::is_finished) {
+        if thread.is_finished() {
             let _ = thread.join();
         }
     }
@@ -270,18 +246,10 @@ fn reach(name: &str, until: Instant) -> io::Result<File> {
     }
 }
 
-fn answer(
-    pipe: &mut (impl Read + Write),
-    provides: &impl Provides,
-    limits: &Sender<Option<Instant>>,
-) -> io::Result<()> {
-    let limited = |is: bool| {
-        let _ = limits.send(is.then(|| Instant::now() + TALKS));
-    };
+fn answer(mut pipe: &win::Pipe, provides: &impl Provides) -> io::Result<()> {
     let paths = |files: Vec<String>| files.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-    limited(true);
-    let ask = read(pipe)?;
-    limited(false);
+    pipe.limit.set(Some(Instant::now() + TALKS));
+    let ask = read(&mut pipe)?;
     let answer = match serde_json::from_slice(&ask)? {
         Ask::Offers { files } => Answer {
             offers: provides.offers(&paths(files)),
@@ -295,8 +263,8 @@ fn answer(
         },
         Ask::Unknown => Answer::default(),
     };
-    limited(true);
-    write(pipe, &serde_json::to_vec(&answer)?)?;
+    pipe.limit.set(Some(Instant::now() + TALKS));
+    write(&mut pipe, &serde_json::to_vec(&answer)?)?;
     // They close it once they have read it, and say nothing more.
     let _ = pipe.read(&mut [0]);
     Ok(())
@@ -457,7 +425,8 @@ mod tests {
         assert!(in_time.is_ok_and(|a| a.taken));
         // Someone is there and does not answer.
         drop(_served);
-        let pipe = win::Pipe::new(&name).unwrap();
+        let ends = Arc::new(win::Signal::new().unwrap());
+        let pipe = win::Pipe::new(&name, ends).unwrap();
         let hears = std::thread::spawn(move || {
             pipe.wait().unwrap();
             std::thread::sleep(TAKES + 2 * COMES);
