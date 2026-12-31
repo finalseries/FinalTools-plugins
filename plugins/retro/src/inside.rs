@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, BOOL, PCWSTR, PWSTR};
@@ -171,8 +172,19 @@ impl Guest {
     }
 
     /// What is asked of its window waits for its thread. One that does not answer for this long ends, and what waits goes on. It
-    /// is watched until what this returns is dropped.
-    fn watch(&self, within: Duration) -> Option<Sender<()>> {
+    /// is watched until this is asked whether it had to end.
+    fn watch(&self, within: Duration) -> impl FnOnce() -> bool {
+        let watch = self.watcher(within);
+        move || {
+            let Some((done, watcher)) = watch else {
+                return false;
+            };
+            drop(done);
+            watcher.join().unwrap_or(false)
+        }
+    }
+
+    fn watcher(&self, within: Duration) -> Option<(Sender<()>, JoinHandle<bool>)> {
         let mut own = HANDLE::default();
         // SAFETY: another handle to the same process, which is closed by the thread that has it.
         unsafe {
@@ -190,14 +202,16 @@ impl Guest {
         }
         let own = own.0 as isize;
         let (done, is_done) = channel::<()>();
-        std::thread::spawn(move || {
+        let watcher = std::thread::spawn(move || {
             let process = Handle(HANDLE(own as _));
-            if is_done.recv_timeout(within) == Err(RecvTimeoutError::Timeout) {
+            let late = is_done.recv_timeout(within) == Err(RecvTimeoutError::Timeout);
+            if late {
                 // SAFETY: the handle is this thread's.
                 let _ = unsafe { TerminateProcess(process.0, 1) };
             }
+            late
         });
-        Some(done)
+        Some((done, watcher))
     }
 
     /// From its first moment to its last.
@@ -215,7 +229,7 @@ impl Guest {
                 return News::Failed;
             }
         };
-        let watched = self.watch(COMES);
+        let had_to_end = self.watch(COMES);
         // SAFETY: windows that are asked and told; one that is gone does nothing.
         let frame = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
         // SAFETY: as above.
@@ -230,7 +244,9 @@ impl Guest {
             self.place(window, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             self.place(place, SWP_SHOWWINDOW);
         }
-        drop(watched);
+        if had_to_end() || self.is_over(Duration::ZERO) {
+            return News::Failed;
+        }
         nest.child.store(window.0 as isize, Ordering::Release);
         tell(News::Here);
         let mut unseen: Option<Instant> = None;
@@ -323,7 +339,7 @@ impl Guest {
     /// Out of our window, and to its end; but with a game it stays, in a window as it has by itself.
     fn leave(self, nest: &Nest, window: HWND, frame: isize, out: Option<Sender<()>>) {
         let plays = self.plays();
-        let watched = self.watch(ENDS);
+        let had_to_end = self.watch(ENDS);
         // SAFETY: windows that are told, and our own process's things.
         unsafe {
             let _ = ShowWindowAsync(HWND(nest.place as _), SW_HIDE);
@@ -348,7 +364,7 @@ impl Guest {
                 let (wide, high) = (r.right - r.left, r.bottom - r.top);
                 let _ = SetWindowPos(window, Some(HWND_BOTTOM), 60, 60, wide, high, how);
             }
-            drop(watched);
+            had_to_end();
             // From here on it ends by itself, or stays: this process may be gone before it has written everything down.
             let _ = limit(&self.tie, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
             if !plays {
