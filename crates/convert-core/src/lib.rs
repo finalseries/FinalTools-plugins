@@ -431,7 +431,11 @@ fn smaller(path: &Path, most: Option<u8>, go: &Go) -> Result<PathBuf> {
         max_bytes,
         ..Options::default()
     };
-    let made = match compress_up_to(&bytes(path)?, &options, DOTS) {
+    let from = bytes(path)?;
+    if picture::ends_early(&from) {
+        return Err(Failed::Damaged);
+    }
+    let made = match compress_up_to(&from, &options, DOTS) {
         Ok(Outcome::Shrunk { bytes, .. }) => bytes,
         Ok(Outcome::AlreadySmall { .. }) => return Ok(path.into()),
         Err(Error::Unrecognised) => return Err(Failed::Unfit),

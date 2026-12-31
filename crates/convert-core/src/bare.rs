@@ -6,10 +6,16 @@ use crate::picture::{jpeg_parts, noted, png_part};
 use crate::{Failed, Result};
 
 pub fn bare(bytes: &[u8]) -> Result<Vec<u8>> {
+    // One that moves has its days in more places than are looked at here.
+    let moves = |b: &[u8]| {
+        let all = parts(b, 0..b.len()).unwrap_or_default();
+        all.iter().any(|p| p.0 == *b"moov")
+    };
     let made = match bytes {
         [0xFF, 0xD8, 0xFF, ..] => jpeg(bytes),
         [0x89, b'P', b'N', b'G', ..] => png(bytes),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => webp(bytes),
+        [_, _, _, _, b'f', b't', b'y', b'p', ..] if moves(bytes) => return Err(Failed::Unfit),
         [_, _, _, _, b'f', b't', b'y', b'p', ..] => heif(bytes),
         _ => return Err(Failed::Unknown),
     };
@@ -221,6 +227,17 @@ fn heif(bytes: &[u8]) -> Option<Vec<u8>> {
 
     // Where they are.
     let mut all = bytes.to_vec();
+    for (name, at) in &top {
+        // A phone adds a film, or what it alone knows of. Only these are of the picture.
+        if [b"ftyp", b"meta", b"mdat"].contains(&name) {
+            continue;
+        }
+        // The name is right before what is in it, or before a long length.
+        let is_long = bytes.get(at.start - 4..at.start) != Some(name);
+        let named = at.start - if is_long { 12 } else { 4 };
+        all.get_mut(named..named + 4)?.copy_from_slice(b"free");
+        all.get_mut(at.clone())?.fill(0);
+    }
     let list = find(&meta, b"iloc")?;
     let version = *bytes.get(list.start)?;
     let mut reads = Reads(bytes.get(list.start + 4..list.end)?);
@@ -417,6 +434,16 @@ mod tests {
         let made = bare(&whole).unwrap();
         assert_eq!(made.len(), whole.len());
         assert!(!has(&made, b"SECRET") && has(&made, b"DOTS") && has(&made, b".."));
+        // A phone adds a film, in a box with a short or a long length.
+        let film = part(b"mpvd", b"SECRET");
+        let long = [&[0, 0, 0, 1][..], b"sefd", &22_u64.to_be_bytes(), b"SECRET"].concat();
+        let with_film = [&whole[..], &film, &long].concat();
+        let without = bare(&with_film).unwrap();
+        assert_eq!(without.len(), with_film.len());
+        assert!(without.starts_with(&made));
+        assert!(!has(&without, b"SECRET") && !has(&without, b"mpvd") && !has(&without, b"sefd"));
+        let moving = [&whole[..], &part(b"moov", b"SECRET")].concat();
+        assert!(matches!(bare(&moving), Err(Failed::Unfit)));
         for end in 0..whole.len() - exif.len() {
             assert!(!matches!(bare(&whole[..end]), Ok(made) if has(&made, b"SECRET")));
         }

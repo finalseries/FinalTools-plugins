@@ -100,16 +100,28 @@ pub fn of_bytes(bytes: Vec<u8>) -> Result<Pictures> {
     from(bytes, "")
 }
 
+/// Whether nothing is missing at its end: most decoders show such a one as if the rest were grey.
+fn is_whole(format: Format, bytes: &[u8]) -> bool {
+    match format {
+        Format::Jpeg => Jpeg::of(bytes).is_some(),
+        Format::Png => png_part(bytes, b"IEND").is_some(),
+        Format::Tiff => tiff_ends(bytes),
+        Format::WebP => {
+            let length = bytes.get(4..8).and_then(|b| b.first_chunk());
+            length.is_some_and(|n| u32::from_le_bytes(*n) as usize <= bytes.len() - 8)
+        }
+        _ => true,
+    }
+}
+
+/// The same for who decodes them otherwise. Of what is no picture nothing is said.
+pub fn ends_early(bytes: &[u8]) -> bool {
+    format(bytes, "").is_some_and(|format| !is_whole(format, bytes))
+}
+
 fn from(bytes: Vec<u8>, extension: &str) -> Result<Pictures> {
     let format = format(&bytes, extension).ok_or(Failed::Unknown)?;
-    // Windows shows one that ends early as if the rest were grey.
-    let is_whole = match format {
-        Format::Jpeg => Jpeg::of(&bytes).is_some(),
-        Format::Png => png_part(&bytes, b"IEND").is_some(),
-        Format::Tiff => tiff_ends(&bytes),
-        _ => true,
-    };
-    if !is_whole {
+    if !is_whole(format, &bytes) {
         return Err(Failed::Damaged);
     }
     let bytes: Arc<[u8]> = bytes.into();

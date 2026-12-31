@@ -1062,6 +1062,19 @@ fn a_smaller_one_is_smaller_or_the_same_file() {
     loud.save(&large).unwrap();
     assert!(bytes(&large) > 4 << 20);
     assert!(bytes(&made(&large, To::Smaller(Some(1)))) <= 1 << 20);
+    // One that came only in part is not taken for a whole one, whatever could be shown of it.
+    for (name, from) in [
+        ("e.jpg", "photo.jpg"),
+        ("f.png", "screenshot.png"),
+        ("g.webp", "photo.webp"),
+    ] {
+        let whole = fs::read(Path::new("../../testdata").join(from)).unwrap();
+        let part = room.put(name, &whole[..whole.len() * 3 / 4]);
+        assert!(
+            matches!(failed(&part, To::Smaller(None)), Failed::Damaged),
+            "{name}"
+        );
+    }
     let film = room.put("d.mp4", "none");
     assert!(matches!(failed(&film, To::Smaller(None)), Failed::Unfit));
 }
