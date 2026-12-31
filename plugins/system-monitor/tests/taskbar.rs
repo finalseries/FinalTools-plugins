@@ -602,8 +602,8 @@ fn has_themes(all: [Option<bool>; 2]) -> bool {
     let mut is_done = true;
     for (name, light) in LIGHT.into_iter().zip(all) {
         let Some(light) = light else {
-            let is_there = reg(&["query", THEME, "/v", name]).is_some();
-            is_done &= !is_there || reg(&["delete", THEME, "/v", name, "/f"]).is_some();
+            let _ = reg(&["delete", THEME, "/v", name, "/f"]);
+            is_done &= reg(&["query", THEME]).is_some_and(|all| !all.contains(name));
             continue;
         };
         let to = if light { "1" } else { "0" };
@@ -634,8 +634,13 @@ struct Colours {
 }
 
 impl Colours {
+    /// Nothing is changed when they cannot be read: that is not that there are none.
     fn now() -> Colours {
-        let is_light = |name| Some(reg(&["query", THEME, "/v", name])?.contains("0x1"));
+        let all = reg(&["query", THEME]).expect("the colours can be read");
+        let is_light = |name| {
+            let line = all.lines().find(|l| l.contains(name))?;
+            Some(line.contains("0x1"))
+        };
         Colours {
             light: LIGHT.map(is_light),
             has_contrast: is_contrast(),
