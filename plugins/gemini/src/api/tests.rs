@@ -151,7 +151,7 @@ fn google_keeps_the_steps_of_its_own_model_even_when_cut_short() {
 }
 
 #[test]
-fn messages_and_responses_keep_the_complete_request_in_service_order() {
+fn messages_and_responses_keep_the_service_steps_and_repeat_the_same_request() {
     for who in [Who::Claude, Who::ChatGpt, Who::Grok] {
         let model = who.models()[0].id;
         let mut reply = body(who, false);
@@ -168,25 +168,31 @@ fn messages_and_responses_keep_the_complete_request_in_service_order() {
         let mut forgot = turn.clone();
         forgot.forget_steps();
 
-        let user = json!({"role": "user", "content": turn.question});
-        let words = json!({"role": "assistant", "content": turn.answer});
-        let last = json!({"role": "user", "content": "\\\t新問題"});
+        // Only the objects we make have sorted keys. The steps above deliberately do not
+        // when serde_json's preserve_order is enabled.
+        let user = json!({"content": turn.question, "role": "user"});
+        let words = json!({"content": turn.answer, "role": "assistant"});
+        let last = json!({"content": "\\\t新問題", "role": "user"});
         let expected = if who == Who::Claude {
             json!({
-                "model": model, "max_tokens": 16000, "output_config": {"effort": "medium"},
-                "messages": [user, {"role": "assistant", "content": reply["content"]},
-                    user, words, user, words, last]
+                "max_tokens": 16000,
+                "messages": [user, {"content": reply["content"], "role": "assistant"},
+                    user, words, user, words, last],
+                "model": model, "output_config": {"effort": "medium"}
             })
         } else {
             json!({
-                "model": model, "store": false, "include": ["reasoning.encrypted_content"],
+                "include": ["reasoning.encrypted_content"],
                 "input": [user, reply["output"][0], reply["output"][1],
-                    user, words, user, words, last]
+                    user, words, user, words, last],
+                "model": model, "store": false
             })
         };
-        let sent = request(who, model, &[turn, other, forgot], "\\\t新問題");
+        let turns = [turn, other, forgot];
+        let sent = request(who, model, &turns, "\\\t新問題");
         assert_eq!(serde_json::from_slice::<Value>(&sent).unwrap(), expected);
         assert_eq!(sent, expected.to_string().as_bytes());
+        assert_eq!(request(who, model, &turns, "\\\t新問題"), sent);
     }
 }
 

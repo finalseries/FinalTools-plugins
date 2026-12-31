@@ -1,9 +1,9 @@
 //! Anthropic's Messages API.
 
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::Serialize;
 use serde_json::Value;
 
-use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn, PRESERVE_ORDER};
+use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn};
 
 pub const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// The shape of the request and the answer this module knows.
@@ -18,39 +18,31 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct OutputConfig {
     effort: &'static str,
 }
 
-struct Request<'a>(History<'a>);
-
-impl Serialize for Request<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(4))?;
-        let config = OutputConfig { effort: "medium" };
-        if *PRESERVE_ORDER {
-            map.serialize_entry("model", self.0.model)?;
-            map.serialize_entry("max_tokens", &MAX_TOKENS)?;
-            map.serialize_entry("output_config", &config)?;
-            map.serialize_entry("messages", &self.0)?;
-        } else {
-            map.serialize_entry("max_tokens", &MAX_TOKENS)?;
-            map.serialize_entry("messages", &self.0)?;
-            map.serialize_entry("model", self.0.model)?;
-            map.serialize_entry("output_config", &config)?;
-        }
-        map.end()
-    }
+#[derive(Serialize)]
+struct Request<'a> {
+    max_tokens: u32,
+    messages: History<'a>,
+    model: &'a str,
+    output_config: OutputConfig,
 }
 
 pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
-    serde_json::to_vec(&Request(History {
+    serde_json::to_vec(&Request {
+        max_tokens: MAX_TOKENS,
+        messages: History {
+            model,
+            turns,
+            question,
+            steps: Steps::AssistantContent,
+        },
         model,
-        turns,
-        question,
-        steps: Steps::AssistantContent,
-    }))
+        output_config: OutputConfig { effort: "medium" },
+    })
     .expect("an Anthropic request contains only JSON values")
 }
 

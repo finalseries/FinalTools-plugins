@@ -1,9 +1,9 @@
 //! OpenAI's Responses API, which xAI has as well.
 
-use serde::ser::{Serialize, SerializeMap, Serializer};
+use serde::Serialize;
 use serde_json::Value;
 
-use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn, PRESERVE_ORDER};
+use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn};
 
 pub const OPENAI: &str = "https://api.openai.com/v1/responses";
 pub const XAI: &str = "https://api.x.ai/v1/responses";
@@ -12,35 +12,27 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     vec![("Authorization", format!("Bearer {key}"))]
 }
 
-struct Request<'a>(History<'a>);
-
-impl Serialize for Request<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(4))?;
-        // The service keeps nothing, so its thoughts come along, sealed.
-        let include = ["reasoning.encrypted_content"];
-        if *PRESERVE_ORDER {
-            map.serialize_entry("model", self.0.model)?;
-            map.serialize_entry("store", &false)?;
-            map.serialize_entry("include", &include)?;
-            map.serialize_entry("input", &self.0)?;
-        } else {
-            map.serialize_entry("include", &include)?;
-            map.serialize_entry("input", &self.0)?;
-            map.serialize_entry("model", self.0.model)?;
-            map.serialize_entry("store", &false)?;
-        }
-        map.end()
-    }
+#[derive(Serialize)]
+struct Request<'a> {
+    include: [&'static str; 1],
+    input: History<'a>,
+    model: &'a str,
+    store: bool,
 }
 
 pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
-    serde_json::to_vec(&Request(History {
+    serde_json::to_vec(&Request {
+        // The service keeps nothing, so its thoughts come along, sealed.
+        include: ["reasoning.encrypted_content"],
+        input: History {
+            model,
+            turns,
+            question,
+            steps: Steps::InputItems,
+        },
         model,
-        turns,
-        question,
-        steps: Steps::InputItems,
-    }))
+        store: false,
+    })
     .expect("a Responses request contains only JSON values")
 }
 

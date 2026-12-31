@@ -6,10 +6,8 @@ mod anthropic;
 mod google;
 mod responses;
 
-use std::sync::LazyLock;
-
 use ft_plugin_guest::core::protocol::Header;
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -113,29 +111,16 @@ pub fn headers(who: Who, key: &str) -> Vec<Header> {
         .collect()
 }
 
-// Other workspace crates can enable serde_json's preserve_order. Match the key order
-// of the former json! objects in either build, without copying the history into Values.
-static PRESERVE_ORDER: LazyLock<bool> = LazyLock::new(|| {
-    let mut map = serde_json::Map::new();
-    map.insert("role".into(), Value::Null);
-    map.insert("content".into(), Value::Null);
-    map.keys().next().unwrap() == "role"
-});
+// As with Google, keep the standalone plug-in's sorted keys for the objects we
+// make, and write the service's steps in their own order.
+#[derive(Serialize)]
+struct Message<T> {
+    content: T,
+    role: &'static str,
+}
 
-struct Message<T>(&'static str, T);
-
-impl<T: Serialize> Serialize for Message<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
-        if *PRESERVE_ORDER {
-            map.serialize_entry("role", self.0)?;
-            map.serialize_entry("content", &self.1)?;
-        } else {
-            map.serialize_entry("content", &self.1)?;
-            map.serialize_entry("role", self.0)?;
-        }
-        map.end()
-    }
+fn message<T>(role: &'static str, content: T) -> Message<T> {
+    Message { content, role }
 }
 
 enum Steps {
@@ -154,11 +139,11 @@ impl Serialize for History<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut seq = serializer.serialize_seq(None)?;
         for turn in self.turns {
-            seq.serialize_element(&Message("user", &turn.question))?;
+            seq.serialize_element(&message("user", &turn.question))?;
             match (turn.steps_for(self.model), &self.steps) {
-                (None, _) => seq.serialize_element(&Message("assistant", &turn.answer))?,
+                (None, _) => seq.serialize_element(&message("assistant", &turn.answer))?,
                 (Some(steps), Steps::AssistantContent) => {
-                    seq.serialize_element(&Message("assistant", steps))?;
+                    seq.serialize_element(&message("assistant", steps))?;
                 }
                 (Some(steps), Steps::InputItems) => {
                     for step in steps {
@@ -167,7 +152,7 @@ impl Serialize for History<'_> {
                 }
             }
         }
-        seq.serialize_element(&Message("user", self.question))?;
+        seq.serialize_element(&message("user", self.question))?;
         seq.end()
     }
 }
