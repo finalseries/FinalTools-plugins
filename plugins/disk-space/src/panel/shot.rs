@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use super::order::{Inside, Orders};
 use super::rings::{colour, slices, Extra, Open};
 use super::source::{Entry, Id, Kind, Reading};
+use super::state::ROWS;
 use ft_plugin_guest::core::ui::Slice;
 
 /// Entries of a folder a name is looked for in.
@@ -32,7 +33,7 @@ pub struct Shot {
     all: Vec<Entry>,
     all_at: At,
     text: String,
-    /// What has the name.
+    /// Matches for the list, plus one to tell whether there are more.
     pub found: Vec<Entry>,
 }
 
@@ -106,7 +107,13 @@ impl Shot {
                 name(e).to_lowercase().contains(text)
             }
         };
-        self.found = self.all.iter().filter(has).cloned().collect();
+        self.found = self
+            .all
+            .iter()
+            .filter(has)
+            .take(ROWS + 1)
+            .cloned()
+            .collect();
         self.text = text.into();
     }
 }
