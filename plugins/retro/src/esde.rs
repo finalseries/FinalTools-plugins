@@ -441,9 +441,38 @@ fn named(kind: &str, line: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.join(" "))
 }
 
-fn art(media: &Path, within: &Path) -> Option<PathBuf> {
-    PICTURES.iter().find_map(|folder| {
-        let place = media.join(folder).join(within);
+struct PictureFolder {
+    path: PathBuf,
+    // Checked only if a game needs this folder.
+    missing: Option<bool>,
+}
+
+fn picture_folders(media: &Path, games: usize) -> [PictureFolder; PICTURES.len()] {
+    PICTURES.map(|name| PictureFolder {
+        path: media.join(name),
+        // With just one game there is no later search to save a folder check for.
+        missing: (games == 1).then_some(false),
+    })
+}
+
+// A folder may allow access to individual files even if we cannot inspect the folder itself.
+fn missing(path: &Path) -> bool {
+    matches!(path.try_exists(), Ok(false))
+}
+
+fn art(folders: &mut [PictureFolder], path: &Path, within: &Path) -> Option<PathBuf> {
+    let stem = if path.is_dir() {
+        within.to_path_buf()
+    } else {
+        within.with_extension("")
+    };
+    // An absolute path or a step back need not stay under the folder when joined.
+    let inside = stem.components().all(|c| matches!(c, Component::Normal(_)));
+    folders.iter_mut().find_map(|folder| {
+        if inside && *folder.missing.get_or_insert_with(|| missing(&folder.path)) {
+            return None;
+        }
+        let place = folder.path.join(&stem);
         // Not `with_extension`: there may be a point in the name.
         let with = |kind: &str| {
             let mut name = place.clone().into_os_string();
@@ -451,10 +480,30 @@ fn art(media: &Path, within: &Path) -> Option<PathBuf> {
             PathBuf::from(name)
         };
         [".png", ".jpg", ".jpeg"]
-            .map(with)
             .into_iter()
+            .map(with)
             .find(|p| p.is_file())
     })
+}
+
+/// ES-DE may have added a folder during the scan. Retry in the original order, even for
+/// games with a lower-priority picture or one from the list.
+fn recheck_art(pictures: &mut [PictureFolder], folder: &Path, games: &mut [Game]) {
+    if !pictures
+        .iter()
+        .any(|p| p.missing == Some(true) && !missing(&p.path))
+    {
+        return;
+    }
+    for p in pictures.iter_mut() {
+        p.missing = Some(false);
+    }
+    for game in games {
+        let within = game.path.strip_prefix(folder).unwrap_or(&game.path);
+        if let Some(picture) = art(pictures, &game.path, within) {
+            game.away.art = Some(picture);
+        }
+    }
 }
 
 /// Where the games are for ES-DE: the person may have told it another folder than EmuDeck's. None without ES-DE, for EmuDeck
@@ -485,6 +534,9 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
             continue;
         }
         let mut list = desk.list(&system.name, &folder);
+        let media = desk.media.join(&system.name);
+        let mut pictures = picture_folders(&media, found.len());
+        let first = all.len();
         for path in found {
             let by = known_by(&path);
             // Two consoles may be in one folder.
@@ -496,13 +548,7 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
                 continue;
             }
             let within = path.strip_prefix(&folder).unwrap_or(&path);
-            let is_folder = path.is_dir();
-            let stem = if is_folder {
-                within.to_path_buf()
-            } else {
-                within.with_extension("")
-            };
-            let art = art(&desk.media.join(&system.name), &stem);
+            let art = art(&mut pictures, &path, within);
             let id = format!(
                 "{}\n{}",
                 system.name,
@@ -523,6 +569,7 @@ pub fn games(deck: &EmuDeck) -> Vec<Game> {
                 path,
             });
         }
+        recheck_art(&mut pictures, &folder, &mut all[first..]);
     }
     all
 }
@@ -902,6 +949,45 @@ pub mod tests {
         fs::remove_dir_all(deck.own.join("EmulationStation-DE")).unwrap();
         assert_eq!(super::games(&deck), []);
         assert!(start(&deck, "psp", &games[3].path).is_err());
+    }
+
+    #[test]
+    fn automatic_pictures_take_precedence_when_a_folder_appears() {
+        let own = Temporary::new();
+        let deck = deck(&own);
+        let folder = deck.games.join("psx");
+        let listed = folder.join("listed.png");
+        fs::write(&listed, []).unwrap();
+        fs::write(
+            folder.join("gamelist.xml"),
+            "<game><path>./alone.bin</path><image>./listed.png</image></game>",
+        )
+        .unwrap();
+        let alone = || {
+            games(&deck)
+                .into_iter()
+                .find(|g| g.name == "alone")
+                .unwrap()
+        };
+        let mut game = alone();
+        assert_eq!(game.away.art, Some(listed));
+
+        let media = own.0.join("media/psx");
+        let mut pictures = picture_folders(&media, 2);
+        assert_eq!(art(&mut pictures, &game.path, Path::new("alone.bin")), None);
+        assert!(pictures.iter().all(|p| p.missing == Some(true)));
+        let second = media.join("box2dfront/alone.png");
+        fs::create_dir_all(second.parent().unwrap()).unwrap();
+        fs::write(&second, []).unwrap();
+        recheck_art(&mut pictures, &folder, std::slice::from_mut(&mut game));
+        assert_eq!(game.away.art, Some(second));
+
+        // A fresh scan must see the higher-priority folder and prefer jpg to jpeg.
+        let cover = media.join("covers/alone.jpg");
+        fs::create_dir_all(cover.parent().unwrap()).unwrap();
+        fs::write(cover.with_extension("jpeg"), []).unwrap();
+        fs::write(&cover, []).unwrap();
+        assert_eq!(alone().away.art, Some(cover));
     }
 
     #[test]
