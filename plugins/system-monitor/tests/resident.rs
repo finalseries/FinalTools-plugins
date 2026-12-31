@@ -77,6 +77,7 @@ fn it_stays_and_comes_back_each_way() {
     let resident = person.resident;
     person.presses(&t(words::PROCESSES));
     for way in ["icon", "menu", "keys", "again", "FinalTools"] {
+        person.is_the_active_one();
         person.searches(&t(words::SEARCH), "7f3a9c52");
         let mut run = person.leaves();
         run.wait(seconds(3), |a| *a == Action::Close);
