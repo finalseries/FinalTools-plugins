@@ -31,11 +31,13 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
+    VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
-    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
+    GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+    RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -121,7 +123,10 @@ enum Phase {
     Hidden,
     /// There, but not to be seen: it may not be files that are dragged.
     Waits,
+    /// The files are over it.
     Seen,
+    /// They were, and may come back: it is there for as long as Ctrl is held.
+    Stays,
 }
 
 /// A ring that is seen, or what is left of one.
@@ -164,6 +169,8 @@ struct State {
     is_quiet: bool,
     /// When everything moved last.
     moved: Instant,
+    /// Whether this key or button is down.
+    held: fn(u16) -> bool,
 }
 
 /// Which of the two.
@@ -219,25 +226,67 @@ unsafe fn open(hears: Box<dyn Hears>, heard: Receiver<Do>) -> Result<IDropTarget
             chosen: None,
             is_quiet: false,
             moved: Instant::now(),
+            held,
         }));
         let target: IDropTarget = Target.into();
         RegisterDragDrop(ring, &target)?;
-        listen(RIDEV_INPUTSINK, ring)?;
+        listen(MOUSE, RIDEV_INPUTSINK, ring)?;
         Ok(target)
     }
 }
 
+/// Their numbers among what is listened to.
+const MOUSE: u16 = 2;
+const KEYS: u16 = 6;
+
 /// # Safety
 /// `ring` is of this thread.
-unsafe fn listen(how: windows::Win32::UI::Input::RAWINPUTDEVICE_FLAGS, ring: HWND) -> Result<()> {
-    let mouse = RAWINPUTDEVICE {
+unsafe fn listen(what: u16, how: RAWINPUTDEVICE_FLAGS, ring: HWND) -> Result<()> {
+    let device = RAWINPUTDEVICE {
         usUsagePage: 1,
-        usUsage: 2,
+        usUsage: what,
         dwFlags: how,
         hwndTarget: ring,
     };
     // SAFETY: the list is there for the call.
-    unsafe { RegisterRawInputDevices(&[mouse], size_of::<RAWINPUTDEVICE>() as u32) }
+    unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
+}
+
+/// The window of this process that hears the keyboard. There is one at most, whoever asked last.
+fn who_hears_keys() -> Option<HWND> {
+    let each = size_of::<RAWINPUTDEVICE>() as u32;
+    let mut needs = 0;
+    // SAFETY: only the number is asked for.
+    unsafe { GetRegisteredRawInputDevices(None, &mut needs, each) };
+    loop {
+        let mut all = vec![RAWINPUTDEVICE::default(); needs as usize + 1];
+        let had = all.len() as u32;
+        needs = had;
+        // SAFETY: no more is written than there is room for.
+        let count =
+            unsafe { GetRegisteredRawInputDevices(Some(all.as_mut_ptr()), &mut needs, each) };
+        if let Some(all) = all.get(..count as usize) {
+            let keys = all.iter().find(|d| (d.usUsagePage, d.usUsage) == (1, KEYS));
+            return keys.map(|d| d.hwndTarget);
+        }
+        if needs <= had {
+            // It is not for want of room. What is not known is taken for another's.
+            return Some(HWND::default());
+        }
+    }
+}
+
+/// Whether the ring hears the keyboard. Another window that does keeps it, and then Esc is only asked for.
+fn hears_keys(ring: HWND, hears: bool) {
+    let who = who_hears_keys();
+    // SAFETY: a window of this thread.
+    let _ = unsafe {
+        match who {
+            None if hears => listen(KEYS, RIDEV_INPUTSINK, ring),
+            Some(who) if !hears && who == ring => listen(KEYS, RIDEV_REMOVE, HWND::default()),
+            _ => return,
+        }
+    };
 }
 
 /// # Safety
@@ -250,7 +299,8 @@ unsafe fn run(ring: HWND, target: IDropTarget) {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        let _ = listen(RIDEV_REMOVE, HWND::default());
+        let _ = listen(MOUSE, RIDEV_REMOVE, HWND::default());
+        hears_keys(ring, false);
         let _ = RevokeDragDrop(ring);
         drop(target);
         for window in with(|s| s.windows) {
@@ -263,11 +313,11 @@ unsafe fn run(ring: HWND, target: IDropTarget) {
 
 unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
-        WM_INPUT => {
-            if let Some(buttons) = mouse(HRAWINPUT(l.0 as _)) {
-                moved(buttons);
-            }
-        }
+        WM_INPUT => match input(HRAWINPUT(l.0 as _)) {
+            Some(Input::Mouse(buttons)) => moved(buttons),
+            Some(Input::Esc) => escaped(),
+            None => {}
+        },
         TOLD => {
             while let Ok(what) = with(|s| s.heard.try_recv()) {
                 match what {
@@ -281,7 +331,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
         AWAY => {
             // Another drag may have begun since.
-            if with(|s| s.phase != Phase::Seen) {
+            if with(|s| !matches!(s.phase, Phase::Seen | Phase::Stays)) {
                 hide();
             }
             return LRESULT(0);
@@ -312,8 +362,14 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
     unsafe { DefWindowProcW(window, message, w, l) }
 }
 
-/// The buttons that went down or up with it. None if it was no mouse.
-fn mouse(input: HRAWINPUT) -> Option<u32> {
+enum Input {
+    /// The buttons that went down or up with it.
+    Mouse(u32),
+    /// It went down. Of other keys nothing is kept.
+    Esc,
+}
+
+fn input(input: HRAWINPUT) -> Option<Input> {
     let mut raw = RAWINPUT::default();
     let mut size = size_of::<RAWINPUT>() as u32;
     let head = size_of::<RAWINPUTHEADER>() as u32;
@@ -326,10 +382,16 @@ fn mouse(input: HRAWINPUT) -> Option<u32> {
             &mut size,
             head,
         );
-        if got == u32::MAX || raw.header.dwType != RIM_TYPEMOUSE.0 {
+        if got == u32::MAX {
             return None;
         }
-        Some(raw.data.mouse.Anonymous.Anonymous.usButtonFlags.into())
+        if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
+            let key = raw.data.keyboard;
+            let is_esc = key.VKey == VK_ESCAPE.0 && u32::from(key.Flags) & RI_KEY_BREAK == 0;
+            return is_esc.then_some(Input::Esc);
+        }
+        let buttons = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
+        (raw.header.dwType == RIM_TYPEMOUSE.0).then(|| Input::Mouse(buttons.into()))
     }
 }
 
@@ -340,17 +402,37 @@ fn pointer() -> POINT {
     at
 }
 
-fn moved(buttons: u32) {
+fn held(key: u16) -> bool {
     // SAFETY: only asks.
-    let is_swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    let (down, up) = if is_swapped {
+    unsafe { GetAsyncKeyState(key.into()) < 0 }
+}
+
+/// Whether the right button is the one that drags.
+fn is_swapped() -> bool {
+    // SAFETY: only asks.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// Whether the files are still dragged, and with Ctrl.
+fn goes_on(held: fn(u16) -> bool) -> bool {
+    let button = if is_swapped() { VK_RBUTTON } else { VK_LBUTTON };
+    held(VK_CONTROL.0) && held(button.0) && !held(VK_ESCAPE.0)
+}
+
+/// Away from the ring only this tells that the drag was given up, and it may be too short to be asked for.
+fn escaped() {
+    if with(|s| s.phase == Phase::Stays) {
+        hide();
+    }
+}
+
+fn moved(buttons: u32) {
+    let (down, up) = if is_swapped() {
         (RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP)
     } else {
         (RI_MOUSE_BUTTON_1_DOWN, RI_MOUSE_BUTTON_1_UP)
     };
     if buttons & down != 0 {
-        // SAFETY: only asks.
-        let held = |key: u16| unsafe { GetAsyncKeyState(key.into()) } < 0;
         let others = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
         let is_meant = held(VK_CONTROL.0) && !others.iter().any(|key| held(key.0));
         let at = is_meant.then(pointer);
@@ -360,8 +442,8 @@ fn moved(buttons: u32) {
     let phase = with(|s| s.phase);
     if buttons & up != 0 {
         with(|s| s.down = None);
-        // Once it is seen, the drag says itself how it ends.
-        if phase == Phase::Waits {
+        // While files are over it, the drag says itself how it ends.
+        if matches!(phase, Phase::Waits | Phase::Stays) {
             hide();
         }
         return;
@@ -444,7 +526,8 @@ fn screen(at: POINT) -> ((i32, i32, i32, i32), f32) {
 
 /// There is no ring any more. One that is seen fades, and is no place for files while it does.
 fn hide() {
-    let (ring, fades) = with(|s| {
+    let (ring, fades, stayed) = with(|s| {
+        let stayed = s.phase == Phase::Stays;
         s.phase = Phase::Hidden;
         s.files = Vec::new();
         s.chosen = None;
@@ -453,8 +536,11 @@ fn hide() {
             disc.motion.goes();
             disc.reach = None;
         }
-        (s.windows[RING], disc.is_some())
+        (s.windows[RING], disc.is_some(), stayed)
     });
+    if stayed {
+        hears_keys(ring, false);
+    }
     is_there(ring, false);
     if !fades {
         // SAFETY: a window of this thread.
@@ -479,6 +565,10 @@ enum Turn {
 }
 
 fn moves() {
+    // When Ctrl is let go is not told, but asked.
+    if with(|s| s.phase == Phase::Stays && !goes_on(s.held)) {
+        hide();
+    }
     let turns = with(|s| {
         let now = Instant::now();
         let seconds = now.duration_since(s.moved).as_secs_f32();
@@ -787,7 +877,24 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let files = files(data.ok()?);
+        let (ring, stayed) = with(|s| (s.windows[RING], s.phase == Phase::Stays));
+        if stayed {
+            hears_keys(ring, false);
+        }
         let (ring, takes) = with(|s| {
+            if s.phase == Phase::Stays {
+                // Unless it is seen again, it goes.
+                s.phase = Phase::Waits;
+                if !goes_on(s.held) {
+                    // Nobody asked since whether Ctrl is held.
+                    return (s.windows[RING], false);
+                }
+                if s.files == files {
+                    // It is still there, and stays as it is.
+                    s.phase = Phase::Seen;
+                    return (s.windows[RING], true);
+                }
+            }
             let mut parts = match files.is_empty() {
                 true => Vec::new(),
                 false => s.hears.offers(&files),
@@ -833,7 +940,20 @@ impl IDropTarget_Impl for Target_Impl {
     }
 
     fn DragLeave(&self) -> Result<()> {
-        hide();
+        chooses(None);
+        // It is called when the drag ends as well.
+        let (ring, stays) = with(|s| {
+            let stays = s.phase == Phase::Seen && goes_on(s.held);
+            if stays {
+                s.phase = Phase::Stays;
+            }
+            (s.windows[RING], stays)
+        });
+        if stays {
+            hears_keys(ring, true);
+        } else {
+            hide();
+        }
         Ok(())
     }
 
@@ -858,5 +978,188 @@ impl IDropTarget_Impl for Target_Impl {
         drops();
         with(|s| s.hears.chosen(files, id));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
+
+    use super::*;
+
+    static CTRL: AtomicBool = AtomicBool::new(true);
+    static BUTTON: AtomicBool = AtomicBool::new(true);
+    static ESC: AtomicBool = AtomicBool::new(false);
+
+    fn pretends(key: u16) -> bool {
+        match key {
+            k if k == VK_CONTROL.0 => CTRL.load(SeqCst),
+            k if k == VK_ESCAPE.0 => ESC.load(SeqCst),
+            _ => BUTTON.load(SeqCst),
+        }
+    }
+
+    struct One;
+
+    impl Hears for One {
+        fn offers(&self, files: &[PathBuf]) -> Vec<Part> {
+            if files[0].ends_with("text.rs") {
+                return Vec::new();
+            }
+            vec![Part {
+                id: 7,
+                name: "JPG".into(),
+                note: String::new(),
+                way: 0,
+            }]
+        }
+
+        fn chosen(&self, _: Vec<PathBuf>, _: u8) {}
+    }
+
+    /// The timer is not waited for.
+    fn later() -> bool {
+        for _ in 0..80 {
+            with(|s| s.moved -= Duration::from_millis(16));
+            moves();
+        }
+        with(|s| s.discs[RING].is_some())
+    }
+
+    #[test]
+    fn it_stays_until_ctrl_is_let_go() {
+        // SAFETY: the thread is the test's own, and has all of it.
+        unsafe {
+            let (_words, heard) = channel();
+            let target = open(Box::new(One), heard).unwrap();
+            with(|s| s.held = pretends);
+            let path = |name: &str| {
+                let file = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(name);
+                let item: IShellItem =
+                    SHCreateItemFromParsingName(&HSTRING::from(file.as_os_str()), None).unwrap();
+                let data: IDataObject = item.BindToHandler(None, &BHID_DataObject).unwrap();
+                data
+            };
+            let (data, other) = (path("Cargo.toml"), path("src\\lib.rs"));
+            let useless = path("src\\text.rs");
+            let at = POINTL { x: 300, y: 300 };
+            let enters = |data: &IDataObject| {
+                let mut effect = DROPEFFECT_COPY;
+                target
+                    .DragEnter(data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_COPY);
+                assert!(with(|s| s.phase == Phase::Seen));
+            };
+            let opened = || with(|s| s.discs[RING].as_ref().map(|d| d.opened));
+            let begins = || {
+                CTRL.store(true, SeqCst);
+                BUTTON.store(true, SeqCst);
+                ESC.store(false, SeqCst);
+                wait_at(POINT { x: 300, y: 300 });
+                enters(&data);
+            };
+
+            // Out of it and back again: it is the same ring, and still takes them. The keyboard is heard meanwhile only.
+            let [ring, after] = with(|s| s.windows);
+            begins();
+            let first = opened();
+            assert_eq!(who_hears_keys(), None);
+            target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(ring));
+            assert!(later());
+            enters(&data);
+            assert_eq!(who_hears_keys(), None);
+            assert_eq!(opened(), first);
+            // Over it Ctrl may be let go before the button.
+            CTRL.store(false, SeqCst);
+            assert!(later());
+            target.DragLeave().unwrap();
+            assert!(!later());
+
+            // Away from it Ctrl, the button and Esc each end it.
+            for (key, is_down) in [(&CTRL, false), (&BUTTON, false), (&ESC, true)] {
+                begins();
+                target.DragLeave().unwrap();
+                assert!(later());
+                key.store(is_down, SeqCst);
+                assert!(!later());
+                assert!(with(|s| s.phase == Phase::Hidden && s.files.is_empty()));
+            }
+
+            // Another window that hears the keyboard goes on to.
+            listen(KEYS, RIDEV_INPUTSINK, after).unwrap();
+            begins();
+            target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(after));
+            CTRL.store(false, SeqCst);
+            assert!(!later());
+            assert_eq!(who_hears_keys(), Some(after));
+            listen(KEYS, RIDEV_REMOVE, HWND::default()).unwrap();
+
+            // However much else is listened to.
+            let many: Vec<_> = (1..=40)
+                .map(|n| RAWINPUTDEVICE {
+                    usUsagePage: 0xFF00,
+                    usUsage: n,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: after,
+                })
+                .collect();
+            RegisterRawInputDevices(&many, size_of::<RAWINPUTDEVICE>() as u32).unwrap();
+            begins();
+            target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(ring));
+            CTRL.store(false, SeqCst);
+            assert!(!later());
+            assert_eq!(who_hears_keys(), None);
+
+            // Mouse messages may come before the timer.
+            begins();
+            target.DragLeave().unwrap();
+            moved(if is_swapped() {
+                RI_MOUSE_BUTTON_2_UP
+            } else {
+                RI_MOUSE_BUTTON_1_UP
+            });
+            assert!(!later());
+
+            // Esc may be too short for anything but its message.
+            begins();
+            target.DragLeave().unwrap();
+            escaped();
+            assert!(!later());
+
+            // Neither files that come back after Ctrl was let go are taken, nor others there is nothing to do with.
+            let refuses = |data: &IDataObject| {
+                let mut effect = DROPEFFECT_COPY;
+                target
+                    .DragEnter(data, MODIFIERKEYS_FLAGS(0), at, &mut effect)
+                    .unwrap();
+                assert_eq!(effect, DROPEFFECT_NONE);
+                hear(with(|s| s.windows[RING]), AWAY, WPARAM(0), LPARAM(0));
+                assert!(with(|s| s.phase == Phase::Hidden));
+                assert!(!later());
+            };
+            begins();
+            target.DragLeave().unwrap();
+            CTRL.store(false, SeqCst);
+            refuses(&data);
+            begins();
+            target.DragLeave().unwrap();
+            refuses(&useless);
+
+            // Other files are not taken for those that left.
+            begins();
+            target.DragLeave().unwrap();
+            enters(&other);
+            assert!(with(|s| s.files[0].ends_with("lib.rs")));
+
+            PostQuitMessage(0);
+            run(with(|s| s.windows[RING]), target);
+        }
     }
 }

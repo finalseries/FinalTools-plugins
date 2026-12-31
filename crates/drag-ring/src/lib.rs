@@ -2,11 +2,12 @@
 //! offers is asked of whoever started it, and what was chosen is told; the files themselves are never touched here, and who
 //! they were dragged from is told that they were copied, so it leaves them where they are.
 //!
-//! Ctrl has to be down before the drag begins. Pressed later it is what it always was: a copy.
+//! Ctrl has to be down before the drag begins. Pressed later it is what it always was: a copy. The ring is there for as long as
+//! Ctrl is held, wherever the files are dragged meanwhile.
 //!
 //! The mouse is only listened to (Raw Input), never held up: a hook would have the whole computer wait for this process at each
-//! move. The ring is a window that nobody sees until files are over it, as only then it is known that there are any. It never
-//! takes the focus.
+//! move. Of the keyboard only Esc is heard, and only while the ring waits for files that left it. The ring is a window that
+//! nobody sees until files are over it, as only then it is known that there are any. It never takes the focus.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
