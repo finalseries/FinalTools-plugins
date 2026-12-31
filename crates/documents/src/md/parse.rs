@@ -6,6 +6,7 @@ use std::ops::Range;
 use pulldown_cmark::{
     Alignment, BrokenLink, CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag,
 };
+use saphyr_parser::Event as Yaml;
 
 use super::ast::*;
 
@@ -159,124 +160,70 @@ fn key(name: &str) -> String {
     words.join(" ").to_lowercase()
 }
 
+/// Longer ones are no settings.
+const MOST_SETTINGS: usize = 1 << 20;
+
 /// The length of the front matter: the lines between two `---` a file may begin with. What is no list of settings is a
 /// text between two lines.
 fn front(text: &str) -> usize {
     let Some(rest) = text.strip_prefix("---\n") else {
         return 0;
     };
-    // After an empty line it is more likely a text, or a heading over the second line.
-    let apart = rest.lines().next().is_some_and(|l| l.trim().is_empty());
-    let mut at = 4;
-    let (mut named, mut takes_list, mut blank, mut words) = (false, false, false, false);
-    // What values and names are known by further down: `&word`.
-    let mut known = std::collections::HashSet::new();
+    let (mut at, mut blank) = (0, false);
     for line in rest.split_inclusive('\n') {
+        if matches!(line.trim_end(), "---" | "...") {
+            let inside = &rest[..at];
+            // After an empty line it is more likely a text, or a heading over the second line.
+            let apart = inside.lines().next().is_some_and(|l| l.trim().is_empty());
+            let fits = settings(inside).is_some_and(|words| !apart || !blank && !words);
+            return if fits { 4 + at + line.len() } else { 0 };
+        }
+        blank = line.trim().is_empty();
         at += line.len();
-        let line = line.trim_end();
-        if matches!(line, "---" | "...") {
-            let is_text = !named || apart && (blank || words);
-            return if is_text { 0 } else { at };
+        if at > MOST_SETTINGS {
+            break;
         }
-        blank = line.is_empty();
-        if blank || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let fits = match line.chars().next() {
-            // More of the setting above.
-            Some(' ' | '\t' | ']' | '}') => named,
-            Some('-') if line == "-" || line.starts_with("- ") => takes_list,
-            _ => {
-                let Some((name, value)) = setting(line, &known) else {
-                    return 0;
-                };
-                named = true;
-                takes_list = value.is_empty() || value.starts_with(['#', '&', '!']);
-                words |= !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_-.\"'".contains(c));
-                true
-            }
-        };
-        if !fits {
-            return 0;
-        }
-        let marks = line.split_whitespace();
-        known.extend(marks.filter_map(|word| word.strip_prefix('&')));
     }
     0
 }
 
-/// `name: value`, or a name with its value below. A name may have a colon too: in quotes, or with no space after it.
-fn setting<'a>(
-    mut line: &'a str,
-    known: &std::collections::HashSet<&str>,
-) -> Option<(&'a str, &'a str)> {
-    // The type of the name, as in `!!str name: value`, and what others know it by.
-    while line.starts_with(['!', '&']) {
-        let (word, rest) = line.split_once([' ', '\t'])?;
-        let fits = |c: char| c.is_ascii_alphanumeric() || "!-_.:/%,<>".contains(c);
-        if word == "&" || !word[1..].chars().all(fits) {
-            return None;
+/// Whether a name in these settings is more than a word a program knows. None when they are no settings.
+fn settings(yaml: &str) -> Option<bool> {
+    let (mut depth, mut is_name, mut names, mut words) = (0, true, 0, false);
+    for event in saphyr_parser::Parser::new_from_str(yaml) {
+        let event = event.ok()?.0;
+        match event {
+            Yaml::MappingEnd | Yaml::SequenceEnd => {
+                depth -= 1;
+                continue;
+            }
+            Yaml::MappingStart(..) if depth == 0 => {}
+            Yaml::MappingStart(..) | Yaml::SequenceStart(..) if depth == 1 && !is_name => {}
+            Yaml::Scalar(..) | Yaml::Alias(_) if depth == 1 && !is_name => {}
+            Yaml::Scalar(ref name, ..) if depth == 1 && !name.is_empty() => {
+                let known = |c: char| c.is_ascii_alphanumeric() || "_-.:".contains(c);
+                words |= !name.chars().all(known);
+                names += 1;
+            }
+            Yaml::Alias(_) if depth == 1 => names += 1,
+            Yaml::MappingStart(..)
+            | Yaml::SequenceStart(..)
+            | Yaml::Scalar(..)
+            | Yaml::Alias(_)
+                if depth < 2 =>
+            {
+                return None;
+            }
+            _ => {}
         }
-        line = rest.trim_start();
-    }
-    // A name that was said before: `*word :`, with a space before the colon. Else a star is of Markdown.
-    let other = line
-        .strip_prefix('*')
-        .and_then(|l| l.split_whitespace().next());
-    let other = other
-        .filter(|word| known.contains(word))
-        .map(|w| 1 + w.len());
-    // As is what other lines begin with.
-    if other.is_none() && line.starts_with(|c| "[]{}>|*%@`,".contains(c)) {
-        return None;
-    }
-    let quoted = other.is_some() || line.starts_with(['"', '\'']);
-    let name = other.unwrap_or_else(|| if quoted { quoted_len(line) } else { 0 });
-    let ends_name = |at: usize| {
-        let named = at > 0 && (!quoted || line[name..at].trim().is_empty());
-        named && (at + 1 == line.len() || line[at + 1..].starts_with([' ', '\t']))
-    };
-    let mut colons = line[name..].match_indices(':').map(|(at, _)| name + at);
-    let at = colons.find(|at| ends_name(*at))?;
-    let value = line[at + 1..].trim();
-    is_value(value).then_some((&line[..at], value))
-}
-
-/// Whether it may be all that a setting is on its line. Words with one more `: ` in them are of a text.
-fn is_value(value: &str) -> bool {
-    let is_note = |rest: &str| {
-        rest.trim().is_empty()
-            || rest.starts_with([' ', '\t']) && rest.trim_start().starts_with('#')
-    };
-    match value.chars().next() {
-        // What goes on in the next lines has no end here.
-        Some('"' | '\'') => is_note(&value[quoted_len(value)..]),
-        Some('[' | '{' | '|' | '>' | '&' | '*' | '!' | '#') | None => true,
-        Some('@' | '`' | '%') => false,
-        Some(_) => {
-            let note = [" #", "\t#"].iter().filter_map(|n| value.find(n)).min();
-            let words = value[..note.unwrap_or(value.len())].trim_end();
-            !words.ends_with(':') && !words.contains(": ") && !words.contains(":\t")
+        if depth == 1 {
+            is_name = !is_name;
+        }
+        if matches!(event, Yaml::MappingStart(..) | Yaml::SequenceStart(..)) {
+            depth += 1;
         }
     }
-}
-
-/// The length of the quoted text a line begins with.
-fn quoted_len(line: &str) -> usize {
-    let mut all = line.char_indices().peekable();
-    let Some((_, quote)) = all.next() else {
-        return 0;
-    };
-    while let Some((at, c)) = all.next() {
-        if c == '\\' && quote == '"' {
-            all.next();
-        } else if c == quote && (quote == '"' || all.next_if(|&(_, c)| c == quote).is_none()) {
-            return at + 1;
-        }
-    }
-    line.len()
+    (names > 0).then_some(words)
 }
 
 /// Whether a text is only addresses of links, of which nothing is shown.
