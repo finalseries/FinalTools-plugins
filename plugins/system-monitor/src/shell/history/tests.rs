@@ -194,6 +194,24 @@ fn it_is_off_until_it_is_switched_on_and_nothing_is_asked(cx: &mut TestAppContex
     assert_eq!(both.count(), 1);
 }
 
+/// SM-EDGE-1006: said in the settings it counts there, and is asked again on the other page.
+#[gpui::test]
+fn that_the_disk_may_be_woken_counts_until_the_page_is_left(cx: &mut TestAppContext) {
+    let both = Both::new(Stage::new(), Page::Settings, cx);
+    both.shell.update_in(both.cx, |s, window, cx| {
+        for (here, there) in [
+            (Page::Settings, Page::History),
+            (Page::History, Page::Settings),
+        ] {
+            s.wake_for_history(cx);
+            s.begin_or_end_looking(window, cx);
+            assert_eq!(s.history.is_let, Some(here));
+            s.go(there, window, cx);
+            assert_eq!(s.history.is_let, None);
+        }
+    });
+}
+
 #[gpui::test]
 fn each_minute_is_found_and_told_with_what_was_busiest(cx: &mut TestAppContext) {
     let stage = Stage::new();

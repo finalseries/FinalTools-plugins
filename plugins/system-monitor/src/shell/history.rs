@@ -105,7 +105,7 @@ pub struct History {
     seen: Option<Seen>,
     /// The disk is asleep, and the person has not said yet that it may be woken for this; or has.
     waits: bool,
-    is_let: bool,
+    is_let: Option<Page>,
     pub flow: Flow,
     told: Option<Plan>,
     /// The other process was asked to look at it again, because something of it cannot be read.
@@ -137,7 +137,7 @@ impl Default for History {
             busiest: None,
             seen: None,
             waits: false,
-            is_let: false,
+            is_let: None,
             flow: Flow::default(),
             told: None,
             is_doubted: false,
@@ -216,7 +216,7 @@ impl History {
         (self.version, self.is_read, self.failed) = (None, false, None);
         self.index = Arc::default();
         (self.strips, self.seen, self.busiest, self.there) = (None, None, None, None);
-        (self.waits, self.is_let, self.is_doubted) = (false, false, false);
+        (self.waits, self.is_doubted) = (false, false);
     }
 }
 
@@ -241,12 +241,11 @@ impl Shell {
     /// The page has come up, or is not to be seen any more.
     pub(super) fn begin_or_end_history(&mut self, cx: &mut Context<Self>) {
         if self.page != Page::History {
-            // In the settings, too, it was said that the disk may be woken.
-            let is_let = self.history.is_let && self.page == Page::Settings;
             self.history.close();
-            self.history.is_let = is_let;
             self.history.word = SharedString::default();
         }
+        // It was said for the page it was said on, and only until that is left.
+        self.history.is_let.take_if(|on| *on != self.page);
         if !self.shows_history() {
             return;
         }
@@ -260,7 +259,7 @@ impl Shell {
 
     /// The person has said that the disk may be woken.
     fn wake_for_history(&mut self, cx: &mut Context<Self>) {
-        self.history.is_let = true;
+        self.history.is_let = Some(self.page);
         self.history.waits = false;
         self.begin_or_end_history(cx);
         // What was chosen while it slept.
@@ -291,10 +290,10 @@ impl Shell {
     fn may_read_history(&self) -> bool {
         #[cfg(feature = "trial")]
         if crate::trial::wants("history-asleep") {
-            return self.history.is_let;
+            return self.history.is_let.is_some();
         }
         let letter = letter(self.ending.folder.path());
-        let Some(letter) = letter.filter(|_| !self.history.is_let) else {
+        let Some(letter) = letter.filter(|_| self.history.is_let.is_none()) else {
             return true;
         };
         let hub = self.reader.hub.as_ref();
