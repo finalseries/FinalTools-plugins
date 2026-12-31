@@ -634,6 +634,36 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     assert_eq!(say(&["one", "two"], cx), "one two");
 }
 
+/// SM-REQ-114: what became of something is there for its time, although the page that broke down with it is tried again at once.
+#[gpui::test]
+fn trying_a_page_again_takes_no_other_news_away(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    shell.update(cx, |s, cx| {
+        s.say("done".into(), cx);
+        s.broke(Page::About);
+    });
+    cx.run_until_parked();
+    let said = |cx: &mut VisualTestContext| shell.update(cx, |s, _| s.aloud.said().to_string());
+    let both = said(cx);
+    let broken = words::PAGE_FAILED.with(&[&Page::About.name().text()]);
+    assert!(
+        both.starts_with("done ") && both.contains(&*broken),
+        "{both}"
+    );
+    shell.update(cx, |s, cx| s.retry_page(Page::About, cx));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor()
+        .advance_clock(NEWS_STAY - Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), both);
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert_eq!(said(cx), "");
+}
+
 /// SM-REQ-114, 529: a screen reader is told that there is something new, and asks for it a little later.
 #[gpui::test]
 fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
