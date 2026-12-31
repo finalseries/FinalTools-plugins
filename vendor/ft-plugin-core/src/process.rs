@@ -34,7 +34,10 @@ pub enum ToProcess {
     /// `settings`: it shows the plug-in's settings in 我的扩展 ([`crate::protocol::ToPlugin::SettingsOpen`]); where it does not, they belong
     /// in the panel. `moving`: it plays a picture around a gauge ([`crate::protocol::Gauge::moving`]), in a layout
     /// ([`crate::blocks::Kind::Moving`]) and in the settings ([`crate::settings::Look::Moving`]); one from before it would end the plug-in for
-    /// the first, and leaves the other two out.
+    /// the first, and leaves the other two out. `rings`: it draws [`crate::ui::Kind::Rings`]. `stays`: whether the plug-in, whose manifest has
+    /// `may_stay`, is kept running now. Without it, this host keeps no such plug-in, and would end one for asking. `answers`: it asks
+    /// the plug-in ([`ToProcess::Ask`]) and shows what it says. `pastes`: it takes [`crate::protocol::FromPlugin::Paste`] and draws
+    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either.
     Hello {
         api: u32,
         data_dir: String,
@@ -56,7 +59,15 @@ pub enum ToProcess {
         #[serde(default)]
         moving: bool,
         #[serde(default)]
+        rings: bool,
+        #[serde(default)]
+        answers: bool,
+        #[serde(default)]
+        pastes: bool,
+        #[serde(default)]
         host: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stays: Option<bool>,
     },
     /// The person changed the theme.
     Theme { dark: bool },
@@ -65,12 +76,35 @@ pub enum ToProcess {
     Shown,
     /// The person did this on the plug-in's strip, which offered it.
     Strip(Act),
+    /// What the plug-in, whose manifest has `answers`, has to say to `text`, with no panel open for it: the answer is
+    /// [`crate::protocol::FromPlugin::Answer`] with the same number, which is a higher one each time. `text` has no white space at
+    /// either end and is of at most [`MAX_ASK`] characters. The newest is the one that counts: the text of one before it is no longer
+    /// there. An SDK from before it passes it over, and says nothing.
+    Ask { ask: u32, text: String, from: AskFrom },
     /// The person is about to remove the plug-in, whose manifest has a `removal`, and no panel opens: it says what stays behind
     /// and asks what it has to in a window of its own, and answers with [`crate::protocol::FromPlugin::Removal`] once that is done.
     /// However long the person takes over it, this message is handled when the window is up.
     Removing,
+    /// Whether the plug-in is kept running, from now on: the person said so in 我的扩展, or this answers a
+    /// [`crate::protocol::FromPlugin::Stay`]. Then it is how it is, which is as before where that could not be written down.
+    Stays { on: bool },
     /// End now. Sent whether or not the plug-in is at work; soon after it the host ends the process itself.
     Quit,
+}
+
+/// Characters of what a plug-in is asked about.
+pub const MAX_ASK: usize = crate::manifest::MAX_ATTACHED as usize;
+
+/// Where the text of an [`ToProcess::Ask`] is from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskFrom {
+    /// The person brought it along: selected or copied before the input window came up.
+    Attached,
+    /// Typed, without a keyword.
+    Typed,
+    /// Typed after the plug-in's keyword.
+    Keyword,
 }
 
 /// Plug-in to host, about the process.
@@ -185,12 +219,12 @@ mod tests {
     #[test]
     fn an_older_hello_offers_only_the_original_fields() {
         let hello: ToProcess = serde_json::from_str(r#"{"type":"hello","api":2,"data_dir":"test","dark":false,"strip":true}"#).unwrap();
-        assert!(matches!(hello,ToProcess::Hello{strip:true,blocks:false,..}));
+        assert!(matches!(hello,ToProcess::Hello{strip:true,blocks:false,answers:false,pastes:false,stays:None,..}));
     }
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

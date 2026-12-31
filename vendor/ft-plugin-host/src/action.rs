@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ft_plugin_core::protocol::{FileId, Gauge, Header, Level, Method, PictureId, RequestId};
+use ft_plugin_core::protocol::{Answer, FileId, Gauge, Header, Level, Method, PictureId, RequestId};
 use ft_plugin_core::settings::Page;
 use ft_plugin_core::strip::Strip;
 use ft_plugin_core::ui::Tree;
@@ -52,6 +52,9 @@ pub enum Action {
     /// 打开所在文件夹: open the folder of the file at `path`, one this plug-in wrote, with the file selected
     /// (`SHOpenFolderAndSelectItems`); never the file itself. At most one for each event.
     Reveal { path: PathBuf },
+    /// Close the panel and the input window, put this on the clipboard and paste it once where the person was before
+    /// ([`ft_plugin_core::protocol::FromPlugin::Paste`]). At most one for each event.
+    Paste { text: String },
     Notify { text: String, level: Level },
     /// Show these at the end of the input row, in place of those before. With a panel open or not.
     Gauges(Vec<(Gauge, GaugePictures)>),
@@ -63,8 +66,15 @@ pub enum Action {
     Settings { session: u32, page: Arc<Page>, pictures: Arc<[u8]> },
     /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
     Front,
+    /// What the plug-in says to the newest [`crate::Host::ask`], by the number that gave, or that there is nothing to say. Once for each,
+    /// however late: whether the text it is about is still there is the program's to see.
+    Answer { ask: u32, answer: Option<Answer> },
     /// What came of [`crate::Host::removing`]: whether the plug-in is to be removed. Once.
     Removal { go: bool },
+    /// The person wants it kept running, or not: [`crate::Host::stays`] tells it how it is then.
+    Stay { on: bool },
+    /// It put up a window of its own, without having been opened. [`Action::Close`] comes when that is done.
+    Opened,
     /// The plug-in is done with its panel: close it.
     Close,
 }
