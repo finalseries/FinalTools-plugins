@@ -133,10 +133,10 @@ fn how_many_were_found_is_not_said_of_another_page(cx: &mut TestAppContext) {
         s.search_in::<OfStartup>(cx);
     });
     press(&shell, cx, "page-about");
-    let before = shell.update(cx, |s, _| s.said.clone());
+    let before = shell.update(cx, |s, _| s.aloud.said().clone());
     cx.executor().advance_clock(TYPED * 2);
     cx.run_until_parked();
-    assert_eq!(shell.update(cx, |s, _| s.said.clone()), before);
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), before);
 }
 
 #[gpui::test]
@@ -215,7 +215,7 @@ fn what_is_not_read_yet_is_not_said_to_be_none(cx: &mut TestAppContext) {
         });
         cx.executor().advance_clock(TYPED * 2);
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.said.to_string())
+        shell.update(cx, |s, _| s.aloud.said().to_string())
     };
     let is = |said: String, word: words::Word| assert!(said.contains(&*word.text()), "{said}");
     is(looks(cx), words::LOADING);

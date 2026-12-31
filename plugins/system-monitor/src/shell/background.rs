@@ -212,7 +212,7 @@ impl Shell {
         let was_asked = before.asked.filter(|_| now.asked.is_none());
         if was_asked.is_some_and(|on| now.stays != Some(on)) {
             self.background.of_stay = words::BACKGROUND_NOT_DONE.text();
-            self.read_aloud(&words::BACKGROUND_NOT_DONE.text());
+            self.read_news(&words::BACKGROUND_NOT_DONE.text());
         } else if now.asked.is_some() || before.stays != now.stays {
             self.background.of_stay = SharedString::default();
         }
@@ -310,7 +310,7 @@ impl Shell {
     }
 
     fn say_of_keys(&mut self, word: SharedString) {
-        self.read_aloud(&word);
+        self.read_news(&word);
         self.background.of_keys = word;
     }
 

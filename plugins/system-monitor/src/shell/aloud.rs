@@ -1,0 +1,229 @@
+//! What a screen reader reads out by itself: one text, which it is told of when that changes and then asks for.
+//!
+//! It asks a little later, so what happened stays until it could be read, and what comes meanwhile waits. Where the person is
+//! now, such as the value the keyboard is at, waits for that as well, but only the last of it: nobody wants to hear the others.
+
+use std::collections::VecDeque;
+use std::time::Duration;
+
+use gpui::SharedString;
+
+/// News stay so long after they were drawn.
+pub const NEWS_STAY: Duration = Duration::from_millis(500);
+/// What is read out in one go is not longer, unless a single thing is.
+const AT_ONCE: usize = 600;
+/// What waits does not grow without end while nothing is drawn: then the oldest is given up.
+const MOST: usize = 32;
+
+#[derive(Default)]
+pub struct Aloud {
+    /// The text there is.
+    said: SharedString,
+    /// The last thing in it, whole.
+    last: String,
+    /// What was drawn of it last, so that a screen reader has it.
+    drawn: SharedString,
+    /// There are news in it that were not drawn yet.
+    has_news: bool,
+    /// News were drawn and stay for now.
+    stays: bool,
+    news: VecDeque<String>,
+    now: Option<String>,
+}
+
+impl Aloud {
+    pub fn said(&self) -> &SharedString {
+        &self.said
+    }
+
+    /// Something happened.
+    pub fn news(&mut self, words: &str) {
+        let waits = self.stays || !self.news.is_empty();
+        if waits || !self.adds(words) {
+            if self.news.back().is_none_or(|last| last != words) {
+                self.news.push_back(words.to_owned());
+            }
+            if self.news.len() > MOST {
+                self.news.pop_front();
+            }
+        }
+        self.has_news |= !self.stays;
+    }
+
+    /// That is where the person is now.
+    pub fn now(&mut self, words: &str) {
+        if self.stays || self.has_news || !self.adds(words) {
+            self.now = Some(words.to_owned());
+        }
+    }
+
+    /// Puts it behind what was not drawn yet, or in the place of what was. Whether there is room for it.
+    fn adds(&mut self, words: &str) -> bool {
+        if self.said == self.drawn {
+            self.says(words.to_owned());
+        } else if self.last != words {
+            let said = self.said.trim_end();
+            if said.len() + words.len() >= AT_ONCE {
+                return false;
+            }
+            self.says(format!("{said} {words}"));
+        }
+        self.last = words.to_owned();
+        true
+    }
+
+    fn says(&mut self, mut text: String) {
+        // The same once more is something new to say, which another program only sees by another text.
+        if self.drawn == text {
+            text.push(' ');
+        }
+        self.said = text.into();
+    }
+
+    /// It is drawn as it is now. Whether [`Aloud::goes_on`] is to be called after [`NEWS_STAY`].
+    pub fn is_drawn(&mut self) -> bool {
+        if self.said == self.drawn {
+            return false;
+        }
+        self.drawn = self.said.clone();
+        // Something else may still wait, although what is drawn is no news.
+        let stays = std::mem::take(&mut self.has_news) || self.now.is_some();
+        self.stays |= stays;
+        stays
+    }
+
+    /// The news have been there long enough. Whether there is something else to be drawn.
+    pub fn goes_on(&mut self) -> bool {
+        self.stays = false;
+        let waited = std::mem::take(&mut self.news);
+        for words in waited {
+            // Those that find no room are the first of the next time.
+            self.news(&words);
+        }
+        if !self.has_news {
+            if let Some(now) = self.now.take() {
+                self.now(&now);
+            }
+        }
+        self.said != self.drawn
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What there is once it was drawn.
+    fn drawn(aloud: &mut Aloud) -> String {
+        aloud.is_drawn();
+        aloud.said().to_string()
+    }
+
+    fn after(aloud: &mut Aloud) -> String {
+        aloud.goes_on();
+        drawn(aloud)
+    }
+
+    #[test]
+    fn news_stay_and_what_comes_meanwhile_follows() {
+        let mut aloud = Aloud::default();
+        aloud.news("one");
+        assert!(aloud.is_drawn());
+        aloud.news("two");
+        aloud.news("three");
+        aloud.news("three");
+        assert!(!aloud.is_drawn());
+        assert_eq!(aloud.said(), "one");
+        assert!(aloud.goes_on());
+        assert!(aloud.is_drawn(), "those are news as well");
+        assert_eq!(aloud.said(), "two three");
+        assert!(!aloud.goes_on());
+        // The same once more is new.
+        aloud.news("two three");
+        assert_eq!(drawn(&mut aloud), "two three ");
+        aloud.news("two three");
+        assert_eq!(after(&mut aloud), "two three");
+    }
+
+    #[test]
+    fn where_the_person_is_takes_the_place_of_where_they_were() {
+        let mut aloud = Aloud::default();
+        for value in ["1", "2", "3"] {
+            aloud.now(value);
+            assert!(!aloud.is_drawn(), "nothing waits for it");
+            assert_eq!(aloud.said(), value);
+        }
+        // Only the last of those that came while news stayed, and it holds nothing up.
+        aloud.news("done");
+        assert!(aloud.is_drawn());
+        for value in ["4", "5", "6"] {
+            aloud.now(value);
+        }
+        assert_eq!(drawn(&mut aloud), "done");
+        assert!(aloud.goes_on());
+        assert!(!aloud.is_drawn());
+        assert_eq!(aloud.said(), "6");
+        aloud.now("7");
+        assert_eq!(drawn(&mut aloud), "7");
+        // Before the news were drawn, and with more news behind it.
+        aloud.news("done");
+        aloud.now("8");
+        assert_eq!(drawn(&mut aloud), "done");
+        aloud.now("9");
+        aloud.news("more");
+        assert_eq!(after(&mut aloud), "more");
+        assert_eq!(after(&mut aloud), "9");
+    }
+
+    #[test]
+    fn one_that_ends_as_another_is_not_the_same() {
+        let mut aloud = Aloud::default();
+        aloud.news("not done");
+        aloud.news("done");
+        assert_eq!(drawn(&mut aloud), "not done done");
+        aloud.news("not done");
+        aloud.news("done");
+        assert_eq!(after(&mut aloud), "not done done ");
+    }
+
+    #[test]
+    fn what_is_too_much_for_once_comes_next() {
+        let long = |n: usize| format!("{n}{}", "x".repeat(AT_ONCE / 2));
+        for is_drawn in [false, true] {
+            let mut aloud = Aloud::default();
+            aloud.news("first");
+            if is_drawn {
+                assert_eq!(drawn(&mut aloud), "first");
+            }
+            (0..4).for_each(|n| aloud.news(&long(n)));
+            aloud.news("last");
+            let mut all = vec![drawn(&mut aloud)];
+            while aloud.goes_on() {
+                all.push(drawn(&mut aloud));
+            }
+            assert!(all.iter().all(|a| a.len() < AT_ONCE), "{all:?}");
+            let wanted: Vec<_> = (0..4).map(long).collect();
+            let wanted = format!("first {} last", wanted.join(" "));
+            assert_eq!(all.join(" "), wanted);
+        }
+        // A single one is never too long.
+        let mut aloud = Aloud::default();
+        aloud.news("first");
+        aloud.news(&"y".repeat(AT_ONCE * 2));
+        assert_eq!(drawn(&mut aloud), "first");
+        assert_eq!(after(&mut aloud).len(), AT_ONCE * 2);
+    }
+
+    #[test]
+    fn what_waits_does_not_grow_without_end() {
+        let mut aloud = Aloud::default();
+        (0..10_000).for_each(|n| aloud.news(&format!("news {n}")));
+        assert!(aloud.said().len() < AT_ONCE && aloud.news.len() <= MOST);
+        assert!(aloud.is_drawn());
+        let mut last = String::new();
+        while aloud.goes_on() {
+            last = drawn(&mut aloud);
+        }
+        assert!(last.ends_with("news 9999"), "{last}");
+    }
+}

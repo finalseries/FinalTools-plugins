@@ -2,6 +2,7 @@
 //!
 //! [`view`] draws it, and [`controls`] has what can be pressed.
 
+mod aloud;
 mod background;
 mod controls;
 pub mod farewell;
@@ -28,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     actions, px, Context, KeyDownEvent, KeyUpEvent, Keystroke, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Task, Window,
+    MouseUpEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
 use crate::between::{Hello, ToWindow, Way};
@@ -51,6 +52,7 @@ use crate::stop::{self, Stopper};
 use crate::system::{self, Look, News};
 use crate::theme::{palette, Palette};
 use crate::words::{self, Word};
+use aloud::{Aloud, NEWS_STAY};
 use background::Background;
 use controls::{Controls, Region};
 use going::Going;
@@ -68,10 +70,6 @@ actions!(
 
 /// A question's answer does not count sooner than this after it came up, or came to the front again (SM-REQ-932).
 const READY: Duration = Duration::from_millis(500);
-/// What waits to be read out does not grow without end while nothing is drawn.
-const SAID_AT_ONCE: usize = 600;
-/// A screen reader is only told that there is something new, and then asks what it is. News stay so long for it.
-const NEWS_STAY: Duration = Duration::from_millis(500);
 
 pub enum Letter {
     Keeper(Answer),
@@ -367,14 +365,7 @@ pub struct Shell {
     /// The notices that were read out.
     told: HashSet<SharedString>,
     /// What a screen reader reads out by itself.
-    said: SharedString,
-    /// Whether that is news, which nothing is to take the place of before it could be asked for.
-    is_news: bool,
-    /// While news that were drawn stay, and what is to be read out after them.
-    stays: Option<Task<()>>,
-    later: String,
-    /// What of that was drawn last, so that a screen reader has it.
-    drawn: SharedString,
+    aloud: Aloud,
     /// A screen reader does not hear what is there from the first moment on.
     heard: bool,
     /// It is waited for the settings to be kept, and then the window closes. They cannot be changed meanwhile.
@@ -512,11 +503,7 @@ impl Shell {
             done: None,
             dismissed: HashSet::new(),
             told: HashSet::new(),
-            said: SharedString::default(),
-            is_news: false,
-            stays: None,
-            later: String::new(),
-            drawn: SharedString::default(),
+            aloud: Aloud::default(),
             heard: false,
             closing: false,
             controls: RefCell::default(),
@@ -810,57 +797,30 @@ impl Shell {
         self.told = now.into_iter().collect();
     }
 
-    /// The same of what happened, and not only of where the person is now: what comes right after it waits.
+    /// Has a screen reader read out what happened.
     fn read_news(&mut self, words: &str) {
-        self.read_aloud(words);
-        self.is_news = true;
+        self.aloud.news(words);
     }
 
-    /// Has a screen reader read it out. What came just before and was not drawn yet is not lost for it.
+    /// Has a screen reader read out where the person is now.
     fn read_aloud(&mut self, words: &str) {
-        if self.stays.is_some() && self.said == self.drawn {
-            let is_there = self.later.ends_with(words) || self.later.len() >= SAID_AT_ONCE;
-            if !is_there {
-                let between = if self.later.is_empty() { "" } else { " " };
-                self.later.push_str(between);
-                self.later.push_str(words);
-            }
-            return;
-        }
-        let waits =
-            self.said != self.drawn && !self.said.is_empty() && self.said.len() < SAID_AT_ONCE;
-        let mut said = match waits {
-            false => words.to_owned(),
-            true if self.said.trim_end().ends_with(words) => return,
-            true => format!("{} {words}", self.said.trim_end()),
-        };
-        // The same once more is something new to say, which another program only sees by another text.
-        if self.drawn == said {
-            said.push(' ');
-        }
-        self.said = said.into();
+        self.aloud.now(words);
     }
 
     /// What is to be read out is drawn now.
     fn said_is_drawn(&mut self, cx: &mut Context<Self>) {
-        if self.drawn == self.said {
+        if !self.aloud.is_drawn() {
             return;
         }
-        self.drawn = self.said.clone();
-        if !std::mem::take(&mut self.is_news) {
-            return;
-        }
-        self.stays = Some(cx.spawn(async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NEWS_STAY).await;
             let _ = this.update(cx, |this, cx| {
-                this.stays = None;
-                let later = std::mem::take(&mut this.later);
-                if !later.is_empty() {
-                    this.read_news(&later);
+                if this.aloud.goes_on() {
                     cx.notify();
                 }
             });
-        }));
+        })
+        .detach();
     }
 
     fn does(&mut self, does: Does, key: &'static str, window: &mut Window, cx: &mut Context<Self>) {
@@ -1161,13 +1121,11 @@ impl Shell {
         self.broken.insert(page);
         let text = words::PAGE_FAILED.with(&[&page.name().text()]);
         let why = words::PAGE_FAILED_WHY.text();
-        self.read_aloud(&words::SAID_WITH_MARK.with(&[&text, &why]));
+        self.read_news(&words::SAID_WITH_MARK.with(&[&text, &why]));
     }
 
     fn retry_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.broken.remove(&page);
-        // Should it break down again, that is to be heard again.
-        self.said = SharedString::default();
         cx.notify();
     }
 

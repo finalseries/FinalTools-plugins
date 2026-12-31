@@ -584,11 +584,12 @@ impl Shell {
 
     /// Nothing to be seen: what a screen reader reads out when it changes, wherever the keyboard is (SM-REQ-114).
     fn said_view(&self) -> impl IntoElement {
+        let said = self.aloud.said();
         div()
             .id("said")
             .role(Role::Status)
             // Without a name nothing is read out, not even an empty text.
-            .when(!self.said.is_empty(), |d| d.aria_label(self.said.clone()))
+            .when(!said.is_empty(), |d| d.aria_label(said.clone()))
             .a11y_synthetic_children(|b| b.parent_node().set_live(Live::Polite))
             .absolute()
             .bottom_0()

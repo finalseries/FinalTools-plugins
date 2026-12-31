@@ -493,10 +493,10 @@ fn settings_that_cannot_be_read_lock_until_there_is_a_choice(cx: &mut TestAppCon
 fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = stage.start_with(cx, |s| s.before = Before::Badly);
-    assert_eq!(shell.update(cx, |s, _| s.said.clone()), "");
+    assert_eq!(shell.update(cx, |s, _| s.aloud.said().clone()), "");
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    let said = shell.update(cx, |s, _| s.said.clone());
+    let said = shell.update(cx, |s, _| s.aloud.said().clone());
     assert_eq!(said, words::ENDED_BADLY.text());
     press(&shell, cx, "ended-dismiss");
     assert!(shell.update(cx, |s, _| s.notices().is_empty()));
@@ -511,7 +511,7 @@ fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestApp
         cx.run_until_parked();
         cx.executor().advance_clock(NEWS_STAY);
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.said.clone())
+        shell.update(cx, |s, _| s.aloud.said().clone())
     };
     let (one, two) = (tell(cx), tell(cx));
     assert!(one != two && one.trim() == two.trim());
@@ -529,11 +529,11 @@ fn an_administrator_opens_no_folder(cx: &mut TestAppContext) {
     // Read away and done again, it is read out again.
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
-    let first = shell.update(cx, |s, _| s.said.clone());
+    let first = shell.update(cx, |s, _| s.aloud.said().clone());
     assert_eq!(first, told);
     press(&shell, cx, "done-dismiss");
     press(&shell, cx, "log-open");
-    let second = shell.update(cx, |s, _| s.said.clone());
+    let second = shell.update(cx, |s, _| s.aloud.said().clone());
     assert!(second != first && told == second.trim(), "{second:?}");
 }
 
@@ -613,7 +613,7 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
                 s.say(word.to_string().into(), cx);
             }
         });
-        let said = shell.update(cx, |s, _| s.said.to_string());
+        let said = shell.update(cx, |s, _| s.aloud.said().to_string());
         cx.run_until_parked();
         cx.executor().advance_clock(NEWS_STAY);
         cx.run_until_parked();
@@ -638,12 +638,12 @@ fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
     let say = |word: &str, cx: &mut VisualTestContext| {
         shell.update(cx, |s, cx| s.say(word.to_owned().into(), cx));
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.drawn.to_string())
+        shell.update(cx, |s, _| s.aloud.said().to_string())
     };
     let after = |time: Duration, cx: &mut VisualTestContext| {
         cx.executor().advance_clock(time);
         cx.run_until_parked();
-        shell.update(cx, |s, _| s.drawn.to_string())
+        shell.update(cx, |s, _| s.aloud.said().to_string())
     };
     let least = Duration::from_millis(1);
     assert_eq!(say("one", cx), "one");
@@ -656,14 +656,22 @@ fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
     assert_eq!(say("two three", cx), "two three");
     assert_eq!(after(NEWS_STAY, cx), "two three ");
     assert_eq!(after(NEWS_STAY, cx), "two three ");
-    // Where the person is now waits for nothing, and is not waited for.
-    for value in ["1", "2"] {
+    // Of where the person is only the last is read out after them, and then nothing holds it up.
+    let moves = |value: &str, cx: &mut VisualTestContext| {
         shell.update(cx, |s, cx| {
             s.read_aloud(value);
             cx.notify();
         });
         cx.run_until_parked();
-        assert_eq!(shell.update(cx, |s, _| s.drawn.to_string()), value);
+        shell.update(cx, |s, _| s.aloud.said().to_string())
+    };
+    assert_eq!(say("done", cx), "done");
+    for value in ["1", "2", "3"] {
+        assert_eq!(moves(value, cx), "done");
+    }
+    assert_eq!(after(NEWS_STAY, cx), "3");
+    for value in ["4", "5"] {
+        assert_eq!(moves(value, cx), value);
     }
 }
 
