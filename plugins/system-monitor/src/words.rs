@@ -826,6 +826,9 @@ words! {
     MENU_END = "完全结束";
     TRAY_OPEN = "系统监控：主窗口已开启";
     TRAY_BACKGROUND = "系统监控：后台运行中";
+    LOOKS = "外观与更新";
+    SERVICES_AND_LINKS = "服务与连接";
+    OTHERS = "其他";
     THREE = "后台运行、开机启动与快捷键";
     ON = "开启";
     OFF = "关闭";
@@ -966,7 +969,7 @@ words! {
     // The history (10).
     HISTORY_PAGE = "历史";
     HISTORY = "历史记录";
-    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有上面的后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
+    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
     HISTORY_OFF = "关闭";
     HISTORY_ON = "开启";
     HISTORY_WHERE = "放在 {}";
@@ -986,6 +989,8 @@ words! {
     DAYS_HOURS = "{} 天 {} 小时";
 
     HISTORY_NONE = "还没有历史记录";
+    HISTORY_WHO = "刚才是谁卡住了电脑？";
+    HISTORY_START = "开始记录";
     HISTORY_ABOUT = "历史记录每分钟保存一笔整台电脑的概况，让你回头查看某个时间的状况和当时最忙的进程。它默认关闭，和效能页的曲线是两份独立的数据。";
     HISTORY_TO_SETTINGS = "前往设置";
     HISTORY_FIRST_SOON = "开启后 2 分钟内会出现第一笔";
@@ -1065,9 +1070,9 @@ words! {
     SPAN = "长度";
     SPAN_HOUR = "1 小时";
     SPAN_DAY = "24 小时";
-    SPAN_WEEK = "7 天（168 小时）";
+    SPAN_WEEK = "7 天";
     SPAN_ALL = "全部";
-    SPAN_WHAT = "以记录的时间计算，从最新一笔往前";
+    SPAN_WHAT = "以记录的时间计算，从最新一笔往前；7 天是 168 小时";
     EARLIEST = "最早";
     GO_EARLIER = "更早";
     LATER = "更晚";
@@ -1086,7 +1091,7 @@ words! {
     HISTORY_CHARGE = "剩余百分比";
     HISTORY_GAP_IS = "斜线是没有数值的时段，不是 0。超过 1 小时的缩成固定宽度。";
     HISTORY_MARKS = "竖线顶端的实心方块是重新开机，空心方块是系统时间改变。";
-    HISTORY_HOW = "这些是过去的记录。用左右方向键逐笔查看，Home 和 End 到这段范围的两端；也可以在曲线上点选。";
+    HISTORY_HOW = "这些是过去的记录。点曲线就能看那一分钟谁最忙；也可以用左右方向键一笔一笔看，Home 和 End 到这段范围的两端。";
     HISTORY_NOT_ALL = "名称里的账号名称、电脑名称和 IP 地址，在保存时就已换成代称。";
     HISTORY_FROM_TO = "{} 至 {}";
     /// What there is of a line in what is shown.
@@ -1110,7 +1115,12 @@ words! {
     RESTARTED_HERE = "重新开机";
     CLOCK_SET_HERE = "系统时间改变";
 
-    HISTORY_CHOSEN = "选取的一笔";
+    TODAY_AT = "今天 {}";
+    YESTERDAY_AT = "昨天 {}";
+    HISTORY_THEN = "{}，";
+    HISTORY_BUSIEST = " 最忙";
+    HISTORY_PEAK = "最忙的时刻";
+    HISTORY_PEAK_WHAT = "到这段范围里{}最高的那一分钟";
     HISTORY_PAST = "过去的记录";
     HISTORY_AT = "{}，过去的记录";
     HISTORY_VALUE = "平均 {}，最大 {}";
@@ -1121,7 +1131,6 @@ words! {
     HISTORY_PARTIAL = "有接口的数值没有计入";
     HISTORY_GAP = "缺口：{}";
     HISTORY_GONE = "选取的那一笔已经删除，所以不再选取任何一笔。";
-    HISTORY_NOT_CHOSEN = "还没有选取任何一笔";
     WHY_NOT_RUNNING = "系统监控没有在运行";
     WHY_HISTORY_OFF = "历史记录已关闭";
     WHY_SLEPT = "电脑在睡眠";
@@ -1142,6 +1151,7 @@ words! {
     BUSIEST_MOVED = "读写";
     BUSIEST_NONE = "没有可以列出的进程";
     BUSIEST_UNCOUNTED = "有 {} 个进程没有计入";
+    BUSY_SHORT = "编号 {}，{}";
     BUSY_ONE = "编号 {}，建立于 {}，{}";
     BUSY_BOOT = "第 {} 次开机";
     BUSY_BOOTS = "开机次序从现有记录里最早的一次算起；这一笔的那次开机始于 {}。";

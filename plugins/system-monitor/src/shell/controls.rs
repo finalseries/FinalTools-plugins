@@ -200,10 +200,14 @@ impl Controls {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Button,
+    /// The one of several that is meant to be pressed.
+    Main,
     /// One that does nothing now.
     Off,
     /// One that ends something, or does what cannot be taken back.
     Ends,
+    /// The same where another is the one that is meant.
+    Warns,
     /// One of the pages, or of the choices of a setting, and whether it is the one.
     Tab(bool),
     Choice(bool),
@@ -298,7 +302,7 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> Stateful<Div> {
         let role = match kind {
-            Kind::Button | Kind::Off | Kind::Ends => Role::Button,
+            Kind::Button | Kind::Main | Kind::Off | Kind::Ends | Kind::Warns => Role::Button,
             Kind::Tab(_) => Role::Tab,
             Kind::Choice(_) => Role::RadioButton,
             Kind::Check(_) => Role::CheckBox,
@@ -503,6 +507,8 @@ pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
         Kind::Tab(_) | Kind::Choice(_) | Kind::Check(_) => (clear, colors.text),
         Kind::Off => (color(colors.fill).opacity(0.6), colors.faint),
         Kind::Button => (color(colors.fill), colors.text),
+        Kind::Main => (color(colors.chosen), colors.on_chosen),
+        Kind::Warns => (color(colors.fill), colors.danger),
         Kind::Ends if colors.contrast => (color(colors.ends), colors.danger),
         Kind::Ends => (color(colors.ends), 0xffffff),
     };
@@ -522,13 +528,15 @@ pub fn faced(label: SharedString, kind: Kind, colors: Palette) -> Div {
         .bg(behind)
         .text_color(color(text))
         .when(kind == Kind::Off && colors.contrast, |d| d.border_dashed())
-        .when(kind == Kind::Ends, |d| {
+        .when(matches!(kind, Kind::Ends | Kind::Main), |d| {
             d.font_weight(FontWeight::SEMIBOLD)
                 .hover(|d| d.opacity(0.88))
         })
-        .when(!is_one && !matches!(kind, Kind::Off | Kind::Ends), |d| {
-            d.hover(|d| d.bg(color(colors.fill_hover)))
-        })
+        .when(
+            !is_one && !matches!(kind, Kind::Off | Kind::Ends | Kind::Main),
+            |d| d.hover(|d| d.bg(color(colors.fill_hover))),
+        )
+        .when(kind == Kind::Warns, |d| d.font_weight(FontWeight::SEMIBOLD))
         // Which one it is does not hang on the shade alone.
         .when(is_one, |d| {
             d.font_weight(FontWeight::SEMIBOLD)
@@ -550,6 +558,24 @@ pub fn square(is_checked: bool, colors: Palette) -> Div {
             .bg(color(colors.chosen))
             .child(icon(icons::tick, 0.75, color(colors.on_chosen))),
         false => square.border_color(color(colors.edge)),
+    }
+}
+
+/// The mark of the one of several, where they are one below the other.
+pub fn round(is_chosen: bool, colors: Palette) -> Div {
+    let round = div().size(rems(1.)).flex_none().rounded_full();
+    let round = round.flex().items_center().justify_center().border_1();
+    match is_chosen {
+        true => round
+            .border_color(color(colors.chosen))
+            .bg(color(colors.chosen))
+            .child(
+                div()
+                    .size(rems(0.38))
+                    .rounded_full()
+                    .bg(color(colors.on_chosen)),
+            ),
+        false => round.border_color(color(colors.edge)),
     }
 }
 
@@ -611,7 +637,7 @@ pub fn together(colors: Palette) -> Div {
 
 pub fn as_chosen(kind: Kind) -> Option<bool> {
     match kind {
-        Kind::Button | Kind::Off | Kind::Ends => None,
+        Kind::Button | Kind::Main | Kind::Off | Kind::Ends | Kind::Warns => None,
         Kind::Tab(chosen) | Kind::Choice(chosen) | Kind::Check(chosen) => Some(chosen),
     }
 }

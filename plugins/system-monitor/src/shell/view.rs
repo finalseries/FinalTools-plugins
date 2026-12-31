@@ -10,7 +10,7 @@ use gpui::{
     Context, FontWeight, Role, SharedString, Window, WindowControlArea,
 };
 
-use super::controls::{together, Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
+use super::controls::{switched_off, together, Kind, Region, CANCEL, CONFIRM, NOTICES, OTHER};
 use super::icons::{self, icon, own};
 use super::links::OfLinks;
 use super::services::OfServices;
@@ -375,7 +375,8 @@ impl Shell {
             .aria_label(Page::Settings.name().text())
             .aria_size_of_set(ITSELF.len())
             .children(tabs.collect::<Vec<_>>());
-        div().flex_none().flex().px(rems(PAGE)).pb_2().child(tabs)
+        let row = div().flex_none().flex().justify_center();
+        row.px(rems(PAGE)).pb(rems(0.9)).child(tabs)
     }
 
     /// The mark of an administrator, which is always to be seen (SM-REQ-107).
@@ -538,7 +539,9 @@ impl Shell {
                     // The history has its items beside what is shown of one.
                     .child(
                         div()
-                            .max_w(rems(if page == Page::History { 76. } else { 48. }))
+                            .w_full()
+                            .when(page != Page::History, |d| d.mx_auto())
+                            .max_w(rems(if page == Page::History { 76. } else { 46. }))
                             .flex()
                             .flex_col()
                             .gap_4()
@@ -688,7 +691,8 @@ impl Shell {
                 .role(Role::Document)
                 .aria_label(words::INFO_TEXT.text())
                 .aria_value(info.clone())
-                .p_2()
+                .p_3()
+                .rounded(rems(0.6))
                 .border_1()
                 .border_color(color(colors.line))
                 .bg(color(colors.paper))
@@ -705,7 +709,8 @@ impl Shell {
                 .role(Role::Document)
                 .aria_label(words::SWITCH_ASK_COMMAND.text())
                 .aria_value(command.spoken())
-                .p_2()
+                .p_3()
+                .rounded(rems(0.6))
                 .border_1()
                 .border_color(color(colors.line))
                 .bg(color(colors.paper))
@@ -717,10 +722,11 @@ impl Shell {
                 )
                 .child(self.long_text(command))
         });
-        let cancel = self.button(
+        let cancel = self.control(
             CANCEL,
             cancel.text(),
-            Region::Question,
+            Kind::Main,
+            Some(Region::Question),
             cx,
             |this, window, cx| this.cancel(window, cx),
         );
@@ -730,6 +736,10 @@ impl Shell {
                 window.prevent_default();
             }
         });
+        let is_harmless = matches!(
+            asking.question,
+            Question::Enable(_) | Question::CopyInfo(_) | Question::CopyCommand(_)
+        );
         let answer = |name, word: Word, cx: &mut Context<Self>| {
             let is_other = name == OTHER;
             let (label, why) = match (&ending, &of_history) {
@@ -737,14 +747,20 @@ impl Shell {
                 (None, Some(words)) => (words[2].clone(), None),
                 (None, None) => (word.text(), None),
             };
-            let button = self.button_or_why(
-                name,
-                label,
-                why,
-                Region::Question,
-                cx,
-                move |this, window, cx| this.confirm(is_other, window, cx),
-            );
+            let kind = match why {
+                Some(_) => Kind::Off,
+                None if is_harmless => Kind::Button,
+                None => Kind::Warns,
+            };
+            let region = Some(Region::Question);
+            let does = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.confirm(is_other, window, cx)
+            };
+            let button = self.control(name, label, kind, region, cx, does);
+            let button = match why {
+                Some(why) => switched_off(button).aria_description(why),
+                None => button,
+            };
             // The press counts by when it began: one that was held down as the question came up is not an answer to it.
             button
                 .capture_any_mouse_down(cx.listener(|this, event, _, _| {
@@ -786,16 +802,16 @@ impl Shell {
             .aria_description(whole)
             .a11y_synthetic_children(|b| b.parent_node().set_modal())
             .occlude()
-            .w(rems(if is_ending { 38. } else { 30. }))
+            .w(rems(if is_ending { 38. } else { 27. }))
             .max_w(relative(0.94))
             .max_h(relative(0.94))
             .flex()
             .flex_col()
             .map(|d| match is_ending {
-                true => d.p_3().gap_2(),
-                false => d.p_4().gap_3(),
+                true => d.p_4().gap_2(),
+                false => d.p_5().gap_4(),
             })
-            .rounded(rems(1.2))
+            .rounded(rems(1.25))
             .border_1()
             .border_color(color(if colors.contrast {
                 colors.edge

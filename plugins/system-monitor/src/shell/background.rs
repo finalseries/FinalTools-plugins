@@ -11,7 +11,7 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{div, AnyElement, Context, Role, SharedString, Window};
 
-use super::controls::{Kind, Region};
+use super::controls::{switch, Kind, Region};
 use super::view::words_of;
 use super::{Page, Question, Shell};
 use crate::between::{KeysNow, Now, ToResident, ToWindow, Tray, Way};
@@ -485,11 +485,12 @@ impl Shell {
     }
 
     pub(super) fn background_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.card()
-            .child(self.heading("background-title", words::THREE.text()))
-            .child(self.stay_part(cx))
-            .child(self.autostart_part())
-            .child(self.shortcut_part(cx))
+        let rows = vec![
+            self.stay_part(cx).into_any_element(),
+            self.shortcut_part(cx).into_any_element(),
+            self.autostart_part().into_any_element(),
+        ];
+        self.group_of("background-title", words::THREE.text(), rows)
     }
 
     fn stay_part(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -515,19 +516,23 @@ impl Shell {
                 |this, _, cx| this.switch_background(cx),
             )
         });
-        self.three("background", words::BACKGROUND, words::BACKGROUND_WHAT)
-            .child(words_of(
+        let (title, what) = (words::BACKGROUND, words::BACKGROUND_WHAT);
+        self.three("background", title, what, switch)
+            .child(div().text_xs().child(words_of(
                 "background-now",
                 words::NOW_IS.with(&[&state.text()]),
-            ))
+            )))
             .children(self.word_on("background-said", &self.background.of_stay))
-            .children(switch)
     }
 
     fn autostart_part(&self) -> impl IntoElement {
         let state = words::AUTOSTART_NONE.text();
-        self.three("autostart", words::AUTOSTART, words::AUTOSTART_WHAT)
-            .child(words_of("autostart-now", words::NOW_IS.with(&[&state])))
+        self.three("autostart", words::AUTOSTART, words::AUTOSTART_WHAT, None)
+            .child(
+                div()
+                    .text_xs()
+                    .child(words_of("autostart-now", words::NOW_IS.with(&[&state]))),
+            )
     }
 
     fn shortcut_part(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -540,27 +545,34 @@ impl Shell {
             }
         };
         let unsaved = self.settings.is_unsaved(SHORTCUT);
+        // To be read and not to be changed, as all the others are then.
+        let is_locked = self.settings.is_locked();
+        let switch = (!is_locked).then(|| {
+            self.switch(
+                KEYS_SWITCH,
+                words::SHORTCUT,
+                wanted.is_some(),
+                state.clone(),
+                cx,
+                |this, window, cx| this.switch_keys(window, cx),
+            )
+        });
         let part = self
-            .three("shortcut", words::SHORTCUT, words::SHORTCUT_WHAT)
+            .three("shortcut", words::SHORTCUT, words::SHORTCUT_WHAT, switch)
             .when(unsaved, |d| {
                 let word = div().text_color(color(self.colors().danger));
                 d.child(word.child(words_of("shortcut-unsaved", words::UNSAVED.text())))
             })
-            .child(words_of("shortcut-now", words::NOW_IS.with(&[&state])))
+            .child(
+                div()
+                    .text_xs()
+                    .child(words_of("shortcut-now", words::NOW_IS.with(&[&state]))),
+            )
             .children(self.word_on("shortcut-said", &self.background.of_keys));
-        // To be read and not to be changed, as all the others are then.
-        if self.settings.is_locked() {
+        if is_locked {
             return part;
         }
         let is_on = wanted.is_some() && why.is_none();
-        let switch = self.switch(
-            KEYS_SWITCH,
-            words::SHORTCUT,
-            wanted.is_some(),
-            state,
-            cx,
-            |this, window, cx| this.switch_keys(window, cx),
-        );
         let is_choosing = self.background.is_choosing;
         let again = wanted.filter(|_| !is_on).map(|keys| {
             self.button(
@@ -589,7 +601,7 @@ impl Shell {
             )
         });
         let buttons = div().flex().flex_wrap().gap_1();
-        part.child(buttons.child(switch).children(again).children(change))
+        part.child(buttons.children(again).children(change))
             .when(is_choosing, |d| d.child(self.keys_part(cx)))
     }
 
@@ -679,23 +691,32 @@ impl Shell {
         does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
     ) -> AnyElement {
         let region = Some(Region::Page);
-        self.control(name, label.text(), Kind::Check(is), region, cx, does)
+        self.pressable(name.into(), Role::CheckBox, label.text(), region, cx, does)
+            .aria_toggled(is.into())
             .aria_description(words::NOW_IS.with(&[&state]))
+            .child(switch(is, self.colors()))
             .into_any_element()
     }
 
-    fn three(&self, name: &'static str, title: Word, what: Word) -> gpui::Stateful<gpui::Div> {
+    fn three(
+        &self,
+        name: &'static str,
+        title: Word,
+        what: Word,
+        control: Option<AnyElement>,
+    ) -> gpui::Stateful<gpui::Div> {
         let title = title.text();
+        let about = div().child(title.clone());
         div()
             .id(name)
             .role(Role::Group)
-            .aria_label(title.clone())
+            .aria_label(title)
+            .aria_description(what.text())
             .flex()
             .flex_col()
             .items_start()
             .gap_1()
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-            .child(self.faint(name, what.text()))
+            .child(self.sides(about, what.text(), control))
     }
 
     fn word_on(&self, name: &'static str, said: &SharedString) -> Option<AnyElement> {

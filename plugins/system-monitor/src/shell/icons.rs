@@ -32,6 +32,9 @@ icons! {
     lock r##"<rect x="5.500" y="10.500" width="13" height="9" rx="2"/><path d="M8.500 10.500V8a3.500 3.500 0 0 1 7 0v2.500"/>"##
     closed r##"<path d="M9 5l7 7-7 7" stroke-width="2.600"/>"##
     opened r##"<path d="M5 9l7 7 7-7" stroke-width="2.600"/>"##
+    before r##"<path d="M15 5l-7 7 7 7" stroke-width="2.600"/>"##
+    first r##"<path d="M17.500 5l-7 7 7 7M6 5.500v13" stroke-width="2.200"/>"##
+    last r##"<path d="M6.500 5l7 7-7 7M18 5.500v13" stroke-width="2.200"/>"##
     plus r##"<path d="M12 5.500v13M5.500 12h13"/>"##
     tick r##"<path d="M5.500 12.500l4.200 4.200 8.800-9.400" stroke-width="3"/>"##
     smaller r##"<path d="M4 12h16"/>"##

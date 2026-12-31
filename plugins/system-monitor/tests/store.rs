@@ -477,7 +477,6 @@ fn the_pages_are_shown() {
                 if page == "performance" {
                     place.wish("dark");
                 }
-                history(&data(&place));
                 startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
@@ -508,9 +507,14 @@ fn pages_are_looked_at() {
                 let (wide, high) = size.split_once('x').unwrap();
                 let wait = parts.iter().find_map(|p| p.parse().ok()).unwrap_or(5);
                 let place = Place::new(&format!("look-{n}"));
+                // As it is before anybody has switched it on.
+                let is_new = parts.contains(&"new");
                 let items = json!({"history": true, "history_hours": 720});
                 let settings = json!({"format": 1, "saved": 1, "items": items});
-                place.put("settings.json", settings.to_string().as_bytes());
+                if !is_new {
+                    place.put("settings.json", settings.to_string().as_bytes());
+                    history(&data(&place));
+                }
                 let (w, h): (u32, u32) = (wide.parse().unwrap(), high.parse().unwrap());
                 let area = json!({"x": 0, "y": 0, "width": w, "height": h});
                 let page = format!("page-{}", parts[0]);
@@ -529,11 +533,10 @@ fn pages_are_looked_at() {
                 }
                 place.wish_with("made-up.json", &made.to_string());
                 for wish in &parts[1..] {
-                    if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=".contains(c)) {
+                    if !wish.starts_with(|c: char| c.is_ascii_digit() || "+=~".contains(c)) {
                         place.wish(wish);
                     }
                 }
-                history(&data(&place));
                 startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
@@ -541,6 +544,8 @@ fn pages_are_looked_at() {
                 for press in &parts[1..] {
                     if let Some(name) = press.strip_prefix('+') {
                         person.presses(&name.replace('_', " "));
+                    } else if let Some(name) = press.strip_prefix('~') {
+                        person.turns_to(&name.replace('_', " "));
                     } else if let Some(row) = press.strip_prefix('=') {
                         person.presses_row(&row.replace('_', " "));
                     }

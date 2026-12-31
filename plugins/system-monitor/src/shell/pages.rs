@@ -3,7 +3,7 @@
 use gpui::prelude::*;
 use gpui::{div, rems, AnyElement, Context, Role, SharedString, Window};
 
-use super::controls::{Kind, Region};
+use super::controls::{together, Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
@@ -22,7 +22,7 @@ impl Shell {
             .iter()
             .enumerate()
             .take(SHORTCUT)
-            .map(|(n, item)| self.item(n, item, cx))
+            .map(|(n, item)| self.item(n, item, cx).into_any_element())
             .collect();
         let of_links = general.split_off(LINKS_SORT);
         let of_services = general.split_off(SERVICES_SORT);
@@ -32,58 +32,133 @@ impl Shell {
         let of_history = of_history.map(|n| self.item(n, &ITEMS[n], cx).into_any_element());
         let of_history = of_history.into_iter().collect();
         let locked = self.settings.is_locked();
+        if locked {
+            let word = words_of("locked", words::LOCKED.text());
+            general.insert(0, div().child(word).into_any_element());
+        }
+        let mut of_processes = of_processes;
+        of_processes.push(self.columns_item(cx).into_any_element());
+        let mut others = vec![self.log_row(cx)];
+        others.extend(self.kept_rows(cx));
+        if !locked {
+            let reset = self.button(
+                "reset",
+                words::RESET.text(),
+                Region::Page,
+                cx,
+                |this, window, cx| this.ask(Question::Reset, window, cx),
+            );
+            others.push(self.row_of(
+                "reset-title",
+                words::RESET,
+                words::RESET_WHAT.text(),
+                Vec::new(),
+                Some(reset.into_any_element()),
+            ));
+        }
+        let of_lists: Vec<_> = of_services.into_iter().chain(of_links).collect();
         div()
             .flex()
             .flex_col()
-            .gap_4()
-            .child(
-                self.card()
-                    .child(self.heading("general", words::GENERAL.text()))
-                    .when(locked, |d| {
-                        d.child(words_of("locked", words::LOCKED.text()))
-                    })
-                    .children(general),
-            )
+            .gap(rems(1.4))
+            .child(self.group_of("general", words::LOOKS.text(), general))
             .child(self.background_card(cx))
-            .child(
-                self.card()
-                    .child(self.heading("processes-title", words::PROCESSES_PAGE.text()))
-                    .children(of_processes)
-                    .child(self.columns_item(cx)),
-            )
-            .child(
-                self.card()
-                    .child(self.heading("performance-title", words::PERFORMANCE_PAGE.text()))
-                    .children(of_performance),
-            )
-            .child(
-                self.card()
-                    .child(self.heading("services-title", words::SERVICES_PAGE.text()))
-                    .children(of_services),
-            )
-            .child(
-                self.card()
-                    .child(self.heading("links-title", words::LINKS_PAGE.text()))
-                    .children(of_links),
-            )
+            .child(self.group_of(
+                "processes-title",
+                words::PROCESSES_PAGE.text(),
+                of_processes,
+            ))
+            .child(self.group_of(
+                "performance-title",
+                words::PERFORMANCE_PAGE.text(),
+                of_performance,
+            ))
+            .child(self.group_of("lists-title", words::SERVICES_AND_LINKS.text(), of_lists))
             .child(self.history_card(of_history, cx))
-            .child(self.log_card(cx))
-            .child(self.kept_card(cx))
-            .when(!locked, |d| {
-                let reset = self.button(
-                    "reset",
-                    words::RESET.text(),
-                    Region::Page,
-                    cx,
-                    |this, window, cx| this.ask(Question::Reset, window, cx),
-                );
-                d.child(
-                    self.card()
-                        .child(self.heading("reset-title", words::RESET.text()))
-                        .child(self.faint("reset-what", words::RESET_WHAT.text()))
-                        .child(div().flex().child(reset)),
-                )
-            })
+            .child(self.group_of("others-title", words::OTHERS.text(), others))
+    }
+
+    /// Several settings that belong together, one below the other, with what they are of above them.
+    pub(super) fn group_of(
+        &self,
+        name: &'static str,
+        title: SharedString,
+        rows: Vec<AnyElement>,
+    ) -> AnyElement {
+        let colors = self.colors();
+        let rows = rows.into_iter().enumerate().map(|(n, row)| {
+            div()
+                .py(rems(0.75))
+                .when(n > 0, |d| d.border_t_1().border_color(color(colors.line)))
+                .child(row)
+        });
+        let title = div()
+            .id(name)
+            .role(Role::Heading)
+            .aria_level(1)
+            .aria_label(title.clone())
+            .px(rems(1.))
+            .pb(rems(0.35))
+            .text_color(color(colors.faint))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(title);
+        let rows = rows.collect::<Vec<_>>();
+        div()
+            .child(title)
+            .child(self.ground().px(rems(1.)).children(rows))
+            .into_any_element()
+    }
+
+    /// What it is called and what it does at the left, and what is done with it at the right as far as there is room.
+    pub(super) fn sides(
+        &self,
+        title: impl IntoElement,
+        what: SharedString,
+        control: Option<AnyElement>,
+    ) -> gpui::Div {
+        let faint = color(self.colors().faint);
+        let about = div()
+            .flex_1()
+            .min_w(rems(17.))
+            .child(title)
+            .child(div().text_xs().text_color(faint).child(what));
+        let control = control.map(|control| div().flex_none().max_w_full().child(control));
+        div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_x(rems(1.5))
+            .gap_y(rems(0.5))
+            .child(about)
+            .children(control)
+    }
+
+    /// One that is no setting itself, with how it is now below.
+    pub(super) fn row_of(
+        &self,
+        name: &'static str,
+        title: Word,
+        what: SharedString,
+        lines: Vec<gpui::Text>,
+        control: Option<AnyElement>,
+    ) -> AnyElement {
+        let title = title.text();
+        let title = div()
+            .id(name)
+            .role(Role::Heading)
+            .aria_level(2)
+            .aria_label(title.clone())
+            .aria_description(what.clone())
+            .child(title);
+        self.sides(title, what, control)
+            .child(
+                div()
+                    .w_full()
+                    .children(lines.into_iter().map(|l| div().child(l))),
+            )
+            .into_any_element()
     }
 
     fn item(&self, n: usize, item: &'static Item, cx: &mut Context<Self>) -> impl IntoElement {
@@ -92,7 +167,7 @@ impl Shell {
         let locked = self.settings.is_locked();
         let default = words::DEFAULT_IS.with(&[&item.choices[item.default].name.text()]);
         let count = item.choices.len();
-        let choices = item.choices.iter().enumerate().map(|(c, choice)| {
+        let faces = item.choices.iter().enumerate().map(|(c, choice)| {
             let kind = Kind::Choice(c == value);
             let label = choice.name.text();
             if locked {
@@ -109,7 +184,7 @@ impl Shell {
                 .aria_position_in_set(c)
                 .into_any_element()
         });
-        let choices = choices.collect::<Vec<_>>();
+        let faces = faces.collect::<Vec<_>>();
         let name = item.name.text();
         let now = words::IS_NOW.with(&[&name, &item.choices[value].name.text()]);
         let unsaved = self.settings.is_unsaved(n);
@@ -117,46 +192,34 @@ impl Shell {
         if unsaved {
             about = format!("{} {about}", words::UNSAVED.text());
         }
+        let title = self.title_of(name.clone(), unsaved);
+        let what = format!("{}{default}", item.what.text());
+        let choices = match locked {
+            true => div().flex().flex_wrap(),
+            false => together(colors),
+        };
+        let choices = choices.children(faces).into_any_element();
         div()
             .id(item.key)
             .role(Role::RadioGroup)
             .aria_label(if locked { now } else { name.clone() })
             .aria_description(about)
             .aria_size_of_set(count)
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(name))
-                    .when(unsaved, |d| {
-                        d.child(
-                            div()
-                                .text_color(color(colors.danger))
-                                .child(words::UNSAVED.text()),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_color(color(colors.faint))
-                    .child(item.what.text()),
-            )
-            .child(div().flex().flex_wrap().gap_1().children(choices))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(color(colors.faint))
-                    .child(default),
-            )
+            .child(self.sides(title, what.into(), Some(choices)))
+    }
+
+    /// The name of a setting, and that it could not be kept.
+    fn title_of(&self, name: SharedString, unsaved: bool) -> gpui::Div {
+        let word = unsaved.then(|| {
+            let word = div().text_color(color(self.colors().danger));
+            word.child(words::UNSAVED.text())
+        });
+        let title = div().flex().flex_wrap().gap_2();
+        title.child(name).children(word)
     }
 
     /// The columns of the processes, which are a setting each.
     fn columns_item(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = self.colors();
         let locked = self.settings.is_locked();
         let columns = ITEMS.iter().enumerate().skip(COLUMN).map(|(n, item)| {
             let is_shown = self.settings.value(n) == 0;
@@ -186,35 +249,25 @@ impl Shell {
         let usual: Vec<_> = usual.map(|i| i.name.text().to_string()).collect();
         let default = words::DEFAULT_IS.with(&[&usual.join(&words::LIST.text())]);
         let name = words::COLUMNS.text();
-        let title = div()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(name.clone()),
-            )
-            .when(unsaved, |d| {
-                let word = div().text_color(color(colors.danger));
-                d.child(word.child(words::UNSAVED.text()))
-            });
-        let faint = color(colors.faint);
+        let title = self.title_of(name.clone(), unsaved);
+        let what = format!("{}{default}", words::COLUMNS_WHAT.text());
         div()
             .id("processes-columns-set")
             .role(Role::Group)
             .aria_label(name)
-            .aria_description(format!("{} {default}", words::COLUMNS_WHAT.text()))
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(title)
-            .child(div().text_color(faint).child(words::COLUMNS_WHAT.text()))
-            .child(div().flex().flex_wrap().gap_1().children(columns))
-            .child(div().text_xs().text_color(faint).child(default))
+            .aria_description(what.clone())
+            .child(self.sides(title, what.into(), None))
+            .child(
+                div()
+                    .pt(rems(0.4))
+                    .ml(rems(-0.75))
+                    .flex()
+                    .flex_wrap()
+                    .children(columns),
+            )
     }
 
-    fn log_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn log_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let is = match &self.log {
             Shown::Value(log) => words::LOG_IS.with(&[&log.files.to_string(), &length(log.bytes)]),
             Shown::Reading => words::LOADING.text(),
@@ -234,88 +287,73 @@ impl Shell {
             cx,
             |this, _, cx| this.open_log(cx),
         );
-        self.card()
-            .child(self.heading("log-title", words::LOG.text()))
-            .child(self.faint("log-what", words::LOG_WHAT.text()))
-            .child(words_of("log-is", is))
-            .child(div().flex().flex_wrap().gap_1().child(open).child(clear))
+        let buttons = div().flex().flex_wrap().gap_1().child(open).child(clear);
+        self.row_of(
+            "log-title",
+            words::LOG,
+            words::LOG_WHAT.text(),
+            vec![words_of("log-is", is)],
+            Some(buttons.into_any_element()),
+        )
     }
 
-    fn kept_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// What was put aside before it was begun anew: of the settings, and of what the program had written down of what it
+    /// switched off (SM-REQ-736).
+    fn kept_rows(&self, cx: &mut Context<Self>) -> [AnyElement; 2] {
+        let path = |name: &String| format!(r"{}\{KEPT}\{name}", self.shown_as).into();
+        let lines = |of: &str, none: Option<Word>, kept: &[String]| {
+            let none = none.map(|none| words_of(format!("{of}-none"), none.text()));
+            let kept = kept
+                .iter()
+                .map(|name| words_of(format!("{of}-{name}"), path(name)));
+            none.into_iter().chain(kept).collect::<Vec<_>>()
+        };
         let kept = self.settings.kept();
-        let is_empty = kept.is_some_and(<[_]>::is_empty);
-        let clear = (!is_empty && !self.settings.is_locked()).then(|| {
-            self.button(
-                "kept-clear",
-                words::KEPT_CLEAR.text(),
-                Region::Page,
-                cx,
-                |this, window, cx| this.ask(Question::ClearKept, window, cx),
-            )
-        });
         let none = match kept {
             Some([]) => Some(words::KEPT_NONE),
             Some(_) => None,
             None => Some(words::UNAVAILABLE),
         };
-        let lines: Vec<_> = kept
-            .unwrap_or_default()
-            .iter()
-            .map(|name| {
-                words_of(
-                    format!("kept-{name}"),
-                    format!(r"{}\{KEPT}\{name}", self.shown_as).into(),
-                )
-            })
-            .collect();
-        self.card()
-            .child(self.heading("kept-title", words::KEPT.text()))
-            .child(self.faint("kept-what", words::KEPT_WHAT.text()))
-            .children(none.map(|none| words_of("kept-none", none.text())))
-            .children(lines.into_iter().map(|l| div().child(l)))
-            .children(clear.map(|c| div().flex().child(c)))
-            .children(self.kept_records(cx))
-    }
-
-    /// The same of what the program had written down of what it switched off (SM-REQ-736).
-    fn kept_records(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut all = vec![
-            self.heading("records-title", words::RECORDS_KEPT.text())
-                .into_any_element(),
-            self.faint("records-what", words::RECORDS_KEPT_WHAT.text())
-                .into_any_element(),
-        ];
-        let mut add = |id: String, word: SharedString| {
-            all.push(div().child(words_of(id, word)).into_any_element());
-        };
-        let kept = match &self.startup.kept {
-            Shown::Value(kept) if kept.is_empty() => {
-                add("records-none".into(), words::KEPT_NONE.text());
-                return all;
-            }
-            Shown::Value(kept) => &kept[..],
-            Shown::Reading => {
-                add("records-none".into(), words::LOADING.text());
-                return all;
-            }
-            Shown::Unavailable(_) => {
-                add("records-none".into(), words::UNAVAILABLE.text());
-                &[]
-            }
-        };
-        for name in kept {
-            let path = format!(r"{}\{KEPT}\{name}", self.shown_as);
-            add(format!("records-{name}"), path.into());
-        }
-        let clear = self.button(
-            "records-clear",
-            words::RECORDS_KEPT_CLEAR.text(),
-            Region::Page,
-            cx,
-            |this, window, cx| this.ask(Question::ClearRecords, window, cx),
+        let is_empty = kept.is_some_and(<[_]>::is_empty);
+        let clear = (!is_empty && !self.settings.is_locked()).then(|| {
+            let ask = |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.ask(Question::ClearKept, window, cx)
+            };
+            let label = words::KEPT_CLEAR.text();
+            let clear = self.button("kept-clear", label, Region::Page, cx, ask);
+            clear.into_any_element()
+        });
+        let of_settings = self.row_of(
+            "kept-title",
+            words::KEPT,
+            words::KEPT_WHAT.text(),
+            lines("kept", none, kept.unwrap_or_default()),
+            clear,
         );
-        all.push(div().flex().child(clear).into_any_element());
-        all
+        let (none, kept) = match &self.startup.kept {
+            Shown::Value(kept) if kept.is_empty() => (Some(words::KEPT_NONE), &[][..]),
+            Shown::Value(kept) => (None, &kept[..]),
+            Shown::Reading => (Some(words::LOADING), &[][..]),
+            Shown::Unavailable(_) => (Some(words::UNAVAILABLE), &[][..]),
+        };
+        // It may be that what cannot be listed can be deleted all the same.
+        let can_be_cleared = !kept.is_empty() || matches!(self.startup.kept, Shown::Unavailable(_));
+        let clear = can_be_cleared.then(|| {
+            let ask = |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.ask(Question::ClearRecords, window, cx)
+            };
+            let label = words::RECORDS_KEPT_CLEAR.text();
+            let clear = self.button("records-clear", label, Region::Page, cx, ask);
+            clear.into_any_element()
+        });
+        let of_records = self.row_of(
+            "records-title",
+            words::RECORDS_KEPT,
+            words::RECORDS_KEPT_WHAT.text(),
+            lines("records", none, kept),
+            clear,
+        );
+        [of_settings, of_records]
     }
 
     /// What is written here is what is done: whoever changes the one changes the other (SM-REQ-125).

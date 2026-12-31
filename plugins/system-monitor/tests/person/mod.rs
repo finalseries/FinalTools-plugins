@@ -977,9 +977,9 @@ impl Person {
         });
     }
 
-    /// Brings the keyboard to what has this name, as a screen reader does.
-    pub fn goes_to(&self, name: &str) {
-        let one = until(&format!("“{name}” to go to"), LONG, || {
+    /// The same without waiting for it, which is all there is where the window has no keyboard.
+    pub fn turns_to(&self, name: &str) -> IUIAutomationElement {
+        until(&format!("“{name}” to go to"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     if Self::kind_of(e, name)?.is_some() {
@@ -994,7 +994,12 @@ impl Person {
             });
             // SAFETY: as above.
             one.and_then(|e| unsafe { e.SetFocus() }.ok().map(|()| e))
-        });
+        })
+    }
+
+    /// Brings the keyboard to what has this name, as a screen reader does.
+    pub fn goes_to(&self, name: &str) {
+        let one = self.turns_to(name);
         // The window takes it over by itself later. A key before that would go to where the keyboard was.
         let began = Instant::now();
         while !self.keyboard_is_at(&one) {

@@ -92,6 +92,18 @@ pub fn minute(milliseconds: i64) -> SharedString {
     at(milliseconds, 16)
 }
 
+/// The same where the day matters more than its date: today, or yesterday, and the time.
+pub fn day(milliseconds: i64, now: i64) -> SharedString {
+    let text = minute(milliseconds);
+    let is_of = |other: i64| text.get(..10) == minute(other).get(..10);
+    let word = match () {
+        () if is_of(now) => words::TODAY_AT,
+        () if is_of(now - 86_400_000) => words::YESTERDAY_AT,
+        () => return text,
+    };
+    word.with(&[text.get(11..).unwrap_or_default()])
+}
+
 pub fn second(milliseconds: i64) -> SharedString {
     at(milliseconds, 19)
 }
@@ -305,7 +317,8 @@ pub fn most_memory(strips: &Strips, index: &Index, (first, end): (u64, u64)) -> 
 }
 
 /// What one of the busiest is called, and which one it is.
-pub fn program(of: &Program, index: &Index) -> (Part, SharedString) {
+/// The last is the same without when it was made, which only rarely tells two apart.
+pub fn program(of: &Program, index: &Index) -> (Part, SharedString, SharedString) {
     let boot = index.boots.iter().position(|b| *b == of.boot);
     let boot = boot.map_or(words::WHY_UNKNOWN.text(), |n| {
         words::BUSY_BOOT.with(&[&(n + 1).to_string()])
@@ -316,7 +329,9 @@ pub fn program(of: &Program, index: &Index) -> (Part, SharedString) {
     };
     let rest = [of.pid.to_string().into(), created(of.created), boot];
     let rest: Vec<&str> = rest.iter().map(SharedString::as_str).collect();
-    (name, words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]]))
+    let short = words::BUSY_SHORT.with(&[rest[0], rest[2]]);
+    let whole = words::BUSY_ONE.with(&[rest[0], rest[1], rest[2]]);
+    (name, whole, short)
 }
 
 /// From when to when, how much, and how large.

@@ -85,7 +85,7 @@ pub fn of_class(class: Class, of: Measured) -> u32 {
 }
 
 /// What is below a line, so that it is seen where it was much.
-fn paint_below(run: &[Point<Pixels>], bottom: Pixels, shade: Hsla, window: &mut Window) {
+pub fn paint_below(run: &[Point<Pixels>], bottom: Pixels, shade: Hsla, window: &mut Window) {
     let (Some(first), Some(last)) = (run.first(), run.last()) else {
         return;
     };
