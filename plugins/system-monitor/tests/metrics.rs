@@ -1313,7 +1313,6 @@ fn how_much_of_the_network_windows_counts() {
     });
 }
 
-/// SM-REQ-310 and 312: half of the processors at work, some of the readings a second late.
 /// What the drivers say, beside what Windows' own counters do: for whoever compares them by eye.
 #[test]
 #[ignore = "tells, and proves nothing"]
@@ -1362,6 +1361,25 @@ fn what_the_devices_say_of_themselves() {
     );
 }
 
+/// SM-REQ-108, of the readings alone and without the window: all of them every second, for 20 seconds.
+#[test]
+#[ignore = "tells, and proves nothing"]
+fn what_all_the_readings_take() {
+    let mut watch = Watch::new(SECOND);
+    watch.updates(4);
+    let (began, was) = (Instant::now(), time(std::process::id()));
+    watch.updates(20);
+    let took = (time(std::process::id()) - was) / began.elapsed().as_secs_f64();
+    let threads = std::thread::available_parallelism().unwrap().get() as f64;
+    let of = watch.list().all.len();
+    println!(
+        "{:.2}% of one processor, {:.3}% of all, with {of} processes",
+        took * 100.,
+        took / threads * 100.
+    );
+}
+
+/// SM-REQ-310 and 312: half of the processors at work, some of the readings a second late.
 #[test]
 #[ignore = "half of the processors for 80 seconds"]
 fn half_of_the_processors_is_half() {
