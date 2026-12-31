@@ -71,7 +71,16 @@ fn put(path: &Path) -> (Binned, Option<PathBuf>) {
 
 /// As the panel does it for what is there now. Only for what stays.
 fn try_to_put(path: &Path) -> Binned {
-    Windows.recycle(path, &Windows.seen(path).unwrap_or_default(), None)
+    stays(path, &Windows.seen(path).unwrap_or_default())
+}
+
+/// For what has to stay. Where it does not, it is taken out of the person's bin before the test fails.
+fn stays(path: &Path, seen: &Seen) -> Binned {
+    let (how, bin) = on_a_thread(|| put_in_bin(path, seen, None)).unwrap();
+    if let Some(bin) = bin {
+        take_out(&bin.path());
+    }
+    how
 }
 
 /// Takes one thing out of the bin: the place is what [`put`] said, and its name there is one of the bin's.
@@ -169,9 +178,37 @@ fn what_is_written_to_meanwhile_stays() {
         std::thread::sleep(Duration::from_millis(400));
         std::io::Write::write_all(&mut used, b" new").unwrap();
     });
-    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
+    let how = stays(&file, &seen);
     other.join().unwrap();
+    assert_eq!(how, Binned::Changed);
     assert_eq!(fs::read(&file).unwrap(), b"a new");
+}
+
+/// Its writer would let it be moved, as programs do with their logs, and what is written next would go along.
+#[test]
+fn what_somebody_is_writing_to_stays() {
+    let own = Own::new();
+    let file = own.folder("log").join("a.txt");
+    let seen = Windows.seen(&file).unwrap();
+    let mut used = OpenOptions::new().append(true).open(&file).unwrap();
+    assert_eq!(stays(&file, &seen), Binned::Refused);
+    std::io::Write::write_all(&mut used, b" new").unwrap();
+    drop(used);
+    assert_eq!(fs::read(&file).unwrap(), b"a new");
+}
+
+/// From the last look at it until it is moved.
+#[test]
+fn nobody_writes_to_what_is_held() {
+    let own = Own::new();
+    let file = own.folder("held").join("a.txt");
+    let write = || OpenOptions::new().append(true).open(&file);
+    let held = hold(&Parts::of(&file).unwrap()).unwrap();
+    let in_use = Some(ERROR_SHARING_VIOLATION.0 as i32);
+    assert_eq!(write().unwrap_err().raw_os_error(), in_use);
+    assert_eq!(fs::read(&file).unwrap(), b"a");
+    drop(held);
+    write().unwrap();
 }
 
 /// The one Windows deletes for good when `IFileOperation` is asked to recycle it. The file is empty and says that it is
@@ -277,21 +314,18 @@ fn a_thing_that_was_replaced_is_noticed() {
     assert!(is_still(&file, &at));
     fs::rename(&folder, own.0.join("moved")).unwrap();
     assert!(!is_still(&file, &at));
-    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Gone);
+    assert_eq!(stays(&folder, &seen), Binned::Gone);
     own.folder("one");
     assert!(!is_still(&file, &at));
-    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Changed);
+    assert_eq!(stays(&folder, &seen), Binned::Changed);
     let sent = on_a_thread(|| send(&seen, &at)).unwrap();
     assert_eq!(sent.unwrap_err().code(), E_CHANGED_STATE);
     // A link where the folder was.
     fs::rename(&folder, own.0.join("two")).unwrap();
     own.junction("one", &own.0.join("two"));
-    assert_eq!(Windows.recycle(&folder, &seen, None), Binned::Changed);
+    assert_eq!(stays(&folder, &seen), Binned::Changed);
     assert!(is_whole(&own.0.join("two")));
-    assert_eq!(
-        Windows.recycle(&folder, &Seen::default(), None),
-        Binned::Changed
-    );
+    assert_eq!(stays(&folder, &Seen::default()), Binned::Changed);
 }
 
 #[test]
@@ -302,14 +336,14 @@ fn a_file_is_another_when_it_was_written_to_and_a_folder_is_not() {
     let (whole, seen) = (Windows.seen(&folder), Windows.seen(&file).unwrap());
     assert_eq!(Windows.seen(&file), Some(seen.clone()));
     fs::write(&file, "longer").unwrap();
-    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
+    assert_eq!(stays(&file, &seen), Binned::Changed);
     // As long as it was, and written later.
     fs::write(&file, "b").unwrap();
     let time = std::time::SystemTime::now() + Duration::from_secs(5);
     let written = OpenOptions::new().write(true).open(&file).unwrap();
     written.set_modified(time).unwrap();
     drop(written);
-    assert_eq!(Windows.recycle(&file, &seen, None), Binned::Changed);
+    assert_eq!(stays(&file, &seen), Binned::Changed);
     fs::write(folder.join("new"), "").unwrap();
     assert!(whole.is_some() && Windows.seen(&folder) == whole);
     assert_eq!(Windows.seen(&own.0.join("none")), None);
