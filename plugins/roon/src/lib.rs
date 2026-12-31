@@ -827,9 +827,13 @@ mod tests {
         }
         assert!(roon.running().is_none(), "nothing is connected to");
         let taste = folder.0.join("taste.bin");
-        std::fs::write(&taste, "x").unwrap();
+        let late = tube::late(&folder.0);
+        late();
+        assert!(taste.exists());
         assert_eq!(roon.set("forget", &Value::Pressed), Ok(()));
         assert!(!taste.exists());
+        late();
+        assert!(!taste.exists(), "what was forgotten stays so");
         let kept = records().pop().unwrap();
         assert!(!kept.look.lyrics && kept.look.classic && kept.tube.compat);
         assert_eq!(kept.saved, 7);

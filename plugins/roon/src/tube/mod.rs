@@ -422,6 +422,13 @@ pub fn forget(folder: &Path) -> bool {
     guess::forget(&folder.join(TASTE))
 }
 
+/// What a player that is gone does each time an answer comes to it after that: it writes all it knows.
+#[cfg(test)]
+pub fn late(folder: &Path) -> impl Fn() {
+    let guess = guess::Guess::new(folder.join(TASTE));
+    move || guess.heard(&Track::default())
+}
+
 /// Whoever reads it can use YouTube as the person, so it is for this Windows account only.
 fn read(file: &Path) -> Option<Account> {
     let open = win::unseal(&std::fs::read(file).ok()?)?;
