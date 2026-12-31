@@ -618,11 +618,23 @@ fn open_ours(pid: u32) -> Option<HANDLE> {
     unsafe {
         if pid != std::process::id() {
             let other = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut path = [0; 1024];
-            let mut long = path.len() as u32;
-            let to = PWSTR(path.as_mut_ptr());
-            let named = QueryFullProcessImageNameW(other, PROCESS_NAME_WIN32, to, &mut long);
+            let mut path = vec![0; 1024];
+            let mut long;
+            let named = loop {
+                long = path.len() as u32;
+                let to = PWSTR(path.as_mut_ptr());
+                let named = QueryFullProcessImageNameW(other, PROCESS_NAME_WIN32, to, &mut long);
+                // No path is longer than the last of these.
+                match named {
+                    Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                        assert!(path.len() < 65536, "the path of {pid} has no end");
+                        path.resize(path.len() * 4, 0);
+                    }
+                    named => break named,
+                }
+            };
             CloseHandle(other).unwrap();
+            // It may have ended since.
             named.ok()?;
             let path = String::from_utf16_lossy(&path[..long as usize]);
             // All of its name, and not only the end of it.

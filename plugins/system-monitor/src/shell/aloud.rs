@@ -1,7 +1,8 @@
 //! What a screen reader reads out by itself: one text, which it is told of when that changes and then asks for.
 //!
 //! It asks a little later, so what happened stays until it could be read, and what comes meanwhile waits. Where the person is
-//! now, such as the value the keyboard is at, waits for that as well, but only the last of it: nobody wants to hear the others.
+//! now, such as the value the keyboard is at, waits for that as well, but only the last of it, and not for ever: nobody wants to
+//! hear the others.
 //! When more comes than can be read out, the oldest of what waits is given up, and it is said how many those were.
 
 use std::collections::VecDeque;
@@ -17,6 +18,8 @@ pub const NEWS_STAY: Duration = Duration::from_millis(500);
 const AT_ONCE: usize = 600;
 /// So much waits at most, which is read out in ten seconds or so. Half of it is left when it is more.
 const WAITING: usize = 20 * AT_ONCE;
+/// Where the person is waits for so many that are read out after it, and is then read out with the next.
+const AFTER: usize = 3;
 
 #[derive(Default)]
 pub struct Aloud {
@@ -35,8 +38,9 @@ pub struct Aloud {
     news: VecDeque<String>,
     /// So many before these were given up, and that was not said yet.
     given_up: usize,
-    /// Only while news are there or about to be.
+    /// Only while news are there or about to be, and how many have been read out since.
     now: Option<String>,
+    waited: usize,
 }
 
 impl Aloud {
@@ -69,7 +73,10 @@ impl Aloud {
     /// That is where the person is now.
     pub fn now(&mut self, words: &str) {
         if self.stays || self.has_news {
-            self.now = Some(words.to_owned());
+            // The newest waits for as long as the first of them would have.
+            if self.now.replace(words.to_owned()).is_none() {
+                self.waited = 0;
+            }
         } else if !self.adds(words) {
             self.last = words.to_owned();
             self.says(words.to_owned());
@@ -131,6 +138,13 @@ impl Aloud {
                 self.given_up = 0;
                 self.has_news = true;
                 // So much comes that this would have to wait for very long.
+                self.waited = AFTER;
+            }
+        }
+        // Before the others, so that there is room for it.
+        if !self.news.is_empty() && self.now.is_some() {
+            self.waited += 1;
+            if self.waited > AFTER {
                 if let Some(now) = self.now.take().filter(|now| !self.adds(now)) {
                     self.now = Some(now);
                 }
@@ -418,6 +432,33 @@ mod tests {
         );
         assert!(read.len() + missing <= count);
         assert_eq!(read.last(), Some(&(count - 1)));
+    }
+
+    /// They come one by one, so that none of them is ever too much.
+    #[test]
+    fn where_the_person_is_does_not_wait_for_ever_for_short_news() {
+        let mut aloud = Aloud::default();
+        aloud.news("news");
+        drawn(&mut aloud);
+        let mut before = 0;
+        for n in 0..100 {
+            aloud.news(&format!("news {n}"));
+            // It goes on to somewhere else all the while.
+            aloud.now(&format!("[at {n}]"));
+            let heard = after(&mut aloud);
+            assert!(heard.contains(&format!("news {n}")), "{heard}");
+            match heard.contains(&format!("[at {n}]")) {
+                true => before = 0,
+                false => before += 1,
+            }
+            assert!(before <= AFTER, "{n}");
+        }
+        // The last of it is there at the end, and only once.
+        aloud.now("[here]");
+        aloud.news("last");
+        assert_eq!(after(&mut aloud).trim(), "last");
+        assert_eq!(after(&mut aloud), "[here]");
+        assert!(!aloud.goes_on());
     }
 
     fn waits(aloud: &Aloud) -> usize {
