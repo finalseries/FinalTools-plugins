@@ -997,7 +997,9 @@ impl Person {
         });
         // The window takes it over by itself later. A key before that would go to where the keyboard was.
         let began = Instant::now();
-        while !self.keyboard_is_at(&one) && began.elapsed() < Duration::from_secs(5) {
+        while !self.keyboard_is_at(&one) {
+            let took = began.elapsed();
+            assert!(took < LONG, "the keyboard is not at “{name}” in {took:?}");
             pause(5);
         }
         let took = began.elapsed();
