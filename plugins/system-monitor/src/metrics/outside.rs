@@ -187,6 +187,10 @@ fn is_misleading(text: &str) -> bool {
         words::CUT,
         words::MARK,
         words::PLAIN,
+        // These are in the place of a name.
+        words::NOT_RUNNING,
+        words::NO_PROCESS,
+        words::UNSURE_PROCESS,
     ];
     is_number || text.contains("[U+") || own.iter().any(|w| text.contains(w.text().as_str()))
 }

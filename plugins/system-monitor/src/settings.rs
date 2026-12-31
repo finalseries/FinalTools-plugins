@@ -9,8 +9,10 @@ pub mod store;
 
 use std::collections::BTreeMap;
 
+use crate::links::table as links;
 use crate::processes::field::{Field, COLUMNS};
 use crate::processes::table::{How, View};
+use crate::services::table as services;
 use crate::words::{self, Word};
 use keeper::{Answer, Ask};
 use store::{Failure, NotCleared, State};
@@ -41,12 +43,17 @@ pub const ORDER: usize = 4;
 /// How long the curves are, and whether there is one for each logical processor.
 pub const RANGE: usize = 5;
 pub const EACH: usize = 6;
+/// By what the services and the connections are in order.
+pub const SERVICES_SORT: usize = 7;
+pub const SERVICES_ORDER: usize = 8;
+pub const LINKS_SORT: usize = 9;
+pub const LINKS_ORDER: usize = 10;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 7;
+pub const COLUMN: usize = 11;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 21] = [
+pub static ITEMS: [Item; 25] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -134,16 +141,7 @@ pub static ITEMS: [Item; 21] = [
         key: "processes_order",
         name: words::ORDER,
         what: words::ORDER_WHAT,
-        choices: &[
-            Choice {
-                raw: "\"falling\"",
-                name: words::FALLING,
-            },
-            Choice {
-                raw: "\"rising\"",
-                name: words::RISING,
-            },
-        ],
+        choices: &ORDERS,
         default: 0,
     },
     Item {
@@ -178,6 +176,84 @@ pub static ITEMS: [Item; 21] = [
         ],
         default: 0,
     },
+    Item {
+        key: "services_sort",
+        name: words::SERVICES_SORT,
+        what: words::SERVICES_SORT_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"display\"",
+                name: services::Field::Display.name(),
+            },
+            Choice {
+                raw: "\"name\"",
+                name: services::Field::Name.name(),
+            },
+            Choice {
+                raw: "\"state\"",
+                name: services::Field::State.name(),
+            },
+            Choice {
+                raw: "\"start\"",
+                name: services::Field::Start.name(),
+            },
+            Choice {
+                raw: "\"pid\"",
+                name: services::Field::Pid.name(),
+            },
+            Choice {
+                raw: "\"process\"",
+                name: services::Field::Process.name(),
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "services_order",
+        name: words::SERVICES_ORDER,
+        what: words::ORDER_WHAT,
+        choices: &ORDERS,
+        default: 1,
+    },
+    Item {
+        key: "links_sort",
+        name: words::LINKS_SORT,
+        what: words::LINKS_SORT_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"process\"",
+                name: links::Field::Process.name(),
+            },
+            Choice {
+                raw: "\"pid\"",
+                name: links::Field::Pid.name(),
+            },
+            Choice {
+                raw: "\"protocol\"",
+                name: links::Field::Protocol.name(),
+            },
+            Choice {
+                raw: "\"local\"",
+                name: links::Field::Local.name(),
+            },
+            Choice {
+                raw: "\"remote\"",
+                name: links::Field::Remote.name(),
+            },
+            Choice {
+                raw: "\"state\"",
+                name: links::Field::State.name(),
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "links_order",
+        name: words::LINKS_ORDER,
+        what: words::ORDER_WHAT,
+        choices: &ORDERS,
+        default: 1,
+    },
     column("processes_show_pid", Field::Pid, true),
     column("processes_show_processor", Field::Processor, true),
     column("processes_show_memory", Field::Private, true),
@@ -192,6 +268,18 @@ pub static ITEMS: [Item; 21] = [
     column("processes_show_threads", Field::Threads, false),
     column("processes_show_description", Field::Description, false),
     column("processes_show_company", Field::Company, false),
+];
+
+/// In which direction a list is: the first is that the largest comes first.
+const ORDERS: [Choice; 2] = [
+    Choice {
+        raw: "\"falling\"",
+        name: words::FALLING,
+    },
+    Choice {
+        raw: "\"rising\"",
+        name: words::RISING,
+    },
 ];
 
 const fn by(raw: &'static str, field: Field) -> Choice {

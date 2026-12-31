@@ -4,6 +4,7 @@
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -172,6 +173,41 @@ pub fn only_where_it_can_be_set_back() {
     let is_virtual = read.is_ok() && maker.starts_with("QEMU");
     let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
     assert!(is_virtual && is_meant, "not a computer to be set back");
+}
+
+/// What the person sees on Windows key + V, as Windows has it.
+pub fn history() -> Vec<String> {
+    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $board = [Windows.ApplicationModel.DataTransfer.Clipboard,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]
+        $all = [System.WindowsRuntimeSystemExtensions].GetMethods()
+        $wait = @($all | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+        function Wait-For($of, $what) {
+            $task = $wait.MakeGenericMethod($what).Invoke($null, @($of)); $task.Wait(); $task.Result }
+        if (-not $board::IsHistoryEnabled()) { throw 'there is no history' }
+        $said = Wait-For ($board::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime])
+        if ($said.Status -ne 'Success') { throw $said.Status }
+        $text = [Windows.ApplicationModel.DataTransfer.StandardDataFormats,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]::Text
+        foreach ($item in $said.Items) {
+            if ($item.Content.Contains($text)) { Wait-For ($item.Content.GetTextAsync()) ([string]) } }";
+    let done = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", ask])
+        .output()
+        .unwrap();
+    // What was read until then may be anything the person has copied, and is not told.
+    let why = String::from_utf8_lossy(&done.stderr);
+    let why: String = why
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    let is_done = done.status.success() && done.stderr.is_empty();
+    assert!(is_done, "{}: {why}", done.status);
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    said.lines().map(str::to_owned).collect()
 }
 
 /// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
@@ -566,6 +602,25 @@ impl Person {
         }
     }
 
+    /// Such rows are there each time that somebody looks, for so long, and never one that has the other in it. When nothing
+    /// was read for a while there are none at first, and the time begins with them.
+    pub fn sees_all_the_while(&self, these: &str, never: &str, long: Duration) {
+        let limit = Instant::now() + LONG;
+        let mut end = None;
+        while end.is_none_or(|end| Instant::now() < end) {
+            let rows = self.rows();
+            for row in &rows {
+                assert!(!row.name.contains(never), "{row:?}");
+            }
+            if rows.iter().any(|row| row.name.contains(these)) {
+                end.get_or_insert(Instant::now() + long);
+            } else {
+                assert!(end.is_none(), "they are not there any more");
+                assert!(Instant::now() < limit, "they do not come");
+            }
+        }
+    }
+
     pub fn waits_without(&self, words: &str, limit: Duration) {
         let end = Instant::now() + limit;
         while self.finds(words) {
@@ -612,6 +667,8 @@ impl Person {
                     UIA_ExpandCollapsePatternId,
                 )
                 .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .is_ok()
         }
     }
 
@@ -650,6 +707,11 @@ impl Person {
                     opens.Expand()
                 };
             }
+            if let Ok(turns) =
+                button.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                return turns.Toggle();
+            }
             match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
@@ -657,6 +719,20 @@ impl Person {
                         UIA_SelectionItemPatternId,
                     )?
                     .Select(),
+            }
+        }
+    }
+
+    /// To choose what is chosen is nothing to Windows, and then the keyboard is brought there.
+    fn choose(row: &IUIAutomationElement) -> windows_core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            let of = row.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            );
+            match of.and_then(|of| of.CurrentIsSelected()) {
+                Ok(is) if is.as_bool() => row.SetFocus(),
+                _ => Self::press(row),
             }
         }
     }
@@ -714,7 +790,7 @@ impl Person {
                 }
                 Ok(None)
             });
-            one.and_then(|e| Self::press(&e).ok())
+            one.and_then(|e| Self::choose(&e).ok())
         });
     }
 
@@ -898,6 +974,56 @@ impl Person {
             )
             .0 != 0
         }
+    }
+
+    /// Does that, and the window answers within so many milliseconds all the while.
+    pub fn reacts_during<T>(&self, limit: u32, act: impl FnOnce() -> T) -> T {
+        /// Also when what is done breaks down: nobody waits for this for ever.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let window = self.window.0 as usize;
+        let is_done = AtomicBool::new(false);
+        let (to, asked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let is_done = &is_done;
+            let asks = scope.spawn(move || {
+                let mut slowest = Duration::ZERO;
+                loop {
+                    // It is asked once more after that, too.
+                    let is_last = is_done.load(Ordering::Relaxed);
+                    let began = Instant::now();
+                    let window = HWND(window as *mut _);
+                    let (none, block) = ((WPARAM(0), LPARAM(0)), SMTO_BLOCK);
+                    // SAFETY: a message that changes nothing. When the window is gone it fails.
+                    let said = unsafe {
+                        SendMessageTimeoutW(window, WM_NULL, none.0, none.1, block, limit, None)
+                    };
+                    slowest = slowest.max(began.elapsed());
+                    if said.0 == 0 {
+                        return Err(slowest);
+                    }
+                    if is_last {
+                        return Ok(slowest);
+                    }
+                    let _ = to.send(());
+                    pause(5);
+                }
+            });
+            // Not before it is asked all the while. If it did not answer even now, that is told below.
+            let _ = asked.recv();
+            let done = {
+                let _done = Done(is_done);
+                act()
+            };
+            let slowest = asks.join().unwrap();
+            println!("the slowest answer: {slowest:?}");
+            assert!(slowest.is_ok(), "it did not answer in {limit} ms");
+            done
+        })
     }
 
     pub fn run(&mut self) -> &mut Run {

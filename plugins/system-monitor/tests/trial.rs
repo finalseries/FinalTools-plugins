@@ -91,13 +91,17 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         words::FALLING,
         words::RANGE_1,
         words::EACH_ALL,
+        words::SERVICE_DISPLAY,
+        words::RISING,
+        words::OF_HOST,
+        words::RISING,
     ];
     assert_eq!(chosen, defaults.map(t));
     let groups: Vec<_> = things
         .iter()
         .filter(|t| t.about.contains(&*words::DEFAULT_IS.with(&[""])))
         .collect();
-    assert_eq!(groups.len(), 8, "{things:#?}");
+    assert_eq!(groups.len(), 12, "{things:#?}");
     assert_eq!(marks(&place), 1);
     assert!(person.closes() < seconds(5));
     assert_eq!(marks(&place), 0);

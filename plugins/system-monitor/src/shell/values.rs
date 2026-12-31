@@ -151,8 +151,7 @@ impl Shell {
         }
     }
 
-    /// A cell in one line, with states without their reasons. Where all is this program's own no edge is needed. Of a
-    /// number the first is the last, so that all of them end below each other.
+    /// A cell in one line, with states without their reasons. Where all is this program's own no edge is needed.
     pub(super) fn in_line(
         &self,
         cell: &Cell,
@@ -164,7 +163,10 @@ impl Shell {
             Part::Own(text) if is_of_others => {
                 vec![boxed(text.clone(), colors).text_xs().into_any_element()]
             }
-            Part::Own(text) => vec![div().flex_none().child(text.clone()).into_any_element()],
+            Part::Own(text) => {
+                let own = div().min_w_0().truncate().child(text.clone());
+                vec![own.into_any_element()]
+            }
             Part::Missing(count) => {
                 let short = words::MISSING_SHORT.with(&[&count.to_string()]);
                 let short = boxed(short, colors).flex_shrink(1.).min_w_0().truncate();
@@ -187,10 +189,7 @@ impl Shell {
                 vec![state.text_color(color(colors.faint)).into_any_element()]
             }
         };
-        match is_of_others {
-            true => cell.iter().flat_map(part).collect(),
-            false => cell.iter().rev().flat_map(part).collect(),
-        }
+        cell.iter().flat_map(part).collect()
     }
 
     pub(super) fn in_full(&self, cell: &Cell) -> gpui::Div {

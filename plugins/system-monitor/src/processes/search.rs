@@ -61,6 +61,11 @@ impl Query {
         (self.with_commands && is(of.text(|d| &d.command))).then_some(Hit::Command)
     }
 
+    /// It is a number, and that one.
+    pub(crate) fn is_number(&self, of: Option<u32>) -> bool {
+        of.is_some() && self.pid == of
+    }
+
     /// As it came, as it is shown, as it would be when it is pasted, or without what cannot be seen (SM-REQ-427).
     pub(crate) fn is_in(&self, of: &Outside) -> bool {
         let raw = lower(&String::from_utf16_lossy(of.kept()));

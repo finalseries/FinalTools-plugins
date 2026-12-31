@@ -12,44 +12,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    px, Bounds, Context, Entity, Pixels, ScrollHandle, ScrollStrategy, SharedString, Task,
-    UniformListScrollHandle, Window,
-};
-use line_field::{Field as Line, Said};
+use gpui::{Context, SharedString, Task, Window};
 
-use super::processes::popup::What;
-use super::processes::{closer, search_box};
+use super::listed::List;
 use super::{Letter, Page, Question, Shell, READY};
 use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::sys::device::Power;
 use crate::metrics::sys::file::{NotRead, Unread};
 use crate::originals::NotCleared;
-use crate::processes::copy;
 use crate::processes::field::State as Lacking;
-use crate::processes::search::Query;
-use crate::processes::table::Go;
 use crate::source::{Lack, Shown};
 use crate::startup::change::{Ask, Outcome, Seen, Why};
 use crate::startup::hub::{Did, Do, Hub, Row, Snapshot, Told, With};
 use crate::startup::item::{Program, State};
 use crate::startup::records::{self, NotBegun};
 use crate::startup::sys::is_refusal;
-use crate::startup::table::{
-    cell, is_doubtful, name_of, notes, why_locked, Field, Lost, Table, ALL, COLUMNS,
-};
+use crate::startup::table::{is_doubtful, name_of, notes, why_locked, Field};
 use crate::startup::{Key, Origin};
 use crate::theme::Palette;
-use crate::words;
-
-/// The list, the box to search in, and what is looked at closer, among the controls.
-pub const LIST: &str = "startup";
-pub const SEARCH: &str = "startup-search";
-pub const FIELDS: &str = "startup-fields";
-
-/// As on the page of processes.
-const STILL: Duration = Duration::from_secs(3);
-const TYPED: Duration = Duration::from_millis(500);
+use crate::{time, words};
 
 /// One that is asked about before it is switched on: the very one that was shown.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,28 +41,20 @@ pub struct Enabling {
     pub command: Outside,
 }
 
+/// What is of this page alone among those that are a list.
+pub struct OfStartup;
+
 pub struct Startup {
     hub: Option<Hub>,
     timer: Option<Task<()>>,
-    pub table: Table,
+    pub page: List<OfStartup>,
     places: Vec<(Origin, Shown<Result<(), Unread>>)>,
     records: Option<Told>,
-    still: Option<Instant>,
-    pub list: UniformListScrollHandle,
-    pub search: Entity<Line>,
-    counting: Option<Task<()>>,
-    /// The field the keyboard is at in what is looked at closer, as long as that is open.
-    closer: Option<usize>,
-    fields: ScrollHandle,
-    /// The keyboard has gone to another row or field, which is to be in sight.
-    pub moved: Cell<bool>,
     /// Which ones the button that switches was drawn for, and whether it switched off when it last was. Another may be
     /// chosen before it is known what came of the first.
     offered: RefCell<HashMap<Key, bool>>,
     /// For which ones it got another word just now, and when.
     changed: RefCell<Vec<(Key, Instant)>>,
-    /// The last word on what was done here.
-    pub word: SharedString,
     /// The originals of records, for the page of settings.
     pub kept: Shown<Vec<String>>,
     /// How often they were asked for: only the last answer counts, whichever comes last.
@@ -97,23 +70,14 @@ impl Startup {
         window: &mut Window,
         cx: &mut Context<Shell>,
     ) -> Startup {
-        let hint = words::STARTUP_SEARCH.text();
         Startup {
             hub: None,
             timer: None,
-            table: Table::default(),
+            page: List::new((Field::Name, false), colors, window, cx),
             places: Vec::new(),
             records: None,
-            still: None,
-            list: UniformListScrollHandle::new(),
-            search: search_box(hint, colors, Shell::typed_in_startup, window, cx),
-            counting: None,
-            closer: None,
-            fields: ScrollHandle::new(),
-            moved: Cell::new(false),
             offered: RefCell::default(),
             changed: RefCell::default(),
-            word: SharedString::default(),
             kept: Shown::Reading,
             kept_asked: Cell::default(),
             #[cfg(test)]
@@ -129,6 +93,16 @@ impl Startup {
 /// What a row is called, wherever it is spoken of.
 fn name(row: &Row) -> String {
     name_of(&row.item.key, &row.item.name)
+}
+
+/// Why it is not known what is in a place.
+fn why_not_read(of: &Shown<Result<(), Unread>>) -> Option<Lacking> {
+    match of {
+        Shown::Reading => Some(Lacking::Reading),
+        Shown::Value(Ok(())) => None,
+        Shown::Value(Err(why)) => Some(Lacking::NotRead(*why)),
+        Shown::Unavailable(lack) => Some(Lacking::Unavailable(*lack)),
+    }
 }
 
 /// Why it is not as it was to be.
@@ -165,8 +139,7 @@ impl Shell {
     pub(super) fn begin_or_end_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.startup.timer = None;
         if !self.is_looking_at_startup() {
-            // How many were found is not said of another page.
-            self.startup.counting = None;
+            self.startup.page.left();
             return;
         }
         #[cfg(feature = "trial")]
@@ -243,220 +216,23 @@ impl Shell {
     }
 
     fn show_startup_as(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
-        let now = Instant::now();
-        let is_open = self.asking.is_some() || self.processes.popup.is_some();
         let startup = &mut self.startup;
-        let is_still = is_open || startup.still.is_some_and(|still| now < still);
-        let was = startup.table.chosen_row().map(name);
-        startup.places = snapshot.places;
         startup.records = snapshot.records;
-        let lost = startup.table.take(snapshot.rows, is_still, now);
-        self.told_startup_lost(lost, was, cx);
-        cx.notify();
-    }
-
-    fn told_startup_lost(
-        &mut self,
-        lost: Option<Lost>,
-        was: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        let (Some(lost), Some(was)) = (lost, was) else {
-            return;
+        startup.places = snapshot.places;
+        let places = startup.places.clone();
+        let lacking = |key: &Key| {
+            let mut places = places.iter();
+            let (_, shown) = places.find(|(of, _)| *of == key.origin)?;
+            why_not_read(shown)
         };
-        self.startup.closer = None;
-        let word = match lost {
-            Lost::Gone => words::STARTUP_LOST_GONE,
-            Lost::Unseen => words::LOST_UNSEEN,
-        };
-        self.say_on(Page::Startup, word.with(&[&was]), cx);
-    }
-
-    fn keep_startup_still(&mut self) {
-        self.startup.still = Some(Instant::now() + STILL);
-    }
-
-    fn show_startup_row(&self) {
-        let to = self.startup.table.at();
-        self.startup
-            .list
-            .scroll_to_item(to, ScrollStrategy::Nearest);
-        self.startup.moved.set(true);
-    }
-
-    /// Where the row or the field is that the keyboard has gone to.
-    pub(super) fn startup_place(&self, at: &str, window: &Window) -> Option<Bounds<Pixels>> {
-        match at {
-            LIST => Some(self.startup_row_place(window)),
-            FIELDS => closer::place_in(self.startup.closer?, &self.startup.fields),
-            _ => None,
-        }
-    }
-
-    /// By what was drawn there. Whether it could be chosen.
-    fn press_startup(&mut self, key: &Key, cx: &mut Context<Self>) -> bool {
-        let done = self.startup.table.press(key);
-        if !done {
-            self.startup.closer = None;
-        }
-        cx.notify();
-        done
-    }
-
-    /// What Enter and two presses do, and nothing else (SM-REQ-714).
-    fn open_startup(
-        &mut self,
-        key: &Key,
-        by_keyboard: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.press_startup(key, cx) {
-            return self.say(words::STARTUP_NOT_CHOSEN.text(), cx);
-        }
-        self.startup.closer = Some(0);
-        self.startup.fields.set_offset(gpui::Point::default());
-        if by_keyboard {
-            self.focus_on(FIELDS, window, cx);
-        }
-    }
-
-    fn close_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.startup.closer = None;
-        self.focus_on(LIST, window, cx);
-    }
-
-    fn go_in_startup(&mut self, go: Go, cx: &mut Context<Self>) {
-        if let Some(is_chosen) = self.startup.table.go(go, Instant::now()) {
-            if !is_chosen {
-                self.startup.closer = None;
-            }
-            self.show_startup_row();
-            cx.notify();
-        }
-    }
-
-    fn sort_startup(&mut self, by: Field, cx: &mut Context<Self>) {
-        self.startup.table.sort_by(by, Instant::now());
-        let word = match self.startup.table.order() {
-            (_, true) => words::SORTED_FALLING,
-            (_, false) => words::SORTED_RISING,
-        };
-        self.read_aloud(&word.with(&[&by.name().text()]));
-        cx.notify();
-    }
-
-    fn typed_in_startup(&mut self, said: Said, window: &mut Window, cx: &mut Context<Self>) {
-        match said {
-            Said::Changed => self.search_startup(cx),
-            Said::Enter | Said::Down => self.focus_on(LIST, window, cx),
-            _ => {}
-        }
-    }
-
-    fn search_startup(&mut self, cx: &mut Context<Self>) {
-        let query = Query::new(self.startup.search.read(cx).text(), false);
-        let was = self.startup.table.chosen_row().map(name);
-        let lost = self.startup.table.look_for(query, Instant::now());
-        self.startup.word = SharedString::default();
-        self.told_startup_lost(lost, was, cx);
-        self.startup.counting = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(TYPED).await;
-            let _ = this.update(cx, |this, cx| {
-                let count = this.startup_count();
-                this.read_aloud(&count);
-                cx.notify();
-            });
-        }));
-        cx.notify();
-    }
-
-    fn clear_startup_search(&mut self, cx: &mut Context<Self>) {
-        self.startup.search.update(cx, |s, cx| s.set("", cx));
-        self.search_startup(cx);
-    }
-
-    fn startup_count(&self) -> SharedString {
-        let (found, all) = self.startup.table.count();
-        match self.startup.table.is_looking() {
-            // Nothing is said to be so many before it is known.
-            _ if all == 0 => self.no_startup_word().text(),
-            true if found == 0 => words::STARTUP_NONE_FOUND.text(),
-            true => words::STARTUP_FOUND.with(&[&found.to_string(), &all.to_string()]),
-            false => words::STARTUP_COUNT.with(&[&all.to_string()]),
-        }
-    }
-
-    pub(super) fn dismiss_in_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.controls.get_mut().focused(window);
-        let at = at.as_deref().unwrap_or_default();
-        if at == SEARCH && !self.startup.search.read(cx).text().is_empty() {
-            self.clear_startup_search(cx);
-        } else if at == FIELDS || at.starts_with(view::OF_CLOSER) {
-            self.close_startup(window, cx);
-        }
-    }
-
-    fn open_startup_menu(
-        &mut self,
-        key: &Key,
-        at: gpui::Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.press_startup(key, cx) {
-            return self.say(words::STARTUP_NOT_CHOSEN.text(), cx);
-        }
-        self.open_popup(What::Startup(at), "menu-0".into(), window, cx);
-    }
-
-    fn open_startup_menu_by_keyboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(key) = self.startup.table.key_seen(Instant::now()) else {
-            return;
-        };
-        let place = self.startup_row_place(window);
-        let at = place.origin + gpui::point(px(24.), place.size.height);
-        self.open_startup_menu(&key, at, window, cx);
-    }
-
-    /// The usual key: of a field that is looked at that one, or else the row that is chosen (SM-REQ-742).
-    pub(super) fn copy_startup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let at = self.controls.get_mut().focused(window);
-        match at.is_some_and(|at| at == FIELDS) {
-            true => self.copy_startup_field(cx),
-            false => self.copy_startup_row(cx),
-        }
-    }
-
-    fn copy_startup_field(&mut self, cx: &mut Context<Self>) {
-        let field = self.startup.closer.map(|at| ALL[at]);
-        if let Some(field) = field {
-            self.copy_startup_cell(field, cx);
-        }
-    }
-
-    fn copy_startup_cell(&mut self, field: Field, cx: &mut Context<Self>) {
-        if field == Field::Command {
-            return self.say(words::NOT_COPIED_STARTUP.text(), cx);
-        }
-        if let Some(row) = self.startup.table.chosen_row() {
-            let cell = cell(row, field);
-            self.copy(move |names| copy::cell(&cell, names));
-        }
-    }
-
-    fn copy_startup_row(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = self.startup.table.chosen_row() else {
-            return self.say(words::STARTUP_NOTHING_CHOSEN.text(), cx);
-        };
-        let cells = COLUMNS.map(|field| cell(row, field));
-        self.copy(move |names| copy::table(&COLUMNS.map(Field::name), &cells, names));
+        self.take_rows::<OfStartup>(snapshot.rows, lacking, time::now(), cx);
     }
 
     /// Only when it is certain which file it is (SM-REQ-744).
     fn why_no_startup_place(&self) -> Option<SharedString> {
-        let Some(row) = self.startup.table.chosen_row() else {
-            return Some(words::STARTUP_NOTHING_CHOSEN.text());
+        let row = match self.chosen_in::<OfStartup>() {
+            Ok(row) => row,
+            Err(why) => return Some(why),
         };
         match &row.item.program {
             Program::Known { path, .. } if !path.is_empty() => None,
@@ -468,7 +244,7 @@ impl Shell {
         if let Some(why) = self.why_no_startup_place() {
             return self.say(why, cx);
         }
-        let row = self.startup.table.chosen_row();
+        let row = self.startup.page.table.chosen_row();
         if let Some(Program::Known { path, .. }) = row.map(|r| r.item.program.clone()) {
             self.open_place_of(&path, cx);
         }
@@ -528,7 +304,7 @@ impl Shell {
     /// one, and would undo what they did, or be told that somebody else had done it.
     fn is_offered_too_new(&self, row: &Row) -> bool {
         let hub = self.startup.hub.as_ref();
-        let read = self.startup.table.find(&row.item.key);
+        let read = self.startup.page.table.find(&row.item.key);
         let is_drawn = read.is_none_or(|read| read.item.state == row.item.state);
         if !is_drawn || hub.is_some_and(|hub| hub.is_behind(&row.item.key)) {
             return true;
@@ -584,7 +360,7 @@ impl Shell {
             return self.say_on(Page::Startup, words::SWITCH_BUSY.text(), cx);
         }
         // What came of it is read out, and comes at once unless somebody else is at it.
-        self.startup.word = words::SWITCHING.with(&[&name]);
+        self.startup.page.word = words::SWITCHING.with(&[&name]);
         cx.notify();
     }
 
@@ -615,7 +391,7 @@ impl Shell {
     /// What is said of it (SM-REQ-710, 711, 718).
     fn switched(&self, key: &Key, to_off: bool, outcome: Outcome) -> SharedString {
         let name = name_of(key, &Outside::new(&key.name, LONG));
-        let row = self.startup.table.find(key);
+        let row = self.startup.page.table.find(key);
         match outcome {
             Outcome::Done if to_off => words::SWITCHED_OFF.with(&[&name]),
             Outcome::Done => match row.filter(|row| is_doubtful(row)) {
