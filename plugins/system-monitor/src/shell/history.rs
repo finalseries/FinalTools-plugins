@@ -241,7 +241,10 @@ impl Shell {
     /// The page has come up, or is not to be seen any more.
     pub(super) fn begin_or_end_history(&mut self, cx: &mut Context<Self>) {
         if self.page != Page::History {
+            // In the settings, too, it was said that the disk may be woken.
+            let is_let = self.history.is_let && self.page == Page::Settings;
             self.history.close();
+            self.history.is_let = is_let;
             self.history.word = SharedString::default();
         }
         if !self.shows_history() {
@@ -398,8 +401,13 @@ impl Shell {
     /// What was chosen may have been deleted, and nothing else is chosen for it (SM-REQ-1022).
     fn chosen_is_there(&mut self, is_another: bool) {
         let history = &mut self.history;
-        let first = history.index.range().0;
-        let is_gone = |spot: Spot| is_another || spot.place() < first || history.index.is_empty();
+        let (first, end) = history.index.range();
+        let is_gone = |spot: Spot| match spot {
+            _ if is_another => true,
+            // A file that is not there at all is missing between two that are.
+            Spot::Lost(place) => !(first..end).contains(&place),
+            _ => history.index.hour(spot.place()).is_none(),
+        };
         if history.chosen.is_some_and(is_gone) {
             history.chosen = None;
             history.busiest = None;

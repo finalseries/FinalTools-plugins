@@ -216,6 +216,89 @@ fn one_begun_anew_is_another_although_its_names_are_the_same() {
 }
 
 #[test]
+fn a_file_of_another_history_is_none_of_this_one() {
+    let test = Test::new("mixed");
+    (0..3).for_each(|n| test.put(&segment(n * 60, 60)));
+    let mut other = segment(60, 60);
+    other.about.salt = [9; 16];
+    test.put(&other);
+    let index = test.index(&Index::default());
+    let is: Vec<_> = index.hours.iter().map(|h| h.head.is_ok()).collect();
+    assert_eq!(is, [true, false, true]);
+    assert_eq!(index.hours[1].head, Err(Bad::Unreadable));
+    assert_eq!(index.salt(), Some(about(0).salt));
+    assert_eq!((index.hours[1].first, index.hours[1].count), (60, 60));
+}
+
+/// Without the thread, one after the other.
+fn reading(test: &Test) -> (Reading, Receiver<Got>) {
+    let (to, got) = channel();
+    let reading = Reading {
+        folder: Folder::new(&test.path),
+        index: Arc::default(),
+        item: PROCESSORS,
+        strips: None,
+        keys: None,
+        is_failed: false,
+        tell: Box::new(move |of| drop(to.send(of))),
+    };
+    (reading, got)
+}
+
+#[test]
+fn what_cannot_be_listed_is_not_taken_for_what_was_there_before() {
+    let test = Test::new("unlisted");
+    test.put(&segment(0, 60));
+    let (mut reading, got) = reading(&test);
+    // A file where the folder is to be.
+    let well = std::mem::replace(&mut reading.folder, Folder::new(test.path.join(name(0))));
+    let memory = Key::only(Kind::Memory);
+    let mut waiting = Waiting::default();
+    waiting.take(Want::New);
+    waiting.take(Want::Item(memory));
+    while !waiting.is_empty() {
+        reading.next(&mut waiting);
+    }
+    assert!(matches!(got.try_recv(), Ok(Got::Failed(_))));
+    assert!(got.try_recv().is_err(), "nothing was seen");
+    reading.folder = well;
+    waiting.take(Want::New);
+    reading.next(&mut waiting);
+    assert!(matches!(got.try_recv(), Ok(Got::Seen(_, None))));
+    let Ok(Got::Seen(_, Some(strips))) = got.try_recv() else {
+        panic!("the one that was wanted meanwhile");
+    };
+    assert_eq!(strips.key, memory);
+}
+
+#[test]
+fn devices_have_the_numbers_of_one_history_and_not_of_two() {
+    let test = Test::new("devices");
+    test.put(&segment(0, 60));
+    let (mut reading, got) = reading(&test);
+    let mut waiting = Waiting::default();
+    waiting.take(Want::New);
+    let all: Vec<_> = (0..3).map(|n| (Kind::Network, Is::Network(n))).collect();
+    waiting.take(Want::There(all));
+    // What there is, and the first of the three.
+    (0..2).for_each(|_| reading.next(&mut waiting));
+    let mut other = segment(0, 60);
+    other.about.salt = [9; 16];
+    test.put(&other);
+    waiting.take(Want::New);
+    while !waiting.is_empty() {
+        reading.next(&mut waiting);
+    }
+    let there = got.try_iter().find_map(|got| match got {
+        Got::There(there) => Some(there),
+        _ => None,
+    });
+    let mut keys = Keys::new([9; 16]);
+    let expected = (0..3).map(|n| keys.of(Kind::Network, Is::Network(n)).unwrap());
+    assert_eq!(there, Some(expected.collect()));
+}
+
+#[test]
 fn the_thread_tells_what_there_is_and_the_last_that_was_wanted() {
     let test = Test::new("thread");
     let data = Folder::new(&test.path);

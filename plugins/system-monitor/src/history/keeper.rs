@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::device::{Is, Keys};
-use super::segment::Unreadable;
+use super::segment::{Salt, Unreadable};
 use super::shelf::{Aside, Rule, Shelf, Shut, Stretch, Trouble, Weighed};
 use super::talk::{Ask, Done, Fault, Held, Now, Place, Plan, Stop, Told, What};
 use super::{Gap, Key, Kind, Minute, FOLDER, WAITING};
@@ -44,7 +44,8 @@ pub struct Keeper {
     waiting: VecDeque<Minute>,
     /// Why the last could not be written. None when it was, or there was none yet.
     trouble: Option<Trouble>,
-    held: Option<(u64, Held)>,
+    /// With the number of the question, and of which history it is.
+    held: Option<(u64, Held, Salt)>,
     /// One of those that were listed for that has gone since, and the places of the others are not what they were.
     has_moved: bool,
     run: Option<u32>,
@@ -60,6 +61,8 @@ pub struct Keeper {
     places: HashMap<Is, u64>,
     keys: Option<Keys>,
     version: u64,
+    /// As of which version the originals were listed.
+    listed: Option<u64>,
     #[cfg(any(test, feature = "trial"))]
     space: Option<u64>,
 }
@@ -107,6 +110,7 @@ impl Keeper {
             places: HashMap::new(),
             keys: None,
             version: 0,
+            listed: None,
             #[cfg(any(test, feature = "trial"))]
             space: None,
         }
@@ -143,10 +147,12 @@ impl Keeper {
     pub fn alone(&mut self, at: Instant) {
         self.is_seen = false;
         self.held = None;
-        self.is_told(at);
+        self.is_told(false, at);
     }
 
     pub fn ask(&mut self, ask: Ask, may_write: bool, at: Instant) {
+        // Whatever else is asked is wanted by the person, for which the disk may be woken.
+        let may_read = may_write || !matches!(ask, Ask::Plan(_) | Ask::Release);
         match ask {
             Ask::Plan(plan) => self.go_by(plan, may_write, at),
             Ask::Look { again } => {
@@ -185,7 +191,7 @@ impl Keeper {
                 (self.tell)(Told::Done(number, done));
             }
         }
-        self.is_told(at);
+        self.is_told(may_read, at);
     }
 
     fn go_by(&mut self, plan: Plan, may_write: bool, at: Instant) {
@@ -201,7 +207,9 @@ impl Keeper {
             );
         }
         match plan.on {
-            Some(true) => self.open(at),
+            // Of a disk that sleeps nothing is read for this: it waits for the first that may be written.
+            Some(true) if may_write => self.open(at),
+            Some(true) => {}
             Some(false) => {
                 self.stopped = Some((Gap::Off, at));
                 self.trouble = None;
@@ -227,9 +235,22 @@ impl Keeper {
 
     /// From some point of that minute on there was nothing for so many seconds, and why.
     pub fn miss(&mut self, from: u32, gap: Gap, seconds: u64) {
-        if seconds > 0 {
-            self.lost.push((from, gap, seconds));
+        if seconds == 0 {
+            return;
         }
+        self.lost.push((from, gap, seconds));
+        // Whatever is written next is after all that began before this. Of each reason it is enough then to have the sum,
+        // however long nothing can be written.
+        let next = self.waiting.front().map_or(self.newest, |m| m.time.minute);
+        let mut sums: BTreeMap<Gap, (u32, Gap, u64)> = BTreeMap::new();
+        self.lost.retain(|&(from, gap, seconds)| {
+            if from < next {
+                let sum = sums.entry(gap).or_insert((from, gap, 0));
+                *sum = (from.max(sum.0), gap, sum.2 + seconds);
+            }
+            from >= next
+        });
+        self.lost.extend(sums.into_values());
     }
 
     fn history(&self) -> Folder {
@@ -310,20 +331,20 @@ impl Keeper {
                 self.miss(oldest.time.minute, Gap::NotSaved, long);
             }
         }
-        self.is_told(at);
+        self.is_told(may_write, at);
     }
 
     /// The next of those that wait is lost.
     fn is_one_less(&mut self) {
         let next = self.shelf.as_ref().map_or(0, Shelf::next);
-        self.has_moved |= self.held.is_some_and(|(_, h)| h.stretch.end > next);
+        self.has_moved |= self.held.is_some_and(|(_, h, _)| h.stretch.end > next);
     }
 
     /// Between two minutes, for what waits.
     pub fn save(&mut self, may_write: bool, at: Instant) {
         if may_write && self.has_waiting() {
             self.write(true, at);
-            self.is_told(at);
+            self.is_told(true, at);
         }
     }
 
@@ -474,13 +495,13 @@ impl Keeper {
             stretch,
             stays: shelf.count() + waiting - stretch.count(),
         };
-        self.held = Some((number, held));
+        self.held = Some((number, held, shelf.salt()));
         Ok(Some(held))
     }
 
     fn delete(&mut self, number: u64, keep: Option<u32>, at: Instant) -> Result<Done, Fault> {
-        let held = self.held.take().filter(|(of, _)| *of == number);
-        let (_, held) = held.ok_or(Fault::Changed)?;
+        let held = self.held.take().filter(|(of, ..)| *of == number);
+        let (_, held, salt) = held.ok_or(Fault::Changed)?;
         self.open(at);
         let Some(shelf) = &mut self.shelf else {
             return Err(self.shut.map_or(Fault::Changed, fault));
@@ -488,7 +509,8 @@ impl Keeper {
         let stretch = held.stretch;
         let next = shelf.next();
         let written = stretch.end.min(next) - stretch.first.min(next);
-        let is_same = shelf.all().map_or(next, |all| all.first) == stretch.first;
+        let first = shelf.all().map_or(next, |all| all.first);
+        let is_same = first == stretch.first && shelf.salt() == salt;
         let waiting = stretch.end.saturating_sub(next);
         if self.has_moved || !is_same || waiting > self.waiting.len() as u64 {
             return Err(Fault::Changed);
@@ -546,7 +568,7 @@ impl Keeper {
             if self.shelf.is_some() {
                 self.trouble = None;
             }
-            self.is_told(at);
+            self.is_told(true, at);
         }
     }
 
@@ -555,8 +577,9 @@ impl Keeper {
         self.write(may_write, at);
     }
 
-    /// Tells the window how it is, if that is something else than before.
-    fn is_told(&mut self, at: Instant) {
+    /// Tells the window how it is, if that is something else than before. The originals are only looked for when the disk is
+    /// awake or may be woken.
+    fn is_told(&mut self, may_read: bool, at: Instant) {
         let rule = self.rule();
         let weighed = match &mut self.shelf {
             Some(shelf) => shelf.weigh(rule, USUAL),
@@ -584,9 +607,12 @@ impl Keeper {
             _ if weighed.is_full && self.held.is_none() => Some(Stop::Full),
             _ => None,
         };
-        let is_other = self.now.version != self.version || self.now.originals.is_none();
-        let originals = match is_other || self.is_seen {
-            true => Aside(&self.folder).all().ok(),
+        let is_other = self.listed != Some(self.version) || self.now.originals.is_none();
+        let originals = match may_read && (is_other || self.is_seen) {
+            true => {
+                self.listed = Some(self.version);
+                Aside(&self.folder).all().ok()
+            }
             false => self.now.originals.clone(),
         };
         let now = Now {
@@ -976,6 +1002,80 @@ mod tests {
         test.put(2);
         test.ask(Ask::Delete(7, None));
         assert_eq!(test.times(), [(0, 75, None), (0, 76, None)]);
+    }
+
+    /// Nothing can be written for days: what is known of that gets no longer, and the sum is right.
+    #[test]
+    fn what_was_not_saved_is_summed_up_however_long_that_goes_on() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(1);
+        test.keeper.miss(0, Gap::Slept, 40 * 60);
+        let first = test.temp.0.join(FOLDER).join(shelf::name(0));
+        let mut only = std::fs::OpenOptions::new();
+        let held = only.read(true).share_mode(0).open(first).unwrap();
+        for _ in 0..200 {
+            test.put(1);
+            assert!(test.keeper.lost.len() <= 4, "{:?}", test.keeper.lost);
+        }
+        drop(held);
+        let sum: u64 = test.keeper.lost.iter().map(|l| l.2).sum();
+        assert_eq!(sum, 40 * 60 + 200 * 60);
+        test.at += AGAIN;
+        test.put(1);
+        assert_eq!(test.times()[1..], [(0, 201, Some(Gap::NotSaved))]);
+    }
+
+    /// Another history with as many of the same places is not the one that was listed.
+    #[test]
+    fn what_was_agreed_to_is_not_taken_from_another_history() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(70);
+        test.hold(What::All);
+        let mut other = Test::new();
+        other.ask(Ask::Plan(ON));
+        other.put(70);
+        for number in [0, 60] {
+            let of = |test: &Test| test.temp.0.join(FOLDER).join(shelf::name(number));
+            std::fs::copy(of(&other), of(&test)).unwrap();
+        }
+        test.keeper.shelf = None;
+        test.ask(Ask::Delete(7, None));
+        assert_eq!(test.done(), Told::Done(7, Err(Fault::Changed)));
+        assert_eq!(test.written().len(), 70);
+    }
+
+    /// SM-EDGE-1006.
+    #[test]
+    fn a_disk_that_sleeps_is_not_read_for_what_nobody_asked() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(2);
+        let mut test = test.again();
+        test.may_write = false;
+        test.ask(Ask::Plan(ON));
+        assert_eq!(test.now().place, Place::Unread);
+        assert_eq!(test.now().originals, None);
+        test.put(1);
+        assert_eq!((test.now().place, test.now().waiting), (Place::Unread, 1));
+        // The person looks, and what there is then is what is known while it sleeps again.
+        test.ask(Ask::Look { again: false });
+        assert_eq!(test.now().originals.as_deref(), Some(&[][..]));
+        let original = test
+            .temp
+            .0
+            .join(crate::originals::KEPT)
+            .join("history-000001");
+        std::fs::create_dir_all(&original).unwrap();
+        std::fs::write(original.join(shelf::name(0)), b"x").unwrap();
+        test.put(1);
+        assert_eq!(test.now().originals.as_deref(), Some(&[][..]));
+        test.may_write = true;
+        test.put(1);
+        assert_eq!(test.now().originals.as_ref().map(Vec::len), Some(1));
+        assert_eq!(test.written().len(), 5);
     }
 
     #[test]

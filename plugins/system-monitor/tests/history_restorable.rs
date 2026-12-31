@@ -18,6 +18,7 @@ use made::seen::*;
 use made::{told, HOUR, USUAL};
 use person::unseen::*;
 use person::{only_where_it_can_be_set_back, pause, until, Person, Place, LONG};
+use system_monitor::history::said::grouped;
 use system_monitor::words;
 
 /// What needs rights this has not: with them the program would not stay in the background (SM-REQ-921). `SM_HELPER` is a
@@ -68,6 +69,13 @@ fn parts(person: &Person) -> Vec<String> {
             || n.starts_with("20") && n.contains(till)
     };
     all.filter(is_part).collect()
+}
+
+/// What is said of a gap begins with this when it is so many days long, and some hours or none.
+fn gap_of(days: i64) -> String {
+    let days = grouped(days as u64);
+    let long = words::DAYS_HOURS.with(&[&days, "|"]).to_string();
+    before_first(words::TIMELINE_GAP) + long.split('|').next().unwrap().trim_end()
 }
 
 /// So many more there are, and how many went for them.
@@ -151,6 +159,8 @@ fn ten_years_take_nothing_away() {
         pause(70_000);
         let clock = Clock::by(years, "Years");
         println!("--- {years} years");
+        let then = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+        let then = then.unwrap().as_millis() as i64;
         runs.extend(all.iter().map(|(_, [.., ended])| hidden(ended)));
         pause(300_000);
         for person in &shown {
@@ -183,11 +193,15 @@ fn ten_years_take_nothing_away() {
                     0 | 1 => assert!(is_set, "{parts:#?}"),
                     // It is a gap as long as the clocks say, or nobody knows how long (SM-EDGE-1001).
                     _ => {
-                        let long = match years {
-                            10 => "3,65",
-                            _ => &t(words::LENGTH_UNSURE),
+                        let days = (then - before.last_key_value().unwrap().1.at) / 86_400_000;
+                        println!("{days} days");
+                        let long: Vec<String> = match years {
+                            // From the end of the one before to the beginning of the next.
+                            10 => (days - 1..=days + 1).map(gap_of).collect(),
+                            _ => vec![before_first(words::TIMELINE_GAP) + &t(words::LENGTH_UNSURE)],
                         };
-                        assert!(parts.iter().any(|p| p.contains(long)), "{parts:#?}");
+                        let is = |p: &String| long.iter().any(|l| p.starts_with(l));
+                        assert!(parts.iter().any(is), "{long:?}: {parts:#?}");
                     }
                 }
                 person.closes();
@@ -207,7 +221,37 @@ fn kept(name: &str) -> Place {
 
 /// All that has to be there after the next start, on the disk and not only on its way there.
 fn on_the_disk() {
-    powershell("Write-VolumeCache C");
+    let mut letters = vec!['C'];
+    for own in ["SM_PLACE", "SM_DATA"]
+        .map(std::env::var)
+        .into_iter()
+        .flatten()
+    {
+        let letter = own.chars().next().unwrap().to_ascii_uppercase();
+        assert!(own[1..].starts_with(':'), "{own}");
+        letters.push(letter);
+    }
+    letters.sort();
+    letters.dedup();
+    for letter in letters {
+        powershell(&format!("Write-VolumeCache {letter}"));
+    }
+}
+
+/// Only a folder that a test made has this in it, and only such a one is taken away again.
+const MADE: &str = "made-by-the-test-of-the-power.txt";
+
+fn anew(folder: &Path) {
+    if folder.exists() {
+        assert!(
+            folder.join(MADE).exists(),
+            "{} is not ours",
+            folder.display()
+        );
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    std::fs::create_dir_all(folder).unwrap();
+    std::fs::write(folder.join(MADE), "").unwrap();
 }
 
 #[test]
@@ -398,7 +442,10 @@ fn the_power_goes() {
     let after: u64 = std::env::var("SM_AFTER").unwrap().parse().unwrap();
     let (_, count, hours) = *HOURS.iter().find(|(w, ..)| *w == what).unwrap();
     let folder = PathBuf::from(std::env::var_os("SM_PLACE").unwrap());
-    let _ = std::fs::remove_dir_all(folder.join(&what));
+    anew(&folder.join(&what));
+    if let Some(data) = std::env::var_os("SM_DATA") {
+        anew(&PathBuf::from(data).join(&what));
+    }
     let place = kept(&what);
     settings(&place, true, Some(hours));
     made::record(&place.data(""), count, USUAL, Some(hours * 60));
@@ -479,9 +526,15 @@ fn it_is_whole_after_the_power_went() {
         "records" | "trims" => {
             let ran: u64 = last.strip_prefix("ran ").unwrap().parse().unwrap();
             assert!(new + 2 >= ran / 60, "more than two minutes are lost");
-            assert!(went <= (count + new + 1).saturating_sub(u64::from(hours) * 60));
+            assert!(went <= (count + new).saturating_sub(u64::from(hours) * 60));
         }
-        "narrows" => assert!(went <= count - 168 * HOUR + new),
+        "narrows" => {
+            assert!(went <= count - 168 * HOUR + new);
+            // Each of those that were to stay did, and is what it was.
+            for (at, own) in made.iter().rev().take((168 * HOUR - new) as usize) {
+                assert_eq!(left.get(at), Some(own), "the one at {at}");
+            }
+        }
         _ => {}
     }
     // It is there to be looked at, and goes on.
@@ -515,7 +568,8 @@ impl Drop for Own {
     }
 }
 
-/// SM-REQ-1042: the disk is full, with the window there and in the background. `SM_PLACE` is on the disk that is filled.
+/// SM-REQ-1042: the disk is full, with the window there and in the background. It is the disk of the data that is filled:
+/// that of `SM_DATA`, or of `SM_PLACE`.
 #[test]
 #[ignore = "only in a virtual machine, takes nine minutes"]
 fn a_full_disk_stops_it_and_takes_nothing() {
@@ -538,7 +592,11 @@ fn a_full_disk_stops_it_and_takes_nothing() {
         });
     }
     let before = places.each_ref().map(|p| told(&history(p)));
-    let full = PathBuf::from(std::env::var_os("SM_PLACE").unwrap()).join("full");
+    let data = places.each_ref().map(|p| p.data(""));
+    let disk = |of: &Path| of.components().next().unwrap().as_os_str().to_owned();
+    assert_eq!(disk(&data[0]), disk(&data[1]));
+    let full = data[0].ancestors().nth(2).unwrap().join("full");
+    assert_eq!(disk(&full), disk(&data[0]));
     // What was made stays, and only what comes after it is made: nothing is written twice.
     let mut next = [0_u32; 7];
     let mut fills = || {
@@ -835,14 +893,27 @@ fn two_sticks_of_the_same_name_are_two() {
     used(&place, 2);
     let second = disks(&person);
     assert_eq!(second.len(), first.len() + 1);
-    assert_eq!(second.iter().filter(|n| n.contains(&gone)).count(), 1);
+    let is_gone = |all: &[String]| -> Vec<String> {
+        let gone = all.iter().filter(|n| n.contains(&gone)).cloned();
+        gone.collect()
+    };
+    let the_first = is_gone(&second);
+    assert_eq!(the_first.len(), 1);
     takes_out();
     // The first again: that one goes on, and the second is not there.
     puts_in(9995);
     used(&place, 2);
     let third = disks(&person);
     assert_eq!(third.len(), first.len() + 1);
-    assert_eq!(third.iter().filter(|n| n.contains(&gone)).count(), 1);
+    let the_second = is_gone(&third);
+    assert_eq!(the_second.len(), 1);
+    // The one that is not there is the other one now: both have a name, and the first has its own again.
+    assert_ne!(the_first, the_second);
+    let there = |all: &[String]| -> Vec<String> {
+        let there = all.iter().filter(|n| !n.contains(&gone)).cloned();
+        there.collect()
+    };
+    assert_eq!(there(&third), there(&first));
     takes_out();
     person.closes();
     // Nothing of what the sticks are known by.

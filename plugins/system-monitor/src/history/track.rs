@@ -237,41 +237,61 @@ impl Track {
         Some((from, from + each))
     }
 
+    fn is_minutes(&self, n: usize) -> bool {
+        matches!(self.pieces[n].what, What::Minutes { .. })
+    }
+
+    /// The minutes that are drawn in the pixel of `x`, each by its middle. Between two of them the clock may have been set, or
+    /// Windows started, but none is missing.
+    fn drawn(&self, laid: &Laid, n: usize, x: f32) -> std::ops::Range<u64> {
+        let (left, right) = (x.floor(), x.floor() + 1.);
+        let before = |n: usize, x: f32| {
+            let (piece, (from, to)) = (&self.pieces[n], laid[n]);
+            let each = (to - from) / piece.count as f32;
+            let count = ((x - from) / each - 0.5).ceil().max(0.) as u64;
+            piece.first + count.min(piece.count)
+        };
+        let (mut low, mut high) = (n, n);
+        while low > 0 && laid[low].0 > left && self.is_minutes(low - 1) {
+            low -= 1;
+        }
+        while high + 1 < laid.len() && laid[high].1 < right && self.is_minutes(high + 1) {
+            high += 1;
+        }
+        before(low, left)..before(high, right)
+    }
+
     /// What is at `x`. Of several minutes in one pixel it is the one with the highest value, which is the one that is seen.
     pub fn at(&self, laid: &Laid, x: f32, most: impl Fn(u64) -> f32) -> Option<Spot> {
-        // Only what is drawn wider than it is long can be found beside it.
-        let near = |n: &usize| {
-            let (from, to) = laid[*n];
-            let more = match self.pieces[*n].what {
-                What::Minutes { .. } => 0.,
-                What::Gap(..) | What::Lost => ((LEAST - (to - from)) / 2.).max(0.),
+        let wide = laid.last()?.1;
+        let is_drawn = |n: &usize| {
+            let (from, to) = match self.is_minutes(*n) {
+                true => laid[*n],
+                false => seen(laid[*n], wide),
             };
-            (from - more..to + more).contains(&x)
+            (from..to).contains(&x)
         };
-        // A short gap is drawn over what is beside it.
-        let is_gap = |n: &usize| matches!(self.pieces[*n].what, What::Gap(..));
-        let mut all = (0..laid.len()).filter(near);
-        let first = all.clone().find(is_gap).or(all.next());
-        let n = first.or(laid.len().checked_sub(1))?;
+        // What is missing is drawn over what is beside it.
+        let mut all = (0..laid.len()).filter(is_drawn);
+        let first = all.clone().find(|n| !self.is_minutes(*n)).or(all.next());
+        let n = first.unwrap_or(laid.len() - 1);
         let (piece, (from, to)) = (&self.pieces[n], laid[n]);
         if !matches!(piece.what, What::Minutes { .. }) {
             return Some(piece.spot());
         }
         let each = (to - from) / piece.count as f32;
-        let mut best = (((x - from) / each).max(0.) as u64).min(piece.count - 1);
-        // Those that are drawn in this pixel, each by its middle.
-        let drawn = |x: f32| (((x - from) / each - 0.5).ceil().max(0.) as u64).min(piece.count);
-        let within = drawn(x.floor())..drawn(x.floor() + 1.);
+        let mut best = piece.first + (((x - from) / each).max(0.) as u64).min(piece.count - 1);
+        let within = self.drawn(laid, n, x);
         // Where each has a pixel or more of its own, it is the one at `x`.
         if each < 1. && !within.is_empty() {
             best = best.clamp(within.start, within.end - 1);
-            for n in within {
-                if most(piece.first + n) > most(piece.first + best) {
-                    best = n;
+            for place in within {
+                if most(place) > most(best) {
+                    best = place;
                 }
             }
         }
-        Some(Spot::Minute(piece.first + best))
+        Some(Spot::Minute(best))
     }
 
     /// The next one to the left or right. None at the end.
@@ -396,6 +416,13 @@ pub struct Plot {
     pub gaps: Vec<(f32, f32)>,
 }
 
+/// From where to where it is drawn what is missing, however short it was.
+fn seen((from, to): (f32, f32), wide: f32) -> (f32, f32) {
+    let more = (LEAST - (to - from)).max(0.) / 2.;
+    let from = (from - more).clamp(0., (wide - LEAST).max(0.));
+    (from, (to + more).max(from + LEAST).min(wide))
+}
+
 /// `top` is the value at the top. Of several minutes in one place the highest is left, and every gap is seen (SM-REQ-1019).
 pub fn plot(
     (track, laid): (&Track, &Laid),
@@ -408,9 +435,7 @@ pub fn plot(
     let wide = laid.last().map_or(0., |l| l.1);
     let mut gaps: Vec<(f32, f32)> = Vec::new();
     let mut gap = |from: f32, to: f32| {
-        let more = (LEAST - (to - from)).max(0.) / 2.;
-        let from = (from - more).clamp(0., (wide - LEAST).max(0.));
-        let to = (to + more).max(from + LEAST).min(wide);
+        let (from, to) = seen((from, to), wide);
         match gaps.last_mut() {
             Some(last) if last.1 >= from => last.1 = last.1.max(to),
             _ => gaps.push((from, to)),
@@ -432,7 +457,7 @@ pub fn plot(
     };
     let (mut is_on, mut on) = (false, None);
     let mut done = 0;
-    let is_minutes = |n: usize| matches!(track.pieces[n].what, What::Minutes { .. });
+    let is_minutes = |n: usize| track.is_minutes(n);
     track.each(index, strips, line, |n, place, _, point| {
         if on != Some(n) {
             // Those before it that are not of minutes.

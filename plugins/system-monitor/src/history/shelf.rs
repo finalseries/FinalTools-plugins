@@ -70,6 +70,13 @@ impl From<Unreadable> for Shut {
     }
 }
 
+/// Whether what is in a file is of the hour it is named by. Of the oldest some may be gone, and none comes for those.
+pub fn is_placed(number: u64, first: u64, count: u64) -> bool {
+    first
+        .checked_sub(number)
+        .is_some_and(|gone| gone + count <= LONG as u64)
+}
+
 /// What is known of one file.
 #[derive(Clone, Debug)]
 struct File {
@@ -162,8 +169,8 @@ pub struct Shelf {
     folder: Folder,
     files: Vec<File>,
     last: Option<Segment>,
-    /// The first file, once some of it had to go.
-    oldest: Option<Segment>,
+    /// The one of which some had to go last, or are to go next, with its number.
+    oldest: Option<(u64, Segment)>,
     /// Of the next one that is written.
     about: About,
     space: u64,
@@ -201,7 +208,7 @@ impl Shelf {
             let is_last = Some(number) == numbers.last();
             let of = of.map(|(segment, long)| {
                 let file = File::of(*number, &segment, long.next_multiple_of(unit));
-                (file, is_last.then_some(segment))
+                (file, segment.about.salt, is_last.then_some(segment))
             });
             // The others need not go on.
             let of = of.inspect_err(|_| next.store(numbers.len(), Ordering::Relaxed))?;
@@ -224,18 +231,17 @@ impl Shelf {
                 .unwrap_or(Ok(()))
         })?;
         let mut all = all.into_inner().map_err(|_| Unreadable::Broken)?;
-        all.sort_by_key(|(file, _)| file.number);
-        let last = all.last_mut().and_then(|(_, segment)| segment.take());
-        let files: Vec<File> = all.into_iter().map(|(file, _)| file).collect();
+        all.sort_by_key(|(file, ..)| file.number);
+        let last = all.last_mut().and_then(|(.., segment)| segment.take());
+        // None is of another history.
+        let is_one = all.windows(2).all(|two| two[0].1 == two[1].1);
+        let files: Vec<File> = all.into_iter().map(|(file, ..)| file).collect();
         for (n, file) in files.iter().enumerate() {
             // Only of the oldest some may be gone, and none is missing between two.
-            let is_right = match n.checked_sub(1).map(|n| &files[n]) {
-                None => file.first >= file.number,
-                Some(before) => {
-                    file.first == file.number && file.first == before.first + before.count
-                }
-            };
-            if !is_right {
+            let is_next = n.checked_sub(1).map(|n| &files[n]).is_none_or(|before| {
+                file.first == file.number && file.first == before.first + before.count
+            });
+            if !is_one || !is_next || !is_placed(file.number, file.first, file.count) {
                 return Err(Shut::Locked(Unreadable::Broken));
             }
         }
@@ -316,9 +322,30 @@ impl Shelf {
         last.map_or(self.about.first, |f| f.first + f.count)
     }
 
+    /// Whether the next one begins a file. The hour of the last one is over also when some of it are gone.
+    fn begins_file(&self) -> bool {
+        self.files
+            .last()
+            .is_none_or(|f| !is_placed(f.number, f.first, f.count + 1))
+    }
+
+    /// How much there may be when a file of this length is written. One that is written anew and the one it replaces are there
+    /// both for a moment, and that never makes them too many: twice as much, for the next one may be longer than this.
+    fn room(&self, long: u64) -> u64 {
+        let beside = 2 * self.beside(long);
+        self.space
+            .min((self.space + self.spare).saturating_sub(beside))
+    }
+
+    /// What is there besides the files, at the most, while they are written: a new one, or the rest of an old one.
+    fn beside(&self, long: u64) -> u64 {
+        let largest = self.files.iter().map(|f| f.size).max().unwrap_or(0);
+        long.next_multiple_of(self.unit) + largest
+    }
+
     /// The last file as it is with one more.
     fn with(&self, minute: Minute) -> Segment {
-        let last = self.last.as_ref().filter(|last| last.len() < LONG);
+        let last = self.last.as_ref().filter(|_| !self.begins_file());
         let about = |first| About {
             first,
             after: None,
@@ -339,9 +366,9 @@ impl Shelf {
     fn for_space(&mut self, long: u64) -> Result<Option<u64>, Shut> {
         let unit = self.unit;
         let long = long.next_multiple_of(unit);
-        let is_new = self.last.as_ref().is_none_or(|l| l.len() >= LONG);
+        let is_new = self.begins_file();
         let rewritten = self.files.last().filter(|_| !is_new).map_or(0, |f| f.size);
-        let mut over = (self.bytes() - rewritten + long).saturating_sub(self.space);
+        let mut over = (self.bytes() - rewritten + long).saturating_sub(self.room(long));
         if over == 0 {
             return Ok(Some(0));
         }
@@ -383,18 +410,17 @@ impl Shelf {
                 return Ok(last.clone());
             }
         }
-        if let Some(oldest) = self.oldest.as_ref().filter(|_| n == 0) {
+        let number = self.files[n].number;
+        if let Some((_, oldest)) = self.oldest.as_ref().filter(|(of, _)| *of == number) {
             return Ok(oldest.clone());
         }
-        let segment = read(&self.folder, self.files[n].number)?.0;
+        let segment = read(&self.folder, number)?.0;
         // Somebody else has changed it since.
         let file = &self.files[n];
         if (segment.about.first, segment.len() as u64) != (file.first, file.count) {
             return Err(Shut::Locked(Unreadable::Broken));
         }
-        if n == 0 {
-            self.oldest = Some(segment.clone());
-        }
+        self.oldest = Some((number, segment.clone()));
         Ok(segment)
     }
 
@@ -432,7 +458,7 @@ impl Shelf {
         let keep = rule.keep.filter(|_| !is_over);
         // What goes for one leaves room for a few more, so that it is said all the while, there is as much as an hour takes.
         let hour = self.bytes() / self.files.len().max(1) as u64;
-        let is_near = space != Some(0) || self.bytes() + hour > self.space;
+        let is_near = space != Some(0) || self.bytes() + hour > self.room(long);
         weighed.is_short = is_near && keep.is_some_and(|keep| count < u64::from(keep));
         if space != Some(0) {
             let by_itself = space.is_some_and(|n| n <= BY_ITSELF);
@@ -469,8 +495,12 @@ impl Shelf {
             Some(keep) if count <= u64::from(keep) => Some(keep),
             Some(_) => self.about.agreed,
         };
-        let mut new = self.with(minute.clone());
+        let new = self.with(minute);
         let long = new.bytes().len() as u64;
+        if self.bytes() + self.beside(long) > self.space + self.spare {
+            self.drop_overdue(long, rule)?;
+        }
+        let count = self.count();
         let by_space = self.for_space(long)?;
         let keep = rule
             .keep
@@ -483,17 +513,7 @@ impl Shelf {
             }
             self.reads_for(gone)?;
         }
-        // Beside each other there are for a moment this one and that of before, or the rest of an old one and all of it.
-        let largest = self.files.iter().map(|f| f.size).max().unwrap_or(0);
-        let beside = long.next_multiple_of(self.unit) + largest;
-        let is_first = self.bytes() + beside <= self.space + self.spare;
-        if gone > 0 && !is_first {
-            // Those that were to go before did not, or an hour takes more than any does.
-            self.drop(gone).map_err(|(_, why)| why)?;
-            // Of the last file itself some may be gone by now.
-            new = self.with(minute);
-        }
-        let is_new = self.last.as_ref().is_none_or(|l| l.len() >= LONG);
+        let is_new = self.begins_file();
         let number = match self.files.last() {
             Some(last) if !is_new => last.number,
             _ => new.about.first,
@@ -505,14 +525,34 @@ impl Shelf {
         self.files.push(File::of(number, &new, size));
         self.about = new.about.clone();
         self.last = Some(new);
-        if gone == 0 || !is_first {
-            return Ok(gone);
+        // It is there, whatever becomes of them. Those that stay go with the next one, and if they are not as they were, that
+        // is found then.
+        Ok(self.drop(gone).map_or_else(|(went, _)| went, |()| gone))
+    }
+
+    /// There is no room for one beside the others, since of those that were to go for the last ones some could not. These go
+    /// now: what they went for is there. None goes for the one that is not.
+    fn drop_overdue(&mut self, long: u64, rule: Rule) -> Result<(), Trouble> {
+        let keep = rule
+            .keep
+            .filter(|_| rule.may_go && !self.is_over(rule.keep));
+        let keep = keep.ok_or(Trouble::Full)?;
+        let now = match self.begins_file() {
+            true => 0,
+            false => self.files.last().map_or(0, |f| f.size),
+        };
+        let by_space = self.for_space(now)?.ok_or(Trouble::Full)?;
+        let overdue = by_space.max(self.count().saturating_sub(keep.into()));
+        // Some of the last file would be of those, and that is about to be written.
+        let others = self.count() - self.files.last().map_or(0, |f| f.count);
+        if overdue > BY_ITSELF.min(others) {
+            return Err(Trouble::Full);
         }
-        match self.drop(gone) {
-            Ok(()) => Ok(gone),
-            // It is there. Those that stayed go with the next one.
-            Err((went, Trouble::Failed(_))) => Ok(went),
-            Err((_, why)) => Err(why),
+        self.reads_for(overdue)?;
+        self.drop(overdue).map_err(|(_, why)| why)?;
+        match self.bytes() + self.beside(long) > self.space + self.spare {
+            true => Err(Trouble::Full),
+            false => Ok(()),
         }
     }
 
@@ -565,7 +605,6 @@ impl Shelf {
                 let removed = remove(held, &name(file.number));
                 removed.map_err(|e| (gone, e.into()))?;
                 self.files.remove(0);
-                self.oldest = None;
                 if self.files.is_empty() {
                     // Whatever comes next is after all of these.
                     self.about.first = file.first + file.count;
@@ -584,7 +623,7 @@ impl Shelf {
             self.files[0] = File::of(file.number, &rest, size);
             match self.files.len() {
                 1 => self.last = Some(rest),
-                _ => self.oldest = Some(rest),
+                _ => self.oldest = Some((file.number, rest)),
             }
             left = 0;
         }
@@ -1028,17 +1067,73 @@ mod tests {
         is_kept.store(false, Ordering::Relaxed);
         assert_eq!(shelf.add(minute(183), rule), Ok(4));
         assert_eq!(told(&temp), minutes(4, 184));
-        // And they never take more than there may be: without room beside it they go before.
-        is_kept.store(true, Ordering::Relaxed);
-        shelf.spare = 0;
+    }
+
+    /// However long they stay, there are never more than there may be, and none goes for one that is not there.
+    #[test]
+    fn those_that_stayed_go_before_there_is_no_room_beside_them() {
+        let (temp, _) = filled(180);
+        let is_kept = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_full = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (kept, full) = (is_kept.clone(), is_full.clone());
+        let fault = move |step, file: &str| {
+            let is_old = file == name(0);
+            let is_it = match step {
+                Step::Write => (if is_old { &kept } else { &full }).load(Ordering::Relaxed),
+                _ => false,
+            };
+            is_it.then(|| std::io::Error::from_raw_os_error(5))
+        };
+        let folder = Folder::with_fault(&temp.0, fault);
+        let mut shelf = Shelf::open(folder, [7; 16]).unwrap();
+        shelf.unit = 512;
+        for file in &mut shelf.files {
+            let long = std::fs::metadata(temp.0.join(name(file.number)))
+                .unwrap()
+                .len();
+            file.size = long.next_multiple_of(512);
+        }
+        let rule = Rule {
+            keep: Some(1000),
+            may_go: true,
+        };
         shelf.space = shelf.bytes();
-        let failed = Err(Trouble::Failed(Failure::Denied));
-        assert_eq!(shelf.add(minute(184), rule), failed);
-        assert_eq!(told(&temp), minutes(4, 184));
+        let largest = shelf.files.iter().map(|f| f.size).max().unwrap();
+        shelf.spare = 4 * (largest + 512);
+        let all = shelf.space + shelf.spare;
+        let is_beside = |shelf: &Shelf| shelf.bytes() + 2 * largest <= all;
+        let mut n = 180;
+        // They cannot go for it, which is no reason not to have it.
+        while is_beside(&shelf) && shelf.add(minute(n), rule).is_ok() {
+            n += 1;
+            assert!(n < 400 && shelf.bytes() <= all);
+        }
+        assert!(n > 180);
+        assert_eq!(told(&temp), minutes(0, n));
+        // Once they can, and the new one cannot be written, no more go than those that were to go before.
         is_kept.store(false, Ordering::Relaxed);
-        let gone = shelf.add(minute(184), rule).unwrap() as u32;
-        assert_eq!(told(&temp), minutes(4 + gone, 185));
-        assert!(shelf.bytes() <= shelf.space);
+        is_full.store(true, Ordering::Relaxed);
+        let _ = shelf.add(minute(n), rule).unwrap_err();
+        let left = told(&temp);
+        assert_eq!(left.last(), Some(&minute(n - 1)));
+        assert!(left.len() as u64 + BY_ITSELF >= u64::from(n));
+    }
+
+    /// The rest of an hour is not longer because its beginning went.
+    #[test]
+    fn an_hour_ends_where_it_would_have_although_its_first_are_gone() {
+        let (temp, mut shelf) = filled(100);
+        shelf.drop(70).unwrap();
+        assert_eq!(numbers(&Folder::new(&temp.0)).unwrap(), [60]);
+        for n in 100..125 {
+            assert_eq!(shelf.add(minute(n), OWN), Ok(0));
+            if n % 8 == 0 {
+                shelf = open(&temp);
+            }
+        }
+        assert_eq!(numbers(&Folder::new(&temp.0)).unwrap(), [60, 120]);
+        assert_eq!(told(&temp), minutes(70, 125));
+        assert_eq!(open(&temp).count(), 55);
     }
 
     /// Not every disk is divided as most are.
@@ -1127,6 +1222,20 @@ mod tests {
             assert_eq!(opened.err(), Some(why));
             assert_eq!(std::fs::read(temp.0.join(name(60))).unwrap(), bytes);
         }
+        // Whole, and of another history.
+        for number in [0, 60, 120] {
+            let (temp, _) = filled(130);
+            let mut other = segment(number, if number == 120 { 10 } else { 60 });
+            other.about.salt = [9; 16];
+            std::fs::write(temp.0.join(name(number)), other.bytes()).unwrap();
+            let opened = Shelf::open(Folder::new(&temp.0), [7; 16]);
+            assert_eq!(opened.err(), Some(broken), "{number}");
+        }
+        // The only one, and of another hour.
+        let temp = Temp::new();
+        std::fs::write(temp.0.join(name(0)), segment(120, 10).bytes()).unwrap();
+        let opened = Shelf::open(Folder::new(&temp.0), [7; 16]);
+        assert_eq!(opened.err(), Some(broken));
         let (temp, _) = filled(130);
         std::fs::remove_file(temp.0.join(name(60))).unwrap();
         let opened = Shelf::open(Folder::new(&temp.0), [7; 16]);

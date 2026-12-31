@@ -194,9 +194,7 @@ fn all_that_was_asked_about_goes_and_nothing_else() {
     let came = newest(&told(&history(&place)));
     // One of the files cannot go, because another program has it.
     let files = made::files(&history(&place));
-    let held = std::fs::File::open(&files[200]).unwrap();
     use std::os::windows::fs::OpenOptionsExt;
-    drop(held);
     let held = std::fs::File::options()
         .read(true)
         .share_mode(1)

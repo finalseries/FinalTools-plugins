@@ -10,7 +10,7 @@ use std::sync::Arc;
 use super::device::Keys;
 use super::recording::Devices;
 use super::segment::{Begun, Head, Place, Salt, Unreadable, HEAD, LONG};
-use super::shelf::{name, numbers};
+use super::shelf::{is_placed, name, numbers};
 use super::{Cell, Gap, Key, Name, Program, Time, Top, FOLDER, MEASURES};
 use crate::disk::Folder;
 use crate::originals::Failure;
@@ -116,14 +116,13 @@ impl Index {
         };
         let all: Vec<_> = numbers.iter().copied().enumerate().collect();
         let mut heads = side_by_side(&all, |at| read(*at));
-        let last = heads.iter().rev().flatten().find_map(|h| h.as_ref().ok());
-        let salt = last.map(|h| h.about.salt);
-        let is_of = |h: &Option<Result<Arc<Head>, Bad>>| {
-            let head = h.as_ref().and_then(|h| h.as_ref().ok());
-            head.is_none_or(|h| Some(h.about.salt) == salt)
-        };
-        if !before.is_empty() && !heads.iter().all(is_of) {
+        if of_others(&heads).next().is_some() {
+            // Begun anew as it was read, or since what is known of it.
             heads = side_by_side(&all, |(_, number)| head_of(folder, *number));
+            let others: Vec<usize> = of_others(&heads).collect();
+            others
+                .into_iter()
+                .for_each(|n| heads[n] = Some(Err(Bad::Unreadable)));
         }
         let mut hours: Vec<Hour> = Vec::with_capacity(heads.len());
         for (number, head) in numbers.iter().zip(heads) {
@@ -176,6 +175,14 @@ impl Index {
     }
 }
 
+/// Which of them are of another history than the last one.
+fn of_others(heads: &[Option<Result<Arc<Head>, Bad>>]) -> impl Iterator<Item = usize> + '_ {
+    let salt = |h: &Option<Result<Arc<Head>, Bad>>| Some(h.as_ref()?.as_ref().ok()?.about.salt);
+    let last = heads.iter().rev().find_map(salt);
+    let is_other = move |n: &usize| salt(&heads[*n]).is_some_and(|own| Some(own) != last);
+    (0..heads.len()).filter(is_other)
+}
+
 /// `of` of each, by a few threads.
 fn side_by_side<A: Sync, B: Send>(all: &[A], of: impl Fn(&A) -> B + Sync) -> Vec<B> {
     let each = all.len().div_ceil(READERS).max(8);
@@ -215,18 +222,13 @@ fn head_in(file: &mut File, number: u64) -> Result<Head, Bad> {
         file.by_ref().take(needed).read_to_end(&mut bytes)?;
         match Head::read(&bytes)? {
             // One that belongs somewhere else is not what is there.
-            Begun::Whole(head) if !is_in(&head, number) => break,
+            Begun::Whole(head) if !is_placed(number, head.about.first, head.len() as u64) => break,
             Begun::Whole(head) => return Ok(*head),
             Begun::More(more) if more <= LARGEST => needed = more,
             Begun::More(_) => break,
         }
     }
     Err(Bad::Unreadable)
-}
-
-fn is_in(head: &Head, number: u64) -> bool {
-    let (first, count) = (head.about.first, head.len() as u64);
-    first >= number && first - number + count <= LONG as u64
 }
 
 fn part(file: &mut File, at: u32, long: u32) -> Result<Vec<u8>, Bad> {
@@ -443,6 +445,7 @@ impl Viewer {
                 item,
                 strips: None,
                 keys: None,
+                is_failed: false,
                 tell: Box::new(tell),
             };
             reading.work(&wants);
@@ -461,7 +464,19 @@ struct Reading {
     item: Key,
     strips: Option<Arc<Strips>>,
     keys: Option<Keys>,
+    /// The last time the names of the files could not be had, and what is known of them is of before.
+    is_failed: bool,
     tell: Box<dyn Fn(Got) + Send>,
+}
+
+/// Which of the devices there are now are in the history, as far as that is known.
+struct There {
+    all: Devices,
+    /// Those that are still to be looked at.
+    left: Devices,
+    known: HashSet<Key>,
+    /// Of the history the known ones are of.
+    salt: Option<Salt>,
 }
 
 /// Of several that wait the last of each counts.
@@ -470,8 +485,7 @@ struct Waiting {
     new: bool,
     item: Option<Key>,
     busiest: Option<u64>,
-    /// Those that are not known yet, and those that are.
-    there: Option<(Devices, HashSet<Key>)>,
+    there: Option<There>,
 }
 
 impl Waiting {
@@ -480,7 +494,14 @@ impl Waiting {
             Want::New => self.new = true,
             Want::Item(key) => self.item = Some(key),
             Want::Busiest(place) => self.busiest = Some(place),
-            Want::There(all) => self.there = Some((all, HashSet::new())),
+            Want::There(all) => {
+                self.there = Some(There {
+                    left: all.clone(),
+                    all,
+                    known: HashSet::new(),
+                    salt: None,
+                })
+            }
         }
     }
 
@@ -514,10 +535,23 @@ impl Reading {
     fn next(&mut self, waiting: &mut Waiting) {
         if std::mem::take(&mut waiting.new) {
             match Index::read(&self.folder, &self.index) {
-                Ok(index) => self.has_new(index, waiting.item.is_some()),
-                Err(why) => (self.tell)(Got::Failed(why)),
+                Ok(index) => {
+                    self.is_failed = false;
+                    self.has_new(index, waiting.item.is_some());
+                }
+                Err(why) => {
+                    self.is_failed = true;
+                    (self.tell)(Got::Failed(why));
+                }
             }
         } else if let Some(key) = waiting.item.take() {
+            if self.is_failed {
+                // It is read with the files, when these can be had.
+                if self.item != key {
+                    (self.item, self.strips) = (key, None);
+                }
+                return;
+            }
             if self.item != key || self.strips.is_none() {
                 self.item = key;
                 let strips = Strips::read(&self.folder, &self.index, key, None);
@@ -528,18 +562,24 @@ impl Reading {
             let hour = self.index.hour(place).map(|n| &self.index.hours[n]);
             let found = hour.map_or(Err(Bad::Unreadable), |h| busiest(&self.folder, h));
             (self.tell)(Got::Busiest(place, found.map(Arc::new)));
-        } else if let Some((mut left, mut known)) = waiting.there.take() {
+        } else if let Some(mut there) = waiting.there.take() {
             let Some(salt) = self.index.salt() else {
                 return;
             };
-            let Some((kind, is)) = left.pop() else {
-                return (self.tell)(Got::There(known));
+            if there.salt.replace(salt).is_some_and(|was| was != salt) {
+                // Begun anew meanwhile: there each has another number.
+                there.left = there.all.clone();
+                there.known.clear();
+            }
+            let Some((kind, is)) = there.left.pop() else {
+                return (self.tell)(Got::There(there.known));
             };
             if !self.keys.as_ref().is_some_and(|k| k.is_of(&salt)) {
                 self.keys = Some(Keys::new(salt));
             }
-            known.extend(self.keys.as_mut().and_then(|k| k.of(kind, is)));
-            waiting.there = Some((left, known));
+            let key = self.keys.as_mut().and_then(|k| k.of(kind, is));
+            there.known.extend(key);
+            waiting.there = Some(there);
         }
     }
 

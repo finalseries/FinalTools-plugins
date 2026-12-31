@@ -386,10 +386,12 @@ fn read(file: &[u8]) -> (u64, Vec<Told>) {
     (first, all)
 }
 
-/// The files of a history in order.
+/// The files of a history in order. None when the folder is not there, and only then.
 pub fn files(folder: &Path) -> Vec<PathBuf> {
-    let Ok(all) = std::fs::read_dir(folder) else {
-        return Vec::new();
+    let all = match std::fs::read_dir(folder) {
+        Ok(all) => all,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(e) => panic!("{}: {e}", folder.display()),
     };
     let mut all: Vec<PathBuf> = all.map(|e| e.unwrap().path()).collect();
     all.retain(|p| p.extension().is_some_and(|e| e == "bin"));
@@ -430,6 +432,7 @@ pub fn told(folder: &Path) -> BTreeMap<u64, Told> {
 
 /// So much room its files take.
 pub fn bytes(folder: &Path) -> u64 {
-    let of = |p: &PathBuf| std::fs::metadata(p).unwrap().len().next_multiple_of(4096);
+    let unit = system_monitor::metrics::sys::device::unit(folder).unwrap();
+    let of = |p: &PathBuf| std::fs::metadata(p).unwrap().len().next_multiple_of(unit);
     files(folder).iter().map(of).sum()
 }

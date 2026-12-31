@@ -211,6 +211,63 @@ fn every_one_is_come_to_from_both_ends() {
     assert_eq!(track.at(&laid, 1.1, |_| 0.), Some(Spot::Minute(2)));
 }
 
+/// The clock was set between the first minute and the others, which are not the less in one pixel for that.
+#[test]
+fn the_highest_of_a_pixel_may_be_on_the_other_side_of_a_mark() {
+    let mut all = run(1, 0, 0, 1);
+    all.extend(run(1, 3_600_000, 1, 3));
+    let track = Track::new(&index(&all), 0, 4);
+    assert_eq!(track.pieces.len(), 2);
+    let laid = track.lay(2., 60.);
+    let most = |place| if place == 1 { 9. } else { 1. };
+    assert_eq!(track.at(&laid, 0.25, most), Some(Spot::Minute(1)));
+    assert_eq!(track.at(&laid, 0.75, most), Some(Spot::Minute(1)));
+    let most = |place| if place == 0 { 9. } else { 1. };
+    assert_eq!(track.at(&laid, 0.75, most), Some(Spot::Minute(0)));
+    assert_eq!(
+        track.at(&laid, 1.5, |place| place as f32),
+        Some(Spot::Minute(3))
+    );
+}
+
+/// What is drawn there is what is found there, at the ends as well.
+#[test]
+fn what_is_missing_is_found_wherever_it_is_drawn() {
+    let (mut index, strips) = of_processors(&[value(0.5, 0.5, 60); 180]);
+    for (hour, xs) in [(0, [0.5, 2.5]), (1, [48.6, 51.4]), (2, [97.5, 99.5])] {
+        let was = std::mem::replace(&mut index.hours[hour].head, Err(Bad::Unreadable));
+        let track = Track::new(&index, 0, 180);
+        let mut laid = track.lay(100., 50.);
+        // As if it was only a moment of all that.
+        let (from, to) = [(0., 1.), (49.5, 50.5), (99., 100.)][hour];
+        let n = track
+            .pieces
+            .iter()
+            .position(|p| p.what == What::Lost)
+            .unwrap();
+        laid[n] = (from, to);
+        if n > 0 {
+            laid[n - 1].1 = from;
+        }
+        if n + 1 < laid.len() {
+            laid[n + 1].0 = to;
+        }
+        let gaps = plot((&track, &laid), &index, &strips, 0, 1.).gaps;
+        assert_eq!(gaps.len(), 1);
+        for x in xs {
+            assert!((gaps[0].0..gaps[0].1).contains(&x), "{x} {gaps:?}");
+            let spot = track.at(&laid, x, |_| 0.);
+            assert_eq!(spot, Some(Spot::Lost(hour as u64 * 60)), "{x}");
+        }
+        let beside = if hour == 0 { 3.5 } else { gaps[0].0 - 0.5 };
+        assert!(matches!(
+            track.at(&laid, beside, |_| 0.),
+            Some(Spot::Minute(_))
+        ));
+        index.hours[hour].head = was;
+    }
+}
+
 fn of_processors(cells: &[Cell]) -> (Index, Strips) {
     let mut all = run(1, 0, 0, cells.len() as u32);
     for (one, cell) in all.iter_mut().zip(cells) {

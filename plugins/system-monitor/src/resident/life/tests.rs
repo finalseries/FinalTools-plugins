@@ -242,7 +242,7 @@ fn with_it_the_icon_stays_and_the_window_comes_back() {
     case.gone();
     assert_eq!(case.life.hands.icon, Some(false));
     assert!(!case.life.hands.is_open && !case.life.is_over());
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert!(case.life.due().is_none(), "nothing is waited for");
     assert_eq!(case.life.hands.reads, [1]);
     for (event, to_background) in [
@@ -602,7 +602,11 @@ fn what_was_given_up_does_not_count_when_the_settings_cannot_be_read() {
         })
     };
     let mut case = Case::new(false, Some(true));
-    case.life.begin(Some(M), case.at);
+    let kept = Kept {
+        keys: Some(M),
+        ..Kept::default()
+    };
+    case.life.begin(kept, case.at);
     case.open();
     chooses(&mut case, N);
     case.gone();
@@ -726,7 +730,7 @@ fn answers_that_come_late_are_not_taken_for_the_one_that_is_waited_for() {
 #[test]
 fn settings_that_are_not_read_in_time_do_not_hold_what_was_given_up() {
     let mut case = Case::new(false, Some(true));
-    case.life.begin(Some(M), case.at);
+    case.life.begin(kept(Some(M)).unwrap(), case.at);
     case.open();
     case.says(ToResident::Keys {
         number: 1,
@@ -738,12 +742,12 @@ fn settings_that_are_not_read_in_time_do_not_hold_what_was_given_up() {
     case.after(ANSWER);
     assert_eq!(case.life.hands.keys, Some(M));
     // They are what they are when they come, but not once there was another window.
-    case.take(Event::Read(1, Some(Some(N))));
+    case.take(Event::Read(1, kept(Some(N))));
     assert_eq!(case.life.hands.keys, Some(N));
     case.take(Event::Keys);
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     case.gone();
-    case.take(Event::Read(1, Some(None)));
+    case.take(Event::Read(1, kept(None)));
     assert_eq!(case.life.hands.keys, Some(N));
 }
 

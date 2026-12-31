@@ -199,11 +199,12 @@ impl Recording {
         if was_on && !is_on {
             self.pauses();
         }
-        let may_write = self.may_write(Instant::now());
-        self.keeper.ask(ask, may_write, Instant::now());
         if is_on && !was_on {
+            // Before the history is opened it is to be known whether its disk sleeps.
             self.begins();
         }
+        let may_write = self.may_write(Instant::now());
+        self.keeper.ask(ask, may_write, Instant::now());
     }
 
     fn begins(&mut self) {

@@ -387,8 +387,10 @@ fn to_record_in_the_background_costs_little() {
     is_in_the_background(resident);
     let after = told(&history(&place));
     let went = gone(&before, &after) as u64;
-    println!("{went} went, {} are there", after.len());
-    assert!(went >= minutes - 1);
+    let came = after.keys().filter(|p| !before.contains_key(p)).count() as u64;
+    println!("{came} came, {went} went, {} are there", after.len());
+    // As much was there as there may be, so one goes for each that comes.
+    assert!(came >= minutes - 1 && went == came);
     assert!(share <= 0.5 && most <= 200.);
     quits(&mut run, resident);
 }
@@ -465,7 +467,10 @@ fn what_cannot_be_written_is_told_of() {
     assert_eq!(gone(&first, &before), 1);
     place.wish("history-fails");
     let why = before_first(words::STOP_FAILED);
-    person.waits_for(&why, seconds(80));
+    until("the first that cannot be written", seconds(80), || {
+        (!place.said("history-fails.txt").is_empty()).then_some(())
+    });
+    person.waits_for(&why, seconds(5));
     assert!(!person.finds(&t(words::RECORDS)));
     is_all_there(&before, &place);
     pause(60_000);
@@ -532,7 +537,7 @@ fn ended_as_it_records(name: &str, count: u64, hours: u32) {
                 let new = left.keys().filter(|p| **p >= count).count() as u64;
                 println!("{name} {n}: {ran} s, {new} came, {is_gone} went");
                 assert!(new + 2 >= ran / 60, "more than two minutes are lost");
-                assert!(is_gone as u64 <= (count + new + 1).saturating_sub(u64::from(hours) * 60));
+                assert!(is_gone as u64 <= (count + new).saturating_sub(u64::from(hours) * 60));
                 // It is there to be looked at, and goes on.
                 let person = opened(&place);
                 page(&person);
@@ -605,6 +610,10 @@ fn ended_as_it_deletes(name: &str, is_all: bool) {
             is_gone <= 1000 * HOUR - keep,
             "more than what was asked about"
         );
+        // Each of those that were to stay did, and is what it was.
+        for (at, own) in before.iter().rev().take(keep as usize) {
+            assert_eq!(left.get(at), Some(own), "the one at {at}");
+        }
         partly += u32::from(is_gone > 0 && is_gone < 1000 * HOUR - keep);
         let person = opened(&place);
         if left.is_empty() {
@@ -982,14 +991,18 @@ fn nothing_of_the_person_is_recorded() {
     );
     assert!(!cards.is_empty() && !disks.is_empty() && !addresses.is_empty());
     let mut never: Vec<Vec<u8>> = Vec::new();
+    // As it is, and in small letters: what is searched has only those of ASCII made small.
     let add = |never: &mut Vec<Vec<u8>>, text: &str| {
-        never.push(text.to_lowercase().into_bytes());
-        never.push(
-            text.to_lowercase()
-                .encode_utf16()
-                .flat_map(u16::to_le_bytes)
-                .collect(),
-        );
+        for text in [
+            text.to_owned(),
+            text.to_ascii_lowercase(),
+            text.to_lowercase(),
+        ] {
+            let wide = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            never.extend([text.into_bytes(), wide]);
+        }
+        never.sort();
+        never.dedup();
     };
     SECRETS.iter().for_each(|s| add(&mut never, s));
     let without = |text: &str| text.replace(['-', ':', '.', '_'], "");
@@ -1043,14 +1056,24 @@ fn nothing_of_the_person_is_recorded() {
     println!("{kinds:?} files");
     assert!(kinds[1] > 0 && kinds[2] > 0);
     searches(info.as_bytes(), "the information");
-    // This way of searching finds what is there.
-    let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        searches(
-            &[b"xx".as_slice(), &whole, SECRETS[3].as_bytes()].concat(),
-            "a try",
-        )
-    }));
-    assert!(found.is_err());
+    // This way of searching finds what is there, also with letters that are not of ASCII.
+    let finds = |never: &[Vec<u8>], bytes: &[u8]| {
+        let low: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+        let is_there = |of: &[u8], one: &[u8]| of.windows(one.len()).any(|w| w == one);
+        never
+            .iter()
+            .any(|one| is_there(&low, one) || is_there(bytes, one))
+    };
+    assert!(finds(&never, &[&whole, SECRETS[3].as_bytes()].concat()));
+    let mut name = Vec::new();
+    add(&mut name, "Sm-CAFÉ");
+    for there in ["Sm-CAFÉ", "SM-CAFÉ", "sm-café"] {
+        let wide: Vec<u8> = there.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [there.as_bytes(), &wide] {
+            assert!(finds(&name, &[&whole, bytes].concat()), "{there}");
+        }
+    }
+    assert!(!finds(&name, &whole));
     drop((door, link, busy));
 }
 
