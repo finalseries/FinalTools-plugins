@@ -12,8 +12,8 @@ use gpui::SharedString;
 pub const NEWS_STAY: Duration = Duration::from_millis(500);
 /// What is read out in one go is not longer, unless a single thing is.
 const AT_ONCE: usize = 600;
-/// What waits does not grow without end while nothing is drawn: then the oldest is given up.
-const MOST: usize = 32;
+/// What waits does not grow without end while nothing is drawn for long: after so many news the oldest is given up.
+const MOST: usize = 256;
 
 #[derive(Default)]
 pub struct Aloud {
@@ -28,6 +28,9 @@ pub struct Aloud {
     /// News were drawn and stay for now.
     stays: bool,
     news: VecDeque<String>,
+    /// How many news there were since something was drawn.
+    undrawn: usize,
+    /// Only while news are there or about to be.
     now: Option<String>,
 }
 
@@ -38,22 +41,26 @@ impl Aloud {
 
     /// Something happened.
     pub fn news(&mut self, words: &str) {
-        let waits = self.stays || !self.news.is_empty();
-        if waits || !self.adds(words) {
-            if self.news.back().is_none_or(|last| last != words) {
-                self.news.push_back(words.to_owned());
-            }
-            if self.news.len() > MOST {
+        let waits = self.stays || !self.news.is_empty() || !self.adds(words);
+        if waits && self.news.back().is_none_or(|last| last != words) {
+            self.news.push_back(words.to_owned());
+        }
+        if !self.stays {
+            self.has_news = true;
+            self.undrawn += 1;
+            if self.undrawn > MOST {
                 self.news.pop_front();
             }
         }
-        self.has_news |= !self.stays;
     }
 
     /// That is where the person is now.
     pub fn now(&mut self, words: &str) {
-        if self.stays || self.has_news || !self.adds(words) {
+        if self.stays || self.has_news {
             self.now = Some(words.to_owned());
+        } else if !self.adds(words) {
+            self.last = words.to_owned();
+            self.says(words.to_owned());
         }
     }
 
@@ -86,19 +93,21 @@ impl Aloud {
             return false;
         }
         self.drawn = self.said.clone();
-        // Something else may still wait, although what is drawn is no news.
-        let stays = std::mem::take(&mut self.has_news) || self.now.is_some();
-        self.stays |= stays;
-        stays
+        self.undrawn = 0;
+        self.stays = std::mem::take(&mut self.has_news);
+        self.stays
     }
 
     /// The news have been there long enough. Whether there is something else to be drawn.
     pub fn goes_on(&mut self) -> bool {
         self.stays = false;
-        let waited = std::mem::take(&mut self.news);
-        for words in waited {
-            // Those that find no room are the first of the next time.
-            self.news(&words);
+        while let Some(words) = self.news.pop_front() {
+            if !self.adds(&words) {
+                // It is the first of the next time.
+                self.news.push_front(words);
+                break;
+            }
+            self.has_news = true;
         }
         if !self.has_news {
             if let Some(now) = self.now.take() {
@@ -212,6 +221,33 @@ mod tests {
         aloud.news(&"y".repeat(AT_ONCE * 2));
         assert_eq!(drawn(&mut aloud), "first");
         assert_eq!(after(&mut aloud).len(), AT_ONCE * 2);
+    }
+
+    #[test]
+    fn many_short_news_are_all_read_out() {
+        let mut aloud = Aloud::default();
+        aloud.news("first");
+        assert_eq!(drawn(&mut aloud), "first");
+        let all: Vec<_> = (0..MOST * 2).map(|n| format!("news {n}")).collect();
+        all.iter().for_each(|one| aloud.news(one));
+        let mut heard = Vec::new();
+        while aloud.goes_on() {
+            heard.push(drawn(&mut aloud));
+        }
+        assert_eq!(heard.join(" "), all.join(" "));
+    }
+
+    #[test]
+    fn where_the_person_is_never_waits_without_news() {
+        let mut aloud = Aloud::default();
+        aloud.now(&"x".repeat(AT_ONCE - 10));
+        aloud.now(&"y".repeat(10));
+        aloud.now("7");
+        assert!(!aloud.is_drawn());
+        assert!(aloud.said().ends_with(" 7"), "{}", aloud.said());
+        assert!(!aloud.goes_on());
+        aloud.now("8");
+        assert_eq!(drawn(&mut aloud), "8");
     }
 
     #[test]

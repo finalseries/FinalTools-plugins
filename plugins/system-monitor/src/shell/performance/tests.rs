@@ -282,6 +282,8 @@ fn what_is_chosen_stays_and_its_end_is_told_once(cx: &mut TestAppContext) {
     desk.shell.update(desk.cx, |s, _| s.aloud.is_drawn());
     let said = desk.said();
     desk.with(|c| c.read(21, Now::Is(0.5)));
+    let is_more = desk.shell.update(desk.cx, |s, _| s.aloud.goes_on());
+    assert!(!is_more, "it is told once");
     assert_eq!(desk.said(), said);
     // It goes with the next that is chosen.
     let rows = |desk: &mut Desk| desk.of(|s| s.performance.model.rows(false).len());
