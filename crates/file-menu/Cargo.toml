@@ -39,4 +39,4 @@ ft-plugin-run = { path = "../../tools/run", version = "0.0.0" }
 
 [target.'cfg(windows)'.dev-dependencies.windows]
 version = "0.101"
-features = ["Win32_Graphics_Gdi", "Win32_Security_Authorization"]
+features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader"]

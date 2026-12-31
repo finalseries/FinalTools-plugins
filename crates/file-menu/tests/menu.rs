@@ -1,25 +1,26 @@
 //! Explorer's own menu, asked for as Explorer asks for it: the DLL is loaded into this test. The extensions are nobody's.
 #![cfg(windows)]
 
+use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use file_menu::{Group, Item, Menu, Owner, Told};
-use windows::core::{w, Interface, HSTRING, PCSTR, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, LPARAM, WPARAM};
-use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows::Win32::Security::{
-    SetTokenInformation, TokenIntegrityLevel, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT,
-    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+use windows::core::{s, IUnknown, Interface, GUID, HRESULT, HSTRING, PCSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, REGDB_E_CLASSNOTREG, WPARAM};
+use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IClassFactory, IDataObject,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    BHID_SFUIObject, IContextMenu, IContextMenu2, SHCreateShellItemArrayFromIDLists,
-    SHParseDisplayName, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    BHID_DataObject, BHID_SFUIObject, IContextMenu, IContextMenu2, IShellExtInit,
+    SHCreateShellItemArrayFromIDLists, SHParseDisplayName, CMF_NORMAL, CMINVOKECOMMANDINFO,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
@@ -71,7 +72,7 @@ fn told() -> Told {
 }
 
 /// The labels below the entry, and what comes of choosing `choose`.
-fn menu(files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
+fn menu(maker: Option<&IClassFactory>, files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
     fn walk(menu: HMENU, all: &IContextMenu, above: &str, found: &mut Vec<(String, u32)>) {
         // SAFETY: the menu is the test's own, and no more is written than there is room for.
         unsafe {
@@ -116,7 +117,15 @@ fn menu(files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
             .collect();
         let items = SHCreateShellItemArrayFromIDLists(&ids).unwrap();
         ids.iter().for_each(|id| CoTaskMemFree(Some(id.cast())));
-        let all: IContextMenu = items.BindToHandler(None, &BHID_SFUIObject).unwrap();
+        let all: IContextMenu = match maker {
+            None => items.BindToHandler(None, &BHID_SFUIObject).unwrap(),
+            Some(maker) => {
+                let one: IShellExtInit = maker.CreateInstance(None).unwrap();
+                let data: IDataObject = items.BindToHandler(None, &BHID_DataObject).unwrap();
+                one.Initialize(None, &data, None).unwrap();
+                one.cast().unwrap()
+            }
+        };
         let popup = CreatePopupMenu().unwrap();
         all.QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL)
             .ok()
@@ -161,36 +170,45 @@ fn long(files: &[PathBuf]) -> Vec<PathBuf> {
     files.iter().map(|f| f.canonicalize().unwrap()).collect()
 }
 
-/// As Explorer is run. In a process with more rights, as those of GitHub's runners are, COM loads no DLL that is registered for
-/// one person: <https://learn.microsoft.com/en-us/windows/win32/com/com-registry-keys>.
-fn with_no_more_rights_than_explorer() {
-    const MEDIUM: PCWSTR = w!("S-1-16-8192");
-    // SAFETY: the token is this process's own, which may always be given less, and all that is made is freed.
+/// Whether this process has more rights than Explorer.
+fn is_elevated() -> bool {
+    let mut is = TOKEN_ELEVATION::default();
+    // SAFETY: the token is closed, and no more is written than there is room for.
     unsafe {
         let mut token = HANDLE::default();
-        let how = TOKEN_ADJUST_DEFAULT | TOKEN_QUERY;
-        OpenProcessToken(GetCurrentProcess(), how, &mut token).unwrap();
-        let mut medium = PSID::default();
-        ConvertStringSidToSidW(MEDIUM, &mut medium).unwrap();
-        let level = TOKEN_MANDATORY_LABEL {
-            Label: SID_AND_ATTRIBUTES {
-                Sid: medium,
-                // SE_GROUP_INTEGRITY
-                Attributes: 0x20,
-            },
-        };
-        let size = size_of_val(&level) as u32;
-        let level = (&raw const level).cast();
-        let set = SetTokenInformation(token, TokenIntegrityLevel, level, size);
-        LocalFree(Some(HLOCAL(medium.0)));
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).unwrap();
+        let (to, size) = ((&raw mut is).cast(), size_of_val(&is) as u32);
+        let got = GetTokenInformation(token, TokenElevation, Some(to), size, &mut 0);
         CloseHandle(token).unwrap();
-        set.unwrap();
+        got.unwrap();
+    }
+    is.TokenIsElevated != 0
+}
+
+/// COM gives a process with more rights nothing that is registered for one person only, and those of GitHub's runners have more.
+/// There the DLL is asked by hand for what Explorer would ask it; everywhere else Explorer has to find it.
+fn by_hand(owner: &Owner) -> Option<IClassFactory> {
+    let class = GUID::from_u128(owner.class);
+    // SAFETY: the DLL stays, and its function is of the kind that COM says it is.
+    unsafe {
+        let found = CoCreateInstance::<_, IUnknown>(&class, None, CLSCTX_INPROC_SERVER);
+        let e = found.err()?;
+        assert!(is_elevated(), "{e}");
+        println!("asked by hand: {e}");
+        assert_eq!(e.code(), REGDB_E_CLASSNOTREG);
+        let dll = LoadLibraryW(&HSTRING::from(owner.dll.as_os_str())).unwrap();
+        let get = GetProcAddress(dll, s!("DllGetClassObject")).unwrap();
+        type Get = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+        let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, Get>(get);
+        let mut maker = None;
+        let to = (&raw mut maker).cast();
+        get(&class, &IClassFactory::IID, to).ok().unwrap();
+        maker
     }
 }
 
 #[test]
 fn explorer_shows_it_and_hands_over_what_was_chosen() {
-    with_no_more_rights_than_explorer();
     // SAFETY: the thread is the test's own.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
     let folder = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
@@ -206,11 +224,14 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
 
     let (chosen, told_of) = channel();
     let begun = Instant::now();
-    let started = Menu::start(owner(&folder), told(), move |files, number| {
+    let owner = owner(&folder);
+    let started = Menu::start(owner.clone(), told(), move |files, number| {
         chosen.send((files, number)).unwrap();
     });
     let here = started.unwrap();
     println!("there after {:?}", begun.elapsed());
+    let maker = by_hand(&owner);
+    let menu = |files: &[PathBuf], choose| menu(maker.as_ref(), files, choose);
     let next = || {
         let wait = Duration::from_secs(20);
         let (files, number): (Vec<_>, _) = told_of.recv_timeout(wait).unwrap();
