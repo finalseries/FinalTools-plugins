@@ -2,8 +2,10 @@
 //! to, and writes down what the game saves. The window only looks at what it painted last.
 
 use std::collections::VecDeque;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,6 +32,11 @@ const HAND: f64 = 0.06;
 const BEND: f64 = 0.01;
 /// The largest save that other emulators write: 128 KB, and a clock.
 const SAVE: u64 = 132 << 10;
+/// How often the last save is tried again, and how long after: whoever has the file does not have it for long.
+const TRIES: usize = 4;
+const AGAIN: Duration = Duration::from_millis(150);
+
+const LOST: &str = "读不出上次停下的地方。为了不弄丢它，先不开始。可以在「···」里选「从头开始」";
 
 /// Where a game begins.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,11 +84,12 @@ enum Tell {
     Stand,
     /// Goes on from this one of the past.
     Go(usize),
-    /// Keeps this one of the past as a spot.
-    Spot(usize, u32),
+    /// Keeps this one of the past as a spot, and says whether it is on the disk.
+    Spot(usize, u32, Done),
     End,
 }
 
+type Done = Box<dyn FnOnce(bool) + Send>;
 type Shared = Arc<Mutex<Now>>;
 
 fn lock(shared: &Shared) -> MutexGuard<'_, Now> {
@@ -171,13 +179,21 @@ impl Play {
         let _ = self.tell.send(Tell::Go(at));
     }
 
-    pub fn keep_spot(&self, at: usize, number: u32) {
-        let _ = self.tell.send(Tell::Spot(at, number));
+    /// `done` is told whether it is on the disk, on another thread.
+    pub fn keep_spot(&self, at: usize, number: u32, done: impl FnOnce(bool) + Send + 'static) {
+        let tell = Tell::Spot(at, number, Box::new(done));
+        if let Err(SendError(Tell::Spot(_, _, done))) = self.tell.send(tell) {
+            done(false);
+        }
     }
-}
 
-impl Drop for Play {
-    fn drop(&mut self) {
+    /// Ends it, and waits until all of it is written down. What could not be.
+    pub fn end(mut self) -> Option<String> {
+        self.finish();
+        self.trouble()
+    }
+
+    fn finish(&mut self) {
         let _ = self.tell.send(Tell::End);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -185,7 +201,51 @@ impl Drop for Play {
     }
 }
 
-type Job = Box<dyn FnOnce() -> std::io::Result<()> + Send>;
+impl Drop for Play {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+type Job = Box<dyn FnOnce() -> io::Result<()> + Send>;
+
+/// What the game saves by itself, for the thread that writes. The one that plays asks whether it has to try again.
+struct Saves {
+    folder: Folder,
+    id: String,
+    /// The save from before this time was put aside.
+    aside: AtomicBool,
+    failed: AtomicBool,
+}
+
+impl Saves {
+    fn write(&self, save: &[u8]) -> io::Result<()> {
+        let done = self.put(save);
+        self.failed.store(done.is_err(), Ordering::Relaxed);
+        done
+    }
+
+    fn put(&self, save: &[u8]) -> io::Result<()> {
+        if !self.aside.load(Ordering::Relaxed) {
+            // Before that is done the old one is not written over.
+            self.folder.copy_save(&self.id)?;
+            self.aside.store(true, Ordering::Relaxed);
+        }
+        self.folder.put_save(&self.id, save)
+    }
+
+    /// The last one. Whether there is something to do is said by what is on the disk.
+    fn last(&self, save: &[u8]) -> io::Result<()> {
+        for _ in 1..TRIES {
+            let there = self.folder.save(&self.id);
+            if there.is_ok_and(|t| t == save) || self.write(save).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(AGAIN);
+        }
+        self.write(save)
+    }
+}
 
 struct Moment {
     packed: Vec<u8>,
@@ -203,10 +263,9 @@ struct Table<'a, H> {
     tube: &'a Tube,
     write: Sender<Job>,
     past: VecDeque<Moment>,
-    /// What the game had saved when that was written last.
-    saved: Vec<u8>,
-    /// The save from before this time was put aside.
-    aside: bool,
+    saves: Arc<Saves>,
+    /// What the game had saved when that was last given to be written.
+    asked: Vec<u8>,
     /// Pictures since it began, as the person saw them.
     ticks: u64,
     sound: Vec<[i16; 2]>,
@@ -219,12 +278,19 @@ enum Next {
     End,
 }
 
-/// What another emulator saved beside the game's file, for one that was never played here.
-fn beside(path: &Path) -> Option<Vec<u8>> {
+/// What another emulator saved beside the game's file, for one that was never played here. Empty when there is none, an error
+/// when it is there and cannot be read.
+fn beside(path: &Path) -> io::Result<Vec<u8>> {
     let path = path.with_extension("sav");
-    let size = std::fs::metadata(&path).ok()?.len();
-    let fits = (1..=SAVE).contains(&size);
-    fits.then(|| std::fs::read(path).ok())?
+    let size = match std::fs::metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        about => about?.len(),
+    };
+    if (1..=SAVE).contains(&size) {
+        std::fs::read(path)
+    } else {
+        Ok(Vec::new())
+    }
 }
 
 impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
@@ -241,27 +307,32 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             from,
             folder,
         } = order;
-        let rom = find::read(path).ok_or("打不开这个游戏的文件，它可能被移走了")?;
+        let rom = find::read(path).ok().flatten();
+        let rom = rom.ok_or("打不开这个游戏的文件，它可能被移走了")?;
         if find::id(&rom) != *id {
-            return Err("这个文件已经换成了别的游戏，请重新打开面板");
+            return Err("这个文件已经换成了别的游戏，所以没有开始");
         }
         let unreadable = "读不出这个游戏的存档。为了不弄丢它，先不开始";
         let kept = folder.save(id).map_err(|_| unreadable)?;
-        let saved = match kept.is_empty() {
-            true => beside(path).unwrap_or_default(),
-            false => kept,
+        // One of another emulator is not written down here yet: nothing was asked for it.
+        let (saved, asked) = match kept.is_empty() {
+            true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
+            false => (kept.clone(), kept),
         };
         let mut game = Game::open(rom, &saved).ok_or("这个文件不是能玩的游戏")?;
         let moment = match from {
             From::Start => None,
-            From::Left => folder.left(id),
+            From::Left => folder.left(id).map_err(|_| LOST)?,
             From::Spot(n) => Some(folder.spot(id, *n).ok_or("读不出这个存档")?),
         };
         if let Some(moment) = moment {
             // What the game saved since is newer than what it had there.
-            let gone = game.go_to(&moment, false);
-            if !gone && matches!(from, From::Spot(_)) {
-                return Err("读不出这个存档");
+            if !game.go_to(&moment, false) {
+                return Err(match from {
+                    From::Spot(_) => "读不出这个存档",
+                    // It would be written over soon.
+                    _ => LOST,
+                });
             }
         }
         Ok(Table {
@@ -269,13 +340,18 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             game,
             id: id.clone(),
             folder: folder.clone(),
+            saves: Arc::new(Saves {
+                folder: folder.clone(),
+                id: id.clone(),
+                aside: AtomicBool::new(false),
+                failed: AtomicBool::new(false),
+            }),
+            asked,
             hands,
             shared,
             tube,
             write,
             past: VecDeque::new(),
-            saved,
-            aside: false,
             ticks: 0,
             sound: Vec::new(),
             alarm: Alarm::new(),
@@ -291,12 +367,9 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
                 Next::End => break,
             };
         }
-        let (id, folder) = (self.id.clone(), self.folder.clone());
-        let (before, last) = (self.saved, self.game.end());
-        if !last.is_empty() && last != before {
-            let _ = self
-                .write
-                .send(Box::new(move || folder.put_save(&id, &last)));
+        let (saves, last) = (self.saves, self.game.end());
+        if !last.is_empty() {
+            let _ = self.write.send(Box::new(move || saves.last(&last)));
         }
     }
 
@@ -317,7 +390,8 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
             match tells.try_recv() {
                 Ok(Tell::Stand) => break Next::Stand,
                 Ok(Tell::End) | Err(TryRecvError::Disconnected) => break Next::End,
-                Ok(Tell::Go(_) | Tell::Spot(..)) | Err(TryRecvError::Empty) => {}
+                Ok(Tell::Spot(_, _, done)) => done(false),
+                Ok(Tell::Go(_)) | Err(TryRecvError::Empty) => {}
             }
             let Some(held) = (self.hands)() else {
                 break Next::Stand;
@@ -392,18 +466,13 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
 
     fn write_save(&mut self) {
         let saved = self.game.saved();
-        if saved.is_empty() || saved == self.saved {
+        let failed = self.saves.failed.swap(false, Ordering::Relaxed);
+        if saved.is_empty() || saved == self.asked && !failed {
             return;
         }
-        self.saved.clone_from(&saved);
-        let first = !std::mem::replace(&mut self.aside, true);
-        let (id, folder) = (self.id.clone(), self.folder.clone());
-        let _ = self.write.send(Box::new(move || {
-            if first {
-                folder.copy_save(&id);
-            }
-            folder.put_save(&id, &saved)
-        }));
+        self.asked.clone_from(&saved);
+        let saves = self.saves.clone();
+        let _ = self.write.send(Box::new(move || saves.write(&saved)));
     }
 
     fn write_left(&mut self) {
@@ -426,15 +495,19 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
                     self.go_back(at);
                     return Next::Go;
                 }
-                Ok(Tell::Spot(at, number)) => {
+                Ok(Tell::Spot(at, number, done)) => {
                     let Some(moment) = self.past.get(at) else {
+                        done(false);
                         continue;
                     };
                     let (packed, picture) = (moment.packed.clone(), moment.picture.clone());
                     let (id, folder) = (self.id.clone(), self.folder.clone());
+                    // Whoever wanted it is told, and says so.
                     let _ = self.write.send(Box::new(move || {
-                        let moment = unpack(&packed).ok_or(std::io::ErrorKind::InvalidData)?;
-                        folder.put_spot(&id, number, &moment, &picture)
+                        let moment = unpack(&packed);
+                        let kept = moment.map(|m| folder.put_spot(&id, number, &m, &picture));
+                        done(kept.is_some_and(|k| k.is_ok()));
+                        Ok(())
                     }));
                 }
             }
@@ -543,7 +616,12 @@ mod tests {
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(play.now().number, stands.number);
 
-        play.keep_spot(0, 1);
+        let (tell, told) = channel();
+        play.keep_spot(0, 1, move |kept| tell.send(kept).unwrap());
+        assert_eq!(told.recv(), Ok(true));
+        let (tell, told) = channel();
+        play.keep_spot(9, 2, move |kept| tell.send(kept).unwrap());
+        assert_eq!(told.recv(), Ok(false));
         play.go(0);
         until(&play, |n| n.state == State::Goes);
         play.stand();
@@ -552,7 +630,7 @@ mod tests {
         drop(play);
         let folder = test.folder();
         assert_eq!(folder.save(&test.id()).unwrap()[0], 0);
-        assert!(folder.left(&test.id()).is_some());
+        assert!(folder.left(&test.id()).unwrap().is_some());
         assert!(folder.spot(&test.id(), 1).is_some());
         assert!(folder.face(&test.id(), Face::Spot(1)).is_some());
         assert_eq!(play_once(&test, From::Spot(1)).trouble, None);
@@ -586,6 +664,105 @@ mod tests {
         }
         let other = std::fs::read(test.own.0.join("Game.sav")).unwrap();
         assert_eq!(other[0], 40);
+    }
+
+    /// Has a file as another program does that lets nobody else at it.
+    fn grab(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut how = std::fs::OpenOptions::new();
+        how.read(true).share_mode(0).open(path).unwrap()
+    }
+
+    #[test]
+    fn another_emulators_save_that_does_not_change_is_kept_too() {
+        let test = Test::new();
+        std::fs::write(test.own.0.join("Game.gba"), tiny::gb(1)).unwrap();
+        let id = find::id(&tiny::gb(1));
+        let play = || {
+            let order = Order {
+                path: test.own.0.join("Game.gba"),
+                id: id.clone(),
+                from: From::Start,
+                folder: test.folder(),
+            };
+            let play = Play::new(order, 0, || Some(Held::default()));
+            let now = until(&play, |n| n.number > 5 || n.state == State::Fails);
+            assert_eq!(play.end(), None);
+            now
+        };
+        std::fs::write(test.own.0.join("Game.sav"), vec![40; 0x2000]).unwrap();
+        let held = grab(&test.own.0.join("Game.sav"));
+        assert!(play().trouble.unwrap().contains("存档"));
+        assert!(test.folder().save(&id).unwrap().is_empty());
+        drop(held);
+        assert_eq!(play().trouble, None);
+        std::fs::remove_file(test.own.0.join("Game.sav")).unwrap();
+        assert_eq!(test.folder().save(&id).unwrap()[0], 40);
+    }
+
+    #[test]
+    fn a_save_that_could_not_be_written_is_tried_again() {
+        let test = Test::new();
+        play_once(&test, From::Start);
+        let own = test.own.0.join("own/games").join(test.id());
+        // It can be read, and nothing takes its place.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut how = std::fs::OpenOptions::new();
+            how.read(true).share_mode(1).open(own.join("game.sav"))
+        };
+        let play = test.play(From::Start);
+        until(&play, |n| n.trouble.is_some());
+        assert!(play.trouble().unwrap().contains("进度"));
+        assert_eq!(test.folder().save(&test.id()).unwrap()[0], 0);
+        drop(held);
+        // The game saved nothing since. It is written all the same.
+        let began = Instant::now();
+        while test.folder().save(&test.id()).unwrap()[0] != 1 {
+            assert!(began.elapsed() < Duration::from_secs(20));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        play.trouble();
+        assert_eq!(play.end(), None);
+        assert_eq!(std::fs::read(own.join("game-before.sav")).unwrap()[0], 0);
+    }
+
+    #[test]
+    fn a_save_is_not_written_over_before_it_is_aside() {
+        let test = Test::new();
+        play_once(&test, From::Start);
+        let own = test.own.0.join("own/games").join(test.id());
+        std::fs::write(own.join("game-before.sav"), b"older").unwrap();
+        let held = grab(&own.join("game-before.sav"));
+        let play = test.play(From::Start);
+        until(&play, |n| n.seconds >= 1);
+        assert!(play.end().unwrap().contains("进度"));
+        assert_eq!(test.folder().save(&test.id()).unwrap()[0], 0);
+        drop(held);
+    }
+
+    #[test]
+    fn where_it_was_left_is_not_lost_when_it_cannot_be_read() {
+        let test = Test::new();
+        play_once(&test, From::Left);
+        let left = test
+            .own
+            .0
+            .join("own/games")
+            .join(test.id())
+            .join("left.moment");
+        let held = grab(&left);
+        assert_eq!(play_once(&test, From::Left).state, State::Fails);
+        drop(held);
+        let was = std::fs::read(&left).unwrap();
+        assert_eq!(play_once(&test, From::Left).trouble, None);
+        // A moment of nothing that this game was at.
+        for broken in [pack(b"no moment"), was[..was.len() / 2].to_vec()] {
+            std::fs::write(&left, &broken).unwrap();
+            let now = play_once(&test, From::Left);
+            assert!(now.trouble.unwrap().contains("从头开始"));
+            assert_eq!(std::fs::read(&left).unwrap(), broken);
+        }
     }
 
     #[test]

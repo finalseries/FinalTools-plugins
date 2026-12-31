@@ -239,16 +239,19 @@ impl Wall {
 
     /// The cover that is nearest to a place, for the wall to come to rest at.
     pub fn nearest(&self, x: f32, y: f32) -> Option<Spot> {
-        let mut middle = (y / ROW).round() as i32;
-        let mut reach = 1;
-        if let Some(rows) = &self.rows {
-            let most = rows.len() as i32 / 2;
-            middle = middle.clamp(-most, most);
-            reach = most;
-        }
+        let rows = match &self.rows {
+            // One of them may end long before `x`, so all are asked.
+            Some(rows) => {
+                let most = rows.len() as i32 / 2;
+                -most..=most
+            }
+            None => {
+                let middle = (y / ROW).round() as i32;
+                middle - 1..=middle + 1
+            }
+        };
         let away = |s: &Spot| (s.x - x).hypot((s.y - y) * 1.4);
-        (middle - reach..=middle + reach)
-            .filter_map(|row| self.around(row, x))
+        rows.filter_map(|row| self.around(row, x))
             .min_by(|a, b| away(a).total_cmp(&away(b)))
     }
 
@@ -266,17 +269,37 @@ impl Wall {
     /// The copy of `game` that is nearest to a place.
     pub fn find(&self, game: usize, x: f32, y: f32) -> Option<Spot> {
         let away = |s: &Spot| (s.x - x).hypot(s.y - y);
-        let near = |a: &Spot, b: &Spot| away(a).total_cmp(&away(b));
         if let Some(rows) = &self.rows {
             let all = rows.iter().flatten();
             return all.copied().find(|s| s.game == game);
         }
-        let (middle, count) = ((y / ROW).round() as i32, self.wide.len() as i32);
-        let rows = (middle - 2..=middle + 2).filter_map(|row| self.around(row, x));
-        rows.flat_map(|s| (-count..=count).map(move |d| (s.at.row, s.at.column + d)))
-            .filter_map(|(row, column)| self.spot(At { row, column }))
-            .filter(|s| s.game == game)
-            .min_by(near)
+        if game >= self.wide.len() {
+            return None;
+        }
+        let (middle, count) = ((y / ROW).round() as i32, self.wide.len());
+        // It is in every row. Outwards from the middle one, until a row is further away than what was found.
+        let mut best: Option<Spot> = None;
+        for far in 0..=count as i32 {
+            let least = (far as f32 - 0.5) * ROW;
+            if best.as_ref().is_some_and(|b| away(b) <= least) {
+                break;
+            }
+            for row in [middle - far, middle + far] {
+                let (first, _) = self.begins(row);
+                let one = ((game + count - first) % count) as i32;
+                let Some(spot) = self.spot(At { row, column: one }) else {
+                    continue;
+                };
+                let round = ((x - spot.x) / self.long).round() as i32;
+                let column = one + round * count as i32;
+                let spot = self.spot(At { row, column });
+                best = best
+                    .into_iter()
+                    .chain(spot)
+                    .min_by(|a, b| away(a).total_cmp(&away(b)));
+            }
+        }
+        best
     }
 
     /// All that is seen in a panel of `size`, the one in the middle last.
@@ -451,11 +474,41 @@ mod tests {
 
     #[test]
     fn the_nearest_copy_is_found() {
-        let wall = wall(40);
-        for game in 0..40 {
-            let spot = wall.find(game, 1234., 567.).unwrap();
-            assert_eq!(spot.game, game);
-            assert!((spot.x - 1234.).hypot(spot.y - 567.) < 4000.);
+        for wall in [wall(40), wall(17), Wall::new(&[1.5; 40])] {
+            for (x, y) in [(0., 0.), (1234., 567.), (-9000., 70.)] {
+                let away = |s: &Spot| (s.x - x).hypot(s.y - y);
+                // All that could be it, one after the other.
+                let middle = (y / ROW).round() as i32;
+                let mut nearest = vec![f32::MAX; wall.wide.len()];
+                for row in middle - 20..=middle + 20 {
+                    let from = wall.around(row, x).unwrap().at.column;
+                    for column in from - 45..=from + 45 {
+                        let spot = wall.spot(At { row, column }).unwrap();
+                        nearest[spot.game] = nearest[spot.game].min(away(&spot));
+                    }
+                }
+                for (game, nearest) in nearest.into_iter().enumerate() {
+                    let spot = wall.find(game, x, y).unwrap();
+                    assert_eq!(spot.game, game);
+                    assert!((away(&spot) - nearest).abs() < 0.1, "{game} {spot:?}");
+                }
+            }
+        }
+        assert_eq!(wall(40).find(40, 0., 0.), None);
+    }
+
+    #[test]
+    fn a_wall_with_an_end_comes_to_rest_at_the_nearest() {
+        // Some rows end sooner than others.
+        let gb = |n: &usize| [0, 1, 4, 7].contains(n);
+        let nine = (0..9).map(|n| if gb(&n) { 160. / 144. } else { 1.5 });
+        for wall in [Wall::new(&nine.collect::<Vec<_>>()), wall(5), wall(14)] {
+            for (x, y) in [(-1500., 84.), (1500., -84.), (0., 900.), (-700., 0.)] {
+                let away = |s: &Spot| (s.x - x).hypot((s.y - y) * 1.4);
+                let all = wall.rows.iter().flatten().flatten();
+                let nearest = all.map(away).fold(f32::MAX, f32::min);
+                assert_eq!(away(&wall.nearest(x, y).unwrap()), nearest);
+            }
         }
     }
 

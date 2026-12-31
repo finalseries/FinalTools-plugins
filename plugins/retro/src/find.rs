@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -20,6 +20,7 @@ const LARGEST: u64 = mgba_core::LARGEST as u64 + (4 << 20);
 pub struct File {
     pub path: PathBuf,
     pub size: u64,
+    /// In nanoseconds since 1970: two of one size may come within a second.
     pub changed: u64,
 }
 
@@ -60,21 +61,25 @@ fn look(place: &Path, deep: usize, found: &mut BTreeSet<File>) {
         found.insert(File {
             path: place.into(),
             size: about.len(),
-            changed: changed.map_or(0, |c| c.as_secs()),
+            changed: changed.map_or(0, |c| c.as_nanos() as u64),
         });
     }
 }
 
-/// The game in a file, out of its archive. None when there is none in it.
-pub fn read(path: &Path) -> Option<Vec<u8>> {
+/// The game in a file, out of its archive. None when there is none in it, an error when it cannot be read now.
+pub fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let mut all = Vec::new();
-    let file = fs::File::open(path).ok()?;
-    file.take(LARGEST + 1).read_to_end(&mut all).ok()?;
+    let file = fs::File::open(path)?;
+    file.take(LARGEST + 1).read_to_end(&mut all)?;
+    if all.starts_with(b"PK\x03\x04") {
+        return Ok(unpacked(all));
+    }
+    Ok((all.len() <= mgba_core::LARGEST).then_some(all))
+}
+
+fn unpacked(all: Vec<u8>) -> Option<Vec<u8>> {
     if all.len() as u64 > LARGEST {
         return None;
-    }
-    if !all.starts_with(b"PK\x03\x04") {
-        return Some(all);
     }
     let mut archive = zip::ZipArchive::new(Cursor::new(all)).ok()?;
     let one = (0..archive.len()).find(|n| {
@@ -207,11 +212,15 @@ mod tests {
         );
         let none = put(&own.0, "none.zip", &zipped(&[("read me.txt", b"no")]));
         let broken = put(&own.0, "broken.zip", b"PK\x03\x04 and no more");
-        assert_eq!(read(&game).unwrap(), b"game");
-        assert_eq!(read(&none), None);
-        assert_eq!(read(&broken), None);
-        assert_eq!(read(&own.0.join("nowhere.gba")), None);
-        assert_eq!(read(&put(&own.0, "plain.gb", b"plain")).unwrap(), b"plain");
+        assert_eq!(read(&game).unwrap().unwrap(), b"game");
+        assert_eq!(read(&none).unwrap(), None);
+        assert_eq!(read(&broken).unwrap(), None);
+        assert!(read(&own.0.join("nowhere.gba")).is_err());
+        let plain = put(&own.0, "plain.gb", b"plain");
+        assert_eq!(read(&plain).unwrap().unwrap(), b"plain");
+        // An archive may be a little larger than a game, and a game may not.
+        let large = put(&own.0, "large.gba", &vec![1; mgba_core::LARGEST + 1]);
+        assert_eq!(read(&large).unwrap(), None);
     }
 
     #[test]

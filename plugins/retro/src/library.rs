@@ -10,7 +10,7 @@ use std::time::Duration;
 use mgba_core::{button, Game};
 
 use crate::find::{self, File};
-use crate::kept::{Face, Folder, Known};
+use crate::kept::{Face, Folder, Known, Spot};
 use crate::mail::Mail;
 use crate::picture::Picture;
 use crate::win::go_last;
@@ -24,6 +24,12 @@ pub struct Found {
     pub gba: bool,
 }
 
+pub struct NewSpot {
+    pub id: Arc<str>,
+    pub spot: Spot,
+    pub picture: Arc<Picture>,
+}
+
 pub enum News {
     /// The games, by their names, and what is known of all files now. `all`: every file was read.
     Games {
@@ -33,6 +39,8 @@ pub enum News {
     },
     /// A cover was made.
     Cover(String, Picture),
+    /// A moment that the person wanted to keep was written down, or could not be.
+    Spot(NewSpot, bool),
 }
 
 /// Goes on until it is dropped.
@@ -110,7 +118,11 @@ fn run(
         if !goes() {
             return;
         }
-        let rom = find::read(&file.path);
+        let Ok(rom) = find::read(&file.path) else {
+            // Another program may have it just now: it is read the next time.
+            known.remove(&file.path);
+            continue;
+        };
         let gba = rom.as_deref().and_then(find::is_gba);
         known.insert(
             file.path.clone(),
@@ -132,7 +144,8 @@ fn run(
         if !goes() {
             return;
         }
-        let cover = find::read(&game.path).and_then(|rom| cover(rom, goes));
+        let rom = find::read(&game.path).ok().flatten();
+        let cover = rom.and_then(|rom| cover(rom, goes));
         let Some(cover) = cover else { continue };
         // Made again the next time when it cannot be written.
         let _ = folder.put_face(&game.id, Face::Cover, &cover);
@@ -248,9 +261,28 @@ mod tests {
         let all = news(&mail, 3);
         let counts = all.iter().filter_map(|n| match n {
             News::Games { games, known, all } => Some((games.len(), known.len(), *all)),
-            News::Cover(..) => None,
+            _ => None,
         });
         assert_eq!(counts.collect::<Vec<_>>(), [(2, 3, false), (3, 4, true)]);
+
+        // One that another program has is not taken for no game: the next time it is read.
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let mut how = fs::OpenOptions::new();
+            how.read(true).share_mode(0);
+            how.open(place.join("gamma.gb")).unwrap()
+        };
+        run(&places, BTreeMap::new(), &folder, &|| true, &mail);
+        let News::Games { games, known, .. } = &news(&mail, 1)[0] else {
+            panic!()
+        };
+        assert_eq!((games.len(), known.len()), (2, 3));
+        drop(held);
+        run(&places, known.clone(), &folder, &|| true, &mail);
+        let News::Games { games, .. } = &news(&mail, 2)[1] else {
+            panic!()
+        };
+        assert_eq!(games.len(), 3);
 
         let asked = Cell::new(0);
         let goes = || asked.replace(asked.get() + 1) < 1;

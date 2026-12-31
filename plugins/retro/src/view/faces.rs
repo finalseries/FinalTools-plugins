@@ -137,7 +137,25 @@ impl Faces {
             self.all
                 .retain(|_, one| one.ready.is_some() || one.seen + 600 > turn);
         }
+        std::mem::take(&mut self.more)
+    }
+
+    /// Whether some were not made ready and nobody was told.
+    #[cfg(test)]
+    pub fn owes(&self) -> bool {
         self.more
+    }
+
+    #[cfg(test)]
+    pub fn is_ready(&self, of: &Of) -> bool {
+        self.all.get(of).is_some_and(|one| one.ready.is_some())
+    }
+
+    /// The picture is not there any more.
+    pub fn forget(&mut self, of: &Of) {
+        let one = self.all.remove(of);
+        self.old
+            .extend(one.and_then(|o| o.ready).map(|(_, image)| image));
     }
 
     /// What is to be read now.

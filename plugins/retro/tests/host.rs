@@ -86,7 +86,9 @@ fn a_game_is_played_in_the_panel_and_written_down_as_it_ends() {
     // Before there is another thread that could read it.
     std::env::set_var("APPDATA", &own);
     let began = Instant::now();
-    let (mut run, actions) = Run::open(&exe, Record::Empty);
+    let mut data = PathBuf::new();
+    let mut run = Run::start(&exe, |folder| data = folder.into());
+    let actions = run.tell(|h| h.open(Some(Record::Empty)));
     let (window, back, keys) = told(&mut run, &actions);
     println!("the panel after {} ms", began.elapsed().as_millis());
     assert!(!back && !keys, "the box has the keyboard on the wall");
@@ -96,8 +98,13 @@ fn a_game_is_played_in_the_panel_and_written_down_as_it_ends() {
     // SAFETY: no pointers.
     unsafe { SetWindowPos(window, Some(HWND_TOPMOST), 40, 40, 980, 592, how) }.unwrap();
 
-    // The game may not have been read yet: until then Enter would ask for files, which a test cannot answer.
-    std::thread::sleep(Duration::from_millis(1500));
+    // Until the game was read Enter would ask for files, which a test cannot answer. What was read is written down when it can be
+    // played.
+    let asked = Instant::now();
+    while !is_there(&data, "kept.json") {
+        assert!(asked.elapsed() < SOON, "the games were not read");
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let actions = press(&mut run, "enter");
     assert_eq!(told(&mut run, &actions), (window, true, true));
     println!("{:.1} MB", run.memory() as f64 / 1e6);

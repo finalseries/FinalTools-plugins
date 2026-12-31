@@ -22,7 +22,11 @@ pub fn say(then: Clock, now: Clock) -> String {
     let ago = now.day - then.day;
     match ago {
         ..0 => format!("{} 月 {} 日", then.month, then.date),
-        0 if (now.hour * 60 + now.minute).saturating_sub(then.hour * 60 + then.minute) < 2 => {
+        // Not one that is still to come, as after the clock was put back.
+        0 if (now.hour * 60 + now.minute)
+            .checked_sub(then.hour * 60 + then.minute)
+            .is_some_and(|ago| ago < 2) =>
+        {
             "刚才".into()
         }
         0 => format!("今天 {time}"),
@@ -112,6 +116,7 @@ mod tests {
         for (then, words) in [
             (at(2026, 12, 31, 10, 29), "刚才"),
             (at(2026, 12, 31, 8, 5), "今天 08:05"),
+            (at(2026, 12, 31, 18, 0), "今天 18:00"),
             (at(2026, 12, 30, 23, 41), "昨晚 23:41"),
             (at(2026, 12, 30, 9, 0), "昨天 09:00"),
             (at(2026, 12, 29, 20, 15), "周二 20:15"),

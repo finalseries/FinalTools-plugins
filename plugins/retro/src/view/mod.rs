@@ -13,6 +13,7 @@ pub mod theme;
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ use own_window::hosted::{Stand, LARGE};
 use crate::find::EmuDeck;
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
 use crate::kept::{Face, Folder, Kept};
-use crate::library::{search, Found, News, Search};
+use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
 use crate::play::{From, Order, Play, State};
@@ -140,7 +141,12 @@ impl Screen {
         {
             return;
         }
+        self.clear();
         self.picture = Some(picture);
+    }
+
+    fn clear(&mut self) {
+        self.picture = None;
         self.old.extend(self.ready.take().map(|r| r.1));
     }
 }
@@ -175,6 +181,8 @@ pub struct Board {
     pub wall: Wall,
     look: Look,
     goal: Look,
+    /// The zoom that the fingers asked for, which the wall does not follow all of the way.
+    turned: f32,
     /// The cover that the wall comes to rest at.
     at: Option<Spot>,
     hold: Option<Hold>,
@@ -214,6 +222,8 @@ pub struct Board {
     search: Option<Search>,
     /// Every file was read.
     pub all: bool,
+    /// The same of the search that goes on now.
+    done: bool,
     /// Games that were found while one was played.
     later: Option<Vec<Found>>,
     /// Files that the person has just given.
@@ -263,6 +273,7 @@ impl Board {
             wall: Wall::default(),
             look: home,
             goal: home,
+            turned: 1.,
             at: None,
             hold: None,
             wheel: None,
@@ -295,6 +306,7 @@ impl Board {
             news,
             search: None,
             all: false,
+            done: false,
             later: None,
             fresh: Vec::new(),
             _tasks: [hears, asks],
@@ -329,6 +341,12 @@ impl Board {
     pub fn close(&mut self) {
         self.search = None;
         self.end_session();
+        // The spot that was kept just before may be told of only now.
+        while let Some(news) = at_once(&self.news) {
+            if let News::Spot(new, true) = news {
+                self.add_spot(new);
+            }
+        }
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
@@ -348,10 +366,13 @@ impl Board {
         cx.notify();
     }
 
-    fn write(&mut self, cx: &mut Context<Self>) {
-        if self.folder.write(&self.kept).is_err() {
+    /// Whether it is on the disk.
+    fn write(&mut self, cx: &mut Context<Self>) -> bool {
+        let done = self.folder.write(&self.kept).is_ok();
+        if !done {
             self.say("没能记住这次的改动，磁盘可能满了或不能写入", cx);
         }
+        done
     }
 
     // ---- the games
@@ -359,6 +380,7 @@ impl Board {
     fn look_for_games(&mut self) {
         let mut places = self.kept.places.clone();
         places.extend(self.emudeck.iter().flat_map(EmuDeck::places));
+        self.done = false;
         self.search = Some(search(
             places,
             self.kept.known.clone(),
@@ -377,6 +399,13 @@ impl Board {
             News::Games { games, known, all } => {
                 self.kept.known = known;
                 self.all |= all;
+                self.done = all;
+                // One that was taken away and is given again is wanted, wherever its file is now.
+                for id in self.fresh_games() {
+                    if let Some(game) = self.kept.games.get_mut(&id) {
+                        game.hidden = false;
+                    }
+                }
                 match self.session {
                     // The one that is played stays the one it is until it ends.
                     Some(_) => self.later = Some(games),
@@ -384,11 +413,27 @@ impl Board {
                 }
                 if all {
                     self.write(cx);
-                    self.greet(cx);
+                    if self.session.is_none() {
+                        self.greet(cx);
+                    }
                 }
+            }
+            News::Spot(new, kept) => {
+                let words = match kept && self.add_spot(new) {
+                    true => "已存下这里",
+                    false => "没能存下这里，磁盘可能满了或不能写入",
+                };
+                self.say(words, cx);
             }
         }
         self.changed(cx);
+    }
+
+    /// The games in what the person has just given.
+    fn fresh_games(&self) -> BTreeSet<String> {
+        let known = self.kept.known.iter();
+        let fresh = known.filter(|(path, _)| self.fresh.iter().any(|f| path.starts_with(f)));
+        fresh.filter_map(|(_, k)| k.id.clone()).collect()
     }
 
     fn take(&mut self, found: Vec<Found>) {
@@ -424,13 +469,13 @@ impl Board {
 
     /// What came of the files that the person gave.
     fn greet(&mut self, cx: &mut Context<Self>) {
-        let fresh = std::mem::take(&mut self.fresh);
-        if fresh.is_empty() {
+        if self.fresh.is_empty() {
             return;
         }
-        let is_new = |g: &Game| fresh.iter().any(|f| g.found.path.starts_with(f));
+        let fresh = self.fresh_games();
+        self.fresh.clear();
         let new: Vec<_> = (0..self.games.len())
-            .filter(|n| is_new(&self.games[*n]))
+            .filter(|n| fresh.contains(&*self.games[*n].id))
             .collect();
         match new[..] {
             [] => self.say(
@@ -454,21 +499,11 @@ impl Board {
         }
         for path in &paths {
             self.kept.add(path.clone());
-            // One that was taken away and is given again is wanted.
-            let known: Vec<_> = self
-                .kept
-                .known
-                .iter()
-                .filter(|(p, _)| p.starts_with(path))
-                .filter_map(|(_, k)| k.id.clone())
-                .collect();
-            for id in known {
-                if let Some(game) = self.kept.games.get_mut(&id) {
-                    game.hidden = false;
-                }
-            }
         }
-        self.fresh = paths;
+        self.fresh.extend(paths);
+        if self.session.is_some() {
+            self.say("正在读取。回到游戏库就能看到", cx);
+        }
         self.menu = false;
         self.write(cx);
         self.look_for_games();
@@ -542,11 +577,17 @@ impl Board {
         self.rest();
     }
 
+    /// By a little, as fingers and wheels do. Each step may be too small to get away from where it snaps to; all of them are not.
+    fn zoom_by(&mut self, by: f32, cx: &mut Context<Self>) {
+        self.zoom(self.turned * by, cx);
+    }
+
     pub fn zoom(&mut self, to: f32, cx: &mut Context<Self>) {
         if self.games.is_empty() {
             return;
         }
         let to = to.clamp(self.wall.far(), NEAR);
+        self.turned = to;
         // It snaps to where the wall is as it was made.
         self.goal.zoom = if (to - 1.).abs() < 0.04 { 1. } else { to };
         self.crown = true;
@@ -556,6 +597,7 @@ impl Board {
                 .await;
             let _ = board.update(cx, |board, cx| {
                 board.crown = false;
+                board.turned = board.goal.zoom;
                 cx.notify();
             });
         });
@@ -616,7 +658,7 @@ impl Board {
     }
 
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
-        self.end_session();
+        let trouble = self.end_session();
         self.menu = false;
         self.spots = false;
         // It grows out of its cover.
@@ -633,10 +675,7 @@ impl Board {
         if let Some(picture) = self.faces.picture(&of) {
             self.screen.show(picture);
         } else {
-            self.screen = Screen {
-                old: self.screen.ready.take().map(|r| r.1).into_iter().collect(),
-                ..Screen::default()
-            };
+            self.screen.clear();
         }
         let order = Order {
             path: self.games[game].found.path.clone(),
@@ -657,6 +696,9 @@ impl Board {
             fast: false,
         });
         self.plays(cx);
+        if let Some(words) = trouble {
+            self.say(words, cx);
+        }
     }
 
     /// The keyboard is wanted: FinalTools' window is to be in front.
@@ -695,8 +737,12 @@ impl Board {
                 State::Loads | State::Goes => {}
                 State::Fails => {
                     let words = now.trouble.unwrap_or_default();
+                    // Its file may be another one, or gone. So it is read again, whatever is known of it.
+                    let path = &self.games[session.game].found.path;
+                    self.kept.known.remove(path);
                     self.session = None;
                     self.leave(cx);
+                    self.look_for_games();
                     self.say(words, cx);
                     return;
                 }
@@ -754,12 +800,10 @@ impl Board {
         }
     }
 
-    /// Ends the game, if there is one. All of it is written down after this.
-    fn end_session(&mut self) {
-        let Some(session) = self.session.take() else {
-            return;
-        };
-        let Some(play) = session.play else { return };
+    /// Ends the game, if there is one. All of it is written down after this, or it is said what could not be.
+    fn end_session(&mut self) -> Option<String> {
+        let session = self.session.take()?;
+        let play = session.play?;
         if self.page == Page::Play {
             // It stands because of this, and where is known only then.
             play.stand();
@@ -779,19 +823,26 @@ impl Board {
                 let _ = self.folder.write(&self.kept);
             }
         }
-        drop(play);
+        play.end()
     }
 
     pub fn leave(&mut self, cx: &mut Context<Self>) {
-        self.end_session();
+        let trouble = self.end_session();
         self.page = Page::Wall;
         if let Some(games) = self.later.take() {
             self.take(games);
+        }
+        if self.done {
+            self.greet(cx);
+        }
+        if let Some(words) = trouble {
+            self.say(words, cx);
         }
         self.grows = false;
         self.spots = false;
         self.goal.zoom = self.goal.zoom.min(1.);
         self.look.zoom = self.look.zoom.min(1.);
+        self.turned = self.goal.zoom;
         if let Some(search) = &self.search {
             search.wait(false);
         }
@@ -803,8 +854,10 @@ impl Board {
         let Some(game) = self.game() else { return };
         let of = self.face(game, Face::Left);
         let left = self.faces.picture(&of);
-        if let Some(left) = &left {
-            self.screen.show(left.clone());
+        match &left {
+            Some(left) => self.screen.show(left.clone()),
+            // It is read now. Until then not that of another game.
+            None => self.screen.clear(),
         }
         self.session = Some(Session {
             play: None,
@@ -834,23 +887,50 @@ impl Board {
         let (Some(play), Some(picture)) = (&session.play, session.past.get(session.cut)) else {
             return;
         };
-        let (id, picture) = (self.games[session.game].id.clone(), picture.clone());
-        let (number, gone) = self.kept.game(&id).new_spot(when::now());
-        play.keep_spot(session.cut, number);
+        let id = self.games[session.game].id.clone();
+        let new = NewSpot {
+            spot: self.kept.game(&id).new_spot(when::now()),
+            id,
+            picture: picture.clone(),
+        };
+        let (number, news) = (new.spot.number, self.news.clone());
+        play.keep_spot(session.cut, number, move |kept| {
+            news.send(News::Spot(new, kept));
+        });
+        cx.notify();
+    }
+
+    /// Takes a spot whose files are on the disk to the others. The oldest goes only when that is written down. Whether it is.
+    fn add_spot(&mut self, new: NewSpot) -> bool {
+        let NewSpot { id, spot, picture } = new;
+        let game = self.kept.game(&id);
+        let before = game.spots.clone();
+        let gone = game.add_spot(spot);
+        if self.folder.write(&self.kept).is_err() {
+            self.kept.game(&id).spots = before;
+            self.folder.forget_spot(&id, spot.number);
+            return false;
+        }
         if let Some(gone) = gone {
             self.folder.forget_spot(&id, gone);
+            self.faces.forget(&(id.clone(), Face::Spot(gone)));
         }
-        self.faces.put((id, Face::Spot(number)), Some(picture));
-        self.write(cx);
-        self.say("已存下这里", cx);
+        self.faces.put((id, Face::Spot(spot.number)), Some(picture));
+        true
     }
 
     pub fn forget_spot(&mut self, number: u32, cx: &mut Context<Self>) {
         let Some(game) = self.game() else { return };
         let id = self.games[game].id.clone();
-        self.kept.game(&id).spots.retain(|s| s.number != number);
-        self.folder.forget_spot(&id, number);
-        self.write(cx);
+        let spots = &mut self.kept.game(&id).spots;
+        let before = spots.clone();
+        spots.retain(|s| s.number != number);
+        if self.write(cx) {
+            self.folder.forget_spot(&id, number);
+            self.faces.forget(&(id, Face::Spot(number)));
+        } else {
+            self.kept.game(&id).spots = before;
+        }
         cx.notify();
     }
 
@@ -870,19 +950,41 @@ impl Board {
     /// From the beginning. Where it was left is kept as a spot, for whoever did not mean it.
     pub fn start_over(&mut self, cx: &mut Context<Self>) {
         let Some(game) = self.game() else { return };
+        // If it is played now, where it is comes to the disk with this.
+        if let Some(words) = self.end_session() {
+            self.leave(cx);
+            return self.say(words, cx);
+        }
         let id = self.games[game].id.clone();
-        let left = self.folder.left(&id).zip(self.folder.face(&id, Face::Left));
-        if let Some((moment, picture)) = left {
-            let (number, gone) = self.kept.game(&id).new_spot(self.games[game].played);
-            if let Some(gone) = gone {
-                self.folder.forget_spot(&id, gone);
+        let left = match self.folder.left(&id) {
+            Ok(left) => left,
+            // What is no moment cannot be a spot. It stays beside the others.
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidData
+                    && self.folder.put_left_aside(&id).is_ok() =>
+            {
+                None
             }
-            let kept = self.folder.put_spot(&id, number, &moment, &picture);
-            if kept.is_err() {
-                self.kept.game(&id).spots.pop();
+            Err(_) => {
+                self.leave(cx);
+                return self.say("读不出上次停下的地方，所以没有从头开始", cx);
+            }
+        };
+        if let Some(moment) = left {
+            // Without its own picture it has another one. The moment is what counts.
+            let own = [Face::Left, Face::Cover];
+            let picture = own.iter().find_map(|f| self.folder.face(&id, *f));
+            let new = NewSpot {
+                spot: self.kept.game(&id).new_spot(self.games[game].played),
+                picture: picture.map_or(self.dusk.clone(), Arc::new),
+                id,
+            };
+            let number = new.spot.number;
+            let put = self.folder.put_spot(&new.id, number, &moment, &new.picture);
+            if put.is_err() || !self.add_spot(new) {
+                self.leave(cx);
                 return self.say("没能先存下原来的进度，所以没有从头开始", cx);
             }
-            self.write(cx);
         }
         self.begin(game, From::Start, cx);
     }
@@ -912,6 +1014,7 @@ impl Board {
 
     fn close_keys(&mut self, cx: &mut Context<Self>) {
         self.page = self.before;
+        self.asks.ask = None;
         self.changed(cx);
     }
 
@@ -971,7 +1074,7 @@ impl Board {
         let down = self.pads.0.down();
         let new = down.unwrap_or(0) & !self.pads.1;
         self.pads.1 = down.unwrap_or(0);
-        if self.asks.ask.is_some() {
+        if self.page == Page::Keys && self.asks.ask.is_some() {
             let key = match self.asks.pad {
                 true => (new != 0).then(|| 1 << new.trailing_zeros()),
                 false => pressed(),
@@ -1188,10 +1291,26 @@ impl Board {
                         board.faces.put(of, picture);
                     }
                 }
+                board.show_left();
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// The spots of a game are looked at before it begins, and only now there is the picture of where it was left.
+    fn show_left(&mut self) {
+        let Some(session) = &self.session else { return };
+        if session.play.is_some() || !session.past.is_empty() {
+            return;
+        }
+        let of = self.face(session.game, Face::Left);
+        if let Some(left) = self.faces.picture(&of) {
+            self.screen.show(left.clone());
+            if let Some(session) = &mut self.session {
+                session.past = vec![left];
+            }
+        }
     }
 
     /// What is over the picture of the game: how many faces it has besides its cover.
@@ -1208,6 +1327,17 @@ impl Board {
             .collect();
         all.extend(spots.last().map(|n| Face::Spot(*n)));
         all
+    }
+}
+
+/// News that is there already, for when nobody waits for more.
+fn at_once(mail: &Mail<News>) -> Option<News> {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let next = std::pin::pin!(mail.next());
+    match next.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(news) => Some(news),
+        Poll::Pending => None,
     }
 }
 

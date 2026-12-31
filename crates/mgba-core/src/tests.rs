@@ -155,6 +155,10 @@ fn what_is_no_game_is_refused() {
     game.frame(0);
     assert!(!game.go_to(b"not a moment", true));
     assert!(!game.go_to(&[], true));
+    // What was to be heard is still there.
+    let mut sound = Vec::new();
+    game.take_sound(&mut sound);
+    assert!(!sound.is_empty());
     let mut short = game.moment().unwrap();
     short.truncate(1000);
     assert!(!game.go_to(&short, true));

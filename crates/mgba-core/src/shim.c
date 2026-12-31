@@ -139,6 +139,9 @@ int game_go_to(struct Game* game, const void* moment, size_t size, int with_save
 	}
 	ok = ok && mCoreLoadStateNamed(game->core, file, with_save ? SAVESTATE_SAVEDATA : 0);
 	file->close(file);
-	mAudioBufferClear(game->core->getAudioBuffer(game->core));
+	if (ok) {
+		/* What was to be heard belongs to where it was. */
+		mAudioBufferClear(game->core->getAudioBuffer(game->core));
+	}
 	return ok;
 }

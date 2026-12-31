@@ -79,6 +79,12 @@ impl Render for Board {
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
         };
+        // All that shows covers has asked for them.
+        let more = self.faces.end(window);
+        self.read_faces(cx);
+        if more {
+            window.request_animation_frame();
+        }
         let said = self.said.clone().map(|words| {
             layer()
                 .flex()
@@ -426,7 +432,6 @@ impl Board {
                     ),
             );
         }
-        self.read_faces(cx);
         layer()
             .child(
                 title(28.)
@@ -854,7 +859,6 @@ impl Board {
                     ),
             );
         }
-        self.read_faces(cx);
         row.gap(px(gap)).children(tiles).into_any_element()
     }
 

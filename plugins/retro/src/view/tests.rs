@@ -11,7 +11,7 @@ use own_window::hosted::LARGE;
 use super::{Begin, Board, Page};
 use crate::hands::{Button, Keys};
 use crate::kept::tests::Temporary;
-use crate::kept::Folder;
+use crate::kept::{Face, Folder, Kept, SPOTS};
 use crate::tiny;
 use crate::wall::{middle, NEAR};
 
@@ -172,7 +172,12 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     person.plays();
     assert!(person.is(|b| b.grown == 1. && b.was_left(b.game().unwrap())));
 
-    person.does(|b, cx| b.keep_spot(cx));
+    person.does(|b, cx| {
+        b.said = None;
+        b.keep_spot(cx);
+    });
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已存下")));
     person.does(|b, cx| b.set_cover(cx));
     person.press("enter");
     person.plays();
@@ -184,7 +189,7 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     let kept = folder.read();
     assert_eq!(kept.games[&id].spots.len(), 1);
     assert!(kept.games[&id].played > 0);
-    assert!(folder.spot(&id, 1).is_some() && folder.left(&id).is_some());
+    assert!(folder.spot(&id, 1).is_some() && folder.left(&id).unwrap().is_some());
 
     // From the beginning: where it was is a spot now.
     person.does(|b, cx| b.start_over(cx));
@@ -207,10 +212,153 @@ fn a_game_is_played_and_gone_on_with(cx: &mut TestAppContext) {
     person.does(|b, _| b.close());
     assert_eq!(folder.read().games[&id].spots.len(), 1);
 
+    // One that was wanted just before the panel was closed is there as well, with a number of its own.
+    let mut person = Person::new(&own, person.cx);
+    person.until(|b| b.games.len() == 3);
+    person.press("enter");
+    person.plays();
+    person.does(|b, cx| {
+        b.keep_spot(cx);
+        b.close();
+    });
+    let numbers =
+        |kept: Kept| -> Vec<u32> { kept.games[&id].spots.iter().map(|s| s.number).collect() };
+    assert_eq!(numbers(folder.read()), [1, 3]);
+    assert!(folder.spot(&id, 3).is_some());
+
     // The next time it is the first.
     let mut person = Person::new(&own, person.cx);
     person.until(|b| b.games.len() == 3);
     assert_eq!(person.name(), name);
+}
+
+#[gpui::test]
+fn the_oldest_spot_stays_until_the_new_one_is_written(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    person.press("enter");
+    person.plays();
+    for n in 1..=SPOTS {
+        person.does(|b, cx| b.keep_spot(cx));
+        person.until(|b| b.count_spots(0) == n);
+    }
+    let first = |b: &Board| b.kept.games[&*b.games[0].id].spots[0].number;
+    // Where the next one would be written there is something else.
+    let next = own.0.join("own/games").join(&id).join("spot-13.moment");
+    fs::create_dir_all(next.join("in the way")).unwrap();
+    person.does(|b, cx| {
+        b.said = None;
+        b.keep_spot(cx);
+    });
+    person.until(|b| b.said.is_some());
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没能存下")));
+    assert_eq!(person.is(|b| (b.count_spots(0), first(b))), (SPOTS, 1));
+    assert!(folder.spot(&id, 1).is_some());
+
+    person.does(|b, cx| b.keep_spot(cx));
+    person.until(|b| first(b) == 2);
+    assert_eq!(folder.read().games[&id].spots.len(), SPOTS);
+    assert!(folder.spot(&id, 1).is_none() && folder.spot(&id, 14).is_some());
+
+    // From the beginning it is the same: what is there is not given for what could not be written.
+    person.press("escape");
+    let next = own.0.join("own/games").join(&id).join("spot-15.moment");
+    fs::create_dir_all(next.join("in the way")).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("没有从头开始")));
+    assert_eq!(person.is(|b| (b.page, first(b))), (Page::Wall, 2));
+    assert!(folder.spot(&id, 2).is_some());
+}
+
+#[gpui::test]
+fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 1);
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let id = person.is(|b| b.games[0].id.to_string());
+    let folder = Folder::new(&own.0.join("own"));
+    let game = own.0.join("own/games").join(&id);
+    person.press("enter");
+    person.plays();
+    person.press("escape");
+    // Its picture is not there: the moment is kept with another one.
+    fs::remove_file(game.join("left.png")).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    person.press("escape");
+    assert!(folder.spot(&id, 1).is_some() && folder.face(&id, Face::Spot(1)).is_some());
+
+    // A moment that is none does not stop the game for good.
+    fs::write(game.join("left.moment"), b"no moment").unwrap();
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("从头开始")));
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    assert_eq!(
+        fs::read(game.join("left-broken.moment")).unwrap(),
+        b"no moment"
+    );
+}
+
+#[gpui::test]
+fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let mut person = Person::new(&own, cx);
+    person.gives(place.clone());
+    // Taken away, and given again under another name.
+    person.does(|b, cx| b.remove(cx));
+    assert_eq!(person.is(|b| b.games.len()), 1);
+    fs::create_dir_all(own.0.join("other")).unwrap();
+    let other = own.0.join("other/Another.gb");
+    fs::rename(place.join("Game 00.gb"), &other).unwrap();
+    person.gives(other);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("Another")));
+    assert_eq!(person.is(|b| b.games.len()), 2);
+
+    // While one is played, it is said when the wall is there again.
+    person.press("enter");
+    person.plays();
+    let new = own.0.join("other/New.gb");
+    fs::write(&new, tiny::gb(9)).unwrap();
+    person.does(|b, cx| b.add(vec![new], cx));
+    person.until(|b| b.done);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("回到游戏库")));
+    person.press("escape");
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「New」")));
+    assert_eq!(person.name(), "New");
+}
+
+#[gpui::test]
+fn all_covers_of_a_search_come_by_themselves(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 24);
+    let folder = Folder::new(&own.0.join("own"));
+    let cover = crate::picture::dusk();
+    for n in 0..24 {
+        let id = crate::find::id(&tiny::gb(n));
+        folder.put_face(&id, Face::Cover, &cover).unwrap();
+    }
+    let mut person = Person::new(&own, cx);
+    person.gives(place);
+    let all = |b: &Board| {
+        let shown = b.matches.iter().take(20);
+        let of = |n: &usize| (b.games[*n].id.clone(), Face::Cover);
+        shown.map(of).all(|of| b.faces.is_ready(&of))
+    };
+    person.types("game");
+    // Some at a time. While there are more, the window is told, and paints again.
+    for _ in 0..4 {
+        assert!(!person.is(|b| b.faces.owes()));
+        person.does(|_, cx| cx.notify());
+    }
+    assert!(person.is(all));
 }
 
 #[gpui::test]
@@ -270,6 +418,12 @@ fn the_wall_is_dragged_zoomed_and_clicked(cx: &mut TestAppContext) {
     assert!(person.is(|b| b.look.zoom < 0.9));
     person.press("escape");
     assert_eq!(person.is(|b| b.look.zoom), 1.);
+    // Fingers go a little at a time, and get away from there all the same.
+    for _ in 0..12 {
+        person.does(|b, cx| b.zoom_by(1.01, cx));
+    }
+    assert!(person.is(|b| b.goal.zoom > 1.1));
+    person.press("escape");
     // In one go it ends where it is nearest. Another turn goes in.
     for _ in 0..6 {
         wheel(&mut person, 3.);
@@ -303,6 +457,13 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert_eq!(person.is(|b| b.page), Page::Keys);
     person.press("escape");
     assert_eq!(person.is(|b| b.page), Page::Wall);
+    person.does(|b, cx| b.open_keys(cx));
+    // Done with it while a button still waits: it does not wait any more.
+    person.does(|b, cx| {
+        b.asks.ask = Some(Button::B);
+        b.close_keys(cx);
+    });
+    assert_eq!(person.is(|b| b.asks.ask), None);
     person.does(|b, cx| b.open_keys(cx));
     person.does(|b, cx| b.reset_keys(cx));
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());

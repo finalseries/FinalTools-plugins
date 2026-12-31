@@ -195,15 +195,49 @@ impl Out {
     }
 }
 
-fn play(tube: &Tube, rate: u32) {
-    // SAFETY: the first call of a thread of its own, which uses COM until it ends.
-    let all: Result<IMMDeviceEnumerator> = unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        // Windows lets a busy computer take this thread's turn last.
+/// This thread may use COM, until it is dropped. What came from COM is to be gone by then.
+struct Com;
+
+impl Com {
+    fn begin() -> Result<Com> {
+        // SAFETY: a call without memory of ours. It is ended by the same thread, for this is not sent to another.
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        Ok(Com)
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        // SAFETY: once for the one time that it began.
+        unsafe { CoUninitialize() }
+    }
+}
+
+/// Windows lets a busy computer take this thread's turn last, until it is dropped.
+struct First(HANDLE);
+
+impl First {
+    fn begin() -> Result<First> {
         let mut task = 0;
-        let _ = AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task);
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-    };
+        // SAFETY: `task` outlives the call.
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task) }.map(First)
+    }
+}
+
+impl Drop for First {
+    fn drop(&mut self) {
+        // SAFETY: what it was given as it began, given back once.
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
+fn play(tube: &Tube, rate: u32) {
+    // In this order: what is made last goes first.
+    let Ok(_com) = Com::begin() else { return };
+    let _first = First::begin();
+    // SAFETY: COM was begun on this thread.
+    let all: Result<IMMDeviceEnumerator> =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) };
     let Ok(all) = all else { return };
     loop {
         let mut inside = tube.lock();

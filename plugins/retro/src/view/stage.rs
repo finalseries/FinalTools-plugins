@@ -200,11 +200,6 @@ impl Board {
             true => self.covers(window),
             false => Default::default(),
         };
-        let more = self.faces.end(window);
-        self.read_faces(cx);
-        if more {
-            window.request_animation_frame();
-        }
         let dark = smooth(self.grown);
         let blank = theme::blank();
         let paint = move |covers: Vec<Cover>, whole: Bounds<Pixels>, window: &mut Window| {
@@ -283,7 +278,7 @@ impl Board {
                 .on_mouse_up_out(MouseButton::Left, cx.listener(Self::up))
                 .on_scroll(cx.listener(Self::wheeled))
                 .on_pinch(cx.listener(|board, e: &PinchEvent, _, cx| {
-                    board.zoom(board.goal.zoom * (1. + e.delta), cx);
+                    board.zoom_by(1. + e.delta, cx);
                 }))
             })
             .into_any_element()
@@ -381,7 +376,7 @@ impl Board {
         if enters && by > 1. {
             return self.play(From::Left, cx);
         }
-        self.zoom(self.goal.zoom * by, cx);
+        self.zoom_by(by, cx);
     }
 
     /// Nothing tells when the fingers left the touchpad.

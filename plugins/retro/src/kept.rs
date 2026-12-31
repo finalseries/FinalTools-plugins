@@ -38,6 +38,8 @@ pub struct Game {
     /// For how long, all in all.
     pub seconds: u64,
     pub spots: Vec<Spot>,
+    /// The number that was given to a spot last. None is given twice, or one would have the picture of another.
+    pub last_spot: u32,
     /// The person took it out of the library.
     pub hidden: bool,
 }
@@ -137,14 +139,30 @@ impl Folder {
     }
 
     /// Keeps the save as it is now beside it, for whoever has to help when a game broke its own.
-    pub fn copy_save(&self, id: &str) {
-        let game = self.game(id);
-        let _ = fs::copy(game.join("game.sav"), game.join("game-before.sav"));
+    pub fn copy_save(&self, id: &str) -> io::Result<()> {
+        match self.save(id)? {
+            none if none.is_empty() => Ok(()),
+            save => put(&self.game(id).join("game-before.sav"), &save),
+        }
     }
 
-    /// Where the game was left.
-    pub fn left(&self, id: &str) -> Option<Vec<u8>> {
-        unpack(&fs::read(self.game(id).join("left.moment")).ok()?)
+    /// Where the game was left. None when it never was. An error is a moment that is there and cannot be read, of the kind
+    /// `InvalidData` when what is in the file is no moment.
+    pub fn left(&self, id: &str) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(self.game(id).join("left.moment")) {
+            Ok(packed) => match unpack(&packed) {
+                Some(moment) => Ok(Some(moment)),
+                None => Err(io::ErrorKind::InvalidData.into()),
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Puts a moment that is none out of the way, and does not throw it away.
+    pub fn put_left_aside(&self, id: &str) -> io::Result<()> {
+        let game = self.game(id);
+        fs::rename(game.join("left.moment"), game.join("left-broken.moment"))
     }
 
     pub fn put_left(&self, id: &str, moment: &[u8], picture: &Picture) -> io::Result<()> {
@@ -200,12 +218,20 @@ impl Kept {
 }
 
 impl Game {
-    /// A place for one more spot, and the one that is to go for it.
-    pub fn new_spot(&mut self, at: u64) -> (u32, Option<u32>) {
-        let number = self.spots.iter().map(|s| s.number).max().unwrap_or(0) + 1;
-        let gone = (self.spots.len() >= SPOTS).then(|| self.spots.remove(0).number);
-        self.spots.push(Spot { number, at });
-        (number, gone)
+    /// A number for one more spot, which is not among the others before it is on the disk.
+    pub fn new_spot(&mut self, at: u64) -> Spot {
+        let most = self.spots.iter().map(|s| s.number).max().unwrap_or(0);
+        self.last_spot = self.last_spot.max(most) + 1;
+        Spot {
+            number: self.last_spot,
+            at,
+        }
+    }
+
+    /// Puts it with the others. The one that is to go for it.
+    pub fn add_spot(&mut self, spot: Spot) -> Option<u32> {
+        self.spots.push(spot);
+        (self.spots.len() > SPOTS).then(|| self.spots.remove(0).number)
     }
 }
 
@@ -267,27 +293,43 @@ pub mod tests {
         folder.put_left("a", b"moment", &dusk()).unwrap();
         folder.put_spot("a", 1, b"spot", &dusk()).unwrap();
         assert_eq!(folder.save("a").unwrap(), b"save");
-        assert_eq!(folder.left("a").unwrap(), b"moment");
+        assert_eq!(folder.left("a").unwrap().unwrap(), b"moment");
         assert_eq!(folder.spot("a", 1).unwrap(), b"spot");
         assert_eq!(folder.face("a", Face::Left), Some(dusk()));
         assert_eq!(folder.face("a", Face::Spot(1)), Some(dusk()));
         assert!(folder.save("b").unwrap().is_empty());
-        assert_eq!(folder.left("b"), None);
+        assert_eq!(folder.left("b").unwrap(), None);
+        // One that is broken is not the same as none.
+        fs::write(own.0.join("games/a/left.moment"), b"no moment").unwrap();
+        let broken = folder.left("a").unwrap_err();
+        assert_eq!(broken.kind(), io::ErrorKind::InvalidData);
+        folder.put_left_aside("a").unwrap();
+        assert_eq!(folder.left("a").unwrap(), None);
+        assert!(own.0.join("games/a/left-broken.moment").is_file());
         folder.forget_spot("a", 1);
         assert_eq!(folder.spot("a", 1), None);
         // A folder where the save should be: it is there, and cannot be read.
         fs::create_dir_all(own.0.join("games/c/game.sav")).unwrap();
-        assert!(folder.save("c").is_err());
+        assert!(folder.save("c").is_err() && folder.copy_save("c").is_err());
+        fs::create_dir_all(own.0.join("games/d/left.moment")).unwrap();
+        let there = folder.left("d").unwrap_err();
+        assert_ne!(there.kind(), io::ErrorKind::InvalidData);
     }
 
     #[test]
     fn the_oldest_spot_gives_way() {
         let mut game = Game::default();
         for n in 1..=SPOTS as u32 {
-            assert_eq!(game.new_spot(n.into()), (n, None));
+            let spot = game.new_spot(n.into());
+            assert_eq!((spot.number, game.add_spot(spot)), (n, None));
         }
-        assert_eq!(game.new_spot(99), (SPOTS as u32 + 1, Some(1)));
-        assert_eq!(game.spots.len(), SPOTS);
-        assert_eq!(game.spots[0].number, 2);
+        let spot = game.new_spot(99);
+        // Until it is written the oldest is still there.
+        assert_eq!((game.spots.len(), game.spots[0].number), (SPOTS, 1));
+        assert_eq!(game.add_spot(spot), Some(1));
+        assert_eq!((game.spots.len(), game.spots[0].number), (SPOTS, 2));
+        // The number of one that went is not given again.
+        game.spots.pop();
+        assert_eq!(game.new_spot(99).number, SPOTS as u32 + 2);
     }
 }
