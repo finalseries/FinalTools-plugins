@@ -159,7 +159,9 @@ impl Desk {
                     .map(|p| p.join(entry))
                     .find(|p| p.is_file());
             }
-            one(&tidy(Path::new(&filled(entry, &|name| self.place(name))?)))
+            one(&tidy(Path::new(&filled(entry, &|name, _| {
+                self.place(name)
+            })?)))
         })
     }
 
@@ -167,7 +169,7 @@ impl Desk {
     fn core(&self, name: &str, file: &str, emulator: &Path) -> Option<PathBuf> {
         let home = emulator.parent()?;
         self.rule("core", name, &|entry| {
-            let place = filled(entry, &|name| match name {
+            let place = filled(entry, &|name, _| match name {
                 "EMUPATH" => Some(text(home)),
                 name => self.place(name),
             })?;
@@ -219,14 +221,14 @@ fn text(path: &Path) -> String {
 }
 
 /// With what the names between two `%` stand for. None when one is not known. It is all done in one go: what is filled in may have
-/// such a sign itself.
-fn filled(words: &str, stands_for: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+/// such a sign itself. What comes after a name may belong to it, and is taken away then.
+fn filled(words: &str, stands_for: &dyn Fn(&str, &mut &str) -> Option<String>) -> Option<String> {
     let (mut filled, mut rest) = (String::new(), words);
     while let Some((before, after)) = rest.split_once('%') {
         let (name, after) = after.split_once('%')?;
-        filled += before;
-        filled += &stands_for(name)?;
         rest = after;
+        filled += before;
+        filled += &stands_for(name, &mut rest)?;
     }
     Some(filled + rest)
 }
@@ -613,13 +615,17 @@ fn plan(desk: &Desk, command: &str, rom: &Path) -> Option<Start> {
     let home = program.parent()?;
     let stem = text(Path::new(rom.file_stem()?));
     let fill = |word: &str| {
-        filled(word, &|name| match name {
+        filled(word, &|name, rest| match name {
             "ROM" | "ROMRAW" => Some(text(&rom)),
             "BASENAME" => Some(stem.clone()),
             "FILENAME" => Some(text(Path::new(rom.file_name()?))),
             "GAMEDIR" | "GAMEDIRRAW" => Some(text(own)),
             "EMUDIR" | "EMUPATH" => Some(text(home)),
-            name => desk.place(name),
+            name => match name.strip_prefix("CORE_") {
+                // A part of RetroArch, which may not have been downloaded.
+                Some(name) => Some(text(&desk.core(name, std::mem::take(rest), &program)?)),
+                None => desk.place(name),
+            },
         })
     };
     let mut with = Vec::new();
@@ -633,14 +639,7 @@ fn plan(desk: &Desk, command: &str, rom: &Path) -> Option<Start> {
             with.extend(self::words(&more.unwrap_or_default()));
             continue;
         }
-        // A part of RetroArch may not have been downloaded.
-        with.push(match word.split_once("%CORE_") {
-            Some((before, core)) => {
-                let (name, file) = core.split_once('%')?;
-                fill(before)? + &text(&desk.core(name, file, &program)?)
-            }
-            None => fill(&word)?,
-        });
+        with.push(fill(&word)?);
     }
     let folder = from.map_or_else(|| Some(text(home)), |f| fill(&f))?;
     Some(Start::Run {
@@ -976,11 +975,16 @@ pub mod tests {
         assert_eq!(with, ["-L".into(), core.clone(), text(&game)]);
         // There may be something before it in the same word.
         let desk = Desk::of(&deck).unwrap();
-        let command = r"%EMULATOR_MANY% --in=%BASENAME%=%CORE_MANY%\psp.dll";
+        let command =
+            r"%EMULATOR_MANY% --in=%BASENAME%CORE_%CORE_MANY%\psp.dll %BASENAME%CORE_a.cfg";
         let Some(Start::Run { with, .. }) = plan(&desk, command, &game) else {
             panic!()
         };
-        assert_eq!(with, [format!("--in=Tower & Sea={core}")]);
+        let words = [
+            format!("--in=Tower & SeaCORE_{core}"),
+            "Tower & SeaCORE_a.cfg".into(),
+        ];
+        assert_eq!(with, words);
     }
 
     #[test]
