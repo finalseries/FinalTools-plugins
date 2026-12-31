@@ -11,7 +11,7 @@ use ft_plugin_run::host::{End, Record};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use person::{pause, until, windows, Place, LONG};
+use person::{pause, unseen_window, until, windows, Place, LONG};
 use serde_json::{json, Value};
 use system_monitor::metrics::outside::Outside;
 use system_monitor::words;
@@ -91,14 +91,20 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         words::FALLING,
         words::RANGE_1,
         words::EACH_ALL,
+        words::SERVICE_DISPLAY,
+        words::RISING,
+        words::OF_HOST,
+        words::RISING,
+        words::HISTORY_OFF,
+        words::KEEP_30,
     ];
     assert_eq!(chosen, defaults.map(t));
     let groups: Vec<_> = things
         .iter()
         .filter(|t| t.about.contains(&*words::DEFAULT_IS.with(&[""])))
         .collect();
-    assert_eq!(groups.len(), 8, "{things:#?}");
-    assert_eq!(marks(&place), 1);
+    assert_eq!(groups.len(), 14, "{things:#?}");
+    assert_eq!(marks(&place), 2, "one of each process");
     assert!(person.closes() < seconds(5));
     assert_eq!(marks(&place), 0);
     assert!(place.read("settings.json").is_none() && place.read("window.json").is_some());
@@ -136,9 +142,10 @@ fn every_control_says_what_it_is() {
 fn an_end_from_outside_is_told_once_and_others_are_not() {
     let place = Place::new("ended");
     let person = place.open(exe());
+    assert_eq!(marks(&place), 2, "one of each process");
+    person.killed();
     let was = runs(&place);
     assert_eq!(was.len(), 1);
-    person.killed();
     // Another process would take that mark away and leave one of its own.
     for _ in 0..60 {
         assert_eq!(runs(&place), was, "it does not come back by itself");
@@ -156,24 +163,21 @@ fn an_end_from_outside_is_told_once_and_others_are_not() {
     pause(500);
     assert!(!person.finds(&words::ENDED_BADLY.text()));
     // Windows has it end, and changes its mind (another program had it called off).
-    // SAFETY: messages without pointers to a window that is there.
-    unsafe {
-        use windows::Win32::Foundation::{LPARAM, WPARAM};
-        let may = SendMessageW(person.window, WM_QUERYENDSESSION, None, Some(LPARAM(0)));
-        assert_eq!(may.0, 1, "it does not stand in the way");
-        assert_eq!(marks(&place), 0, "all was done before the answer");
-        SendMessageW(
-            person.window,
-            WM_ENDSESSION,
-            Some(WPARAM(0)),
-            Some(LPARAM(0)),
-        );
+    let both = [person.window, unseen_window(person.resident)];
+    // SAFETY: a message without pointers to a window that is there.
+    let tells = |window, message| unsafe { SendMessageW(window, message, None, None).0 };
+    for (n, window) in both.into_iter().enumerate() {
+        let may = tells(window, WM_QUERYENDSESSION);
+        assert_eq!(may, 1, "it does not stand in the way");
+        assert_eq!(marks(&place), 1 - n, "all was done before the answer");
     }
-    assert_eq!(marks(&place), 1, "it goes on");
+    for window in both {
+        tells(window, WM_ENDSESSION);
+    }
+    assert_eq!(marks(&place), 2, "it goes on");
     // And now it is the end: Windows does not wait after the answer.
-    // SAFETY: as above.
-    unsafe {
-        SendMessageW(person.window, WM_QUERYENDSESSION, None, None);
+    for window in both {
+        tells(window, WM_QUERYENDSESSION);
     }
     person.killed();
     let person = place.open(exe());
@@ -629,8 +633,9 @@ fn a_page_that_breaks_down_leaves_the_others() {
     assert!(person.finds(&told));
     person.presses(&t(words::SETTINGS));
     person.presses(&t(words::INTERVAL_2));
-    pause(500);
-    assert_eq!(items(&place)["interval"], 2);
+    until("it to be kept", seconds(5), || {
+        (place.read("settings.json").is_some() && items(&place)["interval"] == 2).then_some(())
+    });
     place.unwish("page-fails");
     person.presses(&t(words::trial::TRIAL));
     person.waits_for(&told, seconds(2));

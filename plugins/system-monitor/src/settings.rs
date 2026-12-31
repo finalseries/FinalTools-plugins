@@ -9,11 +9,15 @@ pub mod store;
 
 use std::collections::BTreeMap;
 
+use crate::history::talk::Plan;
+use crate::keys::CHOICES;
+use crate::links::table as links;
 use crate::processes::field::{Field, COLUMNS};
 use crate::processes::table::{How, View};
+use crate::services::table as services;
 use crate::words::{self, Word};
 use keeper::{Answer, Ask};
-use store::{Failure, NotCleared, State};
+use store::{Failure, NotCleared, Ready, State};
 
 /// One setting. All are chosen from a list; each other module adds its own here.
 #[derive(Debug)]
@@ -41,12 +45,22 @@ pub const ORDER: usize = 4;
 /// How long the curves are, and whether there is one for each logical processor.
 pub const RANGE: usize = 5;
 pub const EACH: usize = 6;
+/// By what the services and the connections are in order.
+pub const SERVICES_SORT: usize = 7;
+pub const SERVICES_ORDER: usize = 8;
+pub const LINKS_SORT: usize = 9;
+pub const LINKS_ORDER: usize = 10;
+/// The combination of keys that brings the window up, or that there is none.
+pub const SHORTCUT: usize = 11;
+/// Whether what the computer does is written down (10), and how much of that stays.
+pub const HISTORY: usize = 12;
+pub const KEEP: usize = 13;
 /// Of the columns that can be left out, which are all but the first of [`COLUMNS`]: one after the other.
-pub const COLUMN: usize = 7;
+pub const COLUMN: usize = 14;
 /// How the keys of those begin.
 const COLUMN_KEY: &str = "processes_show_";
 
-pub static ITEMS: [Item; 21] = [
+pub static ITEMS: [Item; 28] = [
     Item {
         key: "appearance",
         name: words::APPEARANCE,
@@ -134,16 +148,7 @@ pub static ITEMS: [Item; 21] = [
         key: "processes_order",
         name: words::ORDER,
         what: words::ORDER_WHAT,
-        choices: &[
-            Choice {
-                raw: "\"falling\"",
-                name: words::FALLING,
-            },
-            Choice {
-                raw: "\"rising\"",
-                name: words::RISING,
-            },
-        ],
+        choices: &ORDERS,
         default: 0,
     },
     Item {
@@ -178,6 +183,127 @@ pub static ITEMS: [Item; 21] = [
         ],
         default: 0,
     },
+    Item {
+        key: "services_sort",
+        name: words::SERVICES_SORT,
+        what: words::SERVICES_SORT_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"display\"",
+                name: services::Field::Display.name(),
+            },
+            Choice {
+                raw: "\"name\"",
+                name: services::Field::Name.name(),
+            },
+            Choice {
+                raw: "\"state\"",
+                name: services::Field::State.name(),
+            },
+            Choice {
+                raw: "\"start\"",
+                name: services::Field::Start.name(),
+            },
+            Choice {
+                raw: "\"pid\"",
+                name: services::Field::Pid.name(),
+            },
+            Choice {
+                raw: "\"process\"",
+                name: services::Field::Process.name(),
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "services_order",
+        name: words::SERVICES_ORDER,
+        what: words::ORDER_WHAT,
+        choices: &ORDERS,
+        default: 1,
+    },
+    Item {
+        key: "links_sort",
+        name: words::LINKS_SORT,
+        what: words::LINKS_SORT_WHAT,
+        choices: &[
+            Choice {
+                raw: "\"process\"",
+                name: links::Field::Process.name(),
+            },
+            Choice {
+                raw: "\"pid\"",
+                name: links::Field::Pid.name(),
+            },
+            Choice {
+                raw: "\"protocol\"",
+                name: links::Field::Protocol.name(),
+            },
+            Choice {
+                raw: "\"local\"",
+                name: links::Field::Local.name(),
+            },
+            Choice {
+                raw: "\"remote\"",
+                name: links::Field::Remote.name(),
+            },
+            Choice {
+                raw: "\"state\"",
+                name: links::Field::State.name(),
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "links_order",
+        name: words::LINKS_ORDER,
+        what: words::ORDER_WHAT,
+        choices: &ORDERS,
+        default: 1,
+    },
+    Item {
+        key: "shortcut",
+        name: words::SHORTCUT,
+        what: words::SHORTCUT_WHAT,
+        choices: &CHOICES,
+        default: 0,
+    },
+    Item {
+        key: "history",
+        name: words::HISTORY,
+        what: words::HISTORY_WHAT,
+        choices: &[
+            Choice {
+                raw: "false",
+                name: words::HISTORY_OFF,
+            },
+            Choice {
+                raw: "true",
+                name: words::HISTORY_ON,
+            },
+        ],
+        default: 0,
+    },
+    Item {
+        key: "history_hours",
+        name: words::KEEP,
+        what: words::KEEP_WHAT,
+        choices: &[
+            Choice {
+                raw: "168",
+                name: words::KEEP_7,
+            },
+            Choice {
+                raw: "720",
+                name: words::KEEP_30,
+            },
+            Choice {
+                raw: "2160",
+                name: words::KEEP_90,
+            },
+        ],
+        default: 1,
+    },
     column("processes_show_pid", Field::Pid, true),
     column("processes_show_processor", Field::Processor, true),
     column("processes_show_memory", Field::Private, true),
@@ -192,6 +318,18 @@ pub static ITEMS: [Item; 21] = [
     column("processes_show_threads", Field::Threads, false),
     column("processes_show_description", Field::Description, false),
     column("processes_show_company", Field::Company, false),
+];
+
+/// In which direction a list is: the first is that the largest comes first.
+const ORDERS: [Choice; 2] = [
+    Choice {
+        raw: "\"falling\"",
+        name: words::FALLING,
+    },
+    Choice {
+        raw: "\"rising\"",
+        name: words::RISING,
+    },
 ];
 
 const fn by(raw: &'static str, field: Field) -> Choice {
@@ -223,6 +361,9 @@ const fn column(key: &'static str, field: Field, is_shown: bool) -> Item {
 /// The seconds of each choice of [`INTERVAL`].
 pub const SECONDS: [u64; 3] = [1, 2, 5];
 
+/// The minutes of each choice of [`KEEP`].
+pub const MINUTES: [u32; 3] = [168 * 60, 720 * 60, 2160 * 60];
+
 /// Which choice each setting has, by its place in the items.
 pub type Values = Vec<usize>;
 pub type Changes = BTreeMap<usize, usize>;
@@ -244,6 +385,8 @@ pub struct Settings {
     pub failure: Option<Failure>,
     /// The number of the last request to save, by which an older answer is known.
     serial: u64,
+    /// How often something was to count only once it is kept.
+    firm: u64,
 }
 
 /// What the window has to tell about an answer.
@@ -258,6 +401,21 @@ pub enum Tell {
     Chosen(Result<Option<String>, store::ChoiceFailure>),
     Reset(Result<(), Failure>),
     KeptCleared(Result<(), NotCleared>),
+    /// What was to count only once it is kept.
+    Firm(Result<(), Failure>),
+}
+
+/// What the settings say of the history, whoever has read them.
+pub fn plan(state: &State) -> Plan {
+    let State::Ready(ready) = state else {
+        return Plan::default();
+    };
+    let is_said = |item| !ready.invalid.contains(&item);
+    let is_theirs = is_said(KEEP) && !ready.absent.contains(&KEEP) && !ready.lost;
+    Plan {
+        on: is_said(HISTORY).then_some(ready.values[HISTORY] == 1),
+        keep: is_theirs.then(|| MINUTES[ready.values[KEEP]]),
+    }
 }
 
 impl Settings {
@@ -269,6 +427,7 @@ impl Settings {
             passing: Changes::new(),
             failure: None,
             serial: 0,
+            firm: 0,
         }
     }
 
@@ -295,6 +454,14 @@ impl Settings {
                 State::Ready(ready) => ready.values[item],
                 _ => self.items[item].default,
             })
+    }
+
+    /// The choice as it is kept, whatever was changed since. None if that cannot be read.
+    pub fn on_disk(&self, item: usize) -> Option<usize> {
+        match &self.state {
+            State::Ready(ready) => Some(ready.values[item]),
+            _ => None,
+        }
     }
 
     pub fn is_unsaved(&self, item: usize) -> bool {
@@ -332,6 +499,36 @@ impl Settings {
         }
         self.changes.insert(item, choice);
         self.save()
+    }
+
+    /// Changes one that only counts once it is kept. No other waits for it, and nothing is left of it when it cannot be kept.
+    pub fn change_firmly(&mut self, item: usize, choice: usize) -> Option<Ask> {
+        if self.is_locked() || choice >= self.items[item].choices.len() {
+            return None;
+        }
+        self.firm += 1;
+        Some(Ask::Firm(self.firm, Changes::from([(item, choice)])))
+    }
+
+    /// Switches the history on or off. With it goes how much of it stays, so that it can be told later whether that is
+    /// missing; but not where there is one already that nobody knows the range of (SM-REQ-1028).
+    pub fn switch_history(&mut self, on: bool, has_one: bool) -> Option<Ask> {
+        let is_absent = |r: &Ready| r.absent.contains(&KEEP) && !r.lost;
+        let is_new = matches!(&self.state, State::Ready(ready) if is_absent(ready));
+        if on && is_new && !has_one && !self.is_locked() {
+            self.changes.insert(KEEP, self.items[KEEP].default);
+        }
+        self.change(HISTORY, usize::from(on))
+    }
+
+    /// What there is to do for the history, with what counts already although it is not kept.
+    pub fn plan(&self) -> Plan {
+        let plan = plan(&self.state);
+        let changed = self.changes.get(&HISTORY).filter(|_| !self.is_locked());
+        Plan {
+            on: changed.map(|c| *c == 1).or(plan.on),
+            ..plan
+        }
     }
 
     /// The same for what a page is shown by. That can be changed even while the settings are locked, and then it is only
@@ -420,6 +617,13 @@ impl Settings {
                         self.failure = Some(failure);
                         Tell::NotSaved
                     }
+                }
+            }
+            Answer::Firm(number, state, result) => {
+                self.state = state;
+                match number == self.firm {
+                    true => Tell::Firm(result),
+                    false => Tell::Nothing,
                 }
             }
             Answer::Chosen(state, result) => {
@@ -550,6 +754,69 @@ mod tests {
         assert_eq!(settings.how().sort, Field::Name);
         assert!(settings.show_by(VIEW, 1).is_some());
         assert_eq!(settings.how().view, View::List);
+    }
+
+    #[test]
+    fn the_history_goes_by_what_the_person_chose_and_nothing_goes_by_a_default() {
+        let says = |state: &State| {
+            let plan = plan(state);
+            (plan.on, plan.keep)
+        };
+        assert_eq!(says(&State::Busy), (None, None));
+        assert_eq!(says(&with(KEEP, 2)), (Some(false), Some(2160 * 60)));
+        let ready = |invalid: &[usize], absent: &[usize], lost| {
+            State::Ready(Ready {
+                values: defaults(&ITEMS),
+                invalid: invalid.into(),
+                absent: absent.into(),
+                lost,
+                ..Ready::default()
+            })
+        };
+        assert_eq!(says(&ready(&[HISTORY], &[], false)), (None, Some(720 * 60)));
+        for none in [
+            ready(&[KEEP], &[], false),
+            ready(&[], &[KEEP], false),
+            ready(&[], &[], true),
+        ] {
+            assert_eq!(says(&none), (Some(false), None));
+        }
+        // It is on at once, and its range only when that is kept.
+        let mut settings = Settings::new(&ITEMS, ready(&[], &[HISTORY, KEEP], false));
+        let Some(Ask::Save(_, changes, _)) = settings.switch_history(true, false) else {
+            panic!()
+        };
+        assert_eq!(changes, Changes::from([(HISTORY, 1), (KEEP, 1)]));
+        let plan = settings.plan();
+        assert_eq!((plan.on, plan.keep), (Some(true), None));
+        // With one that is there already the range is not made up.
+        for (state, has_one) in [
+            (ready(&[], &[KEEP], false), true),
+            (ready(&[], &[KEEP], true), false),
+        ] {
+            let mut settings = Settings::new(&ITEMS, state);
+            let Some(Ask::Save(_, changes, _)) = settings.switch_history(true, has_one) else {
+                panic!()
+            };
+            assert_eq!(changes, Changes::from([(HISTORY, 1)]));
+        }
+    }
+
+    #[test]
+    fn a_range_that_cannot_be_kept_leaves_nothing_behind() {
+        let mut settings = Settings::new(&ITEMS, with(KEEP, 2));
+        let Some(Ask::Firm(number, changes)) = settings.change_firmly(KEEP, 1) else {
+            panic!()
+        };
+        assert_eq!(changes, Changes::from([(KEEP, 1)]));
+        assert_eq!(settings.value(KEEP), 2);
+        let told = settings.answer(Answer::Firm(number, with(KEEP, 2), Err(Failure::Full)));
+        assert_eq!(told, Tell::Firm(Err(Failure::Full)));
+        assert!(!settings.has_changes() && settings.failure.is_none());
+        assert_eq!(settings.value(KEEP), 2);
+        assert!(Settings::new(&ITEMS, State::Busy)
+            .change_firmly(KEEP, 1)
+            .is_none());
     }
 
     #[test]

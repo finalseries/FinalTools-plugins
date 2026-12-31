@@ -125,15 +125,26 @@ impl Run {
     /// Starts `exe` as FinalTools starts one that runs in the background, without a panel. `before` finds the plug-in's
     /// folder as an earlier process would have left it.
     pub fn start(exe: &Path, before: impl FnOnce(&Path)) -> Run {
-        Run::start_under(exe, true, before)
+        Run::start_under(exe, true, None, before)
+    }
+
+    /// As [`Run::start`], under a FinalTools in which the person may let a plug-in that asks for it stay after its panel
+    /// is closed, and has it that way or not.
+    pub fn start_with_stays(exe: &Path, stays: bool, before: impl FnOnce(&Path)) -> Run {
+        Run::start_under(exe, true, Some(stays), before)
     }
 
     /// As [`Run::start`], under a FinalTools from before a plug-in's settings had a page in it.
     pub fn start_before_settings(exe: &Path, before: impl FnOnce(&Path)) -> Run {
-        Run::start_under(exe, false, before)
+        Run::start_under(exe, false, None, before)
     }
 
-    fn start_under(exe: &Path, settings: bool, before: impl FnOnce(&Path)) -> Run {
+    fn start_under(
+        exe: &Path,
+        settings: bool,
+        stays: Option<bool>,
+        before: impl FnOnce(&Path),
+    ) -> Run {
         let folder = Folder::new();
         before(&folder.0);
         let launch = Launch {
@@ -142,7 +153,7 @@ impl Run {
             dark: false,
             language: "zh-CN",
             settings,
-            stays: None,
+            stays,
         };
         let (tx, woken) = channel();
         let wake = move || tx.send(()).unwrap_or(());
@@ -163,6 +174,19 @@ impl Run {
                 Step::Action(action) => actions.push(action),
                 Step::Done => return actions,
                 Step::NotGone(end) | Step::Ended(end) => panic!("the plug-in ended: {end:?}"),
+            }
+        }
+    }
+
+    /// The same with one that may end because of it, and may not. Whether it is still there.
+    pub fn offer(&mut self, message: impl FnOnce(&mut Host), limit: Duration) -> bool {
+        message(&mut self.host);
+        let until = Instant::now() + limit;
+        loop {
+            match self.next_by(until) {
+                Some(Step::Action(_)) if Instant::now() < until => {}
+                Some(Step::NotGone(_) | Step::Ended(_)) => return false,
+                Some(Step::Action(_) | Step::Done) | None => return true,
             }
         }
     }

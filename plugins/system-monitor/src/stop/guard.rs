@@ -51,6 +51,8 @@ pub struct Ours {
     /// None when it is not certain which FinalTools it is. They are held as long as this program runs, so that nobody
     /// else ever has their numbers.
     hosts: Option<Vec<Process>>,
+    /// The other process of this program, held for the same reason.
+    resident: Option<Process>,
     account: Option<Account>,
 }
 
@@ -85,17 +87,20 @@ pub fn hear_host() -> Option<u32> {
 }
 
 impl Ours {
-    /// `said` is the number FinalTools gave. The one Windows says started this program is kept with it: mostly it is the
-    /// same.
-    pub fn new(said: Option<u32>) -> Ours {
+    /// `said` is the number FinalTools gave. The one Windows says started this program, `parent`, is kept with it: mostly it
+    /// is the same. `resident` started this process ([`crate::resident`]).
+    pub fn new(said: Option<u32>, parent: Option<u32>, resident: Option<u32>) -> Ours {
         let own = Process::open(std::process::id(), Rights::Look).ok();
         let account = own.and_then(|own| own.token().ok()?.account().ok());
-        let parent = system::host_process().map(|p| p.id);
         let hosts = said.and_then(host).map(|said| {
             let parent = parent.filter(|p| said.id() != Ok(*p)).and_then(host);
             std::iter::once(said).chain(parent).collect()
         });
-        Ours { hosts, account }
+        Ours {
+            hosts,
+            resident: resident.and_then(host),
+            account,
+        }
     }
 
     /// Whether `of` may be ended. What is certain goes before what is not.
@@ -109,7 +114,9 @@ impl Ours {
             let mut all = all.iter();
             all.any(|h| h.id() == Ok(pid))
         });
+        let is_resident = self.resident.as_ref().is_some_and(|r| r.id() == Ok(pid));
         self.judge(&Said {
+            is_own: is_resident || pid == std::process::id(),
             pid,
             is_host: hosts.ok_or(Lack::Unknown),
             critical: of.is_critical(),
@@ -121,7 +128,7 @@ impl Ours {
 
     fn judge(&self, of: &Said) -> Safety {
         let is_person = of.account.as_ref().map(Account::is_of_a_person);
-        let kept = if of.pid == std::process::id() {
+        let kept = if of.is_own {
             Some(Kept::Own)
         } else if of.is_host == Ok(true) {
             Some(Kept::Host)
@@ -149,6 +156,7 @@ impl Ours {
 
 /// What Windows says of one.
 struct Said {
+    is_own: bool,
     pid: u32,
     is_host: Result<bool, Lack>,
     critical: Result<bool, Lack>,
@@ -178,12 +186,14 @@ mod tests {
     fn ours() -> Ours {
         Ours {
             hosts: Some(Vec::new()),
+            resident: None,
             account: Some(account(5, &[21, 1, 2, 3, 1001])),
         }
     }
 
     fn said() -> Said {
         Said {
+            is_own: false,
             pid: 8000,
             is_host: Ok(false),
             critical: Ok(false),
@@ -206,7 +216,7 @@ mod tests {
             Safety::Kept(why) => why,
             other => panic!("{other:?}"),
         };
-        assert_eq!(kept(judge(|s| s.pid = std::process::id())), Kept::Own);
+        assert_eq!(kept(judge(|s| s.is_own = true)), Kept::Own);
         assert_eq!(kept(judge(|s| s.is_host = Ok(true))), Kept::Host);
         assert_eq!(kept(judge(|s| s.pid = 4)), Kept::Kernel);
         assert_eq!(kept(judge(|s| s.has_program = Ok(false))), Kept::Kernel);
@@ -241,16 +251,20 @@ mod tests {
     #[test]
     fn this_program_and_the_one_that_started_it_are_protected() {
         let parent = system::host_process().expect("cargo").id;
-        let ours = Ours::new(Some(parent));
+        let ours = Ours::new(Some(parent), None, None);
         let look = |pid| match Process::open(pid, Rights::Look) {
             Ok(process) => ours.look(&process),
             Err(_) => panic!("{pid}"),
         };
         assert_eq!(look(std::process::id()), Safety::Kept(Kept::Own));
         assert_eq!(look(parent), Safety::Kept(Kept::Host));
+        // With a window in a process of its own there are two that are this program.
+        let both = Ours::new(None, None, Some(parent));
+        let process = Process::open(parent, Rights::Look).unwrap_or_else(|_| panic!());
+        assert_eq!(both.look(&process), Safety::Kept(Kept::Own));
         // Nobody said which FinalTools it is, or one that cannot be it.
         for said in [None, Some(3), Some(std::process::id() + 1)] {
-            let ours = Ours::new(said);
+            let ours = Ours::new(said, Some(parent), None);
             if ours.hosts.is_none() {
                 let own = Process::open(parent, Rights::Look).unwrap_or_else(|_| panic!());
                 assert!(matches!(ours.look(&own), Safety::Unsure(_)));

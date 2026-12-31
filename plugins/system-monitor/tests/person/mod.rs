@@ -2,8 +2,11 @@
 //! what is in the files meanwhile.
 #![allow(dead_code)]
 
-use std::io::{Read as _, Seek as _, SeekFrom};
+pub mod unseen;
+
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,11 +17,18 @@ use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::Diagnostics::ToolHelp::*;
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
-use windows::Win32::System::ProcessStatus::{K32EnumProcessModules, K32GetModuleFileNameExW};
+use windows::Win32::System::Power::{
+    SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
+};
+use windows::Win32::System::ProcessStatus::{
+    K32EnumProcessModules, K32GetModuleFileNameExW, K32GetProcessMemoryInfo,
+    PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
+};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::*;
 use windows::Win32::System::Variant::{VARIANT, VT_BSTR};
 use windows::Win32::UI::Accessibility::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const LONG: Duration = Duration::from_secs(20);
@@ -132,23 +142,122 @@ pub fn pause(milliseconds: u64) {
     std::thread::sleep(Duration::from_millis(milliseconds));
 }
 
-/// The windows of a process that can be seen, a minimized one too.
+/// The process of the window, if that one runs which FinalTools started: the same program once more.
+pub fn window_process(resident: u32) -> Option<u32> {
+    // SAFETY: a structure of the length said that outlives the calls; the handle is closed once.
+    unsafe {
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let mut process = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let (mut own, mut below) = (None, Vec::new());
+        let mut is_one = Process32FirstW(all, &mut process).is_ok();
+        while is_one {
+            if process.th32ProcessID == resident {
+                own = Some(process.szExeFile);
+            } else if process.th32ParentProcessID == resident {
+                below.push((process.th32ProcessID, process.szExeFile));
+            }
+            is_one = Process32NextW(all, &mut process).is_ok();
+        }
+        let _ = CloseHandle(all);
+        let name = |of: [u16; 260]| of.into_iter().take_while(|c| *c != 0).collect::<Vec<_>>();
+        let own = name(own?);
+        let found = below.into_iter().find(|(_, of)| name(*of) == own);
+        found.map(|(pid, _)| pid)
+    }
+}
+
+/// The windows of a process, and of the one it has for them, that can be seen: a minimized one too.
 pub fn windows(pid: u32) -> Vec<HWND> {
+    let mut all = windows_of(pid);
+    all.extend(window_process(pid).map(windows_of).unwrap_or_default());
+    all
+}
+
+pub fn process_of(window: HWND) -> u32 {
+    let mut of = 0;
+    // SAFETY: a number that outlives the call.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut of)) };
+    of
+}
+
+/// In MB.
+pub fn private_working_set(pid: u32) -> f64 {
+    let mut all = PROCESS_MEMORY_COUNTERS_EX2 {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a structure of the length said that outlives the call, and a handle that is closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        let to = (&raw mut all).cast::<PROCESS_MEMORY_COUNTERS>();
+        K32GetProcessMemoryInfo(process, to, all.cb).unwrap();
+        CloseHandle(process).unwrap();
+    }
+    all.PrivateWorkingSetSize as f64 / 1048576.
+}
+
+/// How long it has had a processor to itself, all of them together.
+pub fn processor_time(pid: u32) -> Duration {
+    let mut times = [FILETIME::default(); 4];
+    let [made, ended, kernel, user] = &mut times;
+    // SAFETY: the places outlive the call, and the handle is closed once.
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).unwrap();
+        GetProcessTimes(process, made, ended, kernel, user).unwrap();
+        CloseHandle(process).unwrap();
+    }
+    let of = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Duration::from_nanos((of(kernel) + of(user)) * 100)
+}
+
+/// The window that is never seen, of the process FinalTools started: what Windows has to say of the icon goes there.
+pub fn unseen_window(resident: u32) -> HWND {
+    until("the window of the icon", LONG, || find_unseen(resident))
+}
+
+pub fn find_unseen(resident: u32) -> Option<HWND> {
+    let mut last = None;
+    loop {
+        let class = w!("FinalTools.SystemMonitor.Resident");
+        // SAFETY: the text is written here, and a window that is gone gives an error.
+        let next = unsafe { FindWindowExW(None, last, class, None) }.ok()?;
+        if process_of(next) == resident {
+            return Some(next);
+        }
+        last = Some(next);
+    }
+}
+
+/// On a desktop that is not the usual one, Windows shows which keyboard is used in windows of its own, and makes them in the
+/// process whose window has the keyboard. They can be there before that one.
+fn is_of_windows(window: HWND) -> bool {
+    let mut class = [0; 64];
+    // SAFETY: a place that outlives the call.
+    let long = unsafe { GetClassNameW(window, &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..long]);
+    ["UAC_InputIndicatorOverlayWnd", "UAC Input Indicator"].contains(&class.as_str())
+}
+
+fn windows_of(pid: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
         unsafe {
             let found = &mut *(found.0 as *mut (u32, Vec<HWND>));
             let mut of = 0;
             GetWindowThreadProcessId(window, Some(&mut of));
-            if of == found.0 && IsWindowVisible(window).as_bool() {
+            if of == found.0 && IsWindowVisible(window).as_bool() && !is_of_windows(window) {
                 found.1.push(window);
             }
         }
         TRUE
     }
     let mut found = (pid, Vec::new());
+    // On a desktop without any window yet this is an error, and there are none.
     // SAFETY: as above.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)).unwrap() };
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
     found.1
 }
 
@@ -172,6 +281,41 @@ pub fn only_where_it_can_be_set_back() {
     let is_virtual = read.is_ok() && maker.starts_with("QEMU");
     let is_meant = std::env::var("SM_RESTORABLE").as_deref() == Ok("1");
     assert!(is_virtual && is_meant, "not a computer to be set back");
+}
+
+/// What the person sees on Windows key + V, as Windows has it.
+pub fn history() -> Vec<String> {
+    let ask = "[Console]::OutputEncoding = [Text.Encoding]::UTF8
+        Add-Type -AssemblyName System.Runtime.WindowsRuntime
+        $board = [Windows.ApplicationModel.DataTransfer.Clipboard,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]
+        $all = [System.WindowsRuntimeSystemExtensions].GetMethods()
+        $wait = @($all | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+            $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+        function Wait-For($of, $what) {
+            $task = $wait.MakeGenericMethod($what).Invoke($null, @($of)); $task.Wait(); $task.Result }
+        if (-not $board::IsHistoryEnabled()) { throw 'there is no history' }
+        $said = Wait-For ($board::GetHistoryItemsAsync()) ([Windows.ApplicationModel.DataTransfer.ClipboardHistoryItemsResult,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime])
+        if ($said.Status -ne 'Success') { throw $said.Status }
+        $text = [Windows.ApplicationModel.DataTransfer.StandardDataFormats,Windows.ApplicationModel.DataTransfer,ContentType=WindowsRuntime]::Text
+        foreach ($item in $said.Items) {
+            if ($item.Content.Contains($text)) { Wait-For ($item.Content.GetTextAsync()) ([string]) } }";
+    let done = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-STA", "-Command", ask])
+        .output()
+        .unwrap();
+    // What was read until then may be anything the person has copied, and is not told.
+    let why = String::from_utf8_lossy(&done.stderr);
+    let why: String = why
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .take(200)
+        .collect();
+    let is_done = done.status.success() && done.stderr.is_empty();
+    assert!(is_done, "{}: {why}", done.status);
+    let said = String::from_utf8_lossy(&done.stdout).into_owned();
+    said.lines().map(str::to_owned).collect()
 }
 
 /// A folder of the test's own, with the data in one and the wishes (src/trial.rs) in the other.
@@ -198,7 +342,14 @@ impl Place {
     }
 
     pub fn data(&self, name: &str) -> PathBuf {
-        self.0.join("data").join(name)
+        self.folder().join(name)
+    }
+
+    /// Of the data. `SM_DATA` puts those of all places on another disk than what only a test has.
+    fn folder(&self) -> PathBuf {
+        let own = self.0.file_name().unwrap();
+        let other = std::env::var_os("SM_DATA").map(|data| PathBuf::from(data).join(own));
+        other.unwrap_or_else(|| self.0.join("data"))
     }
 
     /// What stands for the places Windows starts programs from.
@@ -213,7 +364,7 @@ impl Place {
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) {
-        std::fs::create_dir_all(self.0.join("data")).unwrap();
+        std::fs::create_dir_all(self.folder()).unwrap();
         std::fs::write(self.data(name), bytes).unwrap();
     }
 
@@ -222,9 +373,25 @@ impl Place {
     }
 
     pub fn names(&self) -> Vec<String> {
-        let all = std::fs::read_dir(self.0.join("data")).unwrap();
+        let all = std::fs::read_dir(self.folder()).unwrap();
         all.map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect()
+    }
+
+    /// All that is kept, in the folders below as well.
+    pub fn all_files(&self) -> Vec<PathBuf> {
+        let mut folders = vec![self.folder()];
+        let mut all = Vec::new();
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                match path.is_dir() {
+                    true => folders.push(path),
+                    false => all.push(path),
+                }
+            }
+        }
+        all
     }
 
     pub fn wish(&self, name: &str) {
@@ -259,12 +426,17 @@ impl Place {
 
     /// One start, without waiting for its window.
     pub fn launch(&self, exe: &Path) -> Run {
+        self.launch_with(exe, None)
+    }
+
+    /// Under a FinalTools that can keep it running without a window, and does so or not.
+    pub fn launch_with(&self, exe: &Path, stays: Option<bool>) -> Run {
         // The process takes them from this one, and tests run beside each other.
         static ENVIRONMENT: Mutex<()> = Mutex::new(());
         let _held = ENVIRONMENT.lock().unwrap_or_else(|e| e.into_inner());
         // The words are in the language they are first asked for in, which is not to be the one of another test's wish.
         let _ = system_monitor::words::NAME.text();
-        let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.0.join("data"));
+        let _data = Variable::set("SYSTEM_MONITOR_DATA", &self.folder());
         let _trial = Variable::set("SYSTEM_MONITOR_TRIAL", &self.0.join("wishes"));
         // Never what this computer starts at sign-in.
         let startup = self.startup();
@@ -279,7 +451,10 @@ impl Place {
             false => startup,
         };
         let _startup = Variable::set("SYSTEM_MONITOR_STARTUP", &startup);
-        Run::start(exe, |_| ())
+        match stays {
+            Some(stays) => Run::start_with_stays(exe, stays, |_| ()),
+            None => Run::start(exe, |_| ()),
+        }
     }
 
     pub fn open(&self, exe: &Path) -> Person {
@@ -397,11 +572,19 @@ pub struct Thing {
     pub focused: bool,
 }
 
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmFlush() -> i32;
+}
+
 pub struct Person {
     run: Option<Run>,
+    /// The one FinalTools started, and the one that has the window. They are the same as the plug-in is removed.
+    pub resident: u32,
     pub pid: u32,
     pub window: HWND,
     process: HANDLE,
+    other: HANDLE,
     ui: IUIAutomation,
     heard: Arc<Mutex<Vec<String>>>,
 }
@@ -410,8 +593,15 @@ pub struct Person {
 /// gives an error.
 impl Person {
     pub fn at(run: Run) -> Person {
-        let pid = run.pid();
-        let window = until("window", LONG, || windows(pid).first().copied());
+        // With the screen off Windows draws four times a second, and nothing is seen in time. This keeps it on until the test has
+        // ended, but does not turn it on.
+        // SAFETY: a call by value.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED)
+        };
+        let resident = run.pid();
+        let window = until("window", LONG, || windows(resident).first().copied());
+        let pid = process_of(window);
         // SAFETY: as above.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -420,6 +610,7 @@ impl Person {
             let rights =
                 PROCESS_SYNCHRONIZE | PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
             let process = OpenProcess(rights, false, pid).unwrap();
+            let other = OpenProcess(rights, false, resident).unwrap();
             let heard = Arc::new(Mutex::new(Vec::new()));
             let handler: IUIAutomationEventHandler = Hears(heard.clone()).into();
             let root = until("root", LONG, || ui.ElementFromHandle(window).ok());
@@ -428,9 +619,11 @@ impl Person {
                 .unwrap();
             let person = Person {
                 run: Some(run),
+                resident,
                 pid,
                 window,
                 process,
+                other,
                 ui,
                 heard,
             };
@@ -498,9 +691,35 @@ impl Person {
             // There is a title bar at least.
             let count = all.Length()?;
             if count == 0 {
-                return Err(E_FAIL.into());
+                return Err(windows_core::Error::new(E_FAIL, self.instead(&root)));
             }
             (0..count).map(|n| all.GetElement(n)).collect()
+        }
+    }
+
+    /// What there is to say of a window in which nothing is found: whether it answers at all, and who does for it.
+    fn instead(&self, root: &IUIAutomationElement) -> String {
+        // SAFETY: as above.
+        unsafe {
+            let (began, mut said) = (Instant::now(), 0);
+            let (none, how) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG);
+            let answers = SendMessageTimeoutW(
+                self.window,
+                WM_NULL,
+                none.0,
+                none.1,
+                how,
+                1000,
+                Some(&mut said),
+            );
+            let from = root.CurrentProviderDescription().map(|d| text(Some(d)));
+            format!(
+                "nothing in it, answers {} after {:?}, seen {}, hung {}, from {from:?}",
+                answers.0 != 0,
+                began.elapsed(),
+                IsWindowVisible(self.window).as_bool(),
+                IsHungAppWindow(self.window).as_bool(),
+            )
         }
     }
 
@@ -566,6 +785,25 @@ impl Person {
         }
     }
 
+    /// Such rows are there each time that somebody looks, for so long, and never one that has the other in it. When nothing
+    /// was read for a while there are none at first, and the time begins with them.
+    pub fn sees_all_the_while(&self, these: &str, never: &str, long: Duration) {
+        let limit = Instant::now() + LONG;
+        let mut end = None;
+        while end.is_none_or(|end| Instant::now() < end) {
+            let rows = self.rows();
+            for row in &rows {
+                assert!(!row.name.contains(never), "{row:?}");
+            }
+            if rows.iter().any(|row| row.name.contains(these)) {
+                end.get_or_insert(Instant::now() + long);
+            } else {
+                assert!(end.is_none(), "they are not there any more");
+                assert!(Instant::now() < limit, "they do not come");
+            }
+        }
+    }
+
     pub fn waits_without(&self, words: &str, limit: Duration) {
         let end = Instant::now() + limit;
         while self.finds(words) {
@@ -612,6 +850,8 @@ impl Person {
                     UIA_ExpandCollapsePatternId,
                 )
                 .is_ok()
+                || e.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                    .is_ok()
         }
     }
 
@@ -650,6 +890,11 @@ impl Person {
                     opens.Expand()
                 };
             }
+            if let Ok(turns) =
+                button.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+            {
+                return turns.Toggle();
+            }
             match button.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 Ok(invoke) => invoke.Invoke(),
                 Err(_) => button
@@ -657,6 +902,20 @@ impl Person {
                         UIA_SelectionItemPatternId,
                     )?
                     .Select(),
+            }
+        }
+    }
+
+    /// To choose what is chosen is nothing to Windows, and then the keyboard is brought there.
+    fn choose(row: &IUIAutomationElement) -> windows_core::Result<()> {
+        // SAFETY: as above.
+        unsafe {
+            let of = row.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
+                UIA_SelectionItemPatternId,
+            );
+            match of.and_then(|of| of.CurrentIsSelected()) {
+                Ok(is) if is.as_bool() => row.SetFocus(),
+                _ => Self::press(row),
             }
         }
     }
@@ -714,13 +973,13 @@ impl Person {
                 }
                 Ok(None)
             });
-            one.and_then(|e| Self::press(&e).ok())
+            one.and_then(|e| Self::choose(&e).ok())
         });
     }
 
     /// Brings the keyboard to what has this name, as a screen reader does.
     pub fn goes_to(&self, name: &str) {
-        until(&format!("“{name}” to go to"), LONG, || {
+        let one = until(&format!("“{name}” to go to"), LONG, || {
             let one = self.reads(|all| {
                 for e in all {
                     if Self::kind_of(e, name)?.is_some() {
@@ -734,9 +993,54 @@ impl Person {
                 Ok(None)
             });
             // SAFETY: as above.
-            one.and_then(|e| unsafe { e.SetFocus() }.ok())
+            one.and_then(|e| unsafe { e.SetFocus() }.ok().map(|()| e))
         });
+        // The window takes it over by itself later. A key before that would go to where the keyboard was.
+        let began = Instant::now();
+        while !self.keyboard_is_at(&one) {
+            let took = began.elapsed();
+            assert!(took < LONG, "the keyboard is not at “{name}” in {took:?}");
+            pause(5);
+        }
+        let took = began.elapsed();
+        if took > Duration::from_millis(60) {
+            println!("the keyboard is at “{name}” after {took:?}");
+        }
         pause(60);
+    }
+
+    /// Whether it, or something in it, has the keyboard. In a list that is a row.
+    fn keyboard_is_at(&self, one: &IUIAutomationElement) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            let has = |e: &IUIAutomationElement| e.CurrentHasKeyboardFocus().map(|f| f.as_bool());
+            let below = || {
+                let any = self.ui.ControlViewCondition()?;
+                let all = one.FindAll(TreeScope_Descendants, &any)?;
+                for n in 0..all.Length()? {
+                    if has(&all.GetElement(n)?)? {
+                        return Ok(true);
+                    }
+                }
+                windows_core::Result::Ok(false)
+            };
+            has(one).unwrap_or(false) || below().unwrap_or(false)
+        }
+    }
+
+    /// Where on the screen that is what has this name.
+    pub fn place_of(&self, name: &str) -> RECT {
+        until(&format!("the place of “{name}”"), LONG, || {
+            self.reads(|all| {
+                for e in all {
+                    if Self::kind_of(e, name)?.is_some() {
+                        // SAFETY: as above.
+                        return unsafe { e.CurrentBoundingRectangle() }.map(Some);
+                    }
+                }
+                Ok(None)
+            })
+        })
     }
 
     /// Letters and numbers alone: each is a key.
@@ -777,9 +1081,13 @@ impl Person {
     }
 
     /// The same button twice, whatever is written on it by then: as somebody does who presses twice in haste.
-    pub fn presses_twice(&self, name: &str, between: Duration) {
+    ///
+    /// How long it was between them at most: each press asks Windows several things first, and on a computer with much to do
+    /// that can take longer than any haste.
+    pub fn presses_twice(&self, name: &str, between: Duration) -> Duration {
         let all = self.elements().unwrap();
         let button = Self::to_press(&all, name, false).unwrap().unwrap();
+        let began = Instant::now();
         Self::press(&button).unwrap();
         std::thread::sleep(between);
         // The button is the same one: only what is written on it is another. While something is done it is not to be pressed,
@@ -787,6 +1095,7 @@ impl Person {
         if let Err(e) = Self::press(&button) {
             assert_eq!(e.code().0 as u32, UIA_E_ELEMENTNOTENABLED, "{e}");
         }
+        began.elapsed()
     }
 
     /// A key down and up again, given to this window alone.
@@ -794,6 +1103,55 @@ impl Person {
         self.post(WM_KEYDOWN, key.into(), 1);
         self.post(WM_KEYUP, key.into(), 0xc000_0001_u32 as i32 as isize);
         pause(60);
+    }
+
+    /// Whether Windows has the window as the one that is in front and has the keyboard, among those of its program.
+    pub fn is_at_the_keyboard(&self) -> String {
+        let mut all = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: a place that outlives the call, and says how long it is.
+        let asked = unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            GetGUIThreadInfo(of, &mut all)
+        };
+        let is = |of: HWND| match of {
+            of if of == self.window => "this window",
+            of if of.is_invalid() => "none",
+            of if is_of_windows(of) => "one of Windows",
+            _ => "another",
+        };
+        format!(
+            "active: {}, keyboard: {}, {asked:?}",
+            is(all.hwndActive),
+            is(all.hwndFocus)
+        )
+    }
+
+    /// On a desktop nobody is at, Windows sometimes makes no window of a program that has just started the active one, above all when
+    /// several start at once. Then no key gets anywhere, and whatever brings the keyboard somewhere waits for two seconds. This
+    /// makes the window the active one of its own program, and takes nothing from what somebody works with.
+    pub fn is_the_active_one(&self) {
+        // SAFETY: calls by value; the two threads are only together for that long.
+        unsafe {
+            let of = GetWindowThreadProcessId(self.window, None);
+            let mut all = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            GetGUIThreadInfo(of, &mut all).unwrap();
+            if !all.hwndActive.is_invalid() {
+                return;
+            }
+            let own = GetCurrentThreadId();
+            AttachThreadInput(own, of, true).unwrap();
+            let _ = SetActiveWindow(self.window);
+            let _ = SetFocus(Some(self.window));
+            AttachThreadInput(own, of, false).unwrap();
+        }
+        pause(100);
+        println!("made the active one: {}", self.is_at_the_keyboard());
     }
 
     /// Tells the window that it is in front, as Windows does. While somebody is at this computer no other window comes there by
@@ -868,6 +1226,25 @@ impl Person {
     }
 
     /// Whether the process is there, and what it said as it ended.
+    /// Where the keyboard is and what is chosen, for a test that has failed: it says only what did not come. Nothing here fails.
+    fn tells(&self) -> String {
+        let since = Instant::now();
+        // SAFETY: it only waits for Windows to draw.
+        (0..4).for_each(|_| _ = unsafe { DwmFlush() });
+        let frame = since.elapsed() / 4;
+        let (end, at) = (self.end(), self.is_at_the_keyboard());
+        let mut all = format!("{end}, {at}, Windows draws every {frame:?}");
+        let things = self.elements().unwrap_or_default();
+        for (n, thing) in things.iter().flat_map(Self::thing).enumerate() {
+            let is_chosen = thing.chosen == Some(true);
+            if thing.focused || is_chosen {
+                let (focused, name) = (thing.focused, &thing.name);
+                all += &format!("\n  {n}: focused {focused}, chosen {is_chosen}, {name:?}");
+            }
+        }
+        all
+    }
+
     fn end(&self) -> String {
         let mut code = 0;
         // SAFETY: the handle lives, and has the right for it.
@@ -885,19 +1262,78 @@ impl Person {
 
     /// Answers whether the window reacts, by a message that is waited for.
     pub fn reacts_within(&self, limit: u32) -> bool {
+        let since = Instant::now();
+        // Longer than is allowed: how much too long it was is told, and whether it came back at all.
         // SAFETY: a message that changes nothing.
-        unsafe {
+        let answered = unsafe {
             SendMessageTimeoutW(
                 self.window,
                 WM_NULL,
                 WPARAM(0),
                 LPARAM(0),
                 SMTO_BLOCK,
-                limit,
+                limit.max(10_000),
                 None,
             )
             .0 != 0
+        };
+        let took = since.elapsed();
+        let is_so = answered && took <= Duration::from_millis(limit.into());
+        if !is_so {
+            println!("the window took {took:?} of {limit} ms, answered: {answered}");
         }
+        is_so
+    }
+
+    /// Does that, and the window answers within so many milliseconds all the while.
+    pub fn reacts_during<T>(&self, limit: u32, act: impl FnOnce() -> T) -> T {
+        /// Also when what is done breaks down: nobody waits for this for ever.
+        struct Done<'a>(&'a AtomicBool);
+        impl Drop for Done<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let window = self.window.0 as usize;
+        let is_done = AtomicBool::new(false);
+        let (to, asked) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let is_done = &is_done;
+            let asks = scope.spawn(move || {
+                let mut first = Some(to);
+                let mut slowest = Duration::ZERO;
+                loop {
+                    // It is asked once more after that, too.
+                    let is_last = is_done.load(Ordering::Relaxed);
+                    let began = Instant::now();
+                    let window = HWND(window as *mut _);
+                    let (none, block) = ((WPARAM(0), LPARAM(0)), SMTO_BLOCK);
+                    // SAFETY: a message that changes nothing. When the window is gone it fails.
+                    let said = unsafe {
+                        SendMessageTimeoutW(window, WM_NULL, none.0, none.1, block, limit, None)
+                    };
+                    slowest = slowest.max(began.elapsed());
+                    if said.0 == 0 {
+                        return Err(slowest);
+                    }
+                    if is_last {
+                        return Ok(slowest);
+                    }
+                    let _ = first.take().map(|to| to.send(()));
+                    pause(5);
+                }
+            });
+            // Not before it is asked all the while. If it did not answer even now, that is told below.
+            let _ = asked.recv();
+            let done = {
+                let _done = Done(is_done);
+                act()
+            };
+            let slowest = asks.join().unwrap();
+            println!("the slowest answer: {slowest:?}");
+            assert!(slowest.is_ok(), "it did not answer in {limit} ms");
+            done
+        })
     }
 
     pub fn run(&mut self) -> &mut Run {
@@ -927,10 +1363,33 @@ impl Person {
             // Nothing is asked of how long that takes.
             assert_eq!(WaitForSingleObject(self.process, 60_000), WAIT_OBJECT_0);
         }
+        self.has_ended();
         drop(self.run.take());
     }
 
-    /// The person closes it: how long until the process is gone.
+    /// Without its window the other process ends as well, where the person has not chosen that it stays.
+    fn has_ended(&self) {
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.other, 20_000) } == WAIT_OBJECT_0;
+        assert!(gone, "the program is there without a window");
+    }
+
+    /// Of one whose window is gone already.
+    pub fn takes_run(mut self) -> Run {
+        self.run.take().unwrap()
+    }
+
+    /// The person closes the window of one that stays.
+    pub fn leaves(mut self) -> Run {
+        hurry(self.pid);
+        self.post(WM_CLOSE, 0, 0);
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.process, 20_000) } == WAIT_OBJECT_0;
+        assert!(gone, "it does not close: {:#?}", self.things());
+        self.run.take().unwrap()
+    }
+
+    /// The person closes it: how long until both processes are gone.
     pub fn closes(mut self) -> Duration {
         hurry(self.pid);
         let began = Instant::now();
@@ -938,21 +1397,32 @@ impl Person {
         // SAFETY: the handle lives.
         let gone = unsafe { WaitForSingleObject(self.process, 20_000) } == WAIT_OBJECT_0;
         assert!(gone, "it does not close: {:#?}", self.things());
+        self.has_ended();
+        let took = began.elapsed();
         drop(self.run.take());
-        began.elapsed()
+        took
     }
 
     pub fn quits(mut self) {
         hurry(self.pid);
         self.run.take().unwrap().quit();
+        // It has nothing left to do, but Windows may take long to clear it away while the computer has much to do.
+        // SAFETY: the handle lives.
+        let gone = unsafe { WaitForSingleObject(self.process, 60_000) } == WAIT_OBJECT_0;
+        assert!(gone, "the window is there without the program");
     }
 }
 
 impl Drop for Person {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // Not with `println!`: a second panic here, as nobody reads it any more, would end all the tests.
+            let _ = writeln!(std::io::stdout().lock(), "\n{}", self.tells());
+        }
         // SAFETY: closed once.
         unsafe {
             let _ = CloseHandle(self.process);
+            let _ = CloseHandle(self.other);
         }
     }
 }

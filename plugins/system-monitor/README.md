@@ -1,6 +1,6 @@
 # 系统监控
 
-开发中，不发布（`UNRELEASED`）。现在有进程页与结束进程、效能页、设置、隐私说明、关于与诊断记录。启动项、服务与连接等页面在后面的阶段加入。
+开发中，不发布（`UNRELEASED`）。有进程页与结束进程、效能页、启动项、服务、连接、历史记录、设置、隐私说明、关于与诊断记录。
 
 在 FinalTools 选取「系统监控」打开它自己的窗口。再选取一次，会把同一个窗口带到前面，不会多开一个。需要 Windows 11 24H2（组建 26100）以后的 x64 电脑。
 
@@ -39,6 +39,28 @@
 - **曲线只在内存里**，最多 10 分钟，关闭窗口后就没有了，不写进任何文件。
 - **复制这个项目**：名称、目前值与曲线的文字摘要。名称里的账号名称、电脑名称与 IP 地址会换成代称。
 
+## 启动项
+
+登录时会自动执行什么：注册表、启动文件夹与应用包三种来源，以及现在是启用还是停用。只能停用与启用自己账号的启动项，做法和 Windows 设置相同；全机范围的只能查看。
+
+## 服务与连接
+
+只能查看。服务写出状态、启动方式与所在的进程；连接写出地址、端口、状态与所属的进程。不查询地址的名称，也不连接任何地址。
+
+## 历史
+
+每分钟保存一笔整台电脑的概况，让你回头查看某个时间的状况与当时最忙的进程。**默认关闭**，在设置页开启。
+
+- **记录什么**：处理器、内存、磁盘、硬件网络接口、显卡与电池的平均值、最大值，以及三项各最忙的 5 个进程。不记录命令行、窗口标题、账号、地址、序号与进程的路径。
+- **什么时候记录**：主窗口开着或最小化时。没有主窗口时，要另外开启后台运行才会继续记录。
+- **保留多少**：7、30 或 90 天份，以实际记录的时间计算，合计不超过 200 MB。超出时自动删除最旧的，每次最多 1 小时；要删除更多时一定先问。改动系统时间不会让任何记录消失。
+- **没有记录的时段留空**，并写出原因：没在运行、关闭、睡眠、无法保存等等。
+- **损坏时锁定**，不写入也不删除，由你决定要不要另外保留原件再重新开始。
+
+## 后台运行与快捷键
+
+都默认关闭，在设置页开启。后台运行时任务栏有图标；没有开启时，关闭窗口就完全结束。快捷键从别的程序叫出主窗口，只登记你选的那一组，不监看键盘。以管理员身份运行时不留在后台。
+
 ## 设置
 
 | 设置 | 可以选 | 默认 |
@@ -47,6 +69,8 @@
 | 更新频率 | 每 1、2、5 秒 | 每 1 秒 |
 | 进程页 | 查看方式、排序的栏位与方向、显示的栏位 | 分组；处理器由大到小；名称、进程编号、处理器、内存、读写、显卡 |
 | 效能页 | 曲线范围：最近 1 分钟、最近 10 分钟；处理器的显示方式：整体、各逻辑处理器 | 最近 1 分钟；整体 |
+| 后台运行、快捷键 | 开启或关闭；快捷键的组合 | 关闭 |
+| 历史记录 | 开启或关闭；保留 7、30、90 天份 | 关闭；30 天份 |
 
 改了就保存，不必按保存。保存失败时会说明原因，并标出「尚未保存」；关闭前会再试一次，仍然失败才询问。
 
@@ -82,6 +106,14 @@
 | Esc | 关闭曲线上的读数 |
 | Ctrl+C | 复制这个项目 |
 
+在历史页，焦点在曲线上时：
+
+| 按键 | 作用 |
+| --- | --- |
+| 左、右 | 看前一笔、后一笔 |
+| Home、End | 到最早、最新的一笔 |
+| Ctrl+C | 复制目前项目的摘要与选取的一笔 |
+
 确认框默认停在「取消」，出现后 500 毫秒内的确认不算数。
 
 ## 数据与隐私
@@ -94,11 +126,12 @@
 | `window.json` | 窗口的大小、位置、上次的页面与进程页的栏宽 |
 | `log\` | 诊断记录，合计不超过 10 MB |
 | `running-*` | 正在运行的标记：自己与打开它的 FinalTools 的进程编号和开始时间，正常关闭时删除 |
-| `kept\` | 保留的原件：无法辨认的设置，最多 3 份 |
+| `history\` | 历史记录，合计不超过 200 MB；开启过才有 |
+| `kept\` | 保留的原件：无法辨认的设置、停用记录与历史记录，各最多 3 份 |
 
 - 不连接网络，也不接受连接。
 - 诊断记录与诊断信息不含命令行、账号、电脑名称或 IP 地址。
-- 目前从 FinalTools 移除插件时，不会删除这个文件夹；请先关闭系统监控，再自己删除。
+- 从 FinalTools 移除插件时，会先问要不要一并删除这些数据，默认保留。FinalTools 0.16 以前的版本不会问，要自己删除这个文件夹。
 
 ## 权限
 
@@ -106,7 +139,7 @@
 
 ## 开发
 
-需求是封板的规格 `01`～`10`，插件形态的不同之处见 [SPEC-ADAPTATIONS.md](../../SPEC-ADAPTATIONS.md)，验收结果见 [M1](../../docs/system-monitor-m1.md)、[M2](../../docs/system-monitor-m2.md)、[M3](../../docs/system-monitor-m3.md)、[M4](../../docs/system-monitor-m4.md)、[M5](../../docs/system-monitor-m5.md) 记录。
+需求是封板的规格 `01`～`10`，插件形态的不同之处见 [SPEC-ADAPTATIONS.md](../../SPEC-ADAPTATIONS.md)，验收结果见 [M1](../../docs/system-monitor-m1.md)、[M2](../../docs/system-monitor-m2.md)、[M3](../../docs/system-monitor-m3.md)、[M4](../../docs/system-monitor-m4.md)、[M5](../../docs/system-monitor-m5.md)、[M6](../../docs/system-monitor-m6.md)、[M7](../../docs/system-monitor-m7.md)、[M8](../../docs/system-monitor-m8.md)、[M9](../../docs/system-monitor-m9.md)、[M10](../../docs/system-monitor-m10.md) 记录。
 
 ```sh
 cargo test -p system-monitor                                    # 单元测试与发行版的宿主测试
@@ -115,6 +148,11 @@ cargo test -p system-monitor --features trial --test metrics     # 数据来源
 cargo test -p system-monitor --features trial --test processes   # 进程页
 cargo test -p system-monitor --features trial --test ending      # 结束进程；只结束测试自己建立的
 cargo test -p system-monitor --features trial --test performance # 效能页；10 分钟的几项另加 -- --ignored
+cargo test -p system-monitor --features trial --test startup     # 启动项；只改测试自己的私有注册表与临时文件夹
+cargo test -p system-monitor --features trial --test services    # 服务与连接
+cargo test -p system-monitor --features trial --test resident    # 后台与快捷键
+cargo test -p system-monitor --features trial --test history     # 历史记录；长的几项另加 -- --ignored
+cargo test -p system-monitor --features trial --test history_asked -- --ignored # 历史记录的删除与确认
 cargo run -p system-monitor --example measure -- cost <exe> 60   # 处理器与内存
 ```
 

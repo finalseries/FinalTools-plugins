@@ -5046,6 +5046,7 @@ dependencies = [
 name = "system-monitor"
 version = "0.1.0"
 dependencies = [
+ "crc32fast",
  "ft-plugin-guest",
  "ft-plugin-run",
  "gpui",

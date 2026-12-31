@@ -7,7 +7,9 @@ use super::controls::{Kind, Region};
 use super::view::words_of;
 use super::{length, Question, Shell};
 use crate::settings::store::{FILE, KEPT, PREVIOUS};
-use crate::settings::{Item, COLUMN, ITEMS, RANGE, VIEW};
+use crate::settings::{
+    Item, COLUMN, HISTORY, ITEMS, KEEP, LINKS_SORT, RANGE, SERVICES_SORT, SHORTCUT, VIEW,
+};
 use crate::source::Shown;
 use crate::startup::records;
 use crate::theme::color;
@@ -19,11 +21,16 @@ impl Shell {
         let mut general: Vec<_> = ITEMS
             .iter()
             .enumerate()
-            .take(COLUMN)
+            .take(SHORTCUT)
             .map(|(n, item)| self.item(n, item, cx))
             .collect();
+        let of_links = general.split_off(LINKS_SORT);
+        let of_services = general.split_off(SERVICES_SORT);
         let of_performance = general.split_off(RANGE);
         let of_processes = general.split_off(VIEW);
+        let of_history = [HISTORY, KEEP];
+        let of_history = of_history.map(|n| self.item(n, &ITEMS[n], cx).into_any_element());
+        let of_history = of_history.into_iter().collect();
         let locked = self.settings.is_locked();
         div()
             .flex()
@@ -37,6 +44,7 @@ impl Shell {
                     })
                     .children(general),
             )
+            .child(self.background_card(cx))
             .child(
                 self.card()
                     .child(self.heading("processes-title", words::PROCESSES_PAGE.text()))
@@ -48,6 +56,17 @@ impl Shell {
                     .child(self.heading("performance-title", words::PERFORMANCE_PAGE.text()))
                     .children(of_performance),
             )
+            .child(
+                self.card()
+                    .child(self.heading("services-title", words::SERVICES_PAGE.text()))
+                    .children(of_services),
+            )
+            .child(
+                self.card()
+                    .child(self.heading("links-title", words::LINKS_PAGE.text()))
+                    .children(of_links),
+            )
+            .child(self.history_card(of_history, cx))
             .child(self.log_card(cx))
             .child(self.kept_card(cx))
             .when(!locked, |d| {
@@ -324,10 +343,15 @@ impl Shell {
                     words::PRIVACY_SETTINGS.with(&[&settings]),
                     words::PRIVACY_FRAME.with(&[&within(frame::FILE)]),
                     words::PRIVACY_STARTUP.with(&[&within(records::FILE)]),
+                    words::PRIVACY_HISTORY.with(&[&within(crate::history::FOLDER)]),
+                    words::PRIVACY_HISTORY_KEPT.with(&[&kept]),
                     words::PRIVACY_LOG.with(&[&log]),
                     words::PRIVACY_KEPT.with(&[&kept]),
                     words::PRIVACY_RUNNING.with(&[&running]),
                     words::PRIVACY_CURVES.text(),
+                    words::PRIVACY_LINKS.text(),
+                    words::PRIVACY_BACKGROUND.text(),
+                    words::PRIVACY_KEYS.text(),
                 ],
             ))
             .child(self.part(words::PRIVACY_WHERE, vec![place.with(&[&self.shown_as])]))

@@ -6,6 +6,9 @@
 //!   save-fails     the settings cannot be written: the disk is full
 //!   keep-fails     what cannot be read cannot be kept elsewhere: the disk is full
 //!   records-busy, records-full     the records of what was switched off cannot be read, or not be written
+//!   history-fails  nothing of the history can be written or deleted: the disk is full. Each time is noted in history-fails.txt
+//!   history-space  so many bytes and no more may the history take, as a number in the file at the start
+//!   history-asleep the disk with the history sleeps. Whatever is read of it all the same is noted in history-reads.txt
 //!   delete-fails   where the window was cannot be deleted
 //!   page-fails     the page for tests breaks down as it is drawn
 //!   source-hangs   the source for tests does not answer
@@ -14,6 +17,8 @@
 //!   text-200       Windows has text at twice the usual size
 //!   dark           Windows is dark
 //!   contrast       Windows has a contrast theme
+//!   icon-fails     there is no icon to be had in the taskbar
+//!   waits          it does nothing at all yet: for whoever is to hear all of it from the start on
 //!   behind         the window comes up without taking the keyboard from the person at this computer
 //!   quiet          nothing is read and none of the others is looked for later on: for measuring
 //!   flood          20 MB go to the log, once
@@ -61,11 +66,13 @@
 //!   made-up.json   a computer that is made up (see [`fake`])
 //!   draws          what is painted of each curve is noted in drawn.txt
 //!
-//! For what is started when the person signs in: [`startup`].
+//! For what is started when the person signs in: [`startup`]. For services and connections: [`services`] and [`links`].
 //!
 //! `SYSTEM_MONITOR_DATA` is the folder of the data. What it has to say it writes to the first folder.
 
 pub(crate) mod fake;
+pub mod links;
+pub mod services;
 pub mod startup;
 
 use std::cell::RefCell;
@@ -113,6 +120,13 @@ pub fn say(name: &str, line: &str) {
     }
 }
 
+/// Before anything of the history is listed or read.
+pub fn reads_history(what: &str) {
+    if wants("history-asleep") {
+        say("history-reads.txt", &format!("{} {what}", now()));
+    }
+}
+
 /// Microseconds since 1970.
 pub fn now() -> u128 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
@@ -141,6 +155,10 @@ pub fn folder() -> Option<Folder> {
                 Some(Error::from_raw_os_error(5))
             }
             Step::Write if name == FILE && wants("save-fails") => Some(full()),
+            Step::Write if name.starts_with("minutes-") && wants("history-fails") => {
+                say("history-fails.txt", &format!("{} fails", now()));
+                Some(full())
+            }
             Step::Write if name.starts_with("settings-") && wants("keep-fails") => Some(full()),
             _ => None,
         }
@@ -229,6 +247,14 @@ pub(crate) fn ended(pid: u32, asked: Asked) -> Asked {
     match is_of("end-late", pid) {
         true => Asked::Refused(refused()),
         false => asked,
+    }
+}
+
+/// It says that it is there, and waits as long as that file is.
+fn wait_there(name: &str, to: &str) {
+    if wants(name) {
+        say(to, name);
+        waits_while(name);
     }
 }
 
@@ -365,7 +391,7 @@ pub(crate) fn card_power(node: &str) -> Option<Power> {
     }
 }
 
-pub fn number(name: &str) -> Option<u32> {
+pub fn number<T: std::str::FromStr>(name: &str) -> Option<T> {
     text(name)?.parse().ok()
 }
 
@@ -410,14 +436,14 @@ pub(crate) fn parents() -> HashMap<u32, u32> {
 }
 
 pub(crate) fn hide_created(all: &mut [Raw]) {
-    if let Some(of) = number("created-hidden") {
+    if let Some(of) = number::<u32>("created-hidden") {
         let of = all.iter_mut().filter(|p| p.pid == of);
         of.for_each(|p| p.created = 0);
     }
 }
 
 pub(crate) fn hide_sequence(all: &mut HashMap<u32, u64>) {
-    if let Some(of) = number("sequence-hidden") {
+    if let Some(of) = number::<u32>("sequence-hidden") {
         all.remove(&of);
     }
 }

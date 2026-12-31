@@ -12,7 +12,7 @@ pub const KEPT: &str = "kept";
 const MOST: usize = 3;
 
 /// Why something was not written.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Failure {
     Full,
     Denied,

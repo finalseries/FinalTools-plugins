@@ -1,9 +1,7 @@
-//! The rows of the page: what is in their cells, in what order they are, which one the person has chosen and where the
-//! keyboard is. A row is known by the place and the name of what it stands for, never by where it is (SM-REQ-708).
+//! The rows of the page: what is in their cells, and where that puts them in the order. A row is known by the place and the
+//! name of what it stands for, never by where it is (SM-REQ-708).
 
-use std::collections::HashMap;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::cmp::Ordering;
 
 use gpui::SharedString;
 
@@ -11,12 +9,12 @@ use super::hub::Row;
 use super::item::{Bad, Locked, Program, State as Is};
 use super::sys::lack_by;
 use super::{Key, Origin};
+use crate::listing::{self, Listable};
 use crate::metrics::details::About;
 use crate::metrics::outside::Outside;
 use crate::metrics::program::Claims;
 use crate::processes::field::{Cell, Part, State};
 use crate::processes::search::Query;
-use crate::processes::table::Go;
 use crate::source::{Lack, Shown};
 use crate::words::{self, Word};
 use crate::{system, time};
@@ -268,24 +266,6 @@ fn sorted(row: &Row, by: Field) -> Option<(usize, String)> {
     })
 }
 
-fn arranged(mut rows: Vec<Row>, by: Field, falling: bool) -> Vec<Row> {
-    let mut all: Vec<_> = rows
-        .drain(..)
-        .map(|row| (sorted(&row, by), sorted(&row, Name), row))
-        .collect();
-    all.sort_by(|a, b| {
-        let first = match (&a.0, &b.0) {
-            (Some(a), Some(b)) if falling => b.cmp(a),
-            (Some(a), Some(b)) => a.cmp(b),
-            (a, b) => b.is_some().cmp(&a.is_some()),
-        };
-        // Two that look the same stay where they are from one time to the next.
-        let then = || a.1.cmp(&b.1).then_with(|| a.2.item.key.cmp(&b.2.item.key));
-        first.then_with(then)
-    });
-    all.into_iter().map(|(_, _, row)| row).collect()
-}
-
 fn is_found(query: &Query, row: &Row) -> bool {
     let is = |of: &Shown<Outside>| matches!(of, Shown::Value(of) if query.is_in(of));
     let claims = match &row.about {
@@ -302,232 +282,35 @@ fn is_found(query: &Query, row: &Row) -> bool {
     claims || path || query.is_in(&row.item.name)
 }
 
-#[derive(Clone, Debug)]
-pub struct Listed {
-    pub row: Row,
-    /// It stays until the rows may move again (SM-REQ-413).
-    pub is_gone: bool,
-}
-
-impl Listed {
-    pub fn key(&self) -> &Key {
-        &self.row.item.key
-    }
-}
-
-/// Why nothing is chosen any more.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Lost {
-    Gone,
-    Unseen,
-}
-
-/// A key that is pressed right after the rows have moved was meant for those that were still to be seen.
-const LATE: Duration = Duration::from_millis(50);
-
-struct Before {
-    until: Instant,
-    rows: Arc<Vec<Listed>>,
-    at: usize,
-}
-
-pub struct Table {
-    by: Field,
-    falling: bool,
-    query: Option<Query>,
-    /// All there are, found or not.
-    all: Vec<Row>,
-    rows: Arc<Vec<Listed>>,
-    before: Option<Before>,
-    chosen: Option<Key>,
-    at: usize,
-    at_key: Option<Key>,
-}
+pub type Table = listing::Table<Row>;
 
 impl Default for Table {
     fn default() -> Table {
-        Table {
-            by: Name,
-            falling: false,
-            query: None,
-            all: Vec::new(),
-            rows: Arc::default(),
-            before: None,
-            chosen: None,
-            at: 0,
-            at_key: None,
-        }
+        Table::new(Name, false)
     }
 }
 
-impl Table {
-    pub fn rows(&self) -> &Arc<Vec<Listed>> {
-        &self.rows
+impl Listable for Row {
+    type Key = Key;
+    type Field = Field;
+    type Order = (usize, String);
+    type Query = Query;
+
+    fn key(&self) -> &Key {
+        &self.item.key
     }
 
-    pub fn order(&self) -> (Field, bool) {
-        (self.by, self.falling)
+    fn order(&self, by: Field) -> Option<(usize, String)> {
+        sorted(self, by)
     }
 
-    pub fn chosen(&self) -> Option<&Key> {
-        self.chosen.as_ref()
+    fn settle(&self, other: &Row) -> Ordering {
+        let name = sorted(self, Name).cmp(&sorted(other, Name));
+        name.then_with(|| self.key().cmp(other.key()))
     }
 
-    /// The chosen one as it is now.
-    pub fn chosen_row(&self) -> Option<&Row> {
-        let chosen = self.chosen.as_ref()?;
-        self.all.iter().find(|r| r.item.key == *chosen)
-    }
-
-    pub fn find(&self, key: &Key) -> Option<&Row> {
-        self.all.iter().find(|r| r.item.key == *key)
-    }
-
-    pub fn at(&self) -> usize {
-        self.at
-    }
-
-    pub fn row_at(&self) -> Option<&Listed> {
-        self.rows.get(self.at)
-    }
-
-    pub fn is_looking(&self) -> bool {
-        self.query.is_some()
-    }
-
-    /// How many were found of how many.
-    pub fn count(&self) -> (usize, usize) {
-        let found = |query: &Query| self.all.iter().filter(|r| is_found(query, r)).count();
-        let all = self.all.len();
-        (self.query.as_ref().map_or(all, found), all)
-    }
-
-    /// What there is now. While the person is at the rows they stay where they are, with what is in them now.
-    pub fn take(&mut self, all: Vec<Row>, is_still: bool, now: Instant) -> Option<Lost> {
-        self.all = all;
-        if is_still && !self.rows.is_empty() {
-            let new: HashMap<&Key, &Row> = self.all.iter().map(|r| (&r.item.key, r)).collect();
-            let rows = self.rows.iter().map(|was| match new.get(was.key()) {
-                Some(row) => Listed {
-                    row: (*row).clone(),
-                    is_gone: false,
-                },
-                None => Listed {
-                    row: was.row.clone(),
-                    is_gone: true,
-                },
-            });
-            self.rows = Arc::new(rows.collect());
-        } else {
-            self.arrange(now);
-        }
-        self.follow()
-    }
-
-    pub fn look_for(&mut self, query: Option<Query>, now: Instant) -> Option<Lost> {
-        if self.query == query {
-            return None;
-        }
-        self.query = query;
-        self.arrange(now);
-        self.follow()
-    }
-
-    /// By this column; the other way round if it was already.
-    pub fn sort_by(&mut self, by: Field, now: Instant) {
-        self.falling = self.by == by && !self.falling;
-        self.by = by;
-        self.arrange(now);
-    }
-
-    /// Lets go of what was chosen when it is not there, or not to be seen because of a search. Never for another.
-    fn follow(&mut self) -> Option<Lost> {
-        self.chosen.as_ref()?;
-        let lost = match (self.chosen_row(), &self.query) {
-            (None, _) => Lost::Gone,
-            (Some(row), Some(query)) if !is_found(query, row) => Lost::Unseen,
-            _ => return None,
-        };
-        self.chosen = None;
-        Some(lost)
-    }
-
-    fn arrange(&mut self, now: Instant) {
-        let is_shown = |row: &&Row| self.query.as_ref().is_none_or(|q| is_found(q, row));
-        let rows: Vec<Row> = self.all.iter().filter(is_shown).cloned().collect();
-        let rows = arranged(rows, self.by, self.falling).into_iter();
-        let rows = rows.map(|row| Listed {
-            row,
-            is_gone: false,
-        });
-        let before = std::mem::replace(&mut self.rows, Arc::new(rows.collect()));
-        let until = now + LATE;
-        if self.before.as_ref().is_none_or(|b| b.until != until) {
-            self.before = Some(Before {
-                until,
-                rows: before,
-                at: self.at,
-            });
-        }
-        // The keyboard stays with what it was at, or is at what is in its place.
-        let place = self.at_key.as_ref().and_then(|key| self.place_of(key));
-        let last = self.rows.len().saturating_sub(1);
-        self.at = place.unwrap_or(self.at.min(last));
-        self.at_key = self.row_at().map(|r| r.key().clone());
-    }
-
-    fn place_of(&self, key: &Key) -> Option<usize> {
-        self.rows.iter().position(|r| r.key() == key)
-    }
-
-    /// A row was pressed: `key` is what was drawn there. Whether it could be chosen.
-    pub fn press(&mut self, key: &Key) -> bool {
-        self.chosen = None;
-        let Some(place) = self.place_of(key) else {
-            return false;
-        };
-        let seen = self.before.as_mut();
-        let was = seen.and_then(|before| {
-            let was = before.rows.iter().position(|r| r.key() == key)?;
-            before.at = was;
-            Some(was)
-        });
-        if was.is_none() {
-            // Who came to it has seen the rows as they are now.
-            self.before = None;
-        }
-        self.at = place;
-        self.at_key = Some(key.clone());
-        if !self.rows[place].is_gone {
-            self.chosen = Some(key.clone());
-        }
-        self.follow().is_none() && self.chosen.is_some()
-    }
-
-    fn seen(&self, now: Instant) -> (&Arc<Vec<Listed>>, usize) {
-        match &self.before {
-            Some(before) if now < before.until => (&before.rows, before.at),
-            _ => (&self.rows, self.at),
-        }
-    }
-
-    /// What a key is for that is pressed at `now`.
-    pub fn key_seen(&self, now: Instant) -> Option<Key> {
-        let (rows, at) = self.seen(now);
-        rows.get(at).map(|r| r.key().clone())
-    }
-
-    /// Moves the keyboard, and chooses the row it comes to. Whether that could be chosen; None when there is no row.
-    pub fn go(&mut self, go: Go, now: Instant) -> Option<bool> {
-        let (seen, at) = self.seen(now);
-        let last = seen.len().checked_sub(1)?;
-        let to = match go {
-            Go::By(n) => at.saturating_add_signed(n).min(last),
-            Go::First => 0,
-            Go::Last => last,
-        };
-        let key = seen[to].key().clone();
-        Some(self.press(&key))
+    fn is_found(&self, query: &Query) -> bool {
+        is_found(query, self)
     }
 }
 
@@ -553,6 +336,8 @@ pub mod tests {
     use super::super::What;
     use super::*;
     use crate::metrics::outside::LONG;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     pub fn row(origin: Origin, name: &str, state: Is) -> Row {
         let units: Vec<u16> = name.encode_utf16().collect();
@@ -605,15 +390,15 @@ pub mod tests {
     fn what_has_no_value_is_last_whatever_the_order() {
         let now = Instant::now();
         let mut table = Table::default();
-        table.take(three(), false, now);
+        table.take(three(), |_| false, false, now);
         assert_eq!(names(&table), ["Alpha", "beta", "gamma.lnk"]);
-        table.sort_by(Name, now);
+        table.sort(Name, true, now);
         assert_eq!(names(&table), ["gamma.lnk", "beta", "Alpha"]);
-        table.sort_by(State, now);
+        table.sort(State, false, now);
         assert_eq!(names(&table), ["beta", "Alpha", "gamma.lnk"]);
-        table.sort_by(State, now);
+        table.sort(State, true, now);
         assert_eq!(names(&table), ["Alpha", "beta", "gamma.lnk"]);
-        table.sort_by(Scope, now);
+        table.sort(Scope, false, now);
         assert_eq!(names(&table), ["Alpha", "gamma.lnk", "beta"]);
     }
 
@@ -634,7 +419,7 @@ pub mod tests {
     fn what_is_started_is_not_looked_through() {
         let now = Instant::now();
         let mut table = Table::default();
-        table.take(three(), false, now);
+        table.take(three(), |_| false, false, now);
         table.look_for(Query::new("secret", false), now);
         assert_eq!((table.count(), table.rows().len()), ((0, 3), 0));
         table.look_for(Query::new(r"apps\be", false), now);
@@ -653,62 +438,12 @@ pub mod tests {
                 row(Origin::MachineRun, "same", Is::On),
             ]
         };
-        table.take(same(Is::On), false, now);
+        table.take(same(Is::On), |_| false, false, now);
         let machine = key(Origin::MachineRun, "same");
         assert!(table.press(&machine));
-        table.take(same(Is::Off), false, now);
+        table.take(same(Is::Off), |_| false, false, now);
         assert_eq!(table.chosen_row().unwrap().item.key, machine);
         assert_eq!(table.chosen_row().unwrap().item.state, Is::On);
-    }
-
-    #[test]
-    fn what_is_chosen_goes_with_it_and_never_to_another() {
-        let mut now = Instant::now();
-        let mut table = Table::default();
-        table.take(three(), false, now);
-        assert!(table.press(&key(Origin::MachineRun, "beta")));
-        let without = || three().split_off(1);
-        assert_eq!(table.take(without(), false, now), Some(Lost::Gone));
-        assert_eq!(table.chosen(), None);
-        now += LATE;
-        assert_eq!(table.go(Go::First, now), Some(true));
-        let looked = table.look_for(Query::new("gamma", false), now);
-        assert_eq!(looked, Some(Lost::Unseen));
-        assert_eq!(table.chosen(), None);
-    }
-
-    #[test]
-    fn while_the_person_is_at_the_rows_they_stay_and_what_is_in_them_does_not() {
-        let now = Instant::now();
-        let mut table = Table::default();
-        table.take(three(), false, now);
-        let new = vec![
-            row(Origin::UserRun, "Alpha", Is::On),
-            row(Origin::UserRun, "aaa", Is::On),
-            row(Origin::UserFolder, "gamma.lnk", Is::Off),
-        ];
-        table.take(new.clone(), true, now);
-        assert_eq!(names(&table), ["Alpha", "beta", "gamma.lnk"]);
-        assert_eq!(table.rows()[0].row.item.state, Is::On);
-        assert!(table.rows()[1].is_gone);
-        assert!(!table.press(&key(Origin::MachineRun, "beta")));
-        assert_eq!(table.chosen(), None);
-        table.take(new, false, now);
-        assert_eq!(names(&table), ["aaa", "Alpha", "gamma.lnk"]);
-    }
-
-    #[test]
-    fn a_key_right_after_the_rows_moved_is_for_what_was_there() {
-        let start = Instant::now();
-        let mut table = Table::default();
-        table.take(three(), false, start);
-        let now = start + LATE * 2;
-        assert_eq!(table.go(Go::First, now), Some(true));
-        let mut more = three();
-        more.push(row(Origin::UserRun, "aaa", Is::On));
-        table.take(more, false, now);
-        table.go(Go::By(1), now + LATE / 2);
-        assert_eq!(table.chosen(), Some(&key(Origin::MachineRun, "beta")));
     }
 
     #[test]
@@ -716,7 +451,7 @@ pub mod tests {
         let all = || (0..1000).map(|n| row(Origin::UserRun, &format!("name {n}"), Is::On));
         let mut table = Table::default();
         let begin = Instant::now();
-        table.take(all().collect(), false, begin);
+        table.take(all().collect(), |_| false, false, begin);
         table.look_for(Query::new("99", false), begin);
         assert_eq!(table.rows().len(), 19);
         assert!(begin.elapsed() < Duration::from_millis(500));

@@ -8,6 +8,11 @@ use gpui::SharedString;
 pub struct Word(&'static str);
 
 impl Word {
+    /// The names of keys, which are the same in every language ([`crate::keys`]).
+    pub(crate) const fn of_keys(text: &'static str) -> Word {
+        Word(text)
+    }
+
     pub fn text(self) -> SharedString {
         #[cfg(feature = "trial")]
         if crate::trial::is_pseudo() {
@@ -49,6 +54,8 @@ words! {
     TITLE_ADMINISTRATOR = "系统监控（管理员）";
     ADMINISTRATOR = "管理员";
     ADMINISTRATOR_WHY = "权限来自以管理员身份运行的 FinalTools，关闭这个窗口后就结束。";
+    /// Beside the mark, when the program would stay otherwise (SM-REQ-924).
+    ADMINISTRATOR_ENDS = "关闭后会完全结束，不会留在后台。";
     PAGES = "页面";
     NOTICES = "提醒";
 
@@ -190,6 +197,7 @@ words! {
     NOTHING_CHOSEN = "还没有选取进程";
     LOST_ENDED = "选取的进程已结束：{}";
     LOST_UNSURE = "无法再确认选取的进程，已取消选取：{}";
+    FILTERED_BY = "{}；筛选：{}";
     LOST_UNSEEN = "选取的项目不符合搜索，已取消选取：{}";
     LOST_UNGROUPED = "选取的分组已不再显示，已取消选取：{}";
 
@@ -217,7 +225,149 @@ words! {
     COPY_ORIGINAL = "复制原始内容";
     COPY_KEPT = "复制保留的部分";
 
+    NOT_RUNNING = "没有执行";
+    NO_PROCESS = "没有所属进程";
+    UNSURE_PROCESS = "无法确认进程";
+    OF_HOST = "进程名称";
+    RAW_VALUE = "原始数值 {}";
+    DOUBT_CHANGING = "无法确认进程：服务的状态正在改变，Windows 这时不保证进程编号有效";
+    DOUBT_GONE = "无法确认进程：没有使用这个编号的进程，原本的进程可能已经结束";
+    DOUBT_LATER = "无法确认进程：现在使用这个编号的进程，比这个连接项目更晚开始";
+    DOUBT_ANOTHER = "无法确认进程：原本的进程已经结束，这个编号换给了别的进程";
+    DOUBT_UNREAD = "无法确认进程：读不到进程或连接项目的开始时间";
+
+    SERVICES = "服务";
+    SERVICES_SEARCH = "搜索名称、说明、执行文件路径、进程名称或进程编号；最多 256 个字";
+    SERVICES_COUNT = "共 {} 个服务";
+    SERVICES_FOUND = "符合 {} 个，共 {} 个服务";
+    SERVICES_NONE = "Windows 没有回报任何服务";
+    SERVICES_NONE_READ = "没有读到任何服务，原因在下面";
+    SERVICES_NONE_FOUND = "没有符合条件的服务";
+    SEARCH_AND_FILTER_CLEAR = "清除搜索和筛选";
+    SERVICES_WHAT = "这里列出 Windows 的服务，只供查看。不包含驱动程序，也不包含每位用户的服务所用的模板。目前账号没有权限查询的服务，Windows 会直接略过而不告知，所以清单可能不完整。要管理服务，可以使用 Windows 的“服务”工具；系统监控不会代为打开它。";
+    SERVICES_LACK = "服务清单{}";
+    SERVICE_CONFIGS_LACK = "启动类型、说明、命令行和账号{}";
+    SERVICES_REFUSED = "有 {} 个服务的部分内容被 Windows 拒绝，管理员才看得到。";
+    SERVICE_DISPLAY = "显示名称";
+    SERVICE_NAME = "服务名称";
+    SERVICE_STATE = "状态";
+    SERVICE_START = "启动类型";
+    SERVICE_TRIGGER = "触发条件";
+    SERVICE_ABOUT = "说明";
+    SERVICE_COMMAND = "服务命令行";
+    SERVICE_ACCOUNT = "执行账号";
+    SERVICE_KIND = "执行方式";
+    NO_DISPLAY = "没有显示名称，这是服务名称";
+    SERVICE_RUNNING = "执行中";
+    SERVICE_STOPPED = "已停止";
+    SERVICE_STARTING = "正在启动";
+    SERVICE_STOPPING = "正在停止";
+    SERVICE_RESUMING = "正在继续";
+    SERVICE_PAUSING = "正在暂停";
+    SERVICE_PAUSED = "已暂停";
+    START_AUTOMATIC = "自动";
+    START_LATE = "自动（延迟启动）";
+    START_MANUAL = "手动";
+    START_DISABLED = "停用";
+    HAS_TRIGGER = "有触发条件";
+    HAS_NO_TRIGGER = "没有";
+    TRIGGER_WHAT = "有触发条件的服务，可能不依启动类型执行。";
+    KIND_OWN = "由独立进程执行";
+    KIND_SHARED = "由共用进程执行";
+    KIND_EITHER = "登记为独立和共用进程都可以";
+    SERVICE_GONE = "已移除";
+    SERVICE_LOST = "选取的服务已移除：{}";
+    SERVICE_NOT_CHOSEN = "不能选取：这个服务已移除";
+    SERVICE_NOTHING_CHOSEN = "还没有选取服务";
+    SERVICES_ONLY_RUNNING = "只看执行中";
+    SERVICES_ONLY_STOPPED = "只看已停止";
+    NOT_COPIED_SERVICE = "没有复制：“{}”可能含有密码或个人信息，系统监控不提供复制它的方式";
+    GO_TO_PROCESS = "前往进程";
+    GO_TO_PROCESS_NOT = "不能前往进程：{}";
+    GOING_TO_PROCESS = "正在核对进程…";
+    PROCESS_NOT_ITS = "没有前往进程：它已经不在原本显示的那个进程里，请看更新后的清单";
+    PROCESS_NOT_SAME = "没有前往进程：它已经结束，或编号换给了别的进程";
+    PROCESS_NOT_SURE = "没有前往进程：无法确认现在是不是同一个进程";
+    PROCESS_NOT_LISTED = "没有选取进程：进程页已暂停，暂停时的清单里没有它。继续更新后再试一次";
+    PROCESS_NOT_THERE = "没有选取进程：清单里没有它";
+    SERVICE_NOT_LISTED = "没有选取服务：服务页已暂停，暂停时的清单里没有它。继续更新后再试一次";
+    SERVICE_NOT_THERE = "没有选取服务：它已移除";
+    SERVICES_OF = "{} 个服务";
+    SERVICES_OF_PROCESS = "这个进程正在执行的服务";
+    SERVICES_OF_NONE = "Windows 没有回报这个进程在执行任何服务";
+    SERVICES_OF_MORE = "{}，还有 {} 个。按 Enter 在详细资料里看全部";
+    SERVICES_OF_LIST = "服务：{}";
+    SERVICES_OF_LACK = "服务标示{}";
+    SERVICE_GO = "按 Enter 或“前往服务”，在服务页查看它";
+    GO_TO_SERVICE = "前往服务";
+    GO_TO_SERVICE_NOT = "没有选取服务：服务清单{}";
+    GO_TO_SERVICE_GONE = "没有前往服务：选取的服务已经不在这个进程里，请先选取另一个";
+    NOT_COPIED_SERVICE_GONE = "没有复制：选取的服务已经不在这个进程里，请先选取另一个";
+    SERVICE_NTH = "服务 {}";
+    SERVICE_NAME_IS = "，服务名称 ";
+    SERVICE_STATE_IS = "，{}";
+    NO_SERVICES = "没有";
+
+    LINKS = "连接";
+    LINKS_SEARCH = "搜索进程名称或 IP 地址，数字也比对进程编号和端口；最多 256 个字";
+    LINKS_COUNT = "共 {} 个连接项目";
+    LINKS_FOUND = "符合 {} 个，共 {} 个连接项目";
+    LINKS_NONE = "目前没有连接项目";
+    LINKS_NONE_READ = "没有读到任何连接项目，原因在下面";
+    LINKS_NONE_FOUND = "没有符合条件的连接项目";
+    LINKS_WHAT = "清单是每次更新当下的内容，存在时间比更新间隔短的连接可能不会出现。不包含虚拟机、容器等有自己网络的环境里面的连接。清单不代表连接是否安全。";
+    LINKS_ONLY_TCP = "只看 TCP";
+    LINKS_ONLY_UDP = "只看 UDP";
+    LINKS_ONLY_LISTENING = "只看监听";
+    LINKS_ONLY_CONNECTED = "只看已连接";
+    LINK_PROTOCOL = "协议";
+    LINK_LOCAL = "本机地址和端口";
+    LINK_REMOTE = "远程地址和端口";
+    LINK_STATE = "状态";
+    LINK_LOCAL_ADDRESS = "本机地址";
+    LINK_LOCAL_PORT = "本机端口";
+    LINK_REACH = "接受范围";
+    LINK_REMOTE_ADDRESS = "远程地址";
+    LINK_REMOTE_PORT = "远程端口";
+    LINK_CREATED = "开始时间";
+    LINK_SERVICES = "这个进程的服务";
+    LINK_OWNER = "进程对应";
+    LINK_NAME = "{} {}";
+    LINK_NAME_BOTH = "{} {} 到 {}";
+    LINK_TIMES = "{} 笔相同";
+    LINK_GONE = "已不在清单中";
+    LINK_LOST = "选取的连接项目已不在清单中：{}";
+    LINK_NOT_CHOSEN = "不能选取：这个连接项目已不在清单中";
+    LINK_NOTHING_CHOSEN = "还没有选取连接项目";
+    REACH_ALL = "所有接口";
+    REACH_OWN = "只限本机";
+    REACH_ONE = "特定地址";
+    REACH_WHAT = "这不代表防火墙允许从外面连进来。";
+    OWNER_BY_TIME = "依时间先后推定";
+    OWNER_WHAT = "系统时间曾经往回调整，而且编号已换给别的进程时，可能标到错误的进程。";
+    LINK_OF_SEVERAL = "这个进程执行两个以上的服务，无法得知是哪一个服务使用这个连接。";
+    TCP_CLOSED = "已关闭";
+    TCP_LISTEN = "监听";
+    TCP_SYN_SENT = "正在连接";
+    TCP_SYN_RECEIVED = "收到连接请求";
+    TCP_ESTABLISHED = "已连接";
+    TCP_FIN_WAIT_1 = "正在关闭（等待对方确认）";
+    TCP_FIN_WAIT_2 = "正在关闭（等待对方关闭）";
+    TCP_CLOSE_WAIT = "对方已关闭，等待本机程序关闭";
+    TCP_CLOSING = "双方同时关闭";
+    TCP_LAST_ACK = "等待最后确认";
+    TCP_TIME_WAIT = "等待超时";
+    TCP_DELETE = "正在删除";
+    COPY_REMOTE = "复制远程地址";
+    COPY_REMOTE_NOT = "不能复制远程地址：{}";
+    COPIED_REMOTE = "已复制远程地址";
+    NOT_COPIED_LOCAL = "没有复制：本机地址不能单独复制";
+    NOT_COPIED_REMOTE = "没有复制：一般复制不包含 IP 地址。需要时，请使用详细资料里的“复制远程地址”";
+    NOT_COPIED_NO_REMOTE = "没有复制：这个连接项目没有远程地址";
+
     CLAIMED = "文件自己宣称，未经验证";
+    /// What became of something that is looked at closer, and when that was found.
+    GONE_SINCE = "{}（{} 发现）";
     HAS_ENDED = "已结束（{} 发现）";
     IS_UNSURE = "无法确认是不是同一个进程，已停止更新（{} 发现）";
     GO_TO_PARENT = "前往父进程";
@@ -540,6 +690,14 @@ words! {
     ORDER_WHAT = "没有值的一律排在最后。";
     FALLING = "由大到小";
     RISING = "由小到大";
+    SERVICES_PAGE = "服务页";
+    SERVICES_SORT = "服务页排序的栏位";
+    SERVICES_SORT_WHAT = "服务页依哪一栏排序。";
+    SERVICES_ORDER = "服务页排序的方向";
+    LINKS_PAGE = "连接页";
+    LINKS_SORT = "连接页排序的栏位";
+    LINKS_SORT_WHAT = "连接页依哪一栏排序。";
+    LINKS_ORDER = "连接页排序的方向";
     PROCESSES_PAGE = "进程页";
     COLUMNS = "进程页的栏位";
     COLUMNS_WHAT = "名称一定会显示。命令行只在详细资料里显示。";
@@ -559,13 +717,63 @@ words! {
     UNSAVED = "尚未保存";
     LOCKED = "设置已锁定，现在不能修改。";
     IS_NOW = "{}，目前是{}";
+    /// Between two sentences.
+    NEXT = "\n";
+    NEWS_GIVEN_UP = "消息太多，有 {} 条没有读出。";
     LIST = "、";
 
+    // The background, the start with Windows, and the keys (09).
+    MENU_OPEN = "打开";
+    MENU_BACKGROUND = "后台运行设置";
+    MENU_END = "完全结束";
+    TRAY_OPEN = "系统监控：主窗口已开启";
+    TRAY_BACKGROUND = "系统监控：后台运行中";
+    THREE = "后台运行、开机启动与快捷键";
+    ON = "开启";
+    OFF = "关闭";
+    NOW_IS = "目前：{}";
+    BACKGROUND = "后台运行";
+    BACKGROUND_WHAT = "开启后，关闭主窗口时系统监控不结束，只在任务栏的通知区域留下图标；Windows 可能把它收在“显示隐藏的图标”里。FinalTools 启动时，系统监控也会直接在后台启动，不打开窗口。在后台时不读取进程、效能、服务和连接的数据。要完全结束，请在图标上按右键，选“完全结束”；这里的开关不会因此改变，下次 FinalTools 启动时还是会启动。";
+    BACKGROUND_NONE = "不可用：这个版本的 FinalTools 还不能让插件留在后台，请先更新 FinalTools";
+    BACKGROUND_ASKED = "正在等 FinalTools 回应";
+    BACKGROUND_COMING = "已开启，正在等 Windows 建立图标";
+    BACKGROUND_FAILED = "已开启，但现在无法使用：Windows 一直没能在通知区域建立图标。关闭主窗口后，系统监控就会结束；下次启动时会再试";
+    BACKGROUND_ADMINISTRATOR = "已开启，但以管理员身份运行时没有作用：没有图标，关闭主窗口后就完全结束。从开始菜单以一般权限重新启动 FinalTools，再打开系统监控，就会恢复";
+    BACKGROUND_NOT_DONE = "FinalTools 没有照做，后台运行维持原样，请再试一次";
+    BACKGROUND_NOTICE = "现在无法使用后台运行：Windows 一直没能在通知区域建立图标。关闭主窗口后，系统监控就会结束。设置没有改变，下次启动时会再试。";
+    AUTOSTART = "开机启动";
+    AUTOSTART_NONE = "不可用";
+    AUTOSTART_WHAT = "插件版没有自己的开机启动项：插件的程序文件放在一般权限可以修改的位置，登记成登录时执行并不安全，要由安装的版本提供。如果 FinalTools 设为随登录启动，而且上面的后台运行已开启，系统监控会随着它在后台运行。那时如果读不到设置，或 FinalTools 以管理员身份运行，系统监控就不会启动，也不会打开窗口。";
+    SHORTCUT = "快捷键";
+    SHORTCUT_WHAT = "不论正在使用哪个程序，按下这组按键就叫出系统监控的主窗口，不做其他事。系统监控运行期间，其他程序收不到这组按键；系统监控没有运行时，它没有作用。系统监控只向 Windows 登记这一组按键，不监看键盘。";
+    SHORTCUT_UNUSABLE = "{}，目前无法使用：{}";
+    SHORTCUT_CHANGE = "改选";
+    SHORTCUT_ANOTHER = "选择一组按键";
+    SHORTCUT_HOW = "要有 Ctrl、Alt、Shift 其中至少两个，再加上一个英文字母、数字或 F1～F11。可以在栏位里直接按下，也可以从清单选择。已被其他程序登记的组合可能不会送到栏位，这时请改用清单。";
+    SHORTCUT_FIELD = "按下想用的组合";
+    SHORTCUT_FIELD_WHAT = "只有停在这个栏位时才接收按键。按 Tab、Shift+Tab 或 Esc 离开。";
+    SHORTCUT_LIST = "从清单选择";
+    SHORTCUT_WITH = "先选 Ctrl、Alt、Shift";
+    SHORTCUT_KEY = "再选另一个按键，选了就登记";
+    SHORTCUT_DONE = "快捷键已改为 {}";
+    SHORTCUT_USABLE = "{} 现在可以使用了";
+    SHORTCUT_OFF = "快捷键已关闭";
+    KEYS_NOT_THESE = "没有采用刚才的组合：{}。原来的设置不变。";
+    KEYS_NOT = "没有采用 {}：{}。原来的设置不变。";
+    KEYS_WRITE = "在目前安装的键盘布局里，它会输入“{}”，用了就打不出来，请改选";
+    KEYS_TOO_FEW = "要有 Ctrl、Alt、Shift 其中至少两个";
+    KEYS_OTHER = "另一个按键要是英文字母、数字或 F1～F11";
+    KEYS_F12 = "F12 由 Windows 保留";
+    KEYS_WINDOWS = "含有 Windows 标志键的组合由 Windows 保留";
+    KEYS_TAKEN = "这组按键已被 Windows 或其他程序使用，无法得知是哪一个，请改选";
+    KEYS_REFUSED = "Windows 没有登记这组按键，原因不明";
+
     RESET = "重置所有设置";
-    RESET_WHAT = "让所有设置回到默认值。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
+    RESET_WHAT = "让所有设置回到默认值，后台运行和快捷键也会关闭；开机启动目前不可用，不会改变。历史记录会关闭，已有的记录都留着。启动项的状态、停用记录、诊断记录、保留的原件和窗口大小不受影响。";
     RESET_ASK = "重置所有设置？";
-    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
+    RESET_ASK_WHAT = "所有设置都会回到默认值，而且无法复原。后台运行和快捷键也会关闭，快捷键的组合不保留；开机启动目前不可用，不会改变。历史记录会关闭，保留范围回到默认值，已有的记录都留着。启动项的状态、停用记录、诊断记录、保留的原件和窗口状态不变。";
     RESET_DONE = "所有设置都已回到默认值";
+    RESET_BUT_BACKGROUND = "其他设置都已回到默认值，但 FinalTools 没有照做，后台运行还开着；请再关闭一次";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
 
     DATA = "数据";
@@ -647,6 +855,7 @@ words! {
     INFO_PROGRAM = "系统监控 {}，Windows 组建 {}，{}";
     INFO_SETTING = "{}：{}";
     INFO_LOCKED = "设置：已锁定";
+    INFO_HISTORY = "历史记录：{} 笔，共 {}。{}";
     INFO_UNSAVED = "尚未保存的设置：{} 项";
     INFO_LOG = "诊断记录：{} 个文件，共 {}。最近的事件（时间是 UTC）：";
     INFO_NO_LOG = "诊断记录：无法取得";
@@ -655,6 +864,193 @@ words! {
     INFO_TEXT = "诊断信息全文";
     INFO_COPIED = "诊断信息已复制";
     INFO_NOT_COPIED = "没有复制：剪贴板正被其他程序使用，请再试一次";
+
+    // The history (10).
+    HISTORY_PAGE = "历史";
+    HISTORY = "历史记录";
+    HISTORY_WHAT = "开启后，每分钟把整台电脑的概况保存在这台电脑上：处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值与最大值，以及当时最忙的进程的名称、编号和建立时间。不保存命令行、环境变量、窗口标题、路径、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号，也不保存服务和连接。内容没有加密，只有目前的账号可以读取。主窗口开着或最小化时都记录；没有主窗口时，只有上面的后台运行也已开启、而且系统监控正在后台，才继续记录。关闭后立即停止，已有的记录都留着。";
+    HISTORY_OFF = "关闭";
+    HISTORY_ON = "开启";
+    HISTORY_WHERE = "放在 {}";
+    KEEP = "保留范围";
+    KEEP_WHAT = "以实际记录的时间计算，不是日历天数：每天只使用 8 小时的电脑，30 天份约等于 90 个日历天。超出时自动删除最旧的，每次最多 1 小时；要删除更多时会先问你。合计不超过 200 MB，先达到这个上限时，实际能保留的比选择的少。";
+    KEEP_7 = "7 天份（168 小时）";
+    KEEP_30 = "30 天份（720 小时）";
+    KEEP_90 = "90 天份（2,160 小时）";
+    KEEP_SAVED = "保留范围已改为 {}";
+    KEEP_NOT_SAVED = "保留范围没有改变：{}。没有删除任何记录，需要时请再选一次。";
+    KEEP_SUBSTITUTE = "目前用的是默认的保留范围，不是你选的，所以不会自动删除任何记录。选择一个保留范围后才恢复。";
+
+    /// How much was recorded.
+    HOURS = "{} 小时";
+    HOURS_MINUTES = "{} 小时 {} 分钟";
+    DAYS = "{} 天";
+    DAYS_HOURS = "{} 天 {} 小时";
+
+    HISTORY_NONE = "还没有历史记录";
+    HISTORY_ABOUT = "历史记录每分钟保存一笔整台电脑的概况，让你回头查看某个时间的状况和当时最忙的进程。它默认关闭，和效能页的曲线是两份独立的数据。";
+    HISTORY_TO_SETTINGS = "前往设置";
+    HISTORY_FIRST_SOON = "开启后 2 分钟内会出现第一笔";
+    HISTORY_GO = "查看历史";
+    RECORDS = "正在记录";
+    RECORDS_NOT = "没有在记录：{}";
+    RECORDS_WAIT = "正在记录。有 {} 笔还在内存里等待保存：存放历史记录的磁盘在休眠，或者没有其他程序在使用，系统监控不会为了保存而唤醒它。最多等 60 笔，再多时放弃最旧的。";
+    STOP_OFF = "历史记录已关闭";
+    STOP_SETTINGS = "暂时读不到历史记录的设置";
+    STOP_LOCKED = "历史记录已锁定";
+    STOP_FULL = "已达到 200 MB 的空间上限，而且现在不能自动删除旧的记录";
+    STOP_FAILED = "无法保存，{}。每分钟会再试一次，已有的记录不变";
+    STOP_BUSY = "暂时读不到历史记录，{}。会自动再试，已有的记录不变";
+    HISTORY_IS = "最早 {}，最新 {}；共记录 {}，占用 {}";
+    HISTORY_STAYS = "已有的 {}都还在，仍然可以查看，也可以在这里清除。";
+    HISTORY_SHORT = "空间上限先到：在 200 MB 之内，目前只能保留约 {}，比选择的保留范围少。";
+    HISTORY_READING = "正在读取历史记录…";
+    HISTORY_BUSY = "暂时读不到历史记录：{}。会自动再试，已有的记录不变。";
+    HISTORY_BROKEN = "历史记录有损坏或无法辨认的部分，已经锁定：不写入、不删除，也不修改原件。仍能辨认的部分可以查看。可以先不处理，其他功能照常。";
+    HISTORY_NEWER = "历史记录可能来自较新的版本，已经锁定：不写入、不删除，也不修改原件。仍能辨认的部分可以查看。可以先不处理，其他功能照常。";
+    HISTORY_LOCKED_NOTICE = "历史记录已锁定，没有在记录。原来的内容没有改变，可以在历史页处理。";
+    HISTORY_STOPPED_NOTICE = "历史记录没有在记录：{}。";
+    HISTORY_GOES_ON = "历史记录已恢复记录";
+
+    OVER_RANGE = "有较旧的记录超出保留范围，尚未删除。";
+    OVER_SPACE = "有较旧的记录超出空间上限，尚未删除。";
+    OVER_LARGEST = "最大的保留范围也放不下全部的记录，所以它们继续留着，等你确认。";
+    OVER_LOOK = "查看并确认删除";
+    OVER_WIDEN = "改为较大的保留范围：{}";
+    OVER_WIDEN_NONE = "改为较大的保留范围";
+    OVER_IS_LARGEST = "已经是最大的保留范围";
+    OVER_SETTINGS_LOCKED = "设置已锁定，要先在上方的提醒里选择怎么恢复设置";
+
+    HISTORY_CLEAR = "清除所有历史记录";
+    HISTORY_CLEAR_LOCKED = "历史记录已锁定，不能清除；可以改用“保留原件并重新开始记录”";
+    HISTORY_DELETE_ASK = "删除较旧的历史记录？";
+    HISTORY_DELETE_WHAT = "会删除从 {} 到 {} 的记录，共 {}，约 {}。删除后留下 {}。无法复原。";
+    HISTORY_DELETE_SETS = "目前用的是默认的保留范围。确认后，会先把 {} 保存为你的选择，保存成功才开始删除。";
+    HISTORY_DELETE_NARROWS = "确认后，会先把保留范围保存为 {}，保存成功才开始删除。";
+    HISTORY_DELETE_CONFIRM = "删除较旧的 {}";
+    HISTORY_CLEAR_ASK = "清除所有历史记录？";
+    HISTORY_CLEAR_WHAT = "会删除从 {} 到 {} 的所有记录，共 {}，占用 {}。无法复原。确认框开着期间新增的记录会留着。";
+    HISTORY_CLEAR_NOT_ORIGINALS = "不包含保留的 {} 份历史记录原件，它们可以在设置页清除。";
+    HISTORY_CLEAR_CONFIRM = "清除全部 {}";
+    HISTORY_DELETED = "已删除较旧的 {}，留下 {}";
+    HISTORY_CLEARED = "历史记录已清除";
+    HISTORY_NOTHING_OVER = "现在没有需要删除的记录";
+    HISTORY_NOTHING = "现在没有历史记录可以清除";
+    HISTORY_CHANGED = "没有删除：列出的那一段已经改变。请再查看一次。";
+    HISTORY_CHANGED_AGAIN = "列出的那一段已经改变，所以没有删除。下面是现在的内容。";
+    HISTORY_CHANGED_ORIGINALS = "没有重新开始：保留的原件已经改变。请再选一次。";
+    HISTORY_LEFT = "没有全部删除：要删除的还剩 {}，{}。可以再试一次。";
+    HISTORY_NOT_LOCKED = "没有删除：历史记录已锁定";
+    HISTORY_NOT_BUSY = "没有删除：暂时读不到历史记录，{}";
+
+    HISTORY_RESTART = "保留原件并重新开始记录";
+    HISTORY_RESTART_ASK = "重新开始记录？";
+    HISTORY_RESTART_WHAT = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的一份：{}（{}），无法复原。目前保留的有 {} 份，共 {}。";
+    HISTORY_RESTART_CONFIRM = "删除最旧的一份并重新开始";
+    HISTORY_RESTART_WHAT_SOME = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的 {} 份：{}（共 {}），无法复原。目前保留的有 {} 份，共 {}。";
+    HISTORY_RESTART_CONFIRM_SOME = "删除最旧的 {} 份并重新开始";
+    HISTORY_RESTARTED = "已经重新开始。原件保留在 {}，大小 {}。";
+    HISTORY_RESTARTED_LEFT = "要删除的旧原件没有全部删除，{}。可以在设置里清除。";
+    HISTORY_NOT_RESTARTED = "没有重新开始：无法另外保留原件。{}。历史记录和已有的原件都没有改变。";
+    HISTORY_ORIGINALS = "保留的历史记录原件";
+    HISTORY_ORIGINALS_WHAT = "历史记录损坏或无法辨认时，可以选择另外保留原件再重新开始，最多 3 份。";
+    HISTORY_ORIGINALS_CLEAR = "清除历史记录原件";
+    HISTORY_ORIGINALS_ASK = "清除所有历史记录原件？";
+    HISTORY_ORIGINALS_CLEAR_WHAT = "会删除以下 {} 份原件，共 {}，无法复原。目前的历史记录不变。";
+    HISTORY_ORIGINALS_CLEARED = "历史记录原件已清除";
+    HISTORY_ORIGINALS_NOT = "没有清除历史记录原件：{}";
+    HISTORY_ORIGINALS_LEFT = "还有 {} 份历史记录原件没能删除：{}";
+
+    // Looking back.
+    HISTORY_ASLEEP = "存放历史记录的磁盘正在休眠。读取会唤醒它。";
+    HISTORY_WAKE = "仍要读取";
+    SPAN = "长度";
+    SPAN_HOUR = "1 小时";
+    SPAN_DAY = "24 小时";
+    SPAN_WEEK = "7 天（168 小时）";
+    SPAN_ALL = "全部";
+    SPAN_WHAT = "以记录的时间计算，从最新一笔往前";
+    EARLIEST = "最早";
+    GO_EARLIER = "更早";
+    LATER = "更晚";
+    NEWEST = "最新";
+    IS_EARLIEST = "已经在最早的位置";
+    IS_NEWEST = "已经在最新的位置";
+    HISTORY_ITEMS = "历史项目";
+    IS_NOT_THERE = "目前没有接上";
+    MAYBE_THERE = "还不确定目前有没有接上";
+    HISTORY_AVERAGE = "平均值";
+    HISTORY_MOST = "最大值";
+    HISTORY_IN_USE = "使用中的内存";
+    HISTORY_READ = "读取";
+    HISTORY_WRITTEN = "写入";
+    HISTORY_CARD_MEMORY = "专用显存";
+    HISTORY_CHARGE = "剩余百分比";
+    HISTORY_GAP_IS = "斜线是没有数值的时段，不是 0。超过 1 小时的缩成固定宽度。";
+    HISTORY_MARKS = "竖线顶端的实心方块是重新开机，空心方块是系统时间改变。";
+    HISTORY_HOW = "这些是过去的记录。用左右方向键逐笔查看，Home 和 End 到这段范围的两端；也可以在曲线上点选。";
+    HISTORY_NOT_ALL = "名称里的账号名称、电脑名称和 IP 地址，在保存时就已换成代称。";
+    HISTORY_FROM_TO = "{} 至 {}";
+    /// What there is of a line in what is shown.
+    HISTORY_SUMMARY = "平均值最低 {}，最大值最高 {}（{}）";
+    HISTORY_NO_VALUES = "这段范围没有数值";
+    HISTORY_NO_GAPS = "没有缺口";
+    HISTORY_GAPS = "缺口合计 {}";
+    HISTORY_UNSURE = "另有 {} 处缺口长度无法确认";
+    LENGTH_UNSURE = "长度无法确认";
+    HISTORY_BATTERY = "这段范围最后的电池状态：{}";
+    HISTORY_BATTERY_ALSO = "期间也出现过：{}";
+    CHARGE_CHANGED = "这一分钟内改变过";
+    CHARGE_UNKNOWN = "状态不明";
+
+    TIMELINE = "时间轴";
+    TIMELINE_WHAT = "这段范围里的每一段记录与缺口，依记录的先后排列";
+    TIMELINE_PART = "{} 至 {}，记录 {}";
+    TIMELINE_GAP = "缺口 {}：{}";
+    TIMELINE_LOST = "无法读取：约 {} 笔";
+    TIMELINE_LOST_ALL = "无法读取";
+    RESTARTED_HERE = "重新开机";
+    CLOCK_SET_HERE = "系统时间改变";
+
+    HISTORY_CHOSEN = "选取的一笔";
+    HISTORY_PAST = "过去的记录";
+    HISTORY_AT = "{}，过去的记录";
+    HISTORY_VALUE = "平均 {}，最大 {}";
+    HISTORY_SECONDS = "只有 {} 秒有数值";
+    HISTORY_ALL_SECONDS = "{} 秒都有数值";
+    HISTORY_ONLY = "这一笔只有 {} 秒";
+    HISTORY_OF = "总量 {}";
+    HISTORY_PARTIAL = "有接口的数值没有计入";
+    HISTORY_GAP = "缺口：{}";
+    HISTORY_GONE = "选取的那一笔已经删除，所以不再选取任何一笔。";
+    HISTORY_NOT_CHOSEN = "还没有选取任何一笔";
+    WHY_NOT_RUNNING = "系统监控没有在运行";
+    WHY_HISTORY_OFF = "历史记录已关闭";
+    WHY_SLEPT = "电脑在睡眠";
+    WHY_DEVICE_ASLEEP = "设备休眠中";
+    WHY_NO_VALUE = "无法取得";
+    WHY_NOT_SAVED = "无法保存";
+    WHY_NO_SETTINGS = "设置无法读取";
+    WHY_LOCKED = "历史记录锁定";
+    WHY_UNKNOWN = "原因不明";
+    WHY_ABSENT = "无法取得：当时没有接上，或还认不出是哪一个";
+    WHY_UNREADABLE = "无法读取";
+    WHY_NOT_LOADED = "正在载入…";
+
+    BUSIEST = "当时最忙的进程";
+    BUSIEST_WHAT = "各项依这一分钟的平均值列出最高的 5 个。只供回顾，不能从这里结束或前往进程。存在时间短于读取间隔（10 秒）的进程可能不出现。";
+    BUSIEST_PROCESSOR = "处理器";
+    BUSIEST_MEMORY = "内存（专用工作集）";
+    BUSIEST_MOVED = "读写";
+    BUSIEST_NONE = "没有可以列出的进程";
+    BUSIEST_UNCOUNTED = "有 {} 个进程没有计入";
+    BUSY_ONE = "编号 {}，建立于 {}，{}";
+    BUSY_BOOT = "第 {} 次开机";
+    BUSY_BOOTS = "开机次序从现有记录里最早的一次算起；这一笔的那次开机始于 {}。";
+    NO_NAME = "名称没有保存";
+
+    PRIVACY_HISTORY = "历史记录：开启后，每分钟一笔（{}）。内容是处理器、内存、磁盘、硬件网络接口、显卡和电池的平均值、最大值和有数值的秒数，设备的名称，以及处理器、内存、读写各最忙的 5 个进程的名称、编号、建立时间、是哪一次开机和用量。设备另外用一个还原不出序号或网卡地址的数字来认出是不是同一个。名称里的账号名称、电脑名称和 IP 地址在保存前就换成代称；不检查名称里是否写了命令，刚好有时会照原样保存。不保存命令行、环境变量、窗口标题、账号、电脑名称、IP 地址、网卡地址、无线网络名称、磁盘序号、进程的路径、说明和公司，也不保存服务和连接。没有加密。超过你选的保留范围或 200 MB 时，自动删除最旧的，每次最多 1 小时；可以在历史页和设置页全部清除。";
+    PRIVACY_HISTORY_KEPT = "历史记录的原件：历史记录损坏或无法辨认、而你选择重新开始时，另外保留的原件，最多 3 份（{}）。可以在设置页全部清除。";
 
     // Privacy.
     PRIVACY_NOTHING_SENT = "不送出任何数据";
@@ -669,12 +1065,15 @@ words! {
     PRIVACY_STARTUP = "停用记录：由系统监控停用的启动项的原名、来源、停用时间、停用前后 Windows 保存的启用状态，以及一个用来核对内容有没有改变的摘要（{}）。原名会照样保留，即使里面刚好有账号名称或命令；不含启动命令、路径和文件内容，也不能从摘要还原出来。重新启用后就删除。";
     PRIVACY_LOG = "诊断记录：时间、事件种类和错误代码（{}）。合计不超过 10 MB，超过时先删最旧的；可以在设置页全部清除。";
     PRIVACY_KEPT = "保留的原件：无法辨认的设置和停用记录，各最多 3 份（{}）。可以在设置页全部清除。";
-    PRIVACY_RUNNING = "运行标记：这次运行的进程编号和开始时间，以及打开它的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
-    PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了。";
+    PRIVACY_RUNNING = "运行标记：这次运行的两个进程（图标和主窗口）的编号和开始时间，以及打开它们的 FinalTools 的进程编号和开始时间（{}），用来知道上次有没有正常结束。正常关闭时删除。";
+    PRIVACY_CURVES = "效能页的曲线不保存：只在内存里，最多最近 10 分钟，关闭窗口后就没有了；和历史记录是两份独立的数据。";
+    PRIVACY_LINKS = "服务和连接不保存：只在看着的时候读取，消失后没有记录。IP 地址只照样显示，不查询它属于谁，也不查成名称。";
+    PRIVACY_BACKGROUND = "在后台时：没有开启历史记录时，只有任务栏的图标和快捷键，不读取进程、效能、服务或连接的数据，也不保存任何新的内容。开启历史记录时，每 10 秒读取一次记录需要的数据，每分钟保存一笔。";
+    PRIVACY_KEYS = "键盘：系统监控不监看键盘，也不记录按键。快捷键只向 Windows 登记你选的那一组，由 Windows 在它被按下时通知。选的组合保存在设置里，不写进诊断记录，也不放进诊断信息。";
     PRIVACY_DELETE = "怎么全部删除";
     PRIVACY_DELETE_WHAT = "从 FinalTools 移除系统监控时，会问你要保留还是删除这些数据。也可以随时关闭系统监控，再自己删除上面的文件夹。两种做法都不改变任何启动项：由系统监控停用的，仍然是停用。";
     PRIVACY_CLIPBOARD = "复制与记录";
-    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”，它不进入 Windows 的剪贴板历史记录，也不同步到其他设备。";
+    PRIVACY_CLIPBOARD_WHAT = "一般复制不包含命令行和账号，其他文字里的账号名称、电脑名称和 IP 地址会换成代称。一般复制和历史记录不检查名称等文字里是否写了命令；刚好有时，会照原样保留。要复制命令行，只能用详细资料里的“复制命令行”；要复制连接的远程地址，只能用详细资料里的“复制远程地址”。这两种都不进入 Windows 的剪贴板历史记录，也不同步到其他设备。服务的命令行和执行账号不能复制。";
 
     // As the plug-in is removed.
     REMOVE_TITLE = "移除系统监控";
@@ -689,7 +1088,7 @@ words! {
     REMOVE_KEEP = "保留数据";
     REMOVE_KEEP_WHAT = "留在 {}，重新安装后可以继续使用";
     REMOVE_DELETE = "删除数据";
-    REMOVE_DELETE_WHAT = "删除目前 Windows 账号的设置、窗口状态、停用记录、诊断记录和保留的原件，无法复原";
+    REMOVE_DELETE_WHAT = "删除目前 Windows 账号的设置、窗口状态、停用记录、历史记录、诊断记录和保留的原件，无法复原";
     REMOVE_OTHERS = "两种选择都不改变任何启动项。这台电脑如果有其他账号，它们也可能有由系统监控停用的启动项和自己的数据；这里没有列出，也不会删除。";
     REMOVE = "移除";
     REMOVE_DELETING = "正在删除数据";

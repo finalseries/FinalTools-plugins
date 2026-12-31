@@ -45,7 +45,11 @@ fn runs(of: &mut Own) -> bool {
 }
 
 fn ours() -> Arc<Ours> {
-    Arc::new(Ours::new(crate::system::host_process().map(|p| p.id)))
+    Arc::new(Ours::new(
+        crate::system::host_process().map(|p| p.id),
+        None,
+        None,
+    ))
 }
 
 fn planned(op: Op) -> Result<Plan, NoPlan> {

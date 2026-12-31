@@ -4,7 +4,7 @@ use std::net::Ipv6Addr;
 use std::ops::Range;
 
 use super::field::{before, missing, Cell, Field, Part};
-use crate::metrics::outside::{mark, Outside};
+use crate::metrics::outside::{mark, Outside, LONG};
 use crate::words::{self, Word};
 
 /// What is not to be copied, as far as this computer knows it by itself.
@@ -150,18 +150,15 @@ fn ends_name(c: Option<&char>) -> bool {
     c.is_none_or(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
 }
 
-/// The text as it is shown, with other words for the names in it, and how many there were. It is looked for them in what
-/// came, not in the marks.
-fn redacted(of: &Outside, names: &Names) -> (String, usize) {
-    let all = of.letters();
-    let text: Vec<char> = all.iter().map(|(c, _)| *c).collect();
-    let mut found = folders(&text, names);
+/// Where names are in what came, the first of them first.
+fn found(text: &Letters, names: &Names) -> Vec<Replaced> {
+    let mut found = folders(text, names);
     let is_free = |found: &[Replaced], at: &Range<usize>| {
         found
             .iter()
             .all(|(f, _)| f.end <= at.start || at.end <= f.start)
     };
-    for host in hosts(&text) {
+    for host in hosts(text) {
         if is_free(&found, &host) {
             found.push((host, Instead::Computer));
         }
@@ -172,16 +169,12 @@ fn redacted(of: &Outside, names: &Names) -> (String, usize) {
         (&names.accounts, Instead::Account),
     ] {
         for name in names.iter().map(|n| letters(n)).filter(|n| !n.is_empty()) {
-            let at = (0..text.len()).filter(|at| begins(&text, *at, &name));
+            let at = (0..text.len()).filter(|at| begins(text, *at, &name));
             let at = at.map(|at| at..at + name.len());
-            others.extend(at.filter(|at| is_whole(&text, at)).map(|at| (at, instead)));
+            others.extend(at.filter(|at| is_whole(text, at)).map(|at| (at, instead)));
         }
     }
-    others.extend(
-        addresses(&text)
-            .into_iter()
-            .map(|at| (at, Instead::Address)),
-    );
+    others.extend(addresses(text).into_iter().map(|at| (at, Instead::Address)));
     // The longest, then by kind, then the first of them.
     others.sort_by_key(|(at, instead)| (std::cmp::Reverse(at.len()), *instead, at.start));
     for (at, instead) in others {
@@ -190,7 +183,42 @@ fn redacted(of: &Outside, names: &Names) -> (String, usize) {
         }
     }
     found.sort_by_key(|(at, _)| at.start);
+    found
+}
 
+/// The text with other words for the names in it and otherwise as it came, to be kept (SM-REQ-1011).
+pub fn kept(of: &Outside, names: &Names) -> Outside {
+    let all = of.letters();
+    let text: Vec<char> = all.iter().map(|(c, _)| *c).collect();
+    let mut next = found(&text, names).into_iter().peekable();
+    if next.peek().is_none() {
+        return of.clone();
+    }
+    let mut units = Vec::with_capacity(of.kept().len());
+    let mut at = 0;
+    while at < all.len() {
+        if let Some((range, instead)) = next.next_if(|(range, _)| range.start == at) {
+            units.extend(instead.text().encode_utf16());
+            at = range.end;
+            continue;
+        }
+        match all[at] {
+            // Half of a character.
+            (_, Some(unit @ 0xd800..0xe000)) => units.push(unit as u16),
+            (c, _) => units.extend_from_slice(c.encode_utf16(&mut [0; 2])),
+        }
+        at += 1;
+    }
+    let new = Outside::new(&units, LONG);
+    Outside::again(new.kept(), of.is_cut() || new.is_cut())
+}
+
+/// The text as it is shown, with other words for the names in it, and how many there were. It is looked for them in what
+/// came, not in the marks.
+fn redacted(of: &Outside, names: &Names) -> (String, usize) {
+    let all = of.letters();
+    let text: Vec<char> = all.iter().map(|(c, _)| *c).collect();
+    let found = found(&text, names);
     let mut out = String::with_capacity(text.len());
     let mut next = found.iter().peekable();
     let mut at = 0;
@@ -444,6 +472,21 @@ mod tests {
         names.accounts = vec!["USERPROFILE".into(), "U".into()];
         let of = redacted(&outside("C:\\Users\\mia\\x\u{202e}"), &names);
         assert_eq!(of, (r"%USERPROFILE%\x[U+202E]".into(), 1));
+    }
+
+    #[test]
+    fn what_is_kept_is_otherwise_as_it_came() {
+        let units = |text: &str| text.encode_utf16().collect::<Vec<_>>();
+        let of = |text: &[u16], is_cut| super::kept(&Outside::again(text, is_cut), &names());
+        let mut text = units("a\u{202e}\u{1f600} mia ");
+        text.push(0xd800);
+        let mut kept = units("a\u{202e}\u{1f600} <账号名称> ");
+        kept.push(0xd800);
+        assert_eq!(of(&text, true), Outside::again(&kept, true));
+        // Nothing to be replaced.
+        let text = [0xdc00, u16::from(b'x')];
+        assert_eq!(of(&text, false), Outside::again(&text, false));
+        assert_eq!(of(&units("PC"), false).shown(), "<电脑名称>");
     }
 
     #[test]

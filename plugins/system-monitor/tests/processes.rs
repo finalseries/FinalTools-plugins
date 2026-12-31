@@ -76,6 +76,7 @@ fn open(place: &Place, view: &str, sort: &str, with_all_columns: bool) -> Person
     place.put("settings.json", all.to_string().as_bytes());
     place.wish("clipboard");
     let person = place.open(exe());
+    person.is_the_active_one();
     person.presses(&t(words::PROCESSES));
     until("the list", LONG, || {
         (!rows(&person).is_empty()).then_some(())
@@ -631,6 +632,9 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
     let place = Place::new("many");
     let _made: Vec<Made> = (0..2000).map(|_| Made::new()).collect();
     let person = open(&place, "groups", "private", false);
+    // Bringing the window to the front can take Windows two seconds, which are not the plug-in's. The keys are given to the window
+    // wherever it is.
+    person.stays_back();
     let members = words::BESIDE.with(&[&words::MEMBERS.with(&["2000"])]);
     search_for(&person, "where");
     until("the group", LONG, || person.row(&members));
@@ -653,7 +657,16 @@ fn two_thousand_of_one_program_do_not_hold_the_person_up() {
         println!("round {round}");
         // The keyboard is at the list when a row was chosen.
         person.presses_row(&number(a_drawn_one(&person)));
-        person.key(HOME);
+        does(
+            "to the first",
+            &|| person.post(WM_KEYDOWN, HOME.into(), 1),
+            &|| chosen().is_some_and(|r| r.name.contains(&*members)),
+        );
+        // One that is chosen already would only be given the keyboard, and the window be brought to the front for it.
+        person.key(DOWN);
+        until("another", LONG, || {
+            chosen().filter(|r| !r.name.contains(&*members))
+        });
         does(
             "the group is chosen",
             &|| person.presses_row(&members),

@@ -39,6 +39,8 @@ fn sample() {
 struct Watch {
     hub: Hub,
     woken: Receiver<()>,
+    /// When updates were last waited for.
+    since: Instant,
 }
 
 impl Watch {
@@ -48,7 +50,8 @@ impl Watch {
         let hub = Hub::new(interval, move || {
             let _ = wake.lock().unwrap().send(());
         });
-        Watch { hub, woken }
+        let since = Instant::now();
+        Watch { hub, woken, since }
     }
 
     /// For that long, with `each` after every change.
@@ -81,16 +84,20 @@ impl Watch {
         }
     }
 
-    /// So many whole updates more.
+    /// It was asked for everything so many times more.
     fn updates(&mut self, many: u64) {
+        self.since = Instant::now();
         let to = self.hub.updates() + many;
         self.until(SECOND * 60, "updates", |hub, _| hub.updates() >= to);
     }
 
+    /// One that was read since then: while an answer is late the one before it is still shown, for as long as it holds.
     fn list(&mut self) -> List {
         let mut list = None;
+        let since = self.since;
         self.until(SECOND * 10, "a list", |hub, now| {
-            list = hub.processes.shown(now).value().cloned();
+            let is_new = hub.processes.read_at() >= since;
+            list = hub.processes.shown(now).value().filter(|_| is_new).cloned();
             list.is_some()
         });
         list.unwrap()
@@ -435,6 +442,8 @@ fn fails(source: &str, wishes: &Wishes) {
         .ok()
         .and_then(|l| l.parse().ok())
         .unwrap_or(9);
+    // Where there is no window at all, as on a desktop made for this test, Windows says that it could not list them.
+    let _window = Sample::new("windows=one");
     let mut watch = Watch::new(SECOND);
     let depends = |name: &str| hangs_on(source).iter().any(|s| name.starts_with(s));
     // A card that sleeps, or a processor that was not there, is missing without this.

@@ -83,6 +83,7 @@ fn has_nothing_it_should_not(exe: &Path) {
             "guard-critical",
             "end-ignored",
             "rights.txt",
+            "icon-fails",
         ] {
             assert!(!has(&program, wish), "{wish}");
         }
@@ -110,9 +111,9 @@ fn asks_before_it_goes(exe: &Path, data: &Data) {
 /// The names of the libraries it loads.
 fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     let person = open(exe);
-    let pid = person.pid;
+    let (pid, resident) = (person.pid, person.resident);
     let old = data.marks();
-    assert!(old >= 1);
+    assert!(old >= 2, "one of each process");
     person.presses(&words::ABOUT.text());
     let rights = if system::is_elevated() {
         words::ADMINISTRATOR_WHY
@@ -128,7 +129,8 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     assert_eq!(windows(pid), [person.window]);
     drop(other);
 
-    let loaded = modules(pid);
+    let mut loaded = modules(pid);
+    loaded.extend(modules(resident));
     let names: Vec<String> = loaded
         .iter()
         .map(|p| p.file_name().unwrap().to_string_lossy().to_lowercase())
@@ -138,12 +140,12 @@ fn is_one_window(exe: &Path, data: &Data) -> Vec<String> {
     }
     let beside = exe.parent().unwrap();
     let own: Vec<_> = loaded.iter().filter(|p| p.starts_with(beside)).collect();
-    assert_eq!(own.len(), 1, "{own:?}");
+    assert_eq!(own.len(), 2, "the program itself, twice: {own:?}");
 
     person.quits();
-    assert!(windows(pid).is_empty());
+    assert!(windows(pid).is_empty() && windows(resident).is_empty());
     // One that another process left stays for that one's next start.
-    assert_eq!(data.marks(), old - 1);
+    assert_eq!(data.marks(), old - 2);
     names
 }
 

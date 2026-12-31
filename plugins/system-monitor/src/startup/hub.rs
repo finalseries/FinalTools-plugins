@@ -23,7 +23,7 @@ pub const EVERY: Duration = Duration::from_secs(3);
 /// Files that said something are looked at again after so many times.
 const FILES: u64 = 20;
 /// So long at first it is waited for whether a disk is at work, which is not known at once.
-const PATIENCE: Duration = Duration::from_secs(3);
+pub const PATIENCE: Duration = Duration::from_secs(3);
 /// What could not be tidied up is tried again after that.
 const TIDY: Duration = Duration::from_secs(60);
 
@@ -422,7 +422,7 @@ fn together(of: Origin, found: Found, with: &With) -> Read {
 }
 
 /// Waits a little for an answer that is still to come, until then.
-fn patient(awake: Awake, until: Instant) -> Awake {
+pub fn patient(awake: Awake, until: Instant) -> Awake {
     Arc::new(move |volume| loop {
         match awake(volume) {
             Power::Unknown if Instant::now() < until => {
