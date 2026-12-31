@@ -151,7 +151,7 @@ impl Board {
         );
         let hint: SharedString = match &self.emudeck {
             Some(deck) => format!(
-                "也可以把游戏放进 EmuDeck 的文件夹：{}",
+                "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
                 deck.games.display()
             )
             .into(),
@@ -241,9 +241,16 @@ impl Board {
     }
 
     /// When it was played last, and for how long.
-    fn about(&self, game: usize) -> SharedString {
+    pub(super) fn about(&self, game: usize) -> SharedString {
         let kept = self.kept.games.get(&*self.games[game].id);
-        match kept.filter(|k| k.played > 0) {
+        let kept = kept.filter(|k| k.played > 0);
+        if let Some(away) = &self.games[game].found.away {
+            // How long it was played only its emulator knows.
+            let last = kept.map(|k| when::say(when::clock(k.played), when::clock(when::now())));
+            let last = last.map_or("还没打开过".into(), |last| format!("上次打开 {last}"));
+            return format!("{} · {last}", away.console).into();
+        }
+        match kept {
             Some(kept) => {
                 let (then, now) = (when::clock(kept.played), when::clock(when::now()));
                 let (last, long) = (when::say(then, now), when::long(kept.seconds));
@@ -257,7 +264,9 @@ impl Board {
         let Some(game) = self.game() else {
             return layer().into_any_element();
         };
-        let begins = if self.was_left(game) {
+        let begins = if self.games[game].is_away() {
+            "打开"
+        } else if self.was_left(game) {
             "继续"
         } else {
             "开始"

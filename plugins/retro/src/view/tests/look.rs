@@ -1,5 +1,5 @@
 //! Pictures of the window, for looking at it: drawn by the graphics card as they would be in the panel, and never on the screen.
-//! `FT_GAMES` is a folder with games, for none are in this repository.
+//! `FT_GAMES` is a folder with games, for none are in this repository. Without it `FT_DECK` is wanted.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -38,7 +38,9 @@ impl Look {
         let begin = Begin {
             folder: kept.0.clone(),
             remote: ft_plugin_guest::Host::default().remote(),
-            emudeck: None,
+            emudeck: std::env::var_os("FT_DECK").and_then(|deck| {
+                crate::find::EmuDeck::find(|name| (name == "APPDATA").then(|| (&deck).into()))
+            }),
             test: true,
         };
         let window = cx.update(|cx| {
@@ -217,18 +219,49 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
     println!("a picture of the wall: {:?}", sum / 60);
 }
 
+/// With the games of other consoles: `FT_DECK` is a folder like that of `APPDATA`, with an EmuDeck in it.
+async fn others(folder: PathBuf, cx: &mut AsyncApp) {
+    let kept = Temporary::new();
+    let look = Look::new(&kept, folder, cx).await;
+    look.covers(&kept.0.join("games"), cx).await;
+    look.shoot("others", cx).await;
+    look.shows("others-far", |b, cx| b.zoom(0.4, cx), cx).await;
+    look.shows("others-found", |b, cx| b.typed("playstation", cx), cx)
+        .await;
+    look.shows(
+        "others-one",
+        |b, cx| {
+            b.typed("robot", cx);
+            b.typed("", cx);
+            b.zoom(1., cx);
+        },
+        cx,
+    )
+    .await;
+    // Where it says that it begins.
+    let begins = |b: &mut Board, cx: &mut Context<Board>| {
+        let game = b.game().unwrap();
+        let name = b.games[game].found.name.clone();
+        b.say_for(Duration::from_secs(60), crate::view::starting(&name), cx);
+    };
+    look.shows("others-begins", begins, cx).await;
+}
+
 #[test]
 #[ignore = "writes pictures to the folder in FT_LOOK"]
 fn pictures() {
     let folder = PathBuf::from(std::env::var_os("FT_LOOK").expect("FT_LOOK is a folder"));
-    let games = PathBuf::from(std::env::var_os("FT_GAMES").expect("FT_GAMES is a folder"));
+    let games = std::env::var_os("FT_GAMES").map(PathBuf::from);
     let platform = gpui_platform_windows::WindowsPlatform::new(false).unwrap();
     Application::with_platform(Rc::new(platform))
         .with_assets(Icons)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             cx.spawn(async move |cx| {
-                all(folder, games, cx).await;
+                match games {
+                    Some(games) => all(folder, games, cx).await,
+                    None => others(folder, cx).await,
+                }
                 cx.update(|cx| cx.quit());
             })
             .detach();

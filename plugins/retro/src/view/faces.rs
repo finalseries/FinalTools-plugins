@@ -10,8 +10,8 @@ use image::{Frame, RgbaImage};
 use crate::kept::Face;
 use crate::picture::Picture;
 
-/// How many pictures are kept as they are on the disk, and how many that are ready to be painted beyond those that are seen.
-const READ: usize = 800;
+/// How many bytes of pictures are kept as they are on the disk, and how many that are ready to be painted beyond those that are seen.
+const READ: usize = 160 << 20;
 const READY: usize = 60;
 /// How many are made ready for one picture of the window. The others are as they were until the next.
 const AT_ONCE: usize = 10;
@@ -22,8 +22,8 @@ pub type Of = (Arc<str>, Face);
 struct One {
     /// None while it is read, and for one that is not there.
     picture: Option<Arc<Picture>>,
-    /// By how many times it is enlarged.
-    ready: Option<(usize, Arc<RenderImage>)>,
+    /// How much it is enlarged, by [`times`].
+    ready: Option<(i32, Arc<RenderImage>)>,
     /// When it was seen last.
     seen: u64,
 }
@@ -41,7 +41,11 @@ pub struct Faces {
     old: Vec<Arc<RenderImage>>,
 }
 
-pub fn ready(picture: &Picture, times: usize) -> Arc<RenderImage> {
+pub fn ready(picture: &Picture, times: i32) -> Arc<RenderImage> {
+    if times < 0 {
+        return ready(&picture.halved(), times + 1);
+    }
+    let times = times.max(1) as usize;
     let (wide, high) = (picture.width * times, picture.height * times);
     let pixels = RgbaImage::from_raw(wide as u32, high as u32, picture.enlarged(times));
     // As many bytes as it needs, always.
@@ -50,9 +54,15 @@ pub fn ready(picture: &Picture, times: usize) -> Arc<RenderImage> {
 }
 
 /// By how many times a picture is enlarged to be painted `high` points of the screen high: a little more than needed, for each
-/// of its points to be as large as the next.
-pub fn times(picture: &Picture, high: f32) -> usize {
-    (high / picture.height as f32).ceil().clamp(1., 6.) as usize
+/// of its points to be as large as the next. Below 0 it is how often one is halved: the graphics card looks only at the points
+/// next to where it paints, and of one that is much too large it would leave some out.
+pub fn times(picture: &Picture, high: f32) -> i32 {
+    let more = high / picture.height as f32;
+    if picture.is_art() {
+        more.log2().ceil().clamp(-4., 0.) as i32
+    } else {
+        more.ceil().clamp(1., 6.) as i32
+    }
 }
 
 impl Faces {
@@ -133,7 +143,8 @@ impl Faces {
                 }
             }
         }
-        if self.all.len() > READ {
+        let bytes = |one: &One| one.picture.as_ref().map_or(0, |p| p.points.len() * 4);
+        if self.all.values().map(bytes).sum::<usize>() > READ {
             self.all
                 .retain(|_, one| one.ready.is_some() || one.seen + 600 > turn);
         }
@@ -168,5 +179,22 @@ impl Faces {
         let one = self.all.entry(of).or_default();
         one.picture = picture;
         self.old.extend(one.ready.take().map(|(_, image)| image));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_is_a_little_larger_than_it_is_painted() {
+        let art = Picture::new(300, 440, |_, _| 0);
+        let own = Picture::new(240, 160, |_, _| 0);
+        for (high, of_art, of_own) in [(900., 0, 6), (440., 0, 3), (228., 0, 2), (220., -1, 2)] {
+            assert_eq!((times(&art, high), times(&own, high)), (of_art, of_own));
+        }
+        assert_eq!(times(&art, 60.), -2);
+        let size = |times| ready(&art, times).size(0).height.0;
+        assert_eq!([0, -1, -2].map(size), [440, 220, 110]);
     }
 }

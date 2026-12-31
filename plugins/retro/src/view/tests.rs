@@ -9,6 +9,7 @@ use gpui::{point, px, Entity, Modifiers, MouseButton, TestAppContext, VisualTest
 use own_window::hosted::LARGE;
 
 use super::{Begin, Board, Page};
+use crate::find::EmuDeck;
 use crate::hands::{Button, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::{Face, Folder, Kept, SPOTS};
@@ -36,10 +37,18 @@ struct Person<'a> {
 
 impl Person<'_> {
     fn new<'a>(own: &Temporary, cx: &'a mut TestAppContext) -> Person<'a> {
+        Person::with(own, None, cx)
+    }
+
+    fn with<'a>(
+        own: &Temporary,
+        emudeck: Option<EmuDeck>,
+        cx: &'a mut TestAppContext,
+    ) -> Person<'a> {
         let begin = Begin {
             folder: own.0.join("own"),
             remote: Default::default(),
-            emudeck: None,
+            emudeck,
             test: true,
         };
         // Other threads wake this one.
@@ -495,4 +504,70 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     person.does(|b, cx| b.open_keys(cx));
     person.does(|b, cx| b.reset_keys(cx));
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
+}
+
+#[gpui::test]
+fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    // Of the three consoles that are played here, one more.
+    fs::write(deck.games.join("gba/Mine.gba"), tiny::gba()).unwrap();
+    let mut person = Person::with(&own, Some(deck.clone()), cx);
+    assert_eq!(person.is(|b| b.games.len()), 8);
+
+    // They are found by their console, and by their own name first.
+    person.types("playstation");
+    assert_eq!(person.is(|b| b.matches.len()), 6);
+    person.types("psp");
+    let names = |b: &Board| -> Vec<String> {
+        let names = b.matches.iter().map(|n| b.games[*n].found.name.clone());
+        names.collect()
+    };
+    assert_eq!(person.is(names), ["second", "Tower & Sea: 塔"]);
+    person.types("tower");
+    let sea = person.is(|b| b.game().unwrap());
+    // Its cover is as wide as its picture is, and comes by itself.
+    assert!(person.is(|b| (b.games[sea].ratio() - 0.6).abs() < 0.01));
+    let id = person.is(|b| b.games[sea].id.clone());
+    person.until(|b| b.faces.is_ready(&(id.clone(), Face::Cover)));
+
+    // It is handed over once, however often is pressed. A test starts nothing, and says what it was asked for.
+    person.press("enter");
+    person.press("enter");
+    assert!(person.is(|b| b.session.is_none() && b.page == Page::Results));
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.starts_with("psp ")));
+    assert!(person.is(|b| b.said.clone().unwrap().ends_with("Tower & Sea.iso")));
+    let folder = Folder::new(&own.0.join("own"));
+    assert!(folder.read().games[&*id].played > 0);
+    person.types("");
+    assert!(person.is(|b| b.page == Page::Wall && b.game() == Some(sea)));
+    assert!(person.is(|b| !b.was_left(sea) && b.others(sea).is_empty()));
+    assert!(person.is(|b| b
+        .about(sea)
+        .starts_with("Sony PlayStation Portable · 上次打开 ")));
+
+    // As near as it gets, the wheel does not open another window.
+    person.does(|b, cx| b.zoom(NEAR, cx));
+    person.does(|b, _| b.starts = None);
+    let (x, y) = middle(LARGE);
+    for _ in 0..3 {
+        person.cx.simulate_event(gpui::ScrollEvent {
+            position: point(px(x), px(y)),
+            delta: gpui::ScrollDelta::Lines(point(0., 3.)),
+            ..Default::default()
+        });
+    }
+    assert!(person.is(|b| b.starts.is_none() && b.session.is_none()));
+
+    // Taken away, and given again.
+    person.does(|b, cx| b.remove(cx));
+    assert_eq!(person.is(|b| b.games.len()), 7);
+    person.gives(deck.games.join("psp/Tower & Sea.iso"));
+    assert_eq!(person.is(|b| b.games.len()), 8);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("已加入「Tower")));
+
+    // One of the three is played here as ever.
+    person.types("mine");
+    person.press("enter");
+    person.plays();
 }

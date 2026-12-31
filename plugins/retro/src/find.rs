@@ -132,10 +132,14 @@ pub fn name(path: &Path) -> String {
     }
 }
 
-/// Where EmuDeck keeps the games of the three, if it is on the computer.
+/// Where EmuDeck has what, if it is on the computer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmuDeck {
+    /// Its own folder.
+    pub own: PathBuf,
     pub games: PathBuf,
+    /// With the scripts that start the emulators.
+    pub tools: Option<PathBuf>,
 }
 
 impl EmuDeck {
@@ -143,20 +147,29 @@ impl EmuDeck {
     pub fn find(variable: impl Fn(&str) -> Option<PathBuf>) -> Option<EmuDeck> {
         let new = variable("APPDATA").map(|p| p.join("EmuDeck"));
         let old = variable("USERPROFILE").map(|p| p.join("emudeck"));
-        let read = |folder: PathBuf| fs::read_to_string(folder.join("settings.ps1")).ok();
-        let settings = [new, old].into_iter().flatten().find_map(read)?;
-        EmuDeck::read(&settings)
+        let read = |own: PathBuf| {
+            let settings = fs::read_to_string(own.join("settings.ps1")).ok()?;
+            Some((own, settings))
+        };
+        let (own, settings) = [new, old].into_iter().flatten().find_map(read)?;
+        EmuDeck::read(own, &settings)
     }
 
-    /// Only the one line is looked at: there are passwords for other things in that file.
-    fn read(settings: &str) -> Option<EmuDeck> {
-        let set = settings.lines().find_map(|line| {
-            let (name, value) = line.trim().split_once('=')?;
-            let ours = name.trim().eq_ignore_ascii_case("$romsPath");
-            ours.then(|| value.trim().trim_matches(['"', '\'']))
-        })?;
-        let games = PathBuf::from(set);
-        games.is_absolute().then_some(EmuDeck { games })
+    /// Only the two lines are looked at: there are passwords for other things in that file.
+    fn read(own: PathBuf, settings: &str) -> Option<EmuDeck> {
+        let set = |wanted: &str| {
+            let set = settings.lines().find_map(|line| {
+                let (name, value) = line.trim().split_once('=')?;
+                let ours = name.trim().eq_ignore_ascii_case(wanted);
+                ours.then(|| value.trim().trim_matches(['"', '\'']))
+            });
+            set.map(PathBuf::from).filter(|p| p.is_absolute())
+        };
+        Some(EmuDeck {
+            games: set("$romsPath")?,
+            tools: set("$toolsPath"),
+            own,
+        })
     }
 
     pub fn places(&self) -> [PathBuf; 3] {
@@ -260,9 +273,12 @@ mod tests {
         let variable = |name: &str| (name == "APPDATA").then(|| own.0.clone());
         let emudeck = EmuDeck::find(variable).unwrap();
         assert_eq!(emudeck.places()[0], Path::new("C:\\Emulation\\roms\\gba"));
+        assert_eq!(emudeck.tools.as_deref(), Some(Path::new("C:\\x")));
+        assert_eq!(emudeck.own, own.0.join("EmuDeck"));
+        let read = |settings| EmuDeck::read("C:\\deck".into(), settings);
         assert_eq!(EmuDeck::find(|_| None), None);
-        assert_eq!(EmuDeck::read("$romsPath=\"\""), None);
-        assert_eq!(EmuDeck::read("$romsPath=\"$env:USERPROFILE\\roms\""), None);
-        assert_eq!(EmuDeck::read("$emulationPath=\"C:\\\""), None);
+        assert_eq!(read("$romsPath=\"\""), None);
+        assert_eq!(read("$romsPath=\"$env:USERPROFILE\\roms\""), None);
+        assert_eq!(read("$emulationPath=\"C:\\\""), None);
     }
 }

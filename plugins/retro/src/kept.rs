@@ -119,6 +119,18 @@ impl Folder {
         self.game(id).join(Face::Cover.file()).is_file()
     }
 
+    /// Whether the cover was made of this picture as it is now.
+    pub fn has_cover_of(&self, id: &str, art: &Path) -> bool {
+        let of = |path: &Path| {
+            let about = fs::metadata(path).ok()?;
+            Some((about.modified().ok()?, about.created().ok()?))
+        };
+        // One that is put in the place of another may have been made long before.
+        let made = of(&self.game(id).join(Face::Cover.file()));
+        made.zip(of(art))
+            .is_some_and(|((made, _), (art, put))| made >= art.max(put))
+    }
+
     pub fn put_face(&self, id: &str, face: Face, picture: &Picture) -> io::Result<()> {
         let png = picture
             .to_png()
