@@ -170,6 +170,11 @@ mod tests {
         assert!(day.text.contains("一天"), "{day:?}");
         let age = said("20歳", AskFrom::Attached).unwrap();
         assert!(age.text.contains("二十岁"), "{age:?}");
+        let shirt = said("Ｔシャツ", AskFrom::Attached).unwrap();
+        assert_eq!(
+            (shirt.title.as_str(), shirt.note.as_str()),
+            ("Tシャツ", "ティーシャツ")
+        );
         let new = said("ぽこ節", AskFrom::Attached).unwrap();
         assert!(new.offer && new.enter == "联网查");
     }
