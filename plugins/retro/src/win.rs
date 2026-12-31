@@ -118,11 +118,15 @@ impl Held {
         if !own.metadata()?.is_file() {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
-        // Nothing else can be called so from here on. What a cloud has yet to bring is only read in the usual way.
+        // What a cloud has yet to bring is only read in the usual way.
         let mut how = std::fs::OpenOptions::new();
         how.access_mode(GENERIC_READ.0);
         how.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0);
         let file = how.open(path)?;
+        // A folder on the way may lead elsewhere since. What is read has to be what is deleted.
+        if number(&own)? != number(&file)? {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
         Ok(Held { file, own, may })
     }
 
@@ -132,6 +136,18 @@ impl Held {
         drop(self.file);
         self.may && delete(self.own)
     }
+}
+
+/// What tells a file from every other one, and a link from what it leads to.
+fn number(file: &std::fs::File) -> std::io::Result<[u32; 3]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::*;
+    let mut about = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is this file's, and what is written to lives through the call.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut about) }
+        .map_err(|e| std::io::Error::other(e.message()))?;
+    let (high, low) = (about.nFileIndexHigh, about.nFileIndexLow);
+    Ok([about.dwVolumeSerialNumber, high, low])
 }
 
 /// A new file that is told from every other one by what this gives, also when it is called something else later.
