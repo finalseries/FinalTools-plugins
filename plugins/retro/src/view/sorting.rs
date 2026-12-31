@@ -14,7 +14,7 @@ use super::pages::title;
 use super::parts::{self, icon, main, other, On};
 use super::stage::{layer, round};
 use super::{theme, Board, Page};
-use crate::carry::{carry, why, Way};
+use crate::carry::{carry, why, Trouble, Way};
 use crate::esde;
 use crate::find::{self, EmuDeck};
 use crate::kept::CANNOT;
@@ -47,7 +47,8 @@ pub struct Sorting {
     ready: Option<bool>,
     moving: Option<Moving>,
     moved: Vec<PathBuf>,
-    pub trouble: Option<String>,
+    /// What could not be moved, of all of them, each with why.
+    troubles: Vec<(String, String)>,
     task: Option<Task<()>>,
     asks: Option<Task<()>>,
 }
@@ -63,23 +64,35 @@ fn large(size: u64) -> String {
 
 impl Board {
     /// Takes what the person gave: what is played here stays where it is, and the rest is asked about.
-    pub(super) fn take_in(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
+    /// `placed`: the settings have them among the folders already, and the person may take them out again there.
+    pub(super) fn take_in(&mut self, given: Vec<PathBuf>, placed: bool, cx: &mut Context<Self>) {
         if !self.test {
             self.emudeck = EmuDeck::here();
             self.roms = self.emudeck.as_ref().map(esde::roms);
         }
         let deck = self.emudeck.clone();
-        let sorted = cx
-            .background_executor()
-            .spawn(async move { sort(deck.as_ref(), &given) });
+        let sorted = cx.background_executor().spawn(async move {
+            let sorted = sort(deck.as_ref(), &given);
+            (sorted, given)
+        });
         cx.spawn(async move |board, cx| {
-            let sorted = sorted.await;
-            let _ = board.update(cx, |board, cx| board.sorted(sorted, cx));
+            let (sorted, given) = sorted.await;
+            let _ = board.update(cx, |board, cx| {
+                let places = board.folder.places();
+                if !placed {
+                    board.sorted(sorted, true, cx);
+                } else if given.iter().all(|g| places.contains(g)) {
+                    board.sorted(sorted, false, cx);
+                } else {
+                    // They were taken out meanwhile, and what is left is read.
+                    board.look_for_games();
+                }
+            });
         })
         .detach();
     }
 
-    fn sorted(&mut self, sorted: Sorted, cx: &mut Context<Self>) {
+    fn sorted(&mut self, sorted: Sorted, new: bool, cx: &mut Context<Self>) {
         let Sorted {
             own,
             batches,
@@ -88,11 +101,13 @@ impl Board {
         } = sorted;
         let nothing = own.is_empty() && there.is_empty();
         if !own.is_empty() {
-            if self.folder.add_places(&own).is_err() {
-                return self.say(CANNOT, cx);
+            if new {
+                if self.folder.add_places(&own).is_err() {
+                    return self.say(CANNOT, cx);
+                }
+                // The settings may be open beside it.
+                crate::tell(&self.folder, &self.remote, None);
             }
-            // The settings may be open beside it.
-            crate::tell(&self.folder, &self.remote, None);
             if self.session.is_some() {
                 self.say("正在读取。回到游戏库就能看到", cx);
             }
@@ -188,18 +203,21 @@ impl Board {
             let mut moved = Vec::new();
             let mut troubles = Vec::new();
             for load in loads {
+                if way.stop.load(Ordering::Relaxed) {
+                    let stopped = std::io::ErrorKind::Interrupted.into();
+                    troubles.push((find::name(&load.main), why(&Trouble::No(stopped))));
+                    break;
+                }
                 let name = find::name(&load.main);
                 match carry(&load.way(&folder), &way) {
                     Ok(all) => {
-                        moved.push(folder.join(load.main.file_name().unwrap_or_default()));
+                        moved.push(load.to(&folder, &load.main));
                         if !all {
-                            troubles.push((name, "已经放好，但原来的那份删不掉，还留在原处"));
+                            let words = "已经放好，但原来的那份删不掉，还留在原处";
+                            troubles.push((name, words.into()));
                         }
                     }
                     Err(e) => troubles.push((name, why(&e))),
-                }
-                if way.stop.load(Ordering::Relaxed) {
-                    break;
                 }
             }
             over.store(true, Ordering::Release);
@@ -216,13 +234,7 @@ impl Board {
             let _ = board.update(cx, |board, cx| {
                 board.sorting.moving = None;
                 board.sorting.moved.extend(moved);
-                if let Some((name, why)) = troubles.first() {
-                    let more = match troubles.len() {
-                        1 => String::new(),
-                        n => format!("。另外还有 {} 个也没有移好", n - 1),
-                    };
-                    board.sorting.trouble = Some(format!("「{name}」：{why}{more}"));
-                }
+                board.sorting.troubles.extend(troubles);
                 board.next_batch(cx);
             });
         }));
@@ -252,8 +264,13 @@ impl Board {
     }
 
     pub(super) fn say_trouble(&mut self, cx: &mut Context<Self>) {
-        if let Some(trouble) = self.sorting.trouble.take() {
-            self.say_for(LONG, trouble, cx);
+        let troubles = std::mem::take(&mut self.sorting.troubles);
+        if let Some((name, why)) = troubles.first() {
+            let more = match troubles.len() {
+                1 => String::new(),
+                n => format!("。另外还有 {} 个也没有移好", n - 1),
+            };
+            self.say_for(LONG, format!("「{name}」：{why}{more}"), cx);
         }
     }
 
@@ -496,6 +513,15 @@ fn badge() -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Sorting {
+        /// Whether it asks for games to be moved to this console now.
+        pub fn is_at(&self, called: &str) -> bool {
+            let batch = self.left.front();
+            let console = batch.and_then(|b| b.consoles.get(b.guess?));
+            self.moving.is_none() && console.is_some_and(|c| c.called == called)
+        }
+    }
 
     impl Board {
         /// For a picture of it.

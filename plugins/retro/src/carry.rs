@@ -5,8 +5,9 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
-use crate::win::rename;
+use crate::win::{rename, Held};
 
 /// How much is written before it is asked again whether the person wants it to stop.
 const PART: usize = 4 << 20;
@@ -25,72 +26,130 @@ pub struct Way {
 /// From where and to where.
 pub type Pair = (PathBuf, PathBuf);
 
-/// Whether every old file is gone afterwards: one that may not be deleted stays where it was, too. An error is one of which nothing
-/// was changed.
-pub fn carry(files: &[Pair], way: &Way) -> io::Result<bool> {
+/// Why it was not done.
+#[derive(Debug)]
+pub enum Trouble {
+    /// Nothing was changed.
+    No(io::Error),
+    /// This one went and could not be brought back: another program took hold of it in between.
+    Apart(PathBuf),
+}
+
+impl From<io::Error> for Trouble {
+    fn from(e: io::Error) -> Trouble {
+        Trouble::No(e)
+    }
+}
+
+/// How often it is tried to bring a file back, and how long apart. Whatever looks at a new file has it for a moment only.
+const BACK: (usize, Duration) = (20, Duration::from_millis(50));
+
+/// Whether every old file is gone afterwards: one that may not be deleted stays where it was, too.
+pub fn carry(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
+    way.goes()?;
     for (_, to) in files {
         // One that cannot be asked for may be there.
         if to.try_exists()? {
-            return Err(ErrorKind::AlreadyExists.into());
+            return Err(io::Error::from(ErrorKind::AlreadyExists).into());
         }
-        fs::create_dir_all(to.parent().ok_or(ErrorKind::InvalidInput)?)?;
+        let folder = to
+            .parent()
+            .ok_or(io::Error::from(ErrorKind::InvalidInput))?;
+        fs::create_dir_all(folder)?;
     }
-    match rename_all(files) {
-        Err(e) if e.kind() == ErrorKind::CrossesDevices => copy_all(files, way),
+    match rename_all(files, way) {
+        Err(Trouble::No(e)) if e.kind() == ErrorKind::CrossesDevices => copy_all(files, way),
         done => done.map(|()| true),
     }
 }
 
-fn rename_all(files: &[Pair]) -> io::Result<()> {
+impl Way {
+    fn goes(&self) -> io::Result<()> {
+        match self.stop.load(Ordering::Relaxed) {
+            true => Err(ErrorKind::Interrupted.into()),
+            false => Ok(()),
+        }
+    }
+}
+
+fn rename_all(files: &[Pair], way: &Way) -> Result<(), Trouble> {
     for (n, (from, to)) in files.iter().enumerate() {
-        if let Err(e) = rename(from, to) {
-            for (from, to) in &files[..n] {
-                let _ = rename(to, from);
-            }
-            return Err(e);
+        if let Err(e) = way.goes().and_then(|()| rename(from, to)) {
+            // All of them, also when one of them stays.
+            let apart: Vec<_> = files[..n].iter().filter(|p| !bring_back(p)).collect();
+            return Err(match apart.first() {
+                Some((_, to)) => Trouble::Apart(to.clone()),
+                None => e.into(),
+            });
         }
     }
     Ok(())
 }
 
-fn undone(to: &Path) -> PathBuf {
-    let mut name = to.as_os_str().to_owned();
-    name.push(UNDONE);
-    name.into()
+fn bring_back((from, to): &Pair) -> bool {
+    (0..BACK.0).any(|n| {
+        if n > 0 {
+            std::thread::sleep(BACK.1);
+        }
+        rename(to, from).is_ok()
+    })
 }
 
-fn copy_all(files: &[Pair], way: &Way) -> io::Result<bool> {
-    let new: Vec<Pair> = files
-        .iter()
-        .map(|(_, to)| (undone(to), to.clone()))
-        .collect();
-    let write = || {
-        for ((from, _), (beside, _)) in files.iter().zip(&new) {
-            copy(from, beside, way)?;
+/// A new file beside `to`, for what is not whole yet. Another one that is called so is somebody's.
+fn beside(to: &Path) -> io::Result<(PathBuf, File)> {
+    for n in 1.. {
+        let mut name = to.as_os_str().to_owned();
+        if n > 1 {
+            name.push(format!(".{n}"));
         }
-        rename_all(&new)
+        name.push(UNDONE);
+        let path = PathBuf::from(name);
+        match File::create_new(&path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            made => return Ok((path, made?)),
+        }
+    }
+    unreachable!("there is always one more")
+}
+
+fn copy_all(files: &[Pair], way: &Way) -> Result<bool, Trouble> {
+    // Nobody changes them, or puts others in their places, until they are gone.
+    let old: io::Result<Vec<Held>> = files.iter().map(|(from, _)| Held::new(from)).collect();
+    let old = old?;
+    let mut new: Vec<Pair> = Vec::new();
+    let mut write = || {
+        for (held, (_, to)) in old.iter().zip(files) {
+            let (path, file) = beside(to)?;
+            new.push((path, to.clone()));
+            copy(&held.file, file, way)?;
+        }
+        rename_all(&new, way)
     };
     if let Err(e) = write() {
-        for (beside, _) in &new {
-            let _ = fs::remove_file(beside);
+        // Only what was made here.
+        for (path, _) in &new {
+            let _ = fs::remove_file(path);
         }
-        return Err(e);
+        return Err(match e {
+            // The old ones are all there. This is only a copy too many.
+            Trouble::Apart(copy) => {
+                let _ = fs::remove_file(copy);
+                io::Error::other("a copy was taken hold of").into()
+            }
+            no => no,
+        });
     }
-    Ok(files
-        .iter()
-        .fold(true, |all, (from, _)| fs::remove_file(from).is_ok() && all))
+    // Every one of them, also when one stays.
+    let stay = old.into_iter().map(Held::delete).filter(|gone| !gone);
+    Ok(stay.count() == 0)
 }
 
-fn copy(from: &Path, to: &Path, way: &Way) -> io::Result<()> {
-    let mut old = File::open(from)?;
+fn copy(mut old: &File, mut new: File, way: &Way) -> io::Result<()> {
     let about = old.metadata()?;
-    let mut new = File::create(to)?;
     let mut part = vec![0; PART];
     let mut long = 0;
     loop {
-        if way.stop.load(Ordering::Relaxed) {
-            return Err(ErrorKind::Interrupted.into());
-        }
+        way.goes()?;
         let count = match old.read(&mut part) {
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             count => count?,
@@ -113,7 +172,13 @@ fn copy(from: &Path, to: &Path, way: &Way) -> io::Result<()> {
 }
 
 /// Why it was not done, for the person.
-pub fn why(e: &io::Error) -> &'static str {
+pub fn why(trouble: &Trouble) -> String {
+    let e = match trouble {
+        Trouble::Apart(path) => {
+            return format!("只移了一部分，还有文件在 {}，请把它移回来", path.display());
+        }
+        Trouble::No(e) => e,
+    };
     match e.kind() {
         ErrorKind::AlreadyExists => "那边已经有同名的文件",
         ErrorKind::Interrupted => "已停止，原来的文件没有动",
@@ -124,6 +189,7 @@ pub fn why(e: &io::Error) -> &'static str {
         _ if matches!(e.raw_os_error(), Some(32 | 33)) => "它正被别的程序使用",
         _ => "读写磁盘时出了错",
     }
+    .into()
 }
 
 #[cfg(test)]
@@ -149,8 +215,8 @@ mod tests {
 
     #[test]
     fn all_of_a_game_is_taken_or_nothing_of_it() {
-        type Way1 = fn(&[Pair]) -> io::Result<bool>;
-        let ways: [Way1; 2] = [
+        type Carries = fn(&[Pair]) -> Result<bool, Trouble>;
+        let ways: [Carries; 2] = [
             |files| carry(files, &Way::default()),
             // As to another drive.
             |files| {
@@ -175,6 +241,16 @@ mod tests {
             assert_eq!(there(&own.0, "a"), ["Disc.bin", "Disc.cue"]);
             assert_eq!(there(&own.0, "psx"), ["Disc.bin"]);
             assert_eq!(fs::read(&files[1].1).unwrap(), b"another");
+
+            // Somebody else's file that is called as ours would be stays.
+            let own = Temporary::new();
+            let files = two(&own.0);
+            fs::create_dir_all(own.0.join("psx")).unwrap();
+            let theirs = own.0.join("psx/Disc.bin.ft-moving");
+            fs::write(&theirs, "theirs").unwrap();
+            assert!(carries(&files).unwrap());
+            assert_eq!(fs::read(&theirs).unwrap(), b"theirs");
+            assert_eq!(there(&own.0, "psx").len(), 3);
         }
     }
 
@@ -185,10 +261,45 @@ mod tests {
         fs::create_dir_all(own.0.join("psx")).unwrap();
         let way = Way::default();
         way.stop.store(true, Ordering::Relaxed);
-        let e = copy_all(&files, &way).unwrap_err();
-        assert!(why(&e).contains("没有动"));
-        assert_eq!(there(&own.0, "a").len(), 2);
-        assert_eq!(there(&own.0, "psx"), [""; 0]);
+        for carries in [carry, copy_all] {
+            let e = carries(&files, &way).unwrap_err();
+            assert!(why(&e).contains("没有动"));
+            assert_eq!(there(&own.0, "a").len(), 2);
+            assert_eq!(there(&own.0, "psx"), [""; 0]);
+        }
+    }
+
+    #[test]
+    fn nobody_changes_what_is_taken() {
+        let own = Temporary::new();
+        let files = two(&own.0);
+        let from = &files[0].0;
+        let held = Held::new(from).unwrap();
+        assert!(fs::write(from, "new").is_err() && fs::remove_file(from).is_err());
+        assert!(fs::read(from).is_ok());
+        assert!(held.delete() && !from.exists());
+        // One that is not to be written to goes as well.
+        let from = &files[1].0;
+        let mut may = fs::metadata(from).unwrap().permissions();
+        may.set_readonly(true);
+        fs::set_permissions(from, may).unwrap();
+        assert!(Held::new(from).unwrap().delete() && !from.exists());
+    }
+
+    #[test]
+    fn it_is_said_when_a_part_could_not_be_brought_back() {
+        let own = Temporary::new();
+        let mut files = two(&own.0).to_vec();
+        fs::create_dir_all(own.0.join("psx")).unwrap();
+        // Something else is where the first one was, before the second one cannot go.
+        fs::write(&files[1].1, "another").unwrap();
+        files.insert(0, (own.0.join("a/gone"), own.0.join("psx/gone")));
+        fs::write(&files[0].0, "x").unwrap();
+        rename(&files[0].0, &files[0].1).unwrap();
+        fs::write(&files[0].0, "new").unwrap();
+        assert!(!bring_back(&files[0]));
+        let words = why(&Trouble::Apart(files[0].1.clone()));
+        assert!(words.contains("psx") && words.contains("移回来"));
     }
 
     #[test]
@@ -212,17 +323,17 @@ mod tests {
     #[ignore = "needs a second drive"]
     fn a_game_is_taken_to_another_drive() {
         let own = Temporary::new();
-        let there = PathBuf::from(std::env::var_os("FT_OTHER").unwrap()).join("ft-retro-test");
+        let name = format!("ft-retro-test-{}", std::process::id());
+        let there = PathBuf::from(std::env::var_os("FT_OTHER").unwrap()).join(name);
+        // It is new, and so all in it is of this test.
+        fs::create_dir(&there).unwrap();
         let mut files = two(&own.0);
         for (_, to) in &mut files {
             *to = there.join(to.file_name().unwrap());
         }
-        fs::create_dir_all(&there).unwrap();
         let way = Way::default();
-        assert_eq!(
-            rename_all(&files).unwrap_err().kind(),
-            ErrorKind::CrossesDevices
-        );
+        let e = rename_all(&files, &way).unwrap_err();
+        assert!(matches!(e, Trouble::No(e) if e.kind() == ErrorKind::CrossesDevices));
         assert!(carry(&files, &way).unwrap());
         assert_eq!(way.done.load(Ordering::Relaxed), 16);
         assert_eq!(super::tests::there(&own.0, "a"), [""; 0]);

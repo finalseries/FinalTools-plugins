@@ -879,6 +879,47 @@ fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn everything_that_was_not_moved_is_told_of(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::bare_deck(&own);
+    let games = [("psp", "One.cso"), ("nds", "Two.nds")].map(|(folder, name)| {
+        fs::create_dir_all(deck.games.join(folder)).unwrap();
+        fs::write(deck.games.join(folder).join(name), "there").unwrap();
+        fs::write(own.0.join(name), "new").unwrap();
+        own.0.join(name)
+    });
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, cx| b.add(games.to_vec(), cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("enter");
+    person.until(|b| b.sorting.is_at("NDS"));
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(said.contains("One") && said.contains("还有 1 个"), "{said}");
+    assert!(games.iter().all(|g| fs::read(g).unwrap() == b"new"));
+}
+
+#[gpui::test]
+fn a_folder_that_was_taken_out_meanwhile_stays_out(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let place = games(&own, 2);
+    let folder = Folder::new(&own.0.join("own"));
+    let mut person = Person::new(&own, cx);
+    // The settings wrote it down, and took it out before it was looked through.
+    person.does(|b, cx| {
+        b.all = false;
+        b.other_places(vec![place.clone()], cx);
+    });
+    person.until(|b| b.all);
+    assert!(folder.places().is_empty() && person.is(|b| b.games.is_empty()));
+    folder.add_places(std::slice::from_ref(&place)).unwrap();
+    person.does(|b, cx| b.other_places(vec![place.clone()], cx));
+    person.until(|b| b.games.len() == 2);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("2 个游戏")));
+}
+
+#[gpui::test]
 fn whoever_has_no_emudeck_is_told_what_it_takes(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let game = own.0.join("Tower.cso");

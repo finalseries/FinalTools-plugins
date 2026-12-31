@@ -595,7 +595,7 @@ impl Board {
             return;
         }
         self.menu = false;
-        self.take_in(paths, cx);
+        self.take_in(paths, false, cx);
         self.changed(cx);
     }
 
@@ -603,7 +603,7 @@ impl Board {
     pub fn other_places(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
         match given.is_empty() {
             true => self.look_for_games(),
-            false => self.take_in(given, cx),
+            false => self.take_in(given, true, cx),
         }
         self.changed(cx);
     }

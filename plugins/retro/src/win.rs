@@ -86,6 +86,64 @@ pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
     done.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }
 
+/// A file that nobody else changes, moves or deletes for as long as this is there.
+pub struct Held {
+    pub file: std::fs::File,
+    /// It may be deleted.
+    may: bool,
+}
+
+impl Held {
+    pub fn new(path: &Path) -> std::io::Result<Held> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Foundation::GENERIC_READ;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_SHARE_READ};
+        let open = |access: u32| {
+            let mut how = std::fs::OpenOptions::new();
+            how.access_mode(access).share_mode(FILE_SHARE_READ.0);
+            how.open(path)
+        };
+        match open(GENERIC_READ.0 | DELETE.0) {
+            Ok(file) => Ok(Held { file, may: true }),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => Ok(Held {
+                file: open(GENERIC_READ.0)?,
+                may: false,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The very file that was read, whatever is called so by now. Whether it is gone.
+    pub fn delete(self) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Storage::FileSystem::*;
+        let file = HANDLE(self.file.as_raw_handle());
+        let new = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+                FILE_DISPOSITION_FLAG_DELETE.0
+                    | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                    | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+            ),
+        };
+        let old = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let set = |kind, what: *const std::ffi::c_void, long: usize| {
+            // SAFETY: the handle is this file's, and what is given is as long as it says and lives through the call.
+            unsafe { SetFileInformationByHandle(file, kind, what, long as u32) }.is_ok()
+        };
+        // Not every drive knows the first.
+        self.may
+            && (set(
+                FileDispositionInfoEx,
+                (&raw const new).cast(),
+                size_of_val(&new),
+            ) || set(
+                FileDispositionInfo,
+                (&raw const old).cast(),
+                size_of_val(&old),
+            ))
+    }
+}
+
 /// The person's documents, wherever they moved them.
 pub fn documents() -> Option<PathBuf> {
     // SAFETY: what it gives is taken once.

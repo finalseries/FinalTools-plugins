@@ -67,6 +67,8 @@ pub struct Console {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Load {
     pub main: PathBuf,
+    /// The folder that all of it is in: from there on each keeps its way.
+    root: PathBuf,
     pub files: Vec<PathBuf>,
     pub size: u64,
 }
@@ -74,9 +76,26 @@ pub struct Load {
 impl Load {
     /// Where each of its files is, and where it is to be.
     pub fn way(&self, folder: &Path) -> Vec<(PathBuf, PathBuf)> {
-        let from = self.main.parent().unwrap_or(Path::new(""));
-        let to = |file: &PathBuf| folder.join(file.strip_prefix(from).unwrap_or(file));
-        self.files.iter().map(|f| (f.clone(), to(f))).collect()
+        let one = |f: &PathBuf| (f.clone(), self.to(folder, f));
+        self.files.iter().map(one).collect()
+    }
+
+    /// Where one of its files is to be.
+    pub fn to(&self, folder: &Path, file: &Path) -> PathBuf {
+        folder.join(file.strip_prefix(&self.root).unwrap_or(file))
+    }
+
+    /// Takes one in that has some of the same files. The one with more of them says what the game is.
+    fn join(&mut self, other: Load) {
+        if other.files.len() > self.files.len() {
+            self.main = other.main;
+        }
+        while !other.root.starts_with(&self.root) {
+            self.root.pop();
+        }
+        let all: BTreeSet<_> = self.files.drain(..).chain(other.files).collect();
+        self.files = all.into_iter().collect();
+        self.size = size(&self.files);
     }
 }
 
@@ -128,26 +147,20 @@ pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
             found.push((path.clone(), true));
         }
     }
-    let mut seen = BTreeSet::new();
     let mut batches: BTreeMap<(usize, String), Batch> = BTreeMap::new();
-    for (path, asked) in found {
-        if seen.contains(&path) || !path.is_file() {
-            continue;
-        }
-        let Some(load) = load(&path) else { continue };
-        let is_new = !load.files.iter().any(|f| seen.contains(f));
-        seen.extend(load.files.iter().cloned());
-        if !is_new {
-            continue;
-        }
+    for (load, asked) in whole(found) {
         if roms.as_ref().is_some_and(|r| load.main.starts_with(r)) {
             sorted.there.push(load.main);
             continue;
         }
         let kind = esde::kind(&load.main);
+        // One of ours may be in it, and is played from there.
+        if kind == "zip" && inside(&load.main).any(|k| is_own(&k)) {
+            continue;
+        }
         let told = tell(&load);
         let is_game = GAMES.contains(&kind.as_str()) || asked && MAYBE.contains(&kind.as_str());
-        if told.is_none() && (!is_game || kind == "zip" && inside(&path).any(|k| is_own(&k))) {
+        if told.is_none() && !is_game {
             continue;
         }
         if deck.is_none() {
@@ -181,6 +194,43 @@ pub fn sort(deck: Option<&EmuDeck>, given: &[PathBuf]) -> Sorted {
     sorted
 }
 
+/// The games that these files are of, each once and whole, and whether the person gave some of it by itself.
+fn whole(found: Vec<(PathBuf, bool)>) -> Vec<(Load, bool)> {
+    let mut given: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for (path, asked) in found {
+        *given.entry(path).or_default() |= asked;
+    }
+    let mut sheets = Sheets::new();
+    let mut all: Vec<Option<(Load, bool)>> = Vec::new();
+    // Which of them a file is in.
+    let mut of: BTreeMap<PathBuf, usize> = BTreeMap::new();
+    for (path, asked) in given {
+        let load = path.is_file().then(|| load(&path, &mut sheets)).flatten();
+        let Some(load) = load else { continue };
+        let (mut load, mut asked) = (load, asked);
+        let same: BTreeSet<_> = load
+            .files
+            .iter()
+            .filter_map(|f| of.get(f))
+            .copied()
+            .collect();
+        for n in same {
+            if let Some((other, was)) = all[n].take() {
+                load.join(other);
+                asked |= was;
+            }
+        }
+        of.extend(load.files.iter().map(|f| (f.clone(), all.len())));
+        all.push(Some((load, asked)));
+    }
+    all.into_iter().flatten().collect()
+}
+
+fn size(files: &[PathBuf]) -> u64 {
+    let long = |f: &PathBuf| fs::metadata(f).map_or(0, |a| a.len());
+    files.iter().map(long).sum()
+}
+
 fn is_own(kind: &str) -> bool {
     kind != "zip" && find::is_game(Path::new(&format!("x.{kind}")))
 }
@@ -202,74 +252,68 @@ fn consoles(homes: &[Home], kind: &str) -> Vec<Console> {
     CONSOLES.iter().filter_map(of).collect()
 }
 
+/// The sheets in a folder, each with what it names, all of them as they are known.
+type Sheets = BTreeMap<PathBuf, Vec<BTreeMap<String, PathBuf>>>;
+
+fn is_sheet(path: &Path) -> bool {
+    let kind = esde::kind(path);
+    ["cue", "gdi", "m3u", "toc", "ccd", "mds"].contains(&kind.as_str())
+}
+
 /// The game that a file is of, with everything beside it that belongs to it. None when some of it is somewhere else: it would not
 /// be whole any more.
-fn load(path: &Path) -> Option<Load> {
-    let own = path.parent()?;
-    let sheet = |p: &Path| {
-        matches!(
-            esde::kind(p).as_str(),
-            "cue" | "gdi" | "m3u" | "toc" | "ccd" | "mds"
-        )
-    };
-    let mut all = BTreeSet::from([path.to_path_buf()]);
-    let kind = esde::kind(path);
-    if sheet(path) || matches!(kind.as_str(), "bin" | "img" | "iso" | "chd") {
+fn load(path: &Path, sheets: &mut Sheets) -> Option<Load> {
+    let root = path.parent()?;
+    let known = |p: PathBuf| (esde::known_by(&p), p);
+    let mut all = BTreeMap::from([known(path.into())]);
+    if is_sheet(path) || ["bin", "img", "iso", "chd"].contains(&esde::kind(path).as_str()) {
         // Another file beside it may say that this one is a part of it.
-        let beside = fs::read_dir(own).ok()?.flatten().map(|e| e.path());
-        let sheets: Vec<_> = beside
-            .filter(|p| sheet(p))
-            .map(|p| (esde::made_of(&p), p))
-            .collect();
-        let is = |a: &Path, b: &Path| esde::known_by(a) == esde::known_by(b);
+        let beside = sheets.entry(root.into()).or_insert_with(|| {
+            let inside = fs::read_dir(root).into_iter().flatten().flatten();
+            let sheets = inside.map(|e| e.path()).filter(|p| is_sheet(p));
+            let whole = |p: PathBuf| {
+                let parts = esde::made_of(&p).into_iter();
+                parts.chain([p]).map(known).collect()
+            };
+            sheets.map(whole).collect()
+        });
         loop {
             let before = all.len();
-            for (parts, sheet) in &sheets {
-                let whole = all.iter().any(|a| is(a, sheet));
-                if whole || parts.iter().any(|p| all.iter().any(|a| is(a, p))) {
-                    let new = [sheet].into_iter().chain(parts);
-                    let new: Vec<_> = new.filter(|n| !all.iter().any(|a| is(a, n))).collect();
-                    all.extend(new.into_iter().cloned());
+            for sheet in beside.iter() {
+                if sheet.keys().any(|k| all.contains_key(k)) {
+                    all.extend(sheet.iter().map(|(k, p)| (k.clone(), p.clone())));
                 }
             }
             // A list of discs may name sheets that are in a folder of their own.
-            let deeper: Vec<_> = all
-                .iter()
-                .filter(|a| sheet(a))
-                .flat_map(|a| esde::made_of(a))
-                .collect();
-            for new in deeper {
-                if !all.iter().any(|a| is(a, &new)) {
-                    all.insert(new);
-                }
-            }
+            let sheets = all
+                .values()
+                .filter(|p| is_sheet(p) && p.parent() != Some(root));
+            let deeper: Vec<_> = sheets.flat_map(|p| esde::made_of(p)).collect();
+            all.extend(deeper.into_iter().map(known));
             if all.len() == before {
                 break;
             }
         }
     }
-    let inside = |f: &PathBuf| {
-        let rest = f.strip_prefix(own).ok();
+    let is_inside = |f: &PathBuf| {
+        let rest = f.strip_prefix(root).ok();
         rest.is_some_and(|r| r.components().all(|c| matches!(c, Component::Normal(_))))
     };
-    if !all.iter().all(inside) {
+    if !all.values().all(is_inside) {
         return None;
     }
-    let is_part: BTreeSet<_> = all
-        .iter()
+    let sheets = all.values().filter(|p| is_sheet(p));
+    let parts: BTreeSet<_> = sheets
         .flat_map(|f| esde::made_of(f))
         .map(|p| esde::known_by(&p))
         .collect();
-    let main = all.iter().find(|f| !is_part.contains(&esde::known_by(f)));
-    let main = main.cloned().unwrap_or_else(|| path.into());
-    // The way of each starts at the folder of the first.
-    if main.parent() != Some(own) {
-        return None;
-    }
-    let long = |f: &PathBuf| fs::metadata(f).map_or(0, |a| a.len());
+    let main = all.iter().find(|(k, _)| !parts.contains(*k));
+    let main = main.map_or_else(|| path.into(), |(_, p)| p.clone());
+    let files: Vec<_> = all.into_values().collect();
     Some(Load {
-        size: all.iter().map(long).sum(),
-        files: all.into_iter().collect(),
+        size: size(&files),
+        root: root.into(),
+        files,
         main,
     })
 }
@@ -359,6 +403,10 @@ fn read(path: &Path) -> Option<&'static str> {
     if at(0x100, b"NCSD") {
         return Some("n3ds");
     }
+    // Such a disc says at the same place as a cartridge what it is for, and it begins with this.
+    if [0, 16, 24].iter().any(|n| at(*n, b"SEGADISCSYSTEM")) {
+        return Some("megacd");
+    }
     if (at(0x100, b"SEGA") || at(0x101, b"SEGA")) && !at(0x100, b"SEGA 32X") {
         return Some("megadrive");
     }
@@ -376,7 +424,6 @@ fn read(path: &Path) -> Option<&'static str> {
     for (words, system) in [
         (&b"SEGA SEGASATURN"[..], "saturn"),
         (b"SEGA SEGAKATANA", "dreamcast"),
-        (b"SEGADISCSYSTEM", "megacd"),
     ] {
         if first.starts_with(words) {
             return Some(system);
@@ -480,6 +527,8 @@ pub mod tests {
         };
         let mut packed = begins(0x58 + 0x1c, &[0xc2, 0x33, 0x9f, 0x3d]);
         packed[..4].copy_from_slice(b"RVZ\x01");
+        let mut both = begins(0x100, b"SEGA MEGA DRIVE");
+        both[..14].copy_from_slice(b"SEGADISCSYSTEM");
         for (all, system) in [
             (disc(b"PSP GAME", b"x", b""), Some("psp")),
             (two.clone(), Some("ps2")),
@@ -494,6 +543,8 @@ pub mod tests {
             (packed, Some("gc")),
             (begins(0x100, b"SEGA MEGA DRIVE"), Some("megadrive")),
             (begins(0x100, b"SEGA 32X"), None),
+            (both.clone(), Some("megacd")),
+            (raw(&both), Some("megacd")),
             (begins(0x100, b"NCSD"), Some("n3ds")),
             (b"short".to_vec(), None),
             (vec![0xff; 9000], None),
@@ -549,6 +600,19 @@ pub mod tests {
         );
         assert!(photos.is_file());
 
+        // What is given by itself as well is asked about, and one with ours in it stays where it is.
+        let mixed = put(&own, "mixed.zip", &zipped(&["Mine.gba", "Mine.nds"]));
+        let folder = own.0.join("mine");
+        let what = own.0.join("mine/What.iso");
+        for given in [[folder.clone(), what.clone()], [what.clone(), folder]] {
+            let sorted = sort(Some(&deck), &given);
+            let mut mains = sorted
+                .batches
+                .iter()
+                .flat_map(|b| b.loads.iter().map(|l| &l.main));
+            assert!(mains.clone().any(|m| *m == what) && !mains.any(|m| *m == mixed));
+        }
+
         // Without EmuDeck there is no place for them.
         let sorted = sort(None, &[mine.clone(), two.clone()]);
         assert_eq!((sorted.own, sorted.needs), (vec![mine], Some(Some("PSP"))));
@@ -599,6 +663,18 @@ pub mod tests {
         assert_eq!(load.files.len(), 3);
         let way = load.way(Path::new("X:\\psx"));
         assert!(way.contains(&(two, "X:\\psx\\two\\C.cue".into())));
+        // Also when the disc is given beside it, in either order; and two lists of one disc go together.
+        let more = put(&own, "C again.m3u", b"two/C.cue");
+        let (list, two) = (own.0.join("mine/C.m3u"), own.0.join("mine/two/C.cue"));
+        for given in [[two.clone(), list.clone()], [list.clone(), two.clone()]] {
+            let sorted = sort(Some(&deck), &given);
+            let loads = &sorted.batches[0].loads;
+            assert_eq!((sorted.batches.len(), loads.len()), (1, 1));
+            assert_eq!(loads[0].files.len(), 4);
+            assert!(loads[0].files.contains(&more) && loads[0].files.contains(&list));
+            let way = loads[0].way(Path::new("X:\\psx"));
+            assert!(way.contains(&(two.clone(), "X:\\psx\\two\\C.cue".into())));
+        }
         // One that would leave a part behind stays.
         put(&own, "aside/D.bin", b"x");
         let far = put(&own, "here/D.cue", b"FILE \"..\\aside\\D.bin\" BINARY");
