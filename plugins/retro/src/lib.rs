@@ -35,7 +35,7 @@ pub use plugin::Retro;
 
 mod plugin {
     use std::path::Path;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
 
     use ft_plugin_guest::core::protocol::{Level, ToPlugin};
@@ -44,12 +44,14 @@ mod plugin {
 
     use crate::app::{self, Ask};
     use crate::find::EmuDeck;
-    use crate::kept::{why, Folder};
+    use crate::kept::{Folder, CANNOT};
     use crate::settings::{self, Wish};
     use crate::{esde, win};
 
     /// Whether a window to choose a folder in is open. One is enough.
     static ASKS: AtomicBool = AtomicBool::new(false);
+    /// How often the next of many folders were asked for.
+    static TURNED: AtomicUsize = AtomicUsize::new(0);
 
     /// One page after the other: an older one is not to come after a newer.
     static TELLS: Mutex<()> = Mutex::new(());
@@ -67,7 +69,8 @@ mod plugin {
 
     fn page(folder: &Folder) -> Page {
         let asks = ASKS.load(Ordering::Acquire);
-        settings::page(folder, EmuDeck::here().as_ref(), asks)
+        let turned = TURNED.load(Ordering::Relaxed);
+        settings::page(folder, EmuDeck::here().as_ref(), asks, turned)
     }
 
     fn open(place: &Path) -> Result<(), String> {
@@ -86,7 +89,7 @@ mod plugin {
             let chosen = win::ask_for_folders();
             let done = match chosen.is_empty() {
                 true => Ok(()),
-                false => folder.add_places(&chosen).map_err(why),
+                false => folder.add_places(&chosen).map_err(|_| CANNOT),
             };
             ASKS.store(false, Ordering::Release);
             tell(&folder, &remote, done.err());
@@ -126,6 +129,9 @@ mod plugin {
             let wish = settings::wish(id, &folder, EmuDeck::here().as_ref());
             match wish.ok_or("这个文件夹已经不在列表里了")? {
                 Wish::Add => ask(folder, host.remote()),
+                Wish::Next => {
+                    TURNED.fetch_add(1, Ordering::Relaxed);
+                }
                 Wish::Make => {
                     let made = settings::make(&folder, win::documents().as_deref())?;
                     app::ask(Ask::Look(Vec::new()));
@@ -134,7 +140,7 @@ mod plugin {
                 Wish::Open(place) => open(&place)?,
                 Wish::Forget(place) => {
                     let done = folder.forget_place(&place);
-                    done.map_err(why)?;
+                    done.map_err(|_| CANNOT)?;
                     app::ask(Ask::Look(Vec::new()));
                 }
             }
