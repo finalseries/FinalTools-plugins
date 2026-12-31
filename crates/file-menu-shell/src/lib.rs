@@ -3,6 +3,8 @@
 //! no program or thread, and a panic ends at its door.
 
 #![cfg(windows)]
+// The linker would like the two names below to be left out of a library for linking, which nobody makes.
+#![allow(linker_messages)]
 
 use std::cell::{Ref as Reading, RefCell};
 use std::ffi::c_void;

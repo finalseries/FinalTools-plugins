@@ -7,9 +7,15 @@ use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use file_menu::{Group, Item, Menu, Owner, Told};
-use windows::core::{Interface, HSTRING, PCSTR, PWSTR};
-use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::core::{w, Interface, HSTRING, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, LPARAM, WPARAM};
+use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+use windows::Win32::Security::{
+    SetTokenInformation, TokenIntegrityLevel, PSID, SID_AND_ATTRIBUTES, TOKEN_ADJUST_DEFAULT,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_SFUIObject, IContextMenu, IContextMenu2, SHCreateShellItemArrayFromIDLists,
@@ -155,8 +161,36 @@ fn long(files: &[PathBuf]) -> Vec<PathBuf> {
     files.iter().map(|f| f.canonicalize().unwrap()).collect()
 }
 
+/// As Explorer is run. In a process with more rights, as those of GitHub's runners are, COM loads no DLL that is registered for
+/// one person: <https://learn.microsoft.com/en-us/windows/win32/com/com-registry-keys>.
+fn with_no_more_rights_than_explorer() {
+    const MEDIUM: PCWSTR = w!("S-1-16-8192");
+    // SAFETY: the token is this process's own, which may always be given less, and all that is made is freed.
+    unsafe {
+        let mut token = HANDLE::default();
+        let how = TOKEN_ADJUST_DEFAULT | TOKEN_QUERY;
+        OpenProcessToken(GetCurrentProcess(), how, &mut token).unwrap();
+        let mut medium = PSID::default();
+        ConvertStringSidToSidW(MEDIUM, &mut medium).unwrap();
+        let level = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: medium,
+                // SE_GROUP_INTEGRITY
+                Attributes: 0x20,
+            },
+        };
+        let size = size_of_val(&level) as u32;
+        let level = (&raw const level).cast();
+        let set = SetTokenInformation(token, TokenIntegrityLevel, level, size);
+        LocalFree(Some(HLOCAL(medium.0)));
+        CloseHandle(token).unwrap();
+        set.unwrap();
+    }
+}
+
 #[test]
 fn explorer_shows_it_and_hands_over_what_was_chosen() {
+    with_no_more_rights_than_explorer();
     // SAFETY: the thread is the test's own.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
     let folder = std::env::temp_dir().join(format!("file-menu-{}", std::process::id()));
