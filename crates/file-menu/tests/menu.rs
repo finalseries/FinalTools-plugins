@@ -239,12 +239,13 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     // What a version that wrote each entry itself left when it was killed, and beside one of them another program's.
     let owner = owner(&folder);
     let former = ["ftmenua", "ftmenub"].map(|e| format!(r"SystemFileAssociations\.{e}"));
+    // None of it was there before, so all of it can go again.
+    assert!(!former.iter().any(|k| is_there(k)) && !is_there(owner.key));
     let entries = former
         .each_ref()
         .map(|k| format!(r"{k}\shell\{}", owner.key));
     let others = format!(r"{}\shell\Other", former[1]);
     for key in entries.iter().chain([&others, &owner.key.to_owned()]) {
-        assert!(!is_there(key));
         let key = format!(r"HKCU\Software\Classes\{key}");
         let added = Command::new("reg").args(["add", &key, "/f"]).output();
         assert!(added.unwrap().status.success());
