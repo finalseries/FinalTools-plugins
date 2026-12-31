@@ -316,7 +316,7 @@ fn systems(file: &str) -> Vec<System> {
 }
 
 /// Paths are the same whichever way their letters and lines are.
-fn known_by(path: &Path) -> String {
+pub fn known_by(path: &Path) -> String {
     tidy(path).to_string_lossy().to_lowercase()
 }
 
@@ -362,7 +362,8 @@ fn list(file: &str, folder: &Path) -> List {
     list
 }
 
-fn kind(path: &Path) -> String {
+/// What a file is called at its end, in small letters.
+pub fn kind(path: &Path) -> String {
     let kind = path.extension().unwrap_or_default();
     kind.to_string_lossy().to_lowercase()
 }
@@ -379,7 +380,7 @@ fn look_in(folder: &Path, kinds: &[String]) -> Vec<PathBuf> {
 }
 
 /// What is called like a game in a folder. A folder may be one as well, when it is called like one.
-fn look(place: &Path, kinds: &[String], deep: usize, found: &mut Vec<PathBuf>) {
+pub fn look(place: &Path, kinds: &[String], deep: usize, found: &mut Vec<PathBuf>) {
     if place.join("noload.txt").exists() {
         return;
     }
@@ -417,24 +418,41 @@ fn parts(games: &[PathBuf]) -> BTreeSet<String> {
             // These name nothing: what belongs to them is called the same.
             copies.insert(bare(sheet));
         }
-        if !matches!(kind.as_str(), "cue" | "gdi" | "m3u" | "toc") {
-            continue;
-        }
-        let small = fs::metadata(sheet).is_ok_and(|a| a.is_file() && a.len() < 1 << 16);
-        let Some(text) = small.then(|| read(sheet)).flatten() else {
-            continue;
-        };
-        let beside = sheet.parent().unwrap_or(Path::new(""));
         let own = known_by(sheet);
-        let named = text.lines().filter_map(|line| named(&kind, line.trim()));
-        let named = named.map(|name| known_by(&beside.join(name)));
+        let named = names(sheet).into_iter().map(|p| known_by(&p));
         parts.extend(named.filter(|n| *n != own && all.contains(n)));
     }
-    let of_copy = ["img", "sub", "cue", "bin", "iso", "mdf"];
     let same = games
         .iter()
-        .filter(|g| of_copy.contains(&kind(g).as_str()) && copies.contains(&bare(g)));
+        .filter(|g| OF_COPY.contains(&kind(g).as_str()) && copies.contains(&bare(g)));
     parts.extend(same.map(|g| known_by(g)));
+    parts
+}
+
+/// What belongs to a copy of a disc, beside the file that says how it was made.
+const OF_COPY: [&str; 6] = ["img", "sub", "cue", "bin", "iso", "mdf"];
+
+/// The files that a sheet names, whether they are there or not.
+fn names(sheet: &Path) -> Vec<PathBuf> {
+    let kind = kind(sheet);
+    if !matches!(kind.as_str(), "cue" | "gdi" | "m3u" | "toc") {
+        return Vec::new();
+    }
+    let small = fs::metadata(sheet).is_ok_and(|a| a.is_file() && a.len() < 1 << 16);
+    let text = small.then(|| read(sheet)).flatten().unwrap_or_default();
+    let beside = sheet.parent().unwrap_or(Path::new(""));
+    let named = text.lines().filter_map(|line| named(&kind, line.trim()));
+    named.map(|name| tidy(&beside.join(name))).collect()
+}
+
+/// The files that belong to one, and are there.
+pub fn made_of(sheet: &Path) -> Vec<PathBuf> {
+    let mut parts = names(sheet);
+    if matches!(kind(sheet).as_str(), "ccd" | "mds") {
+        parts.extend(OF_COPY.map(|kind| sheet.with_extension(kind)));
+    }
+    let own = known_by(sheet);
+    parts.retain(|p| known_by(p) != own && p.is_file());
     parts
 }
 
@@ -480,6 +498,32 @@ fn art(media: &Path, within: &Path) -> Option<PathBuf> {
 /// Where the games are: the person may have told ES-DE another folder than EmuDeck's.
 pub fn roms(deck: &EmuDeck) -> PathBuf {
     tidy(&Desk::of(deck).games)
+}
+
+/// A console's folder for games, whether it is there yet or not.
+pub struct Home {
+    /// By ES-DE's short name.
+    pub system: String,
+    pub folder: PathBuf,
+    pub kinds: Vec<String>,
+}
+
+pub fn homes(deck: Option<&EmuDeck>) -> Vec<Home> {
+    let Some(deck) = deck else { return Vec::new() };
+    let desk = Desk::of(deck);
+    let home = |system: System| Home {
+        folder: desk.folder(&system),
+        system: system.name,
+        kinds: system.kinds,
+    };
+    desk.systems().into_iter().map(home).collect()
+}
+
+/// Whether there is an emulator for a game, which may not be in its place yet.
+pub fn can_play(deck: &EmuDeck, system: &str, rom: &Path) -> bool {
+    let desk = Desk::of(deck);
+    let system = desk.systems().into_iter().find(|s| s.name == system);
+    system.is_some_and(|s| choose(&desk, &s, rom).is_some())
 }
 
 /// All games in those folders that are not played in the panel.
@@ -820,6 +864,15 @@ pub mod tests {
 </gameList>"#;
 
     /// An EmuDeck with ES-DE, a few games, and emulators that are none.
+    /// An EmuDeck that has nothing yet, and no ES-DE.
+    pub fn bare_deck(own: &Temporary) -> EmuDeck {
+        EmuDeck {
+            own: own.0.join("bare/EmuDeck"),
+            games: own.0.join("roms"),
+            tools: None,
+        }
+    }
+
     pub fn deck(own: &Temporary) -> EmuDeck {
         let put = |path: &str, what: &[u8]| {
             let path = own.0.join(path);

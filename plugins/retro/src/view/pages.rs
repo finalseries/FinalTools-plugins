@@ -81,6 +81,7 @@ impl Render for Board {
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
             Page::Consoles => self.consoles(window, cx),
+            Page::Sort => self.sort_page(cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -157,11 +158,9 @@ impl Board {
             None if self.made.is_some() => {
                 "或放进「文档」里的「复古游戏」文件夹，下次打开就会出现".into()
             }
-            Some(roms) => format!(
-                "也可以把游戏放进 EmuDeck 的文件夹，哪台主机的都行：{}",
-                roms.display()
-            )
-            .into(),
+            Some(roms) => {
+                format!("哪台主机的都行，会帮你放进对的文件夹：{}", roms.display()).into()
+            }
             None => "支持 .gba、.gb、.gbc，压缩包也可以".into(),
         };
         layer()

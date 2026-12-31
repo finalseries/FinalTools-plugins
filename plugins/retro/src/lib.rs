@@ -2,11 +2,13 @@
 //! and those for other consoles, which their own emulators play.
 //!
 //! [`library`] finds the games and has a picture made of each, [`wall`] says where the covers are, and [`play`] runs one of them on a
-//! thread of its own, with [`hands`] and [`sound`]. [`esde`] knows of the other consoles. Nothing goes to the internet, and the files of the games are only read.
+//! thread of its own, with [`hands`] and [`sound`]. [`esde`] knows of the other consoles. [`sort`] tells which of them a file is for, and [`carry`] takes it to its folder when the person says so.
+//! Otherwise the files of the games are only read. Nothing goes to the internet.
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
 mod app;
+mod carry;
 mod esde;
 mod find;
 #[allow(unsafe_code)]
@@ -20,6 +22,7 @@ mod mail;
 mod picture;
 mod play;
 mod settings;
+mod sort;
 #[allow(unsafe_code)]
 mod sound;
 #[cfg(test)]

@@ -822,3 +822,71 @@ fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     person.press("enter");
     person.plays();
 }
+
+#[gpui::test]
+fn a_game_of_another_console_is_moved_to_its_folder(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::bare_deck(&own);
+    let mine = own.0.join("mine");
+    fs::create_dir_all(&mine).unwrap();
+    let put = |name: &str| {
+        fs::write(mine.join(name), name).unwrap();
+        mine.join(name)
+    };
+    let (psp, disc) = (put("Tower.cso"), put("Sea.iso"));
+    let mut person = Person::with(&own, Some(deck.clone()), cx);
+
+    // It is known what the first is for, and the other one is asked about.
+    person.does(|b, cx| b.add(vec![disc.clone(), psp.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    assert!(psp.is_file());
+    person.press("enter");
+    person.until(|b| b.page == Page::Sort && !psp.is_file());
+    assert!(deck.games.join("psp/Tower.cso").is_file());
+    // The second of all is the PS2. Whoever sees that it is wrong goes back.
+    person.press("right");
+    person.press("enter");
+    assert_eq!(person.is(|b| b.page), Page::Sort);
+    person.press("escape");
+    assert_eq!(person.is(|b| (b.page, b.sorting.picked)), (Page::Sort, 1));
+    person.press("enter");
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall && b.games.len() == 2);
+    assert!(!disc.is_file() && deck.games.join("ps2/Sea.iso").is_file());
+    person.until(|b| b.said.as_ref().is_some_and(|s| s.contains("2 个游戏")));
+    // Nothing of it is a folder of the person's.
+    assert!(Folder::new(&own.0.join("own")).places().is_empty());
+
+    // One of the same name is not written over, and it is said why.
+    let again = put("Tower.cso");
+    fs::write(&again, "another").unwrap();
+    person.does(|b, cx| b.add(vec![again.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("enter");
+    person.until(|b| b.page == Page::Wall);
+    assert!(person.is(|b| b.said.clone().unwrap().contains("同名")));
+    assert_eq!(fs::read(&again).unwrap(), b"another");
+    let there = fs::read(deck.games.join("psp/Tower.cso")).unwrap();
+    assert_eq!(there, b"Tower.cso");
+
+    // Whoever does not want it has it where it was.
+    let other = put("Not.nds");
+    person.does(|b, cx| b.add(vec![other.clone()], cx));
+    person.until(|b| b.page == Page::Sort);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+    assert!(other.is_file());
+}
+
+#[gpui::test]
+fn whoever_has_no_emudeck_is_told_what_it_takes(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let game = own.0.join("Tower.cso");
+    fs::write(&game, "x").unwrap();
+    let mut person = Person::new(&own, cx);
+    person.does(|b, cx| b.add(vec![game.clone()], cx));
+    person.until(|b| b.page == Page::Consoles);
+    let said = person.is(|b| b.said.clone().unwrap());
+    assert!(said.contains("PSP") && said.contains("EmuDeck"));
+    assert!(game.is_file());
+}

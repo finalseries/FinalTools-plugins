@@ -10,6 +10,7 @@ mod pages;
 pub mod parts;
 mod photo;
 mod shell;
+mod sorting;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -33,7 +34,7 @@ use own_window::hosted::{Stand, LARGE};
 use crate::esde;
 use crate::find::{self, EmuDeck};
 use crate::hands::{pressed, Button, Hands, Held, Keys, Pads};
-use crate::kept::{Case, Face, Folder, Kept, CANNOT};
+use crate::kept::{Case, Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
@@ -80,6 +81,8 @@ pub enum Page {
     Keys,
     /// The consoles, or how games of others come here.
     Consoles,
+    /// Which console the games are for that the person gave.
+    Sort,
 }
 
 pub struct Game {
@@ -272,6 +275,7 @@ pub struct Board {
     later: Option<Vec<Found>>,
     /// Files that the person has just given.
     fresh: Vec<PathBuf>,
+    sorting: sorting::Sorting,
     _tasks: [Task<()>; 2],
 }
 
@@ -369,6 +373,7 @@ impl Board {
             looked: false,
             later: None,
             fresh: Vec::new(),
+            sorting: Default::default(),
             _tasks: [hears, asks],
         };
         board.look_for_games();
@@ -381,8 +386,8 @@ impl Board {
             return self.test;
         };
         let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
-        let within =
-            self.page == Page::Consoles || self.page == Page::Results && self.only.is_some();
+        let within = matches!(self.page, Page::Consoles | Page::Sort)
+            || self.page == Page::Results && self.only.is_some();
         let back = keys || within || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
@@ -402,6 +407,7 @@ impl Board {
     /// The last thing that is done: the game writes down where it is.
     pub fn close(&mut self) {
         self.search = None;
+        self.end_moving();
         self.end_session();
         // The spot that was kept just before may be told of only now.
         while let Some(news) = at_once(&self.news) {
@@ -571,10 +577,7 @@ impl Board {
             .filter(|n| fresh.contains(&*self.games[*n].id))
             .collect();
         match new[..] {
-            [] => self.say(
-                "里面没有能玩的游戏。支持 .gba、.gb、.gbc 和装着它们的 .zip",
-                cx,
-            ),
+            [] => self.say("里面没有能玩的游戏", cx),
             [one] => {
                 self.go_to(one);
                 self.say(format!("已加入「{}」", self.games[one].found.name), cx);
@@ -584,31 +587,24 @@ impl Board {
                 self.say(format!("已加入 {} 个游戏", new.len()), cx);
             }
         }
+        self.say_trouble(cx);
     }
 
     pub fn add(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         if paths.is_empty() || self.page == Page::Play {
             return;
         }
-        if self.folder.add_places(&paths).is_err() {
-            self.menu = false;
-            return self.say(CANNOT, cx);
-        }
-        self.fresh.extend(paths);
-        if self.session.is_some() {
-            self.say("正在读取。回到游戏库就能看到", cx);
-        }
         self.menu = false;
-        self.look_for_games();
-        // The settings may be open beside it.
-        crate::tell(&self.folder, &self.remote, None);
+        self.take_in(paths, cx);
         self.changed(cx);
     }
 
     /// The person changed the folders in the settings, and gave these.
     pub fn other_places(&mut self, given: Vec<PathBuf>, cx: &mut Context<Self>) {
-        self.fresh.extend(given);
-        self.look_for_games();
+        match given.is_empty() {
+            true => self.look_for_games(),
+            false => self.take_in(given, cx),
+        }
         self.changed(cx);
     }
 
@@ -1018,6 +1014,8 @@ impl Board {
         if let Some(search) = &self.search {
             search.wait(false);
         }
+        // What was given meanwhile.
+        self.ask_console(cx);
         self.changed(cx);
     }
 
@@ -1370,6 +1368,7 @@ impl Board {
                 cx.notify();
             }
             Page::Consoles => self.key_consoles(key, cx),
+            Page::Sort => self.key_sort(key, cx),
         }
     }
 

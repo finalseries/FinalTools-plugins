@@ -64,6 +64,28 @@ unsafe fn taken(name: PWSTR) -> PathBuf {
     }
 }
 
+/// Gives a file another place on the same drive. An error when something is there already, which the standard one would write over.
+pub fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let name = |path: &Path| {
+        let mut name = OsString::new();
+        // Longer ones are only taken so.
+        if path.as_os_str().len() > 240
+            && !path.to_string_lossy().starts_with(r"\\")
+            && path.is_absolute()
+        {
+            name.push(r"\\?\");
+        }
+        name.push(path);
+        windows::core::HSTRING::from(name)
+    };
+    let (from, to) = (name(from), name(to));
+    // SAFETY: both live through the call.
+    let done = unsafe { MoveFileExW(&from, &to, MOVEFILE_WRITE_THROUGH) };
+    // Windows' own number is in the lower half.
+    done.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
 /// The person's documents, wherever they moved them.
 pub fn documents() -> Option<PathBuf> {
     // SAFETY: what it gives is taken once.

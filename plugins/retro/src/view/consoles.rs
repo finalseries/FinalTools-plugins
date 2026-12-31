@@ -411,7 +411,7 @@ impl Board {
             ),
             Next::Games => (
                 "放进第一个游戏",
-                "每台主机有自己的文件夹，比如 PSP 的游戏放进 psp。放好后会自动出现在这里。".into(),
+                "把游戏拖到这里，会帮你放进对的文件夹。也可以自己放，比如 PSP 的放进 psp。".into(),
             ),
         };
         let number = next as usize;

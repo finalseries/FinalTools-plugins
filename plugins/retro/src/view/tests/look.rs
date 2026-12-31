@@ -250,6 +250,28 @@ async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
     let mut other = deck.clone();
     other.own = own.0.join("without");
     look.shows("ways-no-esde", shows(Some(other)), cx).await;
+    // What it asks when games of other consoles are given.
+    let mine = own.0.join("mine");
+    std::fs::create_dir_all(&mine).unwrap();
+    for (name, long) in [
+        ("Tower & Sea.cso", 1_400 << 20),
+        ("Which one.iso", 700 << 20),
+    ] {
+        let file = std::fs::File::create(mine.join(name)).unwrap();
+        file.set_len(long).unwrap();
+    }
+    let bare = crate::esde::tests::bare_deck(&own);
+    let gives = move |b: &mut Board, cx: &mut Context<Board>| {
+        b.emudeck = Some(bare);
+        let given = ["Tower & Sea.cso", "Which one.iso"];
+        b.add(given.map(|n| mine.join(n)).to_vec(), cx);
+    };
+    look.shows("sort-known", gives, cx).await;
+    look.shows("sort-moves", |b, _| b.pretends_to_move(), cx)
+        .await;
+    look.shows("sort-which", |b, cx| b.stops_pretending(cx), cx)
+        .await;
+    look.shows("sort-after", |b, cx| b.next_batch(cx), cx).await;
     let games = own.0.join("roms");
     std::fs::rename(&games, own.0.join("aside")).unwrap();
     look.shows("ways-no-games", shows(Some(deck.clone())), cx)

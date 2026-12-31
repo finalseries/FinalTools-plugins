@@ -15,8 +15,11 @@ use crate::win;
 /// The folder that is made for whoever has none, in the person's documents, and what is in it.
 const MADE: &str = "复古游戏";
 const CONSOLES: [&str; 3] = ["gba", "gb", "gbc"];
-/// How many folders are shown at a time. Each has a page of its own, of which FinalTools takes 32.
+/// How many folders are shown at a time.
 const SHOWN: usize = 30;
+/// What it means that a folder is not read any more.
+const FORGETS: &str =
+    "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。";
 
 /// What a row asks for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,7 +128,7 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
     if let Some(deck) = deck {
         let roms = esde::roms(deck);
         let words = "EmuDeck（自动找到）";
-        let open = button("打开");
+        let open = button("打开文件夹");
         rows.push(row("emudeck".into(), words, &roms.to_string_lossy(), open));
     }
     let (files, folders): (Vec<_>, Vec<_>) = folder
@@ -134,41 +137,26 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
         .partition(|p| crate::find::is_game(p));
     let parts = folders.len().div_ceil(SHOWN).max(1);
     let first = now.turned % parts * SHOWN;
+    let mut others = Vec::new();
     for place in folders.iter().skip(first).take(SHOWN) {
         let (mark, path) = (mark(place), place.to_string_lossy());
         let name = place.file_name().map(|n| n.to_string_lossy());
         let name = name.unwrap_or_else(|| path.clone());
         let gone = win::is_gone(place);
-        let link = Kind::Link {
-            page: format!("place-{mark}"),
-            value: if gone { "找不到" } else { "" }.into(),
-            level: if gone { Level::Warning } else { Level::Info },
-        };
-        rows.push(row(format!("place-{mark}"), &name, &path, link));
-        let id = format!("open-{mark}");
-        let mut open = row(id, "在资源管理器中打开", &path, button("打开"));
+        let words = if gone { "找不到" } else { "打开文件夹" };
+        let mut open = row(format!("open-{mark}"), &name, &path, button(words));
         open.off = gone;
-        let words =
-            "文件、存档和进度都不会删除，再添加就回来了。别的文件夹里也有的游戏，会继续留在游戏库。";
+        rows.push(open);
         let forget = Kind::Button {
-            label: String::new(),
+            label: "不再读取".into(),
             danger: true,
             busy: false,
             confirm: Some(Confirm {
-                text: words.into(),
+                text: FORGETS.into(),
                 action: "不再读取".into(),
             }),
         };
-        let forget = row(format!("forget-{mark}"), "不再读取这个文件夹", "", forget);
-        let group = |row| Group {
-            rows: vec![row],
-            ..Group::default()
-        };
-        page = page.page(
-            &format!("place-{mark}"),
-            &line(&name, 80),
-            vec![group(open), group(forget)],
-        );
+        others.push(row(format!("forget-{mark}"), &name, &path, forget));
     }
     if parts > 1 {
         let last = folders.len().min(first + SHOWN);
@@ -192,14 +180,27 @@ pub fn page(folder: &Folder, deck: Option<&EmuDeck>, now: &Now) -> Page {
             button("建一个"),
         ));
     }
-    let mut note =
-        String::from("只读取，不复制，也不改动里面的文件。新放进去的游戏，下次打开就会出现。");
+    if !others.is_empty() {
+        let link = Kind::Link {
+            page: "forget".into(),
+            value: String::new(),
+            level: Level::Info,
+        };
+        rows.push(row("forget".into(), "不再读取某个文件夹", "", link));
+        let group = Group {
+            rows: others,
+            ..Group::default()
+        };
+        page = page.page("forget", "不再读取", vec![group]);
+    }
+    let mut note = String::from("新放进去的游戏，下次打开就会出现。");
     if !files.is_empty() {
         note += &format!("另外还读取单独加入的 {} 个游戏文件。", files.len());
     }
-    if deck.is_none() {
-        note += "装了 EmuDeck 会自动找到它的文件夹，PSP、PS2 等其他主机的游戏也会一起出现。";
-    }
+    note += match deck {
+        Some(_) => "PSP、PS2 等其他主机的游戏，拖进面板就会问你要不要移到对的文件夹。",
+        None => "装了 EmuDeck 会自动找到它的文件夹，PSP、PS2 等其他主机的游戏也会一起出现。",
+    };
     page.groups.push(Group {
         title: "游戏文件夹".into(),
         rows,
@@ -267,7 +268,7 @@ mod tests {
         assert_eq!(folder.places(), [place]);
         assert_eq!(
             titles(&page(&folder, None, &Now::default())),
-            ["复古游戏", "添加文件夹"]
+            ["复古游戏", "添加文件夹", "不再读取某个文件夹"]
         );
     }
 
@@ -293,15 +294,19 @@ mod tests {
         assert_eq!(shown.check(0), Ok(()));
         assert_eq!(
             titles(&shown),
-            ["EmuDeck（自动找到）", "one", "gone", "添加文件夹"]
+            [
+                "EmuDeck（自动找到）",
+                "one",
+                "gone",
+                "添加文件夹",
+                "不再读取某个文件夹"
+            ]
         );
         assert!(shown.groups[0].note.contains("1 个游戏文件"));
         assert!(!shown.takes("add", &ft_plugin_guest::core::settings::Value::Pressed));
-        let level = |n: usize| match &shown.groups[0].rows[n].kind {
-            Kind::Link { level, .. } => *level,
-            other => panic!("{other:?}"),
-        };
-        assert_eq!((level(1), level(2)), (Level::Info, Level::Warning));
+        let pressed = Value::Pressed;
+        let opens = |place: &Path| shown.takes(&format!("open-{}", mark(place)), &pressed);
+        assert_eq!((opens(&one), opens(&two)), (true, false));
 
         let asks =
             |what: &str, place: &Path| wish(&format!("{what}-{}", mark(place)), &folder, None);
@@ -318,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn every_folder_has_its_page_however_many_there_are() {
+    fn every_folder_can_be_forgotten_however_many_there_are() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0);
         let all: Vec<_> = (0..401).map(|n| own.0.join(n.to_string())).collect();
@@ -338,8 +343,6 @@ mod tests {
             for place in all.iter().skip(turned * SHOWN).take(SHOWN) {
                 let pressed = ft_plugin_guest::core::settings::Value::Pressed;
                 assert!(shown.takes(&format!("forget-{}", mark(place)), &pressed));
-                let page = format!("place-{}", mark(place));
-                assert!(shown.pages.iter().any(|p| p.id == page));
                 seen += 1;
             }
         }
