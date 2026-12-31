@@ -214,6 +214,17 @@ fn one_that_goes_is_told_of_and_only_its_names_are_left(cx: &mut TestAppContext)
         let is_name = matches!(field, Field::Display | Field::Name);
         assert_eq!(value(&shell, cx, field) != removed, is_name, "{field:?}");
     }
+    // Nor is anything said beside what is not there any more.
+    let marks = shell.update(cx, |s, _| {
+        let mut row = row("alpha", 4, None);
+        let Shown::Value(config) = &mut row.config else {
+            unreachable!()
+        };
+        Arc::make_mut(config).has_trigger = Ok(true);
+        [Fate::Here, Fate::Gone(9), Fate::Unknown(Lacking::Removed)]
+            .map(|fate| OfServices::beside(s, &row, Field::Start, fate).len())
+    });
+    assert_eq!(marks, [1, 0, 0]);
     // It is there again, and known by its name (SM-EDGE-806).
     give(&shell, cx, four());
     assert_ne!(value(&shell, cx, Field::State), removed);

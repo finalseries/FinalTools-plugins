@@ -182,7 +182,7 @@ pub trait Pane: Sized + 'static {
     fn menu(shell: &Shell, row: &Self::Row) -> Vec<Item>;
     /// Another one is looked at closer, or none.
     fn looked(_: &Shell) {}
-    /// One was opened to be looked at closer, be it the same again, or that was closed.
+    /// One was opened to be looked at closer, be it the same again, another took its place, or that was closed.
     fn opened_or_closed(_: &mut Shell) {}
 }
 
@@ -363,10 +363,21 @@ impl Shell {
         if !done && !P::STAYS {
             list.closer = None;
         }
-        list.follow();
+        self.follow_in::<P>();
         P::looked(self);
         cx.notify();
         done
+    }
+
+    /// What was noted of the one that was looked at closer is not of another one.
+    fn follow_in<P: Pane>(&mut self) {
+        let list = P::of_mut(self);
+        let key = |list: &List<P>| Some(list.closer.as_ref()?.row.key().clone());
+        let was = key(list);
+        list.follow();
+        if key(list) != was {
+            P::opened_or_closed(self);
+        }
     }
 
     /// What Enter and two presses do, and nothing else (SM-REQ-714, 827).
@@ -401,14 +412,14 @@ impl Shell {
         self.focus_on(P::LIST, window, cx);
     }
 
-    fn go_in<P: Pane>(&mut self, go: Go, cx: &mut Context<Self>) {
+    pub(super) fn go_in<P: Pane>(&mut self, go: Go, cx: &mut Context<Self>) {
         let list = P::of_mut(self);
         if let Some(is_chosen) = list.table.go(go, Instant::now()) {
             if !is_chosen && !P::STAYS {
                 list.closer = None;
             }
-            list.follow();
-            list.show_row();
+            self.follow_in::<P>();
+            P::of(self).show_row();
             P::looked(self);
             cx.notify();
         }

@@ -114,8 +114,8 @@ impl Pane for OfServices {
         }
     }
 
-    fn beside(_: &Shell, row: &Row, field: Field, _: Fate) -> Vec<Beside> {
-        let is_marked = field == Field::Start && has_trigger(row);
+    fn beside(_: &Shell, row: &Row, field: Field, fate: Fate) -> Vec<Beside> {
+        let is_marked = fate == Fate::Here && field == Field::Start && has_trigger(row);
         let mark = is_marked.then(|| Beside::Own(words::HAS_TRIGGER.text()));
         mark.into_iter().collect()
     }

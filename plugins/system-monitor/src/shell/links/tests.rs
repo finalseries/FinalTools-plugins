@@ -10,6 +10,7 @@ use super::*;
 use crate::links::table::ALL;
 use crate::links::tests::link;
 use crate::links::{CONNECTED, LISTENS};
+use crate::processes::table::Go;
 use crate::processes::tests::id;
 use crate::services::tests::{hosted, row};
 use crate::source::Lack;
@@ -274,6 +275,32 @@ fn one_that_is_over_keeps_the_services_it_had(cx: &mut TestAppContext) {
     give(&shell, cx, three().split_off(1));
     let (had, _) = cell(&shell, cx);
     assert!(had.contains("gamma") && !had.contains("alpha"), "{had}");
+    // Another one takes its place, by a press or by the keyboard: what is noted is of that one, as it was then.
+    give(&shell, cx, three());
+    look(&shell, cx, 2);
+    for by_keyboard in [false, true] {
+        host(&shell, cx, &["alpha"]);
+        shell.update(cx, |s, cx| {
+            let rows = s.links.page.table.rows().clone();
+            let key = |of: u32| {
+                let row = rows.iter().find(|r| r.row.key.owner == of);
+                row.unwrap().row.key.clone()
+            };
+            s.press_listed::<OfLinks>(&key(3), cx);
+            assert_eq!(s.links.before.as_ref().unwrap().0, key(3));
+            match by_keyboard {
+                true => s.go_in::<OfLinks>(Go::First, cx),
+                false => drop(s.press_listed::<OfLinks>(&key(2), cx)),
+            }
+            assert_eq!(s.links.before.as_ref().unwrap().0, key(2));
+        });
+        host(&shell, cx, &["gamma"]);
+        give(&shell, cx, three().split_off(1));
+        let (had, _) = cell(&shell, cx);
+        assert!(had.contains("alpha") && !had.contains("gamma"), "{had}");
+        give(&shell, cx, three());
+        look(&shell, cx, 2);
+    }
     // Nothing of it is left once it is closed.
     press(&shell, cx, "links-closer-close");
     assert!(shell.update(cx, |s, _| s.links.before.is_none()));

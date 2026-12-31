@@ -8,8 +8,9 @@ pub mod table;
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use crate::hosts::{Doubt, Host};
 use crate::metrics::identity::Identity;
@@ -166,28 +167,89 @@ type Running = HashMap<u32, (Identity, Arc<Outside>)>;
 
 /// Those who run, read once for all tables that were read just before.
 #[derive(Clone, Default)]
-struct Shared(Arc<Mutex<Option<Known>>>);
+struct Shared(Arc<(Mutex<Asked>, Condvar)>);
+
+#[derive(Default)]
+struct Asked {
+    last: Option<Known>,
+    is_read: bool,
+}
 
 /// What was read, and when.
 type Known = (Instant, Result<Arc<Running>, Lack>);
 
+/// So long the tables wait for the one that reads who runs. Then they are shown without knowing it (SM-EDGE-801).
+const WAIT: Duration = Duration::from_secs(1);
+
 impl Shared {
     /// Never from before `since`: one that came to an end meanwhile and gave its number away would be taken for the owner.
     fn after(&self, since: Instant) -> Result<Arc<Running>, Lack> {
-        let mut last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((_, all)) = last.as_ref().filter(|(began, _)| *began >= since) {
-            return all.clone();
-        }
-        let began = Instant::now();
-        let all = processes::now().map(|all| {
-            let each = all.into_iter().map(|(raw, sequence)| {
+        self.read_after(since, WAIT, || {
+            let all = processes::now()?.into_iter().map(|(raw, sequence)| {
                 let name = Arc::new(Outside::new(&raw.name, LONG));
                 (raw.pid, (identity(&raw, sequence), name))
             });
-            Arc::new(each.collect())
-        });
-        *last = Some((began, all.clone()));
+            Ok(Arc::new(all.collect()))
+        })
+    }
+
+    /// Nobody holds the others up while this is read: Windows may not answer.
+    fn read_after(
+        &self,
+        since: Instant,
+        wait: Duration,
+        read: impl FnOnce() -> Result<Arc<Running>, Lack>,
+    ) -> Result<Arc<Running>, Lack> {
+        let (asked, told) = &*self.0;
+        let until = Instant::now() + wait;
+        let mut own = asked.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some((_, all)) = own.last.as_ref().filter(|(began, _)| *began >= since) {
+                return all.clone();
+            }
+            if !own.is_read {
+                break;
+            }
+            let rest = until.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return Err(Lack::NoAnswer);
+            }
+            let woken = told.wait_timeout(own, rest);
+            own = woken.unwrap_or_else(PoisonError::into_inner).0;
+        }
+        own.is_read = true;
+        drop(own);
+        let began = Instant::now();
+        // One that breaks down is asked again like any other.
+        let all = catch_unwind(AssertUnwindSafe(read)).unwrap_or(Err(Lack::Unknown));
+        let mut own = asked.lock().unwrap_or_else(PoisonError::into_inner);
+        own.is_read = false;
+        own.last = Some((began, all.clone()));
+        told.notify_all();
         all
+    }
+}
+
+/// What the clock said, and when that was by what nobody can set.
+#[derive(Clone, Copy, Debug)]
+struct Clock {
+    at: Instant,
+    said: i64,
+}
+
+impl Clock {
+    fn now() -> Clock {
+        Clock {
+            at: Instant::now(),
+            said: crate::time::now(),
+        }
+    }
+
+    /// Whether it was certainly not put back from this one to the next. After a longer time without looking it may have been
+    /// put back and right again.
+    fn goes_on(&self, next: &Clock) -> bool {
+        let passed = next.at.saturating_duration_since(self.at);
+        passed < Duration::from_secs(20) && next.said + 50 >= self.said + passed.as_millis() as i64
     }
 }
 
@@ -199,6 +261,11 @@ enum Owner {
     Gone,
     /// Whoever had the number began after the connection, and one that seems older later is no more certain.
     Later,
+    /// Nobody could say it yet, and the clock was not put back since the connection was first seen: by the times it can
+    /// still be said.
+    Unread,
+    /// Nobody could say it before the clock was put back. One that came later may seem older than the connection now.
+    Never,
 }
 
 /// That of each by [`Key::of_all`], as long as this window is there (SM-REQ-824).
@@ -228,7 +295,8 @@ fn host(key: &Key, running: Option<&Running>, before: &Confirmed) -> Host {
         }
         Some(Owner::Gone) => return unsure(Doubt::Another),
         Some(Owner::Later) => return unsure(Doubt::Later),
-        None => {}
+        Some(Owner::Never) => return unsure(Doubt::Unread),
+        Some(Owner::Unread) | None => {}
     }
     match id.created.zip(key.created) {
         None => unsure(Doubt::Unread),
@@ -325,6 +393,8 @@ struct Reader {
     shared: Shared,
     confirmed: Confirmed,
     numbers: Numbers,
+    /// As it was at the end of the last reading.
+    clock: Clock,
 }
 
 impl Reader {
@@ -334,28 +404,56 @@ impl Reader {
             shared,
             confirmed: Confirmed::new(),
             numbers: Numbers::new(),
+            clock: Clock::now(),
         }
     }
 
     fn read(&mut self) -> Result<Vec<Arc<Link>>, Lack> {
+        self.look_at_clock(Clock::now());
         let all = sys::read(self.kind)?;
         #[cfg(feature = "trial")]
         let all = crate::trial::links::made_up(self.kind, all);
         let links = together(!self.kind.is_tcp(), all, &mut self.numbers);
         let running = self.shared.after(Instant::now()).ok();
-        Ok(self.join(links, running.as_deref()))
+        // Those that were not seen before are of this reading: should it be put back during it, it is not known when.
+        let is_steady = self.look_at_clock(Clock::now());
+        Ok(self.join(links, running.as_deref(), is_steady))
     }
 
-    fn join(&mut self, links: Vec<Link>, running: Option<&Running>) -> Vec<Arc<Link>> {
+    /// Whether it went on since it was last looked at. If not, whose those are that nobody could say is never known.
+    fn look_at_clock(&mut self, now: Clock) -> bool {
+        let is_steady = std::mem::replace(&mut self.clock, now).goes_on(&now);
+        if !is_steady {
+            let all = self.confirmed.values_mut();
+            all.filter(|owner| **owner == Owner::Unread)
+                .for_each(|owner| *owner = Owner::Never);
+        }
+        is_steady
+    }
+
+    fn join(
+        &mut self,
+        links: Vec<Link>,
+        running: Option<&Running>,
+        is_steady: bool,
+    ) -> Vec<Arc<Link>> {
         let mut confirmed = Confirmed::with_capacity(links.len());
         let links = links.into_iter().map(|mut link| {
             link.host = host(&link.key, running, &self.confirmed);
             // What was found first stays so.
             let key = link.key.of_all();
-            let owner = self.confirmed.get(&key).copied().or(match &link.host {
+            let before = self.confirmed.get(&key).copied();
+            let before = before.filter(|owner| *owner != Owner::Unread);
+            let owner = before.or(match &link.host {
+                // With a clock that was put back within this very reading the times say nothing.
+                Host::Of(..) | Host::Unsure(..) if !is_steady => {
+                    link.host = Host::Unsure(link.key.owner, Doubt::Unread);
+                    Some(Owner::Never)
+                }
                 Host::Of(id, _) => Some(Owner::Is(*id)),
                 Host::Unsure(_, Doubt::Gone) => Some(Owner::Gone),
                 Host::Unsure(_, Doubt::Later) => Some(Owner::Later),
+                Host::Unsure(..) => Some(Owner::Unread),
                 _ => None,
             });
             if let Some(owner) = owner {
@@ -424,7 +522,7 @@ pub(crate) mod tests {
 
     fn one(reader: &mut Reader, created: i64, all: Option<&Running>) -> Host {
         let links = together(false, vec![raw("10.0.0.1", Some(2), 7, created)]);
-        reader.join(links, all)[0].host.clone()
+        reader.join(links, all, true)[0].host.clone()
     }
 
     #[test]
@@ -489,13 +587,103 @@ pub(crate) mod tests {
     }
 
     /// The same when there were two in different states, and nobody can say which of them is left.
+    /// Nobody could say whose it is when it was first seen. By the times it can be said later, unless the clock was put back
+    /// since: then one that came after the connection seems older than it.
+    #[test]
+    fn whoever_could_not_be_read_at_first_is_found_later_unless_the_clock_was_put_back() {
+        let later = running(&[(7, 10, 2)]);
+        let mut own = reader();
+        assert!(one(&mut own, 100, None).id().is_none());
+        assert!(own.look_at_clock(Clock::now()));
+        assert!(one(&mut own, 100, Some(&later)).id().is_some());
+
+        let mut own = reader();
+        assert!(one(&mut own, 100, None).id().is_none());
+        let mut now = Clock::now();
+        now.said -= 60_000;
+        assert!(!own.look_at_clock(now));
+        // Also once it is right again.
+        assert!(own.look_at_clock(Clock::now()));
+        for _ in 0..2 {
+            let host = one(&mut own, 100, Some(&later));
+            assert!(matches!(host, Host::Unsure(7, Doubt::Unread)), "{host:?}");
+        }
+        // Whoever was found before that stays the owner.
+        let mut own = reader();
+        assert!(one(&mut own, 100, Some(&later)).id().is_some());
+        now.said -= 60_000;
+        own.look_at_clock(now);
+        assert!(one(&mut own, 100, Some(&later)).id().is_some());
+
+        // It was put back while they were read.
+        let mut own = reader();
+        for is_steady in [false, true] {
+            let links = together(false, vec![raw("10.0.0.1", Some(2), 7, 100)]);
+            let host = own.join(links, Some(&later), is_steady)[0].host.clone();
+            assert!(matches!(host, Host::Unsure(7, Doubt::Unread)), "{host:?}");
+        }
+    }
+
+    #[test]
+    fn a_clock_goes_on_unless_it_was_put_back_or_nobody_looked() {
+        let was = Clock::now();
+        let after = |seconds: u64, said: i64| Clock {
+            at: was.at + Duration::from_secs(seconds),
+            said: was.said + said,
+        };
+        assert!(was.goes_on(&after(1, 1000)));
+        assert!(was.goes_on(&after(1, 960)), "it is set right a little");
+        assert!(was.goes_on(&after(1, 90_000)), "it was put on");
+        assert!(!was.goes_on(&after(1, 900)));
+        assert!(!was.goes_on(&after(60, 60_000)));
+    }
+
+    /// One table waits for Windows, and the others are shown without knowing whose their connections are (SM-EDGE-801).
+    #[test]
+    fn one_that_hangs_does_not_hold_the_others_up() {
+        use std::sync::mpsc::channel;
+        let shared = Shared::default();
+        let (begins, began) = channel();
+        let (go, wait) = channel::<()>();
+        let first = std::thread::spawn({
+            let shared = shared.clone();
+            move || {
+                shared.read_after(Instant::now(), WAIT, || {
+                    begins.send(()).unwrap();
+                    wait.recv().unwrap();
+                    Ok(Arc::new(running(&[(7, 1, 1)])))
+                })
+            }
+        });
+        began.recv().unwrap();
+        let little = Duration::from_millis(50);
+        let never = || unreachable!("it is read already");
+        let since = Instant::now();
+        let other = shared.read_after(since, little, never);
+        assert_eq!(other.err(), Some(Lack::NoAnswer));
+        // One that waits is told as soon as it is there.
+        let long = Duration::from_secs(60);
+        let waits = std::thread::spawn({
+            let shared = shared.clone();
+            move || shared.read_after(Instant::now() - long, long, never)
+        });
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap().unwrap().len(), 1);
+        assert_eq!(waits.join().unwrap().unwrap().len(), 1);
+        // That was from before now: it is read once more, and one that breaks down leaves nobody waiting.
+        let broken = shared.read_after(Instant::now(), little, || panic!("on purpose"));
+        assert_eq!(broken.err(), Some(Lack::Unknown));
+        let none = shared.read_after(Instant::now(), little, || Ok(Arc::new(running(&[]))));
+        assert!(none.unwrap().is_empty());
+    }
+
     #[test]
     fn one_that_is_numbered_anew_has_the_owner_that_was_found() {
         let mut own = reader();
         let mut read = |states: &[u32], began, sequence| {
             let all = states.iter().map(|s| raw("10.0.0.1", Some(*s), 7, 100));
             let links = super::together(false, all.collect(), &mut own.numbers);
-            own.join(links, Some(&running(&[(7, began, sequence)])))
+            own.join(links, Some(&running(&[(7, began, sequence)])), true)
         };
         assert!(read(&[5, 8], 90, 1).iter().all(|l| l.host.id().is_some()));
         let left = read(&[6], 10, 2);
@@ -527,7 +715,7 @@ pub(crate) mod tests {
     #[test]
     fn what_has_no_owner_is_of_nobody() {
         let links = together(false, vec![raw("10.0.0.1", Some(11), 0, 0)]);
-        let links = reader().join(links, Some(&running(&[(0, 1, 1)])));
+        let links = reader().join(links, Some(&running(&[(0, 1, 1)])), true);
         assert!(matches!(links[0].host, Host::None));
     }
 

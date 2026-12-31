@@ -102,6 +102,8 @@ impl Hub {
         self.configs.begin_again(now);
         self.pace = None;
         (self.asked, self.asked_configs) = (None, None);
+        // Any of them may be another of the same name by now.
+        self.is_broken = true;
     }
 
     /// What the file says of itself that is looked at closer, which is read although all else may rest. The services are not
@@ -151,8 +153,10 @@ impl Hub {
             self.asked = Some(now);
             self.states.ask(now, pace.interval);
         }
-        // One that came is read as soon as that can be done.
+        // One that came is read as soon as that can be done. Nothing is before it is known which there are: it might be of
+        // one that is gone by then.
         let is_due = is_due(self.asked_configs, EVERY) || !self.came.is_empty();
+        let is_due = is_due && matches!(self.states.shown(now), Shown::Value(_));
         if pace.with_configs && is_due && !self.configs.is_asked() {
             self.asked_configs = Some(now);
             self.configs.ask(now, EVERY);
@@ -177,7 +181,8 @@ impl Hub {
         let is_broken = std::mem::take(&mut self.is_broken);
         let last = self.last.as_ref();
         let is_new = |key: &&Key| {
-            let is_other = last.is_some_and(|last| !last.contains(*key));
+            // Of the first ones it is not known either: what is written of them may have been read before.
+            let is_other = last.is_none_or(|last| !last.contains(*key));
             is_broken || is_other || states.came.contains(*key)
         };
         let new: Vec<Key> = all.iter().filter(is_new).cloned().collect();
@@ -191,7 +196,8 @@ impl Hub {
         let next = |asked: Option<Instant>, every: Duration| asked.map_or(now, |at| at + every);
         let states = pace.map(|pace| next(self.asked, pace.interval));
         // While that question is on its way nothing is asked, however long it takes: its answer wakes whoever waits.
-        let configs = pace.filter(|pace| pace.with_configs && !self.configs.is_asked());
+        let is_known = matches!(self.states.shown(now), Shown::Value(_));
+        let configs = pace.filter(|p| p.with_configs && is_known && !self.configs.is_asked());
         let configs = configs.map(|_| next(self.asked_configs, EVERY));
         let late = [self.states.changes_at(), self.configs.changes_at()];
         let all = late.into_iter().chain([
@@ -307,8 +313,8 @@ mod tests {
         };
         give(&mut hub, Ok(&["a", "b"]), 0);
         hub.configs
-            .give(Ok(configs(&["a", "b"], "old")), at(0), gap);
-        assert_eq!(description(&hub, "a", at(1)).as_deref(), Some("old"));
+            .give(Ok(configs(&["a", "b"], "old")), at(1), gap);
+        assert_eq!(description(&hub, "a", at(2)).as_deref(), Some("old"));
         // It went, and then there is one of that name again.
         give(&mut hub, Ok(&["b"]), 3);
         give(&mut hub, Ok(&["a", "b"]), 5);
@@ -330,6 +336,44 @@ mod tests {
         hub.begin_again(at(13));
         give(&mut hub, Ok(&["a", "b"]), 14);
         assert_eq!(description(&hub, "a", at(15)), None);
+        // One may have gone and another come within that time, so that it seems to have been there all along.
+        hub.configs
+            .give(Ok(configs(&["a", "b"], "newest")), at(16), gap);
+        assert_eq!(description(&hub, "b", at(17)).as_deref(), Some("newest"));
+        hub.begin_again(at(18));
+        give(&mut hub, Ok(&["a", "b"]), 19);
+        assert_eq!(description(&hub, "b", at(20)), None);
+    }
+
+    /// The settings of one that was deleted came first, and those that are there only after them.
+    #[test]
+    fn what_was_read_before_it_was_known_which_there_are_is_not_theirs() {
+        let mut hub = Hub::new(awake(), || ());
+        let start = Instant::now();
+        let at = |n: u64| start + Duration::from_millis(n * 100);
+        let gap = Duration::from_secs(30);
+        hub.configs.give(Ok(configs(&["a"], "old")), at(0), gap);
+        hub.states.give(Ok(states(&["a"])), at(1), gap);
+        hub.compare(at(2));
+        assert_eq!(description(&hub, "a", at(3)), None);
+        hub.configs.give(Ok(configs(&["a"], "new")), at(4), gap);
+        assert_eq!(description(&hub, "a", at(5)).as_deref(), Some("new"));
+    }
+
+    /// Nor are they asked for before that, and nobody is woken for them again and again.
+    #[test]
+    fn the_settings_are_asked_for_once_it_is_known_which_there_are() {
+        let mut hub = Hub::new(awake(), || ());
+        let now = Instant::now();
+        hub.states.hang(now);
+        hub.tick(PACE, now);
+        assert!(!hub.configs.is_asked());
+        assert!(hub.due(now) > now);
+        let gap = Duration::from_secs(30);
+        hub.states.give(Ok(states(&["a"])), now, gap);
+        hub.compare(now);
+        hub.tick(PACE, now);
+        assert!(hub.configs.is_asked());
     }
 
     /// What was written of them may have been read while they could not be.

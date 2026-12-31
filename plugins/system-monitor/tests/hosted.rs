@@ -46,6 +46,10 @@ const SECRET: &str = "7f3a9c52inthecommand";
 const ACCOUNT: &str = "smsvc";
 const ABOUT: &str = "7f3a9c52about, as it is written.";
 const ALL_RIGHTS: &str = "CCDCLCSWRPWPDTLOCRSDRCWDWO";
+/// To ask how it is, and what is written of it.
+const TO_LOOK: &str = "CCLCSWLORC";
+/// That, and to start, stop and hold it. Nothing of it can be changed with this.
+const TO_USE: &str = "CCLCSWRPWPDTLOCRRC";
 
 fn t(word: Word) -> String {
     word.text().to_string()
@@ -255,10 +259,12 @@ impl New<'_> {
             .map(|(name, word)| (HSTRING::from(name), HSTRING::from(word)))
             .unzip();
         let null = PCWSTR::null();
-        let all = format!("D:(A;;{ALL_RIGHTS};;;WD)");
-        let rights = self.rights.map_or(all, |denied| {
-            format!("D:{denied}(A;;{ALL_RIGHTS};;;BA)(A;;{ALL_RIGHTS};;;SY)(A;;{ALL_RIGHTS};;;WD)")
-        });
+        // What is denied comes first. The person that runs the tests uses them without being an administrator.
+        let denied = self.rights.unwrap_or_default();
+        let me = me();
+        let rights = format!(
+            "D:{denied}(A;;{ALL_RIGHTS};;;BA)(A;;{ALL_RIGHTS};;;SY)(A;;{TO_USE};;;{me})(A;;{TO_LOOK};;;WD)"
+        );
         // SAFETY: all outlive the calls; what Windows made of the text is freed once.
         unsafe {
             let made = CreateServiceW(
@@ -300,7 +306,9 @@ impl New<'_> {
 }
 
 fn starts(name: &str) {
+    only_where_it_can_be_set_back();
     let of = of(name, SERVICE_START).unwrap();
+    assert!(is_own(name), "{name} is not of this test");
     // SAFETY: a call by value.
     unsafe { StartServiceW(of.0, None).unwrap_or_else(|e| panic!("{name}: {e}")) };
 }
@@ -313,9 +321,12 @@ fn state(name: &str) -> SERVICE_STATUS_CURRENT_STATE {
 }
 
 fn told(name: &str, control: u32, rights: u32) {
+    only_where_it_can_be_set_back();
+    let of = of(name, rights).unwrap();
+    assert!(is_own(name), "{name} is not of this test");
     let mut is = SERVICE_STATUS::default();
     // SAFETY: the place outlives the call.
-    unsafe { ControlService(of(name, rights).unwrap().0, control, &mut is).unwrap() };
+    unsafe { ControlService(of.0, control, &mut is).unwrap() };
 }
 
 fn stops(name: &str) {
@@ -425,6 +436,17 @@ fn output(line: &[&str]) -> String {
     String::from_utf8_lossy(&done.stdout).into_owned()
 }
 
+/// The person that runs this, by number.
+fn me() -> &'static str {
+    static ME: OnceLock<String> = OnceLock::new();
+    ME.get_or_init(|| {
+        let me = output(&["whoami.exe", "/user", "/fo", "csv", "/nh"]);
+        let me = me.trim().trim_matches('"').rsplit('"').next().unwrap();
+        assert!(me.starts_with("S-1-5-21"), "{me}");
+        me.to_owned()
+    })
+}
+
 /// With SM_PASSWORD, that of the account the script made for one of them.
 #[test]
 #[ignore = "only in a virtual machine"]
@@ -432,15 +454,7 @@ fn puts_them_there() {
     only_where_it_can_be_set_back();
     std::fs::create_dir_all(FOLDER).unwrap();
     all_names().iter().for_each(|name| removes(name));
-    let me = output(&["whoami.exe", "/user", "/fo", "csv", "/nh"]);
-    let me = me
-        .trim()
-        .trim_matches('"')
-        .rsplit('"')
-        .next()
-        .unwrap()
-        .to_owned();
-    assert!(me.starts_with("S-1-5-21"), "{me}");
+    let me = me();
     let computer = std::env::var("COMPUTERNAME").unwrap();
     let shown = format!("Of {computer} and {ACCOUNT}x at 192.0.2.7");
     let password = std::env::var("SM_PASSWORD").unwrap();
@@ -724,6 +738,8 @@ fn what_is_done_elsewhere_is_seen() {
 #[ignore = "only in a virtual machine"]
 fn whoever_gets_the_number_of_one_that_stopped_is_not_its_process_ten_times() {
     only_where_it_can_be_set_back();
+    // All of them are of this test, or none is started.
+    gone().for_each(|name| assert!(is_own(&name), "{name} is not of this test"));
     gone().for_each(|name| starts(&name));
     let numbers: Vec<u32> = gone()
         .map(|name| {
@@ -851,6 +867,8 @@ fn a_hundred_are_in_one_process() {
 #[test]
 #[ignore = "only in a virtual machine"]
 fn the_other_address_is_not_in_the_history() {
+    // Before the history is looked at: that of a person is nobody's business.
+    only_where_it_can_be_set_back();
     let place = Place::new("hosted-history");
     // Another one each time: one of an earlier run may still be in the history.
     let since = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_millis();

@@ -187,22 +187,34 @@ fn told_by_sc_in(room: u32) -> Option<Told> {
     if all.lines().any(|line| line.starts_with("[SC]")) {
         return None;
     }
-    let mut told = Told::new();
-    let mut name = String::new();
-    for line in all.lines() {
-        let Some((what, is)) = line.split_once(':') else {
-            continue;
-        };
-        let number = || is.split_whitespace().next()?.parse().ok();
-        match what.trim() {
-            "SERVICE_NAME" => name = is.trim().to_owned(),
-            "STATE" => drop(told.insert(name.clone(), (number().unwrap(), 0))),
-            "PID" => told.get_mut(&name).unwrap().1 = number().unwrap(),
-            _ => {}
-        }
-    }
+    let told: Told = all.split("\r\n\r\n").filter_map(told_of_one).collect();
     assert!(told.len() > 50, "only {} were understood", told.len());
     Some(told)
+}
+
+/// What is said of one. The words before the colons are in the language of Windows, and their order is not: its name, how it
+/// is shown, its kind, its state, two results, two of how far it is, the number of its process, and what else is of it.
+fn told_of_one(text: &str) -> Option<(String, (u32, u32))> {
+    let lines = text.trim().lines();
+    let all: Vec<&str> = lines.filter_map(|l| Some(l.split_once(':')?.1)).collect();
+    if all.is_empty() {
+        return None;
+    }
+    assert_eq!(all.len(), 10, "{text}");
+    let number = |n: usize| all[n].split_whitespace().next()?.parse().ok();
+    let state = number(3).unwrap_or_else(|| panic!("no state: {text}"));
+    let process = number(8).unwrap_or_else(|| panic!("no process: {text}"));
+    Some((all[0].trim().to_owned(), (state, process)))
+}
+
+#[test]
+fn what_that_tool_says_is_understood_in_other_languages() {
+    let text = "\r\nSERVICE_NAME: Eins\r\nANZEIGENAME: Der: erste\r\n        TYP                : 10  WIN32_OWN_PROCESS  \r\n        \
+        STATUS             : 4  RUNNING \r\n                                (STOPPABLE, ACCEPTS_SHUTDOWN)\r\n        \
+        WIN32_BEENDIGUNGSCODE    : 0  (0x0)\r\n        DIENST_BEENDIGUNGSCODE : 0  (0x0)\r\n        PRUEFPUNKT : 0x0\r\n        \
+        WARTEHINWEIS : 0x0\r\n        PROZESS-ID : 1234\r\n        KENNZEICHNUNGEN :";
+    assert_eq!(told_of_one(text), Some(("Eins".to_owned(), (4, 1234))));
+    assert_eq!(told_of_one("\r\n"), None);
 }
 
 fn told_by_us() -> Told {
@@ -318,10 +330,9 @@ fn the_connections_are_those_of_windows_own_tool() {
         })
         .collect();
     doors.push(TcpListener::bind("[::]:0").unwrap());
-    let mut hub = links::hub::Hub::new(|| ());
-    let mut own = || {
+    let own = || {
         // What was read before is not taken for what is there now.
-        let mut hub = std::mem::replace(&mut hub, links::hub::Hub::new(|| ()));
+        let mut hub = links::hub::Hub::new(|| ());
         until("the connections", LONG, || {
             hub.tick(seconds(1), Instant::now());
             let snapshot = hub.snapshot(Instant::now());
@@ -1354,20 +1365,18 @@ fn ten_thousand_do_not_hold_the_person_up() {
                 false => words::SERVICE_NAME,
             };
             let name = t(title);
-            does(
-                "sorted",
-                &|| {
-                    let all = person.things().into_iter();
-                    let is =
-                        |x: &Thing| x.name == name || x.name.starts_with(&format!("{name}，目前"));
-                    let mut all = all.filter(is);
-                    person.presses(&all.next().unwrap().name);
-                },
-                &|| person.finds(&format!("{name}，目前")),
-            );
+            let title = || {
+                let is = |x: &Thing| x.name == name || x.name.starts_with(&format!("{name}，目前"));
+                let all = person.things().into_iter().map(|x| (is(&x), x.name));
+                all.into_iter().find_map(|(is, name)| is.then_some(name))
+            };
+            // It is sorted by it already the second time: then it goes the other way.
+            let was = title().unwrap();
+            does("sorted", &|| person.presses(&was), &|| {
+                title().is_some_and(|now| now != was && now != name)
+            });
         }
-        person.searches(&t(search), first);
-        does("found", &|| (), &|| {
+        does("found", &|| person.searches(&t(search), first), &|| {
             person.rows().iter().any(|row| row.name.contains(first))
         });
         person.goes_to(&t(search));
