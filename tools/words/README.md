@@ -1,5 +1,7 @@
 # The words of 查词
 
+The English ones first; the [Japanese](#the-japanese-words) are below.
+
 `build.py` makes `plugins/dictionary/data/words.bin` from [ECDICT](https://github.com/skywind3000/ECDICT) (MIT, its
 license is `plugins/dictionary/LICENSE-ECDICT`) and `extra.txt`, which is ours. It needs Python and nothing else.
 
@@ -43,3 +45,42 @@ which a character was lost; and the word it takes a name or another word for a f
 (`unrelated`). Its `j` for `u` is put right (`said`). `what_the_source_has_wrong_is_put_right` in `words.rs` has examples.
 
 `sample.txt` and `sample-2.txt` are lists to measure with; the test prints what is missing.
+
+## The Japanese words
+
+`japanese.py` makes `plugins/dictionary/data/japanese.bin`, a file of the same form. It needs a folder with these, none of
+which is kept here:
+
+| file | from | SHA-256 |
+| --- | --- | --- |
+| `ja-1.jsonl` | the 日語 of <https://kaikki.org/zhwiktionary/> | `e47873e3a86273cf449d8bd272d22ba65173f84039840ac533cd7a64620fd5df` |
+| `ja-2.jsonl` | the 日语 of the same | `9330d9c8027d11f9bfa8be3b6a788e29317643be27d02acfbb97e0af9206a6ed` |
+| `JMdict_e.gz` | <https://www.edrdg.org/pub/Nihongo/JMdict_e.gz> | `def591ce3c5a6f8416411ca6098239cbdbae49b0dde4fd89b86c9e3a65935db0` |
+| `TSCharacters.txt` | OpenCC, `data/dictionary` | `9ff46a7d30e5765375eb13d33f2b03a34d298913caf2b120380679f33ae1642d` |
+| `TSPhrases.txt` | OpenCC, `data/dictionary` | `1b1e60a3d50492bc088bcd4372152570b5f0ccbe2ded0b66c90b6b8eeb5f849f` |
+| `JPShinjitaiCharacters.txt` | OpenCC, `data/dictionary` | `12cec7250b873ef52b36d8f92218d4f92c0aaf5d8cd7c58fe42d9785bdcdc43a` |
+| `jieba.txt` | jieba, `jieba/dict.txt` | `7197c3211ddd98962b036cdf40324d1ea2bfaa12bd028e68faa70111a88e12a8` |
+
+```sh
+python -I -X utf8 tools/words/japanese.py <folder>
+python -I -X utf8 tools/words/japanese.py <folder> --say "食べる 手紙"   # shows, and writes nothing
+python -I -X utf8 tools/words/japanese.py <folder> --gaps              # the common words that have no meaning yet
+cargo test -p dictionary --lib japanese
+```
+
+All of them change from day to day, but for the hashes above the file is the same byte for byte. The licences are in
+`plugins/dictionary/LICENSE-Japanese-words`: this file is under CC BY-SA 4.0, unlike the program.
+
+The meanings are those that the editors of the Chinese Wiktionary wrote, about 28,000 words. **Half of its Japanese entries are
+left out**: a robot put some 74,000 there in November 2010, in the words of a printed dictionary and with no word on where they
+are from (`unknown` in the data). Whoever wants more words has to look for them elsewhere.
+
+What common words lacked by that is in `extra-ja.txt`, about 5,400 words that are ours. They were written by an AI for this
+plug-in and no one who knows Japanese has read all of them: put right what is wrong there.
+
+JMdict has the rest: how a word is read and written, its part of speech, what its forms are made by, and how common it is, by
+which words that sound alike are put in order. Where that is not what people expect, a line with `@` in `extra-ja.txt` says so.
+
+`!` before a word says that it is no Chinese as it is written, and that copying it may bring up its meaning: its simplified form
+is not in jieba's list (駅, 切手), or it is one of `FRIENDS`, which mean something else in Chinese (手紙, 勉強). The other words
+of kanji are only shown to whoever asks for them.

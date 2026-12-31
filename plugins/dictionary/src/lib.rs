@@ -1,6 +1,6 @@
-//! 查词, a FinalTools plug-in: what an English word means and how it is said, and the English for a Chinese expression.
+//! 查词, a FinalTools plug-in: what an English or Japanese word means and how it is said, and either for a Chinese expression.
 //!
-//! The common words come with it ([`words`]) and need no net. Youdao ([`youdao`]) has the rest. The [`panel::Panel`] is all
+//! The common words come with it ([`words`], [`japanese`]) and need no net. Youdao ([`youdao`]) has the rest. The [`panel::Panel`] is all
 //! the plug-in knows: one for the whole process, since the panel and the settings may be open at the same time and are about
 //! the same record.
 
@@ -8,6 +8,7 @@
 #![deny(unsafe_code)]
 
 mod answer;
+mod japanese;
 mod kept;
 mod kinds;
 mod panel;

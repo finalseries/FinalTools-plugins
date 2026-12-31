@@ -24,6 +24,8 @@ const IDLE: u64 = 10 << 20;
 
 const UBIQUITOUS: &[u8] = include_bytes!("../testdata/youdao/ubiquitous.json");
 const EVERYWHERE: &[u8] = include_bytes!("../testdata/youdao/zh-everywhere.json");
+const ATE: &[u8] = include_bytes!("../testdata/youdao/ja-ate.json");
+const PHONE: &[u8] = include_bytes!("../testdata/youdao/zh-ja-phone.json");
 
 fn tree(actions: &[Action]) -> &Tree {
     let tree = actions.iter().rev().find_map(|a| match a {
@@ -147,11 +149,32 @@ fn a_word_is_here_at_once_and_youdao_adds_to_it() {
         "from the words here"
     );
 
+    // A form of a Japanese word, and Japanese for the Chinese.
+    let actions = run.tell(|h| h.input("食べました"));
+    assert_eq!(reads(tree(&actions), "word"), "食べる");
+    let request = asked(&mut run, &actions, "&le=ja&q=%E9%A3%9F%E3%81%B9%E3%82%8B&");
+    let actions = answer(&mut run, request, ATE);
+    assert!(reads(tree(&actions), "examples").contains("日本での昼食"));
+    let actions = run.tell(|h| h.input("手机"));
+    let request = asked(&mut run, &actions, "jsonversion=2&q=%E6%89%8B%E6%9C%BA&");
+    run.tell(|h| h.http(request, HttpOutcome::Unreachable, vec![]));
+    let actions = act(&mut run, "to");
+    saved(&mut run, &actions);
+    let request = asked(&mut run, &actions, "&le=ja&q=%E6%89%8B%E6%9C%BA&");
+    let actions = answer(&mut run, request, PHONE);
+    let Some(Kind::List { rows }) = tree(&actions).find("english").map(|n| &n.kind) else {
+        panic!("{actions:?}")
+    };
+    assert_eq!(rows[0].title, "携帯電話");
+    let actions = act(&mut run, "to");
+    saved(&mut run, &actions);
+
     // A sentence is not asked for, however long it stays.
     for (dark, sentence) in [
         (true, "It is safe to retry failed requests."),
         (false, "明天下午三点开会"),
         (true, "请把文件发给王经理"),
+        (false, "明日は学校に行きます"),
     ] {
         let mut actions = run.tell(|h| h.input(sentence));
         std::thread::sleep(Duration::from_secs(1));

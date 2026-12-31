@@ -15,6 +15,13 @@ The words that come with plugins/dictionary are made from ECDICT
 (https://github.com/skywind3000/ECDICT), Copyright (c) 2025 Linwei, MIT License;
 see plugins/dictionary/LICENSE-ECDICT.
 
+Its Japanese words, plugins/dictionary/data/japanese.bin, are made from the Chinese
+Wiktionary (https://zh.wiktionary.org), by its editors, as Wiktextract reads it
+(https://kaikki.org), and from JMdict (https://www.edrdg.org/jmdict/j_jmdict.html), the
+property of the Electronic Dictionary Research and Development Group and used under its
+licence. That file is under the Creative Commons Attribution-ShareAlike 4.0 licence and
+not under this repository's; see plugins/dictionary/LICENSE-Japanese-words.
+
 The idea of plugins/dictionary is from Saladict
 (https://github.com/crimx/ext-saladict), Copyright (c) 2015 CRIMX, MIT License.
 None of its code or pictures is used.

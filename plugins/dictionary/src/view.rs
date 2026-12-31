@@ -10,14 +10,16 @@ use ft_plugin_guest::core::settings::{self, Group};
 use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tree};
 
 use crate::kept::{self, Kept, Note};
-use crate::kinds::{Accent, Entry, Found, Word};
-use crate::panel::{gist, Keeps, Page, Trouble};
+use crate::kinds::{Accent, Entry, Found, Term, Tongue, Word};
+use crate::panel::{brief, Keeps, Page, Trouble};
 use crate::youdao::encoded;
 
 /// What the settings open the panel with to write the file: a program may only do that with its panel open.
 pub(crate) const EXPORT: &str = "导出收藏";
 pub(crate) const UK: &str = "uk";
 const US: &str = "us";
+const ENGLISH: &str = "en";
+pub(crate) const JAPANESE: &str = "ja";
 
 /// Characters of a word in a notice or on a button.
 pub(crate) const MOST_SAID: usize = 40;
@@ -28,7 +30,7 @@ pub(crate) const MOST_GIST: usize = 120;
 const MOST_TEXT: usize = 400;
 const MOST_SENSES: usize = 24;
 const MOST_EXAMPLES: usize = 8;
-const MOST_ENGLISH: usize = 30;
+const MOST_GIVEN: usize = 30;
 /// Those looked up last over the starred ones, and without any of these.
 const LATEST: usize = 5;
 const LATEST_ALONE: usize = 50;
@@ -61,6 +63,26 @@ pub(crate) const SITES: [Site; 3] = [
     },
 ];
 
+const JAPANESE_SITES: [Site; 2] = [
+    Site {
+        id: "weblio",
+        label: "在 Weblio 日中词典打开",
+        before: "https://cjjc.weblio.jp/content/",
+    },
+    Site {
+        id: "kokugo",
+        label: "在 Weblio 国语词典打开",
+        before: "https://www.weblio.jp/content/",
+    },
+];
+
+pub(crate) fn sites(tongue: Tongue) -> &'static [Site] {
+    match tongue {
+        Tongue::English => &SITES,
+        Tongue::Japanese => &JAPANESE_SITES,
+    }
+}
+
 impl Site {
     pub fn url(&self, word: &str) -> String {
         format!("{}{}", self.before, encoded(word))
@@ -79,8 +101,10 @@ pub(crate) struct Scene<'a> {
     pub trouble: Option<Trouble>,
     pub kept: &'a Kept,
     pub keeps: Keeps,
-    /// It was opened from another page.
-    pub back: bool,
+    /// The Japanese word that the Chinese on show is as well.
+    pub also: Option<&'a Entry>,
+    /// What is under it, where it was opened from another page.
+    pub back: Option<&'static str>,
     /// There is a file to be shown.
     pub wrote: bool,
     /// This FinalTools has no page for the settings.
@@ -93,13 +117,13 @@ pub(crate) fn tree(scene: &Scene) -> Tree {
     let (mut children, mut actions) = match scene.page {
         Page::Empty => empty(scene),
         Page::Export => export(scene),
-        Page::Word { word, inside, .. } => word_page(scene, word, inside.as_deref()),
+        Page::Word { term, inside, .. } => word_page(scene, term, inside.as_deref()),
         Page::Parts(entries) => parts(entries),
-        Page::Chinese(text) => chinese(scene, text),
+        Page::Chinese { text, .. } => chinese(scene, text),
         Page::Other(text) => other(text),
     };
-    if scene.back {
-        actions.push(action("back", "返回", "ctrl+b"));
+    if let Some(back) = scene.back {
+        actions.push(action("back", back, "ctrl+b"));
     }
     if !matches!(scene.page, Page::Export) && !scene.kept.starred().is_empty() {
         actions.push(action("export", "导出收藏", ""));
@@ -117,10 +141,11 @@ pub(crate) fn tree(scene: &Scene) -> Tree {
 
 type Part = (Vec<Node>, Vec<Action>);
 
-fn word_page(scene: &Scene, word: &str, inside: Option<&str>) -> Part {
+fn word_page(scene: &Scene, term: &Term, inside: Option<&str>) -> Part {
     let entry = scene.entry.as_ref();
-    let word = entry.map_or(word, |e| &e.word);
-    let starred = scene.kept.is_starred(word);
+    let term = entry.map_or_else(|| term.clone(), Entry::term);
+    let word = &term.text;
+    let starred = scene.kept.is_starred(&term);
     let accent = scene.kept.accent;
     let largest = if scene.pastes {
         TextStyle::Display
@@ -131,7 +156,7 @@ fn word_page(scene: &Scene, word: &str, inside: Option<&str>) -> Part {
     let mut under = Vec::new();
     match entry {
         Some(entry) => {
-            under.push(sound(entry, accent));
+            under.push(known_sound(entry, accent));
             let form = entry.form.as_deref().filter(|form| *form != entry.word);
             under.extend(form.map(|form| format!("{} 的原形", line(form, MOST_SAID))));
         }
@@ -172,15 +197,22 @@ fn word_page(scene: &Scene, word: &str, inside: Option<&str>) -> Part {
         ..action("star", star, "ctrl+s")
     });
     actions.push(action("copy", "复制单词", ""));
+    let kana = entry.is_some_and(|e| !e.kana.is_empty() && e.kana != e.word);
+    actions.extend(kana.then(|| action("kana", "复制假名", "")));
     let other = match accent {
         Accent::Us => "换成英音",
         Accent::Uk => "换成美音",
     };
-    actions.push(action("accent", other, ""));
+    let english = term.tongue == Tongue::English;
+    actions.extend(english.then(|| action("accent", other, "")));
     if (scene.trouble.is_some() || scene.held) && entry.is_some() {
         actions.push(again);
     }
-    actions.extend(SITES.iter().map(|site| action(site.id, site.label, "")));
+    actions.extend(
+        sites(term.tongue)
+            .iter()
+            .map(|site| action(site.id, site.label, "")),
+    );
     (lines, actions)
 }
 
@@ -200,16 +232,36 @@ fn missing(scene: &Scene) -> &'static str {
     }
 }
 
-/// How the word is said, in the accent the person chose where that is known.
-fn sound(entry: &Entry, accent: Accent) -> String {
-    ipa(entry, accent).unwrap_or_else(|| match accent {
-        Accent::Uk => "英音".into(),
-        Accent::Us => "美音".into(),
-    })
+/// The same with something there where it is not known.
+fn known_sound(entry: &Entry, accent: Accent) -> String {
+    let voice = match (entry.tongue, accent) {
+        (Tongue::Japanese, _) => "日语",
+        (_, Accent::Uk) => "英音",
+        (_, Accent::Us) => "美音",
+    };
+    sound(entry, accent).unwrap_or_else(|| voice.into())
 }
 
-/// The same where it is known in either accent.
-pub(crate) fn ipa(entry: &Entry, accent: Accent) -> Option<String> {
+/// How the word is said, where that is known: an English one in the accent the person chose if it can be, and a Japanese one
+/// as `ねこ ①`.
+pub(crate) fn sound(entry: &Entry, accent: Accent) -> Option<String> {
+    if entry.tongue == Tongue::English {
+        return ipa(entry, accent);
+    }
+    let tone = match entry.tone.parse::<u32>() {
+        Ok(0) => Some('⓪'),
+        Ok(n @ 1..=20) => char::from_u32('①' as u32 + n - 1),
+        _ => None,
+    };
+    let kana = line(&entry.kana, MOST_SAID);
+    match tone {
+        _ if kana.is_empty() => None,
+        Some(tone) => Some(format!("{kana} {tone}")),
+        None => (entry.kana != entry.word).then_some(kana),
+    }
+}
+
+fn ipa(entry: &Entry, accent: Accent) -> Option<String> {
     let (uk, us) = (("英", &entry.uk), ("美", &entry.us));
     let (own, other) = match accent {
         Accent::Uk => (uk, us),
@@ -236,7 +288,7 @@ fn senses(entry: &Entry) -> Kind {
 fn examples(found: &Found) -> Kind {
     let side = |text: &str| plain(&line(text, MOST_TEXT));
     let first = found.examples.iter().take(MOST_EXAMPLES);
-    let both = first.map(|e| format!("{}\n{}", side(&e.english), side(&e.chinese)));
+    let both = first.map(|e| format!("{}\n{}", side(&e.text), side(&e.chinese)));
     Kind::Document {
         text: both.collect::<Vec<_>>().join("\n\n"),
     }
@@ -255,49 +307,89 @@ fn plain(text: &str) -> String {
 }
 
 fn parts(entries: &[Entry]) -> Part {
-    let row = |e: &Entry| row(&e.word, &gist(e), "", None);
+    let row = |e: &Entry| row(&e.term(), &brief(e), "", None);
     let rows = entries.iter().map(row).collect();
+    let alike = entries.iter().all(|e| e.tongue == Tongue::Japanese);
     let lines = vec![
-        hint("under", "名字里的这几个词"),
+        hint(
+            "under",
+            if alike {
+                "读作这个音的几个词"
+            } else {
+                "名字里的这几个词"
+            },
+        ),
         node("parts", Kind::List { rows }),
     ];
     let first = entries.first().map(|e| look_at(&e.word));
     (lines, first.into_iter().collect())
 }
 
-/// The English for a Chinese expression, as far as there is room.
-pub(crate) fn english(found: &Found) -> impl Iterator<Item = &Word> {
-    found.english.iter().take(MOST_ENGLISH)
+/// The words for a Chinese expression, as far as there is room.
+pub(crate) fn given(found: &Found) -> impl Iterator<Item = &Word> {
+    found.words.iter().take(MOST_GIVEN)
 }
 
 fn chinese(scene: &Scene, text: &str) -> Part {
-    let words: Vec<&Word> = scene.found.into_iter().flat_map(english).collect();
+    let words: Vec<&Word> = scene.found.into_iter().flat_map(given).collect();
+    let to = scene.kept.to;
+    let (name, other) = match to {
+        Tongue::English => ("英文", "日语"),
+        Tongue::Japanese => ("日语", "英文"),
+    };
+    // Off the net there is neither.
+    let turn = action("to", &format!("换成{other}说法"), "ctrl+j");
+    let turn = scene.kept.online.then_some(turn);
+    let also = scene.also.map(|e| {
+        let about = format!("日语 · {}", brief(e));
+        row(&e.term(), &about, "", None)
+    });
     let Some(first) = words.first() else {
         let said = line(text, MOST_SAID);
         let state = match scene.trouble {
-            _ if scene.waits => format!("正在找「{said}」的英文…"),
-            _ if scene.held => format!("按 Enter 联网找「{said}」的英文，会把它发给有道词典"),
-            Some(Trouble::Net) => "没连上网，找不了英文说法".into(),
+            _ if scene.waits => format!("正在找「{said}」的{name}…"),
+            _ if scene.held => format!("按 Enter 联网找「{said}」的{name}，会把它发给有道词典"),
+            Some(Trouble::Net) => format!("没连上网，找不了{name}说法"),
             Some(Trouble::Service) => "有道这次没有给出结果".into(),
-            None if !scene.kept.online => "找英文说法要联网，「联网查词」现在关着".into(),
-            None => format!("没有找到「{said}」的英文说法"),
+            None if !scene.kept.online => format!("找{name}说法要联网，「联网查词」现在关着"),
+            None => format!("没有找到「{said}」的{name}说法"),
         };
         let asks = scene.trouble.is_some() || scene.held;
-        let again = asks.then(|| again(scene, "联网找英文"));
-        return (vec![hint("under", &state)], again.into_iter().collect());
+        let mut actions: Vec<Action> = Vec::new();
+        if scene.waits {
+            // Enter is for what comes, and not for what stands first until then.
+            let enabled = false;
+            let wait = action("wait", "正在找…", "");
+            actions.push(Action { enabled, ..wait });
+        }
+        actions.extend(asks.then(|| again(scene, &format!("联网找{name}"))));
+        actions.extend(scene.also.map(|e| Action {
+            id: "also".into(),
+            ..look_at(&e.word)
+        }));
+        actions.extend(turn);
+        let mut lines = vec![hint("under", &state)];
+        let rows: Vec<ListRow> = also.into_iter().collect();
+        if !rows.is_empty() {
+            lines.push(node("english", Kind::List { rows }));
+        }
+        return (lines, actions);
     };
     let details = || RowButton {
         id: "details".into(),
         label: "看释义".into(),
     };
-    let row = |w: &&Word| row(&w.word, &w.meaning, "", Some(details()));
-    let rows = words.iter().map(row).collect();
+    let row = |w: &&Word| row(&Term::new(&w.word, to), &w.meaning, "", Some(details()));
+    let rows = words.iter().map(row).chain(also).collect();
     let give = if scene.pastes { "贴回" } else { "复制" };
     let give = format!("{give} {}", line(&first.word, MOST_SAID));
     let details = format!("看 {} 的释义", line(&first.word, MOST_SAID));
     (
         vec![node("english", Kind::List { rows })],
-        vec![action("first", &give, ""), action("details", &details, "")],
+        [action("first", &give, ""), action("details", &details, "")]
+            .into_iter()
+            .chain(turn)
+            .collect(),
     )
 }
 
@@ -345,7 +437,7 @@ pub(crate) fn notes(kept: &Kept) -> impl Iterator<Item = &Note> {
     };
     let latest = &kept.seen()[..kept.seen().len().min(latest)];
     let starred = kept.starred().iter().take(MOST_STARRED);
-    let others = starred.filter(|s| latest.iter().all(|l| l.word != s.word));
+    let others = starred.filter(|s| latest.iter().all(|l| l.term() != s.term()));
     latest.iter().chain(others)
 }
 
@@ -354,8 +446,8 @@ fn empty(scene: &Scene) -> Part {
     let (mut lines, mut actions) = (Vec::new(), Vec::new());
     let rows: Vec<ListRow> = notes(kept)
         .map(|n| {
-            let starred = kept.is_starred(&n.word);
-            row(&n.word, &n.meaning, if starred { "★" } else { "" }, None)
+            let starred = kept.is_starred(&n.term());
+            row(&n.term(), &n.meaning, if starred { "★" } else { "" }, None)
         })
         .collect();
     if let Some(first) = notes(kept).next() {
@@ -368,7 +460,7 @@ fn empty(scene: &Scene) -> Part {
             lines.push(hint("more", &more));
         }
     } else {
-        lines.push(text_line("打英文看意思，打中文找英文说法"));
+        lines.push(text_line("打英文或日语看意思，打中文找英文或日语说法"));
     }
     let danger = |id, label| Action {
         danger: true,
@@ -406,10 +498,15 @@ pub(crate) fn settings_page(kept: &Kept, keeps: Keeps) -> settings::Page {
         Accent::Uk => UK,
         Accent::Us => US,
     };
+    let to = match kept.to {
+        Tongue::English => ENGLISH,
+        Tongue::Japanese => JAPANESE,
+    };
     let look = Group::new()
         .toggle("online", "联网查词", kept.online)
-        .segments("accent", "发音口音", &[uk, us], accent)
-        .note("例句、新词、中文找英文和发音来自有道词典，会发送你查的那个词。看起来像整句的不发送；词库没有的短语和超过四个字的中文，按 Enter 才发送。关掉后只查本机的词库，发音也不能用。");
+        .segments("to", "中文查成", &[(ENGLISH, "英文"), (JAPANESE, "日语")], to)
+        .segments("accent", "英语发音", &[uk, us], accent)
+        .note("例句、新词、中文找外文和发音来自有道词典，会发送你查的那个词。看起来像整句的不发送；词库没有的短语和超过四个字的中文、日语，按 Enter 才发送。关掉后只查本机的词库，发音也不能用。");
     let (seen, starred) = (kept.seen().len(), kept.starred().len());
     let many = |count: usize| match count {
         0 => "还没有".to_string(),
@@ -448,17 +545,17 @@ fn unread(keeps: Keeps) -> Group {
 }
 
 /// The id of a word's row, so that the row stays the same one while others come and go.
-pub(crate) fn row_id(word: &str) -> String {
+pub(crate) fn row_id(term: &Term) -> String {
     let mut hasher = DefaultHasher::new();
-    word.hash(&mut hasher);
+    term.hash(&mut hasher);
     format!("w{:x}", hasher.finish())
 }
 
-fn row(word: &str, meaning: &str, right: &str, button: Option<RowButton>) -> ListRow {
+fn row(term: &Term, meaning: &str, right: &str, button: Option<RowButton>) -> ListRow {
     ListRow {
-        id: row_id(word),
+        id: row_id(term),
         icon: None,
-        title: line(word, MOST_GIST),
+        title: line(&term.text, MOST_GIST),
         subtitle: line(meaning, MOST_GIST),
         right: right.into(),
         buttons: button.into_iter().collect(),

@@ -4,7 +4,8 @@
 //! or an address that was copied must not be one of those, so whatever is in doubt is [`Asked::Other`]. No rule tells every short
 //! sentence from an expression: one that could be either is sent only when the person says so ([`at_once`]).
 
-use crate::kinds::{Asked, Entry};
+use crate::japanese::{self, kana};
+use crate::kinds::{Asked, Entry, Tongue};
 use crate::words;
 
 /// Longer than any phrase among the words, and than any name worth taking apart.
@@ -21,12 +22,21 @@ pub fn read(text: &str) -> Asked {
 }
 
 /// Whether what [`Asked::Unknown`] or [`Asked::Chinese`] has may be sent without being told to. A phrase or a longer Chinese
-/// expression may be a sentence after all.
+/// expression may be a sentence after all, and so may Japanese, but for a word that came from abroad: `スマートフォン`.
 pub fn at_once(query: &str) -> bool {
-    if query.contains(han) {
+    if query.contains(han) || query.contains(kana) && query.contains(|c| !abroad(c)) {
         query.chars().count() <= SHORT
     } else {
         !query.contains(' ')
+    }
+}
+
+/// What a word that is not Chinese is in.
+pub fn tongue(word: &str) -> Tongue {
+    if word.contains(kana) {
+        Tongue::Japanese
+    } else {
+        Tongue::English
     }
 }
 
@@ -53,6 +63,9 @@ fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
         || address(whole, bare)
     {
         return Asked::Other;
+    }
+    if bare.contains(kana) {
+        return in_kana(whole, bare);
     }
     if bare.contains(han) {
         return chinese(whole, bare);
@@ -111,6 +124,39 @@ fn mark(c: char) -> bool {
 
 pub(crate) fn han(c: char) -> bool {
     matches!(c, '々' | '〇' | '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{323af}')
+}
+
+/// Katakana, with the point between the parts of a name.
+fn abroad(c: char) -> bool {
+    matches!(c, 'ァ'..='ヺ' | 'ー' | '・')
+}
+
+/// What has kana in it is Japanese: a word or a form of one, and else a word that is not here, or a sentence.
+fn in_kana(whole: &str, bare: &str) -> Asked {
+    let mut found = japanese::look(bare);
+    if found.len() > 1 {
+        return Asked::Parts(found);
+    }
+    if let Some(entry) = found.pop() {
+        return Asked::Known(entry);
+    }
+    #[rustfmt::skip]
+    const ENDS: &[&str] = &[
+        "です", "ます", "でした", "ました", "ません", "ですか", "ますか", "ましたか", "ませんか", "でしょう", "ましょう", "ください", "だった", "だよ",
+        "だね", "よね", "かな", "のか", "ている", "ていた", "った", "んだ", "って",
+    ];
+    let long = bare.chars().filter(|&c| c != '・').count();
+    let fits = |c: char| kana(c) || han(c) || c == '・' || c.is_ascii_alphanumeric();
+    let marked = whole.contains(['！', '？', '!', '?', '。', '、', '…']);
+    // を is only ever between a thing and what is done to it.
+    let sentence =
+        bare.contains('を') || long > SHORT && ENDS.iter().any(|end| bare.ends_with(end));
+    let word = long > 1 && long <= EXPRESSION && bare.chars().all(fits) && few_letters(bare);
+    if word && !(marked && long > SHORT) && !sentence {
+        Asked::Unknown(bare.to_owned())
+    } else {
+        Asked::Other
+    }
 }
 
 fn chinese(whole: &str, bare: &str) -> Asked {
@@ -719,7 +765,30 @@ mod tests {
             ("pneumonoultramicroscopicsilicovolcanoconiosis", "other"),
             ("@frobnicate", "unknown frobnicate"),
             ("привет", "other"),
-            ("ありがとう", "other"),
+        ]);
+    }
+
+    #[test]
+    fn kana_is_japanese() {
+        check(&[
+            ("食べる", "known 食べる"),
+            ("「食べました」", "known 食べる"),
+            ("ありがとう", "known ありがとう"),
+            ("ねこ", "known 猫"),
+            ("はしご。", "known はしご"),
+            ("かう", "parts 買う 飼う"),
+            // Not here, and may be asked for.
+            ("ぽんぽこりん", "unknown ぽんぽこりん"),
+            ("ズンドコ節", "unknown ズンドコ節"),
+            // Sentences, and what may be one.
+            ("明日は学校に行きます", "other"),
+            ("昨日彼女と別れた。", "other"),
+            ("会社を辞める", "other"),
+            ("給料が上がった", "other"),
+            ("本当？嘘でしょう", "other"),
+            ("ねこ\nいぬ", "other"),
+            ("パスab12", "other"),
+            ("もの", "parts 物 者"),
         ]);
     }
 
@@ -866,10 +935,24 @@ mod tests {
 
     #[test]
     fn what_may_be_a_sentence_waits_for_the_person() {
-        for word in ["rizz", "Rolls-Royce", "幂等", "无处不在", "3D打印"] {
+        for word in [
+            "rizz",
+            "Rolls-Royce",
+            "幂等",
+            "无处不在",
+            "3D打印",
+            "エンシッティ",
+            "ぽこ節",
+        ] {
             assert!(at_once(word), "{word}");
         }
-        for longer in ["deep learning", "请把文件发给王经理", "机器学习工程师"] {
+        for longer in [
+            "deep learning",
+            "请把文件发给王经理",
+            "机器学习工程师",
+            "ぽんぽこりん",
+            "田中さんの家",
+        ] {
             assert!(!at_once(longer), "{longer}");
         }
     }
