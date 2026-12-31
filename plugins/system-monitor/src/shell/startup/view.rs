@@ -1,9 +1,13 @@
 //! What is of this page alone among those that are a list: its columns, its buttons and what is said below.
 
 use gpui::prelude::*;
-use gpui::{div, relative, rems, AnyElement, Context, Div, SharedString, Window};
+use gpui::{
+    div, rems, AnyElement, ClickEvent, Context, Div, MouseButton, MouseDownEvent, SharedString,
+    Window,
+};
 
-use super::super::controls::Region;
+use super::super::controls::{switch, Region};
+use super::super::icons::{self, icon};
 use super::super::listed::{Beside, Column, Fate, Item, List, Pane, Words};
 use super::super::view::words_of;
 use super::super::{Page, Shell};
@@ -11,11 +15,11 @@ use super::{name, why_not_read, OfStartup};
 use crate::processes::field::{Cell, Part, State as Lacking};
 use crate::processes::search::Query;
 use crate::startup::hub::{Row, Told};
-use crate::startup::item::State;
+use crate::startup::item::{Program, State};
 use crate::startup::table::{
     beside_name, cell, notes, place_name, why_locked, Field, ALL, COLUMNS,
 };
-use crate::theme::color;
+use crate::theme::{color, Palette};
 use crate::words::{self, Word};
 
 impl Column for Field {
@@ -63,12 +67,16 @@ impl Pane for OfStartup {
         nothing_chosen: words::STARTUP_NOTHING_CHOSEN,
     };
     const COLUMNS: &'static [Field] = &COLUMNS;
+    const SHOWN: &'static [Field] = &[Field::Name, Field::Source, Field::Scope, Field::State];
+    const UNDER: Option<Field> = Some(Field::Path);
+    const ROW: f32 = 3.25;
+    const END: f32 = 3.6;
     const ALL: &'static [Field] = &ALL;
     const LINES: [&'static [Field]; 2] = [
         &[Field::Name],
         &[Field::State, Field::Scope, Field::Source, Field::Path],
     ];
-    const ROOM: f32 = 50.;
+    const ROOM: f32 = 40.;
     const STAYS: bool = false;
     const RETURNS: bool = false;
 
@@ -102,10 +110,9 @@ impl Pane for OfStartup {
     fn wide(of: Div, field: Field) -> Div {
         match field {
             Field::State => of.flex_none().w(rems(6.5)),
-            Field::Scope => of.flex_none().w(rems(5.5)),
-            Field::Source => of.flex_none().w(rems(8.5)),
-            Field::Name => of.flex_basis(relative(0.4)).flex_grow(1.).min_w_0(),
-            _ => of.flex_basis(relative(0.3)).flex_grow(1.).min_w_0(),
+            Field::Scope => of.flex_none().w(rems(6.)),
+            Field::Source => of.flex_none().w(rems(9.)),
+            _ => of.flex_1().min_w_0(),
         }
     }
 
@@ -129,8 +136,99 @@ impl Pane for OfStartup {
         }
     }
 
-    fn above(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
-        shell.startup_buttons("startup-", cx)
+    fn mark(shell: &Shell, row: &Row, field: Field, colors: Palette) -> Option<AnyElement> {
+        (field == Field::Name).then(|| face(shell, row, 1.9, colors))
+    }
+
+    fn picture(shell: &Shell, row: &Row, colors: Palette) -> Option<AnyElement> {
+        Some(face(shell, row, 2.75, colors))
+    }
+
+    /// For the pointer alone. The keyboard and a screen reader have the same in the menu, and in the button above.
+    fn end(
+        shell: &Shell,
+        row: &Row,
+        colors: Palette,
+        cx: &mut Context<Shell>,
+    ) -> Option<AnyElement> {
+        let key = row.item.key.name.iter().map(|u| format!("{u:x}"));
+        let key = key.collect::<Vec<_>>().join("-");
+        let id = format!("startup-end-{}-{key}", row.item.key.origin.key());
+        if let Some(locked) = row.item.locked() {
+            let why = why_locked(locked);
+            let tip = shell.tip(move || div().child(why.clone()).into_any_element());
+            let lock = icon(icons::lock, 1., color(colors.faint));
+            return Some(div().id(id).tooltip(tip).child(lock).into_any_element());
+        }
+        shell.offers(row);
+        let label = switch_word(Some(row)).text();
+        let tip = shell.tip(move || div().child(label.clone()).into_any_element());
+        let own = row.clone();
+        let pressed = cx.listener(|_, _: &MouseDownEvent, _, cx| cx.stop_propagation());
+        let does = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            if this.is_reached(Some(Region::Page)) {
+                this.press_listed::<OfStartup>(&own.item.key, cx);
+                this.switch_startup(&own, window, cx);
+            }
+        });
+        let of = match colors.text == colors.on_chosen && !colors.contrast {
+            // On the row that is chosen the ground of the switch is its own.
+            true => div().rounded_full().border_1().border_color(gpui::white()),
+            false => div(),
+        };
+        Some(
+            of.id(id)
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, pressed)
+                .on_click(does)
+                .tooltip(tip)
+                .child(switch(row.item.state == State::On, shell.colors()))
+                .into_any_element(),
+        )
+    }
+
+    /// Only those of which nothing says that they will not be.
+    fn headline(shell: &Shell) -> SharedString {
+        let all = shell.startup.page.table.all();
+        let (reading, wrong) = shell.startup_places();
+        if all.is_empty() {
+            return Self::nothing(shell).text();
+        }
+        let is_on = |row: &&Row| row.item.state == State::On && !row.item.is_passed;
+        let is_sure = |row: &&Row| row.item.bad.is_none() && !row.is_missing();
+        let count = all.iter().filter(is_on).filter(is_sure).count();
+        let is_open = |row: &Row| {
+            let state = row.item.state;
+            matches!(
+                state,
+                State::Managed | State::Unsure | State::Unavailable(_)
+            )
+        };
+        let is_all = reading.is_empty() && wrong.is_empty() && !all.iter().any(is_open);
+        let word = match is_all {
+            true => words::STARTUP_HEADLINE,
+            false => words::STARTUP_HEADLINE_LEAST,
+        };
+        word.with(&[&count.to_string()])
+    }
+
+    fn remark() -> Word {
+        words::STARTUP_REMARK
+    }
+
+    fn beside_headline(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        let button = shell.startup_settings_button("startup-settings", cx);
+        vec![button.into_any_element()]
+    }
+
+    fn above(_: &Shell, _: &mut Context<Shell>) -> Vec<AnyElement> {
+        Vec::new()
+    }
+
+    fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
+        let place = shell.startup_place_button("startup-place", cx);
+        let switch = shell.switch_button("startup-switch", cx);
+        vec![place.into_any_element(), switch.into_any_element()]
     }
 
     fn below(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
@@ -222,8 +320,6 @@ impl Shell {
                 .into_any_element(),
             self.startup_place_button(format!("{prefix}place"), cx)
                 .into_any_element(),
-            self.startup_settings_button(format!("{prefix}settings"), cx)
-                .into_any_element(),
         ]
     }
 
@@ -256,11 +352,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let why = self.why_no_startup_place();
-        self.button_or_why(
+        self.tool_or_why(
             id,
             words::OPEN_PLACE.text(),
+            icons::folder,
             why,
-            Region::Page,
             cx,
             |this, _, cx| this.open_startup_place(cx),
         )
@@ -321,16 +417,30 @@ impl Shell {
         });
         Some(
             div()
-                .p_1()
-                .rounded_sm()
-                .border_1()
-                .border_color(color(colors.edge))
+                .p(rems(0.6))
+                .rounded(rems(0.6))
+                .when(colors.contrast, |d| {
+                    d.border_1().border_color(color(colors.edge))
+                })
                 .bg(color(colors.notice))
                 .text_color(color(colors.text))
                 .child(words_of("startup-records", word))
                 .children(begin),
         )
     }
+}
+
+/// The icon of what it starts.
+fn face(shell: &Shell, row: &Row, size: f32, colors: Palette) -> AnyElement {
+    let program = match &row.item.program {
+        Program::Known {
+            native: Some(native),
+            ..
+        } => Some(native.as_slice().into()),
+        _ => None,
+    };
+    let of = program.as_ref().map(|program| (program, &row.about));
+    shell.face_of(of, size, colors)
 }
 
 /// What can be done to it. Of one whose state is not known, what would be done if it was on.

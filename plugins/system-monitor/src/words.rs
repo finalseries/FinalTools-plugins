@@ -326,8 +326,12 @@ words! {
     SERVICE_LOST = "选取的服务已移除：{}";
     SERVICE_NOT_CHOSEN = "不能选取：这个服务已移除";
     SERVICE_NOTHING_CHOSEN = "还没有选取服务";
-    SERVICES_ONLY_RUNNING = "只看执行中";
-    SERVICES_ONLY_STOPPED = "只看已停止";
+    SERVICES_ALL = "全部";
+    SERVICES_ONLY_RUNNING = "执行中";
+    SERVICES_ONLY_STOPPED = "已停止";
+    SERVICES_ONLY = "看哪些服务";
+    SERVICES_HEADLINE = "{} 个服务正在执行";
+    SERVICES_REMARK = "只能查看。";
     NOT_COPIED_SERVICE = "没有复制：“{}”可能含有密码或个人信息，系统监控不提供复制它的方式";
     GO_TO_PROCESS = "前往进程";
     GO_TO_PROCESS_NOT = "不能前往进程：{}";
@@ -363,10 +367,15 @@ words! {
     LINKS_NONE_READ = "没有读到任何连接项目，原因在下面";
     LINKS_NONE_FOUND = "没有符合条件的连接项目";
     LINKS_WHAT = "清单是每次更新当下的内容，存在时间比更新间隔短的连接可能不会出现。不包含虚拟机、容器等有自己网络的环境里面的连接。清单不代表连接是否安全。";
-    LINKS_ONLY_TCP = "只看 TCP";
-    LINKS_ONLY_UDP = "只看 UDP";
-    LINKS_ONLY_LISTENING = "只看监听";
-    LINKS_ONLY_CONNECTED = "只看已连接";
+    LINKS_ALL = "全部";
+    LINKS_ONLY_TCP = "TCP";
+    LINKS_ONLY_UDP = "UDP";
+    LINKS_ONLY_LISTENING = "监听";
+    LINKS_ONLY_CONNECTED = "已连接";
+    LINKS_ONLY = "看哪些连接";
+    LINKS_HEADLINE = "{} 个程序在用网络";
+    LINKS_REMARK = "只显示谁连到哪里，不代表安全或不安全。";
+    LINKS_JOINED = "{} 个连接";
     LINK_PROTOCOL = "协议";
     LINK_LOCAL = "本机地址和端口";
     LINK_REMOTE = "远程地址和端口";
@@ -548,6 +557,10 @@ words! {
     STARTUP_WHAT = "这里列出登录 Windows 时自动执行的程序。不包含计划任务、系统服务、只执行一次的项目（RunOnce）、由组织原则指定的程序，以及其他账号的启动项，所以清单以外仍可能有程序在登录时执行。";
     STARTUP_COUNT = "共 {} 个启动项";
     STARTUP_FOUND = "符合 {} 个，共 {} 个启动项";
+    STARTUP_HEADLINE = "登录时会启动 {} 个程序";
+    /// Not all places could be read, or of some it is not known whether they are started.
+    STARTUP_HEADLINE_LEAST = "登录时至少会启动 {} 个程序";
+    STARTUP_REMARK = "停用的下次登录就不会启动，程序本身还在。";
     STARTUP_NONE = "这些来源里没有启动项";
     STARTUP_NONE_READ = "没有读到任何启动项，原因在下面";
     STARTUP_NONE_FOUND = "没有符合搜索的启动项";

@@ -1,6 +1,7 @@
 //! When what is read. There is one hub for all pages: the computer as a whole is read as long as the window is open, for the
 //! curves, and the processes only while somebody looks at them (SM-REQ-618).
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{Context, Task, Window};
@@ -8,6 +9,7 @@ use gpui::{Context, Task, Window};
 use super::processes::Pause;
 use super::{Letter, Page, Shell};
 use crate::metrics::hub::{Hub, News, Pace};
+use crate::processes::Snapshot;
 use crate::settings::{INTERVAL, SECONDS};
 
 /// What comes within this time is shown together.
@@ -66,7 +68,12 @@ impl Shell {
                 false => UNSEEN,
             }),
             // And beside the computer, which programs do the most.
-            processes: (self.is_looking() || self.is_looking_at_programs()).then_some(interval),
+            processes: if self.is_looking() || self.is_looking_at_programs() {
+                Some(interval)
+            } else {
+                // The connections have the icons of their programs, and those change seldom.
+                self.is_looking_at_links().then_some(interval.max(UNSEEN))
+            },
         }
     }
 
@@ -138,6 +145,12 @@ impl Shell {
         }
         if news.processes && self.is_looking_at_programs() {
             self.show_programs(now);
+        }
+        if news.processes && self.is_looking_at_links() {
+            let hub = self.reader.hub.as_ref();
+            let read = hub.and_then(|hub| Snapshot::read(hub, now).value());
+            self.links.programs = read.map(Arc::new).or(self.links.programs.take());
+            cx.notify();
         }
         if news != News::default() && self.is_looking_at_computer() {
             self.show_computer(now, cx);

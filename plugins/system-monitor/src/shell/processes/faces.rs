@@ -19,6 +19,9 @@ use crate::theme::{color, Palette};
 /// So many are kept. More programs than this do not run at the same time.
 const MOST: usize = 512;
 
+/// A program by its place, and what its file says of itself.
+type Of<'a> = (&'a Arc<[u16]>, &'a Shown<Arc<About>>);
+
 type Made = HashMap<Arc<[u16]>, Option<Arc<RenderImage>>>;
 
 #[derive(Default)]
@@ -39,12 +42,11 @@ fn drawn(of: &Icon) -> Option<Arc<RenderImage>> {
 }
 
 impl Faces {
-    fn of(&self, entry: &Entry) -> Option<Arc<RenderImage>> {
-        let program = entry.program()?;
+    fn of(&self, program: &Arc<[u16]>, about: &Shown<Arc<About>>) -> Option<Arc<RenderImage>> {
         if let Some(made) = self.0.borrow().get(program) {
             return made.clone();
         }
-        let Shown::Value(about) = &entry.about else {
+        let Shown::Value(about) = about else {
             return None;
         };
         let About::Said(claims) = &**about else {
@@ -72,8 +74,20 @@ impl Faces {
 impl Shell {
     /// `size` is in lengths of the text.
     pub(in super::super) fn face(&self, of: &Entry, size: f32, colors: Palette) -> AnyElement {
+        let of = of.program().map(|program| (program, &of.about));
+        self.face_of(of, size, colors)
+    }
+
+    /// That of the program at this place, which said this of itself.
+    pub(in super::super) fn face_of(
+        &self,
+        of: Option<Of<'_>>,
+        size: f32,
+        colors: Palette,
+    ) -> AnyElement {
         let place = div().flex_none().size(rems(size));
-        match self.processes.faces.of(of) {
+        let made = of.and_then(|(program, about)| self.processes.faces.of(program, about));
+        match made {
             Some(image) => {
                 let image = img(image).size_full().object_fit(ObjectFit::Contain);
                 place.child(image).into_any_element()

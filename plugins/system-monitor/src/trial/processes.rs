@@ -146,7 +146,9 @@ pub fn details(id: &Identity) -> Option<Details> {
 
 /// What the file at that path says.
 pub fn about(path: &[u16]) -> Option<About> {
-    let of = all()?.iter().find(|p| units(&p.path) == path)?;
+    // What is started when the person signs in is known by the name of its device in the place of the drive.
+    let is = |p: &&Made| path == units(&p.path) || path.ends_with(&units(&p.path[2..]));
+    let of = all()?.iter().find(is)?;
     let said = |text: &str| Shown::Value(Outside::of(text, SHORT));
     Some(About::Said(Claims {
         description: said(&of.description),

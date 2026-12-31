@@ -86,7 +86,7 @@ pub struct Processes {
     aside: Pixels,
     /// How wide the name and the columns beside it were when the titles were drawn.
     titled: Cell<(Pixels, Pixels)>,
-    faces: Faces,
+    pub(super) faces: Faces,
     tiles: Tiles,
     /// How wide the person made them, by [`Field::key`].
     pub widths: BTreeMap<String, f32>,

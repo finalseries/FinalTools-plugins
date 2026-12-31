@@ -357,6 +357,44 @@ impl Shell {
             .child(face)
     }
 
+    /// The same for one that may do nothing now but say why.
+    pub(super) fn tool_or_why(
+        &self,
+        name: impl Into<SharedString>,
+        label: SharedString,
+        picture: &'static str,
+        why: Option<SharedString>,
+        cx: &mut Context<Self>,
+        does: impl Fn(&mut Shell, &mut Window, &mut Context<Shell>) + 'static,
+    ) -> Stateful<Div> {
+        let Some(why) = why else {
+            return self.tool(name, label, picture, false, cx, does);
+        };
+        let colors = self.colors();
+        let face = div()
+            .size(rems(1.9))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(rems(0.55))
+            .when(colors.contrast, |d| {
+                let edge = color(colors.edge);
+                d.border_1().border_dashed().border_color(edge)
+            })
+            .child(icon(picture, 1.05, color(colors.faint).opacity(0.55)));
+        let tip = {
+            let (label, why) = (label.clone(), why.clone());
+            self.tip(move || {
+                let label = div().font_weight(FontWeight::SEMIBOLD).child(label.clone());
+                div().child(label).child(why.clone()).into_any_element()
+            })
+        };
+        let region = Some(Region::Page);
+        let tool = self.pressable(name.into(), Role::Button, label, region, cx, does);
+        let tool = tool.flex_none().tooltip(tip).child(face);
+        switched_off(tool).aria_description(why)
+    }
+
     /// A button that does nothing now but say why: the keyboard comes to it all the same, so that anybody can find out.
     /// `why` is None when it can be pressed.
     pub(super) fn button_or_why(
@@ -512,6 +550,52 @@ pub fn square(is_checked: bool, colors: Palette) -> Div {
             .bg(color(colors.chosen))
             .child(icon(icons::tick, 0.75, color(colors.on_chosen))),
         false => square.border_color(color(colors.edge)),
+    }
+}
+
+/// What is on or off, as a switch.
+pub fn switch(is_on: bool, colors: Palette) -> Div {
+    let knob = div().size(rems(1.1)).rounded_full();
+    div()
+        .flex_none()
+        .w(rems(2.3))
+        .h(rems(1.4))
+        .p(rems(0.15))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .when(is_on, |d| d.justify_end())
+        .map(|d| match (is_on, colors.contrast) {
+            (true, false) => d.bg(color(colors.on)),
+            (false, false) => d.bg(color(colors.edge).opacity(0.45)),
+            (true, true) => d.bg(color(colors.chosen)),
+            (false, true) => d.border_1().border_color(color(colors.edge)),
+        })
+        .child(match (is_on, colors.contrast) {
+            (true, true) => knob.bg(color(colors.on_chosen)),
+            (false, true) => knob.bg(color(colors.edge)),
+            _ => knob.bg(gpui::white()).shadow_sm(),
+        })
+}
+
+/// How something is, beside the word that says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dot {
+    On,
+    Off,
+    Between,
+}
+
+/// None of them is only another colour.
+pub fn dot(of: Dot, colors: Palette) -> Div {
+    let dot = div().flex_none().size(rems(0.48));
+    match of {
+        Dot::On => dot.rounded_full().bg(color(colors.on)),
+        Dot::Off => dot
+            .rounded_full()
+            .border_1()
+            .border_color(color(colors.edge)),
+        Dot::Between => dot.rounded(rems(0.1)).bg(color(colors.lines[1])),
     }
 }
 

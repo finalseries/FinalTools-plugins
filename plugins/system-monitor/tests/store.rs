@@ -21,6 +21,9 @@ use system_monitor::history::device::{Is, Keys};
 use system_monitor::history::segment::{About, Segment};
 use system_monitor::history::{shelf, Cell, Kind};
 use system_monitor::metrics::outside::{Outside, LONG as LETTERS};
+use system_monitor::startup::switch::{off, BINARY};
+use system_monitor::startup::sys::{Roots, TEXT};
+use system_monitor::startup::{Key, Origin};
 
 struct Program {
     file: &'static str,
@@ -202,6 +205,32 @@ fn processes() -> Value {
         }
     }
     Value::from(all)
+}
+
+/// What is started when the person signs in: most of it theirs, two for everybody.
+fn startup(place: &Place) {
+    std::fs::create_dir_all(place.startup()).unwrap();
+    let roots = Roots::apart(&place.startup());
+    let all = [
+        (Origin::UserRun, "Cloudbox", true),
+        (Origin::UserRun, "Chat", true),
+        (Origin::UserRun, "Tune", false),
+        (Origin::UserRun, "Mail", true),
+        (Origin::UserRun, "Harbor", false),
+        (Origin::MachineRun, "Backup", true),
+        (Origin::MachineRun, "Studio", true),
+    ];
+    for (origin, name, is_on) in all {
+        let of = |of: &&Program| of.file.starts_with(&format!(r"{name}\"));
+        let of = PROGRAMS.iter().find(of).unwrap();
+        let key = Key::new(origin, &of.said.encode_utf16().collect::<Vec<_>>());
+        let command = format!("\"{}\"\0", path(of));
+        let command: Vec<u8> = command.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        roots.plant(&key, Some((TEXT, &command)));
+        if !is_on {
+            roots.turn(&key, Some((BINARY, &off(133_000_000_000_000_000))));
+        }
+    }
 }
 
 /// Up and down between 0 and 1, never the same for two of them, and the same again after two minutes.
@@ -449,6 +478,7 @@ fn the_pages_are_shown() {
                     place.wish("dark");
                 }
                 history(&data(&place));
+                startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
                 shoot(&person, page);
@@ -504,6 +534,7 @@ fn pages_are_looked_at() {
                     }
                 }
                 history(&data(&place));
+                startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
                 // What is pressed first: a control by its name, or a row by what is in it.

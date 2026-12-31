@@ -83,6 +83,8 @@ impl Palette {
             hover: self.chosen,
             danger: self.on_chosen,
             focus: self.on_chosen,
+            on: self.on_chosen,
+            lines: [self.on_chosen; 2],
             ..self
         }
     }
