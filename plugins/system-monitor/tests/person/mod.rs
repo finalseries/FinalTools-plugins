@@ -227,6 +227,16 @@ pub fn find_unseen(resident: u32) -> Option<HWND> {
     }
 }
 
+/// On a desktop that is not the usual one, Windows shows which keyboard is used in windows of its own, and makes them in the
+/// process whose window has the keyboard. They can be there before that one.
+fn is_of_windows(window: HWND) -> bool {
+    let mut class = [0; 64];
+    // SAFETY: a place that outlives the call.
+    let long = unsafe { GetClassNameW(window, &mut class) } as usize;
+    let class = String::from_utf16_lossy(&class[..long]);
+    ["UAC_InputIndicatorOverlayWnd", "UAC Input Indicator"].contains(&class.as_str())
+}
+
 fn windows_of(pid: u32) -> Vec<HWND> {
     unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
         // SAFETY: `found` is the pair below, which outlives `EnumWindows`.
@@ -234,15 +244,16 @@ fn windows_of(pid: u32) -> Vec<HWND> {
             let found = &mut *(found.0 as *mut (u32, Vec<HWND>));
             let mut of = 0;
             GetWindowThreadProcessId(window, Some(&mut of));
-            if of == found.0 && IsWindowVisible(window).as_bool() {
+            if of == found.0 && IsWindowVisible(window).as_bool() && !is_of_windows(window) {
                 found.1.push(window);
             }
         }
         TRUE
     }
     let mut found = (pid, Vec::new());
+    // On a desktop without any window yet this is an error, and there are none.
     // SAFETY: as above.
-    unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)).unwrap() };
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
     found.1
 }
 
@@ -665,9 +676,35 @@ impl Person {
             // There is a title bar at least.
             let count = all.Length()?;
             if count == 0 {
-                return Err(E_FAIL.into());
+                return Err(windows_core::Error::new(E_FAIL, self.instead(&root)));
             }
             (0..count).map(|n| all.GetElement(n)).collect()
+        }
+    }
+
+    /// What there is to say of a window in which nothing is found: whether it answers at all, and who does for it.
+    fn instead(&self, root: &IUIAutomationElement) -> String {
+        // SAFETY: as above.
+        unsafe {
+            let (began, mut said) = (Instant::now(), 0);
+            let (none, how) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG);
+            let answers = SendMessageTimeoutW(
+                self.window,
+                WM_NULL,
+                none.0,
+                none.1,
+                how,
+                1000,
+                Some(&mut said),
+            );
+            let from = root.CurrentProviderDescription().map(|d| text(Some(d)));
+            format!(
+                "nothing in it, answers {} after {:?}, seen {}, hung {}, from {from:?}",
+                answers.0 != 0,
+                began.elapsed(),
+                IsWindowVisible(self.window).as_bool(),
+                IsHungAppWindow(self.window).as_bool(),
+            )
         }
     }
 
@@ -999,9 +1036,13 @@ impl Person {
     }
 
     /// The same button twice, whatever is written on it by then: as somebody does who presses twice in haste.
-    pub fn presses_twice(&self, name: &str, between: Duration) {
+    ///
+    /// How long it was between them at most: each press asks Windows several things first, and on a computer with much to do
+    /// that can take longer than any haste.
+    pub fn presses_twice(&self, name: &str, between: Duration) -> Duration {
         let all = self.elements().unwrap();
         let button = Self::to_press(&all, name, false).unwrap().unwrap();
+        let began = Instant::now();
         Self::press(&button).unwrap();
         std::thread::sleep(between);
         // The button is the same one: only what is written on it is another. While something is done it is not to be pressed,
@@ -1009,6 +1050,7 @@ impl Person {
         if let Err(e) = Self::press(&button) {
             assert_eq!(e.code().0 as u32, UIA_E_ELEMENTNOTENABLED, "{e}");
         }
+        began.elapsed()
     }
 
     /// A key down and up again, given to this window alone.

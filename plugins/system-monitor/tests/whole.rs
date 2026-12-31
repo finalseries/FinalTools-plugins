@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use asks::{chooses, exe, open, t, ESCAPE};
+use person::unseen::{is_in_the_background, quits};
 use person::{pause, until, Person, Place, Thing, LONG};
 use sample::Made;
 use serde_json::json;
@@ -111,8 +112,34 @@ fn chooses_item(person: &Person, name: &str) {
     });
 }
 
+/// The page of processes of one that records its history and stays when its window is closed.
+fn that_stays(place: &Place) -> Person {
+    let items = json!({"processes_view": "list", "processes_sort": "created", "processes_order": "falling", "history": true});
+    let all = json!({"format": 1, "saved": 1, "items": items});
+    place.put("settings.json", all.to_string().as_bytes());
+    place.wish("rights");
+    let mut run = place.launch_with(exe(), Some(true));
+    run.tell(|h| h.open(None));
+    let person = Person::at(run);
+    person.stays_back();
+    person.presses(&t(words::PROCESSES));
+    until("the list", LONG, || {
+        (!person.rows().is_empty()).then_some(())
+    });
+    person
+}
+
+/// Nothing that can reach another computer is even loaded.
+fn has_nothing_of_the_network(pid: u32) {
+    for library in person::modules(pid) {
+        let name = library.file_stem().unwrap().to_string_lossy();
+        let name = name.to_lowercase();
+        assert!(!person::NETWORK.contains(&&*name), "{name}");
+    }
+}
+
 /// SM-REQ-329, 333, 122, 101 and 107: every page and every way to look at it, each left alone for a while, then minimized, and
-/// back. It is not known here what comes of it: that is what is recorded outside.
+/// back, and last without its window. It is not known here what comes of it: that is what is recorded outside.
 #[test]
 #[ignore = "for what is recorded outside meanwhile"]
 fn every_page_is_walked() {
@@ -122,8 +149,9 @@ fn every_page_is_walked() {
     let line = sample::of_windows("where.exe");
     let made = Made::of(&line);
     mark("starts");
-    let person = open(&place, "list");
-    mark(&format!("pid {}", person.pid));
+    let person = that_stays(&place);
+    let resident = person.resident;
+    mark(&format!("pids {resident} {}", person.pid));
     let own = integrity(std::process::id());
     assert_eq!(integrity(person.pid), own);
     println!("integrity {own:#x}");
@@ -155,7 +183,16 @@ fn every_page_is_walked() {
         chooses_item(&person, &name);
         std::thread::sleep(rest);
     }
+    for page in [words::STARTUP, words::SERVICES, words::LINKS] {
+        mark(&format!("page {}", page.text()));
+        person.presses(&t(page));
+        if page != words::STARTUP {
+            until("rows", LONG, || (person.rows().len() > 3).then_some(()));
+        }
+        std::thread::sleep(rest);
+    }
     for page in [
+        words::HISTORY_PAGE,
         words::trial::TRIAL,
         words::SETTINGS,
         words::PRIVACY,
@@ -183,14 +220,23 @@ fn every_page_is_walked() {
     person.presses(&t(words::PERFORMANCE));
     mark("left alone");
     std::thread::sleep(seconds_of("SM_AFTER", 0));
-    for library in person::modules(person.pid) {
-        let name = library.file_stem().unwrap().to_string_lossy();
-        let name = name.to_lowercase();
-        assert!(!person::NETWORK.contains(&&*name), "{name}");
-    }
+    has_nothing_of_the_network(person.pid);
+    has_nothing_of_the_network(resident);
     assert!(made.runs(), "it was only looked at");
-    mark("closes");
-    assert!(person.closes() < Duration::from_secs(5));
+    // An administrator's ends with its window (SM-REQ-921).
+    if own >= 0x3000 {
+        mark("closes");
+        assert!(person.closes() < Duration::from_secs(5));
+    } else {
+        let mut run = person.leaves();
+        is_in_the_background(resident);
+        mark("without its window");
+        std::thread::sleep(seconds_of("SM_AFTER", 0));
+        is_in_the_background(resident);
+        has_nothing_of_the_network(resident);
+        mark("closes");
+        quits(&mut run, resident);
+    }
     mark("ends");
     if let Some(folder) = std::env::var_os("SM_OUT") {
         for name in ["reads.txt", "asks.txt", "rights.txt"] {

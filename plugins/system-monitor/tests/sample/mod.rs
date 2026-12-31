@@ -2,6 +2,7 @@
 //! itself are ever ended.
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -469,18 +470,6 @@ impl Made {
         unsafe { WaitForSingleObject(self.0.hProcess, 0) == WAIT_TIMEOUT }
     }
 
-    /// How many handles to it there are in all processes, with that of this test.
-    pub fn holders(&self) -> u32 {
-        windows::core::link!("ntdll.dll" "system" fn NtQueryObject(of: HANDLE, what: u32, to: *mut u32, long: u32, had: *mut u32) -> NTSTATUS);
-        // Its attributes, the rights of this handle, how many handles, and more.
-        let mut basic = [0_u32; 14];
-        let long = size_of_val(&basic) as u32;
-        // SAFETY: the place is as long as is said, and the handle lives.
-        let asked = unsafe { NtQueryObject(self.0.hProcess, 0, basic.as_mut_ptr(), long, &mut 0) };
-        asked.ok().unwrap();
-        basic[2]
-    }
-
     /// Ends it, as [`Made::end`], and this test keeps hold of it, so that nobody has its number.
     pub fn stops(&self) {
         // SAFETY: the process is this one's own, and the handle lives.
@@ -534,4 +523,116 @@ pub fn again_of(line: &str, numbers: &[u32], enough: usize, long: Duration) -> V
         }
     });
     found.into_inner().unwrap()
+}
+
+/// The program that is tested, by the name of its file.
+const PLUGIN: &str = "system-monitor-plugin.exe";
+
+/// How many handles this test and all that run of the plug-in have to the one of these that has most. The test has one itself.
+///
+/// Those of others are not counted: Windows keeps some for a while, and there is other software that opens every process there is
+/// and takes many seconds to let go of two thousand.
+pub fn handles_of_ours(of: &[&Made]) -> u32 {
+    windows::core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: i32, to: *mut Entry, long: u32, needed: *mut u32) -> NTSTATUS);
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Entry {
+        object: usize,
+        pid: usize,
+        handle: usize,
+        access: u32,
+        trace: u16,
+        kind: u16,
+        attributes: u32,
+        rest: u32,
+    }
+    const EXTENDED_HANDLES: i32 = 64;
+    // How many there are and something else come first, which are less than one of them.
+    const HEAD: usize = 2 * size_of::<usize>();
+    let mut table: Vec<Entry> = Vec::new();
+    loop {
+        table.resize(table.len() * 2 + (1 << 18), Entry::default());
+        let long = size_of_val(&table[..]) as u32;
+        // SAFETY: the place is as long as is said.
+        let asked =
+            unsafe { NtQuerySystemInformation(EXTENDED_HANDLES, table.as_mut_ptr(), long, &mut 0) };
+        match asked {
+            STATUS_INFO_LENGTH_MISMATCH => {}
+            other => break other.ok().unwrap(),
+        }
+    }
+    let count = table[0].object;
+    let all = (0..count).map(|n| {
+        // SAFETY: Windows has written so many of them there, one after another.
+        unsafe {
+            let first = table.as_ptr().byte_add(HEAD);
+            first.add(n).read_unaligned()
+        }
+    });
+    let all: Vec<_> = all.collect();
+    let me = std::process::id() as usize;
+    let own = of[0].0.hProcess.0 as usize;
+    let of_process = all.iter().find(|e| e.pid == me && e.handle == own);
+    let of_process = of_process.expect("the handle of this test").kind;
+
+    let mut counts: HashMap<u32, u32> = of.iter().map(|m| (m.id(), 0)).collect();
+    let mut opened: HashMap<usize, Option<HANDLE>> = HashMap::new();
+    for e in all.iter().filter(|e| e.kind == of_process) {
+        let from = *opened
+            .entry(e.pid)
+            .or_insert_with(|| open_ours(e.pid as u32));
+        let Some(from) = from else { continue };
+        let mut same = HANDLE::default();
+        // SAFETY: the handles live, but for that of the other process: without it this is an error, and it has let go of it. What
+        // is made here is closed here.
+        unsafe {
+            let (to, right) = (GetCurrentProcess(), PROCESS_QUERY_LIMITED_INFORMATION.0);
+            let handle = HANDLE(e.handle as *mut _);
+            if DuplicateHandle(
+                from,
+                handle,
+                to,
+                &mut same,
+                right,
+                false,
+                Default::default(),
+            )
+            .is_ok()
+            {
+                counts.entry(GetProcessId(same)).and_modify(|n| *n += 1);
+                CloseHandle(same).unwrap();
+            }
+        }
+    }
+    for from in opened.into_values().flatten() {
+        // SAFETY: opened below, and closed once.
+        unsafe { CloseHandle(from).unwrap() };
+    }
+    assert!(counts.values().all(|n| *n > 0), "not all of them are found");
+    counts.into_values().max().unwrap()
+}
+
+/// That process, if it is this test or the plug-in, so that its handles can be looked at.
+fn open_ours(pid: u32) -> Option<HANDLE> {
+    // SAFETY: a place that is as long as is said; the first handle is closed here, and the other by whoever asks.
+    unsafe {
+        if pid != std::process::id() {
+            let other = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+            let mut path = [0; 1024];
+            let mut long = path.len() as u32;
+            let to = PWSTR(path.as_mut_ptr());
+            let named = QueryFullProcessImageNameW(other, PROCESS_NAME_WIN32, to, &mut long);
+            CloseHandle(other).unwrap();
+            named.ok()?;
+            let path = String::from_utf16_lossy(&path[..long as usize]);
+            if !path.ends_with(PLUGIN) {
+                return None;
+            }
+        }
+        // It may have ended since.
+        match OpenProcess(PROCESS_DUP_HANDLE, false, pid) {
+            Err(e) if e.code() == E_ACCESSDENIED => panic!("{pid} cannot be looked into"),
+            opened => opened.ok(),
+        }
+    }
 }

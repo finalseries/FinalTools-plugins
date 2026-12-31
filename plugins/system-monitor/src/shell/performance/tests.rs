@@ -279,7 +279,7 @@ fn what_is_chosen_stays_and_its_end_is_told_once(cx: &mut TestAppContext) {
     });
     assert_eq!(desk.chosen(), disk_0);
     assert!(desk.said().starts_with("已移除或已中断"));
-    desk.of(|s| s.drawn.replace(s.said.clone()));
+    desk.shell.update(desk.cx, |s, _| s.drawn = s.said.clone());
     let said = desk.said();
     desk.with(|c| c.read(21, Now::Is(0.5)));
     assert_eq!(desk.said(), said);

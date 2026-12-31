@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 use alone::{alone, Wishes};
 use asks::*;
 use person::{pause, until, Person, Place, LONG};
-use sample::{again, again_of, of_windows, Made, Sample};
+use sample::{again, again_of, handles_of_ours, of_windows, Made, Sample};
 use system_monitor::metrics::details::program;
 use system_monitor::metrics::identity::Identity;
 use system_monitor::metrics::outside;
@@ -35,6 +35,8 @@ use system_monitor::stop::plan::{plan, Listing, NoPlan, Plan, Why};
 use system_monitor::stop::watch::Watch;
 use system_monitor::stop::Op;
 use system_monitor::{system, words};
+use windows::Win32::Foundation::*;
+use windows::Win32::System::Threading::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const ENTER: u16 = 0x0d;
@@ -148,19 +150,46 @@ fn group(line: &str) -> Op {
     Op::Group(program(&outside::Outside::new(&path, outside::LONG)))
 }
 
-/// So many handles there are to each that runs: Windows has some itself.
-fn held(of: &[Made]) -> u32 {
-    of.iter().map(Made::holders).max().unwrap()
+/// This program has let go of them within five seconds: nobody but this test has any left.
+fn are_let_go<'a>(of: impl IntoIterator<Item = &'a Made>) {
+    let of: Vec<_> = of.into_iter().collect();
+    until("end of all handles", seconds(5), || {
+        (handles_of_ours(&of) == 1).then_some(())
+    });
 }
 
-/// This program has let go of them within five seconds. Of one that has ended nobody but this test has any left.
-fn are_let_go<'a>(of: impl IntoIterator<Item = &'a Made>, running: u32) {
-    for made in of {
-        until("end of all handles", seconds(5), || {
-            let most = if made.runs() { running } else { 1 };
-            (made.holders() <= most).then_some(())
-        });
+/// A handle that was kept would be found, in this program and in the plug-in.
+#[test]
+fn a_handle_that_is_kept_is_found() {
+    let place = Place::new("kept-handles");
+    let person = open(&place, "list");
+    let all: Vec<_> = (0..3).map(|_| Made::new()).collect();
+    let all: Vec<_> = all.iter().collect();
+    until("only those of this test", LONG, || {
+        (handles_of_ours(&all) == 1).then_some(())
+    });
+    for pid in [std::process::id(), person.pid] {
+        // SAFETY: the handles live, and what is put into the process is taken out again.
+        unsafe {
+            let of = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, all[1].id()).unwrap();
+            let to = OpenProcess(PROCESS_DUP_HANDLE, false, pid).unwrap();
+            let me = GetCurrentProcess();
+            let mut there = HANDLE::default();
+            let same = DUPLICATE_SAME_ACCESS;
+            DuplicateHandle(me, of, to, &mut there, 0, false, same).unwrap();
+            CloseHandle(of).unwrap();
+            assert!(handles_of_ours(&all) >= 2, "in {pid}");
+            pause(1500);
+            assert!(handles_of_ours(&all) >= 2, "in {pid}");
+            let mut back = HANDLE::default();
+            let close = DUPLICATE_CLOSE_SOURCE | same;
+            DuplicateHandle(to, there, me, &mut back, 0, false, close).unwrap();
+            CloseHandle(back).unwrap();
+            CloseHandle(to).unwrap();
+        }
+        are_let_go(all.iter().copied());
     }
+    person.quits();
 }
 
 /// So many of each of these get their numbers again.
@@ -347,9 +376,9 @@ fn numbers_are_not_given_again_once_they_are_looked_at() {
         // Once it has let go of them, the same finds them soon.
         assert!(!again(&gone, 1, seconds(60)).is_empty());
         if kinds == 3 {
-            are_let_go(&tree, 1);
+            are_let_go(&tree);
         }
-        are_let_go(&members, 1);
+        are_let_go(&members);
     });
 }
 
@@ -453,7 +482,7 @@ fn those_in_the_list_are_ended_and_no_others() {
             assert_eq!(watch.finish(), related.count());
             assert!(!new.is_empty());
             let new = new.into_iter().map(|(_, made)| made);
-            are_let_go(expected.iter().map(|n| &all[*n]), 1);
+            are_let_go(expected.iter().map(|n| &all[*n]));
             all.into_iter().chain(others).chain(new).for_each(Made::end);
         }
     });
@@ -512,7 +541,6 @@ fn one_that_cannot_be_ended_leaves_all_of_them() {
         let ends = Ends::new(wishes);
         let line = of_windows("replace.exe");
         let all: Vec<_> = (0..5).map(|_| Made::of(&line)).collect();
-        let running = held(&all);
         let of = ends.plan(&group(&line)).unwrap();
         let bad = of.targets[2].id.pid;
         let kept = |why| End::NotDone(NotDone::Kept(why));
@@ -534,7 +562,7 @@ fn one_that_cannot_be_ended_leaves_all_of_them() {
                 assert!(to_end(wishes.said("rights.txt")).is_empty());
             }
             assert!(all.iter().all(Made::runs));
-            are_let_go(&all, running);
+            are_let_go(&all);
         };
         let unknown = |end| matches!(end, End::NotDone(NotDone::Unknown(_)));
         fails("checks-hang", &unknown);
@@ -565,7 +593,6 @@ fn what_is_said_of_each_is_what_became_of_it() {
         let line = of_windows("doskey.exe");
         let five = || -> Vec<_> { (0..5).map(|_| Made::of(&line)).collect() };
         let run = |wish: &str, all: &[Made]| {
-            let running = held(all);
             let of = ends.plan(&group(&line)).unwrap();
             assert_eq!(of.targets.len(), all.len());
             wishes.wish_with(wish, &of.targets[2].id.pid.to_string());
@@ -580,7 +607,7 @@ fn what_is_said_of_each_is_what_became_of_it() {
             let took = began.elapsed();
             println!("{wish}: {:?} in {took:?}", done.0);
             if done.1.is_empty() {
-                are_let_go(all, running);
+                are_let_go(all);
             }
             (of.targets[2].id, done, runs, took)
         };
@@ -630,7 +657,7 @@ fn what_is_said_of_each_is_what_became_of_it() {
             last.stops();
             assert_eq!(stopped.join().unwrap(), [id]);
         });
-        are_let_go(&all, 1);
+        are_let_go(&all);
     });
 }
 
@@ -653,7 +680,7 @@ fn two_thousand_are_ended_in_one_go() {
         let (done, _) = ends.act(&of, &[&all]);
         println!("ended in {:?}", began.elapsed());
         assert!(done.iter().all(|e| *e == End::Ended));
-        are_let_go(&all, 1);
+        are_let_go(&all);
     });
 }
 
@@ -741,7 +768,7 @@ fn a_person_ends_one_and_each_time_is_asked() {
     person.waits_to_hear(&ended("where.exe", top.id()), LONG);
     assert!(!top.runs() && below.iter().chain([&other]).all(Made::runs));
     assert_eq!(asked(), [top.id()]);
-    are_let_go([&top], 1);
+    are_let_go([&top]);
 
     let second = Made::of(&line);
     asks(&person, second.id(), words::END_PROCESS);
@@ -882,7 +909,7 @@ fn what_did_not_end_is_told_and_nobody_else_is_asked() {
     person.waits_for(&words::END_COUNT.with(&[&t(words::END_ENDED), "2"]), LONG);
     person.waits_without(&words::END_NOT_YET.text(), LONG);
     assert!(new.iter().all(Made::runs));
-    are_let_go([&slow, &below], 1);
+    are_let_go([&slow, &below]);
     person.quits();
 }
 
@@ -1054,6 +1081,6 @@ fn a_person_ends_two_thousand_and_goes_on() {
         "done in {:?}, {n} times something else, the longest {worst:?}",
         began.elapsed()
     );
-    are_let_go(&all, 1);
+    are_let_go(&all);
     person.quits();
 }

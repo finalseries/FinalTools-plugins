@@ -507,8 +507,11 @@ fn what_is_new_is_read_out_once_and_again_when_it_happens_again(cx: &mut TestApp
             s.read_out(cx);
             s.done = Some("twice".into());
             s.read_out(cx);
-            s.said.clone()
-        })
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.said.clone())
     };
     let (one, two) = (tell(cx), tell(cx));
     assert!(one != two && one.trim() == two.trim());
@@ -612,6 +615,8 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
         });
         let said = shell.update(cx, |s, _| s.said.to_string());
         cx.run_until_parked();
+        cx.executor().advance_clock(NEWS_STAY);
+        cx.run_until_parked();
         said
     };
     assert_eq!(say(&["one", "two", "two"], cx), "one two");
@@ -622,6 +627,44 @@ fn what_comes_at_once_is_all_read_out(cx: &mut TestAppContext) {
     assert_eq!(say(&["one", "two"], cx), "one two");
     assert_eq!(say(&["one", "two"], cx), "one two ");
     assert_eq!(say(&["one", "two"], cx), "one two");
+}
+
+/// SM-REQ-114, 529: a screen reader is told that there is something new, and asks for it a little later.
+#[gpui::test]
+fn what_comes_right_after_news_waits_for_them(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    let (shell, cx) = stage.start(cx);
+    cx.run_until_parked();
+    let say = |word: &str, cx: &mut VisualTestContext| {
+        shell.update(cx, |s, cx| s.say(word.to_owned().into(), cx));
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.drawn.to_string())
+    };
+    let after = |time: Duration, cx: &mut VisualTestContext| {
+        cx.executor().advance_clock(time);
+        cx.run_until_parked();
+        shell.update(cx, |s, _| s.drawn.to_string())
+    };
+    let least = Duration::from_millis(1);
+    assert_eq!(say("one", cx), "one");
+    assert_eq!(say("two", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(say("three", cx), "one");
+    assert_eq!(after(NEWS_STAY - least, cx), "one");
+    assert_eq!(after(least, cx), "two three");
+    // Those are news as well, and the same once more is new.
+    assert_eq!(say("two three", cx), "two three");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    assert_eq!(after(NEWS_STAY, cx), "two three ");
+    // Where the person is now waits for nothing, and is not waited for.
+    for value in ["1", "2"] {
+        shell.update(cx, |s, cx| {
+            s.read_aloud(value);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(shell.update(cx, |s, _| s.drawn.to_string()), value);
+    }
 }
 
 #[test]

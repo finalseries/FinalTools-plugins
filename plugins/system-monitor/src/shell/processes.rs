@@ -353,7 +353,7 @@ impl Shell {
     /// about what is here.
     pub(super) fn say_on(&mut self, page: Page, word: SharedString, cx: &mut Context<Self>) {
         if page == self.page {
-            self.read_aloud(&word);
+            self.read_news(&word);
         }
         match page {
             Page::Performance => self.performance.word = word,
