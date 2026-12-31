@@ -146,10 +146,14 @@ impl Aloud {
             let many = self.given_up.to_string();
             if self.adds(&words::NEWS_GIVEN_UP.with(&[&many])) {
                 self.given_up = 0;
-                self.has_news = true;
             }
+            // Without room for it now it is the first of the next time, and nothing that came after those is read out before.
+            self.has_news = true;
         }
-        while let Some(words) = self.news.pop_front() {
+        while self.given_up == 0 {
+            let Some(words) = self.news.pop_front() else {
+                break;
+            };
             if !self.adds(&words) {
                 // It is the first of the next time.
                 self.news.push_front(words);
@@ -495,6 +499,35 @@ mod tests {
         }
         assert!(given_up > 0);
         assert!(waits(&aloud) <= WAITING);
+    }
+
+    /// Beside a long place of the person there is room for a short one of what waits, and not for how many are missing.
+    #[test]
+    fn nothing_after_those_that_are_missing_is_read_out_before_that_is_said() {
+        let long = |n: usize| format!("<{n}>{}", "x".repeat(AT_ONCE));
+        let here = "h".repeat(AT_ONCE - 10);
+        let mut aloud = Aloud::default();
+        aloud.news("first");
+        drawn(&mut aloud);
+        aloud.now(&here);
+        for n in 0..AFTER {
+            aloud.news(&long(n));
+            assert!(!after(&mut aloud).contains(&here));
+        }
+        (0..11).for_each(|n| aloud.news(&long(100 + n)));
+        aloud.news("[short]");
+        (0..9).for_each(|n| aloud.news(&long(200 + n)));
+        assert!(aloud.given_up > 0 && aloud.news.iter().any(|n| n == "[short]"));
+        let mut heard = Vec::new();
+        while aloud.goes_on() {
+            heard.push(drawn(&mut aloud));
+        }
+        assert_eq!(heard[0].trim(), here);
+        let missing = words::NEWS_GIVEN_UP.with(&["11"]);
+        assert!(heard[1].starts_with(missing.as_str()), "{heard:?}");
+        let all = heard.join(" ");
+        assert_eq!(all.matches("[short]").count(), 1);
+        assert!((0..9).all(|n| all.contains(&long(200 + n))));
     }
 
     fn waits(aloud: &Aloud) -> usize {

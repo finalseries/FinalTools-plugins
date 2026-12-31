@@ -577,7 +577,9 @@ pub fn handles_of_ours(of: &[&Made]) -> u32 {
 
     let mut counts: HashMap<u32, u32> = of.iter().map(|m| (m.id(), 0)).collect();
     let mut opened: HashMap<usize, Option<HANDLE>> = HashMap::new();
-    for e in all.iter().filter(|e| e.kind == of_process) {
+    let ours = ours();
+    let is_ours = |e: &&Entry| e.kind == of_process && ours.contains(&(e.pid as u32));
+    for e in all.iter().filter(is_ours) {
         let from = *opened
             .entry(e.pid)
             .or_insert_with(|| open_ours(e.pid as u32));
@@ -612,41 +614,44 @@ pub fn handles_of_ours(of: &[&Made]) -> u32 {
     counts.into_values().max().unwrap()
 }
 
-/// That process, if it is this test or the plug-in, so that its handles can be looked at.
-fn open_ours(pid: u32) -> Option<HANDLE> {
-    // SAFETY: a place that is as long as is said; the first handle is closed here, and the other by whoever asks.
+/// This test, and all that run of the plug-in that it has started, or that those have.
+fn ours() -> Vec<u32> {
+    use windows::Win32::System::Diagnostics::ToolHelp::*;
+    let mut one = PROCESSENTRY32W {
+        dwSize: size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut plugins = Vec::new();
+    // SAFETY: the structure is of the length said; the handle is closed by `Owned`.
     unsafe {
-        if pid != std::process::id() {
-            let other = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let mut path = vec![0; 1024];
-            let mut long;
-            let named = loop {
-                long = path.len() as u32;
-                let to = PWSTR(path.as_mut_ptr());
-                let named = QueryFullProcessImageNameW(other, PROCESS_NAME_WIN32, to, &mut long);
-                // No path is longer than the last of these.
-                match named {
-                    Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
-                        assert!(path.len() < 65536, "the path of {pid} has no end");
-                        path.resize(path.len() * 4, 0);
-                    }
-                    named => break named,
-                }
-            };
-            CloseHandle(other).unwrap();
-            // It may have ended since.
-            named.ok()?;
-            let path = String::from_utf16_lossy(&path[..long as usize]);
-            // All of its name, and not only the end of it.
-            let name = std::path::Path::new(&path).file_name();
-            if !name.is_some_and(|n| n.eq_ignore_ascii_case(PLUGIN)) {
-                return None;
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let list = windows::core::Owned::new(list);
+        let mut next = Process32FirstW(*list, &mut one);
+        while next.is_ok() {
+            let name = one.szExeFile.split(|unit| *unit == 0).next();
+            if String::from_utf16_lossy(name.unwrap()).eq_ignore_ascii_case(PLUGIN) {
+                plugins.push((one.th32ProcessID, one.th32ParentProcessID));
             }
+            next = Process32NextW(*list, &mut one);
         }
+    }
+    let mut ours = vec![std::process::id()];
+    let mut n = 0;
+    while n < ours.len() {
+        let below = plugins.iter().filter(|(_, parent)| *parent == ours[n]);
+        let below: Vec<u32> = below.map(|(pid, _)| *pid).collect();
+        ours.extend(below);
+        n += 1;
+    }
+    ours
+}
+
+/// One of [`ours`], so that its handles can be looked at.
+fn open_ours(pid: u32) -> Option<HANDLE> {
+    // SAFETY: the handle is closed by whoever asks.
+    match unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) } {
+        Err(e) if e.code() == E_ACCESSDENIED => panic!("{pid} cannot be looked into"),
         // It may have ended since.
-        match OpenProcess(PROCESS_DUP_HANDLE, false, pid) {
-            Err(e) if e.code() == E_ACCESSDENIED => panic!("{pid} cannot be looked into"),
-            opened => opened.ok(),
-        }
+        opened => opened.ok(),
     }
 }
