@@ -2,7 +2,7 @@
 //!
 //! Each extension has one entry that names a list, and the lists are the program's own keys. Only those are volatile. The keys
 //! they are under may be needed by others, who could not write anything that stays under a volatile one; when nobody has
-//! anything there at the end, they go too.
+//! anything there at the end, those of the extensions go too.
 
 use std::io;
 
@@ -234,7 +234,8 @@ fn remove_empty(path: &str) {
 /// Everything, instead of what may be there from before.
 pub fn put(owner: &Owner, groups: &[Group]) -> io::Result<()> {
     remove(owner.key)?;
-    // A new account has none, and Windows would make it as volatile as what is put under it.
+    // A new account has none, and Windows would make it as volatile as what is put under it. It stays: anyone may be about to
+    // write there.
     write(&Key::new(IDS.into()), false)?;
     for key in own(owner, groups) {
         write(&key, true)?;
@@ -286,7 +287,6 @@ pub fn take_away(owner: &Owner, groups: &[Group]) {
         }
     }
     let _ = remove(&format!(r"{IDS}\{}", id(owner.class)));
-    remove_empty(IDS);
     let _ = remove(owner.key);
 }
 
