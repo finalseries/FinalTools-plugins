@@ -4,7 +4,7 @@
   "name": "查词",
   "version": "0.1.0",
   "author": "FinalTools",
-  "description": "打「fy ubiquitous」看意思、音标和例句，按 Enter 听发音；打「fy 无处不在」找英文怎么说。常用词在本机查，断网也能用；例句、新词和中文找英文会连到有道词典，发送你查的那个词。不是有道的产品。",
+  "description": "复制一个英文词再打开 FinalTools，第一行就是音标和意思。打「fy ubiquitous」看意思、音标和例句，按 Enter 听发音；打「fy 无处不在」找英文怎么说。常用词在本机查，断网也能用；例句、新词和中文找英文会连到有道词典，发送你查的那个词。不是有道的产品。",
   "keywords": ["fy", "查词", "词典", "dict"],
   "settings": true,
   "answers": { "attached": 120, "typed": "latin" },

@@ -1293,3 +1293,105 @@ fn the_result_list_knows_that_the_net_is_off_before_the_record_is_told() {
     desk.open_as(Some(RecordOutcome::Failed));
     assert!(fresh(&desk, "deepfake").is_some());
 }
+
+/// Made up, and what the words that come with the plug-in do not have.
+fn shown(body: &[u8]) -> Option<Found> {
+    let example = |(english, chinese): &(&str, &str)| Example {
+        english: (*english).into(),
+        chinese: (*chinese).into(),
+    };
+    let word = |(word, meaning): &(&str, &str)| Word {
+        word: (*word).into(),
+        meaning: (*meaning).into(),
+    };
+    Some(match body {
+        b"ubiquitous" => Found {
+            examples: [
+                (
+                    "Phones are now so ubiquitous that we hardly notice them.",
+                    "手机如今无处不在，我们几乎不再留意。",
+                ),
+                (
+                    "The ubiquitous smell of coffee filled the old town.",
+                    "老城里到处都是咖啡的香味。",
+                ),
+            ]
+            .iter()
+            .map(example)
+            .collect(),
+            ..Found::default()
+        },
+        b"zh" => Found {
+            english: [
+                ("ubiquitous", "adj. 无处不在的，十分普遍的"),
+                ("omnipresent", "adj. 无所不在的"),
+                ("everywhere", "adv. 到处，处处"),
+                ("all over the place", "到处都是"),
+            ]
+            .iter()
+            .map(word)
+            .collect(),
+            ..Found::default()
+        },
+        _ => return None,
+    })
+}
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    let Some(mut shots) = ft_plugin_run::shots::Shots::of("dictionary") else {
+        return;
+    };
+    let mut shoot = |desk: &Desk, name: &str, typed: &str| {
+        let tree = desk.tree.clone().unwrap();
+        shots.take([(FromPlugin::Ui { tree }, vec![])]);
+        shots.save(name, typed);
+    };
+    // Its own words, and nothing asked of the net.
+    let words = |kept: &Kept| {
+        let mut desk = Desk::away(kept);
+        desk.rig.panel.books = Books {
+            found: shown,
+            url: |q| {
+                format!(
+                    "https://youdao.test/{}",
+                    if q.is_ascii() { q } else { "zh" }
+                )
+            },
+            ..Books::default()
+        };
+        desk.open();
+        desk
+    };
+    let mut desk = words(&Kept::default());
+    for (name, typed, asked) in [
+        ("word", "ubiquitous", "ubiquitous"),
+        ("chinese", "无处不在", "zh"),
+    ] {
+        desk.text(typed);
+        desk.wait(300);
+        desk.answer(asked, asked);
+        shoot(&desk, name, typed);
+    }
+    desk.text("user_quota_exceeded");
+    shoot(&desk, "code", "user_quota_exceeded");
+
+    let mut kept = Kept::default();
+    let now = Fake(Arc::default()).now();
+    for (at, word) in ["serendipity", "resilient", "nuance"].iter().enumerate() {
+        let meaning = words_own(word);
+        assert!(kept.star(word, &meaning, now - 86_400 * (3 - at as u64)));
+    }
+    for (at, word) in ["throttle", "idempotent", "ubiquitous"].iter().enumerate() {
+        kept.saw(word, &words_own(word), now - 600 * (3 - at as u64));
+    }
+    let mut desk = words(&kept);
+    desk.text("");
+    shoot(&desk, "saved", "");
+}
+
+fn words_own(word: &str) -> String {
+    let entry = (Books::default().look)(word).expect(word);
+    entry.senses[0].text.clone()
+}

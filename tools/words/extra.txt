@@ -356,3 +356,8 @@ it depends :: :: :: 看情况，不一定
 no worries :: :: :: 没关系，别担心
 my bad :: :: :: 是我的错，怪我
 fair enough :: :: :: 有道理，说得过去
+
+# --- A wrong character, and what is only an older or narrower meaning
+omnipresent :: ˌɒmnɪˈprezənt :: ˌɑːmnɪˈprezənt :: adj. 无所不在的，普遍存在的
+^resilient :: rɪˈzɪliənt :: rɪˈzɪliənt :: adj. 有韧性的，恢复得快的；（系统）能从故障中恢复的
+serendipity :: ˌserənˈdɪpəti :: ˌserənˈdɪpəti :: n. 意外发现美好事物的运气，机缘巧合
