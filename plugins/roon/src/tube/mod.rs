@@ -419,7 +419,7 @@ impl Tools {
 
 /// Nothing of what the person heard is known any more, while there is no player. False when it still may be.
 pub fn forget(folder: &Path) -> bool {
-    remove(&folder.join(TASTE))
+    guess::forget(&folder.join(TASTE))
 }
 
 /// Whoever reads it can use YouTube as the person, so it is for this Windows account only.
