@@ -1,11 +1,13 @@
 //! What the graphics cards do, and which process has them do it (SM-REQ-318, 319, 332).
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::identity::Identity;
-use super::rate::share;
-use super::sys::card::{self, Engines, Whole};
+use super::lately::Lately;
+use super::rate::{share, Taken};
+use super::sys::card::{self, About, Engine, Engines, Kind, Own, Sensors, Whole};
 use super::sys::plug::{self, Card};
 use super::sys::process::{NotOpen, Process, Rights};
 use crate::source::{Lack, Shown};
@@ -14,35 +16,95 @@ use crate::source::{Lack, Shown};
 pub struct Load {
     /// Only the processor, acting as a card: it is not listed.
     pub is_software: bool,
+    pub about: Arc<About>,
     /// Of the busiest engine, from 0 to 1.
     pub usage: Shown<f64>,
+    /// The same of those that are for one thing, in the order of [`Engine`]. A card has not all of them.
+    pub engines: Vec<(Engine, Shown<f64>)>,
     /// In bytes.
     pub dedicated: u64,
     pub shared: u64,
-    /// Of its busiest engine, what each process has used.
-    pub processes: HashMap<Identity, Shown<f64>>,
+    pub sensors: Shown<Sensors>,
+    pub processes: HashMap<Identity, Had>,
+}
+
+/// What one process has of a card.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Had {
+    /// The share of the engine it has the most of, and what that is for.
+    pub usage: Shown<(f64, Engine)>,
+    /// In bytes.
+    pub dedicated: Shown<u64>,
+    pub shared: Shown<u64>,
+}
+
+impl Had {
+    pub const READING: Had = Had {
+        usage: Shown::Reading,
+        dedicated: Shown::Reading,
+        shared: Shown::Reading,
+    };
+
+    pub const NONE: Had = Had {
+        usage: Shown::Value((0., Engine::Draw)),
+        dedicated: Shown::Value(0),
+        shared: Shown::Value(0),
+    };
+
+    pub fn lacking(lack: Lack) -> Had {
+        Had {
+            usage: Shown::Unavailable(lack),
+            dedicated: Shown::Unavailable(lack),
+            shared: Shown::Unavailable(lack),
+        }
+    }
 }
 
 impl Load {
     fn of_software() -> Load {
         Load {
             is_software: true,
+            about: Arc::new(unsaid(0)),
             usage: Shown::Unavailable(Lack::NotProvided),
+            engines: Vec::new(),
             dedicated: 0,
             shared: 0,
+            sensors: Shown::Unavailable(Lack::NotProvided),
             processes: HashMap::new(),
         }
     }
 }
 
+/// What is known of a card that says nothing of itself.
+fn unsaid(engines: usize) -> About {
+    About {
+        kind: Kind::Unsaid,
+        engines: vec![Engine::Other; engines],
+        dedicated: None,
+        shared: None,
+    }
+}
+
 #[derive(Default)]
 pub struct CardReader {
+    /// Only what the card does, and nothing its driver would have to be asked for.
+    is_brief: bool,
     is_software: Option<bool>,
+    about: Option<Arc<About>>,
     before: Option<Engines>,
-    seen: HashMap<Identity, Option<Engines>>,
+    lately: Lately,
+    seen: HashMap<Identity, Option<Own>>,
 }
 
 impl CardReader {
+    /// For whoever only wants its usage.
+    pub fn brief() -> CardReader {
+        CardReader {
+            is_brief: true,
+            ..Default::default()
+        }
+    }
+
     pub fn read(
         &mut self,
         card: &Card,
@@ -81,46 +143,67 @@ impl CardReader {
         let (is_software, whole) = read.inspect_err(|_| {
             self.before = None;
             self.seen.clear();
+            self.lately.forget();
         })?;
         if is_software {
             return Ok(Load::of_software());
         }
-        let usage = busiest(self.before.as_ref(), &whole.engines, gap);
+        let about = self.about(card, whole.engines.len());
+        let sensors = self.sensors(card, &about, &whole.engines);
+        let shares = shares(self.before.as_ref(), &whole.engines, gap);
         self.before = Some(whole.engines);
         let mut before = std::mem::take(&mut self.seen);
         let mut of = HashMap::with_capacity(processes.len());
         for id in processes {
-            let engines = match engines(card, id) {
-                Ok(Some(engines)) => engines,
+            let own = match own(card, &whole.borrowed, id) {
+                Ok(Some(own)) => own,
                 // Another by now, or none at all.
                 Ok(None) => continue,
                 Err(lack) => {
-                    of.insert(*id, Shown::Unavailable(lack));
+                    of.insert(*id, Had::lacking(lack));
                     continue;
                 }
             };
-            let used = match (before.remove(id), &engines) {
-                (None, _) => Shown::Reading,
-                // It had nothing to do with this card, and has not yet done anything.
-                (_, None) => Shown::Value(0.),
-                (Some(None), Some(_)) => Shown::Reading,
-                (Some(old), Some(now)) => busiest(old.as_ref(), now, gap),
-            };
-            of.insert(*id, used);
-            self.seen.insert(*id, engines);
+            of.insert(*id, had(before.remove(id), own.as_ref(), &about, gap));
+            self.seen.insert(*id, own);
         }
         Ok(Load {
             is_software: false,
-            usage,
+            usage: busiest(&shares, &about.engines).map(|(share, _)| share),
+            engines: by_kind(&shares, &about.engines),
+            about,
             dedicated: whole.dedicated,
             shared: whole.shared,
+            sensors,
             processes: of,
         })
     }
+
+    /// Asked once. If it is refused, or the driver has other engines by now, it is asked again.
+    fn about(&mut self, card: &Card, engines: usize) -> Arc<About> {
+        self.about = self.about.take().filter(|a| a.engines.len() == engines);
+        if self.about.is_none() && !self.is_brief {
+            let about = card::about(card).ok();
+            let about = about.filter(|a| a.engines.len() == engines);
+            self.about = about.map(Arc::new);
+        }
+        let about = self.about.clone();
+        about.unwrap_or_else(|| Arc::new(unsaid(engines)))
+    }
+
+    fn sensors(&mut self, card: &Card, about: &About, engines: &Engines) -> Shown<Sensors> {
+        if self.is_brief {
+            return Shown::Unavailable(Lack::NotProvided);
+        }
+        let times = engines.iter().map(|(time, _)| *time);
+        let count = times.fold(0, u64::wrapping_add);
+        let is_used = self.lately.look(count, Instant::now());
+        is_used.and_then(|()| card::sensors(card, about).into())
+    }
 }
 
-/// What the process has used of the card. Nothing at all when it is gone.
-fn engines(card: &Card, id: &Identity) -> Result<Option<Option<Engines>>, Lack> {
+/// What the process has of the card. Nothing at all when it is gone.
+fn own(card: &Card, borrowed: &[bool], id: &Identity) -> Result<Option<Option<Own>>, Lack> {
     let process = match Process::open(id.pid, Rights::Cards) {
         Ok(process) => process,
         Err(NotOpen::Gone) => return Ok(None),
@@ -129,23 +212,65 @@ fn engines(card: &Card, id: &Identity) -> Result<Option<Option<Engines>>, Lack> 
     if Some(process.created()?) != id.created {
         return Ok(None);
     }
-    card::of_process(card, &process).map(Some)
+    card::of_process(card, borrowed, &process).map(Some)
 }
 
-/// The share of the engine that worked most. If one of them cannot be known, that one could be it.
-fn busiest(before: Option<&Engines>, now: &Engines, gap: Duration) -> Shown<f64> {
-    let Some(before) = before.filter(|b| b.len() == now.len()) else {
-        return Shown::Reading;
-    };
-    let mut most = Shown::Value(0_f64);
-    for ((old, then), (new, at)) in before.iter().zip(now) {
-        let one = match at.since(then, gap) {
-            Some(span) => share(*old, *new, span),
-            None => Shown::Reading,
+/// `before` is None when it was not asked about then.
+fn had(before: Option<Option<Own>>, now: Option<&Own>, about: &About, gap: Duration) -> Had {
+    let Some(now) = now else {
+        // It has nothing to do with this card, and if that is so for the first time it may have had until now.
+        return match before {
+            Some(_) => Had::NONE,
+            None => Had {
+                usage: Shown::Reading,
+                ..Had::NONE
+            },
         };
-        most = most.and_then(|most| one.map(|one| one.max(most)));
+    };
+    let at = |own: &Own| -> Engines { own.engines.iter().map(|t| (*t, own.taken)).collect() };
+    let shares = shares(before.flatten().as_ref().map(at).as_ref(), &at(now), gap);
+    Had {
+        usage: busiest(&shares, &about.engines),
+        dedicated: Shown::Value(now.dedicated),
+        shared: Shown::Value(now.shared),
+    }
+}
+
+/// Of each engine, how much of the time it has worked.
+fn shares(before: Option<&Engines>, now: &Engines, gap: Duration) -> Vec<Shown<f64>> {
+    let Some(before) = before.filter(|b| b.len() == now.len()) else {
+        return vec![Shown::Reading; now.len()];
+    };
+    let one = |((old, then), (new, at)): (&(u64, Taken), &(u64, Taken))| match at.since(then, gap) {
+        Some(span) => share(*old, *new, span),
+        None => Shown::Reading,
+    };
+    before.iter().zip(now).map(one).collect()
+}
+
+/// The share of the engine that worked most, and what that is for. If one of them cannot be known, that one could be it.
+fn busiest(shares: &[Shown<f64>], engines: &[Engine]) -> Shown<(f64, Engine)> {
+    let kinds = engines
+        .iter()
+        .copied()
+        .chain(std::iter::repeat(Engine::Other));
+    let mut most = Shown::Value((0_f64, engines.first().copied().unwrap_or(Engine::Other)));
+    for (one, kind) in shares.iter().zip(kinds) {
+        most = most.and_then(|most| one.map(|one| if one > most.0 { (one, kind) } else { most }));
     }
     most
+}
+
+fn by_kind(shares: &[Shown<f64>], engines: &[Engine]) -> Vec<(Engine, Shown<f64>)> {
+    let mut kinds = engines.to_vec();
+    kinds.sort_unstable();
+    kinds.dedup();
+    let of = |kind: Engine| {
+        let own = shares.iter().zip(engines).filter(|(_, e)| **e == kind);
+        let own: Vec<_> = own.map(|(share, _)| *share).collect();
+        (kind, busiest(&own, &[]).map(|(share, _)| share))
+    };
+    kinds.into_iter().map(of).collect()
 }
 
 /// What a process has used of the cards, and what is not known of it.
@@ -192,6 +317,7 @@ impl super::Counters for (bool, Whole) {
             engines,
             dedicated,
             shared,
+            borrowed: _,
         } = &mut self.1;
         let times = engines.iter_mut().map(|(time, _)| time);
         times.chain([dedicated, shared]).collect()
@@ -209,23 +335,63 @@ mod tests {
         let at =
             |at, times: &[u64]| -> Engines { times.iter().map(|t| (*t, clock.at(at))).collect() };
         let first = at(0, &[0, 0, 0]);
-        assert_eq!(busiest(None, &first, GAP), Shown::Reading);
+        let busiest = |before, now: &Engines| {
+            let of = busiest(&shares(before, now, GAP), &[Engine::Draw]);
+            of.map(|(share, _)| share)
+        };
+        assert_eq!(busiest(None, &first), Shown::Reading);
         let then = at(1000, &[3_000_000, 6_000_000, 0]);
-        assert_eq!(busiest(Some(&first), &then, GAP), Shown::Value(0.6));
+        assert_eq!(busiest(Some(&first), &then), Shown::Value(0.6));
         assert_eq!(
-            busiest(Some(&then), &at(2000, &[3_000_000, 6_000_000, 0]), GAP),
+            busiest(Some(&then), &at(2000, &[3_000_000, 6_000_000, 0])),
             Shown::Value(0.)
         );
         // Reset by its driver, and more than there is time.
         for odd in [[0, 0, 0], [15_000_000, 6_000_000, 0]] {
-            let odd = busiest(Some(&then), &at(2000, &odd), GAP);
+            let odd = busiest(Some(&then), &at(2000, &odd));
             assert_eq!(odd, Shown::Unavailable(Lack::Unreasonable));
         }
-        assert_eq!(busiest(Some(&then), &at(2000, &[0]), GAP), Shown::Reading);
+        assert_eq!(busiest(Some(&then), &at(2000, &[0])), Shown::Reading);
+        assert_eq!(busiest(Some(&first), &at(9000, &[1, 1, 1])), Shown::Reading);
+    }
+
+    #[test]
+    fn each_kind_of_engine_is_as_busy_as_its_busiest() {
+        let of = [0.1, 0.7, 0.4, 0.].map(Shown::Value);
+        let kinds = [Engine::Copy, Engine::Draw, Engine::Copy, Engine::Decode];
+        assert_eq!(busiest(&of, &kinds), Shown::Value((0.7, Engine::Draw)));
+        let each = [
+            (Engine::Draw, Shown::Value(0.7)),
+            (Engine::Copy, Shown::Value(0.4)),
+            (Engine::Decode, Shown::Value(0.)),
+        ];
+        assert_eq!(by_kind(&of, &kinds), each);
+    }
+
+    #[test]
+    fn a_process_has_nothing_of_a_card_it_never_used() {
+        let (clock, about) = (Clock::start(), unsaid(1));
+        let own = |at, time| Own {
+            engines: vec![time],
+            taken: clock.at(at),
+            dedicated: 7,
+            shared: 3,
+        };
+        assert_eq!(had(Some(None), None, &about, GAP), Had::NONE);
+        assert_eq!(had(None, None, &about, GAP).usage, Shown::Reading);
+        // It began to use it: how much is known the next time.
+        let first = had(Some(None), Some(&own(0, 0)), &about, GAP);
         assert_eq!(
-            busiest(Some(&first), &at(9000, &[1, 1, 1]), GAP),
-            Shown::Reading
+            (first.usage, first.dedicated),
+            (Shown::Reading, Shown::Value(7))
         );
+        let then = had(
+            Some(Some(own(0, 0))),
+            Some(&own(1000, 5_000_000)),
+            &about,
+            GAP,
+        );
+        assert_eq!(then.usage, Shown::Value((0.5, Engine::Other)));
     }
 
     #[test]
@@ -281,7 +447,10 @@ mod tests {
             // It may have gone to sleep.
             if let Ok(then) = reader.read(&card, &ids, GAP) {
                 assert_ne!(then.usage, Shown::Reading);
-                assert!(then.processes.values().any(|u| u.value().is_some()));
+                let each = || then.processes.values();
+                assert!(each().any(|h| h.usage.value().is_some()));
+                assert!(each().any(|h| h.dedicated.value().is_some()));
+                assert!(!then.engines.is_empty());
             }
         }
     }

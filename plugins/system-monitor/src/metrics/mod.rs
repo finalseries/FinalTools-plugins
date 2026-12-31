@@ -7,12 +7,14 @@ pub mod details;
 pub mod disks;
 pub mod hub;
 pub mod identity;
+pub mod lately;
 pub mod outside;
 pub mod processes;
 pub mod program;
 pub mod rate;
 #[allow(unsafe_code)]
 pub mod sys;
+pub mod traffic;
 
 use crate::source::Lack;
 

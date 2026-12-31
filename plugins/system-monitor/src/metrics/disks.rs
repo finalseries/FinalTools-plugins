@@ -4,11 +4,12 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use super::lately::Lately;
 use super::outside::{Outside, SHORT};
 use super::rate::{per_second, share_busy, Taken};
-use super::sys::device::{self, Device, Performance, Power};
+use super::sys::device::{self, Device, Performance, Power, Temperature};
 use super::sys::plug::{Plugged, Volume};
 use crate::source::{Lack, Shown};
 
@@ -71,6 +72,7 @@ pub struct Disk {
     pub written: Shown<f64>,
     /// How much of the time it was not idle, from 0 to 1.
     pub active: Shown<f64>,
+    pub temperature: Shown<Temperature>,
 }
 
 /// A disk, as far as [`DiskReader`] has to do with it.
@@ -81,6 +83,7 @@ pub trait Asked {
     fn seeks(&self) -> Result<bool, Lack>;
     fn size(&self) -> Result<u64, Lack>;
     fn performance(&self) -> Result<(Performance, Taken), Lack>;
+    fn temperature(&self) -> Result<Temperature, Lack>;
 }
 
 impl Asked for Device {
@@ -101,6 +104,9 @@ impl Asked for Device {
     }
     fn performance(&self) -> Result<(Performance, Taken), Lack> {
         Device::performance(self)
+    }
+    fn temperature(&self) -> Result<Temperature, Lack> {
+        Device::temperature(self)
     }
 }
 
@@ -156,6 +162,11 @@ pub struct DiskReader {
     kind: Fixed<Kind>,
     size: Fixed<u64>,
     before: Option<(Performance, Taken)>,
+    lately: Lately,
+    /// The last one, and when it was asked for.
+    temperature: Fixed<(Temperature, Instant)>,
+    /// Nobody is shown it.
+    is_brief: bool,
     slept: bool,
 }
 
@@ -167,28 +178,42 @@ impl Default for DiskReader {
             kind: Fixed::Unasked,
             size: Fixed::Unasked,
             before: None,
+            lately: Lately::default(),
+            temperature: Fixed::Unasked,
+            is_brief: false,
             slept: false,
         }
     }
 }
 
 impl DiskReader {
+    /// It changes slowly, and each time the disk itself has to answer.
+    const TEMPERATURE_STAYS: Duration = Duration::from_secs(10);
+
+    /// Without the temperature.
+    pub fn brief() -> DiskReader {
+        DiskReader {
+            is_brief: true,
+            ..Default::default()
+        }
+    }
+
     pub fn read(&mut self, disk: &Plugged, numbers: &Numbers, gap: Duration) -> Result<Disk, Lack> {
         #[cfg(feature = "trial")]
         if let Some(made) = crate::trial::fake::disk(disk) {
             return made;
         }
         let device = Device::open(&disk.path).inspect_err(|_| self.before = None)?;
-        let read = self.look(&device, &disk.path, gap);
+        let read = self.look(&device, &disk.path, gap, Instant::now());
         if let Fixed::Known(number) = self.number {
             numbers.set(disk, number);
         }
         Ok(read)
     }
 
-    fn look(&mut self, disk: &impl Asked, path: &str, gap: Duration) -> Disk {
+    fn look(&mut self, disk: &impl Asked, path: &str, gap: Duration, now: Instant) -> Disk {
         let power = disk.power();
-        let rates = match power.is_on() {
+        let (rates, temperature) = match power.is_on() {
             Ok(()) => {
                 let woke = std::mem::take(&mut self.slept);
                 self.number.ask(woke, || disk.number());
@@ -203,11 +228,20 @@ impl DiskReader {
                     })
                 });
                 self.size.ask(woke, || disk.size());
-                self.rates(super::read("disks", path, || disk.performance()), gap)
+                let performance = super::read("disks", path, || disk.performance());
+                let temperature = match &performance {
+                    Ok((of, _)) => self.temperature(disk, of, now),
+                    Err(lack) => Shown::Unavailable(*lack),
+                };
+                (self.rates(performance, gap), temperature)
             }
             Err(lack) => {
-                self.slept |= power == Power::Asleep;
-                self.rates(Err(lack), gap)
+                if power == Power::Asleep {
+                    self.slept = true;
+                    self.temperature = Fixed::Unasked;
+                }
+                self.lately.forget();
+                (self.rates(Err(lack), gap), Shown::Unavailable(lack))
             }
         };
         let [read, written, active] = rates;
@@ -221,7 +255,30 @@ impl DiskReader {
             read,
             written,
             active,
+            temperature,
         }
+    }
+
+    /// Only asked for while others read or write there: it would keep the disk from falling asleep.
+    fn temperature(
+        &mut self,
+        disk: &impl Asked,
+        of: &Performance,
+        now: Instant,
+    ) -> Shown<Temperature> {
+        if self.is_brief {
+            return Shown::Unavailable(Lack::NotProvided);
+        }
+        let count = of.read.wrapping_add(of.written);
+        self.lately.look(count, now).and_then(|()| {
+            let is_old = |at| now.saturating_duration_since(at) >= Self::TEMPERATURE_STAYS;
+            if matches!(self.temperature, Fixed::Known((_, at)) if is_old(at)) {
+                self.temperature = Fixed::Unasked;
+            }
+            self.temperature
+                .ask(false, || Ok((disk.temperature()?, now)));
+            self.temperature.shown(Power::On).map(|(of, _)| of)
+        })
     }
 
     fn rates(&mut self, now: Result<(Performance, Taken), Lack>, gap: Duration) -> [Shown<f64>; 3] {
@@ -459,6 +516,7 @@ mod tests {
         at: Cell<u64>,
         power: Cell<Power>,
         fails: Cell<bool>,
+        has_temperature: Cell<bool>,
         performance: Cell<Performance>,
         asked: RefCell<Vec<&'static str>>,
     }
@@ -470,6 +528,7 @@ mod tests {
                 at: Cell::new(0),
                 power: Cell::new(power),
                 fails: Cell::new(false),
+                has_temperature: Cell::new(true),
                 performance: Cell::default(),
                 asked: RefCell::default(),
             }
@@ -487,7 +546,8 @@ mod tests {
         /// A second later. What it was asked but its performance.
         fn look(&self, reader: &mut DiskReader) -> (Disk, Vec<&'static str>) {
             self.at.set(self.at.get() + 1000);
-            let disk = reader.look(self, "", GAP);
+            let now = self.clock.at(self.at.get()).from.at;
+            let disk = reader.look(self, "", GAP, now);
             let mut asked = self.asked.take();
             let count = asked.len();
             asked.retain(|a| *a != "performance");
@@ -519,6 +579,15 @@ mod tests {
             let of = (self.performance.get(), self.clock.at(self.at.get()));
             self.say("performance", of)
         }
+        fn temperature(&self) -> Result<Temperature, Lack> {
+            let of = Temperature {
+                now: 40.,
+                warning: None,
+            };
+            let answer = self.say("temperature", of)?;
+            let has_one = self.has_temperature.get();
+            has_one.then_some(answer).ok_or(Lack::NotProvided)
+        }
     }
 
     const ALL: [&str; 4] = ["number", "name", "seeks", "size"];
@@ -542,7 +611,7 @@ mod tests {
             idle: 2_500_000,
         });
         let (shown, asked) = disk.look(&mut reader);
-        assert!(asked.is_empty());
+        assert_eq!(asked, ["temperature"]);
         assert_eq!(
             (shown.read, shown.written),
             (Shown::Value(100.), Shown::Value(0.))
@@ -581,6 +650,46 @@ mod tests {
         // What went on before it slept is no part of what comes after.
         disk.power.set(Power::On);
         assert_eq!(disk.look(&mut reader).0.read, Shown::Reading);
+    }
+
+    /// A disk that answers is awake for it: that is no more often than others use it anyway (SM-REQ-331).
+    #[test]
+    fn the_temperature_is_asked_for_only_while_others_use_the_disk() {
+        let (disk, mut reader) = (Fake::new(Power::On), DiskReader::default());
+        let mut read = 0;
+        let mut look = |is_used: bool| {
+            read += u64::from(is_used);
+            disk.performance.set(Performance {
+                read,
+                ..Default::default()
+            });
+            let (shown, asked) = disk.look(&mut reader);
+            let is_asked = asked.contains(&"temperature");
+            (shown.temperature.map(|t| t.now), is_asked)
+        };
+        let unused = (Shown::Unavailable(Lack::Unused), false);
+        assert_eq!(look(true), (Shown::Reading, false));
+        assert_eq!(look(false), unused);
+        assert_eq!(look(true), (Shown::Value(40.), true));
+        for n in 1..30 {
+            assert_eq!(look(false), (Shown::Value(40.), n % 10 == 0), "{n}");
+        }
+        for _ in 0..60 {
+            assert_eq!(look(false), unused);
+        }
+        // One that does not know it is asked no more.
+        disk.has_temperature.set(false);
+        let none = Shown::Unavailable(Lack::NotProvided);
+        assert_eq!(look(true), (none, true));
+        for _ in 0..20 {
+            assert_eq!(look(true), (none, false));
+        }
+        disk.has_temperature.set(true);
+        disk.power.set(Power::Asleep);
+        assert_eq!(look(false), (Shown::Unavailable(Lack::Asleep), false));
+        disk.power.set(Power::On);
+        assert_eq!(look(true), (Shown::Reading, false));
+        assert_eq!(look(true), (Shown::Value(40.), true));
     }
 
     #[test]

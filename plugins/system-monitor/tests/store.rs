@@ -26,9 +26,10 @@ struct Program {
     file: &'static str,
     title: &'static str,
     said: &'static str,
-    /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card.
+    /// How many of it there are, and what they take together: of all processors, in MB, in MB a second, of the card,
+    /// in MB a second of the network, and in MB of the card's memory.
     count: u32,
-    takes: [f64; 4],
+    takes: [f64; 6],
 }
 
 const fn program(
@@ -36,7 +37,7 @@ const fn program(
     title: &'static str,
     said: &'static str,
     count: u32,
-    takes: [f64; 4],
+    takes: [f64; 6],
 ) -> Program {
     Program {
         file,
@@ -53,81 +54,99 @@ const PROGRAMS: [Program; 14] = [
         "海边的一天.cut",
         "剪辑台",
         1,
-        [0.164, 2860., 48., 0.34],
+        [0.164, 2860., 48., 0.34, 0.2, 2150.],
     ),
     program(
         r"Harbor\Harbor.exe",
         "旅行攻略 - 港湾浏览器",
         "港湾浏览器",
         6,
-        [0.068, 1940., 3.2, 0.07],
+        [0.068, 1940., 3.2, 0.07, 4.6, 420.],
     ),
     program(
         r"Forge\Forge.exe",
         "",
         "编译工具",
         3,
-        [0.051, 760., 21., 0.],
+        [0.051, 760., 21., 0., 0., 0.],
     ),
     program(
         r"Studio\Studio.exe",
         "main.rs - 码坊",
         "码坊",
         4,
-        [0.023, 1180., 0.8, 0.02],
+        [0.023, 1180., 0.8, 0.02, 0.4, 186.],
     ),
     program(
         r"Tune\Tune.exe",
         "正在播放：远山",
         "小调音乐",
         1,
-        [0.009, 312., 0.3, 0.01],
+        [0.009, 312., 0.3, 0.01, 0.32, 58.],
     ),
     program(
         r"Chat\Chat.exe",
         "周末小组",
         "聊聊",
         2,
-        [0.006, 486., 0.1, 0.],
+        [0.006, 486., 0.1, 0., 0.06, 44.],
     ),
     program(
         r"Cloudbox\Cloudbox.exe",
         "",
         "云盒同步",
         1,
-        [0.005, 148., 1.6, 0.],
+        [0.005, 148., 1.6, 0., 2.1, 0.],
     ),
     program(
         r"Notes\Notes.exe",
         "读书笔记",
         "随手记",
         1,
-        [0.003, 96., 0., 0.],
+        [0.003, 96., 0., 0., 0., 22.],
     ),
     program(
         r"Mail\Mail.exe",
         "收件箱",
         "信鸽邮件",
         1,
-        [0.002, 224., 0.05, 0.],
+        [0.002, 224., 0.05, 0., 0.03, 0.],
     ),
-    program(r"Photo\Photo.exe", "", "相片整理", 1, [0.001, 410., 0., 0.]),
+    program(
+        r"Photo\Photo.exe",
+        "",
+        "相片整理",
+        1,
+        [0.001, 410., 0., 0., 0., 96.],
+    ),
     program(
         r"Backup\Backup.exe",
         "",
         "定时备份",
         1,
-        [0.001, 62., 0.4, 0.],
+        [0.001, 62., 0.4, 0., 0., 0.],
     ),
     program(
         r"Reader\Reader.exe",
         "说明书.pdf",
         "阅读器",
         1,
-        [0., 176., 0., 0.],
+        [0., 176., 0., 0., 0., 38.],
     ),
-    program(r"Dock\Dock.exe", "", "桌面小组件", 1, [0., 58., 0., 0.]),
-    program(r"Weather\Weather.exe", "", "天气", 1, [0., 44., 0., 0.]),
+    program(
+        r"Dock\Dock.exe",
+        "",
+        "桌面小组件",
+        1,
+        [0., 58., 0., 0., 0., 31.],
+    ),
+    program(
+        r"Weather\Weather.exe",
+        "",
+        "天气",
+        1,
+        [0., 44., 0., 0., 0.01, 0.],
+    ),
 ];
 
 const COMPANY: &str = "示例软件";
@@ -156,7 +175,7 @@ fn processes() -> Value {
         let parts: f64 = (1..=of.count).map(|n| 1. / f64::from(n)).sum();
         for n in 0..of.count {
             let part = 1. / f64::from(n + 1) / parts;
-            let [share, memory, moved, card] = of.takes.map(|all| all * part);
+            let [share, memory, moved, card, network, held] = of.takes.map(|all| all * part);
             all.push(json!({
                 "pid": first(place) + n * 28,
                 "parent": if n == 0 { 0 } else { first(place) },
@@ -167,7 +186,8 @@ fn processes() -> Value {
                 "share": share,
                 "memory": memory,
                 "moved": moved,
-                "card": card,
+                "network": network,
+                "cards": [[card, held, held * 0.08]],
             }));
         }
     }

@@ -20,6 +20,8 @@ pub enum Lack {
     NoAnswer,
     Asleep,
     SleepUnknown,
+    /// Nothing else uses the device, and to ask it would keep it from falling asleep.
+    Unused,
     /// This computer has no such thing.
     NotProvided,
     Unreasonable,

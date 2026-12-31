@@ -28,16 +28,19 @@ pub enum Query {
     /// On which disks a volume is.
     Extents,
     Performance,
+    /// It has the disk itself answer: only while others use it (SPEC-ADAPTATIONS.md, C14).
+    Temperature,
 }
 
 impl Query {
-    pub const ALL: [Query; 6] = [
+    pub const ALL: [Query; 7] = [
         Query::Number,
         Query::Name,
         Query::Seeks,
         Query::Size,
         Query::Extents,
         Query::Performance,
+        Query::Temperature,
     ];
 
     /// The code, and the number of the property where there is one.
@@ -49,6 +52,7 @@ impl Query {
             Query::Size => (0x0007_00a0, None),
             Query::Extents => (0x0056_0000, None),
             Query::Performance => (0x0007_0020, None),
+            Query::Temperature => (0x002d_1400, Some(52)),
         }
     }
 }
@@ -208,6 +212,11 @@ impl Device {
         Ok((performance, taken))
     }
 
+    pub fn temperature(&self) -> Result<Temperature, Lack> {
+        let (out, long) = self.ask(Query::Temperature, &[])?;
+        temperature(&whole(&out, long)?)
+    }
+
     /// The numbers of the disks a volume is on. `on` are those it may be on.
     pub fn extents(&self, on: &[Device]) -> Result<Vec<u32>, Lack> {
         let (out, long) = self.ask(Query::Extents, on)?;
@@ -274,6 +283,28 @@ pub struct Performance {
     pub idle: u64,
 }
 
+/// In degrees Celsius.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Temperature {
+    pub now: f64,
+    /// From where on the disk itself warns of it.
+    pub warning: Option<f64>,
+}
+
+fn temperature(of: &STORAGE_TEMPERATURE_DATA_DESCRIPTOR) -> Result<Temperature, Lack> {
+    // A disk that does not measure it says that it does not, or 0.
+    let degrees = |n: i16| (n != 0 && (-60..=150).contains(&n)).then(|| f64::from(n));
+    // The first is of the disk as a whole.
+    let now = match of.InfoCount {
+        0 => None,
+        _ => degrees(of.TemperatureInfo[0].Temperature),
+    };
+    Ok(Temperature {
+        now: now.ok_or(Lack::NotProvided)?,
+        warning: degrees(of.WarningTemperature),
+    })
+}
+
 /// How large the volume is, and how much of it is free, in bytes: both for this account, where each has a share of its
 /// own. `volume` is the name of its device, and `on` the disks it is on.
 pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
@@ -331,7 +362,8 @@ fn whole<T: Copy>(out: &[u64], long: usize) -> Result<T, Lack> {
 mod tests {
     use super::*;
 
-    /// The table "對磁碟允許的查詢" of the specification: codes, and of properties 0 and 7 alone.
+    /// The table "對磁碟允許的查詢" of the specification: codes, and of properties 0 and 7 alone; and with C14 the
+    /// temperature.
     #[test]
     fn nothing_is_asked_that_is_not_allowed() {
         for query in Query::ALL {
@@ -346,7 +378,7 @@ mod tests {
             ];
             assert!(allowed.contains(&code), "{query:?}");
             assert_eq!(property.is_some(), code == 0x002d_1400);
-            assert!(property.is_none_or(|p| [0, 7].contains(&p)));
+            assert!(property.is_none_or(|p| [0, 7, 52].contains(&p)));
         }
         // They are what Windows' own names stand for.
         let code = |q: Query| q.code().0;
@@ -358,6 +390,27 @@ mod tests {
         assert_eq!(Query::Name.code().1, Some(StorageDeviceProperty.0 as u32));
         let seeks = StorageDeviceSeekPenaltyProperty.0 as u32;
         assert_eq!(Query::Seeks.code().1, Some(seeks));
+        let temperature = StorageDeviceTemperatureProperty.0 as u32;
+        assert_eq!(Query::Temperature.code().1, Some(temperature));
+    }
+
+    #[test]
+    fn a_disk_that_does_not_measure_has_no_temperature() {
+        let mut of = STORAGE_TEMPERATURE_DATA_DESCRIPTOR::default();
+        assert_eq!(temperature(&of), Err(Lack::NotProvided));
+        (of.InfoCount, of.WarningTemperature) = (1, 82);
+        for odd in [0, i16::MIN, 500] {
+            of.TemperatureInfo[0].Temperature = odd;
+            assert_eq!(temperature(&of), Err(Lack::NotProvided));
+        }
+        of.TemperatureInfo[0].Temperature = 43;
+        let is = Temperature {
+            now: 43.,
+            warning: Some(82.),
+        };
+        assert_eq!(temperature(&of), Ok(is));
+        of.WarningTemperature = i16::MIN;
+        assert_eq!(temperature(&of).unwrap().warning, None);
     }
 
     /// The ways to ask a device there are in Windows' libraries, and ways to have something else ask one.

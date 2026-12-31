@@ -79,6 +79,7 @@ words! {
     LACK_DENIED = "Windows 拒绝";
     LACK_ASLEEP = "设备休眠中";
     LACK_SLEEP_UNKNOWN = "无法确认设备是否休眠";
+    LACK_UNUSED = "现在没有程序在用它，为了不妨碍它休眠，没有读取";
     LACK_NOT_PROVIDED = "这台电脑不提供";
     LACK_UNREASONABLE = "读到的数据不合理";
     LACK_UNKNOWN = "原因不明";

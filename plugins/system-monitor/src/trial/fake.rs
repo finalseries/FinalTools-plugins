@@ -25,7 +25,10 @@ use crate::metrics::computer::{Battery, Charge, Network, Networks, Processors};
 use crate::metrics::disks::{Disk, Kind, Space};
 use crate::metrics::outside::{Outside, SHORT};
 use crate::metrics::rate::sum;
+use crate::metrics::sys::card::{About, Engine, Kind as Of, Sensors};
+use crate::metrics::sys::chip::Chip;
 use crate::metrics::sys::computer::Memory;
+use crate::metrics::sys::device::Temperature;
 use crate::metrics::sys::plug::{By, Card, Disk as There, Plugged, Volume};
 use crate::performance::plot::Plot;
 use crate::source::{Lack, Shown};
@@ -176,7 +179,19 @@ pub fn processors() -> Option<Result<Processors, Lack>> {
         None if of.missing > 0 => Shown::Reading,
         None => of.sum.map(|sum| sum / parts.len() as f64),
     };
-    Some(Ok(Processors { all, each }))
+    let chip = Chip {
+        name: Some(Outside::of("Example Processor 12", SHORT)),
+        cores: 12,
+        saving: 4,
+        threads: 20,
+        base: Some(3_600_000_000),
+    };
+    Some(Ok(Processors {
+        clock: all.map(|share| 2_400_000_000 + (share * 2e9) as u64),
+        all,
+        each,
+        chip: Arc::new(chip),
+    }))
 }
 
 pub fn memory() -> Option<Result<Memory, Lack>> {
@@ -292,6 +307,10 @@ pub fn disk(of: &Plugged) -> Option<Result<Disk, Lack>> {
         read,
         written,
         active,
+        temperature: active.map(|share| Temperature {
+            now: (38. + share * 10.).round(),
+            warning: Some(82.),
+        }),
     }))
 }
 
@@ -313,14 +332,47 @@ pub fn card(of: &Plugged) -> Option<Result<Load, Lack>> {
     let Some(made) = made() else {
         return Some(Err(Lack::Unknown));
     };
-    let [usage, dedicated, shared] = made.read(&made.cards.get(n)?.now);
+    let device = made.cards.get(n)?;
+    let [usage, dedicated, shared] = made.read(&device.now);
+    // The last one is a card by itself, and those before it are in the processor.
+    let is_separate = n + 1 == made.cards.len();
+    let about = About {
+        kind: match is_separate {
+            true => Of::Separate,
+            false => Of::BuiltIn,
+        },
+        engines: vec![Engine::Draw, Engine::Copy, Engine::Encode, Engine::Decode],
+        dedicated: Some(if is_separate { 8 << 30 } else { 128 << 20 }),
+        shared: Some(8 << 30),
+    };
+    // Those in the processor measure nothing.
+    let sensors = usage.map(|share| match is_separate {
+        true => Sensors {
+            temperature: Some((45. + share * 30.).round()),
+            hottest: Some(88.),
+            clock: Some(1_400_000_000 + (share * 1e9) as u64),
+            fastest: Some(2_600_000_000),
+            power: Some(0.1 + share * 0.7),
+        },
+        false => Sensors::default(),
+    });
+    let part = |by: f64| usage.map(|share| share * by);
+    let engines = vec![
+        (Engine::Draw, usage),
+        (Engine::Copy, part(0.2)),
+        (Engine::Encode, part(0.)),
+        (Engine::Decode, part(0.4)),
+    ];
     Some(only(dedicated).and_then(|dedicated| {
         Ok(Load {
             is_software: false,
+            about: Arc::new(about),
             usage,
+            engines,
             dedicated: dedicated as u64,
             shared: only(shared)? as u64,
-            processes: super::processes::on_card(),
+            sensors,
+            processes: super::processes::on_card(n),
         })
     }))
 }
