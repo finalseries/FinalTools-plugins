@@ -613,6 +613,7 @@ fn has_theme(light: bool) {
 
 /// Each as it is said to be, and none where there was none. Whether all of them are.
 fn has_themes(all: [Option<bool>; 2]) -> bool {
+    let mut is_done = true;
     for (name, light) in LIGHT.into_iter().zip(all) {
         let Some(light) = light else {
             let _ = reg(&["delete", THEME, "/v", name, "/f"]);
@@ -620,7 +621,7 @@ fn has_themes(all: [Option<bool>; 2]) -> bool {
         };
         let to = if light { "1" } else { "0" };
         let args = ["add", THEME, "/v", name, "/t", "REG_DWORD", "/d", to, "/f"];
-        let _ = reg(&args);
+        is_done &= reg(&args).is_some();
     }
     // SAFETY: the text outlives the call, which waits for nobody for long.
     unsafe {
@@ -636,7 +637,7 @@ fn has_themes(all: [Option<bool>; 2]) -> bool {
             None,
         );
     }
-    themes() == Some(all)
+    is_done && themes() == Some(all)
 }
 
 /// The colours of Windows as they were, which they are again when this is dropped.
