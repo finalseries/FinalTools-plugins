@@ -1,7 +1,7 @@
 //! What is kept, all of it in the plug-in's own folder: which games there are and when they were played, and for each game what it
 //! saved, where it was left, and the spots that the person kept. The files of the games themselves are never written to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -296,10 +296,28 @@ fn put(path: &Path, all: &[u8]) -> io::Result<()> {
 }
 
 impl Kept {
-    pub fn add(&mut self, place: PathBuf) {
-        if !self.places.contains(&place) {
-            self.places.push(place);
+    pub fn add(&mut self, paths: &[PathBuf]) {
+        // For a few paths, scanning is cheaper than building a set.
+        if paths.len() <= 4 {
+            for path in paths {
+                if !self.places.contains(path) {
+                    self.places.push(path.clone());
+                }
+            }
+            return;
         }
+
+        // Equal drive-relative paths like C:one and C:./one can hash differently on Windows.
+        // Index only the selection, then take each remaining path at its first occurrence.
+        let mut new: BTreeSet<_> = paths.iter().collect();
+        for place in &self.places {
+            new.remove(place);
+            if new.is_empty() {
+                return;
+            }
+        }
+        self.places
+            .extend(paths.iter().filter(|path| new.remove(*path)).cloned());
     }
 
     pub fn game(&mut self, id: &str) -> &mut Game {
@@ -358,8 +376,8 @@ pub mod tests {
         let folder = Folder::new(&own.0);
         assert_eq!(folder.read(), Kept::default());
         let mut kept = Kept::default();
-        kept.add("C:/games".into());
-        kept.add("C:/games".into());
+        kept.add(&["C:/games".into()]);
+        kept.add(&["C:/games".into()]);
         kept.game("abc").seconds = 12;
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
@@ -372,6 +390,54 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn adding_paths_keeps_old_duplicates_and_the_first_spelling_in_order() {
+        let mut kept = Kept {
+            places: vec!["games".into(), "games/".into()],
+            ..Kept::default()
+        };
+        let paths = [
+            "z/./one.gb",
+            "games",
+            "a.gb",
+            "z/one.gb",
+            "a.gb",
+            "games/two.gb",
+        ]
+        .map(PathBuf::from);
+        kept.add(&paths);
+        kept.add(&paths);
+        let names: Vec<_> = kept.places.iter().map(|p| p.as_os_str()).collect();
+        assert_eq!(
+            names,
+            ["games", "games/", "z/./one.gb", "a.gb", "games/two.gb"]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn adding_paths_uses_windows_path_equality_even_without_unicode() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let unusual = |unit| PathBuf::from(OsString::from_wide(&[unit]));
+        let paths = [
+            PathBuf::from(r"\\server\share\one.gb"),
+            PathBuf::from(r"\\server\share\.\one.gb"),
+            PathBuf::from(r"C:\games\A.gb"),
+            PathBuf::from("c:/games/A.gb"),
+            PathBuf::from("C:/games/a.gb"),
+            unusual(0xd800),
+            unusual(0xd801),
+            unusual(0xd800),
+            PathBuf::from("C:one"),
+            PathBuf::from("C:./one"),
+        ];
+        let mut kept = Kept::default();
+        kept.add(&paths);
+        assert_eq!(kept.places, [0, 2, 4, 5, 6, 8].map(|i| paths[i].clone()));
     }
 
     #[test]

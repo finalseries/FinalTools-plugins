@@ -583,9 +583,7 @@ impl Board {
         if paths.is_empty() || self.page == Page::Play {
             return;
         }
-        for path in &paths {
-            self.kept.add(path.clone());
-        }
+        self.kept.add(&paths);
         self.fresh.extend(paths);
         if self.session.is_some() {
             self.say("正在读取。回到游戏库就能看到", cx);

@@ -142,6 +142,23 @@ fn games(own: &Temporary, count: u8) -> PathBuf {
 }
 
 #[gpui::test]
+fn the_whole_selection_is_fresh_even_when_already_kept(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    let old = own.0.join("old.gb");
+    let new = own.0.join("new.gb");
+    person.gives(old.clone());
+    person.does(|b, cx| {
+        let mut paths = vec![old.clone(); 5];
+        paths.push(new.clone());
+        b.add(paths.clone(), cx);
+        assert_eq!(b.fresh, paths);
+        assert_eq!(b.kept.places, [old, new]);
+    });
+    person.until(|b| b.done);
+}
+
+#[gpui::test]
 fn games_are_given_found_and_taken_away(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let mut person = Person::new(&own, cx);
