@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -43,8 +43,9 @@ use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::draw::{self, Painter, Scene};
+use crate::hold::{self, Hold, Quiet};
 use crate::motion::Motion;
-use crate::{shape, Hears, Part, Say, MOST};
+use crate::{shape, Hears, Keys, Next, Part, Say, MOST};
 
 const CLASS: windows::core::PCWSTR = w!("FinalToolsDragRing");
 /// There is something in the channel.
@@ -59,11 +60,15 @@ const DONE: Duration = Duration::from_millis(3_500);
 const FAILED: Duration = Duration::from_millis(8_000);
 const ASK: Duration = Duration::from_millis(20_000);
 const SILENT: Duration = Duration::from_millis(10_000);
+const OPENS: Duration = Duration::from_millis(1_600);
 
 pub enum Do {
     Say(Say),
     Here,
     Dark(bool),
+    /// Whether Windows gave them is told there.
+    Hold(Option<Keys>, bool, SyncSender<bool>),
+    Takes(Vec<Part>, usize, u8, (i32, i32)),
     End,
 }
 
@@ -129,6 +134,8 @@ enum Phase {
     Seen,
     /// They were, and may come back: it is there for as long as Ctrl is held.
     Stays,
+    /// There are no files: it is there for as long as the hotkey is held.
+    Held,
 }
 
 /// A ring that is seen, or what is left of one.
@@ -173,6 +180,9 @@ struct State {
     moved: Instant,
     /// Whether this key or button is down.
     held: fn(u16) -> bool,
+    hold: Option<Hold>,
+    /// While the hotkey is held.
+    quiet: Option<Quiet>,
 }
 
 /// Which of the two.
@@ -233,6 +243,8 @@ unsafe fn open(
             is_quiet: false,
             moved: Instant::now(),
             held,
+            hold: None,
+            quiet: None,
         }));
         if !rings {
             return Ok(None);
@@ -314,6 +326,8 @@ unsafe fn run(ring: HWND, target: Option<IDropTarget>) {
             let _ = RevokeDragDrop(ring);
         }
         drop(target);
+        let hold = with(|s| (s.hold.take(), s.quiet.take()));
+        drop(hold);
         for window in with(|s| s.windows) {
             let _ = DestroyWindow(window);
         }
@@ -335,6 +349,15 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                     Do::Say(say) => tell(say),
                     Do::Here => here(pointer()),
                     Do::Dark(dark) => with(|s| s.dark = dark),
+                    Do::Hold(keys, in_full, say) => {
+                        // Those before are given back first: these may be the same.
+                        drop(with(|s| s.hold.take()));
+                        let ring = with(|s| s.windows[RING]);
+                        let hold = keys.and_then(|keys| Hold::new(ring, keys, in_full));
+                        let _ = say.send(hold.is_some());
+                        with(|s| s.hold = hold);
+                    }
+                    Do::Takes(parts, files, id, at) => takes(parts, files, id, at),
                     // SAFETY: ends the loop of this thread.
                     Do::End => unsafe { PostQuitMessage(0) },
                 }
@@ -344,6 +367,26 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         AWAY => {
             // Another drag may have begun since.
             if with(|s| !matches!(s.phase, Phase::Seen | Phase::Stays)) {
+                hide();
+            }
+            return LRESULT(0);
+        }
+        hold::FRONT => {
+            with(|s| s.hold.as_mut().map(Hold::look));
+            return LRESULT(0);
+        }
+        WM_TIMER if w.0 == hold::LOOKS => {
+            with(|s| s.hold.as_mut().map(Hold::look));
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            pressed(pointer());
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP if with(|s| s.phase == Phase::Held) => {
+            if message == WM_LBUTTONUP {
+                let_go(pointer());
+            } else {
                 hide();
             }
             return LRESULT(0);
@@ -439,6 +482,9 @@ fn escaped() {
 }
 
 fn moved(buttons: u32) {
+    if with(|s| s.phase == Phase::Held) {
+        return;
+    }
     let (down, up) = if is_swapped() {
         (RI_MOUSE_BUTTON_2_DOWN, RI_MOUSE_BUTTON_2_UP)
     } else {
@@ -447,8 +493,7 @@ fn moved(buttons: u32) {
     if buttons & down != 0 {
         let others = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
         let is_meant = held(VK_CONTROL.0) && !others.iter().any(|key| held(key.0));
-        let at = is_meant.then(pointer);
-        with(|s| s.down = at);
+        with(|s| s.down = (is_meant && s.hears.listens()).then(pointer));
         return;
     }
     let phase = with(|s| s.phase);
@@ -538,6 +583,7 @@ fn screen(at: POINT) -> ((i32, i32, i32, i32), f32) {
 
 /// There is no ring any more. One that is seen fades, and is no place for files while it does.
 fn hide() {
+    drop(with(|s| s.quiet.take()));
     let (ring, fades, stayed) = with(|s| {
         let stayed = s.phase == Phase::Stays;
         s.phase = Phase::Hidden;
@@ -581,6 +627,7 @@ fn moves() {
     if with(|s| s.phase == Phase::Stays && !goes_on(s.held)) {
         hide();
     }
+    holds();
     let turns = with(|s| {
         let now = Instant::now();
         let seconds = now.duration_since(s.moved).as_secs_f32();
@@ -620,6 +667,7 @@ impl State {
                 None => SILENT,
                 // The work says when it ends, however long it takes.
                 Some(Say::Going { .. }) => Duration::MAX,
+                Some(Say::Opens { .. }) => OPENS,
                 Some(Say::Done { .. }) => DONE,
                 Some(Say::Failed { .. }) => FAILED,
                 Some(Say::Ask { .. }) => ASK,
@@ -649,6 +697,7 @@ impl State {
                 part: 0.0,
                 ..
             }) => false,
+            Some(Say::Opens { .. }) => false,
             Some(_) => said > 0.5,
         };
         let rests = is_still && disc.motion.rests();
@@ -770,6 +819,7 @@ fn tell(say: Say) {
         disc.motion.comes();
         disc.motion.done(match &say {
             Say::Going { part, .. } => *part,
+            Say::Opens { .. } => 0.0,
             Say::Done { .. } | Say::Failed { .. } | Say::Ask { .. } => 1.0,
         });
         (disc.say, disc.said, disc.is_drawn) = (Some(say), now, false);
@@ -797,6 +847,134 @@ fn here(at: POINT) {
     });
     // SAFETY: a window of this thread.
     let _ = unsafe { ShowWindow(after, SW_HIDE) };
+}
+
+/// The hotkey went down here: the ring opens, and the pointer is in its middle.
+fn pressed(at: POINT) {
+    // A game that had the screen only now is not to lose more than this once.
+    let keys = with(|s| {
+        let hold = s.hold.as_mut()?;
+        (hold.look() && s.phase == Phase::Hidden).then_some(hold.keys)
+    });
+    let Some(keys) = keys else {
+        return;
+    };
+    let mut parts = with(|s| s.hears.held());
+    parts.truncate(MOST);
+    if parts.is_empty() {
+        return;
+    }
+    let quiet = hold::quiet(keys);
+    let (screen, scale) = screen(at);
+    let middle = shape::middle((at.x, at.y), scale, screen);
+    if middle != (at.x, at.y) {
+        // At the edge of the screen there would be no way in some directions.
+        // SAFETY: no pointers.
+        let _ = unsafe { SetCursorPos(middle.0, middle.1) };
+    }
+    let ring = with(|s| {
+        let now = Instant::now();
+        s.discs[RING] = Some(Disc {
+            parts,
+            files: 0,
+            motion: Motion::opens(),
+            say: None,
+            opened: now,
+            said: now,
+            at: middle,
+            scale,
+            reach: None,
+            is_drawn: false,
+        });
+        (s.phase, s.chosen, s.middle, s.scale) = (Phase::Held, None, middle, scale);
+        s.quiet = Some(quiet);
+        s.windows[RING]
+    });
+    go();
+    moves();
+    is_there(ring, true);
+    raise(ring);
+}
+
+/// Which part is that way from the middle, however far: a flick ends anywhere.
+fn towards(at: POINT) -> Option<usize> {
+    with(|s| {
+        let disc = s.discs[RING].as_ref()?;
+        let to = |at: i32, middle: i32| (at - middle) as f32 / disc.scale;
+        let ways = disc.parts.iter().map(|p| p.way);
+        shape::at(to(at.x, disc.at.0), to(at.y, disc.at.1), ways)
+    })
+}
+
+/// While the hotkey is held what is that way is chosen. When it is let go is asked, not told.
+fn holds() {
+    let (is_held, is_down) = with(|s| {
+        let key = s.hold.as_ref().map_or(0, |h| h.keys.key);
+        (s.phase == Phase::Held, (s.held)(key))
+    });
+    match () {
+        () if !is_held => {}
+        () if is_escaped() => hide(),
+        () if is_down => chooses(towards(pointer())),
+        () => let_go(pointer()),
+    }
+}
+
+/// Whether Esc went down while the hotkey was held.
+fn is_escaped() -> bool {
+    with(|s| s.quiet.as_ref().is_some_and(Quiet::is_escaped) || (s.held)(VK_ESCAPE.0))
+}
+
+fn let_go(at: POINT) {
+    // It may be told of the button before it was asked for the key.
+    if is_escaped() {
+        hide();
+        return;
+    }
+    let part = towards(at);
+    chooses(part);
+    let id = with(|s| Some(s.discs[RING].as_ref()?.parts.get(part?)?.id));
+    let Some(id) = id else {
+        hide();
+        return;
+    };
+    drop(with(|s| s.quiet.take()));
+    drops();
+    with(|s| s.hears.opens(id));
+}
+
+/// Files were dropped on a ring of another program that was here.
+fn takes(mut parts: Vec<Part>, files: usize, id: u8, at: (i32, i32)) {
+    parts.truncate(MOST);
+    let chosen = parts.iter().position(|p| p.id == id);
+    let chosen = chosen.map(|n| (n, parts[n].way));
+    let (_, scale) = screen(POINT { x: at.0, y: at.1 });
+    let mut motion = Motion::opened(chosen);
+    motion.drops();
+    let after = with(|s| {
+        let now = Instant::now();
+        s.discs[AFTER] = Some(Disc {
+            parts,
+            files,
+            motion,
+            say: None,
+            opened: now,
+            said: now,
+            at,
+            scale,
+            reach: None,
+            is_drawn: false,
+        });
+        if s.phase == Phase::Hidden {
+            (s.middle, s.scale) = (at, scale);
+        }
+        s.is_quiet = false;
+        s.windows[AFTER]
+    });
+    go();
+    moves();
+    is_there(after, true);
+    raise(after);
 }
 
 /// What the ring was goes on as the other one, so that files can be dragged again while the work goes on.
@@ -995,23 +1173,26 @@ impl IDropTarget_Impl for Target_Impl {
         let under = under(at);
         chooses(under);
         let chosen = with(|s| {
-            let id = s.discs[RING].as_ref()?.parts.get(under?)?.id;
-            Some((std::mem::take(&mut s.files), id))
+            let disc = s.discs[RING].as_ref()?;
+            let (id, at) = (disc.parts.get(under?)?.id, disc.at);
+            Some((std::mem::take(&mut s.files), id, at))
         });
         answer(effect, chosen.is_some());
-        let Some((files, id)) = chosen else {
+        let Some((files, id, at)) = chosen else {
             hide();
             return Ok(());
         };
-        drops();
-        with(|s| s.hears.chosen(files, id));
+        match with(|s| s.hears.chosen(files, id, at)) {
+            Next::Here => drops(),
+            Next::Elsewhere => hide(),
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
 
     use windows::core::HSTRING;
     use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName};
@@ -1021,6 +1202,7 @@ mod tests {
     static CTRL: AtomicBool = AtomicBool::new(true);
     static BUTTON: AtomicBool = AtomicBool::new(true);
     static ESC: AtomicBool = AtomicBool::new(false);
+    static OPENED: AtomicU8 = AtomicU8::new(99);
 
     fn pretends(key: u16) -> bool {
         match key {
@@ -1042,10 +1224,28 @@ mod tests {
                 name: "JPG".into(),
                 note: String::new(),
                 way: 0,
+                icon: None,
             }]
         }
 
-        fn chosen(&self, _: Vec<PathBuf>, _: u8) {}
+        fn chosen(&self, _: Vec<PathBuf>, _: u8, _: (i32, i32)) -> Next {
+            Next::Here
+        }
+
+        fn held(&self) -> Vec<Part> {
+            let part = |id: u8| Part {
+                id,
+                name: format!("Dota {id}"),
+                note: String::new(),
+                way: 90 * u16::from(id),
+                icon: None,
+            };
+            (0..4).map(part).collect()
+        }
+
+        fn opens(&self, id: u8) {
+            OPENED.store(id, SeqCst);
+        }
     }
 
     /// The timer is not waited for.
@@ -1055,6 +1255,67 @@ mod tests {
             moves();
         }
         with(|s| s.discs[RING].is_some())
+    }
+
+    /// Without the keys of this computer: what Windows would tell is called.
+    fn held_and_let_go(at: POINTL) {
+        let keys = Keys {
+            mods: 0,
+            key: VK_LBUTTON.0,
+        };
+        let ring = with(|s| s.windows[RING]);
+        let point = |x: i32, y: i32| POINT {
+            x: at.x + x,
+            y: at.y + y,
+        };
+        let begins = || {
+            BUTTON.store(true, SeqCst);
+            ESC.store(false, SeqCst);
+            OPENED.store(99, SeqCst);
+            // None that a person may press: this has the keys only while the test runs.
+            let rare = Keys { mods: 7, key: 0x87 };
+            let mut hold = Hold::new(ring, rare, true);
+            hold.iter_mut().for_each(|h| h.keys = keys);
+            with(|s| s.hold = hold);
+        };
+        begins();
+        if with(|s| s.hold.is_none()) {
+            // Another run has them.
+            return;
+        }
+        let opens = || {
+            hide();
+            assert!(!later());
+            pressed(point(0, 0));
+            assert!(with(|s| s.phase == Phase::Held));
+        };
+        // The middle is nothing, and any distance is as good as another.
+        opens();
+        let_go(point(9, 9));
+        assert!(!later() && OPENED.load(SeqCst) == 99);
+        for (to, id) in [((0, -900), 0), ((70, 5), 1), ((-300, 40), 3)] {
+            opens();
+            let_go(point(to.0, to.1));
+            assert_eq!(OPENED.load(SeqCst), id);
+            assert!(with(|s| s.phase == Phase::Hidden && s.quiet.is_none()));
+            assert!(with(|s| s.discs[AFTER].is_some()));
+        }
+        // Esc is before all that is told after it.
+        OPENED.store(99, SeqCst);
+        opens();
+        ESC.store(true, SeqCst);
+        let_go(point(0, -90));
+        assert!(OPENED.load(SeqCst) == 99 && with(|s| s.phase == Phase::Hidden));
+        ESC.store(false, SeqCst);
+        // It is the end of it, and a drag does not begin meanwhile.
+        OPENED.store(99, SeqCst);
+        opens();
+        moved(RI_MOUSE_BUTTON_1_DOWN);
+        assert!(with(|s| s.down.is_none() && s.phase == Phase::Held));
+        ESC.store(true, SeqCst);
+        assert!(!later() && OPENED.load(SeqCst) == 99);
+        assert!(with(|s| s.phase == Phase::Hidden && s.quiet.is_none()));
+        drop(with(|s| s.hold.take()));
     }
 
     #[test]
@@ -1202,6 +1463,13 @@ mod tests {
                 let (screen, scale) = screen(POINT { x: 700, y: 500 });
                 shape::middle((700, 500), scale, screen)
             });
+
+            // Files dropped on another ring go on here, where they were dropped.
+            takes(One.offers(&["x".into()]), 3, 7, (640, 480));
+            assert_eq!(with(|s| s.discs[AFTER].as_ref().unwrap().at), (640, 480));
+            assert!(!later() && with(|s| s.discs[AFTER].is_some()));
+
+            held_and_let_go(at);
 
             PostQuitMessage(0);
             run(with(|s| s.windows[RING]), Some(target));

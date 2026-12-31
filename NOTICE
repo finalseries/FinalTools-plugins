@@ -2,9 +2,9 @@ FinalTools plug-ins
 Copyright (c) 2026 yohaneowo and the FinalTools contributors
 https://github.com/finalseries/FinalTools-plugins
 
-The idea of plugins/convert, a ring around the pointer that files are dragged to, is
-from Filee (https://github.com/KnifeLemon/Filee), Copyright (c) KnifeLemon, MIT
-License. None of its code or pictures is used.
+The idea of the ring of plugins/convert and plugins/quick-ring, around the pointer, that
+files are dragged to, is from Filee (https://github.com/KnifeLemon/Filee), Copyright (c)
+KnifeLemon, MIT License. None of its code or pictures is used.
 
 What plugins/convert has in File Explorer's right-click menu, and for which files, follows
 Flect (https://github.com/Ko7ayuki/Flect), Apache License 2.0. None of its code is used.

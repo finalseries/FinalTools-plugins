@@ -709,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "convert"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "convert-core",
  "drag-ring",
@@ -717,6 +717,7 @@ dependencies = [
  "ft-plugin-guest",
  "ft-plugin-run",
  "program-about",
+ "ring-link",
  "serde",
  "serde_json",
 ]
@@ -3993,6 +3994,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
 
 [[package]]
+name = "quick-ring"
+version = "0.1.0"
+dependencies = [
+ "drag-ring",
+ "ft-common",
+ "ft-plugin-guest",
+ "ft-plugin-run",
+ "png 0.18.1",
+ "program-about",
+ "ring-link",
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "quick-xml"
 version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4396,6 +4413,15 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "ring-link"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "windows 0.101.0",
 ]
 
 [[package]]
