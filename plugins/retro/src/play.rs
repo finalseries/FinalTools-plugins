@@ -278,6 +278,33 @@ enum Next {
     End,
 }
 
+/// The game with what it saved, and how much of that is written down here.
+fn open(order: &Order) -> Result<(Game, Vec<u8>), &'static str> {
+    let Order {
+        path, id, folder, ..
+    } = order;
+    let rom = find::read(path).ok().flatten();
+    let rom = rom.ok_or("打不开这个游戏的文件，它可能被移走了")?;
+    if find::id(&rom) != *id {
+        return Err("这个文件已经换成了别的游戏，所以没有开始");
+    }
+    let unreadable = "读不出这个游戏的存档。为了不弄丢它，先不开始";
+    let kept = folder.save(id).map_err(|_| unreadable)?;
+    // One of another emulator is not written down here yet: nothing was asked for it.
+    let (saved, asked) = match kept.is_empty() {
+        true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
+        false => (kept.clone(), kept),
+    };
+    let game = Game::open(rom, &saved).ok_or("这个文件不是能玩的游戏")?;
+    Ok((game, asked))
+}
+
+/// Whether the game of this order can go to a moment. An error says why it cannot even be opened.
+pub fn fits(order: &Order, moment: &[u8]) -> Result<bool, &'static str> {
+    let (mut game, _) = open(order)?;
+    Ok(game.go_to(moment, false))
+}
+
 /// What another emulator saved beside the game's file, for one that was never played here. Empty when there is none, an error
 /// when it is there and cannot be read.
 fn beside(path: &Path) -> io::Result<Vec<u8>> {
@@ -301,25 +328,10 @@ impl<'a, H: FnMut() -> Option<Held>> Table<'a, H> {
         write: Sender<Job>,
         hands: H,
     ) -> Result<Self, &'static str> {
+        let (mut game, asked) = open(order)?;
         let Order {
-            path,
-            id,
-            from,
-            folder,
+            id, from, folder, ..
         } = order;
-        let rom = find::read(path).ok().flatten();
-        let rom = rom.ok_or("打不开这个游戏的文件，它可能被移走了")?;
-        if find::id(&rom) != *id {
-            return Err("这个文件已经换成了别的游戏，所以没有开始");
-        }
-        let unreadable = "读不出这个游戏的存档。为了不弄丢它，先不开始";
-        let kept = folder.save(id).map_err(|_| unreadable)?;
-        // One of another emulator is not written down here yet: nothing was asked for it.
-        let (saved, asked) = match kept.is_empty() {
-            true => (beside(path).map_err(|_| unreadable)?, Vec::new()),
-            false => (kept.clone(), kept),
-        };
-        let mut game = Game::open(rom, &saved).ok_or("这个文件不是能玩的游戏")?;
         let moment = match from {
             From::Start => None,
             From::Left => folder.left(id).map_err(|_| LOST)?,

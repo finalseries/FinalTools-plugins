@@ -31,7 +31,7 @@ use crate::kept::{Face, Folder, Kept};
 use crate::library::{search, Found, NewSpot, News, Search};
 use crate::mail::Mail;
 use crate::picture::{dusk, Picture};
-use crate::play::{From, Order, Play, State};
+use crate::play::{fits, From, Order, Play, State};
 use crate::wall::{Look, Spot, Wall, NEAR};
 use crate::when;
 use crate::win::Place;
@@ -657,6 +657,24 @@ impl Board {
         self.begin(game, from, cx);
     }
 
+    fn order(&self, game: usize, from: From) -> Order {
+        Order {
+            path: self.games[game].found.path.clone(),
+            id: self.games[game].id.to_string(),
+            from,
+            folder: self.folder.clone(),
+        }
+    }
+
+    /// It could not begin. Its file may be another one, or gone. So it is read again, whatever is known of it.
+    fn fails(&mut self, game: usize, words: String, cx: &mut Context<Self>) {
+        self.kept.known.remove(&self.games[game].found.path);
+        self.session = None;
+        self.leave(cx);
+        self.look_for_games();
+        self.say(words, cx);
+    }
+
     pub fn begin(&mut self, game: usize, from: From, cx: &mut Context<Self>) {
         let trouble = self.end_session();
         self.menu = false;
@@ -677,12 +695,7 @@ impl Board {
         } else {
             self.screen.clear();
         }
-        let order = Order {
-            path: self.games[game].found.path.clone(),
-            id: self.games[game].id.to_string(),
-            from,
-            folder: self.folder.clone(),
-        };
+        let order = self.order(game, from);
         self.reach_out();
         let reach = self.reach.clone();
         let volume = self.kept.volume.unwrap_or(LOUD);
@@ -736,15 +749,8 @@ impl Board {
             match now.state {
                 State::Loads | State::Goes => {}
                 State::Fails => {
-                    let words = now.trouble.unwrap_or_default();
-                    // Its file may be another one, or gone. So it is read again, whatever is known of it.
-                    let path = &self.games[session.game].found.path;
-                    self.kept.known.remove(path);
-                    self.session = None;
-                    self.leave(cx);
-                    self.look_for_games();
-                    self.say(words, cx);
-                    return;
+                    let game = session.game;
+                    return self.fails(game, now.trouble.unwrap_or_default(), cx);
                 }
                 State::Stands => {
                     let new = now.seconds - session.counted;
@@ -956,19 +962,23 @@ impl Board {
             return self.say(words, cx);
         }
         let id = self.games[game].id.clone();
+        let broken = io::ErrorKind::InvalidData;
         let left = match self.folder.left(&id) {
-            Ok(left) => left,
-            // What is no moment cannot be a spot. It stays beside the others.
-            Err(e)
-                if e.kind() == io::ErrorKind::InvalidData
-                    && self.folder.put_left_aside(&id).is_ok() =>
-            {
-                None
-            }
-            Err(_) => {
-                self.leave(cx);
-                return self.say("读不出上次停下的地方，所以没有从头开始", cx);
-            }
+            Ok(Some(moment)) => match fits(&self.order(game, From::Start), &moment) {
+                Ok(true) => Ok(Some(moment)),
+                Ok(false) => Err(broken.into()),
+                Err(words) => return self.fails(game, words.into(), cx),
+            },
+            left => left,
+        };
+        // What the game cannot go to is no spot, and none goes for it. It stays beside the others.
+        let left = left.or_else(|e| match e.kind() == broken {
+            true => self.folder.put_left_aside(&id).map(|()| None),
+            false => Err(e),
+        });
+        let Ok(left) = left else {
+            self.leave(cx);
+            return self.say("读不出上次停下的地方，所以没有从头开始", cx);
         };
         if let Some(moment) = left {
             // Without its own picture it has another one. The moment is what counts.

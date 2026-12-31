@@ -12,6 +12,7 @@ use super::{Begin, Board, Page};
 use crate::hands::{Button, Keys};
 use crate::kept::tests::Temporary;
 use crate::kept::{Face, Folder, Kept, SPOTS};
+use crate::picture::dusk;
 use crate::tiny;
 use crate::wall::{middle, NEAR};
 
@@ -300,10 +301,37 @@ fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
     assert!(person.is(|b| b.said.clone().unwrap().contains("从头开始")));
     person.does(|b, cx| b.start_over(cx));
     person.plays();
-    assert_eq!(
-        fs::read(game.join("left-broken.moment")).unwrap(),
-        b"no moment"
-    );
+    let aside = |n| fs::read(game.join(format!("left-broken-{n}.moment"))).unwrap();
+    assert_eq!(aside(1), b"no moment");
+    person.press("escape");
+
+    // One that is whole, and that this game was never at. No spot goes for it.
+    for _ in person.is(|b| b.count_spots(0))..SPOTS {
+        person.press("enter");
+        person.plays();
+        person.press("escape");
+        person.does(|b, cx| b.start_over(cx));
+        person.plays();
+        person.press("escape");
+    }
+    let spots = person.is(|b| b.kept.games[&*b.games[0].id].spots.clone());
+    assert_eq!(spots.len(), SPOTS);
+    folder.put_left(&id, b"of no game", &dusk()).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    person.plays();
+    assert_eq!(folder.read().games[&id].spots, spots);
+    assert!(folder.spot(&id, spots[0].number).is_some());
+    assert_eq!(aside(1), b"no moment");
+    assert!(!aside(2).is_empty());
+    person.press("escape");
+
+    // Its file is gone: where it was left stays as it is.
+    let left = folder.left(&id).unwrap();
+    fs::remove_file(person.is(|b| b.games[0].found.path.clone())).unwrap();
+    person.does(|b, cx| b.start_over(cx));
+    assert!(person.is(|b| b.said.clone().unwrap().contains("打不开")));
+    assert_eq!(folder.left(&id).unwrap(), left);
+    assert_eq!(folder.read().games[&id].spots, spots);
 }
 
 #[gpui::test]
@@ -340,7 +368,7 @@ fn all_covers_of_a_search_come_by_themselves(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let place = games(&own, 24);
     let folder = Folder::new(&own.0.join("own"));
-    let cover = crate::picture::dusk();
+    let cover = dusk();
     for n in 0..24 {
         let id = crate::find::id(&tiny::gb(n));
         folder.put_face(&id, Face::Cover, &cover).unwrap();

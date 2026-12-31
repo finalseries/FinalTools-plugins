@@ -284,7 +284,9 @@ impl Wall {
             if best.as_ref().is_some_and(|b| away(b) <= least) {
                 break;
             }
-            for row in [middle - far, middle + far] {
+            // The middle one is one row, not two.
+            let rows = [middle + far, middle - far];
+            for row in rows.into_iter().take(1 + far.min(1) as usize) {
                 let (first, _) = self.begins(row);
                 let one = ((game + count - first) % count) as i32;
                 let Some(spot) = self.spot(At { row, column: one }) else {

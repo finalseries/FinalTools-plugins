@@ -159,10 +159,13 @@ impl Folder {
         }
     }
 
-    /// Puts a moment that is none out of the way, and does not throw it away.
+    /// Puts a moment that cannot be gone to out of the way, and does not throw it away, nor one from before.
     pub fn put_left_aside(&self, id: &str) -> io::Result<()> {
         let game = self.game(id);
-        fs::rename(game.join("left.moment"), game.join("left-broken.moment"))
+        let names = (1..).map(|n| game.join(format!("left-broken-{n}.moment")));
+        let mut free = names.filter(|p| !p.exists());
+        let aside = free.next().ok_or(io::ErrorKind::AlreadyExists)?;
+        fs::rename(game.join("left.moment"), aside)
     }
 
     pub fn put_left(&self, id: &str, moment: &[u8], picture: &Picture) -> io::Result<()> {
@@ -174,6 +177,7 @@ impl Folder {
         unpack(&fs::read(self.game(id).join(format!("spot-{number}.moment"))).ok()?)
     }
 
+    /// All of it, or nothing stays.
     pub fn put_spot(
         &self,
         id: &str,
@@ -181,9 +185,14 @@ impl Folder {
         moment: &[u8],
         picture: &Picture,
     ) -> io::Result<()> {
-        self.put_face(id, Face::Spot(number), picture)?;
         let path = self.game(id).join(format!("spot-{number}.moment"));
-        put(&path, &pack(moment))
+        let done = self
+            .put_face(id, Face::Spot(number), picture)
+            .and_then(|()| put(&path, &pack(moment)));
+        if done.is_err() {
+            self.forget_spot(id, number);
+        }
+        done
     }
 
     pub fn forget_spot(&self, id: &str, number: u32) {
@@ -198,11 +207,18 @@ fn put(path: &Path, all: &[u8]) -> io::Result<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(folder)?;
     let beside = path.with_extension("new");
-    let mut file = fs::File::create(&beside)?;
-    file.write_all(all)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&beside, path)
+    let write = || {
+        let mut file = fs::File::create(&beside)?;
+        file.write_all(all)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&beside, path)
+    };
+    let done = write();
+    if done.is_err() {
+        let _ = fs::remove_file(&beside);
+    }
+    done
 }
 
 impl Kept {
@@ -228,9 +244,10 @@ impl Game {
         }
     }
 
-    /// Puts it with the others. The one that is to go for it.
+    /// Puts it with the others, by its number: one may be told of after a later one. The one that is to go for it.
     pub fn add_spot(&mut self, spot: Spot) -> Option<u32> {
-        self.spots.push(spot);
+        let at = self.spots.partition_point(|s| s.number < spot.number);
+        self.spots.insert(at, spot);
         (self.spots.len() > SPOTS).then(|| self.spots.remove(0).number)
     }
 }
@@ -305,9 +322,18 @@ pub mod tests {
         assert_eq!(broken.kind(), io::ErrorKind::InvalidData);
         folder.put_left_aside("a").unwrap();
         assert_eq!(folder.left("a").unwrap(), None);
-        assert!(own.0.join("games/a/left-broken.moment").is_file());
+        // Nor is the one that was put aside before thrown away.
+        fs::write(own.0.join("games/a/left.moment"), b"another").unwrap();
+        folder.put_left_aside("a").unwrap();
+        let aside = |n| fs::read(own.0.join(format!("games/a/left-broken-{n}.moment")));
+        assert_eq!(aside(1).unwrap(), b"no moment");
+        assert_eq!(aside(2).unwrap(), b"another");
         folder.forget_spot("a", 1);
         assert_eq!(folder.spot("a", 1), None);
+        // Of one that could not be written nothing stays.
+        fs::create_dir_all(own.0.join("games/e/spot-1.moment/in the way")).unwrap();
+        assert!(folder.put_spot("e", 1, b"spot", &dusk()).is_err());
+        assert_eq!(fs::read_dir(own.0.join("games/e")).unwrap().count(), 1);
         // A folder where the save should be: it is there, and cannot be read.
         fs::create_dir_all(own.0.join("games/c/game.sav")).unwrap();
         assert!(folder.save("c").is_err() && folder.copy_save("c").is_err());
@@ -330,6 +356,13 @@ pub mod tests {
         assert_eq!((game.spots.len(), game.spots[0].number), (SPOTS, 2));
         // The number of one that went is not given again.
         game.spots.pop();
-        assert_eq!(game.new_spot(99).number, SPOTS as u32 + 2);
+        let early = game.new_spot(99);
+        assert_eq!(early.number, SPOTS as u32 + 2);
+        // A later one is there first. All the same it is the later one.
+        let late = game.new_spot(98);
+        assert_eq!(game.add_spot(late), None);
+        assert_eq!(game.add_spot(early), Some(2));
+        let last: Vec<_> = game.spots.iter().rev().take(2).copied().collect();
+        assert_eq!(last, [late, early]);
     }
 }
