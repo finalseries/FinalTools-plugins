@@ -35,9 +35,9 @@ pub enum Asked {
         /// So many originals stay, whatever goes.
         originals: usize,
     },
-    /// The oldest original goes.
+    /// The oldest originals go, which is one but when some could not go before.
     Restart {
-        oldest: Original,
+        oldest: Vec<Original>,
         count: usize,
         bytes: u64,
     },
@@ -133,17 +133,23 @@ impl Asked {
                 count,
                 bytes,
             } => {
-                let parts = [
-                    &oldest.name,
-                    &*size(oldest.bytes),
-                    &count.to_string(),
-                    &*size(*bytes),
-                ];
-                [
-                    words::HISTORY_RESTART_ASK.text(),
-                    words::HISTORY_RESTART_WHAT.with(&parts),
-                    words::HISTORY_RESTART_CONFIRM.text(),
-                ]
+                let names: Vec<_> = oldest.iter().map(|o| o.name.clone().into()).collect();
+                let names = said::join(&names, words::AND);
+                let large = size(oldest.iter().map(|o| o.bytes).sum());
+                let (count, all) = (count.to_string(), size(*bytes));
+                let many = oldest.len().to_string();
+                let (what, confirm) = match oldest.len() {
+                    1 => (
+                        words::HISTORY_RESTART_WHAT.with(&[&names, &large, &count, &all]),
+                        words::HISTORY_RESTART_CONFIRM.text(),
+                    ),
+                    _ => (
+                        words::HISTORY_RESTART_WHAT_SOME
+                            .with(&[&many, &names, &large, &count, &all]),
+                        words::HISTORY_RESTART_CONFIRM_SOME.with(&[&many]),
+                    ),
+                };
+                [words::HISTORY_RESTART_ASK.text(), what, confirm]
             }
             Asked::Originals(all) => {
                 let bytes = all.iter().map(|o| o.bytes).sum();
@@ -191,7 +197,9 @@ impl Shell {
                 .now
                 .as_ref()
                 .is_none_or(|n| matches!(n.place, Place::Ready | Place::Unread));
-        let is_less = now.is_some_and(|now| MINUTES[choice] < now);
+        // As long as nobody has chosen one, it is the one that is shown as chosen.
+        let used = now.unwrap_or(MINUTES[self.settings.value(KEEP)]);
+        let is_less = MINUTES[choice] < used;
         if now == Some(MINUTES[choice]) {
             return;
         }
@@ -339,7 +347,9 @@ impl Shell {
                 self.history.flow.doing = Some(Doing::Deletes(number, why));
                 self.asks_history(Ask::Delete(number, keep));
             }
-            Asked::Restart { oldest, .. } => self.restart(Some(oldest.name)),
+            Asked::Restart { oldest, .. } => {
+                self.restart(oldest.into_iter().map(|o| o.name).collect());
+            }
             Asked::Originals(_) => {
                 let number = self.history.flow.next();
                 self.history.flow.doing = Some(Doing::Clears(number));
@@ -372,19 +382,19 @@ impl Shell {
         let originals = self.history.now.as_ref().and_then(|n| n.originals.as_ref());
         let originals = originals.map_or(&[][..], |all| all);
         match Aside::will_drop(originals) {
-            Some(oldest) => {
+            [] => self.restart(Vec::new()),
+            oldest => {
                 let asked = Asked::Restart {
-                    oldest: oldest.clone(),
+                    oldest: oldest.to_vec(),
                     count: originals.len(),
                     bytes: originals.iter().map(|o| o.bytes).sum(),
                 };
                 self.ask(Question::History(asked), window, cx);
             }
-            None => self.restart(None),
         }
     }
 
-    fn restart(&mut self, agreed: Option<String>) {
+    fn restart(&mut self, agreed: Vec<String>) {
         let number = self.history.flow.next();
         self.history.flow.doing = Some(Doing::Restarts(number));
         self.asks_history(Ask::Restart(number, agreed));
@@ -435,9 +445,11 @@ impl Shell {
             (Ok(Done::Deleted { gone, stay }), _) => {
                 words::HISTORY_DELETED.with(&[&hours(gone), &hours(stay)])
             }
-            (Ok(Done::Restarted(original)), _) => {
+            (Ok(Done::Restarted(original, left)), _) => {
                 let place = format!(r"{}\{KEPT}\{}", self.shown_as, original.name);
-                words::HISTORY_RESTARTED.with(&[&place, &size(original.bytes)])
+                let done = words::HISTORY_RESTARTED.with(&[&place, &size(original.bytes)]);
+                let left = left.map(|why| words::HISTORY_RESTARTED_LEFT.with(&[&why.why()]));
+                left.map_or(done.clone(), |left| said::join(&[done, left], words::NEXT))
             }
             (Ok(Done::Cleared), _) => words::HISTORY_ORIGINALS_CLEARED.text(),
             (Err(fault), _) => fault_text(fault),

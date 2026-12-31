@@ -21,6 +21,7 @@ use super::{Letter, Page, Shell};
 use crate::between::ToResident;
 use crate::history::recording::{letter, system};
 use crate::history::said;
+use crate::history::segment::Salt;
 use crate::history::talk::{Ask, Now, Place, Plan, Stop, Told};
 use crate::history::track::{self, summary, Spot, Summary, Track, What, SPANS};
 use crate::history::view::{Bad, Busiest, Got, Hour, Index, Point, Strips, Viewer, Want};
@@ -81,9 +82,13 @@ pub struct History {
     /// What the other process said last. None until it has.
     pub now: Option<Now>,
     viewer: Option<Viewer>,
+    /// How many there were: what comes of one before is of no use.
+    viewers: u64,
     /// Of what is read now, the version.
     version: Option<u64>,
     index: Arc<Index>,
+    /// Of the one that the places below are of. It is known longer than the page is there.
+    salt: Option<Salt>,
     /// Whether it was read at all.
     is_read: bool,
     strips: Option<Arc<Strips>>,
@@ -116,8 +121,10 @@ impl Default for History {
         History {
             now: None,
             viewer: None,
+            viewers: 0,
             version: None,
             index: Arc::default(),
+            salt: None,
             is_read: false,
             strips: None,
             failed: None,
@@ -266,7 +273,9 @@ impl Shell {
         let history = &mut self.history;
         if history.viewer.is_none() {
             let mail = self.mail.clone();
-            let tell = move |got| mail.send(Letter::History(got));
+            history.viewers += 1;
+            let of = history.viewers;
+            let tell = move |got| mail.send(Letter::History(of, got));
             let viewer = Viewer::start(&self.ending.folder, history.key, tell);
             viewer.want(Want::New);
             history.viewer = Some(viewer);
@@ -348,17 +357,22 @@ impl Shell {
         }
     }
 
-    pub(super) fn history_got(&mut self, got: Got, cx: &mut Context<Self>) {
-        // What was still on its way as the page was left.
-        if self.history.viewer.is_none() {
+    pub(super) fn history_got(&mut self, of: u64, got: Got, cx: &mut Context<Self>) {
+        // What was still on its way as the page was left, whether or not it has come up again.
+        if self.history.viewer.is_none() || self.history.viewers != of {
             return;
         }
         let history = &mut self.history;
         match got {
             Got::Seen(index, strips) => {
-                let is_another = history.is_read && index.is_another(&history.index);
+                // Begun anew: then a place is another minute than it was.
+                let salt = index.salt();
+                let is_another = history.salt.zip(salt).is_some_and(|(was, is)| was != is);
+                history.salt = salt.or(history.salt);
                 (history.index, history.is_read, history.failed) = (index, true, None);
                 history.strips = strips;
+                // It may be there by now.
+                history.busiest = history.busiest.take().filter(|(_, got)| got.is_ok());
                 self.chosen_is_there(is_another);
                 self.wants_busiest();
                 self.history.look_along();
@@ -393,7 +407,7 @@ impl Shell {
             self.read_aloud(&words::HISTORY_GONE.text());
         }
         if is_another {
-            self.history.end = None;
+            (self.history.end, self.history.busiest) = (None, None);
         }
         let keys = &self.history.index.items;
         let has = keys.iter().any(|(key, _)| *key == self.history.key);

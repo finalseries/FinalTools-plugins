@@ -36,8 +36,8 @@ pub enum Ask {
     Release,
     /// They go. With the range the person has chosen by that.
     Delete(u64, Option<u32>),
-    /// One that is locked is put aside, and another begins. With the original that the person agreed to lose for it.
-    Restart(u64, Option<String>),
+    /// One that is locked is put aside, and another begins. With the originals that the person agreed to lose for it.
+    Restart(u64, Vec<String>),
     ClearOriginals(u64),
 }
 
@@ -60,8 +60,12 @@ pub struct Held {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Done {
-    Deleted { gone: u64, stay: u64 },
-    Restarted(Original),
+    Deleted {
+        gone: u64,
+        stay: u64,
+    },
+    /// And why one that was to go for it is left.
+    Restarted(Original, Option<Failure>),
     Cleared,
 }
 

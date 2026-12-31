@@ -267,7 +267,11 @@ impl Recorder {
         self.item(covered, key, None, &[percent], |more| more);
         let charge = battery.and_then(|b| b.charge).value();
         let Some(number) = covered.at else { return };
-        let before = self.charge.replace((number, charge));
+        // One that cannot be read for a moment is no other than it was.
+        let before = match charge {
+            Some(_) => self.charge.replace((number, charge)),
+            None => None,
+        };
         let open = self.open.iter_mut().find(|o| o.number == number);
         if let Some(item) = open.and_then(|o| o.items.get_mut(&key)) {
             let is_other = before.is_some_and(|(of, was)| of == number && was != charge);
@@ -602,6 +606,28 @@ mod tests {
         };
         assert_eq!(told(test.take(120.).unwrap()), of(true));
         assert_eq!(told(test.take(120.).unwrap()), of(false));
+        // It could not be read for a while, and was the same before and after that.
+        for after in [Charge::Charging, Charge::OnBattery] {
+            let mut test = Test::new();
+            for n in 0..=6_u32 {
+                let covered = test.read(Source::Battery, f64::from(n * 10));
+                let charge = match n {
+                    0..=2 => Shown::Value(Charge::Charging),
+                    3 => Shown::Unavailable(Lack::Denied),
+                    _ => Shown::Value(after),
+                };
+                let battery = Battery {
+                    percent: Shown::Value(50),
+                    charge,
+                };
+                test.recorder.battery(&covered, Shown::Value(battery));
+            }
+            let one = told(test.take(60.).unwrap());
+            assert_eq!(
+                (one.charge, one.changed),
+                (Some(after), after != Charge::Charging)
+            );
+        }
         // One that was another in the minute before, and never in this one.
         let mut test = Test::new();
         for n in 0..=12_u32 {

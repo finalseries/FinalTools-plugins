@@ -95,14 +95,10 @@ impl Index {
         self.hours[self.hour(place)?].time(place)
     }
 
-    fn salt(&self) -> Option<Salt> {
+    /// None as long as nothing of it can be read.
+    pub fn salt(&self) -> Option<Salt> {
         let mut heads = self.hours.iter().rev().filter_map(|h| h.head.as_ref().ok());
         heads.next().map(|h| h.about.salt)
-    }
-
-    /// Whether what is there was begun anew since: then a place is another minute than it was.
-    pub fn is_another(&self, before: &Index) -> bool {
-        self.salt() != before.salt()
     }
 
     fn read(folder: &Folder, before: &Index) -> Result<Index, Failure> {
@@ -202,13 +198,14 @@ fn side_by_side<A: Sync, B: Send>(all: &[A], of: impl Fn(&A) -> B + Sync) -> Vec
 /// None when it is not there any more.
 fn head_of(folder: &Folder, number: u64) -> Option<Result<Arc<Head>, Bad>> {
     match File::open(folder.path().join(name(number))) {
-        Ok(mut file) => Some(head_in(&mut file).map(Arc::new)),
+        Ok(mut file) => Some(head_in(&mut file, number).map(Arc::new)),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => Some(Err(e.into())),
     }
 }
 
-fn head_in(file: &mut File) -> Result<Head, Bad> {
+/// `number` is what the file is named by.
+fn head_in(file: &mut File, number: u64) -> Result<Head, Bad> {
     let mut bytes = Vec::new();
     let mut needed = HEAD;
     // The second time all of it is there that is needed.
@@ -217,12 +214,19 @@ fn head_in(file: &mut File) -> Result<Head, Bad> {
         bytes.clear();
         file.by_ref().take(needed).read_to_end(&mut bytes)?;
         match Head::read(&bytes)? {
+            // One that belongs somewhere else is not what is there.
+            Begun::Whole(head) if !is_in(&head, number) => break,
             Begun::Whole(head) => return Ok(*head),
             Begun::More(more) if more <= LARGEST => needed = more,
             Begun::More(_) => break,
         }
     }
     Err(Bad::Unreadable)
+}
+
+fn is_in(head: &Head, number: u64) -> bool {
+    let (first, count) = (head.about.first, head.len() as u64);
+    first >= number && first - number + count <= LONG as u64
 }
 
 fn part(file: &mut File, at: u32, long: u32) -> Result<Vec<u8>, Bad> {
@@ -244,8 +248,12 @@ fn within<T>(
     let head = hour.head.as_ref().map_err(|why| *why)?;
     let mut file = File::open(folder.path().join(name(hour.number)))?;
     of(&mut file, head).or_else(|_| {
-        let head = head_in(&mut file)?;
-        of(&mut file, &head)
+        let now = head_in(&mut file, hour.number)?;
+        // In another history the same place is another minute.
+        if now.about.salt != head.about.salt {
+            return Err(Bad::Unreadable);
+        }
+        of(&mut file, &now)
     })
 }
 

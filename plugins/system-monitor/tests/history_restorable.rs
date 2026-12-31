@@ -499,6 +499,22 @@ fn it_is_whole_after_the_power_went() {
     assert!(gone(&left, &after) <= 1);
 }
 
+/// A folder that is made for one test and goes with it. One that is there already is somebody else's.
+struct Own(PathBuf);
+
+impl Own {
+    fn new(path: PathBuf) -> Own {
+        std::fs::create_dir(&path).unwrap();
+        Own(path)
+    }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// SM-REQ-1042: the disk is full, with the window there and in the background. `SM_PLACE` is on the disk that is filled.
 #[test]
 #[ignore = "only in a virtual machine, takes nine minutes"]
@@ -523,15 +539,15 @@ fn a_full_disk_stops_it_and_takes_nothing() {
     }
     let before = places.each_ref().map(|p| told(&history(p)));
     let full = PathBuf::from(std::env::var_os("SM_PLACE").unwrap()).join("full");
-    // All of it is deleted at the end, so it has to be of this test alone.
-    std::fs::create_dir(&full).unwrap();
-    let fills = || {
+    // What was made stays, and only what comes after it is made: nothing is written twice.
+    let mut next = [0_u32; 7];
+    let mut fills = || {
         // The large ones have no bytes on the disk of the host: they are only said to be there.
         for (n, size) in [30_u32, 26, 22, 18, 15, 13, 12].into_iter().enumerate() {
-            for m in 0.. {
-                let one = full.join(format!("{n}-{m}"));
+            loop {
+                let one = full.join(format!("{n}-{}", next[n]));
                 // At the very end there is not even room for its name.
-                let Ok(file) = std::fs::File::create(&one) else {
+                let Ok(file) = std::fs::File::create_new(&one) else {
                     break;
                 };
                 if file.set_len(1 << size).is_err() {
@@ -539,16 +555,11 @@ fn a_full_disk_stops_it_and_takes_nothing() {
                     let _ = std::fs::remove_file(one);
                     break;
                 }
+                next[n] += 1;
             }
         }
     };
-    struct Free<'a>(&'a std::path::Path);
-    impl Drop for Free<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(self.0);
-        }
-    }
-    let free = Free(&full);
+    let free = Own::new(full.clone());
     fills();
     let began = Instant::now();
     let why = before_first(words::STOP_FAILED);
@@ -686,11 +697,11 @@ fn another_disk_is_written_to_with_others_only() {
     }
     let before = told(&history(&place));
     // Another program writes there.
-    let other = place.data("").parent().unwrap().join("other");
+    let other = Own::new(place.data("").parent().unwrap().join("other"));
+    let mut file = std::fs::File::create_new(other.0.join("written")).unwrap();
     let used = Instant::now();
     let came = until("what waited", seconds(60), || {
-        let file = std::fs::File::create(&other).unwrap();
-        (&file).write_all(&[7; 100_000]).unwrap();
+        file.write_all(&[7; 100_000]).unwrap();
         file.sync_all().unwrap();
         pause(1000);
         let came = told(&history(&place)).len() - before.len();
@@ -791,12 +802,16 @@ fn two_sticks_of_the_same_name_are_two() {
         // The first time there is nothing on it yet.
         let what = "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; \
              $d = Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' } }; Start-Sleep 3; \
+             $d = @(Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' }); \
+             if ($d.Count -ne 1 -or $d[0].SerialNumber -notlike 'NUMBER*') { throw \"not the one stick: $($d.SerialNumber)\" }; $d = $d[0]; \
              $p = $d | Get-Partition -ErrorAction SilentlyContinue; \
              $v = $p | Get-Volume -ErrorAction SilentlyContinue; \
              if ($v.FileSystemType -ne 'NTFS') { \
              Set-Content C:\\smtest\\stick.txt \"select disk $($d.Number)`nclean`ncreate partition primary`nformat fs=ntfs quick label=SAME`nassign letter=T\"; \
              diskpart /s C:\\smtest\\stick.txt; if ($LASTEXITCODE) { throw 'diskpart' } } \
              elseif ($p.DriveLetter -ne 'T') { $p | Set-Partition -NewDriveLetter T }";
+        // Before anything of it is changed it is certain which one it is.
+        let what = what.replace("NUMBER", number);
         // Nothing is written to another disk that has the letter.
         powershell(&format!(
             "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if ($of -notlike '{number}*') {{ throw $of }}; \

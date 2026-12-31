@@ -184,6 +184,17 @@ fn every_one_is_come_to_from_both_ends() {
         let (from, to) = track.place(&laid, spot).unwrap();
         assert_eq!(track.at(&laid, (from + to) / 2., |_| 0.), Some(spot));
     }
+    // Two short stretches side by side, each found from its first pixel to its last.
+    let mut all = run(1, 0, 0, 2);
+    let mut later = run(2, 120_000, 0, 2);
+    later.iter_mut().for_each(|m| m.time.boot += 1);
+    all.extend(later);
+    let track = Track::new(&index(&all), 0, 4);
+    assert_eq!(track.pieces.len(), 2, "{:?}", track.pieces);
+    let laid = track.lay(4., 60.);
+    for (x, place) in [(0.5, 0), (1.5, 1), (2.1, 2), (2.9, 2), (3.5, 3)] {
+        assert_eq!(track.at(&laid, x, |_| 0.), Some(Spot::Minute(place)), "{x}");
+    }
     // Of many in one pixel, the highest.
     let all = run(1, 0, 0, 600);
     let track = Track::new(&index(&all), 0, 600);

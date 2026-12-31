@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use super::super::device::Is;
-use super::super::segment::tests::{about, minute, segment, value};
+use super::super::segment::tests::{about, minute, segment};
 use super::super::segment::Segment;
 use super::super::{Kind, Minute};
 use super::*;
@@ -168,21 +168,46 @@ fn one_that_is_written_anew_between_is_read_as_it_is_now() {
 }
 
 #[test]
+fn one_with_the_name_of_another_hour_is_not_that_hour() {
+    let test = Test::new("elsewhere");
+    (0..3).for_each(|n| test.put(&segment(n * 60, 60)));
+    // Whole each time, and only not where it belongs: too early, too late, and more than there can be.
+    for (from, count) in [(0, 60), (120, 60), (70, 60)] {
+        let other = segment(from, count).bytes();
+        std::fs::write(test.path.join(name(60)), other).unwrap();
+        let index = test.index(&Index::default());
+        assert_eq!(index.hours[1].head, Err(Bad::Unreadable), "{from}");
+        assert_eq!((index.hours[1].first, index.hours[1].count), (60, 60));
+        assert!(index.hours[0].head.is_ok() && index.hours[2].head.is_ok());
+    }
+    // Of the oldest some may have gone.
+    std::fs::write(test.path.join(name(60)), segment(70, 50).bytes()).unwrap();
+    assert!(test.index(&Index::default()).hours[1].head.is_ok());
+}
+
+#[test]
 fn one_begun_anew_is_another_although_its_names_are_the_same() {
     let test = Test::new("anew");
     for n in 0..6 {
         test.put(&segment(n * 60, 60));
     }
     let before = test.index(&Index::default());
-    assert!(!test.index(&before).is_another(&before));
+    assert_eq!(test.index(&before).salt(), before.salt());
     for n in 0..6 {
-        let mut other = segment(n * 60, 60);
+        let mut other = Segment::new(about(n * 60));
         other.about.salt = [9; 16];
-        other.columns[0].cells[0] = value(1., 1., 60);
+        (0..60).for_each(|m| other.push(minute(1000 + 60 * n as u32 + m)));
         test.put(&other);
     }
     let now = test.index(&before);
-    assert!(now.is_another(&before));
+    assert_ne!(now.salt(), before.salt());
+    // What is asked for by what was there before is not what is there now.
+    let strips = Strips::read(&test.folder, &before, PROCESSORS, None);
+    assert!(averages(&before, &strips).iter().all(Option::is_none));
+    assert_eq!(
+        busiest(&test.folder, &before.hours[0]),
+        Err(Bad::Unreadable)
+    );
     let salts = now
         .hours
         .iter()

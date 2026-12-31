@@ -1,5 +1,6 @@
 //! How the page of the history is drawn, and what of it is on the page of the settings.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
 use gpui::accesskit::Action;
@@ -206,7 +207,7 @@ impl Shell {
                 |this, _, _| this.look_at_what_is_over(),
             ));
             if waits == Waits::Range {
-                let count = now.all.map_or(0, |a| a.count()) + 1;
+                let count = now.all.map_or(0, |a| a.count());
                 let at = MINUTES[self.settings.value(KEEP)];
                 let larger = |n: &usize| MINUTES[*n] > at;
                 let fits = |n: &usize| larger(n) && u64::from(MINUTES[*n]) >= count;
@@ -420,14 +421,17 @@ impl Shell {
             })
             .collect();
         let count = items.len();
-        let items = items.iter().enumerate().map(|(n, (key, _))| {
+        let mut named: HashMap<&str, usize> = HashMap::new();
+        let items = items.iter().zip(&labels).enumerate();
+        let items = items.map(|(n, ((key, _), label))| {
             let key: Key = *key;
-            let mut label = labels[n].clone();
             // Two of one name are two.
-            let before = labels[..n].iter().filter(|l| **l == label).count();
-            if before > 0 {
-                label = format!("{label} ({})", before + 1);
-            }
+            let same = named.entry(label).or_default();
+            *same += 1;
+            let label = match *same {
+                1 => label.clone(),
+                same => format!("{label} ({same})"),
+            };
             let label = match self.is_item_there(key) {
                 Some(word) => words::WITH_SHARE.with(&[&label, &word.text()]),
                 None => label.into(),

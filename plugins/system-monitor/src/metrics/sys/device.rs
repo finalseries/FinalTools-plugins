@@ -295,6 +295,18 @@ pub fn space(volume: &str, on: &[Device]) -> Result<(u64, u64), Lack> {
     Ok((size, free))
 }
 
+/// What a file takes there is a multiple of this. `folder` need not be there yet, only one that it is to be in.
+pub fn unit(folder: &std::path::Path) -> Option<u64> {
+    folder.ancestors().find_map(|folder| {
+        let folder = HSTRING::from(folder.join("").as_os_str());
+        let (mut sectors, mut bytes) = (0_u32, 0_u32);
+        let (one, each) = (Some(&raw mut sectors), Some(&raw mut bytes));
+        // SAFETY: all outlive the call.
+        unsafe { GetDiskFreeSpaceW(&folder, one, each, None, None) }.ok()?;
+        Some(u64::from(sectors) * u64::from(bytes)).filter(|unit| *unit > 0)
+    })
+}
+
 /// The path to open a volume's device by.
 pub fn volume_path(volume: &str) -> String {
     format!(r"\\?\GLOBALROOT{volume}")

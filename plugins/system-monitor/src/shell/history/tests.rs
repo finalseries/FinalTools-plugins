@@ -11,6 +11,7 @@ use crate::history::segment::tests::{about, minute};
 use crate::history::segment::Segment;
 use crate::history::shelf::name;
 use crate::history::{Minute, FOLDER};
+use crate::originals::KEPT;
 use crate::settings::store::{State, Store};
 use crate::settings::{HISTORY, ITEMS, KEEP};
 use crate::shell::tests::{at, drawn, key, press, tab_to, Stage};
@@ -259,6 +260,57 @@ fn each_minute_is_found_and_told_with_what_was_busiest(cx: &mut TestAppContext) 
     assert_eq!(both.see(|s| s.history.chosen), Some(Spot::Minute(70)));
 }
 
+/// It was begun anew while another page was there: the place that was chosen is another minute by now.
+#[gpui::test]
+fn what_was_chosen_of_another_history_is_not_chosen_in_this_one(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    record(&stage.folder(), 300);
+    let folder = stage.folder();
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    both.press("history-earliest");
+    let shell = both.shell.clone();
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(70), cx));
+    both.until(|s| matches!(&s.history.busiest, Some((70, Ok(_)))));
+    let of = both.see(|s| s.history.viewers);
+    let old = both.see(|s| s.history.index.clone());
+    both.press("page-performance");
+    for first in (0..300).step_by(60) {
+        let mut other = Segment::new(about(first));
+        other.about.salt = [9; 16];
+        (first..first + 60).for_each(|n| other.push(one(n as u32)));
+        let file = folder.path().join(FOLDER).join(name(first));
+        std::fs::write(file, other.bytes()).unwrap();
+    }
+    both.press("page-history");
+    // What the one before still had to say comes only now.
+    let late = Letter::History(of, Got::Seen(old, None));
+    let update =
+        |s: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| s.take(late, window, cx);
+    both.shell.update_in(both.cx, update);
+    assert!(both.see(|s| s.history.index.salt() != Some(about(0).salt)));
+    both.until(is_seen);
+    let history = both.see(|s| (s.history.chosen, s.history.end, s.history.busiest.is_none()));
+    assert_eq!(history, (None, None, true));
+    assert_eq!(both.word(), *words::HISTORY_GONE.text());
+}
+
+/// What could not be read for a moment is read again with the next that comes.
+#[gpui::test]
+fn the_busiest_that_could_not_be_read_are_tried_again(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    record(&stage.folder(), 65);
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(is_seen);
+    let shell = both.shell.clone();
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(5), cx));
+    both.until(|s| matches!(&s.history.busiest, Some((5, Ok(_)))));
+    both.see(|s| s.history.busiest = Some((5, Err(Bad::Busy(Failure::InUse)))));
+    both.put(one(65));
+    both.until(|s| matches!(&s.history.busiest, Some((5, Ok(_)))));
+}
+
 /// The hour that is written now has more minutes than when it was read which were the busiest.
 #[gpui::test]
 fn the_busiest_of_a_minute_that_came_since_are_read(cx: &mut TestAppContext) {
@@ -363,6 +415,26 @@ fn a_smaller_range_is_asked_about_and_kept_before_anything_goes(cx: &mut TestApp
     assert_eq!((both.kept(KEEP), both.count()), (2, 168 * 60 + 3));
 }
 
+/// Nobody has chosen a range yet. The one that is shown counts, and a smaller one is asked about too.
+#[gpui::test]
+fn the_first_choice_of_a_smaller_range_is_asked_about(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1)]);
+    record(&stage.folder(), 170 * 60);
+    let mut both = Both::new(stage, Page::Settings, cx);
+    both.until(|s| s.history.now.as_ref().is_some_and(|n| n.all.is_some()));
+    assert_eq!(both.see(|s| s.settings.plan().keep), None);
+    both.press("history_hours-0");
+    let Some(Asked::Delete { held, sets, .. }) = both.asked() else {
+        panic!("it is asked");
+    };
+    assert_eq!((held.stretch.count(), sets), (120, Some(0)));
+    both.cx.simulate_keystrokes("escape");
+    both.go_on();
+    assert_eq!(both.count(), 170 * 60);
+    assert_eq!(both.see(|s| s.settings.plan().keep), None);
+}
+
 #[gpui::test]
 fn what_is_over_waits_for_the_person_and_can_be_let_be(cx: &mut TestAppContext) {
     let stage = Stage::new();
@@ -445,7 +517,10 @@ fn one_that_is_damaged_is_locked_and_begun_anew_when_the_person_says_so(cx: &mut
     let Some(Asked::Restart { oldest, count, .. }) = both.asked() else {
         panic!("it is asked");
     };
-    assert_eq!((&*oldest.name, count), ("history-000001", 3));
+    assert_eq!(
+        (oldest.len(), &*oldest[0].name, count),
+        (1, "history-000001", 3)
+    );
     key(both.cx, "enter");
     both.go_on();
     assert!(both.see(|s| s.history.now.as_ref().unwrap().place.is_locked()));
@@ -469,6 +544,43 @@ fn one_that_is_damaged_is_locked_and_begun_anew_when_the_person_says_so(cx: &mut
     both.agree();
     both.until(|s| !s.history_is_busy());
     assert_eq!(both.word(), *words::HISTORY_ORIGINALS_CLEARED.text());
+}
+
+/// One of the originals could not go before, and is no more than there may be only without the two oldest.
+#[gpui::test]
+fn each_original_that_goes_is_named(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    settings(&stage, &[(HISTORY, 1), (KEEP, 1)]);
+    let folder = stage.folder();
+    for n in 1..=4 {
+        let kept = folder.path().join(KEPT).join(format!("history-{n:06}"));
+        std::fs::create_dir_all(&kept).unwrap();
+        std::fs::write(kept.join(name(0)), [n; 9]).unwrap();
+        if n == 2 {
+            // Of somebody else, and so it stays with what it is in.
+            std::fs::write(kept.join("notes.txt"), "x").unwrap();
+        }
+    }
+    record(&folder, 60);
+    std::fs::write(folder.path().join(FOLDER).join(name(0)), b"nothing").unwrap();
+    let mut both = Both::new(stage, Page::History, cx);
+    both.until(|s| s.history.now.as_ref().is_some_and(|n| n.place.is_locked()));
+    both.press("history-restart");
+    let words = both.asked().unwrap().words();
+    assert!(
+        words[1].contains("最旧的 2 份：history-000001，history-000002（共 "),
+        "{words:?}"
+    );
+    assert_eq!(words[2], "删除最旧的 2 份并重新开始");
+    both.agree();
+    both.until(|s| !s.history_is_busy());
+    let word = both.word();
+    assert!(
+        word.contains("history-000005") && word.contains("没有全部删除"),
+        "{word}"
+    );
+    let kept = |n: u8| folder.path().join(KEPT).join(format!("history-{n:06}"));
+    assert!(!kept(1).exists() && kept(2).exists() && kept(3).exists());
 }
 
 #[gpui::test]

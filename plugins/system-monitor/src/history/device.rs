@@ -3,7 +3,7 @@
 //! the history cannot try all the numbers a device might have.
 #![allow(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::hash_map::{Entry, HashMap};
 
 use windows::Win32::Security::Cryptography::*;
 
@@ -52,7 +52,7 @@ pub fn card(plugged: &Plugged, by: By) -> Is {
 /// The numbers of the devices of one history.
 pub struct Keys {
     salt: Salt,
-    known: HashMap<(Kind, Is), Option<u64>>,
+    known: HashMap<(Kind, Is), u64>,
 }
 
 impl Keys {
@@ -67,12 +67,25 @@ impl Keys {
         self.salt == *salt
     }
 
-    /// None when Windows does not make it.
+    /// None when Windows does not make it now. The next time it is tried again.
     pub fn of(&mut self, kind: Kind, is: Is) -> Option<Key> {
-        let (salt, known) = (&self.salt, &mut self.known);
-        let entry = known.entry((kind, is));
-        let id = *entry.or_insert_with_key(|(kind, is)| number(salt, *kind, is));
-        id.map(|id| Key { kind, id })
+        self.of_by(kind, is, number)
+    }
+
+    fn of_by(
+        &mut self,
+        kind: Kind,
+        is: Is,
+        number: impl Fn(&Salt, Kind, &Is) -> Option<u64>,
+    ) -> Option<Key> {
+        let id = match self.known.entry((kind, is)) {
+            Entry::Occupied(known) => *known.get(),
+            Entry::Vacant(new) => {
+                let id = number(&self.salt, kind, &new.key().1)?;
+                *new.insert(id)
+            }
+        };
+        Some(Key { kind, id })
     }
 
     /// Those of devices that are gone need not be known any longer than this.
@@ -141,6 +154,17 @@ mod tests {
         assert!(of(By::Place, 1, refused) != of(By::Place, 2, refused));
         let of = |by, since| card(&plugged("card", since), by);
         assert!(of(By::Place, 1) == of(By::Place, 2) && of(By::Now, 1) != of(By::Now, 2));
+    }
+
+    #[test]
+    fn one_that_was_not_made_is_tried_again() {
+        let mut keys = Keys::new([1; 16]);
+        let is = || Is::Network(5);
+        assert_eq!(keys.of_by(Kind::Network, is(), |_, _, _| None), None);
+        let made = keys.of(Kind::Network, is());
+        assert!(made.is_some());
+        let never = |_: &Salt, _, _: &Is| panic!("it is known");
+        assert_eq!(keys.of_by(Kind::Network, is(), never), made);
     }
 
     #[test]

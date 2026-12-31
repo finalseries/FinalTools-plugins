@@ -152,7 +152,7 @@ impl Keeper {
             Ask::Look { again } => {
                 self.is_seen = true;
                 if again && self.held.is_none() {
-                    (self.shelf, self.shut) = (None, None);
+                    (self.shelf, self.shut, self.again) = (None, None, None);
                 }
                 self.open(at);
             }
@@ -171,7 +171,7 @@ impl Keeper {
                 (self.tell)(Told::Done(number, done));
             }
             Ask::Restart(number, agreed) => {
-                let done = self.restart(agreed.as_deref(), at);
+                let done = self.restart(&agreed, at);
                 note(Event::HistoryRestarted(match done {
                     Err(Fault::NotKept(why)) => why.code(),
                     Err(_) => -1,
@@ -335,12 +335,7 @@ impl Keeper {
         self.open(at);
         while let Some(minute) = self.waiting.pop_front() {
             let (from, long) = (minute.time.minute, u64::from(minute.time.seconds));
-            let shut = self.shut;
-            let done = match &mut self.shelf {
-                Some(_) => self.add(minute),
-                None => Err(Trouble::Shut(shut.unwrap_or(Shut::Busy(Failure::Late)))),
-            };
-            let Err(why) = done else {
+            let Err(why) = self.add(minute) else {
                 self.trouble = None;
                 continue;
             };
@@ -377,7 +372,8 @@ impl Keeper {
     fn add(&mut self, mut minute: Minute) -> Result<(), Trouble> {
         let rule = self.rule();
         let Some(shelf) = &mut self.shelf else {
-            return Err(Trouble::Full);
+            let why = self.shut.unwrap_or(Shut::Busy(Failure::Late));
+            return Err(why.into());
         };
         let run = *self
             .run
@@ -522,21 +518,21 @@ impl Keeper {
         })
     }
 
-    fn restart(&mut self, agreed: Option<&str>, at: Instant) -> Result<Done, Fault> {
+    fn restart(&mut self, agreed: &[String], at: Instant) -> Result<Done, Fault> {
         if !matches!(self.shut, Some(Shut::Locked(_))) {
             return Err(Fault::Changed);
         }
         let aside = Aside(&self.folder);
         let all = aside.all().map_err(|e| Fault::NotKept(e.into()))?;
-        let will_drop = Aside::will_drop(&all).map(|o| o.name.as_str());
-        if will_drop.is_some() && will_drop != agreed {
+        let go = Aside::will_drop(&all);
+        if !go.iter().all(|o| agreed.contains(&o.name)) {
             return Err(Fault::Changed);
         }
         let original = aside.put().map_err(Fault::NotKept)?;
-        aside.drop_oldest();
+        let left = aside.drop_these(go).err();
         (self.shut, self.again, self.trouble) = (None, None, None);
         self.open(at);
-        Ok(Done::Restarted(original))
+        Ok(Done::Restarted(original, left))
     }
 
     /// When [`Keeper::wait`] has something to do.
@@ -999,15 +995,18 @@ mod tests {
             assert_eq!(test.done(), Told::Held(7, Err(Fault::Locked)));
             let agreed = match n {
                 4 => {
-                    test.ask(Ask::Restart(8, None));
+                    test.ask(Ask::Restart(8, Vec::new()));
                     assert_eq!(test.done(), Told::Done(8, Err(Fault::Changed)));
                     assert_eq!(test.now().place, Place::Broken);
-                    Some("history-000001".to_owned())
+                    vec!["history-000001".to_owned()]
                 }
-                _ => None,
+                _ => Vec::new(),
             };
             test.ask(Ask::Restart(9, agreed));
-            assert!(matches!(test.done(), Told::Done(9, Ok(Done::Restarted(_)))));
+            assert!(matches!(
+                test.done(),
+                Told::Done(9, Ok(Done::Restarted(_, None)))
+            ));
             assert_eq!((test.now().place, test.now().stop), (Place::Ready, None));
         }
         let names = |test: &Test| -> Vec<String> {
@@ -1049,6 +1048,27 @@ mod tests {
         assert_eq!((test.now().place, test.now().stop), (Place::Ready, None));
         let after = test.times().split_off(LONG);
         assert_eq!(after, [(1, LONG as u32 + 2, Some(Gap::NotSaved))]);
+    }
+
+    /// It is not waited for the next time when somebody wants to know it now.
+    #[test]
+    fn whoever_looks_again_does_not_wait() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(2);
+        let first = test.temp.0.join(FOLDER).join(shelf::name(0));
+        let mut only = std::fs::OpenOptions::new();
+        let held = only.read(true).share_mode(0).open(first).unwrap();
+        let mut test = test.again();
+        test.ask(Ask::Plan(ON));
+        assert_eq!(test.now().place, Place::Busy(Failure::InUse));
+        drop(held);
+        test.ask(Ask::Look { again: false });
+        assert_eq!(test.now().place, Place::Busy(Failure::InUse));
+        test.ask(Ask::Look { again: true });
+        assert_eq!(test.now().place, Place::Ready);
+        assert_eq!(test.keeper.due(), None);
     }
 
     #[test]

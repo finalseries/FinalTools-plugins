@@ -92,7 +92,8 @@ pub enum Letter {
     Services,
     Links,
     /// Of the files of the history.
-    History(crate::history::view::Got),
+    /// With the number of the one that has read it.
+    History(u64, crate::history::view::Got),
     /// Whether the process somebody wants to go to is still the one that was shown.
     Checked(u64, Result<Identity, Word>),
     RemoteCopied(bool),
@@ -621,7 +622,7 @@ impl Shell {
             Letter::Startup => return self.read_startup(window, cx),
             Letter::Services => return self.read_services(window, cx),
             Letter::Links => return self.read_links(window, cx),
-            Letter::History(got) => return self.history_got(got, cx),
+            Letter::History(of, got) => return self.history_got(of, got, cx),
             Letter::Checked(number, result) => self.checked(number, result, window, cx),
             Letter::RemoteCopied(done) => self.remote_copied(done, cx),
             Letter::RecordsKept(number, kept) => self.startup_kept_read(number, kept),

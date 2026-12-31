@@ -946,7 +946,10 @@ words! {
     HISTORY_RESTART_ASK = "重新开始记录？";
     HISTORY_RESTART_WHAT = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的一份：{}（{}），无法复原。目前保留的有 {} 份，共 {}。";
     HISTORY_RESTART_CONFIRM = "删除最旧的一份并重新开始";
+    HISTORY_RESTART_WHAT_SOME = "会先把现在的历史记录原封不动地另外保留，再从空白开始。原件最多留 3 份，所以会删除最旧的 {} 份：{}（共 {}），无法复原。目前保留的有 {} 份，共 {}。";
+    HISTORY_RESTART_CONFIRM_SOME = "删除最旧的 {} 份并重新开始";
     HISTORY_RESTARTED = "已经重新开始。原件保留在 {}，大小 {}。";
+    HISTORY_RESTARTED_LEFT = "要删除的旧原件没有全部删除，{}。可以在设置里清除。";
     HISTORY_NOT_RESTARTED = "没有重新开始：无法另外保留原件。{}。历史记录和已有的原件都没有改变。";
     HISTORY_ORIGINALS = "保留的历史记录原件";
     HISTORY_ORIGINALS_WHAT = "历史记录损坏或无法辨认时，可以选择另外保留原件再重新开始，最多 3 份。";

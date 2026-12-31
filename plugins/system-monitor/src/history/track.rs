@@ -239,13 +239,18 @@ impl Track {
 
     /// What is at `x`. Of several minutes in one pixel it is the one with the highest value, which is the one that is seen.
     pub fn at(&self, laid: &Laid, x: f32, most: impl Fn(u64) -> f32) -> Option<Spot> {
-        let near = |(from, to): &(f32, f32)| {
-            let more = ((LEAST - (to - from)) / 2.).max(0.);
+        // Only what is drawn wider than it is long can be found beside it.
+        let near = |n: &usize| {
+            let (from, to) = laid[*n];
+            let more = match self.pieces[*n].what {
+                What::Minutes { .. } => 0.,
+                What::Gap(..) | What::Lost => ((LEAST - (to - from)) / 2.).max(0.),
+            };
             (from - more..to + more).contains(&x)
         };
         // A short gap is drawn over what is beside it.
         let is_gap = |n: &usize| matches!(self.pieces[*n].what, What::Gap(..));
-        let mut all = (0..laid.len()).filter(|n| near(&laid[*n]));
+        let mut all = (0..laid.len()).filter(near);
         let first = all.clone().find(is_gap).or(all.next());
         let n = first.or(laid.len().checked_sub(1))?;
         let (piece, (from, to)) = (&self.pieces[n], laid[n]);

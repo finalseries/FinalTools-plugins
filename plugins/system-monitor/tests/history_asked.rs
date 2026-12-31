@@ -277,8 +277,12 @@ fn no_more_than_three_originals_and_the_oldest_goes_with_a_yes() {
             has_said(&person, &before_first(words::HISTORY_RESTARTED))
         );
         let now = originals();
-        assert_eq!(now.len() as u64, n.min(3));
-        assert_eq!(*now.last().unwrap(), format!("history-00000{n}").as_str());
+        // The three newest, and those are what they were.
+        let expected = (n.saturating_sub(2).max(1)..=n).map(|n| format!("history-00000{n}"));
+        assert_eq!(
+            now,
+            expected.map(std::ffi::OsString::from).collect::<Vec<_>>()
+        );
         let first: PathBuf = place
             .data("kept")
             .join(now.last().unwrap())
