@@ -28,8 +28,43 @@ pub struct Kept {
     pub pad: Chosen,
     /// From 0 to 100. None is as loud as it comes.
     pub volume: Option<u8>,
-    /// Without the handheld around a game, which is larger then.
-    pub bare: bool,
+    /// What is around a game, when the person chose it. [`Kept::case`] says what it is.
+    pub case: Option<Case>,
+    /// How it was said before there was more than one handheld. Never set, but kept until another is chosen.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    bare: bool,
+}
+
+impl Kept {
+    pub fn case(&self) -> Case {
+        let before = if self.bare { Case::Bare } else { Case::Drawn };
+        self.case.unwrap_or(before)
+    }
+}
+
+/// What is around a game.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Case {
+    /// The handheld that is drawn here.
+    #[default]
+    Drawn,
+    /// One as it was sold.
+    Photo,
+    /// Nothing: the game is as large as the panel.
+    Bare,
+}
+
+impl Case {
+    pub const ALL: [Case; 3] = [Case::Drawn, Case::Photo, Case::Bare];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Case::Drawn => "画的掌机",
+            Case::Photo => "真机样子",
+            Case::Bare => "不要外壳",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -337,6 +372,23 @@ pub mod tests {
         assert_eq!(folder.read().games["abc"].seconds, 12);
         folder.write(&kept).unwrap();
         assert_eq!(folder.read(), kept);
+    }
+
+    #[test]
+    fn what_was_said_before_there_were_more_handhelds_counts() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0);
+        let says = |text: &str| {
+            fs::write(own.0.join("kept.json"), text).unwrap();
+            // Written again for something else, it is still there.
+            folder.write(&folder.read()).unwrap();
+            folder.read().case()
+        };
+        assert_eq!(says("{}"), Case::Drawn);
+        assert_eq!(says(r#"{ "bare": false }"#), Case::Drawn);
+        assert_eq!(says(r#"{ "bare": true }"#), Case::Bare);
+        assert_eq!(says(r#"{ "bare": true, "case": "photo" }"#), Case::Photo);
+        assert_eq!(says(r#"{ "case": "bare" }"#), Case::Bare);
     }
 
     #[test]

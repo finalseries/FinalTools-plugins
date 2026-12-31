@@ -43,6 +43,8 @@ pub enum News {
         games: Vec<Found>,
         known: BTreeMap<PathBuf, Known>,
         all: bool,
+        /// The search was given up. Another one is later, and may have told its own before this came.
+        old: Arc<AtomicBool>,
     },
     /// A cover was made, or there is none any more.
     Cover(String, Option<Picture>),
@@ -92,7 +94,14 @@ pub fn search(
             }
             !ends.load(Ordering::Relaxed)
         };
-        run(&places, deck.as_ref(), known, &folder, &goes, &news);
+        run(
+            &places,
+            deck.as_ref(),
+            known,
+            &folder,
+            (&goes, &ends),
+            &news,
+        );
     });
     search
 }
@@ -102,7 +111,7 @@ fn run(
     deck: Option<&EmuDeck>,
     mut known: BTreeMap<PathBuf, Known>,
     folder: &Folder,
-    goes: &dyn Fn() -> bool,
+    (goes, ends): (&dyn Fn() -> bool, &Arc<AtomicBool>),
     news: &Mail<News>,
 ) {
     let files = find::all(places);
@@ -119,6 +128,7 @@ fn run(
             games: games.clone(),
             known: known.clone(),
             all,
+            old: ends.clone(),
         });
         games
     };
@@ -296,9 +306,19 @@ mod tests {
         fs::write(place.join("no game.gb"), b"nothing").unwrap();
         let mail = Mail::default();
         let places = [place.clone()];
-        run(&places, None, BTreeMap::new(), &folder, &|| true, &mail);
+        run(
+            &places,
+            None,
+            BTreeMap::new(),
+            &folder,
+            (&|| true, &Arc::default()),
+            &mail,
+        );
         let all = news(&mail, 3);
-        let News::Games { games, known, all } = &all[0] else {
+        let News::Games {
+            games, known, all, ..
+        } = &all[0]
+        else {
             panic!()
         };
         let names: Vec<_> = games.iter().map(|g| (g.name.as_str(), g.shape.0)).collect();
@@ -310,10 +330,19 @@ mod tests {
         // The next time nothing of it is done again. One more file is, and one that went is forgotten.
         fs::write(place.join("gamma.gb"), tiny::gb(3)).unwrap();
         fs::remove_file(place.join("alpha again.gb")).unwrap();
-        run(&places, None, known.clone(), &folder, &|| true, &mail);
+        run(
+            &places,
+            None,
+            known.clone(),
+            &folder,
+            (&|| true, &Arc::default()),
+            &mail,
+        );
         let all = news(&mail, 3);
         let counts = all.iter().filter_map(|n| match n {
-            News::Games { games, known, all } => Some((games.len(), known.len(), *all)),
+            News::Games {
+                games, known, all, ..
+            } => Some((games.len(), known.len(), *all)),
             _ => None,
         });
         assert_eq!(counts.collect::<Vec<_>>(), [(2, 3, false), (3, 4, true)]);
@@ -325,13 +354,27 @@ mod tests {
             how.read(true).share_mode(0);
             how.open(place.join("gamma.gb")).unwrap()
         };
-        run(&places, None, BTreeMap::new(), &folder, &|| true, &mail);
+        run(
+            &places,
+            None,
+            BTreeMap::new(),
+            &folder,
+            (&|| true, &Arc::default()),
+            &mail,
+        );
         let News::Games { games, known, .. } = &news(&mail, 1)[0] else {
             panic!()
         };
         assert_eq!((games.len(), known.len()), (2, 3));
         drop(held);
-        run(&places, None, known.clone(), &folder, &|| true, &mail);
+        run(
+            &places,
+            None,
+            known.clone(),
+            &folder,
+            (&|| true, &Arc::default()),
+            &mail,
+        );
         let News::Games { games, .. } = &news(&mail, 2)[1] else {
             panic!()
         };
@@ -339,7 +382,14 @@ mod tests {
 
         let asked = Cell::new(0);
         let goes = || asked.replace(asked.get() + 1) < 1;
-        run(&places, None, BTreeMap::new(), &folder, &goes, &mail);
+        run(
+            &places,
+            None,
+            BTreeMap::new(),
+            &folder,
+            (&goes, &Arc::default()),
+            &mail,
+        );
         news(&mail, 0);
     }
 
@@ -349,7 +399,16 @@ mod tests {
         let deck = crate::esde::tests::deck(&own);
         let folder = Folder::new(&own.0.join("own"));
         let mail = Mail::default();
-        let look = || run(&[], Some(&deck), BTreeMap::new(), &folder, &|| true, &mail);
+        let look = || {
+            run(
+                &[],
+                Some(&deck),
+                BTreeMap::new(),
+                &folder,
+                (&|| true, &Arc::default()),
+                &mail,
+            )
+        };
         look();
         let all = news(&mail, 3);
         let News::Games { games, all, .. } = &all[0] else {

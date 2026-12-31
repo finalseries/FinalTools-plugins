@@ -13,10 +13,11 @@ use own_window::hosted::LARGE;
 
 use super::consoles::back;
 use super::parts::{self, float, icon, line, main, named, other, On};
+use super::shell::Spot;
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page, LOUD};
 use crate::hands::{key_name, pad_name, Button};
-use crate::kept::Face;
+use crate::kept::{Case, Face};
 use crate::play::{From, BACK};
 use crate::wall::NEAR;
 use crate::when;
@@ -615,7 +616,9 @@ impl Board {
             n => format!("{n} 秒前"),
         };
         let goes = if ago > 0 { "从这里继续" } else { "继续" };
-        let middle = if self.spots {
+        let middle = if self.cases {
+            self.case_row(window, cx)
+        } else if self.spots {
             self.spot_row(window, cx)
         } else {
             layer()
@@ -653,7 +656,7 @@ impl Board {
                     },
                 )
                 .on_click(cx.listener(|b, _, _, cx| {
-                    b.spots = !b.spots;
+                    (b.spots, b.cases) = (!b.spots, false);
                     b.changed(cx);
                 })),
             )
@@ -664,15 +667,8 @@ impl Board {
                 )
             })
             .child(
-                named(
-                    "shell",
-                    parts::shell,
-                    match self.kept.bare {
-                        true => "装上外壳",
-                        false => "收起外壳",
-                    },
-                )
-                .on_click(cx.listener(|b, _, _, cx| b.case(cx))),
+                named("cases", parts::shell, "外壳")
+                    .on_click(cx.listener(|b, _, _, cx| b.open_cases(cx))),
             );
         let right = div()
             .absolute()
@@ -874,6 +870,94 @@ impl Board {
                             )
                             .blur_radius(px(6.))]),
                     ),
+            )
+            .into_any_element()
+    }
+
+    /// What may be around the game, each as it would be.
+    fn case_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(game) = self.game() else {
+            return layer().into_any_element();
+        };
+        const HIGH: f32 = 92.;
+        let small = (HIGH * self.size.0 / self.size.1, HIGH);
+        let ratio = self.games[game].ratio();
+        let of = self.face(game, Face::Cover);
+        let picture = self.faces.get(&of, HIGH * window.scale_factor(), window);
+        let all = Case::ALL.map(|case| {
+            let around = self.around(case, small, ratio);
+            let spot = around.as_ref().map_or(Spot::full(small), |a| a.spot(small));
+            let corners = gpui::Corners::all(px(10.));
+            let bounds = spot.bounds(ratio);
+            let around = around.map(|a| a.paint(bounds, 0, true, corners));
+            let image = picture.clone();
+            let game = canvas(
+                |_, _, _| {},
+                move |whole, (), window, _| {
+                    let mut bounds = bounds;
+                    bounds.origin += whole.origin;
+                    if let Some(image) = image {
+                        let none = gpui::Corners::default();
+                        let _ = window.paint_image(bounds, bounds, none, image, 0, false);
+                    }
+                },
+            );
+            let is = case == self.kept.case();
+            let ring = |strong| {
+                let color = gpui::white().opacity(strong);
+                vec![BoxShadow::new(px(0.), px(0.), color).spread_radius(px(2.5))]
+            };
+            div()
+                .id(case.name())
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .occlude()
+                .on_click(cx.listener(move |b, _, _, cx| b.set_case(case, cx)))
+                .child(
+                    div()
+                        .relative()
+                        .w(px(small.0))
+                        .h(px(small.1))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .bg(rgba(0x000000ff))
+                        .shadow(ring(if is { 1. } else { 0.16 }))
+                        .when(!is, |d| d.hover(|d| d.shadow(ring(0.5))))
+                        .children(around)
+                        .child(layer().child(game.size_full())),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(gpui::white().opacity(if is { 1. } else { 0.7 }))
+                        .child(case.name()),
+                )
+        });
+        layer()
+            .child(
+                div()
+                    .absolute()
+                    .w_full()
+                    .bottom(px(140.))
+                    .flex()
+                    .justify_center()
+                    .gap(px(22.))
+                    .children(all),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .w_full()
+                    .bottom(px(111.))
+                    .text_center()
+                    .text_size(px(11.))
+                    .line_height(px(16.))
+                    .text_color(gpui::white().opacity(0.45))
+                    .child("「真机样子」的图由 mezzb 绘制，来自 libretro，CC BY 4.0"),
             )
             .into_any_element()
     }
