@@ -143,31 +143,55 @@ pub struct EmuDeck {
 }
 
 impl EmuDeck {
+    /// The one of this computer. EmuDeck is in the same place on every one; where its games are, it says itself.
+    pub fn here() -> Option<EmuDeck> {
+        EmuDeck::find(|name| std::env::var_os(name).map(Into::into))
+    }
+
     /// `variable` is an environment variable by its name.
     pub fn find(variable: impl Fn(&str) -> Option<PathBuf>) -> Option<EmuDeck> {
         let new = variable("APPDATA").map(|p| p.join("EmuDeck"));
         let old = variable("USERPROFILE").map(|p| p.join("emudeck"));
         let read = |own: PathBuf| {
-            let settings = fs::read_to_string(own.join("settings.ps1")).ok()?;
-            Some((own, settings))
+            let settings = fs::read(own.join("settings.ps1")).ok()?;
+            Some((own, String::from_utf8_lossy(&settings).into_owned()))
         };
         let (own, settings) = [new, old].into_iter().flatten().find_map(read)?;
         EmuDeck::read(own, &settings)
     }
 
-    /// Only the two lines are looked at: there are passwords for other things in that file.
+    /// Only these lines are looked at: there are passwords for other things in that file.
     fn read(own: PathBuf, settings: &str) -> Option<EmuDeck> {
         let set = |wanted: &str| {
-            let set = settings.lines().find_map(|line| {
+            // It is a script: what is said last counts.
+            settings.lines().rev().find_map(|line| {
                 let (name, value) = line.trim().split_once('=')?;
                 let ours = name.trim().eq_ignore_ascii_case(wanted);
-                ours.then(|| value.trim().trim_matches(['"', '\'']))
-            });
-            set.map(PathBuf::from).filter(|p| p.is_absolute())
+                ours.then(|| value.trim())
+            })
+        };
+        // On a drive of the network it says `$testdrive.ToString() + ":\Emulation\roms"`, and which letter that is elsewhere.
+        let letter = set("$testdrive").and_then(|drive| {
+            let (_, name) = drive.split_once("-Name")?;
+            name.trim_start()
+                .trim_start_matches(['"', '\''])
+                .chars()
+                .next()
+        });
+        let place = |wanted: &str| {
+            let value = set(wanted)?;
+            let path = match value.strip_prefix("$testdrive.ToString()") {
+                Some(rest) => {
+                    let rest = rest.trim_start().strip_prefix('+')?.trim();
+                    format!("{}{}", letter?, rest.trim_matches(['"', '\'']))
+                }
+                None => value.trim_matches(['"', '\'']).into(),
+            };
+            Some(PathBuf::from(path)).filter(|p| p.is_absolute())
         };
         Some(EmuDeck {
-            games: set("$romsPath")?,
-            tools: set("$toolsPath"),
+            games: place("$romsPath")?,
+            tools: place("$toolsPath"),
             own,
         })
     }
@@ -280,5 +304,15 @@ mod tests {
         assert_eq!(read("$romsPath=\"\""), None);
         assert_eq!(read("$romsPath=\"$env:USERPROFILE\\roms\""), None);
         assert_eq!(read("$emulationPath=\"C:\\\""), None);
+        let last = read("$romsPath=\"C:\\a\"\n$romsPath='D:\\b'").unwrap();
+        assert_eq!(last.games, Path::new("D:\\b"));
+        // As it writes it for a drive of the network.
+        let far = r#"$testdrive=New-PSDrive -Name "Z" -PSProvider FileSystem -Root "$VolName"
+$romsPath=$testdrive.ToString() + ":\Emulation\roms"
+$toolsPath=$testdrive.ToString() + ":\Emulation\tools""#;
+        let far_away = read(far).unwrap();
+        assert_eq!(far_away.games, Path::new("Z:\\Emulation\\roms"));
+        assert_eq!(far_away.tools.unwrap(), Path::new("Z:\\Emulation\\tools"));
+        assert_eq!(read(far.split_once('\n').unwrap().1), None);
     }
 }

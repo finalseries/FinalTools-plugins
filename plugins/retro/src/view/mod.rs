@@ -69,6 +69,8 @@ pub enum Page {
     Play,
     Pause,
     Keys,
+    /// How games of other consoles come here.
+    Others,
 }
 
 pub struct Game {
@@ -180,6 +182,8 @@ pub struct Board {
     folder: Folder,
     kept: Kept,
     emudeck: Option<EmuDeck>,
+    /// As it was when the page about it was opened.
+    has_esde: bool,
     test: bool,
 
     pub games: Vec<Game>,
@@ -276,6 +280,7 @@ impl Board {
             folder,
             kept,
             emudeck: begin.emudeck,
+            has_esde: false,
             test: begin.test,
             games: Vec::new(),
             wall: Wall::default(),
@@ -329,7 +334,10 @@ impl Board {
         let Some(stand) = &self.stand else {
             return self.test;
         };
-        let keys = matches!(self.page, Page::Play | Page::Pause | Page::Keys);
+        let keys = matches!(
+            self.page,
+            Page::Play | Page::Pause | Page::Keys | Page::Others
+        );
         let back = keys || self.menu || self.page == Page::Wall && self.goal.zoom != 1.;
         if self.told.replace((back, keys)) != Some((back, keys)) {
             let kind = Kind::Window {
@@ -1096,6 +1104,45 @@ impl Board {
         self.changed(cx);
     }
 
+    // ---- the other consoles
+
+    fn open_others(&mut self, cx: &mut Context<Self>) {
+        (self.page, self.menu, self.said) = (Page::Others, false, None);
+        self.look_again(cx);
+    }
+
+    /// EmuDeck may have been installed just now, or a game put into its folders.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        if !self.test {
+            self.emudeck = EmuDeck::here();
+        }
+        self.has_esde = self.emudeck.as_ref().is_some_and(esde::is_there);
+        self.look_for_games();
+        self.changed(cx);
+    }
+
+    fn close_others(&mut self, cx: &mut Context<Self>) {
+        self.page = Page::Wall;
+        self.changed(cx);
+    }
+
+    /// The other consoles that there are games of, and how many. The one with the most first.
+    pub fn others_there(&self) -> Vec<(&str, usize)> {
+        let mut count: BTreeMap<&str, usize> = BTreeMap::new();
+        for away in self.games.iter().filter_map(|g| g.found.away.as_ref()) {
+            *count.entry(&away.console).or_default() += 1;
+        }
+        let mut count: Vec<_> = count.into_iter().collect();
+        count.sort_by_key(|c| std::cmp::Reverse(c.1));
+        count
+    }
+
+    fn open_outside(&mut self, what: &str, cx: &mut Context<Self>) {
+        if !self.test && !esde::open(what) {
+            self.say("没能打开", cx);
+        }
+    }
+
     fn keys(&self) -> Keys {
         let reach = lock(&self.reach);
         if self.asks.pad {
@@ -1236,6 +1283,11 @@ impl Board {
                     self.close_keys(cx);
                 }
                 cx.notify();
+            }
+            Page::Others => {
+                if matches!(key, "escape" | "backspace" | "enter") {
+                    self.close_others(cx);
+                }
             }
         }
     }

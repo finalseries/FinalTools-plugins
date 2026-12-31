@@ -506,6 +506,38 @@ fn keys_are_chosen_and_kept(cx: &mut TestAppContext) {
     assert!(Folder::new(&own.0.join("own")).read().keys.is_empty());
 }
 
+/// Whoever has no EmuDeck, or not all of it, is told what to do next; and what was done is seen without leaving.
+#[gpui::test]
+fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    let mut person = Person::with(&own, None, cx);
+    person.does(|b, cx| b.open_others(cx));
+    assert!(person.is(|b| b.page == Page::Others && !b.has_esde));
+    // Typing does not lead away, as on the page with the keys.
+    person.types("a");
+    assert_eq!(person.is(|b| b.page), Page::Others);
+    let esde = deck.own.join("EmulationStation-DE");
+    let aside = own.0.join("aside");
+    fs::rename(&esde, &aside).unwrap();
+    let found = deck.clone();
+    person.does(|b, cx| {
+        b.emudeck = Some(found);
+        b.look_again(cx);
+    });
+    person.until(|b| b.done);
+    assert!(person.is(|b| !b.has_esde && b.others_there().is_empty()));
+    fs::rename(&aside, &esde).unwrap();
+    person.does(|b, cx| b.look_again(cx));
+    person.until(|b| b.done && !b.games.is_empty());
+    assert!(person.is(|b| b.has_esde));
+    let first = person.is(|b| b.others_there()[0].1);
+    assert_eq!(first, 2);
+    assert_eq!(person.is(|b| b.others_there().len()), 4);
+    person.press("escape");
+    assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
 #[gpui::test]
 fn games_of_other_consoles_go_to_their_emulator(cx: &mut TestAppContext) {
     let own = Temporary::new();

@@ -1,5 +1,6 @@
 //! Pictures of the window, for looking at it: drawn by the graphics card as they would be in the panel, and never on the screen.
-//! `FT_GAMES` is a folder with games, for none are in this repository. Without it `FT_DECK` is wanted.
+//! `FT_GAMES` is a folder with games, for none are in this repository. Without it, those of an EmuDeck in
+//! `FT_DECK`; without both, the page about EmuDeck.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -219,6 +220,30 @@ async fn all(folder: PathBuf, games: PathBuf, cx: &mut AsyncApp) {
     println!("a picture of the wall: {:?}", sum / 60);
 }
 
+/// The page about the other consoles, from nothing to all of it.
+async fn ways(folder: PathBuf, cx: &mut AsyncApp) {
+    let (kept, own) = (Temporary::new(), Temporary::new());
+    let deck = crate::esde::tests::deck(&own);
+    let look = Look::new(&kept, folder, cx).await;
+    let shows = |deck: Option<crate::find::EmuDeck>| {
+        move |b: &mut Board, cx: &mut Context<Board>| {
+            b.emudeck = deck;
+            b.open_others(cx);
+        }
+    };
+    look.shoot("ways-first", cx).await;
+    look.shows("ways-none", shows(None), cx).await;
+    let mut other = deck.clone();
+    other.own = own.0.join("without");
+    look.shows("ways-no-esde", shows(Some(other)), cx).await;
+    let games = own.0.join("roms");
+    std::fs::rename(&games, own.0.join("aside")).unwrap();
+    look.shows("ways-no-games", shows(Some(deck.clone())), cx)
+        .await;
+    std::fs::rename(own.0.join("aside"), &games).unwrap();
+    look.shows("ways-all", shows(Some(deck)), cx).await;
+}
+
 /// With the games of other consoles: `FT_DECK` is a folder like that of `APPDATA`, with an EmuDeck in it.
 async fn others(folder: PathBuf, cx: &mut AsyncApp) {
     let kept = Temporary::new();
@@ -260,7 +285,8 @@ fn pictures() {
             cx.spawn(async move |cx| {
                 match games {
                     Some(games) => all(folder, games, cx).await,
-                    None => others(folder, cx).await,
+                    None if std::env::var_os("FT_DECK").is_some() => others(folder, cx).await,
+                    None => ways(folder, cx).await,
                 }
                 cx.update(|cx| cx.quit());
             })

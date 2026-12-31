@@ -457,6 +457,11 @@ fn art(media: &Path, within: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Whether EmuDeck has ES-DE. It asks the person whether they want it.
+pub fn is_there(deck: &EmuDeck) -> bool {
+    Desk::of(deck).is_some_and(|desk| !desk.systems().is_empty())
+}
+
 /// All games of ES-DE's that are not played in the panel.
 pub fn games(deck: &EmuDeck) -> Vec<Game> {
     let Some(desk) = Desk::of(deck) else {
@@ -701,15 +706,25 @@ pub fn start(deck: &EmuDeck, system: &str, rom: &Path) -> Result<(), String> {
 /// No black window for what has only words to say. A program with a window of its own has it all the same.
 const NO_WINDOW: u32 = 0x0800_0000;
 
+/// Opens a folder, or a page in the browser, as if it were clicked.
+pub fn open(what: &str) -> bool {
+    outlive(&mut click(what), NO_WINDOW).spawn().is_ok()
+}
+
+fn windows() -> PathBuf {
+    std::env::var_os("SystemRoot").unwrap_or_default().into()
+}
+
+fn click(what: &str) -> Command {
+    let mut command = Command::new(windows().join("explorer.exe"));
+    // It takes what is after a comma for something else, but not between two marks.
+    command.raw_arg(format!("\"{what}\""));
+    command
+}
+
 fn command(deck: &EmuDeck, start: Start) -> Command {
-    let windows = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_default());
     match start {
-        Start::Open(path) => {
-            let mut command = Command::new(windows.join("explorer.exe"));
-            // It takes what is after a comma for something else, but not between two marks.
-            command.raw_arg(format!("\"{}\"", path.display()));
-            command
-        }
+        Start::Open(path) => click(&text(&path)),
         Start::Run {
             program,
             with,
@@ -718,7 +733,7 @@ fn command(deck: &EmuDeck, start: Start) -> Command {
             let mut command = match script(deck, &program) {
                 Some(script) => {
                     let shell = r"System32\WindowsPowerShell\v1.0\powershell.exe";
-                    let mut command = Command::new(windows.join(shell));
+                    let mut command = Command::new(windows().join(shell));
                     // As EmuDeck's own links do; it is for this one script.
                     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
                     command.arg(script);
@@ -1106,7 +1121,7 @@ pub mod tests {
     #[test]
     #[ignore = "looks at the EmuDeck of this computer"]
     fn mine() {
-        let deck = EmuDeck::find(|name| std::env::var_os(name).map(Into::into)).unwrap();
+        let deck = EmuDeck::here().unwrap();
         let desk = Desk::of(&deck).unwrap();
         println!("{} consoles", desk.systems().len());
         for game in games(&deck) {

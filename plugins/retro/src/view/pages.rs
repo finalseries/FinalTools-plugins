@@ -78,6 +78,7 @@ impl Render for Board {
             Page::Play => self.over_play(),
             Page::Pause => self.pause(window, cx),
             Page::Keys => self.keys_page(cx),
+            Page::Others => self.others_page(cx),
         };
         // All that shows covers has asked for them.
         let more = self.faces.end(window);
@@ -196,6 +197,10 @@ impl Board {
                             .child(
                                 other("folder", parts::grid, Some("选择文件夹…".into()), On::Game)
                                     .on_click(cx.listener(|b, _, _, cx| b.choose(true, cx))),
+                            )
+                            .child(
+                                other("others", parts::pad, Some("其他主机…".into()), On::Game)
+                                    .on_click(cx.listener(|b, _, _, cx| b.open_others(cx))),
                             ),
                     )
                     .child(
@@ -348,6 +353,7 @@ impl Board {
         lines.push(("keys", "按键…", Board::open_keys));
         lines.push(("files", "添加游戏…", |b, cx| b.choose(false, cx)));
         lines.push(("folder", "添加文件夹…", |b, cx| b.choose(true, cx)));
+        lines.push(("others", "其他主机…", Board::open_others));
         lines.push(("away", "从游戏库移除", Board::remove));
         let lines = lines.into_iter().map(|(id, words, does)| {
             line(id, words).on_click(cx.listener(move |board, _, _, cx| does(board, cx)))
@@ -1031,6 +1037,194 @@ impl Board {
             )
             .into_any_element()
     }
+}
+
+/// Where EmuDeck is had from.
+const EMUDECK: &str = "https://www.emudeck.com/";
+
+/// The other consoles: what is there for them, and what is still to be done.
+impl Board {
+    fn others_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let there = self.others_there();
+        let count: usize = there.iter().map(|c| c.1).sum();
+        let deck = self.emudeck.as_ref();
+        let done = [deck.is_some(), self.has_esde, count > 0];
+        let next = done.iter().position(|d| !d);
+        let (head, words): (_, SharedString) = match next {
+            Some(0) => (
+                "把其他主机的游戏也放上来",
+                "PSP、PS2、NDS……照下面做一次，以后自动出现".into(),
+            ),
+            Some(1) => (
+                "找到 EmuDeck 了，还差 ES-DE",
+                "主机、封面和用哪个模拟器，都从 ES-DE 读".into(),
+            ),
+            Some(_) if !self.done => ("已接上 EmuDeck", "正在读取游戏…".into()),
+            Some(_) => ("已接上 EmuDeck", "放进游戏，就会出现在墙上".into()),
+            None => (
+                "已接上 EmuDeck",
+                format!("{count} 个游戏在墙上，新放进去的下次打开就会出现").into(),
+            ),
+        };
+        let games = deck.map(|d| d.games.to_string_lossy().into_owned());
+        let consoles = || {
+            let all = there.iter().map(|(name, n)| format!("{name}（{n}）"));
+            all.collect::<Vec<_>>().join("、")
+        };
+        let steps: [(&str, SharedString); 3] = [
+            (
+                "安装 EmuDeck",
+                match &games {
+                    Some(games) => format!("已找到，游戏文件夹是 {games}").into(),
+                    None => "它会装好各台主机的模拟器。装在哪个磁盘都能找到".into(),
+                },
+            ),
+            (
+                "在 EmuDeck 里装 ES-DE 和模拟器",
+                match done[1] {
+                    true => "已找到 ES-DE".into(),
+                    false => {
+                        "打开 Manage Emulators，安装 EmulationStation-DE 和要用的模拟器".into()
+                    }
+                },
+            ),
+            (
+                "把游戏放进对应主机的文件夹",
+                match done[2] {
+                    true => consoles().into(),
+                    false => "比如 PSP 的游戏放进 roms\\psp，PS2 的放进 roms\\ps2".into(),
+                },
+            ),
+        ];
+        let row = |n: usize, (name, words): (&'static str, SharedString)| {
+            let now = next == Some(n);
+            let mark = div()
+                .size(px(32.))
+                .flex_none()
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .font_family(DISPLAY)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(15.));
+            let mark = match done[n] {
+                true => mark
+                    .bg(theme::accent())
+                    .child(icon(parts::check, 19., gpui::white())),
+                false if now => mark
+                    .bg(theme::ink())
+                    .text_color(theme::paper())
+                    .child((n + 1).to_string()),
+                false => mark.bg(theme::well()).child((n + 1).to_string()),
+            };
+            div()
+                .h(px(82.))
+                .pl(px(22.))
+                .pr(px(20.))
+                .flex()
+                .items_center()
+                .gap(px(16.))
+                .when(n > 0, |d| d.border_t_1().border_color(theme::line()))
+                .child(mark)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(16.))
+                                .line_height(px(23.))
+                                .child(name),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .line_height(px(20.))
+                                .text_color(theme::dim())
+                                .truncate()
+                                .child(words),
+                        ),
+                )
+                .when(!done[n] && !now, |d| d.opacity(0.55))
+        };
+        let [first, second, third] = steps;
+        let first = row(0, first).when(!done[0], |d| {
+            d.child(
+                small("get", "打开官网")
+                    .on_click(cx.listener(|b, _, _, cx| b.open_outside(EMUDECK, cx))),
+            )
+        });
+        let third = row(2, third).when_some(games.filter(|_| done[1]), |d, games| {
+            d.child(
+                small("roms", "打开文件夹")
+                    .on_click(cx.listener(move |b, _, _, cx| b.open_outside(&games, cx))),
+            )
+        });
+        layer()
+            .bg(theme::ground())
+            .rounded_b(px(round(self.size)))
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .mt(px((self.size.1 - LARGE.1) * 0.5 + 62.))
+                    .text_center()
+                    .child(title(30.).child(head))
+                    .child(
+                        div()
+                            .mt(px(4.))
+                            .text_size(px(14.5))
+                            .text_color(theme::dim())
+                            .child(words),
+                    ),
+            )
+            .child(
+                div()
+                    .mt(px(28.))
+                    .w(px(680.))
+                    .rounded(px(22.))
+                    .bg(theme::key())
+                    .shadow(vec![
+                        BoxShadow::new(px(0.), px(6.), theme::shade()).blur_radius(px(16.)),
+                        BoxShadow::new(px(0.), px(0.), theme::line()).spread_radius(px(0.5)),
+                    ])
+                    .child(first)
+                    .child(row(1, second))
+                    .child(third),
+            )
+            .child(
+                link("again", "重新检查")
+                    .left(px(44.))
+                    .on_click(cx.listener(|b, _, _, cx| b.look_again(cx))),
+            )
+            .child(
+                link("done", "完成")
+                    .right(px(44.))
+                    .on_click(cx.listener(|b, _, _, cx| b.close_others(cx))),
+            )
+            .into_any_element()
+    }
+}
+
+/// A button in a row.
+fn small(id: &'static str, words: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(34.))
+        .px(px(16.))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(px(14.))
+        .bg(theme::well())
+        .hover(|d| d.bg(theme::well_on()))
+        .active(|d| d.opacity(0.75))
+        .child(words)
 }
 
 /// Where the buttons are on the keys page.
