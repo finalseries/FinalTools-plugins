@@ -416,6 +416,77 @@ fn from_the_beginning_nothing_is_lost(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn fresh_games_match_whole_paths_in_large_selections(cx: &mut TestAppContext) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let own = Temporary::new();
+    let mut person = Person::new(&own, cx);
+    person.does(|b, _| {
+        let odd = PathBuf::from(OsString::from_wide(&[0xd800]));
+        let paths = [
+            r"C:\games\a.gb",
+            r"C:\games\z.gb",
+            r"C:\games2\a.gb",
+            r"C:\Games\a.gb",
+            r"D:\one.gb",
+            r"relative\a.gb",
+            r"\\server\share\a.gb",
+            r"\\?\C:\games\a.gb",
+        ];
+        let extra = (0..24).map(|i| PathBuf::from(format!(r"E:\{i}.gb")));
+        let paths = paths
+            .map(PathBuf::from)
+            .into_iter()
+            .chain([odd.join("a.gb")])
+            .chain(extra.clone());
+        for (i, path) in paths.enumerate() {
+            b.kept.known.insert(
+                path,
+                crate::kept::Known {
+                    size: 1,
+                    changed: 0,
+                    id: (i < 9).then(|| i.to_string()),
+                    gba: false,
+                },
+            );
+        }
+        let away = crate::library::Found {
+            id: "away".into(),
+            name: String::new(),
+            path: r"C:\games\psx\disc".into(),
+            shape: (4, 3),
+            away: Some(crate::esde::Away {
+                system: "psx".into(),
+                console: String::new(),
+                art: None,
+            }),
+        };
+        // The nested selection must not hide later siblings under the same root.
+        b.fresh = [
+            r"C:\games\a.gb",
+            "C:/games/.",
+            r"D:\one.gb",
+            "relative",
+            r"\\server\share",
+            r"\\?\C:\games",
+        ]
+        .map(PathBuf::from)
+        .to_vec();
+        b.fresh.push(odd);
+        let expected = std::collections::BTreeSet::from(
+            ["0", "1", "4", "5", "6", "7", "8", "away"].map(String::from),
+        );
+        assert_eq!(b.fresh_games([&away].into_iter()), expected);
+        b.fresh.extend(extra);
+        b.fresh.push("C:/games".into());
+        assert_eq!(b.fresh_games([&away].into_iter()), expected);
+        b.fresh.push(PathBuf::new());
+        assert_eq!(b.fresh_games([&away].into_iter()).len(), 10);
+    });
+}
+
+#[gpui::test]
 fn games_that_are_given_are_found_wherever_they_are(cx: &mut TestAppContext) {
     let own = Temporary::new();
     let place = games(&own, 2);

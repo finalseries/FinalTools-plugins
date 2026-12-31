@@ -515,7 +515,28 @@ impl Board {
 
     /// The games in what the person has just given. `all`: those that there are now.
     fn fresh_games<'a>(&self, all: impl Iterator<Item = &'a Found>) -> BTreeSet<String> {
-        let is_fresh = |path: &PathBuf| self.fresh.iter().any(|f| path.starts_with(f));
+        if self.fresh.is_empty() {
+            return BTreeSet::new();
+        }
+        // Sorting only pays off when both the selection and the library are sizeable.
+        let games = self.kept.known.len().max(all.size_hint().0);
+        let mut roots: Vec<&PathBuf> = Vec::new();
+        if self.fresh.len() >= 16 && games >= 16 {
+            roots.extend(&self.fresh);
+            roots.sort_unstable();
+            // In component order a folder is followed by all its descendants.
+            // Drop them so only the last root at or before a path can match.
+            roots.dedup_by(|path, root| path.starts_with(root));
+        }
+        let is_fresh = |path: &PathBuf| {
+            if roots.is_empty() {
+                return self.fresh.iter().any(|f| path.starts_with(f));
+            }
+            let end = roots.partition_point(|root| *root <= path);
+            roots[..end]
+                .last()
+                .is_some_and(|root| path.starts_with(root))
+        };
         let known = self.kept.known.iter().filter(|(path, _)| is_fresh(path));
         let known = known.filter_map(|(_, k)| k.id.clone());
         let away = all.filter(|f| f.away.is_some() && is_fresh(&f.path));
