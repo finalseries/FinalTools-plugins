@@ -153,9 +153,20 @@ fn group(line: &str) -> Op {
 /// This program has let go of them within five seconds: nobody but this test has any left.
 fn are_let_go<'a>(of: impl IntoIterator<Item = &'a Made>) {
     let of: Vec<_> = of.into_iter().collect();
-    until("end of all handles", seconds(5), || {
-        (handles_of_ours(&of) == 1).then_some(())
-    });
+    has_the_only_ones(&of, seconds(5));
+}
+
+/// Within that time this test has the only handles to them. Where not all could be looked at, that is not known.
+fn has_the_only_ones(of: &[&Made], long: Duration) {
+    let end = Instant::now() + long;
+    loop {
+        let most = handles_of_ours(of);
+        if matches!(most, Ok(1)) {
+            return;
+        }
+        assert!(Instant::now() < end, "handles to one of them: {most:?}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A handle that was kept would be found, in this program and in the plug-in.
@@ -165,9 +176,8 @@ fn a_handle_that_is_kept_is_found() {
     let person = open(&place, "list");
     let all: Vec<_> = (0..3).map(|_| Made::new()).collect();
     let all: Vec<_> = all.iter().collect();
-    until("only those of this test", LONG, || {
-        (handles_of_ours(&all) == 1).then_some(())
-    });
+    has_the_only_ones(&all, LONG);
+    let most = || until("a look at all", LONG, || handles_of_ours(&all).ok());
     for pid in [std::process::id(), person.pid] {
         // SAFETY: the handles live, and what is put into the process is taken out again.
         unsafe {
@@ -178,9 +188,9 @@ fn a_handle_that_is_kept_is_found() {
             let same = DUPLICATE_SAME_ACCESS;
             DuplicateHandle(me, of, to, &mut there, 0, false, same).unwrap();
             CloseHandle(of).unwrap();
-            assert!(handles_of_ours(&all) >= 2, "in {pid}");
+            assert!(most() >= 2, "in {pid}");
             pause(1500);
-            assert!(handles_of_ours(&all) >= 2, "in {pid}");
+            assert!(most() >= 2, "in {pid}");
             let mut back = HANDLE::default();
             let close = DUPLICATE_CLOSE_SOURCE | same;
             DuplicateHandle(to, there, me, &mut back, 0, false, close).unwrap();

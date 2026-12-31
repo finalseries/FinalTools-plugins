@@ -442,6 +442,8 @@ fn fails(source: &str, wishes: &Wishes) {
         .ok()
         .and_then(|l| l.parse().ok())
         .unwrap_or(9);
+    // Where there is no window at all, as on a desktop made for this test, Windows says that it could not list them.
+    let _window = Sample::new("windows=one");
     let mut watch = Watch::new(SECOND);
     let depends = |name: &str| hangs_on(source).iter().any(|s| name.starts_with(s));
     // A card that sleeps, or a processor that was not there, is missing without this.

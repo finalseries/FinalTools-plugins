@@ -10,7 +10,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::core::{w, Error, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -532,7 +532,9 @@ const PLUGIN: &str = "system-monitor-plugin.exe";
 ///
 /// Those of others are not counted: Windows keeps some for a while, and there is other software that opens every process there is
 /// and takes many seconds to let go of two thousand.
-pub fn handles_of_ours(of: &[&Made]) -> u32 {
+///
+/// An error is what kept it from being looked at, which says nothing about how many there are: it is to be asked again.
+pub fn handles_of_ours(of: &[&Made]) -> windows::core::Result<u32> {
     windows::core::link!("ntdll.dll" "system" fn NtQuerySystemInformation(class: i32, to: *mut Entry, long: u32, needed: *mut u32) -> NTSTATUS);
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
@@ -577,32 +579,38 @@ pub fn handles_of_ours(of: &[&Made]) -> u32 {
 
     let mut counts: HashMap<u32, u32> = of.iter().map(|m| (m.id(), 0)).collect();
     let mut opened: HashMap<usize, Option<HANDLE>> = HashMap::new();
-    let ours = ours();
+    let ours = ours()?;
+    // Whatever comes of it, what is opened is closed.
+    let mut could = Ok(());
     let is_ours = |e: &&Entry| e.kind == of_process && ours.contains(&(e.pid as u32));
     for e in all.iter().filter(is_ours) {
-        let from = *opened
-            .entry(e.pid)
-            .or_insert_with(|| open_ours(e.pid as u32));
+        let from = *opened.entry(e.pid).or_insert_with(|| {
+            open_ours(e.pid as u32).unwrap_or_else(|e| {
+                could = Err(e);
+                None
+            })
+        });
         let Some(from) = from else { continue };
         let mut same = HANDLE::default();
-        // SAFETY: the handles live, but for that of the other process: without it this is an error, and it has let go of it. What
-        // is made here is closed here.
+        // SAFETY: the handles live, but for that of the other process: without it this is an error. What is made here is closed
+        // here.
         unsafe {
             let (to, right) = (GetCurrentProcess(), PROCESS_QUERY_LIMITED_INFORMATION.0);
             let handle = HANDLE(e.handle as *mut _);
-            if DuplicateHandle(
-                from,
-                handle,
-                to,
-                &mut same,
-                right,
-                false,
-                Default::default(),
-            )
-            .is_ok()
-            {
-                counts.entry(GetProcessId(same)).and_modify(|n| *n += 1);
-                CloseHandle(same).unwrap();
+            let how = Default::default();
+            match DuplicateHandle(from, handle, to, &mut same, right, false, how) {
+                Ok(()) => {
+                    let pid = GetProcessId(same);
+                    if pid == 0 {
+                        could = Err(Error::from_thread());
+                    }
+                    counts.entry(pid).and_modify(|n| *n += 1);
+                    CloseHandle(same).unwrap();
+                }
+                // It has let go of it, or has ended and has none any more.
+                Err(e) if e.code() == ERROR_INVALID_HANDLE.to_hresult() => {}
+                Err(_) if WaitForSingleObject(from, 0) == WAIT_OBJECT_0 => {}
+                Err(e) => could = Err(e),
             }
         }
     }
@@ -610,12 +618,13 @@ pub fn handles_of_ours(of: &[&Made]) -> u32 {
         // SAFETY: opened below, and closed once.
         unsafe { CloseHandle(from).unwrap() };
     }
+    could?;
     assert!(counts.values().all(|n| *n > 0), "not all of them are found");
-    counts.into_values().max().unwrap()
+    Ok(counts.into_values().max().unwrap())
 }
 
 /// This test, and all that run of the plug-in that it has started, or that those have.
-fn ours() -> Vec<u32> {
+fn ours() -> windows::core::Result<Vec<u32>> {
     use windows::Win32::System::Diagnostics::ToolHelp::*;
     let mut one = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
@@ -624,7 +633,7 @@ fn ours() -> Vec<u32> {
     let mut plugins = Vec::new();
     // SAFETY: the structure is of the length said; the handle is closed by `Owned`.
     unsafe {
-        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).unwrap();
+        let list = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)?;
         let list = windows::core::Owned::new(list);
         let mut next = Process32FirstW(*list, &mut one);
         while next.is_ok() {
@@ -634,6 +643,11 @@ fn ours() -> Vec<u32> {
             }
             next = Process32NextW(*list, &mut one);
         }
+        // Any other end of it is not the end of the list.
+        next.or_else(|e| match e.code() == ERROR_NO_MORE_FILES.to_hresult() {
+            true => Ok(()),
+            false => Err(e),
+        })?;
     }
     let mut ours = vec![std::process::id()];
     let mut n = 0;
@@ -643,15 +657,15 @@ fn ours() -> Vec<u32> {
         ours.extend(below);
         n += 1;
     }
-    ours
+    Ok(ours)
 }
 
-/// One of [`ours`], so that its handles can be looked at.
-fn open_ours(pid: u32) -> Option<HANDLE> {
+/// One of [`ours`], so that its handles can be looked at. None where it has ended since: nobody has that number.
+fn open_ours(pid: u32) -> windows::core::Result<Option<HANDLE>> {
+    let rights = PROCESS_DUP_HANDLE | PROCESS_SYNCHRONIZE;
     // SAFETY: the handle is closed by whoever asks.
-    match unsafe { OpenProcess(PROCESS_DUP_HANDLE, false, pid) } {
-        Err(e) if e.code() == E_ACCESSDENIED => panic!("{pid} cannot be looked into"),
-        // It may have ended since.
-        opened => opened.ok(),
+    match unsafe { OpenProcess(rights, false, pid) } {
+        Err(e) if e.code() == ERROR_INVALID_PARAMETER.to_hresult() => Ok(None),
+        opened => opened.map(Some),
     }
 }
