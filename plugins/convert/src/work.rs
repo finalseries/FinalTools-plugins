@@ -18,7 +18,7 @@ const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be done, on the ring, in the menu and in the panel, and what it is called there and after "已转成", or
 /// after "已" if it stays of its kind.
-const ALL: [(To, &str, &str); 28] = [
+const ALL: [(To, &str, &str); 35] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -47,6 +47,13 @@ const ALL: [(To, &str, &str); 28] = [
     (To::Turned(180), "180°", "旋转 180°"),
     (To::Turned(45), "45°", "旋转 45°"),
     (To::Bare, "清除拍摄信息", "清除拍摄信息"),
+    (To::Webp, "WebP", "WebP"),
+    (To::Avif, "AVIF", "AVIF"),
+    (To::Heic, "HEIC", "HEIC"),
+    (To::Ico, "ICO 图标", "ICO"),
+    (To::GifPicture, "GIF", "GIF"),
+    (To::Bmp, "BMP", "BMP"),
+    (To::Svg, "SVG", "SVG"),
 ];
 
 pub fn number(to: To) -> u8 {
@@ -117,6 +124,8 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Pdf => ("PDF", "", 270),
         To::Pages => ("PDF", "拆成单页", 270),
         To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => return None,
+        To::Webp | To::Avif | To::Heic | To::Ico => return None,
+        To::GifPicture | To::Bmp | To::Svg => return None,
     })
 }
 
@@ -308,6 +317,9 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         }
         .into(),
         Failed::Damaged => "文件不完整或已损坏".into(),
+        Failed::NoHeif => {
+            "这台电脑还不能做 HEIC：在微软商店安装「HEIF 图像扩展」和「HEVC 视频扩展」后再试".into()
+        }
         Failed::TooLarge => "太大了，处理不了".into(),
         Failed::Unfit => "这种文件不能这样处理".into(),
         Failed::Moves => "是动图，压缩后会不动".into(),

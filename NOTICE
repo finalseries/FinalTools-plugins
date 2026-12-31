@@ -9,7 +9,8 @@ License. None of its code or pictures is used.
 What plugins/convert has in File Explorer's right-click menu, and for which files, follows
 Flect (https://github.com/Ko7ayuki/Flect), Apache License 2.0. None of its code is used.
 
-FFmpeg (https://ffmpeg.org) converts films and sounds for plugins/convert. It is not in
+FFmpeg (https://ffmpeg.org) converts films and sounds for plugins/convert, and makes
+WebP and AVIF pictures. It is not in
 this repository or in any package: after the user agrees, the plug-in fetches the build of
 gyan.dev from https://github.com/GyanD/codexffmpeg, under the GNU General Public License
 version 3, puts its license next to it, and runs it as a program of its own.

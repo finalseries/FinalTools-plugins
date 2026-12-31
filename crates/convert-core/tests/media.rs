@@ -238,3 +238,48 @@ fn it_tells_how_far_it_is_and_stops_at_once() {
     assert!(took.as_millis() < 1500, "{took:?}");
     assert_eq!(room.names(), ["a.mov", "a.webm"]);
 }
+
+#[test]
+#[ignore = "takes FFmpeg"]
+fn a_picture_becomes_a_webp_and_an_avif() {
+    let room = Room::new();
+    let photo = room.folder.join("a.jpg");
+    fs::copy("../../testdata/photo.jpg", &photo).unwrap();
+    let clear = room.folder.join("b.png");
+    let half =
+        image::RgbaImage::from_fn(161, 91, |x, _| image::Rgba([200, 40, 90, (x + 50) as u8]));
+    half.save(&clear).unwrap();
+    for (to, name) in [(To::Webp, "webp"), (To::Avif, "avif")] {
+        for file in [&photo, &clear] {
+            let begun = Instant::now();
+            let made = room.all(file, to).0.unwrap();
+            assert!(made.extension().is_some_and(|e| e == name));
+            let bytes = fs::metadata(&made).unwrap().len();
+            println!("{name} {bytes} bytes after {:?}", begun.elapsed());
+            // Of an AVIF Windows does not say what can be seen through, and it mistakes the colours
+            // somewhat, those of files made by others as well.
+            let back = room.folder.join("back.png");
+            let both = "[0:v:0][0:v:1]alphamerge";
+            let mut read = Command::new(&room.program);
+            read.args(["-v", "error", "-y", "-i"]).arg(&made);
+            if to == To::Avif && *file == clear {
+                read.args(["-filter_complex", both]);
+            }
+            let read = read.args(["-frames:v", "1"]).arg(&back).output().unwrap();
+            assert!(read.status.success(), "{read:?}");
+            let (was, is) = (image::open(file).unwrap(), image::open(&back).unwrap());
+            assert_eq!((was.width(), was.height()), (is.width(), is.height()));
+            let (was, is) = (was.into_rgba8(), is.into_rgba8());
+            let far: u64 = was
+                .iter()
+                .zip(is.iter())
+                .map(|(a, b)| u64::from(a.abs_diff(*b)))
+                .sum();
+            let far = far as f64 / was.len() as f64;
+            println!("  {far:.2} away");
+            assert!(far < 4.0, "{name}: {far}");
+        }
+    }
+    let film = room.put("c.mp4", 0.2, PLAIN);
+    assert!(matches!(room.all(&film, To::Webp).0, Err(Failed::Unfit)));
+}

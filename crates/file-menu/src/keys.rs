@@ -14,7 +14,7 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, REG_OPTION_VOLATILE, REG_SZ, RRF_RT_REG_SZ,
 };
 
-use crate::{Group, Item, Owner, What, When, MOST};
+use crate::{Group, Item, Owner, What, When};
 
 const CLASSES: &str = r"Software\Classes";
 const FILES: &str = "SystemFileAssociations";
@@ -68,7 +68,7 @@ fn own(owner: &Owner, groups: &[Group]) -> Vec<Key> {
         let shell = format!(r"{root}\{name}\shell");
         all.push(Key::new(format!(r"{root}\{name}")));
         all.push(Key::new(shell.clone()));
-        for (n, item) in items.iter().take(MOST).enumerate() {
+        for (n, item) in items.iter().enumerate() {
             // They are shown in the order of these names. The program is told the name of what was chosen.
             let (key, more) = match &item.what {
                 What::Do(number) => (format!("{n:02}-{number}"), None),
@@ -112,8 +112,12 @@ fn own(owner: &Owner, groups: &[Group]) -> Vec<Key> {
 fn entry(owner: &Owner, group: &Group, extension: &str) -> ([String; 2], Key) {
     let file = format!(r"{FILES}\.{extension}");
     let shell = format!(r"{file}\shell");
-    let mut one = Key::new(format!(r"{shell}\{}", owner.key))
-        .with("MUIVerb", owner.title.clone())
+    let (key, title) = match &group.title {
+        None => (owner.key.to_owned(), &owner.title),
+        Some(title) => (format!("{}.{}", owner.key, group.name), title),
+    };
+    let mut one = Key::new(format!(r"{shell}\{key}"))
+        .with("MUIVerb", title.clone())
         .with("MultiSelectModel", "Player")
         .with(
             "ExtendedSubCommandsKey",
@@ -299,6 +303,7 @@ mod tests {
         };
         let group = Group {
             name: "Picture",
+            title: None,
             extensions: vec!["jpg"],
             items: vec![
                 Item::more("Into", vec![Item::new("PNG", 7).not(&["png", "apng"])]),
@@ -333,5 +338,13 @@ mod tests {
         assert_eq!(one.path, r"SystemFileAssociations\.jpg\shell\Some.Files");
         let list = ("ExtendedSubCommandsKey", text(r"Some.Files\Picture"));
         assert!(one.values.contains(&list));
+        let group = Group {
+            title: Some("More".into()),
+            ..group
+        };
+        let (_, one) = entry(&owner, &group, "jpg");
+        let path = r"SystemFileAssociations\.jpg\shell\Some.Files.Picture";
+        assert_eq!(one.path, path);
+        assert!(one.values.contains(&("MUIVerb", text("More"))));
     }
 }

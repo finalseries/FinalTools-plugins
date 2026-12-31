@@ -5,6 +5,7 @@
 //!
 //! - `bare`: takes away what is noted about a picture;
 //! - `picture`: decodes and encodes with Windows' own codecs, a few rows at a time;
+//! - `still`: writes pictures of a few other kinds;
 //! - `render`: the pages of a PDF as pictures, drawn by Windows;
 //! - `book`: writes PDFs: from pictures, from several, one for each page;
 //! - `media`: sound and moving pictures, by FFmpeg;
@@ -30,6 +31,7 @@ mod picture;
 mod place;
 #[allow(unsafe_code)]
 mod render;
+mod still;
 mod words;
 
 use std::fmt;
@@ -114,6 +116,18 @@ pub enum To {
     /// A web page that is one file.
     Html,
     Text,
+    /// A picture, for which FFmpeg is needed.
+    Webp,
+    Avif,
+    /// A picture, for which Windows needs an extension.
+    Heic,
+    /// A picture in all sizes Windows asks for.
+    Ico,
+    /// One that does not move, of a picture.
+    GifPicture,
+    Bmp,
+    /// The picture in a frame for programs that draw.
+    Svg,
     /// A picture of the same kind in fewer bytes, and in no more than so many megabytes.
     Smaller(Option<u8>),
     /// A picture in so many hundredths of its width and height.
@@ -134,7 +148,10 @@ impl To {
     /// Whether FFmpeg does it.
     pub fn takes_ffmpeg(self) -> bool {
         use To::*;
-        matches!(self, Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac)
+        matches!(
+            self,
+            Mp4 | Webm | Gif | Mp3 | M4a | Wav | Flac | Webp | Avif
+        )
     }
 
     fn extension(self) -> &'static str {
@@ -153,6 +170,13 @@ impl To {
             To::Markdown => "md",
             To::Html => "html",
             To::Text => "txt",
+            To::Webp => "webp",
+            To::Avif => "avif",
+            To::Heic => "heic",
+            To::Ico => "ico",
+            To::GifPicture => "gif",
+            To::Bmp => "bmp",
+            To::Svg => "svg",
             // That of its original.
             To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => "",
         }
@@ -231,6 +255,8 @@ pub enum Failed {
     Unknown,
     /// Part of it is missing or makes no sense.
     Damaged,
+    /// Windows has nothing here that makes a HEIC.
+    NoHeif,
     /// It has more dots or bytes than are taken.
     TooLarge,
     /// This is not done with files of its kind.
@@ -264,6 +290,7 @@ impl fmt::Display for Failed {
         match self {
             Failed::Unknown => write!(f, "not a kind of file that can be read here"),
             Failed::Damaged => write!(f, "damaged"),
+            Failed::NoHeif => write!(f, "no encoder for HEIC"),
             Failed::TooLarge => write!(f, "too large"),
             Failed::Unfit => write!(f, "not for files of this kind"),
             Failed::Moves => write!(f, "moves"),
@@ -354,6 +381,12 @@ pub fn convert(
             let result = go.on().and_then(|()| match (to.takes_ffmpeg(), ffmpeg) {
                 (false, _) => each(path, to, &go),
                 (_, None) => Err(Failed::NoFfmpeg),
+                (_, Some(program)) if matches!(to, To::Webp | To::Avif) => {
+                    let one = first(path)?;
+                    place::file(&[path], to.extension(), &go, |out| {
+                        media::picture(program, &one, to, out, &go)
+                    })
+                }
                 (_, Some(program)) => place::file(&[path], to.extension(), &go, |out| {
                     media::make(program, path, to, out, &go, &part)
                 }),
@@ -366,7 +399,8 @@ pub fn convert(
     let at_once = match to {
         To::Mp4 | To::Webm | To::Gif => 1,
         // All of a picture is in memory, more than once.
-        To::Smaller(_) | To::Turned(_) => 2,
+        To::Smaller(_) | To::Turned(_) | To::Webp | To::Avif => 2,
+        To::GifPicture | To::Bmp | To::Ico => 2,
         _ => AT_ONCE,
     };
     let threads = cores.clamp(1, at_once).min(files.len());
@@ -395,8 +429,26 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
                 Ok(std::fs::write(to, &made)?)
             })
         }
-        (_, To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare) => Err(Failed::Unfit),
-        (Kind::Picture, To::Png | To::Jpg) => pictures(path, to, go),
+
+        (Kind::Picture, To::Png | To::Jpg | To::Heic) => pictures(path, to, go),
+        (Kind::Picture, To::Ico | To::GifPicture | To::Bmp | To::Svg) => {
+            let from = picture::read(path)?;
+            place::several(path, to.extension(), from.count(), go, |n, out| {
+                still::save(&from.open(n)?, to, out)
+            })
+        }
+        (
+            _,
+            To::Smaller(_)
+            | To::Scaled(_)
+            | To::Turned(_)
+            | To::Bare
+            | To::Heic
+            | To::Ico
+            | To::GifPicture
+            | To::Bmp
+            | To::Svg,
+        ) => Err(Failed::Unfit),
         (Kind::Picture, _) => {
             let mut book = book::Book::new();
             picture::read(path)?.each(go, |one| book.picture(one))?;
@@ -413,6 +465,14 @@ fn each(path: &Path, to: To, go: &Go) -> Result<PathBuf> {
                 book.save(to)
             })
         }
+    }
+}
+
+/// The only one in it, or the first of its pages.
+fn first(path: &Path) -> Result<picture::Picture> {
+    match kind(path) {
+        Some(Kind::Picture) => picture::read(path)?.open(0),
+        _ => Err(Failed::Unfit),
     }
 }
 

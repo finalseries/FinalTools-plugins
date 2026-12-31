@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
-use file_menu::{Group, Item, Menu, Owner, MOST_FILES};
+use file_menu::{Group, Item, Menu, Owner, MOST, MOST_FILES};
 use windows::core::{Interface, HSTRING, PCSTR, PWSTR};
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED};
@@ -34,14 +34,34 @@ fn groups() -> Vec<Group> {
         Item::new("甲", 1).not(&["ftmenua"]),
         Item::new("乙", 2).not(&["ftmenub"]),
     ];
-    vec![Group {
-        name: "Test",
-        extensions: vec!["ftmenua", "ftmenub"],
-        items: vec![
-            Item::more("转成", into),
-            Item::new("很大", 300).over(1024).line(),
-        ],
-    }]
+    vec![
+        Group {
+            name: "Test",
+            title: None,
+            extensions: vec!["ftmenua", "ftmenub"],
+            items: vec![
+                Item::more("转成", into),
+                Item::new("很大", 300).over(1024).line(),
+            ],
+        },
+        full(0),
+    ]
+}
+
+/// As many as there may be, and so many more. One is not for these files.
+fn full(more: u16) -> Group {
+    let list = |n: u16| {
+        let each = (0..3 + more).map(|m| Item::new(format!("{n}{m}"), 10 * n + m));
+        Item::more(format!("第{n}"), each.collect())
+    };
+    let mut items: Vec<_> = (1..5).map(list).collect();
+    items.insert(0, Item::new("没有", 9).not(&["ftmenuc"]));
+    Group {
+        name: "Full",
+        title: Some("菜单 test 二".into()),
+        extensions: vec!["ftmenuc"],
+        items,
+    }
 }
 
 /// The labels below the entry, and what comes of choosing `choose`.
@@ -66,7 +86,7 @@ fn menu(files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
                 }
                 let label = String::from_utf16_lossy(&text[..item.cch as usize]);
                 // Of others' entries nothing is asked.
-                if above.is_empty() && label != owner().title {
+                if above.is_empty() && !label.starts_with(&owner().title) {
                     continue;
                 }
                 let label = format!("{above}/{label}");
@@ -159,6 +179,9 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     };
     assert!(reg(&["add", others, "/f"]));
 
+    let none = Menu::start(owner(), vec![full(1)], |_, _| {});
+    assert!(none.is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidInput));
+
     let (chosen, told) = channel();
     let begun = Instant::now();
     let started = Menu::start(owner(), groups(), move |files, number| {
@@ -182,6 +205,13 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     let (files, number) = next();
     println!("{} files after {:?}", files.len(), begun.elapsed());
     assert_eq!((files, number), (long(&many[1..]), 1));
+    // Explorer says nothing of those there is no room for.
+    let third = write(&folder, "三.ftmenuc".into(), 10);
+    assert_eq!(full(0).count("ftmenuc"), MOST);
+    let shown = menu(std::slice::from_ref(&third), Some("42"));
+    assert_eq!(shown.len(), MOST - 4, "{shown:?}");
+    assert_eq!(shown.last().unwrap(), "/菜单 test 二/第4/42");
+    assert_eq!(next(), (long(&[third]), 42));
     // Should this be more one day, `MOST_FILES` and what the person is told are to be changed.
     assert!(menu(&many, None).is_empty());
 
@@ -190,6 +220,7 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     assert!(!is_there("FinalTools.MenuTest"));
     assert!(!is_there(r"CLSID\{5b1f1c0e-7f0a-4c6e-9a51-3f7e2b8c4d11}"));
     assert!(!is_there(r"SystemFileAssociations\.ftmenua"));
+    assert!(!is_there(r"SystemFileAssociations\.ftmenuc"));
     assert!(!is_there(
         r"SystemFileAssociations\.ftmenub\shell\FinalTools.MenuTest"
     ));

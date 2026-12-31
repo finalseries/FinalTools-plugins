@@ -1093,3 +1093,101 @@ fn a_photo_without_its_notes_looks_the_same() {
     );
     assert_eq!(seen(&made), seen(&photo));
 }
+
+#[test]
+fn a_picture_becomes_an_icon_a_bitmap_a_gif_and_a_drawing() {
+    let room = Room::new();
+    let photo = room.put("a.jpg", make::jpeg(&Dots::corners((600, 400)), None));
+    let clear = Png {
+        clear: true,
+        ..Png::default()
+    };
+    let drawn = room.put("b.png", make::png(&Dots::corners((40, 30)), clear));
+
+    for to in [To::Bmp, To::GifPicture] {
+        let made = made(&photo, to);
+        assert_eq!(seen(&made).dimensions(), (600, 400));
+        has_corners(&made, &format!("{to:?}"));
+    }
+    // What is seen in part of a GIF is seen in full or not at all, and in a bitmap it is on white.
+    let gif = seen(&made(&drawn, To::GifPicture));
+    assert!(gif.pixels().all(|p| matches!(p.0[3], 0 | 255)));
+    let (was, is) = (seen(&drawn), seen(&made(&drawn, To::Bmp)));
+    for (was, is) in was.pixels().zip(is.pixels()) {
+        let on = |c: u8| 255 - ((255 - u32::from(c)) * u32::from(was.0[3]) / 255) as u8;
+        assert!(near(is.0, [on(was.0[0]), on(was.0[1]), on(was.0[2]), 255]));
+    }
+
+    let bytes = fs::read(made(&photo, To::Ico)).unwrap();
+    let sides: Vec<u8> = bytes[6..6 + 16 * 6].chunks(16).map(|e| e[0]).collect();
+    assert_eq!((bytes[4], &sides[..]), (6, &[0, 128, 64, 48, 32, 16][..]));
+    for (n, side) in [256_u32, 128, 64, 48, 32, 16].into_iter().enumerate() {
+        // Each by itself, as a file with no other.
+        let entry = &bytes[6 + 16 * n..][..16];
+        let number = |at: usize| u32::from_le_bytes(entry[at..at + 4].try_into().unwrap()) as usize;
+        let mut one = vec![0, 0, 1, 0, 1, 0];
+        one.extend(&entry[..12]);
+        one.extend(22_u32.to_le_bytes());
+        one.extend(&bytes[number(12)..][..number(8)]);
+        let icon = image::load_from_memory_with_format(&one, image::ImageFormat::Ico);
+        let icon = icon.unwrap().into_rgba8();
+        assert_eq!(icon.dimensions(), (side, side));
+        assert_eq!(icon.get_pixel(side / 2, 0).0[3], 0, "{side}");
+        let quarter = icon.get_pixel(side / 4, side / 2 - side / 5).0;
+        assert!(near(quarter, RED), "{side}: {quarter:?}");
+    }
+    // It is not made larger than it was.
+    let bytes = fs::read(made(&drawn, To::Ico)).unwrap();
+    assert_eq!((bytes[4], bytes[6]), (2, 32));
+
+    let svg = fs::read_to_string(made(&photo, To::Svg)).unwrap();
+    assert!(svg.contains("viewBox=\"0 0 600 400\"") && svg.contains("data:image/jpeg;base64,/9j/"));
+    let svg = fs::read_to_string(made(&drawn, To::Svg)).unwrap();
+    assert!(svg.contains("data:image/png;base64,iVBOR"));
+}
+
+#[test]
+fn colours_of_other_screens_are_those_of_this_one_where_they_cannot_be_said() {
+    let room = Room::new();
+    // One that every Windows has, in which red is green and green is red.
+    let mut profile =
+        fs::read(r"C:\Windows\System32\spool\drivers\color\sRGB Color Space Profile.icm").unwrap();
+    // Windows takes one that says it is that of sRGB for it, whatever is in it.
+    profile[48..56].fill(0);
+    for n in 0..u32::from_be_bytes(profile[128..132].try_into().unwrap()) as usize {
+        let name = &mut profile[132 + 12 * n..][..4];
+        match &*name {
+            b"rXYZ" => name.copy_from_slice(b"gXYZ"),
+            b"gXYZ" => name.copy_from_slice(b"rXYZ"),
+            _ => {}
+        }
+    }
+    let mut bytes = Vec::new();
+    let mut encoder = jpeg_encoder::Encoder::new(&mut bytes, 100);
+    encoder.add_icc_profile(&profile).unwrap();
+    let green = [60_u8, 200, 100].repeat(32 * 32);
+    encoder
+        .encode(&green, 32, 32, jpeg_encoder::ColorType::Rgb)
+        .unwrap();
+    let file = room.put("a.jpg", bytes);
+    let is = seen(&made(&file, To::Bmp)).get_pixel(9, 9).0;
+    assert!(near(is, [200, 60, 100, 255]), "{is:?}");
+}
+
+#[test]
+fn a_heic_is_made_where_windows_can() {
+    let room = Room::new();
+    let photo = room.put(
+        "a.jpg",
+        make::jpeg(&Dots::corners((600, 400)), Some(&notes())),
+    );
+    let heic = match all(&[photo], To::Heic).remove(0).1 {
+        Ok(path) => path,
+        Err(Failed::NoHeif) => return println!("no encoder here"),
+        Err(e) => panic!("{e}"),
+    };
+    println!("{} bytes", fs::metadata(&heic).unwrap().len());
+    let bytes = fs::read(&heic).unwrap();
+    println!("day {}", bytes.windows(10).any(|w| w == b"2026:12:30"));
+    has_corners(&made(&heic, To::Png), "back from a HEIC");
+}

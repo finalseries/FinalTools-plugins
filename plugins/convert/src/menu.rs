@@ -7,7 +7,9 @@ use file_menu::{Group, Item, Menu, Owner};
 
 use crate::work::{into as said, label, number};
 
-pub const TITLE: &str = "文件工具";
+pub const TITLE: &str = "FinalTools";
+/// Beside it, for what has too many formats to have all below one entry.
+const INTO: &str = "FinalTools 转换";
 const KEY: &str = "FinalTools.Files";
 const CLASS: u128 = 0x7c3e9d52_41b8_4f0a_9a6d_d2b05e8f1c34;
 
@@ -52,8 +54,15 @@ fn groups() -> Vec<Group> {
         vec![
             other(To::Jpg, JPG),
             other(To::Png, &["png"]),
-            item(To::Pdf),
-            item(To::OnePdf).line(),
+            other(To::Webp, &["webp"]),
+            other(To::Avif, &["avif"]),
+            other(To::Heic, &["heic", "heif"]),
+            item(To::Ico),
+            other(To::GifPicture, &["gif"]),
+            other(To::Bmp, &["bmp", "dib"]),
+            item(To::Svg),
+            item(To::Pdf).line(),
+            item(To::OnePdf),
         ]
     };
     let changes = || {
@@ -83,6 +92,7 @@ fn groups() -> Vec<Group> {
     };
     let group = |name, kind, items| Group {
         name,
+        title: None,
         extensions: extensions(kind).to_vec(),
         items,
     };
@@ -92,30 +102,36 @@ fn groups() -> Vec<Group> {
         of.iter().filter(|e| !not.contains(e)).copied().collect()
     };
     let bare = || item(To::Bare).line();
-    let mut full = vec![into(pictures()), smaller()];
+    let mut full = vec![smaller()];
     full.extend(changes());
     full.push(bare());
-    let mut noted = vec![into(pictures())];
-    noted.extend(changes());
+    let mut noted = Vec::from(changes());
     noted.push(bare());
-    let mut plain = vec![into(pictures())];
-    plain.extend(changes());
 
     vec![
         Group {
+            name: "Into",
+            title: Some(INTO.into()),
+            extensions: extensions(Picture).to_vec(),
+            items: pictures(),
+        },
+        Group {
             name: "Picture",
+            title: None,
             extensions: SMALLER.to_vec(),
             items: full,
         },
         Group {
             name: "Photo",
+            title: None,
             extensions: rest(&BARE, &SMALLER),
             items: noted,
         },
         Group {
             name: "Plain",
+            title: None,
             extensions: rest(extensions(Picture), &BARE),
-            items: plain,
+            items: changes().into(),
         },
         group(
             "Pdf",
@@ -170,7 +186,7 @@ mod tests {
     use crate::work::numbered;
 
     fn count(items: &[Item]) -> usize {
-        assert!(!items.is_empty() && items.len() <= MOST);
+        assert!(!items.is_empty());
         let each = |i: &Item| match &i.what {
             What::Do(n) => {
                 assert!(numbered(*n as u8)
@@ -183,9 +199,10 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_of_file_has_one_menu_and_each_entry_does_what_it_says() {
+    fn every_kind_of_file_has_a_menu_and_each_entry_does_what_it_says() {
         let groups = groups();
-        let mut all: Vec<_> = groups.iter().flat_map(|g| g.extensions.clone()).collect();
+        let main = groups.iter().filter(|g| g.title.is_none());
+        let mut all: Vec<_> = main.flat_map(|g| g.extensions.clone()).collect();
         let had = all.len();
         all.sort_unstable();
         all.dedup();
@@ -202,7 +219,10 @@ mod tests {
             assert!(extensions(kind).iter().all(|e| all.contains(e)), "{kind:?}");
         }
         for group in &groups {
-            println!("{}: {}", group.name, count(&group.items));
+            let most = group.extensions.iter().map(|e| group.count(e)).max();
+            println!("{}: {} {most:?}", group.name, count(&group.items));
+            // Explorer says nothing of the rest.
+            assert!(most.is_some_and(|m| m <= MOST), "{}", group.name);
         }
     }
 }

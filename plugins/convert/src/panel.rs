@@ -77,7 +77,7 @@ pub fn of(look: &Look) -> Tree {
     }
     if look.asks > 0 {
         let what = format!(
-            "这是免费的开源程序，视频和音频由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
+            "这是免费的开源程序，视频、音频、WebP 和 AVIF 由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
         );
         let children = vec![
             button(FETCH, "下载并开始转", true),

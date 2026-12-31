@@ -18,7 +18,8 @@ mod serve;
 
 use std::path::PathBuf;
 
-/// Explorer shows no more of one list.
+/// Explorer shows no more below one entry, in all of its lists together, and says nothing of the rest. Those with a list count,
+/// and those that are not shown for a file do not.
 pub const MOST: usize = 16;
 /// With more files than these Explorer leaves out every entry that has a list, whoever it is of. Only a DLL in Explorer could
 /// change that.
@@ -42,9 +43,26 @@ pub struct Owner {
 pub struct Group {
     /// Letters and digits, for each group others.
     pub name: &'static str,
+    /// For one that has an entry of its own beside that of the owner's title: what that is called.
+    pub title: Option<String>,
     /// Without the dot, in lower case.
     pub extensions: Vec<&'static str>,
     pub items: Vec<Item>,
+}
+
+impl Group {
+    /// How many there are at most for a file with this at the end of its name.
+    pub fn count(&self, extension: &str) -> usize {
+        fn count(items: &[Item], extension: &str) -> usize {
+            let shown = items.iter().filter(|i| !i.when.not.contains(&extension));
+            let each = shown.map(|i| match &i.what {
+                What::Do(_) => 1,
+                What::More(items) => 1 + count(items, extension),
+            });
+            each.sum()
+        }
+        count(&self.items, extension)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -111,12 +129,17 @@ pub struct Menu {
 }
 
 impl Menu {
-    /// `chosen` is told of the files and the number, on a thread of its own that Explorer waits for: it is to hand them on.
+    /// Not with more than [`MOST`] below one entry. `chosen` is told of the files and the number, on a thread of its own that Explorer waits for: it is to hand them on.
     pub fn start(
         owner: Owner,
         groups: Vec<Group>,
         chosen: impl Fn(Vec<PathBuf>, u16) + Send + 'static,
     ) -> std::io::Result<Menu> {
+        let is_full = |g: &Group| g.extensions.iter().any(|e| g.count(e) > MOST);
+        if let Some(group) = groups.iter().find(|g| is_full(g)) {
+            let why = format!("more than {MOST} entries: {}", group.name);
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+        }
         serve::start(owner, groups, Box::new(chosen)).map(|_link| Menu { _link })
     }
 }
