@@ -254,17 +254,26 @@ unsafe fn listen(what: u16, how: RAWINPUTDEVICE_FLAGS, ring: HWND) -> Result<()>
 
 /// The window of this process that hears the keyboard. There is one at most, whoever asked last.
 fn who_hears_keys() -> Option<HWND> {
-    let mut all = [RAWINPUTDEVICE::default(); 16];
-    let mut room = all.len() as u32;
     let each = size_of::<RAWINPUTDEVICE>() as u32;
-    // SAFETY: no more is written than there is room for.
-    let count = unsafe { GetRegisteredRawInputDevices(Some(all.as_mut_ptr()), &mut room, each) };
-    // With more than that it is not known, and taken for another's.
-    let Some(all) = all.get(..count as usize) else {
-        return Some(HWND::default());
-    };
-    let keys = all.iter().find(|d| (d.usUsagePage, d.usUsage) == (1, KEYS));
-    keys.map(|d| d.hwndTarget)
+    let mut needs = 0;
+    // SAFETY: only the number is asked for.
+    unsafe { GetRegisteredRawInputDevices(None, &mut needs, each) };
+    loop {
+        let mut all = vec![RAWINPUTDEVICE::default(); needs as usize + 1];
+        let had = all.len() as u32;
+        needs = had;
+        // SAFETY: no more is written than there is room for.
+        let count =
+            unsafe { GetRegisteredRawInputDevices(Some(all.as_mut_ptr()), &mut needs, each) };
+        if let Some(all) = all.get(..count as usize) {
+            let keys = all.iter().find(|d| (d.usUsagePage, d.usUsage) == (1, KEYS));
+            return keys.map(|d| d.hwndTarget);
+        }
+        if needs <= had {
+            // It is not for want of room. What is not known is taken for another's.
+            return Some(HWND::default());
+        }
+    }
 }
 
 /// Whether the ring hears the keyboard. Another window that does keeps it, and then Esc is only asked for.
@@ -1090,6 +1099,23 @@ mod tests {
             assert!(!later());
             assert_eq!(who_hears_keys(), Some(after));
             listen(KEYS, RIDEV_REMOVE, HWND::default()).unwrap();
+
+            // However much else is listened to.
+            let many: Vec<_> = (1..=40)
+                .map(|n| RAWINPUTDEVICE {
+                    usUsagePage: 0xFF00,
+                    usUsage: n,
+                    dwFlags: RIDEV_INPUTSINK,
+                    hwndTarget: after,
+                })
+                .collect();
+            RegisterRawInputDevices(&many, size_of::<RAWINPUTDEVICE>() as u32).unwrap();
+            begins();
+            target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(ring));
+            CTRL.store(false, SeqCst);
+            assert!(!later());
+            assert_eq!(who_hears_keys(), None);
 
             // Mouse messages may come before the timer.
             begins();
