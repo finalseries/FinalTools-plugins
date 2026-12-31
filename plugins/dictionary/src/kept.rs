@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::kinds::Accent;
+use crate::kinds::{Accent, Term, Tongue};
 
 const VERSION: u64 = 1;
 pub const MAX_STARRED: usize = 5000;
@@ -27,13 +27,35 @@ pub struct Note {
     pub meaning: String,
     /// In Unix seconds.
     pub at: u64,
+    /// The word is Japanese.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ja: bool,
 }
 
 impl Note {
-    fn new(word: &str, meaning: &str, at: u64) -> Option<Note> {
-        let word = line(word, MAX_WORD);
+    fn new(word: &Term, meaning: &str, at: u64) -> Option<Note> {
+        let ja = word.tongue == Tongue::Japanese;
+        let word = line(&word.text, MAX_WORD);
         let meaning = line(meaning, MAX_MEANING);
-        (!word.is_empty()).then_some(Note { word, meaning, at })
+        (!word.is_empty()).then_some(Note {
+            word,
+            meaning,
+            at,
+            ja,
+        })
+    }
+
+    pub fn term(&self) -> Term {
+        let tongue = if self.ja {
+            Tongue::Japanese
+        } else {
+            Tongue::English
+        };
+        Term::new(&self.word, tongue)
+    }
+
+    fn is(&self, word: &Term) -> bool {
+        self.ja == (word.tongue == Tongue::Japanese) && self.word == line(&word.text, MAX_WORD)
     }
 }
 
@@ -45,6 +67,13 @@ enum KeptAccent {
     Us,
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "Tongue", rename_all = "snake_case")]
+enum KeptTongue {
+    English,
+    Japanese,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Kept {
@@ -53,6 +82,9 @@ pub struct Kept {
     pub online: bool,
     #[serde(with = "KeptAccent")]
     pub accent: Accent,
+    /// What Chinese is looked up in.
+    #[serde(with = "KeptTongue")]
+    pub to: Tongue,
     /// What is looked up is put among those seen.
     pub remember: bool,
     starred: Vec<Note>,
@@ -65,6 +97,7 @@ impl Default for Kept {
             v: VERSION,
             online: true,
             accent: Accent::Us,
+            to: Tongue::English,
             remember: true,
             starred: Vec::new(),
             seen: Vec::new(),
@@ -108,7 +141,7 @@ impl Kept {
     /// Whether the word is starred now: there is no room for more than [`MAX_STARRED`], and none is dropped for it.
     /// One that was starred before stays as it is.
     #[must_use]
-    pub fn star(&mut self, word: &str, meaning: &str, at: u64) -> bool {
+    pub fn star(&mut self, word: &Term, meaning: &str, at: u64) -> bool {
         if self.is_starred(word) {
             return true;
         }
@@ -118,30 +151,30 @@ impl Kept {
         fits
     }
 
-    pub fn unstar(&mut self, word: &str) {
-        let word = line(word, MAX_WORD);
-        self.starred.retain(|n| n.word != word);
+    pub fn unstar(&mut self, word: &Term) {
+        self.starred.retain(|n| !n.is(word));
     }
 
-    pub fn is_starred(&self, word: &str) -> bool {
-        let word = line(word, MAX_WORD);
-        self.starred.iter().any(|n| n.word == word)
+    pub fn is_starred(&self, word: &Term) -> bool {
+        self.starred.iter().any(|n| n.is(word))
     }
 
     /// What was kept of a word: of the starred first, which are kept until the person lets go of them.
-    pub fn note(&self, word: &str) -> Option<&Note> {
-        let word = line(word, MAX_WORD);
+    pub fn note(&self, word: &Term) -> Option<&Note> {
+        let ja = word.tongue == Tongue::Japanese;
+        let word = line(&word.text, MAX_WORD);
         let seen = self.seen.iter().filter(|n| !n.meaning.is_empty());
         let mut all = self.starred.iter().chain(seen);
-        all.find(|n| n.word.eq_ignore_ascii_case(&word))
+        all.find(|n| n.ja == ja && n.word.eq_ignore_ascii_case(&word))
     }
 
     /// Does nothing unless they are to be remembered.
-    pub fn saw(&mut self, word: &str, meaning: &str, at: u64) {
+    pub fn saw(&mut self, word: &Term, meaning: &str, at: u64) {
         let Some(note) = Note::new(word, meaning, at).filter(|_| self.remember) else {
             return;
         };
-        self.seen.retain(|n| n.word != note.word);
+        self.seen
+            .retain(|n| (&n.word, n.ja) != (&note.word, note.ja));
         self.seen.insert(0, note);
         self.seen.truncate(MAX_SEEN);
     }
@@ -207,6 +240,10 @@ fn time(at: u64, east: i64) -> String {
 mod tests {
     use super::*;
 
+    fn en(word: &str) -> Term {
+        Term::new(word, Tongue::English)
+    }
+
     fn words(notes: &[Note]) -> Vec<&str> {
         notes.iter().map(|n| n.word.as_str()).collect()
     }
@@ -217,10 +254,32 @@ mod tests {
         assert_eq!(kept, Kept::default());
         assert!(kept.online && kept.remember && kept.accent == Accent::Us);
         (kept.online, kept.accent) = (false, Accent::Uk);
-        assert!(kept.star("love", "n. 爱", 5));
-        kept.saw("quota", "n. 配额", 6);
+        assert!(kept.star(&en("love"), "n. 爱", 5));
+        kept.saw(&en("quota"), "n. 配额", 6);
         assert_eq!(Kept::read(&kept.record()), Ok(kept));
         assert_eq!(Kept::read(br#"{"v":1}"#), Ok(Kept::default()));
+    }
+
+    #[test]
+    fn a_word_of_two_languages_is_two_words() {
+        let ja = |word: &str| Term::new(word, Tongue::Japanese);
+        let mut kept = Kept {
+            to: Tongue::Japanese,
+            ..Kept::default()
+        };
+        kept.saw(&en("手紙"), "toilet paper", 1);
+        kept.saw(&ja("手紙"), "てがみ · 名 信", 2);
+        assert!(kept.star(&ja("手紙"), "てがみ · 名 信", 3));
+        assert_eq!(words(kept.seen()), ["手紙", "手紙"]);
+        assert!(kept.is_starred(&ja("手紙")) && !kept.is_starred(&en("手紙")));
+        assert_eq!(kept.note(&en("手紙")).unwrap().meaning, "toilet paper");
+        assert_eq!(kept.starred()[0].term(), ja("手紙"));
+        assert_eq!(Kept::read(&kept.record()), Ok(kept.clone()));
+        kept.unstar(&en("手紙"));
+        assert_eq!(kept.starred().len(), 1);
+        // From before there was Japanese.
+        let old = br#"{"v":1,"starred":[{"word":"love","meaning":"","at":5}]}"#;
+        assert_eq!(Kept::read(old).unwrap().starred()[0].term(), en("love"));
     }
 
     #[test]
@@ -244,36 +303,36 @@ mod tests {
     #[test]
     fn a_word_is_starred_once_and_the_latest_is_first() {
         let mut kept = Kept::default();
-        assert!(kept.star("one", "一", 1));
-        assert!(kept.star(" two\r\nwords ", "二\n\t个 ", 2));
-        assert!(kept.star("one", "壹", 3), "it stays where it is");
+        assert!(kept.star(&en("one"), "一", 1));
+        assert!(kept.star(&en(" two\r\nwords "), "二\n\t个 ", 2));
+        assert!(kept.star(&en("one"), "壹", 3), "it stays where it is");
         assert_eq!(words(kept.starred()), ["two words", "one"]);
         assert_eq!(kept.starred()[0].meaning, "二 个");
         assert_eq!(
             (kept.starred()[1].meaning.as_str(), kept.starred()[1].at),
             ("一", 1)
         );
-        assert!(kept.is_starred("two\nwords") && !kept.is_starred("One"));
-        kept.unstar("two  words");
+        assert!(kept.is_starred(&en("two\nwords")) && !kept.is_starred(&en("One")));
+        kept.unstar(&en("two  words"));
         assert_eq!(words(kept.starred()), ["one"]);
-        assert!(!kept.star(" \n", "nothing", 4));
+        assert!(!kept.star(&en(" \n"), "nothing", 4));
     }
 
     #[test]
     fn those_seen_move_to_the_front_and_the_oldest_go() {
         let mut kept = Kept::default();
         for n in 0..MAX_SEEN as u64 + 1 {
-            kept.saw(&format!("w{n}"), "", n);
+            kept.saw(&en(&format!("w{n}")), "", n);
         }
         assert_eq!(kept.seen().len(), MAX_SEEN);
         assert_eq!(kept.seen().last().unwrap().word, "w1");
-        kept.saw("w1", "found", 900);
+        kept.saw(&en("w1"), "found", 900);
         assert_eq!(kept.seen().len(), MAX_SEEN);
-        assert_eq!(kept.seen()[0], Note::new("w1", "found", 900).unwrap());
+        assert_eq!(kept.seen()[0], Note::new(&en("w1"), "found", 900).unwrap());
         assert_eq!(kept.seen().last().unwrap().word, "w2");
         kept.forget_seen();
         kept.remember = false;
-        kept.saw("quiet", "", 901);
+        kept.saw(&en("quiet"), "", 901);
         assert!(kept.seen().is_empty());
     }
 
@@ -281,7 +340,7 @@ mod tests {
     fn full_lists_fit_what_the_host_takes_and_no_star_is_dropped() {
         // Four bytes a character is the most, more than an escaped quote or stroke.
         let long = "𠀀".repeat(MAX_MEANING + 50);
-        let note = |n: usize| Note::new(&format!("{n:05}{long}"), &long, u64::MAX).unwrap();
+        let note = |n: usize| Note::new(&en(&format!("{n:05}{long}")), &long, u64::MAX).unwrap();
         let mut kept = Kept {
             starred: (0..MAX_STARRED).map(note).collect(),
             seen: (0..MAX_SEEN).map(note).collect(),
@@ -289,9 +348,9 @@ mod tests {
         };
         assert!(kept.record().len() <= ft_plugin_guest::core::protocol::MAX_RECORD);
         let before = kept.clone();
-        assert!(!kept.star("more", "", 1));
+        assert!(!kept.star(&en("more"), "", 1));
         assert!(
-            kept.star(&format!("00007{long}"), "", 1),
+            kept.star(&en(&format!("00007{long}")), "", 1),
             "is there already"
         );
         assert_eq!(kept, before);
@@ -304,7 +363,7 @@ mod tests {
             ("#tag", "=1+1", 0),
             ("-ing", "＠x", 951_782_399),
         ]
-        .map(|(word, meaning, at)| Note::new(word, meaning, at).unwrap());
+        .map(|(word, meaning, at)| Note::new(&en(word), meaning, at).unwrap());
         let expected = [
             "\u{feff}\"单词\",\"释义\",\"时间\"",
             "\"say \"\"hi\"\", you\",\"v. 说；打招呼\",\"2026-12-31 08:05:09\"",

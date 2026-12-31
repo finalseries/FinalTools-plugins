@@ -5,14 +5,18 @@ use ft_plugin_guest::core::protocol::Answer;
 
 use crate::kinds::{Accent, Asked, Entry};
 use crate::panel::gist;
-use crate::{terms, view};
+use crate::{japanese, terms, view};
 
 /// What Enter does on the row of a word that is here.
 const LOOK: &str = "看释义";
+/// Of the words that sound alike.
+const MOST: usize = 4;
 
 /// `whole` is what `asked` was read from.
 pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Option<Answer> {
     match asked {
+        // 1日 in a text that was copied is a date, and most likely a Chinese one.
+        Asked::Known(_) if from != AskFrom::Keyword && terms::dated(whole) => None,
         Asked::Known(entry) => {
             let form = entry.form.as_ref().filter(|form| **form != entry.word);
             let form = form.map(|form| format!("{form} 的原形"));
@@ -22,6 +26,10 @@ pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Optio
             [entry] => meaning(entry, Some(format!("取自 {}", whole.trim())), accent),
             entries => several(entries),
         },
+        // 手紙 is no Chinese as it is written. Where it was typed, or is behind the keyword, English may be wanted for it.
+        Asked::Chinese(word) if from == AskFrom::Attached && japanese::only(&word) => {
+            meaning(japanese::look(&word).first()?, None, accent)
+        }
         // A name or a slip of the finger is no reason for a row: only what was copied, or is behind the keyword, is meant.
         Asked::Unknown(word) if from != AskFrom::Typed && terms::at_once(&word) => Some(Answer {
             title: word,
@@ -36,7 +44,8 @@ pub fn answer(asked: Asked, whole: &str, from: AskFrom, accent: Accent) -> Optio
 
 fn meaning(entry: &Entry, about: Option<String>, accent: Accent) -> Option<Answer> {
     let text = gist(entry);
-    let note: Vec<String> = view::ipa(entry, accent).into_iter().chain(about).collect();
+    let sound = view::sound(entry, accent);
+    let note: Vec<String> = sound.into_iter().chain(about).collect();
     (!text.is_empty()).then(|| Answer {
         title: entry.word.clone(),
         note: note.join("  ·  "),
@@ -49,7 +58,7 @@ fn meaning(entry: &Entry, about: Option<String>, accent: Accent) -> Option<Answe
 fn several(entries: &[Entry]) -> Option<Answer> {
     let mut words: Vec<&str> = Vec::new();
     let mut texts = Vec::new();
-    for entry in entries {
+    for entry in entries.iter().take(MOST) {
         if !words.contains(&entry.word.as_str()) {
             // The first thing it means: there is one line for all of them.
             let first = entry.senses.first().map_or("", |s| &s.text);
@@ -119,6 +128,55 @@ mod tests {
                 "{from:?}"
             );
         }
+    }
+
+    #[test]
+    fn japanese_is_explained_where_it_cannot_be_chinese() {
+        for from in ALL {
+            let said = said("食べました", from).unwrap();
+            assert_eq!(
+                (said.title.as_str(), said.note.as_str()),
+                ("食べる", "たべる ②  ·  食べました 的原形")
+            );
+            assert!(
+                said.text.starts_with("他一 吃") && !said.offer,
+                "{}",
+                said.text
+            );
+        }
+        let alike = said("はし", AskFrom::Attached).unwrap();
+        assert!(
+            alike.title.starts_with("橋 · 箸") && alike.text.contains("箸 筷子"),
+            "{alike:?}"
+        );
+        let letter = said("手紙", AskFrom::Attached).unwrap();
+        assert_eq!(
+            (letter.title.as_str(), letter.note.as_str()),
+            ("手紙", "てがみ ⓪")
+        );
+        assert_eq!(
+            said("手紙", AskFrom::Keyword),
+            None,
+            "English may be wanted"
+        );
+        for chinese in ["猫", "東京", "学校", "電話"] {
+            assert_eq!(said(chinese, AskFrom::Attached), None, "{chinese}");
+        }
+        // A date is most likely Chinese, unless it was looked for.
+        for day in ["1日", "１日", "1\u{200b}日", "（1日）。", " 1日\r\n"] {
+            assert_eq!(said(day, AskFrom::Attached), None, "{day:?}");
+        }
+        let day = said("１日", AskFrom::Keyword).unwrap();
+        assert!(day.text.contains("一天"), "{day:?}");
+        let age = said("20歳", AskFrom::Attached).unwrap();
+        assert!(age.text.contains("二十岁"), "{age:?}");
+        let shirt = said("Ｔシャツ", AskFrom::Attached).unwrap();
+        assert_eq!(
+            (shirt.title.as_str(), shirt.note.as_str()),
+            ("Tシャツ", "ティーシャツ")
+        );
+        let new = said("ぽこ節", AskFrom::Attached).unwrap();
+        assert!(new.offer && new.enter == "联网查");
     }
 
     #[test]

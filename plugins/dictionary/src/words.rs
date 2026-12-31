@@ -131,7 +131,7 @@ impl Book {
             self.open = Some((block.at, block.opened()?));
         }
         let (_, body) = self.open.as_ref()?;
-        read(body, key)
+        record(key, read(body, key)?)
     }
 
     /// The entry for a key that is in the file, with what was asked for where that is a form of the word.
@@ -159,6 +159,7 @@ impl Book {
             uk: found.uk,
             us: found.us,
             senses: found.senses,
+            ..Entry::default()
         })
     }
 
@@ -236,15 +237,15 @@ impl Book {
     }
 }
 
-struct Block<'a> {
-    at: usize,
+pub(crate) struct Block<'a> {
+    pub at: usize,
     /// How long it is when opened.
     long: usize,
     packed: &'a [u8],
 }
 
 impl Block<'_> {
-    fn opened(&self) -> Option<Vec<u8>> {
+    pub fn opened(&self) -> Option<Vec<u8>> {
         let mut body = vec![0; self.long];
         let packed = std::iter::once(self.packed);
         let got =
@@ -255,7 +256,7 @@ impl Block<'_> {
 }
 
 /// The block `key` is in if it is in any.
-fn block<'a>(data: &'a [u8], key: &[u8]) -> Option<Block<'a>> {
+pub(crate) fn block<'a>(data: &'a [u8], key: &[u8]) -> Option<Block<'a>> {
     let number =
         |at: usize| Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?) as usize);
     let (count, index) = (number(4)?, number(8)?);
@@ -276,7 +277,8 @@ fn block<'a>(data: &'a [u8], key: &[u8]) -> Option<Block<'a>> {
     })
 }
 
-fn read(body: &[u8], key: &str) -> Option<Record> {
+/// What the block of a file like this one says of a word.
+pub(crate) fn read<'a>(body: &'a [u8], key: &str) -> Option<&'a [u8]> {
     let count = usize::from(u16::from_le_bytes(body.get(..2)?.try_into().ok()?));
     let (mut at, mut word, mut found) = (2, Vec::new(), None);
     for i in 0..count {
@@ -288,7 +290,43 @@ fn read(body: &[u8], key: &str) -> Option<Record> {
             found = Some(i);
         }
     }
-    record(key, body.get(at..)?.split(|b| *b == 0x1e).nth(found?)?)
+    body.get(at..)?.split(|b| *b == 0x1e).nth(found?)
+}
+
+/// Every word of a file with what is said of it.
+#[cfg(test)]
+pub(crate) fn all(data: &[u8]) -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for body in blocks(data) {
+        let (mut at, mut word, mut words) = (2, Vec::new(), Vec::new());
+        for _ in 0..u16::from_le_bytes([body[0], body[1]]) {
+            word.truncate(usize::from(body[at]));
+            word.extend_from_slice(&body[at + 2..at + 2 + usize::from(body[at + 1])]);
+            at += 2 + usize::from(body[at + 1]);
+            words.push(String::from_utf8(word.clone()).unwrap());
+        }
+        let said: Vec<_> = body[at..].split(|b| *b == 0x1e).collect();
+        assert_eq!(said.len(), words.len());
+        let text = |said: &[u8]| String::from_utf8(said.to_vec()).unwrap();
+        all.extend(words.into_iter().zip(said.into_iter().map(text)));
+    }
+    all
+}
+
+#[cfg(test)]
+fn blocks(data: &[u8]) -> Vec<Vec<u8>> {
+    let number = |at: usize| u32::from_le_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let mut at = 12;
+    let firsts = (0..number(4)).map(|_| {
+        let first = &data[at + 9..at + 9 + usize::from(data[at + 8])];
+        at += 9 + first.len();
+        first
+    });
+    firsts
+        .collect::<Vec<_>>()
+        .iter()
+        .map(|first| block(data, first).unwrap().opened().unwrap())
+        .collect()
 }
 
 fn record(key: &str, said: &[u8]) -> Option<Record> {
@@ -331,34 +369,12 @@ mod tests {
             .join(" | ")
     }
 
-    /// The records of a block, in order.
-    fn records(body: &[u8]) -> Vec<(String, Record)> {
-        let (mut at, mut word, mut all) = (2, Vec::new(), Vec::new());
-        for _ in 0..u16::from_le_bytes([body[0], body[1]]) {
-            word.truncate(usize::from(body[at]));
-            word.extend_from_slice(&body[at + 2..at + 2 + usize::from(body[at + 1])]);
-            at += 2 + usize::from(body[at + 1]);
-            all.push(String::from_utf8(word.clone()).unwrap());
-        }
-        let said: Vec<_> = body[at..].split(|b| *b == 0x1e).collect();
-        assert_eq!(said.len(), all.len());
-        let read = |(key, said): (String, &[u8])| (key.clone(), record(&key, said).unwrap());
-        all.into_iter().zip(said).map(read).collect()
-    }
-
-    fn blocks() -> Vec<Vec<u8>> {
-        let number = |at: usize| u32::from_le_bytes(DATA[at..at + 4].try_into().unwrap()) as usize;
-        let mut at = 12;
-        let firsts = (0..number(4)).map(|_| {
-            let first = &DATA[at + 9..at + 9 + usize::from(DATA[at + 8])];
-            at += 9 + first.len();
-            first
-        });
-        firsts
-            .collect::<Vec<_>>()
-            .iter()
-            .map(|first| block(DATA, first).unwrap().opened().unwrap())
-            .collect()
+    fn records() -> Vec<(String, Record)> {
+        let read = |(key, said): (String, String)| {
+            let found = record(&key, said.as_bytes()).unwrap();
+            (key, found)
+        };
+        all(DATA).into_iter().map(read).collect()
     }
 
     /// In letters and not in bytes, as `build.py` counts.
@@ -568,56 +584,54 @@ mod tests {
             s.chars()
                 .all(|c| "abdefhijklmnoprstuvwxyzæðŋəɚɛɜɝɑɒɔɡɪʃʊʌʒθˈˌː(), ".contains(c))
         };
-        for body in blocks() {
-            for (key, found) in records(&body) {
-                assert!(before < key, "{before} before {key}");
+        for (key, found) in records() {
+            assert!(before < key, "{before} before {key}");
+            assert!(
+                sound(&found.uk) && sound(&found.us) && !found.uk.contains("ʊʊ"),
+                "{key}: {} {}",
+                found.uk,
+                found.us
+            );
+            assert!(found.of.is_some() || !found.senses.is_empty(), "{key}");
+            assert!(found.senses.len() <= 7, "{key}");
+            for s in &found.senses {
+                let text = &s.text;
                 assert!(
-                    sound(&found.uk) && sound(&found.us) && !found.uk.contains("ʊʊ"),
-                    "{key}: {} {}",
-                    found.uk,
-                    found.us
+                    !text.trim().is_empty() && text.chars().count() <= 70,
+                    "{key}: {text}"
                 );
-                assert!(found.of.is_some() || !found.senses.is_empty(), "{key}");
-                assert!(found.senses.len() <= 7, "{key}");
-                for s in &found.senses {
-                    let text = &s.text;
-                    assert!(
-                        !text.trim().is_empty() && text.chars().count() <= 70,
-                        "{key}: {text}"
-                    );
-                    assert!(
-                        s.part.is_empty() || s.part.ends_with('.') && s.part.is_ascii(),
-                        "{key}: {}",
-                        s.part
-                    );
-                    let lost = |c| matches!(c, '■' | '\u{2500}'..='\u{257f}' | '\u{e000}'..='\u{f8ff}' | '\u{feff}');
-                    assert!(
-                        !text.contains(['[', '【', '\\', '\n', '\t'])
-                            && !text.contains(lost)
-                            && !text.ends_with('：'),
-                        "{key}: {text}"
-                    );
-                    // The word it is a form of is found by what is before this (`base`).
-                    // As `from_word` of `build.py` writes it.
-                    let kinds = [
-                        "过去式",
-                        "过去分词",
-                        "现在分词",
-                        "第三人称单数",
-                        "比较级",
-                        "最高级",
-                        "复数",
-                    ];
-                    let ours = |how: &str| how.split('、').all(|kind| kinds.contains(&kind));
-                    let form = text.split_once(" 的").filter(|(_, how)| {
-                        s.part.is_empty() && how.split_once('：').is_some_and(|(how, _)| ours(how))
-                    });
-                    forms += usize::from(form.is_some());
-                    assert!(form.is_none_or(|(of, _)| of.is_ascii()), "{key}: {text}");
-                }
-                before = key;
-                count += 1;
+                assert!(
+                    s.part.is_empty() || s.part.ends_with('.') && s.part.is_ascii(),
+                    "{key}: {}",
+                    s.part
+                );
+                let lost = |c| matches!(c, '■' | '\u{2500}'..='\u{257f}' | '\u{e000}'..='\u{f8ff}' | '\u{feff}');
+                assert!(
+                    !text.contains(['[', '【', '\\', '\n', '\t'])
+                        && !text.contains(lost)
+                        && !text.ends_with('：'),
+                    "{key}: {text}"
+                );
+                // The word it is a form of is found by what is before this (`base`).
+                // As `from_word` of `build.py` writes it.
+                let kinds = [
+                    "过去式",
+                    "过去分词",
+                    "现在分词",
+                    "第三人称单数",
+                    "比较级",
+                    "最高级",
+                    "复数",
+                ];
+                let ours = |how: &str| how.split('、').all(|kind| kinds.contains(&kind));
+                let form = text.split_once(" 的").filter(|(_, how)| {
+                    s.part.is_empty() && how.split_once('：').is_some_and(|(how, _)| ours(how))
+                });
+                forms += usize::from(form.is_some());
+                assert!(form.is_none_or(|(of, _)| of.is_ascii()), "{key}: {text}");
             }
+            before = key;
+            count += 1;
         }
         assert!(count > 170_000 && forms > 100, "{count} {forms}");
         assert!(DATA.len() <= 4_000_000);
@@ -625,19 +639,17 @@ mod tests {
 
     #[test]
     fn every_form_has_its_word() {
-        for body in blocks() {
-            let forms = records(&body)
-                .into_iter()
-                .filter(|(_, found)| found.of.is_some());
-            for (key, found) in forms.step_by(5) {
-                let base = found.of.unwrap();
-                let e = look(&key).unwrap_or_else(|| panic!("{key} of {base}"));
-                assert!(
-                    e.word.eq_ignore_ascii_case(&base) || e.word.to_lowercase() == base,
-                    "{key} of {base}: {}",
-                    e.word
-                );
-            }
+        let forms = records()
+            .into_iter()
+            .filter(|(_, found)| found.of.is_some());
+        for (key, found) in forms.step_by(5) {
+            let base = found.of.unwrap();
+            let e = look(&key).unwrap_or_else(|| panic!("{key} of {base}"));
+            assert!(
+                e.word.eq_ignore_ascii_case(&base) || e.word.to_lowercase() == base,
+                "{key} of {base}: {}",
+                e.word
+            );
         }
     }
 
@@ -689,10 +701,18 @@ mod tests {
         ] {
             println!("{word}: {:?}", time(word));
         }
-        let words: Vec<_> = blocks()
-            .iter()
-            .flat_map(|b| records(b).into_iter().step_by(97))
-            .collect();
+        for word in [
+            "食べる",
+            "食べさせられたくなかった",
+            "ねこ",
+            "ぽんぽこりんじゃないかしらねえ",
+            "ばばばばばばばばばばばば",
+        ] {
+            let began = std::time::Instant::now();
+            let count = crate::japanese::look(word).len();
+            println!("{word}: {:?}, {count}", began.elapsed());
+        }
+        let words: Vec<_> = all(DATA).into_iter().step_by(97).collect();
         let mut times: Vec<_> = words.iter().map(|(word, _)| time(word).0).collect();
         times.sort();
         println!(

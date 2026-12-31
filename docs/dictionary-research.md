@@ -1,6 +1,6 @@
 # 查词插件：可行性研究（2026-12-31）
 
-状态：**研究完，所有者已核准，第一版在 `plugins/dictionary`，还没上架。** 下面是写代码之前的研究，和做出来的有出入时以插件的 README 为准。起点是把[沙拉查词](https://github.com/crimx/ext-saladict)（Saladict，浏览器划词词典）做成 FinalTools 插件。
+状态：**研究完，所有者已核准，第一版（0.1.0）已在 2026-12-31 上架，0.2.0 加了日语。** 下面是写代码之前的研究，和做出来的有出入时以插件的 README 为准。起点是把[沙拉查词](https://github.com/crimx/ext-saladict)（Saladict，浏览器划词词典）做成 FinalTools 插件。
 
 ## 结论
 

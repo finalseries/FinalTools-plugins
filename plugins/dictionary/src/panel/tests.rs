@@ -7,6 +7,10 @@ use ft_plugin_guest::{deliver, sent, Host, Plugin};
 use super::*;
 use crate::kinds::{Example, Sense, Word};
 
+fn en(word: &str) -> Term {
+    Term::new(word, Tongue::English)
+}
+
 #[derive(Default)]
 struct World {
     millis: AtomicU64,
@@ -55,6 +59,34 @@ fn sense(part: &str, text: &str) -> Sense {
     }
 }
 
+fn japanese(term: &Term) -> Option<Entry> {
+    let (word, kana, tone, text) = match term.text.as_str() {
+        "手紙" => ("手紙", "てがみ", "0", "信"),
+        "猫" | "ねこ" => ("猫", "ねこ", "1", "猫"),
+        "橋" => ("橋", "はし", "2", "桥"),
+        "箸" => ("箸", "はし", "1", "筷子"),
+        "食べる" | "食べた" => ("食べる", "たべる", "2", "吃"),
+        _ => return None,
+    };
+    let form = (term.text == "食べた").then(|| term.text.clone());
+    Some(Entry {
+        word: word.into(),
+        tongue: Tongue::Japanese,
+        form,
+        kana: kana.into(),
+        tone: tone.into(),
+        senses: vec![sense("名", text)],
+        ..Entry::default()
+    })
+}
+
+fn look(term: &Term) -> Option<Entry> {
+    match term.tongue {
+        Tongue::English => known(&term.text),
+        Tongue::Japanese => japanese(term),
+    }
+}
+
 fn known(word: &str) -> Option<Entry> {
     let (word, form, us, senses) = match word {
         "love" => (
@@ -87,6 +119,14 @@ fn read(text: &str) -> Asked {
         "isIdempotent" => Asked::Parts(vec![entry("idempotent")]),
         "quota_love" => Asked::Parts(vec![entry("quota"), entry("love"), entry("quota")]),
         _ if known(text).is_some() => Asked::Known(entry(text)),
+        "はし" => {
+            let entry = |word| japanese(&Term::new(word, Tongue::Japanese)).unwrap();
+            Asked::Parts(vec![entry("橋"), entry("箸")])
+        }
+        _ if text.contains(crate::japanese::kana) => {
+            let entry = japanese(&Term::new(text, Tongue::Japanese));
+            entry.map_or(Asked::Unknown(text.into()), Asked::Known)
+        }
         _ if !text.is_ascii() => Asked::Chinese(text.into()),
         "deep fake" => Asked::Unknown(text.into()),
         _ if text.contains([' ', '1']) => Asked::Other,
@@ -95,7 +135,7 @@ fn read(text: &str) -> Asked {
 }
 
 /// The body says for which word it is.
-fn found(body: &[u8]) -> Option<Found> {
+fn found(body: &[u8], tongue: Tongue) -> Option<Found> {
     let entry = |word: &str, us: &str, senses| {
         Some(Entry {
             word: word.into(),
@@ -106,7 +146,7 @@ fn found(body: &[u8]) -> Option<Found> {
     };
     let examples = |english: &str| {
         vec![Example {
-            english: english.into(),
+            text: english.into(),
             chinese: "例句".into(),
         }]
     };
@@ -132,7 +172,22 @@ fn found(body: &[u8]) -> Option<Found> {
             ..Found::default()
         },
         b"zh" => Found {
-            english: english(&["ubiquitous", "everywhere", "ubiquitous", "be all over"]),
+            words: english(&["ubiquitous", "everywhere", "ubiquitous", "be all over"]),
+            ..Found::default()
+        },
+        b"ja" => Found {
+            words: english(&["好き", "猫"]),
+            ..Found::default()
+        },
+        b"neko" => Found {
+            entry: Some(Entry {
+                word: "猫".into(),
+                tongue,
+                kana: "ねこ".into(),
+                senses: vec![sense("名", "网上的")],
+                ..Entry::default()
+            }),
+            examples: examples("猫がいる。"),
             ..Found::default()
         },
         b"nothing" => Found::default(),
@@ -150,13 +205,25 @@ impl Default for Rig {
         let world = Arc::<World>::default();
         let books = Books {
             read,
-            look: known,
-            url: |q| {
-                let q = if q.is_ascii() { q } else { "zh" };
-                format!("https://youdao.test/?q={}", q.replace(' ', "+"))
+            look,
+            only: |text| text == "手紙",
+            url: |term| {
+                let q = &term.text;
+                match term.tongue {
+                    Tongue::Japanese => {
+                        format!("https://youdao.test/?ja={}", crate::youdao::encoded(q))
+                    }
+                    _ if q.is_ascii() => format!("https://youdao.test/?q={}", q.replace(' ', "+")),
+                    _ => "https://youdao.test/?q=zh".into(),
+                }
             },
             found,
-            voice: |word, accent| format!("https://youdao.test/{accent:?}/{word}"),
+            voice: |word, voice| match voice {
+                Voice::English(accent) => format!("https://youdao.test/{accent:?}/{word}"),
+                Voice::Japanese => {
+                    format!("https://youdao.test/ja/{}", crate::youdao::encoded(word))
+                }
+            },
         };
         let remote = Host::default().remote();
         let panel = Panel::new(remote, Box::new(Fake(world.clone())), books);
@@ -242,12 +309,17 @@ impl Desk {
     }
 
     fn open_as(&mut self, record: Option<RecordOutcome>) {
+        self.open_from(record, None);
+    }
+
+    /// `answer`: Enter was pressed on its row of the result list.
+    fn open_from(&mut self, record: Option<RecordOutcome>, answer: Option<u32>) {
         let message = ToPlugin::Open {
             api: 2,
             record,
             app: None,
             account: None,
-            answer: None,
+            answer,
         };
         let payload = self.record.clone();
         self.tell_with(message, &payload);
@@ -538,8 +610,8 @@ fn whoever_types_on_is_waited_for_though_the_word_is_the_same() {
 #[test]
 fn long_chinese_among_those_looked_up_is_asked_for_only_when_the_person_says_so() {
     let mut kept = Kept::default();
-    kept.saw("供应链管理系统", "supply chain", 1);
-    kept.saw("rizz", "魅力", 2);
+    kept.saw(&en("供应链管理系统"), "supply chain", 1);
+    kept.saw(&en("rizz"), "魅力", 2);
     let mut desk = Desk::with(&kept);
     desk.text("");
     desk.click("words", "供应链管理系统");
@@ -557,7 +629,7 @@ fn long_chinese_among_those_looked_up_is_asked_for_only_when_the_person_says_so(
 #[test]
 fn the_way_back_goes_through_every_list() {
     let mut kept = Kept::default();
-    kept.saw("无处不在", "ubiquitous", 1);
+    kept.saw(&en("无处不在"), "ubiquitous", 1);
     let mut desk = Desk::with(&kept);
     desk.text("");
     desk.click("words", "无处不在");
@@ -654,8 +726,8 @@ fn what_may_be_a_sentence_is_asked_for_only_when_the_person_says_so() {
 #[test]
 fn a_starred_word_that_only_youdao_has_can_be_read_and_let_go_of_without_the_net() {
     let mut kept = Kept::default();
-    assert!(kept.star("deepfake", "n. 深度伪造", 1));
-    kept.saw("rizz", "n. 魅力", 2);
+    assert!(kept.star(&en("deepfake"), "n. 深度伪造", 1));
+    kept.saw(&en("rizz"), "n. 魅力", 2);
     kept.online = false;
     let mut desk = Desk::with(&kept);
     desk.text("");
@@ -824,6 +896,156 @@ fn english_for_chinese_is_chosen_and_put_where_the_person_writes() {
 }
 
 #[test]
+fn a_japanese_word_has_its_kana_and_is_looked_up_in_japanese() {
+    let mut desk = Desk::new();
+    desk.text("ねこ");
+    assert_eq!((desk.reads("word"), desk.reads("under")), ("猫", "ねこ ①"));
+    assert_eq!(desk.reads("senses"), "*名*  猫");
+    desk.wait(300);
+    assert_eq!(desk.urls(), ["https://youdao.test/?ja=%E7%8C%AB"]);
+    desk.answer("ja=%E7%8C%AB", "neko");
+    assert_eq!(desk.reads("senses"), "*名*  猫", "what is here is enough");
+    assert!(desk.reads("examples").starts_with("猫がいる。"));
+    desk.act("say");
+    assert_eq!(desk.urls(), ["https://youdao.test/ja/%E3%81%AD%E3%81%93"]);
+    desk.act("kana");
+    desk.act("copy");
+    assert_eq!(desk.copied(), ["ねこ", "猫"]);
+    assert_eq!(desk.label("accent"), "");
+    desk.act("star");
+    let kept = desk.kept();
+    assert_eq!(kept.starred()[0].term(), Term::new("猫", Tongue::Japanese));
+    assert_eq!(kept.starred()[0].meaning, "ねこ · 名 猫");
+    desk.act("weblio");
+    assert!(desk.rig.world.browsed.lock().unwrap()[0]
+        .starts_with("https://cjjc.weblio.jp/content/%E7%8C%AB"));
+
+    // It is opened from the list as what it was.
+    desk.text("");
+    assert_eq!(desk.rows("words")[0].subtitle, "ねこ · 名 猫");
+    desk.click("words", "猫");
+    assert_eq!(desk.reads("under"), "ねこ ①  ·  ★ 已收藏");
+
+    desk.text("食べた");
+    assert_eq!(desk.reads("under"), "たべる ②  ·  食べた 的原形");
+    desk.text("はし");
+    assert_eq!(desk.reads("under"), "读作这个音的几个词");
+    assert_eq!(desk.titles("parts"), ["橋", "箸"]);
+    desk.click("parts", "箸");
+    assert_eq!(desk.reads("under"), "はし ①");
+}
+
+#[test]
+fn chinese_may_be_a_japanese_word_as_well() {
+    let mut desk = Desk::new();
+    desk.text("手紙");
+    // The word is there at once, and Enter is not for it while English is on its way.
+    assert_eq!(desk.titles("english"), ["手紙"]);
+    assert_eq!(desk.rows("english")[0].subtitle, "日语 · てがみ · 名 信");
+    assert!(!desk.actions()[0].enabled);
+    desk.wait(300);
+    desk.answer("q=zh", "zh");
+    assert_eq!(
+        desk.titles("english"),
+        ["ubiquitous", "everywhere", "be all over", "手紙"]
+    );
+    desk.click("english", "手紙");
+    assert_eq!(
+        (desk.reads("word"), desk.reads("under")),
+        ("手紙", "てがみ ⓪")
+    );
+    assert!(desk.pasted.is_empty());
+    assert_eq!(desk.label("back"), "返回");
+    desk.act("back");
+    assert_eq!(desk.titles("english").len(), 4);
+
+    // With nothing found in English there is still the word.
+    let mut desk = Desk::new();
+    desk.text("猫");
+    desk.wait(300);
+    desk.answer("q=zh", "nothing");
+    desk.enter();
+    assert_eq!(desk.reads("under"), "ねこ ①");
+}
+
+#[test]
+fn from_the_result_list_the_word_it_told_of_is_opened() {
+    let mut desk = Desk::away(&Kept::default());
+    desk.open_from(desk.data(), Some(1));
+    desk.text("手紙");
+    assert_eq!(
+        (desk.reads("word"), desk.reads("under")),
+        ("手紙", "てがみ ⓪")
+    );
+    desk.text("手紙");
+    assert_eq!(desk.reads("word"), "手紙", "told twice");
+    assert_eq!(desk.label("back"), "当中文查");
+    desk.act("back");
+    desk.wait(300);
+    desk.answer("q=zh", "zh");
+    assert_eq!(desk.titles("english")[0], "ubiquitous");
+
+    // 猫 is Chinese as well, and what is typed later was told of by nobody.
+    for (first, then) in [("猫", "猫"), ("love", "手紙")] {
+        let mut desk = Desk::away(&Kept::default());
+        desk.open_from(desk.data(), Some(1));
+        desk.text(first);
+        desk.text(then);
+        assert_eq!(desk.titles("english"), [then]);
+    }
+}
+
+#[test]
+fn chinese_is_looked_up_in_japanese_once_the_person_wants_that() {
+    let mut desk = Desk::new();
+    desk.text("喜欢");
+    desk.wait(300);
+    desk.answer("q=zh", "zh");
+    assert_eq!(desk.label("to"), "换成日语说法");
+    desk.urls();
+    desk.act("to");
+    assert_eq!(desk.urls(), ["https://youdao.test/?ja=%E5%96%9C%E6%AC%A2"]);
+    assert!(
+        desk.reads("under").contains("日语"),
+        "{}",
+        desk.reads("under")
+    );
+    desk.answer("ja=%E5%96%9C%E6%AC%A2", "ja");
+    assert_eq!(desk.titles("english"), ["好き", "猫"]);
+    assert_eq!(desk.rows("english")[1].subtitle, "ねこ · 名 猫");
+    let (list, row) = ("english".into(), desk.row("english", "猫"));
+    let button = "details".into();
+    desk.event(Event::RowButton { list, row, button });
+    assert_eq!(desk.reads("under"), "ねこ ①");
+    desk.act("back");
+
+    // Both answers are there, and the choice holds.
+    desk.urls();
+    desk.act("to");
+    assert_eq!(desk.titles("english")[0], "ubiquitous");
+    desk.act("to");
+    assert_eq!(desk.urls(), [""; 0]);
+    assert_eq!(desk.kept().to, Tongue::Japanese);
+    // A word that is among those found is not told of twice.
+    desk.text("猫");
+    desk.wait(300);
+    desk.answer("ja=%E7%8C%AB", "ja");
+    assert_eq!(desk.titles("english"), ["好き", "猫"]);
+
+    // Of what may be a sentence nothing is sent for it.
+    desk.text("请把文件发给王经理");
+    desk.urls();
+    desk.act("to");
+    desk.wait(5000);
+    assert_eq!(desk.urls(), [""; 0]);
+    assert!(desk.reads("under").contains("英文"));
+
+    desk.settings();
+    desk.set("to", Value::Chosen("ja".into()));
+    assert_eq!(desk.kept().to, Tongue::Japanese);
+}
+
+#[test]
 fn a_name_in_code_comes_apart() {
     let mut desk = Desk::new();
     desk.text("isIdempotent");
@@ -884,13 +1106,16 @@ fn the_empty_panel_has_what_was_looked_up_and_starred() {
     let mut desk = Desk::new();
     assert_eq!(desk.trees, 0, "a text may come yet");
     desk.wait(40);
-    assert_eq!(desk.reads("said"), "打英文看意思，打中文找英文说法");
+    assert_eq!(
+        desk.reads("said"),
+        "打英文或日语看意思，打中文找英文或日语说法"
+    );
     assert!(desk.actions().is_empty());
 
     let mut kept = Kept::default();
-    assert!(kept.star("quota", "n. 配额", 1) && kept.star("love", "n. 爱", 2));
+    assert!(kept.star(&en("quota"), "n. 配额", 1) && kept.star(&en("love"), "n. 爱", 2));
     for word in ["a", "b", "c", "无处不在", "love", "went"] {
-        kept.saw(word, "", 3);
+        kept.saw(&en(word), "", 3);
     }
     let mut desk = Desk::with(&kept);
     desk.text("");
@@ -1001,8 +1226,8 @@ fn the_settings_are_what_is_kept() {
     desk.tell(ToPlugin::SettingsClose { session: 1 });
 
     let mut kept = Kept::default();
-    kept.saw("love", "", 1);
-    assert!(kept.star("love", "", 1));
+    kept.saw(&en("love"), "", 1);
+    assert!(kept.star(&en("love"), "", 1));
     let mut desk = Desk::away(&kept);
     desk.settings();
     desk.set("forget", Value::Pressed);
@@ -1051,7 +1276,7 @@ fn what_the_closed_panel_could_not_save_is_saved_by_the_next() {
     desk.tell(ToPlugin::Close);
     // The record became another: that is the one that holds.
     let mut other = Kept::default();
-    assert!(other.star("quota", "n. 配额", 1));
+    assert!(other.star(&en("quota"), "n. 配额", 1));
     desk.record = other.record();
     desk.open();
     desk.text("");
@@ -1127,10 +1352,12 @@ fn texts_of_any_length_with_any_mark_fit() {
         form: Some("x".repeat(9000)),
         uk: long.clone(),
         us: long.clone(),
+        kana: long.clone(),
         senses,
+        ..Entry::default()
     };
     let example = Example {
-        english: long.clone(),
+        text: long.clone(),
         chinese: long.clone(),
     };
     let word = |n| Word {
@@ -1139,16 +1366,16 @@ fn texts_of_any_length_with_any_mark_fit() {
     };
     let found = Found {
         entry: Some(entry.clone()),
-        english: (0..500).map(word).collect(),
+        words: (0..500).map(word).collect(),
         examples: vec![example; 200],
     };
     let mut kept = Kept::default();
     let some: String = long.chars().take(300).collect();
     for n in 0..300 {
-        assert!(kept.star(&format!("{n}{some}"), &some, n));
+        assert!(kept.star(&en(&format!("{n}{some}")), &some, n));
     }
     for n in 0..9 {
-        kept.saw(&format!("s{n}{some}"), &some, n);
+        kept.saw(&en(&format!("s{n}{some}")), &some, n);
     }
     let pages = [
         Page::Empty,
@@ -1161,10 +1388,13 @@ fn texts_of_any_length_with_any_mark_fit() {
                 })
                 .collect(),
         ),
-        Page::Chinese(long.clone()),
+        Page::Chinese {
+            text: long.clone(),
+            japanese: Some(entry.clone()),
+        },
         Page::Other(long.clone()),
         Page::Word {
-            word: long.clone(),
+            term: en(&long),
             offline: Some(entry.clone()),
             inside: Some(long.clone()),
         },
@@ -1180,7 +1410,8 @@ fn texts_of_any_length_with_any_mark_fit() {
             trouble: Some(Trouble::Net),
             kept: &kept,
             keeps: Keeps::Odd(kept::Odd::Newer),
-            back: true,
+            also: Some(&entry),
+            back: Some("返回"),
             wrote: true,
             all: true,
             pastes,
@@ -1189,7 +1420,7 @@ fn texts_of_any_length_with_any_mark_fit() {
         if let Some(Kind::Text { style, .. }) = tree.find("word").map(|n| &n.kind) {
             assert_eq!(*style == TextStyle::Display, pastes);
         }
-        if let (Page::Chinese(_), Some(Kind::Actions { actions })) =
+        if let (Page::Chinese { .. }, Some(Kind::Actions { actions })) =
             (page, tree.find("actions").map(|n| &n.kind))
         {
             let says = if pastes { "贴回 " } else { "复制 " };
@@ -1295,9 +1526,9 @@ fn the_result_list_knows_that_the_net_is_off_before_the_record_is_told() {
 }
 
 /// Made up, and what the words that come with the plug-in do not have.
-fn shown(body: &[u8]) -> Option<Found> {
+fn shown(body: &[u8], _: Tongue) -> Option<Found> {
     let example = |(english, chinese): &(&str, &str)| Example {
-        english: (*english).into(),
+        text: (*english).into(),
         chinese: (*chinese).into(),
     };
     let word = |(word, meaning): &(&str, &str)| Word {
@@ -1321,8 +1552,21 @@ fn shown(body: &[u8]) -> Option<Found> {
             .collect(),
             ..Found::default()
         },
+        b"ja" => Found {
+            examples: [
+                ("朝ごはんはもう食べましたか。", "早饭已经吃了吗？"),
+                (
+                    "駅の前で温かいそばを食べた。",
+                    "在车站前吃了热乎乎的荞麦面。",
+                ),
+            ]
+            .iter()
+            .map(example)
+            .collect(),
+            ..Found::default()
+        },
         b"zh" => Found {
-            english: [
+            words: [
                 ("ubiquitous", "adj. 无处不在的，十分普遍的"),
                 ("omnipresent", "adj. 无所不在的"),
                 ("everywhere", "adv. 到处，处处"),
@@ -1353,11 +1597,13 @@ fn store_shots() {
         let mut desk = Desk::away(kept);
         desk.rig.panel.books = Books {
             found: shown,
-            url: |q| {
-                format!(
-                    "https://youdao.test/{}",
-                    if q.is_ascii() { q } else { "zh" }
-                )
+            url: |term| {
+                let name = match term.tongue {
+                    Tongue::Japanese => "ja",
+                    Tongue::English if term.text.is_ascii() => &term.text,
+                    Tongue::English => "zh",
+                };
+                format!("https://youdao.test/{name}")
             },
             ..Books::default()
         };
@@ -1368,6 +1614,7 @@ fn store_shots() {
     for (name, typed, asked) in [
         ("word", "ubiquitous", "ubiquitous"),
         ("chinese", "无处不在", "zh"),
+        ("japanese", "食べました", "ja"),
     ] {
         desk.text(typed);
         desk.wait(300);
@@ -1381,10 +1628,10 @@ fn store_shots() {
     let now = Fake(Arc::default()).now();
     for (at, word) in ["serendipity", "resilient", "nuance"].iter().enumerate() {
         let meaning = words_own(word);
-        assert!(kept.star(word, &meaning, now - 86_400 * (3 - at as u64)));
+        assert!(kept.star(&en(word), &meaning, now - 86_400 * (3 - at as u64)));
     }
     for (at, word) in ["throttle", "idempotent", "ubiquitous"].iter().enumerate() {
-        kept.saw(word, &words_own(word), now - 600 * (3 - at as u64));
+        kept.saw(&en(word), &words_own(word), now - 600 * (3 - at as u64));
     }
     let mut desk = words(&kept);
     desk.text("");
@@ -1392,6 +1639,6 @@ fn store_shots() {
 }
 
 fn words_own(word: &str) -> String {
-    let entry = (Books::default().look)(word).expect(word);
+    let entry = (Books::default().look)(&en(word)).expect(word);
     entry.senses[0].text.clone()
 }

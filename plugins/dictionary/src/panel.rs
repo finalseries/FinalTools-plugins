@@ -19,8 +19,8 @@ use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
 
 use crate::kept::{self, Kept};
-use crate::kinds::{Accent, Asked, Entry, Found, Sense};
-use crate::{answer, terms, view, words, youdao};
+use crate::kinds::{Accent, Asked, Entry, Found, Sense, Term, Tongue, Voice};
+use crate::{answer, japanese, terms, view, words, youdao};
 
 /// Milliseconds without another key before Youdao is asked.
 const PAUSE: u64 = 300;
@@ -59,19 +59,25 @@ pub trait Desktop: Send {
 #[derive(Clone, Copy)]
 pub struct Books {
     pub read: fn(&str) -> Asked,
-    pub look: fn(&str) -> Option<Entry>,
-    pub url: fn(&str) -> String,
-    pub found: fn(&[u8]) -> Option<Found>,
-    pub voice: fn(&str, Accent) -> String,
+    pub look: fn(&Term) -> Option<Entry>,
+    /// Whether this is Japanese and no Chinese.
+    pub only: fn(&str) -> bool,
+    pub url: fn(&Term) -> String,
+    pub found: fn(&[u8], Tongue) -> Option<Found>,
+    pub voice: fn(&str, Voice) -> String,
 }
 
 impl Default for Books {
     fn default() -> Books {
         Books {
             read: terms::read,
-            look: words::look,
+            look: |term| match term.tongue {
+                Tongue::English => words::look(&term.text),
+                Tongue::Japanese => japanese::look(&term.text).into_iter().next(),
+            },
+            only: japanese::only,
             url: youdao::url,
-            found: |body| youdao::read(body).ok(),
+            found: |body, tongue| youdao::read(body, tongue).ok(),
             voice: youdao::voice,
         }
     }
@@ -84,13 +90,17 @@ pub(crate) enum Page {
     Empty,
     Export,
     Word {
-        word: String,
+        term: Term,
         offline: Option<Entry>,
         /// The name in code it was taken out of.
         inside: Option<String>,
     },
     Parts(Vec<Entry>),
-    Chinese(String),
+    Chinese {
+        text: String,
+        /// It is a Japanese word too.
+        japanese: Option<Entry>,
+    },
     /// Nothing for a dictionary.
     Other(String),
 }
@@ -98,16 +108,17 @@ pub(crate) enum Page {
 impl Page {
     fn word(entry: Entry) -> Page {
         Page::Word {
-            word: entry.word.clone(),
+            term: entry.term(),
             offline: Some(entry),
             inside: None,
         }
     }
 
-    /// What Youdao may be asked.
-    fn query(&self) -> Option<&str> {
+    /// What Youdao may be asked, where Chinese is looked up in `to`.
+    fn query(&self, to: Tongue) -> Option<Term> {
         match self {
-            Page::Word { word, .. } | Page::Chinese(word) => Some(word),
+            Page::Word { term, .. } => Some(term.clone()),
+            Page::Chinese { text, .. } => Some(Term::new(text, to)),
             _ => None,
         }
     }
@@ -131,14 +142,14 @@ pub(crate) enum Keeps {
 }
 
 enum Job {
-    Look(String),
+    Look(Term),
     Voice(Clip),
     /// With the row of the settings it is for.
     Save(Option<String>),
     Write,
 }
 
-type Clip = (String, Accent);
+type Clip = (String, Voice);
 
 pub struct Panel {
     remote: Remote,
@@ -158,6 +169,10 @@ pub struct Panel {
     page: Page,
     /// What was opened from a list on it, and from a list on that.
     over: Vec<Page>,
+    /// It was opened from the result list, and nothing was typed since.
+    fresh: bool,
+    /// The first of those over the page came by itself: the Japanese word the result list told of.
+    told: bool,
     drawn: Option<Tree>,
     /// When the first tree is due, if no text comes before.
     first: Option<u64>,
@@ -170,7 +185,7 @@ pub struct Panel {
     jobs: HashMap<RequestId, Job>,
     next: u32,
     /// The latest last.
-    found: VecDeque<(String, Found)>,
+    found: VecDeque<(Term, Found)>,
     trouble: Option<Trouble>,
     /// What is to be heard once it is there.
     say: Option<Clip>,
@@ -193,6 +208,8 @@ impl Panel {
             text: String::new(),
             page: Page::Empty,
             over: Vec::new(),
+            fresh: false,
+            told: false,
             drawn: None,
             first: None,
             due: None,
@@ -210,7 +227,10 @@ impl Panel {
 
     pub fn hear(&mut self, message: ToPlugin, payload: &[u8]) {
         match message {
-            ToPlugin::Open { record, .. } => self.opened(record, payload),
+            ToPlugin::Open { record, answer, .. } => {
+                self.opened(record, payload);
+                self.fresh = answer.is_some();
+            }
             ToPlugin::Close => self.closed(),
             _ if !self.open && !matches!(message, ToPlugin::Saved { .. }) => {}
             ToPlugin::Input { text } => self.typed(text),
@@ -322,8 +342,15 @@ impl Panel {
         let typed = text != self.text;
         let same = page == self.page && (self.over.is_empty() || !typed);
         self.text = text;
+        let fresh = std::mem::take(&mut self.fresh);
         if !same {
             (self.page, self.over) = (page, Vec::new());
+            self.told = false;
+            if let (Page::Chinese { text, japanese }, true) = (&self.page, fresh) {
+                let word = japanese.clone().filter(|_| (self.books.only)(text));
+                self.over.extend(word.map(Page::word));
+                self.told = !self.over.is_empty();
+            }
             self.turned();
         } else if typed && self.due.is_some() {
             // A blank after the word: the person still types.
@@ -342,7 +369,7 @@ impl Panel {
             Asked::Known(entry) => Page::word(entry),
             Asked::Parts(entries) => match <[Entry; 1]>::try_from(entries) {
                 Ok([entry]) => Page::Word {
-                    word: entry.word.clone(),
+                    term: entry.term(),
                     offline: Some(entry),
                     inside: Some(text.into()),
                 },
@@ -353,17 +380,27 @@ impl Panel {
                 }
             },
             Asked::Unknown(word) => Page::Word {
-                word,
+                term: Term::new(&word, terms::tongue(&word)),
                 offline: None,
                 inside: None,
             },
-            Asked::Chinese(text) => Page::Chinese(text),
+            Asked::Chinese(text) => {
+                let entry = (self.books.look)(&Term::new(&text, Tongue::Japanese));
+                Page::Chinese {
+                    japanese: entry.filter(|e| e.form.is_none()),
+                    text,
+                }
+            }
             Asked::Other => Page::Other(text.into()),
         }
     }
 
     fn page(&self) -> &Page {
         self.over.last().unwrap_or(&self.page)
+    }
+
+    fn query(&self) -> Option<Term> {
+        self.page().query(self.kept.to)
     }
 
     /// Another page is on show.
@@ -381,20 +418,24 @@ impl Panel {
             Page::Word {
                 offline: Some(_), ..
             } => true,
-            page => page.query().is_some_and(terms::at_once),
+            page => (page.query(self.kept.to)).is_some_and(|q| terms::at_once(&q.text)),
         }
     }
 
     /// Opens what a list or an answer names, which is no sentence whatever it looks like.
-    fn open_word(&mut self, word: &str) {
+    fn open_word(&mut self, term: &Term) {
         self.note();
         // Long Chinese that was looked up before may be a sentence all the same: that is asked for again.
         let theirs = matches!(self.page(), Page::Empty);
-        let page = match self.read(word) {
-            page @ (Page::Word { inside: None, .. } | Page::Chinese(_)) => page,
+        let page = match self.read(&term.text) {
+            page @ (Page::Word { inside: None, .. } | Page::Chinese { .. })
+                if term.tongue == Tongue::English =>
+            {
+                page
+            }
             _ => Page::Word {
-                word: word.into(),
-                offline: (self.books.look)(word),
+                offline: (self.books.look)(term),
+                term: term.clone(),
                 inside: None,
             },
         };
@@ -412,20 +453,20 @@ impl Panel {
     }
 
     /// What Youdao is still to be asked.
-    fn wanted(&self) -> Option<String> {
+    fn wanted(&self) -> Option<Term> {
         // With no panel there is nobody to ask for.
         let may = self.open && self.kept.online;
-        let query = self.page().query().filter(|_| may)?;
-        let known = self.found_for(query).is_some() || self.asks_for(query);
-        (!known).then(|| query.to_string())
+        let query = self.query().filter(|_| may)?;
+        let known = self.found_for(&query).is_some() || self.asks_for(&query);
+        (!known).then_some(query)
     }
 
-    fn found_for(&self, query: &str) -> Option<&Found> {
+    fn found_for(&self, query: &Term) -> Option<&Found> {
         let found = self.found.iter().find(|(of, _)| of == query);
         found.map(|(_, found)| found)
     }
 
-    fn asks_for(&self, query: &str) -> bool {
+    fn asks_for(&self, query: &Term) -> bool {
         let mut jobs = self.jobs.values();
         jobs.any(|job| matches!(job, Job::Look(of) if of == query))
     }
@@ -472,20 +513,21 @@ impl Panel {
         }
     }
 
-    fn looked(&mut self, query: String, came: Result<&[u8], Trouble>) {
-        let found = came.and_then(|body| (self.books.found)(body).ok_or(Trouble::Service));
-        let shown = self.page().query() == Some(&query);
+    fn looked(&mut self, query: Term, came: Result<&[u8], Trouble>) {
+        let found =
+            came.and_then(|body| (self.books.found)(body, query.tongue).ok_or(Trouble::Service));
+        let on_show = self.query();
+        let shown = on_show.as_ref() == Some(&query);
         match found {
             Ok(mut found) => {
-                once(&mut found.english, |w| &w.word);
-                let unknown = found.english.iter_mut().filter(|w| w.meaning.is_empty());
+                once(&mut found.words, |w| &w.word);
+                let unknown = found.words.iter_mut().filter(|w| w.meaning.is_empty());
                 for word in unknown {
-                    let entry = (self.books.look)(&word.word);
-                    word.meaning = entry.map(|e| gist(&e)).unwrap_or_default();
+                    let entry = (self.books.look)(&Term::new(&word.word, query.tongue));
+                    word.meaning = entry.map(|e| brief(&e)).unwrap_or_default();
                 }
                 // What is on show is not the oldest, however long ago it was asked for.
-                let page = self.over.last().unwrap_or(&self.page);
-                let on_show = |(of, _): &(String, Found)| page.query() == Some(of);
+                let on_show = |(of, _): &(Term, Found)| on_show.as_ref() == Some(of);
                 if let Some(at) = self.found.iter().position(on_show) {
                     let shows = self.found.remove(at);
                     self.found.extend(shows);
@@ -504,12 +546,12 @@ impl Panel {
     /// What is known of the word on show. Where only Youdao had it and cannot be asked, that is what was kept of it.
     fn entry(&self) -> Option<Entry> {
         let page = self.page();
-        let found = page.query().and_then(|q| self.found_for(q));
+        let found = self.query().and_then(|q| self.found_for(&q));
         entry(page, found).or_else(|| {
-            let Page::Word { word, .. } = page else {
+            let Page::Word { term, .. } = page else {
                 return None;
             };
-            let note = self.kept.note(word)?;
+            let note = self.kept.note(term)?;
             let meaning = Some(note.meaning.clone()).filter(|m| !m.is_empty());
             let sense = |text| Sense {
                 part: String::new(),
@@ -517,6 +559,7 @@ impl Panel {
             };
             Some(Entry {
                 word: note.word.clone(),
+                tongue: term.tongue,
                 senses: meaning.map(sense).into_iter().collect(),
                 ..Entry::default()
             })
@@ -524,13 +567,15 @@ impl Panel {
     }
 
     /// What is on show, as it is kept: the word or the Chinese, and what it means.
-    fn subject(&self) -> Option<(String, String)> {
-        if let Page::Chinese(text) = self.page() {
-            let english = &self.found_for(text)?.english;
-            let first: Vec<&str> = english.iter().take(3).map(|w| w.word.as_str()).collect();
-            return (!first.is_empty()).then(|| (text.clone(), first.join("；")));
+    fn subject(&self) -> Option<(Term, String)> {
+        if let Page::Chinese { text, .. } = self.page() {
+            let words = &self.found_for(&self.query()?)?.words;
+            let first: Vec<&str> = words.iter().take(3).map(|w| w.word.as_str()).collect();
+            // It is the same Chinese, whatever it was looked up in.
+            let term = Term::new(text, Tongue::English);
+            return (!first.is_empty()).then(|| (term, first.join("；")));
         }
-        self.entry().map(|entry| (entry.word.clone(), gist(&entry)))
+        self.entry().map(|entry| (entry.term(), brief(&entry)))
     }
 
     /// The person has something to read from now on.
@@ -606,12 +651,21 @@ impl Panel {
                     Page::Other(text) => text.clone(),
                     page => match self.entry() {
                         Some(entry) => entry.word,
-                        None => page.query().unwrap_or_default().into(),
+                        None => page.query(self.kept.to).unwrap_or_default().text,
                     },
                 };
                 self.note();
                 self.copy(&text, "");
             }
+            "kana" => {
+                let kana = self.entry().map(|e| e.kana).unwrap_or_default();
+                self.note();
+                self.copy(&kana, "");
+            }
+            "to" => self.set_to(match self.kept.to {
+                Tongue::English => Tongue::Japanese,
+                Tongue::Japanese => Tongue::English,
+            }),
             "accent" => self.set_accent(match self.kept.accent {
                 Accent::Uk => Accent::Us,
                 Accent::Us => Accent::Uk,
@@ -622,7 +676,13 @@ impl Panel {
             }
             "back" => {
                 self.over.pop();
+                self.told = false;
                 self.turned();
+            }
+            "also" => {
+                if let Some(term) = self.also().map(Entry::term) {
+                    self.take(&term, false);
+                }
             }
             "first" => self.pick_first(false),
             "details" => self.pick_first(true),
@@ -643,42 +703,58 @@ impl Panel {
                 self.save();
             }
             _ => {
-                let site = view::SITES.iter().find(|site| site.id == action);
-                if let (Some(site), Some((word, _))) = (site, self.word()) {
+                let Some((term, _)) = self.word() else {
+                    return;
+                };
+                let mut sites = view::sites(term.tongue).iter();
+                if let Some(site) = sites.find(|site| site.id == action) {
                     self.note();
-                    self.browse(&site.url(&word));
+                    self.browse(&site.url(&term.text));
                 }
             }
         }
     }
 
     /// The word on show, whether anything is known of it or not.
-    fn word(&self) -> Option<(String, Option<Entry>)> {
-        let Page::Word { word, .. } = self.page() else {
+    fn word(&self) -> Option<(Term, Option<Entry>)> {
+        let Page::Word { term, .. } = self.page() else {
             return None;
         };
         let entry = self.entry();
-        let word = entry.as_ref().map_or(word, |entry| &entry.word).clone();
-        Some((word, entry))
+        let term = entry.as_ref().map_or_else(|| term.clone(), Entry::term);
+        Some((term, entry))
     }
 
     /// What the rows of the list on show are about, from the top.
-    fn rows(&self) -> Vec<String> {
+    fn rows(&self) -> Vec<Term> {
         match self.page() {
-            Page::Empty => view::notes(&self.kept).map(|n| n.word.clone()).collect(),
-            Page::Parts(entries) => entries.iter().map(|e| e.word.clone()).collect(),
-            Page::Chinese(text) => {
-                let english = self.found_for(text).map(view::english);
-                let words = english.into_iter().flatten();
-                words.map(|w| w.word.clone()).collect()
+            Page::Empty => view::notes(&self.kept).map(kept::Note::term).collect(),
+            Page::Parts(entries) => entries.iter().map(Entry::term).collect(),
+            Page::Chinese { .. } => {
+                let found = self.query().and_then(|q| self.found_for(&q));
+                let words = found.into_iter().flat_map(view::given);
+                let words = words.map(|w| Term::new(&w.word, self.kept.to));
+                words.chain(self.also().map(Entry::term)).collect()
             }
             _ => Vec::new(),
         }
     }
 
+    /// The Japanese word that the Chinese on show is as well, where it is not among those given for it.
+    fn also(&self) -> Option<&Entry> {
+        let Page::Chinese { japanese, .. } = self.page() else {
+            return None;
+        };
+        let found = self.query().and_then(|q| self.found_for(&q));
+        let mut words = found.into_iter().flat_map(view::given);
+        let entry = japanese.as_ref()?;
+        let there = self.kept.to == Tongue::Japanese && words.any(|w| w.word == entry.word);
+        (!there).then_some(entry)
+    }
+
     fn pick(&mut self, row: &str, details: bool) {
         let rows = self.rows();
-        if let Some(word) = rows.iter().find(|word| view::row_id(word) == row) {
+        if let Some(word) = rows.iter().find(|term| view::row_id(term) == row) {
             self.take(word, details);
         }
     }
@@ -689,19 +765,22 @@ impl Panel {
         }
     }
 
-    fn take(&mut self, word: &str, details: bool) {
+    fn take(&mut self, term: &Term, details: bool) {
         if let Page::Parts(entries) = self.page() {
-            if let Some(entry) = entries.iter().find(|e| e.word == word).cloned() {
+            if let Some(entry) = entries.iter().find(|e| e.term() == *term).cloned() {
                 self.go(Page::word(entry), true);
             }
-        } else if matches!(self.page(), Page::Chinese(_)) && !details {
-            self.give(word);
+        } else if let Some(entry) = self.also().filter(|e| e.term() == *term).cloned() {
+            self.note();
+            self.go(Page::word(entry), true);
+        } else if matches!(self.page(), Page::Chinese { .. }) && !details {
+            self.give(&term.text);
         } else {
-            self.open_word(word);
+            self.open_word(term);
         }
     }
 
-    /// The English the person chose goes to where they write, by themselves where this FinalTools does not paste.
+    /// The word the person chose goes to where they write, by themselves where this FinalTools does not paste.
     fn give(&mut self, text: &str) {
         self.note();
         if self.remote.takes_paste() {
@@ -754,11 +833,18 @@ impl Panel {
     }
 
     fn say(&mut self) {
-        let Some((word, _)) = self.word() else {
+        let Some((term, entry)) = self.word() else {
             return;
         };
         self.note();
-        let clip = (word, self.kept.accent);
+        let clip = match term.tongue {
+            Tongue::English => (term.text, Voice::English(self.kept.accent)),
+            // 角 is said in three ways, かど in one.
+            Tongue::Japanese => {
+                let kana = entry.map(|e| e.kana).filter(|kana| !kana.is_empty());
+                (kana.unwrap_or(term.text), Voice::Japanese)
+            }
+        };
         if let Some((_, sound)) = self.clips.iter().find(|(of, _)| *of == clip) {
             self.desktop.play(sound);
         } else if !self.kept.online {
@@ -838,6 +924,24 @@ impl Panel {
         self.save();
     }
 
+    /// What Chinese is looked up in from now on, and what is on show at once.
+    fn set_to(&mut self, to: Tongue) {
+        if to == self.kept.to {
+            return;
+        }
+        // Where the person let it be sent once, it is no secret from the same dictionary.
+        let sent = self.query().is_some_and(|q| self.found_for(&q).is_some());
+        self.note();
+        self.kept.to = to;
+        self.save();
+        if matches!(self.page(), Page::Chinese { .. }) {
+            self.turned();
+            if sent || self.at_once() {
+                self.ask();
+            }
+        }
+    }
+
     /// For [`Panel::answer`], which may be asked before the record is told.
     fn note_online(&self) {
         if self.keeps != Keeps::No {
@@ -861,8 +965,7 @@ impl Panel {
         if !self.open {
             return;
         }
-        let query = self.page().query();
-        let found = query.and_then(|q| self.found_for(q));
+        let found = self.query().and_then(|q| self.found_for(&q));
         let waits = found.is_none() && self.trouble.is_none() && self.kept.online;
         let held = waits && !self.at_once() && self.wanted().is_some();
         let tree = view::tree(&view::Scene {
@@ -874,7 +977,12 @@ impl Panel {
             trouble: self.trouble,
             kept: &self.kept,
             keeps: self.keeps,
-            back: !self.over.is_empty(),
+            also: self.also(),
+            back: match self.over.len() {
+                0 => None,
+                1 if self.told => Some("当中文查"),
+                _ => Some("返回"),
+            },
             wrote: self.wrote.is_some(),
             all: !self.remote.takes_settings(),
             pastes: self.remote.takes_paste(),
@@ -917,6 +1025,11 @@ impl Panel {
                     let uk = accent == view::UK;
                     self.set_accent(if uk { Accent::Uk } else { Accent::Us });
                 }
+                ("to", Value::Chosen(to)) => self.set_to(if to == view::JAPANESE {
+                    Tongue::Japanese
+                } else {
+                    Tongue::English
+                }),
                 ("remember", Value::On(on)) => {
                     self.kept.remember = *on;
                     self.save();
@@ -957,22 +1070,37 @@ fn keep<K: PartialEq, V>(all: &mut VecDeque<(K, V)>, key: K, value: V, most: usi
 
 /// What is known of the word: what the plug-in has stays as it is and in its place, and what only Youdao has comes under it.
 fn entry(page: &Page, found: Option<&Found>) -> Option<Entry> {
-    let Page::Word { word, offline, .. } = page else {
+    let Page::Word { term, offline, .. } = page else {
         return None;
     };
     let online = found.and_then(|f| f.entry.as_ref());
     let Some(mut entry) = offline.clone() else {
         let mut entry = online.cloned()?;
         if entry.word.trim().is_empty() {
-            entry.word.clone_from(word);
+            entry.word.clone_from(&term.text);
         }
         return Some(entry);
     };
     if let Some(online) = online.filter(|o| o.word.eq_ignore_ascii_case(&entry.word)) {
-        for (own, theirs) in [(&mut entry.uk, &online.uk), (&mut entry.us, &online.us)] {
+        // The tone is that of the kana: 角 may be another word there.
+        if entry.kana == online.kana && entry.tone.is_empty() {
+            entry.tone.clone_from(&online.tone);
+        }
+        for (own, theirs) in [
+            (&mut entry.uk, &online.uk),
+            (&mut entry.us, &online.us),
+            (&mut entry.kana, &online.kana),
+        ] {
             if own.is_empty() {
                 own.clone_from(theirs);
             }
+        }
+        // Both say what a Japanese word means, but each has its own names for the parts of speech.
+        if entry.tongue == Tongue::Japanese {
+            if entry.senses.is_empty() {
+                entry.senses.clone_from(&online.senses);
+            }
+            return Some(entry);
         }
         // The same part of speech is the same thing said in other words.
         let there: Vec<String> = entry.senses.iter().map(|s| kin(&s.part)).collect();
@@ -1002,6 +1130,15 @@ pub(crate) fn gist(entry: &Entry) -> String {
     let sense = |s: &crate::kinds::Sense| format!("{} {}", s.part, s.text).trim().to_string();
     let all: Vec<String> = entry.senses.iter().map(sense).collect();
     view::line(&all.join("；"), view::MOST_GIST)
+}
+
+/// The same in a list, where the kana of a Japanese word stands nowhere else.
+pub(crate) fn brief(entry: &Entry) -> String {
+    let gist = gist(entry);
+    if entry.kana.is_empty() || entry.kana == entry.word {
+        return gist;
+    }
+    view::line(&format!("{} · {gist}", entry.kana), view::MOST_GIST)
 }
 
 /// The panel and a thread that sees to its [`Panel::tick`]. The thread ends with it.

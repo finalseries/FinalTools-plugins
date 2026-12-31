@@ -1,16 +1,49 @@
 //! What the parts of the plug-in hand each other.
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Tongue {
+    #[default]
+    English,
+    Japanese,
+}
+
+/// A word or an expression, and the language it is looked up in. Chinese is looked up in the one its words are wanted in.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Term {
+    pub text: String,
+    pub tongue: Tongue,
+}
+
+impl Term {
+    pub fn new(text: &str, tongue: Tongue) -> Term {
+        Term {
+            text: text.into(),
+            tongue,
+        }
+    }
+}
+
 /// A word as it is shown: from the words that come with the plug-in, or from Youdao.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Entry {
     /// The headword, as a dictionary writes it.
     pub word: String,
+    pub tongue: Tongue,
     /// What was asked for, where that is a form of `word`: `went`.
     pub form: Option<String>,
     /// In IPA without the strokes around it. Empty where it is not known.
     pub uk: String,
     pub us: String,
+    /// How a Japanese word is read, and the mora its voice goes down after: `ねこ` and `1`. Empty where it is not known.
+    pub kana: String,
+    pub tone: String,
     pub senses: Vec<Sense>,
+}
+
+impl Entry {
+    pub fn term(&self) -> Term {
+        Term::new(&self.word, self.tongue)
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -23,14 +56,14 @@ pub struct Sense {
 /// What Youdao has on a word or a Chinese expression.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Found {
-    /// The word itself, where it is English and known.
+    /// The word itself, where it is not Chinese and known.
     pub entry: Option<Entry>,
-    /// English for a Chinese expression, the best first, each once.
-    pub english: Vec<Word>,
+    /// English or Japanese for a Chinese expression, the best first, each once.
+    pub words: Vec<Word>,
     pub examples: Vec<Example>,
 }
 
-/// An English word for a Chinese expression.
+/// An English or Japanese word for a Chinese expression.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Word {
     pub word: String,
@@ -40,7 +73,8 @@ pub struct Word {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Example {
-    pub english: String,
+    /// In the other language.
+    pub text: String,
     pub chinese: String,
 }
 
@@ -50,15 +84,23 @@ pub enum Asked {
     Nothing,
     /// One English word or a phrase that is among the plug-in's words.
     Known(Entry),
-    /// The words of a name in code that are worth looking up, one to three: `isIdempotent`, `user_quota_exceeded`.
+    /// The words of a name in code that are worth looking up, one to three: `isIdempotent`, `user_quota_exceeded`. Or Japanese
+    /// words that sound alike, where only the sound was asked for.
     Parts(Vec<Entry>),
-    /// One English word that is not among them, or a phrase of two or three. It is not to be sent without a look at
+    /// One English or Japanese word that is not among them, or a phrase of two or three. It is not to be sent without a look at
     /// `terms::at_once`: a phrase may be a sentence.
     Unknown(String),
-    /// Chinese to find English for.
+    /// Chinese to find English or Japanese for. It may be a Japanese word as well.
     Chinese(String),
     /// A sentence, or anything else a dictionary has nothing to say on.
     Other,
+}
+
+/// What a word is said in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Voice {
+    English(Accent),
+    Japanese,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
