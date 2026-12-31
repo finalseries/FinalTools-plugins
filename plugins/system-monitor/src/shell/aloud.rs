@@ -2,18 +2,21 @@
 //!
 //! It asks a little later, so what happened stays until it could be read, and what comes meanwhile waits. Where the person is
 //! now, such as the value the keyboard is at, waits for that as well, but only the last of it: nobody wants to hear the others.
+//! When more comes than can be read out, the oldest of what waits is given up, and it is said how many those were.
 
 use std::collections::VecDeque;
 use std::time::Duration;
 
 use gpui::SharedString;
 
+use crate::words;
+
 /// News stay so long after they were drawn.
 pub const NEWS_STAY: Duration = Duration::from_millis(500);
 /// What is read out in one go is not longer, unless a single thing is.
 const AT_ONCE: usize = 600;
-/// What waits does not grow without end while nothing is drawn for long: after so many news the oldest is given up.
-const MOST: usize = 256;
+/// So much waits at most, which is read out in ten seconds or so. Half of it is left when it is more.
+const WAITING: usize = 20 * AT_ONCE;
 
 #[derive(Default)]
 pub struct Aloud {
@@ -30,8 +33,8 @@ pub struct Aloud {
     /// When they and all that wait have stayed they are to be gone.
     is_over: bool,
     news: VecDeque<String>,
-    /// How many of them came since something was drawn, while none stayed.
-    undrawn: usize,
+    /// So many before these were given up, and that was not said yet.
+    given_up: usize,
     /// Only while news are there or about to be.
     now: Option<String>,
 }
@@ -46,12 +49,21 @@ impl Aloud {
         let waits = self.stays || !self.news.is_empty() || !self.adds(words);
         if waits && self.news.back().is_none_or(|last| last != words) {
             self.news.push_back(words.to_owned());
-            self.undrawn += usize::from(!self.stays);
-            if self.undrawn > MOST {
-                self.news.pop_front();
-            }
+            self.gives_up();
         }
         self.has_news |= !self.stays;
+    }
+
+    fn gives_up(&mut self) {
+        let mut long: usize = self.news.iter().map(String::len).sum();
+        if long <= WAITING {
+            return;
+        }
+        // The newest is never one of them.
+        while long > WAITING / 2 && self.news.len() > 1 {
+            long -= self.news.pop_front().map_or(0, |n| n.len());
+            self.given_up += 1;
+        }
     }
 
     /// That is where the person is now.
@@ -104,7 +116,6 @@ impl Aloud {
             return false;
         }
         self.drawn = self.said.clone();
-        self.undrawn = 0;
         // While others stay there are none, and those stay for as long as they were to.
         let begins = std::mem::take(&mut self.has_news);
         self.stays |= begins;
@@ -114,6 +125,17 @@ impl Aloud {
     /// The news have been there long enough. Whether there is something else to be drawn.
     pub fn goes_on(&mut self) -> bool {
         self.stays = false;
+        if self.given_up > 0 {
+            let many = self.given_up.to_string();
+            if self.adds(&words::NEWS_GIVEN_UP.with(&[&many])) {
+                self.given_up = 0;
+                self.has_news = true;
+                // So much comes that this would have to wait for very long.
+                if let Some(now) = self.now.take().filter(|now| !self.adds(now)) {
+                    self.now = Some(now);
+                }
+            }
+        }
         while let Some(words) = self.news.pop_front() {
             if !self.adds(&words) {
                 // It is the first of the next time.
@@ -244,7 +266,7 @@ mod tests {
         let mut aloud = Aloud::default();
         aloud.news("first");
         assert_eq!(drawn(&mut aloud), "first");
-        let all: Vec<_> = (0..MOST * 2).map(|n| format!("news {n}")).collect();
+        let all: Vec<_> = (0..500).map(|n| format!("news {n}")).collect();
         all.iter().for_each(|one| aloud.news(one));
         let mut heard = Vec::new();
         while aloud.goes_on() {
@@ -334,17 +356,71 @@ mod tests {
     fn what_waits_does_not_grow_without_end() {
         let mut aloud = Aloud::default();
         (0..10_000).for_each(|n| aloud.news(&format!("news {n}")));
-        assert!(aloud.said().len() < AT_ONCE && aloud.news.len() <= MOST);
-        assert!(aloud.is_drawn());
-        let mut last = String::new();
+        assert!(aloud.said().len() < AT_ONCE && waits(&aloud) <= WAITING);
+        let first = drawn(&mut aloud);
+        let mut heard = Vec::new();
         while aloud.goes_on() {
-            last = drawn(&mut aloud);
+            heard.push(drawn(&mut aloud));
         }
-        assert!(last.ends_with("news 9999"), "{last}");
+        // How many are missing is said before those that came after them.
+        let heard = heard.join(" ");
+        let (missing, rest) = heard.split_once(" news ").unwrap();
+        let read = first.split(" news ").count() + rest.split(" news ").count();
+        let expected = words::NEWS_GIVEN_UP.with(&[&(10_000 - read).to_string()]);
+        assert_eq!(missing, expected.as_str());
+        assert!(rest.ends_with("news 9999"));
         // The same again and again is one of them.
         aloud.news(&"x".repeat(AT_ONCE));
-        (0..MOST * 2).for_each(|_| aloud.news("last"));
+        (0..500).for_each(|_| aloud.news("last"));
         aloud.is_drawn();
         assert_eq!(after(&mut aloud), "last");
+    }
+
+    /// More comes than is read out, although all is drawn at once.
+    #[test]
+    fn what_comes_too_fast_is_said_to_be_missing_and_nothing_waits_for_ever() {
+        let mut aloud = Aloud::default();
+        let long = |n: usize| format!("<{n}>{}", "x".repeat(AT_ONCE / 2));
+        let (mut heard, mut count) = (String::new(), 0);
+        for _ in 0..1000 {
+            for _ in 0..2 {
+                aloud.news(&long(count));
+                count += 1;
+            }
+            aloud.now("[here]");
+            assert!(waits(&aloud) <= WAITING);
+            aloud.is_drawn();
+            aloud.goes_on();
+            heard.push_str(&drawn(&mut aloud));
+            heard.push(' ');
+        }
+        assert!(
+            heard.contains("[here]"),
+            "where the person is waits for all of it"
+        );
+        while aloud.goes_on() {
+            heard.push_str(&drawn(&mut aloud));
+            heard.push(' ');
+        }
+        // Each was read out once or is one of those that are said to be missing.
+        let mark = words::NEWS_GIVEN_UP.with(&["|"]);
+        let (before, after) = mark.split_once('|').unwrap();
+        let missing = heard.split(before).skip(1);
+        let missing = missing.map(|m| m.split(after).next().unwrap().parse::<usize>().unwrap());
+        let missing: usize = missing.sum();
+        let read: Vec<_> = (0..count)
+            .filter(|n| heard.contains(&format!("<{n}>")))
+            .collect();
+        assert!(
+            missing > 0 && read.len() + missing >= count - 1,
+            "{missing} {}",
+            read.len()
+        );
+        assert!(read.len() + missing <= count);
+        assert_eq!(read.last(), Some(&(count - 1)));
+    }
+
+    fn waits(aloud: &Aloud) -> usize {
+        aloud.news.iter().map(String::len).sum()
     }
 }

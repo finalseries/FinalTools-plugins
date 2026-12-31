@@ -625,7 +625,9 @@ fn open_ours(pid: u32) -> Option<HANDLE> {
             CloseHandle(other).unwrap();
             named.ok()?;
             let path = String::from_utf16_lossy(&path[..long as usize]);
-            if !path.ends_with(PLUGIN) {
+            // All of its name, and not only the end of it.
+            let name = std::path::Path::new(&path).file_name();
+            if !name.is_some_and(|n| n.eq_ignore_ascii_case(PLUGIN)) {
                 return None;
             }
         }
