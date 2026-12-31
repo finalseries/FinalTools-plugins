@@ -48,7 +48,7 @@ FFmpeg 是另一个程序，插件只是运行它，插件包里没有它。这�
 
 常驻的进程只管圆环和面板，不打开任何文件。每次转换另起一个进程，做完就退出。
 
-- `crates/drag-ring`：圆环。只听鼠标（Raw Input），不用钩子，所以它再忙也不会拖慢鼠标。
+- `crates/drag-ring`：圆环。只听鼠标（Raw Input），圆环留在原处等文件回来时也听 Esc 键，不用钩子，所以它再忙也不会拖慢鼠标。
 - `crates/convert-core`：转换。图片用 Windows 自己的解码器，GIF 和 WebP 除外；PDF 用 `lopdf` 读写，用 Windows 画；Word、Markdown 和 TXT 用 `crates/documents`，和文件编辑器是同一套；视频和音频用 FFmpeg，它只读得到要转的文件，不能联网，转换进程结束时跟着结束。
 
 圆环的点子来自 [Filee](https://github.com/KnifeLemon/Filee)（MIT，KnifeLemon）。这里的程序是另写的，没有用它的代码。

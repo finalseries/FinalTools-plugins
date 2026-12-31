@@ -6,8 +6,8 @@
 //! Ctrl is held, wherever the files are dragged meanwhile.
 //!
 //! The mouse is only listened to (Raw Input), never held up: a hook would have the whole computer wait for this process at each
-//! move. The ring is a window that nobody sees until files are over it, as only then it is known that there are any. It never
-//! takes the focus.
+//! move. Of the keyboard only Esc is heard, and only while the ring waits for files that left it. The ring is a window that
+//! nobody sees until files are over it, as only then it is known that there are any. It never takes the focus.
 
 #![cfg(windows)]
 #![deny(unsafe_code)]
