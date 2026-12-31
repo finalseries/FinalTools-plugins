@@ -5054,7 +5054,7 @@ dependencies = [
 
 [[package]]
 name = "system-monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "ft-plugin-guest",

@@ -1,6 +1,6 @@
-# 系统监控 0.2.0：新数值从哪里来
+# 系统监控 0.2.0：新数值与新界面
 
-规格的改动见 [SPEC-ADAPTATIONS.md](../SPEC-ADAPTATIONS.md) 的 C14～C17。这里写每个数值的来源、实测结果与限制。全部用一般权限读取。
+规格的改动见 [SPEC-ADAPTATIONS.md](../SPEC-ADAPTATIONS.md) 的 C14～C18。这里写每个数值的来源、实测结果与限制。全部用一般权限读取。
 
 ## 1. 来源
 

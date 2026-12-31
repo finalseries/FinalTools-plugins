@@ -538,12 +538,20 @@ impl Render for Farewell {
         self.follow(window);
         let (inside, buttons) = match self.step.clone() {
             Step::Asking => {
-                let cancel =
-                    self.control(CANCEL, words::CANCEL, Kind::Main, cx, |this, window, _| {
-                        this.say(false, window)
-                    });
+                let cancel = self.control(
+                    CANCEL,
+                    words::CANCEL,
+                    Kind::Button,
+                    cx,
+                    |this, window, _| this.say(false, window),
+                );
                 let is_known = self.found.is_some();
-                let kind = if is_known { Kind::Warns } else { Kind::Off };
+                // It is what the person came for, and where the keyboard is: Enter keeps the data (SM-REQ-133).
+                let kind = match (is_known, self.deletes) {
+                    (false, _) => Kind::Off,
+                    (true, false) => Kind::Main,
+                    (true, true) => Kind::Ends,
+                };
                 let remove = self.control(REMOVE, words::REMOVE, kind, cx, Farewell::remove);
                 let remove = match is_known {
                     true => remove,

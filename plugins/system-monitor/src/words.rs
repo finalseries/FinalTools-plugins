@@ -223,7 +223,6 @@ words! {
     COLUMNS_MORE = "更多";
     COLUMNS_BACK = "恢复默认栏位和栏宽";
     COLUMN_ABOUT = "大约";
-    MOVED_NOTE = "读写：网络的部分可能偏低";
     REFUSED = "有 {} 个进程的部分数据需要管理员身份";
     REFUSED_WHY = "为什么";
     IS_CHOSEN = "已选取：{}";
@@ -513,7 +512,6 @@ words! {
     COLUMNS_CHOOSE = "选择栏位和栏宽";
     COLUMNS_CHOOSE_WHAT = "停在一栏上时，按左右方向键可以改变它的宽度；也可以用鼠标拖动列表里标题的右边缘。";
     COLUMN_WIDTH = "{}，宽 {}";
-    WIDTHS_BACK = "恢复默认栏宽";
 
     // What is started when the person signs in.
     STARTUP = "启动项";
@@ -687,7 +685,6 @@ words! {
     CARD_WHAT = "使用率是最忙的一个引擎，不是各引擎相加。";
     DEDICATED = "专用显存";
     SHARED = "共享显存";
-    CARD_CURVE = "显存用量";
     BATTERY_LEFT = "剩余";
     BATTERY_STATE = "状态";
     CHARGING = "正在充电";
@@ -788,11 +785,9 @@ words! {
     ORDER_WHAT = "没有值的一律排在最后。";
     FALLING = "由大到小";
     RISING = "由小到大";
-    SERVICES_PAGE = "服务页";
     SERVICES_SORT = "服务页排序的栏位";
     SERVICES_SORT_WHAT = "服务页依哪一栏排序。";
     SERVICES_ORDER = "服务页排序的方向";
-    LINKS_PAGE = "连接页";
     LINKS_SORT = "连接页排序的栏位";
     LINKS_SORT_WHAT = "连接页依哪一栏排序。";
     LINKS_ORDER = "连接页排序的方向";
@@ -877,7 +872,6 @@ words! {
     RESET_BUT_BACKGROUND = "其他设置都已回到默认值，但 FinalTools 没有照做，后台运行还开着；请再关闭一次";
     RESET_FAILED = "没有重置，所有设置都维持原样：{}";
 
-    DATA = "数据";
     LOG = "诊断记录";
     LOG_WHAT = "用来排查系统监控自己的问题，不含命令行、账号、电脑名称或 IP 地址。合计不超过 10 MB，超过时先删最旧的。";
     LOG_IS = "目前 {} 个文件，共 {}";
@@ -1224,7 +1218,6 @@ pub mod trial {
         TRIAL = "测试";
         TRIAL_SOURCE = "测试来源";
         TRIAL_COUNT = "第 {} 次读取";
-        TRIAL_ADMINISTRATOR = "需要管理员身份";
         TRIAL_ADMINISTRATOR_WHAT = "这项测试数据需要管理员身份才能读取。插件版不提供提高权限，说明在“关于”页。";
         TRIAL_REFUSED = "被 Windows 拒绝";
         TRIAL_REFUSED_WHAT = "已经是管理员身份，但 Windows 仍然拒绝读取这项测试数据。";

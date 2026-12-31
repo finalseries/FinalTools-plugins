@@ -13,7 +13,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use made::seen::{data, opened};
+use made::seen::{data, opened, t};
 use made::{Computer, HOUR};
 use person::{pause, Person, Place};
 use serde_json::{json, Value};
@@ -24,6 +24,7 @@ use system_monitor::metrics::outside::{Outside, LONG as LETTERS};
 use system_monitor::startup::switch::{off, BINARY};
 use system_monitor::startup::sys::{Roots, TEXT};
 use system_monitor::startup::{Key, Origin};
+use system_monitor::words;
 
 struct Program {
     file: &'static str,
@@ -456,6 +457,7 @@ fn the_pages_are_shown() {
         ("processes", 5),
         ("links", 5),
         ("history", 5),
+        ("startup", 5),
         ("performance", 64),
     ];
     std::thread::scope(|threads| {
@@ -477,9 +479,14 @@ fn the_pages_are_shown() {
                 if page == "performance" {
                     place.wish("dark");
                 }
+                history(&data(&place));
                 startup(&place);
                 let person = opened(&place);
                 pause(wait * 1000);
+                if page == "history" {
+                    person.presses(&t(words::HISTORY_PEAK));
+                    pause(1500);
+                }
                 shoot(&person, page);
             });
         }
@@ -538,7 +545,15 @@ fn pages_are_looked_at() {
                     }
                 }
                 startup(&place);
-                let person = opened(&place);
+                let person = match parts[0] {
+                    // What is asked before the plug-in is removed.
+                    "removal" => {
+                        let mut run = place.launch(&made::seen::exe());
+                        run.tell(|h| h.removing());
+                        Person::at(run)
+                    }
+                    _ => opened(&place),
+                };
                 pause(wait * 1000);
                 // What is pressed first: a control by its name, or a row by what is in it.
                 for press in &parts[1..] {

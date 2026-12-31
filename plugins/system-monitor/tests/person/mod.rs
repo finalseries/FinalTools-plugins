@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_run::host::Record;
 use ft_plugin_run::Run;
+use system_monitor::words::{ABOUT, GENERAL, PRIVACY, SETTINGS};
 use windows::core::{implement, w, Interface, BOOL, BSTR, HRESULT, HSTRING};
 use windows::Win32::Foundation::*;
 use windows::Win32::System::Com::*;
@@ -818,6 +819,21 @@ impl Person {
 
     /// Presses what has this name, as a screen reader does.
     pub fn presses(&self, name: &str) {
+        let is_there = |name: &str| {
+            self.elements().is_ok_and(|all| {
+                let there = Self::to_press(&all, name, false);
+                there.is_ok_and(|there| there.is_some())
+            })
+        };
+        // These two are within the settings, wherever the window is.
+        let is_within = [ABOUT, PRIVACY].iter().any(|w| *w.text() == *name);
+        if is_within && !is_there(name) {
+            self.presses_one(&SETTINGS.text(), false);
+        }
+        // From them the settings are beside them: what is above all three is chosen already.
+        if *name == *SETTINGS.text() && is_there(&GENERAL.text()) {
+            return self.presses_one(&GENERAL.text(), false);
+        }
         self.presses_one(name, false);
     }
 

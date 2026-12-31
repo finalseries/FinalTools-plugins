@@ -77,6 +77,7 @@ fn the_first_start_says_nothing_and_writes_no_settings() {
         });
     }
     // The defaults, and what there is to choose from.
+    person.waits_for(&t(words::APPEARANCE_SYSTEM), LONG);
     let things = person.things();
     let chosen: Vec<_> = things
         .iter()
