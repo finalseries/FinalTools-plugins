@@ -339,6 +339,9 @@ mod tests {
         // Not everybody may make one.
         if std::os::windows::fs::symlink_file(&real, &link).is_ok() {
             assert!(Held::new(&link).is_err() && real.is_file());
+            let to = own.0.join("psx.iso");
+            assert!(copy_all(&[(link, to.clone())], &Way::default()).is_err());
+            assert!(real.is_file() && !to.exists());
         }
     }
 
