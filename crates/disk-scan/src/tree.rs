@@ -311,6 +311,17 @@ impl Tree {
         Some(path)
     }
 
+    fn cmp_names(&self, a: &Node, b: &Node) -> std::cmp::Ordering {
+        if a.flags & WIDE == 0 && b.flags & WIDE == 0 {
+            // Each byte is a whole UTF-16 code unit, so the order is the same.
+            self.names
+                .at(a.name, a.len)
+                .cmp(self.names.at(b.name, b.len))
+        } else {
+            self.name(a).cmp(self.name(b))
+        }
+    }
+
     pub fn children(&self, id: u32, most: usize) -> Vec<(u32, About)> {
         if !self.is_there(id) || most == 0 {
             return Vec::new();
@@ -321,10 +332,9 @@ impl Tree {
             .filter(|c| self.node(*c).flags & GONE == 0)
             .map(|c| (Reverse(self.node(c).size), c))
             .collect();
-        let by_name = |a: u32, b: u32| self.name(self.node(a)).cmp(self.name(self.node(b)));
         let order = |a: &(Reverse<u64>, u32), b: &(Reverse<u64>, u32)| {
             a.0.cmp(&b.0)
-                .then_with(|| by_name(a.1, b.1))
+                .then_with(|| self.cmp_names(self.node(a.1), self.node(b.1)))
                 .then(a.1.cmp(&b.1))
         };
         // Of a folder with very many only the first have to be in order.
@@ -539,6 +549,41 @@ mod tests {
         assert_eq!(names(2), ["c", "a"]);
         assert_eq!(names(0), [""; 0]);
         assert_eq!(tree.parent(named(&tree, 0, "b")), Some(0));
+    }
+
+    #[test]
+    fn tied_children_keep_utf16_then_id_order_at_every_cutoff() {
+        let mut tree = Tree::new();
+        let mut f = Found::default();
+        f.begin(false);
+        for name in ["aÿ", "aĀ", "a", "aé", "a😀", "a\u{e000}", "aé", "gone"] {
+            f.folder(&wide(name), 0, true);
+        }
+        f.file(&wide("x"), 0);
+        f.file(&wide("y"), 0);
+        f.finish();
+        put(&mut tree, 0, f);
+        tree.remove(named(&tree, 0, "gone"));
+
+        // The small files have an empty name. The surrogate pair sorts before U+E000.
+        let expected = [
+            (9, ""),
+            (3, "a"),
+            (4, "aé"),
+            (7, "aé"),
+            (1, "aÿ"),
+            (2, "aĀ"),
+            (5, "a😀"),
+            (6, "a\u{e000}"),
+        ];
+        for most in 0..=expected.len() + 1 {
+            let children = tree.children(0, most);
+            let actual = children.iter().map(|(id, a)| (*id, a.name.as_str()));
+            assert!(
+                actual.eq(expected.iter().copied().take(most)),
+                "most={most}"
+            );
+        }
     }
 
     #[test]
