@@ -254,10 +254,10 @@ impl Hands for Machine {
 
     fn keys(&mut self, keys: Option<Keys>) -> Result<(), NotKeys> {
         // There may be another layout since one of the settings was chosen. It stays the one that is chosen, and is not had.
-        let written = keys.and_then(layouts::writes);
-        let done = match written {
-            Some(what) => Err(NotKeys::Writes(what)),
-            None => self.tray.keys(keys),
+        let done = match keys.map_or(Ok(None), layouts::writes) {
+            Ok(Some(what)) => Err(NotKeys::Writes(what)),
+            Ok(None) => self.tray.keys(keys),
+            Err(why) => Err(why),
         };
         // Only that it failed and why, and never which it was (SM-REQ-939).
         if let Err(why) = done {

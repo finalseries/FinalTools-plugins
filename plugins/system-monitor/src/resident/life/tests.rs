@@ -153,7 +153,8 @@ impl Case {
             assert!(hands.icon.is_none() && !hands.open.is_empty());
         }
         let has_way_in = !hands.open.is_empty() || hands.icon.is_some();
-        let waits = self.life.answer.is_some() || self.life.now.tray == Tray::Coming;
+        let waits =
+            self.life.answer.is_some() || self.life.now.tray == Tray::Coming || self.life.is_new;
         assert!(has_way_in || self.life.is_over() || waits);
     }
 
@@ -194,6 +195,24 @@ fn without_the_choice_the_program_ends_with_its_window() {
         case.gone();
         assert!(case.life.is_over());
     }
+}
+
+/// FinalTools may say what stays before it says that there is to be a window.
+#[test]
+fn the_first_window_comes_whatever_is_said_before_it() {
+    for stays in [true, false] {
+        let mut case = Case::new(false, Some(!stays));
+        case.take(Event::Stays(stays));
+        assert!(!case.life.is_over());
+        case.open();
+        assert_eq!(case.life.hands.hellos.len(), 1);
+        case.gone();
+        assert_eq!(case.life.is_over(), !stays);
+    }
+    // Ended before that it ends.
+    let mut case = Case::new(false, Some(false));
+    case.take(Event::Quit);
+    assert!(case.life.is_over());
 }
 
 #[test]
@@ -555,6 +574,26 @@ fn what_was_given_up_does_not_count_when_the_settings_cannot_be_read() {
     assert_eq!(
         (case.life.hands.keys, case.now().keys.wanted),
         (Some(N), Some(N))
+    );
+}
+
+/// The window was asked for once more as it closed, and there cannot be another one.
+#[test]
+fn what_was_given_up_does_not_count_when_no_other_window_comes_up() {
+    let mut case = Case::opened(true);
+    case.says(ToResident::Keys {
+        number: 1,
+        keys: Some(N),
+        anyway: false,
+    });
+    case.take(Event::Icon(Press::Open));
+    case.life.hands.starts_none = true;
+    case.gone();
+    assert_eq!(case.life.hands.reads, [1]);
+    case.take(Event::Read(1, None));
+    assert_eq!(
+        (case.life.hands.keys, case.life.hands.icon),
+        (None, Some(false))
     );
 }
 

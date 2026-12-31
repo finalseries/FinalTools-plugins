@@ -1,27 +1,29 @@
 //! Whether somebody writes with a combination: with some layouts of a keyboard, Ctrl and Alt with a letter are a letter, too
 //! (SM-EDGE-909).
 
+use windows::Win32::Foundation::GetLastError;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-use super::Keys;
+use super::{Keys, NotKeys};
 
 /// What the combination writes with one of the layouts this person has. One without Ctrl writes nothing: with Alt alone it
-/// is for the menus.
-pub fn writes(keys: Keys) -> Option<char> {
-    all()
-        .into_iter()
-        .find_map(|layout| with_layout(keys, layout))
+/// is for the menus. When it is not known which layouts there are, it is not known either that it writes nothing.
+pub fn writes(keys: Keys) -> Result<Option<char>, NotKeys> {
+    // SAFETY: the place is as long as its length says.
+    let list = |to: Option<&mut [HKL]>| match unsafe { GetKeyboardLayoutList(to) } {
+        // There always is one. SAFETY: a call by value.
+        ..1 => Err(NotKeys::Refused(unsafe { GetLastError() }.0 as i32)),
+        count => Ok(count as usize),
+    };
+    let all = all(list)?;
+    Ok(all.into_iter().find_map(|layout| with_layout(keys, layout)))
 }
 
-fn all() -> Vec<HKL> {
-    // SAFETY: the second call has a place for as many as the first said.
-    unsafe {
-        let count = GetKeyboardLayoutList(None).max(0) as usize;
-        let mut all = vec![HKL::default(); count];
-        let count = GetKeyboardLayoutList(Some(&mut all)).max(0) as usize;
-        all.truncate(count);
-        all
-    }
+fn all(list: impl Fn(Option<&mut [HKL]>) -> Result<usize, NotKeys>) -> Result<Vec<HKL>, NotKeys> {
+    let mut all = vec![HKL::default(); list(None)?];
+    let count = list(Some(&mut all))?;
+    all.truncate(count);
+    Ok(all)
 }
 
 fn with_layout(keys: Keys, layout: HKL) -> Option<char> {
@@ -66,6 +68,23 @@ mod tests {
     use windows::core::w;
 
     use super::*;
+
+    #[test]
+    fn layouts_that_cannot_be_listed_are_not_none() {
+        let two = |to: Option<&mut [HKL]>| Ok(to.map_or(2, |to| to.len()));
+        assert_eq!(all(two).map(|all| all.len()), Ok(2));
+        let failed = NotKeys::Refused(8);
+        for fails_with_a_place in [false, true] {
+            let list = |to: Option<&mut [HKL]>| match to.is_some() == fails_with_a_place {
+                true => Err(failed),
+                false => Ok(2),
+            };
+            assert_eq!(all(list), Err(failed));
+        }
+        // Those of this computer are had.
+        let keys = Keys::of([true, true, false], u16::from(b'M')).unwrap();
+        assert!(writes(keys).is_ok());
+    }
 
     // Loading a layout may put it in the list of the person who is signed in.
     #[test]

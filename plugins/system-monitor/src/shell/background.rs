@@ -249,7 +249,13 @@ impl Shell {
         if let Some(word) = self.keys_answered(asked, done, window, cx) {
             self.say_of_keys(word);
         }
-        match self.background.next.take() {
+        let KeysNow { wanted, why } = self.background.now.keys;
+        // To be tried again is only what is still chosen, and cannot be used yet.
+        let counts = |next: &Asked| match next {
+            Asked::Again(keys) => wanted == Some(*keys) && why.is_some(),
+            _ => true,
+        };
+        match self.background.next.take().filter(counts) {
             Some(next) => self.background.ask(next),
             None => self.sync_keys(),
         }
@@ -321,15 +327,20 @@ impl Shell {
         };
         match keys {
             Err(no) => self.say_of_keys(words::KEYS_NOT_THESE.with(&[&no.word().text()])),
-            Ok(keys) => match layouts::writes(keys) {
-                Some(what) => {
-                    let why = NotKeys::Writes(what).why();
-                    self.say_of_keys(words::KEYS_NOT.with(&[&keys.word().text(), &why]));
+            Ok(keys) => {
+                let why = match layouts::writes(keys) {
+                    Ok(None) => None,
+                    Ok(Some(what)) => Some(NotKeys::Writes(what)),
+                    Err(why) => Some(why),
+                };
+                match why {
+                    None => self.background.ask(Asked::Chosen(Some(keys))),
+                    Some(why) => {
+                        let why = why.why();
+                        self.say_of_keys(words::KEYS_NOT.with(&[&keys.word().text(), &why]));
+                    }
                 }
-                None => {
-                    self.background.ask(Asked::Chosen(Some(keys)));
-                }
-            },
+            }
         }
         cx.notify();
     }
@@ -340,6 +351,8 @@ impl Shell {
         }
         self.background.of_keys = SharedString::default();
         if self.background.now.keys.wanted.is_some() {
+            // Nor is another one chosen any more.
+            self.choose_keys(false, window, cx);
             self.background.ask(Asked::Chosen(None));
         } else {
             self.choose_keys(!self.background.is_choosing, window, cx);

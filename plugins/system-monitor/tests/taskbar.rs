@@ -113,7 +113,10 @@ impl Held {
 
 impl Drop for Held {
     fn drop(&mut self) {
-        sends(&self.0.iter().map(|k| stroke(*k, true)).collect::<Vec<_>>());
+        let up: Vec<_> = self.0.iter().map(|k| stroke(*k, true)).collect();
+        // SAFETY: the structures are of the length said. A test that is about to fail is not to end in the middle of that.
+        let sent = unsafe { SendInput(&up, size_of::<INPUT>() as i32) };
+        assert!(sent as usize == up.len() || std::thread::panicking());
     }
 }
 
@@ -698,7 +701,8 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
     // `changes` is what is done to the colours, and all is as it should be two seconds after it. Where the icon is does not
     // change by that.
     let at = reads.icon(words::TRAY_BACKGROUND);
-    let looks = |name: &str, is_dark: bool, changes: &dyn Fn()| {
+    // None where the theme says whether it is dark: what matters is that it can be told from what is behind it.
+    let looks = |name: &str, is_dark: Option<bool>, changes: &dyn Fn()| {
         changes();
         let began = Instant::now();
         until("the icon to be seen", TWO, || {
@@ -708,7 +712,7 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
             each.sort_unstable();
             let behind = each[each.len() / 2];
             let far = |c: &&u32| c.abs_diff(behind) > 120;
-            let is_right = (behind < 128) == is_dark;
+            let is_right = is_dark.is_none_or(|is| (behind < 128) == is);
             (is_right && each.iter().filter(far).count() >= 8).then_some(())
         });
         println!("{name}: the icon after {:?}", began.elapsed());
@@ -724,26 +728,27 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
         let (all, wide) = shot(of, &format!("menu-{name}.bmp"));
         let row = &all[all.len() / 2 / wide * wide..][..wide];
         let behind = bright(&row[wide - 12]);
-        assert_eq!(behind < 128, is_dark, "{name}: {behind}");
+        let is_right = is_dark.is_none_or(|is| (behind < 128) == is);
+        assert!(is_right, "{name}: {behind}");
         let seen = all.iter().filter(|c| bright(c).abs_diff(behind) > 120);
         assert!(seen.count() > 100);
         strikes(&[VK_ESCAPE]);
         is_gone(menu);
     };
-    looks("dark", true, &|| has_theme(false));
-    looks("light", false, &|| has_theme(true));
-    looks("dark-again", true, &|| has_theme(false));
+    looks("dark", Some(true), &|| has_theme(false));
+    looks("light", Some(false), &|| has_theme(true));
+    looks("dark-again", Some(true), &|| has_theme(false));
     // Windows takes some seconds to change to it and back, with a picture of its own over all of it.
     has_contrast(true);
     pause(8000);
     let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        looks("contrast", true, &|| {});
+        looks("contrast", None, &|| {});
     }));
     strikes(&[VK_ESCAPE]);
     has_contrast(false);
     pause(8000);
     // It goes back to a theme of Windows' own.
-    looks("after-contrast", true, &|| has_theme(false));
+    looks("after-contrast", Some(true), &|| has_theme(false));
     drop(before);
     done.unwrap();
     quits(&mut run, resident);
@@ -772,8 +777,15 @@ fn came_first(run: Run, began: Instant) -> Person {
     person
 }
 
-fn explorer_ends() {
+/// Another Explorer takes the place of the one there is.
+fn explorer_is_another() {
     only_where_it_can_be_set_back();
+    let _again = ExplorerAgain;
+    explorer_ends();
+    explorer_comes_back();
+}
+
+fn explorer_ends() {
     // With another number than 1, which is how whoever does not want it back has it end.
     kills(process_of(taskbar().expect("a taskbar")));
     until("the taskbar to go", LONG, || {
@@ -813,8 +825,7 @@ fn a_new_taskbar_has_one_icon() {
     let mut run = Some(person.leaves());
     is_in_the_background(resident);
     for n in 0..5 {
-        explorer_ends();
-        explorer_comes_back();
+        explorer_is_another();
         let began = Instant::now();
         has_icon(resident, true, TEN);
         println!("{n}: the icon is back after {:?}", began.elapsed());
@@ -824,8 +835,7 @@ fn a_new_taskbar_has_one_icon() {
         if n == 2 {
             presses_icon(resident);
             let person = Person::at(run.take().unwrap());
-            explorer_ends();
-            explorer_comes_back();
+            explorer_is_another();
             has_icon(resident, true, TEN);
             run = Some(person.leaves());
         }
@@ -834,8 +844,7 @@ fn a_new_taskbar_has_one_icon() {
     // Where there is none, there never is one.
     let mut person = opened(&place, false);
     let resident = person.resident;
-    explorer_ends();
-    explorer_comes_back();
+    explorer_is_another();
     pause(3000);
     assert!(icon(resident).is_none());
     quits(person.run(), resident);
@@ -882,8 +891,7 @@ fn without_an_icon_there_is_a_window() {
     let mut run = person.leaves();
     is_in_the_background(resident);
     place.wish("icon-fails");
-    explorer_ends();
-    explorer_comes_back();
+    explorer_is_another();
     let began = Instant::now();
     let window = until("a window", seconds(75), || {
         windows(resident).first().copied()
@@ -1283,8 +1291,7 @@ fn there_is_a_way_in_or_no_program() {
                 "ends"
             }
             (9..=10, Some(_)) => {
-                explorer_ends();
-                explorer_comes_back();
+                explorer_is_another();
                 "another taskbar"
             }
             (_, Some(_)) => {

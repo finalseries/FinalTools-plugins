@@ -107,6 +107,8 @@ pub struct Life<H> {
     /// How many questions it did not answer in time.
     late: u32,
     window: Option<Open>,
+    /// It was started for a window, and FinalTools has not said yet that it is to be opened.
+    is_new: bool,
     /// How many windows there were, and how often one was to come forward.
     windows: u64,
     shows: u64,
@@ -147,6 +149,7 @@ impl<H: Hands> Life<H> {
             sent: None,
             late: 0,
             window: None,
+            is_new: true,
             windows: 0,
             shows: 0,
             is_open: false,
@@ -161,6 +164,7 @@ impl<H: Hands> Life<H> {
 
     /// Without a window, as FinalTools starts it with itself: `keys` are those of the settings.
     pub fn begin(&mut self, keys: Option<Keys>, at: Instant) {
+        self.is_new = false;
         self.kept = keys;
         self.chosen(keys);
         self.settle(at);
@@ -210,6 +214,7 @@ impl<H: Hands> Life<H> {
     pub fn take(&mut self, event: Event, at: Instant) {
         match event {
             Event::Open => {
+                self.is_new = false;
                 self.is_open = true;
                 self.show(false);
             }
@@ -393,12 +398,16 @@ impl<H: Hands> Life<H> {
         let shows = self.window.take().and_then(|w| w.shows);
         // Or it is over now, and nobody needs them.
         let may_stay = self.now.stays == Some(true) || self.answer.is_some();
-        match (shows, self.end) {
+        if self.end != End::No {
+            return;
+        }
+        if let Some((_, to_background)) = shows {
             // It was asked for as the window was closing already.
-            (Some((_, to_background)), End::No) => self.start(false, to_background),
+            self.start(false, to_background);
+        }
+        if self.window.is_none() && may_stay && !self.elevated {
             // What was not kept is not to count either.
-            (None, End::No) if may_stay && !self.elevated => self.hands.reads(self.windows),
-            _ => {}
+            self.hands.reads(self.windows);
         }
     }
 
@@ -420,7 +429,9 @@ impl<H: Hands> Life<H> {
         let stays = self.now.stays == Some(true) && !self.elevated;
         let is_ending = self.end != End::No;
         self.over |= is_ending && self.window.is_none();
-        self.try_icon(stays && !self.over, at);
+        if !self.over {
+            self.try_icon(stays, at);
+        }
         if self.window.is_none() && !self.over {
             if self.now.tray == Tray::Failed && stays {
                 // Closed after that it ends, for there is no other way in (SM-EDGE-902).
@@ -433,8 +444,8 @@ impl<H: Hands> Life<H> {
                     self.hands.closed();
                 }
             } else {
-                // Not before FinalTools has said what became of the last choice.
-                self.over = self.answer.is_none();
+                // Not before FinalTools has said what became of the last choice, or that there is to be a window.
+                self.over = self.answer.is_none() && !self.is_new;
             }
         }
         if self.over {

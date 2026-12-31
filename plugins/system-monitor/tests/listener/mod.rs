@@ -55,7 +55,7 @@ impl Asked {
 
 pub struct Listener {
     is_over: Arc<AtomicBool>,
-    thread: JoinHandle<Heard>,
+    thread: Option<JoinHandle<Heard>>,
 }
 
 pub struct Heard {
@@ -81,12 +81,23 @@ impl Listener {
         });
         let stops = begun.recv_timeout(Duration::from_secs(20));
         stops.expect("it stops at the ways to the keyboard");
-        Listener { is_over, thread }
+        Listener {
+            is_over,
+            thread: Some(thread),
+        }
     }
 
-    pub fn ends(self) -> Heard {
+    pub fn ends(mut self) -> Heard {
         self.is_over.store(true, Ordering::Relaxed);
-        self.thread.join().unwrap()
+        self.thread.take().unwrap().join().unwrap()
+    }
+}
+
+/// However the test ends, the programs are let go.
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.is_over.store(true, Ordering::Relaxed);
+        let _ = self.thread.take().map(JoinHandle::join);
     }
 }
 

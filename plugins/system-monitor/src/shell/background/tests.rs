@@ -405,6 +405,72 @@ fn what_was_pressed_for_a_choosing_that_is_over_is_nothing(cx: &mut TestAppConte
     assert_eq!(said(&stage).len(), 1);
 }
 
+fn with_keys(why: Option<NotKeys>) -> Now {
+    Now {
+        keys: KeysNow {
+            wanted: Some(m()),
+            why,
+        },
+        ..stays(false)
+    }
+}
+
+fn keep_m(stage: &Stage) {
+    Store::open(stage.folder(), &ITEMS, false)
+        .save(&Changes::from([(SHORTCUT, m().choice())]), 0)
+        .unwrap();
+}
+
+/// Tried again once another is the one, the old one would take its place.
+#[gpui::test]
+fn what_is_not_chosen_any_more_is_not_tried_again(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    keep_m(&stage);
+    let (shell, cx) = start(&stage, cx, with_keys(Some(NotKeys::Taken)));
+    press(&shell, cx, "shortcut-change");
+    pressed(&shell, cx, BOTH, b'K');
+    press(&shell, cx, "shortcut-retry");
+    assert_eq!(said(&stage).len(), 1, "it waits for the answer");
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert!(said(&stage).is_empty());
+    // As long as it is the one, it is.
+    press(&shell, cx, "shortcut-change");
+    pressed(&shell, cx, BOTH, b'M');
+    hears(&shell, cx, ToWindow::Keys(2, Ok(())));
+    hears(&shell, cx, ToWindow::Now(with_keys(Some(NotKeys::Taken))));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    said(&stage);
+    press(&shell, cx, "shortcut-change");
+    pressed(&shell, cx, BOTH, b'K');
+    press(&shell, cx, "shortcut-retry");
+    hears(&shell, cx, ToWindow::Keys(3, Err(NotKeys::Taken)));
+    let said = said(&stage);
+    assert!(
+        matches!(said[..], [_, ToResident::Keys { keys: Some(keys), anyway: true, .. }] if keys == m()),
+        "{said:?}"
+    );
+}
+
+#[gpui::test]
+fn turned_off_while_another_is_chosen_it_stays_off(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    keep_m(&stage);
+    let (shell, cx) = start(&stage, cx, with_keys(None));
+    press(&shell, cx, "shortcut-change");
+    let number = shell.update(cx, |s, _| s.background.choosings);
+    press(&shell, cx, KEYS_SWITCH);
+    // It was pressed before that, and comes after it.
+    pressed_for(&shell, cx, number, BOTH, b'K');
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert!(matches!(
+        said(&stage)[..],
+        [ToResident::Keys { keys: None, .. }]
+    ));
+    assert_eq!(kept(&stage), 0);
+}
+
 /// What was taken back does not come with its answer after all.
 #[gpui::test]
 fn a_choice_that_is_taken_back_is_not_kept(cx: &mut TestAppContext) {
