@@ -92,6 +92,9 @@ mod plugin {
         behind: Option<Arc<Mutex<Panel>>>,
         /// The person looks at that page.
         looks: bool,
+        /// The last number of the ones that are gone: the host may still have a save of theirs to answer, and ends a
+        /// plug-in that gives its number to another.
+        after: u32,
     }
 
     impl Ask {
@@ -105,7 +108,7 @@ mod plugin {
             host: &Host,
         ) -> Arc<Mutex<Panel>> {
             let before = self.behind.take().or_else(|| self.open.take());
-            let (before, after) = before.map_or((None, 0), |panel| lock(&panel).hand_on());
+            let (before, after) = before.map_or((None, self.after), |panel| lock(&panel).hand_on());
             let left = self.left.take();
             let looks = self.looks;
             Arc::new_cyclic(|panel| {
@@ -194,7 +197,9 @@ mod plugin {
                     if self.looks {
                         self.behind = Some(self.begin(false, None, &[], host));
                     }
-                    self.open = None;
+                    if let Some(open) = self.open.take() {
+                        self.after = lock(&open).hand_on().1;
+                    }
                 }
                 (message, Some(open)) => {
                     let question = lock(open).hear(message, payload);
@@ -231,7 +236,9 @@ mod plugin {
 
         fn settings_closed(&mut self, _: &mut Host) {
             self.looks = false;
-            self.behind = None;
+            if let Some(behind) = self.behind.take() {
+                self.after = lock(&behind).hand_on().1;
+            }
             if let Some(open) = &self.open {
                 lock(open).looked_at(false);
             }

@@ -181,6 +181,20 @@ fn what_is_set_without_a_panel_is_there_when_it_opens() {
     run.quit();
 }
 
+/// Regression: the numbers began anew with each page, and the host ends a plug-in that gives one twice.
+#[test]
+fn a_save_that_is_not_answered_yet_is_not_mixed_up_with_the_next() {
+    let mut run = Run::start(&build("gemini"), |_| ());
+    for session in 1..4 {
+        run.tell(|h| h.open_settings(session, Some(Record::Empty)));
+        let first = Value::Chosen("claude".into());
+        let actions = run.tell(|h| assert_eq!(h.set("first", first), None));
+        assert!(actions.iter().any(|a| matches!(a, Action::Save { .. })));
+        run.tell(|h| h.close_settings());
+    }
+    run.quit();
+}
+
 /// The whole way, with the Gemini app of this computer and the account signed in there.
 #[test]
 #[ignore = "sends a question to the Gemini app"]

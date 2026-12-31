@@ -295,8 +295,9 @@ impl Plugin for TinyImg {
                 match message {
                     ToPlugin::Open { record, .. } => {
                         state.remote = host.remote();
-                        state.apart = (self.apart)(host);
                         state.opened(record, payload);
+                        // Not before: that clears away what the panel before left.
+                        state.apart = (self.apart)(host);
                     }
                     ToPlugin::Close => state.closed(),
                     ToPlugin::Input { text } => state.type_in(&text),
