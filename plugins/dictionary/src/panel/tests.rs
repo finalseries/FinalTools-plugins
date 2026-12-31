@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ft_plugin_guest::core::settings::Page as Settings;
-use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node};
+use ft_plugin_guest::core::ui::{Action, Kind, ListRow, Node, TextStyle};
 use ft_plugin_guest::{deliver, sent, Host, Plugin};
 
 use super::*;
@@ -191,6 +191,7 @@ struct Desk {
     page: Option<Settings>,
     reveals: usize,
     closes: usize,
+    pasted: Vec<String>,
 }
 
 impl Desk {
@@ -210,6 +211,7 @@ impl Desk {
             page: None,
             reveals: 0,
             closes: 0,
+            pasted: vec![],
         }
     }
 
@@ -238,6 +240,7 @@ impl Desk {
             record,
             app: None,
             account: None,
+            answer: None,
         };
         let payload = self.record.clone();
         self.tell_with(message, &payload);
@@ -276,6 +279,7 @@ impl Desk {
                 }
                 FromPlugin::Reveal { .. } => self.reveals += 1,
                 FromPlugin::Close => self.closes += 1,
+                FromPlugin::Paste => self.pasted.push(String::from_utf8(payload).unwrap()),
                 other => panic!("{other:?}"),
             }
         }
@@ -582,7 +586,7 @@ fn what_is_on_show_is_not_forgotten_for_what_comes_for_another() {
     desk.text("无处不在");
     desk.answer(&word(MOST_FOUND - 1), "nothing");
     desk.click("english", "everywhere");
-    assert_eq!(desk.copied(), ["everywhere"]);
+    assert_eq!(desk.pasted, ["everywhere"]);
 }
 
 #[test]
@@ -779,7 +783,7 @@ fn a_save_that_fails_is_told_where_it_was_asked_for() {
 }
 
 #[test]
-fn english_for_chinese_is_chosen_and_copied() {
+fn english_for_chinese_is_chosen_and_put_where_the_person_writes() {
     let mut desk = Desk::new();
     desk.text("无处不在");
     assert_eq!(desk.reads("under"), "正在找「无处不在」的英文…");
@@ -788,11 +792,14 @@ fn english_for_chinese_is_chosen_and_copied() {
     let words = ["ubiquitous", "everywhere", "be all over"];
     assert_eq!(desk.titles("english"), words, "each once");
     assert_eq!(desk.rows("english")[1].subtitle, "adv. 到处");
-    assert_eq!(desk.actions()[0].label, "复制 ubiquitous");
+    assert_eq!(desk.actions()[0].label, "贴回 ubiquitous");
     desk.enter();
     desk.click("english", "everywhere");
-    assert_eq!(desk.copied(), ["ubiquitous", "everywhere"]);
-    assert!(desk.said[1].starts_with("已复制 everywhere"));
+    assert_eq!(desk.pasted, ["ubiquitous", "everywhere"]);
+    assert!(
+        desk.copied().is_empty() && desk.said.is_empty(),
+        "FinalTools does both"
+    );
     assert_eq!(desk.seen_words(), ["无处不在"]);
     assert_eq!(
         desk.kept().seen()[0].meaning,
@@ -1155,7 +1162,8 @@ fn texts_of_any_length_with_any_mark_fit() {
             inside: Some(long.clone()),
         },
     ];
-    for page in &pages {
+    // One from before it pastes says what the button does there, and is not sent a style it does not know.
+    for (page, pastes) in pages.iter().flat_map(|page| [(page, true), (page, false)]) {
         let tree = view::tree(&view::Scene {
             page,
             entry: Some(entry.clone()),
@@ -1168,8 +1176,18 @@ fn texts_of_any_length_with_any_mark_fit() {
             back: true,
             wrote: true,
             all: true,
+            pastes,
         });
         tree.check().unwrap();
+        if let Some(Kind::Text { style, .. }) = tree.find("word").map(|n| &n.kind) {
+            assert_eq!(*style == TextStyle::Display, pastes);
+        }
+        if let (Page::Chinese(_), Some(Kind::Actions { actions })) =
+            (page, tree.find("actions").map(|n| &n.kind))
+        {
+            let says = if pastes { "贴回 " } else { "复制 " };
+            assert!(actions[0].label.starts_with(says));
+        }
         if let Some(Kind::Document { text }) = tree.find("senses").map(|n| &n.kind) {
             // Every mark of the text itself is a plain character.
             let blocks = ft_plugin_guest::core::document::parse(text);
@@ -1215,6 +1233,7 @@ fn the_thread_does_what_is_due() {
         record: Some(RecordOutcome::Empty),
         app: None,
         account: None,
+        answer: None,
     };
     timed.with(|p| p.hear(open, &[]));
     let text = "deepfake".into();

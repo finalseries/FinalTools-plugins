@@ -7,6 +7,7 @@
 #![cfg(windows)]
 #![deny(unsafe_code)]
 
+mod answer;
 mod kept;
 mod kinds;
 mod panel;
@@ -22,6 +23,7 @@ mod win;
 
 use std::time::Instant;
 
+use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{Level, RecordOutcome, ToPlugin};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
@@ -88,6 +90,11 @@ impl Dictionary {
 impl Plugin for Dictionary {
     fn handle(&mut self, message: ToPlugin, payload: &[u8], host: &mut Host) {
         self.with(host, |p| p.hear(message, payload));
+    }
+
+    fn ask(&mut self, ask: u32, text: &str, from: AskFrom, host: &mut Host) {
+        let answer = self.with(host, |p| p.answer(text, from));
+        host.answer(ask, answer);
     }
 
     fn settings_open(&mut self, record: Option<RecordOutcome>, bytes: &[u8], host: &mut Host) {

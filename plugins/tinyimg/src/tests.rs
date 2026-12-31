@@ -152,6 +152,7 @@ impl Panel {
                 record,
                 app: None,
                 account: None,
+                answer: None,
             },
             bytes,
         );
@@ -1115,6 +1116,7 @@ fn a_picture_taken_out_leaves_nothing_behind() {
             record,
             app: None,
             account: None,
+            answer: None,
         },
         &[],
     );
@@ -1551,6 +1553,7 @@ impl Sheet {
             record: Some(RecordOutcome::Data { size }),
             app: None,
             account: None,
+            answer: None,
         };
         self.tell(open, bytes);
     }

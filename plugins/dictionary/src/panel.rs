@@ -9,8 +9,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
+use ft_plugin_guest::core::process::AskFrom;
 use ft_plugin_guest::core::protocol::{
-    FileId, FromPlugin, HttpOutcome, Level, Method, RecordOutcome, RequestId, SaveOutcome,
+    Answer, FileId, FromPlugin, HttpOutcome, Level, Method, RecordOutcome, RequestId, SaveOutcome,
     ToPlugin, WriteOutcome,
 };
 use ft_plugin_guest::core::settings::{self, Trouble as Refusal, Value};
@@ -19,7 +20,7 @@ use ft_plugin_guest::Remote;
 
 use crate::kept::{self, Kept};
 use crate::kinds::{Accent, Asked, Entry, Found, Sense};
-use crate::{terms, view, words, youdao};
+use crate::{answer, terms, view, words, youdao};
 
 /// Milliseconds without another key before Youdao is asked.
 const PAUSE: u64 = 300;
@@ -216,6 +217,14 @@ impl Panel {
             ToPlugin::Saved { request, outcome } => self.saved(request, &outcome),
             _ => {}
         }
+    }
+
+    /// What the result list says of `text`. The record may not have been told yet, so nothing in here is kept or sent.
+    pub fn answer(&self, text: &str, from: AskFrom) -> Option<Answer> {
+        let answer = answer::answer((self.books.read)(text), text, from, self.kept.accent);
+        // Nothing is looked up on the net where the person is known to have turned that off.
+        let off = self.keeps != Keeps::No && !self.kept.online;
+        answer.filter(|answer| !(answer.offer && off))
     }
 
     /// In how many milliseconds [`Panel::tick`] has something to do.
@@ -688,11 +697,14 @@ impl Panel {
         }
     }
 
-    /// The English the person chose goes to where they write. All of it is here and in [`view::GIVE`], for the day FinalTools
-    /// pastes it.
+    /// The English the person chose goes to where they write, by themselves where this FinalTools does not paste.
     fn give(&mut self, text: &str) {
         self.note();
-        self.copy(text, "，回到原来的地方按 Ctrl+V");
+        if self.remote.takes_paste() {
+            self.remote.paste(text);
+        } else {
+            self.copy(text, "，回到原来的地方按 Ctrl+V");
+        }
     }
 
     fn copy(&self, text: &str, then: &str) {
@@ -852,6 +864,7 @@ impl Panel {
             back: !self.over.is_empty(),
             wrote: self.wrote.is_some(),
             all: !self.remote.takes_settings(),
+            pastes: self.remote.takes_paste(),
         });
         if self.drawn.as_ref() != Some(&tree) {
             self.remote.ui(tree.clone());
