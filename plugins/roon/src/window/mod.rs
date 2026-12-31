@@ -526,7 +526,7 @@ impl Board {
             self.read(picture, window, cx);
         }
         self.begin_tab();
-        self.sing(cx);
+        self.sing();
         self.follow_lists(cx);
         self.follow_guess();
         self.follow_save();

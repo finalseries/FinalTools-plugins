@@ -361,11 +361,7 @@ impl Board {
 
     /// A song was chosen of those that play next or may be liked: its words are what is looked at then, if they are wanted at all.
     pub(super) fn turn_to_words(&mut self, cx: &mut Context<Self>) {
-        let wanted = {
-            let player = self.player();
-            player.look().lyrics && player.sites().any()
-        };
-        let idle = self.is_idle();
+        let (wanted, idle) = (self.wants_words(), self.is_idle());
         let Some(panel) = self.panel.as_mut().filter(|_| wanted) else {
             return;
         };
@@ -377,11 +373,21 @@ impl Board {
         }
     }
 
-    /// The song that was chosen is there.
-    pub(super) fn sing(&mut self, cx: &mut Context<Self>) {
-        let waits = self.panel.as_ref().is_some_and(|p| p.open && p.sings);
-        if waits && !self.is_idle() {
-            self.turn_to(Tab::Words, cx);
+    fn wants_words(&self) -> bool {
+        let player = self.player();
+        player.look().lyrics && player.sites().any()
+    }
+
+    /// The song that was chosen is there. The person may not want its words any more.
+    pub(super) fn sing(&mut self) {
+        let (wanted, idle) = (self.wants_words(), self.is_idle());
+        let Some(panel) = self.panel.as_mut().filter(|p| p.open && p.sings && !idle) else {
+            return;
+        };
+        panel.sings = false;
+        if wanted {
+            panel.tab = Tab::Words;
+            self.chosen = None;
         }
     }
 

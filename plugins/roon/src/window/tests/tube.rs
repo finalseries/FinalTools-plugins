@@ -1361,6 +1361,15 @@ fn what_goes_into_a_list_or_does_not_play_brings_no_words(cx: &mut TestAppContex
     board.update(cx, |b, cx| b.say(Told { text, wrong }, cx));
     zoned("playing", true, &mut t, &board, cx);
     assert_eq!(tab(&board, cx), Tab::Next);
+    // The words were switched off meanwhile, and on again later.
+    again(&mut t, cx);
+    click_twice("row-1", cx);
+    board.update(cx, |b, cx| b.lyrics(cx));
+    zoned("playing", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
+    board.update(cx, |b, cx| b.lyrics(cx));
+    zoned("paused", true, &mut t, &board, cx);
+    assert_eq!(tab(&board, cx), Tab::Next);
     // The person went elsewhere meanwhile.
     again(&mut t, cx);
     click_twice("row-1", cx);
