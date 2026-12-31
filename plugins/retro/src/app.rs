@@ -31,6 +31,8 @@ const LAST: Duration = Duration::from_millis(1200);
 pub enum Ask {
     /// The panel was opened.
     Show(Remote),
+    /// The wall instead of what the panel shows, for this time.
+    Wall(Remote),
     Typed(String),
     Event(Event),
     Theme(bool),
@@ -127,6 +129,10 @@ impl Desk {
                 self.leave(cx);
                 self.show(remote, cx).await;
             }
+            Ask::Wall(remote) => {
+                self.leave(cx);
+                self.show_wall(remote, cx).await;
+            }
             Ask::Typed(text) => self.tell(cx, |board, cx| board.typed(&text, cx)),
             Ask::Event(event) => self.tell(cx, |board, cx| board.event(&event, cx)),
             Ask::Theme(dark) => {
@@ -152,13 +158,17 @@ impl Desk {
     }
 
     async fn show(&mut self, remote: Remote, cx: &mut AsyncApp) {
-        theme::set_dark(remote.dark());
         if Folder::new(remote.data_dir()).front() == Front::EsDe {
             // Whoever has it no more sees the wall.
             if let Some(program) = esde::program(EmuDeck::here().as_ref()) {
                 return self.show_es_de(remote, program, cx).await;
             }
         }
+        self.show_wall(remote, cx).await;
+    }
+
+    async fn show_wall(&mut self, remote: Remote, cx: &mut AsyncApp) {
+        theme::set_dark(remote.dark());
         let begin = Begin {
             folder: remote.data_dir().into(),
             remote: remote.clone(),
@@ -173,18 +183,11 @@ impl Desk {
                 cx.new(|cx| Board::new(begin, stand, cx))
             })
         });
-        let window = window.await.ok();
-        let stands = window.as_ref().is_some_and(|window| {
-            let stands = window.update(cx, |board, _, _| board.stand());
-            stands.unwrap_or(false)
-        });
-        self.window = window.map(Shown::Wall);
-        if !stands {
-            self.fail(&remote, cx);
-        }
+        self.stand(window.await.ok().map(Shown::Wall), &remote, cx);
     }
 
     async fn show_es_de(&mut self, remote: Remote, program: PathBuf, cx: &mut AsyncApp) {
+        theme::set_dark(remote.dark());
         let own = remote.clone();
         let window = cx.update(|cx| {
             cx.set_reduce_motion(!hosted::moves());
@@ -193,18 +196,20 @@ impl Desk {
                 cx.new(|cx| front::Desk::new(own, stand, program, cx))
             })
         });
-        let window = window.await.ok();
-        let stands = window.as_ref().is_some_and(|window| {
-            let stands = window.update(cx, |desk, _, _| desk.stand());
-            stands.unwrap_or(false)
-        });
-        self.window = window.map(Shown::EsDe);
-        if !stands {
-            self.fail(&remote, cx);
-        }
+        self.stand(window.await.ok().map(Shown::EsDe), &remote, cx);
     }
 
-    fn fail(&mut self, remote: &Remote, cx: &mut AsyncApp) {
+    /// The window is the panel from here on, or there is none.
+    fn stand(&mut self, window: Option<Shown>, remote: &Remote, cx: &mut AsyncApp) {
+        let stands = match &window {
+            Some(Shown::Wall(w)) => w.update(cx, |board, _, _| board.stand()).ok(),
+            Some(Shown::EsDe(w)) => w.update(cx, |desk, _, _| desk.stand()).ok(),
+            None => None,
+        };
+        self.window = window;
+        if stands == Some(true) {
+            return;
+        }
         self.leave(cx);
         remote.notify("没能打开复古游戏，请再试一次", Level::Warning);
         remote.close();

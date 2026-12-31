@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ft_plugin_guest::core::protocol::Level;
 use ft_plugin_guest::core::ui::{Kind, Node, Tree};
 use ft_plugin_guest::Remote;
 use gpui::prelude::*;
@@ -108,7 +109,8 @@ impl Desk {
         };
         let nest = nest.clone();
         let seen = nest.is_seen();
-        let comes = seen && !std::mem::replace(&mut self.seen, seen);
+        let was = std::mem::replace(&mut self.seen, seen);
+        let comes = seen && !was;
         match self.state {
             State::Waits if seen => {
                 self.number += 1;
@@ -177,9 +179,12 @@ impl Desk {
     }
 
     fn wall(&mut self) {
-        // Where it cannot be written down, it is asked again the next time.
-        let _ = self.folder.set_front(Front::Wall);
-        ask(Ask::Show(self.remote.clone()));
+        if self.folder.set_front(Front::Wall).is_err() {
+            let words = "没能记下这个选择，下次还会打开 ES-DE";
+            self.remote.notify(words, Level::Warning);
+        }
+        // The wall comes now, whatever could be written down.
+        ask(Ask::Wall(self.remote.clone()));
     }
 }
 

@@ -170,6 +170,36 @@ impl Guest {
         unsafe { WaitForSingleObject(self.process.0, within.as_millis() as u32) == WAIT_OBJECT_0 }
     }
 
+    /// What is asked of its window waits for its thread. One that does not answer for this long ends, and what waits goes on. It
+    /// is watched until what this returns is dropped.
+    fn watch(&self, within: Duration) -> Option<Sender<()>> {
+        let mut own = HANDLE::default();
+        // SAFETY: another handle to the same process, which is closed by the thread that has it.
+        unsafe {
+            let us = GetCurrentProcess();
+            DuplicateHandle(
+                us,
+                self.process.0,
+                us,
+                &mut own,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+            .ok()?;
+        }
+        let own = own.0 as isize;
+        let (done, is_done) = channel::<()>();
+        std::thread::spawn(move || {
+            let process = Handle(HANDLE(own as _));
+            if is_done.recv_timeout(within) == Err(RecvTimeoutError::Timeout) {
+                // SAFETY: the handle is this thread's.
+                let _ = unsafe { TerminateProcess(process.0, 1) };
+            }
+        });
+        Some(done)
+    }
+
     /// From its first moment to its last.
     fn stay(self, nest: &Nest, end: &Receiver<Sender<()>>, tell: &impl Fn(News)) -> News {
         let (own, place) = (HWND(nest.own as _), HWND(nest.place as _));
@@ -185,6 +215,7 @@ impl Guest {
                 return News::Failed;
             }
         };
+        let watched = self.watch(COMES);
         // SAFETY: windows that are asked and told; one that is gone does nothing.
         let frame = unsafe { GetWindowLongPtrW(window, GWL_STYLE) };
         // SAFETY: as above.
@@ -199,6 +230,7 @@ impl Guest {
             self.place(window, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
             self.place(place, SWP_SHOWWINDOW);
         }
+        drop(watched);
         nest.child.store(window.0 as isize, Ordering::Release);
         tell(News::Here);
         let mut unseen: Option<Instant> = None;
@@ -291,9 +323,11 @@ impl Guest {
     /// Out of our window, and to its end; but with a game it stays, in a window as it has by itself.
     fn leave(self, nest: &Nest, window: HWND, frame: isize, out: Option<Sender<()>>) {
         let plays = self.plays();
+        let watched = self.watch(ENDS);
         // SAFETY: windows that are told, and our own process's things.
         unsafe {
             let _ = ShowWindowAsync(HWND(nest.place as _), SW_HIDE);
+            // Not without waiting: it would be seen on the desktop for a moment.
             let _ = ShowWindow(window, SW_HIDE);
             let _ = SetParent(window, None);
             SetWindowLongPtrW(window, GWL_STYLE, frame & !(WS_VISIBLE.0 as isize));
@@ -314,6 +348,7 @@ impl Guest {
                 let (wide, high) = (r.right - r.left, r.bottom - r.top);
                 let _ = SetWindowPos(window, Some(HWND_BOTTOM), 60, 60, wide, high, how);
             }
+            drop(watched);
             // From here on it ends by itself, or stays: this process may be gone before it has written everything down.
             let _ = limit(&self.tie, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK);
             if !plays {
