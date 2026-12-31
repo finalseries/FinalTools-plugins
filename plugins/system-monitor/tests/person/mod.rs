@@ -987,10 +987,14 @@ impl Person {
         }
         let window = self.window.0 as usize;
         let is_done = AtomicBool::new(false);
+        let (to, asked) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
-            let asks = scope.spawn(|| {
+            let is_done = &is_done;
+            let asks = scope.spawn(move || {
                 let mut slowest = Duration::ZERO;
-                while !is_done.load(Ordering::Relaxed) {
+                loop {
+                    // It is asked once more after that, too.
+                    let is_last = is_done.load(Ordering::Relaxed);
                     let began = Instant::now();
                     let window = HWND(window as *mut _);
                     let (none, block) = ((WPARAM(0), LPARAM(0)), SMTO_BLOCK);
@@ -1002,12 +1006,17 @@ impl Person {
                     if said.0 == 0 {
                         return Err(slowest);
                     }
+                    if is_last {
+                        return Ok(slowest);
+                    }
+                    let _ = to.send(());
                     pause(5);
                 }
-                Ok(slowest)
             });
+            // Not before it is asked all the while. If it did not answer even now, that is told below.
+            let _ = asked.recv();
             let done = {
-                let _done = Done(&is_done);
+                let _done = Done(is_done);
                 act()
             };
             let slowest = asks.join().unwrap();
