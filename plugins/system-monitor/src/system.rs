@@ -333,12 +333,14 @@ pub fn waiting_input(most: usize) -> Option<Vec<u8>> {
 /// One of the two pipes the other process of this program is spoken to by. It is taken out of its place, so that nothing else
 /// writes into it, and no program started from here holds it open.
 pub fn take_pipe(of: STD_HANDLE) -> Option<File> {
-    // SAFETY: the handle is the process's own, taken out of its place before the one `File` that closes it is made.
+    // SAFETY: the handle is the process's own, taken out of its place before the one `File` that closes it is made, also when
+    // the last step fails.
     unsafe {
         let pipe = GetStdHandle(of).ok().filter(|h| !h.is_invalid())?;
         SetStdHandle(of, HANDLE::default()).ok()?;
+        let file = File::from_raw_handle(pipe.0);
         SetHandleInformation(pipe, HANDLE_FLAG_INHERIT.0, HANDLE_FLAGS(0)).ok()?;
-        Some(File::from_raw_handle(pipe.0))
+        Some(file)
     }
 }
 

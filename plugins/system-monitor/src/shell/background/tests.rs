@@ -9,8 +9,12 @@ use crate::shell::{Letter, Start};
 
 const BOTH: With = [true, true, false];
 
+/// F8 and F9, with which no layout of the keyboard writes anything: with a letter one that is installed here may.
+const ONE: u8 = 0x77;
+const OTHER: u8 = 0x78;
+
 fn m() -> Keys {
-    Keys::of(BOTH, u16::from(b'M')).unwrap()
+    Keys::of(BOTH, u16::from(ONE)).unwrap()
 }
 
 fn start<'a>(
@@ -137,7 +141,7 @@ fn a_combination_is_chosen_when_windows_gives_it(cx: &mut TestAppContext) {
     }
     assert!(said(&stage).is_empty(), "nobody is asked for those");
 
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     let ask = |number, keys, anyway| ToResident::Keys {
         number,
         keys,
@@ -148,7 +152,7 @@ fn a_combination_is_chosen_when_windows_gives_it(cx: &mut TestAppContext) {
     assert!(word(&shell, cx).contains(&*words::KEYS_TAKEN.text()));
     assert_eq!(kept(&stage), 0);
 
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     hears(&shell, cx, ToWindow::Keys(2, Ok(())));
     until(&shell, cx, |s| !s.settings.has_changes());
     assert_eq!(kept(&stage), m().choice());
@@ -171,8 +175,8 @@ fn two_combinations_in_a_row_are_asked_for_one_after_the_other(cx: &mut TestAppC
     let stage = Stage::new();
     let (shell, cx) = start(&stage, cx, stays(false));
     press(&shell, cx, KEYS_SWITCH);
-    pressed(&shell, cx, BOTH, b'M');
-    pressed(&shell, cx, BOTH, b'K');
+    pressed(&shell, cx, BOTH, ONE);
+    pressed(&shell, cx, BOTH, OTHER);
     assert_eq!(said(&stage).len(), 1, "the second waits");
     hears(&shell, cx, ToWindow::Keys(1, Ok(())));
     assert!(matches!(
@@ -204,7 +208,7 @@ fn the_other_process_is_told_what_is_kept_and_only_that(cx: &mut TestAppContext)
     };
     stage.is_full(true);
     press(&shell, cx, KEYS_SWITCH);
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     hears(&shell, cx, ToWindow::Keys(1, Ok(())));
     until(&shell, cx, |s| s.settings.failure.is_some());
     assert!(kept_as(&stage).is_empty(), "it is not kept");
@@ -222,7 +226,7 @@ fn a_reset_does_not_wait_for_what_was_chosen_before_it(cx: &mut TestAppContext) 
     let stage = Stage::new();
     let (shell, cx) = start(&stage, cx, stays(false));
     press(&shell, cx, KEYS_SWITCH);
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     press(&shell, cx, "reset");
     wait(&shell, cx);
     key(cx, "tab");
@@ -255,11 +259,11 @@ fn the_list_does_the_same_and_the_field_lets_go(cx: &mut TestAppContext) {
         assert_ne!(at(&shell, cx), FIELD);
         assert!(shell.update(cx, |s, _| s.background.listens.get().is_none()));
     }
-    press(&shell, cx, "shortcut-key-12");
+    press(&shell, cx, "shortcut-key-43");
     assert!(word(&shell, cx).contains(&*words::KEYS_TOO_FEW.text()));
     press(&shell, cx, "shortcut-with-0");
     press(&shell, cx, "shortcut-with-1");
-    press(&shell, cx, "shortcut-key-12");
+    press(&shell, cx, "shortcut-key-43");
     assert!(matches!(
         said(&stage)[..],
         [ToResident::Keys { keys: Some(keys), anyway: false, .. }] if keys == m()
@@ -395,13 +399,13 @@ fn what_was_pressed_for_a_choosing_that_is_over_is_nothing(cx: &mut TestAppConte
     press(&shell, cx, KEYS_SWITCH);
     let first = shell.update(cx, |s, _| s.background.listens.get()).unwrap();
     shell.update_in(cx, |s, window, cx| s.choose_keys(false, window, cx));
-    pressed_for(&shell, cx, first, BOTH, b'M');
+    pressed_for(&shell, cx, first, BOTH, ONE);
     // Nor is it for the next one.
     shell.update_in(cx, |s, window, cx| s.choose_keys(true, window, cx));
     cx.run_until_parked();
-    pressed_for(&shell, cx, first, BOTH, b'M');
+    pressed_for(&shell, cx, first, BOTH, ONE);
     assert!(said(&stage).is_empty() && word(&shell, cx).is_empty());
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     assert_eq!(said(&stage).len(), 1);
 }
 
@@ -428,7 +432,7 @@ fn what_is_not_chosen_any_more_is_not_tried_again(cx: &mut TestAppContext) {
     keep_m(&stage);
     let (shell, cx) = start(&stage, cx, with_keys(Some(NotKeys::Taken)));
     press(&shell, cx, "shortcut-change");
-    pressed(&shell, cx, BOTH, b'K');
+    pressed(&shell, cx, BOTH, OTHER);
     press(&shell, cx, "shortcut-retry");
     assert_eq!(said(&stage).len(), 1, "it waits for the answer");
     hears(&shell, cx, ToWindow::Keys(1, Ok(())));
@@ -436,13 +440,13 @@ fn what_is_not_chosen_any_more_is_not_tried_again(cx: &mut TestAppContext) {
     assert!(said(&stage).is_empty());
     // As long as it is the one, it is.
     press(&shell, cx, "shortcut-change");
-    pressed(&shell, cx, BOTH, b'M');
+    pressed(&shell, cx, BOTH, ONE);
     hears(&shell, cx, ToWindow::Keys(2, Ok(())));
     hears(&shell, cx, ToWindow::Now(with_keys(Some(NotKeys::Taken))));
     until(&shell, cx, |s| !s.settings.has_changes());
     said(&stage);
     press(&shell, cx, "shortcut-change");
-    pressed(&shell, cx, BOTH, b'K');
+    pressed(&shell, cx, BOTH, OTHER);
     press(&shell, cx, "shortcut-retry");
     hears(&shell, cx, ToWindow::Keys(3, Err(NotKeys::Taken)));
     let said = said(&stage);
@@ -461,7 +465,7 @@ fn turned_off_while_another_is_chosen_it_stays_off(cx: &mut TestAppContext) {
     let number = shell.update(cx, |s, _| s.background.choosings);
     press(&shell, cx, KEYS_SWITCH);
     // It was pressed before that, and comes after it.
-    pressed_for(&shell, cx, number, BOTH, b'K');
+    pressed_for(&shell, cx, number, BOTH, OTHER);
     hears(&shell, cx, ToWindow::Keys(1, Ok(())));
     until(&shell, cx, |s| !s.settings.has_changes());
     assert!(matches!(
@@ -471,14 +475,34 @@ fn turned_off_while_another_is_chosen_it_stays_off(cx: &mut TestAppContext) {
     assert_eq!(kept(&stage), 0);
 }
 
+/// The answer to that is not for whoever chooses again meanwhile.
+#[gpui::test]
+fn one_is_chosen_while_the_last_is_still_being_turned_off(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    keep_m(&stage);
+    let (shell, cx) = start(&stage, cx, with_keys(None));
+    press(&shell, cx, KEYS_SWITCH);
+    press(&shell, cx, "shortcut-change");
+    let number = shell.update(cx, |s, _| s.background.choosings);
+    hears(&shell, cx, ToWindow::Keys(1, Ok(())));
+    until(&shell, cx, |s| !s.settings.has_changes());
+    assert_eq!(kept(&stage), 0);
+    said(&stage);
+    pressed_for(&shell, cx, number, BOTH, OTHER);
+    assert!(matches!(
+        said(&stage)[..],
+        [ToResident::Keys { keys: Some(_), .. }]
+    ));
+}
+
 /// What was taken back does not come with its answer after all.
 #[gpui::test]
 fn a_choice_that_is_taken_back_is_not_kept(cx: &mut TestAppContext) {
     let stage = Stage::new();
     let (shell, cx) = start(&stage, cx, stays(false));
     press(&shell, cx, KEYS_SWITCH);
-    pressed(&shell, cx, BOTH, b'M');
-    pressed(&shell, cx, BOTH, b'K');
+    pressed(&shell, cx, BOTH, ONE);
+    pressed(&shell, cx, BOTH, OTHER);
     assert_eq!(said(&stage).len(), 1, "the second waits");
     shell.update_in(cx, |s, window, cx| s.choose_keys(false, window, cx));
     hears(&shell, cx, ToWindow::Keys(1, Ok(())));

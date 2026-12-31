@@ -4,12 +4,14 @@
 //! One rule is above the others: as long as there is no window there is an icon, or the program ends. An administrator's
 //! has none, and so never stays (SM-REQ-923).
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::between::{Hello, KeysNow, Now, ToResident, ToWindow, Tray};
 use crate::keys::{Keys, NotKeys};
 
-/// How long FinalTools may take to say whether the program stays, when its window is gone already.
+/// How long FinalTools may take to say whether the program stays, when its window is gone already, and how long the settings
+/// may take to be read then.
 const ANSWER: Duration = Duration::from_secs(2);
 /// How long the window may take to close when all of the program is to end, of the five seconds there are.
 const CLOSES: Duration = Duration::from_secs(4);
@@ -104,8 +106,11 @@ pub struct Life<H> {
     /// Until when FinalTools is waited for, and what it was asked.
     answer: Option<Instant>,
     sent: Option<bool>,
-    /// How many questions it did not answer in time.
-    late: u32,
+    /// What it was asked and has not answered, in that order, with those that are not waited for any more. It answers one after
+    /// the other.
+    unanswered: VecDeque<bool>,
+    /// Until when the settings are waited for.
+    reading: Option<Instant>,
     window: Option<Open>,
     /// It was started for a window, and FinalTools has not said yet that it is to be opened.
     is_new: bool,
@@ -147,7 +152,8 @@ impl<H: Hands> Life<H> {
             told: now,
             answer: None,
             sent: None,
-            late: 0,
+            unanswered: VecDeque::new(),
+            reading: None,
             window: None,
             is_new: true,
             windows: 0,
@@ -183,17 +189,17 @@ impl<H: Hands> Life<H> {
             End::By(at) => Some(at),
             _ => None,
         };
-        [self.answer, self.next, end].into_iter().flatten().min()
+        let all = [self.answer, self.reading, self.next, end];
+        all.into_iter().flatten().min()
     }
 
     pub fn wait(&mut self, at: Instant) {
         if self.answer.is_some_and(|a| a <= at) {
-            self.late += 1;
-            let sent = self.sent.take();
-            match self.now.asked {
-                Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
-                _ => (self.answer, self.now.asked) = (None, None),
-            }
+            self.answered(at);
+        }
+        if self.reading.is_some_and(|r| r <= at) {
+            // As if they could not be read. When they are after all, that counts, unless there was another window.
+            self.read(self.windows, None);
         }
         if matches!(self.end, End::By(end) if end <= at) {
             if self.quits {
@@ -223,16 +229,14 @@ impl<H: Hands> Life<H> {
             Event::Icon(Press::End) => self.end_all(at),
             Event::Stays(on) => {
                 self.now.stays = Some(on);
-                if self.sent != Some(on) && self.late > 0 {
-                    // It is the answer to a question that is not waited for any more.
-                    self.late -= 1;
-                } else {
-                    let sent = self.sent.take();
-                    match self.now.asked {
-                        // Something else was chosen since that was asked.
-                        Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
-                        _ => (self.answer, self.now.asked) = (None, None),
-                    }
+                // The first that it can be the answer to. Those before that get none any more. If it is what nobody asked for,
+                // that is what became of the oldest.
+                let of = self.unanswered.iter().position(|asked| *asked == on);
+                let count = of.map_or(1, |of| of + 1).min(self.unanswered.len());
+                self.unanswered.drain(..count);
+                // Otherwise it was to a question that is not waited for any more.
+                if self.unanswered.is_empty() {
+                    self.answered(at);
                 }
             }
             Event::Window(number, what) => {
@@ -242,19 +246,10 @@ impl<H: Hands> Life<H> {
             }
             Event::Gone(number) => {
                 if self.window.as_ref().is_some_and(|w| w.number == number) {
-                    self.gone();
+                    self.gone(at);
                 }
             }
-            Event::Read(after, keys) => {
-                // One that is open by now has said what it goes by, and after another they are read once more.
-                if self.window.is_none() && after == self.windows {
-                    // If they cannot be read, what was given up is not to count for that.
-                    self.kept = keys.unwrap_or(self.kept);
-                    if self.kept != self.now.keys.wanted || self.now.keys.why.is_some() {
-                        self.chosen(self.kept);
-                    }
-                }
-            }
+            Event::Read(after, keys) => self.read(after, keys),
             Event::Taskbar => {
                 if self.now.tray != Tray::Off {
                     (self.now.tray, self.says) = (Tray::Coming, None);
@@ -270,6 +265,29 @@ impl<H: Hands> Life<H> {
             }
         }
         self.settle(at);
+    }
+
+    /// The settings were read after the window of that number, or could not be.
+    fn read(&mut self, after: u64, keys: Option<Option<Keys>>) {
+        // One that is open by now has said what it goes by, and after another they are read once more.
+        if self.window.is_none() && after == self.windows {
+            self.reading = None;
+            // If they cannot be read, what was given up is not to count for that.
+            self.kept = keys.unwrap_or(self.kept);
+            if self.kept != self.now.keys.wanted || self.now.keys.why.is_some() {
+                self.chosen(self.kept);
+            }
+        }
+    }
+
+    /// FinalTools said what became of the question that is waited for, or takes too long.
+    fn answered(&mut self, at: Instant) {
+        let sent = self.sent.take();
+        match self.now.asked {
+            // Something else was chosen since that was asked.
+            Some(wanted) if sent != Some(wanted) => self.ask_to_stay(wanted, at),
+            _ => (self.answer, self.now.asked) = (None, None),
+        }
     }
 
     fn hear(&mut self, what: ToResident, at: Instant) {
@@ -311,6 +329,7 @@ impl<H: Hands> Life<H> {
 
     fn ask_to_stay(&mut self, on: bool, at: Instant) {
         (self.sent, self.answer) = (Some(on), Some(at + ANSWER));
+        self.unanswered.push_back(on);
         self.hands.stay(on);
     }
 
@@ -380,6 +399,7 @@ impl<H: Hands> Life<H> {
             now: self.now,
         };
         if self.hands.starts(number, hello) {
+            self.reading = None;
             self.windows = number;
             self.window = Some(Open {
                 number,
@@ -394,7 +414,7 @@ impl<H: Hands> Life<H> {
         }
     }
 
-    fn gone(&mut self) {
+    fn gone(&mut self, at: Instant) {
         let shows = self.window.take().and_then(|w| w.shows);
         // Or it is over now, and nobody needs them.
         let may_stay = self.now.stays == Some(true) || self.answer.is_some();
@@ -408,6 +428,7 @@ impl<H: Hands> Life<H> {
         if self.window.is_none() && may_stay && !self.elevated {
             // What was not kept is not to count either.
             self.hands.reads(self.windows);
+            self.reading = Some(at + ANSWER);
         }
     }
 

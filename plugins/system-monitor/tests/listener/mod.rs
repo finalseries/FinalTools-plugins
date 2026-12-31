@@ -79,12 +79,14 @@ impl Listener {
             }
             Debugger::new(to).runs(&own)
         });
-        let stops = begun.recv_timeout(Duration::from_secs(20));
-        stops.expect("it stops at the ways to the keyboard");
-        Listener {
+        // Before it is waited for, so that it ends also when that takes too long.
+        let listener = Listener {
             is_over,
             thread: Some(thread),
-        }
+        };
+        let stops = begun.recv_timeout(Duration::from_secs(20));
+        stops.expect("it stops at the ways to the keyboard");
+        listener
     }
 
     pub fn ends(mut self) -> Heard {

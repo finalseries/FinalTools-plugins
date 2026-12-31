@@ -588,26 +588,27 @@ const LIGHT: [&str; 2] = ["SystemUsesLightTheme", "AppsUseLightTheme"];
 
 fn reg(args: &[&str]) -> Option<String> {
     let done = std::process::Command::new("reg.exe").args(args).output();
-    let done = done.unwrap();
+    let done = done.ok()?;
     let is_done = done.status.success();
     is_done.then(|| String::from_utf8_lossy(&done.stdout).into_owned())
 }
 
 fn has_theme(light: bool) {
-    has_themes([Some(light); 2]);
+    assert!(has_themes([Some(light); 2]));
 }
 
-/// Each as it is said to be, and none where there was none.
-fn has_themes(all: [Option<bool>; 2]) {
+/// Each as it is said to be, and none where there was none. Whether all of them are.
+fn has_themes(all: [Option<bool>; 2]) -> bool {
+    let mut is_done = true;
     for (name, light) in LIGHT.into_iter().zip(all) {
         let Some(light) = light else {
             let is_there = reg(&["query", THEME, "/v", name]).is_some();
-            assert!(!is_there || reg(&["delete", THEME, "/v", name, "/f"]).is_some());
+            is_done &= !is_there || reg(&["delete", THEME, "/v", name, "/f"]).is_some();
             continue;
         };
         let to = if light { "1" } else { "0" };
         let args = ["add", THEME, "/v", name, "/t", "REG_DWORD", "/d", to, "/f"];
-        assert!(reg(&args).is_some());
+        is_done &= reg(&args).is_some();
     }
     // SAFETY: the text outlives the call, which waits for nobody for long.
     unsafe {
@@ -623,6 +624,7 @@ fn has_themes(all: [Option<bool>; 2]) {
             None,
         );
     }
+    is_done
 }
 
 /// The colours of Windows as they were, which they are again when this is dropped.
@@ -643,16 +645,30 @@ impl Colours {
 
 impl Drop for Colours {
     fn drop(&mut self) {
-        if is_contrast() != self.has_contrast {
-            has_contrast(self.has_contrast);
+        // The test may be breaking down already, and the rest is to be put back all the same.
+        let mut is_done = true;
+        if asks_contrast().is_none_or(|is| is != self.has_contrast) {
+            is_done = sets_contrast(self.has_contrast).is_some();
             // Windows goes to a theme of its own first.
             pause(8000);
         }
-        has_themes(self.light);
+        is_done &= has_themes(self.light);
+        if !is_done {
+            println!("the colours are not all as they were");
+            assert!(std::thread::panicking());
+        }
     }
 }
 
 fn is_contrast() -> bool {
+    asks_contrast().unwrap()
+}
+
+fn has_contrast(on: bool) {
+    sets_contrast(on).unwrap();
+}
+
+fn asks_contrast() -> Option<bool> {
     let mut how = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -660,11 +676,11 @@ fn is_contrast() -> bool {
     let to = Some((&raw mut how).cast());
     // SAFETY: the structure says its length and outlives the call.
     unsafe { SystemParametersInfoW(SPI_GETHIGHCONTRAST, how.cbSize, to, Default::default()) }
-        .unwrap();
-    how.dwFlags.contains(HCF_HIGHCONTRASTON)
+        .ok()?;
+    Some(how.dwFlags.contains(HCF_HIGHCONTRASTON))
 }
 
-fn has_contrast(on: bool) {
+fn sets_contrast(on: bool) -> Option<()> {
     let mut how = HIGHCONTRASTW {
         cbSize: size_of::<HIGHCONTRASTW>() as u32,
         ..Default::default()
@@ -673,13 +689,13 @@ fn has_contrast(on: bool) {
     // SAFETY: the structure says its length and outlives the calls.
     unsafe {
         let size = how.cbSize;
-        SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, to, Default::default()).unwrap();
+        SystemParametersInfoW(SPI_GETHIGHCONTRAST, size, to, Default::default()).ok()?;
         how.dwFlags.0 &= !HCF_HIGHCONTRASTON.0;
         if on {
             how.dwFlags |= HCF_HIGHCONTRASTON;
         }
         let to = Some((&raw mut how).cast());
-        SystemParametersInfoW(SPI_SETHIGHCONTRAST, size, to, SPIF_SENDCHANGE).unwrap();
+        SystemParametersInfoW(SPI_SETHIGHCONTRAST, size, to, SPIF_SENDCHANGE).ok()
     }
 }
 
@@ -696,6 +712,11 @@ fn the_icon_and_the_menu_have_the_colours_of_windows() {
     let mut run = person.leaves();
     is_in_the_background(resident);
     let before = Colours::now();
+    if before.has_contrast {
+        // Light and dark are only to be seen without it.
+        has_contrast(false);
+        pause(8000);
+    }
     // How bright it is, from 0 to 255.
     let bright = |c: &u32| ((c >> 16 & 255) * 3 + (c >> 8 & 255) * 6 + (c & 255)) / 10;
     // `changes` is what is done to the colours, and all is as it should be two seconds after it. Where the icon is does not

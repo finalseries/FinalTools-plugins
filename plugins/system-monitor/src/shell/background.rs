@@ -275,9 +275,12 @@ impl Shell {
                     why: None,
                 };
                 self.change(SHORTCUT, keys.map_or(0, Keys::choice), window, cx);
-                self.background.is_choosing = false;
                 match keys {
-                    Some(keys) => words::SHORTCUT_DONE.with(&[&keys.word().text()]),
+                    Some(keys) => {
+                        self.background.is_choosing = false;
+                        words::SHORTCUT_DONE.with(&[&keys.word().text()])
+                    }
+                    // Whoever chooses now began after that.
                     None => words::SHORTCUT_OFF.text(),
                 }
             }

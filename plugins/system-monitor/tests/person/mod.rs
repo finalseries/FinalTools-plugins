@@ -1130,6 +1130,7 @@ impl Person {
         std::thread::scope(|scope| {
             let is_done = &is_done;
             let asks = scope.spawn(move || {
+                let mut first = Some(to);
                 let mut slowest = Duration::ZERO;
                 loop {
                     // It is asked once more after that, too.
@@ -1148,7 +1149,7 @@ impl Person {
                     if is_last {
                         return Ok(slowest);
                     }
-                    let _ = to.send(());
+                    let _ = first.take().map(|to| to.send(()));
                     pause(5);
                 }
             });

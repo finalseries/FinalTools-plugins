@@ -221,7 +221,9 @@ fn with_it_the_icon_stays_and_the_window_comes_back() {
     assert_eq!(case.life.hands.icon, Some(true));
     case.gone();
     assert_eq!(case.life.hands.icon, Some(false));
-    assert!(!case.life.hands.is_open && !case.life.is_over() && case.life.due().is_none());
+    assert!(!case.life.hands.is_open && !case.life.is_over());
+    case.take(Event::Read(1, Some(None)));
+    assert!(case.life.due().is_none(), "nothing is waited for");
     assert_eq!(case.life.hands.reads, [1]);
     for (event, to_background) in [
         (Event::Icon(Press::Open), false),
@@ -651,6 +653,53 @@ fn each_choice_to_stay_is_asked_after_the_answer_to_the_one_before() {
     assert_eq!(case.now().asked, Some(false));
     case.take(Event::Stays(true));
     assert_eq!((case.now().stays, case.now().asked), (Some(true), None));
+}
+
+#[test]
+fn answers_that_come_late_are_not_taken_for_the_one_that_is_waited_for() {
+    let mut case = Case::opened(false);
+    for (number, on) in [(1, true), (2, false)] {
+        case.says(ToResident::Stay(number, on));
+        case.after(ANSWER);
+    }
+    case.says(ToResident::Stay(3, true));
+    case.gone();
+    for (on, asked) in [(true, Some(true)), (false, Some(true)), (true, None)] {
+        case.take(Event::Stays(on));
+        assert_eq!((case.now().stays, case.now().asked), (Some(on), asked));
+        assert!(!case.life.is_over());
+    }
+    // One that never comes is not waited for either: the next that can only be a later one's tells.
+    let mut case = Case::opened(false);
+    case.says(ToResident::Stay(1, true));
+    case.after(ANSWER);
+    case.says(ToResident::Stay(2, false));
+    case.take(Event::Stays(false));
+    assert_eq!(case.now().asked, None);
+}
+
+#[test]
+fn settings_that_are_not_read_in_time_do_not_hold_what_was_given_up() {
+    let mut case = Case::new(false, Some(true));
+    case.life.begin(Some(M), case.at);
+    case.open();
+    case.says(ToResident::Keys {
+        number: 1,
+        keys: Some(N),
+        anyway: false,
+    });
+    case.gone();
+    assert_eq!(case.life.hands.keys, Some(N));
+    case.after(ANSWER);
+    assert_eq!(case.life.hands.keys, Some(M));
+    // They are what they are when they come, but not once there was another window.
+    case.take(Event::Read(1, Some(Some(N))));
+    assert_eq!(case.life.hands.keys, Some(N));
+    case.take(Event::Keys);
+    case.take(Event::Read(1, Some(None)));
+    case.gone();
+    case.take(Event::Read(1, Some(None)));
+    assert_eq!(case.life.hands.keys, Some(N));
 }
 
 #[test]
