@@ -1929,11 +1929,13 @@ fn open_to_translate(desk: &Desk, text: &str) -> Panel {
 #[test]
 fn what_was_offered_is_translated_at_once() {
     let desk = programs();
-    let panel = open_to_translate(&desk, "It is safe to retry.");
+    let mut panel = open_to_translate(&desk, "It is safe to retry.");
     let asked = desk.runs().asked.lock().unwrap().clone();
     assert_eq!(asked, [question("It is safe to retry.")]);
+    assert!(!panel.offered);
     // The next thing that is typed is a question like any.
-    assert!(!panel.offered && panel.foreign.is_none());
+    write(&mut panel, "Is it?");
+    assert!(panel.foreign.is_none());
 
     // A key in the clipboard is told to nobody.
     let key = "sk-ant-api03-abcdefghijklmnopqrstuvwxyz";
@@ -1956,6 +1958,29 @@ fn what_was_offered_is_translated_at_once() {
     let text = "It is safe to retry.".into();
     event(&mut panel, Event::Entered { text });
     assert_eq!(asked(&desk), 0);
+}
+
+#[test]
+fn what_was_not_sent_is_still_to_be_translated() {
+    let text = "It is safe to retry.";
+    // Gemini's goes to its app by the thread, and that fails.
+    let desk = desk();
+    let mut panel = open(&desk, Some(&Kept::new(Who::Gemini)));
+    panel.translate();
+    write(&mut panel, text);
+    let first = event(&mut panel, Event::Entered { text: text.into() }).unwrap();
+    assert_eq!(first.text, question(text));
+    panel.sent(first.number, Err(Why::Draft));
+    let again = act(&mut panel, "ask").unwrap();
+    assert_eq!(again.text, question(text));
+    panel.sent(again.number, Err(Why::Draft));
+    // And so it is by the page, copied.
+    act(&mut panel, "web");
+    let did = desk.did();
+    assert!(did.iter().any(|d| d.contains(&question(text))), "{did:?}");
+    // Another text is not.
+    write(&mut panel, "And this?");
+    assert_eq!(act(&mut panel, "ask").unwrap().text, "And this?");
 }
 
 const TYPED: &str = "天空为什么是蓝的";

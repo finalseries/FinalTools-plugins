@@ -19,14 +19,17 @@ pub fn offer(text: &str, from: AskFrom) -> Option<Answer> {
     })
 }
 
-/// Two words or more, or a run of kana or hangul, which have no spaces to count. A line of code or of data is neither.
+/// Two words or more, or a run of kana or hangul, which have no spaces to count. A line of code or of data is neither, and
+/// addresses in it do not count.
 fn foreign(text: &str) -> bool {
     let code = |line: &str| line.trim_end().ends_with([';', '{', '}']);
     if text.lines().any(code) {
         return false;
     }
+    let address = |word: &&str| word.contains("://") || word.starts_with("www.");
+    let words: Vec<&str> = text.split_whitespace().filter(|w| !address(w)).collect();
     let (mut letters, mut han, mut asian, mut marks) = (0, 0, 0, 0);
-    for c in text.chars() {
+    for c in words.iter().flat_map(|w| w.chars()) {
         match c {
             '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' => han += 1,
             '\u{3041}'..='\u{30fa}' | '\u{ac00}'..='\u{d7a3}' => asian += 1,
@@ -41,9 +44,14 @@ fn foreign(text: &str) -> bool {
     if asian >= 4 {
         return asian * 4 >= han;
     }
-    let word = |word: &&str| word.chars().filter(|c| c.is_alphabetic()).count() >= 2;
-    let words = text.split_whitespace().filter(word).count();
-    words >= 2 && letters > han * 4 && letters > marks * 6
+    // "I agree." is two, "A B" is none.
+    let length = |word: &&str| word.chars().filter(|c| c.is_alphabetic()).count();
+    let (mut some, mut longest) = (0, 0);
+    for count in words.iter().map(length).filter(|n| *n > 0) {
+        some += 1;
+        longest = longest.max(count);
+    }
+    some >= 2 && longest >= 2 && letters > han * 4 && letters > marks * 6
 }
 
 #[cfg(test)]
@@ -55,6 +63,9 @@ mod tests {
         for text in [
             "It is safe to retry failed requests.",
             "blorp zzyzx",
+            "I agree.",
+            "I understand.",
+            "See https://example.com/a for the details",
             "Les requêtes échouées peuvent être relancées.",
             "失敗したリクエストは再試行できます",
             "실패한 요청은 다시 시도할 수 있습니다",
@@ -73,6 +84,10 @@ mod tests {
             "明天下午三点开会",
             "请把 pull request 的标题改成中文，再通知大家",
             "https://example.com/a b",
+            "https://example.com/こんにちは",
+            "https://example.com/한국어문서 https://example.com/일본어문서",
+            "www.example.com/こんにちは",
+            "A B",
             "let x = foo(bar); if (x) { return 0; }",
             "SELECT id, name FROM users WHERE id = 1;",
             "2026-12-31 08:00 12.50 USD",

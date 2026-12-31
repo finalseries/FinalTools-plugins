@@ -237,7 +237,7 @@ pub struct Panel {
     opening: Opening,
     /// It was opened from what the result list offered ([`crate::offer`]), and its text is not here yet.
     offered: bool,
-    /// The text to translate, until it is sent. Another in the box is a question like any.
+    /// The text to translate, as long as it is what is in the box: sent once more, it is still to be translated.
     foreign: Option<String>,
 }
 
@@ -719,6 +719,7 @@ impl Panel {
                 _ => Opening::Over,
             };
             self.text = text;
+            self.foreign.take_if(|foreign| *foreign != self.text.trim());
             // FinalTools empties the box when a question went.
             if !self.text.is_empty() {
                 self.talk_mut().go_on();
@@ -1130,20 +1131,21 @@ impl Panel {
             self.talk_mut().trouble = "输入框里像是一个密钥，没有发送：先把它删掉".into();
             return None;
         }
-        let foreign = self.foreign.as_ref() == Some(&text);
-        if foreign {
-            text = question(&text);
-        }
+        let text = self.meant(text);
         if self.here() {
             self.ask(text);
-            // Where the panel asks for a key first, it is still to be translated.
-            if foreign && self.talk().asking.is_some() {
-                self.foreign = None;
-            }
             return None;
         }
-        self.foreign = None;
         self.carry(text)
+    }
+
+    /// What is asked where `text` is sent.
+    fn meant(&self, text: String) -> String {
+        if self.foreign.as_ref() == Some(&text) {
+            question(&text)
+        } else {
+            text
+        }
     }
 
     /// Takes a question to the app or the page of the one that is chosen, which goes on being asked as it is.
@@ -1158,7 +1160,7 @@ impl Panel {
         if self.is_key(&text) {
             return None;
         }
-        self.carry(text)
+        self.carry(self.meant(text))
     }
 
     fn carry(&mut self, text: String) -> Option<Question> {
@@ -1212,7 +1214,7 @@ impl Panel {
         if text.is_empty() {
             return;
         }
-        if self.desktop.copy(text) {
+        if self.desktop.copy(&self.meant(text.into())) {
             self.browse(page, true);
         } else {
             self.talk_mut().trouble = "没复制成：剪贴板被别的程序占用，再试一次".into();
