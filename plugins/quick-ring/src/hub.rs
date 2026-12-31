@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -11,13 +12,23 @@ use ft_plugin_guest::core::protocol::{FromPlugin, PictureId};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::{Event, Tree};
 use ft_plugin_guest::Remote;
-use ring_link::CONVERT;
+use ring_link::{Taken, CONVERT};
 
 use crate::apps::{self, App};
 use crate::panel::{self, Look};
 use crate::store::{name_of, Item, Store, WAYS};
 use crate::win::{self, Dots};
 use crate::{keys, page};
+
+/// Whoever is first may go on: the hub with what is asked, or whoever asked with that it is not to be done.
+#[derive(Clone, Default)]
+pub struct Claim(Arc<AtomicBool>);
+
+impl Claim {
+    pub fn is_first(&self) -> bool {
+        !self.0.swap(true, SeqCst)
+    }
+}
 
 pub enum Word {
     /// Answered when the panel has something on it.
@@ -27,17 +38,17 @@ pub enum Word {
     Close,
     Dark(bool),
     Page(Sender<Page>),
-    Set(String, Value, Sender<Result<(), String>>),
+    Set(String, Value, Claim, Sender<Result<(), String>>),
     /// The programs Windows lists.
     Found(Vec<App>),
     /// The hotkey was pressed, and there is nothing on the ring.
     Nothing,
-    /// It was let go at this place.
-    Opens(u8),
+    /// It was let go at this, as it was when the ring opened.
+    Opens(Item),
     /// What became of that, by its name.
     Opened(String, Result<(), String>),
-    /// Files were dropped, and the other plug-in did not take them.
-    Lost,
+    /// Files were dropped, and the other plug-in did not take them, or did not say.
+    Lost(Taken),
     /// Everything is to end.
     End(Sender<()>),
 }
@@ -47,7 +58,7 @@ pub fn start(data: PathBuf) -> Sender<Word> {
     let (words, heard) = channel();
     let to = words.clone();
     std::thread::spawn(move || {
-        win::begin();
+        let _com = win::begin();
         let mut hub = Hub::new(&data, to);
         hub.apply();
         hub.run(&heard);
@@ -59,12 +70,16 @@ pub fn start(data: PathBuf) -> Sender<Word> {
 #[derive(Default)]
 struct Now {
     parts: Vec<Part>,
+    /// What each opens, by its number.
+    items: Vec<(u8, Item)>,
     files: bool,
 }
 
 struct Ear {
     words: Sender<Word>,
     now: Arc<Mutex<Now>>,
+    /// What is on the ring that is open: it opens what it shows, whatever is set meanwhile.
+    held: Mutex<Vec<(u8, Item)>>,
 }
 
 impl Ear {
@@ -93,15 +108,18 @@ impl Hears for Ear {
 
     /// The other says how it goes, where this ring was.
     fn chosen(&self, files: Vec<PathBuf>, id: u8, at: (i32, i32)) -> Next {
-        if ring_link::take(CONVERT, &files, id, at) {
-            return Next::Elsewhere;
+        match ring_link::take(CONVERT, &files, id, at) {
+            Taken::Yes => Next::Elsewhere,
+            not => {
+                let _ = self.words.send(Word::Lost(not));
+                Next::Here
+            }
         }
-        let _ = self.words.send(Word::Lost);
-        Next::Here
     }
 
     fn held(&self) -> Vec<Part> {
-        let parts = self.now(|n| n.parts.clone());
+        let (parts, items) = self.now(|n| (n.parts.clone(), n.items.clone()));
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = items;
         if parts.is_empty() {
             let _ = self.words.send(Word::Nothing);
         }
@@ -109,7 +127,10 @@ impl Hears for Ear {
     }
 
     fn opens(&self, id: u8) {
-        let _ = self.words.send(Word::Opens(id));
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, item)) = held.iter().find(|(n, _)| *n == id) {
+            let _ = self.words.send(Word::Opens(item.clone()));
+        }
     }
 }
 
@@ -135,8 +156,8 @@ struct Panel {
     drawn: Option<Tree>,
     typed: String,
     desktop: Vec<App>,
-    /// What is shown to be put on the ring, by the number of its row.
-    more: Vec<App>,
+    /// All that was shown to be put on the ring: a row keeps its number, and means the same for as long as this is open.
+    shown: Vec<App>,
     sent: HashMap<PathBuf, PictureId>,
     is_looking: bool,
     /// Nothing was shown yet: only the pictures that are here are.
@@ -179,7 +200,7 @@ impl Hub {
                     drawn: None,
                     typed: String::new(),
                     desktop: apps::desktop(),
-                    more: Vec::new(),
+                    shown: Vec::new(),
                     sent: HashMap::new(),
                     is_looking: true,
                     is_new: true,
@@ -226,8 +247,10 @@ impl Hub {
                 let ring = self.ring_drawn();
                 let _ = answer.send(page::of(&self.store.now, ring.as_deref(), has_files));
             }
-            Word::Set(id, value, answer) => {
-                let _ = answer.send(self.set(&id, &value));
+            Word::Set(id, value, claim, answer) => {
+                if claim.is_first() {
+                    let _ = answer.send(self.set(&id, &value));
+                }
             }
             Word::Nothing => {
                 self.says(Say::Failed {
@@ -235,7 +258,7 @@ impl Hub {
                     then: "打开「快捷圆环」放几个上来".into(),
                 });
             }
-            Word::Opens(place) => self.open(place.into()),
+            Word::Opens(item) => self.open(&item),
             Word::Opened(name, Err(why)) => {
                 if let Some(ring) = &self.ring {
                     ring.say(Say::Failed {
@@ -244,11 +267,15 @@ impl Hub {
                     });
                 }
             }
-            Word::Lost => {
+            Word::Lost(taken) => {
+                let (what, then) = match taken {
+                    Taken::Unknown => ("没有回应", "先看看原文件旁边有没有结果"),
+                    _ => ("没有转", "「格式转换」没有接，请再试一次"),
+                };
                 if let Some(ring) = &self.ring {
                     ring.say(Say::Failed {
-                        what: "没有转".into(),
-                        then: "「格式转换」没有回应，请再试一次".into(),
+                        what: what.into(),
+                        then: then.into(),
                     });
                 }
             }
@@ -279,7 +306,7 @@ impl Hub {
                 if row.starts_with('m') =>
             {
                 let number: usize = row[1..].parse().ok()?;
-                let app = self.panel.as_ref()?.more.get(number)?.clone();
+                let app = self.panel.as_ref()?.shown.get(number)?.clone();
                 Some(self.add(&app.name, &app.path))
             }
             Event::RowButton { row, button, .. } if button == panel::REMOVE => {
@@ -287,14 +314,20 @@ impl Hub {
                 Some(self.store.remove(number).inspect(|()| self.show()))
             }
             Event::Entered { text } => {
-                let panel = self.panel.as_ref()?;
-                let installed = self.installed.as_deref().unwrap_or_default();
-                let found = apps::find(&text, &panel.desktop, installed);
-                let app = (*found.first()?).clone();
+                let found = self.found(self.panel.as_ref()?, &text);
+                // The first that is seen: what is on the ring is not among them.
+                let is_new = |a: &&App| !self.store.now.has(&a.path);
+                let app = found.iter().find(is_new).or(found.first())?.clone();
                 Some(self.add(&app.name, &app.path))
             }
             _ => None,
         }
+    }
+
+    fn found(&self, panel: &Panel, typed: &str) -> Vec<App> {
+        let installed = self.installed.as_deref().unwrap_or_default();
+        let found = apps::find(typed, &panel.desktop, installed);
+        found.into_iter().cloned().collect()
     }
 
     fn add(&mut self, name: &str, path: &Path) -> Result<(), String> {
@@ -309,7 +342,13 @@ impl Hub {
         match (id, value.on()) {
             (page::LAUNCH, Some(on)) => now.launch = on,
             (page::FULL, Some(on)) => now.full = on,
-            (page::FILES, Some(on)) => now.files = on,
+            (page::FILES, Some(on)) => {
+                // The keys have nothing to do with it.
+                now.files = on;
+                self.store.change(now)?;
+                self.show();
+                return Ok(());
+            }
             (page::KEYS, _) => {
                 if text.is_empty() {
                     return Err("要有一个键。不想用的话，把「启动圆环」关掉".into());
@@ -351,6 +390,7 @@ impl Hub {
         let ear = Ear {
             words: self.words.clone(),
             now: self.now.clone(),
+            held: Mutex::default(),
         };
         match Ring::start(ear) {
             Ok(ring) => {
@@ -404,8 +444,14 @@ impl Hub {
     fn show(&mut self) {
         self.drawn_ring = None;
         let parts = self.parts();
-        let files = self.store.now.files;
-        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = Now { parts, files };
+        let items = self.store.now.items.iter().cloned().enumerate();
+        let items = items.filter_map(|(n, item)| Some((n as u8, item?)));
+        let now = Now {
+            parts,
+            items: items.collect(),
+            files: self.store.now.files,
+        };
+        *self.now.lock().unwrap_or_else(PoisonError::into_inner) = now;
     }
 
     fn parts(&mut self) -> Vec<Part> {
@@ -447,9 +493,8 @@ impl Hub {
         self.drawn_ring.clone()
     }
 
-    fn open(&self, place: usize) {
-        let item = self.store.now.items.get(place).and_then(Option::as_ref);
-        let (Some(ring), Some(item)) = (&self.ring, item) else {
+    fn open(&self, item: &Item) {
+        let Some(ring) = &self.ring else {
             return;
         };
         let dots = self.pictures.get(&item.path).cloned().flatten();
@@ -466,20 +511,20 @@ impl Hub {
         let Some(mut panel) = self.panel.take() else {
             return;
         };
-        let installed = self.installed.as_deref().unwrap_or_default();
         let settings = self.store.now.clone();
-        let more: Vec<App> = match panel.typed.trim().is_empty() {
+        let more = match panel.typed.trim().is_empty() {
             true => panel.desktop.iter().take(apps::MOST).cloned().collect(),
-            false => apps::find(&panel.typed, &panel.desktop, installed)
-                .into_iter()
-                .cloned()
-                .collect(),
+            false => self.found(&panel, &panel.typed),
         };
-        panel.more = more
-            .into_iter()
-            .filter(|a| !settings.has(&a.path))
-            .collect();
-        let more: Vec<&App> = panel.more.iter().collect();
+        let mut rows = Vec::new();
+        for app in more.into_iter().filter(|a| !settings.has(&a.path)) {
+            let known = panel.shown.iter().position(|a| a.path == app.path);
+            rows.push(known.unwrap_or(panel.shown.len()));
+            if known.is_none() {
+                panel.shown.push(app);
+            }
+        }
+        let more: Vec<_> = rows.into_iter().map(|n| (n, &panel.shown[n])).collect();
         let trouble = self.trouble.clone();
         let look = Look {
             settings: &settings,

@@ -1,7 +1,8 @@
 //! What the person set and what is on the ring, in a file of the plug-in's own folder.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +37,8 @@ pub struct Settings {
     pub full: bool,
     /// Whether the ring opens for files that are dragged.
     pub files: bool,
+    /// The number of the next one.
+    next: u32,
     /// By their places.
     pub items: [Option<Item>; WAYS.len()],
 }
@@ -61,6 +64,7 @@ impl Default for Settings {
             is_chosen: false,
             full: false,
             files: true,
+            next: 0,
             items: Default::default(),
         }
     }
@@ -79,21 +83,44 @@ impl Settings {
 
 pub struct Store {
     folder: PathBuf,
+    /// The file is there and could not be read: nothing is written over it.
+    is_unread: bool,
     pub now: Settings,
 }
 
 impl Store {
     pub fn open(folder: &Path) -> Store {
-        let read = std::fs::read(folder.join(NAME)).ok();
-        let now = read.and_then(|text| serde_json::from_slice(&text).ok());
+        let mut read = std::fs::read(folder.join(NAME));
+        for _ in 0..10 {
+            if !matches!(&read, Err(e) if e.kind() != ErrorKind::NotFound) {
+                break;
+            }
+            // Another program may look at it just now.
+            std::thread::sleep(Duration::from_millis(50));
+            read = std::fs::read(folder.join(NAME));
+        }
+        let is_unread = matches!(&read, Err(e) if e.kind() != ErrorKind::NotFound);
+        let now = read
+            .ok()
+            .and_then(|text| serde_json::from_slice(&text).ok());
+        let mut now: Settings = now.unwrap_or_default();
+        for item in now.items.iter_mut().flatten() {
+            // Only what is made here is opened or thrown away.
+            item.copy = item.copy.take().filter(|c| is_copy(c));
+            now.next = now.next.max(item.number.saturating_add(1));
+        }
         Store {
             folder: folder.into(),
-            now: now.unwrap_or_default(),
+            is_unread,
+            now,
         }
     }
 
     /// Both what counts and what is in the file, or neither.
     pub fn change(&mut self, now: Settings) -> Result<(), String> {
+        if self.is_unread {
+            return Err("原来的设置读不出来，没有保存。重新打开 FinalTools 再试".into());
+        }
         let write = || -> io::Result<()> {
             let file = self.folder.join(NAME);
             let new = file.with_extension("json.new");
@@ -120,27 +147,33 @@ impl Store {
         let Some(place) = now.items.iter().position(Option::is_none) else {
             return Err(format!("圆环上最多 {} 个，先移除一个", WAYS.len()));
         };
-        let number = now.items.iter().flatten().map(|i| i.number).max();
-        let mut number = number.map_or(0, |n| n.wrapping_add(1));
-        let copy = is_shortcut(path).then(|| {
-            let kept = self.folder.join(KEPT);
-            let end = path.extension().unwrap_or_default().to_string_lossy();
-            let to = |n: u32| kept.join(format!("{n}.{end}"));
-            // One that could not be taken away is not another's.
-            while to(number).exists() {
-                number += 1;
-            }
-            let done =
-                std::fs::create_dir_all(&kept).and_then(|()| std::fs::copy(path, to(number)));
-            done.ok().map(|_| format!("{number}.{end}"))
-        });
+        let kept = self.folder.join(KEPT);
+        let end = path.extension().unwrap_or_default();
+        let end = end.to_string_lossy().to_ascii_lowercase();
+        let copy = |n: u32| format!("{n}.{end}");
+        // One that could not be taken away is not another's.
+        while is_shortcut(path) && kept.join(copy(now.next)).exists() {
+            now.next += 1;
+        }
+        let number = now.next;
+        now.next += 1;
+        let copy = is_shortcut(path).then(|| copy(number));
+        if let Some(copy) = &copy {
+            let done = std::fs::create_dir_all(&kept);
+            let done = done.and_then(|()| std::fs::copy(path, kept.join(copy)));
+            done.map_err(|e| format!("「{name}」没有放上去（{e}）"))?;
+        }
         now.items[place] = Some(Item {
             number,
             name: named(name),
             path: path.into(),
-            copy: copy.flatten(),
+            copy: copy.clone(),
         });
-        self.change(now)
+        self.change(now).inspect_err(|_| {
+            if let Some(copy) = copy {
+                let _ = std::fs::remove_file(kept.join(copy));
+            }
+        })
     }
 
     pub fn remove(&mut self, number: u32) -> Result<(), String> {
@@ -184,6 +217,15 @@ impl Store {
     }
 }
 
+/// A name as [`Store::add`] gives them: a number and a kind, and nothing of another folder.
+fn is_copy(name: &str) -> bool {
+    let parts = name.split_once('.');
+    parts.is_some_and(|(number, end)| {
+        let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
+        is_number && ["lnk", "url"].contains(&end)
+    })
+}
+
 pub fn is_shortcut(path: &Path) -> bool {
     let end = path.extension().unwrap_or_default();
     ["lnk", "url"].iter().any(|e| end.eq_ignore_ascii_case(e))
@@ -214,6 +256,8 @@ pub fn name_of(path: &Path) -> String {
 
 #[cfg(test)]
 pub mod tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
     use super::*;
 
     /// A folder that goes with the test.
@@ -279,7 +323,54 @@ pub mod tests {
         let full = store.add("y", &folder.0).unwrap_err();
         assert!(full.contains("最多 8 个"));
 
-        // What cannot be read is as if it was not there.
+        // None has a number that another had, even after a new start.
+        let last = store.now.items.iter().flatten().map(|i| i.number).max();
+        store.remove(last.unwrap()).unwrap();
+        let mut store = Store::open(&data);
+        store.add("z", &folder.0).unwrap();
+        assert!(store
+            .now
+            .items
+            .iter()
+            .flatten()
+            .any(|i| i.number > last.unwrap()));
+
+        // A copy is one of those here, whatever the file says.
+        let mine = folder.0.join("mine.lnk");
+        std::fs::write(&mine, "mine").unwrap();
+        for copy in [
+            "../../mine.lnk",
+            mine.to_str().unwrap(),
+            r"..\1.lnk",
+            "1.exe",
+            ".url",
+        ] {
+            let mut now = store.now.clone();
+            now.items[0].as_mut().unwrap().copy = Some(copy.into());
+            std::fs::write(data.join(NAME), serde_json::to_vec(&now).unwrap()).unwrap();
+            assert_eq!(Store::open(&data).now.items[0].as_ref().unwrap().copy, None);
+        }
+        store = Store::open(&data);
+        store
+            .remove(store.now.items[0].as_ref().unwrap().number)
+            .unwrap();
+        assert!(mine.exists());
+
+        // One that cannot be copied is not put there.
+        assert!(store.add("gone", &folder.0.join("gone.lnk")).is_err());
+        assert!(store.now.items[0].is_none());
+
+        // While another program has the file, what is in it stays.
+        let was = std::fs::read(data.join(NAME)).unwrap();
+        let mut open = std::fs::OpenOptions::new();
+        open.read(true).share_mode(0);
+        let alone = open.open(data.join(NAME)).unwrap();
+        let mut unread = Store::open(&data);
+        drop(alone);
+        assert!(unread.change(Settings::default()).is_err());
+        assert_eq!(std::fs::read(data.join(NAME)).unwrap(), was);
+
+        // What is not understood is as if it was not there.
         std::fs::write(data.join(NAME), "broken").unwrap();
         assert_eq!(Store::open(&data).now, Settings::default());
         std::fs::write(data.join(NAME), "{\"files\": false, \"later\": 1}").unwrap();

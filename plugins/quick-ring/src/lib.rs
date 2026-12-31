@@ -23,7 +23,7 @@ use ft_plugin_guest::core::protocol::ToPlugin;
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::{Host, Plugin};
 
-use hub::Word;
+use hub::{Claim, Word};
 pub use win::{open, OPEN};
 
 /// Nothing the hub does takes as long.
@@ -84,8 +84,18 @@ impl Plugin for QuickRing {
     }
 
     fn changed(&mut self, id: &str, value: Value, _: &mut Host) -> Result<(), String> {
-        let (id, late) = (id.to_owned(), Err("没有保存，请再试一次".into()));
-        self.hear(|done| Word::Set(id, value, done)).unwrap_or(late)
+        let (id, claim) = (id.to_owned(), Claim::default());
+        let (answer, answered) = channel();
+        let _ = self.words.send(Word::Set(id, value, claim.clone(), answer));
+        if let Ok(done) = answered.recv_timeout(LAST) {
+            return done;
+        }
+        if claim.is_first() {
+            return Err("没有保存，请再试一次".into());
+        }
+        // It is being done.
+        let done = answered.recv_timeout(LAST);
+        done.unwrap_or(Err("还没有回应。关掉这一页再打开，看看有没有保存".into()))
     }
 
     fn quit(&mut self, _: &mut Host) {

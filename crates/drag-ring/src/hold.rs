@@ -21,11 +21,11 @@ use crate::Keys;
 const NUMBER: i32 = 1;
 /// Another program is in front.
 pub const FRONT: u32 = WM_APP + 2;
-/// The timer that looks whether the program in front still fills the screen, or does by now: a game is in front before it does.
+/// The timer that looks whether the program in front fills the screen by now, or not any more: a game is in front before it
+/// does, and a film may at any time. Windows may put it off a little, to do it with something else.
 pub const LOOKS: usize = 2;
-const EACH: u32 = 2_000;
-/// How often it looks after another came to the front.
-const TIMES: u8 = 4;
+const EACH: u32 = 1_000;
+const LATER: u32 = 500;
 
 pub struct Hold {
     window: HWND,
@@ -33,7 +33,6 @@ pub struct Hold {
     in_full: bool,
     /// Windows tells of them now.
     is_on: bool,
-    looks: u8,
     hears: HWINEVENTHOOK,
 }
 
@@ -67,22 +66,14 @@ impl Hold {
             keys,
             in_full,
             is_on: true,
-            looks: 0,
             hears,
         };
+        if !in_full {
+            // SAFETY: the window is this thread's.
+            unsafe { SetCoalescableTimer(Some(window), LOOKS, EACH, None, LATER) };
+        }
         hold.look();
         Some(hold)
-    }
-
-    /// Another is in front, and may fill the screen in a moment.
-    pub fn comes(&mut self) {
-        if self.in_full {
-            return;
-        }
-        self.looks = TIMES;
-        // SAFETY: the window is this thread's. One that is there already is set anew.
-        unsafe { SetTimer(Some(self.window), LOOKS, EACH, None) };
-        self.look();
     }
 
     /// Gives the keys back where the whole screen is used, and takes them again after. Whether they are for the ring now.
@@ -93,13 +84,8 @@ impl Hold {
             if is_full && self.is_on {
                 let _ = UnregisterHotKey(Some(self.window), NUMBER);
                 self.is_on = false;
-                SetTimer(Some(self.window), LOOKS, EACH, None);
             } else if !is_full && !self.is_on {
                 self.is_on = register(self.window, self.keys).is_ok();
-            }
-            self.looks = self.looks.saturating_sub(1);
-            if self.is_on && self.looks == 0 {
-                let _ = KillTimer(Some(self.window), LOOKS);
             }
         }
         self.is_on

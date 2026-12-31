@@ -8,7 +8,6 @@ use crate::store::tests::Folder;
 
 /// Without a ring: a FinalTools this computer has in use may have the keys.
 fn hub(folder: &Folder) -> (Hub, Receiver<Word>) {
-    win::begin();
     let (words, heard) = channel();
     let mut hub = Hub::new(&folder.0, words);
     hub.show();
@@ -45,6 +44,7 @@ fn notepad() -> PathBuf {
 #[test]
 fn what_is_dropped_is_on_the_ring() {
     let folder = Folder::new("hub");
+    let _com = win::begin();
     let (mut hub, heard) = hub(&folder);
     let (done, _done) = channel();
     hub.hear(Word::Open(Remote::default(), done));
@@ -71,6 +71,38 @@ fn what_is_dropped_is_on_the_ring() {
     hub.hear(Word::Event(Event::Entered { text: first }));
     assert_eq!(hub.trouble, None);
     assert_eq!(hub.now.lock().unwrap().parts.len(), 2);
+
+    // What is on the ring is passed over the next time, and a row that is pressed twice is still the same.
+    hub.hear(Word::Input(String::new()));
+    let typed: String = hub.now.lock().unwrap().parts[1]
+        .name
+        .chars()
+        .take(1)
+        .collect();
+    let panel = hub.panel.as_ref().unwrap();
+    let found = hub.found(panel, &typed);
+    if let Some(next) = found.iter().find(|a| !hub.store.now.has(&a.path)).cloned() {
+        hub.hear(Word::Event(Event::Entered { text: typed }));
+        assert_eq!(hub.trouble, None);
+        assert_eq!(hub.now.lock().unwrap().parts[2].name, next.name);
+        hub.set("remove2", &Value::Pressed).unwrap();
+    }
+    hub.draw();
+    let first = rows(&hub, panel::MORE).first().cloned();
+    if let Some(row) = first {
+        for _ in 0..2 {
+            hub.hear(Word::Event(Event::RowClicked {
+                list: panel::MORE.into(),
+                row: row.id.clone(),
+            }));
+            hub.draw();
+        }
+        assert_eq!(hub.now.lock().unwrap().parts[2].name, row.title);
+        assert_eq!(hub.now.lock().unwrap().parts.len(), 3);
+        let number = hub.store.now.items[2].as_ref().unwrap().number;
+        hub.set(&format!("remove{number}"), &Value::Pressed)
+            .unwrap();
+    }
 
     // The settings are what FinalTools takes, with a picture of it.
     let (answer, answered) = channel();
@@ -103,6 +135,11 @@ fn what_is_set_wrong_is_told_and_not_kept() {
     assert_eq!(hub.store.now.keys, keys::FIRST);
     hub.set("keys", &Value::Text("win+f2".into())).unwrap();
     hub.set("files", &Value::On(false)).unwrap();
+    // Whoever asked and gave up said that it was not kept.
+    let (claim, (answer, answered)) = (Claim::default(), channel());
+    assert!(claim.is_first());
+    hub.hear(Word::Set("full".into(), Value::On(true), claim, answer));
+    assert!(answered.recv().is_err() && !hub.store.now.full);
     hub.set("launch", &Value::On(false)).unwrap();
     let now = Store::open(&folder.0).now;
     assert_eq!(
@@ -145,7 +182,7 @@ fn store_shots() {
     let look = Look {
         settings: &settings,
         typed: "",
-        more: &more.iter().collect::<Vec<_>>(),
+        more: &more.iter().enumerate().collect::<Vec<_>>(),
         is_looking: false,
         trouble: None,
         has_files: true,
@@ -159,4 +196,24 @@ fn store_shots() {
     shots.take(sent);
     shots.take([(FromPlugin::Ui { tree }, vec![])]);
     shots.save("panel", "");
+}
+
+#[test]
+fn the_ring_opens_what_it_showed() {
+    let folder = Folder::new("held");
+    let _com = win::begin();
+    let (mut hub, heard) = hub(&folder);
+    let ear = Ear {
+        words: hub.words.clone(),
+        now: hub.now.clone(),
+        held: Mutex::default(),
+    };
+    assert!(ear.held().is_empty() && matches!(heard.recv(), Ok(Word::Nothing)));
+    hub.add("a", &notepad()).unwrap();
+    hub.add("b", &folder.0).unwrap();
+    assert_eq!(ear.held().len(), 2);
+    // They change their places while it is open.
+    hub.set("way0", &Value::Chosen("1".into())).unwrap();
+    ear.opens(0);
+    assert!(matches!(heard.recv(), Ok(Word::Opens(item)) if item.name == "a"));
 }

@@ -18,8 +18,8 @@ mod win;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-use std::sync::mpsc::sync_channel;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::SeqCst};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -33,6 +33,10 @@ const RING: &str = "ring";
 /// The drag waits for the first, and the person for the second.
 const OFFERS: Duration = Duration::from_millis(400);
 const TAKES: Duration = Duration::from_millis(1_500);
+/// An answer to the second may be on its way for as long after.
+const COMES: Duration = Duration::from_millis(500);
+/// Whoever asks says it, and reads the answer, in as long.
+const TALKS: Duration = Duration::from_secs(2);
 /// Many thousand files.
 const MOST: u32 = 32 << 20;
 
@@ -65,6 +69,8 @@ enum Ask {
         files: Vec<String>,
         id: u8,
         at: (i32, i32),
+        /// It is not waited for any more from then on, by [`win::now`], and is not to be done.
+        until: u64,
     },
     #[serde(other)]
     Unknown,
@@ -75,6 +81,16 @@ enum Ask {
 struct Answer {
     offers: Vec<Offer>,
     taken: bool,
+}
+
+/// What became of files that were handed over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taken {
+    Yes,
+    /// Nothing is done with them.
+    No,
+    /// They were handed over, and nothing was heard since: it may be done, or not.
+    Unknown,
 }
 
 /// As long as there is this, the ring of the process is there, and no other is to open for what is dragged.
@@ -94,34 +110,60 @@ pub fn is_here() -> bool {
 /// As long as there is this, it is asked.
 pub struct Served {
     ends: Arc<AtomicBool>,
-    name: String,
+    pipe: Arc<win::Pipe>,
     thread: Option<JoinHandle<()>>,
     _event: win::Event,
 }
 
 /// Answers whoever asks for `name`. There can be one at a time.
 pub fn serve(name: &str, provides: impl Provides) -> io::Result<Served> {
-    let pipe = win::Pipe::new(name)?;
+    let pipe = Arc::new(win::Pipe::new(name)?);
     let _event = win::Event::new(name)?;
     let ends = Arc::new(AtomicBool::new(false));
-    let is_over = ends.clone();
+    let (limits, limited) = channel();
+    let watched = pipe.clone();
+    std::thread::spawn(move || watch(&watched, &limited));
+    let (is_over, asked) = (ends.clone(), pipe.clone());
     let thread = std::thread::spawn(move || {
+        let pipe = asked;
         while !is_over.load(SeqCst) {
             match pipe.wait() {
                 Ok(()) if is_over.load(SeqCst) => return,
-                // Someone who went away in the middle is not answered.
-                Ok(()) => drop(answer(&mut &pipe, &provides)),
+                // Someone who went away in the middle, or says nothing, is not answered.
+                Ok(()) => drop(answer(&mut &*pipe, &provides, &limits)),
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
+            let _ = limits.send(None);
             pipe.leave();
         }
     });
     Ok(Served {
         ends,
-        name: name.into(),
+        pipe,
         thread: Some(thread),
         _event,
     })
+}
+
+/// No one who asks keeps the pipe from others: what is waited for beyond the limit fails. None is no limit.
+fn watch(pipe: &win::Pipe, limited: &Receiver<Option<Instant>>) {
+    const AGAIN: Duration = Duration::from_millis(20);
+    let mut limit: Option<Instant> = None;
+    loop {
+        let next = match limit {
+            None => limited.recv().map_err(|_| RecvTimeoutError::Disconnected),
+            Some(until) => {
+                // It may have been between two waits.
+                let left = until.saturating_duration_since(Instant::now()).max(AGAIN);
+                limited.recv_timeout(left)
+            }
+        };
+        match next {
+            Ok(next) => limit = next,
+            Err(RecvTimeoutError::Timeout) => pipe.cancel(),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
 }
 
 impl Drop for Served {
@@ -130,10 +172,9 @@ impl Drop for Served {
         let Some(thread) = self.thread.take() else {
             return;
         };
-        // It waits for someone, and that is us.
         let until = Instant::now() + Duration::from_secs(1);
         while !thread.is_finished() && Instant::now() < until {
-            drop(win::open(&self.name));
+            self.pipe.cancel();
             std::thread::sleep(Duration::from_millis(2));
         }
         if thread.is_finished() {
@@ -149,15 +190,27 @@ pub fn is_served(name: &str) -> bool {
 /// What `name` can do with these files. Nothing if it is not there, or takes too long.
 pub fn offers(name: &str, files: &[PathBuf]) -> Vec<Offer> {
     let ask = texts(files).map(|files| Ask::Offers { files });
-    let answer = ask.and_then(|ask| asked(name, &ask, OFFERS));
+    let answer = ask.and_then(|ask| asked(name, &ask, OFFERS).ok());
     answer.unwrap_or_default().offers
 }
 
-/// Hands them over, and whether they were taken.
-pub fn take(name: &str, files: &[PathBuf], id: u8, at: (i32, i32)) -> bool {
-    let ask = texts(files).map(|files| Ask::Take { files, id, at });
-    let answer = ask.and_then(|ask| asked(name, &ask, TAKES));
-    answer.unwrap_or_default().taken
+/// Hands them over.
+pub fn take(name: &str, files: &[PathBuf], id: u8, at: (i32, i32)) -> Taken {
+    let Some(files) = texts(files) else {
+        return Taken::No;
+    };
+    let until = win::now() + TAKES.as_millis() as u64;
+    let ask = Ask::Take {
+        files,
+        id,
+        at,
+        until,
+    };
+    match asked(name, &ask, TAKES + COMES) {
+        Ok(answer) if answer.taken => Taken::Yes,
+        Ok(_) | Err(Unheard::NotAsked) => Taken::No,
+        Err(Unheard::NoAnswer) => Taken::Unknown,
+    }
 }
 
 /// None if one is not text: it could not be named to the other.
@@ -168,21 +221,41 @@ fn texts(files: &[PathBuf]) -> Option<Vec<String>> {
         .collect()
 }
 
+enum Unheard {
+    /// And will not be.
+    NotAsked,
+    NoAnswer,
+}
+
 /// The thread may still wait when nobody waits for it any more, and then ends with the other's process at the latest.
-fn asked(name: &str, ask: &Ask, limit: Duration) -> Option<Answer> {
+fn asked(name: &str, ask: &Ask, limit: Duration) -> Result<Answer, Unheard> {
+    // Whoever is first: the thread that asks, or the end of the time for it.
+    const WAITS: u8 = 0;
+    const ASKED: u8 = 1;
+    const GIVEN_UP: u8 = 2;
     let until = Instant::now() + limit;
-    let ask = serde_json::to_vec(ask).ok()?;
+    let ask = serde_json::to_vec(ask).map_err(|_| Unheard::NotAsked)?;
     let name = name.to_owned();
+    let state = Arc::new(AtomicU8::new(WAITS));
+    let goes_first = |state: &AtomicU8, to| state.compare_exchange(WAITS, to, SeqCst, SeqCst);
     let (say, said) = sync_channel(1);
+    let asks = state.clone();
     std::thread::spawn(move || {
         let ask = || -> io::Result<Answer> {
             let mut pipe = reach(&name, until)?;
+            if goes_first(&asks, ASKED).is_err() {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
             write(&mut pipe, &ask)?;
             Ok(serde_json::from_slice(&read(&mut pipe)?)?)
         };
         let _ = say.send(ask().ok());
     });
-    said.recv_timeout(limit).ok()?
+    let answer = said.recv_timeout(limit).ok().flatten();
+    answer.ok_or_else(|| match goes_first(&state, GIVEN_UP) {
+        Ok(_) => Unheard::NotAsked,
+        Err(_) => Unheard::NoAnswer,
+    })
 }
 
 /// It may be busy with another for a moment.
@@ -195,20 +268,36 @@ fn reach(name: &str, until: Instant) -> io::Result<File> {
     }
 }
 
-fn answer(pipe: &mut (impl Read + Write), provides: &impl Provides) -> io::Result<()> {
+fn answer(
+    pipe: &mut (impl Read + Write),
+    provides: &impl Provides,
+    limits: &Sender<Option<Instant>>,
+) -> io::Result<()> {
+    let limited = |is: bool| {
+        let _ = limits.send(is.then(|| Instant::now() + TALKS));
+    };
     let paths = |files: Vec<String>| files.into_iter().map(PathBuf::from).collect::<Vec<_>>();
-    let answer = match serde_json::from_slice(&read(pipe)?)? {
+    limited(true);
+    let ask = read(pipe)?;
+    limited(false);
+    let answer = match serde_json::from_slice(&ask)? {
         Ask::Offers { files } => Answer {
             offers: provides.offers(&paths(files)),
             ..Answer::default()
         },
-        Ask::Take { files, id, at } => Answer {
+        // Whoever asked said by now that nothing came of it.
+        Ask::Take { until, .. } if until < win::now() => Answer::default(),
+        Ask::Take { files, id, at, .. } => Answer {
             taken: provides.takes(paths(files), id, at),
             ..Answer::default()
         },
         Ask::Unknown => Answer::default(),
     };
-    write(pipe, &serde_json::to_vec(&answer)?)
+    limited(true);
+    write(pipe, &serde_json::to_vec(&answer)?)?;
+    // They close it once they have read it, and say nothing more.
+    let _ = pipe.read(&mut [0]);
+    Ok(())
 }
 
 /// Its length first.
@@ -242,11 +331,11 @@ mod tests {
 
     use super::*;
 
-    type Taken = Arc<Mutex<Vec<(Vec<PathBuf>, u8, (i32, i32))>>>;
+    type Got = Arc<Mutex<Vec<(Vec<PathBuf>, u8, (i32, i32))>>>;
 
     #[derive(Default)]
     struct One {
-        taken: Taken,
+        taken: Got,
         slow: Duration,
     }
 
@@ -278,7 +367,7 @@ mod tests {
     fn files_are_offered_something_and_handed_over() {
         let name = name("both");
         assert!(!is_served(&name));
-        assert!(!take(&name, &["C:\\a".into()], 7, (0, 0)));
+        assert_eq!(take(&name, &["C:\\a".into()], 7, (0, 0)), Taken::No);
         let one = One::default();
         let taken = one.taken.clone();
         let served = serve(&name, one).unwrap();
@@ -299,8 +388,8 @@ mod tests {
             );
         }
         println!("one file: {:?}", start.elapsed() / 50);
-        assert!(take(&name, &files[..2], 7, (-5, 9)));
-        assert!(!take(&name, &files[..2], 8, (0, 0)));
+        assert_eq!(take(&name, &files[..2], 7, (-5, 9)), Taken::Yes);
+        assert_eq!(take(&name, &files[..2], 8, (0, 0)), Taken::No);
         assert_eq!(taken.lock().unwrap()[0], (files[..2].to_vec(), 7, (-5, 9)));
         drop(served);
         assert!(!is_served(&name) && offers(&name, &files[..1]).is_empty());
@@ -324,6 +413,57 @@ mod tests {
         assert_eq!(read(&mut later).unwrap(), br#"{"offers":[],"taken":false}"#);
         drop(later);
         assert_eq!(offers(&name, &["C:\\a".into()]).len(), 1);
+    }
+
+    #[test]
+    fn one_that_says_nothing_does_not_keep_others_out() {
+        let name = name("silent");
+        let served = serve(&name, One::default()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        let start = Instant::now();
+        // One says a part of it and stays, another does not read its answer.
+        let mut half = reach(&name, until).unwrap();
+        half.write_all(b"\x05\0\0\0{").unwrap();
+        let mut deaf = reach(&name, until).unwrap();
+        write(&mut deaf, br#"{"ask":"sing"}"#).unwrap();
+        drop(reach(&name, until).unwrap());
+        assert!(start.elapsed() < 3 * TALKS, "{:?}", start.elapsed());
+        assert_eq!(offers(&name, &["C:\\a".into()]).len(), 1);
+        // Nor does one keep it from ending.
+        let _stays = reach(&name, until).unwrap();
+        let start = Instant::now();
+        drop(served);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        serve(&name, One::default()).unwrap();
+    }
+
+    #[test]
+    fn what_was_given_up_is_not_done_later() {
+        let name = name("late");
+        let one = One::default();
+        let taken = one.taken.clone();
+        let _served = serve(&name, one).unwrap();
+        let ask = |until| Ask::Take {
+            files: vec!["C:\\a".into()],
+            id: 7,
+            at: (0, 0),
+            until,
+        };
+        let late = asked(&name, &ask(win::now() - 100), TAKES);
+        assert!(late.is_ok_and(|a| !a.taken) && taken.lock().unwrap().is_empty());
+        let in_time = asked(&name, &ask(win::now() + 5_000), TAKES);
+        assert!(in_time.is_ok_and(|a| a.taken));
+        // Someone is there and does not answer.
+        drop(_served);
+        let pipe = win::Pipe::new(&name).unwrap();
+        let hears = std::thread::spawn(move || {
+            pipe.wait().unwrap();
+            std::thread::sleep(TAKES + 2 * COMES);
+        });
+        let start = Instant::now();
+        assert_eq!(take(&name, &["C:\\a".into()], 7, (0, 0)), Taken::Unknown);
+        assert!(start.elapsed() < TAKES + 2 * COMES);
+        hears.join().unwrap();
     }
 
     #[test]

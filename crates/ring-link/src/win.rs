@@ -5,17 +5,28 @@ use std::io::{self, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::core::HSTRING;
-use windows::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED, HANDLE};
+use windows::core::{HSTRING, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, LocalFree, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL};
+use windows::Win32::Security::Authorization::{
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, TokenLogonSid, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_GROUPS,
+    TOKEN_QUERY,
+};
 use windows::Win32::Storage::FileSystem::{
-    FlushFileBuffers, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, SECURITY_IDENTIFICATION,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeServerSessionId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::{CreateEventW, OpenEventW, SYNCHRONIZATION_SYNCHRONIZE};
+use windows::Win32::System::SystemInformation::GetTickCount64;
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, OpenEventW, OpenProcessToken, SYNCHRONIZATION_SYNCHRONIZE,
+};
+use windows::Win32::System::IO::CancelIoEx;
 
 /// Of this session of Windows, as `Local` says.
 fn event(name: &str) -> HSTRING {
@@ -24,10 +35,62 @@ fn event(name: &str) -> HSTRING {
 
 /// Pipes are of the whole computer, on which another person may be signed in too.
 fn pipe(name: &str) -> String {
+    format!(r"\\.\pipe\FinalToolsRing-{}-{name}", session())
+}
+
+fn session() -> u32 {
     let mut session = 0;
     // SAFETY: writes the number.
     let _ = unsafe { ProcessIdToSessionId(std::process::id(), &mut session) };
-    format!(r"\\.\pipe\FinalToolsRing-{session}-{name}")
+    session
+}
+
+/// Milliseconds, the same for every process.
+pub fn now() -> u64 {
+    // SAFETY: only asks.
+    unsafe { GetTickCount64() }
+}
+
+/// Who may open the pipe: whoever was signed in with this process, and nobody else, not even the same person signed in once
+/// more.
+struct Who(PSECURITY_DESCRIPTOR);
+
+impl Who {
+    fn new() -> io::Result<Who> {
+        // SAFETY: what is read is as large as Windows says, and what it made is given back.
+        unsafe {
+            let mut token = HANDLE::default();
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
+            let token = OwnedHandle::from_raw_handle(token.0);
+            let token = HANDLE(token.as_raw_handle());
+            // One group, and the longest there can be.
+            let mut all = [0_u64; 32];
+            let mut length = size_of_val(&all) as u32;
+            let to = Some(all.as_mut_ptr().cast());
+            GetTokenInformation(token, TokenLogonSid, to, length, &mut length)?;
+            let groups = &*all.as_ptr().cast::<TOKEN_GROUPS>();
+            if groups.GroupCount == 0 {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let mut text = PWSTR::null();
+            ConvertSidToStringSidW(groups.Groups[0].Sid, &mut text)?;
+            let sid = text.to_string();
+            LocalFree(Some(HLOCAL(text.0.cast())));
+            let sid = sid.map_err(|_| io::ErrorKind::InvalidData)?;
+            let rule = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
+            let mut who = PSECURITY_DESCRIPTOR::default();
+            let first = SDDL_REVISION_1;
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(&rule, first, &mut who, None)?;
+            Ok(Who(who))
+        }
+    }
+}
+
+impl Drop for Who {
+    fn drop(&mut self) {
+        // SAFETY: it is nobody else's.
+        unsafe { LocalFree(Some(HLOCAL(self.0 .0))) };
+    }
 }
 
 pub struct Event {
@@ -60,6 +123,12 @@ impl Pipe {
     pub fn new(name: &str) -> io::Result<Pipe> {
         const ROOM: u32 = 64 << 10;
         let name = HSTRING::from(pipe(name));
+        let who = Who::new()?;
+        let about = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: who.0 .0,
+            bInheritHandle: false.into(),
+        };
         // SAFETY: the name is there for the call, and the handle is nobody else's.
         unsafe {
             let made = CreateNamedPipeW(
@@ -70,7 +139,7 @@ impl Pipe {
                 ROOM,
                 ROOM,
                 0,
-                None,
+                Some(&about),
             );
             if made.is_invalid() {
                 return Err(io::Error::last_os_error());
@@ -93,13 +162,16 @@ impl Pipe {
         }
     }
 
-    /// Once all that was written is read.
+    /// Whoever was there is not any more. What they did not read is gone.
     pub fn leave(&self) {
         // SAFETY: as above.
-        unsafe {
-            let _ = FlushFileBuffers(self.handle());
-            let _ = DisconnectNamedPipe(self.handle());
-        }
+        let _ = unsafe { DisconnectNamedPipe(self.handle()) };
+    }
+
+    /// From another thread: what is waited for now fails.
+    pub fn cancel(&self) {
+        // SAFETY: as above.
+        let _ = unsafe { CancelIoEx(self.handle(), None) };
     }
 }
 
@@ -119,11 +191,18 @@ impl Write for &Pipe {
     }
 }
 
-/// The other end. Whoever answers may not act as the one who asks.
+/// The other end. Whoever answers may not act as the one who asks, and is of this session.
 pub fn open(name: &str) -> io::Result<File> {
-    OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .security_qos_flags(SECURITY_IDENTIFICATION.0)
-        .open(pipe(name))
+        .open(pipe(name))?;
+    let mut whose = 0;
+    // SAFETY: the pipe is there for the call, and the number is written.
+    unsafe { GetNamedPipeServerSessionId(HANDLE(file.as_raw_handle()), &mut whose)? };
+    match whose == session() {
+        true => Ok(file),
+        false => Err(io::ErrorKind::PermissionDenied.into()),
+    }
 }

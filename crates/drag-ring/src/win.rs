@@ -372,7 +372,7 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
             return LRESULT(0);
         }
         hold::FRONT => {
-            with(|s| s.hold.iter_mut().for_each(Hold::comes));
+            with(|s| s.hold.as_mut().map(Hold::look));
             return LRESULT(0);
         }
         WM_TIMER if w.0 == hold::LOOKS => {
@@ -908,21 +908,29 @@ fn towards(at: POINT) -> Option<usize> {
 
 /// While the hotkey is held what is that way is chosen. When it is let go is asked, not told.
 fn holds() {
-    let (is_held, is_down, is_escaped) = with(|s| {
+    let (is_held, is_down) = with(|s| {
         let key = s.hold.as_ref().map_or(0, |h| h.keys.key);
-        let is_escaped = s.quiet.as_ref().is_some_and(Quiet::is_escaped);
-        let is_escaped = is_escaped || (s.held)(VK_ESCAPE.0);
-        (s.phase == Phase::Held, (s.held)(key), is_escaped)
+        (s.phase == Phase::Held, (s.held)(key))
     });
     match () {
         () if !is_held => {}
-        () if is_escaped => hide(),
+        () if is_escaped() => hide(),
         () if is_down => chooses(towards(pointer())),
         () => let_go(pointer()),
     }
 }
 
+/// Whether Esc went down while the hotkey was held.
+fn is_escaped() -> bool {
+    with(|s| s.quiet.as_ref().is_some_and(Quiet::is_escaped) || (s.held)(VK_ESCAPE.0))
+}
+
 fn let_go(at: POINT) {
+    // It may be told of the button before it was asked for the key.
+    if is_escaped() {
+        hide();
+        return;
+    }
     let part = towards(at);
     chooses(part);
     let id = with(|s| Some(s.discs[RING].as_ref()?.parts.get(part?)?.id));
@@ -1292,7 +1300,14 @@ mod tests {
             assert!(with(|s| s.phase == Phase::Hidden && s.quiet.is_none()));
             assert!(with(|s| s.discs[AFTER].is_some()));
         }
-        // Esc is the end of it, and a drag does not begin meanwhile.
+        // Esc is before all that is told after it.
+        OPENED.store(99, SeqCst);
+        opens();
+        ESC.store(true, SeqCst);
+        let_go(point(0, -90));
+        assert!(OPENED.load(SeqCst) == 99 && with(|s| s.phase == Phase::Hidden));
+        ESC.store(false, SeqCst);
+        // It is the end of it, and a drag does not begin meanwhile.
         OPENED.store(99, SeqCst);
         opens();
         moved(RI_MOUSE_BUTTON_1_DOWN);

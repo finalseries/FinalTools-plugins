@@ -1,6 +1,7 @@
 //! What is asked of Windows: the pictures of programs, where they are, and to open one.
 
 use std::ffi::OsStr;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -12,7 +13,7 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows::Win32::UI::Shell::{
     BHID_EnumItems, FOLDERID_AppsFolder, FOLDERID_Desktop, FOLDERID_PublicDesktop, IEnumShellItems,
@@ -30,10 +31,30 @@ const SIDE: u32 = 128;
 /// An answer is waited for as long; a program may still come later.
 const LAST: Duration = Duration::from_secs(20);
 
-/// For what this thread asks of programs and folders.
-pub fn begin() {
-    // SAFETY: the thread keeps it as long as it is there.
-    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+/// For what this thread asks of programs and folders, for as long as it is kept.
+#[must_use]
+pub struct Com {
+    is_ours: bool,
+    /// It ends on the thread it began on.
+    _here: PhantomData<*const ()>,
+}
+
+pub fn begin() -> Com {
+    // SAFETY: what begins here ends with what is returned.
+    let begun = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    Com {
+        is_ours: begun.is_ok(),
+        _here: PhantomData,
+    }
+}
+
+impl Drop for Com {
+    fn drop(&mut self) {
+        if self.is_ours {
+            // SAFETY: once for what began, and all that was made since is gone.
+            unsafe { CoUninitialize() };
+        }
+    }
 }
 
 /// A picture as Windows has it: each dot red, green, blue and what covers, the colours multiplied by that.
@@ -192,13 +213,13 @@ pub fn programs() -> Vec<(String, String)> {
             }
         }
     };
-    begin();
+    let _com = begin();
     all().unwrap_or_default()
 }
 
 /// The program's part with [`OPEN`]: opens it as a double click would. The code it ends with is why it could not.
 pub fn open(what: &OsStr) -> ! {
-    begin();
+    let _com = begin();
     let file = HSTRING::from(what);
     // A program finds its own files where it is.
     let folder = Path::new(what).parent().filter(|f| f.is_dir());
@@ -297,7 +318,7 @@ mod tests {
 
     #[test]
     fn a_program_has_a_picture() {
-        begin();
+        let _com = begin();
         let root = PathBuf::from(std::env::var_os("SystemRoot").unwrap());
         let picture_of = |path: &Path| picture(path).unwrap();
         let calls = picture_of(&root.join("explorer.exe"));

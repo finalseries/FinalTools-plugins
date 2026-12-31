@@ -35,13 +35,13 @@ pub fn read(typed: &str) -> Result<Keys, &'static str> {
     const NO: &str = "这个键不能用，换一个";
     let mut mods = 0;
     let mut held: Vec<&str> = typed.split('+').collect();
-    let (name, code) = held.pop().and_then(key).ok_or(NO)?;
+    let (_, code) = held.pop().and_then(key).ok_or(NO)?;
     for name in held {
         mods |= MODS.iter().find(|m| m.0 == name).ok_or(NO)?.2;
     }
     // Programs have these for themselves, such as Ctrl+C, or they type.
     let is_theirs = [0, CTRL, SHIFT, CTRL | SHIFT].contains(&mods);
-    if is_theirs && !name.starts_with('F') {
+    if is_theirs && !(F..F + 24).contains(&code) {
         return Err("要有 Alt 或 Win，不然会和别的程序的快捷键冲突");
     }
     Ok(Keys { mods, key: code })
@@ -88,7 +88,7 @@ mod tests {
             assert_eq!(says(typed), says_);
         }
         assert!(OTHERS.iter().all(|k| read(k).is_ok()));
-        for typed in ["ctrl+c", "ctrl+shift+t", "shift+a", "q"] {
+        for typed in ["ctrl+c", "ctrl+shift+t", "shift+a", "q", "f", "ctrl+f"] {
             assert!(read(typed).unwrap_err().contains("Alt"), "{typed}");
         }
         for typed in ["", "alt+", "alt+f25", "alt+ctrl", "alt+tab", "foo+q"] {

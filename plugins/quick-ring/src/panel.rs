@@ -19,8 +19,8 @@ pub const ADD: &str = "add";
 pub struct Look<'a> {
     pub settings: &'a Settings,
     pub typed: &'a str,
-    /// What can be put there: what was found, or what is on the desktop.
-    pub more: &'a [&'a App],
+    /// What can be put there: what was found, or what is on the desktop, each with its number.
+    pub more: &'a [(usize, &'a App)],
     /// Windows was asked for its programs, and has not answered.
     pub is_looking: bool,
     pub trouble: Option<&'a str>,
@@ -80,7 +80,6 @@ pub fn of(look: &Look, mut picture: impl FnMut(&Path) -> Option<PictureId>) -> T
     let rows: Vec<_> = look
         .more
         .iter()
-        .enumerate()
         .map(|(n, app)| ListRow {
             id: format!("m{n}"),
             icon: sent(&app.path),
