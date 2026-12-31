@@ -76,11 +76,16 @@ impl SurfaceSpec {
     pub fn height_dip(&self, lines: u32) -> u32 {
         self.input_height_dip + lines * self.line_height_dip + self.footer_height_dip
     }
+
+    /// The same window, `width_dip` wide.
+    pub const fn wide(self, width_dip: u32) -> SurfaceSpec {
+        SurfaceSpec { width_dip, ..self }
+    }
 }
 
-/// The launcher window's size (01's input window): 860 logical units wide, an input row of 48, up to 9 result lines of 40
-/// and the bar of 40 at the bottom.
-pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 860, input_height_dip: 48, line_height_dip: 40, max_lines: 9, footer_height_dip: 40 };
+/// The launcher window's size (01's input window): an input row of 48 logical units, up to 9 result lines of 40 and the bar of
+/// 40 at the bottom. It is as wide as the person chose; this is with the default.
+pub const LAUNCHER_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 760, input_height_dip: 48, line_height_dip: 40, max_lines: 9, footer_height_dip: 40 };
 
 /// The pinned area stands on result lines as icons side by side: a cell's width, and the space kept free left and
 /// right of the cells, in logical units.
@@ -102,9 +107,14 @@ pub fn pins_left(width_dip: f32, across: usize) -> f32 {
 /// lines are only the steps in which it gets lower where the work area has no room for all of it.
 pub const LARGE_PANEL_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 980, input_height_dip: 48, line_height_dip: 46, max_lines: 12, footer_height_dip: 40 };
 
-/// The input window while it shows the selected file beside its lines (14-files), in the launcher's width: 860 by 568. It is that high
-/// whatever it lists.
-pub const PREVIEW_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: 860, input_height_dip: 48, line_height_dip: 40, max_lines: 12, footer_height_dip: 40 };
+/// The input window while it shows the selected file beside its lines (14-files): 568 high whatever it lists, and as wide as the
+/// launcher is without it ([`with_preview`]).
+pub const PREVIEW_SURFACE: SurfaceSpec = SurfaceSpec { width_dip: LAUNCHER_SURFACE.width_dip, input_height_dip: 48, line_height_dip: 40, max_lines: 12, footer_height_dip: 40 };
+
+/// [`PREVIEW_SURFACE`] for the launcher's own size `of`.
+pub const fn with_preview(of: SurfaceSpec) -> SurfaceSpec {
+    PREVIEW_SURFACE.wide(of.width_dip)
+}
 
 /// What the platform knows when the hotkey arrives. Both indices point into the monitor list; the platform
 /// resolves them with its nearest-monitor answer (WIN-09).
@@ -317,6 +327,14 @@ pub fn dragged(s: SurfaceSpec, top_left: PointPx, monitor: usize, monitors: &[Mo
     let at = clamp_drag(s, top_left, index, monitors);
     let (width, max_height, max_lines) = size_on(s, m);
     Placement { surface: s, monitor: index, dpi: m.dpi, x: at.x, y: at.y, width, max_height, max_lines, centred: false, new_remembered: None }
+}
+
+/// The remembered position `at` of a window that was as large as `from` and is as large as `to` from now on: moved as little as it
+/// takes to be wholly visible still. One that was not before stays as it is, for the next summon to replace (WIN-07).
+pub fn remembered_for(from: SurfaceSpec, to: SurfaceSpec, at: PointPx, monitors: &[MonitorInfo]) -> PointPx {
+    let nowhere = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    let was = place(from, SummonPosition::Remembered, nowhere, Some(at), monitors);
+    if was.new_remembered.is_some() { at } else { clamp_drag(to, at, was.monitor, monitors) }
 }
 
 /// The height of a window at this placement that shows `lines` result lines: at least one line, so a status

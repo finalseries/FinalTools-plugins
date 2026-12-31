@@ -309,7 +309,7 @@ impl Record {
 
     /// Whether it is one that this program could have written.
     pub fn is_sound(&self) -> bool {
-        self.clone().checked().is_some()
+        self.clone().checked().as_ref() == Some(self)
     }
 
     /// Whether the person sees the same in both.
@@ -624,6 +624,12 @@ mod tests {
         let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
         assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 3, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));
+        // What had to be cleaned is not as this program wrote it; what came of it is.
+        assert!(good.is_sound() && read.is_sound());
+        for at in ["0x1\nmy words", "words", "a.rs:1"] {
+            let calls = vec![Place { module: "a.dll".into(), at: at.into() }];
+            assert!(!Record { crash: Crash { calls, ..crash(1, 1) }, ..good.clone() }.is_sound(), "{at}");
+        }
         // The longest a note may hold still fits, with no call left to leave out.
         let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: format!("{}.rs:{}", "a".repeat(WORD - 14), u32::MAX) }, windows: [u32::MAX; 4], ..crash(1, 1) };
         let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0) }.checked().unwrap();
