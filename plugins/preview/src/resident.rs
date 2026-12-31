@@ -102,8 +102,10 @@ struct Resident {
     beside: Option<Beside>,
     /// There was such a file, so there will be another.
     asked: bool,
-    /// By when something is to be heard of what is beside the results, and whether the process was asked if it is there.
-    late: Option<(Instant, bool)>,
+    /// By when something is to be heard of what is beside the results, and the number the process was asked with if it is there.
+    late: Option<(Instant, Option<u64>)>,
+    /// Counts those questions: an answer may come when there is another one already.
+    questions: u64,
 }
 
 /// The file beside the results.
@@ -136,6 +138,7 @@ impl Resident {
             beside: None,
             asked: false,
             late: None,
+            questions: 0,
         }
     }
 
@@ -503,7 +506,7 @@ impl Resident {
         let running = self.running.as_mut();
         if running.is_some_and(|r| r.tell(&Order::BesideOver)) {
             // It is to let go of the file. If it is empty it says so. What it was asked before that says nothing of it.
-            if self.late.is_none_or(|(_, was_asked)| was_asked) {
+            if self.late.is_none_or(|(_, asked)| asked.is_some()) {
                 self.late = Some(soon());
             }
         } else {
@@ -512,9 +515,11 @@ impl Resident {
     }
 
     fn is_late(&mut self) {
-        let was_asked = self.late.is_some_and(|(_, was_asked)| was_asked);
-        if !was_asked && self.running.as_mut().is_some_and(|r| r.tell(&Order::Ask)) {
-            self.late = Some((soon().0, true));
+        let was_asked = self.late.is_some_and(|(_, asked)| asked.is_some());
+        self.questions += 1;
+        let ask = Order::Ask(self.questions);
+        if !was_asked && self.running.as_mut().is_some_and(|r| r.tell(&ask)) {
+            self.late = Some((soon().0, Some(self.questions)));
             return;
         }
         self.broke(SILENT);
@@ -575,8 +580,8 @@ impl Resident {
 
     fn said(&mut self, said: Option<Said>) {
         match said {
-            Some(Said::Here) => {
-                if self.late.is_some_and(|(_, was_asked)| was_asked) {
+            Some(Said::Here(number)) => {
+                if self.late.is_some_and(|(_, asked)| asked == Some(number)) {
                     // The file takes its time.
                     self.late = self.beside.is_some().then(soon);
                 }
@@ -659,8 +664,8 @@ impl Resident {
 }
 
 /// For [`Resident::late`].
-fn soon() -> (Instant, bool) {
-    (Instant::now() + LATE, false)
+fn soon() -> (Instant, Option<u64>) {
+    (Instant::now() + LATE, None)
 }
 
 /// Ends it, and nobody waits for that.
@@ -1202,8 +1207,8 @@ mod tests {
         assert_eq!(test.resident.process, process);
         // There may be a preview that is pinned, so nothing has to come of that. It is asked, and that is all.
         test.resident.is_late();
-        assert!(matches!(test.orders.next(), Some(Order::Ask)));
-        test.said(Some(Said::Here));
+        assert!(matches!(test.orders.next(), Some(Order::Ask(1))));
+        test.said(Some(Said::Here(1)));
         assert_eq!(test.resident.late, None);
         assert_eq!(test.resident.process, process);
         test.said(Some(Said::Empty(5)));
@@ -1217,12 +1222,15 @@ mod tests {
         test.beside(Some(file(1, r"C:\a.txt")));
         test.orders.next();
         test.resident.is_late();
-        assert!(matches!(test.orders.next(), Some(Order::Ask)));
+        assert!(matches!(test.orders.next(), Some(Order::Ask(1))));
         test.beside(None);
-        test.said(Some(Said::Here));
-        assert!(matches!(test.resident.late, Some((_, false))));
+        test.said(Some(Said::Here(1)));
+        assert!(matches!(test.resident.late, Some((_, None))));
         assert!(matches!(test.orders.next(), Some(Order::BesideOver)));
         test.resident.is_late();
+        // Nor does it if it comes only when the process was asked again.
+        test.said(Some(Said::Here(1)));
+        assert!(matches!(test.resident.late, Some((_, Some(2)))));
         test.resident.is_late();
         assert!(test.resident.running.is_none(), "it says nothing more");
     }
@@ -1243,16 +1251,16 @@ mod tests {
         assert!(test.resident.running.is_some() && second != first);
         // It is asked over and over as long as the file takes, and then it hangs.
         for _ in 0..3 {
-            assert!(matches!(test.resident.late, Some((_, false))));
+            assert!(matches!(test.resident.late, Some((_, None))));
             test.resident.is_late();
-            assert!(matches!(test.resident.late, Some((_, true))));
-            test.said(Some(Said::Here));
+            assert!(matches!(test.resident.late, Some((_, Some(_)))));
+            test.said(Some(Said::Here(test.resident.questions)));
         }
         assert_eq!(told(), []);
         test.resident.is_late();
         // Another file does not give it more time.
         test.beside(Some(file(3, r"C:\c.txt")));
-        assert!(matches!(test.resident.late, Some((_, true))));
+        assert!(matches!(test.resident.late, Some((_, Some(_)))));
         test.resident.is_late();
         assert_eq!(told(), [(3, 0, SILENT.to_string())]);
         assert!(test.resident.running.is_none());

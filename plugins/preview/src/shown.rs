@@ -10,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_guest::core::process::{read_frame, write_frame};
-use ft_plugin_guest::core::wire;
+use ft_plugin_guest::core::{preview, wire};
 use preview_image::copy::{finish, Copier};
 use preview_window::desk::{Likings, Rules, Subject, What};
 use preview_window::{Order, Remote, Setup, Windows};
@@ -95,7 +95,7 @@ enum Told {
         leave: bool,
         likings: Likings,
     },
-    Ask,
+    Ask(u64),
     Show {
         about: About,
         total: u32,
@@ -116,8 +116,8 @@ enum Told {
 /// From it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Said {
-    /// It was asked, and does not hang.
-    Here,
+    /// It was asked with this number, and does not hang.
+    Here(u64),
     /// None follows the selection any more: the person closed it, or pinned it.
     Left,
     /// There is no window, after so many orders.
@@ -133,7 +133,7 @@ pub(crate) enum Said {
 impl From<preview_window::Said> for Said {
     fn from(said: preview_window::Said) -> Said {
         match said {
-            preview_window::Said::Here => Said::Here,
+            preview_window::Said::Here(number) => Said::Here(number),
             preview_window::Said::Left => Said::Left,
             preview_window::Said::Empty(orders) => Said::Empty(orders),
             preview_window::Said::Like(what, how) => Said::Like(what, how),
@@ -151,7 +151,7 @@ fn encode(order: &Order) -> Vec<u8> {
             leave: rules.leave,
             likings: rules.likings.clone(),
         },
-        Order::Ask => Told::Ask,
+        Order::Ask(number) => Told::Ask(*number),
         Order::Show {
             subject,
             total,
@@ -178,15 +178,13 @@ fn encode(order: &Order) -> Vec<u8> {
         },
         Order::BesideOver => Told::BesideOver,
     };
-    let units: Vec<u8> = units.into_iter().flat_map(u16::to_le_bytes).collect();
-    wire::encode(&told, &units)
+    wire::encode(&told, &preview::payload(&units))
 }
 
 /// None if nobody of this program has said it.
 fn decode(frame: &[u8]) -> Option<Order> {
     let (told, units) = wire::decode::<Told>(frame).ok()?;
-    let units = units.as_chunks::<2>().0.iter();
-    let units: Vec<u16> = units.map(|&unit| u16::from_le_bytes(unit)).collect();
+    let units = preview::path(units);
     Some(match told {
         Told::Rules {
             skip,
@@ -197,7 +195,7 @@ fn decode(frame: &[u8]) -> Option<Order> {
             leave,
             likings,
         }),
-        Told::Ask => Order::Ask,
+        Told::Ask(number) => Order::Ask(number),
         Told::Show {
             about,
             total,
@@ -549,7 +547,7 @@ mod tests {
             panic!("the rules");
         };
         assert_eq!(same, rules);
-        assert!(matches!(there(&Order::Ask), Order::Ask));
+        assert!(matches!(there(&Order::Ask(3)), Order::Ask(3)));
         assert!(matches!(there(&Order::Total(7)), Order::Total(7)));
         assert!(matches!(there(&Order::Close), Order::Close));
 
@@ -669,9 +667,9 @@ mod tests {
             windows.run()
         });
         let remote = remote.recv().unwrap();
-        remote.tell(Order::Ask);
+        remote.tell(Order::Ask(3));
         let next = || said.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert_eq!(next(), preview_window::Said::Here);
+        assert_eq!(next(), preview_window::Said::Here(3));
         assert_eq!(next(), preview_window::Said::Empty(1), "it counts");
         remote.end();
         shown.join().unwrap().unwrap();
@@ -726,7 +724,7 @@ mod tests {
         let process = Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
         let (mut running, waiting) = Running::new(process, WAITING);
         let rules = Order::Rules(Rules::default());
-        for order in [Order::BesideOver, rules, Order::BesideOver, Order::Ask] {
+        for order in [Order::BesideOver, rules, Order::BesideOver, Order::Ask(1)] {
             assert!(running.tell(&order));
         }
         assert!(running.is_done(3));
@@ -739,7 +737,7 @@ mod tests {
         });
         assert!(matches!(
             all[..],
-            [Order::Rules(_), Order::BesideOver, Order::Ask]
+            [Order::Rules(_), Order::BesideOver, Order::Ask(1)]
         ));
     }
 

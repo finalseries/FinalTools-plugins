@@ -56,8 +56,9 @@ use crate::system::{self, Screen};
 pub enum Order {
     /// What is set, from now on.
     Rules(Rules),
-    /// Only to be answered with [`Said::Here`]: who has waited long for something else hears whether this thread hangs.
-    Ask,
+    /// Only to be answered with [`Said::Here`] and the same number: who has waited long for something else hears whether this
+    /// thread hangs.
+    Ask(u64),
     /// Shows this in the preview that follows the selection.
     Show {
         subject: Subject,
@@ -88,8 +89,8 @@ pub enum Order {
 /// From them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Said {
-    /// After [`Order::Ask`].
-    Here,
+    /// After the [`Order::Ask`] with this number.
+    Here(u64),
     /// None follows the selection any more: the person closed it, or pinned it.
     Left,
     /// There are none, after so many orders.
@@ -708,7 +709,7 @@ impl App {
         let now = Instant::now();
         let effects = match order {
             Order::Rules(rules) => self.desk.set(rules, now),
-            Order::Ask => return (self.setup.said)(Said::Here),
+            Order::Ask(number) => return (self.setup.said)(Said::Here(number)),
             Order::Show {
                 subject,
                 total,
