@@ -99,7 +99,10 @@ impl Shell {
     /// The pages, and the mark of an administrator, which is always to be seen (SM-REQ-107).
     fn list(&self, narrow: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = self.colors();
-        let tabs = PAGES.iter().enumerate().map(|(n, page)| {
+        let tabs = PAGES.iter().enumerate();
+        #[cfg(feature = "trial")]
+        let tabs = tabs.filter(|(n, _)| *n > 1 || !crate::trial::wants("as-released"));
+        let tabs = tabs.map(|(n, page)| {
             let page = *page;
             let kind = Kind::Tab(self.page == page);
             let go = move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {

@@ -64,6 +64,11 @@ required-features = ["trial"]
 name = "history_restorable"
 required-features = ["trial"]
 
+# The pictures for the store.
+[[test]]
+name = "store"
+required-features = ["trial"]
+
 [[test]]
 name = "hosted"
 required-features = ["trial"]

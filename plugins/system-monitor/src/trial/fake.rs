@@ -320,7 +320,7 @@ pub fn card(of: &Plugged) -> Option<Result<Load, Lack>> {
             usage,
             dedicated: dedicated as u64,
             shared: only(shared)? as u64,
-            processes: Default::default(),
+            processes: super::processes::on_card(),
         })
     }))
 }
