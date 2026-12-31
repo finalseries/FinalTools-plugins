@@ -1573,3 +1573,140 @@ fn a_marked_file_without_a_slice_says_so_in_its_row() {
     assert_eq!(shown.rings().chosen, "");
     assert_eq!(shown.rows()[3].subtitle, "已选中 · 不到 1%");
 }
+
+/// Folders by their paths and what is in each, in GB.
+const KEPT: [(&str, &[(&str, f64)]); 24] = [
+    (
+        r"视频\旅行",
+        &[
+            ("海边 4K.mp4", 86.4),
+            ("山里的早晨.mp4", 61.2),
+            ("夜市.mov", 38.5),
+        ],
+    ),
+    (r"视频\生日", &[("吹蜡烛.mov", 52.8), ("合唱.mov", 27.1)]),
+    (
+        r"视频\录屏",
+        &[("教程合集.mkv", 71.3), ("会议回放.mkv", 24.6)],
+    ),
+    (
+        r"视频\电影",
+        &[("纪录片.mkv", 48.9), ("动画短片.mkv", 22.4)],
+    ),
+    (r"视频", &[("待剪辑.mov", 33.7)]),
+    (
+        r"游戏\赛车",
+        &[
+            ("tracks.pak", 74.2),
+            ("cars.pak", 46.8),
+            ("sound.pak", 12.3),
+        ],
+    ),
+    (
+        r"游戏\太空探索",
+        &[("planets.pak", 58.6), ("ships.pak", 21.9)],
+    ),
+    (r"游戏\像素农场", &[("world.dat", 9.4)]),
+    (
+        r"照片\2024",
+        &[("春天", 28.6), ("夏天", 41.3), ("秋天", 19.8)],
+    ),
+    (r"照片\2025", &[("春天", 31.5), ("海岛", 44.7)]),
+    (r"照片\原片", &[("RAW 01", 37.2), ("RAW 02", 25.4)]),
+    (
+        r"虚拟机\Linux",
+        &[("disk.vhdx", 96.0), ("snapshot.vhdx", 41.5)],
+    ),
+    (r"虚拟机\测试机", &[("disk.vhdx", 48.2)]),
+    (
+        r"备份\旧笔记本",
+        &[("系统镜像.wim", 68.3), ("文件.zip", 35.9)],
+    ),
+    (
+        r"备份\手机",
+        &[("2024 年.zip", 29.4), ("2025 年.zip", 33.8)],
+    ),
+    (
+        r"下载\安装包",
+        &[("开发工具.iso", 21.7), ("办公软件.iso", 14.2)],
+    ),
+    (r"下载\数据集", &[("街景.zip", 32.6), ("语音.zip", 18.1)]),
+    (r"下载", &[("旧电脑的备份.zip", 46.5)]),
+    (
+        r"音乐\无损",
+        &[("钢琴", 17.8), ("爵士", 14.6), ("民谣", 11.2)],
+    ),
+    (r"音乐\现场", &[("音乐节.flac", 8.9)]),
+    (r"项目\动画", &[("渲染", 31.4), ("素材", 16.9)]),
+    (r"项目\网站", &[("构建", 9.7), ("图片", 6.1)]),
+    (r"文档\扫描件", &[("合同.pdf", 2.8), ("说明书.pdf", 1.9)]),
+    (r"文档", &[("笔记", 1.4)]),
+];
+
+fn kept() -> Arc<Made> {
+    let scan = Arc::new(Made::new(r"D:\"));
+    let mut folders = HashMap::from([(String::new(), ROOT)]);
+    for (path, files) in KEPT {
+        let mut at = String::new();
+        let mut folder = ROOT;
+        for name in path.split('\\') {
+            at = format!(r"{at}\{name}");
+            folder = *folders
+                .entry(at.clone())
+                .or_insert_with(|| scan.folder(folder, name));
+        }
+        for (name, size) in files {
+            let size = (size * GB as f64) as u64;
+            match name.contains('.') {
+                true => scan.file(folder, name, size),
+                false => scan.put(Some(folder), Kind::Folder, name, size, size >> 23),
+            };
+        }
+    }
+    scan.put(Some(ROOT), Kind::Small, "", 2 * GB, 8_126);
+    scan
+}
+
+#[test]
+#[ignore = "writes the panels of the store's pictures: tools/shots.ps1"]
+fn store_shots() {
+    let Some(mut shots) = ft_plugin_run::shots::Shots::of("disk-space") else {
+        return;
+    };
+    let mut shoot = |shown: &Shown, name: &str, typed: &str| {
+        let tree = shown.tree.clone();
+        shots.take([(FromPlugin::Ui { tree }, Vec::new())]);
+        shots.save(name, typed);
+    };
+    let scan = kept();
+    let used = scan.entry(ROOT).unwrap().size;
+    let mut shown = Shown::new(Some(scan.clone()));
+    *shown.fake.drives.lock().unwrap() = vec![
+        drive('C', "", 476 * GB, 31 * GB),
+        drive('D', "资料", 1863 * GB, 1863 * GB - used),
+        drive('E', "移动硬盘", 931 * GB, 604 * GB),
+    ];
+    shown.tell(ToPlugin::Close);
+    shown.tell(ToPlugin::Open {
+        api: 2,
+        record: None,
+        app: None,
+        account: None,
+    });
+    shoot(&shown, "drives", "");
+
+    shown.typed("d");
+    shown.act("go");
+    scan.end();
+    shown.beat();
+    shoot(&shown, "rings", "");
+
+    let find = |path: &str| scan.at(Path::new(path)).unwrap().id;
+    shown.row(find(r"D:\下载"));
+    let backup = find(r"D:\下载\旧电脑的备份.zip");
+    shown.row(backup);
+    shown.click("move");
+    shoot(&shown, "ask", "");
+    shown.answer("yes");
+    shoot(&shown, "moved", "");
+}
