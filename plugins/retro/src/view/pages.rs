@@ -11,7 +11,7 @@ use gpui::{
 
 use own_window::hosted::LARGE;
 
-use super::consoles::{back, short};
+use super::consoles::back;
 use super::parts::{self, float, icon, line, main, named, other, On};
 use super::stage::{layer, round};
 use super::{lock, theme, Board, Page, LOUD};
@@ -269,7 +269,7 @@ impl Board {
             // How long it was played only its emulator knows.
             let last = kept.map(|k| when::say(when::clock(k.played), when::clock(when::now())));
             let last = last.map_or("还没打开过".into(), |last| format!("上次打开 {last}"));
-            return format!("{} · {last}", short(&away.console)).into();
+            return format!("{} · {last}", self.called(&away.console)).into();
         }
         match kept {
             Some(kept) => {
@@ -515,7 +515,7 @@ impl Board {
                         .flex()
                         .items_baseline()
                         .gap(px(10.))
-                        .child(title(26.).child(console.clone()))
+                        .child(title(26.).child(self.called(console).to_owned()))
                         .child(
                             div()
                                 .text_size(px(15.))

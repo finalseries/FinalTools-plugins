@@ -530,6 +530,9 @@ fn it_is_said_how_other_consoles_come_here(cx: &mut TestAppContext) {
     person.does(|b, cx| b.check(cx));
     person.until(|b| b.done);
     assert_eq!(person.is(Board::next), Some(Next::Games));
+    // What is to be done stays there while it is looked again.
+    person.does(|b, cx| b.check(cx));
+    assert!(person.is(|b| !b.done && b.looked));
     fs::rename(&games, &deck.games).unwrap();
     person.does(|b, cx| b.check(cx));
     person.until(|b| b.done && b.next().is_none());
@@ -548,7 +551,8 @@ fn games_are_chosen_by_their_console(cx: &mut TestAppContext) {
     // The one with the most first, then by name. What an emulator plays and what is played here is of one console all the same.
     let shelves = person.is(|b| {
         let all = b.shelves().into_iter();
-        all.map(|s| (s.name, s.games.len())).collect::<Vec<_>>()
+        all.map(|s| (b.called(&s.name).to_owned(), s.games.len()))
+            .collect::<Vec<_>>()
     });
     let names = [
         "Game Boy Advance",
@@ -564,18 +568,52 @@ fn games_are_chosen_by_their_console(cx: &mut TestAppContext) {
     assert_eq!(person.is(|b| b.shelf), 3);
     person.press("enter");
     assert!(person.is(|b| b.page == Page::Results && b.matches.len() == 2));
-    assert!(person.is(|b| b.matches.iter().all(|n| b.games[*n].console() == names[3])));
+    assert!(person.is(|b| b
+        .matches
+        .iter()
+        .all(|n| b.games[*n].console() == "Sony PlayStation Portable")));
     // Back, and what is typed looks among all of them.
     person.press("escape");
     assert_eq!(
-        person.is(|b| (b.page, b.only.clone())),
-        (Page::Consoles, None)
+        person.is(|b| (b.page, b.only.clone(), b.shelf)),
+        (Page::Consoles, None, 3)
     );
     person.press("enter");
     person.types("playstation");
     assert_eq!(person.is(|b| (b.page, b.matches.len())), (Page::Results, 6));
     person.types("");
     assert_eq!(person.is(|b| b.page), Page::Wall);
+}
+
+/// Of two that would be called the same each keeps its games, and all of its name.
+#[gpui::test]
+fn consoles_with_almost_one_name_stay_two(cx: &mut TestAppContext) {
+    let own = Temporary::new();
+    let deck = crate::esde::tests::deck(&own);
+    let mut person = Person::with(&own, Some(deck), cx);
+    person.does(|b, _| {
+        let away = b.games.iter_mut().filter_map(|g| g.found.away.as_mut());
+        let of = away.filter(|a| a.system == "psx" || a.system == "psp");
+        for away in of {
+            away.console = match away.system.as_str() {
+                "psx" => "Arcade (MAME)".into(),
+                _ => "Arcade (FBNeo)".into(),
+            };
+        }
+    });
+    person.does(|b, cx| b.open_consoles(cx));
+    let shelves = person.is(|b| {
+        let all = b
+            .shelves()
+            .into_iter()
+            .filter(|s| s.name.starts_with("Arcade"));
+        all.map(|s| (b.called(&s.name).to_owned(), s.games.len()))
+            .collect::<Vec<_>>()
+    });
+    let names = ["Arcade (FBNeo)", "Arcade (MAME)"];
+    assert_eq!(shelves, names.map(|n| (n.to_string(), 2)));
+    person.does(|b, cx| b.open_shelf("Arcade (MAME)".into(), cx));
+    assert_eq!(person.is(|b| b.matches.len()), 2);
 }
 
 #[gpui::test]

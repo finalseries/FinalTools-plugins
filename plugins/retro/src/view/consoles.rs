@@ -31,6 +31,7 @@ const GAP: f32 = 20.;
 const ROUND: f32 = 20.;
 
 pub struct Shelf {
+    /// All of the console's name. Only this tells one from another.
     pub name: String,
     pub games: Vec<usize>,
 }
@@ -57,7 +58,7 @@ impl Game {
     /// The console it is for.
     pub fn console(&self) -> &str {
         match &self.found.away {
-            Some(away) => short(&away.console),
+            Some(away) => &away.console,
             None if self.found.shape == (240, 160) => "Game Boy Advance",
             None => "Game Boy",
         }
@@ -78,8 +79,20 @@ impl Board {
                 }),
             }
         }
-        shelves.sort_by(|a, b| (b.games.len(), &a.name).cmp(&(a.games.len(), &b.name)));
+        shelves.sort_by(|a, b| {
+            let by = |s: &Shelf| (std::cmp::Reverse(s.games.len()), short(&s.name).to_owned());
+            by(a).cmp(&by(b)).then_with(|| a.name.cmp(&b.name))
+        });
         shelves
+    }
+
+    /// What a console is called here: all of its name only where another one would be called the same.
+    pub fn called<'a>(&self, name: &'a str) -> &'a str {
+        let mut all = self.games.iter().map(Game::console);
+        match all.any(|n| n != name && short(n) == short(name)) {
+            true => name,
+            false => short(name),
+        }
     }
 
     /// None when there are games of other consoles.
@@ -97,7 +110,11 @@ impl Board {
 
     pub fn open_consoles(&mut self, cx: &mut Context<Self>) {
         (self.page, self.menu, self.said) = (Page::Consoles, false, None);
-        (self.only, self.shelf) = (None, 0);
+        // Whoever comes back from a console is where it was.
+        let was = self.only.take();
+        let was = was.and_then(|name| self.shelves().iter().position(|s| s.name == name));
+        self.shelf = was.unwrap_or(0);
+        self.shelves_at.scroll_to_item(self.shelf);
         self.check(cx);
         // What the person does in EmuDeck is seen here by itself.
         self.checks = cx.spawn(async move |board, cx| loop {
@@ -192,7 +209,7 @@ impl Board {
 
     pub fn consoles(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let page = match self.next() {
-            Some(_) if !self.done && self.games.is_empty() && self.roms.is_some() => layer(),
+            Some(_) if !self.looked && self.games.is_empty() && self.roms.is_some() => layer(),
             Some(next) => self.step_page(next, cx),
             None => self.shelves_page(window, cx),
         };
@@ -220,7 +237,8 @@ impl Board {
                 BoxShadow::new(px(0.), px(0.), theme::ground()).spread_radius(px(2.5)),
             ];
             let count = format!("{} 个游戏", shelf.games.len());
-            let name = shelf.name.clone();
+            let called = self.called(&shelf.name).to_owned();
+            let name = shelf.name;
             all.push(
                 div()
                     .id(("shelf", n))
@@ -248,7 +266,7 @@ impl Board {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_size(px(15.))
                             .line_height(px(20.))
-                            .child(shelf.name),
+                            .child(called),
                     )
                     .child(
                         div()

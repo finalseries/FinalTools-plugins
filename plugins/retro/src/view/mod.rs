@@ -246,6 +246,8 @@ pub struct Board {
     pub all: bool,
     /// The same of the search that goes on now.
     done: bool,
+    /// Whether any search came to its end yet. Until then nothing is said about what is missing.
+    looked: bool,
     /// Games that were found while one was played.
     later: Option<Vec<Found>>,
     /// Files that the person has just given.
@@ -337,6 +339,7 @@ impl Board {
             search: None,
             all: false,
             done: false,
+            looked: false,
             later: None,
             fresh: Vec::new(),
             _tasks: [hears, asks],
@@ -441,6 +444,7 @@ impl Board {
                 self.kept.known = known;
                 self.all |= all;
                 self.done = all;
+                self.looked |= all;
                 // One that was taken away and is given again is wanted, wherever its file is now.
                 for id in self.fresh_games(games.iter()) {
                     if let Some(game) = self.kept.games.get_mut(&id) {

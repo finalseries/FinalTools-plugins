@@ -254,7 +254,7 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
         .await;
     look.shows(
         "others-shelf",
-        |b, cx| b.open_shelf("PlayStation 2".into(), cx),
+        |b, cx| b.open_shelf("Sony PlayStation 2".into(), cx),
         cx,
     )
     .await;
@@ -290,7 +290,7 @@ async fn others(folder: PathBuf, cx: &mut AsyncApp) {
     // Of only a few consoles. The wall does not know of it, so this is the last one.
     let few = |b: &mut Board, cx: &mut Context<Board>| {
         b.games
-            .retain(|g| ["PlayStation 2", "PlayStation Portable"].contains(&g.console()));
+            .retain(|g| ["Sony PlayStation 2", "Sony PlayStation Portable"].contains(&g.console()));
         b.only = None;
         b.page = crate::view::Page::Consoles;
         cx.notify();
