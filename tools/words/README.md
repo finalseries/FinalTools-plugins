@@ -29,7 +29,7 @@ The limit is 4,000,000 bytes. The words are taken in this order, a group at a ti
 | 6 | phrases of computing with a rarer word | left out |
 | 7… | other words that have a sound and a part of speech, the short ones first | left out |
 
-That is 187,615 records, 80,519 of them phrases, in 69 blocks and 3,954,997 bytes.
+That is 187,615 records, 80,519 of them phrases, in 69 blocks and 3,955,030 bytes.
 
 Single names, ECDICT's 42,000 meanings gathered from the net, and the lists of medicine, chemistry, law and trade are never
 taken, unless the word is in one of the first two groups.
