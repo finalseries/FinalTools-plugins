@@ -1,21 +1,20 @@
 //! Explorer's own menu, asked for as Explorer asks for it: the DLL is loaded into this test. The extensions are nobody's.
 #![cfg(windows)]
 
-use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 
 use file_menu::{Group, Item, Menu, Owner, Told};
-use windows::core::{s, IUnknown, Interface, GUID, HRESULT, HSTRING, PCSTR, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, REGDB_E_CLASSNOTREG, WPARAM};
+use windows::core::{Interface, GUID, HSTRING, PCSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, LPARAM, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IClassFactory, IDataObject,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, IDataObject, CLSCTX_INPROC_SERVER,
+    COINIT_APARTMENTTHREADED,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -28,13 +27,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const CLASS: &str = r"CLSID\{5b1f1c0e-7f0a-4c6e-9a51-3f7e2b8c4d11}";
+const CLASS_ID: u128 = 0x5b1f1c0e_7f0a_4c6e_9a51_3f7e2b8c4d11;
 const ENTRY: &str = r"*\shellex\ContextMenuHandlers\FinalTools.MenuTest";
 const TITLE: &str = "菜单 test";
 
 fn owner(folder: &Path) -> Owner {
     Owner {
         key: "FinalTools.MenuTest",
-        class: 0x5b1f1c0e_7f0a_4c6e_9a51_3f7e2b8c4d11,
+        class: CLASS_ID,
         dll: ft_plugin_run::build_dll("file-menu-shell"),
         folder: folder.join("dll"),
     }
@@ -72,7 +72,7 @@ fn told() -> Told {
 }
 
 /// The labels below the entry, and what comes of choosing `choose`.
-fn menu(maker: Option<&IClassFactory>, files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
+fn menu(explorer: bool, files: &[PathBuf], choose: Option<&str>) -> Vec<String> {
     fn walk(menu: HMENU, all: &IContextMenu, above: &str, found: &mut Vec<(String, u32)>) {
         // SAFETY: the menu is the test's own, and no more is written than there is room for.
         unsafe {
@@ -117,14 +117,17 @@ fn menu(maker: Option<&IClassFactory>, files: &[PathBuf], choose: Option<&str>) 
             .collect();
         let items = SHCreateShellItemArrayFromIDLists(&ids).unwrap();
         ids.iter().for_each(|id| CoTaskMemFree(Some(id.cast())));
-        let all: IContextMenu = match maker {
-            None => items.BindToHandler(None, &BHID_SFUIObject).unwrap(),
-            Some(maker) => {
-                let one: IShellExtInit = maker.CreateInstance(None).unwrap();
-                let data: IDataObject = items.BindToHandler(None, &BHID_DataObject).unwrap();
-                one.Initialize(None, &data, None).unwrap();
-                one.cast().unwrap()
-            }
+        let all: IContextMenu = if explorer {
+            items.BindToHandler(None, &BHID_SFUIObject).unwrap()
+        } else {
+            let class = GUID::from_u128(CLASS_ID);
+            let made = CoCreateInstance(&class, None, CLSCTX_INPROC_SERVER);
+            // Once it is no longer registered.
+            let Ok(one) = made else { return Vec::new() };
+            let one: IShellExtInit = one;
+            let data: IDataObject = items.BindToHandler(None, &BHID_DataObject).unwrap();
+            one.Initialize(None, &data, None).unwrap();
+            one.cast().unwrap()
         };
         let popup = CreatePopupMenu().unwrap();
         all.QueryContextMenu(popup, 0, 1, 0x7FFF, CMF_NORMAL)
@@ -185,26 +188,24 @@ fn is_elevated() -> bool {
     is.TokenIsElevated != 0
 }
 
-/// COM gives a process with more rights nothing that is registered for one person only, and those of GitHub's runners have more.
-/// There the DLL is asked by hand for what Explorer would ask it; everywhere else Explorer has to find it.
-fn by_hand(owner: &Owner) -> Option<IClassFactory> {
-    let class = GUID::from_u128(owner.class);
-    // SAFETY: the DLL stays, and its function is of the kind that COM says it is.
-    unsafe {
-        let found = CoCreateInstance::<_, IUnknown>(&class, None, CLSCTX_INPROC_SERVER);
-        let e = found.err()?;
-        assert!(is_elevated(), "{e}");
-        println!("asked by hand: {e}");
-        assert_eq!(e.code(), REGDB_E_CLASSNOTREG);
-        let dll = LoadLibraryW(&HSTRING::from(owner.dll.as_os_str())).unwrap();
-        let get = GetProcAddress(dll, s!("DllGetClassObject")).unwrap();
-        type Get = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
-        let get = std::mem::transmute::<unsafe extern "system" fn() -> isize, Get>(get);
-        let mut maker = None;
-        let to = (&raw mut maker).cast();
-        get(&class, &IClassFactory::IID, to).ok().unwrap();
-        maker
+/// Whether Explorer's own menu has the entry. In a process with more rights than Explorer has, as those of GitHub's runners are, it
+/// does not even load the DLL. Then the DLL is asked by hand for what Explorer would ask it.
+fn is_shown_by_explorer(owner: &Owner, file: &Path) -> bool {
+    let all = menu(true, &[file.to_owned()], None);
+    if !all.is_empty() {
+        return true;
     }
+    let mut own = std::fs::read_dir(&owner.folder).unwrap();
+    let dll = own.next().unwrap().unwrap().file_name();
+    // SAFETY: the name outlives the call.
+    let is_loaded = unsafe { GetModuleHandleW(&HSTRING::from(dll)) }.is_ok();
+    let by_hand = menu(false, &[file.to_owned()], None);
+    println!(
+        "Explorer shows nothing: elevated {}, loaded {is_loaded}, by hand {by_hand:?}",
+        is_elevated()
+    );
+    assert!(is_elevated() && !is_loaded);
+    false
 }
 
 #[test]
@@ -230,8 +231,8 @@ fn explorer_shows_it_and_hands_over_what_was_chosen() {
     });
     let here = started.unwrap();
     println!("there after {:?}", begun.elapsed());
-    let maker = by_hand(&owner);
-    let menu = |files: &[PathBuf], choose| menu(maker.as_ref(), files, choose);
+    let explorer = is_shown_by_explorer(&owner, &small);
+    let menu = |files: &[PathBuf], choose| menu(explorer, files, choose);
     let next = || {
         let wait = Duration::from_secs(20);
         let (files, number): (Vec<_>, _) = told_of.recv_timeout(wait).unwrap();
