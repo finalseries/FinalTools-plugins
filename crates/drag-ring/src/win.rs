@@ -35,8 +35,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
-    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE,
-    RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
+    GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
+    RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT,
     RIM_TYPEKEYBOARD, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
@@ -252,6 +252,34 @@ unsafe fn listen(what: u16, how: RAWINPUTDEVICE_FLAGS, ring: HWND) -> Result<()>
     unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
 }
 
+/// The window of this process that hears the keyboard. There is one at most, whoever asked last.
+fn who_hears_keys() -> Option<HWND> {
+    let mut all = [RAWINPUTDEVICE::default(); 16];
+    let mut room = all.len() as u32;
+    let each = size_of::<RAWINPUTDEVICE>() as u32;
+    // SAFETY: no more is written than there is room for.
+    let count = unsafe { GetRegisteredRawInputDevices(Some(all.as_mut_ptr()), &mut room, each) };
+    // With more than that it is not known, and taken for another's.
+    let Some(all) = all.get(..count as usize) else {
+        return Some(HWND::default());
+    };
+    let keys = all.iter().find(|d| (d.usUsagePage, d.usUsage) == (1, KEYS));
+    keys.map(|d| d.hwndTarget)
+}
+
+/// Whether the ring hears the keyboard. Another window that does keeps it, and then Esc is only asked for.
+fn hears_keys(ring: HWND, hears: bool) {
+    let who = who_hears_keys();
+    // SAFETY: a window of this thread.
+    let _ = unsafe {
+        match who {
+            None if hears => listen(KEYS, RIDEV_INPUTSINK, ring),
+            Some(who) if !hears && who == ring => listen(KEYS, RIDEV_REMOVE, HWND::default()),
+            _ => return,
+        }
+    };
+}
+
 /// # Safety
 /// After [`open`], on its thread.
 unsafe fn run(ring: HWND, target: IDropTarget) {
@@ -263,7 +291,7 @@ unsafe fn run(ring: HWND, target: IDropTarget) {
             DispatchMessageW(&message);
         }
         let _ = listen(MOUSE, RIDEV_REMOVE, HWND::default());
-        let _ = listen(KEYS, RIDEV_REMOVE, HWND::default());
+        hears_keys(ring, false);
         let _ = RevokeDragDrop(ring);
         drop(target);
         for window in with(|s| s.windows) {
@@ -502,8 +530,7 @@ fn hide() {
         (s.windows[RING], disc.is_some(), stayed)
     });
     if stayed {
-        // SAFETY: only what this thread began.
-        let _ = unsafe { listen(KEYS, RIDEV_REMOVE, HWND::default()) };
+        hears_keys(ring, false);
     }
     is_there(ring, false);
     if !fades {
@@ -841,9 +868,9 @@ impl IDropTarget_Impl for Target_Impl {
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
         let files = files(data.ok()?);
-        if with(|s| s.phase == Phase::Stays) {
-            // SAFETY: only what this thread began.
-            let _ = unsafe { listen(KEYS, RIDEV_REMOVE, HWND::default()) };
+        let (ring, stayed) = with(|s| (s.windows[RING], s.phase == Phase::Stays));
+        if stayed {
+            hears_keys(ring, false);
         }
         let (ring, takes) = with(|s| {
             if s.phase == Phase::Stays {
@@ -914,8 +941,7 @@ impl IDropTarget_Impl for Target_Impl {
             (s.windows[RING], stays)
         });
         if stays {
-            // SAFETY: a window of this thread.
-            let _ = unsafe { listen(KEYS, RIDEV_INPUTSINK, ring) };
+            hears_keys(ring, true);
         } else {
             hide();
         }
@@ -1028,12 +1054,16 @@ mod tests {
                 enters(&data);
             };
 
-            // Out of it and back again: it is the same ring, and still takes them.
+            // Out of it and back again: it is the same ring, and still takes them. The keyboard is heard meanwhile only.
+            let [ring, after] = with(|s| s.windows);
             begins();
             let first = opened();
+            assert_eq!(who_hears_keys(), None);
             target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(ring));
             assert!(later());
             enters(&data);
+            assert_eq!(who_hears_keys(), None);
             assert_eq!(opened(), first);
             // Over it Ctrl may be let go before the button.
             CTRL.store(false, SeqCst);
@@ -1050,6 +1080,16 @@ mod tests {
                 assert!(!later());
                 assert!(with(|s| s.phase == Phase::Hidden && s.files.is_empty()));
             }
+
+            // Another window that hears the keyboard goes on to.
+            listen(KEYS, RIDEV_INPUTSINK, after).unwrap();
+            begins();
+            target.DragLeave().unwrap();
+            assert_eq!(who_hears_keys(), Some(after));
+            CTRL.store(false, SeqCst);
+            assert!(!later());
+            assert_eq!(who_hears_keys(), Some(after));
+            listen(KEYS, RIDEV_REMOVE, HWND::default()).unwrap();
 
             // Mouse messages may come before the timer.
             begins();
