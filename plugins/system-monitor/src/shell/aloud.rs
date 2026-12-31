@@ -28,7 +28,7 @@ pub struct Aloud {
     /// News were drawn and stay for now.
     stays: bool,
     news: VecDeque<String>,
-    /// How many news there were since something was drawn.
+    /// How many of them came since something was drawn, while none stayed.
     undrawn: usize,
     /// Only while news are there or about to be.
     now: Option<String>,
@@ -44,14 +44,12 @@ impl Aloud {
         let waits = self.stays || !self.news.is_empty() || !self.adds(words);
         if waits && self.news.back().is_none_or(|last| last != words) {
             self.news.push_back(words.to_owned());
-        }
-        if !self.stays {
-            self.has_news = true;
-            self.undrawn += 1;
+            self.undrawn += usize::from(!self.stays);
             if self.undrawn > MOST {
                 self.news.pop_front();
             }
         }
+        self.has_news |= !self.stays;
     }
 
     /// That is where the person is now.
@@ -261,5 +259,10 @@ mod tests {
             last = drawn(&mut aloud);
         }
         assert!(last.ends_with("news 9999"), "{last}");
+        // The same again and again is one of them.
+        aloud.news(&"x".repeat(AT_ONCE));
+        (0..MOST * 2).for_each(|_| aloud.news("last"));
+        aloud.is_drawn();
+        assert_eq!(after(&mut aloud), "last");
     }
 }
