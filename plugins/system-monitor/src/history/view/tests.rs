@@ -5,6 +5,7 @@ use super::super::segment::tests::{about, minute, segment};
 use super::super::segment::Segment;
 use super::super::{Kind, Minute};
 use super::*;
+use crate::disk::tests::Temp;
 
 /// What is read of one item when these minutes are in the files.
 pub fn strips(minutes: &[Minute], key: Key) -> Strips {
@@ -27,16 +28,17 @@ pub fn strips(minutes: &[Minute], key: Key) -> Strips {
 struct Test {
     folder: Folder,
     path: std::path::PathBuf,
+    /// Removes it at the end.
+    _temp: Temp,
 }
 
 impl Test {
-    fn new(name: &str) -> Test {
-        let path = std::env::temp_dir().join(format!("sm-view-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).unwrap();
+    fn new() -> Test {
+        let temp = Temp::new();
         Test {
-            folder: Folder::new(&path),
-            path,
+            folder: Folder::new(&temp.0),
+            path: temp.0.clone(),
+            _temp: temp,
         }
     }
 
@@ -47,12 +49,6 @@ impl Test {
 
     fn index(&self, before: &Index) -> Index {
         Index::read(&self.folder, before).unwrap()
-    }
-}
-
-impl Drop for Test {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -72,7 +68,7 @@ fn averages(index: &Index, strips: &Strips) -> Vec<Option<f32>> {
 
 #[test]
 fn all_that_is_there_is_read_and_only_what_is_new_again() {
-    let test = Test::new("all");
+    let test = Test::new();
     assert!(test.index(&Index::default()).is_empty());
     for n in 0..5 {
         test.put(&segment(n * 60, 60));
@@ -108,7 +104,7 @@ fn all_that_is_there_is_read_and_only_what_is_new_again() {
 /// It was not full when it was read, and since then there are two more after it.
 #[test]
 fn the_last_one_of_before_is_read_again_wherever_it_is_now() {
-    let test = Test::new("last");
+    let test = Test::new();
     test.put(&segment(0, 60));
     test.put(&segment(60, 10));
     let before = test.index(&Index::default());
@@ -123,7 +119,7 @@ fn the_last_one_of_before_is_read_again_wherever_it_is_now() {
 
 #[test]
 fn one_that_is_damaged_leaves_the_others() {
-    let test = Test::new("bad");
+    let test = Test::new();
     for n in 0..4 {
         test.put(&segment(n * 60, 60));
     }
@@ -147,12 +143,48 @@ fn one_that_is_damaged_leaves_the_others() {
     let disk = index.items[2].0;
     let strips = Strips::read(&test.folder, &index, disk, None);
     assert_eq!(strips.points(1, 60, 0).next(), Some(Point::Lost));
-    assert_ne!(strips.points(2, 120, 0).next(), Some(Point::Lost));
+    // The next one has all of its own.
+    let next: Vec<_> = strips.points(2, 120, 2).take(60).collect();
+    let own = Point::Value {
+        average: 3.,
+        most: 4.,
+        seconds: 1,
+    };
+    let none = Point::Gap(Gap::Absent);
+    assert_eq!(next, [none, own, none].repeat(20));
+}
+
+/// One that is named by a place another has already covers nothing of that, and neither does one beyond all places.
+#[test]
+fn one_that_is_in_the_way_takes_nothing_from_the_others() {
+    let test = Test::new();
+    test.put(&segment(0, 60));
+    test.put(&segment(60, 20));
+    let index = test.index(&Index::default());
+    assert_eq!((index.range(), index.is_damaged()), ((0, 80), false));
+    for number in [30, 70, u64::MAX, u64::MAX - 1] {
+        let file = test.path.join(name(number));
+        for bytes in [
+            b"nothing of it".to_vec(),
+            segment(number.min(70), 60).bytes(),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            let index = test.index(&index);
+            assert!(index.is_damaged(), "{number}");
+            assert!((0..80).all(|n| index.time(n).is_some()), "{number}");
+            let ends = index
+                .hours
+                .windows(2)
+                .all(|two| two[0].end() <= two[1].first);
+            assert!(ends, "{number}");
+        }
+        std::fs::remove_file(file).unwrap();
+    }
 }
 
 #[test]
 fn one_that_is_written_anew_between_is_read_as_it_is_now() {
-    let test = Test::new("between");
+    let test = Test::new();
     test.put(&segment(0, 10));
     let index = test.index(&Index::default());
     let mut now = segment(0, 10).without(4);
@@ -169,7 +201,7 @@ fn one_that_is_written_anew_between_is_read_as_it_is_now() {
 
 #[test]
 fn one_with_the_name_of_another_hour_is_not_that_hour() {
-    let test = Test::new("elsewhere");
+    let test = Test::new();
     (0..3).for_each(|n| test.put(&segment(n * 60, 60)));
     // Whole each time, and only not where it belongs: too early, too late, and more than there can be.
     for (from, count) in [(0, 60), (120, 60), (70, 60)] {
@@ -187,7 +219,7 @@ fn one_with_the_name_of_another_hour_is_not_that_hour() {
 
 #[test]
 fn one_begun_anew_is_another_although_its_names_are_the_same() {
-    let test = Test::new("anew");
+    let test = Test::new();
     for n in 0..6 {
         test.put(&segment(n * 60, 60));
     }
@@ -217,7 +249,7 @@ fn one_begun_anew_is_another_although_its_names_are_the_same() {
 
 #[test]
 fn a_file_of_another_history_is_none_of_this_one() {
-    let test = Test::new("mixed");
+    let test = Test::new();
     (0..3).for_each(|n| test.put(&segment(n * 60, 60)));
     let mut other = segment(60, 60);
     other.about.salt = [9; 16];
@@ -247,7 +279,7 @@ fn reading(test: &Test) -> (Reading, Receiver<Got>) {
 
 #[test]
 fn what_cannot_be_listed_is_not_taken_for_what_was_there_before() {
-    let test = Test::new("unlisted");
+    let test = Test::new();
     test.put(&segment(0, 60));
     let (mut reading, got) = reading(&test);
     // A file where the folder is to be.
@@ -273,7 +305,7 @@ fn what_cannot_be_listed_is_not_taken_for_what_was_there_before() {
 
 #[test]
 fn devices_have_the_numbers_of_one_history_and_not_of_two() {
-    let test = Test::new("devices");
+    let test = Test::new();
     test.put(&segment(0, 60));
     let (mut reading, got) = reading(&test);
     let mut waiting = Waiting::default();
@@ -300,7 +332,7 @@ fn devices_have_the_numbers_of_one_history_and_not_of_two() {
 
 #[test]
 fn the_thread_tells_what_there_is_and_the_last_that_was_wanted() {
-    let test = Test::new("thread");
+    let test = Test::new();
     let data = Folder::new(&test.path);
     std::fs::create_dir_all(test.path.join(FOLDER)).unwrap();
     let write = |segment: &Segment| {

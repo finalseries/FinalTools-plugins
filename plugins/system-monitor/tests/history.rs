@@ -335,14 +335,19 @@ fn a_disk_that_sleeps_is_read_when_the_person_says_so() {
     made::record(&data(&place), 2 * HOUR, USUAL, Some(720 * 60));
     let asleep = t(words::HISTORY_ASLEEP);
     place.wish("history-asleep");
+    // How often any of its files was listed or read as it slept, by either process.
+    let reads = || place.said("history-reads.txt").len();
     let person = opened(&place);
+    let before = reads();
     person.presses(&t(words::HISTORY_PAGE));
     person.waits_for(&asleep, LONG);
     pause(1000);
     assert!(curves(&person).is_empty());
+    assert_eq!(reads(), before);
     person.presses(&t(words::HISTORY_WAKE));
     let (first, _) = changes(&person, "", Instant::now());
     assert!(!person.finds(&asleep));
+    assert!(reads() > before);
     // It falls asleep while the page is there, and then another item is chosen.
     person.presses(&t(words::SETTINGS));
     person.waits_for(&t(words::KEEP_7), LONG);
@@ -352,10 +357,14 @@ fn a_disk_that_sleeps_is_read_when_the_person_says_so() {
     let memory = t(words::MEMORY);
     let is = |x: &&person::Thing| x.chosen == Some(false) && x.name.starts_with(&memory);
     let all = person.things();
+    let before = reads();
     person.presses_last(&all.iter().find(is).unwrap().name);
     person.waits_for(&asleep, LONG);
+    pause(1000);
+    assert_eq!(reads(), before);
     person.presses(&t(words::HISTORY_WAKE));
     let (second, _) = changes(&person, "", Instant::now());
+    assert!(reads() > before);
     assert!(second != first && second.contains(&memory), "{second}");
     person.closes();
 }
@@ -544,7 +553,11 @@ fn ended_as_it_records(name: &str, count: u64, hours: u32) {
                 assert!(!person.finds(&t(words::HISTORY_BROKEN)));
                 person.closes();
                 let after = told(&history(&place));
-                assert!(gone(&left, &after) <= 1);
+                // Only those that are more than there may be.
+                let came = after.keys().filter(|p| !left.contains_key(p)).count();
+                let most = usize::try_from(hours * 60).unwrap();
+                let is_over = (left.len() + came).saturating_sub(most);
+                assert!(gone(&left, &after) <= is_over, "{is_over}");
             });
         }
     });
@@ -868,6 +881,14 @@ fn nothing_goes_by_itself_in_a_hundred_changes() {
 /// What must never be found: in the command, in what is around the program, in the title of its window, and in its path.
 const SECRETS: [&str; 4] = ["7f3acommand", "7f3aaround", "7f3atitle", "7f3afolder"];
 
+/// The first of `never` that is in it. Names of others may be in small letters or in large ones.
+fn found<'a>(never: &'a [Vec<u8>], bytes: &[u8]) -> Option<&'a [u8]> {
+    let low: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
+    let is_in = |of: &[u8], one: &[u8]| of.windows(one.len()).any(|w| w == one);
+    let mut all = never.iter().map(Vec::as_slice);
+    all.find(|one| is_in(&low, one) || is_in(bytes, one))
+}
+
 /// The fourth automatic check. `SM_MINUTES` is how long, ten if that is not said.
 #[test]
 #[ignore = "takes ten minutes, and keeps five processors busy"]
@@ -1006,14 +1027,15 @@ fn nothing_of_the_person_is_recorded() {
     };
     SECRETS.iter().for_each(|s| add(&mut never, s));
     let without = |text: &str| text.replace(['-', ':', '.', '_'], "");
-    for own in [
-        &computer,
-        &account,
-        "192.0.2.7",
-        "somebody-else",
-        &format!(":{port}"),
-    ] {
+    for own in ["192.0.2.7", "somebody-else", &format!(":{port}")] {
         add(&mut never, own);
+    }
+    for own in [&computer, &account] {
+        // A short one is in many a word: then it is searched for where it was, which is told by what was around it.
+        match own.chars().count() {
+            0..6 => add(&mut never, &format!("sm {own} x")),
+            _ => add(&mut never, own),
+        }
     }
     for own in cards.iter().chain(&disks) {
         add(&mut never, own);
@@ -1031,16 +1053,8 @@ fn nothing_of_the_person_is_recorded() {
         .for_each(|a| add(&mut never, a));
     let files = place.all_files();
     let searches = |bytes: &[u8], what: &str| {
-        // Names of others may be in small letters or in large ones.
-        let low: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
-        for one in &never {
-            let is_there = |of: &[u8]| of.windows(one.len()).any(|w| w == one);
-            assert!(
-                !is_there(&low) && !is_there(bytes),
-                "{:?} is in {what}",
-                String::from_utf8_lossy(one)
-            );
-        }
+        let found = found(&never, bytes).map(String::from_utf8_lossy);
+        assert!(found.is_none(), "{found:?} is in {what}");
     };
     let mut kinds = [0; 3];
     for file in &files {
@@ -1057,13 +1071,7 @@ fn nothing_of_the_person_is_recorded() {
     assert!(kinds[1] > 0 && kinds[2] > 0);
     searches(info.as_bytes(), "the information");
     // This way of searching finds what is there, also with letters that are not of ASCII.
-    let finds = |never: &[Vec<u8>], bytes: &[u8]| {
-        let low: Vec<u8> = bytes.iter().map(u8::to_ascii_lowercase).collect();
-        let is_there = |of: &[u8], one: &[u8]| of.windows(one.len()).any(|w| w == one);
-        never
-            .iter()
-            .any(|one| is_there(&low, one) || is_there(bytes, one))
-    };
+    let finds = |never: &[Vec<u8>], bytes: &[u8]| found(never, bytes).is_some();
     assert!(finds(&never, &[&whole, SECRETS[3].as_bytes()].concat()));
     let mut name = Vec::new();
     add(&mut name, "Sm-CAFÉ");

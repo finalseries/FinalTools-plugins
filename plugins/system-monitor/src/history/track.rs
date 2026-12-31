@@ -261,8 +261,33 @@ impl Track {
         before(low, left)..before(high, right)
     }
 
-    /// What is at `x`. Of several minutes in one pixel it is the one with the highest value, which is the one that is seen.
-    pub fn at(&self, laid: &Laid, x: f32, most: impl Fn(u64) -> f32) -> Option<Spot> {
+    /// The minute without a value whose gap is drawn at `x`, which may be wider than the minute is.
+    fn missing(&self, laid: &Laid, x: f32, has_value: impl Fn(u64) -> bool) -> Option<u64> {
+        let wide = laid.last()?.1;
+        let mut nearest: Option<(f32, u64)> = None;
+        for (piece, (from, to)) in self.pieces.iter().zip(laid) {
+            let is_near = *from <= x + LEAST && *to >= x - LEAST;
+            if !is_near || !matches!(piece.what, What::Minutes { .. }) {
+                continue;
+            }
+            let each = (to - from) / piece.count as f32;
+            let count = |x: f32| ((x - from) / each).max(0.) as u64;
+            for n in count(x - LEAST)..count(x + LEAST).saturating_add(1).min(piece.count) {
+                let left = from + each * n as f32;
+                let (first, end) = seen((left, left + each), wide);
+                let away = (left + each / 2. - x).abs();
+                let is_nearer = nearest.is_none_or(|(known, _)| away < known);
+                if is_nearer && (first..end).contains(&x) && !has_value(piece.first + n) {
+                    nearest = Some((away, piece.first + n));
+                }
+            }
+        }
+        nearest.map(|(_, place)| place)
+    }
+
+    /// What is at `x`. Of several minutes in one pixel it is the one with the highest value, which is the one that is seen:
+    /// `most` has none for one of which there is nothing.
+    pub fn at(&self, laid: &Laid, x: f32, most: impl Fn(u64) -> Option<f32>) -> Option<Spot> {
         let wide = laid.last()?.1;
         let is_drawn = |n: &usize| {
             let (from, to) = match self.is_minutes(*n) {
@@ -273,8 +298,13 @@ impl Track {
         };
         // What is missing is drawn over what is beside it.
         let mut all = (0..laid.len()).filter(is_drawn);
-        let first = all.clone().find(|n| !self.is_minutes(*n)).or(all.next());
-        let n = first.unwrap_or(laid.len() - 1);
+        let gap = all.clone().find(|n| !self.is_minutes(*n));
+        if gap.is_none() {
+            if let Some(place) = self.missing(laid, x, |place| most(place).is_some()) {
+                return Some(Spot::Minute(place));
+            }
+        }
+        let n = gap.or(all.next()).unwrap_or(laid.len() - 1);
         let (piece, (from, to)) = (&self.pieces[n], laid[n]);
         if !matches!(piece.what, What::Minutes { .. }) {
             return Some(piece.spot());

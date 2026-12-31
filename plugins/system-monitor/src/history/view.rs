@@ -71,9 +71,17 @@ pub struct Index {
     pub items: Vec<(Key, Name)>,
     /// The starts of Windows, the first one first.
     pub boots: Vec<u64>,
+    /// There is one more where another is already. Nothing of it is shown.
+    pub has_stray: bool,
 }
 
 impl Index {
+    /// Something of it is not as it was written.
+    pub fn is_damaged(&self) -> bool {
+        let is_bad = |h: &Hour| matches!(h.head, Err(Bad::Unreadable));
+        self.has_stray || self.hours.iter().any(is_bad)
+    }
+
     /// The places of the first and of the one after the last.
     pub fn range(&self) -> (u64, u64) {
         let first = self.hours.first().map_or(0, |h| h.first);
@@ -101,6 +109,12 @@ impl Index {
         heads.next().map(|h| h.about.salt)
     }
 
+    /// `folder` is that of all data.
+    #[cfg(test)]
+    pub fn now(folder: &Folder) -> Index {
+        Index::read(&folder.inner(FOLDER), &Index::default()).unwrap()
+    }
+
     fn read(folder: &Folder, before: &Index) -> Result<Index, Failure> {
         let numbers = match numbers(folder) {
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
@@ -125,6 +139,7 @@ impl Index {
                 .for_each(|n| heads[n] = Some(Err(Bad::Unreadable)));
         }
         let mut hours: Vec<Hour> = Vec::with_capacity(heads.len());
+        let mut has_stray = false;
         for (number, head) in numbers.iter().zip(heads) {
             // One that went meanwhile was deleted.
             let Some(head) = head else { continue };
@@ -132,6 +147,12 @@ impl Index {
                 Ok(head) => (head.about.first, head.len() as u64),
                 Err(_) => (*number, 1),
             };
+            // What was read is not covered by what cannot be, or does not belong there.
+            let is_after = |l: &Hour| l.head.is_err() || first >= l.end();
+            if first.checked_add(count).is_none() || !hours.last().is_none_or(is_after) {
+                has_stray = true;
+                continue;
+            }
             if let Some(last) = hours.last_mut().filter(|l| l.head.is_err()) {
                 last.count = first.saturating_sub(last.first).clamp(1, LONG as u64);
             }
@@ -144,6 +165,7 @@ impl Index {
         }
         let mut index = Index {
             hours,
+            has_stray,
             ..Index::default()
         };
         index.gather();
@@ -202,9 +224,15 @@ fn side_by_side<A: Sync, B: Send>(all: &[A], of: impl Fn(&A) -> B + Sync) -> Vec
     })
 }
 
+fn file_of(folder: &Folder, number: u64) -> std::io::Result<File> {
+    #[cfg(feature = "trial")]
+    crate::trial::reads_history(&name(number));
+    File::open(folder.path().join(name(number)))
+}
+
 /// None when it is not there any more.
 fn head_of(folder: &Folder, number: u64) -> Option<Result<Arc<Head>, Bad>> {
-    match File::open(folder.path().join(name(number))) {
+    match file_of(folder, number) {
         Ok(mut file) => Some(head_in(&mut file, number).map(Arc::new)),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => Some(Err(e.into())),
@@ -248,7 +276,7 @@ fn within<T>(
     of: impl Fn(&mut File, &Head) -> Result<T, Bad>,
 ) -> Result<T, Bad> {
     let head = hour.head.as_ref().map_err(|why| *why)?;
-    let mut file = File::open(folder.path().join(name(hour.number)))?;
+    let mut file = file_of(folder, hour.number)?;
     of(&mut file, head).or_else(|_| {
         let now = head_in(&mut file, hour.number)?;
         // In another history the same place is another minute.

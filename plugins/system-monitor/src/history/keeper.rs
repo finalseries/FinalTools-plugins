@@ -1,7 +1,7 @@
 //! The one that writes the history, and decides when. What was recorded is given to it minute by minute; which of them went
 //! missing, and why, is known here alone, and so it says of each what was before it (SM-REQ-1014).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::device::{Is, Keys};
@@ -37,8 +37,9 @@ pub struct Keeper {
     now: Now,
     shelf: Option<Shelf>,
     shut: Option<Shut>,
-    /// When it is tried again.
+    /// When it is tried again, and as its disk slept then, when it is looked at once more whether that still does.
     again: Option<Instant>,
+    later: Option<Instant>,
     /// Somebody has looked at it.
     is_seen: bool,
     waiting: VecDeque<Minute>,
@@ -48,17 +49,21 @@ pub struct Keeper {
     held: Option<(u64, Held, Salt)>,
     /// One of those that were listed for that has gone since, and the places of the others are not what they were.
     has_moved: bool,
+    /// Of which history the two below are.
+    of: Option<Salt>,
     run: Option<u32>,
     last: Option<Last>,
-    /// From which minute on there was nothing, because of what, and for how many seconds.
-    lost: Vec<(u32, Gap, u64)>,
-    /// The last one that was recorded.
-    newest: u32,
+    /// From which minute on there was nothing, because of what, and for how many seconds. None is before the first one.
+    lost: Vec<(Option<u32>, Gap, u64)>,
+    /// The last one that was recorded. None as long as there was none in this run.
+    newest: Option<u32>,
     /// Since when it is not to record, and why.
     stopped: Option<(Gap, Instant)>,
-    /// Those that were met in this run. In what is recorded a device is its place here.
-    devices: Vec<Is>,
-    places: HashMap<Is, u64>,
+    /// Those that something is recorded of now, by the numbers they have until it is written.
+    devices: HashMap<u64, Is>,
+    numbers: HashMap<Is, u64>,
+    /// How many ever had one.
+    met: u64,
     keys: Option<Keys>,
     version: u64,
     /// As of which version the originals were listed.
@@ -96,18 +101,21 @@ impl Keeper {
             shelf: None,
             shut: None,
             again: None,
+            later: None,
             is_seen: false,
             waiting: VecDeque::new(),
             trouble: None,
             held: None,
             has_moved: false,
+            of: None,
             run: None,
             last: None,
             lost: Vec::new(),
-            newest: 0,
+            newest: None,
             stopped: None,
-            devices: Vec::new(),
-            places: HashMap::new(),
+            devices: HashMap::new(),
+            numbers: HashMap::new(),
+            met: 0,
             keys: None,
             version: 0,
             listed: None,
@@ -135,12 +143,22 @@ impl Keeper {
 
     /// The number of a device in what is recorded in this run. The one it has on the disk is only made with the history.
     pub fn key(&mut self, kind: Kind, is: Is) -> Key {
-        let next = self.devices.len() as u64;
-        let id = *self.places.entry(is.clone()).or_insert(next);
-        if id == next {
-            self.devices.push(is);
-        }
+        let id = *self.numbers.entry(is).or_insert_with_key(|is| {
+            self.met += 1;
+            self.devices.insert(self.met, is.clone());
+            self.met
+        });
         Key { kind, id }
+    }
+
+    /// Of devices that nothing is recorded of any more no number is kept: one that is put in again and again is another each
+    /// time. `is_used` is for those whose minutes are not here yet.
+    pub fn forget(&mut self, is_used: impl Fn(u64) -> bool) {
+        let items = self.waiting.iter().flat_map(|m| &m.items);
+        let waiting: HashSet<u64> = items.map(|i| i.key.id).collect();
+        let is_used = |id: u64| waiting.contains(&id) || is_used(id);
+        self.devices.retain(|id, _| is_used(*id));
+        self.numbers.retain(|_, id| is_used(*id));
     }
 
     /// The window is gone, and with it whatever the person was asked.
@@ -200,11 +218,8 @@ impl Keeper {
             return;
         }
         if let Some((gap, since)) = self.stopped.take() {
-            self.miss(
-                self.newest,
-                gap,
-                seconds(at.saturating_duration_since(since)),
-            );
+            let long = seconds(at.saturating_duration_since(since));
+            self.miss_from(self.newest, gap, long);
         }
         match plan.on {
             // Of a disk that sleeps nothing is read for this: it waits for the first that may be written.
@@ -235,20 +250,26 @@ impl Keeper {
 
     /// From some point of that minute on there was nothing for so many seconds, and why.
     pub fn miss(&mut self, from: u32, gap: Gap, seconds: u64) {
+        self.miss_from(Some(from), gap, seconds);
+    }
+
+    fn miss_from(&mut self, from: Option<u32>, gap: Gap, seconds: u64) {
         if seconds == 0 {
             return;
         }
         self.lost.push((from, gap, seconds));
         // Whatever is written next is after all that began before this. Of each reason it is enough then to have the sum,
         // however long nothing can be written.
-        let next = self.waiting.front().map_or(self.newest, |m| m.time.minute);
-        let mut sums: BTreeMap<Gap, (u32, Gap, u64)> = BTreeMap::new();
+        let front = self.waiting.front().map(|m| m.time.minute);
+        let next = front.or(self.newest);
+        let is_before = |from: Option<u32>| from.is_none() || from < next;
+        let mut sums: BTreeMap<Gap, (Option<u32>, Gap, u64)> = BTreeMap::new();
         self.lost.retain(|&(from, gap, seconds)| {
-            if from < next {
+            if is_before(from) {
                 let sum = sums.entry(gap).or_insert((from, gap, 0));
                 *sum = (from.max(sum.0), gap, sum.2 + seconds);
             }
-            from >= next
+            !is_before(from)
         });
         self.lost.extend(sums.into_values());
     }
@@ -269,7 +290,7 @@ impl Keeper {
             None => Err(Shut::Busy(Failure::Other(-1))),
         };
         self.version += 1;
-        (self.shut, self.again) = (None, None);
+        (self.shut, self.again, self.later) = (None, None, None);
         match opened {
             #[cfg_attr(not(any(test, feature = "trial")), allow(unused_mut))]
             Ok(mut shelf) => {
@@ -321,7 +342,7 @@ impl Keeper {
         };
         minute.items.iter_mut().for_each(|i| of(&mut i.name));
         minute.programs.iter_mut().for_each(|p| of(&mut p.name));
-        self.newest = minute.time.minute;
+        self.newest = Some(minute.time.minute);
         self.waiting.push_back(minute);
         self.write(may_write, at);
         if self.waiting.len() > WAITING {
@@ -396,6 +417,12 @@ impl Keeper {
             let why = self.shut.unwrap_or(Shut::Busy(Failure::Late));
             return Err(why.into());
         };
+        let salt = shelf.salt();
+        let is_another = self.of.is_some_and(|of| of != salt);
+        if self.of.replace(salt) != Some(salt) {
+            // Of what was written in another one nothing is known here.
+            (self.run, self.last) = (None, None);
+        }
         let run = *self
             .run
             .get_or_insert_with(|| shelf.last().map_or(0, |t| t.run + 1));
@@ -407,7 +434,8 @@ impl Keeper {
             last => {
                 let mut by: BTreeMap<Gap, u64> = BTreeMap::new();
                 // What began in this one or later is not before it.
-                let lost = self.lost.iter().filter(|l| l.0 < minute.time.minute);
+                let lost = self.lost.iter();
+                let lost = lost.filter(|l| l.0 < Some(minute.time.minute));
                 for (_, gap, long) in lost {
                     *by.entry(*gap).or_default() += long;
                 }
@@ -416,7 +444,12 @@ impl Keeper {
                     let ended = before.at + i64::from(before.seconds) * 1000;
                     let all = u64::try_from(minute.time.at - ended).map_or(u64::MAX, |l| l / 1000);
                     let own: u64 = by.values().sum();
-                    let why = shelf.after().unwrap_or(Gap::NotRunning);
+                    // This program may have run all the while, and written somewhere else.
+                    let why = match is_another {
+                        true => Gap::Unknown,
+                        false => Gap::NotRunning,
+                    };
+                    let why = shelf.after().unwrap_or(why);
                     let rest = all.saturating_sub(own).max(u64::from(by.is_empty()));
                     *by.entry(why).or_default() += rest;
                 }
@@ -424,7 +457,6 @@ impl Keeper {
                 Some(longest.map_or(Gap::Unknown, |(gap, _)| gap))
             }
         };
-        let salt = shelf.salt();
         if !self.keys.as_ref().is_some_and(|k| k.is_of(&salt)) {
             self.keys = Some(Keys::new(salt));
         }
@@ -433,7 +465,7 @@ impl Keeper {
         let mut items = Vec::with_capacity(minute.items.len());
         for mut item in minute.items {
             if let Kind::Disk | Kind::Network | Kind::Card = item.key.kind {
-                let is = self.devices.get(item.key.id as usize).cloned();
+                let is = self.devices.get(&item.key.id).cloned();
                 // One without a number could be any.
                 let Some(key) = is.and_then(|is| keys.of(item.key.kind, is)) else {
                     continue;
@@ -453,7 +485,7 @@ impl Keeper {
             is_whole: time.seconds == 60,
         });
         // What began in this one goes on after it.
-        self.lost.retain(|(from, ..)| *from >= time.minute);
+        self.lost.retain(|(from, ..)| *from >= Some(time.minute));
         self.version += 1;
         Ok(())
     }
@@ -502,6 +534,10 @@ impl Keeper {
     fn delete(&mut self, number: u64, keep: Option<u32>, at: Instant) -> Result<Done, Fault> {
         let held = self.held.take().filter(|(of, ..)| *of == number);
         let (_, held, salt) = held.ok_or(Fault::Changed)?;
+        if self.shelf.as_ref().is_some_and(|s| s.count() > 0) {
+            // What is on the disk goes by its name. So it is read again whether that is still what was listed.
+            self.shelf = None;
+        }
         self.open(at);
         let Some(shelf) = &mut self.shelf else {
             return Err(self.shut.map_or(Fault::Changed, fault));
@@ -559,11 +595,17 @@ impl Keeper {
 
     /// When [`Keeper::wait`] has something to do.
     pub fn due(&self) -> Option<Instant> {
-        self.again.filter(|_| self.is_seen || self.is_on())
+        let again = self.again.filter(|_| self.is_seen || self.is_on())?;
+        Some(self.later.map_or(again, |later| later.max(again)))
     }
 
-    pub fn wait(&mut self, at: Instant) {
+    /// Nobody has asked for this, and no disk is woken for it.
+    pub fn wait(&mut self, may_read: bool, at: Instant) {
         if self.due().is_some_and(|due| due <= at) {
+            if !may_read {
+                self.later = Some(at + AGAIN);
+                return;
+            }
             self.open(at);
             if self.shelf.is_some() {
                 self.trouble = None;
@@ -713,7 +755,7 @@ mod tests {
             let minute = self.minute(items);
             self.next += 1;
             self.at += Duration::from_secs(60);
-            self.keeper.wait(self.at);
+            self.keeper.wait(self.may_write, self.at);
             let names = Names {
                 computers: vec!["PC".into()],
                 ..Names::default()
@@ -1041,10 +1083,101 @@ mod tests {
             let of = |test: &Test| test.temp.0.join(FOLDER).join(shelf::name(number));
             std::fs::copy(of(&other), of(&test)).unwrap();
         }
-        test.keeper.shelf = None;
         test.ask(Ask::Delete(7, None));
         assert_eq!(test.done(), Told::Done(7, Err(Fault::Changed)));
         assert_eq!(test.written().len(), 70);
+    }
+
+    /// A run that has written in one history begins anew in another, and says nothing of what it does not know.
+    #[test]
+    fn what_was_written_in_another_history_is_not_what_was_before() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(3);
+        let mut other = Test::new();
+        other.ask(Ask::Plan(ON));
+        other.put(5);
+        let of = |test: &Test| test.temp.0.join(FOLDER).join(shelf::name(0));
+        std::fs::copy(of(&other), of(&test)).unwrap();
+        test.ask(Ask::Look { again: true });
+        test.next = 5;
+        test.put(2);
+        let after = test.times().split_off(5);
+        assert_eq!(after, [(1, 5, Some(Gap::Unknown)), (1, 6, None)]);
+    }
+
+    /// It ran for ten minutes and was not to record, before there was a first one.
+    #[test]
+    fn what_was_before_the_first_of_a_run_counts() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(1);
+        let mut test = test.again();
+        for _ in 0..50 {
+            test.ask(Ask::Plan(OFF));
+            test.at += Duration::from_secs(12);
+            test.ask(Ask::Plan(ON));
+        }
+        assert_eq!(test.keeper.lost, [(None, Gap::Off, 600)]);
+        let mut first = test.minute(vec![part(Key::only(Kind::Processors), None)]);
+        first.time.at = 12 * 60_000;
+        test.keeper.put(first, None, true, test.at);
+        assert_eq!(test.times()[1..], [(1, 0, Some(Gap::Off))]);
+        assert!(test.keeper.lost.is_empty());
+    }
+
+    #[test]
+    fn a_device_that_comes_again_and_again_is_not_kept_for_ever() {
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        let mut last = Key::only(Kind::Network);
+        for n in 0..500 {
+            last = test.keeper.key(Kind::Network, Is::Network(n));
+            test.keeper.forget(|id| id == last.id);
+            assert_eq!(
+                (test.keeper.devices.len(), test.keeper.numbers.len()),
+                (1, 1)
+            );
+        }
+        // What waits has its number until it is written.
+        test.may_write = false;
+        test.put_with(vec![part(last, None)]);
+        test.keeper.forget(|_| false);
+        assert_eq!(test.keeper.key(Kind::Network, Is::Network(499)), last);
+        let next = test.keeper.key(Kind::Network, Is::Network(500));
+        assert_ne!(next, last);
+        test.keeper.save(true, test.at);
+        assert_eq!(test.written()[0].items.len(), 1);
+        test.keeper.forget(|_| false);
+        assert!(test.keeper.devices.is_empty() && test.keeper.numbers.is_empty());
+    }
+
+    /// SM-EDGE-1006: what was busy is not tried again while its disk sleeps, and at once when it is awake.
+    #[test]
+    fn a_disk_that_sleeps_is_not_woken_to_try_again() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let mut test = Test::new();
+        test.ask(Ask::Plan(ON));
+        test.put(2);
+        let first = test.temp.0.join(FOLDER).join(shelf::name(0));
+        let mut only = std::fs::OpenOptions::new();
+        let held = only.read(true).share_mode(0).open(first).unwrap();
+        let mut test = test.again();
+        test.ask(Ask::Plan(ON));
+        assert_eq!(test.now().place, Place::Busy(Failure::InUse));
+        drop(held);
+        for _ in 0..5 {
+            let due = test.keeper.due().unwrap();
+            assert!(due > test.at, "it would never rest");
+            test.at = due;
+            test.keeper.wait(false, test.at);
+            assert_eq!(test.now().place, Place::Busy(Failure::InUse));
+        }
+        // It is not as if it had only just been tried.
+        test.may_write = true;
+        test.put(1);
+        assert_eq!((test.now().place, test.now().stop), (Place::Ready, None));
+        assert_eq!(test.written().len(), 3);
     }
 
     /// SM-EDGE-1006.

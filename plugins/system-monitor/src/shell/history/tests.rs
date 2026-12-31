@@ -149,7 +149,11 @@ impl<'a> Both<'a> {
 
     fn files(&self) -> usize {
         let folder = self.stage.folder().path().join(FOLDER);
-        std::fs::read_dir(folder).map_or(0, |all| all.count())
+        match std::fs::read_dir(&folder) {
+            Ok(all) => all.count(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(e) => panic!("{}: {e}", folder.display()),
+        }
     }
 
     fn count(&mut self) -> u64 {
@@ -327,6 +331,66 @@ fn the_busiest_that_could_not_be_read_are_tried_again(cx: &mut TestAppContext) {
     both.see(|s| s.history.busiest = Some((5, Err(Bad::Busy(Failure::InUse)))));
     both.put(one(65));
     both.until(|s| matches!(&s.history.busiest, Some((5, Ok(_)))));
+}
+
+/// The minute that is chosen is in a file that is damaged while the page is there, and is whole again later.
+#[gpui::test]
+fn what_is_chosen_is_lost_with_its_file_and_there_again_with_it(cx: &mut TestAppContext) {
+    let stage = Stage::new();
+    record(&stage.folder(), 180);
+    let file = stage.folder().path().join(FOLDER).join(name(60));
+    let whole = std::fs::read(&file).unwrap();
+    let mut both = Both::new(stage, Page::History, cx);
+    let shell = both.shell.clone();
+    both.until(is_seen);
+    shell.update(both.cx, |s, cx| s.choose_spot(Spot::Minute(70), cx));
+    let has_busiest = |s: &Shell| matches!(&s.history.busiest, Some((70, Ok(_))));
+    both.until(has_busiest);
+    let reads = |both: &mut Both| {
+        both.see(|s| s.history.viewer.as_ref().unwrap().want(Want::New));
+    };
+    let is_locked = |s: &Shell| s.history.now.as_ref().is_some_and(|n| n.place.is_locked());
+    // Each time it is damaged the other process looks at it again.
+    for _ in 0..2 {
+        std::fs::write(&file, b"nothing of it").unwrap();
+        reads(&mut both);
+        both.until(|s| s.history.chosen == Some(Spot::Lost(70)) && is_locked(s));
+        assert!(both.see(|s| s.history.busiest.is_none() && s.history.is_doubted));
+        assert!(!both.see(|s| s.history_text()).is_empty());
+        std::fs::write(&file, &whole).unwrap();
+        both.keeper
+            .ask(Ask::Look { again: true }, true, Instant::now());
+        both.until(|s| s.history.chosen == Some(Spot::Minute(70)) && has_busiest(s));
+        assert!(!both.see(|s| s.history.is_doubted) && !both.see(|s| is_locked(s)));
+    }
+    assert_ne!(both.word(), *words::HISTORY_GONE.text());
+}
+
+#[test]
+fn what_is_chosen_is_told_by_what_can_be_read_now() {
+    let temp = crate::disk::tests::Temp::new();
+    let folder = Folder::new(&temp.0);
+    record(&folder, 180);
+    let of = |number| temp.0.join(FOLDER).join(name(number));
+    let index = || Index::now(&folder);
+    let whole = index();
+    std::fs::write(of(120), b"nothing of it").unwrap();
+    let ends_badly = index();
+    std::fs::remove_file(of(60)).unwrap();
+    let between = index();
+    for (spot, index, is) in [
+        (Spot::Minute(70), &whole, Some(Spot::Minute(70))),
+        (Spot::Before(70), &whole, Some(Spot::Before(70))),
+        (Spot::Lost(70), &whole, Some(Spot::Minute(70))),
+        (Spot::Minute(180), &whole, None),
+        // How many there were in the last one is not known.
+        (Spot::Minute(170), &ends_badly, Some(Spot::Lost(120))),
+        (Spot::Minute(70), &ends_badly, Some(Spot::Minute(70))),
+        (Spot::Lost(70), &between, Some(Spot::Lost(70))),
+        (Spot::Minute(70), &between, None),
+    ] {
+        assert_eq!(is_now(spot, index), is, "{spot:?}");
+    }
 }
 
 /// The hour that is written now has more minutes than when it was read which were the busiest.

@@ -355,8 +355,8 @@ impl Shell {
                     let hour = history.index.hour(place);
                     let point = hour.and_then(|hour| strips.points(hour, place, n).next());
                     match point {
-                        Some(Point::Value { most, .. }) => most,
-                        _ => -1.,
+                        Some(Point::Value { most, .. }) => Some(most),
+                        _ => None,
                     }
                 };
                 let x = f32::from(x - bounds.left());

@@ -1,9 +1,10 @@
 //! The thread that records: it has the computer read every ten seconds whether a window is open or not, makes minutes of it,
 //! and gives them to the [`Keeper`]. As long as the history is off it reads nothing and waits (SM-REQ-908).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::device::{self, Is};
@@ -17,7 +18,7 @@ use crate::metrics::rate::{Moment, Sum};
 use crate::metrics::sys;
 use crate::metrics::sys::device::Power;
 use crate::metrics::sys::list::boot;
-use crate::metrics::sys::plug::Volume;
+use crate::metrics::sys::plug::{Plugged, Volume};
 use crate::processes::names;
 use crate::source::{Read, Shown};
 
@@ -35,11 +36,21 @@ enum Letter {
     /// A window is there that has heard nothing yet, or none is there any more.
     Window(bool),
     End(Sender<()>),
+    /// Nobody has a way to it any more.
+    Gone,
 }
 
-/// The way to it.
+/// The way to it. The thread has one to itself, so the end of the others does not close it.
 #[derive(Clone)]
-pub struct History(Sender<Letter>);
+pub struct History(Arc<Way>);
+
+struct Way(Sender<Letter>);
+
+impl Drop for Way {
+    fn drop(&mut self) {
+        let _ = self.0.send(Letter::Gone);
+    }
+}
 
 impl History {
     /// `folder` is that of all data.
@@ -47,21 +58,21 @@ impl History {
         let (to, letters) = channel();
         let wake = to.clone();
         std::thread::spawn(move || work(folder, wake, &letters, tell));
-        History(to)
+        History(Arc::new(Way(to)))
     }
 
     pub fn ask(&self, ask: Ask) {
-        let _ = self.0.send(Letter::Ask(ask));
+        let _ = self.0 .0.send(Letter::Ask(ask));
     }
 
     pub fn window(&self, is_there: bool) {
-        let _ = self.0.send(Letter::Window(is_there));
+        let _ = self.0 .0.send(Letter::Window(is_there));
     }
 
     /// Writes what there is, and records nothing more.
     pub fn finish(&self, limit: Duration) {
         let (to, done) = channel();
-        if self.0.send(Letter::End(to)).is_ok() {
+        if self.0 .0.send(Letter::End(to)).is_ok() {
             let _ = done.recv_timeout(limit);
         }
     }
@@ -82,7 +93,7 @@ fn work(
         moment: sys::now(),
         wrote: None,
         used: None,
-        seen: None,
+        seen: HashMap::new(),
         there: There::default(),
     };
     #[cfg(feature = "trial")]
@@ -103,7 +114,7 @@ fn work(
                 return;
             }
             Ok(Letter::Wake) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
+            Ok(Letter::Gone) | Err(RecvTimeoutError::Disconnected) => return,
         }
         of.tick();
     }
@@ -166,8 +177,8 @@ struct Recording {
     /// When something was written here, and when others have used its disk.
     wrote: Option<Instant>,
     used: Option<Instant>,
-    /// The last reading of the disk that was looked at for that.
-    seen: Option<Instant>,
+    /// The last reading that was looked at for that, of each disk it is on.
+    seen: HashMap<Plugged, Instant>,
     there: There,
 }
 
@@ -253,7 +264,10 @@ impl Recording {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        self.keeper.wait(now);
+        if self.keeper.due().is_some_and(|due| due <= now) {
+            let may_read = self.may_write(now);
+            self.keeper.wait(may_read, now);
+        }
         if !self.keeper.is_on() {
             if self.keeper.has_waiting() {
                 let may_write = self.may_write(now);
@@ -304,6 +318,10 @@ impl Recording {
             self.keeper.put(minute, names.as_ref(), may_write, now);
             self.wrote = may_write.then_some(now).or(self.wrote);
         }
+        let recorder = self.recorder.iter().flat_map(Recorder::keys);
+        let keys = recorder.chain(self.there.networks.iter().copied());
+        let used: HashSet<u64> = keys.map(|k| k.id).collect();
+        self.keeper.forget(|id| used.contains(&id));
     }
 
     fn save(&mut self, may_write: bool, now: Instant) {
@@ -316,6 +334,7 @@ impl Recording {
         let Some(hub) = &self.hub else { return };
         let volume = self.letter.and_then(|l| hub.volume(l));
         let on = volume.and_then(|v| hub.disks_of(v)).unwrap_or_default();
+        self.seen.retain(|disk, _| on.contains(disk));
         for row in hub
             .disks_there(now)
             .into_iter()
@@ -324,10 +343,10 @@ impl Recording {
             let (Some(last), Shown::Value(disk)) = (row.last, row.shown) else {
                 continue;
             };
-            if self.seen.is_some_and(|seen| seen >= last.at) {
+            let seen = self.seen.insert(row.of.clone(), last.at);
+            if seen.is_some_and(|seen| seen >= last.at) {
                 continue;
             }
-            self.seen = Some(last.at);
             let is_own = self.wrote.is_some_and(|w| last.at < w + EVERY + OWN_USE);
             let moved = [disk.read, disk.written].map(|m| m.value().unwrap_or(0.));
             if moved.iter().sum::<f64>() > 0. && !is_own {
@@ -500,6 +519,20 @@ mod tests {
     #[test]
     fn a_start_of_windows_has_a_number() {
         assert!(boot() != 0 && boot() == boot());
+    }
+
+    #[test]
+    fn it_ends_with_the_last_way_to_it() {
+        let temp = Temp::new();
+        let (tell, told) = channel();
+        let history = History::start(Folder::new(&temp.0), move |t| _ = tell.send(t));
+        let other = history.clone();
+        drop(history);
+        let short = told.recv_timeout(Duration::from_millis(200));
+        assert_eq!(short.err(), Some(RecvTimeoutError::Timeout));
+        drop(other);
+        let long = told.recv_timeout(Duration::from_secs(10));
+        assert_eq!(long.err(), Some(RecvTimeoutError::Disconnected));
     }
 
     /// What this computer does for a few seconds, and what is left of it on the disk.

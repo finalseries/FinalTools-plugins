@@ -5,7 +5,7 @@
 //! of all that. The sections come one after the other: [`META`], the times, the items, the programs, the busiest, and one for
 //! the values of each item. So the values of one item are read without those of the others.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{
@@ -20,7 +20,7 @@ const VERSION: u32 = 1;
 /// Sections before those of the values.
 const FIRST: usize = 5;
 /// More than any computer has.
-const ITEMS: usize = 4096;
+pub const ITEMS: usize = 4096;
 /// So much at the beginning of a file has nearly always all that [`Head`] needs.
 pub const HEAD: u64 = 16 << 10;
 /// A gap is this and its number, in the place of the seconds.
@@ -219,6 +219,13 @@ impl Segment {
 
     pub fn is_empty(&self) -> bool {
         self.times.is_empty()
+    }
+
+    /// Whether what is written with this one as well can be read again: that has an end to how many devices it is of.
+    pub fn takes(&self, minute: &Minute) -> bool {
+        let own = self.columns.iter().map(|c| c.key);
+        let all: HashSet<Key> = own.chain(minute.items.iter().map(|i| i.key)).collect();
+        all.len() <= ITEMS
     }
 
     pub fn push(&mut self, minute: Minute) {

@@ -182,7 +182,7 @@ fn every_one_is_come_to_from_both_ends() {
     let laid = track.lay(500., 60.);
     for spot in expected {
         let (from, to) = track.place(&laid, spot).unwrap();
-        assert_eq!(track.at(&laid, (from + to) / 2., |_| 0.), Some(spot));
+        assert_eq!(track.at(&laid, (from + to) / 2., |_| Some(0.)), Some(spot));
     }
     // Two short stretches side by side, each found from its first pixel to its last.
     let mut all = run(1, 0, 0, 2);
@@ -193,22 +193,26 @@ fn every_one_is_come_to_from_both_ends() {
     assert_eq!(track.pieces.len(), 2, "{:?}", track.pieces);
     let laid = track.lay(4., 60.);
     for (x, place) in [(0.5, 0), (1.5, 1), (2.1, 2), (2.9, 2), (3.5, 3)] {
-        assert_eq!(track.at(&laid, x, |_| 0.), Some(Spot::Minute(place)), "{x}");
+        assert_eq!(
+            track.at(&laid, x, |_| Some(0.)),
+            Some(Spot::Minute(place)),
+            "{x}"
+        );
     }
     // Of many in one pixel, the highest.
     let all = run(1, 0, 0, 600);
     let track = Track::new(&index(&all), 0, 600);
     let laid = track.lay(6., 60.);
-    let most = |place| if place == 234 { 9. } else { 1. };
+    let most = |place| if place == 234 { Some(9.) } else { Some(1.) };
     assert_eq!(track.at(&laid, 2.9, most), Some(Spot::Minute(234)));
     // The last of them as well, and never one that is drawn in the pixel beside it.
-    let most = |place| place as f32;
+    let most = |place| Some(place as f32);
     assert_eq!(track.at(&laid, 5.1, most), Some(Spot::Minute(599)));
     assert_eq!(track.at(&laid, 2.1, most), Some(Spot::Minute(299)));
     // One alone in its pixel, which is not the one that is there by its length.
     let track = Track::new(&index(&all), 0, 5);
     let laid = track.lay(3., 60.);
-    assert_eq!(track.at(&laid, 1.1, |_| 0.), Some(Spot::Minute(2)));
+    assert_eq!(track.at(&laid, 1.1, |_| Some(0.)), Some(Spot::Minute(2)));
 }
 
 /// The clock was set between the first minute and the others, which are not the less in one pixel for that.
@@ -219,13 +223,13 @@ fn the_highest_of_a_pixel_may_be_on_the_other_side_of_a_mark() {
     let track = Track::new(&index(&all), 0, 4);
     assert_eq!(track.pieces.len(), 2);
     let laid = track.lay(2., 60.);
-    let most = |place| if place == 1 { 9. } else { 1. };
+    let most = |place| if place == 1 { Some(9.) } else { Some(1.) };
     assert_eq!(track.at(&laid, 0.25, most), Some(Spot::Minute(1)));
     assert_eq!(track.at(&laid, 0.75, most), Some(Spot::Minute(1)));
-    let most = |place| if place == 0 { 9. } else { 1. };
+    let most = |place| if place == 0 { Some(9.) } else { Some(1.) };
     assert_eq!(track.at(&laid, 0.75, most), Some(Spot::Minute(0)));
     assert_eq!(
-        track.at(&laid, 1.5, |place| place as f32),
+        track.at(&laid, 1.5, |place| Some(place as f32)),
         Some(Spot::Minute(3))
     );
 }
@@ -256,16 +260,61 @@ fn what_is_missing_is_found_wherever_it_is_drawn() {
         assert_eq!(gaps.len(), 1);
         for x in xs {
             assert!((gaps[0].0..gaps[0].1).contains(&x), "{x} {gaps:?}");
-            let spot = track.at(&laid, x, |_| 0.);
+            let spot = track.at(&laid, x, |_| Some(0.));
             assert_eq!(spot, Some(Spot::Lost(hour as u64 * 60)), "{x}");
         }
         let beside = if hour == 0 { 3.5 } else { gaps[0].0 - 0.5 };
         assert!(matches!(
-            track.at(&laid, beside, |_| 0.),
+            track.at(&laid, beside, |_| Some(0.)),
             Some(Spot::Minute(_))
         ));
         index.hours[hour].head = was;
     }
+}
+
+/// Of one line there is nothing for a minute, and that is drawn wider than the minute is.
+#[test]
+fn a_minute_without_a_value_is_found_wherever_its_gap_is_drawn() {
+    let has = |missing: &[u64], place: u64| (!missing.contains(&place)).then_some(1.);
+    for (missing, xs) in [
+        (
+            &[50][..],
+            &[
+                (48.9, 48),
+                (49.1, 50),
+                (49.5, 50),
+                (50.5, 50),
+                (51.9, 50),
+                (52.1, 52),
+            ][..],
+        ),
+        // At the ends it is drawn inwards.
+        (&[0], &[(0.1, 0), (2.9, 0), (3.1, 3)]),
+        (&[99], &[(96.9, 96), (97.1, 99), (99.9, 99)]),
+        // Of two the nearer one.
+        (&[50, 51], &[(49.1, 50), (50.5, 50), (51.5, 51), (52.9, 51)]),
+    ] {
+        let cell = |n| match missing.contains(&n) {
+            true => Cell::Gap(Gap::DeviceAsleep),
+            false => value(0.5, 0.5, 60),
+        };
+        let (index, strips) = of_processors(&(0..100).map(cell).collect::<Vec<_>>());
+        let track = Track::new(&index, 0, 100);
+        let laid = track.lay(100., 50.);
+        let gaps = plot((&track, &laid), &index, &strips, 0, 1.).gaps;
+        for (x, place) in xs {
+            let spot = track.at(&laid, *x, |n| has(missing, n));
+            assert_eq!(spot, Some(Spot::Minute(*place)), "{x} of {missing:?}");
+            let is_drawn = gaps.iter().any(|(from, to)| (*from..*to).contains(x));
+            assert_eq!(is_drawn, missing.contains(place), "{x} of {missing:?}");
+        }
+    }
+    // With many in one pixel, too: a gap is over the highest.
+    let (index, _) = of_processors(&[value(0.5, 0.5, 60); 600]);
+    let track = Track::new(&index, 0, 600);
+    let laid = track.lay(6., 60.);
+    let most = |place| (place != 250).then_some(if place == 230 { 9. } else { 1. });
+    assert_eq!(track.at(&laid, 2.4, most), Some(Spot::Minute(250)));
 }
 
 fn of_processors(cells: &[Cell]) -> (Index, Strips) {

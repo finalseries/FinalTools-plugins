@@ -308,6 +308,11 @@ impl Recorder {
         }
     }
 
+    /// Of what there is something in those that are not done.
+    pub fn keys(&self) -> impl Iterator<Item = Key> + '_ {
+        self.open.iter().flat_map(|o| o.items.keys().copied())
+    }
+
     /// Only these are there now: it is not waited for the others.
     pub fn keep(&mut self, is_there: impl Fn(&Source) -> bool) {
         self.last.retain(|source, _| is_there(source));

@@ -24,7 +24,7 @@ use crate::history::said;
 use crate::history::segment::Salt;
 use crate::history::talk::{Ask, Now, Place, Plan, Stop, Told};
 use crate::history::track::{self, summary, Spot, Summary, Track, What, SPANS};
-use crate::history::view::{Bad, Busiest, Got, Hour, Index, Point, Strips, Viewer, Want};
+use crate::history::view::{Bad, Busiest, Got, Index, Point, Strips, Viewer, Want};
 use crate::history::{Charging, Key, Kind};
 use crate::metrics::sys::device::Power;
 use crate::originals::Failure;
@@ -146,6 +146,23 @@ impl Default for History {
             moved: Cell::default(),
             row: Rc::default(),
         }
+    }
+}
+
+/// What was chosen, as it is by now: it may be readable again, or not any more. None when it is not there.
+fn is_now(spot: Spot, index: &Index) -> Option<Spot> {
+    let (place, (first, end)) = (spot.place(), index.range());
+    // How many there are in the last one is not known as long as it cannot be read.
+    let last = index.hours.last().filter(|h| h.head.is_err());
+    if let Some(last) = last.filter(|h| place >= h.first) {
+        return Some(Spot::Lost(last.first));
+    }
+    match (spot, index.time(place).is_some()) {
+        (Spot::Lost(_), true) => Some(Spot::Minute(place)),
+        (_, true) => Some(spot),
+        // A file that is not there at all is missing between two that are.
+        (Spot::Lost(_), false) => (first..end).contains(&place).then_some(spot),
+        (_, false) => index.hour(place).map(|_| Spot::Lost(place)),
     }
 }
 
@@ -373,17 +390,23 @@ impl Shell {
                 history.salt = salt.or(history.salt);
                 (history.index, history.is_read, history.failed) = (index, true, None);
                 history.strips = strips;
-                // It may be there by now.
-                history.busiest = history.busiest.take().filter(|(_, got)| got.is_ok());
+                // It may be there by now, or not be any more.
+                let index = &history.index;
+                let is_there = |place: &u64| index.time(*place).is_some();
+                history
+                    .busiest
+                    .take_if(|(place, got)| got.is_err() || !is_there(place));
                 self.chosen_is_there(is_another);
                 self.wants_busiest();
                 self.history.look_along();
                 self.which_are_there();
                 let history = &mut self.history;
-                let is_bad = |h: &Hour| matches!(h.head, Err(Bad::Unreadable));
+                let is_damaged = history.index.is_damaged();
+                // Once for each time it is.
+                history.is_doubted &= is_damaged && !is_another;
                 let is_well = |n: &Now| n.place == Place::Ready;
                 if history.now.as_ref().is_some_and(is_well)
-                    && history.index.hours.iter().any(is_bad)
+                    && is_damaged
                     && !std::mem::replace(&mut history.is_doubted, true)
                 {
                     // The other process has looked at it before it was damaged.
@@ -400,15 +423,12 @@ impl Shell {
     /// What was chosen may have been deleted, and nothing else is chosen for it (SM-REQ-1022).
     fn chosen_is_there(&mut self, is_another: bool) {
         let history = &mut self.history;
-        let (first, end) = history.index.range();
-        let is_gone = |spot: Spot| match spot {
-            _ if is_another => true,
-            // A file that is not there at all is missing between two that are.
-            Spot::Lost(place) => !(first..end).contains(&place),
-            _ => history.index.hour(spot.place()).is_none(),
-        };
-        if history.chosen.is_some_and(is_gone) {
-            history.chosen = None;
+        let now = history.chosen.map(|spot| match is_another {
+            true => None,
+            false => is_now(spot, &history.index),
+        });
+        history.chosen = now.flatten();
+        if now == Some(None) {
             history.busiest = None;
             history.word = words::HISTORY_GONE.text();
             self.read_aloud(&words::HISTORY_GONE.text());

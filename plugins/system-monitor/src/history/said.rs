@@ -273,14 +273,20 @@ pub fn charging(of: Charging) -> SharedString {
 /// The states of the battery in these minutes: the last one, and which others there were.
 pub fn charges(all: impl Iterator<Item = Charging>) -> Option<SharedString> {
     let mut seen: Vec<Option<Charge>> = Vec::new();
+    let mut has_changed = false;
     for of in all {
+        has_changed |= of.changed;
         seen.retain(|s| *s != of.charge);
         seen.push(of.charge);
     }
     let last = seen.pop()?;
     let last = words::HISTORY_BATTERY.with(&[&charge(last).text()]);
     if seen.is_empty() {
-        return Some(last);
+        // Within a minute there was another, and which one is not kept.
+        return Some(match has_changed {
+            true => words::SAID_WITH_MARK.with(&[&last, &words::CHARGE_CHANGED.text()]),
+            false => last,
+        });
     }
     let others: Vec<_> = seen.into_iter().map(|c| charge(c).text()).collect();
     let others = words::HISTORY_BATTERY_ALSO.with(&[&join(&others, words::LIST)]);
@@ -425,6 +431,17 @@ mod tests {
         );
         let both = charges([charging, on, charging, on].into_iter()).unwrap();
         assert!(both.contains(&*words::CHARGING.text()) && both.starts_with(one.as_str()));
+        // It was another only within a minute.
+        let changed = Charging {
+            changed: true,
+            ..on
+        };
+        for all in [[changed, on], [on, changed]] {
+            let one = charges(all.into_iter()).unwrap();
+            assert!(one.contains(&*words::CHARGE_CHANGED.text()), "{one}");
+        }
+        let both = charges([charging, changed].into_iter()).unwrap();
+        assert!(both.contains(&*words::CHARGING.text()));
     }
 
     #[test]

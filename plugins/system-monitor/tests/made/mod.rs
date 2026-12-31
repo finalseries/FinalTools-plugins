@@ -301,6 +301,9 @@ fn long_of(kind: u64) -> (usize, usize) {
     }
 }
 
+/// What it is called, and all there is of it in one minute.
+type Item = (Vec<u16>, Vec<u8>);
+
 fn read(file: &[u8]) -> (u64, Vec<Told>) {
     let mut head = Bytes(file);
     assert_eq!(head.take(8), b"SMHISTRY");
@@ -342,9 +345,9 @@ fn read(file: &[u8]) -> (u64, Vec<Told>) {
     let mut items = Bytes(sections[2]);
     assert_eq!(items.number(4) as usize, count - 5);
     // In no order of their own: when a minute goes, another item may be the first that came.
-    let mut own: Vec<BTreeMap<(u64, u64), Vec<u8>>> = vec![BTreeMap::new(); minutes];
+    let mut own: Vec<BTreeMap<(u64, u64), Item>> = vec![BTreeMap::new(); minutes];
     for values in &sections[5..] {
-        let (kind, id, _) = (items.number(1), items.number(8), items.text());
+        let (kind, id, name) = (items.number(1), items.number(8), items.text());
         let (lines, more) = long_of(kind);
         assert_eq!(values.len(), minutes * (lines * 9 + more));
         let (cells, rest) = values.split_at(minutes * lines * 9);
@@ -355,7 +358,8 @@ fn read(file: &[u8]) -> (u64, Vec<Told>) {
                 continue;
             }
             let all = [cells, &rest[n * more..(n + 1) * more]].concat();
-            assert!(own.insert((kind, id), all).is_none());
+            let is_new = own.insert((kind, id), (name.clone(), all)).is_none();
+            assert!(is_new);
         }
     }
 

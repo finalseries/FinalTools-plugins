@@ -348,6 +348,8 @@ fn the_zone_changes_what_is_said_and_not_what_is_kept() {
         }
     }
     let _back = Back(zone);
+    // Whatever it was before, it is another one later on.
+    powershell("tzutil /s 'UTC'");
     let place = Place::new("zones");
     settings(&place, false, Some(720));
     // From an hour and a half before Los Angeles has 01:00 again (2026-11-01 09:00 in UTC), and none of it is a gap.
@@ -595,7 +597,10 @@ fn a_full_disk_stops_it_and_takes_nothing() {
     let data = places.each_ref().map(|p| p.data(""));
     let disk = |of: &Path| of.components().next().unwrap().as_os_str().to_owned();
     assert_eq!(disk(&data[0]), disk(&data[1]));
-    let full = data[0].ancestors().nth(2).unwrap().join("full");
+    let of = ["SM_DATA", "SM_PLACE"]
+        .into_iter()
+        .find_map(std::env::var_os);
+    let full = PathBuf::from(of.unwrap()).join("full");
     assert_eq!(disk(&full), disk(&data[0]));
     // What was made stays, and only what comes after it is made: nothing is written twice.
     let mut next = [0_u32; 7];
@@ -861,7 +866,7 @@ fn two_sticks_of_the_same_name_are_two() {
         let what = "$d = $null; for ($i = 0; $i -lt 100 -and -not $d; $i++) { Start-Sleep -Milliseconds 300; \
              $d = Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' } }; Start-Sleep 3; \
              $d = @(Get-Disk | ? { $_.BusType -eq 'USB' -and $_.SerialNumber -like 'SMTEST*' }); \
-             if ($d.Count -ne 1 -or $d[0].SerialNumber -notlike 'NUMBER*') { throw \"not the one stick: $($d.SerialNumber)\" }; $d = $d[0]; \
+             if ($d.Count -ne 1 -or ([string]$d[0].SerialNumber).Trim() -ne 'NUMBER') { throw \"not the one stick: $($d.SerialNumber)\" }; $d = $d[0]; \
              $p = $d | Get-Partition -ErrorAction SilentlyContinue; \
              $v = $p | Get-Volume -ErrorAction SilentlyContinue; \
              if ($v.FileSystemType -ne 'NTFS') { \
@@ -872,7 +877,7 @@ fn two_sticks_of_the_same_name_are_two() {
         let what = what.replace("NUMBER", number);
         // Nothing is written to another disk that has the letter.
         powershell(&format!(
-            "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if ($of -notlike '{number}*') {{ throw $of }}; \
+            "{what}; $of = (Get-Partition -DriveLetter T | Get-Disk).SerialNumber; if (([string]$of).Trim() -ne '{number}') {{ throw $of }}; \
              New-Item -ItemType Directory -Force {OURS}"
         ));
         there(true);

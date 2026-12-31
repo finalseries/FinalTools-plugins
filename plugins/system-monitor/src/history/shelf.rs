@@ -45,6 +45,8 @@ pub fn is_own(file: &str) -> bool {
 
 /// The names of all of them in order.
 pub fn numbers(folder: &Folder) -> std::io::Result<Vec<u64>> {
+    #[cfg(feature = "trial")]
+    crate::trial::reads_history("list");
     let names = folder.names()?;
     let mut all: Vec<u64> = names.iter().filter_map(|n| number(n)).collect();
     all.sort_unstable();
@@ -72,9 +74,13 @@ impl From<Unreadable> for Shut {
 
 /// Whether what is in a file is of the hour it is named by. Of the oldest some may be gone, and none comes for those.
 pub fn is_placed(number: u64, first: u64, count: u64) -> bool {
-    first
-        .checked_sub(number)
-        .is_some_and(|gone| gone + count <= LONG as u64)
+    // As far as there are numbers for its minutes.
+    let is_told = first.checked_add(count).is_some();
+    is_told
+        && first
+            .checked_sub(number)
+            .and_then(|gone| gone.checked_add(count))
+            .is_some_and(|all| all <= LONG as u64)
 }
 
 /// What is known of one file.
@@ -177,6 +183,10 @@ pub struct Shelf {
     spare: u64,
     /// What a file takes on this disk is a multiple of it.
     unit: u64,
+    /// The next one is of more devices than there is place for in the last file, and begins another.
+    is_other: bool,
+    /// So many went to make room for one that was then not written.
+    went: u64,
 }
 
 /// When a minute ended by the clock of then.
@@ -185,6 +195,8 @@ fn end(of: Time) -> i64 {
 }
 
 fn read(folder: &Folder, number: u64) -> Result<(Segment, u64), Shut> {
+    #[cfg(feature = "trial")]
+    crate::trial::reads_history(&name(number));
     match folder.read(&name(number), LARGEST) {
         Ok(Content::Bytes(bytes)) => Ok((Segment::read(&bytes)?, bytes.len() as u64)),
         Ok(Content::TooBig) => Err(Shut::Locked(Unreadable::Broken)),
@@ -263,6 +275,8 @@ impl Shelf {
             space: ROOM,
             spare: SPARE,
             unit,
+            is_other: false,
+            went: 0,
         })
     }
 
@@ -324,9 +338,8 @@ impl Shelf {
 
     /// Whether the next one begins a file. The hour of the last one is over also when some of it are gone.
     fn begins_file(&self) -> bool {
-        self.files
-            .last()
-            .is_none_or(|f| !is_placed(f.number, f.first, f.count + 1))
+        let is_whole = |f: &File| !is_placed(f.number, f.first, f.count + 1);
+        self.is_other || self.files.last().is_none_or(is_whole)
     }
 
     /// How much there may be when a file of this length is written. One that is written anew and the one it replaces are there
@@ -417,7 +430,9 @@ impl Shelf {
         let segment = read(&self.folder, number)?.0;
         // Somebody else has changed it since.
         let file = &self.files[n];
-        if (segment.about.first, segment.len() as u64) != (file.first, file.count) {
+        let is_same = segment.about.salt == self.about.salt
+            && (segment.about.first, segment.len() as u64) == (file.first, file.count);
+        if !is_same {
             return Err(Shut::Locked(Unreadable::Broken));
         }
         self.oldest = Some((number, segment.clone()));
@@ -489,6 +504,16 @@ impl Shelf {
     /// Writes one more, and then the oldest go that have to for it (SM-REQ-1026). So many went. One that cannot be written
     /// costs nothing of what is there (SM-REQ-1042).
     pub fn add(&mut self, minute: Minute, rule: Rule) -> Result<u64, Trouble> {
+        if !Segment::new(self.about.clone()).takes(&minute) {
+            return Err(Failure::TooBig.into());
+        }
+        self.is_other = self.last.as_ref().is_some_and(|l| !l.takes(&minute));
+        let added = self.add_it(minute, rule);
+        self.is_other = false;
+        added.map(|gone| gone + std::mem::take(&mut self.went))
+    }
+
+    fn add_it(&mut self, minute: Minute, rule: Rule) -> Result<u64, Trouble> {
         let count = self.count();
         self.about.agreed = match rule.keep {
             None => None,
@@ -549,7 +574,9 @@ impl Shelf {
             return Err(Trouble::Full);
         }
         self.reads_for(overdue)?;
-        self.drop(overdue).map_err(|(_, why)| why)?;
+        let dropped = self.drop(overdue);
+        self.went += dropped.map_or_else(|(went, _)| went, |()| overdue);
+        dropped.map_err(|(_, why)| why)?;
         match self.bytes() + self.beside(long) > self.space + self.spare {
             true => Err(Trouble::Full),
             false => Ok(()),
@@ -1117,6 +1144,84 @@ mod tests {
         let left = told(&temp);
         assert_eq!(left.last(), Some(&minute(n - 1)));
         assert!(left.len() as u64 + BY_ITSELF >= u64::from(n));
+    }
+
+    /// What went to make room is told of with the one it was made for, also when others go for that as well.
+    #[test]
+    fn those_that_went_before_it_are_counted_too() {
+        let temp = Temp::new();
+        let oldest = segment(0, 60).without(50);
+        std::fs::write(temp.0.join(name(0)), oldest.bytes()).unwrap();
+        for from in [60, 120] {
+            std::fs::write(temp.0.join(name(from)), segment(from, 60).bytes()).unwrap();
+        }
+        let mut shelf = open(&temp);
+        shelf.unit = 512;
+        // As if the oldest took more than any other.
+        let largest = shelf.files[1].size;
+        shelf.files[0].size = largest + 512;
+        shelf.space = shelf.bytes();
+        shelf.spare = shelf.files[0].size - 1;
+        let rule = Rule {
+            keep: Some(1000),
+            may_go: true,
+        };
+        let went = shelf.add(minute(180), rule).unwrap();
+        assert!(went > 10, "{went}");
+        assert_eq!(told(&temp), minutes(50 + went as u32, 181));
+        assert_eq!(shelf.went, 0);
+    }
+
+    /// The oldest was replaced by one of another history that has the same place and as many.
+    #[test]
+    fn none_goes_of_another_history() {
+        let (temp, mut shelf) = filled(180);
+        let mut other = segment(0, 60);
+        other.about.salt = [9; 16];
+        std::fs::write(temp.0.join(name(0)), other.bytes()).unwrap();
+        let rule = Rule {
+            keep: Some(180),
+            may_go: true,
+        };
+        let broken = Shut::Locked(Unreadable::Broken);
+        assert_eq!(shelf.add(minute(180), rule), Err(broken.into()));
+        let bytes = std::fs::read(temp.0.join(name(0))).unwrap();
+        assert_eq!((bytes, told(&temp).len()), (other.bytes(), 180));
+    }
+
+    /// There is an end to how many devices one file is of, and what is over it goes in another.
+    #[test]
+    fn more_devices_than_a_file_takes_begin_another() {
+        use super::super::segment::ITEMS;
+        use super::super::{Key, Kind};
+        let of = |n: u32, ids: std::ops::Range<usize>| {
+            let mut minute = minute(n);
+            let mut one = minute.items[0].clone();
+            minute.items.clear();
+            for id in ids {
+                one.key = Key {
+                    kind: Kind::Network,
+                    id: id as u64,
+                };
+                one.cells = vec![one.cells[0]; Kind::Network.lines()];
+                minute.items.push(one.clone());
+            }
+            minute
+        };
+        let temp = Temp::new();
+        let mut shelf = open(&temp);
+        let half = ITEMS / 2;
+        assert_eq!(shelf.add(of(0, 0..half), OWN), Ok(0));
+        assert_eq!(shelf.add(of(1, half..ITEMS), OWN), Ok(0));
+        assert_eq!(numbers(&shelf.folder).unwrap(), [0]);
+        assert_eq!(shelf.add(of(2, ITEMS..ITEMS + 1), OWN), Ok(0));
+        assert_eq!(shelf.add(minute(3), OWN), Ok(0));
+        assert_eq!(numbers(&shelf.folder).unwrap(), [0, 2]);
+        let too_many = shelf.add(of(4, 0..ITEMS + 1), OWN);
+        assert_eq!(too_many, Err(Failure::TooBig.into()));
+        let again = open(&temp);
+        assert_eq!((again.count(), again.next()), (4, 4));
+        assert_eq!(told(&temp).len(), 4);
     }
 
     /// The rest of an hour is not longer because its beginning went.

@@ -8,7 +8,7 @@
 //!   records-busy, records-full     the records of what was switched off cannot be read, or not be written
 //!   history-fails  nothing of the history can be written or deleted: the disk is full. Each time is noted in history-fails.txt
 //!   history-space  so many bytes and no more may the history take, as a number in the file at the start
-//!   history-asleep the disk with the history sleeps
+//!   history-asleep the disk with the history sleeps. Whatever is read of it all the same is noted in history-reads.txt
 //!   delete-fails   where the window was cannot be deleted
 //!   page-fails     the page for tests breaks down as it is drawn
 //!   source-hangs   the source for tests does not answer
@@ -117,6 +117,13 @@ pub fn say(name: &str, line: &str) {
         // At once, so that those of several threads do not mix.
         let line = format!("{line}\n");
         let _ = file.and_then(|mut f| f.write_all(line.as_bytes()));
+    }
+}
+
+/// Before anything of the history is listed or read.
+pub fn reads_history(what: &str) {
+    if wants("history-asleep") {
+        say("history-reads.txt", &format!("{} {what}", now()));
     }
 }
 

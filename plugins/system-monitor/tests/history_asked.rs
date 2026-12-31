@@ -4,11 +4,12 @@
 mod made;
 mod person;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use made::seen::*;
-use made::{told, HOUR, USUAL};
+use made::{told, Told, HOUR, USUAL};
 use person::{pause, until, Person, Place, LONG};
 use system_monitor::words::{self, Word};
 
@@ -241,9 +242,12 @@ fn no_more_than_three_originals_and_the_oldest_goes_with_a_yes() {
     let place = recorded("originals", 2 * HOUR, 720);
     let person = opened(&place);
     let originals = || {
-        let all =
-            std::fs::read_dir(place.data("kept")).map(|all| all.map(|e| e.unwrap().file_name()));
-        let mut all: Vec<_> = all.map(Iterator::collect).unwrap_or_default();
+        let kept = place.data("kept");
+        let mut all: Vec<_> = match std::fs::read_dir(&kept) {
+            Ok(all) => all.map(|e| e.unwrap().file_name()).collect(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => panic!("{}: {e}", kept.display()),
+        };
         all.sort();
         all
     };
@@ -320,12 +324,26 @@ fn at_the_end_of_the_space_it_makes_a_little_room_or_stops() {
             let before = told(&history(&place));
             let person = opened(&place);
             page(&person);
-            pause(250_000);
-            let after = told(&history(&place));
-            let went = gone(&before, &after);
-            let came = after.len() + went - before.len();
-            println!("{came} came and {went} went for them");
-            assert!(came >= 4 && went > 0 && went <= came * 60);
+            let end = Instant::now() + seconds(250);
+            let (mut last, mut came, mut all_that_went) = (before, 0, 0);
+            while Instant::now() < end {
+                pause(1000);
+                let new = |now: &BTreeMap<u64, Told>| {
+                    now.keys().filter(|p| !last.contains_key(p)).count()
+                };
+                if new(&told(&history(&place))) == 0 {
+                    continue;
+                }
+                // It is written first, and then those go that have to for it.
+                pause(2000);
+                let now = told(&history(&place));
+                let went = gone(&last, &now);
+                assert_eq!(new(&now), 1, "each is looked at by itself");
+                println!("one came and {went} went for it");
+                assert!(went <= 60);
+                (last, came, all_that_went) = (now, came + 1, all_that_went + went);
+            }
+            assert!(came >= 4 && all_that_went > 0);
             assert!(made::bytes(&history(&place)) <= bytes + 2000);
             person.waits_for(&before_first(words::HISTORY_SHORT), LONG);
             person.closes();
