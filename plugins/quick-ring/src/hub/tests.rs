@@ -132,7 +132,8 @@ fn what_is_set_wrong_is_told_and_not_kept() {
     let mut wrong = |id: &str, value: Value| hub.set(id, &value).unwrap_err();
     assert!(wrong("keys", Value::Text("ctrl+c".into())).contains("Alt"));
     assert!(wrong("keys", Value::Text(String::new())).contains("要有一个键"));
-    assert_eq!(hub.store.now.keys, keys::FIRST);
+    assert!(wrong("not7", Value::On(true)).contains("没有找到"));
+    assert_eq!(hub.store.now.keys, keys::TWICE);
     hub.set("keys", &Value::Text("win+f2".into())).unwrap();
     hub.set("files", &Value::On(false)).unwrap();
     // Whoever asked and gave up said that it was not kept.
@@ -147,6 +148,42 @@ fn what_is_set_wrong_is_told_and_not_kept() {
         ("win+f2", false, false)
     );
     assert!(!hub.now.lock().unwrap().files);
+}
+
+#[test]
+fn the_keys_are_what_was_chosen() {
+    let folder = Folder::new("keys");
+    // 0.1.0 had others, which nobody chose, and those somebody did.
+    for (was, is_chosen, keys) in [("alt+w", false, keys::TWICE), ("alt+w", true, "alt+w")] {
+        let was = format!("{{\"keys\": \"{was}\", \"is_chosen\": {is_chosen}}}");
+        std::fs::write(folder.0.join("settings.json"), was).unwrap();
+        assert_eq!(Store::open(&folder.0).now.keys, keys);
+    }
+    let (mut hub, _heard) = hub(&folder);
+    let press = |hub: &mut Hub, which: &str| {
+        hub.set(page::PRESS, &Value::Chosen(which.into())).unwrap();
+        Store::open(&folder.0).now.keys
+    };
+    // What is there already stays.
+    assert_eq!(press(&mut hub, page::TOGETHER), "alt+w");
+    assert_eq!(press(&mut hub, page::TWICE), keys::TWICE);
+    assert_eq!(press(&mut hub, page::TOGETHER), keys::TOGETHER[0]);
+
+    // A program stays on the list while it is not open, under the same number.
+    let game = Program {
+        file: "no such game.exe".into(),
+        name: "Game".into(),
+    };
+    hub.programs.push(game.clone());
+    hub.set("not0", &Value::On(true)).unwrap();
+    assert_eq!(Store::open(&folder.0).now.not_in, [game]);
+    assert_eq!(hub.programs()[0], 0);
+    let (answer, answered) = channel();
+    hub.hear(Word::Page(answer));
+    let page = answered.recv().unwrap();
+    assert!(page.row("not0").is_some() && page.row("keys").is_some());
+    hub.set("not0", &Value::On(false)).unwrap();
+    assert!(hub.store.now.not_in.is_empty() && !hub.programs().contains(&0));
 }
 
 #[test]

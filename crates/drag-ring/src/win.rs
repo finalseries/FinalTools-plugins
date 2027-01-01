@@ -31,8 +31,8 @@ use windows::Win32::UI::HiDpi::{
     MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON, VK_RWIN,
-    VK_SHIFT,
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_ESCAPE, VK_LBUTTON, VK_LWIN, VK_MENU, VK_RBUTTON,
+    VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Input::{
     GetRawInputData, GetRegisteredRawInputDevices, RegisterRawInputDevices, HRAWINPUT, RAWINPUT,
@@ -45,6 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::draw::{self, Painter, Scene};
 use crate::hold::{self, Hold, Quiet};
 use crate::motion::Motion;
+use crate::taps::{Key, Turn as Tap};
 use crate::{shape, Hears, Keys, Next, Part, Say, MOST};
 
 const CLASS: windows::core::PCWSTR = w!("FinalToolsDragRing");
@@ -55,6 +56,9 @@ const AWAY: u32 = WM_APP + 1;
 /// The timer, as often as Windows has one: about 64 times a second.
 const MOVES: usize = 1;
 const STEP: u32 = 10;
+/// The timer for Ctrl that is down for the second time: one that is let go at once, or is for another key, opens no ring.
+const TWICE: usize = 3;
+const WAIT: u32 = 150;
 /// How long it is there after the last that was said, when that was the end of it, and when nothing more comes.
 const DONE: Duration = Duration::from_millis(3_500);
 const FAILED: Duration = Duration::from_millis(8_000);
@@ -67,7 +71,7 @@ pub enum Do {
     Here,
     Dark(bool),
     /// Whether Windows gave them is told there.
-    Hold(Option<Keys>, bool, SyncSender<bool>),
+    Hold(Option<Keys>, bool, Vec<String>, SyncSender<bool>),
     Takes(Vec<Part>, usize, u8, (i32, i32)),
     End,
 }
@@ -181,6 +185,8 @@ struct State {
     /// Whether this key or button is down.
     held: fn(u16) -> bool,
     hold: Option<Hold>,
+    /// Where Ctrl went down for the second time.
+    from: POINT,
     /// While the hotkey is held.
     quiet: Option<Quiet>,
 }
@@ -244,6 +250,7 @@ unsafe fn open(
             moved: Instant::now(),
             held,
             hold: None,
+            from: POINT::default(),
             quiet: None,
         }));
         if !rings {
@@ -297,17 +304,28 @@ fn who_hears_keys() -> Option<HWND> {
     }
 }
 
-/// Whether the ring hears the keyboard. Another window that does keeps it, and then Esc is only asked for.
-fn hears_keys(ring: HWND, hears: bool) {
+/// Whether the ring hears the keyboard, and whether it does from now on. Another window that does keeps it, and then Esc is only
+/// asked for.
+pub fn hears_keys(ring: HWND, hears: bool) -> bool {
     let who = who_hears_keys();
     // SAFETY: a window of this thread.
-    let _ = unsafe {
+    unsafe {
         match who {
-            None if hears => listen(KEYS, RIDEV_INPUTSINK, ring),
-            Some(who) if !hears && who == ring => listen(KEYS, RIDEV_REMOVE, HWND::default()),
-            _ => return,
+            None if hears => listen(KEYS, RIDEV_INPUTSINK, ring).is_ok(),
+            Some(who) if !hears && who == ring => {
+                let _ = listen(KEYS, RIDEV_REMOVE, HWND::default());
+                false
+            }
+            _ => who == Some(ring),
         }
-    };
+    }
+}
+
+/// The files are not away from the ring any more: Esc is not waited for.
+fn hears_no_esc(ring: HWND) {
+    if !with(|s| s.hold.as_ref().is_some_and(Hold::hears_keys)) {
+        hears_keys(ring, false);
+    }
 }
 
 /// # Safety
@@ -322,12 +340,12 @@ unsafe fn run(ring: HWND, target: Option<IDropTarget>) {
         }
         if target.is_some() {
             let _ = listen(MOUSE, RIDEV_REMOVE, HWND::default());
-            hears_keys(ring, false);
             let _ = RevokeDragDrop(ring);
         }
         drop(target);
         let hold = with(|s| (s.hold.take(), s.quiet.take()));
         drop(hold);
+        hears_keys(ring, false);
         for window in with(|s| s.windows) {
             let _ = DestroyWindow(window);
         }
@@ -339,8 +357,19 @@ unsafe fn run(ring: HWND, target: Option<IDropTarget>) {
 unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match message {
         WM_INPUT => match input(HRAWINPUT(l.0 as _)) {
-            Some(Input::Mouse(buttons)) => moved(buttons),
-            Some(Input::Esc) => escaped(),
+            Some(Input::Mouse(buttons)) => {
+                if buttons & PRESSES != 0 {
+                    clicked(buttons);
+                }
+                moved(buttons);
+            }
+            Some(Input::Key(key, is_down)) => {
+                if (key, is_down) == (Key::Esc, true) {
+                    escaped();
+                }
+                // SAFETY: only asks.
+                typed(key, is_down, unsafe { GetMessageTime() } as u32);
+            }
             None => {}
         },
         TOLD => {
@@ -349,11 +378,11 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
                     Do::Say(say) => tell(say),
                     Do::Here => here(pointer()),
                     Do::Dark(dark) => with(|s| s.dark = dark),
-                    Do::Hold(keys, in_full, say) => {
+                    Do::Hold(keys, in_full, not_in, say) => {
                         // Those before are given back first: these may be the same.
                         drop(with(|s| s.hold.take()));
                         let ring = with(|s| s.windows[RING]);
-                        let hold = keys.and_then(|keys| Hold::new(ring, keys, in_full));
+                        let hold = keys.and_then(|keys| Hold::new(ring, keys, in_full, not_in));
                         let _ = say.send(hold.is_some());
                         with(|s| s.hold = hold);
                     }
@@ -381,6 +410,18 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
         WM_HOTKEY => {
             pressed(pointer());
+            return LRESULT(0);
+        }
+        WM_TIMER if w.0 == TWICE => {
+            // SAFETY: a window of this thread.
+            let _ = unsafe { KillTimer(Some(window), TWICE) };
+            let from = with(|s| {
+                let is_twice = s.hold.as_ref().is_some_and(|h| h.taps.is_twice());
+                (is_twice && (s.held)(VK_CONTROL.0)).then_some(s.from)
+            });
+            if let Some(from) = from {
+                pressed(from);
+            }
             return LRESULT(0);
         }
         WM_LBUTTONUP | WM_RBUTTONUP if with(|s| s.phase == Phase::Held) => {
@@ -420,9 +461,18 @@ unsafe extern "system" fn hear(window: HWND, message: u32, w: WPARAM, l: LPARAM)
 enum Input {
     /// The buttons that went down or up with it.
     Mouse(u32),
-    /// It went down. Of other keys nothing is kept.
-    Esc,
+    /// Whether it went down. Of other keys than Ctrl and Esc nothing is kept.
+    Key(Key, bool),
 }
+
+/// Any button that goes down, and the wheels.
+const PRESSES: u32 = RI_MOUSE_BUTTON_1_DOWN
+    | RI_MOUSE_BUTTON_2_DOWN
+    | RI_MOUSE_BUTTON_3_DOWN
+    | RI_MOUSE_BUTTON_4_DOWN
+    | RI_MOUSE_BUTTON_5_DOWN
+    | RI_MOUSE_WHEEL
+    | RI_MOUSE_HWHEEL;
 
 fn input(input: HRAWINPUT) -> Option<Input> {
     let mut raw = RAWINPUT::default();
@@ -442,8 +492,17 @@ fn input(input: HRAWINPUT) -> Option<Input> {
         }
         if raw.header.dwType == RIM_TYPEKEYBOARD.0 {
             let key = raw.data.keyboard;
-            let is_esc = key.VKey == VK_ESCAPE.0 && u32::from(key.Flags) & RI_KEY_BREAK == 0;
-            return is_esc.then_some(Input::Esc);
+            let flags = u32::from(key.Flags);
+            let what = match VIRTUAL_KEY(key.VKey) {
+                VK_CONTROL => Key::Ctrl {
+                    right: flags & RI_KEY_E0 != 0,
+                },
+                VK_ESCAPE => Key::Esc,
+                // A part of what another one sends.
+                VIRTUAL_KEY(0xFF) => return None,
+                _ => Key::Other,
+            };
+            return Some(Input::Key(what, flags & RI_KEY_BREAK == 0));
         }
         let buttons = raw.data.mouse.Anonymous.Anonymous.usButtonFlags;
         (raw.header.dwType == RIM_TYPEMOUSE.0).then(|| Input::Mouse(buttons.into()))
@@ -472,6 +531,62 @@ fn is_swapped() -> bool {
 fn goes_on(held: fn(u16) -> bool) -> bool {
     let button = if is_swapped() { VK_RBUTTON } else { VK_LBUTTON };
     held(VK_CONTROL.0) && held(button.0) && !held(VK_ESCAPE.0)
+}
+
+/// For Ctrl that is pressed twice.
+fn typed(key: Key, is_down: bool, at: u32) {
+    let turn = with(|s| {
+        let hold = s.hold.as_mut().filter(|h| h.hears_keys())?;
+        Some(hold.taps.press(key, is_down, at))
+    });
+    match turn {
+        Some(Tap::Twice) => {
+            let others = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN];
+            let ring = with(|s| {
+                s.from = pointer();
+                (!others.iter().any(|key| (s.held)(key.0))).then_some(s.windows[RING])
+            });
+            if let Some(ring) = ring {
+                // SAFETY: a window of this thread. One that is there already is set anew.
+                unsafe { SetTimer(Some(ring), TWICE, WAIT, None) };
+            }
+        }
+        Some(Tap::Other) => gives_up(),
+        Some(Tap::Nothing) | None => {}
+    }
+}
+
+/// The same for the mouse: with Ctrl it chooses several, or makes larger. On the ring it is for the ring.
+fn clicked(buttons: u32) {
+    let is_other = with(|s| {
+        let Some(hold) = s.hold.as_mut().filter(|h| h.hears_keys()) else {
+            return false;
+        };
+        let on_ring = s.discs[RING].as_ref().filter(|_| s.phase == Phase::Held);
+        let is_wheel = buttons & (RI_MOUSE_WHEEL | RI_MOUSE_HWHEEL) != 0;
+        if let Some(disc) = on_ring.filter(|_| !is_wheel) {
+            let at = pointer();
+            let far = ((at.x - disc.at.0) as f32).hypot((at.y - disc.at.1) as f32);
+            if far <= shape::BIG * disc.scale {
+                return false;
+            }
+        }
+        hold.taps.other();
+        true
+    });
+    if is_other {
+        gives_up();
+    }
+}
+
+/// Ctrl is down for something else: there is no ring for it, nor will there be.
+fn gives_up() {
+    let (ring, is_held) = with(|s| (s.windows[RING], s.phase == Phase::Held));
+    // SAFETY: a window of this thread.
+    let _ = unsafe { KillTimer(Some(ring), TWICE) };
+    if is_held {
+        hide();
+    }
 }
 
 /// Away from the ring only this tells that the drag was given up, and it may be too short to be asked for.
@@ -597,7 +712,7 @@ fn hide() {
         (s.windows[RING], disc.is_some(), stayed)
     });
     if stayed {
-        hears_keys(ring, false);
+        hears_no_esc(ring);
     }
     is_there(ring, false);
     if !fades {
@@ -909,7 +1024,7 @@ fn towards(at: POINT) -> Option<usize> {
 /// While the hotkey is held what is that way is chosen. When it is let go is asked, not told.
 fn holds() {
     let (is_held, is_down) = with(|s| {
-        let key = s.hold.as_ref().map_or(0, |h| h.keys.key);
+        let key = s.hold.as_ref().map_or(0, |h| h.keys.key());
         (s.phase == Phase::Held, (s.held)(key))
     });
     match () {
@@ -1085,7 +1200,7 @@ impl IDropTarget_Impl for Target_Impl {
         let files = files(data.ok()?);
         let (ring, stayed) = with(|s| (s.windows[RING], s.phase == Phase::Stays));
         if stayed {
-            hears_keys(ring, false);
+            hears_no_esc(ring);
         }
         let (ring, takes) = with(|s| {
             if s.phase == Phase::Stays {
@@ -1259,7 +1374,7 @@ mod tests {
 
     /// Without the keys of this computer: what Windows would tell is called.
     fn held_and_let_go(at: POINTL) {
-        let keys = Keys {
+        let keys = Keys::Together {
             mods: 0,
             key: VK_LBUTTON.0,
         };
@@ -1273,8 +1388,8 @@ mod tests {
             ESC.store(false, SeqCst);
             OPENED.store(99, SeqCst);
             // None that a person may press: this has the keys only while the test runs.
-            let rare = Keys { mods: 7, key: 0x87 };
-            let mut hold = Hold::new(ring, rare, true);
+            let rare = Keys::Together { mods: 7, key: 0x87 };
+            let mut hold = Hold::new(ring, rare, true, Vec::new());
             hold.iter_mut().for_each(|h| h.keys = keys);
             with(|s| s.hold = hold);
         };
@@ -1316,6 +1431,77 @@ mod tests {
         assert!(!later() && OPENED.load(SeqCst) == 99);
         assert!(with(|s| s.phase == Phase::Hidden && s.quiet.is_none()));
         drop(with(|s| s.hold.take()));
+    }
+
+    /// Nothing is typed: what Windows would tell is called.
+    fn pressed_twice() {
+        let (left, other) = (Key::Ctrl { right: false }, Key::Other);
+        let ring = with(|s| s.windows[RING]);
+        let hold = Hold::new(ring, Keys::CtrlTwice, true, Vec::new());
+        assert!(hold.is_some() && who_hears_keys() == Some(ring));
+        with(|s| s.hold = hold);
+        // Neither is there another key with it.
+        BUTTON.store(false, SeqCst);
+        ESC.store(false, SeqCst);
+        let waited = || {
+            // SAFETY: as Windows calls it.
+            unsafe { hear(ring, WM_TIMER, WPARAM(TWICE), LPARAM(0)) };
+            with(|s| s.phase == Phase::Held)
+        };
+        let twice = || {
+            hide();
+            assert!(!later());
+            OPENED.store(99, SeqCst);
+            CTRL.store(true, SeqCst);
+            for (is_down, at) in [(true, 0), (false, 80), (true, 200)] {
+                typed(left, is_down, at);
+            }
+        };
+        // Held, and let go that way.
+        twice();
+        assert!(waited());
+        let at = with(|s| s.discs[RING].as_ref().unwrap().at);
+        let_go(POINT {
+            x: at.0 + 90,
+            y: at.1,
+        });
+        assert_eq!(OPENED.load(SeqCst), 1);
+        typed(left, false, 900);
+
+        // Let go at once it was for whatever else has two presses.
+        twice();
+        typed(left, false, 260);
+        CTRL.store(false, SeqCst);
+        assert!(!waited());
+
+        // Another key or the wheel, before there is a ring and after.
+        let presses: [fn(); 3] = [
+            || typed(Key::Other, true, 230),
+            || clicked(RI_MOUSE_WHEEL),
+            || {
+                with(|s| s.discs[RING].iter_mut().for_each(|d| d.at = (-9_000, 0)));
+                clicked(RI_MOUSE_BUTTON_1_DOWN);
+            },
+        ];
+        for press in presses {
+            twice();
+            press();
+            assert!(!waited());
+            typed(left, false, 300);
+            twice();
+            assert!(waited());
+            press();
+            assert!(with(|s| s.phase == Phase::Hidden) && !later());
+            assert_eq!(OPENED.load(SeqCst), 99);
+            typed(left, false, 300);
+        }
+        typed(other, false, 310);
+
+        // Files that left the ring and come back leave the keyboard to it.
+        hears_no_esc(ring);
+        assert_eq!(who_hears_keys(), Some(ring));
+        drop(with(|s| s.hold.take()));
+        assert_eq!(who_hears_keys(), None);
     }
 
     #[test]
@@ -1470,6 +1656,7 @@ mod tests {
             assert!(!later() && with(|s| s.discs[AFTER].is_some()));
 
             held_and_let_go(at);
+            pressed_twice();
 
             PostQuitMessage(0);
             run(with(|s| s.windows[RING]), Some(target));

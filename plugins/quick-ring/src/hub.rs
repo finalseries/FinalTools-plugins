@@ -16,7 +16,7 @@ use ring_link::{Taken, CONVERT};
 
 use crate::apps::{self, App};
 use crate::panel::{self, Look};
-use crate::store::{name_of, Item, Store, WAYS};
+use crate::store::{name_of, Item, Program, Store, WAYS};
 use crate::win::{self, Dots};
 use crate::{keys, page};
 
@@ -148,6 +148,8 @@ struct Hub {
     drawn_ring: Option<Vec<u8>>,
     panel: Option<Panel>,
     installed: Option<Vec<App>>,
+    /// All that were on the settings' page: each keeps its number.
+    programs: Vec<Program>,
 }
 
 /// As long as it is open.
@@ -177,6 +179,7 @@ impl Hub {
             drawn_ring: None,
             panel: None,
             installed: None,
+            programs: Vec::new(),
         }
     }
 
@@ -206,7 +209,7 @@ impl Hub {
                     is_new: true,
                 });
                 // Another program may have let go of the keys since.
-                self.trouble = self.hold_any().err();
+                self.trouble = self.hold().err();
                 let words = self.words.clone();
                 std::thread::spawn(move || words.send(Word::Found(apps::installed())));
                 // The pictures of what is on the desktop take a moment, and come right after.
@@ -245,7 +248,11 @@ impl Hub {
             Word::Page(answer) => {
                 let has_files = ring_link::is_served(CONVERT);
                 let ring = self.ring_drawn();
-                let _ = answer.send(page::of(&self.store.now, ring.as_deref(), has_files));
+                let numbers = self.programs();
+                let programs: Vec<_> = numbers.iter().map(|n| (*n, &self.programs[*n])).collect();
+                let settings = &self.store.now;
+                let page = page::of(settings, ring.as_deref(), has_files, &programs);
+                let _ = answer.send(page);
             }
             Word::Set(id, value, claim, answer) => {
                 if claim.is_first() {
@@ -339,6 +346,8 @@ impl Hub {
     fn set(&mut self, id: &str, value: &Value) -> Result<(), String> {
         let mut now = self.store.now.clone();
         let text = value.text().unwrap_or_default();
+        // Any that are free.
+        let mut is_any = false;
         match (id, value.on()) {
             (page::LAUNCH, Some(on)) => now.launch = on,
             (page::FULL, Some(on)) => now.full = on,
@@ -356,11 +365,27 @@ impl Hub {
                 keys::read(text)?;
                 (now.keys, now.is_chosen) = (text.into(), true);
             }
+            (page::PRESS, _) if text == page::TWICE => {
+                (now.keys, now.is_chosen) = (keys::TWICE.into(), true);
+            }
+            (page::PRESS, _) => {
+                is_any = now.keys == keys::TWICE;
+                now.is_chosen = true;
+            }
+            (id, Some(on)) if id.starts_with(page::NOT_IN) => {
+                let number = id[page::NOT_IN.len()..].parse().ok();
+                let program = number.and_then(|n: usize| self.programs.get(n));
+                let program = program.ok_or("没有找到这个程序，重新打开这一页再试")?;
+                now.not_in.retain(|p| p.file != program.file);
+                if on {
+                    now.not_in.push(program.clone());
+                }
+            }
             _ => return self.set_item(id, text),
         }
         let was = std::mem::replace(&mut self.store.now, now.clone());
         // Keys that another program has are not kept.
-        let given = self.hold_any();
+        let given = if is_any { self.hold_any() } else { self.hold() };
         now.keys.clone_from(&self.store.now.keys);
         self.store.now = was;
         if let Err(why) = given.and_then(|()| self.store.change(now)) {
@@ -396,29 +421,42 @@ impl Hub {
             Ok(ring) => {
                 self.ring = Some(ring);
                 self.here = ring_link::here().ok();
-                self.trouble = self.hold_any().err();
+                self.trouble = self.hold().err();
             }
             Err(e) => self.trouble = Some(format!("现在没有圆环（{e}）")),
         }
         self.show();
     }
 
-    /// The same, or with the first keys that no other program has, for as long as the person did not choose any.
+    /// With the first keys that no other program has.
     fn hold_any(&mut self) -> Result<(), String> {
-        let given = self.hold();
-        if given.is_ok() || self.store.now.is_chosen {
-            return given;
-        }
-        let was = self.store.now.keys.clone();
-        for keys in keys::OTHERS {
+        let mut given = Ok(());
+        for keys in keys::TOGETHER {
             self.store.now.keys = keys.into();
-            if self.hold().is_ok() {
-                // It is the same from now on, whichever program starts first.
-                return self.store.change(self.store.now.clone());
+            given = self.hold();
+            if given.is_ok() {
+                break;
             }
         }
-        self.store.now.keys = was;
         given
+    }
+
+    /// The numbers of those the keys are left to, and of those that are open now.
+    fn programs(&mut self) -> Vec<usize> {
+        let mut all = self.store.now.not_in.clone();
+        for program in win::running() {
+            if !all.iter().any(|p| p.file == program.file) {
+                all.push(program);
+            }
+        }
+        let mut number = |program: Program| {
+            let known = self.programs.iter().position(|p| p.file == program.file);
+            known.unwrap_or_else(|| {
+                self.programs.push(program);
+                self.programs.len() - 1
+            })
+        };
+        all.into_iter().map(&mut number).collect()
     }
 
     /// The hotkey is as it is set, or not there.
@@ -431,8 +469,12 @@ impl Hub {
             .launch
             .then(|| keys::read(&settings.keys))
             .transpose()?;
-        match ring.hold(keys, settings.full) || keys.is_none() {
+        let not_in = settings.not_in.iter().map(|p| p.file.clone()).collect();
+        match ring.hold(keys, settings.full, not_in) || keys.is_none() {
             true => Ok(()),
+            false if settings.keys == keys::TWICE => {
+                Err("现在听不到键盘，重新打开 FinalTools 再试".into())
+            }
             false => Err(format!(
                 "{} 已被别的程序占用，换一个键",
                 keys::says(&settings.keys)

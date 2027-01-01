@@ -1,20 +1,33 @@
-//! The settings' page in FinalTools: the ring as it is, the key, where each thing is, and files.
+//! The settings' page in FinalTools: the ring as it is, the keys and where they are left alone, where each thing is, and files.
 
 use ft_plugin_guest::core::settings::{Group, Look, Page, Place, Preview};
 
-use crate::store::{Settings, WAYS};
+use crate::keys;
+use crate::store::{Program, Settings, WAYS};
 
 pub const LAUNCH: &str = "launch";
+/// Which keys those are: [`TWICE`] or [`TOGETHER`].
+pub const PRESS: &str = "press";
+pub const TWICE: &str = "twice";
+pub const TOGETHER: &str = "together";
 pub const KEYS: &str = "keys";
 pub const FULL: &str = "full";
 pub const FILES: &str = "files";
+/// Before the number of a program.
+pub const NOT_IN: &str = "not";
 /// Before the number of what is on the ring.
 pub const NAME: &str = "name";
 pub const WAY: &str = "way";
 pub const REMOVE: &str = "remove";
 
-/// `ring` is a picture of it. `has_files`: another plug-in does something with files.
-pub fn of(settings: &Settings, ring: Option<&[u8]>, has_files: bool) -> Page {
+/// `ring` is a picture of it. `has_files`: another plug-in does something with files. `programs` are those there is something to
+/// say about, each with its number.
+pub fn of(
+    settings: &Settings,
+    ring: Option<&[u8]>,
+    has_files: bool,
+    programs: &[(usize, &Program)],
+) -> Page {
     let mut page = Page::new();
     let mut open = Group::titled("启动应用");
     if let Some(ring) = ring {
@@ -24,14 +37,39 @@ pub fn of(settings: &Settings, ring: Option<&[u8]>, has_files: bool) -> Page {
             look: Look::Picture { index, dark: None },
         });
     }
-    let open = open
+    let is_twice = settings.keys == keys::TWICE;
+    let how = keys::how(&settings.keys);
+    let presses = [(TWICE, "连按两下 Ctrl"), (TOGETHER, "快捷键")];
+    let press = if is_twice { TWICE } else { TOGETHER };
+    // Keys another program has can be changed while there is no ring for them.
+    let mut open = open
         .toggle(LAUNCH, "启动圆环", settings.launch)
-        .detail("按住下面的键，往应用的方向甩一下鼠标，松开就打开")
-        .hotkey(KEYS, "按住这个键", &settings.keys)
-        .enabled(settings.launch)
+        .detail(&format!("{how}，往应用的方向甩一下鼠标，松开就打开"))
+        .segments(PRESS, "怎么打开", &presses, press);
+    if !is_twice {
+        open = open.hotkey(KEYS, "按住这个键", &settings.keys);
+    }
+    let count = match settings.not_in.len() {
+        0 => "没有".to_owned(),
+        count => format!("{count} 个"),
+    };
+    let open = open
         .toggle(FULL, "全屏时也能用", settings.full)
         .enabled(settings.launch)
-        .detail("平常在全屏的游戏和影片里，这个键留给它们用");
+        .detail("平常在全屏的游戏和影片里，按键留给它们用")
+        .link("apart", "不启动圆环的程序", "programs", &count)
+        .detail("例如用窗口模式玩的游戏");
+    let mut apart = Group::titled("用这些程序时，按键留给它们");
+    for (number, program) in programs {
+        let is_in = settings.not_in.iter().any(|p| p.file == program.file);
+        apart = apart
+            .toggle(&format!("{NOT_IN}{number}"), &program.name, is_in)
+            .detail(&program.file);
+    }
+    let apart = apart.note(
+        "这里是现在开着的程序。没看到要找的，先打开它，再重新打开这一页。\
+        按住 Ctrl 拖文件的圆环不受影响。",
+    );
     let mut on_it = Group::titled("圆环上的");
     let mut pages = Vec::new();
     for ((_, way), item) in WAYS.iter().zip(&settings.items) {
@@ -68,6 +106,7 @@ pub fn of(settings: &Settings, ring: Option<&[u8]>, has_files: bool) -> Page {
             false => "要在扩展商店里安装「格式转换」，或更新到最新版本，并让它在后台运行。",
         });
     page = page.group(open).group(on_it).group(files);
+    page = page.page("programs", "不启动圆环的程序", vec![apart]);
     for (id, name, group) in pages {
         page = page.page(&id, &name, vec![group]);
     }
