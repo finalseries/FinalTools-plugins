@@ -13,9 +13,11 @@ use super::super::services::{lacking, names_of};
 use super::super::view::words_of;
 use super::super::{Page, Shell, LINKS_ORDER, LINKS_SORT};
 use super::OfLinks;
+use crate::flows::groups::{total, Name};
 use crate::hosts::Host;
-use crate::links::table::{cell, name_of, Field, Only, Query, ALL, COLUMNS};
-use crate::links::{Link, CONNECTED, LISTENS};
+use crate::links::table::{cell, name_of, Field, Only, Query, ALL, COLUMNS, ORDERS};
+use crate::links::{By, Link, CONNECTED, LISTENS};
+use crate::performance::units::bytes_a_second;
 use crate::processes::copy;
 use crate::processes::field::{Cell, Part, State as Lacking};
 use crate::processes::Entry;
@@ -37,7 +39,7 @@ impl Column for Field {
     }
 
     fn is_number(self) -> bool {
-        self == Field::Pid
+        matches!(self, Field::Pid | Field::Received | Field::Sent)
     }
 
     fn what(self) -> Option<Word> {
@@ -102,10 +104,10 @@ impl Pane for OfLinks {
     const COLUMNS: &'static [Field] = &COLUMNS;
     const SHOWN: &'static [Field] = &[
         Field::Process,
-        Field::Pid,
         Field::Protocol,
         Field::Remote,
-        Field::Local,
+        Field::Received,
+        Field::Sent,
         Field::State,
     ];
     const UNDER: Option<Field> = None;
@@ -115,10 +117,10 @@ impl Pane for OfLinks {
     const LINES: [&'static [Field]; 2] = [
         &[Field::Process],
         &[
-            Field::Pid,
             Field::Protocol,
             Field::State,
-            Field::Local,
+            Field::Received,
+            Field::Sent,
             Field::Remote,
         ],
     ];
@@ -126,6 +128,20 @@ impl Pane for OfLinks {
     const STAYS: bool = true;
     /// Who has the same number and the same ports later is another.
     const RETURNS: bool = false;
+
+    fn shown(shell: &Shell) -> &'static [Field] {
+        match shell.links.by {
+            By::Program => Self::SHOWN,
+            By::Address => &[
+                Field::Remote,
+                Field::Process,
+                Field::Protocol,
+                Field::Received,
+                Field::Sent,
+                Field::State,
+            ],
+        }
+    }
 
     fn of(shell: &Shell) -> &List<OfLinks> {
         &shell.links.page
@@ -168,7 +184,8 @@ impl Pane for OfLinks {
     fn wide(of: Div, field: Field) -> Div {
         match field {
             Field::Pid => of.flex_none().w(rems(5.)),
-            Field::Protocol => of.flex_none().w(rems(5.8)),
+            Field::Protocol => of.flex_none().w(rems(6.5)),
+            Field::Received | Field::Sent => of.flex_none().w(rems(6.)),
             Field::State => of.flex_none().w(rems(7.5)),
             Field::Process => of.flex_basis(relative(0.4)).flex_grow(1.).min_w_0(),
             _ => of.flex_basis(relative(0.26)).flex_grow(1.).min_w_0(),
@@ -191,7 +208,7 @@ impl Pane for OfLinks {
     }
 
     fn sort(shell: &mut Shell, by: Field, falling: bool, cx: &mut Context<Shell>) {
-        let place = COLUMNS.iter().position(|field| *field == by);
+        let place = ORDERS.iter().position(|field| *field == by);
         let order = (LINKS_ORDER, usize::from(!falling));
         shell.show_by([order, (LINKS_SORT, place.unwrap_or_default())], cx);
     }
@@ -236,8 +253,42 @@ impl Pane for OfLinks {
         match (field, fate) {
             // Its name in English is where it is looked at closer.
             (Field::State, Fate::Here) => cell(row, field, false),
+            // Why there is none is said once above, and of each for the pointer.
+            (Field::Received | Field::Sent, _) if !has_speed(row) => own("\u{2014}".into()),
+            // What they have in common is before it.
+            (Field::Remote, _) if row.by == By::Address => {
+                own(row.remote().map_or_else(String::new, |end| end.text()))
+            }
+            (Field::Remote, _) if row.remote().is_none() => {
+                let port = row.key.local.port.to_string();
+                let word = match row.listens() {
+                    true => words::LINK_WAITS,
+                    false => words::LINK_AT_PORT,
+                };
+                vec![Part::Own(word.with(&[&port]))]
+            }
+            (Field::Protocol, _) if row.by == By::Address => {
+                let port = row.remote().map_or(0, |end| end.port);
+                let kind = if row.key.is_udp { "UDP" } else { "TCP" };
+                own(format!("{kind} :{port}"))
+            }
             _ => Self::cell(shell, row, field, fate),
         }
+    }
+
+    fn in_lines(shell: &Shell, row: &Arc<Link>, field: Field, fate: Fate) -> Cell {
+        let arrow = match field {
+            Field::Received => "\u{2193} ",
+            Field::Sent => "\u{2191} ",
+            _ => return Self::short(shell, row, field, fate),
+        };
+        let mut all = own(arrow.into());
+        all.extend(Self::short(shell, row, field, fate));
+        all
+    }
+
+    fn is_said(row: &Arc<Link>, field: Field) -> bool {
+        !matches!(field, Field::Received | Field::Sent) || has_speed(row)
     }
 
     fn mark(
@@ -272,11 +323,29 @@ impl Pane for OfLinks {
     }
 
     fn is_joined(above: &Arc<Link>, row: &Arc<Link>) -> bool {
-        above.key.owner == row.key.owner && above.host.id() == row.host.id()
+        match row.by {
+            By::Address => {
+                let address = |of: &Arc<Link>| of.remote().map(|end| (end.address, end.zone));
+                address(above) == address(row)
+            }
+            // Most are of the very same process, and there may be very many.
+            By::Program => {
+                let is_same = above.host.id().is_some() && above.host.id() == row.host.id();
+                is_same || Name::of(above) == Name::of(row)
+            }
+        }
     }
 
-    fn joined(count: usize) -> Option<SharedString> {
-        (count > 1).then(|| words::LINKS_JOINED.with(&[&count.to_string()]))
+    fn joined(all: &[&Arc<Link>]) -> Option<SharedString> {
+        let count = (all.len() > 1).then(|| all.len().to_string())?;
+        let speed = total(all.iter().map(|link| &***link)).filter(|speed| speed.both() > 0.);
+        Some(match speed {
+            Some(speed) => {
+                let [received, sent] = [speed.received, speed.sent].map(bytes_a_second);
+                words::LINKS_JOINED_SPEED.with(&[&count, &received, &sent])
+            }
+            None => words::LINKS_JOINED.with(&[&count]),
+        })
     }
 
     /// Several processes may be of one program.
@@ -285,18 +354,29 @@ impl Pane for OfLinks {
         if all.is_empty() {
             return Self::nothing(shell).text();
         }
-        let programs = all
-            .iter()
-            .filter_map(|of| match (of.host.name(), of.host.pid()) {
-                (Some(name), _) => Some(name.shown().to_lowercase()),
-                (None, pid) => pid.map(|pid| pid.to_string()),
-            });
-        let count = programs.collect::<HashSet<_>>().len();
-        words::LINKS_HEADLINE.with(&[&count.to_string()])
+        if let Some(now) = shell.links.speeds.as_ref().value() {
+            let speed = now.outside();
+            let [received, sent] = [speed.received, speed.sent].map(bytes_a_second);
+            return words::LINKS_SPEED.with(&[&received, &sent]);
+        }
+        let word = match shell.links.by {
+            By::Program => words::LINKS_HEADLINE,
+            By::Address => words::LINKS_ADDRESSES_HEADLINE,
+        };
+        word.with(&[&count_of(all)])
     }
 
-    fn remark() -> Word {
-        words::LINKS_REMARK
+    fn remark(shell: &Shell) -> SharedString {
+        let remark = words::LINKS_REMARK.text();
+        let all = shell.links.page.table.all();
+        if all.is_empty() || !matches!(shell.links.speeds, Shown::Value(_)) {
+            return remark;
+        }
+        let word = match shell.links.by {
+            By::Program => words::LINKS_PROGRAMS,
+            By::Address => words::LINKS_ADDRESSES,
+        };
+        format!("{}{remark}", word.with(&[&count_of(all)])).into()
     }
 
     fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
@@ -312,7 +392,18 @@ impl Pane for OfLinks {
             (*key, *word, is, Box::new(does) as Does)
         });
         let only = shell.only_view::<OfLinks>(words::LINKS_ONLY, only.collect(), cx);
-        let mut all: Vec<AnyElement> = vec![only];
+        let by = [
+            ("program", words::LINKS_BY_PROGRAM, By::Program),
+            ("address", words::LINKS_BY_ADDRESS, By::Address),
+        ];
+        let by = by.map(|(key, word, by)| {
+            let does = move |this: &mut Shell, _: &mut Window, cx: &mut Context<Shell>| {
+                this.links_by(by, cx);
+            };
+            (key, word, shell.links.by == by, Box::new(does) as Does)
+        });
+        let by = shell.one_of_view::<OfLinks>("by", words::LINKS_BY, by.into(), cx);
+        let mut all: Vec<AnyElement> = vec![by, only];
         all.push(shell.pause_button::<OfLinks>(Shell::pause_links, cx));
         let paused = shell.paused_in::<OfLinks>();
         all.extend(paused.map(|p| shell.band("links-paused", p).into_any_element()));
@@ -327,6 +418,10 @@ impl Pane for OfLinks {
                 let word = words::IS.with(&[kind.name(), &why]);
                 lines.push((format!("links-lack-{n}"), word));
             }
+        }
+        let now = shell.links.speeds.as_ref().value();
+        if now.is_some_and(|now| now.is_short) {
+            lines.push(("links-short".into(), words::LINKS_SHORT.text()));
         }
         lines.extend(shell.why_no_services(&shell.links.hosted).map(|word| {
             // One for all of them, and not one for each.
@@ -421,6 +516,21 @@ fn face(shell: &Shell, row: &Arc<Link>, size: f32, colors: Palette) -> AnyElemen
         Some(of) => shell.face(of, size, colors),
         None => shell.face_of(None, size, colors),
     }
+}
+
+fn own(text: String) -> Cell {
+    vec![Part::Own(text.into())]
+}
+
+fn has_speed(of: &Link) -> bool {
+    matches!(of.speed, Shown::Value(_))
+}
+
+/// How many programs or addresses they are of.
+fn count_of(all: &[Arc<Link>]) -> String {
+    let all: HashSet<Name> = all.iter().map(|link| Name::of(link)).collect();
+    let all = all.iter().filter(|name| **name != Name::Nobody);
+    all.count().to_string()
 }
 
 fn times(of: &Link) -> SharedString {

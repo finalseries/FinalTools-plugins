@@ -12,11 +12,12 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use crate::flows::speed::Speed;
 use crate::hosts::{Doubt, Host};
 use crate::metrics::identity::Identity;
 use crate::metrics::outside::{Outside, LONG};
 use crate::metrics::processes::{self, identity};
-use crate::source::Lack;
+use crate::source::{Lack, Shown};
 pub use sys::Raw;
 
 /// The four tables, each read by itself.
@@ -128,13 +129,15 @@ pub struct Key {
     pub remote: Option<End>,
     pub owner: u32,
     pub created: Option<u64>,
+    /// Of UDP, where it is known only by what was heard who is at the other end: see [`crate::flows::groups`].
+    pub heard: Option<End>,
     /// Of several that are the same in all of this and are in different states: see [`Numbers`].
     nth: usize,
 }
 
 impl Key {
     /// The same for all that are only different in their states. Those are of one process: its number and the time are in it.
-    pub(crate) fn of_all(&self) -> Key {
+    fn of_all(&self) -> Key {
         Key {
             nth: 0,
             ..self.clone()
@@ -149,6 +152,8 @@ pub struct Link {
     pub host: Host,
     /// So many are the same in everything (SM-EDGE-809).
     pub times: usize,
+    pub by: By,
+    pub speed: Shown<Speed>,
 }
 
 impl Link {
@@ -158,8 +163,16 @@ impl Link {
 
     /// Where the other end is, if it has one.
     pub fn remote(&self) -> Option<&End> {
-        self.key.remote.as_ref()
+        self.key.remote.as_ref().or(self.key.heard.as_ref())
     }
+}
+
+/// By what they are put together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum By {
+    #[default]
+    Program,
+    Address,
 }
 
 /// Who runs, by number.
@@ -354,6 +367,7 @@ fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
             remote: raw.remote.filter(|_| !is_listening),
             owner: raw.owner,
             created: u64::try_from(raw.created).ok().filter(|at| *at > 0),
+            heard: None,
             nth: 0,
         };
         *times.entry((key, raw.state)).or_default() += 1;
@@ -380,6 +394,8 @@ fn together(is_udp: bool, all: Vec<Raw>, numbers: &mut Numbers) -> Vec<Link> {
                 },
                 state: *state,
                 times: *times,
+                by: By::default(),
+                speed: Shown::Unavailable(Lack::Administrator),
             });
         }
         numbers.insert(key.clone(), numbered);
@@ -488,6 +504,7 @@ pub(crate) mod tests {
             remote,
             owner,
             created: None,
+            heard: None,
             nth: 0,
         }
     }

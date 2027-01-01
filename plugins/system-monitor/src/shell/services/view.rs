@@ -197,8 +197,8 @@ impl Pane for OfServices {
         words::SERVICES_HEADLINE.with(&[&count.to_string()])
     }
 
-    fn remark() -> Word {
-        words::SERVICES_REMARK
+    fn remark(_: &Shell) -> SharedString {
+        words::SERVICES_REMARK.text()
     }
 
     fn tools(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {
@@ -341,16 +341,27 @@ impl Shell {
         all: Vec<(&'static str, Word, bool, Does)>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.one_of_view::<P>("only", name, all, cx)
+    }
+
+    /// One of several, of which there is always one.
+    pub(in super::super) fn one_of_view<P: Pane>(
+        &self,
+        of: &str,
+        name: Word,
+        all: Vec<(&'static str, Word, bool, Does)>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let count = all.len();
         let all = all.into_iter().enumerate();
         let all = all.map(|(n, (key, word, is, does))| {
-            let id = format!("{}-only-{key}", P::KEY);
+            let id = format!("{}-{of}-{key}", P::KEY);
             let (kind, region) = (Kind::Choice(is), Some(Region::Page));
             self.control(id, word.text(), kind, region, cx, does)
                 .aria_position_in_set(n)
         });
         together(self.colors())
-            .id(SharedString::from(format!("{}-only", P::KEY)))
+            .id(SharedString::from(format!("{}-{of}", P::KEY)))
             .role(Role::RadioGroup)
             .aria_label(name.text())
             .aria_size_of_set(count)

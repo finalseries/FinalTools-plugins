@@ -259,15 +259,27 @@ pub static ITEMS: [Item; 36] = [
                 raw: "\"state\"",
                 name: links::Field::State.name(),
             },
+            Choice {
+                raw: "\"received\"",
+                name: links::Field::Received.name(),
+            },
+            Choice {
+                raw: "\"sent\"",
+                name: links::Field::Sent.name(),
+            },
+            Choice {
+                raw: "\"speed\"",
+                name: links::Field::Speed.name(),
+            },
         ],
-        default: 0,
+        default: links::ORDERS.len() - 1,
     },
     Item {
         key: "links_order",
         name: words::LINKS_ORDER,
         what: words::ORDER_WHAT,
         choices: &ORDERS,
-        default: 1,
+        default: 0,
     },
     Item {
         key: "shortcut",

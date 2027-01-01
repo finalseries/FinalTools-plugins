@@ -1,146 +1,129 @@
-//! The connections put together by what has them or by who is at the other end, and how fast each and all of these are.
+//! The connections with how fast each is, put together by whose they are or by who is at the other end.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
 use super::speed::{Now, Speed};
 use super::{Port, Rows};
 use crate::hosts::Host;
-use crate::links::{End, Key, Link};
+use crate::links::{By, End, Link};
+use crate::source::Shown;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum By {
-    Program,
-    Address,
-}
-
-/// By which one is known from one time to the next.
+/// By which those that belong together are known. Those of no certain process are after the others.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Name {
     /// As all processes of one program are called.
     Program(String),
+    Address(IpAddr, u32),
     /// It is not certain which process has this number.
     Number(u32),
     /// Of no process, as what is only still being closed.
     Nobody,
-    Address(IpAddr, u32),
 }
 
 impl Name {
-    fn of(host: &Host) -> Name {
-        match host {
-            Host::Of(_, name) => Name::Program(name.unspaced().to_lowercase()),
-            Host::Unsure(pid, _) => Name::Number(*pid),
-            Host::None | Host::NotRunning => Name::Nobody,
+    pub fn of(link: &Link) -> Name {
+        match (link.by, link.remote(), &link.host) {
+            (By::Address, Some(end), _) => Name::Address(end.address, end.zone),
+            (_, _, Host::Of(_, name)) => Name::Program(name.shown().to_lowercase()),
+            (_, _, Host::Unsure(pid, _)) => Name::Number(*pid),
+            _ => Name::Nobody,
         }
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Row {
-    pub link: Arc<Link>,
-    /// Who is at the other end. Of UDP Windows' table never says it, so it is known only where something was heard.
-    pub remote: Option<End>,
-    /// None when nothing is heard at all.
-    pub speed: Option<Speed>,
-}
-
-#[derive(Clone, Debug)]
-pub struct Group {
-    pub name: Name,
-    pub rows: Vec<Row>,
-    pub speed: Option<Speed>,
-}
-
-/// What a sum is of. Several rows may have one: then each shows it, but all together have it once.
+/// What a speed is of. Several rows may have the same one: each shows it, but all together have it once.
 #[derive(PartialEq, Eq, Hash)]
-enum Share {
-    Port(Port, Option<End>),
-    Ends(Key),
+enum Share<'a> {
+    Port(Port, Option<&'a End>),
+    Ends(u32, &'a End, Option<&'a End>),
 }
 
-/// The fastest first, and among those that are as fast by their names, so that they stay where they are.
-pub fn groups(links: &[Arc<Link>], by: By, now: Option<&Now>) -> Vec<Group> {
-    let rows = now.map(|now| (now, now.tally.by_row()));
-    let mut all: HashMap<Name, (Group, HashSet<Share>)> = HashMap::new();
-    for link in links {
-        for row in rows_of(link, by, rows.as_ref()) {
-            let name = match (by, &row.remote) {
-                (By::Program, _) => Name::of(&link.host),
-                (By::Address, Some(end)) => Name::Address(end.address, end.zone),
-                (By::Address, None) => continue,
-            };
-            let share = match link.key.is_udp {
-                true => Share::Port(
-                    Port::of(link.key.owner, &link.key.local),
-                    row.remote.clone(),
-                ),
-                false => Share::Ends(link.key.of_all()),
-            };
-            let (group, shares) = all.entry(name.clone()).or_insert_with(|| {
-                let group = Group {
-                    name,
-                    rows: Vec::new(),
-                    speed: rows.as_ref().map(|_| Speed::default()),
-                };
-                (group, HashSet::new())
-            });
-            if let Some((all, own)) = group.speed.as_mut().zip(row.speed) {
-                if shares.insert(share) {
-                    all.add(own);
-                }
-            }
-            group.rows.push(row);
+impl Share<'_> {
+    fn of(link: &Link) -> Share<'_> {
+        let key = &link.key;
+        match key.is_udp {
+            true => Share::Port(Port::of(key.owner, &key.local), key.heard.as_ref()),
+            false => Share::Ends(key.owner, &key.local, key.remote.as_ref()),
         }
     }
-    let mut all: Vec<Group> = all.into_values().map(|(group, _)| group).collect();
-    let fast = |speed: &Option<Speed>| speed.map_or(0., |speed| speed.both());
-    for group in &mut all {
-        group.rows.sort_by(|a, b| {
-            let by_speed = fast(&b.speed).total_cmp(&fast(&a.speed));
-            by_speed.then_with(|| (&a.link.key, &a.remote).cmp(&(&b.link.key, &b.remote)))
-        });
+}
+
+/// What they come to. None when nothing is known of any of them.
+pub fn total<'a>(of: impl IntoIterator<Item = &'a Link>) -> Option<Speed> {
+    let (mut all, mut shares) = (None, HashSet::new());
+    for link in of {
+        if let Shown::Value(speed) = &link.speed {
+            let all = all.get_or_insert_with(Speed::default);
+            if speed.both() > 0. && shares.insert(Share::of(link)) {
+                all.add(*speed);
+            }
+        }
     }
-    all.sort_by(|a, b| {
-        let by_speed = fast(&b.speed).total_cmp(&fast(&a.speed));
-        by_speed.then_with(|| a.name.cmp(&b.name))
-    });
     all
 }
 
-fn rows_of(link: &Arc<Link>, by: By, rows: Option<&(&Now, Rows)>) -> Vec<Row> {
-    let row = |remote: Option<&End>, speed| Row {
-        link: link.clone(),
-        remote: remote.cloned(),
-        speed,
-    };
-    match rows {
-        Some((now, rows)) if by == By::Address && link.key.is_udp => {
-            let port = Port::of(link.key.owner, &link.key.local);
-            let others = rows.others(&port).iter();
-            others
-                .map(|(end, sums)| row(Some(end), Some(now.of(*sums))))
-                .collect()
-        }
-        _ => {
-            let speed = rows.map(|(now, rows)| now.of(rows.of(&link.key)));
-            vec![row(link.remote(), speed)]
+/// Each with how fast it is. By address only those are there that have another end; and of UDP, of which Windows' table never
+/// says one, there is one for each with whom there was something lately.
+pub fn with_speeds(links: &[Arc<Link>], by: By, now: &Shown<Arc<Now>>) -> Vec<Arc<Link>> {
+    let of = now.as_ref().value().map(|now| (now, now.tally.by_row()));
+    let mut all = Vec::with_capacity(links.len());
+    for link in links {
+        match (&of, by, link.key.is_udp) {
+            (_, By::Address, false) if link.key.remote.is_none() => {}
+            (None, By::Address, true) => {}
+            (Some((now, rows)), By::Address, true) => all.extend(by_others(link, now, rows)),
+            (Some((now, rows)), _, _) => {
+                let mut own = Link::clone(link);
+                own.by = by;
+                own.speed = Shown::Value(now.of(rows.of(&link.key)));
+                all.push(Arc::new(own));
+            }
+            (None, _, _) => {
+                let lack = now.as_ref().map(|_| Speed::default());
+                match link.by == by && link.speed == lack {
+                    true => all.push(link.clone()),
+                    false => {
+                        let mut own = Link::clone(link);
+                        (own.by, own.speed) = (by, lack);
+                        all.push(Arc::new(own));
+                    }
+                }
+            }
         }
     }
+    all
+}
+
+fn by_others<'a>(
+    link: &'a Arc<Link>,
+    now: &'a Now,
+    rows: &'a Rows,
+) -> impl Iterator<Item = Arc<Link>> + 'a {
+    let port = Port::of(link.key.owner, &link.key.local);
+    rows.others(&port).map(|(end, sums)| {
+        let mut own = Link::clone(link);
+        own.by = By::Address;
+        own.key.heard = Some(End::clone(end));
+        own.speed = Shown::Value(now.of(*sums));
+        Arc::new(own)
+    })
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::flows::{Flow, Sums, Tally};
     use crate::hosts::Doubt;
     use crate::links::tests::{end, key};
+    use crate::links::Key;
     use crate::metrics::identity::{Identity, Sequence};
     use crate::metrics::outside::{Outside, LONG};
+    use crate::source::Lack;
     use std::time::Duration;
 
-    fn link(key: Key, name: Option<&str>) -> Arc<Link> {
+    pub fn link(key: Key, name: Option<&str>) -> Arc<Link> {
         let id = Identity {
             pid: key.owner,
             created: Some(1),
@@ -155,10 +138,13 @@ mod tests {
             state: None,
             host,
             times: 1,
+            by: By::default(),
+            speed: Shown::Unavailable(Lack::Administrator),
         })
     }
 
-    fn now(all: &[(bool, u32, End, End, u64)]) -> Now {
+    /// Whether it is UDP, whose, between which two, and how much was received in a second.
+    pub fn now(all: &[(bool, u32, End, End, u64)]) -> Shown<Arc<Now>> {
         let mut tally = Tally::default();
         for (is_udp, owner, local, remote, received) in all.iter().cloned() {
             let flow = Flow {
@@ -167,58 +153,15 @@ mod tests {
                 local,
                 remote,
             };
-            tally.flows.insert(flow, Sums { received, sent: 0 });
+            let sums = Sums { received, sent: 0 };
+            tally.outside.add(sums);
+            tally.flows.insert(flow, sums);
         }
-        Now {
+        Shown::Value(Arc::new(Now {
             tally,
             over: Duration::from_secs(1),
             is_short: false,
-        }
-    }
-
-    fn told(all: &[Group]) -> Vec<(Name, usize, f64)> {
-        let each = all.iter();
-        each.map(|g| (g.name.clone(), g.rows.len(), g.speed.unwrap().received))
-            .collect()
-    }
-
-    fn program(name: &str) -> Name {
-        Name::Program(name.into())
-    }
-
-    fn address(of: &str) -> Name {
-        Name::Address(of.parse().unwrap(), 0)
-    }
-
-    #[test]
-    fn the_processes_of_one_program_are_together_and_the_fastest_is_first() {
-        let there = end("198.51.100.7", 443);
-        let (a, b, c) = (
-            end("192.0.2.1", 1),
-            end("192.0.2.1", 2),
-            end("192.0.2.1", 3),
-        );
-        let links = [
-            link(key(false, 7, a.clone(), Some(there.clone())), Some("A.exe")),
-            link(key(false, 8, b.clone(), Some(there.clone())), Some("a.exe")),
-            link(key(false, 9, c.clone(), Some(there.clone())), Some("b.exe")),
-            link(key(false, 10, end("0.0.0.0", 4), None), None),
-        ];
-        let now = now(&[
-            (false, 7, a, there.clone(), 10),
-            (false, 8, b, there.clone(), 20),
-            (false, 9, c, there, 500),
-        ]);
-        let all = groups(&links, By::Program, Some(&now));
-        let should = [
-            (program("b.exe"), 1, 500.),
-            (program("a.exe"), 2, 30.),
-            (Name::Number(10), 1, 0.),
-        ];
-        assert_eq!(told(&all), should);
-        assert_eq!(all[1].rows[0].link.key.owner, 8);
-        let all = groups(&links, By::Address, Some(&now));
-        assert_eq!(told(&all), [(address("198.51.100.7"), 3, 530.)]);
+        }))
     }
 
     /// As of a browser, most of whose data comes by UDP from a few servers over one port.
@@ -228,48 +171,63 @@ mod tests {
         let (one, two) = (end("198.51.100.7", 443), end("198.51.100.8", 443));
         let links = [link(key(true, 7, end("0.0.0.0", 50_000), None), Some("a"))];
         let now = now(&[
-            (true, 7, here.clone(), one, 1000),
-            (true, 7, here.clone(), two, 300),
+            (true, 7, here.clone(), one.clone(), 1000),
+            (true, 7, here.clone(), two.clone(), 300),
             // Its process has ended meanwhile.
             (true, 8, here, end("198.51.100.9", 443), 5),
         ]);
-        let all = groups(&links, By::Address, Some(&now));
-        let should = [
-            (address("198.51.100.7"), 1, 1000.),
-            (address("198.51.100.8"), 1, 300.),
-        ];
-        assert_eq!(told(&all), should);
-        let all = groups(&links, By::Program, Some(&now));
-        assert_eq!(told(&all), [(program("a"), 1, 1300.)]);
-        assert_eq!(all[0].rows[0].remote, None);
+        let mut all = with_speeds(&links, By::Address, &now);
+        all.sort_by_key(|link| link.remote().cloned());
+        let told = |link: &Arc<Link>| {
+            let speed = link.speed.value().unwrap();
+            (link.remote().unwrap().clone(), speed.received)
+        };
+        assert_eq!(
+            all.iter().map(told).collect::<Vec<_>>(),
+            [(one, 1000.), (two, 300.)]
+        );
+        assert_ne!(Name::of(&all[0]), Name::of(&all[1]));
+        assert_ne!(all[0].key, all[1].key);
+
+        let all = with_speeds(&links, By::Program, &now);
+        assert_eq!((all.len(), all[0].remote()), (1, None));
+        assert_eq!(all[0].speed.value().unwrap().received, 1300.);
     }
 
     #[test]
     fn what_several_rows_share_counts_once() {
         let links = ["0.0.0.0", "192.0.2.1"]
             .map(|local| link(key(true, 7, end(local, 5353), None), Some("a")));
-        let now = now(&[(true, 7, end("192.0.2.1", 5353), end("192.0.2.9", 5353), 100)]);
+        let (here, there) = (end("192.0.2.1", 5353), end("192.0.2.9", 5353));
+        let now = now(&[(true, 7, here, there, 100)]);
         for by in [By::Program, By::Address] {
-            let all = groups(&links, by, Some(&now));
-            assert_eq!((all[0].rows.len(), all.len()), (2, 1));
-            assert_eq!(all[0].speed.unwrap().received, 100.);
-            let each = all[0].rows.iter().map(|row| row.speed.unwrap().received);
+            let all = with_speeds(&links, by, &now);
+            let each = all.iter().map(|link| link.speed.value().unwrap().received);
             assert_eq!(each.collect::<Vec<_>>(), [100., 100.]);
+            assert_eq!(total(all.iter().map(|l| &**l)).unwrap().received, 100.);
         }
     }
 
     #[test]
-    fn without_an_administrator_there_are_no_speeds_but_still_groups() {
+    fn without_an_administrator_there_are_no_speeds_but_all_else() {
         let there = end("198.51.100.7", 443);
         let links = [
             link(key(false, 7, end("192.0.2.1", 1), Some(there)), Some("b")),
-            link(key(true, 7, end("0.0.0.0", 2), None), Some("a")),
+            link(key(false, 7, end("0.0.0.0", 2), None), Some("B")),
+            link(key(true, 7, end("0.0.0.0", 2), None), None),
         ];
-        let all = groups(&links, By::Program, None);
-        let names: Vec<_> = all.iter().map(|g| g.name.clone()).collect();
-        assert_eq!(names, [program("a"), program("b")]);
-        assert!(all.iter().all(|g| g.speed.is_none()));
-        assert!(all.iter().all(|g| g.rows[0].speed.is_none()));
-        assert_eq!(groups(&links, By::Address, None).len(), 1);
+        let lack = Shown::Unavailable(Lack::Administrator);
+        let all = with_speeds(&links, By::Program, &lack);
+        // Nothing of them is made anew.
+        assert!(all.iter().zip(&links).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert_eq!(total(all.iter().map(|l| &**l)), None);
+        assert_eq!(Name::of(&all[0]), Name::of(&all[1]));
+        assert_eq!(Name::of(&all[2]), Name::Number(7));
+        // By address, what has none is not there.
+        let all = with_speeds(&links, By::Address, &lack);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].speed, Shown::Unavailable(Lack::Administrator));
+        let all = with_speeds(&links, By::Address, &Shown::Reading);
+        assert_eq!(all[0].speed, Shown::Reading);
     }
 }

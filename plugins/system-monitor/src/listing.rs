@@ -17,11 +17,23 @@ pub trait Listable: Clone {
     type Order: Ord;
     /// What is looked for.
     type Query: PartialEq;
+    /// By what some of them belong together.
+    type Group: Eq + Hash;
 
     fn key(&self) -> &Self::Key;
 
     /// Where it is by that. None of what has no value is before anything that has one, whatever the order (SM-REQ-410).
     fn order(&self, by: Self::Field) -> Option<Self::Order>;
+
+    /// Those of one group are together, in the same order as if they were all there is. None: it is by itself.
+    fn group(&self) -> Option<Self::Group> {
+        None
+    }
+
+    /// Where all of a group are by that: where the first of them is, unless it is what they come to.
+    fn order_of(all: &[&Self], by: Self::Field) -> Option<Self::Order> {
+        all.first()?.order(by)
+    }
 
     /// Which of two that look the same is first, so that they stay where they are from one time to the next.
     fn settle(&self, other: &Self) -> Ordering {
@@ -177,6 +189,11 @@ impl<R: Listable> Table<R> {
         self.follow(is_unknown)
     }
 
+    /// Lets go of what was chosen, and says nothing of it.
+    pub fn choose_none(&mut self) {
+        self.chosen = None;
+    }
+
     pub fn look_for(&mut self, query: Option<R::Query>, now: Instant) -> Option<Lost> {
         if self.query == query {
             return None;
@@ -211,19 +228,36 @@ impl<R: Listable> Table<R> {
         let is_shown = |row: &&R| self.query.as_ref().is_none_or(|q| row.is_found(q));
         let shown = self.all.iter().filter(is_shown);
         let mut all: Vec<_> = shown.map(|row| (row.order(self.by), row)).collect();
-        all.sort_by(|(a, one), (b, other)| {
-            let first = match (a, b) {
-                (Some(a), Some(b)) if self.falling => b.cmp(a),
-                (Some(a), Some(b)) => a.cmp(b),
-                (a, b) => b.is_some().cmp(&a.is_some()),
-            };
-            first.then_with(|| one.settle(other))
-        });
+        let first = |a: &Option<R::Order>, b: &Option<R::Order>| match (a, b) {
+            (Some(a), Some(b)) if self.falling => b.cmp(a),
+            (Some(a), Some(b)) => a.cmp(b),
+            (a, b) => b.is_some().cmp(&a.is_some()),
+        };
+        all.sort_by(|(a, one), (b, other)| first(a, b).then_with(|| one.settle(other)));
         let listed = |row: &R| Listed {
             row: row.clone(),
             is_gone: false,
         };
-        all.into_iter().map(|(_, row)| listed(row)).collect()
+        let mut groups: Vec<Vec<&R>> = Vec::with_capacity(all.len());
+        let mut places: HashMap<R::Group, usize> = HashMap::new();
+        for (_, row) in all {
+            let place = row
+                .group()
+                .map(|group| *places.entry(group).or_insert(groups.len()));
+            match place.and_then(|place| groups.get_mut(place)) {
+                Some(group) => group.push(row),
+                None => groups.push(vec![row]),
+            }
+        }
+        // Where there are no groups they are in order already.
+        if !places.is_empty() {
+            let orders = groups.iter().map(|group| R::order_of(group, self.by));
+            let orders: Vec<_> = orders.collect();
+            let mut all: Vec<_> = orders.into_iter().zip(groups).collect();
+            all.sort_by(|(a, _), (b, _)| first(a, b));
+            groups = all.into_iter().map(|(_, group)| group).collect();
+        }
+        groups.into_iter().flatten().map(listed).collect()
     }
 
     fn arrange(&mut self, now: Instant) {
@@ -331,6 +365,7 @@ mod tests {
         type Field = By;
         type Order = (u32, &'static str);
         type Query = &'static str;
+        type Group = char;
 
         fn key(&self) -> &&'static str {
             &self.0
@@ -340,6 +375,18 @@ mod tests {
             match by {
                 By::Name => Some((0, self.0)),
                 By::Number => self.1.map(|n| (n, "")),
+            }
+        }
+
+        /// Those whose names begin with the same capital letter.
+        fn group(&self) -> Option<char> {
+            self.0.chars().next().filter(char::is_ascii_uppercase)
+        }
+
+        fn order_of(all: &[&One], by: By) -> Option<(u32, &'static str)> {
+            match by {
+                By::Name => all.first()?.order(by),
+                By::Number => Some((all.iter().filter_map(|one| one.1).sum(), "")),
             }
         }
 
@@ -380,6 +427,22 @@ mod tests {
         assert_eq!(names(&table), "adcb");
         table.sort(By::Number, true, now);
         assert_eq!(names(&table), "cadb");
+    }
+
+    #[test]
+    fn those_that_belong_together_stay_so_whatever_the_order() {
+        let now = Instant::now();
+        let of = |(name, number)| One(name, Some(number), 1);
+        let all = [("A1", 4), ("B1", 5), ("A2", 3), ("c", 2), ("B2", 1)];
+        let mut table = table(all.map(of).to_vec(), now);
+        assert_eq!(names(&table), "A1A2B1B2c");
+        // By what they come to, and not by the largest among them.
+        table.sort(By::Number, true, now);
+        assert_eq!(names(&table), "A1A2B1B2c");
+        table.sort(By::Number, false, now);
+        assert_eq!(names(&table), "cB2B1A2A1");
+        table.look_for(Some("2"), now);
+        assert_eq!(names(&table), "B2A2");
     }
 
     #[test]

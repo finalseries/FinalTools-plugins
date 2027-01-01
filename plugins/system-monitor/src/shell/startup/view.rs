@@ -218,8 +218,8 @@ impl Pane for OfStartup {
         word.with(&[&count.to_string()])
     }
 
-    fn remark() -> Word {
-        words::STARTUP_REMARK
+    fn remark(_: &Shell) -> SharedString {
+        words::STARTUP_REMARK.text()
     }
 
     fn beside_headline(shell: &Shell, cx: &mut Context<Shell>) -> Vec<AnyElement> {

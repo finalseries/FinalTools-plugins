@@ -42,11 +42,14 @@ const GAP: f32 = 0.75;
 const LOW: f32 = 34.;
 
 /// How a row is drawn beside those round it.
-#[derive(Clone, Copy)]
+/// What is said of those that belong together, if anything.
+type Joined = Option<SharedString>;
+
+#[derive(Clone)]
 struct How {
     has_columns: bool,
-    /// How many belong together. None when that is said above it.
-    count: Option<usize>,
+    /// None of one that belongs to the one above it.
+    joined: Option<Joined>,
     /// The one below it does not belong to it.
     is_last: bool,
 }
@@ -269,7 +272,7 @@ impl Shell {
                             .children(count)
                             .when(!is_low, |d| {
                                 let id = format!("{}-remark", P::KEY);
-                                d.child(words_of(id, P::remark().text()))
+                                d.child(words_of(id, P::remark(self)))
                             }),
                     ),
             )
@@ -286,8 +289,8 @@ impl Shell {
         let title = |field: P::Field, cx: &mut Context<Self>| self.listed_title::<P>(field, cx);
         let titles: Vec<_> = match has_columns {
             true => {
-                let titles = P::SHOWN.iter().map(|field| {
-                    let under = P::UNDER.filter(|_| *field == P::SHOWN[0]);
+                let titles = P::shown(self).iter().map(|field| {
+                    let under = P::UNDER.filter(|_| *field == P::shown(self)[0]);
                     let under = under.map(|under| title(under, cx).flex_none());
                     let of = div().flex().child(title(*field, cx).max_w_full());
                     P::wide(of.children(under), *field)
@@ -413,26 +416,25 @@ impl Shell {
             let has_columns = this.has_columns::<P>(window);
             this.processes.faces.make_room(cx);
             let first = range.start;
-            let is_by_first = P::of(this).table.order().0 == P::SHOWN[0];
             let made = range.map(|n| {
                 let belongs = |n: usize| {
                     let (above, of) = (rows.get(n.wrapping_sub(1)), rows.get(n));
-                    is_by_first
-                        && has_columns
+                    has_columns
                         && above.zip(of).is_some_and(|(above, of)| {
                             !above.is_gone && !of.is_gone && P::is_joined(&above.row, &of.row)
                         })
                 };
                 // The first in sight has it also when it belongs to one that is not.
                 let is_first = n == first || !belongs(n);
-                let count = is_first.then(|| {
+                let joined = is_first.then(|| {
                     let from = (0..=n).rev().find(|n| !belongs(*n)).unwrap_or(n);
                     let to = (n + 1..).find(|n| !belongs(*n)).unwrap_or(n + 1);
-                    to - from
+                    let all: Vec<&P::Row> = rows[from..to].iter().map(|of| &of.row).collect();
+                    P::joined(&all)
                 });
                 let how = How {
                     has_columns,
-                    count,
+                    joined,
                     is_last: !belongs(n + 1),
                 };
                 this.listed_row_view::<P>(n, &rows[n], how, is_focused, cx)
@@ -540,7 +542,8 @@ impl Shell {
     /// What is said of a row, all of it as it is now.
     fn said_in<P: Pane>(&self, of: &Listed<P::Row>) -> String {
         let mut all = Vec::new();
-        for (n, field) in P::COLUMNS.iter().enumerate() {
+        let all_said = P::COLUMNS.iter().filter(|f| P::is_said(&of.row, **f));
+        for (n, field) in all_said.enumerate() {
             let value = spoken(&P::cell(self, &of.row, *field, fate(of)));
             all.push(match n {
                 0 => value,
@@ -609,7 +612,7 @@ impl Shell {
             this.open_menu_in::<P>(&other, e.position, window, cx);
             cx.stop_propagation();
         });
-        let part = |field| self.listed_cell::<P>(n, row, field, how, own);
+        let part = |field| self.listed_cell::<P>(n, row, field, &how, own);
         let end = P::end(self, &row.row, own, cx);
         let line = |fields: &'static [P::Field]| {
             let last = fields.len() - 1;
@@ -631,9 +634,9 @@ impl Shell {
         };
         let inside = match how.has_columns {
             true => {
-                let cells = P::SHOWN.iter().map(|field| {
+                let cells = P::shown(self).iter().map(|field| {
                     let of = part(*field);
-                    let under = P::UNDER.filter(|_| *field == P::SHOWN[0]);
+                    let under = P::UNDER.filter(|_| *field == P::shown(self)[0]);
                     let under = under.map(|under| {
                         let faint = color(own.faint);
                         div().text_xs().text_color(faint).child(part(under))
@@ -653,12 +656,13 @@ impl Shell {
                 div().flex().items_center().children(cells)
             }
             false => {
-                let mark = P::mark(self, &row.row, P::SHOWN[0], fate(row), own);
+                let mark = P::mark(self, &row.row, P::shown(self)[0], fate(row), own);
+                let of = P::lines(self);
                 let lines = div()
                     .flex_1()
                     .min_w_0()
-                    .child(line(P::LINES[0]))
-                    .child(line(P::LINES[1]).text_xs().text_color(color(own.faint)));
+                    .child(line(of[0]))
+                    .child(line(of[1]).text_xs().text_color(color(own.faint)));
                 div()
                     .flex()
                     .items_center()
@@ -732,10 +736,10 @@ impl Shell {
         n: usize,
         row: &Listed<P::Row>,
         field: P::Field,
-        how: How,
+        how: &How,
         colors: Palette,
     ) -> gpui::Stateful<Div> {
-        let is_first = field == P::SHOWN[0];
+        let is_first = field == P::shown(self)[0];
         let is_beside_mark = is_first && (P::UNDER.is_some() || !how.has_columns);
         let cell = div()
             .id(format!("{}-cell-{n}-{}", P::KEY, field.key()))
@@ -746,15 +750,19 @@ impl Shell {
             .items_center()
             .gap(rems(0.5))
             .overflow_hidden();
-        let count = match (is_first && how.has_columns, how.count) {
+        let count = match (is_first && how.has_columns, &how.joined) {
             // It is written of the one above.
             (true, None) => return cell,
-            (true, Some(count)) => P::joined(count),
+            (true, Some(joined)) => joined.clone(),
             _ => None,
         };
-        let value = P::short(self, &row.row, field, fate(row));
+        let value = match how.has_columns {
+            true => P::short(self, &row.row, field, fate(row)),
+            false => P::in_lines(self, &row.row, field, fate(row)),
+        };
         let whole = P::cell(self, &row.row, field, fate(row));
-        let title = is_first.then(|| P::program(self, &row.row)).flatten();
+        let is_title = field == P::SHOWN[0];
+        let title = is_title.then(|| P::program(self, &row.row)).flatten();
         let (value, whole, file, what) = match title.map(Entry::title) {
             Some((said, Some(file))) => {
                 let of = |of: &Outside| vec![Part::Outside(of.clone())];

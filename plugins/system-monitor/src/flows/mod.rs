@@ -166,11 +166,13 @@ impl Tally {
 
     pub fn by_row(&self) -> Rows<'_> {
         let mut ports: HashMap<Port, Sums> = HashMap::new();
-        let mut others: HashMap<Port, Vec<(&End, Sums)>> = HashMap::new();
+        let mut others: HashMap<Port, HashMap<&End, Sums>> = HashMap::new();
         for (flow, sums) in self.flows.iter().filter(|(flow, _)| flow.is_udp) {
             let port = Port::of(flow.owner, &flow.local);
             ports.entry(port).or_default().add(*sums);
-            others.entry(port).or_default().push((&flow.remote, *sums));
+            let others = others.entry(port).or_default();
+            // One may be reached at several addresses of this computer, which the table does not say.
+            others.entry(&flow.remote).or_default().add(*sums);
         }
         Rows {
             flows: &self.flows,
@@ -202,13 +204,13 @@ impl Port {
 pub struct Rows<'a> {
     flows: &'a HashMap<Flow, Sums>,
     ports: HashMap<Port, Sums>,
-    others: HashMap<Port, Vec<(&'a End, Sums)>>,
+    others: HashMap<Port, HashMap<&'a End, Sums>>,
 }
 
 impl Rows<'_> {
     /// With whom there was something at a port of UDP, of which Windows' table says nothing.
-    pub fn others(&self, port: &Port) -> &[(&End, Sums)] {
-        self.others.get(port).map_or(&[], |all| all)
+    pub fn others(&self, port: &Port) -> impl Iterator<Item = (&&End, &Sums)> {
+        self.others.get(port).into_iter().flatten()
     }
 
     /// Windows has no other end for UDP there, and often no one address either, so that is known by its process and its
