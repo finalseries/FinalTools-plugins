@@ -787,14 +787,20 @@ impl Inside {
             return self.end(state, End::Version, Some(Bye::Version));
         }
         // It is sealed, so it was made so.
-        if !CLOCKS.contains(&meet.clock) || meet.late.unsigned_abs() > LATEST {
+        let (delay, has) = (u32::from(meet.delay), usize::from(meet.has));
+        if !CLOCKS.contains(&meet.clock)
+            || meet.late.unsigned_abs() > LATEST
+            || delay != 0 && !(DELAYS.0..=DELAYS.1).contains(&delay)
+            || has > self.packed.len().div_ceil(PART)
+        {
             return self.end(state, End::Version, Some(Bye::Version));
         }
-        let has = usize::from(meet.has);
-        if has > std::mem::replace(&mut state.other_has, has) {
-            state.moved = Instant::now();
+        // None that it has is lost again.
+        if has > state.other_has {
+            (state.other_has, state.moved) = (has, Instant::now());
         }
-        if !self.room && meet.delay != 0 {
+        // Once: what was agreed on stays.
+        if !self.room && meet.delay != 0 && state.delay == 0 {
             (state.delay, state.clock) = (meet.delay, meet.clock);
         }
         if state.met.is_none() {
@@ -888,9 +894,14 @@ impl Inside {
 
     fn take_keys(&self, state: &mut State, keys: Keys) {
         let flow = &mut state.flow;
-        // It cannot have played, or have, what this one never gave. Nothing in there is true then.
+        // It cannot have played, or have, what this one never gave, and nothing of it goes back. Nothing in there is true then.
         let given = flow.mine_first + flow.mine.len() as u32;
-        if keys.at > keys.needs || keys.needs > given || keys.saw > flow.turn {
+        let more = keys.at > keys.needs || keys.needs > given || keys.saw > flow.turn;
+        let less = keys.at < flow.other_at
+            || keys.needs < flow.mine_first
+            || keys.saw < flow.other_saw
+            || keys.turn < flow.other_turn;
+        if more || less {
             return;
         }
         flow.begun = true;

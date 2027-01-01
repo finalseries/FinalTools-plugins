@@ -806,4 +806,51 @@ fn what_cannot_be_is_not_believed() {
     }
     links[0].0.take_keys(&mut state, says(2, 2, 1));
     assert_eq!((state.flow.other_at, state.flow.theirs.len()), (2, 9));
+    // Nothing goes back.
+    let before = Keys {
+        turn: 5,
+        ..says(2, 2, 1)
+    };
+    for keys in [says(1, 2, 1), says(1, 1, 1), says(2, 2, 0), before] {
+        links[0].0.take_keys(&mut state, keys);
+        let flow = &state.flow;
+        assert_eq!((flow.other_at, flow.other_saw, flow.other_turn), (2, 1, 7));
+    }
+}
+
+#[test]
+fn what_cannot_be_agreed_on_ends_it() {
+    let game = tiny::gba();
+    let has = PART * 3;
+    let links = || {
+        let offers = [0, 1].map(|n| offer(&game, noise(has + n), &[(&game, "here")]));
+        let links = two(offers, narrow_way);
+        until(|| (links[1].phase() == Phase::Swaps(0)).then_some(()));
+        links
+    };
+    let meet = |links: &[Link; 2], change: &dyn Fn(&mut Meet)| {
+        let mut state = links[1].0.lock();
+        let mut meet = state.met.as_ref().unwrap().meet.clone();
+        change(&mut meet);
+        links[1].0.meet(&mut state, meet);
+        (
+            state.phase.clone(),
+            state.other_has,
+            state.delay,
+            state.moved,
+        )
+    };
+    let bad: [&dyn Fn(&mut Meet); 3] = [&|m| m.delay = 255, &|m| m.delay = 1, &|m| m.has = 5];
+    for change in bad {
+        let links = links();
+        assert_eq!(meet(&links, change).0, Phase::Ends(End::Version));
+    }
+    let links = links();
+    let (_, has, _, moved) = meet(&links, &|m| m.has = 1);
+    assert_eq!(has, 1);
+    // To say less and then the same again is not to get further.
+    assert_eq!(meet(&links, &|m| m.has = 0).1, 1);
+    assert_eq!(meet(&links, &|m| m.has = 1).3, moved);
+    assert_eq!(meet(&links, &|m| m.delay = 3).2, 3);
+    assert_eq!(meet(&links, &|m| m.delay = 4).2, 3);
 }

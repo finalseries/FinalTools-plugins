@@ -22,6 +22,11 @@ pub fn answer(bytes: &[u8], id: &Id) -> Option<SocketAddrV4> {
     if head[..2] != [1, 1] || head[4..8] != COOKIE.to_be_bytes() || head[8..] != *id {
         return None;
     }
+    // All of it is there, and nothing else.
+    let long = usize::from(u16::from_be_bytes([head[2], head[3]]));
+    if long != rest.len() || !long.is_multiple_of(4) {
+        return None;
+    }
     while let Some((about, more)) = rest.split_first_chunk::<4>() {
         let kind = u16::from_be_bytes([about[0], about[1]]);
         let long = usize::from(u16::from_be_bytes([about[2], about[3]]));
@@ -69,6 +74,12 @@ pub mod tests {
             let says = self::says(&ask(&[7; 12]), nobody.parse().unwrap());
             assert_eq!(answer(&says, &[7; 12]), None);
         }
+        // One that says that there is nothing in it, and one with more behind it.
+        let mut empty = says.clone();
+        empty[3] = 0;
+        assert_eq!(answer(&empty, &[7; 12]), None);
+        let longer = [&says[..], &[0; 4]].concat();
+        assert_eq!(answer(&longer, &[7; 12]), None);
         for end in 0..says.len() {
             assert_eq!(answer(&says[..end], &[7; 12]), None);
         }
