@@ -783,6 +783,7 @@ impl Inside {
                     Bye::Version => End::Version,
                     Bye::Apart => End::Apart,
                     Bye::Stuck => End::Stuck,
+                    Bye::Gone => End::Gone,
                 };
                 self.end(state, end, None);
             }
@@ -1025,18 +1026,18 @@ impl Inside {
 
     fn tick(&self, state: &mut State, now: Instant, told: &mut Instant) {
         if state.sure && state.heard.is_some_and(|(_, at)| now - at > GONE) {
-            return self.end(state, End::Gone, Some(Bye::Ends));
+            return self.end(state, End::Gone, Some(Bye::Gone));
         }
         let quiet = now.saturating_duration_since(state.said);
         let plays = state.phase == Phase::Ready;
         if state.sure && !plays && now.saturating_duration_since(state.moved) > STUCK {
             return self.end(state, End::Stuck, Some(Bye::Stuck));
         }
-        if (state.flow.turn | state.flow.other_turn) % 2 == 1 {
+        if plays && (state.flow.turn | state.flow.other_turn) % 2 == 1 {
             state.moved = now;
         }
         if plays && now.saturating_duration_since(state.moved) > STUCK {
-            return self.end(state, End::Gone, Some(Bye::Ends));
+            return self.end(state, End::Gone, Some(Bye::Gone));
         }
         if !plays || self.room && !state.flow.begun {
             // Once it is there the rest is quick, and it is measured how far it is.

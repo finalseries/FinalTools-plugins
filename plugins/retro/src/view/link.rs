@@ -306,8 +306,9 @@ impl Board {
         cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
         // It does not say when another program holds the clipboard.
         let there = cx.read_from_clipboard().and_then(|held| held.text());
-        linking.copied = there.as_ref() == Some(code);
-        let copied = linking.copied;
+        let copied = there.as_ref() == Some(code);
+        // Who was given it before still has it.
+        linking.copied |= copied;
         let words = move || match copied {
             true => tr!("已复制，去粘贴给朋友", "Copied. Paste it to your friend"),
             false => tr!("没能复制，请再试一次", "Couldn’t copy. Try again"),

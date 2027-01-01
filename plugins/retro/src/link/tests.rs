@@ -636,6 +636,10 @@ fn saves_that_do_not_get_through_end_it() {
         let all = links.iter().all(|l| l.phase() == Phase::Swaps(0));
         all.then_some(())
     });
+    // Nor is it an excuse that one stands, before there is a game.
+    for link in &links {
+        link.0.lock().flow.other_turn = 1;
+    }
     std::thread::sleep(Duration::from_millis(600));
     // They hear each other all the time, and that is not enough.
     for link in &links {
@@ -912,6 +916,7 @@ fn a_game_that_hangs_is_not_waited_for_for_ever() {
     b.stand(false);
     until(|| (!links[0].friend().stands).then_some(()));
     links[0].0.lock().moved -= STUCK * 2;
-    assert_eq!(until(|| links[0].ends()), End::Gone);
-    until(|| links[1].ends());
+    for link in &links {
+        assert_eq!(until(|| link.ends()), End::Gone);
+    }
 }

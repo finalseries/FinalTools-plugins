@@ -81,6 +81,8 @@ pub enum Bye {
     Apart,
     /// The saves do not get through.
     Stuck,
+    /// Nothing came of the other one for too long. Nobody ended it.
+    Gone,
 }
 
 struct Reader<'a>(&'a [u8]);
@@ -201,6 +203,7 @@ impl Packet {
                 2 => Bye::Version,
                 3 => Bye::Apart,
                 4 => Bye::Stuck,
+                5 => Bye::Gone,
                 _ => return None,
             }),
             _ => return None,
@@ -297,6 +300,7 @@ mod tests {
             Say::Keys(Keys::default()),
             Say::Bye(Bye::Apart),
             Say::Bye(Bye::Stuck),
+            Say::Bye(Bye::Gone),
         ]
     }
 
