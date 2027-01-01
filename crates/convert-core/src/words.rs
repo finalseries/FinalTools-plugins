@@ -53,6 +53,11 @@ fn read(path: &Path, kind: Kind, to: To, go: &Go) -> Result<PathBuf> {
     }
     let text = text::read(&bytes).ok_or(Failed::Unknown)?.text;
     drop(bytes);
+    if kind == Kind::Text && to == To::Html {
+        go.on()?;
+        let page = html::of_text(&text, &title(path));
+        return save(path, to, go, page.into_bytes());
+    }
     let said = match kind {
         Kind::Markdown => blocks::shown(Source::new(&text).blocks),
         _ => of_text(&text),
@@ -61,18 +66,23 @@ fn read(path: &Path, kind: Kind, to: To, go: &Go) -> Result<PathBuf> {
     write(path, said, to, &|name| pictures::near(folder, name), go)
 }
 
+fn title(path: &Path) -> std::borrow::Cow<'_, str> {
+    path.file_stem().unwrap_or_default().to_string_lossy()
+}
+
+fn save(path: &Path, to: To, go: &Go, bytes: Vec<u8>) -> Result<PathBuf> {
+    place::file(&[path], to.extension(), go, |out| {
+        Ok(fs::write(out, bytes)?)
+    })
+}
+
 fn write(path: &Path, said: Vec<Block>, to: To, images: Images, go: &Go) -> Result<PathBuf> {
     go.on()?;
-    let file = |bytes: Vec<u8>| {
-        place::file(&[path], to.extension(), go, |out| {
-            Ok(fs::write(out, bytes)?)
-        })
-    };
+    let file = |bytes| save(path, to, go, bytes);
     match to {
         To::Word => file(docx::make(&said, images).map_err(Failed::Told)?),
         To::Html => {
-            let title = path.file_stem().unwrap_or_default().to_string_lossy();
-            let page = html::make(&said, &title, images).map_err(Failed::Told)?;
+            let page = html::make(&said, &title(path), images).map_err(Failed::Told)?;
             file(page.into_bytes())
         }
         To::Text => file(plain::make(&said).replace('\n', "\r\n").into_bytes()),
@@ -108,4 +118,35 @@ fn with_pictures(
     // One in which there is nothing, because no picture could be read, goes again.
     folder.keep = !done.pictures.is_empty();
     Ok(made)
+}
+
+#[test]
+fn text_page_keeps_the_original_title_and_files() -> Result<()> {
+    use std::sync::atomic::AtomicBool;
+
+    let dir = std::env::temp_dir().join(format!("convert-text-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let path = dir.join("甲&乙.txt");
+    let existing = path.with_extension("html");
+    fs::write(&existing, "old")?;
+    let page = |cancel| make(&path, Kind::Text, To::Html, &Go(&AtomicBool::new(cancel)));
+    fs::write(&path, b"a\0b")?;
+    assert!(matches!(page(false), Err(Failed::Unknown)));
+
+    let wide: Vec<u8> = "\u{feff}甲\r\n\t<&>\r\r乙\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(&path, &wide)?;
+    assert!(matches!(page(true), Err(Failed::Cancelled)));
+    assert_eq!(fs::read_dir(&dir)?.count(), 2);
+    let made = page(false)?;
+    assert_eq!(made, dir.join("甲&乙 (1).html"));
+    let blocks = of_text("甲\n\t<&>\n\n乙\n");
+    let expected = html::make(&blocks, "甲&乙", &|_| unreachable!()).unwrap();
+    assert_eq!(fs::read(made)?, expected.as_bytes());
+    assert_eq!(fs::read(path)?, wide);
+    assert_eq!(fs::read(existing)?, b"old");
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
