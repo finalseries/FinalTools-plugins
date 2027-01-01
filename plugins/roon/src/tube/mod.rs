@@ -28,11 +28,14 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use serde_json::Value;
 
 use crate::air::Far;
 use crate::browse::Act;
+use crate::finder::Told;
 use crate::link::{Desk, Input, News, Order, Side, Target, Way};
+use crate::phrase::Phrase;
 use crate::queue::{self, Queued};
 use crate::stage::Nest;
 use crate::zones::{Again, Lines, Output, Playing, Settings, State, Volume, Zone, Zones};
@@ -49,7 +52,7 @@ pub use web::{close_page, move_page, next_page};
 /// The one output there is, and its zone, wherever it is heard.
 pub const OUTPUT: &str = "youtube";
 /// What it is called while that is here.
-pub const HERE: &str = "这台电脑";
+pub const HERE: Text = Text::new("这台电脑", "This PC");
 /// Threads that fetch covers.
 /// So many of the lists that took a song last are known.
 const LAST_LISTS: usize = 8;
@@ -118,18 +121,45 @@ pub enum Why {
 impl Why {
     pub fn text(self) -> &'static str {
         match self {
-            Why::NoProgram => "没能下载播放组件，请检查网络",
-            Why::Refused => "这次没能取到这首歌，请重试",
-            Why::Limited => "YouTube 暂时限制了访问，请过一会儿再试",
-            Why::Offline => "连不上 YouTube，请检查网络",
-            Why::Gone => "这首歌现在不能播放",
-            Why::TooLong => "这段太长，只有兼容模式能放",
-            Why::Unplayable => "这首歌放不出来",
-            Why::NoSound => "兼容模式没有声音，请重试",
-            Why::NoScreen => "电视没有回应，请打开电视上的 YouTube",
-            Why::Unlinked => "电视不认得这台电脑了，请重新连接电视",
-            Why::NoWeb => "没有找到 WebView2，兼容模式不能用",
-            Why::Silent => "YouTube 没有回应",
+            Why::NoProgram => tr!(
+                "没能下载播放组件，请检查网络",
+                "Couldn’t download the playback components. Check your network connection"
+            ),
+            Why::Refused => tr!(
+                "这次没能取到这首歌，请重试",
+                "Couldn’t get this song. Try again"
+            ),
+            Why::Limited => tr!(
+                "YouTube 暂时限制了访问，请过一会儿再试",
+                "YouTube is limiting requests for now. Try again later"
+            ),
+            Why::Offline => tr!(
+                "连不上 YouTube，请检查网络",
+                "Couldn’t connect to YouTube. Check your network connection"
+            ),
+            Why::Gone => tr!("这首歌现在不能播放", "This song can’t be played right now"),
+            Why::TooLong => tr!(
+                "这段太长，只有兼容模式能放",
+                "This one is too long. Only compatibility mode can play it"
+            ),
+            Why::Unplayable => tr!("这首歌放不出来", "This song can’t be played"),
+            Why::NoSound => tr!(
+                "兼容模式没有声音，请重试",
+                "There’s no sound in compatibility mode. Try again"
+            ),
+            Why::NoScreen => tr!(
+                "电视没有回应，请打开电视上的 YouTube",
+                "The TV didn’t respond. Open YouTube on the TV"
+            ),
+            Why::Unlinked => tr!(
+                "电视不认得这台电脑了，请重新连接电视",
+                "The TV no longer recognizes this PC. Connect the TV again"
+            ),
+            Why::NoWeb => tr!(
+                "没有找到 WebView2，兼容模式不能用",
+                "WebView2 wasn’t found, so compatibility mode can’t be used"
+            ),
+            Why::Silent => tr!("YouTube 没有回应", "YouTube didn’t respond"),
         }
     }
 
@@ -260,7 +290,7 @@ pub enum Linking {
 pub struct Saving {
     /// Another number for each time it is asked.
     pub ask: u64,
-    pub title: String,
+    pub title: Phrase,
     pub lists: Lists,
     pub went: Went,
 }
@@ -275,6 +305,18 @@ pub enum Went {
     In(String, Added),
     /// It could not be put there, which is said.
     Not,
+}
+
+/// What is said of a song that is in the list `name` now.
+pub fn went_in(name: &str, added: Added) -> Told {
+    let text = Phrase::new(|| match added {
+        Added::Yes => trf!("已加到歌单「{name}」", "Added to “{name}”"),
+        Added::There => trf!(
+            "歌单「{name}」里已经有这首歌了",
+            "This song is already in “{name}”"
+        ),
+    });
+    Told { text, wrong: false }
 }
 
 /// Those there are.
@@ -483,7 +525,7 @@ fn note(file: &Path, words: &str) {
 fn read_tvs(file: &Path) -> Vec<Screen> {
     let open = std::fs::read(file).ok().and_then(|all| win::unseal(&all));
     let all = open.and_then(|open| serde_json::from_slice(&open).ok());
-    all.unwrap_or_default()
+    tv::kept(all.unwrap_or_default())
 }
 
 fn write_tvs(file: &Path, all: &[Screen]) -> bool {
@@ -628,8 +670,10 @@ impl<W: Way> Tube<W> {
     ) -> Tube<W> {
         let account = read(&tools.file);
         if account.is_none() && tools.file.exists() {
+            // One language: a line of the log.
             note(&tools.notes, "这个 Windows 账户读不出保存的登录记录");
         }
+
         let client = Client::new(tools.fetch.clone(), account);
         let client = client.renewing(tools.renew.clone(), back.clone());
         let mut deck = Deck::default();
@@ -866,6 +910,11 @@ impl<W: Way> Tube<W> {
             }
             Order::SaveIn { ask, list } => self.save_in(ask, list),
             Order::Pick => self.pick(),
+            Order::Language => {
+                self.tell();
+                self.tell_queue(false);
+                self.stand();
+            }
             // What only a server has, and what was meant for one.
             _ => {}
         }
@@ -921,8 +970,22 @@ impl<W: Way> Tube<W> {
     /// What the person heard here is not to be known any more.
     fn forget(&mut self) {
         let (text, wrong) = match self.guess.forget() {
-            true => ("已清空听歌记录，从头开始猜".into(), false),
-            false => ("没能删除听歌记录，请再试一次".into(), true),
+            true => (
+                Text::new(
+                    "已清空听歌记录，从头开始猜",
+                    "Listening history cleared. Recommendations start over",
+                )
+                .into(),
+                false,
+            ),
+            false => (
+                Text::new(
+                    "没能删除听歌记录，请再试一次",
+                    "Couldn’t delete the listening history. Try again",
+                )
+                .into(),
+                true,
+            ),
         };
         self.desk.way.tell(News::Said { text, wrong });
         self.unpick();
@@ -934,14 +997,18 @@ impl<W: Way> Tube<W> {
     /// Asks which lists this song can go to.
     fn save(&mut self, track: Track) {
         if !self.standing.signed {
-            let text = "先登录 Google，才能加进你的歌单".into();
+            let text = Text::new(
+                "先登录 Google，才能加进你的歌单",
+                "Sign in to Google first to add songs to your playlists",
+            )
+            .into();
             self.desk.way.tell(News::Said { text, wrong: true });
             return;
         }
         self.asks += 1;
         self.standing.saving = Some(Box::new(Saving {
             ask: self.asks,
-            title: track.title.clone(),
+            title: Phrase::new(|| track.title()),
             lists: Lists::Asked,
             went: Went::No,
         }));
@@ -1192,18 +1259,15 @@ impl<W: Way> Tube<W> {
         if let Some(before) = self.tvs.iter().position(|s| s.key == screen.key) {
             screen.id = self.tvs.remove(before).id;
         }
-        let name = screen.name.clone();
-        let is_free = |name: &str| self.tvs.iter().all(|s| s.name != name);
-        if !is_free(&name) {
-            let mut others = (2..).map(|n| format!("{name} {n}"));
-            screen.name = others.find(|n| is_free(n)).unwrap_or(name);
-        }
-        let (id, name) = (screen.id, screen.name.clone());
-        self.tvs.push(screen);
+        screen.tell_apart(&self.tvs);
+        let id = screen.id;
+        self.tvs.push(screen.clone());
         let kept = self.keep_tvs();
         let text = match kept {
-            true => format!("已连接电视「{name}」"),
-            false => format!("已连接电视「{name}」，但没能保存，下次要重新连接"),
+            true => Phrase::new(|| trf!("已连接电视「{}」", "Connected to “{}”", screen.called())),
+            false => Phrase::new(|| {
+                trf!("已连接电视「{}」，但没能保存，下次要重新连接", "Connected to “{}”, but it couldn’t be saved. You’ll need to connect it again next time", screen.called())
+            }),
         };
         let wrong = !kept;
         self.desk.way.tell(News::Said { text, wrong });
@@ -1223,7 +1287,11 @@ impl<W: Way> Tube<W> {
             // It would be there again the next time, so that it stays.
             self.tvs = before;
             self.standing.tvs = names(&self.tvs);
-            let text = "没能移除这台电视，请再试一次".into();
+            let text = Text::new(
+                "没能移除这台电视，请再试一次",
+                "Couldn’t remove this TV. Try again",
+            )
+            .into();
             self.desk.way.tell(News::Said { text, wrong: true });
         }
         self.stand();
@@ -1235,9 +1303,9 @@ impl<W: Way> Tube<W> {
     }
 
     /// Where it is heard.
-    fn place(&self) -> &str {
+    fn place(&self) -> String {
         let tv = self.tvs.iter().find(|s| Some(s.id) == self.standing.tv);
-        tv.map_or(HERE, |s| &s.name)
+        tv.map_or(HERE.into(), |s| s.called())
     }
 
     /// Plays the song the deck is at.
@@ -1404,8 +1472,14 @@ impl<W: Way> Tube<W> {
             }
         } else {
             let text = match self.films.contains_key(id) {
-                true => "没有找到这首歌的 MV，继续放歌曲",
-                false => "现在查不到这首歌的 MV，继续放歌曲",
+                true => Text::new(
+                    "没有找到这首歌的 MV，继续放歌曲",
+                    "No music video found for this song. Playing the audio",
+                ),
+                false => Text::new(
+                    "现在查不到这首歌的 MV，继续放歌曲",
+                    "Couldn’t look up the music video for this song. Playing the audio",
+                ),
             };
             let text = text.into();
             self.desk.way.tell(News::Said { text, wrong: false });
@@ -1484,10 +1558,18 @@ impl<W: Way> Tube<W> {
         }
         self.passed += 1;
         if why.is_the_songs() && self.passed <= PASSED {
-            let title = self.deck.current().map(|i| i.track.title.clone());
+            let track = self.deck.current().map(|i| i.track.clone());
             let (at, wrong) = (self.at, true);
             if self.deck.has_next() && self.deck.left().len() > 1 && self.deck.next(true) {
-                let text = format!("已跳过「{}」：{}", title.unwrap_or_default(), why.text());
+                let track = track.unwrap_or_default();
+                let text = Phrase::new(|| {
+                    trf!(
+                        "已跳过「{}」：{}",
+                        "Skipped “{}”. {}",
+                        track.title(),
+                        why.text()
+                    )
+                });
                 self.desk.way.tell(News::Said { text, wrong });
                 return self.begin(0.0);
             }
@@ -1606,7 +1688,7 @@ impl<W: Way> Tube<W> {
                     self.has(ask, id);
                 }
                 self.goes(ask, went);
-                let (text, wrong) = match how {
+                let Told { text, wrong } = match how {
                     Ok(Added::Yes) => {
                         // Whoever is signed in by now has other lists.
                         if person == self.persons {
@@ -1614,12 +1696,20 @@ impl<W: Way> Tube<W> {
                         }
                         self.standing.saved += 1;
                         self.stand();
-                        (format!("已加到歌单「{name}」"), false)
+                        went_in(name, Added::Yes)
                     }
-                    Ok(Added::There) => (format!("歌单「{name}」里已经有这首歌了"), false),
+                    Ok(Added::There) => went_in(name, Added::There),
                     Err(Wrong::SignedOut) => return self.hear(Heard::SignedOut),
                     Err(Wrong::Busy) => return self.hear(Heard::Busy),
-                    Err(Wrong::Silent) => (format!("没能加到歌单「{name}」，请再试一次"), true),
+                    Err(Wrong::Silent) => Told {
+                        text: Phrase::new(|| {
+                            trf!(
+                                "没能加到歌单「{name}」，请再试一次",
+                                "Couldn’t add the song to “{name}”. Try again"
+                            )
+                        }),
+                        wrong: true,
+                    },
                 };
                 self.desk.way.tell(News::Said { text, wrong });
             }
@@ -1654,8 +1744,8 @@ impl<W: Way> Tube<W> {
                     (self.standing.signed, self.standing.who) = (true, None);
                     self.ask_who();
                     let text = match kept {
-                        true => "已登录 YouTube",
-                        false => "已登录 YouTube，但没能保存，下次要重新登录",
+                        true => Text::new("已登录 YouTube", "Signed in to YouTube"),
+                        false => Text::new("已登录 YouTube，但没能保存，下次要重新登录", "Signed in to YouTube, but the sign-in couldn’t be saved. You’ll need to sign in again next time"),
                     };
                     let (text, wrong) = (text.into(), !kept);
                     self.desk.way.tell(News::Said { text, wrong });
@@ -1663,10 +1753,15 @@ impl<W: Way> Tube<W> {
                 self.stand();
             }
             Heard::NoWindow => {
-                let text = "打不开登录窗口：没有找到 WebView2".into();
+                let text = Text::new(
+                    "打不开登录窗口：没有找到 WebView2",
+                    "Couldn’t open the sign-in window because WebView2 wasn’t found",
+                )
+                .into();
                 self.desk.way.tell(News::Said { text, wrong: true });
             }
             Heard::Renewed(how) => {
+                // One language: a line of the log.
                 let words = match how {
                     Ok(()) => "YouTube 不认得原来的登录，已从浏览器取得新的",
                     Err(Unrenewed::Nobody) => "YouTube 不认得登录了，Google 也要求重新登录",
@@ -1675,6 +1770,7 @@ impl<W: Way> Tube<W> {
                     Err(Unrenewed::Useless) => "从浏览器取得的登录，YouTube 也不认得",
                 };
                 note(&self.tools.notes, words);
+
                 // The one there is now: the person may have left since.
                 if let (Ok(()), Some(account)) = (how, self.client.account()) {
                     write(&self.tools.file, &account);
@@ -1692,18 +1788,24 @@ impl<W: Way> Tube<W> {
             Heard::SignedOut if !self.standing.signed => {}
             Heard::SignedOut => {
                 remove(&self.tools.file);
+                // One language: a line of the log.
                 note(&self.tools.notes, "已请用户重新登录");
+
                 self.client.sign(None);
                 self.other_person();
                 (self.standing.signed, self.standing.who) = (false, None);
-                let text = "需要重新登录 Google 才能看到你的歌单".into();
+                let text = Text::new(
+                    "需要重新登录 Google 才能看到你的歌单",
+                    "Sign in to Google again to see your playlists",
+                )
+                .into();
                 self.desk.way.tell(News::Said { text, wrong: true });
                 self.stand();
             }
             Heard::Busy => {
                 if self.busy.is_none_or(|at| at.elapsed() > ONCE) {
                     self.busy = Some(Instant::now());
-                    let text = "YouTube 暂时不接受这个网络的请求，过几分钟再试".into();
+                    let text = Text::new("YouTube 暂时不接受这个网络的请求，过几分钟再试", "YouTube isn’t accepting requests from this network right now. Try again in a few minutes").into();
                     self.desk.way.tell(News::Said { text, wrong: true });
                 }
             }
@@ -1737,7 +1839,11 @@ impl<W: Way> Tube<W> {
             (self.standing.signed, self.standing.who) = (false, None);
         } else {
             // The person stays signed in, and can do it once more.
-            let text = "没能删除登录记录，还没有退出，请再试一次".into();
+            let text = Text::new(
+                "没能删除登录记录，还没有退出，请再试一次",
+                "Couldn’t delete the sign-in record, so you’re still signed in. Try again",
+            )
+            .into();
             self.desk.way.tell(News::Said { text, wrong: true });
         }
         match web {
@@ -1952,11 +2058,11 @@ impl<W: Way> Tube<W> {
         let name = self.place();
         Zone {
             id: OUTPUT.into(),
-            name: name.into(),
+            name: name.clone(),
             state: self.state,
             outputs: vec![Output {
                 id: OUTPUT.into(),
-                name: name.into(),
+                name,
                 volume,
                 fitting: vec![],
                 sources: vec![],
@@ -2017,15 +2123,14 @@ impl<W: Way> Tube<W> {
 }
 
 fn names(tvs: &[Screen]) -> Vec<(u64, String)> {
-    tvs.iter().map(|s| (s.id, s.name.clone())).collect()
+    tvs.iter().map(|s| (s.id, s.called())).collect()
 }
 
 fn lines(track: &Track) -> Lines {
-    let line = |text: &String| Some(text.clone());
     Lines {
-        line1: line(&track.title),
-        line2: line(&track.artist),
-        line3: line(&track.album),
+        line1: Some(track.title()),
+        line2: Some(track.artist()),
+        line3: Some(track.album.clone()),
     }
     .cleaned()
 }

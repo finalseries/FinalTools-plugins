@@ -1237,6 +1237,21 @@ function shows() {
 
 // What the computer says.
 
+/** The few texts of this page, in the language of the computer, or in the TV's until that is heard of. */
+const TEXTS = {
+  zh: { idle: "没有在播放", waits: "正在连接", app: "FinalTools 音乐" },
+  en: { idle: "Not playing", waits: "Connecting", app: "FinalTools Music" },
+};
+let texts = TEXTS.en, says = null;
+/** What the phones in the house read of this page. Only a TV has it. */
+let status = () => {};
+function speak(tag) {
+  texts = /^zh\b/i.test(tag || "") ? TEXTS.zh : TEXTS.en;
+  if (says) name(texts[says], "");
+  status(texts.app);
+}
+speak(navigator.language);
+
 const parts = new Map();
 /** Goes on with a message from the computer. */
 function hear(told) {
@@ -1261,7 +1276,8 @@ function hear(told) {
       drops();
       [song, words, still] = [null, null, t];
       build();
-      name("没有在播放", "");
+      says = "idle";
+      name(texts.idle, "");
       break;
     case "song":
       drops();
@@ -1270,6 +1286,7 @@ function hear(told) {
       if (t - sound.told > 1500) sound.base = null;
       place = { at: 0, since: t, state: "loading" };
       build();
+      says = null;
       name(told.title, told.artist || "", told.album || "");
       $("#bar").style.visibility = told.of ? "" : "hidden";
       break;
@@ -1298,7 +1315,8 @@ function name(title, artist, album) {
 
 let leave = () => {};
 cover(null);
-name("正在连接", "");
+says = "waits";
+name(texts.waits, "");
 
 if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   const context = cast.framework.CastReceiverContext.getInstance(), id = Math.random();
@@ -1309,6 +1327,8 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
     heard = performance.now();
     if (e.data.t === "drop") from = e.senderId;
     if (e.data.t === "hello") {
+      // One from before it said so is in Chinese.
+      speak(e.data.lang || "zh");
       takes(e.senderId, e.data.keys);
       hello(e.senderId);
     } else hear(e.data);
@@ -1348,9 +1368,10 @@ if (window.cast?.framework && /CrKey|Android/.test(navigator.userAgent)) {
   const options = new cast.framework.CastReceiverOptions();
   options.disableIdleTimeout = true;
   options.skipPlayersLoad = true;
-  options.statusText = "FinalTools 音乐";
+  options.statusText = texts.app;
   options.customNamespaces = { [SPACE]: cast.framework.system.MessageType.JSON };
   context.start(options);
+  status = (text) => context.setApplicationState(text);
 }
 </script>
 </body>

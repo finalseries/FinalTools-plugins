@@ -252,6 +252,8 @@ cargo test -p roon --test host      # 编译发行版程序，用 FinalTools 自
 cargo run -p roon --example demo -- light-panel words   # 只看面板（light 是小窗口），用虚构的 Roon Server；状态见文件开头，`real` 会连接真的 YouTube
 ```
 
+商店的图用这个例子拍，最上面的输入行和 `strip` 那张来自真的 FinalTools。英文图（`store/*-en.png`）先设 `FT_PLUGIN_LANGUAGE=en`，歌名、歌手、歌词和房间名也会换成英文：`light-panel playing`、`dark-panel words`、`light-panel search "open sky"`、`light-panel group`（按下音箱）。长条要把例子当成插件放进英文的 FinalTools，数据文件夹里的 `demo.txt` 写 `playing`。「投到电视」和更换 Roon Server 会找真的局域网，不要拍。
+
 | 文件 | |
 | --- | --- |
 | `src/sood.rs` | 寻找 Roon Server |
@@ -267,6 +269,7 @@ cargo run -p roon --example demo -- light-panel words   # 只看面板（light �
 | `src/stage.rs` | 面板里放 MV 的地方，两种播放方式都把画面交给它 |
 | `src/player.rs` | 正在播放什么、有哪些音箱，以及按下之后请 Roon Server 做什么；`player/air.rs` 选了电视时把音乐转过去，停止后转回来 |
 | `src/browse.rs`、`src/finder.rs` | 搜索：问什么、怎么读结果；每种写法各用一个浏览会话，同时找再合起来 |
+| `src/phrase.rs` | 要告诉用户的一句话，中英文都留着，显示时才选语言 |
 | `src/chinese.rs` | 一个词的简体和繁体写法。字由 Windows 转换，一个简体字对几个繁体字的（发、后、干……）另有一张表 |
 | `src/queue.rs` | 播放队列。Roon 说队列变了，就整个重新要一次，因为没有文档写变动的格式 |
 | `src/zones.rs` | 播放区域、设备与音量 |

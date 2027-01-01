@@ -24,6 +24,7 @@ const SHOWS: u32 = 1;
 pub struct Tv {
     /// The same for as long as it is not reset.
     pub id: String,
+    /// Empty when it has none.
     pub name: String,
     pub at: SocketAddr,
 }
@@ -133,7 +134,7 @@ fn tv(mut texts: &[u8], at: SocketAddr) -> Option<Tv> {
     let named = called.into_iter().chain(model).find(|n| !n.is_empty());
     Some(Tv {
         id: id.filter(|id| !id.is_empty())?,
-        name: named.unwrap_or("电视".into()),
+        name: named.unwrap_or_default(),
         at,
     })
 }

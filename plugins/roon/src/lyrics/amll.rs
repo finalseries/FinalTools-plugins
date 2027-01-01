@@ -47,6 +47,7 @@ pub(super) fn title(text: &str) -> String {
 }
 
 pub(super) fn artists(text: &str) -> impl Iterator<Item = String> + '_ {
+    // One language: what stands between names.
     let several = text.split([',', '/', '&', ';', '、', '，']);
     several.map(plain).filter(|a| !a.is_empty())
 }

@@ -15,8 +15,10 @@ use std::io::{BufReader, Error, ErrorKind, Read, Result, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+use lang::tr;
 
 use crate::air::Far;
 use desk::{Of, Puts, Shared};
@@ -56,10 +58,13 @@ pub enum Standing {
     On,
 }
 
-/// What it is called in Roon, unless the person calls it something else there.
+/// What it is called in Roon, unless the person calls it something else there. It is found there by this name, which stays as
+/// it was first told.
 pub fn name() -> String {
-    let own = std::env::var("COMPUTERNAME").ok();
-    own.filter(|n| !n.is_empty()).unwrap_or("这台电脑".into())
+    static NAME: OnceLock<String> = OnceLock::new();
+    let own = || std::env::var("COMPUTERNAME").ok().filter(|n| !n.is_empty());
+    let name = NAME.get_or_init(|| own().unwrap_or(tr!("这台电脑", "This PC").into()));
+    name.clone()
 }
 
 /// Another one than any computer or real player has, and than another copy of this has.

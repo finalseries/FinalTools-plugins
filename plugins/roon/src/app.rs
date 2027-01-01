@@ -18,6 +18,7 @@ use gpui::{
     px, size, App, Application, AsyncApp, Bounds, Pixels, QuitMode, TitlebarOptions, WindowBounds,
     WindowHandle, WindowId, WindowOptions, WindowingRequest,
 };
+use lang::tr;
 use own_window::hosted;
 
 use crate::kept::Look;
@@ -47,6 +48,8 @@ pub enum Ask {
     /// Out of the panel into a small window.
     Small,
     Theme(bool),
+    /// The interface is in another language.
+    Language,
     /// There is something else to show.
     Changed,
     Closed(WindowId),
@@ -223,6 +226,12 @@ impl Desk {
                     let _ = window.update(cx, |_, window, _| dress(window));
                 }
                 self.tell(cx, |_, _, cx| cx.notify());
+            }
+            Ask::Language => {
+                if let Some(window) = &self.window {
+                    let _ = window.update(cx, |_, window, _| window.set_window_title(title()));
+                }
+                self.tell(cx, |board, _, cx| board.relabel(cx));
             }
             Ask::Changed => self.changed(cx),
             Ask::Small => self.shrink(cx).await,
@@ -482,7 +491,10 @@ impl Desk {
     async fn failed(&mut self, cx: &mut AsyncApp) {
         if let Some((engine, remote, _)) = &self.engine {
             remote.notify(
-                "没能打开窗口，请再试一次",
+                tr!(
+                    "没能打开窗口，请再试一次",
+                    "Couldn’t open the window. Try again"
+                ),
                 ft_plugin_guest::core::protocol::Level::Warning,
             );
             if self.window.is_none() && self.panel.as_ref().is_none_or(|p| !p.open) {
@@ -492,6 +504,10 @@ impl Desk {
         }
         self.strip(cx).await;
     }
+}
+
+fn title() -> &'static str {
+    tr!("音乐", "Music")
 }
 
 fn bell() -> Bell {
@@ -515,7 +531,7 @@ fn options(small: bool, place: Option<Bounds<Pixels>>, cx: &App) -> WindowOption
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         window_min_size: Some(size(px(window::SMALL), px(window::HIGH))),
         titlebar: Some(TitlebarOptions {
-            title: Some("音乐".into()),
+            title: Some(title().into()),
             appears_transparent: true,
             ..Default::default()
         }),

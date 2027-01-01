@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 
+use lang::Lang;
 use serde::{Deserialize, Serialize};
 
 use crate::random;
@@ -28,6 +29,85 @@ pub struct Track {
     pub image: Option<String>,
     /// It has a picture that moves. Of a song without one YouTube shows the cover.
     pub film: bool,
+}
+
+impl Track {
+    /// Its title, to be read. The site writes in it who else sings, in the language songs are asked for in.
+    pub fn title(&self) -> String {
+        match lang::current() {
+            Lang::Zh => self.title.clone(),
+            Lang::En => in_english(&self.title),
+        }
+    }
+
+    /// Who sings it, to be read.
+    pub fn artist(&self) -> String {
+        let first = self.by.as_ref().map(|b| b.0.as_str());
+        match lang::current() {
+            Lang::Zh => self.artist.clone(),
+            Lang::En => several(&self.artist, first),
+        }
+    }
+}
+
+// One language: what the site writes in Chinese.
+/// `Closer（合作音乐人：Halsey）` as `Closer (feat. Halsey)`.
+fn in_english(title: &str) -> String {
+    let guests = title.split_once("（合作音乐人：").and_then(|(own, rest)| {
+        // A name may have such marks in it.
+        let mut open = 1;
+        let end = rest.char_indices().find(|(_, c)| {
+            open += match c {
+                '（' => 1,
+                '）' => -1,
+                _ => 0,
+            };
+            open == 0
+        });
+        let (by, after) = rest.split_at(end?.0);
+        Some((own, (by, after.strip_prefix('）')?)))
+    });
+    match guests {
+        Some((own, (by, rest))) => format!("{own} (feat. {}){rest}", several(by, None)),
+        None => title.into(),
+    }
+}
+
+// One language: what the site writes between names in Chinese.
+/// `A、B和C` as `A, B & C`. A name may have that word in it, so that it stands between two only right after `first`, who is the
+/// first of them, or with Latin letters or digits on both sides. Where that does not tell, all of it stays as it is.
+fn several(names: &str, first: Option<&str>) -> String {
+    let first = first.filter(|f| !f.is_empty());
+    let (before, rest) = match first.and_then(|f| Some((f, names.strip_prefix(f)?))) {
+        Some((one, "")) => return one.into(),
+        Some((one, rest)) => match (rest.strip_prefix('和'), rest.strip_prefix('、')) {
+            // With nothing else between them there are two.
+            (Some(other), _) if !other.is_empty() && !other.contains('、') => {
+                return format!("{one} & {other}");
+            }
+            (_, Some(more)) => (format!("{one}, "), more),
+            _ => (String::new(), names),
+        },
+        None => (String::new(), names),
+    };
+    // It stands before the last one only.
+    let (others, last) = rest.rsplit_once('、').unwrap_or(("", rest));
+    let latin = |c: Option<char>| {
+        let is_latin = |c: char| c.is_ascii() || ('\u{c0}'..='\u{24f}').contains(&c);
+        c.is_some_and(|c| c.is_alphanumeric() && is_latin(c))
+    };
+    let sides = |(at, word): (usize, &str)| (&last[..at], &last[at + word.len()..]);
+    let all = last.match_indices('和').map(sides);
+    let may_be = all.filter(|(one, other)| !one.is_empty() && !other.is_empty());
+    let (sure, unsure): (Vec<_>, Vec<_>) = may_be
+        .partition(|(one, other)| latin(one.chars().next_back()) && latin(other.chars().next()));
+    let last = match (&sure[..], &unsure[..]) {
+        ([], []) => last.to_string(),
+        ([(one, other)], _) => format!("{one} & {other}"),
+        _ => return names.into(),
+    };
+    let others = others.split_terminator('、').map(|one| format!("{one}, "));
+    format!("{before}{}{last}", others.collect::<String>())
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -200,6 +280,80 @@ fn mix(items: &mut [Item]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_site_writes_into_names_is_read_in_english() {
+        let read = |title: &str, artist: &str, first: &str| {
+            let track = Track {
+                title: title.into(),
+                artist: artist.into(),
+                by: Some((first.into(), "UC1".into())),
+                ..Track::default()
+            };
+            assert_eq!(
+                (track.title(), track.artist()),
+                (title.into(), artist.into())
+            );
+            lang::with(Lang::En, || (track.title(), track.artist()))
+        };
+        for (title, english) in [
+            ("Closer（合作音乐人：Halsey）", "Closer (feat. Halsey)"),
+            (
+                "Alone - in Unity（合作音乐人：Hana Effron、MVX和Chiara Castelli） [Live]",
+                "Alone - in Unity (feat. Hana Effron, MVX & Chiara Castelli) [Live]",
+            ),
+            (
+                "Yaye（合作音乐人：Zlatan、Al Xapo）",
+                "Yaye (feat. Zlatan, Al Xapo)",
+            ),
+            ("好心分手（合作音乐人：王力宏）", "好心分手 (feat. 王力宏)"),
+            (
+                "歌（合作音乐人：甲（乐队））[Live]",
+                "歌 (feat. 甲（乐队）)[Live]",
+            ),
+            (
+                "歌（合作音乐人：DJ和(DJ KAZU)）",
+                "歌 (feat. DJ和(DJ KAZU))",
+            ),
+            ("歌（合作音乐人：甲（乐队）", "歌（合作音乐人：甲（乐队）"),
+            ("和平（Live）", "和平（Live）"),
+            ("半（合作音乐人：甲", "半（合作音乐人：甲"),
+        ] {
+            assert_eq!(read(title, "", "").0, english);
+        }
+        for (artist, first, english) in [
+            (
+                "Dan + Shay和Justin Bieber",
+                "Dan + Shay",
+                "Dan + Shay & Justin Bieber",
+            ),
+            ("陈默和林夜", "陈默", "陈默 & 林夜"),
+            ("陈默和周和平", "陈默", "陈默 & 周和平"),
+            ("Beyoncé、Zoë和Émile", "", "Beyoncé, Zoë & Émile"),
+            ("周和平、MVX和Hosea", "周和平", "周和平, MVX & Hosea"),
+            ("陈默、林夜", "陈默", "陈默, 林夜"),
+            // Nothing tells where one ends here.
+            ("陈默、周和平和Hosea", "陈默", "陈默、周和平和Hosea"),
+            (
+                "陈默、Hosea、林夜和周和平",
+                "陈默",
+                "陈默、Hosea、林夜和周和平",
+            ),
+            ("陈默、周和平", "陈默", "陈默、周和平"),
+            ("陈默、DJ和平", "陈默", "陈默、DJ和平"),
+            ("陈默、林夜和Hosea", "陈默", "陈默、林夜和Hosea"),
+            // The word is part of the name.
+            ("周和平", "周和平", "周和平"),
+            ("和田", "和田", "和田"),
+            ("DJ和", "DJ和", "DJ和"),
+            ("DJ和和林夜", "DJ和", "DJ和 & 林夜"),
+            ("DJ和、林夜和Hosea", "DJ和", "DJ和、林夜和Hosea"),
+            ("周和平和林夜", "周和平", "周和平 & 林夜"),
+            ("", "", ""),
+        ] {
+            assert_eq!(read("", artist, first).1, english);
+        }
+    }
 
     fn track(id: &str) -> Track {
         Track {

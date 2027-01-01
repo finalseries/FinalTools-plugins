@@ -107,13 +107,23 @@ impl Board {
                     board.follow_lists(cx);
                     cx.notify();
                 });
-                let what = note("没能打开你的歌单", "YouTube 没有回答");
-                what.child(pill("lists-again", "重试").mt(px(8.)).on_click(again))
-                    .into_any_element()
+                let what = note(
+                    tr!("没能打开你的歌单", "Couldn’t open your playlists"),
+                    tr!("YouTube 没有回答", "YouTube didn’t respond."),
+                );
+                what.child(
+                    pill("lists-again", tr!("重试", "Try Again"))
+                        .mt(px(8.))
+                        .on_click(again),
+                )
+                .into_any_element()
             }
             Some(opened) if !opened.busy => {
-                let how = "在 YouTube Music 里建立或收藏的歌单会显示在这里";
-                note("还没有歌单", how).into_any_element()
+                let how = tr!(
+                    "在 YouTube Music 里建立或收藏的歌单会显示在这里",
+                    "Playlists you create or save in YouTube Music appear here."
+                );
+                note(tr!("还没有歌单", "No playlists yet"), how).into_any_element()
             }
             _ => waiting().into_any_element(),
         };
@@ -127,8 +137,8 @@ impl Board {
         let color = self.tint();
         let open = cx.listener(|board, _: &ClickEvent, window, cx| board.sign_in(window, cx));
         let words = match standing.signing {
-            true => "正在登录…",
-            false => "登录 Google",
+            true => tr!("正在登录…", "Signing in…"),
+            false => tr!("登录 Google", "Sign In to Google"),
         };
         let press = div()
             .id("lists-sign")
@@ -145,8 +155,13 @@ impl Board {
             .hover(|s| s.opacity(0.88))
             .on_click(open)
             .child(words);
-        let how = "登录后，你在 YouTube Music 的歌单就在这里";
-        note("听自己的歌单", how).child(press).into_any_element()
+        let how = tr!(
+            "登录后，你在 YouTube Music 的歌单就在这里",
+            "After you sign in, your YouTube Music playlists appear here."
+        );
+        note(tr!("听自己的歌单", "Play your own playlists"), how)
+            .child(press)
+            .into_any_element()
     }
 
     /// Each list as its cover, as wide as leaves room for the others beside it.
@@ -268,7 +283,7 @@ impl Board {
             .and_then(|f| f.image.clone())
             .and_then(|key| self.small(Some(&key)));
         let title = first.and_then(|f| f.lines.line1);
-        let title = title.unwrap_or("后面没有歌曲了".into());
+        let title = title.unwrap_or(tr!("后面没有歌曲了", "Nothing else in the queue").into());
         let folded = self.folded;
         let turn = cx.listener(|board, _: &ClickEvent, _, cx| {
             board.folded = !board.folded;
@@ -298,8 +313,11 @@ impl Board {
                             .line_height(px(15.))
                             .text_color(theme::soft())
                             .child(match count {
-                                0 => "接下来".into(),
-                                count => format!("接下来 · {count} 首"),
+                                0 => tr!("接下来", "Queue").into(),
+                                count => trf!(
+                                    zh: ("接下来 · {count} 首"),
+                                    en: ("Queue · {}", lang::count(count, "song", "songs"))
+                                ),
                             }),
                     )
                     .child(div().truncate().line_height(px(19.)).child(title)),
@@ -335,8 +353,8 @@ impl Board {
         let standing = self.tube()?;
         if !standing.signed {
             let words = match standing.signing {
-                true => "正在登录…",
-                false => "登录",
+                true => tr!("正在登录…", "Signing in…"),
+                false => tr!("登录", "Sign In"),
             };
             let open = cx.listener(|board, _: &ClickEvent, window, cx| board.sign_in(window, cx));
             let way = pill("sign-in", words).on_click(open);
@@ -347,7 +365,7 @@ impl Board {
             board.over = Some(Over::Who);
             cx.notify();
         });
-        let name = name.unwrap_or("已登录 Google".into());
+        let name = name.unwrap_or(tr!("已登录 Google", "Signed in to Google").into());
         let round = div()
             .id("who")
             .debug_selector(|| "who".into())
@@ -389,7 +407,7 @@ impl Board {
         let name = standing.who.as_ref().map(|w| w.name.clone());
         let plan = standing.who.as_ref().and_then(|w| w.plan);
         let under = match plan {
-            Some(plan) => format!("尊贵的 {} 用户", plan.name()),
+            Some(plan) => trf!("尊贵的 {} 用户", "{} member", plan.name()),
             None => "YouTube".into(),
         };
         let leave = cx.listener(|board, _: &ClickEvent, _, cx| {
@@ -421,13 +439,15 @@ impl Board {
                                     .truncate()
                                     .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(name.unwrap_or("已登录".into())),
+                                    .child(name.unwrap_or(tr!("已登录", "Signed in").into())),
                             )
                             .child(faint(under)),
                     ),
             )
             .child(super::over::rule())
-            .child(super::over::item("sign-out", "退出登录", false).on_click(leave))
+            .child(
+                super::over::item("sign-out", tr!("退出登录", "Sign Out"), false).on_click(leave),
+            )
             .into_any_element()
     }
 
@@ -528,14 +548,14 @@ impl Board {
                         "page-back",
                         icons::back,
                         (32., 18.),
-                        "取消登录",
+                        tr!("取消登录", "Cancel sign-in"),
                         Some(back),
                     ))
                     .child(
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("登录 Google"),
+                            .child(tr!("登录 Google", "Sign In to Google")),
                     )
                     // Who is asked for a password should see by whom.
                     .children(asks.map(|host| {
@@ -555,13 +575,20 @@ impl Board {
                     }))
                     .child(div().flex_1())
                     .child(match self.strays {
-                        false => faint("登录后只在这台电脑上保存").pr(px(8.)),
+                        false => faint(tr!(
+                            "登录后只在这台电脑上保存",
+                            "Your sign-in is kept only on this PC"
+                        ))
+                        .pr(px(8.)),
                         // What was typed into FinalTools' box may have been meant for the page.
                         true => div()
                             .debug_selector(|| "page-strays".into())
                             .pr(px(8.))
                             .text_size(px(12.))
-                            .child("要在网页里输入，先点一下网页里的框"),
+                            .child(tr!(
+                                "要在网页里输入，先点一下网页里的框",
+                                "To type on the webpage, click its text field first"
+                            )),
                     }),
             )
             .child(
@@ -575,7 +602,7 @@ impl Board {
                     .items_center()
                     .justify_center()
                     .text_color(theme::soft())
-                    .child("正在打开登录页…"),
+                    .child(tr!("正在打开登录页…", "Opening the sign-in page…")),
             )
             .into_any_element()
     }
@@ -609,9 +636,12 @@ impl Board {
             board.player().order(Order::Film(!on));
         });
         let words = match (on, now.looks) {
-            (_, true) => "正在找 MV…",
-            (true, _) => "正在放 MV，没有的放歌曲。按一下只听歌曲",
-            (false, _) => "放这首歌的 MV",
+            (_, true) => tr!("正在找 MV…", "Looking for the music video…"),
+            (true, _) => tr!(
+                "正在放 MV，没有的放歌曲。按一下只听歌曲",
+                "Playing music videos when there are any. Click for audio only"
+            ),
+            (false, _) => tr!("放这首歌的 MV", "Play this song’s music video"),
         };
         let (back, front) = match on {
             true => (color.color, color.on),

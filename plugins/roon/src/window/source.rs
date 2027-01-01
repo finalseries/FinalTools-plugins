@@ -203,7 +203,7 @@ impl Board {
                     (false, _) => d
                         .text_color(theme::soft())
                         .hover(|s| s.text_color(theme::text()))
-                        .tooltip(tip(format!("换成 {}", name(of))))
+                        .tooltip(tip(trf!("换成 {}", "Switch to {}", name(of))))
                         .on_click(turn)
                         .child(name(of)),
                 })

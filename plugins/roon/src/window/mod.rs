@@ -39,12 +39,14 @@ use gpui::{
     Focusable, KeyDownEvent, MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollHandle, Subscription, Task, UniformListScrollHandle, Window,
 };
+use lang::{tr, trf, Text};
 use line_field::{Field, Said};
 
 use crate::finder::{Act, Entry, Finder, Section, Told, QUEUED};
 use crate::kept::{Look, Source};
 use crate::keys::Press;
 use crate::link::{Order, Side};
+use crate::phrase::Phrase;
 use crate::player::{Picture, Player, View};
 use crate::queue::Queued;
 use crate::rest::{Now, Rest};
@@ -165,21 +167,32 @@ impl Rows {
 
     /// Keep the chosen item if it moved, including its whole way through the search.
     fn chosen(&self, previous: &Self, n: usize) -> Option<usize> {
-        fn locate<T: PartialEq>(rows: &[T], old: &[T], n: usize) -> Option<usize> {
+        fn locate<T>(
+            rows: &[T],
+            old: &[T],
+            n: usize,
+            is: impl Fn(&T, &T) -> bool,
+        ) -> Option<usize> {
             let item = old.get(n)?;
-            if rows.get(n) == Some(item) {
+            if rows.get(n).is_some_and(|row| is(row, item)) {
                 Some(n)
             } else {
-                rows.iter().position(|row| row == item)
+                rows.iter().position(|row| is(row, item))
             }
         }
         match (self, previous) {
-            (Self::Entries(rows), Self::Entries(old)) => locate(rows, old, n),
-            (Self::Queued(rows), Self::Queued(old)) => locate(rows, old, n),
+            (Self::Entries(rows), Self::Entries(old)) => {
+                locate(rows, old, n, Entry::eq).or_else(|| locate(rows, old, n, Entry::is_again))
+            }
+            (Self::Queued(rows), Self::Queued(old)) => locate(rows, old, n, PartialEq::eq),
             _ => None,
         }
     }
 }
+
+/// What the two fields are for.
+const SEARCH: Text = Text::new("搜索音乐", "Search music");
+const ADDRESS: Text = Text::new("地址，例如 192.168.1.10", "Address, such as 192.168.1.10");
 
 pub struct Board {
     player: Arc<Mutex<Player>>,
@@ -200,7 +213,7 @@ pub struct Board {
     /// The hotkeys are shown, and the one that is being set.
     keys: bool,
     setting: Option<Press>,
-    wrong: Option<&'static str>,
+    wrong: Option<Text>,
     over: Option<Over>,
     /// So much of a TV's code is typed.
     code: String,
@@ -276,6 +289,8 @@ pub struct Board {
     /// Whether the pointer is on the window.
     pointed: Box<dyn Fn() -> bool>,
     _kept: Vec<Subscription>,
+    /// What the fields say.
+    _heard: [Subscription; 2],
 }
 
 impl Board {
@@ -287,14 +302,8 @@ impl Board {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Board {
-        let search =
-            |cx: &mut Context<Field>| Field::new("", "搜索音乐", 13., theme::field, cx).spaceless();
-        let search = cx.new(search);
-        let address = cx.new(|cx| Field::new("", "地址，例如 192.168.1.10", 13., theme::field, cx));
-        let mut kept = vec![
-            cx.subscribe_in(&search, window, Self::said),
-            cx.subscribe_in(&address, window, Self::address_said),
-        ];
+        let ([search, address], heard) = Self::fields(window, cx);
+        let mut kept = vec![];
         if panel.is_none() {
             kept.push(cx.observe_window_bounds(window, |board, window, cx| {
                 // What it passes on its way is no size of its own.
@@ -373,12 +382,49 @@ impl Board {
             pointed: Box::new(|| false),
             panel: panel.map(|place| panel::Panel::new(place, look.lyrics, source)),
             _kept: kept,
+            _heard: heard,
         };
         board.heard((Vec::new(), Vec::new()), window, cx);
         if board.panel.is_some() {
             window.focus(&board.own, cx);
         }
         board
+    }
+
+    /// The field for what is searched for and the one for a server's address.
+    fn fields(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> ([Entity<Field>; 2], [Subscription; 2]) {
+        let field = |hint: Text, cx: &mut Context<Field>| {
+            Field::new("", hint.s(), 13., theme::field, cx).named(hint.s())
+        };
+        let search = cx.new(|cx| field(SEARCH, cx).spaceless());
+        let address = cx.new(|cx| field(ADDRESS, cx));
+        let heard = [
+            cx.subscribe_in(&search, window, Self::said),
+            cx.subscribe_in(&address, window, Self::address_said),
+        ];
+        ([search, address], heard)
+    }
+
+    /// The interface is in another language. All but this is drawn from what it is about each time.
+    pub fn relabel(&mut self, cx: &mut Context<Self>) {
+        for (field, hint) in [(&self.search, SEARCH), (&self.address, ADDRESS)] {
+            field.update(cx, |f, cx| f.rename(hint.s(), hint.s(), cx));
+        }
+        if self.source == Source::YouTube {
+            for finder in [&self.finder, &self.lists, &self.guess] {
+                finder.anew();
+            }
+            if let Some(Over::Entry(entry, _)) = &mut self.over {
+                entry.anew();
+            }
+        } else {
+            self.finder.relabel();
+            self.played.iter_mut().for_each(Entry::relabel);
+        }
+        cx.notify();
     }
 
     /// It is not in the panel.
@@ -624,7 +670,7 @@ impl Board {
         name.when_some(song, |d, song| {
             let copy = cx.listener(move |board: &mut Board, _: &gpui::ClickEvent, _, cx| {
                 cx.write_to_clipboard(gpui::ClipboardItem::new_string(song.clone()));
-                let text = format!("已复制：{song}");
+                let text = Phrase::new(|| trf!("已复制：{song}", "Copied “{song}”"));
                 board.say(Told { text, wrong: false }, cx);
             });
             d.cursor_pointer().hover(|s| s.opacity(0.7)).on_click(copy)
@@ -633,7 +679,7 @@ impl Board {
 
     fn say(&mut self, told: Told, cx: &mut Context<Self>) {
         // The button that was pressed shows it.
-        if told.text == QUEUED && !self.added.is_empty() {
+        if told.text == QUEUED.into() && !self.added.is_empty() {
             return;
         }
         if let Some(panel) = self.panel.as_mut().filter(|_| told.wrong) {
@@ -703,7 +749,11 @@ impl Board {
             Said::Escape => self.escape(window, cx),
             Said::Tab => {}
             Said::Lines => {
-                let text = "一次只能搜索一行文字".into();
+                let text = Text::new(
+                    "一次只能搜索一行文字",
+                    "Search for one line of text at a time",
+                )
+                .into();
                 self.say(Told { text, wrong: true }, cx);
             }
         }
@@ -878,7 +928,8 @@ impl Board {
         };
         let last = self.played.as_ref();
         let alike = |of: &Entry| {
-            (&of.title, &of.subtitle, &of.image) == (&entry.title, &entry.subtitle, &entry.image)
+            let of_it = (&of.title, &of.subtitle, &of.image);
+            of_it == (&entry.title, &entry.subtitle, &entry.image) || of.is(entry)
         };
         if entry.opens {
             return last.is_some_and(alike);
@@ -886,6 +937,7 @@ impl Board {
         let is = |of: &Entry| {
             let by = playing.lines.line2.as_deref().unwrap_or_default();
             // It may be of several, who are not written in the same way everywhere.
+            // One language: what stands between names.
             let first = by.split([',', '、', '&', '/']).next().unwrap_or_default();
             playing.lines.line1.as_ref() == Some(&of.title) && of.subtitle.contains(first.trim())
         };
@@ -1176,7 +1228,10 @@ impl Board {
         };
         let others = Press::ALL.into_iter().filter(|p| *p != press);
         if !new.is_empty() && others.into_iter().any(|p| keys.of(p) == new) {
-            self.wrong = Some("这个已经用在别的操作上了");
+            self.wrong = Some(Text::new(
+                "这个已经用在别的操作上了",
+                "Another action already uses this shortcut",
+            ));
             return cx.notify();
         }
         self.player().set_key(press, new);

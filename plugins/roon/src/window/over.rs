@@ -10,7 +10,12 @@ use crate::keys::Combo;
 use crate::tube::shelf::{HEARTS, NEVERS};
 use crate::zones::{Output, State, Zone};
 
-const MENU: f32 = 188.;
+fn menu_wide() -> f32 {
+    match lang::current() {
+        lang::Lang::Zh => 188.,
+        lang::Lang::En => 236.,
+    }
+}
 pub(super) const LINE: f32 = 34.;
 /// This near to where a volume is, a press is on its knob.
 const KNOB: f32 = 7.;
@@ -19,7 +24,7 @@ const WHEEL: f64 = 0.02;
 const NOTCH: f64 = 60.;
 
 /// The keys as they are written, or why they cannot be a hotkey.
-pub fn combo(mods: &Modifiers, key: &str) -> Result<String, &'static str> {
+pub fn combo(mods: &Modifiers, key: &str) -> Result<String, Text> {
     // Shift and 5 come as a percent sign, without the Shift.
     let digit = match key.chars().next() {
         Some(sign) if key.len() == sign.len_utf8() => crate::win::digit(sign),
@@ -36,13 +41,19 @@ pub fn combo(mods: &Modifiers, key: &str) -> Result<String, &'static str> {
         text += name;
     }
     if held.iter().filter(|h| h.0).count() < 2 {
-        return Err("要有 Ctrl、Alt、Shift、Win 里的至少两个");
+        return Err(Text::new(
+            "要有 Ctrl、Alt、Shift、Win 里的至少两个",
+            "Use at least two of Ctrl, Alt, Shift, and Win",
+        ));
     }
     match digit {
         Some(digit) => text.push(digit),
         None => text += key,
     }
-    let combo = Combo::read(&text).ok_or("这个键不能用，换一个")?;
+    let combo = Combo::read(&text).ok_or(Text::new(
+        "这个键不能用，换一个",
+        "This key can’t be used. Choose a different one",
+    ))?;
     Ok(combo.to_string())
 }
 
@@ -109,7 +120,9 @@ impl Board {
     ) -> impl IntoElement {
         let Some(volume) = &output.volume else {
             let fixed = div().flex_1().text_size(px(11.)).text_color(theme::soft());
-            return fixed.child("固定音量").into_any_element();
+            return fixed
+                .child(tr!("固定音量", "Fixed volume"))
+                .into_any_element();
         };
         let Some(part) = volume.part() else {
             return self
@@ -161,7 +174,7 @@ impl Board {
         )
         .h(px(24.))
         .when(live, |d| d.on_scroll(wheel))
-        .tooltip(tip(format!("音量 {words}")))
+        .tooltip(tip(trf!("音量 {words}", "Volume: {words}")))
         .into_any_element()
     }
 
@@ -221,10 +234,16 @@ impl Board {
                 "quieter",
                 icons::minus,
                 (28., 16.),
-                "小声一点",
+                tr!("小声一点", "Quieter"),
                 less,
             ))
-            .child(button("louder", icons::plus, (28., 16.), "大声一点", more))
+            .child(button(
+                "louder",
+                icons::plus,
+                (28., 16.),
+                tr!("大声一点", "Louder"),
+                more,
+            ))
     }
 
     /// Where it plays: the outputs that play the same, those that could, and the other zones.
@@ -283,13 +302,17 @@ impl Board {
             let ticked = match outputs.len() > 1 && live {
                 true => ticked
                     .cursor_pointer()
-                    .tooltip(tip("不再一起播放"))
+                    .tooltip(tip(tr!("不再一起播放", "Remove from the group")))
                     .on_click(part),
                 false => ticked,
             };
             let id = output.id.clone();
             let power = sleeps.filter(|_| live).map(|sleeps| {
-                let words = if sleeps { "唤醒" } else { "待机" };
+                let words = if sleeps {
+                    tr!("唤醒", "Wake")
+                } else {
+                    tr!("待机", "Standby")
+                };
                 let switch = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
                     board.player().sleep(&id, !sleeps);
                 });
@@ -298,7 +321,7 @@ impl Board {
             });
             let mut name = output.name.clone();
             if sleeps == Some(true) {
-                name += "（待机中）";
+                name += tr!("（待机中）", " (on standby)");
             }
             let volume = self.volume(&format!("volume-{n}"), None, output, plain(), live, cx);
             lines.push(
@@ -334,7 +357,7 @@ impl Board {
                 .child(tick(false))
                 .when(live, |d| {
                     d.cursor_pointer()
-                        .tooltip(tip("一起播放"))
+                        .tooltip(tip(tr!("一起播放", "Play the same music here")))
                         .on_click(move |e, window, cx| {
                             cx.stop_propagation();
                             join(e, window, cx);
@@ -357,9 +380,9 @@ impl Board {
             });
             let song = other.playing.as_ref().and_then(|p| p.lines.line1.clone());
             let does = match (other.state, song) {
-                (State::Playing, Some(song)) => format!("正在播放「{song}」"),
-                (State::Playing, None) => "正在播放".into(),
-                _ => "未在播放".into(),
+                (State::Playing, Some(song)) => trf!("正在播放「{song}」", "Playing “{song}”"),
+                (State::Playing, None) => tr!("正在播放", "Playing").into(),
+                _ => tr!("未在播放", "Not playing").into(),
             };
             let can = |o: &&Output| joinable.contains(&o.id);
             let before = match other.outputs.as_slice() {
@@ -402,12 +425,15 @@ impl Board {
                                 .text_size(px(12.))
                                 .text_color(tint.color)
                                 .hover(|s| s.bg(theme::fill()))
-                                .tooltip(tip("把现在的音乐转到这里"))
+                                .tooltip(tip(tr!(
+                                    "把现在的音乐转到这里",
+                                    "Move the current music here"
+                                )))
                                 .on_click(move |e, window, cx| {
                                     cx.stop_propagation();
                                     transfer(e, window, cx);
                                 })
-                                .child("转到这里"),
+                                .child(tr!("转到这里", "Move Here")),
                         )
                     })
                     .into_any_element(),
@@ -458,7 +484,9 @@ impl Board {
             item(id, self.called(of), source == of).on_click(turn)
         };
         let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
-        let head = head.text_color(theme::soft()).child("音乐来源");
+        let head = head
+            .text_color(theme::soft())
+            .child(tr!("音乐来源", "Music source"));
         [
             head.id("told-source"),
             to("source-roon", Source::Roon, cx),
@@ -476,12 +504,14 @@ impl Board {
             item(id, words, is == classic).on_click(turn)
         };
         let head = div().px(px(10.)).pt(px(4.)).pb(px(2.)).text_size(px(11.));
-        let head = head.text_color(theme::soft()).child("输入框上方的长条");
+        let head = head
+            .text_color(theme::soft())
+            .child(tr!("输入框上方的长条", "Strip above the input box"));
         [
             rule().id("rule-strip"),
             head.id("told-strip"),
-            to("strip-words", "三行歌词", false, cx),
-            to("strip-classic", "经典", true, cx),
+            to("strip-words", tr!("三行歌词", "Three Lines"), false, cx),
+            to("strip-classic", tr!("经典", "Classic"), true, cx),
         ]
     }
 
@@ -504,7 +534,7 @@ impl Board {
             cx.notify();
         });
         let panel = self.panel.is_some();
-        let keys = item("keys", "全局快捷键", false).on_click(keys);
+        let keys = item("keys", tr!("全局快捷键", "Global Shortcuts"), false).on_click(keys);
         let mut keys = (!apart).then_some(keys);
         let mut lines = Vec::new();
         if !panel {
@@ -514,13 +544,15 @@ impl Board {
         }
         if panel {
             let away = cx.listener(|board, _: &ClickEvent, _, cx| board.shrink(cx));
-            lines.push(item("small", "收成小窗口", false).on_click(away));
+            lines.push(
+                item("small", tr!("收成小窗口", "Switch to Mini Player"), false).on_click(away),
+            );
         } else {
             lines.extend(keys.take());
         }
         let words = match panel {
-            true => "小窗口保持在最前面",
-            false => "保持在最前面",
+            true => tr!("小窗口保持在最前面", "Keep Mini Player on Top"),
+            false => tr!("保持在最前面", "Keep on Top"),
         };
         lines.push(item("front", words, front).on_click(front_));
         if !apart && (strip || panel) {
@@ -533,8 +565,13 @@ impl Board {
             });
             lines.extend([
                 rule().id("rule-lyrics"),
-                item("lyrics", "显示歌词", look.lyrics).on_click(lyrics),
-                item("sites", "歌词来源和翻译…", false).on_click(sites),
+                item("lyrics", tr!("显示歌词", "Show Lyrics"), look.lyrics).on_click(lyrics),
+                item(
+                    "sites",
+                    tr!("歌词来源和翻译…", "Lyrics Sources & Translation…"),
+                    false,
+                )
+                .on_click(sites),
                 told.id("told-lyrics")
                     .debug_selector(|| "told-lyrics".into()),
             ]);
@@ -545,7 +582,7 @@ impl Board {
         lines.push(rule().id("rule"));
         let screens = cx.listener(|board, _: &ClickEvent, _, cx| board.open_screens(cx));
         let on = self.has_screen();
-        lines.push(item("screens", "在电视上播放…", on).on_click(screens));
+        lines.push(item("screens", tr!("在电视上播放…", "Play on TV…"), on).on_click(screens));
         lines.extend(keys);
         match self.tube() {
             None => {
@@ -553,9 +590,23 @@ impl Board {
                     board.chose(|look| look.afar = !look.afar, cx);
                 });
                 if !apart {
-                    lines.push(item("afar", "媒体键也管别处的音箱", look.afar).on_click(afar));
+                    lines.push(
+                        item(
+                            "afar",
+                            tr!("媒体键也管别处的音箱", "Media Keys Control All Speakers"),
+                            look.afar,
+                        )
+                        .on_click(afar),
+                    );
                 }
-                lines.push(item("leave", "更换 Roon Server", false).on_click(leave));
+                lines.push(
+                    item(
+                        "leave",
+                        tr!("更换 Roon Server", "Change Roon Server"),
+                        false,
+                    )
+                    .on_click(leave),
+                );
             }
             Some(now) => {
                 let compat = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
@@ -565,7 +616,7 @@ impl Board {
                 });
                 let told = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
                 let told = told.text_color(theme::soft());
-                let told = told.child("用看不见的网页播放，可能有广告。默认方式放不了时再打开");
+                let told = told.child(tr!("用看不见的网页播放，可能有广告。默认方式放不了时再打开", "Plays through a hidden webpage and may have ads. Turn it on only if songs won’t play the usual way."));
                 let sign = cx.listener(move |board: &mut Board, _: &ClickEvent, window, cx| {
                     if !now.signed {
                         return board.sign_in(window, cx);
@@ -576,9 +627,9 @@ impl Board {
                     cx.notify();
                 });
                 let words = if now.signed {
-                    "退出 Google 登录"
+                    tr!("退出 Google 登录", "Sign Out of Google")
                 } else {
-                    "登录 Google"
+                    tr!("登录 Google", "Sign In to Google")
                 };
                 let taste =
                     cx.listener(|board, _: &ClickEvent, _, cx| board.turn_to_taste(true, cx));
@@ -589,20 +640,33 @@ impl Board {
                 });
                 lines.extend([
                     item("sign", words, false).on_click(sign),
-                    item("taste", "我的口味", false).on_click(taste),
+                    item("taste", tr!("我的口味", "My Taste"), false).on_click(taste),
                 ]);
                 if !apart {
                     lines.extend([
-                        item("forget", "清空听歌记录", false).on_click(forget),
+                        item(
+                            "forget",
+                            tr!("清空听歌记录", "Clear Listening History"),
+                            false,
+                        )
+                        .on_click(forget),
                         rule().id("rule-compat"),
-                        item("compat", "兼容播放模式", now.compat).on_click(compat),
+                        item(
+                            "compat",
+                            tr!("兼容播放模式", "Compatibility Mode"),
+                            now.compat,
+                        )
+                        .on_click(compat),
                         told.id("told-compat"),
                     ]);
                 }
             }
         }
         if apart {
-            let where_ = "歌词、长条、快捷键：管理中心 › 我的扩展 › 音乐";
+            let where_ = tr!(
+                "歌词、长条、快捷键：管理中心 › 我的扩展 › 音乐",
+                "Lyrics, strip, and shortcuts are in Management Center › My Extensions › Music."
+            );
             let told = div().px(px(10.)).py(px(6.)).text_size(px(11.));
             let told = told.text_color(theme::soft()).child(where_);
             lines.extend([
@@ -615,7 +679,7 @@ impl Board {
 
     pub(super) fn under_more(&self, window: &Window) -> Point<Pixels> {
         let from_right = if self.panel.is_some() { 24. } else { 12. };
-        let right = window.viewport_size().width - px(from_right + MENU);
+        let right = window.viewport_size().width - px(from_right + menu_wide());
         point(right, px(46.))
     }
 
@@ -635,16 +699,16 @@ impl Board {
             says.text_color(theme::soft()).child(text).id(id)
         };
         let lines = vec![
-            turn("meaning", "显示翻译", look.meaning, |l| &mut l.meaning),
-            says("told-meaning", "中文意思放在歌词下面"),
-            turn("ruby", "显示注音", look.ruby, |l| &mut l.ruby),
-            turn("roman", "显示罗马拼音", look.roman, |l| &mut l.roman),
-            turn("duet", "对唱分左右", look.duet, |l| &mut l.duet),
-            says("told-extra", "只有部分歌词有。长条上不显示"),
-            turn("effects", "歌词特效", look.effects, |l| &mut l.effects),
+            turn("meaning", tr!("显示翻译", "Show Translation"), look.meaning, |l| &mut l.meaning),
+            says("told-meaning", tr!("中文意思放在歌词下面", "Puts the meaning in Chinese under the lyrics.")),
+            turn("ruby", tr!("显示注音", "Show Phonetic Guides"), look.ruby, |l| &mut l.ruby),
+            turn("roman", tr!("显示罗马拼音", "Show Romanization"), look.roman, |l| &mut l.roman),
+            turn("duet", tr!("对唱分左右", "Place Duets Left and Right"), look.duet, |l| &mut l.duet),
+            says("told-extra", tr!("只有部分歌词有。长条上不显示", "Only some lyrics have these. The strip doesn’t show them.")),
+            turn("effects", tr!("歌词特效", "Lyrics Effects"), look.effects, |l| &mut l.effects),
             says(
                 "told-effects",
-                "长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来",
+                tr!("长音发光、每位歌手一种颜色、和声浮出，按歌词里写的来", "Held notes glow, each singer has a color, and backing vocals float in, as written in the lyrics."),
             ),
             rule().id("rule-sites"),
             turn("site-library", "FinalLyrics", look.library, |l| {
@@ -652,22 +716,22 @@ impl Board {
             }),
             says(
                 "told-library",
-                "最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它",
+                tr!("最先查，有就不再问别的。翻译和注音多半由 AI 补上。歌名、歌手、专辑和时长会发给它", "Checked first; if it has the lyrics, nothing else is asked. Most translations and phonetic guides are added by AI. It receives the title, artist, album, and length."),
             ),
             turn("site-amll", "AMLL", look.amll, |l| &mut l.amll),
             says(
                 "told-amll",
-                "逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词",
+                tr!("逐字时间和翻译。在本机的清单里找，只下载这首歌的歌词", "Word-by-word timing and translations. Songs are looked up in a list on this PC, and only this song’s lyrics are downloaded."),
             ),
             turn("site-lrclib", "lrclib", look.lrclib, |l| &mut l.lrclib),
             says(
                 "told-lrclib",
-                "歌曲最多。歌名、歌手、专辑和时长会发给 lrclib.net",
+                tr!("歌曲最多。歌名、歌手、专辑和时长会发给 lrclib.net", "Has the most songs. lrclib.net receives the title, artist, album, and length."),
             ),
             rule().id("rule-stays"),
             says(
                 "told-stays",
-                "歌词只留在这台电脑。按了翻译，才会交给你的 Claude",
+                tr!("歌词只留在这台电脑。按了翻译，才会交给你的 Claude", "Lyrics are kept only on this PC. They go to your Claude only when you choose to translate them."),
             ),
         ];
         menu(self.under_more(window), lines, window)
@@ -681,27 +745,41 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut acts = vec![
-            ("now", "播放", Act::Now),
-            ("after", "下一首播放", Act::Next),
-            ("last", "加到队列最后", Act::Queue),
+            ("now", tr!("播放", "Play"), Act::Now),
+            ("after", tr!("下一首播放", "Play Next"), Act::Next),
+            ("last", tr!("加到队列最后", "Add to Queue"), Act::Queue),
         ];
         if entry.opens {
-            acts.insert(1, ("mixed", "随机播放", Act::Shuffle));
+            acts.insert(1, ("mixed", tr!("随机播放", "Shuffle"), Act::Shuffle));
         }
-        acts.push(("similar", "播放类似的音乐", Act::Radio));
+        acts.push((
+            "similar",
+            tr!("播放类似的音乐", "Play Similar Music"),
+            Act::Radio,
+        ));
         if self.is_guessing() && self.is_idle() {
             // Nothing plays that it could come after.
             acts.retain(|a| a.2 != Act::Next && a.2 != Act::Queue);
         }
         if self.tube().is_some() && !entry.opens && entry.kind == Kind::Track {
             acts.push(match entry.under.as_deref() {
-                Some(HEARTS) => ("unlove", "从喜欢的歌里移除", Act::Unlove),
-                _ => ("love", "喜欢这首", Act::Love),
+                Some(HEARTS) => (
+                    "unlove",
+                    tr!("从喜欢的歌里移除", "Remove from Favorites"),
+                    Act::Unlove,
+                ),
+                _ => ("love", tr!("喜欢这首", "Add to Favorites"), Act::Love),
             });
-            acts.push(("save-to", "加到歌单…", Act::Save));
+            acts.push(("save-to", tr!("加到歌单…", "Add to Playlist…"), Act::Save));
             match entry.under.as_deref() {
-                Some(NEVERS) => acts.push(("allow", "可以再推荐这首", Act::Allow)),
-                _ if self.is_guessing() => acts.push(("never", "不再推荐这首", Act::Never)),
+                Some(NEVERS) => acts.push((
+                    "allow",
+                    tr!("可以再推荐这首", "Allow Recommending"),
+                    Act::Allow,
+                )),
+                _ if self.is_guessing() => {
+                    acts.push(("never", tr!("不再推荐这首", "Don’t Recommend"), Act::Never))
+                }
                 _ => {}
             }
         }
@@ -717,7 +795,8 @@ impl Board {
         let lines = lines.collect();
         // All of it is to be seen.
         let room = window.viewport_size();
-        let left = (at.x - px(MENU)).min(room.width - px(MENU + 8.));
+        let wide = menu_wide();
+        let left = (at.x - px(wide)).min(room.width - px(wide + 8.));
         let top = at.y.min(room.height - px(high + 8.));
         menu(point(left.max(px(8.)), top.max(px(8.))), lines, window)
     }
@@ -748,7 +827,7 @@ impl Board {
                         .border_1()
                         .border_color(theme::line())
                         .shadow(shadow(gpui::black().opacity(0.2), 6., 20.))
-                        .child(told.text.clone()),
+                        .child(told.text.to_string()),
                 ),
         )
     }
@@ -795,7 +874,7 @@ pub(super) fn menu(
         .overflow_y_scroll()
         .left(at.x)
         .top(at.y)
-        .w(px(MENU))
+        .w(px(menu_wide()))
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .children(lines)
         .into_any_element()

@@ -8,6 +8,7 @@ use ft_plugin_guest::core::blocks::{
     Align, Click, Icon, Kind, Layout, Line, Node, Progress, Stack, Style, MAX_LINES, STEPS,
 };
 use ft_plugin_guest::core::strip::{Strip, MAX_ITEMS};
+use lang::{tr, trf};
 
 use crate::player::Player;
 use crate::strip::{cut, item_id, named, progress, title};
@@ -202,7 +203,7 @@ fn rooms_key(saves: bool) -> &'static str {
 
 fn left(zone: &Zone, progress: Option<Progress>, saves: bool) -> Option<Node> {
     let playing = zone.playing.as_ref()?;
-    let place = short(&named(&zone.name, "未命名区域"), PLACE);
+    let place = short(&named(&zone.name, tr!("未命名区域", "Unnamed Zone")), PLACE);
     let toggle = || Click::Toggle(rooms_key(saves).into());
     let rooms = Node::row(
         3,
@@ -244,7 +245,7 @@ fn left(zone: &Zone, progress: Option<Progress>, saves: bool) -> Option<Node> {
             remaining: true,
         }),
         None if zone.state == State::Playing => Node::new(Kind::Row(Stack {
-            children: vec![text("直播", Style::Badge)],
+            children: vec![text(tr!("直播", "Live"), Style::Badge)],
             justify: Align::Start,
             ..Stack::default()
         })),
@@ -274,7 +275,7 @@ fn place(name: String, on: bool) -> [Node; 2] {
 /// How loud it is, as wide in every row.
 fn loud(volume: &Volume) -> Node {
     let says = match volume.muted {
-        Some(true) => "静音".into(),
+        Some(true) => tr!("静音", "Muted").into(),
         _ => volume.shown().unwrap_or_default().replace(" dB", ""),
     };
     text(cut(&says, 8), Style::Small).fixed(30)
@@ -300,9 +301,12 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
     let alone = zone.outputs.len() < 2;
     for output in zone.outputs.iter().filter(|o| ids.insert(&o.id)) {
         let id = &output.id;
-        let name = place(named(&output.name, "未命名设备"), true);
+        let name = place(
+            named(&output.name, tr!("未命名设备", "Unnamed Device")),
+            true,
+        );
         let volume = volume(output, item_id("o", id), |what| item_id(what, id));
-        let part = (!alone).then(|| capsule("移出", press("part", id)));
+        let part = (!alone).then(|| capsule(tr!("移出", "Ungroup"), press("part", id)));
         rows.push(row(name.into_iter().chain(volume).chain(part)));
     }
     let joinable = player.joinable();
@@ -315,7 +319,10 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
     for other in others.filter(|z| ids.insert(&z.id)).take(MAX_ITEMS) {
         let id = &other.id;
         let plays = other.state == State::Playing;
-        let mut children = Vec::from(place(named(&other.name, "未命名区域"), false));
+        let mut children = Vec::from(place(
+            named(&other.name, tr!("未命名区域", "Unnamed Zone")),
+            false,
+        ));
         let moves = !plays && zone.queue != Some(0);
         let mut joins = false;
         match &other.outputs[..] {
@@ -332,18 +339,18 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
             _ => children.push(text("", Style::Small).fill()),
         }
         // Taking the music elsewhere is never a press on a name, which is easily made by mistake.
-        children.extend(joins.then(|| capsule("一起播放", press("join", id))));
-        children.extend(moves.then(|| capsule("转到这里", press("move", id))));
+        children.extend(joins.then(|| capsule(tr!("一起播放", "Group"), press("join", id))));
+        children.extend(moves.then(|| capsule(tr!("转到这里", "Move Here"), press("move", id))));
         rows.push(row(children));
         if plays {
             let song = other.playing.as_ref().and_then(|p| p.lines.line1.as_ref());
             let says = match song {
-                Some(song) => cut(&format!("正在播放「{song}」"), 200),
-                None => "正在播放".into(),
+                Some(song) => cut(&trf!("正在播放「{song}」", "Playing “{song}”"), 200),
+                None => tr!("正在播放", "Playing").into(),
             };
             let says = text(says, Style::Small).fill();
             let blank = text("", Style::Small).fixed(8);
-            let show = capsule("切换", press("show", id));
+            let show = capsule(tr!("切换", "Switch"), press("show", id));
             rows.push(Node::row(6, vec![blank, says, show]).high(24));
         }
     }
@@ -355,21 +362,34 @@ fn rooms(player: &Player, zone: &Zone) -> Node {
 /// typed here is for FinalTools.
 fn lists(saving: &Saving) -> Node {
     let title = match &saving.went {
-        Went::Goes(name) => text(cut(&format!("正在加到「{name}」…"), 200), Style::Secondary),
-        Went::In(name, Added::Yes) => text(cut(&format!("✓ 已加入「{name}」"), 200), Style::Strong),
-        Went::In(name, Added::There) => {
-            text(cut(&format!("✓ 已经在「{name}」里"), 200), Style::Strong)
-        }
-        Went::No | Went::Not => text("加到歌单", Style::Secondary),
+        Went::Goes(name) => text(
+            cut(&trf!("正在加到「{name}」…", "Adding to “{name}”…"), 200),
+            Style::Secondary,
+        ),
+        Went::In(name, Added::Yes) => text(
+            cut(&trf!("✓ 已加入「{name}」", "✓ Added to “{name}”"), 200),
+            Style::Strong,
+        ),
+        Went::In(name, Added::There) => text(
+            cut(&trf!("✓ 已经在「{name}」里", "✓ Already in “{name}”"), 200),
+            Style::Strong,
+        ),
+        Went::No | Went::Not => text(tr!("加到歌单", "Add to Playlist"), Style::Secondary),
     };
     let close = key("save", Icon::Close, 24, false, true);
     let head = Node::row(6, vec![title.fill(), close]).high(24);
     let says = |says: &str| row([text(says, Style::Body)]);
     let rows = match &saving.lists {
-        Lists::Asked => vec![says("正在取你的歌单…")],
-        Lists::Failed => vec![says("没能取到你的歌单，请再试一次")],
+        Lists::Asked => vec![says(tr!("正在取你的歌单…", "Loading your playlists…"))],
+        Lists::Failed => vec![says(tr!(
+            "没能取到你的歌单，请再试一次",
+            "Couldn’t load your playlists. Try again."
+        ))],
         Lists::There(all) if all.is_empty() => {
-            vec![says("你还没有歌单，打开面板可以新建")]
+            vec![says(tr!(
+                "你还没有歌单，打开面板可以新建",
+                "No playlists yet. Create one in the panel."
+            ))]
         }
         Lists::There(all) => {
             let mut ids = HashSet::new();
@@ -379,12 +399,15 @@ fn lists(saving: &Saving) -> Node {
                 let state = |state: &str| text(state, Style::Small);
                 // One at a time: after that it is asked anew which of them have the song.
                 match (l.has, &saving.went) {
-                    (true, _) => row([name, state("✓ 已在里面")]),
-                    (false, Went::No) => row([name, state("+ 加入")]).click(press("into", &l.id)),
+                    (true, _) => row([name, state(tr!("✓ 已在里面", "✓ Added"))]),
+                    (false, Went::No) => {
+                        row([name, state(tr!("+ 加入", "+ Add"))]).click(press("into", &l.id))
+                    }
                     (false, _) => row([name]),
                 }
             });
-            let more = (all.len() > LISTS).then(|| says("其他的歌单在面板里"));
+            let more = (all.len() > LISTS)
+                .then(|| says(tr!("其他的歌单在面板里", "More playlists are in the panel")));
             own.chain(more).collect()
         }
     };
@@ -421,15 +444,15 @@ fn sung(player: &Player) -> Vec<Line> {
     for (n, line) in lines.iter_mut().enumerate() {
         if line.text.trim().is_empty() {
             line.text = match n {
-                0 => "前奏",
-                n if n == last => "尾奏",
-                _ => "间奏",
+                0 => tr!("前奏", "Intro"),
+                n if n == last => tr!("尾奏", "Outro"),
+                _ => tr!("间奏", "Interlude"),
             }
             .into();
         }
     }
     if lines.first().is_some_and(|l| l.at > 0) && lines.len() < MAX_LINES {
-        let text = "前奏".into();
+        let text = tr!("前奏", "Intro").into();
         let line = Line {
             text,
             ..Line::default()
@@ -444,8 +467,11 @@ fn wordless(player: &Player, zone: &Zone) -> Node {
     use crate::lyrics::Words;
     let album = zone.playing.as_ref().and_then(|p| p.lines.line3.as_deref());
     let says = match player.words() {
-        Some(Words::Plain(_)) => "歌词没有时间，打开面板看",
-        Some(Words::None) => "没有歌词",
+        Some(Words::Plain(_)) => tr!(
+            "歌词没有时间，打开面板看",
+            "These lyrics aren’t synced. Open the panel to read them."
+        ),
+        Some(Words::None) => tr!("没有歌词", "No lyrics"),
         _ => "",
     };
     let album = album.map(|a| text(cut(a, 200), Style::Strong));
@@ -604,7 +630,7 @@ mod tests {
 
     fn stands(player: &mut Player, signed: bool, loved: bool, lists: Option<(u64, Lists)>) {
         let saving = lists.map(|(ask, lists)| {
-            let title = "歌".into();
+            let title = String::from("歌").into();
             let went = Went::No;
             Box::new(Saving {
                 ask,
@@ -962,6 +988,71 @@ mod tests {
         let (p, _orders) = player(json!(zones));
         let all = layout(&p);
         assert!(all.progress.is_none() && texts(&all).contains(&"直播".into()));
+    }
+
+    #[test]
+    fn all_of_it_is_in_english_too() {
+        let named = |n: u32, state: &str, outputs: &[u32]| {
+            let output = |o: &u32| {
+                json!({"output_id": format!("o{o}"), "display_name": format!("Speaker {o}"),
+                    "volume": percent(30, *o == 1), "can_group_with_output_ids": ["o1", "o3"]})
+            };
+            json!({"zone_id": format!("z{n}"), "display_name": "", "state": state,
+                "outputs": outputs.iter().map(output).collect::<Vec<_>>(),
+                "now_playing": {"three_line": {"line1": "Song"}}})
+        };
+        let zones = json!([
+            named(1, "playing", &[1, 2]),
+            named(3, "paused", &[3]),
+            named(4, "playing", &[4])
+        ]);
+        let clean = |player: &Player| {
+            let all = format!("{:?}", of(player).unwrap());
+            assert!(!lang::has_chinese(&all), "{all}");
+            texts(&layout(player))
+        };
+        lang::with(lang::Lang::En, || {
+            let (mut p, _orders) = player(zones);
+            let all = clean(&p);
+            for text in [
+                "Live",
+                "Muted",
+                "Ungroup",
+                "Group",
+                "Move Here",
+                "Switch",
+                "Playing “Song”",
+                "Unnamed Zone",
+            ] {
+                assert!(all.contains(&text.into()), "{text}: {all:?}");
+            }
+            // Only a song with an end has words.
+            let mut song = named(1, "playing", &[1]);
+            song["now_playing"]["length"] = json!(200);
+            let mut all = Zones::default();
+            all.hear("Subscribed", &json!({"zones": [song]}));
+            p.news(News::Zones(all));
+            let song = p.sung().unwrap();
+            p.learn(song, Words::None);
+            assert!(clean(&p).contains(&"No lyrics".into()));
+            let strip = crate::strip::of(&p).unwrap();
+            assert!(strip.fits(0) && !lang::has_chinese(&format!("{strip:?}")));
+
+            let (source, output) = (Source::YouTube, Some("o1".into()));
+            p.news(News::Source { source, output });
+            let mut all = Zones::default();
+            all.hear("Subscribed", &json!({"zones": [named(1, "playing", &[1])]}));
+            p.news(News::Zones(all));
+            p.strip_saves = Some((1, std::time::Instant::now()));
+            stands(&mut p, true, false, Some((2, Lists::Asked)));
+            assert!(clean(&p).contains(&"Loading your playlists…".into()));
+            let own = vec![own("a", "Mix", true), own("b", "Drive", false)];
+            stands(&mut p, true, false, Some((2, Lists::There(own.into()))));
+            let all = clean(&p);
+            assert!(all.contains(&"✓ Added".into()) && all.contains(&"+ Add".into()));
+            goes(&mut p, Went::In("Drive".into(), Added::Yes));
+            assert!(clean(&p).contains(&"✓ Added to “Drive”".into()));
+        });
     }
 
     #[test]

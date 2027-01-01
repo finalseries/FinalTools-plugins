@@ -20,15 +20,15 @@ const FEW: usize = 5;
 
 pub(super) fn kind(kind: Option<Kind>) -> &'static str {
     match kind {
-        None => "最佳匹配",
-        Some(Kind::Track) => "歌曲",
-        Some(Kind::Album) => "专辑",
-        Some(Kind::Artist) => "艺术家",
-        Some(Kind::Composer) => "作曲家",
-        Some(Kind::Work) => "作品",
-        Some(Kind::Playlist) => "歌单",
-        Some(Kind::Video) => "视频",
-        Some(Kind::Other) => "其他",
+        None => tr!("最佳匹配", "Top Result"),
+        Some(Kind::Track) => tr!("歌曲", "Songs"),
+        Some(Kind::Album) => tr!("专辑", "Albums"),
+        Some(Kind::Artist) => tr!("艺术家", "Artists"),
+        Some(Kind::Composer) => tr!("作曲家", "Composers"),
+        Some(Kind::Work) => tr!("作品", "Works"),
+        Some(Kind::Playlist) => tr!("歌单", "Playlists"),
+        Some(Kind::Video) => tr!("视频", "Videos"),
+        Some(Kind::Other) => tr!("其他", "Other"),
     }
 }
 
@@ -84,7 +84,10 @@ impl Board {
                         .py(px(7.))
                         .rounded(px(8.))
                         .bg(theme::fill())
-                        .child("和 Roon 的连接断开了，正在重新连接…"),
+                        .child(tr!(
+                            "和 Roon 的连接断开了，正在重新连接…",
+                            "Lost the connection to Roon. Reconnecting…"
+                        )),
                 )
             })
             .child(body)
@@ -140,7 +143,7 @@ impl Board {
                     "clear",
                     icons::close,
                     (24., 12.),
-                    "清除",
+                    tr!("清除", "Clear"),
                     Some(clear),
                 ))
             });
@@ -163,15 +166,21 @@ impl Board {
                 "fold",
                 icons::beside,
                 (30., 17.),
-                "收起（Ctrl+Shift+M）",
+                tr!("收起（Ctrl+Shift+M）", "Collapse (Ctrl+Shift+M)"),
                 Some(fold),
             ))
-            .child(button("more", icons::more, (30., 17.), "更多", Some(more)))
+            .child(button(
+                "more",
+                icons::more,
+                (30., 17.),
+                tr!("更多", "More"),
+                Some(more),
+            ))
             .child(button(
                 "close",
                 icons::close,
                 (30., 16.),
-                "关闭",
+                tr!("关闭", "Close"),
                 Some(close),
             ))
     }
@@ -234,8 +243,8 @@ impl Board {
             .flex()
             .flex_col()
             .child(
-                heading("接下来")
-                    .when(count > 0, |d| d.child(faint(format!("{count} 首"))))
+                heading(tr!("接下来", "Queue"))
+                    .when(count > 0, |d| d.child(faint(trf!(zh: ("{count} 首"), en: ("{}", lang::count(count, "song", "songs"))))))
                     .child(div().flex_1())
                     .children(self.library_pill(cx))
                     .children(settings.map(|s| self.toggles(s, live, cx))),
@@ -261,16 +270,28 @@ impl Board {
                 let count = (left.saturating_sub(1)).max(next.len() as u64);
                 (
                     match next.is_empty() {
-                        true => {
-                            note("后面没有歌曲了", "搜索音乐，把喜欢的加进来").into_any_element()
-                        }
+                        true => note(
+                            tr!("后面没有歌曲了", "Nothing else in the queue"),
+                            tr!(
+                                "搜索音乐，把喜欢的加进来",
+                                "Search for music and add what you like."
+                            ),
+                        )
+                        .into_any_element(),
                         false => self.queue_rows(ask, items, start, live, cx),
                     },
                     count,
                 )
             }
             Some((_, Items::None)) => (
-                note("看不到播放队列", "Roon 没有给出这个区域的队列").into_any_element(),
+                note(
+                    tr!("看不到播放队列", "The queue isn’t available"),
+                    tr!(
+                        "Roon 没有给出这个区域的队列",
+                        "Roon doesn’t provide the queue of this zone."
+                    ),
+                )
+                .into_any_element(),
                 0,
             ),
             _ => (waiting().into_any_element(), 0),
@@ -306,7 +327,7 @@ impl Board {
                 let right = item.length.filter(|l| *l > 0.).map(time);
                 let picture = board.small(item.image.as_ref());
                 let acts = live.then(|| vec![board.go("play-from", n, play).into_any_element()]);
-                let title = title.unwrap_or("未知曲目".into());
+                let title = title.unwrap_or(tr!("未知曲目", "Unknown Track").into());
                 // Under the lists they are not what the keys are for.
                 let chosen = board.chosen == Some(n) && !board.in_lists();
                 board
@@ -381,9 +402,9 @@ impl Board {
     ) -> impl IntoElement {
         let (on, of) = (now.shuffle, (icons::shuffle, size));
         let words = if on {
-            "随机播放：开"
+            tr!("随机播放：开", "Shuffle: On")
         } else {
-            "随机播放"
+            tr!("随机播放", "Shuffle")
         };
         self.toggle("shuffle", of, on, words, "shuffle", (!on).into(), live, cx)
     }
@@ -396,9 +417,23 @@ impl Board {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let (of, words, to) = match now.again {
-            Again::Disabled => (icons::again, "循环播放", "loop"),
-            Again::Loop => (icons::again, "正在循环全部，按一下只循环这一首", "loop_one"),
-            Again::LoopOne => (icons::again_one, "正在循环这一首，按一下关闭", "disabled"),
+            Again::Disabled => (icons::again, tr!("循环播放", "Repeat"), "loop"),
+            Again::Loop => (
+                icons::again,
+                tr!(
+                    "正在循环全部，按一下只循环这一首",
+                    "Repeating all. Click to repeat only this song"
+                ),
+                "loop_one",
+            ),
+            Again::LoopOne => (
+                icons::again_one,
+                tr!(
+                    "正在循环这一首，按一下关闭",
+                    "Repeating this song. Click to turn off"
+                ),
+                "disabled",
+            ),
         };
         let on = now.again != Again::Disabled;
         self.toggle("loop", (of, size), on, words, "loop", to.into(), live, cx)
@@ -413,10 +448,22 @@ impl Board {
     ) -> impl IntoElement {
         let on = now.radio;
         let words = match (self.tube().is_some(), on) {
-            (false, true) => "Roon Radio：开。队列播完后继续放类似的音乐",
-            (false, false) => "Roon Radio：队列播完后继续放类似的音乐",
-            (true, true) => "相似音乐：开。队列播完后继续放类似的音乐",
-            (true, false) => "队列播完后继续放类似的音乐",
+            (false, true) => tr!(
+                "Roon Radio：开。队列播完后继续放类似的音乐",
+                "Roon Radio: On. Similar music keeps playing when the queue ends"
+            ),
+            (false, false) => tr!(
+                "Roon Radio：队列播完后继续放类似的音乐",
+                "Roon Radio: Keep playing similar music when the queue ends"
+            ),
+            (true, true) => tr!(
+                "相似音乐：开。队列播完后继续放类似的音乐",
+                "Similar Music: On. Similar music keeps playing when the queue ends"
+            ),
+            (true, false) => tr!(
+                "队列播完后继续放类似的音乐",
+                "Keep playing similar music when the queue ends"
+            ),
         };
         self.toggle("radio", of, on, words, "auto_radio", (!on).into(), live, cx)
     }
@@ -449,7 +496,7 @@ impl Board {
             .bg(tint.color)
             .hover(|s| s.opacity(0.88))
             .active(|s| s.opacity(0.7))
-            .tooltip(tip("播放"))
+            .tooltip(tip(tr!("播放", "Play")))
             .child(icon(icons::play, 14., tint.on))
             .on_click(move |e, window, cx| {
                 cx.stop_propagation();
@@ -466,9 +513,9 @@ impl Board {
         press: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
     ) -> impl IntoElement {
         let (of, words) = match main {
-            Some(icons::pause) => (icons::pause, "暂停"),
-            Some(icons::stop) => (icons::stop, "停止"),
-            _ => (icons::play, "播放"),
+            Some(icons::pause) => (icons::pause, tr!("暂停", "Pause")),
+            Some(icons::stop) => (icons::stop, tr!("停止", "Stop")),
+            _ => (icons::play, tr!("播放", "Play")),
         };
         div()
             .id(("play", n))
@@ -524,7 +571,7 @@ impl Board {
             false => button
                 .hover(|s| s.bg(tint.color.opacity(0.32)))
                 .active(|s| s.opacity(0.6))
-                .tooltip(tip("加到队列最后"))
+                .tooltip(tip(tr!("加到队列最后", "Add to Queue")))
                 .on_click(add),
         }
     }
@@ -658,12 +705,18 @@ impl Board {
                 id,
                 icons::up_next,
                 (30., 17.),
-                "下一首播放",
+                tr!("下一首播放", "Play Next"),
                 Some(act(Act::Next)),
             );
             acts.push(div().id((id, n)).child(next).into_any_element());
         }
-        let more = button("entry-more", icons::more, (30., 17.), "更多", Some(menu));
+        let more = button(
+            "entry-more",
+            icons::more,
+            (30., 17.),
+            tr!("更多", "More"),
+            Some(menu),
+        );
         acts.push(div().id(("entry-more", n)).child(more).into_any_element());
         let play = {
             let entries = entries.clone();
@@ -729,18 +782,31 @@ impl Board {
                 (true, _) => waiting().into_any_element(),
                 (_, true) => {
                     let how = match self.tube() {
-                        None => "Roon 没有回答，按 Enter 再试一次",
-                        Some(_) => "YouTube 没有回答，按 Enter 再试一次",
+                        None => tr!(
+                            "Roon 没有回答，按 Enter 再试一次",
+                            "Roon didn’t respond. Press Enter to try again."
+                        ),
+                        Some(_) => tr!(
+                            "YouTube 没有回答，按 Enter 再试一次",
+                            "YouTube didn’t respond. Press Enter to try again."
+                        ),
                     };
-                    note("没能搜索", how).into_any_element()
+                    note(tr!("没能搜索", "Couldn’t search"), how).into_any_element()
                 }
                 _ if !found.sections.is_empty() => {
                     let what = kind(self.panel.as_ref().and_then(|p| p.only));
-                    let none = format!("没有找到叫「{}」的{what}", found.text);
-                    note(&none, "看看「全部」里有什么").into_any_element()
+                    let none = trf!(
+                        zh: ("没有找到叫「{}」的{what}", found.text),
+                        en: ("No results in {what} for “{}”", found.text)
+                    );
+                    note(&none, tr!("看看「全部」里有什么", "See what’s in All."))
+                        .into_any_element()
                 }
-                _ => note(&format!("没有找到「{}」", found.text), "换个关键词试试")
-                    .into_any_element(),
+                _ => note(
+                    &trf!("没有找到「{}」", "No results for “{}”", found.text),
+                    tr!("换个关键词试试", "Try other words."),
+                )
+                .into_any_element(),
             };
         }
         let entries = Arc::new(
@@ -771,7 +837,7 @@ impl Board {
                             .text_color(tint.color)
                             .hover(|s| s.bg(theme::fill()))
                             .on_click(all)
-                            .child("全部"),
+                            .child(tr!("全部", "All")),
                     )
                 });
             let top = at as f32 * HEAD + n as f32 * ROW;
@@ -825,11 +891,17 @@ impl Board {
             board.chosen = None;
             cx.notify();
         });
-        let back = button("back", icons::back, (30., 18.), "返回", Some(back));
+        let back = button(
+            "back",
+            icons::back,
+            (30., 18.),
+            tr!("返回", "Back"),
+            Some(back),
+        );
         // At YouTube there is nothing to play then either.
         let silent = opened.entries.is_empty() && !opened.busy && self.tube().is_some();
         let head = match &opened.of {
-            None if opened.own => titled("我的歌单", back),
+            None if opened.own => titled(tr!("我的歌单", "My Playlists"), back),
             None => titled(kind(opened.kind), back),
             Some(of) => {
                 let picture = self.small(of.image.as_ref());
@@ -870,7 +942,7 @@ impl Board {
                             "mix",
                             icons::shuffle,
                             (30., 17.),
-                            "随机播放",
+                            tr!("随机播放", "Shuffle"),
                             Some(shuffle),
                         ))
                         .child(self.go("play-all", 0, play))
@@ -883,19 +955,37 @@ impl Board {
             (true, true, _) => waiting().into_any_element(),
             (true, _, true) => {
                 let how = match self.tube() {
-                    None => "Roon 没有回答，返回后再试一次",
-                    Some(_) => "YouTube 没有回答，返回后再试一次",
+                    None => tr!(
+                        "Roon 没有回答，返回后再试一次",
+                        "Roon didn’t respond. Go back and try again."
+                    ),
+                    Some(_) => tr!(
+                        "YouTube 没有回答，返回后再试一次",
+                        "YouTube didn’t respond. Go back and try again."
+                    ),
                 };
-                note("没能打开", how).into_any_element()
+                note(tr!("没能打开", "Couldn’t open this"), how).into_any_element()
             }
             (true, ..) if opened.own => {
-                let how = "在 YouTube Music 里建立或收藏的歌单会显示在这里";
-                note("还没有歌单", how).into_any_element()
+                let how = tr!(
+                    "在 YouTube Music 里建立或收藏的歌单会显示在这里",
+                    "Playlists you create or save in YouTube Music appear here."
+                );
+                note(tr!("还没有歌单", "No playlists yet"), how).into_any_element()
             }
-            (true, ..) if self.tube().is_some() => {
-                note("里面没有歌", "在 YouTube Music 里加入的歌会显示在这里").into_any_element()
-            }
-            (true, ..) => note("里面没有内容", "可以直接播放").into_any_element(),
+            (true, ..) if self.tube().is_some() => note(
+                tr!("里面没有歌", "No songs in it"),
+                tr!(
+                    "在 YouTube Music 里加入的歌会显示在这里",
+                    "Songs you add in YouTube Music appear here."
+                ),
+            )
+            .into_any_element(),
+            (true, ..) => note(
+                tr!("里面没有内容", "Nothing in it"),
+                tr!("可以直接播放", "You can still play it."),
+            )
+            .into_any_element(),
             _ => {
                 let floats = self.has_foot();
                 let list = self.rows_at().0.borrow().base_handle.clone();
@@ -952,17 +1042,34 @@ impl Board {
             // It is there in a moment.
             _ if self.tube().is_some() => waiting().into_any_element(),
             View::Zones(zones) if !zones.all.is_empty() => self.zones(&zones, cx),
-            View::Zones(_) => {
-                note("没有播放区域", "在 Roon 的「设置 → 音频」里启用一个音箱").into_any_element()
-            }
-            View::Looking | View::Lost(_) => {
-                note("正在连接 Roon Server…", "第一次可能要几秒").into_any_element()
-            }
+            View::Zones(_) => note(
+                tr!("没有播放区域", "No zones"),
+                tr!(
+                    "在 Roon 的「设置 → 音频」里启用一个音箱",
+                    "Enable a speaker in Roon under Settings → Audio."
+                ),
+            )
+            .into_any_element(),
+            View::Looking | View::Lost(_) => note(
+                tr!("正在连接 Roon Server…", "Connecting to Roon Server…"),
+                tr!("第一次可能要几秒", "The first time may take a few seconds."),
+            )
+            .into_any_element(),
             View::Waiting(server) => {
-                let on = format!("打开 Roon，在「设置 → 扩展」里启用 FinalTools（{server}）");
-                note("还差一步", &on).into_any_element()
+                let on = trf!(
+                    "打开 Roon，在「设置 → 扩展」里启用 FinalTools（{server}）",
+                    "Open Roon and enable FinalTools under Settings → Extensions ({server})."
+                );
+                note(tr!("还差一步", "One more step"), &on).into_any_element()
             }
-            View::Refused(why) => note("Roon Server 拒绝了连接", &why).into_any_element(),
+            View::Refused(why) => note(
+                tr!(
+                    "Roon Server 拒绝了连接",
+                    "Roon Server refused the connection"
+                ),
+                &why,
+            )
+            .into_any_element(),
             View::Found { servers, failed } => self.servers(servers, failed, cx),
         }
     }
@@ -979,7 +1086,7 @@ impl Board {
                 n,
                 icons::speaker,
                 &zone.name,
-                &song.unwrap_or("未在播放".into()),
+                &song.unwrap_or(tr!("未在播放", "Not playing").into()),
             )
             .on_click(choose)
         };
@@ -989,7 +1096,7 @@ impl Board {
             .min_h_0()
             .overflow_y_scroll()
             .px(px(12.))
-            .child(heading("在哪里播放？").mx(px(-12.)))
+            .child(heading(tr!("在哪里播放？", "Where do you want to play?")).mx(px(-12.)))
             .children(zones.all.iter().enumerate().map(row))
             .into_any_element()
     }
@@ -1002,8 +1109,15 @@ impl Board {
     ) -> AnyElement {
         let none = servers.is_empty();
         let words = match (&failed, none) {
-            (Some(address), _) => format!("{address} 没有回应，请检查地址"),
-            (None, true) => "请确认 Roon Server 开着，并且和这台电脑在同一个网络".into(),
+            (Some(address), _) => trf!(
+                "{address} 没有回应，请检查地址",
+                "{address} didn’t respond. Check the address."
+            ),
+            (None, true) => tr!(
+                "请确认 Roon Server 开着，并且和这台电脑在同一个网络",
+                "Make sure Roon Server is running and on the same network as this PC."
+            )
+            .into(),
             (None, false) => String::new(),
         };
         let row = |(n, server): (usize, Server)| {
@@ -1027,9 +1141,9 @@ impl Board {
             .px(px(12.))
             .child(
                 heading(if none {
-                    "没有找到 Roon Server"
+                    tr!("没有找到 Roon Server", "No Roon Server found")
                 } else {
-                    "选择 Roon Server"
+                    tr!("选择 Roon Server", "Choose a Roon Server")
                 })
                 .mx(px(-12.)),
             )
@@ -1039,7 +1153,7 @@ impl Board {
             })
             // There it is typed in FinalTools' box.
             .when(self.panel.is_some(), |d| {
-                let how = "也可以在上面的输入框里写它的地址，例如 192.168.1.10，再按 Enter";
+                let how = tr!("也可以在上面的输入框里写它的地址，例如 192.168.1.10，再按 Enter", "You can also type its address in the input box above, such as 192.168.1.10, and press Enter.");
                 let how = div().px(px(8.)).pt(px(14.)).child(how);
                 d.child(how.text_color(theme::soft()))
             })
@@ -1072,7 +1186,7 @@ impl Board {
                                 .text_color(tint.on)
                                 .hover(|s| s.opacity(0.9))
                                 .on_click(connect)
-                                .child("连接"),
+                                .child(tr!("连接", "Connect")),
                         ),
                 )
             })
@@ -1089,23 +1203,29 @@ impl Board {
         });
         let tint = self.tint();
         let names = [
-            (Press::Play, "key-play", "播放 / 暂停"),
-            (Press::Previous, "key-previous", "上一首"),
-            (Press::Next, "key-next", "下一首"),
+            (Press::Play, "key-play", tr!("播放 / 暂停", "Play / Pause")),
+            (Press::Previous, "key-previous", tr!("上一首", "Previous")),
+            (Press::Next, "key-next", tr!("下一首", "Next")),
         ];
         let line = |(press, id, name): (Press, &'static str, &'static str)| {
             let sets = self.setting == Some(press);
             let keys = known.as_ref().map(|k| k.0.of(press).to_string());
             let taken = known.as_ref().is_some_and(|k| k.1.contains(&press));
             let words = match (&keys, sets) {
-                (_, true) => "按下快捷键…".to_string(),
+                (_, true) => tr!("按下快捷键…", "Press a shortcut…").to_string(),
                 (Some(keys), _) if !keys.is_empty() => keys.clone(),
-                _ => "设置".into(),
+                _ => tr!("设置", "Set").into(),
             };
             let below = match self.wrong {
-                Some(wrong) if sets => wrong,
-                _ if sets => "按 Backspace 清除，按 Esc 取消",
-                _ if taken => "别的程序已经在用，换一个",
+                Some(wrong) if sets => wrong.s(),
+                _ if sets => tr!(
+                    "按 Backspace 清除，按 Esc 取消",
+                    "Press Backspace to clear, or Esc to cancel"
+                ),
+                _ if taken => tr!(
+                    "别的程序已经在用，换一个",
+                    "Another app is using this shortcut. Choose a different one"
+                ),
                 _ => "",
             };
             let may = keys.is_some();
@@ -1169,7 +1289,7 @@ impl Board {
                     .text_color(tint.color)
                     .hover(|s| s.bg(theme::fill()))
                     .on_click(fill)
-                    .child("使用推荐按键"),
+                    .child(tr!("使用推荐按键", "Use Suggested Shortcuts")),
             )
         });
         div()
@@ -1177,8 +1297,8 @@ impl Board {
             .px(px(12.))
             .child(
                 titled(
-                    "全局快捷键",
-                    button("back", icons::back, (30., 18.), "返回", Some(back)),
+                    tr!("全局快捷键", "Global Shortcuts"),
+                    button("back", icons::back, (30., 18.), tr!("返回", "Back"), Some(back)),
                 )
                 .mx(px(-12.)),
             )
@@ -1191,7 +1311,7 @@ impl Board {
                     .text_size(px(12.))
                     .line_height(px(19.))
                     .text_color(theme::soft())
-                    .child("在别的程序里也能用，这个窗口关着也可以。控制的是最后显示的播放区域。"),
+                    .child(tr!("在别的程序里也能用，这个窗口关着也可以。控制的是最后显示的播放区域。", "These work in other apps too, even when this window is closed. They control the zone shown last.")),
             )
             .child(
                 div()
@@ -1201,7 +1321,7 @@ impl Board {
                     .line_height(px(19.))
                     .text_color(theme::soft())
                     .child(
-                        "键盘和耳机上的播放、上一首、下一首键不用设置，在这台电脑上放歌时就能用。",
+                        tr!("键盘和耳机上的播放、上一首、下一首键不用设置，在这台电脑上放歌时就能用。", "The play, previous, and next keys on keyboards and headphones need no setup and work while this PC plays music."),
                     ),
             )
             .into_any_element()

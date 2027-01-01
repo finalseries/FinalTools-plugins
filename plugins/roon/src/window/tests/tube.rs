@@ -6,6 +6,7 @@ use own_window::hosted::LARGE;
 use super::panel::{place, press};
 use super::*;
 use crate::core::library::CLAUDES;
+use crate::finder::Kind;
 use crate::link::Target;
 use crate::stage::Nest;
 use crate::tube::tv::Unlinked;
@@ -317,6 +318,66 @@ fn the_own_lists_are_there_for_who_signed_in(cx: &mut TestAppContext) {
     assert!(there("lists-sign", cx) && board.update(cx, |b, _| b.lists.depth() == 0));
     from(Source::Roon, &t, &board, cx);
     assert!(!there("next-bar", cx));
+}
+
+#[gpui::test]
+fn in_another_language_the_site_is_asked_anew(cx: &mut TestAppContext) {
+    let (mut t, board, cx) = tube(cx);
+    lock(&t.library).own = vec![("夜里听", "2 首", "1")];
+    zoned("playing", true, &mut t, &board, cx);
+    stands(signed(), &t, &board, cx);
+    click("tab-lists", cx);
+    let own = |b: &mut Board| b.lists.opened().is_some_and(|o| o.own && !o.busy);
+    until(&board, cx, own);
+    board.update(cx, |b, cx| b.search_for("周杰伦".into(), cx));
+    let found = |b: &mut Board| b.finder.found().is_some_and(|f| !f.busy);
+    until(&board, cx, found);
+    // One of the lists is open, and so is something that was found.
+    board.update(cx, |b, cx| {
+        let sections = b.finder.found().unwrap().sections;
+        let albums = sections.iter().find(|s| s.kind == Some(Kind::Album));
+        let list = b.lists.opened().unwrap().entries[0].clone();
+        let output = b.player().output().unwrap().to_string();
+        b.finder.open(&albums.unwrap().entries[0], &output);
+        b.lists.open(&list, &output);
+        b.chosen = Some(1);
+        cx.notify();
+    });
+    let open = |b: &mut Board| {
+        let read = |f: &Finder| f.opened().is_some_and(|o| !o.busy && !o.entries.is_empty());
+        read(&b.finder) && read(&b.lists)
+    };
+    until(&board, cx, open);
+    lock(&t.library).searched.clear();
+    board.update(cx, Board::relabel);
+    until(&board, cx, |b| found(b) && open(b));
+    board.update(cx, |b, _| {
+        assert_eq!((b.finder.depth(), b.lists.depth()), (1, 2));
+    });
+    let mut searched = lock(&t.library).searched.clone();
+    searched.sort();
+    searched.dedup();
+    assert_eq!(searched, [LIBRARY, "周杰伦"]);
+}
+
+#[gpui::test]
+fn what_is_typed_and_selected_stays_in_another_language(cx: &mut TestAppContext) {
+    let (_t, board, cx) = tube(cx);
+    let fields = |b: &Board| [b.search.clone(), b.address.clone()];
+    let before = board.update(cx, |b, _| fields(b));
+    board.update(cx, |b, cx| {
+        b.wrong = over::combo(&gpui::Modifiers::default(), "p").err();
+        b.search.update(cx, |f, cx| f.set("周杰伦", cx));
+    });
+    lang::with(lang::Lang::En, || {
+        board.update(cx, Board::relabel);
+        board.update(cx, |b, cx| {
+            assert!(fields(b) == before, "the fields are the same ones");
+            assert_eq!(b.search.read(cx).text(), "周杰伦");
+            let why = b.wrong.expect("why a key cannot be used is still said");
+            assert!(!lang::has_chinese(&why));
+        });
+    });
 }
 
 #[gpui::test]
@@ -1041,7 +1102,7 @@ fn a_song_that_was_found_is_played_by_two_presses(cx: &mut TestAppContext) {
 }
 
 fn saves(ask: u64, lists: Lists) -> Standing {
-    let title = "晴天".into();
+    let title = String::from("晴天").into();
     Standing {
         saving: Some(Box::new(Saving {
             ask,
@@ -1357,7 +1418,7 @@ fn what_goes_into_a_list_or_does_not_play_brings_no_words(cx: &mut TestAppContex
     // What was chosen did not come, and something else plays later.
     again(&mut t, cx);
     click_twice("row-1", cx);
-    let (text, wrong) = ("放不了".into(), true);
+    let (text, wrong) = (String::from("放不了").into(), true);
     board.update(cx, |b, cx| b.say(Told { text, wrong }, cx));
     zoned("playing", true, &mut t, &board, cx);
     assert_eq!(tab(&board, cx), Tab::Next);

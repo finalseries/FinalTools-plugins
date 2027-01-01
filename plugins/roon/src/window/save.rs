@@ -59,7 +59,7 @@ impl Board {
             .rounded(px(8.))
             .hover(|s| s.bg(theme::fill()))
             .active(|s| s.opacity(0.6))
-            .tooltip(tip_of("save", "加到歌单"))
+            .tooltip(tip_of("save", tr!("加到歌单", "Add to Playlist")))
             .on_click(press)
             .child(icon(icons::save, 19., theme::soft()));
         Some(save)
@@ -130,7 +130,11 @@ impl Board {
             .px(px(8.))
             .pt(px(4.))
             .pb(px(2.))
-            .child(div().font_weight(FontWeight::SEMIBOLD).child("加到歌单"))
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr!("加到歌单", "Add to Playlist")),
+            )
             .child(small(&saving.title));
         let body = match naming {
             Some(name) => self.name_field(&name, cx),
@@ -179,15 +183,29 @@ impl Board {
                         .bg(theme::fill())
                         .child(icon(icons::plus, 18., theme::soft())),
                 )
-                .child("新建歌单")
+                .child(tr!("新建歌单", "New Playlist"))
         });
         let small_window = self.panel.is_none();
         let lists = match &saving.lists {
-            Lists::Asked => says("正在取你的歌单…").into_any_element(),
-            Lists::Failed => says("没能取到你的歌单，请关掉再试一次").into_any_element(),
+            Lists::Asked => {
+                says(tr!("正在取你的歌单…", "Loading your playlists…")).into_any_element()
+            }
+            Lists::Failed => says(tr!(
+                "没能取到你的歌单，请关掉再试一次",
+                "Couldn’t load your playlists. Close this and try again."
+            ))
+            .into_any_element(),
             Lists::There(lists) if lists.is_empty() => match small_window {
-                true => says("你还没有歌单，打开面板可以新建").into_any_element(),
-                false => says("你还没有歌单，新建一个吧").into_any_element(),
+                true => says(tr!(
+                    "你还没有歌单，打开面板可以新建",
+                    "No playlists yet. Create one in the panel."
+                ))
+                .into_any_element(),
+                false => says(tr!(
+                    "你还没有歌单，新建一个吧",
+                    "No playlists yet. Create your first one."
+                ))
+                .into_any_element(),
             },
             Lists::There(lists) => {
                 let lines: Vec<_> = lists
@@ -227,7 +245,7 @@ impl Board {
             // It is there, and once is enough.
             true => line
                 .text_color(theme::soft())
-                .child(faint("已在里面"))
+                .child(faint(tr!("已在里面", "Added")))
                 .child(icon(icons::tick, 16., color)),
             false => line.hover(|s| s.bg(theme::fill())).on_click(press),
         }
@@ -256,7 +274,9 @@ impl Board {
             .border_color(tint.color.opacity(0.7))
             .child(match some {
                 true => div().truncate().child(name.to_string()),
-                false => div().text_color(theme::soft()).child("新歌单的名字"),
+                false => div()
+                    .text_color(theme::soft())
+                    .child(tr!("新歌单的名字", "Playlist name")),
             });
         let line = div().flex().items_center().gap(px(6.)).pr(px(6.));
         div()
@@ -265,12 +285,12 @@ impl Board {
                     "save-back",
                     icons::back,
                     (28., 16.),
-                    "返回",
+                    tr!("返回", "Back"),
                     Some(back),
                 ))
                 .child(field)
                 .child(
-                    pill("save-make", "新建并加入")
+                    pill("save-make", tr!("新建并加入", "Create and Add"))
                         .bg(tint.color.opacity(0.17))
                         .text_color(tint.color)
                         .when(!some, |d| d.opacity(0.4))
@@ -282,8 +302,14 @@ impl Board {
                     .pl(px(36.))
                     .pt(px(8.))
                     .pb(px(6.))
-                    .child(small("在 FinalTools 的输入框里打名字，按回车"))
-                    .child(small("新歌单只有你自己看得到")),
+                    .child(small(tr!(
+                        "在 FinalTools 的输入框里打名字，按回车",
+                        "Type a name in the FinalTools input box and press Enter."
+                    )))
+                    .child(small(tr!(
+                        "新歌单只有你自己看得到",
+                        "Only you can see the new playlist."
+                    ))),
             )
             .into_any_element()
     }

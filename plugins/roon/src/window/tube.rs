@@ -42,7 +42,8 @@ impl Board {
         cx.notify();
     }
 
-    /// Another source answers from here on.
+    /// Another source answers from here on, and nothing of the one before is kept. Another language is less than that: what is
+    /// open stays open and is read once more ([`Board::relabel`]).
     pub(super) fn follow_source(&mut self, cx: &gpui::App) {
         let source = self.player().source();
         if std::mem::replace(&mut self.source, source) == source {
@@ -70,8 +71,8 @@ impl Board {
     /// The person's own lists, or the way to them, in the small window.
     pub(super) fn library_pill(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let words = match self.tube()? {
-            Standing { signing: true, .. } => "正在登录…",
-            _ => "我的歌单",
+            Standing { signing: true, .. } => tr!("正在登录…", "Signing in…"),
+            _ => tr!("我的歌单", "My Playlists"),
         };
         let open = cx.listener(|board, _: &ClickEvent, window, cx| board.library(window, cx));
         Some(pill("library", words).on_click(open))
@@ -106,23 +107,41 @@ impl Board {
                 tv: None,
                 ..
             } => Some(match (ad.left, ad.nth) {
-                (Some(left), _) if short => format!("广告 {left} 秒").into(),
-                (Some(left), Some((n, of))) => {
-                    format!("兼容模式的广告 {n}/{of}，还有 {left} 秒").into()
-                }
-                (Some(left), None) => format!("兼容模式的广告，还有 {left} 秒").into(),
-                (None, _) if short => "兼容模式的广告".into(),
-                (None, _) => "兼容模式会放广告，之后就是这首歌".into(),
+                (Some(left), _) if short => trf!("广告 {left} 秒", "Ad: {left} s").into(),
+                (Some(left), Some((n, of))) => trf!(
+                    "兼容模式的广告 {n}/{of}，还有 {left} 秒",
+                    "Ad {n} of {of} in compatibility mode, {left} s left"
+                )
+                .into(),
+                (Some(left), None) => trf!(
+                    "兼容模式的广告，还有 {left} 秒",
+                    "Ad in compatibility mode, {left} s left"
+                )
+                .into(),
+                (None, _) if short => tr!("兼容模式的广告", "Ad in compatibility mode").into(),
+                (None, _) => tr!(
+                    "兼容模式会放广告，之后就是这首歌",
+                    "Compatibility mode plays ads. Your song is next"
+                )
+                .into(),
             }),
-            Standing { ad: Some(_), .. } => Some("广告之后就是这首歌".into()),
+            Standing { ad: Some(_), .. } => {
+                Some(tr!("广告之后就是这首歌", "Your song plays after the ad").into())
+            }
             Standing {
                 fetches: Some(part),
                 ..
-            } => Some(format!("第一次使用，正在下载播放组件 {part}%").into()),
+            } => Some(
+                trf!(
+                    "第一次使用，正在下载播放组件 {part}%",
+                    "Downloading playback components for first use: {part}%"
+                )
+                .into(),
+            ),
             Standing { tv: Some(_), .. } if zone.state == State::Loading => {
-                Some("正在电视上打开…".into())
+                Some(tr!("正在电视上打开…", "Opening on the TV…").into())
             }
-            _ if zone.state == State::Loading => Some("正在准备…".into()),
+            _ if zone.state == State::Loading => Some(tr!("正在准备…", "Getting ready…").into()),
             _ => playing.length.is_none().then_some("".into()),
         }
     }
@@ -140,16 +159,21 @@ impl Board {
             pill.on_click(press)
         };
         let skip = match ad.waits {
-            _ if ad.skips => Some(order("skip-ad", "跳过广告", Order::Skip)),
+            _ if ad.skips => Some(order("skip-ad", tr!("跳过广告", "Skip Ad"), Order::Skip)),
             Some(waits) => {
-                let words = format!("{waits} 秒后可跳过");
+                let words = trf!("{waits} 秒后可跳过", "Skip in {waits} s");
                 let soon = flat("skip-soon", words).h(px(22.));
                 Some(soon.text_color(theme::soft()).opacity(0.7))
             }
             None => None,
         };
-        let back = (now.compat && now.tv.is_none())
-            .then(|| order("no-ads", "换回默认方式", Order::Compat(false)));
+        let back = (now.compat && now.tv.is_none()).then(|| {
+            order(
+                "no-ads",
+                tr!("换回默认方式", "Use Standard Mode"),
+                Order::Compat(false),
+            )
+        });
         // An empty one would still take the room beside the words.
         (skip.is_some() || back.is_some()).then(|| {
             let line = div().flex_none().flex().items_center().gap(px(6.));
@@ -176,15 +200,23 @@ impl Board {
             pill(id, words).on_click(press)
         };
         let (words, way) = if compat {
-            ("默认模式", Order::Compat(false))
+            (tr!("默认模式", "Use Standard Mode"), Order::Compat(false))
         } else {
-            ("这次用兼容模式", Order::CompatOnce)
+            (
+                tr!("这次用兼容模式", "Use Compatibility Mode Once"),
+                Order::CompatOnce,
+            )
         };
         let other = match tv {
-            Some(_) => order("play-here", "在这台电脑上放", Order::Place(None), cx),
+            Some(_) => order(
+                "play-here",
+                tr!("在这台电脑上放", "Play on This PC"),
+                Order::Place(None),
+                cx,
+            ),
             None => order("other-way", words, way, cx),
         };
-        let again = order("retry", "重试", Order::Retry, cx);
+        let again = order("retry", tr!("重试", "Try Again"), Order::Retry, cx);
         let line = div().w_full().flex().justify_center().gap(px(8.));
         let line = line.child(other).child(again);
         Some(line.into_any_element())
@@ -200,8 +232,11 @@ impl Board {
         });
         let line = div().flex_none().w_full().pb(px(24.)).flex().flex_col();
         let line = line.items_center().gap(px(8.));
-        let line = line.child(faint("没有 Roon 也可以听"));
-        let way = pill("to-youtube", "改听 YouTube").on_click(turn);
+        let line = line.child(faint(tr!(
+            "没有 Roon 也可以听",
+            "You can listen without Roon, too"
+        )));
+        let way = pill("to-youtube", tr!("改听 YouTube", "Use YouTube")).on_click(turn);
         Some(line.child(way).into_any_element())
     }
 }

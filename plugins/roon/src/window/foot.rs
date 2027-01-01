@@ -153,7 +153,7 @@ impl Board {
     fn foot_song(&self, zone: &Zone, cx: &mut Context<Self>) -> impl IntoElement {
         let lines = zone.playing.as_ref().map(|p| &p.lines);
         let title = lines.and_then(|l| l.line1.clone());
-        let title = title.unwrap_or("未知曲目".into());
+        let title = title.unwrap_or(tr!("未知曲目", "Unknown Track").into());
         let by = lines.and_then(|l| l.line2.clone()).unwrap_or_default();
         let on_tv = matches!(self.tube(), Some(Standing { tv: Some(_), .. }));
         let picture = self.covers.large().map(|l| l.picture.clone());
@@ -174,7 +174,7 @@ impl Board {
             .cursor_pointer()
             .hover(|s| s.bg(theme::fill()))
             .active(|s| s.opacity(0.72))
-            .tooltip(tip("回到播放器"))
+            .tooltip(tip(tr!("回到播放器", "Back to Player")))
             .on_click(back)
             .child(cover(picture, 38., 10.))
             .child(
@@ -205,9 +205,9 @@ impl Board {
     fn foot_keys(&self, zone: &Zone, live: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let main = zone.main().filter(|_| live);
         let (of, words) = match main {
-            Some("pause") => (icons::pause, "暂停"),
-            Some("stop") => (icons::stop, "停止"),
-            _ => (icons::play, "播放"),
+            Some("pause") => (icons::pause, tr!("暂停", "Pause")),
+            Some("stop") => (icons::stop, tr!("停止", "Stop")),
+            _ => (icons::play, tr!("播放", "Play")),
         };
         let control = |what: &'static str| {
             cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| {
@@ -227,11 +227,17 @@ impl Board {
                 "foot-previous",
                 icons::previous,
                 (28., 18.),
-                "上一首",
+                tr!("上一首", "Previous"),
                 previous,
             ))
             .child(button("foot-main", of, (28., 24.), words, main))
-            .child(button("foot-next", icons::next, (28., 18.), "下一首", next))
+            .child(button(
+                "foot-next",
+                icons::next,
+                (28., 18.),
+                tr!("下一首", "Next"),
+                next,
+            ))
     }
 
     /// How far it is, or what there is to say instead.
@@ -251,7 +257,7 @@ impl Board {
         let Some((at, length, wind)) = self.wind(Some(zone), live, look, cx) else {
             let dot = div().size(px(6.)).rounded_full().bg(theme::live());
             let line = line.text_size(px(11.)).text_color(theme::live());
-            return line.child(dot).child("直播");
+            return line.child(dot).child(tr!("直播", "Live"));
         };
         let beside = |seconds: String| {
             div()
@@ -296,7 +302,7 @@ impl Board {
                         .flex_none()
                         .child(self.all_volumes(None, several, live, cx)),
                 )
-                .child(faint(format!("{} 个音箱", several.len())).flex_none()),
+                .child(faint(super::panel::speakers(several.len())).flex_none()),
         };
         let back = cx.listener(|board, _: &ClickEvent, _, cx| board.go_aside(true, cx));
         div()
@@ -311,7 +317,7 @@ impl Board {
                 "foot-open",
                 icons::open,
                 (30., 17.),
-                "回到播放器",
+                tr!("回到播放器", "Back to Player"),
                 Some(back),
             ))
     }

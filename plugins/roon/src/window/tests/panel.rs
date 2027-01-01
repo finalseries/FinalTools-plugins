@@ -7,6 +7,7 @@ use gpui::Keystroke;
 use own_window::hosted::LARGE;
 
 use super::*;
+use crate::finder::Kind;
 use crate::kept::Look;
 use crate::lyrics::sheet::{Behind, By, Sheet, Site, Verse};
 use crate::lyrics::translate::Asked;
@@ -724,4 +725,53 @@ fn with_a_page_for_the_settings_the_menu_has_none(cx: &mut TestAppContext) {
     click("screens", cx);
     assert!(cx.debug_bounds("told-screens").is_some());
     assert!(cx.debug_bounds("under-first").is_none());
+}
+
+#[gpui::test]
+fn what_is_open_follows_the_language(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    lang::with(lang::Lang::En, || {
+        // The menus are wider then, and are still in the window.
+        click("more", cx);
+        let menu = at("menu", cx);
+        assert!(menu.size.width > px(200.) && menu.right() <= px(LARGE.0));
+        press("escape", &board, cx);
+        click("devices", cx);
+        assert!(at("sheet", cx).right() <= px(LARGE.0));
+        press("escape", &board, cx);
+    });
+    finds("周杰伦", &board, cx);
+    let subtitle = |cx: &mut VisualTestContext| {
+        board.update(cx, |b, _| {
+            let found = b.finder.found().unwrap();
+            let artists = found.sections.iter().find(|s| s.kind == Some(Kind::Artist));
+            artists.unwrap().entries[0].subtitle.clone()
+        })
+    };
+    assert_eq!(subtitle(cx), "1 张专辑");
+    lang::with(lang::Lang::En, || {
+        board.update(cx, Board::relabel);
+        cx.run_until_parked();
+        assert_eq!(subtitle(cx), "1 album");
+    });
+    board.update(cx, Board::relabel);
+    assert_eq!(subtitle(cx), "1 张专辑");
+}
+
+#[gpui::test]
+fn what_is_there_in_place_of_a_song_is_in_english_too(cx: &mut TestAppContext) {
+    let (_t, board, cx) = hosted(cx);
+    lang::with(lang::Lang::En, || {
+        let (title, _) = board.update(cx, |b, _| b.instead(None));
+        assert_eq!(title, "Where do you want to play?");
+        for own in [None, Some(Kind::Track), Some(Kind::Work), Some(Kind::Other)] {
+            assert!(!lang::has_chinese(list::kind(own)));
+        }
+        let others = ["translation", "romanization"];
+        assert_eq!(
+            words::credits(Site::Lrclib, &others, true),
+            "Lyrics from lrclib.net; translation and romanization from AMLL; translation by your Claude"
+        );
+        assert_eq!(super::super::panel::speakers(1), "1 speaker");
+    });
 }

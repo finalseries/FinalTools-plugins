@@ -1,5 +1,5 @@
 {
-  "version": "0.23.0",
+  "version": "0.24.0",
   "released": "2027-01-01",
   "summary": "FinalTools 里的音乐播放器，支持 Roon 和 YouTube",
   "category": "media",
@@ -15,9 +15,7 @@
     "键盘和耳机上的播放、上一首、下一首键直接能用；也可以设全局快捷键"
   ],
   "changes": [
-    "歌词先从 FinalLyrics 查：大多有逐字时间、中文翻译、注音、罗马拼音和副歌；没有这首歌才查 AMLL 和 lrclib.net",
-    "FinalLyrics 会收到歌名、歌手、专辑和时长。可以在「来源、翻译和特效」里关掉，其他来源照旧",
-    "在「接下来」或「猜你喜欢」里选一首来放，右边会自动换成它的歌词；加到歌单时不换"
+    "有英文界面了：FinalTools 的界面是英文时，这里也是英文"
   ],
   "news": {
     "kind": "feature",
@@ -102,5 +100,33 @@
     { "file": "search.png", "title": "简体和繁体一起找" },
     { "file": "devices.png", "title": "选在哪里播放" },
     { "file": "strip.png", "title": "就在输入框上方" }
-  ]
+  ],
+  "en": {
+    "summary": "A music player in FinalTools for Roon and YouTube",
+    "features": [
+      "See the current song and its cover, and pause, skip, shuffle, or repeat",
+      "Lyrics light up word by word, with the Chinese meaning under songs in other languages. Click a line to jump to it",
+      "Open FinalTools, and what’s playing is right above the input box",
+      "Type to search songs, albums, artists, and playlists. Simplified and Traditional Chinese both find the same music",
+      "Choose a speaker or group several. This PC can be a Roon speaker, too, without opening Roon",
+      "No Roon? Use YouTube: music videos in place of the cover, playback on your TV, picks based on what you’ve played, and your own playlists after you sign in to Google",
+      "Switch to a mini player that stays on top, or play on a TV with Google Cast, lyrics included",
+      "Play, previous, and next keys on keyboards and headphones just work. You can also set global shortcuts"
+    ],
+    "changes": [
+      "Now in English, whenever FinalTools is"
+    ],
+    "needs": "A running Roon Server on the same local network, or YouTube with nothing else to install",
+    "network": "Roon Server and TVs on your network; YouTube and Google; FinalLyrics and lrclib.net, which receive the title, artist, album, and length (can be turned off); GitHub; Claude when you use it",
+    "running": "Always runs in the background to play music, stay connected to Roon Server, and respond to shortcuts. You can turn this off",
+    "cost": "Free",
+    "note": "Not a product of Roon Labs or YouTube. YouTube has no public API for this, so a change there may require an update",
+    "shots": [
+      { "file": "playing-en.png", "title": "Now playing and the queue" },
+      { "file": "words-en.png", "title": "Lyrics that follow the song" },
+      { "file": "search-en.png", "title": "Search songs, albums, and artists" },
+      { "file": "devices-en.png", "title": "Choose where to play" },
+      { "file": "strip-en.png", "title": "Right above the input box" }
+    ]
+  }
 }

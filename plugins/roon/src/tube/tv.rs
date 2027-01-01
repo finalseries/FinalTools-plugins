@@ -7,6 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::{Lang, Text};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -63,12 +64,93 @@ impl Site {
 }
 
 /// A TV that was linked. Whoever knows its key can play something on it.
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Screen {
     /// A number of its own here.
     pub id: u64,
     pub key: String,
+    /// To be read there is [`Screen::called`].
     pub name: String,
+    /// It has no name: that is what it is called in Chinese, with a number when there are others like that. Nothing where it was
+    /// kept by a version that did not say so.
+    #[serde(default)]
+    pub nameless: Option<bool>,
+}
+
+/// What a TV is called that has no name.
+const TV: Text = Text::new("电视", "TV");
+
+/// The name of a TV, to be read. One may have none.
+pub fn named(name: &str) -> String {
+    match name {
+        "" => TV.into(),
+        name => name.into(),
+    }
+}
+
+impl Screen {
+    /// What it is called in Chinese and in English.
+    fn names(&self) -> [String; 2] {
+        let number = self.name.strip_prefix(TV.both()[0]);
+        match number.filter(|_| self.nameless == Some(true)) {
+            Some(number) => TV.both().map(|tv| format!("{tv}{number}")),
+            None => [self.name.clone(), self.name.clone()],
+        }
+    }
+
+    pub fn called(&self) -> String {
+        let [zh, en] = self.names();
+        match lang::current() {
+            Lang::Zh => zh,
+            Lang::En => en,
+        }
+    }
+
+    /// Of one that was kept without it, whether it has a name: those without were called so, and those after the first had a
+    /// number from 2 on.
+    pub fn tell_nameless(&mut self) {
+        let is_ours = |number: &str| {
+            let n = number.trim_start().parse::<u32>();
+            number.is_empty() || n.is_ok_and(|n| n > 1 && number == format!(" {n}"))
+        };
+        let number = self.name.strip_prefix(TV.both()[0]);
+        self.nameless.get_or_insert(number.is_some_and(is_ours));
+    }
+
+    /// Gives it a number when one of these is called the same, in whichever language.
+    pub fn tell_apart(&mut self, others: &[Screen]) {
+        let is_free = |own: &Screen| {
+            let own = own.names();
+            let same = |o: &Screen| o.names().iter().zip(&own).any(|(a, b)| a == b);
+            !others.iter().any(same)
+        };
+        if is_free(self) {
+            return;
+        }
+        let name = match self.nameless {
+            Some(true) => TV.both()[0].to_string(),
+            _ => self.name.clone(),
+        };
+        for n in 2.. {
+            self.name = format!("{name} {n}");
+            if is_free(self) {
+                return;
+            }
+        }
+    }
+}
+
+/// Those that were kept. Of two that are called the same in the other language, the one that has no name gets a number.
+pub fn kept(mut all: Vec<Screen>) -> Vec<Screen> {
+    all.iter_mut().for_each(Screen::tell_nameless);
+    for n in 0..all.len() {
+        if all[n].nameless == Some(true) {
+            let mut own = all.remove(n);
+            own.tell_apart(&all);
+            all.insert(n, own);
+        }
+    }
+    all
 }
 
 /// Why a code links no TV.
@@ -122,6 +204,7 @@ pub fn link(site: &Site, code: &str) -> Result<Screen, Unlinked> {
         id: random() as u64,
         key: key.ok_or(Unlinked::Code)?.into(),
         name: clean(own["name"].as_str().unwrap_or_default()),
+        nameless: Some(false),
     };
     // It is called 「YouTube on TV」 unless the person named it. Of which make it is says more.
     if screen.name.is_empty() || screen.name.starts_with("YouTube") {
@@ -130,7 +213,8 @@ pub fn link(site: &Site, code: &str) -> Result<Screen, Unlinked> {
             session.leave(site);
             first.iter().find_map(make)
         });
-        screen.name = make.unwrap_or("电视".into());
+        screen.nameless = Some(make.is_none());
+        screen.name = make.unwrap_or_else(|| TV.both()[0].into());
     }
     Ok(screen)
 }
@@ -1172,7 +1256,7 @@ mod tests {
             let screen = Screen {
                 id: 1,
                 key: "key".into(),
-                name: "电视".into(),
+                ..Screen::default()
             };
             (Tv::new(self.site.clone(), &screen, back), heard)
         }
@@ -1202,6 +1286,66 @@ mod tests {
                     return run;
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_tv_without_a_name_is_called_one_in_the_language_in_use() {
+        let old = |name: &str| json!({"id": 1, "key": "key", "name": name});
+        let read = |kept: Value| serde_json::from_value::<Vec<Screen>>(kept).unwrap();
+        let called = |all: &[Screen]| {
+            let all = || all.iter().map(Screen::called).collect::<Vec<_>>();
+            (all(), lang::with(Lang::En, all))
+        };
+        for (name, english) in [
+            ("电视", "TV"),
+            ("电视 2", "TV 2"),
+            ("电视 10", "TV 10"),
+            // Nobody but the person called them so.
+            ("电视 1", "电视 1"),
+            ("电视 02", "电视 02"),
+            ("电视 +2", "电视 +2"),
+            ("电视2", "电视2"),
+            ("电视 客厅", "电视 客厅"),
+            ("客厅", "客厅"),
+        ] {
+            let all = kept(read(json!([old(name)])));
+            let both = (vec![name.to_string()], vec![english.to_string()]);
+            assert_eq!(called(&all), both);
+            // It is the same the next time, and one that has this name keeps it.
+            assert_eq!(called(&kept(read(json!(all)))), both);
+            let mut own = all[0].clone();
+            own.nameless = Some(false);
+            let all = kept(read(json!([own])));
+            assert_eq!(called(&all).1, [name]);
+        }
+        assert_eq!(named(""), "电视");
+    }
+
+    #[test]
+    fn two_tvs_are_called_something_else_in_both_languages() {
+        let tv = |name: &str, nameless| Screen {
+            name: name.into(),
+            nameless,
+            ..Screen::default()
+        };
+        let english = |all: &[Screen]| -> Vec<String> {
+            lang::with(Lang::En, || all.iter().map(Screen::called).collect())
+        };
+        // Kept from before, when only the Chinese names were told apart.
+        let mut all = kept(vec![tv("电视", None), tv("TV", None), tv("电视 2", None)]);
+        assert_eq!(english(&all), ["TV 3", "TV", "TV 2"]);
+        assert_eq!(all[0].called(), "电视 3");
+        for (name, nameless, called) in [
+            ("TV", false, "TV 4"),
+            ("电视", true, "TV 5"),
+            ("客厅", false, "客厅"),
+            ("客厅", false, "客厅 2"),
+        ] {
+            let mut own = tv(name, Some(nameless));
+            own.tell_apart(&all);
+            all.push(own);
+            assert_eq!(english(&all).last().unwrap(), called);
         }
     }
 
@@ -1395,7 +1539,7 @@ mod tests {
         let screen = Screen {
             id: 2,
             key: "old".into(),
-            name: "电视".into(),
+            ..Screen::default()
         };
         let (back, heard) = channel();
         let mut tv = Tv::new(fake.site.clone(), &screen, back);

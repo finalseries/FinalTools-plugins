@@ -9,6 +9,7 @@ use crate::cast::find::Tv;
 use crate::cast::{How, Why};
 use crate::here::Standing;
 use crate::player::Silent;
+use crate::tube::tv::named;
 
 fn says(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful<gpui::Div> {
     let says = div().px(px(10.)).pb(px(6.)).text_size(px(11.));
@@ -18,10 +19,10 @@ fn says(id: &'static str, text: impl Into<gpui::SharedString>) -> gpui::Stateful
 
 fn why(why: Why) -> &'static str {
     match why {
-        Why::Silent => "电视没有回应。请确认它开着，再按一次",
-        Why::Refused => "电视没有打开画面。请确认它能上网，再按一次",
-        Why::Page => "电视打开了画面，但没有连上。请再按一次",
-        Why::Left => "电视上打开了别的，或画面被关掉了",
+        Why::Silent => tr!("电视没有回应。请确认它开着，再按一次", "The TV didn’t respond. Make sure it’s on, then click it again."),
+        Why::Refused => tr!("电视没有打开画面。请确认它能上网，再按一次", "The TV couldn’t open the picture. Make sure it’s connected to the internet, then click it again."),
+        Why::Page => tr!("电视打开了画面，但没有连上。请再按一次", "The TV opened the picture but didn’t connect. Click it again."),
+        Why::Left => tr!("电视上打开了别的，或画面被关掉了", "The TV switched to something else, or the picture was closed."),
     }
 }
 
@@ -29,17 +30,17 @@ fn why(why: Why) -> &'static str {
 fn silent(why: Silent, here: Option<Standing>) -> String {
     let own = crate::here::name();
     match why {
-        Silent::Wanted => "正在显示，声音留在原来的地方。再按一次就停止".into(),
-        Silent::Page => "正在显示，但这台电视的画面是旧的，还不能放声音。停止后再选一次".into(),
-        Silent::Mute => "正在显示，但这台电视放不出声音".into(),
-        Silent::Compat => "正在显示。兼容模式的声音不能转到电视".into(),
-        Silent::Linked => "正在显示，声音由连接的电视上的 YouTube 播放".into(),
-        Silent::Refused => "画面有了，但 Roon 没有把声音转过来。停止后再选一次，或在音箱清单里选这台电脑".into(),
-        Silent::Elsewhere => "正在显示，只有画面。要让声音从电视出来，就在音箱清单里选这台电脑".into(),
+        Silent::Wanted => tr!("正在显示，声音留在原来的地方。再按一次就停止", "Showing on the TV. The sound stays where it was. Click again to stop.").into(),
+        Silent::Page => tr!("正在显示，但这台电视的画面是旧的，还不能放声音。停止后再选一次", "Showing on the TV, but the page there is an older version that can’t play sound yet. Stop, then choose the TV again.").into(),
+        Silent::Mute => tr!("正在显示，但这台电视放不出声音", "Showing on the TV, but this TV can’t play the sound.").into(),
+        Silent::Compat => tr!("正在显示。兼容模式的声音不能转到电视", "Showing on the TV. Sound can’t move to the TV in compatibility mode.").into(),
+        Silent::Linked => tr!("正在显示，声音由连接的电视上的 YouTube 播放", "Showing on the TV. YouTube on the connected TV plays the sound.").into(),
+        Silent::Refused => tr!("画面有了，但 Roon 没有把声音转过来。停止后再选一次，或在音箱清单里选这台电脑", "The picture is there, but Roon didn’t move the sound. Stop and choose the TV again, or choose this PC in the speaker list.").into(),
+        Silent::Elsewhere => tr!("正在显示，只有画面。要让声音从电视出来，就在音箱清单里选这台电脑", "Showing on the TV, picture only. To hear the sound on the TV, choose this PC in the speaker list.").into(),
         Silent::Speaker => match here {
-            Some(Standing::Silent) => "画面有了，声音还差一步：在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」".into(),
-            Some(Standing::Known | Standing::On) => format!("画面有了，声音还差一步：在 Roon 的「设置 → 音频」里启用「{own}」，名字不要改"),
-            _ => "画面有了，正在把声音转过去…".into(),
+            Some(Standing::Silent) => tr!("画面有了，声音还差一步：在 Roon 的「设置 → Setup」里打开「Enable Squeezebox Support」", "The picture is there. To get sound, turn on “Enable Squeezebox Support” in Roon under Settings → Setup.").into(),
+            Some(Standing::Known | Standing::On) => trf!("画面有了，声音还差一步：在 Roon 的「设置 → 音频」里启用「{own}」，名字不要改", "The picture is there. To get sound, enable “{own}” in Roon under Settings → Audio, and keep its name."),
+            _ => tr!("画面有了，正在把声音转过去…", "The picture is there. Moving the sound…").into(),
         },
     }
 }
@@ -65,8 +66,8 @@ impl Board {
         };
         let (big, only) = (look.under_first, look.tv_silent);
         let about = match only {
-            true => "电视只显示封面和歌词，声音留在原来的地方",
-            false => "声音和歌词画面都到电视上，停止后回到原来的地方",
+            true => tr!("电视只显示封面和歌词，声音留在原来的地方", "The TV shows only the cover and lyrics. The sound stays where it was."),
+            false => tr!("声音和歌词画面都到电视上，停止后回到原来的地方", "Sound, cover, and lyrics all go to the TV. When you stop, playback returns to where it was."),
         };
         let mut lines = vec![
             says("told-screens", about).pt(px(6.)),
@@ -85,10 +86,10 @@ impl Board {
             let on = of(&screens.wanted);
             lines.push(self.one_screen(n, tv, on, cx));
             let how = match screens.how {
-                How::Opens if on => "正在打开…".into(),
+                How::Opens if on => tr!("正在打开…", "Opening…").into(),
                 How::Shows if on => match &why_silent {
                     Some(why) => why.clone(),
-                    None => "正在播放，再按一次就停止".into(),
+                    None => tr!("正在播放，再按一次就停止", "Playing. Click again to stop.").into(),
                 },
                 How::Not(reason) if of(&screens.last) => why(reason).to_string(),
                 _ => continue,
@@ -96,14 +97,14 @@ impl Board {
             lines.push(says("told-screen", how).pl(px(36.)));
         }
         if screens.looks {
-            lines.push(says("told-looks", "正在找电视…").pt(px(6.)));
+            lines.push(says("told-looks", tr!("正在找电视…", "Looking for TVs…")).pt(px(6.)));
         } else {
             if all.is_empty() {
-                let none = "没有找到电视。要有 Google Cast，开着，并和电脑在同一个网络";
+                let none = tr!("没有找到电视。要有 Google Cast，开着，并和电脑在同一个网络", "No TV found. It needs Google Cast, and must be on and on the same network as this PC.");
                 lines.push(says("told-none", none).pt(px(6.)));
             }
             let again = cx.listener(|board, _: &ClickEvent, _, cx| board.open_screens(cx));
-            lines.push(item("look-again", "再找一次", false).on_click(again));
+            lines.push(item("look-again", tr!("再找一次", "Look Again"), false).on_click(again));
         }
         let turn = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
             board.chose(|look| look.under_first = !big, cx);
@@ -115,14 +116,20 @@ impl Board {
         });
         lines.extend([
             rule().id("rule-under-first"),
-            item("tv-silent", "只显示画面", only).on_click(quiet),
-            says("told-tv-silent", "声音不到电视上，留在原来的地方"),
+            item("tv-silent", tr!("只显示画面", "Picture Only"), only).on_click(quiet),
+            says(
+                "told-tv-silent",
+                tr!(
+                    "声音不到电视上，留在原来的地方",
+                    "The sound doesn’t go to the TV and stays where it was."
+                ),
+            ),
         ]);
         // With a settings' page it is there, with the rest of what is about the words.
         if !apart {
             lines.extend([
-                item("under-first", "电视上用中文大字", big).on_click(turn),
-                says("told-under-first", "有翻译时，中文是大字，原文在下面"),
+                item("under-first", tr!("电视上用中文大字", "Large Chinese Text on TV"), big).on_click(turn),
+                says("told-under-first", tr!("有翻译时，中文是大字，原文在下面", "When there is a translation, the Chinese is large and the original is under it.")),
             ]);
         }
         menu(self.under_more(window), lines, window)
@@ -154,7 +161,7 @@ impl Board {
             .hover(|s| s.bg(theme::fill()))
             .on_click(press)
             .child(icon(icons::tv, 18., color))
-            .child(div().flex_1().min_w_0().truncate().child(tv.name.clone()))
+            .child(div().flex_1().min_w_0().truncate().child(named(&tv.name)))
             .when(on, |d| d.child(icon(icons::tick, 15., theme::text())))
     }
 }

@@ -41,6 +41,7 @@ pub mod moo;
 #[allow(unsafe_code)]
 mod net;
 pub mod page;
+pub mod phrase;
 pub mod player;
 pub mod queue;
 mod rest;
@@ -71,6 +72,7 @@ use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::Act;
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Host, Plugin, Remote};
+use lang::tr;
 
 use app::Ask;
 use away::{Hotkeys, Say, Times};
@@ -383,7 +385,11 @@ impl Engine {
         let mut taken = None;
         if id == page::FORGET {
             if running.is_none() && !tube::forget(self.store.folder()) {
-                return Err("没能删除听歌记录，请再试一次".into());
+                return Err(tr!(
+                    "没能删除听歌记录，请再试一次",
+                    "Couldn’t delete the listening history. Try again."
+                )
+                .into());
             }
             order(Order::Forget);
             return Ok(());
@@ -412,7 +418,7 @@ impl Engine {
         }
         match saved {
             true => Ok(()),
-            false => Err("没有保存下来，重新启动后会恢复原状。请看看磁盘是不是满了".into()),
+            false => Err(tr!("没有保存下来，重新启动后会恢复原状。请看看磁盘是不是满了", "The change wasn’t saved and will be lost after a restart. Check whether the disk is full.").into()),
         }
     }
 
@@ -459,6 +465,16 @@ impl Engine {
             player.take_pictures();
             // Nobody holds it any more.
             player.let_go();
+        }
+    }
+
+    /// The interface is in another language. What is open tells its texts once more.
+    pub fn relabel(&self) {
+        if let Some(sheet) = &mut *lock(&self.sheet) {
+            sheet.tell();
+        }
+        if let Some(player) = self.player() {
+            lock(&player).relabel();
         }
     }
 
@@ -594,10 +610,17 @@ impl Default for Roon {
 
 impl Plugin for Roon {
     fn started(&mut self, host: &mut Host) {
+        lang::told(&host.language());
         // Without it there is nothing to stay connected for.
         if host.takes_strip() {
             lock(&self.0).stay(host.remote());
         }
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        lang::told(language);
+        lock(&self.0).relabel();
+        app::ask(Ask::Language);
     }
 
     fn strip(&mut self, act: Act, _: &mut Host) {
@@ -623,7 +646,7 @@ impl Plugin for Roon {
             ToPlugin::Saved { request, outcome } if !matches!(outcome, SaveOutcome::Saved) => {
                 if lock(&self.0).latest.load(Ordering::Relaxed) == request.0 {
                     host.remote().notify(
-                        "FinalTools 未能保存音乐的设置，重新打开后可能恢复原状",
+                        tr!("FinalTools 未能保存音乐的设置，重新打开后可能恢复原状", "FinalTools couldn’t save the settings of Music. They may be as before the next time you open it"),
                         Level::Warning,
                     );
                 }

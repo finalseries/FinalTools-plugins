@@ -3,6 +3,7 @@
 //! since the page loads nothing while it takes itself for hidden. The person signs in with the same browser, in a window
 //! that is seen.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,6 +12,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, TryLockError};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Lang};
 use serde::Deserialize;
 use serde_json::json;
 use webview2_com::Microsoft::Web::WebView2::Win32::*;
@@ -46,6 +48,13 @@ const SIGN_IN: &str =
     "https://accounts.google.com/ServiceLogin?service=youtube&ltmpl=music&passive=true\
     &continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop\
     %26next%3Dhttps%253A%252F%252Fmusic.youtube.com%252F";
+/// The same in English. Else it is in the language of Windows.
+fn sign_in_page() -> Cow<'static, str> {
+    match lang::current() {
+        Lang::Zh => SIGN_IN.into(),
+        Lang::En => format!("{SIGN_IN}&hl=en").into(),
+    }
+}
 /// A page that did not go to the song by then is loaded anew.
 const GOES: Duration = Duration::from_secs(12);
 /// To forget who signed in.
@@ -997,10 +1006,15 @@ extern "system" fn does(window: HWND, message: u32, w: WPARAM, l: LPARAM) -> LRE
     }
 }
 
+/// What the window to sign in is called.
+fn title() -> &'static str {
+    tr!("登录 Google", "Sign In to Google")
+}
+
 /// In its place in a window, or else in the middle of the screen.
 fn seen(nest: Option<Nest>) -> Result<HWND> {
     // SAFETY: the class lives as long as the process, and is registered once: the second time fails, and it is there. The
-    // texts are constants.
+    // texts outlive the calls.
     unsafe {
         let module = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -1015,7 +1029,7 @@ fn seen(nest: Option<Nest>) -> Result<HWND> {
             return CreateWindowExW(
                 WS_EX_NOPARENTNOTIFY,
                 SIGNS,
-                w!("登录 Google"),
+                &HSTRING::from(title()),
                 WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                 frame.left,
                 frame.top,
@@ -1033,7 +1047,7 @@ fn seen(nest: Option<Nest>) -> Result<HWND> {
         let window = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             SIGNS,
-            w!("登录 Google"),
+            &HSTRING::from(title()),
             WS_OVERLAPPEDWINDOW,
             (screen.0 - width) / 2,
             (screen.1 - height) / 2,
@@ -1155,7 +1169,7 @@ fn signs(
     let named = SourceChangedEventHandler::create(Box::new(move |view, _| {
         let Some(view) = view else { return Ok(()) };
         let place = place(&view)?;
-        let title = format!("登录 Google（{}）", host(&place));
+        let title = trf!("登录 Google（{}）", "Sign In to Google ({})", host(&place));
         let _ = back.send(Input::Tube(Heard::Asks(host(&place).into())));
         // SAFETY: called on the window's thread, and the text outlives the call.
         unsafe { SetWindowTextW(window, &HSTRING::from(title)) }
@@ -1174,7 +1188,7 @@ fn signs(
         browser.view.add_SourceChanged(&named, &mut token)?;
     }
     browser.arrives(say.clone())?;
-    browser.go(SIGN_IN)?;
+    browser.go(&sign_in_page())?;
     while pump() {}
     Ok(())
 }
@@ -1537,6 +1551,11 @@ mod tests {
         let page = "https://accounts.google.com/v3/signin/identifier?service=youtube";
         assert!(asks_the_person(page));
         assert!(!asks_the_person(SIGN_IN));
+        assert_eq!(sign_in_page(), SIGN_IN);
+        lang::with(Lang::En, || {
+            assert!(sign_in_page().ends_with("%252F&hl=en"));
+            assert!(!asks_the_person(&sign_in_page()));
+        });
         assert!(!asks_the_person(
             "https://www.youtube.com/signin/?action_handle_signin=true"
         ));

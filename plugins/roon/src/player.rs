@@ -9,6 +9,7 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::Text;
 use serde_json::Value;
 
 use crate::air::Far;
@@ -21,6 +22,7 @@ use crate::link::{Input, News, Order, Side};
 use crate::lyrics::sheet::Sheet;
 use crate::lyrics::translate::Asked;
 use crate::lyrics::{Sites, Song as Sung, Words};
+use crate::phrase::Phrase;
 use crate::queue::Queued;
 use crate::sood::Server;
 use crate::stage::Nest;
@@ -330,6 +332,12 @@ impl Player {
         self.order(Order::Link(code));
     }
 
+    /// The interface is in another language: all that shows something draws it anew.
+    pub fn relabel(&self) {
+        self.order(Order::Language);
+        (self.bell)();
+    }
+
     /// It is over, and takes no hotkey any more.
     pub fn close(&mut self) {
         self.closed = true;
@@ -561,15 +569,18 @@ impl Player {
                     self.keys = Some((keys, taken));
                 }
                 if kept == Some(false) {
-                    self.say("快捷键没有保存好，请再设置一次");
+                    self.say(Text::new(
+                        "快捷键没有保存好，请再设置一次",
+                        "Couldn’t save the shortcut. Set it again",
+                    ));
                 }
             }
             News::Unkept => {
-                self.say("本机未能保存播放器设置。重新启动后可能需要重新选择设备或授权");
+                self.say(Text::new("本机未能保存播放器设置。重新启动后可能需要重新选择设备或授权", "Couldn’t save the player’s settings on this PC. After a restart, you may need to choose the speaker or connect again"));
             }
             News::Failed => self.say(match self.source {
-                Source::Roon => "Roon 没有执行这个操作",
-                Source::YouTube => "没有执行这个操作",
+                Source::Roon => Text::new("Roon 没有执行这个操作", "Roon didn’t do that"),
+                Source::YouTube => Text::new("没有执行这个操作", "That didn’t work"),
             }),
         }
         self.settle();
@@ -609,7 +620,7 @@ impl Player {
         (self.bell)();
     }
 
-    fn say(&mut self, text: &str) {
+    fn say(&mut self, text: impl Into<Phrase>) {
         let (text, wrong) = (text.into(), true);
         self.told.push(Told { text, wrong });
     }
@@ -782,7 +793,10 @@ impl Player {
         }
         let done = match self.live() {
             Some(zone) => zone.pressed(press).map(|what| (zone.id.clone(), what)),
-            None => Err("还没有连上 Roon，或没有选择播放区域"),
+            None => Err(Text::new(
+                "还没有连上 Roon，或没有选择播放区域",
+                "Roon isn’t connected, or no zone is chosen",
+            )),
         };
         match done {
             Ok((zone, what)) => self.order(Order::Press { zone, what, by }),
@@ -1564,7 +1578,7 @@ mod tests {
         assert_eq!(t.ordered(), [Order::Press { zone, what, by }]);
         assert!(t.player.hotkey(Press::Next, by));
         assert_eq!(t.ordered(), []);
-        assert_eq!(t.player.take_told()[0].text, "没有下一首");
+        assert_eq!(&*t.player.take_told()[0].text, "没有下一首");
         t.player.close();
         assert!(!t.player.hotkey(Press::Play, by));
     }

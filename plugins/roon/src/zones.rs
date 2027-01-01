@@ -1,6 +1,7 @@
 //! The playback zones as the server tells them: all of them once, then what changed. A zone is one output or a group of
 //! them; the transport belongs to the zone, the volume to each output.
 
+use lang::Text;
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -270,16 +271,16 @@ impl Zone {
 
     /// What the server calls that which a hotkey is for, or why it cannot be done now. The server itself decides between
     /// playing and pausing: pressed twice quickly, the second time is the other way.
-    pub fn pressed(&self, press: Press) -> Result<&'static str, &'static str> {
+    pub fn pressed(&self, press: Press) -> Result<&'static str, Text> {
         let plays = matches!(self.state, State::Playing | State::Loading);
         match press {
             Press::Play if plays && !self.pause => Ok("stop"),
             Press::Play if plays || self.play => Ok("playpause"),
-            Press::Play => Err("没有可以播放的音乐"),
+            Press::Play => Err(Text::new("没有可以播放的音乐", "Nothing to play")),
             Press::Previous if self.previous => Ok("previous"),
-            Press::Previous => Err("没有上一首"),
+            Press::Previous => Err(Text::new("没有上一首", "No previous song")),
             Press::Next if self.next => Ok("next"),
-            Press::Next => Err("没有下一首"),
+            Press::Next => Err(Text::new("没有下一首", "No next song")),
         }
     }
 }

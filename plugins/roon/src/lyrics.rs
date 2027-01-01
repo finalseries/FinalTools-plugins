@@ -18,6 +18,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf};
+
 use amll::Amll;
 use library::Library;
 use sheet::{Sheet, Site};
@@ -115,6 +117,7 @@ pub fn written(text: &str) -> String {
 /// A title without what is added to it, `(2011 Remaster)` or ` - Remastered`, when that has one of the words `known` and none
 /// of `other`.
 fn shorn<'a>(title: &'a str, known: &[&str], other: &[&str]) -> &'a str {
+    // One language: brackets in titles of songs.
     let cut = [" (", "（", " [", " - "].iter().filter_map(|b| {
         let at = title.find(b).filter(|at| *at > 0)?;
         let added = title[at..].to_lowercase();
@@ -143,36 +146,59 @@ impl Sites {
 
     /// What is told to whom while they are asked.
     pub fn told(self) -> String {
-        let to = Sites::of(&[
-            (self.library, Site::Library.name()),
-            (self.lrclib, Site::Lrclib.name()),
-        ]);
-        let to = to.join("，没有时再发给 ");
+        let (first, then) = (Site::Library.name(), Site::Lrclib.name());
         let mut told = Vec::new();
-        if !to.is_empty() {
-            told.push(format!("歌名、歌手、专辑和时长会发给 {to}"));
+        match (self.library, self.lrclib) {
+            (true, true) => told.push(trf!(
+                "歌名、歌手、专辑和时长会发给 {first}，没有时再发给 {then}",
+                "The title, artist, album, and length go to {first}, and then to {then} if it has no lyrics."
+            )),
+            (true, false) | (false, true) => told.push(trf!(
+                "歌名、歌手、专辑和时长会发给 {}",
+                "The title, artist, album, and length go to {}.",
+                if self.library { first } else { then }
+            )),
+            (false, false) => {}
         }
         if self.amll {
-            told.push("从 AMLL 只下载这首歌的歌词".into());
+            let only = tr!(
+                "从 AMLL 只下载这首歌的歌词",
+                "Only this song’s lyrics are downloaded from AMLL."
+            );
+            told.push(only.into());
         }
         if told.is_empty() {
-            told.push("来源都关掉了，不会去查".into());
+            let none = tr!(
+                "来源都关掉了，不会去查",
+                "All sources are turned off, so lyrics aren’t looked up."
+            );
+            told.push(none.into());
         }
-        told.join("；")
+        match &told[..] {
+            [one, other] => trf!("{one}；{other}", "{one} {other}"),
+            _ => told.concat(),
+        }
     }
 
     /// Those that are asked, in that order.
     pub fn names(self) -> String {
-        let mut names = Sites::of(&[
+        listed(&Sites::of(&[
             (self.library, Site::Library.name()),
             (self.amll, Site::Amll.name()),
             (self.lrclib, Site::Lrclib.name()),
-        ]);
-        let last = names.pop().unwrap_or_default();
-        match names.is_empty() {
-            true => last.into(),
-            false => format!("{} 和 {last}", names.join("、")),
-        }
+        ]))
+    }
+}
+
+/// `A、B 和 C`, `A, B, and C`.
+pub fn listed(names: &[&str]) -> String {
+    let Some((last, [first, more @ ..])) = names.split_last() else {
+        return names.concat();
+    };
+    let names = names[..names.len() - 1].join(lang::comma());
+    match more {
+        [] => trf!("{first} 和 {last}", "{first} and {last}"),
+        _ => trf!("{names} 和 {last}", "{names}, and {last}"),
     }
 }
 
@@ -716,6 +742,33 @@ mod tests {
         assert_eq!(of(false, true, false).told(), "从 AMLL 只下载这首歌的歌词");
         assert!(!of(false, false, false).any());
         assert!(of(false, false, false).told().contains("关掉"));
+    }
+
+    #[test]
+    fn it_is_said_in_english_too() {
+        let all = [false, true].map(|library| {
+            [false, true].map(|amll| {
+                [false, true].map(|lrclib| Sites {
+                    library,
+                    amll,
+                    lrclib,
+                })
+            })
+        });
+        lang::with(lang::Lang::En, || {
+            for sites in all.into_iter().flatten().flatten() {
+                let told = sites.told();
+                assert!(told.ends_with('.') && !lang::has_chinese(&told), "{told}");
+            }
+            let names = |amll| Sites {
+                library: true,
+                amll,
+                lrclib: true,
+            };
+            assert_eq!(names(true).names(), "FinalLyrics, AMLL, and lrclib.net");
+            assert_eq!(names(false).names(), "FinalLyrics and lrclib.net");
+            assert_eq!(names(true).told(), "The title, artist, album, and length go to FinalLyrics, and then to lrclib.net if it has no lyrics. Only this song’s lyrics are downloaded from AMLL.");
+        });
     }
 
     #[test]

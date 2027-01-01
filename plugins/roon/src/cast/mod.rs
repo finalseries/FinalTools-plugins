@@ -336,7 +336,8 @@ impl Visit<'_> {
         let Some(page) = &self.page else {
             return Ok(());
         };
-        let hello = json!({"t": "hello", "keys": 1}).to_string();
+        // The page has a few texts of its own.
+        let hello = json!({"t": "hello", "keys": 1, "lang": lang::tag()}).to_string();
         self.wire.send(&page.transport, SPACE, hello)
     }
 

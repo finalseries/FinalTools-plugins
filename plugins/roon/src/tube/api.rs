@@ -2,6 +2,7 @@
 //! of the person who signed in. It is what the site's own page asks. Nobody wrote down what it answers, so an answer is
 //! searched for the things that are known, and all else is passed over.
 
+use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,6 +16,10 @@ use crate::lock;
 use crate::zones::clean;
 
 const SITE: &str = "https://music.youtube.com";
+/// The language that songs are asked for in, whatever the interface is in. In another one many have another title and their
+/// musicians another name: 「愛愛愛」 of 方大同 is "Love Love Love" of Khalil Fong then. By those names words are found for them,
+/// and films, and it is known again what was heard or has a heart.
+const SONGS: &str = "zh-CN";
 /// Songs of one list. The window shows no more.
 const MOST: usize = 500;
 /// And parts it comes in. There are a hundred songs in each.
@@ -166,6 +171,15 @@ pub enum Kind {
 }
 
 impl Kind {
+    /// What the list with this number is.
+    pub fn of(id: &str) -> Kind {
+        match id {
+            _ if id.starts_with("MPRE") => Kind::Album,
+            _ if id.starts_with("UC") => Kind::Artist,
+            _ => Kind::Playlist,
+        }
+    }
+
     /// What the page sends to be told of one kind only.
     fn filter(self) -> &'static str {
         match self {
@@ -306,6 +320,8 @@ pub fn is_song(id: &str) -> bool {
 type Content = (String, Vec<Found>);
 /// Names, and what to ask for each with.
 type Names = Vec<(String, String)>;
+/// The same, and the language each name is in.
+type Genres<'a> = Vec<(String, String, &'a str)>;
 
 struct Kept {
     of: String,
@@ -423,12 +439,15 @@ impl Client {
         let _ = renewal.back.send(Input::Tube(Heard::Renewed(how)));
     }
 
-    /// What is kept of this, or else what `ask` gets, which also tells whether that is all of it.
+    /// What is kept of this, or else what `ask` gets, which also tells whether that is all of it. What is kept is good for the
+    /// language it came in, which `ask` is told: the interface may be in another one by then.
     fn keeps(
         &self,
         of: String,
-        ask: impl FnOnce() -> Result<(Content, bool), Wrong>,
+        ask: impl FnOnce(&'static str) -> Result<(Content, bool), Wrong>,
     ) -> Result<Content, Wrong> {
+        let tongue = lang::tag();
+        let of = format!("{of}\n{tongue}");
         let accounts = {
             let mut about = lock(&self.about);
             about.kept.retain(|k| k.when.elapsed() < FRESH);
@@ -437,7 +456,7 @@ impl Client {
             }
             about.accounts
         };
-        let (content, whole) = ask()?;
+        let (content, whole) = ask(tongue)?;
         let mut about = lock(&self.about);
         if whole && about.accounts == accounts {
             about.kept.retain(|k| k.of != of);
@@ -450,19 +469,19 @@ impl Client {
         Ok(content)
     }
 
+    /// For songs.
     fn ask(&self, what: &str, body: Value) -> Result<Value, Wrong> {
-        self.ask_known(what, body, false)
+        self.ask_in(SONGS, what, body, false)
     }
 
-    /// With `own` an answer for nobody is none.
-    fn ask_known(&self, what: &str, body: Value, own: bool) -> Result<Value, Wrong> {
+    /// In this language, which is that of the interface for what is only to be read. With `own` an answer for nobody is none.
+    fn ask_in(&self, tongue: &str, what: &str, body: Value, own: bool) -> Result<Value, Wrong> {
         let once = || {
             if let Err(wrong) = self.may_ask() {
                 return (Err(wrong), None);
             }
             let version = version(seconds());
-            let client =
-                json!({"clientName": "WEB_REMIX", "clientVersion": version, "hl": "zh-CN"});
+            let client = json!({"clientName": "WEB_REMIX", "clientVersion": version, "hl": tongue});
             let (ask, account) = self.asking(client, what, body.clone());
             let answer = match self.answer(&ask, account.is_some()) {
                 Ok(answer) if own && !knows(&answer) => Err(Wrong::SignedOut),
@@ -536,9 +555,12 @@ impl Client {
 
     /// The best that was found of a kind.
     pub fn search(&self, kind: Kind, text: &str) -> Result<Vec<Found>, Wrong> {
-        let ask = || {
+        let ask = |tongue: &str| {
             let body = json!({"query": text, "params": kind.filter()});
-            let mut found = read(&self.ask("search", body)?);
+            let mut found = read(&match kind {
+                Kind::Song | Kind::Video => self.ask("search", body)?,
+                _ => self.ask_in(tongue, "search", body, false)?,
+            });
             found.retain(|f| match f {
                 Found::Track(_) => matches!(kind, Kind::Song | Kind::Video),
                 Found::List(l) => l.kind == kind,
@@ -550,30 +572,43 @@ impl Client {
 
     /// What is in a list, and what it is called. Of an artist it is the songs heard most, and the albums.
     pub fn list(&self, id: &str) -> Result<Content, Wrong> {
-        self.list_while(id, &|| true)
+        let (mut title, found) = self.list_while(id, &|| true)?;
+        let tongue = lang::tag();
+        if tongue != SONGS && !id.starts_with("UC") {
+            // Those the site made are called something else in each language. An artist's page was read in it already.
+            let own = self.ask_in(tongue, "browse", json!({"browseId": id}), false);
+            let own = own.map(|page| heading(head(&page))).unwrap_or_default();
+            title = Some(own).filter(|t| !t.is_empty()).unwrap_or(title);
+        }
+        Ok((title, found))
     }
 
     pub fn list_while(&self, id: &str, wanted: &dyn Fn() -> bool) -> Result<Content, Wrong> {
-        self.keeps(format!("list {id}"), || self.read_list(id, wanted))
+        let ask = |tongue: &str| self.read_list(id, tongue, wanted);
+        self.keeps(format!("list {id}"), ask)
     }
 
-    fn read_list(&self, id: &str, wanted: &dyn Fn() -> bool) -> Result<(Content, bool), Wrong> {
+    fn read_list(
+        &self,
+        id: &str,
+        tongue: &str,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<(Content, bool), Wrong> {
         // One that is not shown to who asks is a page without anything, and no error. An empty one has its name at least.
         let blank = |answer: &Value| {
-            let has = |name| !first(answer, name).is_null();
-            !has("musicResponsiveHeaderRenderer") && !has("musicPlaylistShelfRenderer")
+            head(answer).is_null() && first(answer, "musicPlaylistShelfRenderer").is_null()
         };
         let mut answer = self.ask("browse", json!({"browseId": id}))?;
         if id.starts_with("VL") && blank(&answer) {
             if self.is_signed_in() && !knows(&answer) {
-                answer = self.ask_known("browse", json!({"browseId": id}), true)?;
+                answer = self.ask_in(SONGS, "browse", json!({"browseId": id}), true)?;
             }
             if blank(&answer) {
                 return Err(Wrong::Silent);
             }
         }
-        let head = first(&answer, "musicResponsiveHeaderRenderer");
-        let title = clean(&text(&head["title"]));
+        let top = head(&answer);
+        let mut title = heading(top);
         // The page has more than what was asked for: songs and lists that the site thinks of.
         let shelf = match id.starts_with("VL") {
             true => first(&answer, "musicPlaylistShelfRenderer"),
@@ -582,11 +617,35 @@ impl Client {
         let mut found = read(shelf);
         found.retain(|f| matches!(f, Found::Track(_)));
         if id.starts_with("UC") {
-            let albums = read(&answer).into_iter();
-            found.extend(albums.filter(|f| matches!(f, Found::List(l) if l.kind == Kind::Album)));
-            return Ok(((title, found), true));
+            // Under each album is what kind of one it is.
+            let own = match tongue {
+                SONGS => None,
+                _ => Some(self.ask_in(tongue, "browse", json!({"browseId": id}), false)),
+            };
+            let albums_of = |page: &Value| {
+                let mut all = read(page);
+                all.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Album));
+                all
+            };
+            let mut albums = albums_of(&answer);
+            let mut whole = own.is_none();
+            if let Some(Ok(page)) = own {
+                title = Some(heading(head(&page)))
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or(title);
+                let is = |a: &Found, b: &Found| matches!((a, b), (Found::List(a), Found::List(b)) if a.id == b.id);
+                let mut here = albums_of(&page);
+                // One that is missing there stays as it is.
+                albums.retain(|a| !here.iter().any(|h| is(h, a)));
+                whole = albums.is_empty();
+                here.append(&mut albums);
+                albums = here;
+            }
+            found.extend(albums);
+            // Without an answer in this language, or one that lacks the albums, it is asked for again the next time.
+            return Ok(((title, found), whole));
         }
-        let whole = self.read_on(on(shelf), &mut found, wanted)?;
+        let whole = self.read_on(SONGS, on(shelf), &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::Track(_)));
         if found.is_empty() && !whole {
             return Err(Wrong::Silent);
@@ -594,7 +653,7 @@ impl Client {
         found.truncate(MOST);
         if id.starts_with("MPRE") {
             // What all songs of an album have is said once, above them.
-            let (artist, image) = (clean(&text(&head["straplineTextOne"])), image(head));
+            let (artist, image) = (clean(&text(&top["straplineTextOne"])), image(top));
             for found in &mut found {
                 let Found::Track(track) = found else { continue };
                 if track.artist.is_empty() {
@@ -611,6 +670,7 @@ impl Client {
     /// nothing, but for what the person has to know of.
     fn read_on(
         &self,
+        tongue: &str,
         mut next: Option<String>,
         found: &mut Vec<Found>,
         wanted: &dyn Fn() -> bool,
@@ -624,7 +684,8 @@ impl Client {
             if !wanted() {
                 return Err(Wrong::Silent);
             }
-            let more = match self.ask("browse", json!({"continuation": token})) {
+            let body = json!({"continuation": token});
+            let more = match self.ask_in(tongue, "browse", body, false) {
                 Ok(more) => more,
                 Err(Wrong::Silent) => return Ok(false),
                 Err(wrong) => return Err(wrong),
@@ -640,9 +701,11 @@ impl Client {
     /// The lists of the person who signed in.
     pub fn library(&self, wanted: &dyn Fn() -> bool) -> Result<Vec<Found>, Wrong> {
         let body = json!({"browseId": "FEmusic_liked_playlists"});
-        let answer = self.ask_known("browse", body, true)?;
+        let tongue = lang::tag();
+        let answer = self.ask_in(tongue, "browse", body, true)?;
         let mut found = read(&answer);
-        self.read_on(on(first(&answer, "gridRenderer")), &mut found, wanted)?;
+        let more = on(first(&answer, "gridRenderer"));
+        self.read_on(tongue, more, &mut found, wanted)?;
         found.retain(|f| matches!(f, Found::List(l) if l.kind == Kind::Playlist));
         // There may be other songs in them by now, too.
         let is_playlist = |k: &Kept| k.of.starts_with("list VL");
@@ -653,7 +716,7 @@ impl Client {
     /// The lists that this song can be added to.
     pub fn own_lists(&self, song: &str) -> Result<Vec<Own>, Wrong> {
         let body = json!({"videoIds": [song], "excludeWatchLater": true});
-        let answer = self.ask("playlist/get_add_to_playlist", body)?;
+        let answer = self.ask_in(lang::tag(), "playlist/get_add_to_playlist", body, false)?;
         let one = |of: &Value| {
             let id = first(of, "playlistId").as_str()?;
             let title = clean(&text(&of["title"]));
@@ -731,7 +794,7 @@ impl Client {
 
     /// Songs that who signed in said they like, the latest of them.
     pub fn liked(&self) -> Result<Vec<Track>, Wrong> {
-        let answer = self.ask_known("browse", json!({"browseId": "VLLM"}), true)?;
+        let answer = self.ask_in(SONGS, "browse", json!({"browseId": "VLLM"}), true)?;
         Ok(tracks(read(first(&answer, "musicPlaylistShelfRenderer"))))
     }
 
@@ -747,9 +810,38 @@ impl Client {
         Ok((songs, others))
     }
 
-    /// The genres there are: names, and what to ask for each with.
-    pub fn genres(&self) -> Result<Names, Wrong> {
-        let answer = self.ask("browse", json!({"browseId": "FEmusic_moods_and_genres"}))?;
+    /// The genres there are: names, what to ask for each with, which is the same in every language, and the language the name
+    /// is in. That is this one, or Chinese where it has none. And whether the site answered in this one.
+    pub fn genres<'a>(&self, tongue: &'a str) -> Result<(Genres<'a>, bool), Wrong> {
+        let named = |(name, id): (String, String)| Some((genre(&name)?.to_string(), id));
+        // Only the Chinese names tell which are languages.
+        let all: Names = self
+            .genres_in(SONGS)?
+            .into_iter()
+            .filter_map(named)
+            .collect();
+        if tongue == SONGS {
+            let all = all.into_iter().map(|(name, id)| (name, id, SONGS));
+            return Ok((all.collect(), true));
+        }
+        // Without an answer in this one they are still genres to choose from.
+        let own = self.genres_in(tongue);
+        let answered = own.is_ok();
+        let own: HashMap<String, String> = own
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, id)| (id, name))
+            .collect();
+        let called = |(name, id): (String, String)| match own.get(&id) {
+            Some(own) if !own.is_empty() => (own.clone(), id, tongue),
+            _ => (name, id, SONGS),
+        };
+        Ok((all.into_iter().map(called).collect(), answered))
+    }
+
+    fn genres_in(&self, tongue: &str) -> Result<Names, Wrong> {
+        let body = json!({"browseId": "FEmusic_moods_and_genres"});
+        let answer = self.ask_in(tongue, "browse", body, false)?;
         // Before them are the moods, which are no kind of music.
         let grids = named(&answer, "gridRenderer");
         let all = grids
@@ -758,7 +850,7 @@ impl Client {
         let one = |of: &Value| {
             let name = clean(&text(&of["buttonText"]));
             let id = of["clickCommand"]["browseEndpoint"]["params"].as_str()?;
-            Some((genre(&name)?.to_string(), id.to_string()))
+            Some((name, id.to_string()))
         };
         Ok(all.into_iter().flatten().filter_map(one).collect())
     }
@@ -782,7 +874,7 @@ impl Client {
 
     /// The song with this id.
     pub fn song(&self, id: &str) -> Result<Track, Wrong> {
-        let ask = || {
+        let ask = |_: &str| {
             let mut found = read(&self.ask("next", json!({"videoId": id}))?);
             found.retain(|f| matches!(f, Found::Track(track) if track.id == id));
             let whole = !found.is_empty();
@@ -806,9 +898,10 @@ impl Client {
         self.may_ask()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
         let version = version(now.map_or(0, |n| n.as_secs())).replacen('1', "2", 1);
-        // YouTube itself, which finds films better than its music does. It is not told who asks.
+        // YouTube itself, which finds films better than its music does. It is not told who asks. Nobody sees what it says, and the
+        // song has the names it has in that language.
         let body = json!({
-            "context": {"client": {"clientName": "WEB", "clientVersion": version, "hl": "zh-CN"}},
+            "context": {"client": {"clientName": "WEB", "clientVersion": version, "hl": SONGS}},
             "query": format!("{} {} MV", song.artist, song.title),
             // Videos only.
             "params": "EgIQAQ==",
@@ -825,7 +918,7 @@ impl Client {
     /// Who signed in: the name, and the picture as a key for [`Self::picture`]. What they pay for is [`Self::plan`], which wants
     /// what is said of music here.
     pub fn who(&self) -> Result<(Who, Music), Wrong> {
-        let answer = self.ask_known("account/account_menu", json!({}), true)?;
+        let answer = self.ask_in(lang::tag(), "account/account_menu", json!({}), true)?;
         let own = first(&answer, "activeAccountHeaderRenderer");
         let name = clean(&text(&own["accountName"]));
         match name.is_empty() {
@@ -953,6 +1046,7 @@ fn named<'a>(of: &'a Value, name: &str) -> Vec<&'a Value> {
     all
 }
 
+// One language: what the site calls genres in Chinese.
 /// What to call a genre, of which the site leaves some in English. None for what is no kind of music.
 fn genre(name: &str) -> Option<&str> {
     match name {
@@ -961,19 +1055,22 @@ fn genre(name: &str) -> Option<&str> {
         "Pop" | "流行音乐" => Some("欧美流行音乐"),
         "Taiwan music" => Some("台湾音乐"),
         // All that is sung in a language is no kind of music either.
-        "Thai" => None,
+        "Thai" | "Indonesian" => None,
         name => Some(name).filter(|n| !n.ends_with('语')),
     }
 }
 
-/// `1.2亿次观看` as a number.
+// One language: what the site writes in each.
+/// `1.2亿次观看` and `120M views` as a number.
 fn times(text: &str) -> Option<f64> {
-    let number = text.trim().strip_suffix("次观看")?.trim();
-    let (number, of) = match (number.strip_suffix('亿'), number.strip_suffix('万')) {
-        (Some(number), _) => (number, 1e8),
-        (_, Some(number)) => (number, 1e4),
-        _ => (number, 1.0),
-    };
+    let text = text.trim();
+    let ends = ["次观看", " views", " view", " plays", " play"];
+    let number = ends.iter().find_map(|e| text.strip_suffix(e))?.trim();
+    let of = [('亿', 1e8), ('万', 1e4), ('K', 1e3), ('M', 1e6), ('B', 1e9)];
+    let of = of
+        .iter()
+        .find_map(|(sign, of)| Some((number.strip_suffix(*sign)?, *of)));
+    let (number, of) = of.unwrap_or((number, 1.0));
     let number: f64 = number.trim().replace(',', "").parse().ok()?;
     Some(number * of)
 }
@@ -1031,6 +1128,16 @@ fn page_type(run: &Value) -> &str {
     let browse = &run["navigationEndpoint"]["browseEndpoint"];
     let of = &browse["browseEndpointContextSupportedConfigs"]["browseEndpointContextMusicConfig"];
     of["pageType"].as_str().unwrap_or_default()
+}
+
+/// What is at the top of a page.
+fn head(page: &Value) -> &Value {
+    first(page, "musicResponsiveHeaderRenderer")
+}
+
+/// What that page is called.
+fn heading(head: &Value) -> String {
+    clean(&text(&head["title"]))
 }
 
 /// The name of the album among these, which leads to it.
@@ -1128,6 +1235,7 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
             _ => {}
         }
     }
+    // One language: brackets in titles of songs.
     // Of 「Lover (Remix)」 and 「晴天 - Live」 what comes before.
     let end = song.title.find(['(', '（', '[', '【']).filter(|n| *n > 0);
     let title = &song.title[..end.unwrap_or(song.title.len())];
@@ -1145,6 +1253,7 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
         let has = |words: &[&str]| words.iter().any(|w| called.contains(w) && !own.contains(w));
         let badges = of["ownerBadges"].to_string();
         let artists = badges.contains("BADGE_STYLE_TYPE_VERIFIED_ARTIST");
+        // One language: words in the titles of films.
         let says = has(&["musicvideo", "mv", "official", "官方", "完整版"]);
         let films = has(&["musicvideo", "mv"]);
         let other = has(&[
@@ -1213,12 +1322,14 @@ fn film(answer: &Value, song: &Track) -> Option<Track> {
 
 /// Only its letters and digits, small and in the simplified writing.
 fn plain(text: &str) -> String {
+    // One language: a letter in titles of songs.
     // Titles of songs have the letters 「ㄧ」 and 「⼀」 for the number, which look the same.
     let text = text.to_lowercase().replace(['\u{3127}', '\u{2f00}'], "一");
     let text = crate::win::in_script(&text, true);
     text.chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
+// One language: words in the titles of films.
 /// What tells nothing of which song it is.
 const NOISE: [&str; 13] = [
     "official",
@@ -1265,6 +1376,7 @@ fn by_guests(text: &str, noise: &[&str]) -> Vec<String> {
 
 /// Each of 「周杰伦, 费玉清」 and 「A & B feat. C」.
 fn musicians(all: &str) -> Vec<String> {
+    // One language: what stands between names.
     let all = by_guests(&all.to_lowercase(), &[]).join(",");
     let each = all.split([',', '，', '、', '&', '/', ';', '·']).map(plain);
     each.filter(|m| !m.is_empty()).collect()
@@ -1274,6 +1386,7 @@ fn musicians(all: &str) -> Vec<String> {
 /// 「Love」. Titles have the musicians, what kind of film it is and often the name in another language around it.
 fn is_named(called: &str, title: &str, by: &[String]) -> bool {
     /// Marks within a title, and none between it and what is around it: 「Hello, Goodbye」 is not 「Hello」.
+    // One language: marks in titles of songs.
     const WITHIN: &str = "&.-,!?，！？、…";
     let whole = plain(title);
     if whole.is_empty() {
@@ -1383,6 +1496,7 @@ fn picture(key: &str, side: Side) -> Vec<String> {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use lang::Lang;
     use std::sync::mpsc::{channel, Receiver};
 
     /// What YouTube has of one that was found: `badge` is its owner's.
@@ -1664,9 +1778,9 @@ pub mod tests {
         let (songs, others) = client.musician("UC1").unwrap();
         assert_eq!((songs.len(), songs[0].title.as_str()), (1, "月光"));
         assert_eq!(others, [("陈默".to_string(), "UC2".to_string())]);
-        let named = |a: &str, b: &str| (a.to_string(), format!("of {b}"));
+        let named = |a: &str, b: &str| (a.to_string(), format!("of {b}"), SONGS);
         let expected = [named("爵士乐", "爵士乐"), named("欧美流行音乐", "Pop")];
-        assert_eq!(client.genres().unwrap(), expected);
+        assert_eq!(client.genres(SONGS).unwrap().0, expected);
         let songs = client.genre("of Pop").unwrap();
         let heard: Vec<f64> = songs.iter().map(|s| s.1.round()).collect();
         assert_eq!(heard, [1.2e8, 5.02e6, 0.0]);
@@ -1675,6 +1789,182 @@ pub mod tests {
             (times("1,234次观看"), times("很多次观看")),
             (Some(1234.0), None)
         );
+    }
+
+    /// In which language each was asked.
+    fn tongues(asked: &Mutex<Vec<Ask>>) -> Vec<String> {
+        let tongue = |ask: &Ask| {
+            let body: Value = serde_json::from_slice(ask.body.as_ref().unwrap()).unwrap();
+            let client = &body["context"]["client"];
+            assert!(client["gl"].is_null());
+            client["hl"].as_str().unwrap().into()
+        };
+        lock(asked).iter().map(tongue).collect()
+    }
+
+    fn subtitles(found: &[Found]) -> Vec<&str> {
+        let lists = found.iter().filter_map(|f| match f {
+            Found::List(list) => Some(list.subtitle.as_str()),
+            Found::Track(_) => None,
+        });
+        lists.collect()
+    }
+
+    fn english(id: &str, title: &str, under: &[&str]) -> Value {
+        let under: Vec<(&str, &str)> = under.iter().map(|u| (*u, "")).collect();
+        json!({"musicTwoRowItemRenderer": {
+            "title": runs(&[(title, "")]), "subtitle": runs(&under),
+            "navigationEndpoint": {"browseEndpoint": {"browseId": id}},
+        }})
+    }
+
+    #[test]
+    fn what_is_read_is_asked_for_in_the_language_of_the_interface_and_songs_are_not() {
+        let song = || {
+            let by = [("Skeeter Davis", "P_ARTIST"), (DOT, ""), ("47M plays", "")];
+            line("aaaaaaaaaaa", "The End of the World", &by, "2:38")
+        };
+        let album = || {
+            english(
+                "MPREb_1",
+                "Fearless",
+                &["Album", DOT, "Taylor Swift", DOT, "2008"],
+            )
+        };
+        let chinese = || json!([{"musicShelfRenderer": [song()]}, square("MPREb_1", "专辑")]);
+        let named = |title: &str| {
+            json!({"musicResponsiveHeaderRenderer": {"title": runs(&[(title, "")])},
+                "musicPlaylistShelfRenderer": [song()]})
+        };
+        let (client, asked) = client(vec![
+            (200, json!([square("MPREb_1", "专辑")])),
+            (200, json!([album()])),
+            (200, json!([song()])),
+            (200, chinese()),
+            (200, json!([{"musicShelfRenderer": [song()]}, album()])),
+            (200, chinese()),
+            (500, json!({})),
+            (200, chinese()),
+            (
+                200,
+                json!([{"musicShelfRenderer": [song()]}, english("MPREb_2", "Red", &["Album"])]),
+            ),
+            (200, chinese()),
+            (200, json!([{"musicShelfRenderer": [song()]}, album()])),
+            (200, named("乡村音乐金曲")),
+            (200, named("Country Gold")),
+            (200, named("乡村音乐金曲")),
+            (200, chinese()),
+            (200, json!([{"musicShelfRenderer": [song()]}, album()])),
+        ]);
+        let albums = || client.search(Kind::Album, "x").unwrap();
+        let found = albums();
+        assert_eq!(subtitles(&found), ["专辑 · 2003年"]);
+        let under = ["Album · Taylor Swift · 2008"];
+        lang::with(Lang::En, || {
+            // What was found in the other language is not what is there now.
+            for _ in 0..2 {
+                assert_eq!(subtitles(&albums()), under);
+            }
+            let songs = tracks(client.search(Kind::Song, "x").unwrap());
+            assert_eq!(
+                (songs[0].artist.as_str(), songs[0].length),
+                ("Skeeter Davis", Some(158.0))
+            );
+            // Of an artist both are there, and without the second answer, or for an album that it lacks, the first does.
+            // It is not kept as if it were in this language.
+            for (id, under) in [
+                ("UC1", vec![under[0]]),
+                ("UC2", vec!["专辑 · 2003年"]),
+                ("UC2", vec!["Album", "专辑 · 2003年"]),
+                ("UC2", vec![under[0]]),
+                ("UC2", vec![under[0]]),
+            ] {
+                let (_, found) = client.list_while(id, &|| true).unwrap();
+                assert_eq!(tracks(found.clone()).len(), 1);
+                assert_eq!(subtitles(&found), under);
+            }
+        });
+        // It is still there for who goes back.
+        assert_eq!(albums(), found);
+        // What a list that was pasted is called is read as well.
+        let called = |client: &Client| client.list("VLPL1").unwrap().0;
+        assert_eq!(lang::with(Lang::En, || called(&client)), "Country Gold");
+        assert_eq!(called(&client), "乡村音乐金曲");
+        // The page of an artist is read once in each language, and not for what it is called alone.
+        let all = lang::with(Lang::En, || client.list("UC3").unwrap().1);
+        assert_eq!(subtitles(&all), [under[0]]);
+        let (zh, en) = ("zh-CN", "en");
+        let all = [
+            zh, en, zh, zh, en, zh, en, zh, en, zh, en, zh, en, zh, zh, en,
+        ];
+        assert_eq!(tongues(&asked), all);
+    }
+
+    #[test]
+    fn genres_are_called_what_the_site_calls_them_in_each_language() {
+        let page = |names: &[(&str, &str)]| {
+            let button = |(name, id): &(&str, &str)| {
+                json!({"musicNavigationButtonRenderer": {"buttonText": runs(&[(name, "")]),
+                    "clickCommand": {"browseEndpoint": {"params": id}}}})
+            };
+            let all: Vec<Value> = names.iter().map(button).collect();
+            (
+                200,
+                json!([{"gridRenderer": {"items": all[..1]}}, {"gridRenderer": {"items": all[1..]}}]),
+            )
+        };
+        let chinese = || {
+            page(&[
+                ("放松", "0"),
+                ("爵士乐", "1"),
+                ("印度尼西亚语", "2"),
+                ("Pop", "3"),
+                ("嘻哈音乐", "4"),
+                ("Thai", "5"),
+            ])
+        };
+        let english = page(&[
+            ("Chill", "0"),
+            ("Jazz", "1"),
+            ("Indonesian", "2"),
+            ("Pop", "3"),
+            ("Thai", "5"),
+        ]);
+        let (client, asked) = client(vec![chinese(), english, chinese(), (500, json!({}))]);
+        // One that is missing keeps the name it has, and it is told that this is the Chinese one.
+        let expected = [
+            ("Jazz", "1", "en"),
+            ("Pop", "3", "en"),
+            ("嘻哈音乐", "4", SONGS),
+        ];
+        let expected = expected.map(|(name, id, tongue)| (name.into(), id.into(), tongue));
+        let (all, answered) = client.genres("en").unwrap();
+        assert!(answered && all == expected);
+        // Without an answer in English all of them are as they are in Chinese.
+        let (all, answered) = client.genres("en").unwrap();
+        assert!(!answered);
+        let all: Vec<_> = all
+            .iter()
+            .map(|(name, _, in_it)| (&**name, *in_it))
+            .collect();
+        assert_eq!(
+            all,
+            ["爵士乐", "欧美流行音乐", "嘻哈音乐"].map(|name| (name, SONGS))
+        );
+        assert_eq!(tongues(&asked), ["zh-CN", "en", "zh-CN", "en"]);
+        for (text, heard) in [
+            ("3M views", Some(3e6)),
+            ("1.1B plays", Some(1.1e9)),
+            ("12K views", Some(1.2e4)),
+            ("1,234 views", Some(1234.0)),
+            ("1 view", Some(1.0)),
+            ("17M monthly audience", None),
+            ("No views", None),
+            ("3:00", None),
+        ] {
+            assert_eq!(times(text).map(f64::round), heard, "{text}");
+        }
     }
 
     #[test]

@@ -38,6 +38,7 @@ fn sheet(text: &str) -> Option<Sheet> {
 fn artists(text: &str) -> Vec<String> {
     let mut all = text.replace(" / ", ";").replace(" & ", ";");
     all.retain(|c| !c.is_control());
+    // One language: what stands between names.
     let several = all.split([',', ';', '、', '，']);
     several.map(plain).filter(|a| !a.is_empty()).collect()
 }

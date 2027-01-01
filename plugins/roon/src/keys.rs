@@ -91,6 +91,7 @@ impl Combo {
     /// As typed: `Ctrl+Alt+P`, `ctrl alt p`. Two of the four that are held down at least: one hotkey takes its keys away
     /// from every program, and those with one are what programs use themselves, such as Ctrl+C.
     pub fn read(typed: &str) -> Option<Combo> {
+        // One language: what may be typed.
         let between = |c: char| c == '+' || c == '＋' || c.is_whitespace();
         let mut parts: Vec<&str> = typed.split(between).filter(|p| !p.is_empty()).collect();
         let key = key(parts.pop()?)?;

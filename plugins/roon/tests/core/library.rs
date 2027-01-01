@@ -187,11 +187,11 @@ impl Library {
             let count = songs.len().max(1);
             songs.rotate_left((number.parse::<u64>().unwrap_or(0) % count as u64) as usize);
             let why = ["和《晴天》相似", "大家在听", "你听过 3 次"];
-            let sorts = ["合口味", "跨出一步", "开新坑"];
+            let sorts = ["near", "bridge", "new"];
             let claudes = number.parse() == Ok(CLAUDES);
             let one = |(n, (song, why)): (usize, (&Song, &&'static str))| Item {
                 under: Some(match claudes {
-                    true => "Claude 为你挑的",
+                    true => "claude",
                     false => sorts[n * sorts.len() / count],
                 }),
                 why: Some(match claudes {
@@ -213,9 +213,9 @@ impl Library {
             let last = self.songs.len().saturating_sub(1);
             let loved = self.songs[..last]
                 .iter()
-                .map(|s| under("喜欢的歌", self.song(s)));
-            let musician = |s: &Song| under("常听的歌手", self.artist(s.1));
-            let never = |s: &Song| under("不再推荐的歌", self.song(s));
+                .map(|s| under("hearts", self.song(s)));
+            let musician = |s: &Song| under("musicians", self.artist(s.1));
+            let never = |s: &Song| under("nevers", self.song(s));
             let musicians = self.songs.first().map(musician);
             let nevers = self.songs[last..].iter().map(never);
             return loved.chain(musicians).chain(nevers).collect();

@@ -45,11 +45,12 @@ pub enum Sort {
 impl Sort {
     pub const ALL: [Sort; 3] = [Sort::Near, Sort::Bridge, Sort::New];
 
-    pub fn name(self) -> &'static str {
+    /// The heading over them, which [`super::shelf::heading`] has the words of.
+    pub fn heading(self) -> &'static str {
         match self {
-            Sort::Near => "合口味",
-            Sort::Bridge => "跨出一步",
-            Sort::New => "开新坑",
+            Sort::Near => "near",
+            Sort::Bridge => "bridge",
+            Sort::New => "new",
         }
     }
 
@@ -60,6 +61,17 @@ impl Sort {
             Sort::Bridge | Sort::New => 0.2,
         }
     }
+}
+
+/// What a song is to the person, for a sentence that names it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Call {
+    #[default]
+    Heard,
+    Often,
+    Loved,
+    /// They told YouTube so.
+    Liked,
 }
 
 /// How often something of a sort was heard or given a heart, and how often passed over.
@@ -125,7 +137,7 @@ pub struct Musician {
     pub heard: usize,
     pub loved: usize,
     /// The one that is liked best, how much that is, and what to call it.
-    pub best: (String, f64, &'static str),
+    pub best: (String, f64, Call),
 }
 
 impl Musician {
@@ -152,6 +164,7 @@ fn first(track: &Track) -> &str {
     if let Some((name, _)) = &track.by {
         return name;
     }
+    // One language: what stands between names in one that the site gives.
     let by = track.artist.split([',', '、', '&', '/', '，']).next();
     by.unwrap_or_default().trim()
 }
@@ -187,6 +200,7 @@ pub fn name(track: &Track) -> String {
 /// Without what is added in brackets, which would leave no room for the rest of the line.
 pub fn short(title: &str) -> &str {
     let all = title.trim();
+    // One language: brackets in titles of songs.
     let short = all.split(['(', '（', '[', '【']).next().unwrap_or_default();
     match short.trim() {
         "" => all,
@@ -349,7 +363,7 @@ impl Taste {
     /// What the person thinks of each musician they heard, good or bad.
     pub fn musicians(&self, now: u64) -> HashMap<String, Musician> {
         let mut all: HashMap<String, Musician> = HashMap::new();
-        let mut add = |track: &Track, says: f64, heard: bool, loved: bool, call: &'static str| {
+        let mut add = |track: &Track, says: f64, heard: bool, loved: bool, call: Call| {
             if first(track).is_empty() {
                 return;
             }
@@ -360,7 +374,7 @@ impl Taste {
                 weight: 0.0,
                 heard: 0,
                 loved: 0,
-                best: (String::new(), f64::MIN, ""),
+                best: (String::new(), f64::MIN, Call::Heard),
             });
             one.weight += says;
             one.heard += usize::from(heard);
@@ -377,16 +391,16 @@ impl Taste {
                 false => song.says(now),
             };
             let call = match song.heard {
-                _ if song.loved.is_some() => "喜欢",
-                0..3 => "听过",
-                _ => "常听",
+                _ if song.loved.is_some() => Call::Loved,
+                0..3 => Call::Heard,
+                _ => Call::Often,
             };
             let (heard, loved) = (song.heard > 0, song.loved.is_some());
             add(&song.track, says, heard, loved, call);
         }
         for track in &self.pool.liked {
             if self.song(track).is_none() {
-                add(track, LIKED, false, false, "赞过");
+                add(track, LIKED, false, false, Call::Liked);
             }
         }
         all
@@ -577,7 +591,7 @@ pub mod tests {
         assert!(Taste::turned(&all["bad"]));
         assert_eq!(
             (all["three"].best.0.as_str(), all["three"].best.2),
-            ("l", "赞过")
+            ("l", Call::Liked)
         );
         assert_eq!(taste.likes(NOW).len(), 3);
     }
