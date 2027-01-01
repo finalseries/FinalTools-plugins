@@ -66,6 +66,7 @@ struct Read {
     /// All of it is.
     whole: bool,
     modules: Vec<Module>,
+    imports: bool,
 }
 
 /// A module in a file of its own, where a source says there is one.
@@ -115,6 +116,7 @@ fn read(source: &str) -> syn::Result<Read> {
         excused,
         whole,
         modules: seen.modules,
+        imports: seen.imports,
     })
 }
 
@@ -165,6 +167,8 @@ struct Seen {
     within: Vec<(String, bool)>,
     hidden: Vec<Range<LineColumn>>,
     modules: Vec<Module>,
+    /// `lang` is there by another name, or for its macros.
+    imports: bool,
 }
 
 macro_rules! without_tests {
@@ -238,6 +242,15 @@ impl<'a> Visit<'a> for Seen {
         visit_local: Local,
         visit_field_pat: FieldPat,
         visit_stmt_macro: StmtMacro,
+    }
+
+    fn visit_use_rename(&mut self, node: &'a syn::UseRename) {
+        self.imports |= node.ident == "lang" && !self.tests;
+    }
+
+    fn visit_item_extern_crate(&mut self, node: &'a syn::ItemExternCrate) {
+        let tests = self.tests || node.attrs.iter().any(of_tests);
+        self.imports |= node.ident == "lang" && !tests;
     }
 
     fn visit_expr(&mut self, node: &'a Expr) {
@@ -483,7 +496,9 @@ fn of_crate(folder: &Path) -> Vec<(PathBuf, String)> {
 /// Whether a crate is to have all its texts in both languages, also before its first pair. One of those without English yet
 /// is, from when its `plugin.json` has an English name on.
 fn must(group: &str, name: &str, manifest: &str) -> bool {
-    group == "plugins" && (!NOT_YET.contains(&name) || manifest.contains("\"en\":"))
+    // Within a text there would be a backslash before the mark.
+    let manifest: String = manifest.split_whitespace().collect();
+    group == "plugins" && (!NOT_YET.contains(&name) || manifest.contains("\"en\":{"))
 }
 
 /// The path without its `..`, as [`sources`] finds the same file.
@@ -565,15 +580,10 @@ fn look(files: Vec<(PathBuf, String)>, must: bool) -> Vec<String> {
         .into_iter()
         .filter_map(|(file, (tests, read))| (!tests).then_some((file, read)))
         .collect();
-    let uses = |tokens: &[(usize, Token)], at| {
-        // A number may have that name, and be made another one with `as`.
-        follows(tokens, at, &["lang", ":", ":"])
-            || follows(tokens, at, &["use", "lang", "as"])
-            || follows(tokens, at, &["extern", "crate", "lang"])
-    };
-    let begun = all
-        .iter()
-        .any(|(_, r)| (0..=r.tokens.len()).any(|at| uses(&r.tokens, at)));
+    let begun = all.iter().any(|(_, r)| {
+        let path = |at| follows(&r.tokens, at, &["lang", ":", ":"]);
+        r.imports || (0..=r.tokens.len()).any(path)
+    });
     if !must && !begun {
         return Vec::new();
     }
@@ -634,10 +644,17 @@ fn no_text_is_in_chinese_alone() {
 #[test]
 fn a_plug_in_without_any_english_is_found() {
     assert!(must("plugins", "new", "") && !must("crates", "new", ""));
-    let manifest = |more| format!("{{\n  \"name\": \"甲\"{more}\n}}");
+    let manifest = |more: &str| format!("{{\n  \"name\": \"甲\"{more}\n}}");
     assert!(!must("plugins", NOT_YET[0], &manifest("")));
-    let en = ",\n  \"en\": { \"name\": \"A\" }";
-    assert!(must("plugins", NOT_YET[0], &manifest(en)));
+    for en in ["\"en\": {", "\"en\" : {", "\"en\"\n:\n{"] {
+        let en = format!(",\n  {en} \"name\": \"A\" }}");
+        assert!(must("plugins", NOT_YET[0], &manifest(&en)));
+    }
+    assert!(!must(
+        "plugins",
+        NOT_YET[0],
+        &manifest(", \"description\": \"\\\"en\\\": {\"")
+    ));
     let look = |sources: [&str; 2], must| {
         let files = ["src/lib.rs", "src/a.rs"].map(PathBuf::from);
         let files = files.into_iter().zip(sources.map(String::from));
@@ -645,7 +662,13 @@ fn a_plug_in_without_any_english_is_found() {
     };
     let chinese = "fn a() { f(\"甲\") }";
     assert_eq!(look(["mod a;", chinese], true), 1);
-    for begun in ["use lang ::tr;", "use lang as l;", "extern crate lang;"] {
+    for begun in [
+        "use lang ::tr;",
+        "use lang as l;",
+        "use ::lang as l;",
+        "use {std::fmt, lang as l};",
+        "extern crate lang;",
+    ] {
         assert_eq!(look([&format!("{begun} mod a;"), chinese], false), 1);
     }
     // One that may be without is looked at from its first pair on, in whichever file that is; not for an example.
