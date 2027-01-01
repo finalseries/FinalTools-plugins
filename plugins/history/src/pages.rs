@@ -494,10 +494,14 @@ fn parts(url: &str) -> (&str, &str) {
 /// what is typed go through the same, so that a whole address finds its page.
 fn searched(url: &str) -> (String, String) {
     let (address, tail) = parts(url);
-    (
-        decoded(address).to_lowercase(),
-        decoded(tail).to_lowercase(),
-    )
+    let lower = |part: &str| {
+        if part.as_bytes().contains(&b'%') {
+            decoded(part).to_lowercase()
+        } else {
+            part.to_lowercase()
+        }
+    };
+    (lower(address), lower(tail))
 }
 
 /// With each `%XX` as what it stands for; as it is when that is no text.
@@ -754,6 +758,19 @@ pub mod tests {
             let found = pages.find("old", 0, 0, |s| s.browser.name == "Firefox");
             assert_eq!((found[0].title, found[0].time), ("old", 30));
         }
+    }
+
+    #[test]
+    fn search_decodes_the_address_and_tail_independently() {
+        let path = "https://A/ΟΣ?q=%FF";
+        let tail = "https://B/%FF#ΟΣ";
+        let pages = Pages::new(vec![(
+            source("Chrome", ""),
+            Some(vec![visit(path, "", 1), visit(tail, "", 2)]),
+        )]);
+        assert_eq!(found(&pages, "ος"), [path, tail]);
+        assert_eq!(found(&pages, "a/%CE%9F%CE%A3?q=%ff"), [path]);
+        assert_eq!(found(&pages, "b/%ff#%CE%9F%CE%A3"), [tail]);
     }
 
     #[test]
