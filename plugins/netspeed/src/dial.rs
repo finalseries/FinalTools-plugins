@@ -3,6 +3,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
+use crate::line::Card;
 use crate::measure::Stage;
 use crate::paint::Painter;
 
@@ -26,6 +27,13 @@ pub type Scale = [f64; 7];
 const USUAL: Scale = [0.0, 10.0, 50.0, 100.0, 250.0, 500.0, 1000.0];
 const FAST: Scale = [0.0, 100.0, 500.0, 1000.0, 2500.0, 5000.0, 10000.0];
 
+/// What the picture is of.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Seen {
+    Dial(Shown),
+    Line(Card),
+}
+
 /// What is known, in megabits a second and milliseconds.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Shown {
@@ -42,7 +50,9 @@ pub struct Shown {
     pub jitter: Option<f64>,
     /// Below on the left: the latency while the line is busy, or what a test costs.
     pub note: String,
-    /// There are results before to be seen.
+    /// The line can be checked: nothing runs.
+    pub can_check: bool,
+    /// There are results before to be seen. Never without the one above.
     pub can_past: bool,
     pub server: String,
     /// Counts the tests: another number is another test, which begins with a sweep.
@@ -163,34 +173,53 @@ impl Dial {
     }
 }
 
-/// Draws what comes from `shown` and hands each picture to `take`, until that says no more or nobody sends any more. An
+/// Draws what comes from `seen` and hands each picture to `take`, until that says no more or nobody sends any more. An
 /// error when Windows cannot draw. While nothing moves it waits.
 pub fn work(
-    shown: &Receiver<Shown>,
+    seen: &Receiver<Seen>,
     mut take: impl FnMut(&[u8]) -> bool,
 ) -> windows::core::Result<()> {
     let painter = Painter::new()?;
-    let Ok(first) = shown.recv() else {
+    let Ok(first) = seen.recv() else {
         return Ok(());
     };
-    let mut dial = Dial::new(first);
+    // It is kept while a card is shown.
+    let mut dial: Option<Dial> = None;
+    let show = |dial: &mut Option<Dial>, seen| match (seen, dial) {
+        (Seen::Line(line), _) => Some(line),
+        (Seen::Dial(shown), Some(dial)) => {
+            dial.show(shown);
+            None
+        }
+        (Seen::Dial(shown), dial) => {
+            *dial = Some(Dial::new(shown));
+            None
+        }
+    };
+    let mut card = show(&mut dial, first);
+    let began = Instant::now();
     let mut last = Instant::now();
     let mut moves = false;
     loop {
-        if !take(&painter.png(&dial.face)?) {
+        let png = match (&card, &dial) {
+            (Some(card), _) => painter.card(card, began.elapsed().as_secs_f32())?,
+            (None, Some(dial)) => painter.png(&dial.face)?,
+            (None, None) => return Ok(()),
+        };
+        if !take(&png) {
             return Ok(());
         }
         let next = if moves {
-            shown.recv_timeout(FRAME.saturating_sub(last.elapsed()))
+            seen.recv_timeout(FRAME.saturating_sub(last.elapsed()))
         } else {
-            let next = shown.recv().map_err(|_| RecvTimeoutError::Disconnected);
+            let next = seen.recv().map_err(|_| RecvTimeoutError::Disconnected);
             // It stood still until now.
             last = Instant::now();
             next
         };
         match next {
             Ok(newer) => {
-                dial.show(shown.try_iter().last().unwrap_or(newer));
+                card = show(&mut dial, seen.try_iter().last().unwrap_or(newer));
                 // Its time is not over yet.
                 if moves && last.elapsed() < FRAME {
                     std::thread::sleep(FRAME.saturating_sub(last.elapsed()));
@@ -201,7 +230,11 @@ pub fn work(
         }
         let since = last.elapsed();
         last = Instant::now();
-        moves = dial.step(since.as_secs_f32());
+        moves = match (&card, &mut dial) {
+            (Some(card), _) => card.moves,
+            (None, Some(dial)) => dial.step(since.as_secs_f32()),
+            (None, None) => false,
+        };
     }
 }
 
@@ -275,7 +308,7 @@ mod tests {
     #[test]
     fn it_draws_while_something_moves_and_ends_with_the_panel() {
         let (send, shown) = channel();
-        send.send(Shown::default()).unwrap();
+        send.send(Seen::Dial(Shown::default())).unwrap();
         let (tell, pictures) = channel();
         let thread = std::thread::spawn(move || {
             work(&shown, |png| {
@@ -287,7 +320,7 @@ mod tests {
         pictures.recv_timeout(long).unwrap();
         // Nothing moves.
         assert!(pictures.recv_timeout(Duration::from_millis(300)).is_err());
-        send.send(at(Stage::Down)).unwrap();
+        send.send(Seen::Dial(at(Stage::Down))).unwrap();
         for _ in 0..5 {
             assert!(pictures.recv_timeout(long).unwrap() > 1000);
         }
