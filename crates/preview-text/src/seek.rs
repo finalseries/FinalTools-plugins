@@ -6,6 +6,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
 
+use lang::{tr, trf, Text};
 use preview_window::body::{Area, Did, Field, Letters, Own, Unit, OWN};
 use preview_window::look::{Color, Look};
 use preview_window::Painter;
@@ -30,9 +31,18 @@ const AT_ONCE: usize = 64 << 10;
 /// So much of a line is said when something is found in it, in bytes.
 const SAID: usize = 300;
 
-const NOTHING: &str = "没有文字";
-pub(crate) const SEARCHING: &str = "正在搜索…";
-pub(crate) const ONLY_SHOWN: &str = "搜索只涵盖已显示的范围";
+const NOTHING: Text = Text::new("没有文字", "No text");
+pub(crate) const SEARCHING: Text = Text::new("正在搜索…", "Searching…");
+pub(crate) const ONLY_SHOWN: Text = Text::new(
+    "搜索只涵盖已显示的范围",
+    "Only the part that’s shown is searched.",
+);
+
+/// How many were found, in English.
+fn matches(all: usize, more: &str) -> String {
+    let (number, one) = (lang::grouped(&all.to_string()), all == 1);
+    format!("{number}{more} {}", if one { "match" } else { "matches" })
+}
 
 /// What is found and not selected: what is behind it, the letters, and the edge around it. For who picked the colours there is
 /// only the edge.
@@ -272,8 +282,12 @@ impl Seek {
         self.count();
         Did::Say(match self.doc.end() {
             0 => NOTHING.into(),
-            _ if self.is_partly() => "已全选，只包含已显示的部分".into(),
-            _ => "已全选".into(),
+            _ if self.is_partly() => tr!(
+                "已全选，只包含已显示的部分",
+                "Selected all of the part that’s shown"
+            )
+            .into(),
+            _ => tr!("已全选", "Selected all").into(),
         })
     }
 
@@ -285,30 +299,51 @@ impl Seek {
     pub fn copy(&self) -> Did {
         let part = self.picked.map(Picked::range).unwrap_or_default();
         if part.is_empty() {
-            return Did::Say("没有选取文字，剪贴板没有改变".into());
+            return Did::Say(
+                tr!(
+                    "没有选取文字，剪贴板没有改变",
+                    "No text is selected. The clipboard didn’t change"
+                )
+                .into(),
+            );
         }
         let is_all = part.end == self.doc.end();
         let mut copied = self.seen(part);
         if copied.text.is_empty() {
             let says = if self.hidden.is_empty() {
-                "选取的部分没有显示，剪贴板没有改变"
+                tr!(
+                    "选取的部分没有显示，剪贴板没有改变",
+                    "The selection isn’t shown. The clipboard didn’t change"
+                )
             } else {
-                "选取的部分没有文字，剪贴板没有改变"
+                tr!(
+                    "选取的部分没有文字，剪贴板没有改变",
+                    "The selection has no text. The clipboard didn’t change"
+                )
             };
             return Did::Say(says.into());
         }
         if let Some(end) = self.end {
             copied.text = copied.text.replace('\n', end);
         }
-        let mut says = String::from("已复制");
+        let mut says = String::from(tr!("已复制", "Copied"));
         if copied.cut {
-            says.push_str("，太长的行少了没有显示的部分");
+            says.push_str(tr!(
+                "，太长的行少了没有显示的部分",
+                ". Parts of long lines that aren’t shown were left out"
+            ));
         }
         if is_all && self.is_cut {
-            says.push_str("，只包含文件已显示的部分");
+            says.push_str(tr!(
+                "，只包含文件已显示的部分",
+                ". Only the part of the file that’s shown is included"
+            ));
         }
         if copied.nul {
-            says.push_str("，空字符（NUL）换成了 \u{FFFD}");
+            says.push_str(tr!(
+                "，空字符（NUL）换成了 \u{FFFD}",
+                ". Null characters were replaced with \u{FFFD}"
+            ));
         }
         Did::Copy(copied.text, says)
     }
@@ -345,17 +380,25 @@ impl Seek {
         let picked = self.picked?.range();
         if self.is_set {
             let count = Characters(self.doc.text(picked)).count();
-            return (count > 0).then(|| format!("选取了 {count} 个字符"));
+            return (count > 0).then(|| {
+                trf!(
+                    zh: ("选取了 {count} 个字符"),
+                    en: ("{} selected", lang::count(count, "character", "characters")),
+                )
+            });
         }
         let line = self.doc.line_of(picked.start) + 1;
         if picked.is_empty() {
-            return Some(format!("位置在第 {line} 行"));
+            return Some(trf!("位置在第 {line} 行", "At line {line}"));
         }
         let last = self.doc.line_of(picked.end - 1) + 1;
         Some(if line == last {
-            format!("选取了第 {line} 行的文字")
+            trf!("选取了第 {line} 行的文字", "Text in line {line} selected")
         } else {
-            format!("选取了第 {line} 到 {last} 行")
+            trf!(
+                "选取了第 {line} 到 {last} 行",
+                "Lines {line}–{last} selected"
+            )
         })
     }
 
@@ -471,10 +514,21 @@ impl Seek {
         let more = if search.found.more { "+" } else { "" };
         search.says = match (search.found.len(), now) {
             _ if search.text.is_empty() => String::new(),
-            (0, _) => "找不到".into(),
+            (0, _) => tr!("找不到", "No matches").into(),
             (all, Some(n)) => format!("{} / {all}{more}", n + 1),
-            (all, None) => format!("{all}{more} 个"),
+            (all, None) => trf!(
+                zh: ("{all}{more} 个"),
+                en: ("{}", matches(all, more)),
+            ),
         };
+    }
+
+    /// What came of it is in another language from now on.
+    pub fn reword(&mut self) {
+        if let Some(search) = self.search.as_mut().filter(|search| search.job.is_some()) {
+            search.says = SEARCHING.into();
+        }
+        self.count();
     }
 
     /// The same for who does not see it, with the line it is in.
@@ -483,11 +537,14 @@ impl Seek {
             return String::new();
         };
         let (all, more) = (search.found.len(), search.found.more);
-        let more = if more { "以上" } else { "" };
+        let more = if more { tr!("以上", " or more") } else { "" };
         let mut says = match self.now().and_then(|n| Some((n, search.found.get(n)?))) {
             _ if search.job.is_some() => SEARCHING.into(),
-            _ if all == 0 => format!("找不到“{}”", search.text),
-            None => format!("共 {all} 个{more}"),
+            _ if all == 0 => trf!("找不到“{}”", "No matches for “{}”", search.text),
+            None => trf!(
+                zh: ("共 {all} 个{more}"),
+                en: ("{}{more}", matches(all, "")),
+            ),
             Some((n, at)) => {
                 let line = self.doc.line_of(at.start);
                 let (range, _) = self.doc.line(line);
@@ -499,13 +556,16 @@ impl Seek {
                 let line = if self.is_set {
                     String::new()
                 } else {
-                    format!("，第 {line} 行")
+                    trf!("，第 {line} 行", ", line {line}")
                 };
-                format!("第 {n} 个，共 {all} 个{more}{line}：{text}")
+                trf!(
+                    "第 {n} 个，共 {all} 个{more}{line}：{text}",
+                    "{n} of {all}{more}{line}: {text}"
+                )
             }
         };
         if self.is_partly() {
-            says = format!("{says}。{ONLY_SHOWN}");
+            says = safe_read::sentences(&says, &ONLY_SHOWN);
         }
         says
     }
@@ -513,7 +573,12 @@ impl Seek {
     /// What is looked for and what came of it, for who does not see it.
     pub fn says(&self) -> Option<String> {
         let search = self.search.as_ref().filter(|s| !s.text.is_empty())?;
-        Some(format!("搜索“{}”：{}", search.text, search.says))
+        Some(trf!(
+            "搜索“{}”：{}",
+            "Search “{}”: {}",
+            search.text,
+            search.says
+        ))
     }
 
     pub fn field(&self) -> Option<Field> {
@@ -523,17 +588,33 @@ impl Seek {
             sign,
             on,
         };
-        let exact = if search.exact { "开" } else { "关" };
+        let exact = if search.exact {
+            tr!("开", "On")
+        } else {
+            tr!("关", "Off")
+        };
         Some(Field {
-            name: "搜索文字",
+            name: tr!("搜索文字", "Search text"),
             sign: "\u{E721}",
             text: search.text.clone(),
             says: search.says.clone(),
             buttons: vec![
-                own(&format!("区分大小写：{exact}"), "Aa", search.exact),
-                own("上一个（Shift+F3）", "\u{E70E}", false),
-                own("下一个（F3）", "\u{E70D}", false),
-                own("关闭搜索（Esc）", "\u{E711}", false),
+                own(
+                    &trf!("区分大小写：{exact}", "Match Case: {exact}"),
+                    "Aa",
+                    search.exact,
+                ),
+                own(
+                    tr!("上一个（Shift+F3）", "Previous (Shift+F3)"),
+                    "\u{E70E}",
+                    false,
+                ),
+                own(tr!("下一个（F3）", "Next (F3)"), "\u{E70D}", false),
+                own(
+                    tr!("关闭搜索（Esc）", "Close Search (Esc)"),
+                    "\u{E711}",
+                    false,
+                ),
             ],
         })
     }
@@ -574,7 +655,13 @@ impl Seek {
             self.look_for(true)
         };
         if is_over {
-            return Did::Say("搜索文字最多 1,000 个字符，后面的没有采用".into());
+            return Did::Say(
+                tr!(
+                    "搜索文字最多 1,000 个字符，后面的没有采用",
+                    "Search text can be up to 1,000 characters. The rest was ignored"
+                )
+                .into(),
+            );
         }
         did
     }
@@ -611,8 +698,16 @@ impl Seek {
         self.count();
         match (next, back) {
             (Some(_), _) => Did::Aloud(self.told()),
-            (None, false) => Did::Say(format!("已到结尾，从开头继续。{}", self.told())),
-            (None, true) => Did::Say(format!("已到开头，从结尾继续。{}", self.told())),
+            (None, false) => Did::Say(trf!(
+                "已到结尾，从开头继续。{}",
+                "Reached the end. Continuing from the beginning. {}",
+                self.told()
+            )),
+            (None, true) => Did::Say(trf!(
+                "已到开头，从结尾继续。{}",
+                "Reached the beginning. Continuing from the end. {}",
+                self.told()
+            )),
         }
     }
 
@@ -623,7 +718,13 @@ impl Seek {
                 notes.push(ONLY_SHOWN.into());
             }
             if search.found.more {
-                notes.push("找到的超过 100,000 个，只标出前面这些".into());
+                notes.push(
+                    tr!(
+                        "找到的超过 100,000 个，只标出前面这些",
+                        "There are more than 100,000 matches. Only the first ones are marked."
+                    )
+                    .into(),
+                );
             }
         }
         notes

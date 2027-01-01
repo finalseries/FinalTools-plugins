@@ -55,6 +55,8 @@ pub struct Rules {
     pub leave: bool,
     /// What was liked last. A window has its own from when it shows a file on.
     pub likings: Likings,
+    /// What the person reads. None leaves it as it is.
+    pub language: Option<lang::Lang>,
 }
 
 impl Rules {

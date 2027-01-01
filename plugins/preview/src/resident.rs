@@ -12,12 +12,13 @@ use ft_plugin_guest::core::protocol::{Level, MAX_NOTICE};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::ui::Event;
 use ft_plugin_guest::{Remote, Shown};
+use lang::{tr, Text};
 use preview_window::desk::{self, Rules, Subject};
 use preview_window::Order;
 
 use crate::page;
 use crate::panel::{self, Look};
-use crate::settings::{Store, Trouble};
+use crate::settings::{Refused, Store, Trouble};
 use crate::shown::{Leaving, Running, Said};
 
 /// Characters the field for an extension keeps. More are refused all the same.
@@ -27,13 +28,24 @@ const DRAFT: usize = 64;
 /// longer than that to be read. As long after that it is taken for one that hangs, which is before FinalTools gives it up.
 const LATE: Duration = Duration::from_secs(3);
 
-const SILENT: &str = "预览没有响应，请重新选择文件";
-const CRASHED: &str = "预览意外结束了，请重新选择文件";
-const NOT_STARTED: &str = "预览没有启动，请再试一次";
+const SILENT: Text = Text::new(
+    "预览没有响应，请重新选择文件",
+    "The preview stopped responding. Select the file again.",
+);
+const CRASHED: Text = Text::new(
+    "预览意外结束了，请重新选择文件",
+    "The preview quit unexpectedly. Select the file again.",
+);
+const NOT_STARTED: Text = Text::new(
+    "预览没有启动，请再试一次",
+    "The preview didn’t start. Try again.",
+);
 
 pub(crate) enum Word {
     /// There is a way to the person now, without a panel.
     Way(Remote),
+    /// The person reads another language from now on, if it is another.
+    Language,
     /// Answered when the panel has something on it.
     Open(Remote, Sender<()>),
     Event(Event),
@@ -84,7 +96,7 @@ struct Resident {
     /// The way to that page while it is looked at, and what it shows.
     sheet: Option<(Remote, Page)>,
     draft: String,
-    refused: Option<String>,
+    refused: Option<Refused>,
     running: Option<Running>,
     /// The number of that process. Of the others only is heard when the one that waits is gone.
     process: u64,
@@ -97,9 +109,11 @@ struct Resident {
     /// What the windows go by.
     rules: Rules,
     /// The windows are gone though nobody closed them, for this reason.
-    broken: Option<&'static str>,
+    broken: Option<Text>,
     /// What is wanted beside FinalTools' results. There is a process then.
     beside: Option<Beside>,
+    /// What was wanted there last, by its number, and why there is nothing.
+    lost: Option<(Remote, u32, Text)>,
     /// There was such a file, so there will be another.
     asked: bool,
     /// By when something is to be heard of what is beside the results, and the number the process was asked with if it is there.
@@ -133,9 +147,13 @@ impl Resident {
             process: 0,
             spare: None,
             processes: 0,
-            rules: Rules::default(),
+            rules: Rules {
+                language: Some(lang::current()),
+                ..Rules::default()
+            },
             broken: None,
             beside: None,
+            lost: None,
             asked: false,
             late: None,
             questions: 0,
@@ -173,6 +191,13 @@ impl Resident {
     fn hear(&mut self, word: Word) {
         match word {
             Word::Way(remote) => return self.warn(&remote),
+            // The windows are told with the rest of what they go by.
+            Word::Language => {
+                if let Some((remote, number, says)) = &self.lost {
+                    remote.no_preview(*number, says);
+                }
+                self.apply();
+            }
             Word::Open(remote, done) => {
                 self.look();
                 self.warn(&remote);
@@ -246,8 +271,8 @@ impl Resident {
             trouble: self.store.trouble(),
             works: self.works,
             draft: &self.draft,
-            refused: self.refused.as_deref(),
-            broken: self.broken,
+            refused: self.refused.as_ref(),
+            broken: self.broken.as_deref(),
             beside,
             apart,
         }
@@ -273,7 +298,7 @@ impl Resident {
 
     /// Sets a row of the page.
     fn turn(&mut self, id: &str, value: Value) -> Result<(), String> {
-        match (id, value) {
+        let set = match (id, value) {
             (_, Value::On(on)) => self.change(|s| s.switch(id, on)),
             (panel::EXTENSION, Value::Text(name)) if name.trim().is_empty() => Ok(()),
             (panel::EXTENSION, Value::Text(name)) => self.change(|s| s.add(&name)),
@@ -286,16 +311,20 @@ impl Resident {
                 s.skip.retain(|extension| page::row(extension) != id);
                 Ok(())
             }),
-        }
+        };
+        set.map_err(|refused| refused.text())
     }
 
     /// Says once that the settings are not what they were, whether anybody opens the panel or not.
     fn warn(&mut self, remote: &Remote) {
         let what = match self.store.trouble() {
             Some(Trouble::Damaged(_)) => {
-                "文件预览的设置已损坏，现在使用默认设置。原来的内容已保留，打开面板查看。"
+                tr!("文件预览的设置已损坏，现在使用默认设置。原来的内容已保留，打开面板查看。", "File Preview’s settings are damaged, so default settings are used. What was in them is kept. Open the panel to learn more.")
             }
-            Some(Trouble::Unread) => "文件预览的设置文件打不开，现在使用默认设置。",
+            Some(Trouble::Unread) => tr!(
+                "文件预览的设置文件打不开，现在使用默认设置。",
+                "Couldn’t open File Preview’s settings file, so default settings are used."
+            ),
             None => return,
         };
         if !std::mem::replace(&mut self.told, true) {
@@ -372,14 +401,14 @@ impl Resident {
         }
     }
 
-    fn set(&mut self, how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>) {
+    fn set(&mut self, how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), Refused>) {
         self.refused = self.change(how).err();
     }
 
     fn change(
         &mut self,
-        how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), String>,
-    ) -> Result<(), String> {
+        how: impl FnOnce(&mut crate::settings::Settings) -> Result<(), Refused>,
+    ) -> Result<(), Refused> {
         let done = self.store.change(how);
         self.apply();
         done
@@ -403,6 +432,7 @@ impl Resident {
             skip: settings.skip.clone(),
             leave: settings.leave,
             likings: settings.likings.clone(),
+            language: Some(lang::current()),
         };
         if self.rules == rules {
             return;
@@ -475,7 +505,7 @@ impl Resident {
     /// In the process there is, or in one that is started for it. What File Explorer shows there stays as it is.
     fn beside(&mut self, remote: Remote, dark: bool, file: Shown) {
         let number = file.number;
-        self.asked = true;
+        (self.asked, self.lost) = (true, None);
         self.beside = Some(Beside { remote, number });
         let subject = found(file.folder, &file.path);
         let order = Order::Beside {
@@ -500,6 +530,7 @@ impl Resident {
 
     /// Nothing is wanted there any more. The process goes with that, if there is no other preview in it.
     fn over(&mut self) {
+        self.lost = None;
         if self.beside.take().is_none() {
             return;
         }
@@ -622,9 +653,10 @@ impl Resident {
     }
 
     /// There is nothing beside the results any more, for this reason. The next file is tried again.
-    fn lose(&mut self, says: &str) {
+    fn lose(&mut self, says: Text) {
         if let Some(Beside { remote, number }) = self.beside.take() {
-            remote.no_preview(number, says);
+            remote.no_preview(number, &says);
+            self.lost = Some((remote, number, says));
         }
     }
 
@@ -636,7 +668,7 @@ impl Resident {
     }
 
     /// The windows are gone, though nobody closed them.
-    fn broke(&mut self, says: &'static str) {
+    fn broke(&mut self, says: Text) {
         self.lose(says);
         self.end();
         self.broken = Some(says);
@@ -877,6 +909,23 @@ mod tests {
         // Once more, on a panel that was not drawn anew yet.
         test.event(remove());
         assert_eq!(test.resident.store.now().skip.len(), 0);
+    }
+
+    #[test]
+    fn another_language_is_told_to_the_windows_and_the_panel_is_sent_again() {
+        let mut test = Test::new();
+        test.open();
+        lang::with(lang::Lang::En, || {
+            test.resident.hear(Word::Language);
+            let tree = format!("{:?}", tree());
+            assert!(!lang::has_chinese(&tree), "{tree}");
+            let Some(Order::Rules(rules)) = test.orders.next() else {
+                panic!("the rules");
+            };
+            assert_eq!(rules.language, Some(lang::Lang::En));
+            test.resident.hear(Word::Language);
+            assert!(test.orders.next().is_none(), "the same one is no news");
+        });
     }
 
     /// The page as it is asked for.
@@ -1336,5 +1385,29 @@ mod tests {
         assert!(test.open().find(panel::UNDERSTOOD).is_some());
         assert!(test.click(panel::UNDERSTOOD).find("trouble").is_none());
         assert_eq!(Store::open(&test.folder).trouble(), None);
+    }
+
+    #[test]
+    fn why_something_does_not_work_is_said_in_the_other_language() {
+        let mut test = Test::new();
+        test.open();
+        let refused = test.write("a*b");
+        assert_eq!(says(&refused, "refused"), "扩展名里不能有 *");
+        lang::with(lang::Lang::En, || {
+            test.resident.hear(Word::Language);
+            assert_eq!(says(&tree(), "refused"), "File extensions can’t contain *");
+        });
+
+        test.beside(Some(file(3, r"C:\a.txt")));
+        test.said(None);
+        assert_eq!(told(), [(3, 0, CRASHED.to_string())]);
+        lang::with(lang::Lang::En, || {
+            test.resident.hear(Word::Language);
+            assert_eq!(told(), [(3, 0, CRASHED.to_string())]);
+            assert!(!lang::has_chinese(&CRASHED));
+        });
+        test.beside(None);
+        test.resident.hear(Word::Language);
+        assert_eq!(told(), [], "nobody wants to know any more");
     }
 }

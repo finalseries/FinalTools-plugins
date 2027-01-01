@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use lang::{tr, trf};
 use preview_text::character::whole;
 use preview_text::listing::Listing;
 use preview_text::reading::Reading;
@@ -191,6 +192,7 @@ fn cuts(text: &str, runs: &[Span], start: u32) -> Vec<u32> {
         // Not in the first half, or there would be many short ones.
         let is_late = |at: &usize| *at > most / 2;
         let after = |sign: char| half.rfind(sign).map(|at| at + sign.len_utf8());
+        // One language: how a sentence ends in Chinese.
         let sentence = ['。', '！', '？', '；'].into_iter().filter_map(after).max();
         let place = after('\n')
             .filter(is_late)
@@ -233,7 +235,10 @@ fn wide(text: &str) -> f32 {
 
 fn script(text: &str) -> Script {
     let (mut han, mut kana, mut hangul) = (0, 0, 0);
-    let letters = text.chars().filter(|c| *c >= '\u{1100}').take(TOLD);
+    // Dashes and quotes are in every language.
+    let is_sign = |c: &char| *c >= '\u{1100}' && !('\u{2000}'..='\u{2E7F}').contains(c);
+    let letters = text.chars().filter(is_sign).take(TOLD);
+    // One language: ranges of characters.
     for c in letters {
         match c {
             'ぁ'..='ヿ' | 'ｦ'..='ﾟ' => kana += 1,
@@ -242,7 +247,9 @@ fn script(text: &str) -> Script {
             _ => {}
         }
     }
-    if hangul > han + kana {
+    if hangul + han + kana == 0 {
+        Script::Latin
+    } else if hangul > han + kana {
         Script::Korean
     } else if kana * 4 > han {
         // A word of it in a Chinese text is not much.
@@ -298,7 +305,10 @@ fn place(at: &str) -> String {
     let mut place: String = at.chars().take(PLACE).map(one).collect();
     let count = at.chars().count();
     if count > PLACE {
-        place.push_str(&format!("…（共 {count} 个字符）"));
+        place.push_str(&trf!(
+            zh: ("…（共 {count} 个字符）"),
+            en: ("… ({})", lang::count(count, "character", "characters")),
+        ));
     }
     place
 }
@@ -306,9 +316,11 @@ fn place(at: &str) -> String {
 /// Writes what is read of a picture that is called `text`.
 fn picture(text: &str, picture: &Picture, says: &Says, to: &mut String) -> Said {
     let start = to.len() as u32;
-    to.push_str("[图片");
+    // What is between its parts is as long as it is in the language it is written in.
+    let bar = tr!("｜", " | ");
+    to.push_str(tr!("[图片", "[Image"));
     if !text.is_empty() {
-        to.push('：');
+        to.push_str(tr!("：", ": "));
     }
     let name = to.len() as u32;
     to.push_str(text);
@@ -321,15 +333,15 @@ fn picture(text: &str, picture: &Picture, says: &Says, to: &mut String) -> Said 
             String::new()
         }
         Says::Shown(Some(note)) => {
-            let from = (to.len() + '｜'.len_utf8()) as u32;
+            let from = (to.len() + bar.len()) as u32;
             shown = Some(from..from + note.len() as u32);
-            format!("｜{note}")
+            format!("{bar}{note}")
         }
-        Says::Not(why) => format!("｜{}｜{}", why.text(), place(&picture.at)),
+        Says::Not(why) => format!("{bar}{}{bar}{}", why.text(), place(&picture.at)),
     };
     // Without a text of its own it is called by what comes after that.
     let skip = if text.is_empty() && !more.is_empty() {
-        '｜'.len_utf8() as u32
+        bar.len() as u32
     } else {
         0
     };
@@ -1103,7 +1115,8 @@ pub(crate) mod tests {
     #[test]
     fn it_is_known_whose_signs_there_are() {
         for (text, is) in [
-            ("hello", Script::Chinese),
+            ("It’s — “hello”…", Script::Latin),
+            (&*format!("{}你好", "‘".repeat(TOLD)), Script::Chinese),
             ("中文，還有一個かな。這是一段中文", Script::Chinese),
             ("これは日本語の文章です", Script::Japanese),
             ("이것은 한국어 문장 漢字", Script::Korean),
@@ -1196,5 +1209,28 @@ pub(crate) mod tests {
                 assert!(read.ends_with(&format!("{end}]")), "{read}");
             }
         }
+    }
+
+    #[test]
+    fn a_picture_is_read_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            let text = "a ![b c](d.png) ![](//f/g.png) ![h](i.png)";
+            let says = [Says::Not(Why::NotFound), Says::Not(Why::Web), note("x")];
+            let flow = flow_as(text, &says);
+            let (not, web) = (Why::NotFound.text(), Why::Web.text());
+            let is = format!(
+                "a [Image: b c | {not} | d.png] [Image | {web} | //f/g.png] [Image: h | x]"
+            );
+            assert_eq!(flow.reading.text(), is);
+            let named = [
+                format!("b c | {not} | d.png"),
+                format!("{web} | //f/g.png"),
+                "h | x".into(),
+            ];
+            let names = flow.pictures.iter().map(|said| flow.text(&said.name));
+            assert_eq!(names.collect::<Vec<_>>(), named);
+            let hidden = flow.hidden().into_iter().map(|range| &is[range]);
+            assert_eq!(hidden.collect::<Vec<_>>(), ["[Image: h | ", "]"]);
+        });
     }
 }

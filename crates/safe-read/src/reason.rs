@@ -1,5 +1,6 @@
 //! Why a file does not show, as the person is told it. What Windows said is never among it.
 
+use lang::{tr, trf};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,13 +40,25 @@ pub enum Unplayable {
 impl Unplayable {
     pub fn text(self) -> &'static str {
         match self {
-            Unplayable::NoPlayer => "这台电脑的系统没有影音播放功能，无法播放",
+            Unplayable::NoPlayer => tr!(
+                "这台电脑的系统没有影音播放功能，无法播放",
+                "Media playback isn’t available on this PC."
+            ),
             Unplayable::Unknown => {
-                "这台电脑的系统无法播放这个文件：可能缺少对它的支持，也可能文件已损坏"
+                tr!("这台电脑的系统无法播放这个文件：可能缺少对它的支持，也可能文件已损坏", "Windows couldn’t play this file. The format may not be supported, or the file may be damaged.")
             }
-            Unplayable::Protected => "文件受到版权保护，无法预览",
-            Unplayable::Nothing => "文件里没有可以播放的内容",
-            Unplayable::Unheard => "这台电脑没有可用的声音输出设备，无法播放",
+            Unplayable::Protected => tr!(
+                "文件受到版权保护，无法预览",
+                "This file is copy-protected and can’t be previewed."
+            ),
+            Unplayable::Nothing => tr!(
+                "文件里没有可以播放的内容",
+                "There’s nothing to play in this file."
+            ),
+            Unplayable::Unheard => tr!(
+                "这台电脑没有可用的声音输出设备，无法播放",
+                "This PC has no sound output device to play this on."
+            ),
         }
     }
 }
@@ -70,15 +83,27 @@ pub enum Limit {
 impl Reason {
     pub fn text(self) -> String {
         match self {
-            Reason::InUse => "文件正由其他程序使用",
-            Reason::NoPermission => "没有权限读取这个文件",
-            Reason::NotFound => "找不到这个文件",
-            Reason::Disconnected => "设备或网络已断开",
-            Reason::Damaged => "文件已损坏，或内容与类型不符",
+            Reason::InUse => tr!("文件正由其他程序使用", "The file is in use by another app."),
+            Reason::NoPermission => tr!(
+                "没有权限读取这个文件",
+                "You don’t have permission to open this file."
+            ),
+            Reason::NotFound => tr!("找不到这个文件", "The file couldn’t be found."),
+            Reason::Disconnected => tr!(
+                "设备或网络已断开",
+                "The device or network was disconnected."
+            ),
+            Reason::Damaged => tr!(
+                "文件已损坏，或内容与类型不符",
+                "The file is damaged, or isn’t the type its name says."
+            ),
             Reason::TooLarge { size, limit } => return too_large(size, limit),
-            Reason::Unreadable => "无法读取这个文件",
-            Reason::TimedOut => "等待超时，一直没有收到数据",
-            Reason::DownloadFailed => "下载没有完成",
+            Reason::Unreadable => tr!("无法读取这个文件", "The file couldn’t be read."),
+            Reason::TimedOut => tr!(
+                "等待超时，一直没有收到数据",
+                "Reading timed out. No data was received."
+            ),
+            Reason::DownloadFailed => tr!("下载没有完成", "The download didn’t finish."),
         }
         .into()
     }
@@ -86,20 +111,41 @@ impl Reason {
     /// The same of a drive.
     pub fn of_drive(self) -> &'static str {
         match self {
-            Reason::NoPermission => "没有权限读取这个磁盘",
-            Reason::TimedOut => "等待超时，磁盘一直没有响应",
-            _ => "磁盘目前无法使用：可能没有放入媒体、已锁定，或已断开",
+            Reason::NoPermission => tr!(
+                "没有权限读取这个磁盘",
+                "You don’t have permission to open this drive."
+            ),
+            Reason::TimedOut => tr!(
+                "等待超时，磁盘一直没有响应",
+                "The drive didn’t respond in time."
+            ),
+            _ => tr!(
+                "磁盘目前无法使用：可能没有放入媒体、已锁定，或已断开",
+                "The drive isn’t available. It may be empty, locked, or disconnected."
+            ),
         }
     }
 
     /// Said of a folder.
     pub fn of_folder(self) -> &'static str {
         match self {
-            Reason::NoPermission => "没有权限列出这个文件夹",
-            Reason::NotFound => "找不到这个文件夹",
-            Reason::Disconnected => "设备或网络已断开",
-            Reason::TimedOut => "等待超时，一直没有收到数据",
-            _ => "无法列出这个文件夹",
+            Reason::NoPermission => tr!(
+                "没有权限列出这个文件夹",
+                "You don’t have permission to open this folder."
+            ),
+            Reason::NotFound => tr!("找不到这个文件夹", "The folder couldn’t be found."),
+            Reason::Disconnected => tr!(
+                "设备或网络已断开",
+                "The device or network was disconnected."
+            ),
+            Reason::TimedOut => tr!(
+                "等待超时，一直没有收到数据",
+                "Reading timed out. No data was received."
+            ),
+            _ => tr!(
+                "无法列出这个文件夹",
+                "The items in this folder couldn’t be listed."
+            ),
         }
     }
 
@@ -155,9 +201,14 @@ impl Reason {
 fn too_large(size: u64, limit: Limit) -> String {
     let size = self::size(size);
     match limit {
-        Limit::Bytes(limit) => format!("文件太大：{size}，上限 {}", self::size(limit)),
-        Limit::Memory(limit) => format!(
+        Limit::Bytes(limit) => trf!(
+            "文件太大：{size}，上限 {}",
+            "The file is too large: {size}. The limit is {}.",
+            self::size(limit)
+        ),
+        Limit::Memory(limit) => trf!(
             "文件太大：{size}，显示它需要的内存超过上限 {}",
+            "The file is too large: {size}. Showing it takes more than the memory limit of {}.",
             self::size(limit)
         ),
         Limit::Film {
@@ -165,18 +216,26 @@ fn too_large(size: u64, limit: Limit) -> String {
             height,
             side,
         } => {
-            format!("文件太大：{size}，{width} × {height} 像素；视频的宽和高各不能超过 {side} 像素")
+            trf!("文件太大：{size}，{width} × {height} 像素；视频的宽和高各不能超过 {side} 像素", "The file is too large: {size}, {width} × {height} pixels. Videos can be up to {side} pixels wide and high.")
         }
         Limit::Picture {
             width,
             height,
             bytes,
             dots,
-        } => format!(
-            "文件太大：{size}，{width} × {height} 像素；这种图片的上限是 {}、{} 万像素",
-            self::size(bytes),
-            dots / 10_000
-        ),
+        } => {
+            let bytes = self::size(bytes);
+            trf!(
+                zh: (
+                    "文件太大：{size}，{width} × {height} 像素；这种图片的上限是 {bytes}、{} 万像素",
+                    dots / 10_000
+                ),
+                en: (
+                    "The file is too large: {size}, {width} × {height} pixels. The limit for this type of image is {bytes} and {} megapixels.",
+                    dots as f64 / 1e6
+                ),
+            )
+        }
     }
 }
 
@@ -184,7 +243,7 @@ fn too_large(size: u64, limit: Limit) -> String {
 pub fn size(bytes: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     if bytes < 1024 {
-        return format!("{bytes} 字节");
+        return trf!(zh: ("{bytes} 字节"), en: ("{}", lang::count(bytes, "byte", "bytes")));
     }
     let mut n = bytes as f64 / 1024.0;
     let mut unit = 0;
@@ -239,6 +298,33 @@ mod tests {
             assert!(!reason.of_folder().contains("文件") || reason.of_folder().contains("文件夹"));
         }
         assert_eq!(ALL[5].text(), "文件太大：3 GB，上限 64 MB");
+    }
+
+    #[test]
+    fn they_are_in_english_too() {
+        lang::with(lang::Lang::En, || {
+            for reason in ALL {
+                for text in [&reason.text(), reason.of_drive(), reason.of_folder()] {
+                    assert!(!lang::has_chinese(text) && text.ends_with('.'), "{text}");
+                }
+            }
+            let is = "The file is too large: 3 GB. The limit is 64 MB.";
+            assert_eq!(ALL[5].text(), is);
+            assert!(ALL[7].text().ends_with("is 381.5 MB and 256 megapixels."));
+            let small = Limit::Picture {
+                width: 2_000,
+                height: 1_000,
+                bytes: 1 << 20,
+                dots: 1_500_000,
+            };
+            let small = Reason::TooLarge {
+                size: 5_000,
+                limit: small,
+            };
+            assert!(small.text().ends_with("is 1 MB and 1.5 megapixels."));
+            let sizes = [size(1), size(1023), size(1536)];
+            assert_eq!(sizes, ["1 byte", "1,023 bytes", "1.5 KB"]);
+        });
     }
 
     #[test]

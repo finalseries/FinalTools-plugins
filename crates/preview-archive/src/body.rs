@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::ffi::OsStr;
 use std::time::Instant;
 
+use lang::{tr, trf, Text};
 use preview_text::encoding::Encoding;
 use preview_window::body::{self, Area, Did, Hand, Menu, Motion, New, Own, NOTCH};
 use preview_window::look::Color;
@@ -51,12 +52,41 @@ const REST: u32 = 8;
 const BEGIN: usize = 400;
 const END: usize = 40;
 
-const READING: &str = "正在读取…";
-const EMPTY: &str = "这个压缩文件是空的";
+const READING: Text = Text::new("正在读取…", "Loading…");
+const EMPTY: Text = Text::new("这个压缩文件是空的", "This archive is empty");
 /// There may be something in it for all anybody knows.
-const NONE: &str = "没能列出里面的项目";
-const UNKNOWN: &str = "未知";
-const ONLY: &str = "这里只列出清单，不会打开或解压里面的文件";
+const NONE: Text = Text::new(
+    "没能列出里面的项目",
+    "The items in this archive couldn’t be listed",
+);
+const UNKNOWN: Text = Text::new("未知", "Unknown");
+const ONLY: Text = Text::new(
+    "这里只列出清单，不会打开或解压里面的文件",
+    "This is only a list. The files in it aren’t opened or extracted",
+);
+
+/// What an entry of the list is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sort {
+    /// What holds those with names that lead elsewhere.
+    Group,
+    Folder,
+    Link,
+    Special,
+    File,
+}
+
+impl Sort {
+    fn text(self) -> &'static str {
+        match self {
+            Sort::Group => tr!("分组", "Group"),
+            Sort::Folder => tr!("文件夹", "Folder"),
+            Sort::Link => tr!("链接", "Link"),
+            Sort::Special => tr!("特殊项目", "Special item"),
+            Sort::File => tr!("文件", "File"),
+        }
+    }
+}
 
 pub struct Body {
     head: Option<Head>,
@@ -303,7 +333,7 @@ impl Body {
 
     fn encoding(&self) -> String {
         let guessed = if self.reading.chosen.is_none() {
-            "（推测）"
+            tr!("（推测）", " (guessed)")
         } else {
             ""
         };
@@ -332,17 +362,17 @@ impl Body {
             .is_some_and(|parent| self.tree.node(parent).what == What::Odd)
     }
 
-    fn kind(&self, node: &Node) -> &'static str {
+    fn kind(&self, node: &Node) -> Sort {
         if node.what == What::Odd {
-            return "分组";
+            return Sort::Group;
         }
         if node.what == What::Folder || self.items.is_folder(&self.reading, node.item) {
-            return "文件夹";
+            return Sort::Folder;
         }
         match self.items.get(node.item).kind {
-            Kind::Link => "链接",
-            Kind::Special => "特殊项目",
-            _ => "文件",
+            Kind::Link => Sort::Link,
+            Kind::Special => Sort::Special,
+            _ => Sort::File,
         }
     }
 
@@ -360,13 +390,19 @@ impl Body {
                     && self.reading.text(name.bytes, name.sure).chars().count() > LETTERS);
         let own = node.is_own;
         [
-            (matches!(kind, "链接" | "特殊项目"), kind),
-            (own && item.locked, "已加密"),
-            (node.again, "重复"),
-            (self.is_odd(node), "名称异常"),
-            (is_long, "名称不完整"),
-            (kind != "文件夹" && self.is_large(&item), "大小异常"),
-            (own && item.rough, "大小可能不准确"),
+            (matches!(kind, Sort::Link | Sort::Special), kind.text()),
+            (own && item.locked, tr!("已加密", "Encrypted")),
+            (node.again, tr!("重复", "Duplicate")),
+            (self.is_odd(node), tr!("名称异常", "Unusual name")),
+            (is_long, tr!("名称不完整", "Name cut off")),
+            (
+                kind != Sort::Folder && self.is_large(&item),
+                tr!("大小异常", "Unusual size"),
+            ),
+            (
+                own && item.rough,
+                tr!("大小可能不准确", "Size may be wrong"),
+            ),
         ]
         .into_iter()
         .filter_map(|(is, word)| is.then_some(word))
@@ -390,13 +426,13 @@ impl Body {
 
     /// How large it says it is, and what it is packed in. Nothing for a folder. `size` is how a number is written.
     fn sizes(&self, node: &Node, size: impl Fn(u64) -> String) -> Option<[String; 2]> {
-        if matches!(self.kind(node), "分组" | "文件夹") {
+        if matches!(self.kind(node), Sort::Group | Sort::Folder) {
             return None;
         }
         let item = self.items.get(node.item);
         let packed = match item.packed {
             Packed::Is(packed) => size(packed),
-            Packed::Never => "不适用".into(),
+            Packed::Never => tr!("不适用", "N/A").into(),
             Packed::Unknown => UNKNOWN.into(),
         };
         Some([item.size.map_or_else(|| UNKNOWN.into(), size), packed])
@@ -405,63 +441,91 @@ impl Body {
     /// Where a link leads.
     fn target(&self, node: &Node) -> Option<String> {
         let item = self.items.get(node.item);
-        if self.kind(node) != "链接" {
+        if self.kind(node) != Sort::Link {
             return None;
         }
         let Some(target) = item.target else {
-            return Some("目标：压缩文件的清单没有记录".into());
+            return Some(
+                tr!(
+                    "目标：压缩文件的清单没有记录",
+                    "Target: Not recorded in the archive"
+                )
+                .into(),
+            );
         };
         let text = self.reading.text(target.bytes, target.sure);
         let (text, end) = tree::shorten(&self.reading, &target, text, true);
-        Some(format!("目标：{}", whole(&text, end)))
+        Some(trf!("目标：{}", "Target: {}", whole(&text, end)))
     }
 
     fn level(&self, node: &Node) -> String {
-        format!("第 {} 层", node.deep + 1)
+        trf!("第 {} 层", "Level {}", node.deep + 1)
     }
 
     /// The whole of a row, for who does not see it.
     fn said(&self, n: u32) -> String {
         let (node, region) = (self.tree.node(n), region(None));
         let label = self.tree.label(&self.items, &self.reading, n);
-        let mut says = vec![visible(&clip(&label)), self.kind(node).into()];
+        let mut says = vec![visible(&clip(&label)), self.kind(node).text().into()];
         says.push(self.level(node));
         if node.what != What::One {
             says.push(if node.open {
-                format!("已展开，{} 项", self.tree.inside(n))
+                {
+                    let inside = self.tree.inside(n);
+                    trf!(
+                        zh: ("已展开，{inside} 项"),
+                        en: ("Expanded, {}", lang::count(inside, "item", "items")),
+                    )
+                }
             } else {
-                "已收合".into()
+                tr!("已收合", "Collapsed").into()
             });
         }
         if let Some([size, packed]) = self.sizes(node, |size| region.about(size)) {
-            says.push(format!("大小 {size}，压缩后 {packed}"));
+            says.push(trf!(
+                "大小 {size}，压缩后 {packed}",
+                "Size: {size}, Compressed: {packed}"
+            ));
         }
         // What kind it is was said.
         let words = self.words(node).into_iter();
-        says.extend(words.filter(|w| *w != self.kind(node)).map(String::from));
+        says.extend(
+            words
+                .filter(|w| *w != self.kind(node).text())
+                .map(String::from),
+        );
         if node.what != What::Odd {
-            says.push(format!("修改时间 {}", self.time(node, &region)));
+            says.push(trf!(
+                "修改时间 {}",
+                "Modified: {}",
+                self.time(node, &region)
+            ));
         }
         says.extend(self.target(node));
-        says.join("，")
+        says.join(tr!("，", ", "))
     }
 
     /// The same for the lower part of the window, with all of its name.
     fn described(&self, n: u32) -> Vec<(Style, String)> {
         let (node, region) = (self.tree.node(n), region(None));
         if node.what == What::Odd {
-            let says = "这些项目的名称会指到解压位置以外，或带有磁盘代号、冒号。它们只以文字列出。";
+            let says = tr!("这些项目的名称会指到解压位置以外，或带有磁盘代号、冒号。它们只以文字列出。", "The names of these items point outside the folder they’re extracted to, or contain a drive letter or colon. They’re listed as text only.");
             let name = self.tree.label(&self.items, &self.reading, n);
             return vec![(Style::Plain, name), (Style::Quiet, says.into())];
         }
         let (path, end) = self.tree.path(&self.items, &self.reading, n);
-        let mut facts = vec![self.kind(node).to_string()];
+        let mut facts = vec![self.kind(node).text().to_string()];
         if let Some([size, packed]) = self.sizes(node, |size| region.size(size)) {
-            facts.push(format!("大小 {size}"));
-            facts.push(format!("压缩后 {packed}"));
+            facts.push(trf!("大小 {size}", "Size: {size}"));
+            facts.push(trf!("压缩后 {packed}", "Compressed: {packed}"));
         }
-        facts.push(format!("修改时间 {}", self.time(node, &region)));
-        facts.push(self.level(node));
+        facts.push(trf!(
+            "修改时间 {}",
+            "Modified: {}",
+            self.time(node, &region)
+        ));
+        // The number of it does not stand in a row of its own.
+        facts.push(self.level(node).replace(' ', "\u{A0}"));
         let is_long = path.chars().count() > LONG_PATH;
         let path = (Style::Plain, whole(&path, end));
         let mut all = vec![(Style::Quiet, facts.join(" · "))];
@@ -482,11 +546,11 @@ impl Body {
     /// What is there instead of a list without anything in it.
     fn nothing(&self) -> &'static str {
         if self.coming {
-            READING
+            READING.s()
         } else if self.partly || !self.marks.is_empty() {
-            NONE
+            NONE.s()
         } else {
-            EMPTY
+            EMPTY.s()
         }
     }
 
@@ -499,7 +563,7 @@ impl Body {
         let format = match head.format {
             Format::Zip => "ZIP",
             Format::Tar => "TAR",
-            Format::TarGz => "TAR（GZIP 压缩）",
+            Format::TarGz => tr!("TAR（GZIP 压缩）", "TAR (GZIP)"),
             Format::Gz => "GZIP",
             Format::SevenZ => "7z",
         };
@@ -508,33 +572,61 @@ impl Body {
             first.push(READING.into());
             return vec![first.join(" · ")];
         };
-        let least = if self.partly { "至少 " } else { "" };
-        for (count, what, always) in [
-            (sum.files, "文件", true),
-            (sum.folders, "文件夹", true),
-            (sum.links, "链接", false),
-            (sum.others, "特殊项目", false),
+        let least = if self.partly {
+            tr!("至少 ", "At least ")
+        } else {
+            ""
+        };
+        for (count, what, one, many, always) in [
+            (sum.files, Sort::File, "file", "files", true),
+            (sum.folders, Sort::Folder, "folder", "folders", true),
+            (sum.links, Sort::Link, "link", "links", false),
+            (
+                sum.others,
+                Sort::Special,
+                "special item",
+                "special items",
+                false,
+            ),
         ] {
             if always || count > 0 {
-                first.push(format!("{least}{} 个{what}", region.number(count)));
+                let number = region.number(count);
+                first.push(trf!(
+                    zh: ("{least}{number} 个{}", what.text()),
+                    en: ("{least}{number} {}", if count == 1 { one } else { many }),
+                ));
             }
         }
         if sum.locked {
-            first.push("有加密的项目".into());
+            first.push(tr!("有加密的项目", "Has encrypted items").into());
         }
         let size = match sum.size {
-            None => "解压后的总大小超出可计算的范围".into(),
-            Some(size) if sum.unknown > 0 => format!(
-                "解压后共至少 {}，另有 {} 个大小未知",
-                region.about(size),
-                region.number(sum.unknown)
+            None => tr!(
+                "解压后的总大小超出可计算的范围",
+                "The extracted size is too large to calculate"
+            )
+            .into(),
+            Some(size) if sum.unknown > 0 => {
+                let (size, unknown) = (region.about(size), region.number(sum.unknown));
+                let items = if sum.unknown == 1 { "item" } else { "items" };
+                trf!(
+                    zh: ("解压后共至少 {size}，另有 {unknown} 个大小未知"),
+                    en: ("At least {size} extracted, plus {unknown} {items} of unknown size"),
+                )
+            }
+            Some(size) if self.partly => trf!(
+                "解压后共至少 {}",
+                "At least {} extracted",
+                region.about(size)
             ),
-            Some(size) if self.partly => format!("解压后共至少 {}", region.about(size)),
-            Some(size) => format!("解压后共 {}", region.about(size)),
+            Some(size) => trf!("解压后共 {}", "{} extracted", region.about(size)),
         };
-        let mut second = format!("{size}（压缩文件里写的，没有实际验证）");
+        let mut second = trf!(
+            "{size}（压缩文件里写的，没有实际验证）",
+            "{size} (as stated in the archive, not verified)"
+        );
         if sum.size.is_none_or(|size| is_large(size, head.size)) {
-            second.push_str(" · 总大小异常");
+            second.push_str(tr!(" · 总大小异常", " · Unusual total size"));
         }
         vec![first.join(" · "), second]
     }
@@ -547,8 +639,8 @@ fn is_large(size: u64, packed: u64) -> bool {
 /// A name as it is seen, with what nobody would see of it. How one ends that is not seen whole is said first.
 fn whole(text: &str, end: Option<String>) -> String {
     match end {
-        Some(end) => format!(
-            "名称太长，只显示前 4,096 个字符。最后 32 个字符：{}\n{}",
+        Some(end) => trf!(
+            "名称太长，只显示前 4,096 个字符。最后 32 个字符：{}\n{}", "This name is too long. Only the first 4,096 characters are shown. The last 32 are: {}\n{}",
             visible(&end),
             visible(text)
         ),
@@ -667,12 +759,12 @@ impl Body {
         }
         let label = clip(&self.tree.label(&self.items, &self.reading, n));
         sign(match self.kind(node) {
-            "分组" => "\u{E7BA}",
-            "文件夹" if node.open => "\u{E838}",
-            "文件夹" => "\u{E8B7}",
-            "链接" => "\u{E71B}",
-            "特殊项目" => "\u{E9CE}",
-            _ => sign_of(&label),
+            Sort::Group => "\u{E7BA}",
+            Sort::Folder if node.open => "\u{E838}",
+            Sort::Folder => "\u{E8B7}",
+            Sort::Link => "\u{E71B}",
+            Sort::Special => "\u{E9CE}",
+            Sort::File => sign_of(&label),
         });
         x += GAP;
         let words = self.words(node).join(" · ");
@@ -810,8 +902,15 @@ impl body::Body for Body {
             w: columns.name,
             ..head
         };
-        to.row("名称", look.quiet, name, false);
-        for (cell, at) in columns.cells(head, ["大小", "压缩后", "修改时间"]) {
+        to.row(tr!("名称", "Name"), look.quiet, name, false);
+        for (cell, at) in columns.cells(
+            head,
+            [
+                tr!("大小", "Size"),
+                tr!("压缩后", "Compressed"),
+                tr!("修改时间", "Modified"),
+            ],
+        ) {
             to.row(cell, look.quiet, at, true);
         }
         let card = self.draw_card(to, below);
@@ -846,7 +945,7 @@ impl body::Body for Body {
                 self.draw_row(to, &columns, *n, at, is_now);
                 let mut says = self.said(*n);
                 if is_now {
-                    says.push_str("，已选取");
+                    says.push_str(tr!("，已选取", ", Selected"));
                 }
                 drawn.push((says, at));
             }
@@ -864,12 +963,12 @@ impl body::Body for Body {
             says.push(self.nothing().into());
         }
         if self.reading.is_unsure() {
-            says.push(format!("名称编码 {}", self.encoding()));
+            says.push(trf!("名称编码 {}", "Name encoding {}", self.encoding()));
         }
         if let Some(n) = self.selected().filter(|_| self.touched) {
-            says.push(format!("已选取：{}", self.said(n)));
+            says.push(trf!("已选取：{}", "Selected: {}", self.said(n)));
         }
-        says.join("。")
+        preview_window::sentences(says)
     }
 
     fn rows(&self) -> Vec<(String, Area)> {
@@ -954,7 +1053,7 @@ impl body::Body for Body {
                 self.select(row);
                 if self.tree.node(self.tree.rows[row]).what == What::One {
                     let kind = self.kind(self.tree.node(self.tree.rows[row]));
-                    return if kind == "文件夹" {
+                    return if kind == Sort::Folder {
                         Did::Nothing
                     } else {
                         Did::Say(ONLY.into())
@@ -998,7 +1097,7 @@ impl body::Body for Body {
     fn buttons(&self) -> Vec<Own> {
         // Where every name says what it is in, there is nothing to choose.
         let own = self.reading.is_unsure().then(|| Own {
-            name: "编码".into(),
+            name: tr!("编码", "Encoding").into(),
             sign: "\u{E8C1}",
             on: false,
         });
@@ -1023,41 +1122,67 @@ impl body::Body for Body {
         };
         self.reading.choose(code);
         self.build();
-        Did::Aloud(format!("编码 {}", self.encoding()))
+        Did::Aloud(trf!("编码 {}", "Encoding {}", self.encoding()))
     }
 
     fn line(&self) -> String {
         let region = region(None);
         let place = if self.coming {
             let count = region.number(self.items.len() as u64);
-            format!("{READING} 已列出 {count} 个项目")
+            if self.items.len() == 1 {
+                trf!(
+                    "{READING} 已列出 {count} 个项目",
+                    "{READING} {count} item listed"
+                )
+            } else {
+                trf!(
+                    "{READING} 已列出 {count} 个项目",
+                    "{READING} {count} items listed"
+                )
+            }
         } else if self.tree.rows.is_empty() {
             return String::new();
         } else {
             let all = region.number(self.tree.rows.len() as u64);
-            format!("第 {} / {all} 行", region.number(self.now as u64 + 1))
+            trf!(
+                "第 {} / {all} 行",
+                "Row {} of {all}",
+                region.number(self.now as u64 + 1)
+            )
         };
         if self.reading.is_unsure() {
-            format!("{place} · 名称编码 {}", self.encoding())
+            trf!(
+                "{place} · 名称编码 {}",
+                "{place} · Name encoding {}",
+                self.encoding()
+            )
         } else {
             place
         }
     }
 
     fn notes(&self) -> Vec<String> {
-        let text = |mark: &Mark| match mark {
+        let text = |mark: &Mark| {
+            match mark {
             Mark::Doubtful => {
-                "清单前后不一致（例如没有正常结束，或项目数和记录的不同），可能不完整"
+                tr!("清单前后不一致（例如没有正常结束，或项目数和记录的不同），可能不完整", "The archive’s list is inconsistent and may be incomplete. It may end early or give a different number of items.")
             }
-            Mark::Scattered => "这是分卷压缩文件，内容分散在其他分卷里",
-            Mark::Items => "项目超过 100,000 个，只列出前 100,000 个",
-            Mark::Index => "清单超过 64 MB，只列出已经读到的部分",
-            Mark::Unpacked => "解开的数据超过 4 GB，已停止，只列出已经读到的部分",
-            Mark::Late => "读取超过 60 秒，已停止，只列出已经读到的部分",
+            Mark::Scattered => tr!("这是分卷压缩文件，内容分散在其他分卷里", "This is a split archive. Its contents are spread across other parts."),
+            Mark::Items => tr!("项目超过 100,000 个，只列出前 100,000 个", "There are more than 100,000 items. Only the first 100,000 are listed."),
+            Mark::Index => tr!("清单超过 64 MB，只列出已经读到的部分", "The list is larger than 64 MB. Only the part that was read is shown."),
+            Mark::Unpacked => tr!("解开的数据超过 4 GB，已停止，只列出已经读到的部分", "Reading stopped because the unpacked data is larger than 4 GB. Only the part that was read is shown."),
+            Mark::Late => tr!("读取超过 60 秒，已停止，只列出已经读到的部分", "Reading stopped after 60 seconds. Only the part that was read is shown."),
+        }
         };
         let mut notes: Vec<String> = self.marks.iter().map(|mark| text(mark).into()).collect();
         if self.sum.is_some_and(|sum| sum.broken) {
-            notes.push("有些名称无法用这种编码解读，显示为 \u{FFFD}".into());
+            notes.push(
+                tr!(
+                    "有些名称无法用这种编码解读，显示为 \u{FFFD}",
+                    "Some names can’t be read in this encoding and are shown with \u{FFFD}."
+                )
+                .into(),
+            );
         }
         notes
     }
@@ -1325,7 +1450,7 @@ mod tests {
             None,
             false,
         );
-        assert!(none.says().ends_with(EMPTY) && none.line().is_empty());
+        assert!(none.says().ends_with(EMPTY.s()) && none.line().is_empty());
         assert!(none.buttons().is_empty());
     }
 
@@ -1450,13 +1575,13 @@ mod tests {
             });
             body_of(&content, None, false).says()
         };
-        assert!(of(None, false).ends_with(EMPTY));
+        assert!(of(None, false).ends_with(EMPTY.s()));
         for (mark, why) in [
             (None, true),
             (Some(Mark::Late), true),
             (Some(Mark::Doubtful), false),
         ] {
-            assert!(of(mark, why).ends_with(NONE));
+            assert!(of(mark, why).ends_with(NONE.s()));
         }
     }
 
@@ -1489,5 +1614,98 @@ mod tests {
         assert_eq!(has(560.0), "ac");
         assert_eq!(has(360.0), "a");
         assert_eq!(has(300.0), "");
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        all.extend(body.summary());
+        all.push(body.encoding());
+        all.extend((0..body.tree.rows.len()).map(|n| body.said(body.tree.rows[n])));
+        let described = |n: &u32| body.described(*n);
+        all.extend(
+            body.tree
+                .rows
+                .iter()
+                .flat_map(described)
+                .map(|(_, text)| text),
+        );
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        let link = Item {
+            kind: Kind::Link,
+            packed: Packed::Never,
+            locked: true,
+            ..item(b"link")
+        };
+        let special = Item {
+            kind: Kind::Special,
+            size: None,
+            rough: true,
+            ..item(b"tty")
+        };
+        let unknown = Item {
+            size: None,
+            ..item(b" ")
+        };
+        let items = [item(b"a/b"), link, special, item(b"../x"), unknown];
+        lang::with(lang::Lang::En, || {
+            let mut body = of(&items);
+            is_english(&body);
+            // The column is as wide as a size, and a level does not go without its number.
+            let told = body.described(
+                body.tree
+                    .rows
+                    .iter()
+                    .copied()
+                    .find(|n| body.kind(body.tree.node(*n)) == Sort::Link)
+                    .unwrap(),
+            );
+            assert!(told[1].1.contains("Compressed: N/A"), "{told:?}");
+            assert!(told[1].1.ends_with("Level\u{A0}1"), "{told:?}");
+            let row = body
+                .tree
+                .rows
+                .iter()
+                .position(|n| body.tree.label(&body.items, &body.reading, *n) == "a");
+            body.select(row.unwrap());
+            assert!(selected(&body).starts_with("a, Folder, Level 1, Collapsed"));
+            body.moved(Motion::Right);
+            is_english(&body);
+            assert!(selected(&body).starts_with("a, Folder, Level 1, Expanded, 1 item"));
+            let first = body.summary()[0].clone();
+            assert!(
+                first.contains("1 folder · 1 link · 1 special item"),
+                "{first}"
+            );
+            assert!(body.summary()[1].contains("plus 1 item of unknown size"));
+
+            let marks = [
+                Mark::Doubtful,
+                Mark::Scattered,
+                Mark::Items,
+                Mark::Index,
+                Mark::Unpacked,
+                Mark::Late,
+            ];
+            let mut all = vec![head(Format::TarGz, 9)];
+            all.extend(marks.map(Record::Mark));
+            let body = body_of(&content(&[part(&all)], false), None, false);
+            assert_eq!(body.notes().len(), 6);
+            is_english(&body);
+            is_english(&body_of(&content(&[part(&all)], true), None, false));
+        });
     }
 }

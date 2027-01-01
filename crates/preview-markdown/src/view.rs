@@ -8,13 +8,14 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::Text;
 use preview_image::body::SQUARE;
 use preview_text::body::{HIGH, NOTCH};
 use preview_text::job::Job;
 use preview_text::listing::{self, Lines};
 use preview_text::seek::{Over, Picked, Seek};
 use preview_window::body::{
-    brief_address, Address, Area, Did, Go, Hand, Held, Motion, Script, Unit,
+    brief_address, Address, Area, Did, Go, Hand, Held, Motion, Remark, Script, Unit,
 };
 use preview_window::Painter;
 use safe_read::{Answer, Ask};
@@ -55,7 +56,7 @@ const OFTEN: Duration = Duration::from_millis(60);
 /// No more of what a link is written as is looked at for whose address that is.
 const TEXT: usize = 4_096;
 
-const NOWHERE: &str = "找不到对应的标题";
+const NOWHERE: Text = Text::new("找不到对应的标题", "No matching heading was found");
 
 /// Something that may be wider than there is room for: a code by its block, or a table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -169,7 +170,7 @@ impl Ready {
         let source = Source::new(document, stop)?;
         let flow = Flow::new(&source, &shots.says(), stop)?;
         shots.is_news();
-        let source = (!shots.is_empty()).then(|| Arc::new(source));
+        let source = (!flow.pictures.is_empty()).then(|| Arc::new(source));
         Some(Ready {
             source,
             shots,
@@ -1348,19 +1349,16 @@ impl View {
 }
 
 /// Whose address it is, and what may have somebody take it for another's.
-fn warnings(web: &Web, text: &str) -> Vec<String> {
-    let mut says = vec![format!("网域：{}", web.host)];
+fn warnings(web: &Web, text: &str) -> Vec<Remark> {
+    let mut says = vec![Remark::Host(web.host.clone())];
     if web.has_login {
-        says.push(format!(
-            "注意：网址里带有用户名或密码，真正的网域是 {}。",
-            web.host
-        ));
+        says.push(Remark::Login(web.host.clone()));
     }
     if web.is_foreign {
-        says.push("注意：网域含有英文以外的文字，可能和别的网域很像。".into());
+        says.push(Remark::Foreign);
     }
     if says_another(text, web) {
-        says.push("注意：链接的文字是另一个网址，和这里的网域不同。请以这里的网址为准。".into());
+        says.push(Remark::Another);
     }
     says
 }
@@ -1595,6 +1593,14 @@ impl View {
         is_other
     }
 
+    /// The person reads another language from now on: what is written of the pictures is part of the text.
+    pub fn language(&mut self) {
+        self.seek.reword();
+        if !self.flow.pictures.is_empty() {
+            (self.job, self.renews) = (None, Some(Instant::now()));
+        }
+    }
+
     /// Nothing of them comes any more.
     pub fn no_more(&mut self, why: Why, now: Instant) {
         self.shots.end(why, now);
@@ -1728,5 +1734,21 @@ mod tests {
                 "{across:?} {down:?}"
             );
         }
+    }
+
+    #[test]
+    fn what_to_look_out_for_is_said_in_english_too() {
+        let web = Web {
+            host: "xn--a.example".into(),
+            is_foreign: true,
+            has_login: true,
+        };
+        lang::with(lang::Lang::En, || {
+            let says = warnings(&web, "https://b.example");
+            let says: Vec<_> = says.iter().map(Remark::text).collect();
+            assert_eq!(says[0], "Domain: xn--a.example");
+            assert_eq!(says.len(), 4);
+            assert!(!lang::has_chinese(&says.concat()), "{says:?}");
+        });
     }
 }

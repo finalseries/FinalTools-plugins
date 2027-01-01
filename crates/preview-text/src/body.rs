@@ -7,6 +7,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use preview_window::body::{
     self, Area, Did, Field, Go, Hand, Letters, Menu, Motion, New, Own, Script, Unit,
 };
@@ -53,9 +54,12 @@ const SEARCH: usize = 6;
 const COPY: usize = 7;
 /// While the mouse is held outside, the text moves on this often.
 const PULL: Duration = Duration::from_millis(30);
-const READING: &str = "正在读取…";
-const NOTHING: &str = "没有文字";
-const BROKEN: &str = "有部分文字无法用这种编码解读，显示为 \u{FFFD}";
+const READING: Text = Text::new("正在读取…", "Loading…");
+const NOTHING: Text = Text::new("没有文字", "No text");
+const BROKEN: Text = Text::new(
+    "有部分文字无法用这种编码解读，显示为 \u{FFFD}",
+    "Some characters can’t be read in this encoding and are shown as \u{FFFD}.",
+);
 /// What the languages have: on what [`preview_window::look::LIGHT`] has behind it, and on that of the dark one.
 pub(crate) fn colour(class: Class, is_dark: bool) -> Color {
     let (light, dark) = match class {
@@ -166,7 +170,11 @@ impl Body {
     /// The encoding it is read in, as a person is told of it.
     pub fn encoding(&self) -> String {
         let name = self.doc.encoding.map_or("", Encoding::name);
-        let guessed = if self.doc.guessed { "（推测）" } else { "" };
+        let guessed = if self.doc.guessed {
+            tr!("（推测）", " (guessed)")
+        } else {
+            ""
+        };
         format!("{name}{guessed}")
     }
 
@@ -182,7 +190,7 @@ impl Body {
 
     /// What there is to say if some of it is no text in that encoding.
     pub fn broken(&self) -> Option<&'static str> {
-        self.doc.broken.then_some(BROKEN)
+        self.doc.broken.then(|| BROKEN.s())
     }
 
     /// What the next body is told. If the person sees the text in the other way, `line` is the first that is seen there; and
@@ -800,18 +808,26 @@ impl body::Body for Body {
         let mut says = match lines {
             0 if is_coming => return READING.into(),
             0 => return NOTHING.into(),
-            _ => format!("第 {} 行起，共 {lines} 行", line.min(lines)),
+            _ => trf!(
+                "第 {} 行起，共 {lines} 行",
+                "From line {} of {lines}",
+                line.min(lines)
+            ),
         };
         if is_coming {
-            says.push_str("，还在读取");
+            says.push_str(tr!("，还在读取", ", still loading"));
         }
         if let Some(picked) = self.seek.says_picked() {
-            says = format!("{says}。{picked}");
+            says = safe_read::sentences(&says, &picked);
         }
         if let Some(search) = self.seek.says() {
-            says = format!("{says}。{search}");
+            says = safe_read::sentences(&says, &search);
         }
-        format!("{says}。编码 {}。{}%", self.encoding(), self.percent())
+        let encoding = trf!("编码 {}", "Encoding {}", self.encoding());
+        safe_read::sentences(
+            &safe_read::sentences(&says, &encoding),
+            &format!("{}%", self.percent()),
+        )
     }
 
     fn script(&self) -> Option<Script> {
@@ -1013,17 +1029,29 @@ impl body::Body for Body {
     }
 
     fn buttons(&self) -> Vec<Own> {
-        let state = |what, on| format!("{what}：{}", if on { "开" } else { "关" });
-        let (lines, wraps) = (state("行号", self.has_lines), state("自动换行", self.wraps));
+        let state = |what, on| {
+            let is = if on {
+                tr!("开", "On")
+            } else {
+                tr!("关", "Off")
+            };
+            trf!("{what}：{is}", "{what}: {is}")
+        };
+        let lines = state(tr!("行号", "Line Numbers"), self.has_lines);
+        let wraps = state(tr!("自动换行", "Word Wrap"), self.wraps);
         [
             (lines.as_str(), "\u{E8FD}", self.has_lines),
             (&wraps, "\u{E751}", self.wraps),
-            ("缩小（-）", "\u{E71F}", false),
-            ("放大（+）", "\u{E8A3}", false),
-            ("原始大小（0）", "1:1", false),
-            ("编码", "\u{E8C1}", false),
-            ("搜索（Ctrl+F）", "\u{E721}", self.seek.is_open()),
-            ("复制（Ctrl+C）", "\u{E8C8}", false),
+            (tr!("缩小（-）", "Zoom Out (-)"), "\u{E71F}", false),
+            (tr!("放大（+）", "Zoom In (+)"), "\u{E8A3}", false),
+            (tr!("原始大小（0）", "Actual Size (0)"), "1:1", false),
+            (tr!("编码", "Encoding"), "\u{E8C1}", false),
+            (
+                tr!("搜索（Ctrl+F）", "Search (Ctrl+F)"),
+                "\u{E721}",
+                self.seek.is_open(),
+            ),
+            (tr!("复制（Ctrl+C）", "Copy (Ctrl+C)"), "\u{E8C8}", false),
         ]
         .map(|(name, sign, on)| Own {
             name: name.into(),
@@ -1080,14 +1108,28 @@ impl body::Body for Body {
         }
         let line = line.min(lines);
         let encoding = self.encoding();
-        format!("第 {line} / {lines} 行 · {encoding} · {}%", self.percent())
+        trf!(
+            "第 {line} / {lines} 行 · {encoding} · {}%",
+            "Line {line} of {lines} · {encoding} · {}%",
+            self.percent()
+        )
+    }
+
+    fn language(&mut self) {
+        self.seek.reword();
     }
 
     fn notes(&self) -> Vec<String> {
         let mut notes = Vec::new();
         notes.extend(self.broken().map(String::from));
         if self.lang.is_some() && self.bytes > COLOURED {
-            notes.push("文件太大，没有上色".into());
+            notes.push(
+                tr!(
+                    "文件太大，没有上色",
+                    "The file is too large for syntax coloring."
+                )
+                .into(),
+            );
         }
         notes.extend(self.seek.notes());
         notes
@@ -1451,7 +1493,7 @@ mod tests {
         all.partial = partial(12, 99);
         body.more(&all);
         assert_eq!(body.notes(), [ONLY_SHOWN]);
-        assert!(body.seek.told().ends_with(ONLY_SHOWN));
+        assert!(body.seek.told().ends_with(ONLY_SHOWN.s()));
         // In another encoding it is another text.
         body.chose(1);
         assert_eq!(
@@ -1500,7 +1542,7 @@ mod tests {
         body.written("zz");
         assert_eq!(
             (found_says(&body).as_str(), body.seek.told().as_str()),
-            (SEARCHING, SEARCHING)
+            (SEARCHING.s(), SEARCHING.s())
         );
         measured(&mut body, 5.0);
         assert_eq!(found_says(&body), SEARCHING);
@@ -1705,5 +1747,68 @@ mod tests {
         assert_eq!(body.chose(99), Did::Nothing);
         assert_eq!(body.press(1), Did::Like(WRAP.into(), 0));
         assert!(!body.buttons()[1].on);
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        let field = body.field().into_iter().flat_map(|field| {
+            let own = field.buttons.into_iter().map(|own| own.name);
+            [field.name.to_string(), field.says].into_iter().chain(own)
+        });
+        all.extend(field);
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        let text = content(&[b"one two\none\n"], false);
+        lang::with(lang::Lang::En, || {
+            let mut body = body("a.txt", &text, None, false);
+            finish(&mut body);
+            measured(&mut body, 10.0);
+            is_english(&body);
+            assert!(body.line().starts_with("Line 1 of "), "{}", body.line());
+            looks_for(&mut body, "one");
+            is_english(&body);
+            assert!(
+                body.seek.told().contains(" of 2, line "),
+                "{}",
+                body.seek.told()
+            );
+            looks_for(&mut body, "x");
+            assert_eq!(found_says(&body), "No matches");
+            assert_eq!(body.seek.told(), "No matches for “x”");
+            body.seek.all();
+            is_english(&body);
+            let Did::Copy(_, says) = body.seek.copy() else {
+                panic!("it is copied");
+            };
+            assert_eq!(says, "Copied");
+            is_english(&self::body("a.txt", &content(&[], true), None, false));
+        });
+    }
+
+    #[test]
+    fn what_was_found_is_said_in_another_language() {
+        let text = content(&[b"one two\none\n"], false);
+        let mut body = body("a.txt", &text, None, false);
+        finish(&mut body);
+        measured(&mut body, 10.0);
+        looks_for(&mut body, "x");
+        assert_eq!(found_says(&body), "找不到");
+        lang::with(lang::Lang::En, || {
+            body.language();
+            assert_eq!(found_says(&body), "No matches");
+        });
     }
 }

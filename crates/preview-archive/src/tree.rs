@@ -7,6 +7,8 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 use std::sync::Arc;
 
+use lang::tr;
+
 use crate::list::{Item, Kind, Name, Record, Records};
 use crate::names::Reading;
 use crate::order::Keys;
@@ -534,7 +536,7 @@ impl Tree {
         let item = items.get(node.item);
         let name = &item.name;
         if node.what == What::Odd {
-            return "名称异常的项目".into();
+            return tr!("名称异常的项目", "Items with unusual names").into();
         }
         let is_odd = node.parent.is_some_and(|p| self.node(p).what == What::Odd);
         let step = match locate(reading, &item, node.deep) {
@@ -738,7 +740,7 @@ fn is_root(reading: &Reading, item: &Item) -> bool {
 /// One with nothing that can be seen in its name says so.
 pub(crate) fn named(text: Cow<'_, str>) -> Cow<'_, str> {
     if text.trim().is_empty() {
-        "（没有名称）".into()
+        tr!("（没有名称）", "(No name)").into()
     } else {
         text
     }

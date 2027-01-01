@@ -1,6 +1,7 @@
 //! What can be slid of the content's own ([`crate::body::Slider`]), each a window of its own. Not the one Windows has: that one
 //! tells a screen reader of each place it is at, which is news only if the person has moved it.
 
+use lang::trf;
 use windows::core::{implement, IUnknown, IUnknownImpl, Interface, BSTR};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
@@ -73,7 +74,7 @@ impl Pane {
         let n = self.focused_slide()?;
         let all = self.slides.now.borrow();
         let slider = all.get(n)?;
-        Some(format!("{}：{}", slider.name, slider.says))
+        Some(trf!("{}：{}", "{}: {}", slider.name, slider.says))
     }
 
     pub(super) fn put_slides(&self, layout: &Layout, beside: i32) {

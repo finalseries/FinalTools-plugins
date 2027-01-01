@@ -4,6 +4,7 @@
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 
+use lang::{tr, trf};
 use windows::core::{implement, IUnknown, Interface, Result, BSTR};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::System::Com::SAFEARRAY;
@@ -224,9 +225,9 @@ impl Element {
 
 fn is_done(done: bool) -> &'static str {
     if done {
-        "已完成"
+        tr!("已完成", "Completed")
     } else {
-        "未完成"
+        tr!("未完成", "Not completed")
     }
 }
 
@@ -258,11 +259,13 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
         Ok(if what == UIA_NamePropertyId {
             let says = there.letters.text(name, LONG);
             BSTR::from(match is {
-                Is::Picture if says.is_empty() => "没有说明的图片".into(),
+                Is::Picture if says.is_empty() => {
+                    tr!("没有说明的图片", "Image without a description").into()
+                }
                 Is::Item {
                     is_done: Some(done),
                     ..
-                } => format!("{}，{says}", is_done(done)),
+                } => trf!("{}，{says}", "{}, {says}", is_done(done)),
                 _ => says,
             })
             .into()
@@ -285,7 +288,7 @@ impl IRawElementProviderSimple_Impl for Element_Impl {
             // Windows has a word for what it has a type for.
             match is {
                 Is::Source(what) => BSTR::from(what).into(),
-                Is::Quote => BSTR::from("引用").into(),
+                Is::Quote => BSTR::from(tr!("引用", "quote")).into(),
                 _ => VARIANT::default(),
             }
         } else if what == UIA_HeadingLevelPropertyId {

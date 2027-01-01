@@ -4,6 +4,7 @@
 
 #[cfg(windows)]
 fn main() {
+    lang::inherit();
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     match arguments.first().and_then(|a| a.to_str()) {
         Some(preview::READ) => safe_read::worker::run(preview::DECODERS),

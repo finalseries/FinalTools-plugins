@@ -2,6 +2,7 @@
 //! Windows' own kind, so that a screen reader and the input methods know it. Every copy that is made of the secret here is
 //! written over, and that of the field before it goes.
 
+use lang::trf;
 use windows::core::w;
 use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -413,10 +414,10 @@ impl Pane {
         let lock = self.lock.borrow();
         let name = lock.as_ref().map_or("", |lock| lock.name);
         if button == Button::Unlock {
-            return format!("用这个{name}打开（Enter）");
+            return trf!("用这个{name}打开（Enter）", "Open with {name} (Enter)");
         }
-        let is = if self.shows.get() { "开" } else { "关" };
-        format!("显示{name}：{is}")
+        let is = is_on(self.shows.get());
+        trf!("显示{name}：{is}", "Show {name}: {is}")
     }
 
     pub fn show_secret(&self, is: bool) {
@@ -505,7 +506,13 @@ impl Pane {
 }
 
 fn over(lock: &Lock) -> String {
-    format!("最多 {} 个字符，多出的没有输入", lock.most)
+    trf!(
+        zh: ("最多 {} 个字符，多出的没有输入", lock.most),
+        en: (
+            "Up to {}. The rest wasn’t entered",
+            lang::count(lock.most, "character", "characters")
+        ),
+    )
 }
 
 /// Before Windows' own.

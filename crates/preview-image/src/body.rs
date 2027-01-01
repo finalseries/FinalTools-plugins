@@ -8,6 +8,7 @@ use std::ops::Range;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use lang::{tr, trf, Text};
 use preview_window::body::{self, Area, Did, Hand, Motion, Own};
 use preview_window::{animates, Painter, Style};
 use safe_read::{Content, Film};
@@ -36,15 +37,18 @@ const LATE: Duration = Duration::from_millis(200);
 /// Up to so much later than it is to be, it is made up for by seeing the next ones shorter.
 const BEHIND: Duration = Duration::from_millis(500);
 
-const PLAY: (&str, &str) = ("播放（P）", "\u{E768}");
-const PAUSE: (&str, &str) = ("暂停（P）", "\u{E769}");
+const PLAY: (Text, &str) = (Text::new("播放（P）", "Play (P)"), "\u{E768}");
+const PAUSE: (Text, &str) = (Text::new("暂停（P）", "Pause (P)"), "\u{E769}");
 
-const BUTTONS: [(&str, &str); 5] = [
-    ("缩小（-）", "\u{E71F}"),
-    ("放大（+）", "\u{E8A3}"),
-    ("适应窗口（0）", "\u{E9A6}"),
-    ("原始大小（1）", "1:1"),
-    ("复制图片（Ctrl+C）", "\u{E8B9}"),
+const BUTTONS: [(Text, &str); 5] = [
+    (Text::new("缩小（-）", "Zoom Out (-)"), "\u{E71F}"),
+    (Text::new("放大（+）", "Zoom In (+)"), "\u{E8A3}"),
+    (Text::new("适应窗口（0）", "Fit to Window (0)"), "\u{E9A6}"),
+    (Text::new("原始大小（1）", "Actual Size (1)"), "1:1"),
+    (
+        Text::new("复制图片（Ctrl+C）", "Copy Image (Ctrl+C)"),
+        "\u{E8B9}",
+    ),
 ];
 
 pub struct Body {
@@ -230,9 +234,9 @@ impl Play {
 
     fn says(&self) -> &'static str {
         match self.runs {
-            Runs::On(_) | Runs::Away(_) => "正在播放",
-            Runs::Paused(_) => "已暂停",
-            Runs::Ended => "播放结束",
+            Runs::On(_) | Runs::Away(_) => tr!("正在播放", "Playing"),
+            Runs::Paused(_) => tr!("已暂停", "Paused"),
+            Runs::Ended => tr!("播放结束", "Finished playing"),
         }
     }
 }
@@ -382,7 +386,13 @@ impl Body {
             return Did::Nothing;
         };
         if self.coming {
-            return Did::Say("图片还没有读完，请稍后再复制".into());
+            return Did::Say(
+                tr!(
+                    "图片还没有读完，请稍后再复制",
+                    "The image is still loading. Copy it when it’s done"
+                )
+                .into(),
+            );
         }
         if self.copying.is_none() {
             self.copying = Some(self.copier.copy(held.clone()));
@@ -505,7 +515,7 @@ impl body::Body for Body {
                 y: (area.h / 2.0 - 10.0).max(0.0),
                 ..area
             };
-            return to.text(NONE, Style::Plain, line);
+            return to.text(&NONE, Style::Plain, line);
         };
         self.paint(held, area, to.scale(), |at, width, dots| {
             to.dots(at, width, dots)
@@ -517,12 +527,15 @@ impl body::Body for Body {
             return NONE.into();
         };
         let ((w, h), format) = (held.size(), held.sheet.format.name());
-        let mut says = format!("图片。宽 {w}、高 {h} 像素。{format}");
+        let mut says = trf!(
+            "图片。宽 {w}、高 {h} 像素。{format}",
+            "Image. {w} pixels wide, {h} pixels high. {format}"
+        );
         if let Some(play) = &self.play {
-            says = format!("{says}。动图，{}", play.says());
+            says = trf!("{says}。动图，{}", "{says}. Animated, {}", play.says());
         }
         match self.percent() {
-            Some(percent) => format!("{says}。比例 {percent}"),
+            Some(percent) => trf!("{says}。比例 {percent}", "{says}. Zoom {percent}"),
             None => says,
         }
     }
@@ -546,19 +559,45 @@ impl body::Body for Body {
         };
         let sheet = &held.sheet;
         if held.is_less() {
-            notes.push("图片太大，显示的是缩小版，细节已简化".into());
+            notes.push(
+                tr!(
+                    "图片太大，显示的是缩小版，细节已简化",
+                    "This image is very large, so a smaller version with less detail is shown."
+                )
+                .into(),
+            );
         }
         let is_cut = |p: &Play| p.lost || p.broken;
         if self.play.as_ref().is_some_and(is_cut) {
-            notes.push("动画不完整，后面的画面已损坏或无法读取".into());
+            notes.push(
+                tr!(
+                    "动画不完整，后面的画面已损坏或无法读取",
+                    "The animation is incomplete. Later frames are damaged or couldn’t be read."
+                )
+                .into(),
+            );
         }
         if sheet.moves && !self.coming && self.play.is_none() {
-            notes.push("没有播放动画，显示的是第一张".into());
+            notes.push(
+                tr!(
+                    "没有播放动画，显示的是第一张",
+                    "The animation isn’t playing. This is the first frame."
+                )
+                .into(),
+            );
         }
         if sheet.count > 1 {
-            notes.push(format!(
-                "文件里共 {} 张图片，这是第 {} 张",
-                sheet.count, sheet.which
+            notes.push(trf!(
+                zh: (
+                    "文件里共 {} 张图片，这是第 {} 张",
+                    sheet.count,
+                    sheet.which
+                ),
+                en: (
+                    "Image {} of {} in this file",
+                    lang::grouped(&sheet.which.to_string()),
+                    lang::grouped(&sheet.count.to_string())
+                ),
             ));
         }
         notes
@@ -631,7 +670,7 @@ impl body::Body for Body {
         if self.held.is_none() {
             return Vec::new();
         }
-        let own = |(name, sign): (&str, _)| Own {
+        let own = |(name, sign): (Text, _)| Own {
             name: name.into(),
             sign,
             on: false,
@@ -670,10 +709,17 @@ impl body::Body for Body {
         if let Some(came) = self.copying.as_mut().and_then(|c| c.came(now)) {
             self.copying = None;
             return Did::Say(match came {
-                Came::Whole => "已复制图片".into(),
-                Came::Smaller(w, h) => format!("已复制图片，缩小为 {w} × {h} 像素"),
-                Came::Busy => "没有复制成功：剪贴板正被其他程序使用".into(),
-                Came::Failed => "没有复制成功".into(),
+                Came::Whole => tr!("已复制图片", "Image copied").into(),
+                Came::Smaller(w, h) => trf!(
+                    "已复制图片，缩小为 {w} × {h} 像素",
+                    "Image copied at a smaller size, {w} × {h} pixels"
+                ),
+                Came::Busy => tr!(
+                    "没有复制成功：剪贴板正被其他程序使用",
+                    "Couldn’t copy. Another app is using the clipboard"
+                )
+                .into(),
+                Came::Failed => tr!("没有复制成功", "Couldn’t copy the image").into(),
             });
         }
         let mut did = Did::Nothing;
@@ -718,7 +764,7 @@ impl body::Body for Body {
     }
 }
 
-const NONE: &str = "无法显示这张图片";
+const NONE: Text = Text::new("无法显示这张图片", "This image can’t be shown");
 
 /// What of `there` is seen in a room this wide, when the first of all is at `corner`.
 fn seen(there: Range<u32>, corner: i32, room: u32) -> Range<u32> {
@@ -1312,5 +1358,49 @@ mod tests {
         assert_eq!(dots[..8], [9, 9, 9, 255, b, b, b, 255]);
         let half = |c: u32| ((c * 128 + u32::from(a) * 127 + 127) / 255) as u8;
         assert_eq!(dots[8..], [half(200), half(0), half(0), 255, b, b, b, 255]);
+    }
+
+    /// All that is written of it and around it.
+    fn written(body: &Body) -> Vec<String> {
+        let mut all = vec![body.says(), body.line()];
+        all.extend(body.notes());
+        all.extend(body.buttons().into_iter().map(|own| own.name));
+        all
+    }
+
+    #[track_caller]
+    fn is_english(body: &Body) {
+        for text in written(body) {
+            assert!(!lang::has_chinese(&text), "{text}");
+        }
+    }
+
+    #[test]
+    fn it_is_in_english_too() {
+        let sheet = Sheet {
+            moves: true,
+            ..sheet()
+        };
+        let content = Content {
+            parts: vec![part(&sheet, 0, 30)],
+            ..Content::default()
+        };
+        lang::with(lang::Lang::En, || {
+            let mut one = body(&content);
+            paint(&one, 64, 1.0);
+            is_english(&one);
+            assert!(one
+                .says()
+                .starts_with("Image. 30 pixels wide, 40 pixels high. TIFF. Zoom "));
+            assert!(one.notes().contains(&"Image 1 of 3 in this file".into()));
+            let plays = Film::by_hand(Duration::from_millis(40), |_| {});
+            one.more(&Content {
+                film: Some(plays),
+                ..content.clone()
+            });
+            is_english(&one);
+            assert!(one.says().contains(". Animated, Playing. "));
+            is_english(&body(&Content::default()));
+        });
     }
 }

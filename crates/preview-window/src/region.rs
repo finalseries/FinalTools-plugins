@@ -1,5 +1,7 @@
 //! How numbers are written where the person lives, as Windows is set.
 
+use lang::trf;
+
 /// What [`crate::system::region`] finds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Region {
@@ -50,17 +52,29 @@ impl Region {
     /// In a unit that reads well, and exactly.
     pub fn size(&self, bytes: u64) -> String {
         const UNITS: [&str; 6] = ["KB", "MB", "GB", "TB", "PB", "EB"];
-        let exactly = format!("{} 字节", self.number(bytes));
+        let exactly = self.bytes(bytes);
         if bytes < 1_024 {
             return exactly;
         }
-        format!("{}（{exactly}）", self.short(bytes, &UNITS))
+        trf!(
+            "{}（{exactly}）",
+            "{} ({exactly})",
+            self.short(bytes, &UNITS)
+        )
+    }
+
+    fn bytes(&self, bytes: u64) -> String {
+        let number = self.number(bytes);
+        match bytes {
+            1 => trf!("{number} 字节", "{number} byte"),
+            _ => trf!("{number} 字节", "{number} bytes"),
+        }
     }
 
     /// In a unit that reads well alone.
     pub fn about(&self, bytes: u64) -> String {
         if bytes < 1_024 {
-            return format!("{} 字节", self.number(bytes));
+            return self.bytes(bytes);
         }
         self.short(bytes, &["KB", "MB", "GB", "TB", "PB", "EB"])
     }

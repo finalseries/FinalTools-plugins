@@ -1,6 +1,7 @@
 //! Where a picture of a document is, by what is written alone. Only one that is beside the document can be shown, and
 //! nothing is looked for of any other.
 
+use lang::tr;
 use safe_read::location::own_name;
 
 use crate::decoded;
@@ -17,8 +18,11 @@ pub enum Refused {
 impl Refused {
     pub fn text(self) -> &'static str {
         match self {
-            Refused::Web => "外部图片不会加载",
-            Refused::NotAllowed => "图片的位置不允许，没有读取",
+            Refused::Web => tr!("外部图片不会加载", "Web images aren’t loaded"),
+            Refused::NotAllowed => tr!(
+                "图片的位置不允许，没有读取",
+                "Images from this location aren’t loaded"
+            ),
         }
     }
 }

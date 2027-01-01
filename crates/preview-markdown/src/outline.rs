@@ -4,6 +4,7 @@
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
+use lang::tr;
 use preview_window::body::brief_address;
 use preview_window::outline::{Is, Node, Outline, Way};
 
@@ -251,9 +252,9 @@ impl Outline for Structure {
                         Open::Row { .. } => (Is::Row, at.clone()),
                     },
                     Block::Leaf(leaf) => match &leaf.kind {
-                        Kind::Front => (Is::Source("文档属性"), at.clone()),
-                        Kind::Code(_) => (Is::Source("代码"), at.clone()),
-                        Kind::Markup => (Is::Source("HTML 源代码"), at.clone()),
+                        Kind::Front => (Is::Source(tr!("文档属性", "front matter")), at.clone()),
+                        Kind::Code(_) => (Is::Source(tr!("代码", "code")), at.clone()),
+                        Kind::Markup => (Is::Source(tr!("HTML 源代码", "HTML source")), at.clone()),
                         Kind::Paragraph { .. } => (Is::Text, at.clone()),
                         Kind::Heading(level) => (Is::Heading(*level), at.clone()),
                         Kind::Rule => (Is::Rule, nothing),

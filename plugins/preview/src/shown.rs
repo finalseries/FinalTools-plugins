@@ -94,6 +94,8 @@ enum Told {
         skip: Vec<String>,
         leave: bool,
         likings: Likings,
+        /// Its tag.
+        language: Option<String>,
     },
     Ask(u64),
     Show {
@@ -150,6 +152,7 @@ fn encode(order: &Order) -> Vec<u8> {
             skip: rules.skip.clone(),
             leave: rules.leave,
             likings: rules.likings.clone(),
+            language: rules.language.map(|language| language.tag().into()),
         },
         Order::Ask(number) => Told::Ask(*number),
         Order::Show {
@@ -190,10 +193,12 @@ fn decode(frame: &[u8]) -> Option<Order> {
             skip,
             leave,
             likings,
+            language,
         } => Order::Rules(Rules {
             skip,
             leave,
             likings,
+            language: language.as_deref().and_then(lang::Lang::of),
         }),
         Told::Ask(number) => Order::Ask(number),
         Told::Show {
@@ -411,6 +416,7 @@ impl Running {
         let mut process = Command::new(std::env::current_exe()?)
             .arg(SHOW)
             .arg(problems)
+            .env(lang::VARIABLE, lang::tag())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -542,6 +548,7 @@ mod tests {
             skip: vec!["mp4".into(), "文".into()],
             leave: true,
             likings: [("text.wrap".to_string(), -1)].into(),
+            language: Some(lang::Lang::En),
         };
         let Order::Rules(same) = there(&Order::Rules(rules.clone())) else {
             panic!("the rules");
