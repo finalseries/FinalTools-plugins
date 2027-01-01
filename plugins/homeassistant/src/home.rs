@@ -755,6 +755,8 @@ pub struct Home {
     listed: HashMap<String, Listed>,
     devices: HashMap<String, String>,
     pub areas: Vec<Area>,
+    // The area IDs used to describe every current entity. Callers can edit areas directly.
+    settled_ids: Option<Vec<String>>,
     search: Search,
 }
 
@@ -861,7 +863,16 @@ impl Home {
             })
         });
         self.areas = areas.collect();
-        self.settle();
+        // Names and temperature sources are read from areas, never stored on an entity.
+        if !self.areas_settled() {
+            self.settle();
+        }
+    }
+
+    fn areas_settled(&self) -> bool {
+        self.settled_ids
+            .as_ref()
+            .is_some_and(|ids| ids.iter().eq(self.areas.iter().map(|area| &area.id)))
     }
 
     fn settle(&mut self) {
@@ -870,11 +881,15 @@ impl Home {
             self.describe(entity);
         }
         self.entities = entities;
+        // Bound the extra storage even if a caller clears areas. Larger lists always settle.
+        let small = self.areas.len() <= 256 && self.areas.iter().all(|a| a.id.len() <= 128);
+        self.settled_ids = small.then(|| self.areas.iter().map(|a| a.id.clone()).collect());
     }
 
     fn describe(&self, entity: &mut Entity) {
         // One that is in the list no more has nothing left of what the list said.
-        let listed = self.listed.get(&entity.id).cloned().unwrap_or_default();
+        let empty = Listed::default();
+        let listed = self.listed.get(&entity.id).unwrap_or(&empty);
         let device = || self.devices.get(listed.device.as_ref()?).cloned();
         let area = listed.area.clone().or_else(device);
         entity.area = area.filter(|a| self.areas.iter().any(|own| own.id == *a));
@@ -896,7 +911,12 @@ impl Home {
     /// Whether the event wrote anything we keep. Even a repeated state counts as a write.
     pub(crate) fn apply_event(&mut self, event: &Value) -> bool {
         let mut changed = false;
-        for (id, new) in event["a"].as_object().into_iter().flatten() {
+        let added = event["a"].as_object();
+        // A caller could restore the old IDs after we describe an entity with different ones.
+        if added.is_some_and(|a| !a.is_empty()) && !self.areas_settled() {
+            self.settled_ids = None;
+        }
+        for (id, new) in added.into_iter().flatten() {
             let mut entity = Entity {
                 id: id.clone(),
                 state: new["s"].as_str().unwrap_or_default().to_owned(),
@@ -1589,6 +1609,77 @@ pub mod tests {
             .unwrap()
             .attributes
             .contains_key("effect_list"));
+    }
+
+    #[test]
+    fn area_replies_repair_membership_after_direct_edits() {
+        let mut home = house();
+        home.areas[0].id = "gone".into();
+        home.divide(&json!([
+            {"area_id":"gone","name":"New"}, {"area_id":"bedroom","name":"Bed"}
+        ]));
+        assert_eq!(home.get("light.main").unwrap().area, None);
+        assert_eq!(ids(home.in_area(Some("gone"))), ["scene.film"]);
+
+        home.areas.clear();
+        home.divide(&json!([]));
+        assert_eq!(home.get("scene.film").unwrap().area, None);
+    }
+
+    #[test]
+    fn restoring_area_ids_cannot_hide_an_intervening_insertion() {
+        let mut home = Home::default();
+        let rooms = json!([{"area_id":"a","name":"Room"}]);
+        home.list(&json!({"entities":[{"ei":"light.a","ai":"a"},{"ei":"light.b","ai":"b"}]}));
+        home.divide(&rooms);
+        home.tell(&json!({"a":{"light.a":{"s":"on"}}}));
+        home.areas[0].id = "b".into();
+        home.tell(&json!({"a":{"light.b":{"s":"on"}}}));
+        assert_eq!(ids(home.in_area(Some("b"))), ["light.b"]);
+        home.areas[0].id = "a".into();
+        let mut copy = home.clone();
+        copy.divide(&rooms);
+        assert_eq!(copy.get("light.b").unwrap().area, None);
+        assert_eq!(ids(copy.in_area(Some("a"))), ["light.a"]);
+        assert_eq!(ids(home.in_area(Some("b"))), ["light.b"]);
+    }
+
+    #[test]
+    fn registry_updates_use_the_current_area_ids() {
+        let mut home = house();
+        let rooms = json!([{"area_id":"living","name":"Hall"},{"area_id":"bedroom","name":"Bed"}]);
+        home.areas[0].id = "other".into();
+        home.place(&json!([{"id":"d1","area_id":"other"}]));
+        assert_eq!(
+            home.get("light.main").unwrap().area.as_deref(),
+            Some("other")
+        );
+        home.divide(&rooms);
+        assert_eq!(home.get("light.main").unwrap().area, None);
+
+        home.areas.clear();
+        home.list(&json!({"entities":[{"ei":"light.main","ai":"living"}]}));
+        assert_eq!(home.get("light.main").unwrap().area, None);
+        home.divide(&rooms);
+        assert_eq!(home.area_of(home.get("light.main").unwrap()), "Hall");
+    }
+
+    #[test]
+    fn area_replies_replace_metadata_and_skip_caching_oversized_ids() {
+        let mut home = house();
+        home.divide(&json!([
+            {"area_id":"living","name":"Hall","temperature_entity_id":"sensor.warm"},
+            {"area_id":"bedroom","name":"Bed"}
+        ]));
+        assert_eq!(home.area_of(home.get("light.main").unwrap()), "Hall");
+        assert_eq!(home.areas[0].temperature.as_deref(), Some("sensor.warm"));
+        assert!(home.areas_settled());
+
+        let long = "a".repeat(129);
+        home.list(&json!({"entities":[{"ei":"light.main","ai":long}]}));
+        home.divide(&json!([{"area_id":long,"name":"Large"}]));
+        assert_eq!(home.area_of(home.get("light.main").unwrap()), "Large");
+        assert!(home.settled_ids.is_none());
     }
 
     #[test]

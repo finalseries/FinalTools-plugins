@@ -318,16 +318,35 @@ impl Buffer {
     /// Selects the word at a place, as a double click does.
     pub fn select_word(&mut self, at: Place) {
         let line = &self.lines[at.line];
+        // These ASCII bytes are Word_Break=Other and not Extended_Pictographic.
+        // WB999 always breaks *before* them. Include the separator itself since
+        // a following combining mark or ZWJ can belong to it (WB4).
+        let end = at.at.min(line.len());
+        let start = if end >= 256 {
+            // Bound the extra work for long words with no nearby separator.
+            let from = end - 64;
+            line.as_bytes()[from..end]
+                .iter()
+                .rposition(|b| matches!(b, b'{' | b'[' | b'='))
+                .map_or(0, |i| from + i)
+        } else {
+            0
+        };
+        let line = &line[start..];
+        let offset = at.at - start;
         let bounds = line.split_word_bound_indices();
         let word = bounds
             .map(|(i, word)| i..i + word.len())
-            .find(|r| r.contains(&at.at) || r.end == at.at && r.end == line.len());
+            .find(|r| r.contains(&offset) || r.end == offset && r.end == line.len());
         if let Some(word) = word {
             self.anchor = Place {
-                at: word.start,
+                at: start + word.start,
                 ..at
             };
-            self.caret = Place { at: word.end, ..at };
+            self.caret = Place {
+                at: start + word.end,
+                ..at
+            };
         }
     }
 
@@ -610,6 +629,51 @@ mod tests {
 
     fn at(line: usize, at: usize) -> Place {
         Place { line, at }
+    }
+
+    #[test]
+    fn double_click_and_delete_on_a_long_line() {
+        let prefix = r#"{"user":"alice"},"#.repeat(4096);
+        let mut b = Buffer::new(&format!("before\n{prefix}{{\"user\":\"alice\"}}\nafter"));
+        b.select_word(at(1, prefix.len() + 11));
+        assert_eq!(b.selected(), "alice");
+        b.delete(true, false);
+        assert_eq!(
+            b.text(),
+            format!("before\n{prefix}{{\"user\":\"\"}}\nafter")
+        );
+        let start = at(1, prefix.len() + 9);
+        assert_eq!((b.anchor, b.caret), (start, start));
+    }
+
+    #[test]
+    fn double_click_matches_forward_word_boundaries() {
+        let prefix = "界".repeat(85);
+        for separator in ["{", "[", "=", " ", ".", ",", "'"] {
+            for tail in [
+                "   \t  中文 abcカナ",
+                "1,234.56 e.g. don't א\"ב",
+                "\u{301}e\u{301} 🇦🇧🇨🇩🇪",
+                "\u{200d}🙂👨‍👩‍👧‍👦\u{2060}!",
+                "abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789",
+            ] {
+                let line = format!("{prefix}1{separator}{tail}");
+                let mut b = Buffer::new(&format!("before\n{line}\nafter"));
+                for (start, word) in line.split_word_bound_indices() {
+                    let end = start + word.len();
+                    let expected = (at(1, start), at(1, end));
+                    // Include interior UTF-8 bytes and the position after the last word.
+                    for i in start.max(prefix.len())..end + usize::from(end == line.len()) {
+                        b.select_all();
+                        b.select_word(at(1, i));
+                        assert_eq!((b.anchor, b.caret), expected, "{separator}{tail:?} at {i}");
+                    }
+                }
+                b.select_all();
+                b.select_word(at(1, usize::MAX));
+                assert_eq!((b.anchor, b.caret), (Place::default(), b.end()));
+            }
+        }
     }
 
     #[test]

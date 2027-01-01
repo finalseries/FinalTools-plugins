@@ -518,7 +518,7 @@ impl Shell {
             .text_color(faint)
             .child(curve.chart.axis.text(curve.top));
         let plot = self
-            .plot_view(item, &curve, handle, rems(9.5), cx)
+            .plot_view(item, curve, handle, rems(9.5), cx)
             .child(top);
         held.p(rems(0.12))
             .mx(rems(-0.25))
@@ -564,7 +564,7 @@ impl Shell {
                 .children(self.legend(item, &curve)),
         };
         let top = curve.chart.axis.text(curve.top);
-        let plot = self.plot_view(item, &curve, handle, rems(3.), cx);
+        let plot = self.plot_view(item, curve, handle, rems(3.), cx);
         self.tinted(held, self.shade_of(item))
             .flex_1()
             .min_w(rems(13.))
@@ -611,7 +611,7 @@ impl Shell {
     fn plot_view(
         &self,
         item: &Item,
-        curve: &Curve,
+        curve: Curve,
         handle: FocusHandle,
         high: gpui::Rems,
         cx: &mut Context<Self>,
@@ -621,7 +621,7 @@ impl Shell {
         let is_main = curve.chart.part == Chapter::Main;
         let shade = self.shade_of(item);
         let picture = Picture {
-            lines: curve.lines.clone(),
+            lines: curve.lines,
             range: self.range(),
             at,
             top: curve.top,
@@ -763,7 +763,7 @@ impl Shell {
                 .child(words)
                 .child(self.plot_view(
                     item,
-                    &curve,
+                    curve,
                     handle.clone(),
                     rems(if is_few { 3.6 } else { 2.4 }),
                     cx,

@@ -42,6 +42,63 @@ fn notepad() -> PathBuf {
 }
 
 #[test]
+fn the_list_can_change_while_typing_and_enter_uses_the_visible_order() {
+    let folder = Folder::new("search");
+    let (mut hub, _heard) = hub(&folder);
+    let open = || Panel {
+        remote: Remote::default(),
+        drawn: None,
+        typed: String::new(),
+        search: apps::Search::default(),
+        shown: Vec::new(),
+        sent: HashMap::new(),
+        is_looking: true,
+        is_new: true,
+    };
+    let app = |name: &str| App {
+        name: name.into(),
+        path: folder.0.join(format!("{name}.exe")),
+    };
+    let text = "tool".to_owned();
+    hub.panel = Some(open());
+    hub.hear(Word::Input(text.clone()));
+    hub.draw();
+    assert!(rows(&hub, panel::MORE).is_empty());
+    hub.hear(Word::Found(vec![app("Tool A")]));
+    hub.draw();
+    assert_eq!(rows(&hub, panel::MORE)[0].title, "Tool A");
+    // A settings row keeps its number across both a new search list and a new panel.
+    let program = Program {
+        file: "other.exe".into(),
+        name: "Other".into(),
+    };
+    hub.programs.push(program.clone());
+    hub.set("not0", &Value::On(true)).unwrap();
+    hub.hear(Word::Found(vec![
+        app("Other"),
+        app("Tool B"),
+        app("Tool C"),
+    ]));
+    hub.draw();
+    for name in ["Tool B", "Tool C"] {
+        assert_eq!(rows(&hub, panel::MORE)[0].title, name);
+        hub.pictures.insert(app(name).path, None);
+        hub.hear(Word::Event(Event::Entered { text: text.clone() }));
+        hub.draw();
+        assert!(hub.store.now.has(&app(name).path));
+    }
+    hub.hear(Word::Close);
+    hub.hear(Word::Found(vec![app("Tool D")]));
+    hub.panel = Some(open());
+    hub.hear(Word::Input(text));
+    hub.draw();
+    assert!(rows(&hub, panel::MORE).is_empty());
+    assert_eq!(hub.store.now.not_in, [program]);
+    hub.set("not0", &Value::On(false)).unwrap();
+    assert!(hub.store.now.not_in.is_empty());
+}
+
+#[test]
 fn what_is_dropped_is_on_the_ring() {
     let folder = Folder::new("hub");
     let _com = win::begin();
@@ -79,8 +136,7 @@ fn what_is_dropped_is_on_the_ring() {
         .chars()
         .take(1)
         .collect();
-    let panel = hub.panel.as_ref().unwrap();
-    let found = hub.found(panel, &typed);
+    let found = hub.panel.as_mut().unwrap().search.find(&typed);
     if let Some(next) = found.iter().find(|a| !hub.store.now.has(&a.path)).cloned() {
         hub.hear(Word::Event(Event::Entered { text: typed }));
         assert_eq!(hub.trouble, None);

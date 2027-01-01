@@ -141,6 +141,41 @@ const NOWHERE: Point<Pixels> = Point {
 };
 
 #[gpui::test]
+fn a_wire_highlights_only_the_top_box_and_checks_again_on_release(cx: &mut TestAppContext) {
+    let folder = Folder::new();
+    let (ways, _asked) = service(&folder);
+    let (desk, cx) = begin(&ways, cx);
+    desk.update(cx, |d, cx| {
+        let graph = &mut d.board.graph;
+        let x = graph.node(2).unwrap().x;
+        graph.node_mut(3).unwrap().x = x;
+        d.hold = Some(Hold::Wire(Wire {
+            id: 1,
+            from: (0., 0.),
+            at: (x + 20., 20.),
+        }));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        // At the instant the ring starts to fade it still has its drawn value.
+        assert_eq!(d.moves.to(Key::Ring(3), 0.), 1.);
+        assert_eq!(d.moves.to(Key::Ring(2), 0.), 0.);
+        // The words are already linked to the box now on top.
+        d.board.graph.raise(2);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    desk.update(cx, |d, cx| {
+        assert_eq!(d.moves.to(Key::Ring(3), 0.), 0.);
+        assert_eq!(d.moves.to(Key::Ring(2), 0.), 0.);
+        d.board.graph.raise(3);
+        d.release(NOWHERE, true, cx);
+    });
+    assert_eq!(links(&desk, cx), [(1, 2), (2, 3), (1, 3)]);
+}
+
+#[gpui::test]
 fn boxes_are_moved_and_linked_and_it_all_goes_back(cx: &mut TestAppContext) {
     let folder = Folder::new();
     let (ways, _asked) = service(&folder);
@@ -827,7 +862,7 @@ fn a_box_is_lifted_while_the_mouse_has_it(cx: &mut TestAppContext) {
     // Drawn twice, it is as high as before.
     desk.update(cx, |d, cx| {
         for _ in 0..2 {
-            d.show_box(2, cx);
+            d.show_box(2, false, cx);
             d.moves.now += Duration::from_millis(200);
         }
     });

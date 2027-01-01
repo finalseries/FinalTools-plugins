@@ -147,7 +147,6 @@ struct Hub {
     /// The ring as it is, for the settings.
     drawn_ring: Option<Vec<u8>>,
     panel: Option<Panel>,
-    installed: Option<Vec<App>>,
     /// All that were on the settings' page: each keeps its number.
     programs: Vec<Program>,
 }
@@ -157,7 +156,7 @@ struct Panel {
     remote: Remote,
     drawn: Option<Tree>,
     typed: String,
-    desktop: Vec<App>,
+    search: apps::Search,
     /// All that was shown to be put on the ring: a row keeps its number, and means the same for as long as this is open.
     shown: Vec<App>,
     sent: HashMap<PathBuf, PictureId>,
@@ -178,7 +177,6 @@ impl Hub {
             pictures: HashMap::new(),
             drawn_ring: None,
             panel: None,
-            installed: None,
             programs: Vec::new(),
         }
     }
@@ -202,7 +200,7 @@ impl Hub {
                     remote,
                     drawn: None,
                     typed: String::new(),
-                    desktop: apps::desktop(),
+                    search: apps::Search::new(apps::desktop()),
                     shown: Vec::new(),
                     sent: HashMap::new(),
                     is_looking: true,
@@ -220,7 +218,7 @@ impl Hub {
                 let _ = done.send(());
             }
             Word::Close => {
-                (self.panel, self.installed) = (None, None);
+                self.panel = None;
                 let settings = &self.store.now;
                 self.pictures.retain(|path, _| settings.has(path));
             }
@@ -232,7 +230,7 @@ impl Hub {
             Word::Found(all) => {
                 if let Some(panel) = &mut self.panel {
                     panel.is_looking = false;
-                    self.installed = Some(all);
+                    panel.search.replace(all);
                 }
             }
             Word::Event(event) => {
@@ -321,7 +319,7 @@ impl Hub {
                 Some(self.store.remove(number).inspect(|()| self.show()))
             }
             Event::Entered { text } => {
-                let found = self.found(self.panel.as_ref()?, &text);
+                let found = self.panel.as_mut()?.search.find(&text);
                 // The first that is seen: what is on the ring is not among them.
                 let is_new = |a: &&App| !self.store.now.has(&a.path);
                 let app = found.iter().find(is_new).or(found.first())?.clone();
@@ -329,12 +327,6 @@ impl Hub {
             }
             _ => None,
         }
-    }
-
-    fn found(&self, panel: &Panel, typed: &str) -> Vec<App> {
-        let installed = self.installed.as_deref().unwrap_or_default();
-        let found = apps::find(typed, &panel.desktop, installed);
-        found.into_iter().cloned().collect()
     }
 
     fn add(&mut self, name: &str, path: &Path) -> Result<(), String> {
@@ -573,8 +565,14 @@ impl Hub {
         };
         let settings = self.store.now.clone();
         let more = match panel.typed.trim().is_empty() {
-            true => panel.desktop.iter().take(apps::MOST).cloned().collect(),
-            false => self.found(&panel, &panel.typed),
+            true => panel
+                .search
+                .desktop()
+                .iter()
+                .take(apps::MOST)
+                .cloned()
+                .collect(),
+            false => panel.search.find(&panel.typed),
         };
         let mut rows = Vec::new();
         for app in more.into_iter().filter(|a| !settings.has(&a.path)) {

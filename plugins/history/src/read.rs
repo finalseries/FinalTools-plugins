@@ -195,6 +195,12 @@ fn pages(engine: Engine, db: &Database, wants: &dyn Fn() -> bool) -> Result<Vec<
             if let Some(pages) = chromium_scan(db)? {
                 return Ok(pages);
             }
+            if let Some(pages) = wide_chromium(db, wants)? {
+                return Ok(pages);
+            }
+            if !wants() {
+                return Err(GIVEN_UP);
+            }
             format!("SELECT {COLUMNS} {VISIBLE} ORDER BY last_visit_time DESC")
         }
         Engine::Firefox => "SELECT url, title, last_visit_date, visit_count FROM moz_places \
@@ -267,6 +273,100 @@ fn chromium_scan(db: &Database) -> Result<Option<Vec<Visit>>, Failed> {
     // Keep the table scan order for visits at the same time, as SQLite's unindexed sort does.
     pages.sort_by_key(|page| std::cmp::Reverse(page.time));
     Ok(Some(pages))
+}
+
+/// Without LIMIT, SQLite can merge sorted runs instead of updating a temporary
+/// B-tree full of URLs and titles. Stop after MAX raw rows in that same statement:
+/// an immutable file can change between selecting times and fetching the pages.
+fn wide_chromium(db: &Database, wants: &dyn Fn() -> bool) -> Result<Option<Vec<Visit>>, Failed> {
+    // Bound the full sort by both the rowid span and the database size (256 MiB).
+    // Only a plain rowid table with at most ordinary URL indexes: even an index
+    // on hidden can change which ties survive LIMIT. Older SQLite may lack the
+    // table-valued pragmas, in which case we keep the original ordered query.
+    const LIMIT: u32 = 2 * MAX;
+    let plain = "SELECT (SELECT min(rowid) FROM urls), (SELECT max(rowid) FROM urls)
+        FROM pragma_table_list('urls') WHERE type = 'table' AND wr = 0
+        AND (SELECT page_count * page_size FROM pragma_page_count, pragma_page_size) <= 268435456
+        AND NOT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 'urls' COLLATE NOCASE
+                        AND instr(lower(sql), 'collate'))
+        AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('urls')
+                        WHERE hidden OR name = 'rowid' COLLATE NOCASE OR (pk AND name != 'id' COLLATE NOCASE))
+        AND NOT EXISTS (SELECT 1 FROM pragma_index_list('urls') i, pragma_index_xinfo(i.name) c
+                        WHERE i.partial OR (c.key AND (c.cid < 0 OR c.name != 'url' COLLATE NOCASE
+                              OR c.seqno OR c.desc OR c.coll != 'BINARY')))";
+    let mut first = 0;
+    let mut last = 0;
+    let bounds = db.each(plain, |row| {
+        first = row.number(0);
+        last = row.number(1);
+    });
+    let span = last.saturating_sub(first);
+    if bounds.is_err() || !(i64::from(MAX)..i64::from(LIMIT)).contains(&span) {
+        return Ok(None);
+    }
+
+    // LIMIT can skip later payloads when the newest rows come first. A burst
+    // of revisits can fool either sample alone, so check both the ends and
+    // the rowid quartiles. Ignore the 64 most extreme times on each side.
+    for inset in [0, span / 4] {
+        let early = first + inset;
+        let late = last - inset;
+        let probe = format!("SELECT 1 WHERE
+            (SELECT last_visit_time FROM
+                (SELECT last_visit_time, hidden FROM urls WHERE rowid >= {early} ORDER BY rowid LIMIT 256)
+                WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time LIMIT 1 OFFSET 64)
+            < (SELECT last_visit_time FROM
+                (SELECT last_visit_time, hidden FROM urls WHERE rowid <= {late} ORDER BY rowid DESC LIMIT 256)
+                WHERE hidden = 0 AND last_visit_time > 0 ORDER BY last_visit_time DESC LIMIT 1 OFFSET 64)");
+        let mut sort = false;
+        if db.each(&probe, |_| sort = true).is_err() || !sort {
+            return Ok(None);
+        }
+    }
+
+    // Avoid sorting twice if a fractional time turns up near the cutoff.
+    let odd = "SELECT 1 FROM urls WHERE typeof(last_visit_time) != 'integer' LIMIT 1";
+    let mut fallback = false;
+    if db.each(odd, |_| fallback = true).is_err() || fallback {
+        return Ok(None);
+    }
+    if !wants() {
+        return Err(GIVEN_UP);
+    }
+
+    // Recheck the actual rows. SQLite's unindexed LIMIT sort takes equal
+    // times in table scan order.
+    let sql = format!(
+        "SELECT {COLUMNS}, typeof(last_visit_time) = 'integer' {VISIBLE}
+         ORDER BY last_visit_time DESC, rowid"
+    );
+    let mut pages = Vec::new();
+    let mut rows = 0u32;
+    let mut cancelled = false;
+    let result = db.try_each(&sql, |row| {
+        if rows.is_multiple_of(256) && !wants() {
+            cancelled = true;
+            return Err(GIVEN_UP);
+        }
+        if row.number(4) == 0 {
+            return Err(GIVEN_UP);
+        }
+        add(&mut pages, Engine::Chromium, row);
+        rows += 1;
+        if rows == MAX {
+            return Err(GIVEN_UP);
+        }
+        Ok(())
+    });
+    if result.is_ok() || rows == MAX {
+        return Ok(Some(pages));
+    }
+    if cancelled {
+        return Err(GIVEN_UP);
+    }
+    // The full sort can run out of temporary space even when LIMIT fits.
+    // Drop any partial result here. The original query reports its own errors.
+    Ok(None)
 }
 
 fn add(pages: &mut Vec<Visit>, engine: Engine, row: &Row) {
@@ -544,6 +644,154 @@ pub mod tests {
                 visit("https://second/", "", time, 1)
             ]
         );
+    }
+
+    #[test]
+    fn wide_chromium_preserves_sqlite_ties_and_rejects_other_scan_orders() {
+        let folder = Folder::new();
+        let db = make(
+            &folder.path().join("History"),
+            &[
+                "CREATE TABLE urls(id INTEGER PRIMARY KEY, url, title, last_visit_time INTEGER, hidden INTEGER DEFAULT 0, visit_count INTEGER DEFAULT 1)",
+                "CREATE INDEX urls_url_index ON urls(url)",
+                "INSERT INTO urls (rowid, url, title, last_visit_time) VALUES
+                    (1, 'https://z/', 'First', 7),
+                    (2, 'chrome://hidden/', '', 8),
+                    (200001, 'https://a/', 'Second', 7)",
+                "WITH RECURSIVE s(i) AS (VALUES(3) UNION ALL SELECT i+1 FROM s WHERE i < 800)
+                 INSERT INTO urls (id, url, last_visit_time) SELECT (i-2)*250, 'chrome://internal', 7+i%2 FROM s",
+            ],
+        );
+        assert_eq!(chromium_scan(&db).unwrap(), None);
+        if db
+            .each("SELECT 1 FROM pragma_table_list('urls')", |_| ())
+            .is_ok()
+        {
+            assert!(wide_chromium(&db, &|| true).unwrap().is_some());
+        }
+        assert_chromium_order(&db);
+        for index in [
+            "(hidden, id DESC)",
+            "(url COLLATE NOCASE)",
+            "(lower(url))",
+            "(url) WHERE hidden = 0",
+            "(last_visit_time)",
+        ] {
+            db.each(&format!("CREATE INDEX other ON urls{index}"), |_| ())
+                .unwrap();
+            assert_eq!(wide_chromium(&db, &|| true).unwrap(), None);
+            assert_chromium_order(&db);
+            db.each("DROP INDEX other", |_| ()).unwrap();
+        }
+        db.each(
+            "UPDATE urls SET last_visit_time = 7.5 WHERE rowid = 200001",
+            |_| (),
+        )
+        .unwrap();
+        assert_eq!(wide_chromium(&db, &|| true).unwrap(), None);
+        assert_chromium_order(&db);
+    }
+
+    fn wide_history(file: &Path) -> Database {
+        make(
+            file,
+            &[
+                CHROMIUM,
+                "INSERT INTO urls (rowid, url, title, last_visit_time)
+                 VALUES (200001, 'https://a/', 'First', 7)",
+                "WITH RECURSIVE s(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM s WHERE i < 2000)
+                 INSERT INTO urls (rowid, url, last_visit_time) SELECT 1+(i-1)*100, 'chrome://internal', i+8 FROM s",
+            ],
+        )
+    }
+
+    #[test]
+    fn a_burst_of_revisits_does_not_force_a_full_sort_of_newest_first_history() {
+        let folder = Folder::new();
+        let db = wide_history(&folder.path().join("History"));
+        db.each(
+            "UPDATE urls SET last_visit_time = CASE WHEN rowid >= 170000 THEN 400000 ELSE 300000-rowid END",
+            |_| (),
+        )
+        .unwrap();
+        assert_eq!(wide_chromium(&db, &|| true).unwrap(), None);
+        assert_chromium_order(&db);
+    }
+
+    #[test]
+    fn a_failed_full_sort_can_still_read_with_limit() {
+        let folder = Folder::new();
+        let db = wide_history(&folder.path().join("History"));
+        if db
+            .each("SELECT 1 FROM pragma_table_list('urls')", |_| ())
+            .is_err()
+        {
+            return; // Older SQLite without the schema pragmas.
+        }
+        assert!(wide_chromium(&db, &|| true).unwrap().is_some());
+        let first = std::cell::Cell::new(true);
+        let found = pages(Engine::Chromium, &db, &|| {
+            if first.replace(false) {
+                // After the probes, make the extra sort key fail. The original
+                // query never requests rowid and can still return the page.
+                db.each(
+                    "CREATE TEMP VIEW urls AS SELECT *, abs(-9223372036854775808) AS rowid FROM main.urls",
+                    |_| (),
+                )
+                .unwrap();
+            }
+            true
+        });
+        assert_eq!(db.each("SELECT rowid FROM urls", |_| ()), Err(Failed(1)));
+        assert_eq!(
+            found.unwrap(),
+            [visit(
+                "https://a/",
+                "First",
+                since_1970(Engine::Chromium, 7),
+                1
+            )]
+        );
+    }
+
+    #[test]
+    fn wide_chromium_cancels_and_retries_a_live_write() {
+        let folder = Folder::new();
+        let file = folder.path().join("History");
+        let own = folder.path().join("own");
+        let writer = wide_history(&file);
+        let asked = std::cell::Cell::new(0);
+        let cancel_once = || asked.replace(asked.get() + 1) != 1;
+        assert_eq!(
+            pages(Engine::Chromium, &writer, &cancel_once),
+            Err(GIVEN_UP)
+        );
+        let calls = std::cell::Cell::new(0);
+        let visits = read(Engine::Chromium, &file, &own, &|| {
+            if calls.replace(calls.get() + 1) == 3 {
+                writer
+                    .each(
+                        "UPDATE urls SET title = 'After' WHERE rowid = 200001",
+                        |_| (),
+                    )
+                    .unwrap();
+                writer
+                    .each("CREATE TABLE padding AS SELECT zeroblob(16384)", |_| ())
+                    .unwrap();
+            }
+            true
+        })
+        .unwrap();
+        assert_eq!(
+            visits,
+            [visit(
+                "https://a/",
+                "After",
+                since_1970(Engine::Chromium, 7),
+                1
+            )]
+        );
+        assert!(!own.exists());
     }
 
     #[test]

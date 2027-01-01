@@ -4,7 +4,7 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::processes::table::Go;
@@ -83,6 +83,8 @@ pub struct Table<R: Listable> {
     query: Option<R::Query>,
     /// All there are, found or not.
     all: Vec<R>,
+    /// Counts are for `all` and the current query, even while the rows stay in place.
+    counts: OnceLock<(usize, usize)>,
     rows: Arc<Vec<Listed<R>>>,
     before: Option<Before<R>>,
     chosen: Option<R::Key>,
@@ -97,6 +99,7 @@ impl<R: Listable> Table<R> {
             falling,
             query: None,
             all: Vec::new(),
+            counts: OnceLock::new(),
             rows: Arc::default(),
             before: None,
             chosen: None,
@@ -145,9 +148,18 @@ impl<R: Listable> Table<R> {
 
     /// How many were found of how many.
     pub fn count(&self) -> (usize, usize) {
-        let is_found = |row: &&R| self.query.as_ref().is_none_or(|q| row.is_found(q));
-        let found = self.all.iter().filter(is_found).map(R::times).sum();
-        (found, self.all.iter().map(R::times).sum())
+        // While the rows stay in place we skip arranging them. Search only if a count is needed.
+        *self.counts.get_or_init(|| {
+            let total = self.all.iter().map(R::times).sum();
+            let found = self.query.as_ref().map_or(total, |query| {
+                self.all
+                    .iter()
+                    .filter(|r| r.is_found(query))
+                    .map(R::times)
+                    .sum()
+            });
+            (found, total)
+        })
     }
 
     /// What there is now. While the person is at the rows they stay where they are, with what is in them now. Of what
@@ -161,6 +173,7 @@ impl<R: Listable> Table<R> {
     ) -> Option<Lost> {
         self.all = all;
         if is_still && !self.rows.is_empty() {
+            self.counts.take();
             let new: HashMap<&R::Key, &R> = self.all.iter().map(|r| (r.key(), r)).collect();
             let rows = self.rows.iter().filter_map(|was| match new.get(was.key()) {
                 Some(row) => Some(Listed {
@@ -184,7 +197,7 @@ impl<R: Listable> Table<R> {
                 false => self.move_to(rows, now),
             }
         } else {
-            self.move_to(self.arranged(), now);
+            self.arrange(now);
         }
         self.follow(is_unknown)
     }
@@ -224,10 +237,20 @@ impl<R: Listable> Table<R> {
         Some(lost)
     }
 
-    fn arranged(&self) -> Vec<Listed<R>> {
-        let is_shown = |row: &&R| self.query.as_ref().is_none_or(|q| row.is_found(q));
-        let shown = self.all.iter().filter(is_shown);
-        let mut all: Vec<_> = shown.map(|row| (row.order(self.by), row)).collect();
+    fn arranged(&mut self) -> Vec<Listed<R>> {
+        let mut found = 0;
+        let mut total = 0;
+        let shown = self.all.iter().filter_map(|row| {
+            let times = row.times();
+            total += times;
+            if self.query.as_ref().is_some_and(|q| !row.is_found(q)) {
+                return None;
+            }
+            found += times;
+            Some((row.order(self.by), row))
+        });
+        let mut all: Vec<_> = shown.collect();
+        self.counts = OnceLock::from((found, total));
         let first = |a: &Option<R::Order>, b: &Option<R::Order>| match (a, b) {
             (Some(a), Some(b)) if self.falling => b.cmp(a),
             (Some(a), Some(b)) => a.cmp(b),
@@ -262,7 +285,8 @@ impl<R: Listable> Table<R> {
     }
 
     fn arrange(&mut self, now: Instant) {
-        self.move_to(self.arranged(), now);
+        let rows = self.arranged();
+        self.move_to(rows, now);
     }
 
     fn move_to(&mut self, rows: Vec<Listed<R>>, now: Instant) {
@@ -533,5 +557,40 @@ mod tests {
         assert_eq!(table.count(), (4, 4));
         table.look_for(Some("a"), now);
         assert_eq!((table.count(), table.rows().len()), ((3, 4), 1));
+        table.take(
+            vec![One("a", None, 2), One("b", None, 5)],
+            |_| false,
+            false,
+            now,
+        );
+        assert_eq!(table.count(), (2, 7));
+        table.look_for(Some("b"), now);
+        assert_eq!(table.count(), (5, 7));
+        table.look_for(None, now);
+        assert_eq!(table.count(), (7, 7));
+    }
+
+    #[test]
+    fn while_rows_stay_in_place_only_the_new_reading_counts() {
+        let now = Instant::now();
+        let mut table = table(vec![One("aa", None, 3), One("ab", None, 2)], now);
+        table.look_for(Some("a"), now);
+        assert_eq!(table.count(), (5, 5));
+        assert_eq!(table.go(Go::Last, now + LATE), Some(true));
+
+        let new = vec![One("ac", None, 4), One("b", None, 3)];
+        let lost = table.take(new, |key| *key == "aa", true, now + LATE);
+        assert_eq!(lost, Some(Lost::Gone));
+        assert_eq!(names(&table), "ab");
+        assert!(table.rows()[0].is_gone);
+        assert_eq!(table.count(), (4, 7));
+        table.look_for(Some("a"), now + LATE);
+        assert_eq!(table.count(), (4, 7));
+
+        table.sort(By::Name, true, now + LATE);
+        assert_eq!(names(&table), "ac");
+        assert_eq!(table.count(), (4, 7));
+        table.take(Vec::new(), |_| true, true, now + LATE);
+        assert_eq!(table.count(), (0, 0));
     }
 }

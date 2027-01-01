@@ -1127,6 +1127,27 @@ fn a_picture_taken_out_leaves_nothing_behind() {
 }
 
 #[test]
+fn an_unchanged_panel_is_sent_once_per_opening() {
+    let mut state = State::new(Default::default());
+    for _ in 0..2 {
+        state.opened(None, &[]);
+        state.draw();
+        assert_eq!(sent(), [(FromPlugin::Ui { tree: state.tree() }, vec![])]);
+
+        state.dirty = true;
+        state.warn("warning");
+        state.draw();
+        assert!(!state.dirty);
+        let warning = FromPlugin::Notify {
+            text: "warning".into(),
+            level: Loud::Warning,
+        };
+        assert_eq!(sent(), [(warning, vec![])]);
+        state.closed();
+    }
+}
+
+#[test]
 fn a_closed_panel_draws_nothing() {
     let mut panel = Panel::open();
     panel.tell(ToPlugin::Close, &[]);

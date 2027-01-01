@@ -19,7 +19,28 @@ const EXPRESSION: usize = 12;
 const SHORT: usize = 4;
 
 pub fn read(text: &str, lang: Lang) -> Asked {
-    read_with(text, &words::look, lang)
+    read_with(text, &remember(words::look), lang)
+}
+
+/// Each look opens a compressed block. The same word can come up again without
+/// its marks, in small letters, or as part of a name. Only keep it for this read.
+fn remember(look: impl Fn(&str) -> Option<Entry>) -> impl Fn(&str) -> Option<Entry> {
+    let seen = std::cell::RefCell::new(Vec::<(String, Option<Entry>)>::new());
+    move |word| {
+        let mut seen = seen.borrow_mut();
+        // words::look folds case, but a hit's form can contain the original spelling.
+        if let Some((_, entry)) = seen.iter().find(|(key, entry)| {
+            key == word || entry.is_none() && key.is_ascii() && key.eq_ignore_ascii_case(word)
+        }) {
+            return entry.clone();
+        }
+        let entry = look(word);
+        // A hit on the first try ends the read. Avoid allocating or copying it.
+        if entry.is_none() || !seen.is_empty() {
+            seen.push((word.to_owned(), entry.clone()));
+        }
+        entry
+    }
 }
 
 /// Whether what [`Asked::Unknown`] or [`Asked::Chinese`] has may be sent without being told to. A phrase or a longer Chinese
@@ -620,6 +641,42 @@ mod tests {
 
     fn read_with(text: &str, look: &dyn Fn(&str) -> Option<Entry>) -> Asked {
         super::read_with(text, look, Lang::Chinese)
+    }
+
+    #[test]
+    fn one_read_looks_up_a_missing_word_or_repeated_part_only_once() {
+        for (text, expected) in [
+            ("Pavara", vec!["Pavara"]),
+            ("(Pavara!)", vec!["(Pavara!)", "Pavara"]),
+            ("fileFileFile", vec!["fileFileFile", "file"]),
+        ] {
+            let tried = std::cell::RefCell::new(Vec::new());
+            let lookup = remember(|word| {
+                tried.borrow_mut().push(word.to_owned());
+                look(word)
+            });
+            assert_eq!(read_with(text, &lookup), read_with(text, &look));
+            assert_eq!(*tried.borrow(), expected);
+        }
+    }
+
+    #[test]
+    fn a_form_keeps_its_case_and_non_ascii_misses_are_exact() {
+        let lookup = remember(|word| match word {
+            "FILES" | "files" => Some(Entry {
+                word: "file".into(),
+                form: Some(word.into()),
+                ..Entry::default()
+            }),
+            "café" => look(word),
+            _ => None,
+        });
+        assert_eq!(lookup("missing"), None);
+        for form in ["FILES", "files", "FILES"] {
+            assert_eq!(lookup(form).unwrap().form.as_deref(), Some(form));
+        }
+        assert_eq!(lookup("CAFé"), None);
+        assert_eq!(lookup("café"), look("café"));
     }
 
     #[test]

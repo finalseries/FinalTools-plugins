@@ -17,7 +17,7 @@ use ft_plugin_guest::{deliver, sent};
 use super::order::{Inside, Orders, LOOK};
 use super::rings::{colour, slices, Extra, Open, DEEP, MOST, THIN};
 use super::source::{Entry, Id, Kind, Progress, Reader, Reading, ROOT};
-use super::state::{Done, Meant, State, View, Work};
+use super::state::{Done, Meant, State, View, Work, ROWS};
 use super::{tree, DiskSpace};
 use crate::desktop::{Binned, Desktop, Drive, Seen};
 use crate::guard::{Verdict, CLOUD};
@@ -735,6 +735,67 @@ fn typing_leaves_the_names_that_have_it() {
     assert!(!shown.action("first").enabled);
     shown.typed("");
     assert_eq!(shown.titles().len(), 2);
+}
+
+#[test]
+fn a_short_list_of_matches_still_searches_the_whole_folder() {
+    let scan = Made::new("root");
+    for _ in 1..50_000 {
+        scan.file(ROOT, "same", 2);
+    }
+    let last = scan.file(ROOT, "same tail", 1);
+    scan.end();
+    let mut shot = super::shot::Shot::default();
+    let name = |e: &Entry| e.name.clone();
+    shot.take(&scan, ROOT, Vec::new, name);
+
+    let names = std::cell::Cell::new(0);
+    shot.find(&scan, "same", |e| {
+        names.set(names.get() + 1);
+        name(e)
+    });
+    assert_eq!(names.get(), ROWS + 1);
+    assert_eq!(shot.found.len(), ROWS + 1);
+    let first = shot.found.clone();
+    shot.find(&scan, "same tail", name);
+    assert_eq!(shot.found, [scan.entry(last).unwrap()]);
+    shot.find(&scan, "same", name);
+    assert_eq!(shot.found, first);
+    shot.find(&scan, "", name);
+    assert!(shot.found.is_empty());
+    shot.find(&scan, "same", name);
+    assert_eq!(shot.found, first);
+}
+
+#[test]
+fn only_matching_rows_count_towards_the_limit_as_the_scan_grows() {
+    let scan = Arc::new(Made::new(r"D:\stuff"));
+    scan.put(Some(ROOT), Kind::Small, "", 5000, 10);
+    scan.folder(ROOT, "É空");
+    scan.file(ROOT, "other", 4000);
+    for _ in 1..ROWS {
+        scan.file(ROOT, "É同名", 10);
+    }
+    let mut shown = Shown::new(Some(scan.clone()));
+    shown.typed(r"D:\stuff");
+    shown.act("go");
+    shown.typed("é空");
+    assert!(shown.rows().is_empty());
+    assert!(!shown.action("first").enabled);
+    shown.typed("é");
+    assert_eq!(shown.titles(), vec!["É同名"; ROWS - 1]);
+    scan.file(ROOT, "É末", 1);
+    shown.beat();
+    assert_eq!(shown.rows().len(), ROWS);
+    assert_eq!(shown.titles()[ROWS - 1], "É末");
+    scan.file(ROOT, "É首", 1000);
+    shown.beat();
+    assert_eq!(shown.rows().len(), ROWS + 1);
+    assert_eq!(shown.titles()[ROWS - 1], "É同名");
+    assert_eq!(shown.rows()[ROWS].id, "fewer");
+    assert_eq!(shown.labels()[0], "选中“É首”");
+    shown.act("first");
+    assert_eq!(shown.button(), "把“É首”移到回收站");
 }
 
 #[test]

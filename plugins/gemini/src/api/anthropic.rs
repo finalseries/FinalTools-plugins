@@ -1,8 +1,9 @@
 //! Anthropic's Messages API.
 
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 
-use super::{answered, by_status, field, Refusal, Said, Turn};
+use super::{answered, by_status, field, History, Refusal, Said, Steps, Turn};
 
 pub const ENDPOINT: &str = "https://api.anthropic.com/v1/messages";
 /// The shape of the request and the answer this module knows.
@@ -17,23 +18,32 @@ pub fn headers(key: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn request(model: &str, turns: &[Turn], question: &str) -> Value {
-    let mut messages = Vec::new();
-    for turn in turns {
-        messages.push(json!({"role": "user", "content": turn.question}));
-        // Its thoughts are checked against all that was said before them, so nothing of it is ever changed.
-        messages.push(match turn.steps_for(model) {
-            Some(steps) => json!({"role": "assistant", "content": steps}),
-            None => json!({"role": "assistant", "content": turn.answer}),
-        });
-    }
-    messages.push(json!({"role": "user", "content": question}));
-    json!({
-        "model": model,
-        "max_tokens": MAX_TOKENS,
-        "output_config": {"effort": "medium"},
-        "messages": messages,
+#[derive(Serialize)]
+struct OutputConfig {
+    effort: &'static str,
+}
+
+#[derive(Serialize)]
+struct Request<'a> {
+    max_tokens: u32,
+    messages: History<'a>,
+    model: &'a str,
+    output_config: OutputConfig,
+}
+
+pub fn request(model: &str, turns: &[Turn], question: &str) -> Vec<u8> {
+    serde_json::to_vec(&Request {
+        max_tokens: MAX_TOKENS,
+        messages: History {
+            model,
+            turns,
+            question,
+            steps: Steps::AssistantContent,
+        },
+        model,
+        output_config: OutputConfig { effort: "medium" },
     })
+    .expect("an Anthropic request contains only JSON values")
 }
 
 pub fn said(value: &Value) -> Option<Said> {

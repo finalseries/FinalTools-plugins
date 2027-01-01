@@ -5,6 +5,7 @@
 //! What is in there came from the sites. So a picture is taken only if it is small and whole as a PNG file, which is what
 //! both kinds of browser keep. Firefox also keeps SVG files as they are: those are passed over.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::path::PathBuf;
@@ -87,6 +88,13 @@ impl Icons {
 
     /// The picture of each page, in their order. It is given up as soon as nobody `wants` them any more.
     pub fn find(&mut self, look: &Look, wants: &dyn Fn() -> bool) -> Vec<Option<Icon>> {
+        // Once the panel is gone, stop this look, including retries and other sources.
+        // Remember cancellation separately from SQLite and copy errors.
+        let active = Cell::new(true);
+        let wants = &|| {
+            active.set(active.get() && wants());
+            active.get()
+        };
         if !Arc::ptr_eq(&self.places, &look.places) {
             self.known.clear();
             self.places = look.places.clone();
@@ -117,7 +125,7 @@ impl Icons {
     fn of(&mut self, place: usize, urls: &[&str], wants: &dyn Fn() -> bool) -> Vec<Option<Icon>> {
         let (engine, file) = &self.places[place];
         let read = match self.known.get(&place) {
-            Some(Known::Copy(copy)) => icons(*engine, &copy.db, urls),
+            Some(Known::Copy(copy)) => icons(*engine, &copy.db, urls, wants),
             Some(Known::Broken) => return Vec::new(),
             None => {
                 let size = stamp(file).iter().flatten().map(|(size, _)| size).sum();
@@ -131,7 +139,7 @@ impl Icons {
                     // The folder is the same for the next one.
                     copy = None;
                     let opened = open(file, &own, wants)?;
-                    let read = icons(*engine, &opened.db, urls);
+                    let read = icons(*engine, &opened.db, urls, wants);
                     copy = Some(opened).filter(Opened::is_copy);
                     read
                 };
@@ -143,7 +151,9 @@ impl Icons {
             }
         };
         read.unwrap_or_else(|_| {
-            self.known.insert(place, Known::Broken);
+            if wants() {
+                self.known.insert(place, Known::Broken);
+            }
             Vec::new()
         })
     }
@@ -288,7 +298,12 @@ fn chromium_rows(db: &Database, urls: &[&str]) -> Option<String> {
     ))
 }
 
-fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon>>, Failed> {
+fn icons(
+    engine: Engine,
+    db: &Database,
+    urls: &[&str],
+    wants: &dyn Fn() -> bool,
+) -> Result<Vec<Option<Icon>>, Failed> {
     let names = urls.iter().flat_map(|url| [Some(*url), site(url)]);
     let mut near: HashMap<&str, Near> = names.flatten().map(|n| (n, Near::default())).collect();
     let sql = match engine {
@@ -304,10 +319,15 @@ fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon
         ),
     };
     let sql = format!("SELECT * FROM ({sql}) LIMIT {MAX_ROWS}");
-    db.each(&sql, |row| {
+    let mut rows = 0usize;
+    db.try_each(&sql, |row| {
+        if rows.is_multiple_of(256) && !wants() {
+            return Err(Failed(-1));
+        }
+        rows += 1;
         let (url, id) = (row.text(0), row.number(1));
         if url.len() > MAX_URL {
-            return;
+            return Ok(());
         }
         if let Some(page) = near.get_mut(url.as_str()) {
             page.add(url.len(), id);
@@ -315,6 +335,7 @@ fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon
         if let Some(site) = site(&url).and_then(|s| near.get_mut(s)) {
             site.add(url.len(), id);
         }
+        Ok(())
     })?;
     let mut read: HashMap<Vec<i64>, Option<Icon>> = HashMap::new();
     let mut found = Vec::with_capacity(urls.len());
@@ -325,6 +346,9 @@ fn icons(engine: Engine, db: &Database, urls: &[&str]) -> Result<Vec<Option<Icon
             icon = match read.get(&ids) {
                 Some(known) => known.clone(),
                 None => {
+                    if !wants() {
+                        return Err(Failed(-1));
+                    }
                     let best = best(engine, db, &ids)?;
                     read.insert(ids, best.clone());
                     best
@@ -525,7 +549,7 @@ pub mod tests {
             "http://o'neil/",
             "https://bad/\u{fffd}",
         ];
-        let read = || marks(&icons(Engine::Chromium, &db, &urls).unwrap());
+        let read = || marks(&icons(Engine::Chromium, &db, &urls, &|| true).unwrap());
         let scan = read();
         assert_eq!(scan, ["first", "zero", "first", "first", "zero"]);
         indexed(&db);
@@ -654,6 +678,33 @@ pub mod tests {
         assert_eq!(marks(&icons.find(&all, &|| false)), ["", "", "", ""]);
     }
 
+    #[test]
+    fn a_cancelled_scan_neither_retries_nor_marks_the_source_broken() {
+        let folder = Folder::new();
+        let file = folder.path().join("Favicons");
+        let db = make(&file, &CHROMIUM);
+        run(
+            &db,
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<512)
+             INSERT INTO icon_mapping(page_url,icon_id) SELECT 'https://other/' || i, 2 FROM n",
+        );
+        map(&db, "https://a/", 1);
+        bitmap(&db, 1, 32, &png(32, "last"));
+        let places: Places = Arc::new([
+            (Engine::Chromium, file),
+            (Engine::Chromium, folder.path().join("missing")),
+        ]);
+        let all = look(&places, &[("https://a/", 0)]);
+        let mut icons = Icons::new(folder.path().join("own"));
+        // Give up only once, after find, steady and the first block of rows.
+        let checks = Cell::new(0);
+        let wants = || checks.replace(checks.get() + 1) != 3;
+        assert_eq!(marks(&icons.find(&all, &wants)), [""]);
+        assert_eq!(checks.get(), 4);
+        assert!(icons.known.is_empty());
+        assert_eq!(marks(&icons.find(&all, &|| true)), ["last"]);
+    }
+
     fn firefox(folder: &Folder) -> (PathBuf, Database) {
         let file = folder.path().join("favicons.sqlite");
         let start = [
@@ -712,6 +763,31 @@ pub mod tests {
         drop(icons);
         assert!(!own.join("0").exists());
         drop(db);
+    }
+
+    #[test]
+    fn cancellation_discards_an_unfinished_copy_but_keeps_a_good_one() {
+        let folder = Folder::new();
+        let (file, db) = firefox(&folder);
+        let places: Places = Arc::new([(Engine::Firefox, file)]);
+        let all = look(&places, &[("https://a.b/one", 0), ("https://root/", 0)]);
+        let own = folder.path().join("own");
+        let copy = own.join("0");
+        let mut icons = Icons::new(own);
+        assert_eq!(marks(&icons.find(&all, &|| !copy.exists())), ["", ""]);
+        assert!(!copy.exists());
+        assert!(icons.known.is_empty());
+        assert_eq!(marks(&icons.find(&all, &|| true)), ["page", "root"]);
+
+        // With the copy ready, stop between the two bitmap queries.
+        run(&db, "UPDATE moz_icons SET root = 0");
+        let checks = Cell::new(0);
+        let wants = || checks.replace(checks.get() + 1) < 3;
+        assert_eq!(marks(&icons.find(&all, &wants)), ["", ""]);
+        assert_eq!(checks.get(), 4);
+        assert_eq!(marks(&icons.find(&all, &|| true)), ["page", "root"]);
+        drop(icons);
+        assert!(!copy.exists());
     }
 
     #[test]
