@@ -495,6 +495,31 @@ fn on_wall(desk: &Entity<Desk>, n: usize, cx: Cx) -> Bounds<Pixels> {
 }
 
 #[gpui::test]
+fn the_wall_keeps_the_new_shot_out_of_reordering_until_it_is_used(cx: &mut TestAppContext) {
+    let folder = Folder::new("wall-new");
+    let (desk, cx) = open(&folder, cx);
+    desk.update(cx, |d, _| {
+        d.wall = true;
+        d.view = d.home();
+        let next = d.others()[0].1;
+        assert_eq!(d.shot_at(next.center()), Some(1));
+        assert_eq!(d.nearest_on_wall(next.center()), Some(0));
+        assert_eq!(d.name_at(next.bottom_left() + point(px(5.), px(4.))), None);
+
+        d.board.shot_mut(1).act = "b".into();
+        d.sounds.mixes = true;
+        d.view = d.home();
+        let others = d.others();
+        assert_eq!(others.iter().map(|a| a.0).collect::<Vec<_>>(), [1, 2]);
+        let second = others[0].1;
+        assert_eq!(d.nearest_on_wall(second.center()), Some(1));
+        let name = second.bottom_left() + point(px(5.), px(4.));
+        assert_eq!(d.name_at(name), Some(1));
+        assert_eq!(d.shot_at(others[1].1.center()), Some(2));
+    });
+}
+
+#[gpui::test]
 fn keys_go_from_shot_to_shot_and_to_all_of_them(cx: &mut TestAppContext) {
     let folder = Folder::new("keys");
     let (desk, cx) = open(&folder, cx);
