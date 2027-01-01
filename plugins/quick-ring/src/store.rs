@@ -226,9 +226,9 @@ impl Store {
 
     /// Where it is now: the copy, once what it was made of is gone.
     pub fn path(&self, item: &Item) -> PathBuf {
-        let is_there = item.path.to_string_lossy().starts_with(APPS) || item.path.exists();
+        let is_there = || item.path.to_string_lossy().starts_with(APPS) || item.path.exists();
         match &item.copy {
-            Some(copy) if !is_there => self.folder.join(KEPT).join(copy),
+            Some(copy) if !is_there() => self.folder.join(KEPT).join(copy),
             _ => item.path.clone(),
         }
     }
@@ -330,6 +330,12 @@ pub mod tests {
         std::fs::remove_file(&game).unwrap();
         let copy = store.path(&item);
         assert!(copy.starts_with(&data) && copy.exists());
+        std::fs::copy(&copy, &game).unwrap();
+        assert_eq!(store.path(&item), game);
+        // A shell address still wins even if the settings name a copy.
+        let mut app = store.now.items[0].clone().unwrap();
+        app.copy.clone_from(&item.copy);
+        assert_eq!(store.path(&app), app.path);
         store.remove(item.number).unwrap();
         assert!(!copy.exists() && store.now.items[1].is_none());
         // What is free is filled first.
@@ -337,6 +343,8 @@ pub mod tests {
             store.add("x", &folder.0.join(n.to_string())).unwrap();
         }
         assert_eq!(names(&store)[1], "x");
+        let missing = store.now.items[1].as_ref().unwrap();
+        assert_eq!(store.path(missing), missing.path);
         let full = store.add("y", &folder.0).unwrap_err();
         assert!(full.contains("最多 8 个"));
 
