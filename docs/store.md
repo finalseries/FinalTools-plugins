@@ -6,7 +6,7 @@ FinalTools 的安装器（FinalTools 仓库的 `ft-plugin-store`）定下的索�
 
 - 文件名 `<id>-<version>.zip`，附在 tag 为 `<id>-v<version>` 的 Release 上。
 - 条目只在 zip 根目录：没有文件夹条目，名称里没有 `/` 或 `\`。名称 1 到 128 字节的 ASCII 字母、数字、`.`、`_`、`-`，不以 `.` 开头；不分大小写不重复。
-- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等。
+- 必含 `plugin.json`，以及它的 `entry` 所指的 `.exe`（64 位 Windows 的程序，不是 DLL，C 运行库已链接进去，文件说明就是 `plugin.json` 的 `name`）；`plugin.json` 写了 `icon` 就必含那个 `.png`（至多 1 MiB）。可以带 `LICENSE`、`README.md` 等；有右键菜单的插件（用 `file-menu`）还带 `file_menu_shell.dll`，由 `tools/pack.sh` 一起编出来。
 - 压缩方法只有 stored（0）和 deflate（8）；不加密、不用 zip64、不分卷。CRC-32 会被验证；解压后的大小必须等于中央目录宣告的大小。
 - 上限：32 个条目，单个条目解压后 64 MiB，总共 96 MiB，解压比超过 100 倍拒收；整个包 1 字节到 64 MiB。
 

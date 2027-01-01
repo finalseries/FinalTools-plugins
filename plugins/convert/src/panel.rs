@@ -80,7 +80,7 @@ pub fn of(look: &Look) -> Tree {
     }
     if look.asks > 0 {
         let what = format!(
-            "这是免费的开源程序，视频和音频由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
+            "这是免费的开源程序，视频、音频、WebP 和 AVIF 由它来转。从 GitHub 下载 {SIZE}，占 106 MB，只要一次。"
         );
         let children = vec![
             button(FETCH, "下载并开始转", true),
@@ -222,8 +222,7 @@ pub fn page(settings: Settings, is_elsewhere: bool) -> Page {
         ],
         note: "在关闭面板后也要用，请保持「在后台运行」开启。\
             拖到一半才按 Ctrl，还是原来的复制；以管理员身份运行的窗口里没有作用。\
-            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。\
-            一次选了超过 100 个文件时，Windows 不显示这个右键菜单，请用圆环。"
+            只在按住 Ctrl 拖动时才看拖的是什么文件，不记录，不上传。"
             .into(),
         ..Group::default()
     });

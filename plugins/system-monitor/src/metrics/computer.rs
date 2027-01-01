@@ -1,13 +1,16 @@
 //! The processors, the memory, the battery and the network of the whole computer.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::outside::Outside;
 use super::rate::{per_second, share_busy, sum, Span, Sum, Taken};
+use super::sys::chip::{self, Chip, Counted, Speed};
 use super::sys::computer::{self, Battery as Said, Memory};
 use super::sys::list::{self, Groups, Processor};
 use super::sys::network::{self, Interface};
+use super::sys::taken;
 use crate::source::{Lack, Shown};
 
 /// From 0 to 1.
@@ -16,14 +19,29 @@ pub struct Processors {
     pub all: Shown<f64>,
     /// Each logical one, by its group.
     pub each: Vec<Vec<Shown<f64>>>,
+    /// In hertz, on average of those that work.
+    pub clock: Shown<u64>,
+    pub chip: Arc<Chip>,
 }
 
 #[derive(Default)]
 pub struct ProcessorReader {
     before: Option<(Groups, Taken)>,
+    /// Only how much is done.
+    is_brief: bool,
+    chip: Option<Arc<Chip>>,
+    speed: Option<Speed>,
+    counted: Option<(Counted, Taken)>,
 }
 
 impl ProcessorReader {
+    pub fn brief() -> ProcessorReader {
+        ProcessorReader {
+            is_brief: true,
+            ..Default::default()
+        }
+    }
+
     pub fn read(&mut self, gap: Duration) -> Result<Processors, Lack> {
         #[cfg(feature = "trial")]
         if let Some(made) = crate::trial::fake::processors() {
@@ -31,7 +49,36 @@ impl ProcessorReader {
         }
         let read = super::read("processors", "", || Ok(list::processors()));
         let (groups, taken) = read.inspect_err(|_| self.before = None)?;
-        Ok(self.take(groups, taken, gap))
+        let mut processors = self.take(groups, taken, gap);
+        if !self.is_brief {
+            // What could not be read is asked for again.
+            let chip = self.chip.take().filter(|c| c.is_all());
+            let chip = chip.unwrap_or_else(|| Arc::new(chip::chip()));
+            processors.chip = self.chip.insert(chip).clone();
+            processors.clock = self.clock(gap);
+        }
+        Ok(processors)
+    }
+
+    fn clock(&mut self, gap: Duration) -> Shown<u64> {
+        let before = self.counted.take();
+        let speed = match self.speed.take().map_or_else(Speed::open, Ok) {
+            Ok(speed) => &*self.speed.insert(speed),
+            Err(lack) => return Shown::Unavailable(lack),
+        };
+        let (now, taken) = taken(|| speed.read());
+        let now = match now {
+            Ok(now) => now,
+            Err(lack) => return Shown::Unavailable(lack),
+        };
+        self.counted = Some((now, taken));
+        match before.filter(|(_, at)| taken.since(at, gap).is_some()) {
+            None => Shown::Reading,
+            Some((before, _)) => match chip::between(before, now) {
+                Some(clock) => Shown::Value(clock),
+                None => Shown::Unavailable(Lack::Unreasonable),
+            },
+        }
     }
 
     fn take(&mut self, groups: Groups, taken: Taken, gap: Duration) -> Processors {
@@ -73,7 +120,12 @@ impl ProcessorReader {
                 .unwrap_or(Shown::Reading),
             (None, count) => of.sum.map(|sum| sum / count as f64),
         };
-        Processors { all, each }
+        Processors {
+            all,
+            each,
+            clock: Shown::Unavailable(Lack::NotProvided),
+            chip: Arc::default(),
+        }
     }
 }
 

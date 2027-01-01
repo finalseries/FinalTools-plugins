@@ -354,7 +354,7 @@ fn explorer_is_not_ended_with_this_below_it() {
     let place = Place::new("explorer");
     let person = open(&place, "list");
     chooses(&person, explorer);
-    person.presses(&t(words::END_TREE));
+    does(&person, words::END_TREE);
     person.waits_for(&t(words::END_EACH), LONG);
     person.presses(&t(words::END_EACH));
     person.waits_for(&t(words::KEPT_OWN), LONG);

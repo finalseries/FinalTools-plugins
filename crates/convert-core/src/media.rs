@@ -11,6 +11,7 @@ use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::time::Duration;
 
 use crate::job::Job;
+use crate::picture::Picture;
 use crate::place::take_away;
 use crate::{Failed, Go, Result, To};
 
@@ -153,6 +154,54 @@ pub fn make(
             Ok(())
         })?;
     }
+    if std::fs::metadata(out)?.len() == 0 {
+        return Err(Failed::Damaged);
+    }
+    Ok(())
+}
+
+/// Makes a WebP or an AVIF of a picture, in the colours of a screen: neither would be told of any others.
+pub fn picture(program: &Path, from: &Picture, to: To, out: &Path, go: &Go) -> Result<()> {
+    let (width, height) = from.size;
+    let most = if to == To::Webp { 16_383 } else { 65_535 };
+    if width.max(height) > most {
+        return Err(Failed::TooLarge);
+    }
+    let dots = Palette::new()?;
+    std::fs::write(&dots.0, from.rgba()?)?;
+    go.on()?;
+    let mut all = Words::default();
+    all.say("-hide_banner -nostdin -nostats -v error -y -protocol_whitelist file");
+    all.say(&format!("-f rawvideo -pix_fmt rgba -s {width}x{height} -i"));
+    let mut words: Vec<OsString> = all.0.into_iter().map(OsString::from).collect();
+    words.push(file(&dots.0));
+    let mut how = Words::default();
+    // Said of the dots and in the file: what is not said is taken for something else by the one or the other.
+    let colours = "scale=out_color_matrix=bt709:out_range=pc:flags=accurate_rnd+full_chroma_int";
+    match (to, from.clear) {
+        (To::Webp, true) => how.say("-c:v libwebp -quality 85 -compression_level 5 -f webp"),
+        (To::Webp, _) => {
+            how.say("-pix_fmt yuv420p -c:v libwebp -quality 85 -compression_level 5 -f webp")
+        }
+        (_, clear) => {
+            how.say("-filter_complex");
+            if clear {
+                how.add(&format!(
+                    "[0:v]split[a][b];[a]{colours},format=yuv444p[c];[b]alphaextract,format=gray,\
+                     setparams=colorspace=bt709:range=pc[d]"
+                ));
+                how.say("-map [c] -map [d]");
+            } else {
+                how.add(&format!("[0:v]{colours},format=yuv444p[c]"));
+                how.say("-map [c]");
+            }
+            how.say("-c:v libaom-av1 -crf 23 -cpu-used 6 -row-mt 1 -still-picture 1");
+            how.say("-color_primaries bt709 -color_trc iec61966-2-1 -colorspace bt709 -color_range pc -f avif");
+        }
+    }
+    words.extend(how.0.iter().map(OsString::from));
+    words.push(file(out));
+    run(program, &words, go, &|_| Ok(()))?;
     if std::fs::metadata(out)?.len() == 0 {
         return Err(Failed::Damaged);
     }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::cards::{used, CardReader, Load, Used};
+use super::cards::{used, CardReader, Had, Load, Used};
 use super::computer::{
     battery, memory, Battery, NetworkReader, Networks, ProcessorReader, Processors,
 };
@@ -15,8 +15,12 @@ use super::identity::Identity;
 use super::processes::{self, List, Process};
 use super::sys::computer::Memory;
 use super::sys::plug::{self, Card, Plugged, Volume};
+use super::traffic::{Traffic, TrafficReader};
 use crate::diagnostics::{note, Event};
 use crate::source::{Lack, Read, Shown, Source};
+
+/// What is read of the same again sooner than this says little of how much there is in a second.
+const APART: Duration = Duration::from_millis(500);
 
 /// What is plugged in. One list that cannot be read takes nothing from the others.
 #[derive(Clone, Debug)]
@@ -95,7 +99,7 @@ impl<T: Send + 'static> Any for Source<T> {
     }
 }
 
-/// Read by the cards' sources, which have to know whom to ask about.
+/// For the sources that have to know whom to ask about.
 #[derive(Clone, Default)]
 struct Latest(Arc<Mutex<Arc<Vec<Process>>>>);
 
@@ -184,6 +188,7 @@ pub struct Hub {
     pub battery: Source<Option<Battery>>,
     pub network: Source<Networks>,
     pub processes: Source<List>,
+    traffic: Source<Traffic>,
     devices: Source<Devices>,
     disks: BTreeMap<Plugged, Source<Disk>>,
     volumes: BTreeMap<OnDisks, Source<Space>>,
@@ -232,19 +237,26 @@ impl Hub {
             let wake = wake.clone();
             move || wake()
         };
-        let (mut processors, mut network) = (ProcessorReader::default(), NetworkReader::default());
+        let mut network = NetworkReader::default();
+        let mut processors = match is_brief {
+            true => ProcessorReader::brief(),
+            false => ProcessorReader::default(),
+        };
         let mut processes = match is_brief {
             true => processes::Reader::without_titles(),
             false => processes::Reader::default(),
         };
         let mut details = DetailReader::default();
         let of = places.clone();
+        let latest = Latest::default();
+        let (mut traffic, whom) = (TrafficReader::default(), latest.clone());
         Hub {
             processors: Source::new(move |gap| processors.read(gap), to()),
             memory: Source::new(|_| memory(), to()),
             battery: Source::new(|_| battery(), to()),
             network: Source::new(move |gap| network.read(gap), to()),
             processes: Source::new(move |gap| processes.read(gap), to()),
+            traffic: Source::new(move |gap| traffic.read(&whom.known(), gap), to()),
             devices: Source::new(move |_| devices(only.as_deref()), to()),
             disks: BTreeMap::new(),
             volumes: BTreeMap::new(),
@@ -263,7 +275,7 @@ impl Hub {
             ),
             numbers: Numbers::default(),
             places,
-            latest: Latest::default(),
+            latest,
             wake,
             is_brief,
             pace: Pace::all(interval),
@@ -318,7 +330,7 @@ impl Hub {
     /// taken in.
     fn each(&mut self, mut to: impl FnMut(u32, Whose, &mut dyn Any)) {
         use Whose::*;
-        let pace = self.pace;
+        let (pace, is_brief) = (self.pace, self.is_brief);
         let mut to = |number, whose, source: &mut dyn Any| {
             if pace.of(whose).is_some() || source.is_asked() {
                 to(number, whose, source);
@@ -329,6 +341,9 @@ impl Hub {
         to(3, Computer, &mut self.battery);
         to(4, Computer, &mut self.network);
         to(5, Processes, &mut self.processes);
+        if !is_brief {
+            to(10, Processes, &mut self.traffic);
+        }
         to(6, Both, &mut self.devices);
         self.disks.values_mut().for_each(|s| to(7, Computer, s));
         self.volumes.values_mut().for_each(|s| to(8, Computer, s));
@@ -386,6 +401,14 @@ impl Hub {
             is_due[n] = true;
         }
         let [computer, processes] = is_due;
+        if computer != processes && pace.computer == pace.processes {
+            // As often, but at other times: everything would be drawn twice as often. The one that was asked waits for the other.
+            let (asked, other) = if computer { (0, 1) } else { (1, 0) };
+            if let (Some(interval), Some(next)) = (pace.computer, self.next[other]) {
+                let is_soon = next < now + APART;
+                self.next[asked] = Some(if is_soon { next + interval } else { next });
+            }
+        }
         if computer || processes {
             self.updates += 1;
             // Time goes on there, whatever comes.
@@ -459,7 +482,7 @@ impl Hub {
             return;
         };
         let devices = devices.clone();
-        let pace = self.pace;
+        let (pace, is_brief) = (self.pace, self.is_brief);
         let begin = |whose: Whose, source: &mut dyn Any| {
             if let Some(interval) = pace.of(whose) {
                 source.ask(now, interval);
@@ -476,7 +499,10 @@ impl Hub {
             for disk in disks {
                 self.disks.entry(disk.plugged.clone()).or_insert_with(|| {
                     let (of, numbers) = (disk.plugged.clone(), self.numbers.clone());
-                    let mut reader = DiskReader::default();
+                    let mut reader = match is_brief {
+                        true => DiskReader::brief(),
+                        false => DiskReader::default(),
+                    };
                     let read = move |gap| reader.read(&of, &numbers, gap);
                     let mut source = Source::new(read, to());
                     begin(Whose::Computer, &mut source);
@@ -508,7 +534,10 @@ impl Hub {
             for card in cards {
                 self.cards.entry(card.plugged.clone()).or_insert_with(|| {
                     let (of, latest) = (card.clone(), self.latest.clone());
-                    let mut reader = CardReader::default();
+                    let mut reader = match is_brief {
+                        true => CardReader::brief(),
+                        false => CardReader::default(),
+                    };
                     let read = move |gap| reader.read(&of, &latest.known(), gap);
                     let mut source = Source::new(read, to());
                     begin(Whose::Both, &mut source);
@@ -589,8 +618,14 @@ impl Hub {
     /// The same whether the list of them can be had now or not.
     pub fn cards_there(&self, now: Instant) -> Vec<Row<'_, Card, Load>> {
         let all = self.cards.values().map(|(of, s)| row(of, s, now));
-        all.filter(|r| !matches!(r.shown, Shown::Value(load) if load.is_software))
-            .collect()
+        let is_one = |r: &Row<'_, Card, Load>| match r.shown {
+            Shown::Value(load) => !load.is_software,
+            _ => true,
+        };
+        let mut all: Vec<_> = all.filter(is_one).collect();
+        // As Windows' own task manager has them: in the order in which they were found.
+        all.sort_by_key(|r| r.of.number);
+        all
     }
 
     pub fn list_of_cards(&self, now: Instant) -> Shown<()> {
@@ -599,7 +634,14 @@ impl Hub {
 
     /// What the process has used of all cards, by their places in [`Hub::cards`].
     pub fn cards_of(&self, id: &Identity, now: Instant) -> Shown<Used> {
-        self.cards(now).map(|cards| used_of(&cards, id))
+        self.cards(now).map(|cards| used_of(&had_of(&cards, id)))
+    }
+
+    /// What it sends and receives in a second.
+    pub fn traffic_of(&self, id: &Identity, now: Instant) -> Shown<f64> {
+        let all = self.traffic.shown(now);
+        // One that began after they were asked is there the next time.
+        all.and_then(|all| all.get(id).copied().unwrap_or(Shown::Reading))
     }
 
     pub fn details(&self, id: &Identity, now: Instant) -> Shown<&Arc<Details>> {
@@ -628,13 +670,20 @@ impl Hub {
     }
 }
 
-/// What the process has used of `cards`, by their places among them.
-pub fn used_of(cards: &[Row<'_, Card, Load>], id: &Identity) -> Used {
-    used(cards.iter().map(|card| {
-        let load = card.shown.as_ref();
+/// What the process has of each of `cards`.
+pub fn had_of(cards: &[Row<'_, Card, Load>], id: &Identity) -> Vec<Had> {
+    let had = |card: &Row<'_, Card, Load>| match card.shown {
         // One that began after the card was asked is there the next time.
-        load.and_then(|l| l.processes.get(id).copied().unwrap_or(Shown::Reading))
-    }))
+        Shown::Value(load) => load.processes.get(id).copied().unwrap_or(Had::READING),
+        Shown::Reading => Had::READING,
+        Shown::Unavailable(lack) => Had::lacking(lack),
+    };
+    cards.iter().map(had).collect()
+}
+
+/// What the process has used of `cards`, by their places among them.
+pub fn used_of(had: &[Had]) -> Used {
+    used(had.iter().map(|had| had.usage.map(|(share, _)| share)))
 }
 
 fn row<'a, K, T: Send + 'static>(of: &'a K, source: &'a Source<T>, now: Instant) -> Row<'a, K, T> {
@@ -835,6 +884,34 @@ mod tests {
         assert_eq!(why(hub.disks(now).map(|d| d.len())), lack);
         assert_eq!(why(hub.volumes(now).map(|v| v.len())), lack);
         assert_eq!(hub.cards(now).map(|c| c.len()), Shown::Value(0));
+    }
+
+    #[test]
+    fn what_is_read_as_often_is_read_together() {
+        const EACH: Duration = Duration::from_secs(5);
+        let start = Instant::now();
+        // When somebody begins to look at the processes too, and how much later both are read.
+        for (looked, together) in [(2000, 5000), (4400, 5000), (4600, 10_000)] {
+            let mut hub = Hub::new(EACH, || {});
+            hub.set_pace(
+                Pace {
+                    processes: None,
+                    ..Pace::all(EACH)
+                },
+                start,
+            );
+            hub.tick(start);
+            let looked = start + Duration::from_millis(looked);
+            hub.set_pace(Pace::all(EACH), looked);
+            hub.tick(looked);
+            assert_eq!(hub.updates(), 2, "they are read at once");
+            let together = Some(start + Duration::from_millis(together));
+            assert_eq!(hub.next[1], together);
+            hub.tick(start + EACH);
+            hub.tick(start + EACH * 2);
+            assert_eq!(hub.next, [Some(start + EACH * 3); 2]);
+            assert_eq!(hub.updates(), 4);
+        }
     }
 
     #[test]

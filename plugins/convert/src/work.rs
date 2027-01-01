@@ -14,11 +14,11 @@ use serde::{Deserialize, Serialize};
 
 /// The argument for this role.
 pub const WORK: &str = "--work";
-const NO_WINDOW: u32 = 0x0800_0000;
+pub const NO_WINDOW: u32 = 0x0800_0000;
 
 /// The numbers of what can be done, on the ring, in the menu and in the panel, and what it is called there and after "已转成", or
-/// after "已" if it stays of its kind.
-const ALL: [(To, &str, &str); 28] = [
+/// after "已" if it stays of its kind. What the person gives a size of their own has no number ([`crate::ask`]).
+const ALL: [(To, &str, &str); 38] = [
     (To::Jpg, "JPG", "JPG"),
     (To::Png, "PNG", "PNG"),
     (To::Pdf, "PDF", "PDF"),
@@ -36,10 +36,10 @@ const ALL: [(To, &str, &str); 28] = [
     (To::Html, "网页", "网页"),
     (To::Text, "TXT", "TXT"),
     (To::Smaller(None), "智能压缩", "压缩"),
-    (To::Smaller(Some(10)), "不超过 10 MB", "压缩"),
-    (To::Smaller(Some(5)), "不超过 5 MB", "压缩"),
-    (To::Smaller(Some(3)), "不超过 3 MB", "压缩"),
-    (To::Smaller(Some(1)), "不超过 1 MB", "压缩"),
+    (To::Smaller(Some(10 << 10)), "不超过 10 MB", "压缩"),
+    (To::Smaller(Some(5 << 10)), "不超过 5 MB", "压缩"),
+    (To::Smaller(Some(3 << 10)), "不超过 3 MB", "压缩"),
+    (To::Smaller(Some(1 << 10)), "不超过 1 MB", "压缩"),
     (To::Scaled(50), "50%", "缩小到 50%"),
     (To::Scaled(25), "25%", "缩小到 25%"),
     (To::Turned(90), "向右转 90°", "向右转 90°"),
@@ -47,10 +47,25 @@ const ALL: [(To, &str, &str); 28] = [
     (To::Turned(180), "180°", "旋转 180°"),
     (To::Turned(45), "45°", "旋转 45°"),
     (To::Bare, "清除拍摄信息", "清除拍摄信息"),
+    (To::Webp, "WebP", "WebP"),
+    (To::Avif, "AVIF", "AVIF"),
+    (To::Heic, "HEIC", "HEIC"),
+    (To::Ico, "ICO 图标", "ICO"),
+    (To::GifPicture, "GIF", "GIF"),
+    (To::Bmp, "BMP", "BMP"),
+    (To::Svg, "SVG", "SVG"),
+    (To::Read, "文字识别", "识别文字"),
+    (To::Cut(false), "只去掉外围", "去除背景"),
+    (To::Cut(true), "中间的也去掉", "去除背景"),
 ];
 
+fn known(to: To) -> Option<usize> {
+    ALL.iter().position(|a| a.0 == to)
+}
+
+/// One that is nothing's for what has none.
 pub fn number(to: To) -> u8 {
-    ALL.iter().position(|a| a.0 == to).unwrap_or_default() as u8
+    known(to).map_or(u8::MAX, |n| n as u8)
 }
 
 pub fn numbered(number: u8) -> Option<To> {
@@ -58,18 +73,32 @@ pub fn numbered(number: u8) -> Option<To> {
 }
 
 pub fn label(to: To) -> &'static str {
-    ALL[usize::from(number(to))].1
+    known(to).map_or("", |n| ALL[n].1)
 }
 
-fn result(to: To) -> &'static str {
-    ALL[usize::from(number(to))].2
+fn result(to: To) -> String {
+    match (known(to), to) {
+        (Some(n), _) => ALL[n].2.into(),
+        (_, To::Smaller(_)) => "压缩".into(),
+        (_, To::Scaled(n)) if n > 100 => format!("放大到 {n}%"),
+        (_, To::Scaled(n)) => format!("缩小到 {n}%"),
+        (_, To::Sized(wide, high, true)) => format!("调整到 {wide} × {high}"),
+        (_, To::Sized(wide, high, false)) => format!("缩小到 {wide} × {high} 以内"),
+        _ => String::new(),
+    }
 }
 
 /// Whether it becomes something else.
 pub fn is_other(to: To) -> bool {
     !matches!(
         to,
-        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare
+        To::Smaller(_)
+            | To::Scaled(_)
+            | To::Sized(..)
+            | To::Turned(_)
+            | To::Bare
+            | To::Read
+            | To::Cut(_)
     )
 }
 
@@ -77,7 +106,7 @@ pub fn is_other(to: To) -> bool {
 pub fn into(to: To) -> String {
     let made = result(to);
     if !is_other(to) {
-        return made.into();
+        return made;
     }
     // Between Chinese words there is no space.
     let space = if made.is_ascii() { " " } else { "" };
@@ -116,7 +145,10 @@ pub fn on_ring(to: To, files: &[PathBuf]) -> Option<(&'static str, &'static str,
         To::Pdf if files.len() > 1 => ("PDF", "各 1 份", 270),
         To::Pdf => ("PDF", "", 270),
         To::Pages => ("PDF", "拆成单页", 270),
-        To::Smaller(_) | To::Scaled(_) | To::Turned(_) | To::Bare => return None,
+        To::Smaller(_) | To::Scaled(_) | To::Sized(..) | To::Turned(_) => return None,
+        To::Bare | To::Read | To::Cut(_) => return None,
+        To::Webp | To::Avif | To::Heic | To::Ico => return None,
+        To::GifPicture | To::Bmp | To::Svg => return None,
     })
 }
 
@@ -134,7 +166,7 @@ pub fn briefly(why: &str) -> (String, String) {
 
 #[derive(Serialize, Deserialize)]
 struct Order {
-    to: u8,
+    to: To,
     files: Vec<PathBuf>,
     /// Where FFmpeg is if it was fetched, and whether it may be.
     folder: PathBuf,
@@ -180,7 +212,7 @@ pub fn start(
     tell: impl Fn(Option<News>) + Send + 'static,
 ) -> io::Result<Running> {
     let order = Order {
-        to: number(to),
+        to,
         files,
         folder: folder.into(),
         may_fetch,
@@ -223,9 +255,6 @@ pub fn run() {
         may_fetch,
     }) = order
     else {
-        return;
-    };
-    let Some(to) = numbered(to) else {
         return;
     };
     static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -281,7 +310,7 @@ pub fn run() {
 }
 
 /// In words for a person who can do something about it.
-fn because(why: &Failed, file: Option<&PathBuf>) -> String {
+pub fn because(why: &Failed, file: Option<&PathBuf>) -> String {
     let extension = file.and_then(|f| f.extension()).unwrap_or_default();
     let extension = extension.to_string_lossy().to_ascii_lowercase();
     match why {
@@ -308,6 +337,16 @@ fn because(why: &Failed, file: Option<&PathBuf>) -> String {
         }
         .into(),
         Failed::Damaged => "文件不完整或已损坏".into(),
+        Failed::NoHeif => {
+            "这台电脑还不能做 HEIC：在微软商店安装「HEIF 图像扩展」和「HEVC 视频扩展」后再试".into()
+        }
+        Failed::NoReader => {
+            "这台电脑还不能识别文字：在「设置 › 时间和语言 › 语言和区域」里加上要识别的语言后再试"
+                .into()
+        }
+        Failed::NoWords => "没有找到文字".into(),
+        Failed::NotPlain => "没有纯色背景，四周不是一种颜色".into(),
+        Failed::NoBackground => "背景已经是透明的".into(),
         Failed::TooLarge => "太大了，处理不了".into(),
         Failed::Unfit => "这种文件不能这样处理".into(),
         Failed::Moves => "是动图，压缩后会不动".into(),

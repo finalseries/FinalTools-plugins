@@ -390,12 +390,13 @@ impl Player {
     pub fn sung(&self) -> Option<Sung> {
         let playing = self.live()?.playing.as_ref()?;
         let sites = self.sites();
-        Sung::of(playing).filter(|_| self.look.lyrics && (sites.amll || sites.lrclib))
+        Sung::of(playing).filter(|_| self.look.lyrics && sites.any())
     }
 
     /// Whom the words are asked of.
     pub fn sites(&self) -> Sites {
         Sites {
+            library: self.look.library,
             amll: self.look.amll,
             lrclib: self.look.lrclib,
         }

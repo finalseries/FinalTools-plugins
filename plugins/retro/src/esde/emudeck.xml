@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!-- Written here: where EmuDeck puts the emulators that ES-DE's own rules look for in another folder. -->
+<ruleList>
+    <emulator name="EDEN">
+        <rule type="staticpath">
+            <entry>%ESPATH%\..\Emulators\eden-windows-msvc\eden.exe</entry>
+        </rule>
+    </emulator>
+    <emulator name="SHADPS4">
+        <rule type="staticpath">
+            <entry>%ESPATH%\..\Emulators\shadps4-qt\shadps4.exe</entry>
+        </rule>
+    </emulator>
+    <emulator name="XENIA">
+        <rule type="staticpath">
+            <entry>%ESPATH%\..\Emulators\xenia\xenia_canary.exe</entry>
+        </rule>
+    </emulator>
+</ruleList>

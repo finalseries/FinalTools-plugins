@@ -1,7 +1,7 @@
 //! The games there are. Files are looked for and read on a thread of its own, which then has a picture made of every game that
 //! has none: it is played by nobody for some seconds, and the liveliest moment of it is the cover.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,11 +10,12 @@ use std::time::Duration;
 use mgba_core::{button, Game};
 
 use crate::esde::{self, Away};
-use crate::find::{self, EmuDeck, File};
+use crate::find::{self, File};
 use crate::kept::{mark, Face, Folder, Known, Spot};
 use crate::mail::Mail;
 use crate::picture::{art_shape, Picture};
-use crate::win::go_last;
+use crate::setup::Setup;
+use crate::win::{go_last, is_far};
 
 /// A game that there is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +50,7 @@ pub enum News {
     /// A cover was made, or there is none any more.
     Cover(String, Option<Picture>),
     /// The game with this id was handed to its emulator, or why it was not.
-    Started(Arc<str>, Result<(), String>),
+    Started(Arc<str>, Result<(), esde::Trouble>),
     /// A moment that the person wanted to keep was written down, or could not be.
     Spot(NewSpot, bool),
 }
@@ -73,9 +74,39 @@ impl Drop for Search {
     }
 }
 
+/// Where games are looked for: in what the person gave, and in the folders of EmuDeck and ES-DE.
+pub fn places(mut given: Vec<PathBuf>, setup: &Setup) -> Vec<PathBuf> {
+    let deck = setup.deck.as_ref().map(|d| d.games.clone());
+    // Mostly those of ES-DE are the same.
+    let roms = esde::roms(setup).filter(|r| deck.as_ref() != Some(r));
+    let games = deck.into_iter().chain(roms);
+    given.extend(games.flat_map(|g| find::places(&g)));
+    given
+}
+
+/// The games that there are now, as far as their files were read before. Nothing waits for the network: what was there the last
+/// time is taken to be there still, and of other consoles there are none.
+pub fn ids(folder: &Folder, setup: &Setup) -> BTreeSet<String> {
+    let places = places(folder.places(), setup).into_iter();
+    let (far, near): (Vec<_>, Vec<_>) = places.partition(|p| is_far(p));
+    let files = find::all(&near).into_iter();
+    let files: BTreeMap<_, _> = files.map(|f| (f.path, (f.size, f.changed))).collect();
+    // Another game may be called the same by now.
+    let is_there = |path: &PathBuf, known: &Known| {
+        files.get(path) == Some(&(known.size, known.changed))
+            || far.iter().any(|f| path.starts_with(f))
+    };
+    let known = folder.read().known.into_iter();
+    let own = known.filter(|(path, known)| is_there(path, known));
+    let away = esde::games(setup, true, &folder.copies())
+        .into_iter()
+        .map(|g| g.id);
+    own.filter_map(|(_, k)| k.id).chain(away).collect()
+}
+
 pub fn search(
     places: Vec<PathBuf>,
-    deck: Option<EmuDeck>,
+    setup: Setup,
     known: BTreeMap<PathBuf, Known>,
     folder: Folder,
     waits: bool,
@@ -94,35 +125,28 @@ pub fn search(
             }
             !ends.load(Ordering::Relaxed)
         };
-        run(
-            &places,
-            deck.as_ref(),
-            known,
-            &folder,
-            (&goes, &ends),
-            &news,
-        );
+        run(&places, &setup, known, &folder, (&goes, &ends), &news);
     });
     search
 }
 
 fn run(
     places: &[PathBuf],
-    deck: Option<&EmuDeck>,
+    setup: &Setup,
     mut known: BTreeMap<PathBuf, Known>,
     folder: &Folder,
     (goes, ends): (&dyn Fn() -> bool, &Arc<AtomicBool>),
     news: &Mail<News>,
 ) {
     let files = find::all(places);
-    let others = deck.map(away).unwrap_or_default();
+    let others = away(setup, folder);
     let is_known = |known: &BTreeMap<PathBuf, Known>, f: &File| {
         let known = known.get(&f.path);
         known.is_some_and(|k| (k.size, k.changed) == (f.size, f.changed))
     };
-    let tell = |known: &BTreeMap<PathBuf, Known>, all| {
+    let tell = |known: &BTreeMap<PathBuf, Known>, others: &[Found], all| {
         let mut games = games(&files, known);
-        games.extend_from_slice(&others);
+        games.extend_from_slice(others);
         games.sort_by_cached_key(|g| (g.name.to_lowercase(), g.id.clone()));
         news.send(News::Games {
             games: games.clone(),
@@ -136,7 +160,7 @@ fn run(
     let new: Vec<_> = files.iter().filter(|f| !is_known(&known, f)).collect();
     if !new.is_empty() && !(known.is_empty() && others.is_empty()) {
         // Those of the last time, at once.
-        tell(&known, false);
+        tell(&known, &others, false);
     }
     for (count, file) in new.into_iter().enumerate() {
         if !goes() {
@@ -158,10 +182,10 @@ fn run(
             },
         );
         if count % 24 == 23 {
-            tell(&known, false);
+            tell(&known, &others, false);
         }
     }
-    let mut games = tell(&known, true);
+    let mut games = tell(&known, &others, true);
     // Those that have a picture already are quick.
     games.sort_by_key(|g| g.away.is_none());
     for game in games {
@@ -198,10 +222,14 @@ fn run(
             news.send(News::Cover(game.id, Some(cover)));
         }
     }
+    // It may take long, and until then such a game is there twice.
+    if esde::read_copies(setup, folder, goes) && goes() {
+        tell(&known, &away(setup, folder), true);
+    }
 }
 
-fn away(deck: &EmuDeck) -> Vec<Found> {
-    let games = esde::games(deck).into_iter();
+fn away(setup: &Setup, folder: &Folder) -> Vec<Found> {
+    let games = esde::games(setup, false, &folder.copies()).into_iter();
     let found = |mut game: esde::Game| {
         // One that is no picture is as good as none.
         let shape = game.away.art.as_deref().and_then(art_shape);
@@ -295,6 +323,75 @@ mod tests {
     }
 
     #[test]
+    fn only_games_that_are_there_now_are_told() {
+        let own = Temporary::new();
+        let folder = Folder::new(&own.0.join("own"));
+        let (one, two) = (own.0.join("one"), own.0.join("two"));
+        for (place, rom) in [(&one, tiny::gb(1)), (&two, tiny::gb(2))] {
+            fs::create_dir_all(place).unwrap();
+            fs::write(place.join("game.gb"), rom).unwrap();
+        }
+        folder.add_places(&[one.clone(), two.clone()]).unwrap();
+        // None is known before the files were read.
+        assert!(ids(&folder, &Setup::default()).is_empty());
+        let mail = Mail::default();
+        let places = places(folder.places(), &Setup::default());
+        let goes = || true;
+        let ends = Arc::default();
+        run(
+            &places,
+            &Setup::default(),
+            BTreeMap::new(),
+            &folder,
+            (&goes, &ends),
+            &mail,
+        );
+        let mut kept = folder.read();
+        for one in news(&mail, 3) {
+            if let News::Games { known, .. } = one {
+                kept.known = known;
+            }
+        }
+        let of = |place: &PathBuf| kept.known[&place.join("game.gb")].id.clone().unwrap();
+        let (first, second) = (of(&one), of(&two));
+        kept.game(&second).played = 5;
+        folder.write(&kept).unwrap();
+        let all = ids(&folder, &Setup::default());
+        assert_eq!(all, [first.clone(), second.clone()].into());
+        assert_eq!(folder.covers(all, 9), [second.clone(), first.clone()]);
+        // Another game is called like one of them now, and was not read yet.
+        let old = fs::read(two.join("game.gb")).unwrap();
+        fs::write(two.join("game.gb"), [tiny::gb(3), vec![0; 9]].concat()).unwrap();
+        assert_eq!(ids(&folder, &Setup::default()), [first.clone()].into());
+        let about = kept.known.get_mut(&two.join("game.gb")).unwrap();
+        fs::write(two.join("game.gb"), old).unwrap();
+        about.changed = find::all(std::slice::from_ref(&two))[0].changed;
+        // That of a far one is taken to be as it was.
+        let far = PathBuf::from(r"\\far\games");
+        let of = kept.known[&one.join("game.gb")].clone();
+        let other = Known {
+            id: Some("far".into()),
+            ..of
+        };
+        kept.known.insert(far.join("game.gb"), other);
+        folder.write(&kept).unwrap();
+        assert_eq!(ids(&folder, &Setup::default()).len(), 2);
+        folder.add_places(std::slice::from_ref(&far)).unwrap();
+        assert!(ids(&folder, &Setup::default()).contains("far"));
+        folder.forget_place(&far).unwrap();
+        // Its cover stays, and is not shown.
+        folder.forget_place(&two).unwrap();
+        assert_eq!(
+            folder.covers(ids(&folder, &Setup::default()), 9).concat(),
+            first
+        );
+        assert!(folder.has_cover(&second));
+        kept.game(&first).hidden = true;
+        folder.write(&kept).unwrap();
+        assert!(folder.covers(ids(&folder, &Setup::default()), 9).is_empty());
+    }
+
+    #[test]
     fn games_are_read_once_and_get_a_cover() {
         let own = Temporary::new();
         let folder = Folder::new(&own.0.join("own"));
@@ -308,7 +405,7 @@ mod tests {
         let places = [place.clone()];
         run(
             &places,
-            None,
+            &Setup::default(),
             BTreeMap::new(),
             &folder,
             (&|| true, &Arc::default()),
@@ -332,7 +429,7 @@ mod tests {
         fs::remove_file(place.join("alpha again.gb")).unwrap();
         run(
             &places,
-            None,
+            &Setup::default(),
             known.clone(),
             &folder,
             (&|| true, &Arc::default()),
@@ -356,7 +453,7 @@ mod tests {
         };
         run(
             &places,
-            None,
+            &Setup::default(),
             BTreeMap::new(),
             &folder,
             (&|| true, &Arc::default()),
@@ -369,7 +466,7 @@ mod tests {
         drop(held);
         run(
             &places,
-            None,
+            &Setup::default(),
             known.clone(),
             &folder,
             (&|| true, &Arc::default()),
@@ -384,7 +481,7 @@ mod tests {
         let goes = || asked.replace(asked.get() + 1) < 1;
         run(
             &places,
-            None,
+            &Setup::default(),
             BTreeMap::new(),
             &folder,
             (&goes, &Arc::default()),
@@ -402,7 +499,7 @@ mod tests {
         let look = || {
             run(
                 &[],
-                Some(&deck),
+                &(&deck).into(),
                 BTreeMap::new(),
                 &folder,
                 (&|| true, &Arc::default()),

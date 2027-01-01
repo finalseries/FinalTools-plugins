@@ -293,16 +293,14 @@ impl Board {
                     return board.after_all(live, cx).into_any_element();
                 };
                 let id = item.id;
-                let play = move |board: &mut Board| {
-                    board.played = None;
-                    board.player().play_from(ask, id);
-                };
-                let twice = cx.listener(move |board: &mut Board, e: &ClickEvent, _, _| {
+                let twice = cx.listener(move |board: &mut Board, e: &ClickEvent, _, cx| {
                     if live && e.click_count() == 2 {
-                        play(board);
+                        board.play_queued(ask, id, cx);
                     }
                 });
-                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, _| play(board));
+                let play = cx.listener(move |board: &mut Board, _: &ClickEvent, _, cx| {
+                    board.play_queued(ask, id, cx);
+                });
                 let by = item.lines.line2.clone().unwrap_or_default();
                 let title = item.lines.line1.clone();
                 let right = item.length.filter(|l| *l > 0.).map(time);
