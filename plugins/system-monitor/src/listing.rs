@@ -276,9 +276,9 @@ impl<R: Listable> Table<R> {
                 None => groups.push(vec![row]),
             }
         }
-        let orders = groups.iter().map(|group| R::order_of(group, self.by));
-        let orders: Vec<_> = orders.collect();
-        let mut all: Vec<_> = orders.into_iter().zip(groups).collect();
+        let groups = groups.into_iter();
+        let ordered = groups.map(|group| (R::order_of(&group, self.by), group));
+        let mut all: Vec<_> = ordered.collect();
         all.sort_by(|(a, _), (b, _)| first(a, b));
         let all = all.into_iter().flat_map(|(_, group)| group);
         all.map(listed).collect()
