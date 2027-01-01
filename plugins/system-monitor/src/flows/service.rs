@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::trace::{end_left, ticks, Trace};
+use super::trace::{end_left, Trace};
 use super::wire::{self, Heard};
 use super::Tally;
 use crate::heat::service::End;
+use crate::heat::sys::ticks;
 use crate::source::Lack;
 
 const EVERY: Duration = Duration::from_secs(1);

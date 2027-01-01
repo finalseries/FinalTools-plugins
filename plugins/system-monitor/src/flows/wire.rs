@@ -34,7 +34,7 @@ const LACKS: [(Lack, u8); 5] = [
 pub struct Heard {
     pub tally: Tally,
     pub over: Duration,
-    /// When it ended, as [`super::trace::ticks`] says: what waited in the pipe for long is not of now.
+    /// When it ended, as [`crate::heat::sys::ticks`] says: what waited in the pipe for long is not of now.
     pub at: u64,
     /// Something had no room in it, so that the sums are too low.
     pub is_short: bool,

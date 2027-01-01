@@ -1209,7 +1209,7 @@ words! {
     HEAT_IS_THERE = "已安装，正在读取";
     HEAT_SILENT = "已安装，但现在读不到：{}";
     HEAT_INSTALLED = "处理器温度装好了，在效能页的处理器里看得到。";
-    HEAT_REMOVED = "处理器温度的服务和驱动都移除了。";
+    HEAT_REMOVED = "处理器温度的服务移除了。PawnIO 驱动如果是随它装上的，也一起移除了；原本就在这台电脑上的，会留着。";
     HEAT_RESTART = "已经完成，重新启动 Windows 之后才完全生效。";
     HEAT_NOT_INSTALLED = "处理器温度没有装好：{}。其他功能照常使用，随时可以在设置里再装。";
     HEAT_NOT_REMOVED = "处理器温度没有完全移除：{}。";
@@ -1219,7 +1219,8 @@ words! {
     HEAT_DRIVER = "PawnIO 驱动的安装程序没有成功";
     HEAT_SERVICE = "Windows 不让服务停止或建立";
     HEAT_BUSY = "另一次安装或移除还没有结束";
-    HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动正被别的程序使用。关闭那个程序之后，可以在 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_KEPT_DRIVER = "服务已经移除，但 PawnIO 驱动没能移除。如果有别的程序正在用它，先关闭那个程序，再到 Windows 设置的“应用”里移除“系统监控的处理器温度”";
+    HEAT_UNSURE = "读不到 PawnIO 驱动是否在这台电脑上，所以没有动它";
     /// How Windows calls it, among the programs and the services.
     HEAT_PROGRAM = "系统监控的处理器温度";
     HEAT_PROGRAM_WHAT = "系统监控开着时，把处理器的温度报给它。不做别的事，没人使用时自己结束。";

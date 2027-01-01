@@ -22,7 +22,7 @@ use windows::Win32::System::Pipes::{
 use windows::Win32::System::Services::*;
 
 use super::driver::Driver;
-use super::{sensor, Said, PIPE, SERVICE};
+use super::{sensor, sys, Said, LONG, PIPE, SERVICE};
 use crate::flows;
 
 /// How many can listen at once: each person who is signed in has one window.
@@ -175,11 +175,12 @@ impl End {
 /// Asked once a second, however many listen.
 struct Measured {
     driver: Option<Driver>,
-    last: Option<(Instant, Said)>,
+    /// As it is said, with when that was.
+    last: Option<(Instant, [u8; LONG])>,
 }
 
 impl Measured {
-    fn now(&mut self) -> Said {
+    fn now(&mut self) -> [u8; LONG] {
         if let Some((at, said)) = self.last {
             if at.elapsed() < EVERY - Duration::from_millis(100) {
                 return said;
@@ -198,6 +199,7 @@ impl Measured {
             }
             Err(why) => why,
         };
+        let said = said.written(sys::ticks());
         self.last = Some((Instant::now(), said));
         said
     }
@@ -220,7 +222,7 @@ fn serve(is_there: impl FnOnce()) -> windows::core::Result<()> {
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .now();
-                    if !end.says(&said.written()) {
+                    if !end.says(&said) {
                         break;
                     }
                     std::thread::sleep(EVERY);

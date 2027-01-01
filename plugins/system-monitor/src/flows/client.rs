@@ -8,11 +8,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use super::speed::{Now, Recent};
-use super::trace::ticks;
 use super::wire::{self, HEAD};
 use super::PIPE;
 use crate::heat::client::is_paused;
-use crate::heat::sys::{server_of, Service};
+use crate::heat::sys::{server_of, ticks, Service};
 use crate::source::{Lack, Shown};
 
 /// What was measured longer ago is not said to be so now (SM-SAFE-10). In milliseconds.

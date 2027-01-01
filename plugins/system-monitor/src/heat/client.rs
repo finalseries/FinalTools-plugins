@@ -9,12 +9,12 @@ use std::time::{Duration, Instant};
 #[cfg(not(feature = "trial"))]
 use super::sensor;
 use super::sensor::{Maker, Model};
-use super::sys::{server_of, Service};
+use super::sys::{server_of, ticks, Service};
 use super::{Said, LONG, PIPE};
 use crate::source::{Lack, Shown};
 
 /// What was said longer ago is not said to be so now (SM-SAFE-10).
-const FRESH: Duration = Duration::from_millis(3500);
+const FRESH: u64 = 3500;
 /// How long the service has to begin.
 const BEGINS: Duration = Duration::from_secs(10);
 /// How long it is waited before it is tried again.
@@ -28,7 +28,8 @@ enum Now {
     Begins,
     /// There is no such service.
     Missing,
-    Heard(Said, Instant),
+    /// And when it was measured, in [`ticks`].
+    Heard(Said, u64),
     Silent,
 }
 
@@ -78,7 +79,7 @@ fn made_up() -> Option<Now> {
         return None;
     }
     Some(match crate::trial::number::<i16>("heat-tenths") {
-        Some(tenths) => Now::Heard(Said::Degrees(tenths), Instant::now()),
+        Some(tenths) => Now::Heard(Said::Degrees(tenths), ticks()),
         None => Now::Missing,
     })
 }
@@ -111,15 +112,15 @@ pub fn is_in_place() -> bool {
 
 /// In degrees.
 pub fn now() -> Shown<f64> {
-    shown(is_now(), Instant::now())
+    shown(is_now(), ticks())
 }
 
-fn shown(now: Now, at: Instant) -> Shown<f64> {
+fn shown(now: Now, at: u64) -> Shown<f64> {
     match now {
         Now::Begins => Shown::Reading,
         Now::Missing => Shown::Unavailable(Lack::NotInstalled),
         Now::Silent => Shown::Unavailable(Lack::NoAnswer),
-        Now::Heard(_, when) if at.duration_since(when) > FRESH => {
+        Now::Heard(_, when) if at.saturating_sub(when) > FRESH => {
             Shown::Unavailable(Lack::NoAnswer)
         }
         Now::Heard(said, _) => match said {
@@ -216,12 +217,12 @@ fn listen() -> Option<()> {
     let mut said = [0; LONG];
     while pipe.read_exact(&mut said).is_ok() {
         // One of another version is as good as none: it is put into place anew.
-        let said = Said::read(said)?;
+        let (said, at) = Said::read(said)?;
         let mut state = state();
         if state.pauses {
             break;
         }
-        state.now = Now::Heard(said, Instant::now());
+        state.now = Now::Heard(said, at);
     }
     Some(())
 }
@@ -232,10 +233,10 @@ mod tests {
 
     #[test]
     fn what_was_said_long_ago_is_not_so_now() {
-        let at = Instant::now();
+        let at = 1_000_000;
         let heard = |said| Now::Heard(said, at);
         assert_eq!(shown(heard(Said::Degrees(456)), at), Shown::Value(45.6));
-        let late = at + FRESH + Duration::from_millis(1);
+        let late = at + FRESH + 1;
         let silent = Shown::Unavailable(Lack::NoAnswer);
         assert_eq!(shown(heard(Said::Degrees(456)), late), silent);
         assert_eq!(shown(heard(Said::NoDriver), at), silent);

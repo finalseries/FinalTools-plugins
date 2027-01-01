@@ -3,7 +3,7 @@
 //! nothing but say the temperature (SPEC-ADAPTATIONS.md C19).
 //!
 //! [`sensor`] makes degrees of what the processor says, [`driver`] asks it, [`service`] says it to whoever listens, and
-//! [`setup`] puts all of that into place and takes it away again: these run with the rights of the system or of an
+//! [`setup`] puts all of that into place and takes it away again, in the order [`plan`] has: these run with the rights of the system or of an
 //! administrator, in a program of their own (`system-monitor-reader.exe`). [`client`] listens, [`ask`] has the person agree:
 //! these are the window's, with no rights but the person's.
 
@@ -11,6 +11,7 @@ pub mod ask;
 pub mod client;
 #[allow(unsafe_code)]
 pub mod driver;
+pub mod plan;
 pub mod sensor;
 #[allow(unsafe_code)]
 pub mod service;
@@ -26,9 +27,9 @@ pub const PIPE: &str = r"\\.\pipe\FinalTools.SystemMonitor.Reader";
 /// The program that is packed beside the plug-in's.
 pub const PROGRAM: &str = "system-monitor-reader.exe";
 
-/// What was said once: a mark with the version of this form, what kind of answer it is, and the temperature in tenths of a
-/// degree.
-pub const LONG: usize = 8;
+/// What was said once: a mark with the version of this form, what kind of answer it is, the temperature in tenths of a
+/// degree, and when that was measured, as [`sys::ticks`] has it: what waited in the pipe is not new when it is read.
+pub const LONG: usize = 16;
 const MARK: [u8; 4] = *b"FTR1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,31 +45,35 @@ pub enum Said {
 }
 
 impl Said {
-    pub fn written(self) -> [u8; LONG] {
+    pub fn written(self, at: u64) -> [u8; LONG] {
         let (kind, degrees) = match self {
             Said::Degrees(tenths) => (0, tenths),
             Said::NotProvided => (1, 0),
             Said::NoDriver => (2, 0),
             Said::Unreasonable => (3, 0),
         };
-        let [low, high] = degrees.to_le_bytes();
-        let [a, b, c, d] = MARK;
-        [a, b, c, d, kind, 0, low, high]
+        let mut all = [0; LONG];
+        all[..4].copy_from_slice(&MARK);
+        all[4] = kind;
+        all[6..8].copy_from_slice(&degrees.to_le_bytes());
+        all[8..].copy_from_slice(&at.to_le_bytes());
+        all
     }
 
     /// None of what is not in this form, as from a service of another version.
-    pub fn read(from: [u8; LONG]) -> Option<Said> {
-        let [a, b, c, d, kind, _, low, high] = from;
+    pub fn read(from: [u8; LONG]) -> Option<(Said, u64)> {
+        let [a, b, c, d, kind, _, low, high, at @ ..] = from;
         if [a, b, c, d] != MARK {
             return None;
         }
-        match kind {
-            0 => Some(Said::Degrees(i16::from_le_bytes([low, high]))),
-            1 => Some(Said::NotProvided),
-            2 => Some(Said::NoDriver),
-            3 => Some(Said::Unreasonable),
-            _ => None,
-        }
+        let said = match kind {
+            0 => Said::Degrees(i16::from_le_bytes([low, high])),
+            1 => Said::NotProvided,
+            2 => Said::NoDriver,
+            3 => Said::Unreasonable,
+            _ => return None,
+        };
+        Some((said, u64::from_le_bytes(at)))
     }
 }
 
@@ -85,12 +90,13 @@ mod tests {
             Said::NoDriver,
             Said::Unreasonable,
         ] {
-            assert_eq!(Said::read(said.written()), Some(said));
+            let at = u64::MAX - 7;
+            assert_eq!(Said::read(said.written(at)), Some((said, at)));
         }
-        let mut another = Said::Degrees(400).written();
+        let mut another = Said::Degrees(400).written(1);
         another[3] = b'2';
         assert_eq!(Said::read(another), None);
-        let mut unknown = Said::Degrees(400).written();
+        let mut unknown = Said::Degrees(400).written(1);
         unknown[4] = 9;
         assert_eq!(Said::read(unknown), None);
         assert_eq!(Said::read([0; LONG]), None);

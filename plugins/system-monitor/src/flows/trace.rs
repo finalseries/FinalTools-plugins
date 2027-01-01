@@ -74,12 +74,6 @@ pub fn is_there(name: &str) -> bool {
     Properties::control(&HSTRING::from(name), EVENT_TRACE_CONTROL_QUERY).is_ok()
 }
 
-/// In milliseconds since the computer was started, the same for all processes.
-pub fn ticks() -> u64 {
-    // SAFETY: a call without anything.
-    unsafe { windows::Win32::System::SystemInformation::GetTickCount64() }
-}
-
 /// Ends when it is let go of.
 pub struct Trace {
     name: HSTRING,

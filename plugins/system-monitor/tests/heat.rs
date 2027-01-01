@@ -161,6 +161,14 @@ fn service() -> String {
     String::from_utf8_lossy(&said.expect("sc.exe").stdout).into_owned()
 }
 
+/// It was done, as `word` says, or it is once Windows has been started anew. Whether it is the second.
+fn is_done(person: &Person, word: words::Word) -> bool {
+    until("an end", Duration::from_secs(240), || {
+        let restarts = person.finds(&t(words::HEAT_RESTART));
+        (restarts || person.finds(&t(word))).then_some(restarts)
+    })
+}
+
 /// All of it, and really. What a virtual machine's processor says of its temperature makes no sense or is not there at all:
 /// that is told, and is no failure of this.
 #[test]
@@ -169,7 +177,6 @@ fn it_is_put_into_place_and_taken_away() {
     person::only_where_it_can_be_set_back();
     let program = std::env::var_os("ProgramFiles").expect("a folder of programs");
     let folder = Path::new(&program).join("FinalTools").join("SystemMonitor");
-    let long = Duration::from_secs(240);
     let place = Place::new("heat-real");
     place.wish("heat-real");
     assert!(
@@ -180,7 +187,9 @@ fn it_is_put_into_place_and_taken_away() {
     to_settings(&person);
     person.waits_for(&t(words::HEAT_MISSING), LONG);
     person.presses(&t(words::HEAT_INSTALL));
-    person.waits_for(&t(words::HEAT_INSTALLED), long);
+    if is_done(&person, words::HEAT_INSTALLED) {
+        println!("the driver asks for a restart: what it says now is not what it will say");
+    }
     assert!(folder.join("system-monitor-reader.exe").exists());
     // It runs as long as somebody listens, and no longer.
     until("it runs", LONG, || {
@@ -199,7 +208,10 @@ fn it_is_put_into_place_and_taken_away() {
         service().contains("RUNNING").then_some(())
     });
     person.presses(&t(words::HEAT_REMOVE));
-    person.waits_for(&t(words::HEAT_REMOVED), long);
+    // Neither the service nor its files wait for a restart, only the driver does.
+    if is_done(&person, words::HEAT_REMOVED) {
+        println!("the driver is gone after a restart");
+    }
     person.closes();
     assert!(!service().contains(SERVICE), "{}", service());
     assert!(!folder.exists());
