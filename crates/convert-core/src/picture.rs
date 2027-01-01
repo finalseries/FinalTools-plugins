@@ -839,28 +839,68 @@ impl Picture {
         Ok(self)
     }
 
-    /// All dots in the colours of a screen, with how much is seen of each.
-    pub fn rgba(&self) -> Result<Vec<u8>> {
-        let (width, height) = self.size;
-        let mut dots = vec![0; room(width, height)?];
+    fn rgba_source(&self) -> Result<IWICBitmapSource> {
         let kind = GUID_WICPixelFormat32bppRGBA;
-        // SAFETY: there is room for all rows.
+        // SAFETY: only calls to Windows.
         unsafe {
             // Greys are the same in all of them, or as near as it matters.
             let profile = self.profile.as_deref().filter(|_| !self.gray);
             let on_screen = profile.map(|p| on_screen(&self.factory, &self.source, p, self.clear));
             // One that Windows does not take is not worth to lose the picture for.
             let source = on_screen.and_then(|made| made.ok());
-            let source = WICConvertBitmapSource(&kind, source.as_ref().unwrap_or(&self.source));
-            source
-                .and_then(|s| s.CopyPixels(std::ptr::null(), width * 4, &mut dots))
-                .map_err(|_| Failed::Damaged)?;
+            WICConvertBitmapSource(&kind, source.as_ref().unwrap_or(&self.source))
+                .map_err(|_| Failed::Damaged)
         }
+    }
+
+    /// The same colours as `rgba`, one row at a time from the top.
+    pub fn rgba_rows(&self, mut with: impl FnMut(&[[u8; 4]])) -> Result<()> {
+        let (width, height) = self.size;
+        room(width, height)?;
+        let source = self.rgba_source()?;
+        let row = width as usize * 4;
+        let rows = ((PIECE / row) as u32).clamp(1, height);
+        let mut piece = vec![0; row * rows as usize];
+        let mut y = 0;
+        while y < height {
+            let rows = rows.min(height - y);
+            let rect = WICRect {
+                X: 0,
+                Y: y as i32,
+                Width: width as i32,
+                Height: rows as i32,
+            };
+            let piece = &mut piece[..row * rows as usize];
+            // SAFETY: the slice holds exactly the requested rows of RGBA.
+            unsafe { source.CopyPixels(&rect, row as u32, piece) }.map_err(|_| Failed::Damaged)?;
+            for line in piece.chunks_exact(row) {
+                with(line.as_chunks::<4>().0);
+            }
+            y += rows;
+        }
+        Ok(())
+    }
+
+    /// All dots in the colours of a screen, with how much is seen of each.
+    pub fn rgba(&self) -> Result<Vec<u8>> {
+        let (width, height) = self.size;
+        let mut dots = vec![0; room(width, height)?];
+        let source = self.rgba_source()?;
+        // SAFETY: there is room for all rows.
+        unsafe { source.CopyPixels(std::ptr::null(), width * 4, &mut dots) }
+            .map_err(|_| Failed::Damaged)?;
         Ok(dots)
     }
 
+    /// Decode once for one icon. Each size is scaled from the original dots.
+    pub fn squares(&self) -> Result<impl Fn(u32) -> Result<Picture> + '_> {
+        // SAFETY: only calls to Windows.
+        let dots = unsafe { self.held_dots() }.map_err(|_| Failed::TooLarge)?;
+        Ok(move |side| self.square(&dots, side))
+    }
+
     /// In the middle of a square of this side, with nothing beside it.
-    pub fn square(&self, side: u32) -> Result<Picture> {
+    fn square(&self, dots: &IWICBitmapSource, side: u32) -> Result<Picture> {
         let long = self.size.0.max(self.size.1);
         let part =
             |n: u32| (u64::from(n) * u64::from(side) + u64::from(long) / 2) / u64::from(long);
@@ -869,10 +909,7 @@ impl Picture {
             part(self.size.1).max(1) as u32,
         );
         // SAFETY: only calls to Windows.
-        let small = unsafe {
-            let dots = self.held_dots();
-            dots.and_then(|dots| resized(&self.factory, &dots, (wide, high)))
-        };
+        let small = unsafe { resized(&self.factory, dots, (wide, high)) };
         let small = self.with(
             small.map_err(|_| Failed::TooLarge)?,
             (wide, high),
