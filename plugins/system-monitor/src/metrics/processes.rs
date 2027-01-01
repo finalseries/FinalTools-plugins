@@ -530,18 +530,23 @@ mod tests {
 
     #[test]
     fn an_old_answer_and_a_new_one_are_waited_for_no_longer_than_one() {
-        let (go, wait) = channel::<Duration>();
+        let (go, wait) = channel::<()>();
         let wait = std::sync::Mutex::new(wait);
         let mut reader = TitleReader::new(move || {
-            std::thread::sleep(wait.lock().unwrap().recv().unwrap());
+            let _ = wait.lock().unwrap().recv();
             Ok(HashMap::new())
         });
-        go.send(Duration::from_millis(850)).unwrap();
-        go.send(Duration::from_secs(2)).unwrap();
         assert_eq!(reader.read(), Err(Lack::NoAnswer));
+        // The old one comes while it is waited for, and the new one not at all.
         let began = Instant::now();
+        let old = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            go.send(()).unwrap();
+            go
+        });
         assert_eq!(reader.read(), Err(Lack::NoAnswer));
-        assert!(began.elapsed() < Duration::from_millis(700));
+        assert!(began.elapsed() < Duration::from_millis(850));
+        drop(old.join().unwrap());
     }
 
     #[test]
